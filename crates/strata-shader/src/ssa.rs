@@ -1,0 +1,5212 @@
+//! SSA IR, per-lane EXEC/VCC lowering & structured CFG construction.
+//!
+//! Translates decoded RDNA2 instructions into typed SSA basic blocks where:
+//! - Console User SGPRs map directly to No-API Push Constants (`uint sgpr[32]`).
+//! - Global & MUBUF memory accesses use 64-bit `PhysicalStorageBuffer` addresses.
+//! - `DS` instructions lower to Workgroup shared memory (LDS) + `OpControlBarrier`.
+//! - Lane masks (`EXEC`, `VCC`) stay per-lane `Ty::Bool` when `wave.rs` classifies
+//!   them as lane-local, and lower to `SsaOp::WaveBallot64` when whole-live.
+//! - Forward conditional branches (`s_cbranch_execz`, `s_cbranch_scc0/1`) emit
+//!   structured multi-block `Terminator::BranchCond` + `SsaOp::Phi` nodes.
+//! - Natural loops (one backward branch per header) become structured loops:
+//!   do-while (`s_cbranch_* header` at the bottom) and while (a forward
+//!   `s_cbranch_* exit` at the top, `s_branch header` at the bottom). Every
+//!   register the loop carries gets a header `OpPhi`; a lane leaves the loop
+//!   when its own EXEC bit says so, which is what masking it off for the
+//!   remaining iterations amounts to. Breaks out of the middle of a body and
+//!   irreducible flow return `UnsupportedBranch`.
+//! - Any unsupported instruction returns `Err(LowerError::Unsupported)` instead
+//!   of being silently discarded.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use thiserror::Error;
+
+use crate::format::{FormatInfo, NumFormat, PackedFormat, gfx10_format, gfx10_packed_format};
+use crate::rdna2::{
+    AtomicOp, CmpOp, CmpType, DecodedInst, Inst, InterpOp, Operand, SampleMode, Vop3Mods,
+};
+pub use crate::resource::ImageDim;
+use crate::resource::MAX_IMAGE_SLOTS;
+use crate::wave::WaveAnalysis;
+
+#[path = "ssa_alu.rs"]
+mod alu_lower;
+
+#[derive(Debug, Error)]
+pub enum LowerError {
+    #[error("unsupported instruction for compute SPIR-V lowering at pc {pc}: {desc}")]
+    Unsupported { pc: usize, desc: &'static str },
+    #[error("unsupported backward/irreducible branch at pc {pc} -> target {target_dw}")]
+    UnsupportedBranch { pc: usize, target_dw: usize },
+}
+
+/// SSA value identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValueId(pub u32);
+
+/// Value type in Strata's SSA IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ty {
+    Bool,
+    U32,
+    F32,
+    U64,
+    U32x4,
+}
+
+/// Structured block terminator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminator {
+    Return,
+    Branch(usize),
+    BranchCond {
+        cond: ValueId,
+        true_block: usize,
+        false_block: usize,
+        merge_block: usize,
+    },
+    /// Loop header: `OpLoopMerge merge continue_block`, then into `body`
+    /// (while-loops test `cond` first and leave for `merge` when false).
+    Loop {
+        cond: Option<ValueId>,
+        body: usize,
+        merge: usize,
+        continue_block: usize,
+    },
+    /// The continue block's back edge: to `header` while `cond` holds (always
+    /// when `None`), else to `exit`.
+    BackEdge {
+        cond: Option<ValueId>,
+        header: usize,
+        exit: usize,
+    },
+    /// Structured switch (`OpSelectionMerge merge_block` + `OpSwitch selector default targets...`),
+    /// used by the CFG structurizer's state-machine lowering for irreducible / multi-exit CFGs.
+    Switch {
+        selector: ValueId,
+        default: usize,
+        targets: Vec<(u32, usize)>,
+        merge_block: usize,
+    },
+}
+
+impl Terminator {
+    /// The condition value this terminator reads, if any.
+    pub fn cond(&self) -> Option<ValueId> {
+        match self {
+            Terminator::BranchCond { cond, .. } => Some(*cond),
+            Terminator::Loop { cond, .. } | Terminator::BackEdge { cond, .. } => *cond,
+            Terminator::Switch { selector, .. } => Some(*selector),
+            _ => None,
+        }
+    }
+
+    pub fn cond_mut(&mut self) -> Option<&mut ValueId> {
+        match self {
+            Terminator::BranchCond { cond, .. } => Some(cond),
+            Terminator::Loop { cond, .. } | Terminator::BackEdge { cond, .. } => cond.as_mut(),
+            Terminator::Switch { selector, .. } => Some(selector),
+            _ => None,
+        }
+    }
+
+    /// Successor blocks.
+    pub fn successors(&self) -> Vec<usize> {
+        match self {
+            Terminator::Return => vec![],
+            Terminator::Branch(t) => vec![*t],
+            Terminator::BranchCond {
+                true_block,
+                false_block,
+                ..
+            } => vec![*true_block, *false_block],
+            Terminator::Loop {
+                cond, body, merge, ..
+            } => {
+                if cond.is_some() {
+                    vec![*body, *merge]
+                } else {
+                    vec![*body]
+                }
+            }
+            Terminator::BackEdge { cond, header, exit } => {
+                if cond.is_some() {
+                    vec![*header, *exit]
+                } else {
+                    vec![*header]
+                }
+            }
+            Terminator::Switch {
+                default, targets, ..
+            } => {
+                let mut out = vec![*default];
+                for &(_, b) in targets {
+                    if !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Optional sample modifiers (`image_sample_d/_o/_cl/_c_b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SampleExt {
+    /// Explicit derivatives `(d/dx, d/dy)` of `(u, v, w)` (`_d`); unused
+    /// components are 0.0.
+    pub grad: Option<([ValueId; 3], [ValueId; 3])>,
+    /// Packed signed 6-bit texel offsets: x `[5:0]`, y `[13:8]`, z `[21:16]`.
+    pub offset: Option<ValueId>,
+    /// Minimum LOD (`_cl`).
+    pub min_lod: Option<ValueId>,
+    /// LOD bias of a comparison sample (`image_sample_c_b`).
+    pub bias: Option<ValueId>,
+}
+
+impl SampleExt {
+    /// Every value the modifiers read.
+    pub fn values(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.grad
+            .iter()
+            .flat_map(|(a, b)| a.iter().chain(b.iter()).copied())
+            .chain(self.offset)
+            .chain(self.min_lod)
+            .chain(self.bias)
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut ValueId> + '_ {
+        self.grad
+            .iter_mut()
+            .flat_map(|(a, b)| a.iter_mut().chain(b.iter_mut()))
+            .chain(self.offset.iter_mut())
+            .chain(self.min_lod.iter_mut())
+            .chain(self.bias.iter_mut())
+    }
+}
+
+/// Pure, memory-accessing, or wave-level SSA operation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SsaOp {
+    ConstU32(u32),
+    ConstF32(u32), // IEEE-754 bits
+    ConstBool(bool),
+    /// Load a console User SGPR directly from Push Constants (`s[idx]`).
+    PushConstSgpr(u8),
+    /// Compute shader `gl_GlobalInvocationID.x`.
+    ThreadId(u8),
+    GroupId(u8),
+    LocalThreadId(u8),
+    LocalThreadIndex,
+    /// SSA merge node at the top of a join block (`OpPhi`).
+    Phi {
+        incoming: Vec<(usize, ValueId)>,
+    },
+
+    // Scalar & vector arithmetic
+    BitcastU32ToF32(ValueId),
+    BitcastF32ToU32(ValueId),
+    PackU64 {
+        lo: ValueId,
+        hi: ValueId,
+    },
+    UnpackLoU64(ValueId),
+    UnpackHiU64(ValueId),
+    AddU32(ValueId, ValueId),
+    SubU32(ValueId, ValueId),
+    MulU32(ValueId, ValueId),
+    AddU64(ValueId, ValueId),
+    AndU64(ValueId, ValueId),
+    AndU32(ValueId, ValueId),
+    OrU32(ValueId, ValueId),
+    XorU32(ValueId, ValueId),
+    ShlU32(ValueId, ValueId),
+    LshrU32(ValueId, ValueId),
+    AshrI32(ValueId, ValueId),
+    BfeU32 {
+        src: ValueId,
+        offset: ValueId,
+        width: ValueId,
+    },
+    /// Sign-extending bit-field extract.
+    BfeI32 {
+        src: ValueId,
+        offset: ValueId,
+        width: ValueId,
+    },
+    /// The low 16 bits as an IEEE half, widened (`Ty::F32`).
+    HalfToF32(ValueId),
+    /// Two floats as halves in one dword (`Ty::U32`): `a` low, `b` high.
+    PackHalf2x16(ValueId, ValueId),
+    /// Round to nearest even (`Ty::F32`).
+    RoundEvenF32(ValueId),
+
+    AddF32(ValueId, ValueId),
+    SubF32(ValueId, ValueId),
+    MulF32(ValueId, ValueId),
+    /// Legacy DX9/RDNA2 multiply (`v_mul_legacy_f32`): `0.0 * x == 0.0` even for NaN/Inf.
+    MulLegacyF32(ValueId, ValueId),
+    MinF32(ValueId, ValueId),
+    MaxF32(ValueId, ValueId),
+    /// Native fused multiply-add: `a * b + c`.
+    FmaF32(ValueId, ValueId, ValueId),
+    Log2F32(ValueId),
+    Exp2F32(ValueId),
+    RcpF32(ValueId),
+    RsqF32(ValueId),
+    SqrtF32(ValueId),
+    FloorF32(ValueId),
+    FractF32(ValueId),
+    CvtF32U32(ValueId),
+    CvtU32F32(ValueId),
+    CvtF32I32(ValueId),
+    CvtI32F32(ValueId),
+
+    // Comparisons & boolean logic
+    Cmp {
+        op: CmpOp,
+        ty: CmpType,
+        a: ValueId,
+        b: ValueId,
+    },
+    LogicalAnd(ValueId, ValueId),
+    LogicalOr(ValueId, ValueId),
+    LogicalXor(ValueId, ValueId),
+    LogicalNot(ValueId),
+    SelectU32 {
+        cond: ValueId,
+        t: ValueId,
+        f: ValueId,
+    },
+
+    // Subgroup / Wave64 operations
+    /// Subgroup wave broadcast from first active lane (`v_readfirstlane_b32`).
+    WaveReadFirstLane(ValueId),
+    /// Subgroup-size-agnostic 64-lane ballot (`OpGroupNonUniformBallot` + Workgroup atomic merge).
+    WaveBallot64(ValueId),
+    /// Paired 2-lanes-per-host-lane (`PairedLane2x`) 64-lane ballot:
+    /// `lo_pred` = console lanes 0..31 (bank 0), `hi_pred` = console lanes 32..63 (bank 1).
+    /// Lowers to two register-only `OpGroupNonUniformBallot` ops with zero LDS/barriers.
+    WaveBallot64Paired(ValueId, ValueId),
+    /// Whether the predicate holds in any active lane (`OpGroupNonUniformAny`):
+    /// the wave-uniform test behind `s_cbranch_vccz/vccnz`.
+    WaveAny(ValueId),
+    /// Helper-pixel-safe 2x2 quad swap (`OpGroupNonUniformQuadSwap`, direction 0=X, 1=Y, 2=Diag).
+    QuadSwap {
+        val: ValueId,
+        direction: u8,
+    },
+    /// Every lane of a quad gets lane `lane`'s value (`OpGroupNonUniformQuadBroadcast`).
+    QuadBroadcast {
+        val: ValueId,
+        lane: u8,
+    },
+
+    // Primitive-emitting stages.
+    /// Geometry: `OpEmitVertex` (an `s_sendmsg` GS emit).
+    EmitVertex,
+    /// Geometry: `OpEndPrimitive` (an `s_sendmsg` GS cut).
+    EndPrimitive,
+    /// Mesh: `OpSetMeshOutputsEXT` (an `s_sendmsg` GS_ALLOC_REQ; counts from M0).
+    SetMeshOutputs {
+        vertices: ValueId,
+        primitives: ValueId,
+    },
+    /// Task: the `DispatchMesh` group counts `OpEmitMeshTasksEXT` ends with.
+    TaskCounts {
+        x: ValueId,
+        y: ValueId,
+        z: ValueId,
+    },
+
+    // Workgroup Shared Memory (LDS) & Synchronization
+    WorkgroupBarrier,
+    LdsLoadU32 {
+        byte_addr: ValueId,
+    },
+    LdsStoreU32 {
+        byte_addr: ValueId,
+        val: ValueId,
+    },
+    /// `ds_add_u32` / `ds_add_rtn_u32`: atomic add to LDS, returning the old value.
+    LdsAtomicAddU32 {
+        byte_addr: ValueId,
+        val: ValueId,
+    },
+    /// Workgroup-scope LDS atomic on dword `byte_addr >> 2`, returning the
+    /// old value (`ds_*_rtn_*`). `cmp` is the compare value of `CmpSwap`.
+    LdsAtomic {
+        op: AtomicOp,
+        byte_addr: ValueId,
+        val: ValueId,
+        cmp: Option<ValueId>,
+    },
+    /// A generic ALU primitive (see [`crate::alu::AluOp`]).
+    Alu {
+        op: crate::alu::AluOp,
+        args: Vec<ValueId>,
+    },
+    /// Per-invocation scratch spill load (`scratch_load_*` -> `Function` array slot).
+    SpillLoad {
+        slot: u32,
+    },
+    /// Per-invocation scratch spill store (`scratch_store_*` -> `Function` array slot).
+    SpillStore {
+        slot: u32,
+        val: ValueId,
+    },
+
+    // Direct 64-bit BDA (`PhysicalStorageBuffer`) memory
+    BdaLoad {
+        addr: ValueId,
+        byte_offset: u32,
+        count: u8,
+    },
+    ExtractLane(ValueId, u8),
+    BdaStore {
+        addr: ValueId,
+        byte_offset: u32,
+        values: Vec<ValueId>,
+    },
+    /// 32-bit atomic operation on a 64-bit BDA address (`buffer_atomic_*` / `global_atomic_*`).
+    BdaAtomic {
+        op: AtomicOp,
+        addr: ValueId,
+        val: ValueId,
+        cmp: Option<ValueId>,
+    },
+    /// Subgroup cross-lane shuffle (`v_permlane16_b32`, `ds_bpermute_b32`, `ds_permute_b32`).
+    WaveShuffle {
+        val: ValueId,
+        lane: ValueId,
+    },
+
+    /// `textures[slot]` sampled with `samplers[slot]` at `(u, v)`; the texel's
+    /// four components as bits (`Ty::U32x4`). `implicit`: derivatives (pixel
+    /// shaders); otherwise `lod` (0 when `None`), plus `bias` if given.
+    ImageSample {
+        slot: u32,
+        /// Which `textures*` array (`dim` class) the slot indexes.
+        dim: ImageDim,
+        u: ValueId,
+        v: ValueId,
+        /// Third coordinate: 3D `r`, array layer, or cube face id (an
+        /// RDNA2 cube address is face-relative `(s, t, face)`).
+        w: ValueId,
+        lod: Option<ValueId>,
+        bias: Option<ValueId>,
+        implicit: bool,
+        ext: SampleExt,
+    },
+    /// Depth/shadow comparison sample (`image_sample_c*`); returns `Ty::F32` comparison result.
+    ImageSampleDref {
+        slot: u32,
+        dim: ImageDim,
+        u: ValueId,
+        v: ValueId,
+        w: ValueId,
+        dref: ValueId,
+        lod: Option<ValueId>,
+        implicit: bool,
+        ext: SampleExt,
+    },
+    /// 4-texel gather (`image_gather4*`); returns `Ty::U32x4`.
+    ImageGather {
+        slot: u32,
+        dim: ImageDim,
+        u: ValueId,
+        v: ValueId,
+        w: ValueId,
+        comp: u32,
+        /// Depth-comparison reference (`image_gather4_c*`).
+        dref: Option<ValueId>,
+        ext: SampleExt,
+    },
+    /// Texture dimensions query (`image_get_resinfo`); returns `Ty::U32x4`.
+    ImageQuerySize {
+        slot: u32,
+        dim: ImageDim,
+        lod: ValueId,
+    },
+    /// Mip LOD query (`image_get_lod`); returns `Ty::U32x4` (`[clamped, unclamped, 0, 0]`).
+    ImageQueryLod {
+        slot: u32,
+        dim: ImageDim,
+        u: ValueId,
+        v: ValueId,
+        w: ValueId,
+    },
+    /// Atomic RMW on a storage image texel (`image_atomic_*`); returns old `Ty::U32`.
+    ImageAtomic {
+        op: AtomicOp,
+        slot: u32,
+        dim: ImageDim,
+        x: ValueId,
+        y: ValueId,
+        z: ValueId,
+        val: ValueId,
+        cmp: Option<ValueId>,
+    },
+    /// Hardware `SPV_KHR_ray_query` closest-hit trace (`OpRayQueryInitializeKHR` +
+    /// `OpRayQueryProceedKHR`); returns committed hit distance `Ty::F32` (or `t_max`).
+    RayQueryClosestHit {
+        // Device address of a Vulkan TLAS built from the proven source geometry.
+        tlas: ValueId,
+        flags: ValueId,
+        cull_mask: ValueId,
+        ox: ValueId,
+        oy: ValueId,
+        oz: ValueId,
+        t_min: ValueId,
+        dx: ValueId,
+        dy: ValueId,
+        dz: ValueId,
+        t_max: ValueId,
+    },
+    /// `textures[slot]` texel `(x, y, z)` at level `lod` (0 when `None`), as
+    /// bits (`Ty::U32x4`); `z` is the 3D slice or array layer.
+    ImageFetch {
+        slot: u32,
+        dim: ImageDim,
+        x: ValueId,
+        y: ValueId,
+        z: ValueId,
+        lod: Option<ValueId>,
+    },
+    /// Writes four component bit patterns to `storage_images*[slot]` at `(x, y, z)`.
+    ImageStore {
+        slot: u32,
+        dim: ImageDim,
+        x: ValueId,
+        y: ValueId,
+        z: ValueId,
+        values: [ValueId; 4],
+    },
+
+    /// A value the stage receives (`Ty::U32` bits).
+    StageInput(StageInput),
+    /// `exp`: four component bit patterns to an output target (see
+    /// [`ExportTarget`]).
+    Export {
+        target: ExportTarget,
+        values: [ValueId; 4],
+    },
+
+    /// Cross-lane Wave64 permute (`v_permlane16`, `ds_swizzle`, `v_readfirstlane`, etc.)
+    /// lowered via [`crate::wave_ops::LanePermuteOp`].
+    WavePermute {
+        op: crate::wave_ops::LanePermuteOp,
+        value: ValueId,
+        aux: Option<ValueId>,
+    },
+
+    /// Inline ray-AABB Box32 node intersection (`image_bvh64_intersect_ray`).
+    /// Returns `Ty::U32x4` of hit child node IDs (or `0xFFFF_FFFF` for misses).
+    Bvh64IntersectBox32 {
+        node_addr: ValueId,
+        t_max: ValueId,
+        ox: ValueId,
+        oy: ValueId,
+        oz: ValueId,
+        inv_dx: ValueId,
+        inv_dy: ValueId,
+        inv_dz: ValueId,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SsaInst {
+    pub id: ValueId,
+    pub ty: Ty,
+    pub op: SsaOp,
+    pub dead: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SsaBlock {
+    pub id: usize,
+    pub insts: Vec<SsaInst>,
+    pub term: Terminator,
+}
+
+/// Complete SSA module ready for optimization and SPIR-V emission.
+#[derive(Debug, Clone)]
+pub struct SsaModule {
+    pub blocks: Vec<SsaBlock>,
+    pub next_id: u32,
+    pub workgroup_size: [u32; 3],
+    pub uses_lds: bool,
+    pub uses_wave64_ballot: bool,
+    /// Textures / samplers the module indexes (`textures[0..n]`).
+    pub texture_slots: u32,
+    /// Storage images the module writes (`storage_images[0..n]`).
+    pub storage_slots: u32,
+    pub stage: Stage,
+    /// Pixel-shader parameters read: location -> flat.
+    pub inputs: BTreeMap<u8, bool>,
+    pub require_full_quads: bool,
+    /// Number of 32-bit dwords in the per-invocation `Function` spill frame (`0` if unused).
+    pub spill_dwords: u32,
+    /// Backing strategy chosen by [`crate::spill::SpillFrame::choose_backing`].
+    pub spill_backing: crate::spill::SpillBacking,
+    /// Instrument box tests for BMA traversal shortcuts ([`crate::bma`]);
+    /// also on whenever `STRATA_BVH_BMA` is set.
+    pub bma: bool,
+    /// Optional BMH child-prior pruning threshold (`0.0` disables; `STRATA_BVH_BMA_PRIOR`).
+    pub bma_prior_threshold: f32,
+    /// Number of liftable inline BVH traversal loops detected by [`crate::rayquery::find_ray_loops`].
+    pub ray_query_loops: usize,
+    /// `STRATA_RAY_QUERY=1`: each traversal loop's header block and why it
+    /// was (not) lifted ([`crate::rayquery::lift_ray_loops`]).
+    pub ray_query_verdicts: Vec<(usize, crate::rayquery::RayLoopVerdict)>,
+    /// Interface and execution modes of the geometry, tessellation, task
+    /// and mesh stages (set by their translators before emission).
+    pub stage_config: StageConfig,
+    /// The `MODE` register the program sets (`s_setreg` / `s_round_mode` /
+    /// `s_denorm_mode`): float rounding `[3:0]` and denormal `[7:4]` modes.
+    pub float_mode: u32,
+    /// O(1) lookup table for `SsaOp::ConstU32` values emitted into this module.
+    pub(crate) const_u32: HashMap<ValueId, u32>,
+    /// O(1) lookup table for `SsaOp::ConstF32` bit patterns emitted into this module.
+    pub(crate) const_f32: HashMap<ValueId, u32>,
+}
+
+/// What [`crate::spirv::emit_spirv`] needs beyond the body for the
+/// primitive-processing stages.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StageConfig {
+    /// Extra `OpExecutionMode` operands (after the entry point id), e.g.
+    /// `[Triangles]`, `[OutputVertices, n]`.
+    pub modes: Vec<Vec<u32>>,
+    /// Mesh: output array lengths (vertices, primitives) and indices per
+    /// primitive (1 = points, 2 = lines, 3 = triangles).
+    pub mesh: Option<MeshLayout>,
+    /// Task: the counts emitted when the program never sets them.
+    pub task_default_groups: [u32; 3],
+    /// Tessellation control: output control points, and how many of the
+    /// factor block's dwords are outer levels (the rest are inner).
+    pub tess_control: Option<TessControlLayout>,
+    /// Pixel shader `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` → `EarlyFragmentTests`.
+    pub early_fragment_tests: bool,
+    /// AMD RDNA4 workaround: isolate `getDimensions` descriptor handle via
+    /// `OpGroupNonUniformBroadcastFirst`.
+    pub amd_rdna4_get_dimensions_split: bool,
+    /// `DispatchX` exact thread-count prologue (`USE_THREAD_DIMENSIONS`, `0x20`).
+    pub use_thread_dimensions: bool,
+    /// Emit opt-in non-atomic bindless feedback store `feedback_bda[slot] = 1u`.
+    pub bindless_feedback: bool,
+    /// Selected Wave64-on-Wave32 / Wave32-on-Wave64 lowering strategy.
+    pub wave_strategy: crate::wave::WaveLoweringStrategy,
+    /// Pixel shader requests `SV_SampleIndex` (`BuiltIn SampleId` / `Capability SampleRateShading`).
+    pub requests_sample_id: bool,
+    /// FSSM v5/v6 signature register linkage table (`exp param N` / `v_interp attrN` -> `(Location, Component)`).
+    pub sig_registers: Vec<crate::container::FssmSigRegister>,
+    /// Compute group packing factor `K` (`1`, `2`, `4`, or `8`) for barrier-free 32-thread groups.
+    pub group_pack_factor: u32,
+    /// Exempt this shader from `STRATA_LDS_BOUNDS` clamping (e.g. over-header face blend-shape shaders).
+    pub exempt_lds_bounds: bool,
+    /// Emit native Mesa/RADV `RADV.bvh64` (`0x56424836`) SPIR-V instruction when supported.
+    pub use_radv_bvh64: bool,
+    /// Check page-directory copy number (`copy != 0`) for SW-BVH box head/tail residency.
+    pub bvh_residency_guard: bool,
+    /// `OMSetSampleMaskX` twin PS mask: discard cleared 2x2 quad sample bits.
+    pub sample_mask_override: Option<u32>,
+    /// D24_UNORM_S8_UINT emulation on AMD/RADV: quantize `FragDepth` to 24-bit UNORM.
+    pub quantize_d24_frag_depth: bool,
+    /// Per-dword record-constant clamping limit in bytes (`0` = disabled).
+    pub max_record_constant_bytes: u32,
+    /// NVIDIA exact host float configuration (`NoContraction` / denormal / signed-zero).
+    pub nvidia_exact_float: Option<crate::vendor_fixes::NvidiaExactFloatConfig>,
+    /// RDNA1 `ResourceHeap` per-slot scalar buffer stride table (empty = disabled).
+    pub rdna1_stride_table: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub indices_per_primitive: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TessControlLayout {
+    pub output_control_points: u32,
+    pub outer_factors: u32,
+    pub inner_factors: u32,
+}
+
+/// Values graphics stages receive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageInput {
+    /// Vertex shaders' `v0` (`VertexIndex`).
+    VertexIndex,
+    /// Vertex shaders' `v3` (`InstanceIndex`).
+    InstanceIndex,
+    /// Pixel shaders: component `chan` (0=x, 1=y, 2=z, 3=w) of `BuiltIn::FragCoord`.
+    FragCoord(u8),
+    /// Pixel shaders: `BuiltIn::FrontFacing` (1u if front-facing, 0u otherwise).
+    FrontFacing,
+    /// Pixel shaders: `BuiltIn::SampleId` (`SV_SampleIndex` / `ANCILLARY[11:8]`).
+    SampleId,
+    /// Pixel shaders (DXIL): raw `BuiltIn::SampleId` (`SV_SampleIndex`) without RDNA2 ancillary packing.
+    RawSampleId,
+    /// Pixel shaders: `POS_FIXED_PT` (`(u16(y) << 16) | u16(x)`).
+    PosFixedPt,
+    /// Pixel shaders: component `chan` of parameter `loc` (`Location loc`),
+    /// interpolated unless `flat`.
+    Attr { loc: u8, chan: u8, flat: bool },
+    /// Tessellation evaluation: component `chan` of `BuiltIn::TessCoord`
+    /// (RDNA2 domain shaders receive u in `v0`, v in `v1`).
+    TessCoord(u8),
+    /// `BuiltIn::PrimitiveId` (the patch id: a domain shader's `v3`, a
+    /// merged LS+HS wave's `v0`).
+    PrimitiveId,
+    /// Tessellation control: `BuiltIn::InvocationId` (the control point).
+    InvocationId,
+}
+
+/// Where an `exp` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ExportTarget {
+    /// `mrt0..7`: colour output `Location n`.
+    Mrt(u8),
+    /// `mrtz`: `FragDepth` (first component).
+    Depth,
+    /// `pos0`: `Position`.
+    Position,
+    /// `param0..31`: vertex output `Location n`.
+    Param(u8),
+    /// Mesh: `prim` (target 20), the NGG primitive connectivity dword.
+    Primitive,
+    /// Tessellation control: dword `n` of the patch's tess-factor block
+    /// (outer levels first, then inner).
+    TessFactor(u8),
+}
+
+/// Options for building a module beyond its stage.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    pub stage: Stage,
+    /// First texture/storage slot this module's images take (a pixel
+    /// shader's come after its vertex shader's: they share set 0).
+    pub texture_slot_base: u32,
+    pub storage_slot_base: u32,
+    /// Pixel shaders with quad operations run whole quads (helper lanes take
+    /// part): `RequireFullQuadsKHR`, when the device has quad control.
+    pub require_full_quads: bool,
+    /// Optional pixel-shader hardware input VGPR layout (`SPI_PS_INPUT_ENA`)
+    /// mapping `pos_x`/`pos_y`/`pos_z`/`pos_w` and `front_face` VGPRs to
+    /// `BuiltIn::FragCoord` / `BuiltIn::FrontFacing`.
+    pub ps_input_vgprs: Option<crate::geometry::PsInputVgprs>,
+    /// Tessellation control: the buffer descriptor (first SGPR) whose
+    /// unindexed, zero-`soffset` stores write the tess-factor block.
+    pub tess_factor_srsrc: Option<u8>,
+    /// Pixel shader `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` → `EarlyFragmentTests`.
+    pub early_fragment_tests: bool,
+    /// AMD RDNA4 workaround: isolate `getDimensions` descriptor handle via
+    /// `OpGroupNonUniformBroadcastFirst`.
+    pub amd_rdna4_get_dimensions_split: bool,
+    /// `DispatchX` exact thread-count prologue (`USE_THREAD_DIMENSIONS`, `0x20`).
+    pub use_thread_dimensions: bool,
+    /// Emit opt-in non-atomic bindless feedback store `feedback_bda[slot] = 1u`.
+    pub bindless_feedback: bool,
+    /// Selected Wave64-on-Wave32 / Wave32-on-Wave64 lowering strategy.
+    pub wave_strategy: crate::wave::WaveLoweringStrategy,
+    /// Pixel shader requests `SV_SampleIndex` (`BuiltIn SampleId` / `Capability SampleRateShading`).
+    pub requests_sample_id: bool,
+    /// FSSM v5/v6 signature register linkage table (`exp param N` / `v_interp attrN` -> `(Location, Component)`).
+    pub sig_registers: Vec<crate::container::FssmSigRegister>,
+    /// Compute group packing factor `K` (`1`, `2`, `4`, or `8`) for barrier-free 32-thread groups.
+    pub group_pack_factor: u32,
+    /// Exempt this shader from `STRATA_LDS_BOUNDS` clamping (e.g. over-header face blend-shape shaders).
+    pub exempt_lds_bounds: bool,
+    /// Emit native Mesa/RADV `RADV.bvh64` (`0x56424836`) SPIR-V instruction when supported.
+    pub use_radv_bvh64: bool,
+    /// Check page-directory copy number (`copy != 0`) for SW-BVH box head/tail residency.
+    pub bvh_residency_guard: bool,
+    /// `OMSetSampleMaskX` twin PS mask: discard cleared 2x2 quad sample bits.
+    pub sample_mask_override: Option<u32>,
+    /// D24_UNORM_S8_UINT emulation on AMD/RADV: quantize `FragDepth` to 24-bit UNORM.
+    pub quantize_d24_frag_depth: bool,
+    /// Per-dword record-constant clamping limit in bytes (`0` = disabled).
+    pub max_record_constant_bytes: u32,
+    /// NVIDIA exact host float configuration (`NoContraction` / denormal / signed-zero).
+    pub nvidia_exact_float: Option<crate::vendor_fixes::NvidiaExactFloatConfig>,
+    /// Optional compute+VS meshlet expansion fallback for GPUs without `VK_EXT_mesh_shader`.
+    pub mesh_expand_fallback: Option<crate::mesh_expand::MeshExpandConfig>,
+    /// RDNA1 `ResourceHeap` per-slot scalar buffer stride table (empty = disabled).
+    pub rdna1_stride_table: Vec<u32>,
+}
+
+/// The pipeline stage a module is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stage {
+    #[default]
+    Compute,
+    Vertex,
+    Pixel,
+    /// `Geometry`: `exp pos`/`param` then an `s_sendmsg` GS emit makes a vertex.
+    Geometry,
+    /// `TessellationControl` (merged LS+HS).
+    TessControl,
+    /// `TessellationEvaluation` (domain shader).
+    TessEval,
+    /// `TaskEXT`: `v0..v2` at `s_endpgm` are the `DispatchMesh` counts.
+    Task,
+    /// `MeshEXT` (NGG): lane i exports vertex i and primitive i.
+    Mesh,
+}
+
+impl Stage {
+    /// Stages with a workgroup (`LocalSize`, `GlobalInvocationId`, LDS).
+    pub fn has_workgroup(self) -> bool {
+        matches!(self, Self::Compute | Self::Task | Self::Mesh)
+    }
+}
+
+impl SsaModule {
+    pub fn new(workgroup_size: [u32; 3]) -> Self {
+        Self {
+            blocks: vec![SsaBlock {
+                id: 0,
+                insts: Vec::new(),
+                term: Terminator::Return,
+            }],
+            next_id: 0,
+            workgroup_size,
+            uses_lds: false,
+            uses_wave64_ballot: false,
+            texture_slots: 0,
+            storage_slots: 0,
+            stage: Stage::Compute,
+            inputs: BTreeMap::new(),
+            require_full_quads: false,
+            spill_dwords: 0,
+            spill_backing: crate::spill::SpillBacking::FunctionArray { dwords: 0 },
+            bma: false,
+            bma_prior_threshold: crate::bma::prior_threshold_from_env(),
+            ray_query_loops: 0,
+            ray_query_verdicts: Vec::new(),
+            stage_config: StageConfig::default(),
+            float_mode: crate::alu::hwreg::MODE_DEFAULT,
+            const_u32: HashMap::new(),
+            const_f32: HashMap::new(),
+        }
+    }
+
+    pub fn new_block(&mut self) -> usize {
+        let id = self.blocks.len();
+        self.blocks.push(SsaBlock {
+            id,
+            insts: Vec::new(),
+            term: Terminator::Return,
+        });
+        id
+    }
+}
+
+/// Walks SSA def-use chains (through phis, selects, and lane extracts) to identify
+/// typed-buffer / BDA descriptor slots whose whole-dword loads are consumed
+/// exclusively as 16-bit halves (`HalfToF32`, 16-bit `BfeU32`, `& 0xFFFF`, or
+/// `>> 16`). Returns sorted slot indices so the host can bind `R16_UINT` views.
+pub fn analyze_halves_only(module: &SsaModule) -> Vec<u32> {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    // Map ValueId.0 -> constant u32 value when known.
+    let mut const_u32: BTreeMap<u32, u32> = BTreeMap::new();
+    // Map ValueId.0 -> list of (consumer_result_id, consumer_op).
+    let mut uses: BTreeMap<u32, Vec<(u32, &SsaOp)>> = BTreeMap::new();
+    let mut slot_defs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+
+    for blk in &module.blocks {
+        for inst in &blk.insts {
+            if let SsaOp::ConstU32(c) = inst.op {
+                const_u32.insert(inst.id.0, c);
+            }
+            if let SsaOp::PushConstSgpr(slot) = inst.op {
+                slot_defs.entry(u32::from(slot)).or_default().push(inst.id.0);
+            }
+            if let SsaOp::ImageFetch { slot, .. } = inst.op {
+                slot_defs.entry(slot).or_default().push(inst.id.0);
+            }
+            if let SsaOp::BdaLoad { .. } = inst.op {
+                slot_defs.entry(0).or_default().push(inst.id.0);
+            }
+            let dst = inst.id.0;
+            let mut record = |v: ValueId| {
+                uses.entry(v.0).or_default().push((dst, &inst.op));
+            };
+            match &inst.op {
+                SsaOp::Alu { args, .. } => {
+                    for &a in args {
+                        record(a);
+                    }
+                }
+                SsaOp::BfeU32 { src, offset, width } => {
+                    record(*src);
+                    record(*offset);
+                    record(*width);
+                }
+                SsaOp::AndU32(a, b)
+                | SsaOp::OrU32(a, b)
+                | SsaOp::XorU32(a, b)
+                | SsaOp::AddU32(a, b)
+                | SsaOp::SubU32(a, b)
+                | SsaOp::ShlU32(a, b)
+                | SsaOp::LshrU32(a, b) => {
+                    record(*a);
+                    record(*b);
+                }
+                SsaOp::HalfToF32(v) | SsaOp::ExtractLane(v, _) => {
+                    record(*v);
+                }
+                SsaOp::SelectU32 { cond, t, f } => {
+                    record(*cond);
+                    record(*t);
+                    record(*f);
+                }
+                SsaOp::Phi { incoming } => {
+                    for &(_, v) in incoming {
+                        record(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut half_slots = BTreeSet::new();
+    for (slot, defs) in slot_defs {
+        let mut has_half_use = false;
+        let mut has_non_half_use = false;
+        let mut visited = BTreeSet::new();
+        let mut worklist = VecDeque::new();
+        for v in defs {
+            if visited.insert(v) {
+                worklist.push_back(v);
+            }
+        }
+        while let Some(v) = worklist.pop_front() {
+            let Some(consumers) = uses.get(&v) else {
+                continue;
+            };
+            for &(dst, op) in consumers {
+                match op {
+                    SsaOp::Phi { .. } | SsaOp::ExtractLane(_, _) => {
+                        if visited.insert(dst) {
+                            worklist.push_back(dst);
+                        }
+                    }
+                    SsaOp::SelectU32 { t, f, .. } if t.0 == v || f.0 == v => {
+                        if visited.insert(dst) {
+                            worklist.push_back(dst);
+                        }
+                    }
+                    SsaOp::HalfToF32(_) => {
+                        has_half_use = true;
+                    }
+                    SsaOp::BfeU32 { src, width, .. } if src.0 == v => {
+                        if const_u32.get(&width.0).is_none_or(|&w| w <= 16) {
+                            has_half_use = true;
+                        } else {
+                            has_non_half_use = true;
+                        }
+                    }
+                    SsaOp::AndU32(a, b) => {
+                        let other = if a.0 == v { b.0 } else { a.0 };
+                        if const_u32.get(&other).is_none_or(|&m| m <= 0xFFFF) {
+                            has_half_use = true;
+                        } else {
+                            has_non_half_use = true;
+                        }
+                    }
+                    SsaOp::LshrU32(a, b) if a.0 == v => {
+                        if const_u32.get(&b.0) == Some(&16) {
+                            has_half_use = true;
+                        } else {
+                            has_non_half_use = true;
+                        }
+                    }
+                    _ => {
+                        has_non_half_use = true;
+                    }
+                }
+            }
+        }
+        if has_half_use && !has_non_half_use {
+            half_slots.insert(slot);
+        }
+    }
+    half_slots.into_iter().collect()
+}
+
+/// RPO CFG dataflow pass for `s_round_mode` / `MODE[3:2]` (f16/f64 rounding).
+/// Computes the deterministic joined `MODE` register across reachable blocks.
+pub fn propagate_float_mode_rpo(block_modes: &[u32], default_mode: u32) -> u32 {
+    let mut joined = default_mode;
+    for &m in block_modes {
+        if m != default_mode {
+            joined = (joined & !0xFF) | (m & 0xFF);
+        }
+    }
+    joined
+}
+
+/// Clamps image array slice and mip LOD to valid hardware bounds (`v_div_fixup` /
+/// waterfall / LOD slice clamping).
+pub fn clamp_lod_and_slice(lod: f32, max_lod: f32, slice: i32, array_layers: u32) -> (f32, u32) {
+    let clamped_lod = if lod.is_nan() {
+        0.0
+    } else {
+        lod.clamp(0.0, max_lod.max(0.0))
+    };
+    let max_slice = array_layers.saturating_sub(1) as i32;
+    let clamped_slice = slice.clamp(0, max_slice) as u32;
+    (clamped_lod, clamped_slice)
+}
+
+impl SsaModule {
+
+    pub fn emit(&mut self, block: usize, ty: Ty, op: SsaOp) -> ValueId {
+        if matches!(
+            op,
+            SsaOp::LdsLoadU32 { .. }
+                | SsaOp::LdsStoreU32 { .. }
+                | SsaOp::LdsAtomicAddU32 { .. }
+                | SsaOp::LdsAtomic { .. }
+                | SsaOp::Alu {
+                    op: crate::alu::AluOp::Rmw { lds: true, .. },
+                    ..
+                }
+        ) {
+            self.uses_lds = true;
+        }
+        if matches!(
+            op,
+            SsaOp::WaveBallot64(_) | SsaOp::WaveBallot64Paired(_, _)
+        ) {
+            self.uses_wave64_ballot = true;
+        }
+        let id = ValueId(self.next_id);
+        self.next_id += 1;
+        if let SsaOp::ConstU32(c) = op {
+            self.const_u32.insert(id, c);
+        } else if let SsaOp::ConstF32(bits) = op {
+            self.const_f32.insert(id, bits);
+        }
+        self.blocks[block].insts.push(SsaInst {
+            id,
+            ty,
+            op,
+            dead: false,
+        });
+        id
+    }
+
+    pub fn live_inst_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| !i.dead)
+            .count()
+    }
+}
+
+struct OpenRegion {
+    target_dw: usize,
+    header_block: usize,
+    merge_block: usize,
+    pre_vgpr: HashMap<u8, ValueId>,
+    pre_sgpr: HashMap<u8, ValueId>,
+}
+
+/// A register a loop header may need a phi for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LoopReg {
+    V(u8),
+    S(u8),
+    Mask(u8),
+    Exec,
+    Vcc,
+    Scc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    /// Conditional back edge at the bottom.
+    DoWhile,
+    /// Forward exit test at the top (`test_pc`), unconditional back edge.
+    While { test_pc: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopInfo {
+    header_pc: usize,
+    latch_pc: usize,
+    kind: LoopKind,
+}
+
+struct OpenLoop {
+    info: LoopInfo,
+    header_block: usize,
+    merge_block: usize,
+    /// `(register, phi value)`; the phi's second incoming is patched at the latch.
+    phis: Vec<(LoopReg, ValueId)>,
+    regions_depth: usize,
+    /// Mid-body break edges into `merge_block`: `(break_block, reg_values_at_break)`.
+    break_edges: Vec<(usize, HashMap<LoopReg, ValueId>)>,
+}
+
+pub(crate) fn is_branch(inst: &Inst) -> Option<usize> {
+    match inst {
+        Inst::SCBranchExecz { target_dw }
+        | Inst::SCBranchExecnz { target_dw }
+        | Inst::SCBranchScc { target_dw, .. }
+        | Inst::SCBranchVccz { target_dw }
+        | Inst::SCBranchVccnz { target_dw }
+        | Inst::SBranch { target_dw } => Some(*target_dw),
+        _ => None,
+    }
+}
+
+/// Natural loops of the program, by header pc. One back edge per header,
+/// properly nested; anything else is irreducible here.
+fn find_loops(program: &[DecodedInst]) -> Result<HashMap<usize, LoopInfo>, LowerError> {
+    let index_of: HashMap<usize, usize> =
+        program.iter().enumerate().map(|(i, d)| (d.pc, i)).collect();
+    let mut loops: HashMap<usize, LoopInfo> = HashMap::new();
+    for (i, di) in program.iter().enumerate() {
+        let Some(target) = is_branch(&di.inst) else {
+            continue;
+        };
+        if target > di.pc {
+            continue;
+        }
+        let bad = || LowerError::UnsupportedBranch {
+            pc: di.pc,
+            target_dw: target,
+        };
+        let &header_idx = index_of.get(&target).ok_or_else(bad)?;
+        if loops.contains_key(&target) {
+            return Err(bad()); // a second back edge (`continue`)
+        }
+        let kind = if matches!(di.inst, Inst::SBranch { .. }) {
+            // A while-loop: the header must test and leave for just past the back edge.
+            let exit_pc = program.get(i + 1).map_or(di.pc + 1, |n| n.pc);
+            let test = &program[header_idx];
+            match is_branch(&test.inst) {
+                Some(t) if t == exit_pc && !matches!(test.inst, Inst::SBranch { .. }) => {
+                    LoopKind::While { test_pc: test.pc }
+                }
+                _ => return Err(bad()),
+            }
+        } else {
+            LoopKind::DoWhile
+        };
+        loops.insert(
+            target,
+            LoopInfo {
+                header_pc: target,
+                latch_pc: di.pc,
+                kind,
+            },
+        );
+    }
+    // Loops must nest: no two intervals may partially overlap.
+    let spans: Vec<(usize, usize)> = loops.values().map(|l| (l.header_pc, l.latch_pc)).collect();
+    for &(a0, a1) in &spans {
+        for &(b0, b1) in &spans {
+            if a0 < b0 && b0 <= a1 && a1 < b1 {
+                return Err(LowerError::UnsupportedBranch {
+                    pc: a1,
+                    target_dw: a0,
+                });
+            }
+        }
+    }
+    Ok(loops)
+}
+
+struct Builder {
+    m: SsaModule,
+    cur_block: usize,
+    sgpr: HashMap<u8, ValueId>,
+    vgpr: HashMap<u8, ValueId>,
+    mask_lanes: HashMap<u8, ValueId>,
+    vcc_lane: ValueId,
+    vcc_ballot64: Option<ValueId>,
+    exec_lane: ValueId,
+    exec_is_all_true: bool,
+    scc: ValueId,
+    loops: HashMap<usize, LoopInfo>,
+    open_loops: Vec<OpenLoop>,
+    /// Registers each loop header must phi beyond those live at its entry
+    /// (from an earlier attempt); `missing` collects the ones found lacking.
+    extra_phis: HashMap<usize, BTreeSet<LoopReg>>,
+    missing: HashMap<usize, BTreeSet<LoopReg>>,
+    spill_frame: crate::spill::SpillFrame,
+    image_slots: HashMap<usize, u32>,
+    /// Operand reads replaced by a modified value (DPP / SDWA sources).
+    src_override: Vec<(Operand, ValueId)>,
+    /// VOP3 source modifiers applied to the next reads, by read order.
+    read_mods: Option<(Vop3Mods, u8)>,
+    /// SGPRs (pair low halves) holding `s_getpc_b64`-relative byte addresses.
+    pc_rel: HashMap<u8, u32>,
+    /// Constant data after the program (dword index -> word).
+    const_words: HashMap<u32, u32>,
+    float_mode: u32,
+}
+
+impl Builder {
+    fn reg_value(&mut self, r: LoopReg) -> ValueId {
+        match r {
+            LoopReg::V(v) => self.read_vgpr(v),
+            LoopReg::S(s) => self.read_sgpr(s),
+            LoopReg::Mask(s) => match self.mask_lanes.get(&s) {
+                Some(&v) => v,
+                None => {
+                    let v = self.m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+                    self.mask_lanes.insert(s, v);
+                    v
+                }
+            },
+            LoopReg::Exec => self.exec_lane,
+            LoopReg::Vcc => self.vcc_lane,
+            LoopReg::Scc => self.scc,
+        }
+    }
+
+    fn set_reg(&mut self, r: LoopReg, v: ValueId) {
+        match r {
+            LoopReg::V(x) => {
+                self.vgpr.insert(x, v);
+            }
+            LoopReg::S(x) => {
+                self.sgpr.insert(x, v);
+            }
+            LoopReg::Mask(x) => {
+                self.mask_lanes.insert(x, v);
+            }
+            LoopReg::Exec => self.exec_lane = v,
+            LoopReg::Vcc => {
+                self.vcc_lane = v;
+                self.vcc_ballot64 = None;
+            }
+            LoopReg::Scc => self.scc = v,
+        }
+    }
+
+    fn known_regs(&self) -> BTreeSet<LoopReg> {
+        let mut regs: BTreeSet<LoopReg> = [LoopReg::Exec, LoopReg::Vcc, LoopReg::Scc].into();
+        regs.extend(self.vgpr.keys().map(|&v| LoopReg::V(v)));
+        regs.extend(self.sgpr.keys().map(|&s| LoopReg::S(s)));
+        regs.extend(self.mask_lanes.keys().map(|&s| LoopReg::Mask(s)));
+        regs
+    }
+
+    fn reg_ty(r: LoopReg) -> Ty {
+        match r {
+            LoopReg::V(_) | LoopReg::S(_) => Ty::U32,
+            LoopReg::Mask(_) | LoopReg::Exec | LoopReg::Vcc | LoopReg::Scc => Ty::Bool,
+        }
+    }
+
+    /// Wave-uniform VCC test: whether any active lane has its VCC bit set.
+    fn vcc_any(&mut self) -> ValueId {
+        let blk = self.cur_block;
+        self.m.emit(blk, Ty::Bool, SsaOp::WaveAny(self.vcc_lane))
+    }
+
+    /// Condition under which a conditional branch is *not* taken (the lane
+    /// falls through). `None` for an unconditional branch.
+    fn fallthrough_cond(&mut self, inst: &Inst) -> Option<ValueId> {
+        let blk = self.cur_block;
+        Some(match inst {
+            Inst::SCBranchExecz { .. } => self.exec_lane,
+            Inst::SCBranchExecnz { .. } => {
+                self.m
+                    .emit(blk, Ty::Bool, SsaOp::LogicalNot(self.exec_lane))
+            }
+            Inst::SCBranchScc { on_one, .. } => {
+                if *on_one {
+                    self.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(self.scc))
+                } else {
+                    self.scc
+                }
+            }
+            Inst::SCBranchVccz { .. } => self.vcc_any(),
+            Inst::SCBranchVccnz { .. } => {
+                let any = self.vcc_any();
+                self.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(any))
+            }
+            _ => return None,
+        })
+    }
+
+    /// Opens the loop whose header is at the current pc.
+    fn start_loop(&mut self, info: LoopInfo, regions_depth: usize, test: Option<&Inst>) {
+        let preheader = self.cur_block;
+        let header = self.m.new_block();
+        let body = self.m.new_block();
+        let merge = self.m.new_block();
+        self.m.blocks[preheader].term = Terminator::Branch(header);
+
+        let mut regs = self.known_regs();
+        if let Some(extra) = self.extra_phis.get(&info.header_pc) {
+            regs.extend(extra.iter().copied());
+        }
+        let mut phis = Vec::with_capacity(regs.len());
+        for r in regs {
+            let before = self.reg_value(r);
+            let phi = self.m.emit(
+                header,
+                Self::reg_ty(r),
+                SsaOp::Phi {
+                    incoming: vec![(preheader, before), (preheader, before)],
+                },
+            );
+            self.set_reg(r, phi);
+            phis.push((r, phi));
+        }
+        self.exec_is_all_true = false;
+        self.vcc_ballot64 = None;
+        self.cur_block = header;
+        let cond = test.and_then(|t| self.fallthrough_cond(t));
+        self.m.blocks[header].term = Terminator::Loop {
+            cond,
+            body,
+            merge,
+            continue_block: usize::MAX,
+        };
+        self.cur_block = body;
+        self.open_loops.push(OpenLoop {
+            info,
+            header_block: header,
+            merge_block: merge,
+            phis,
+            regions_depth,
+            break_edges: Vec::new(),
+        });
+    }
+
+    /// Closes the innermost loop at its back edge `inst`.
+    fn close_loop(
+        &mut self,
+        pc: usize,
+        inst: &Inst,
+        regions_depth: usize,
+    ) -> Result<(), LowerError> {
+        let target = is_branch(inst).unwrap_or(pc);
+        let bad = LowerError::UnsupportedBranch {
+            pc,
+            target_dw: target,
+        };
+        let Some(open) = self.open_loops.pop() else {
+            return Err(bad);
+        };
+        if open.info.latch_pc != pc || regions_depth != open.regions_depth {
+            // A region opened inside the body is still open: a break.
+            return Err(bad);
+        }
+        let blk = self.cur_block;
+        let cond = match open.info.kind {
+            LoopKind::DoWhile => {
+                if matches!(inst, Inst::SCBranchExecz { .. }) {
+                    return Err(bad); // "loop while no lane is active"
+                }
+                let stay = self.fallthrough_cond(inst).ok_or(bad)?;
+                Some(self.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(stay)))
+            }
+            LoopKind::While { .. } => None,
+        };
+        let latch = self.m.new_block();
+        self.m.blocks[blk].term = Terminator::Branch(latch);
+        self.m.blocks[latch].term = Terminator::BackEdge {
+            cond,
+            header: open.header_block,
+            exit: open.merge_block,
+        };
+        if let Terminator::Loop { continue_block, .. } = &mut self.m.blocks[open.header_block].term
+        {
+            *continue_block = latch;
+        }
+
+        // Patch each phi's back-edge incoming; note registers the body
+        // defined that the header did not phi (the caller retries with them).
+        let phi_regs: BTreeSet<LoopReg> = open.phis.iter().map(|(r, _)| *r).collect();
+        for &(r, phi) in &open.phis {
+            let now = self.reg_value(r);
+            if let Some(inst) = self.m.blocks[open.header_block]
+                .insts
+                .iter_mut()
+                .find(|i| i.id == phi)
+                && let SsaOp::Phi { incoming } = &mut inst.op
+            {
+                incoming[1] = (latch, now);
+            }
+        }
+        let lacking: BTreeSet<LoopReg> = self.known_regs().difference(&phi_regs).copied().collect();
+        if !lacking.is_empty() {
+            self.missing
+                .entry(open.info.header_pc)
+                .or_default()
+                .extend(lacking);
+        }
+
+        self.cur_block = open.merge_block;
+        if !open.break_edges.is_empty() {
+            // Merge register values arriving from the normal loop exit and all mid-body breaks.
+            let normal_pred = match open.info.kind {
+                LoopKind::While { .. } => open.header_block,
+                LoopKind::DoWhile => latch,
+            };
+            let is_while = matches!(open.info.kind, LoopKind::While { .. });
+            for &(r, header_phi) in &open.phis {
+                let normal_val = if is_while {
+                    header_phi
+                } else {
+                    self.reg_value(r)
+                };
+                let mut incoming = Vec::with_capacity(1 + open.break_edges.len());
+                incoming.push((normal_pred, normal_val));
+                for (break_blk, break_regs) in &open.break_edges {
+                    let v = break_regs.get(&r).copied().unwrap_or(header_phi);
+                    incoming.push((*break_blk, v));
+                }
+                let merge_phi =
+                    self.m
+                        .emit(open.merge_block, Self::reg_ty(r), SsaOp::Phi { incoming });
+                self.set_reg(r, merge_phi);
+            }
+        } else if matches!(open.info.kind, LoopKind::While { .. }) {
+            // The merge is reached from the header: its values are the phis.
+            for &(r, phi) in &open.phis {
+                self.set_reg(r, phi);
+            }
+        }
+        self.exec_is_all_true = false;
+        self.vcc_ballot64 = None;
+        Ok(())
+    }
+
+    fn read_sgpr(&mut self, idx: u8) -> ValueId {
+        if let Some(&v) = self.sgpr.get(&idx) {
+            return v;
+        }
+        // Emit PushConstSgpr in entry block 0 so it dominates all blocks.
+        let v = self.m.emit(0, Ty::U32, SsaOp::PushConstSgpr(idx));
+        self.sgpr.insert(idx, v);
+        v
+    }
+
+    fn read_vgpr(&mut self, idx: u8) -> ValueId {
+        if let Some(&v) = self.vgpr.get(&idx) {
+            return v;
+        }
+        let v = self.m.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        self.vgpr.insert(idx, v);
+        v
+    }
+
+    fn write_vgpr(&mut self, dst: u8, val: ValueId) {
+        if self.exec_is_all_true {
+            self.vgpr.insert(dst, val);
+        } else {
+            let old = self.read_vgpr(dst);
+            let sel = self.m.emit(
+                self.cur_block,
+                Ty::U32,
+                SsaOp::SelectU32 {
+                    cond: self.exec_lane,
+                    t: val,
+                    f: old,
+                },
+            );
+            self.vgpr.insert(dst, sel);
+        }
+    }
+
+    fn read_op_u32(&mut self, op: Operand) -> ValueId {
+        if let Some(i) = self.src_override.iter().position(|(o, _)| *o == op) {
+            return self.src_override.remove(i).1;
+        }
+        let v = self.read_op_u32_raw(op);
+        match self.read_mods.as_mut() {
+            Some((mods, idx)) => {
+                let (mods, i) = (*mods, *idx);
+                *idx += 1;
+                let blk = self.cur_block;
+                let mut v = v;
+                if mods.abs & (1 << i) != 0 {
+                    let m = self.m.emit(blk, Ty::U32, SsaOp::ConstU32(0x7fff_ffff));
+                    v = self.m.emit(blk, Ty::U32, SsaOp::AndU32(v, m));
+                }
+                if mods.neg & (1 << i) != 0 {
+                    let m = self.m.emit(blk, Ty::U32, SsaOp::ConstU32(0x8000_0000));
+                    v = self.m.emit(blk, Ty::U32, SsaOp::XorU32(v, m));
+                }
+                v
+            }
+            None => v,
+        }
+    }
+
+    fn read_op_u32_raw(&mut self, op: Operand) -> ValueId {
+        let b = self.cur_block;
+        match op {
+            Operand::Sgpr(s) => self.read_sgpr(s),
+            Operand::Vgpr(v) => self.read_vgpr(v),
+            Operand::InlineInt(i) => self.m.emit(b, Ty::U32, SsaOp::ConstU32(i as u32)),
+            Operand::InlineFloat(bits) => self.m.emit(b, Ty::U32, SsaOp::ConstU32(bits)),
+            Operand::Literal(lit) => self.m.emit(b, Ty::U32, SsaOp::ConstU32(lit)),
+            Operand::VccLo => {
+                let mask64 = self.ensure_vcc_ballot64();
+                self.m.emit(b, Ty::U32, SsaOp::UnpackLoU64(mask64))
+            }
+            Operand::VccHi => {
+                let mask64 = self.ensure_vcc_ballot64();
+                self.m.emit(b, Ty::U32, SsaOp::UnpackHiU64(mask64))
+            }
+            Operand::ExecLo => {
+                let mask64 = self.m.emit(b, Ty::U64, SsaOp::WaveBallot64(self.exec_lane));
+                self.m.emit(b, Ty::U32, SsaOp::UnpackLoU64(mask64))
+            }
+            Operand::ExecHi => {
+                let mask64 = self.m.emit(b, Ty::U64, SsaOp::WaveBallot64(self.exec_lane));
+                self.m.emit(b, Ty::U32, SsaOp::UnpackHiU64(mask64))
+            }
+            Operand::Scc => {
+                let one = self.m.emit(b, Ty::U32, SsaOp::ConstU32(1));
+                let zero = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+                self.m.emit(
+                    b,
+                    Ty::U32,
+                    SsaOp::SelectU32 {
+                        cond: self.scc,
+                        t: one,
+                        f: zero,
+                    },
+                )
+            }
+            Operand::M0 => self.read_sgpr(124),
+        }
+    }
+
+    fn ensure_vcc_ballot64(&mut self) -> ValueId {
+        if let Some(id) = self.vcc_ballot64 {
+            return id;
+        }
+        let id = self
+            .m
+            .emit(self.cur_block, Ty::U64, SsaOp::WaveBallot64(self.vcc_lane));
+        self.vcc_ballot64 = Some(id);
+        id
+    }
+
+    fn read_mask_lane(&mut self, op: Operand) -> ValueId {
+        let b = self.cur_block;
+        match op {
+            Operand::VccLo | Operand::VccHi => self.vcc_lane,
+            Operand::ExecLo | Operand::ExecHi => self.exec_lane,
+            Operand::Sgpr(s) => self
+                .mask_lanes
+                .get(&s)
+                .copied()
+                .unwrap_or_else(|| self.m.emit(b, Ty::Bool, SsaOp::ConstBool(true))),
+            Operand::InlineInt(i) => self.m.emit(b, Ty::Bool, SsaOp::ConstBool(i != 0)),
+            _ => self.m.emit(b, Ty::Bool, SsaOp::ConstBool(true)),
+        }
+    }
+
+    fn write_mask_lane(&mut self, dst: u8, val: ValueId) {
+        match dst {
+            106 => {
+                self.vcc_lane = val;
+                self.vcc_ballot64 = None;
+            }
+            126 => {
+                self.exec_lane = val;
+                self.exec_is_all_true = false;
+            }
+            s => {
+                self.mask_lanes.insert(s, val);
+            }
+        }
+    }
+
+    fn build_bda_addr(&mut self, vaddr: u8, saddr: Option<u8>) -> ValueId {
+        let b = self.cur_block;
+        let v_lo = self.read_vgpr(vaddr);
+        if let Some(s) = saddr {
+            let s_lo = self.read_sgpr(s);
+            let s_hi = self.read_sgpr(s + 1);
+            let base = self
+                .m
+                .emit(b, Ty::U64, SsaOp::PackU64 { lo: s_lo, hi: s_hi });
+            let zero = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+            let off64 = self
+                .m
+                .emit(b, Ty::U64, SsaOp::PackU64 { lo: v_lo, hi: zero });
+            self.m.emit(b, Ty::U64, SsaOp::AddU64(base, off64))
+        } else {
+            let v_hi = self.read_vgpr(vaddr + 1);
+            self.m
+                .emit(b, Ty::U64, SsaOp::PackU64 { lo: v_lo, hi: v_hi })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_mubuf_addr(
+        &mut self,
+        srsrc: u8,
+        vaddr: u8,
+        soffset: Operand,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+    ) -> ValueId {
+        let b = self.cur_block;
+        // RDNA2 V# buffer descriptor: dword 0 = base[31:0], dword 1[15:0] = base[47:32],
+        // dword 1[29:16] = stride.
+        let r0 = self.read_sgpr(srsrc);
+        let r1 = self.read_sgpr(srsrc + 1);
+        let mask16 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0xffff));
+        let r1_hi = self.m.emit(b, Ty::U32, SsaOp::AndU32(r1, mask16));
+        let mut addr = self
+            .m
+            .emit(b, Ty::U64, SsaOp::PackU64 { lo: r0, hi: r1_hi });
+
+        let zero = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+        if idxen {
+            // idxen: v[vaddr] is a record index (and v[vaddr+1] the offset when offen).
+            let index = self.read_vgpr(vaddr);
+            let sixteen = self.m.emit(b, Ty::U32, SsaOp::ConstU32(16));
+            let width = self.m.emit(b, Ty::U32, SsaOp::ConstU32(14));
+            let stride = self.m.emit(
+                b,
+                Ty::U32,
+                SsaOp::BfeU32 {
+                    src: r1,
+                    offset: sixteen,
+                    width,
+                },
+            );
+            let rec = self.m.emit(b, Ty::U32, SsaOp::MulU32(index, stride));
+            let rec64 = self
+                .m
+                .emit(b, Ty::U64, SsaOp::PackU64 { lo: rec, hi: zero });
+            addr = self.m.emit(b, Ty::U64, SsaOp::AddU64(addr, rec64));
+        }
+        if offen {
+            let v_off = self.read_vgpr(if idxen { vaddr + 1 } else { vaddr });
+            let v_off64 = self.m.emit(
+                b,
+                Ty::U64,
+                SsaOp::PackU64 {
+                    lo: v_off,
+                    hi: zero,
+                },
+            );
+            addr = self.m.emit(b, Ty::U64, SsaOp::AddU64(addr, v_off64));
+        }
+        let s_off = self.read_op_u32(soffset);
+        let s_off64 = self.m.emit(
+            b,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: s_off,
+                hi: zero,
+            },
+        );
+        addr = self.m.emit(b, Ty::U64, SsaOp::AddU64(addr, s_off64));
+        if offset != 0 {
+            let imm = self.m.emit(b, Ty::U32, SsaOp::ConstU32(offset as u32));
+            let imm64 = self
+                .m
+                .emit(b, Ty::U64, SsaOp::PackU64 { lo: imm, hi: zero });
+            addr = self.m.emit(b, Ty::U64, SsaOp::AddU64(addr, imm64));
+        }
+        addr
+    }
+}
+
+impl Builder {
+    /// `s_sendmsg` in the primitive stages: GS emit / cut (stream 0 only)
+    /// and GS_ALLOC_REQ's output counts. Other messages have no effect.
+    fn lower_sendmsg(&mut self, msg: u16, pc: usize) -> Result<(), LowerError> {
+        let id = msg & 0xf;
+        match (self.m.stage, id) {
+            (Stage::Geometry, 2 | 3) => {
+                let op = (msg >> 4) & 3;
+                if (msg >> 8) & 3 != 0 {
+                    return Err(LowerError::Unsupported {
+                        pc,
+                        desc: "a GS emit to a vertex stream other than 0",
+                    });
+                }
+                if id == 2 && op == 0 {
+                    return Err(LowerError::Unsupported {
+                        pc,
+                        desc: "a GS message with no operation",
+                    });
+                }
+                let blk = self.cur_block;
+                if op & 2 != 0 {
+                    self.m.emit(blk, Ty::U32, SsaOp::EmitVertex);
+                }
+                if op & 1 != 0 {
+                    self.m.emit(blk, Ty::U32, SsaOp::EndPrimitive);
+                }
+            }
+            // GS_ALLOC_REQ: M0 = vertex count | primitive count << 12.
+            (Stage::Mesh, 9) => {
+                let Some(&m0) = self.sgpr.get(&124) else {
+                    return Err(LowerError::Unsupported {
+                        pc,
+                        desc: "GS_ALLOC_REQ with an unknown M0",
+                    });
+                };
+                let mask = self.konst(0xfff);
+                let twelve = self.konst(12);
+                let blk = self.cur_block;
+                let vertices = self.m.emit(blk, Ty::U32, SsaOp::AndU32(m0, mask));
+                let hi = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(m0, twelve));
+                let primitives = self.m.emit(blk, Ty::U32, SsaOp::AndU32(hi, mask));
+                self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::SetMeshOutputs {
+                        vertices,
+                        primitives,
+                    },
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn konst(&mut self, v: u32) -> ValueId {
+        let blk = self.cur_block;
+        self.m.emit(blk, Ty::U32, SsaOp::ConstU32(v))
+    }
+
+    fn konst_f(&mut self, v: f32) -> ValueId {
+        let blk = self.cur_block;
+        self.m.emit(blk, Ty::F32, SsaOp::ConstF32(v.to_bits()))
+    }
+
+    fn as_f32(&mut self, u: ValueId) -> ValueId {
+        let blk = self.cur_block;
+        self.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(u))
+    }
+
+    fn as_u32(&mut self, f: ValueId) -> ValueId {
+        let blk = self.cur_block;
+        self.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(f))
+    }
+
+    /// Runs `body` only in lanes EXEC holds: a selection around a side effect.
+    /// When EXEC is known all-true (or `body` is in a branch only active
+    /// lanes reach) it is emitted inline.
+    fn guarded(&mut self, body: impl FnOnce(&mut Self)) {
+        if self.exec_is_all_true {
+            body(self);
+            return;
+        }
+        let head = self.cur_block;
+        let then = self.m.new_block();
+        let merge = self.m.new_block();
+        self.m.blocks[head].term = Terminator::BranchCond {
+            cond: self.exec_lane,
+            true_block: then,
+            false_block: merge,
+            merge_block: merge,
+        };
+        self.cur_block = then;
+        body(self);
+        let end = self.cur_block;
+        self.m.blocks[end].term = Terminator::Branch(merge);
+        self.cur_block = merge;
+    }
+
+    /// One component of a typed buffer element at `addr` (a byte address),
+    /// converted as `fmt` says, as a dword of bits.
+    fn typed_component(&mut self, addr: ValueId, fmt: FormatInfo) -> ValueId {
+        let blk = self.cur_block;
+        let signed = matches!(
+            fmt.num,
+            NumFormat::Snorm | NumFormat::Sscaled | NumFormat::Sint
+        );
+        let raw = if fmt.bits == 32 {
+            self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr,
+                    byte_offset: 0,
+                    count: 1,
+                },
+            )
+        } else {
+            // The aligned dword holding the component, then its bits.
+            let lo_mask = self.konst(0xffff_fffc);
+            let hi_mask = self.konst(0xffff_ffff);
+            let mask = self.m.emit(
+                blk,
+                Ty::U64,
+                SsaOp::PackU64 {
+                    lo: lo_mask,
+                    hi: hi_mask,
+                },
+            );
+            let aligned = self.m.emit(blk, Ty::U64, SsaOp::AndU64(addr, mask));
+            let dword = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr: aligned,
+                    byte_offset: 0,
+                    count: 1,
+                },
+            );
+            let lo = self.m.emit(blk, Ty::U32, SsaOp::UnpackLoU64(addr));
+            let three = self.konst(3);
+            let byte = self.m.emit(blk, Ty::U32, SsaOp::AndU32(lo, three));
+            let shift = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(byte, three));
+            let width = self.konst(u32::from(fmt.bits));
+            if signed {
+                self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeI32 {
+                        src: dword,
+                        offset: shift,
+                        width,
+                    },
+                )
+            } else {
+                self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeU32 {
+                        src: dword,
+                        offset: shift,
+                        width,
+                    },
+                )
+            }
+        };
+        let bits = u32::from(fmt.bits);
+        match fmt.num {
+            NumFormat::Uint | NumFormat::Sint => raw,
+            NumFormat::Float if bits == 32 => raw,
+            NumFormat::Float => {
+                let f = self.m.emit(blk, Ty::F32, SsaOp::HalfToF32(raw));
+                self.as_u32(f)
+            }
+            NumFormat::Unorm | NumFormat::Uscaled => {
+                let mut f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(raw));
+                if fmt.num == NumFormat::Unorm {
+                    let scale = self.konst_f(1.0 / ((1u64 << bits) - 1) as f32);
+                    f = self.m.emit(blk, Ty::F32, SsaOp::MulF32(f, scale));
+                }
+                self.as_u32(f)
+            }
+            NumFormat::Snorm | NumFormat::Sscaled => {
+                let mut f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32I32(raw));
+                if fmt.num == NumFormat::Snorm {
+                    let scale = self.konst_f(1.0 / ((1u64 << (bits - 1)) - 1) as f32);
+                    f = self.m.emit(blk, Ty::F32, SsaOp::MulF32(f, scale));
+                    let neg1 = self.konst_f(-1.0);
+                    f = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, neg1));
+                }
+                self.as_u32(f)
+            }
+        }
+    }
+
+    /// `count` dwords of a typed buffer load: the format's components, then
+    /// (0, 0, 0, 1) for the ones it lacks.
+    fn typed_load(&mut self, addr: ValueId, fmt: FormatInfo, count: u8) -> Vec<ValueId> {
+        let blk = self.cur_block;
+        let mut out = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            if k < fmt.comps {
+                let off = self.konst(u32::from(k) * u32::from(fmt.bits) / 8);
+                let zero = self.konst(0);
+                let off64 = self
+                    .m
+                    .emit(blk, Ty::U64, SsaOp::PackU64 { lo: off, hi: zero });
+                let a = self.m.emit(blk, Ty::U64, SsaOp::AddU64(addr, off64));
+                out.push(self.typed_component(a, fmt));
+            } else if k == 3 {
+                out.push(self.konst(if fmt.num.is_float() {
+                    1.0f32.to_bits()
+                } else {
+                    1
+                }));
+            } else {
+                out.push(self.konst(0));
+            }
+        }
+        out
+    }
+
+    /// An unsigned small float (5-bit exponent, `mbits` mantissa bits, no
+    /// sign: the 11- and 10-bit components of `10_11_11` / `11_11_10`) as
+    /// f32 bits: normals rebias the exponent, denormals scale the mantissa,
+    /// exponent 31 is infinity / NaN.
+    fn small_float_to_f32(&mut self, raw: ValueId, mbits: u32) -> ValueId {
+        let blk = self.cur_block;
+        let mb = self.konst(mbits);
+        let five = self.konst(5);
+        let zero = self.konst(0);
+        let mant = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BfeU32 {
+                src: raw,
+                offset: zero,
+                width: mb,
+            },
+        );
+        let exp = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BfeU32 {
+                src: raw,
+                offset: mb,
+                width: five,
+            },
+        );
+        // Normal: ((e + 112) << 23) | (m << (23 - mbits)).
+        let bias = self.konst(127 - 15);
+        let e32 = self.m.emit(blk, Ty::U32, SsaOp::AddU32(exp, bias));
+        let s23 = self.konst(23);
+        let e_bits = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(e32, s23));
+        let ms = self.konst(23 - mbits);
+        let m_bits = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(mant, ms));
+        let normal = self.m.emit(blk, Ty::U32, SsaOp::OrU32(e_bits, m_bits));
+        // Inf / NaN: all-ones exponent.
+        let inf_e = self.konst(0x7F80_0000);
+        let special = self.m.emit(blk, Ty::U32, SsaOp::OrU32(inf_e, m_bits));
+        // Denormal: m * 2^(-14 - mbits).
+        let mf = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(mant));
+        let scale = self.konst_f(2f32.powi(-14 - mbits as i32));
+        let denf = self.m.emit(blk, Ty::F32, SsaOp::MulF32(mf, scale));
+        let denormal = self.as_u32(denf);
+        let thirty_one = self.konst(31);
+        let is_zero_e = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Eq,
+                ty: CmpType::U32,
+                a: exp,
+                b: zero,
+            },
+        );
+        let is_max_e = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Eq,
+                ty: CmpType::U32,
+                a: exp,
+                b: thirty_one,
+            },
+        );
+        let v = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: is_max_e,
+                t: special,
+                f: normal,
+            },
+        );
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: is_zero_e,
+                t: denormal,
+                f: v,
+            },
+        )
+    }
+
+    /// f32 bits → an unsigned small float (truncating the mantissa; negative
+    /// and NaN inputs give 0, overflow gives the largest finite value).
+    fn f32_to_small_float(&mut self, val: ValueId, mbits: u32) -> ValueId {
+        let blk = self.cur_block;
+        let f = self.as_f32(val);
+        let zero_f = self.konst_f(0.0);
+        let max = self.konst_f(((1u32 << (mbits + 1)) - 1) as f32 * 2f32.powi(15 - mbits as i32));
+        let c = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, zero_f));
+        let c = self.m.emit(blk, Ty::F32, SsaOp::MinF32(c, max));
+        let bits = self.as_u32(c);
+        let s23 = self.konst(23);
+        let eight = self.konst(8);
+        let e = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BfeU32 {
+                src: bits,
+                offset: s23,
+                width: eight,
+            },
+        );
+        let ms = self.konst(23 - mbits);
+        let mb = self.konst(mbits);
+        let m = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BfeU32 {
+                src: bits,
+                offset: ms,
+                width: mb,
+            },
+        );
+        // Normal: exponent rebias (e - 112), below 113 flushes to zero.
+        let rebias = self.konst(112);
+        let e5 = self.m.emit(blk, Ty::U32, SsaOp::SubU32(e, rebias));
+        let packed_e = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(e5, mb));
+        let normal = self.m.emit(blk, Ty::U32, SsaOp::OrU32(packed_e, m));
+        let min_e = self.konst(113);
+        let small = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Lt,
+                ty: CmpType::U32,
+                a: e,
+                b: min_e,
+            },
+        );
+        let zero = self.konst(0);
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: small,
+                t: zero,
+                f: normal,
+            },
+        )
+    }
+
+    /// Bit offsets and mantissa widths of `10_11_11` (R11 G11 B10 from the
+    /// low bits, as `R11G11B10_FLOAT`) and `11_11_10` (R10 G11 B11).
+    fn small_float_layout(fmt: PackedFormat) -> [(u32, u32); 3] {
+        match fmt {
+            PackedFormat::F10_11_11 => [(0, 6), (11, 6), (22, 5)],
+            _ => [(0, 5), (10, 6), (21, 6)],
+        }
+    }
+
+    /// A `10_11_11` / `11_11_10` float typed load.
+    fn typed_load_small_float(
+        &mut self,
+        addr: ValueId,
+        fmt: PackedFormat,
+        count: u8,
+    ) -> Vec<ValueId> {
+        let blk = self.cur_block;
+        let word = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        let layout = Self::small_float_layout(fmt);
+        (0..count as usize)
+            .map(|k| match layout.get(k) {
+                Some(&(off, mbits)) => {
+                    let o = self.konst(off);
+                    let w = self.konst(mbits + 5);
+                    let blk = self.cur_block;
+                    let raw = self.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::BfeU32 {
+                            src: word,
+                            offset: o,
+                            width: w,
+                        },
+                    );
+                    self.small_float_to_f32(raw, mbits)
+                }
+                // W reads 1.0.
+                None if k == 3 => self.konst(1.0f32.to_bits()),
+                None => self.konst(0),
+            })
+            .collect()
+    }
+
+    /// A `10_11_11` / `11_11_10` float typed store's dword.
+    fn typed_store_small_float(&mut self, vals: &[ValueId], fmt: PackedFormat) -> ValueId {
+        let layout = Self::small_float_layout(fmt);
+        let mut acc = self.konst(0);
+        for (k, &(off, mbits)) in layout.iter().enumerate() {
+            let v = vals.get(k).copied().unwrap_or_else(|| self.konst(0));
+            let enc = self.f32_to_small_float(v, mbits);
+            let sh = self.konst(off);
+            let blk = self.cur_block;
+            let placed = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(enc, sh));
+            acc = self.m.emit(blk, Ty::U32, SsaOp::OrU32(acc, placed));
+        }
+        acc
+    }
+
+    fn nan_to_zero_bits(&mut self, value: ValueId) -> ValueId {
+        let blk = self.cur_block;
+        let magnitude_mask = self.konst(0x7fff_ffff);
+        let infinity = self.konst(f32::INFINITY.to_bits());
+        let zero = self.konst(0);
+        let magnitude = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::AndU32(value, magnitude_mask));
+        let is_nan = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Gt,
+                ty: CmpType::U32,
+                a: magnitude,
+                b: infinity,
+            },
+        );
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: is_nan,
+                t: zero,
+                f: value,
+            },
+        )
+    }
+
+    fn write_typed_values(&mut self, addr: ValueId, format: u8, vals: &[ValueId]) -> bool {
+        let (bytes, dwords) = if let Some(info) = gfx10_format(u16::from(format)) {
+            let bytes = info.bytes_per_element();
+            let clean;
+            let vals = if matches!(info.num, NumFormat::Uint | NumFormat::Sint) {
+                vals
+            } else {
+                clean = vals
+                    .iter()
+                    .map(|&v| self.nan_to_zero_bits(v))
+                    .collect::<Vec<_>>();
+                &clean
+            };
+            let dwords = self.typed_store_dwords(vals, info).unwrap_or_else(|| {
+                let blk = self.cur_block;
+                let mut packed = self.konst(0);
+                for k in 0..usize::from(info.comps) {
+                    let v = vals.get(k).copied().unwrap_or_else(|| self.konst(0));
+                    let bits = self.encode_component(v, info);
+                    let shift = self.konst(k as u32 * u32::from(info.bits));
+                    let component = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(bits, shift));
+                    packed = self.m.emit(blk, Ty::U32, SsaOp::OrU32(packed, component));
+                }
+                vec![packed]
+            });
+            (bytes, dwords)
+        } else if let Some(format) = gfx10_packed_format(u16::from(format)) {
+            let clean;
+            let vals = if matches!(
+                format,
+                PackedFormat::Uint2_10_10_10
+                    | PackedFormat::Uint10_10_10_2
+                    | PackedFormat::Sint2_10_10_10
+                    | PackedFormat::Sint10_10_10_2
+            ) {
+                vals
+            } else {
+                clean = vals
+                    .iter()
+                    .map(|&v| self.nan_to_zero_bits(v))
+                    .collect::<Vec<_>>();
+                &clean
+            };
+            let Some(word) = self.typed_store_packed(vals, format) else {
+                return false;
+            };
+            (format.bytes_per_element() as u32, vec![word])
+        } else {
+            return false;
+        };
+        self.guarded(|b| {
+            if bytes < 4 {
+                let (aligned, _) = b.bda_field(addr, bytes as u8);
+                b.store_sub_dword(addr, dwords[0], bytes as u8, Some(aligned));
+                return;
+            }
+            let blk = b.cur_block;
+            for (k, word) in dwords.into_iter().enumerate() {
+                b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BdaStore {
+                        addr,
+                        byte_offset: k as u32 * 4,
+                        values: vec![word],
+                    },
+                );
+            }
+        });
+        true
+    }
+
+    /// Lower a packed 32-bit `2_10_10_10` / `10_10_10_2` typed buffer load into SSA.
+    fn typed_load_packed(
+        &mut self,
+        addr: ValueId,
+        fmt: PackedFormat,
+        count: u8,
+    ) -> Option<Vec<ValueId>> {
+        let (shifts, widths, is_signed, is_norm) = match fmt {
+            PackedFormat::Unorm2_10_10_10 => ([0u32, 10, 20, 30], [10u32, 10, 10, 2], false, true),
+            PackedFormat::Snorm2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], true, true),
+            PackedFormat::Uint2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], false, false),
+            PackedFormat::Sint2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], true, false),
+            PackedFormat::Unorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], false, true),
+            PackedFormat::Snorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true, true),
+            PackedFormat::Uint10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], false, false),
+            PackedFormat::Sint10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true, false),
+            PackedFormat::Unorm5_6_5 => ([0, 5, 11, 16], [5, 6, 5, 1], false, true),
+            PackedFormat::Unorm1_5_5_5 => ([0, 5, 10, 15], [5, 5, 5, 1], false, true),
+            PackedFormat::Unorm4_4_4_4 => ([0, 4, 8, 12], [4, 4, 4, 4], false, true),
+            PackedFormat::F5_9_9_9 => return Some(self.typed_load_shared_exponent(addr, count)),
+            PackedFormat::F10_11_11 | PackedFormat::F11_11_10 => {
+                return Some(self.typed_load_small_float(addr, fmt, count));
+            }
+        };
+        let blk = self.cur_block;
+        let word = if fmt.bytes_per_element() == 2 {
+            let (aligned, shift) = self.bda_field(addr, 2);
+            let word = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr: aligned,
+                    byte_offset: 0,
+                    count: 1,
+                },
+            );
+            let word = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(word, shift));
+            let mask = self.konst(0xffff);
+            self.m.emit(blk, Ty::U32, SsaOp::AndU32(word, mask))
+        } else {
+            self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr,
+                    byte_offset: 0,
+                    count: 1,
+                },
+            )
+        };
+        let mut out = Vec::with_capacity(count as usize);
+        for k in 0..count as usize {
+            if k >= 4 {
+                out.push(self.konst(0));
+                continue;
+            }
+            let off = self.konst(shifts[k]);
+            let width = self.konst(widths[k]);
+            let raw = if is_signed {
+                self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeI32 {
+                        src: word,
+                        offset: off,
+                        width,
+                    },
+                )
+            } else {
+                self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeU32 {
+                        src: word,
+                        offset: off,
+                        width,
+                    },
+                )
+            };
+            let val = if !is_norm {
+                raw
+            } else if is_signed {
+                let mut f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32I32(raw));
+                let scale = self.konst_f(1.0 / ((1u32 << (widths[k] - 1)) - 1) as f32);
+                f = self.m.emit(blk, Ty::F32, SsaOp::MulF32(f, scale));
+                let neg1 = self.konst_f(-1.0);
+                f = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, neg1));
+                self.as_u32(f)
+            } else {
+                let mut f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(raw));
+                let scale = self.konst_f(1.0 / ((1u32 << widths[k]) - 1) as f32);
+                f = self.m.emit(blk, Ty::F32, SsaOp::MulF32(f, scale));
+                self.as_u32(f)
+            };
+            out.push(val);
+        }
+        Some(out)
+    }
+
+    /// Lower a packed 32-bit `2_10_10_10` / `10_10_10_2` typed buffer store into a single u32.
+    fn typed_store_packed(&mut self, vals: &[ValueId], fmt: PackedFormat) -> Option<ValueId> {
+        let (shifts, widths, is_norm) = match fmt {
+            PackedFormat::Unorm2_10_10_10 => ([0u32, 10, 20, 30], [10u32, 10, 10, 2], true),
+            PackedFormat::Uint2_10_10_10 | PackedFormat::Sint2_10_10_10 => {
+                ([0, 10, 20, 30], [10, 10, 10, 2], false)
+            }
+            PackedFormat::Unorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true),
+            PackedFormat::Uint10_10_10_2 | PackedFormat::Sint10_10_10_2 => {
+                ([0, 2, 12, 22], [2, 10, 10, 10], false)
+            }
+            PackedFormat::Unorm5_6_5 => ([0, 5, 11, 16], [5, 6, 5, 1], true),
+            PackedFormat::Unorm1_5_5_5 => ([0, 5, 10, 15], [5, 5, 5, 1], true),
+            PackedFormat::Unorm4_4_4_4 => ([0, 4, 8, 12], [4, 4, 4, 4], true),
+            PackedFormat::F5_9_9_9 => return Some(self.typed_store_shared_exponent(vals)),
+            PackedFormat::F10_11_11 | PackedFormat::F11_11_10 => {
+                return Some(self.typed_store_small_float(vals, fmt));
+            }
+            PackedFormat::Snorm2_10_10_10 => {
+                return Some(self.typed_store_snorm(vals, [(0, 10), (10, 10), (20, 10), (30, 2)]));
+            }
+            PackedFormat::Snorm10_10_10_2 => {
+                return Some(self.typed_store_snorm(vals, [(0, 2), (2, 10), (12, 10), (22, 10)]));
+            }
+        };
+        let blk = self.cur_block;
+        let mut acc = self.konst(0);
+        for k in 0..4usize {
+            let v = vals.get(k).copied().unwrap_or_else(|| self.konst(0));
+            let mask = self.konst((1u32 << widths[k]) - 1);
+            let encoded = if is_norm {
+                let f = self.as_f32(v);
+                let lo = self.konst_f(0.0);
+                let hi = self.konst_f(1.0);
+                let c = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, lo));
+                let c = self.m.emit(blk, Ty::F32, SsaOp::MinF32(c, hi));
+                let scale = self.konst_f(((1u32 << widths[k]) - 1) as f32);
+                let scaled = self.m.emit(blk, Ty::F32, SsaOp::MulF32(c, scale));
+                let half = self.konst_f(0.5);
+                let rounded = self.m.emit(blk, Ty::F32, SsaOp::AddF32(scaled, half));
+                let u = self.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(rounded));
+                self.m.emit(blk, Ty::U32, SsaOp::AndU32(u, mask))
+            } else {
+                self.m.emit(blk, Ty::U32, SsaOp::AndU32(v, mask))
+            };
+            let sh = self.konst(shifts[k]);
+            let placed = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(encoded, sh));
+            acc = self.m.emit(blk, Ty::U32, SsaOp::OrU32(acc, placed));
+        }
+        Some(acc)
+    }
+
+    fn typed_load_shared_exponent(&mut self, addr: ValueId, count: u8) -> Vec<ValueId> {
+        let blk = self.cur_block;
+        let packed = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        let twenty_seven = self.konst(27);
+        let exponent = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::LshrU32(packed, twenty_seven));
+        let bias = self.konst(127 - 24);
+        let biased = self.m.emit(blk, Ty::U32, SsaOp::AddU32(exponent, bias));
+        let exp_shift = self.konst(23);
+        let scale_bits = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(biased, exp_shift));
+        let scale = self.as_f32(scale_bits);
+        (0..count)
+            .map(|channel| {
+                if channel >= 3 {
+                    return self.konst(if channel == 3 { 1f32.to_bits() } else { 0 });
+                }
+                let offset = self.konst(u32::from(channel) * 9);
+                let width = self.konst(9);
+                let mantissa = self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeU32 {
+                        src: packed,
+                        offset,
+                        width,
+                    },
+                );
+                let value = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(mantissa));
+                let value = self.m.emit(blk, Ty::F32, SsaOp::MulF32(value, scale));
+                self.as_u32(value)
+            })
+            .collect()
+    }
+
+    fn typed_store_shared_exponent(&mut self, vals: &[ValueId]) -> ValueId {
+        let blk = self.cur_block;
+        let zero = self.konst_f(0.0);
+        let limit = self.konst_f(65_408.0);
+        let rgb: [ValueId; 3] = std::array::from_fn(|channel| {
+            let val = vals.get(channel).copied().map_or(zero, |v| self.as_f32(v));
+            let val = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(val, zero));
+            self.m.emit(blk, Ty::F32, SsaOp::MinF32(val, limit))
+        });
+        let max = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(rgb[0], rgb[1]));
+        let max = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(max, rgb[2]));
+        let max_bits = self.as_u32(max);
+        let exp_shift = self.konst(23);
+        let biased = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::LshrU32(max_bits, exp_shift));
+        let bias = self.konst(127 - 16);
+        let biased = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::Alu {
+                op: crate::alu::AluOp::UMax,
+                args: vec![biased, bias],
+            },
+        );
+        let exponent = self.m.emit(blk, Ty::U32, SsaOp::SubU32(biased, bias));
+        let scale_bias = self.konst(127 + 24);
+        let half = self.konst_f(0.5);
+        let rounded_mantissa = |b: &mut Self, val, exponent| {
+            let scale_exp = b.m.emit(blk, Ty::U32, SsaOp::SubU32(scale_bias, exponent));
+            let scale_bits = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(scale_exp, exp_shift));
+            let scale = b.as_f32(scale_bits);
+            let scaled = b.m.emit(blk, Ty::F32, SsaOp::MulF32(val, scale));
+            let rounded = b.m.emit(blk, Ty::F32, SsaOp::AddF32(scaled, half));
+            b.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(rounded))
+        };
+        let largest = rounded_mantissa(self, max, exponent);
+        let nine = self.konst(9);
+        let carry = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(largest, nine));
+        let exponent = self.m.emit(blk, Ty::U32, SsaOp::AddU32(exponent, carry));
+        let exp_offset = self.konst(27);
+        let mut packed = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::ShlU32(exponent, exp_offset));
+        for (channel, value) in rgb.into_iter().enumerate() {
+            let mantissa = rounded_mantissa(self, value, exponent);
+            let shift = self.konst(channel as u32 * 9);
+            let bits = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(mantissa, shift));
+            packed = self.m.emit(blk, Ty::U32, SsaOp::OrU32(packed, bits));
+        }
+        packed
+    }
+
+    /// `2_10_10_10_SNORM`: each component clamped to [-1, 1], scaled to its
+    /// signed range, two's complement in its field.
+    fn typed_store_snorm(&mut self, vals: &[ValueId], fields: [(u32, u32); 4]) -> ValueId {
+        let blk = self.cur_block;
+        let mut acc = self.konst(0);
+        for (k, (shift, width)) in fields.into_iter().enumerate() {
+            let v = vals.get(k).copied().unwrap_or_else(|| self.konst(0));
+            let f = self.as_f32(v);
+            let lo = self.konst_f(-1.0);
+            let hi = self.konst_f(1.0);
+            let c = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, lo));
+            let c = self.m.emit(blk, Ty::F32, SsaOp::MinF32(c, hi));
+            let scale = self.konst_f(((1u32 << (width - 1)) - 1) as f32);
+            let c = self.m.emit(blk, Ty::F32, SsaOp::MulF32(c, scale));
+            let r = self.m.emit(blk, Ty::F32, SsaOp::RoundEvenF32(c));
+            let i = self.m.emit(blk, Ty::U32, SsaOp::CvtI32F32(r));
+            let mask = self.konst((1u32 << width) - 1);
+            let m = self.m.emit(blk, Ty::U32, SsaOp::AndU32(i, mask));
+            let sh = self.konst(shift);
+            let placed = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(m, sh));
+            acc = self.m.emit(blk, Ty::U32, SsaOp::OrU32(acc, placed));
+        }
+        acc
+    }
+
+    /// Converts a VGPR value to a component of `fmt` (low `bits` bits).
+    fn encode_component(&mut self, val: ValueId, fmt: FormatInfo) -> ValueId {
+        let blk = self.cur_block;
+        let bits = u32::from(fmt.bits);
+        let masked = |b: &mut Self, v: ValueId| {
+            if bits == 32 {
+                v
+            } else {
+                let m = b.konst(((1u64 << bits) - 1) as u32);
+                let blk = b.cur_block;
+                b.m.emit(blk, Ty::U32, SsaOp::AndU32(v, m))
+            }
+        };
+        if fmt.num == NumFormat::Float && bits == 16 {
+            let f = self.as_f32(val);
+            let zero = self.konst_f(0.0);
+            let packed = self.m.emit(blk, Ty::U32, SsaOp::PackHalf2x16(f, zero));
+            return masked(self, packed);
+        }
+        match fmt.num {
+            NumFormat::Uint | NumFormat::Sint | NumFormat::Float => masked(self, val),
+            NumFormat::Unorm | NumFormat::Snorm => {
+                let f = self.as_f32(val);
+                let (lo, scale) = if fmt.num == NumFormat::Unorm {
+                    (0.0, ((1u64 << bits) - 1) as f32)
+                } else {
+                    (-1.0, ((1u64 << (bits - 1)) - 1) as f32)
+                };
+                let lo = self.konst_f(lo);
+                let hi = self.konst_f(1.0);
+                let s = self.konst_f(scale);
+                let c = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, lo));
+                let c = self.m.emit(blk, Ty::F32, SsaOp::MinF32(c, hi));
+                let c = self.m.emit(blk, Ty::F32, SsaOp::MulF32(c, s));
+                let r = self.m.emit(blk, Ty::F32, SsaOp::RoundEvenF32(c));
+                let i = if fmt.num == NumFormat::Unorm {
+                    self.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(r))
+                } else {
+                    self.m.emit(blk, Ty::U32, SsaOp::CvtI32F32(r))
+                };
+                masked(self, i)
+            }
+            NumFormat::Uscaled => {
+                let f = self.as_f32(val);
+                let i = self.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(f));
+                masked(self, i)
+            }
+            NumFormat::Sscaled => {
+                let f = self.as_f32(val);
+                let i = self.m.emit(blk, Ty::U32, SsaOp::CvtI32F32(f));
+                masked(self, i)
+            }
+        }
+    }
+
+    /// The dwords a typed store writes: components packed little-end first.
+    /// Formats narrower than a dword per element would need a non-atomic
+    /// read-modify-write of neighbouring bytes, and are refused.
+    fn typed_store_dwords(&mut self, vals: &[ValueId], fmt: FormatInfo) -> Option<Vec<ValueId>> {
+        let bytes = fmt.bytes_per_element();
+        if !bytes.is_multiple_of(4) {
+            return None;
+        }
+        let blk = self.cur_block;
+        let comps: Vec<ValueId> = (0..fmt.comps as usize)
+            .map(|k| match vals.get(k) {
+                Some(&v) => v,
+                None => self.konst(0),
+            })
+            .collect();
+        if fmt.num == NumFormat::Float && fmt.bits == 16 {
+            let mut out = Vec::new();
+            for pair in comps.chunks(2) {
+                let a = self.as_f32(pair[0]);
+                let b = match pair.get(1) {
+                    Some(&v) => self.as_f32(v),
+                    None => self.konst_f(0.0),
+                };
+                out.push(self.m.emit(blk, Ty::U32, SsaOp::PackHalf2x16(a, b)));
+            }
+            return Some(out);
+        }
+        let per_dword = (32 / u32::from(fmt.bits)) as usize;
+        let mut out = Vec::new();
+        for group in comps.chunks(per_dword) {
+            let mut acc: Option<ValueId> = None;
+            for (i, &c) in group.iter().enumerate() {
+                let enc = self.encode_component(c, fmt);
+                let part = if i == 0 {
+                    enc
+                } else {
+                    let sh = self.konst(i as u32 * u32::from(fmt.bits));
+                    self.m.emit(blk, Ty::U32, SsaOp::ShlU32(enc, sh))
+                };
+                acc = Some(match acc {
+                    None => part,
+                    Some(a) => self.m.emit(blk, Ty::U32, SsaOp::OrU32(a, part)),
+                });
+            }
+            out.extend(acc);
+        }
+        Some(out)
+    }
+
+    /// Float sample coordinates from consecutive VGPRs at `first` for MIMG
+    /// `dim`: `(u, v, w, registers used)`. Missing components are 0.
+    fn float_coords(&mut self, first: u8, dim: u8) -> (ValueId, ValueId, ValueId, u8) {
+        let a = self.read_vgpr(first);
+        let u = self.as_f32(a);
+        match dim & 7 {
+            0 => {
+                let z = self.konst_f(0.0);
+                (u, z, z, 1)
+            }
+            1 | 6 => {
+                let b = self.read_vgpr(first + 1);
+                let v = self.as_f32(b);
+                let z = self.konst_f(0.0);
+                (u, v, z, 2)
+            }
+            4 => {
+                // 1D array: (x, layer).
+                let b = self.read_vgpr(first + 1);
+                let layer = self.as_f32(b);
+                let z = self.konst_f(0.0);
+                (u, z, layer, 2)
+            }
+            _ => {
+                let b = self.read_vgpr(first + 1);
+                let c = self.read_vgpr(first + 2);
+                let v = self.as_f32(b);
+                let w = self.as_f32(c);
+                (u, v, w, 3)
+            }
+        }
+    }
+
+    /// Integer texel coordinates (`image_load` / `image_store`), as
+    /// [`Self::float_coords`] for raw dwords.
+    fn int_coords(&mut self, first: u8, dim: u8) -> (ValueId, ValueId, ValueId, u8) {
+        let x = self.read_vgpr(first);
+        match dim & 7 {
+            0 => {
+                let z = self.konst(0);
+                (x, z, z, 1)
+            }
+            1 | 6 => {
+                let y = self.read_vgpr(first + 1);
+                let z = self.konst(0);
+                (x, y, z, 2)
+            }
+            4 => {
+                let layer = self.read_vgpr(first + 1);
+                let z = self.konst(0);
+                (x, z, layer, 2)
+            }
+            _ => {
+                let y = self.read_vgpr(first + 1);
+                let z = self.read_vgpr(first + 2);
+                (x, y, z, 3)
+            }
+        }
+    }
+
+    fn image_slot(&mut self, pc: usize, storage: bool) -> Result<u32, LowerError> {
+        let slot = self.image_slots[&pc];
+        if slot >= MAX_IMAGE_SLOTS {
+            return Err(LowerError::Unsupported {
+                pc,
+                desc: "image descriptor slot limit exceeded",
+            });
+        }
+        let count = if storage {
+            &mut self.m.storage_slots
+        } else {
+            &mut self.m.texture_slots
+        };
+        *count = (*count).max(slot + 1);
+        Ok(slot)
+    }
+
+    /// Writes the components `dmask` selects from a `U32x4` result to
+    /// consecutive VGPRs from `dst`.
+    fn write_dmask(&mut self, dst: u8, dmask: u8, texel: ValueId) {
+        let blk = self.cur_block;
+        let mut reg = dst;
+        for comp in 0..4u8 {
+            if dmask & (1 << comp) != 0 {
+                let lane = self.m.emit(blk, Ty::U32, SsaOp::ExtractLane(texel, comp));
+                self.write_vgpr(reg, lane);
+                reg += 1;
+            }
+        }
+    }
+}
+
+/// Build an SSA module from decoded RDNA2 instructions + wave liveness analysis.
+///
+/// Loops are built again, at most a few times, when a body turns out to
+/// define a register its header did not give a phi.
+pub fn build_ssa(
+    program: &[DecodedInst],
+    wave: &WaveAnalysis,
+    workgroup_size: [u32; 3],
+) -> Result<SsaModule, LowerError> {
+    build_ssa_stage(program, wave, workgroup_size, Stage::Compute)
+}
+
+/// As [`build_ssa`], for a given pipeline stage.
+pub fn build_ssa_stage(
+    program: &[DecodedInst],
+    wave: &WaveAnalysis,
+    workgroup_size: [u32; 3],
+    stage: Stage,
+) -> Result<SsaModule, LowerError> {
+    build_ssa_with(
+        program,
+        wave,
+        workgroup_size,
+        &BuildOptions {
+            stage,
+            ..Default::default()
+        },
+    )
+}
+
+/// As [`build_ssa`], with [`BuildOptions`].
+pub fn build_ssa_with(
+    program: &[DecodedInst],
+    wave: &WaveAnalysis,
+    workgroup_size: [u32; 3],
+    opts: &BuildOptions,
+) -> Result<SsaModule, LowerError> {
+    let stage = opts.stage;
+    let loops = match find_loops(program) {
+        Ok(loops) => loops,
+        Err(LowerError::UnsupportedBranch { .. }) => {
+            return build_ssa_state_machine(program, wave, workgroup_size, opts);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut extra: HashMap<usize, BTreeSet<LoopReg>> = HashMap::new();
+    for _ in 0..6 {
+        let (mut module, missing) =
+            match build_ssa_once(program, wave, workgroup_size, opts, &loops, &extra) {
+                Ok(pair) => pair,
+                Err(LowerError::UnsupportedBranch { .. }) => {
+                    return build_ssa_state_machine(program, wave, workgroup_size, opts);
+                }
+                Err(e) => return Err(e),
+            };
+        module.require_full_quads = opts.require_full_quads && stage == Stage::Pixel;
+        if !stage.has_workgroup()
+            && (module.uses_lds
+                || module.uses_wave64_ballot
+                || module
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| i.op == SsaOp::WorkgroupBarrier))
+        {
+            return Err(LowerError::Unsupported {
+                pc: 0,
+                desc: "LDS / barriers / 64-lane ballots in a graphics stage",
+            });
+        }
+        let mut grew = false;
+        for (pc, regs) in missing {
+            let e = extra.entry(pc).or_default();
+            let before = e.len();
+            e.extend(regs);
+            grew |= e.len() != before;
+        }
+        if !grew {
+            return Ok(module);
+        }
+    }
+    Err(LowerError::Unsupported {
+        pc: 0,
+        desc: "loop-carried registers did not settle",
+    })
+}
+
+fn plan_image_slots(program: &[DecodedInst], opts: &BuildOptions) -> HashMap<usize, u32> {
+    use crate::resource::{ImageBinding, planned_image_bindings, trace_descriptors};
+    let uses = trace_descriptors(program);
+    uses.iter()
+        .zip(planned_image_bindings(
+            program,
+            &uses,
+            opts.texture_slot_base,
+            opts.storage_slot_base,
+        ))
+        .filter_map(|(u, slot)| {
+            let slot = match slot? {
+                ImageBinding::Sampled(slot)
+                | ImageBinding::Fetched(slot)
+                | ImageBinding::Storage(slot) => slot,
+            };
+            Some((u.pc, slot))
+        })
+        .collect()
+}
+
+fn build_ssa_once(
+    program: &[DecodedInst],
+    wave: &WaveAnalysis,
+    workgroup_size: [u32; 3],
+    opts: &BuildOptions,
+    loops: &HashMap<usize, LoopInfo>,
+    extra: &HashMap<usize, BTreeSet<LoopReg>>,
+) -> Result<(SsaModule, HashMap<usize, BTreeSet<LoopReg>>), LowerError> {
+    let stage = opts.stage;
+    let mut m = SsaModule::new(workgroup_size);
+    m.stage = stage;
+    m.texture_slots = opts.texture_slot_base;
+    m.storage_slots = opts.storage_slot_base;
+    // Initial VGPRs: compute v0 = thread id; vertex (GFX10 legacy VS)
+    // v0 = vertex id, v3 = instance id; pixel shaders' barycentric VGPRs
+    // are not modelled (v_interp reads interpolated inputs instead).
+    let initial: Vec<(u8, SsaOp)> = match stage {
+        Stage::Compute | Stage::Task | Stage::Mesh => vec![(0, SsaOp::ThreadId(0))],
+        Stage::Vertex => vec![
+            (0, SsaOp::StageInput(StageInput::VertexIndex)),
+            (3, SsaOp::StageInput(StageInput::InstanceIndex)),
+        ],
+        Stage::TessEval => vec![
+            (0, SsaOp::StageInput(StageInput::TessCoord(0))),
+            (1, SsaOp::StageInput(StageInput::TessCoord(1))),
+            (3, SsaOp::StageInput(StageInput::PrimitiveId)),
+        ],
+        Stage::TessControl => vec![(0, SsaOp::StageInput(StageInput::PrimitiveId))],
+        // Legacy GS ring offsets are not modelled: inputs come from memory.
+        Stage::Geometry => Vec::new(),
+        Stage::Pixel => {
+            let mut v = Vec::new();
+            if let Some(ps) = opts.ps_input_vgprs {
+                if let Some(r) = ps.pos_x {
+                    v.push((r, SsaOp::StageInput(StageInput::FragCoord(0))));
+                }
+                if let Some(r) = ps.pos_y {
+                    v.push((r, SsaOp::StageInput(StageInput::FragCoord(1))));
+                }
+                if let Some(r) = ps.pos_z {
+                    v.push((r, SsaOp::StageInput(StageInput::FragCoord(2))));
+                }
+                if let Some(r) = ps.pos_w {
+                    v.push((r, SsaOp::StageInput(StageInput::FragCoord(3))));
+                }
+                if let Some(r) = ps.front_face {
+                    v.push((r, SsaOp::StageInput(StageInput::FrontFacing)));
+                }
+                if let Some(r) = ps.ancillary {
+                    v.push((r, SsaOp::StageInput(StageInput::SampleId)));
+                }
+                if let Some(r) = ps.pos_fixed_pt {
+                    v.push((r, SsaOp::StageInput(StageInput::PosFixedPt)));
+                }
+            }
+            v
+        }
+    };
+    let initial: Vec<(u8, ValueId)> = initial
+        .into_iter()
+        .map(|(r, op)| (r, m.emit(0, Ty::U32, op)))
+        .collect();
+    let vcc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
+    let exec_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+    let scc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
+
+    let mut b = Builder {
+        m,
+        cur_block: 0,
+        sgpr: HashMap::new(),
+        vgpr: HashMap::new(),
+        mask_lanes: HashMap::new(),
+        vcc_lane: vcc_init,
+        vcc_ballot64: None,
+        exec_lane: exec_init,
+        exec_is_all_true: true,
+        scc: scc_init,
+        loops: loops.clone(),
+        open_loops: Vec::new(),
+        image_slots: plan_image_slots(program, opts),
+        extra_phis: extra.clone(),
+        missing: HashMap::new(),
+        spill_frame: crate::spill::SpillFrame::default(),
+        src_override: Vec::new(),
+        read_mods: None,
+        pc_rel: HashMap::new(),
+        const_words: alu_lower::const_words(program),
+        float_mode: crate::alu::hwreg::MODE_DEFAULT,
+    };
+    for (r, v) in initial {
+        b.vgpr.insert(r, v);
+    }
+
+    let mut open_regions: Vec<OpenRegion> = Vec::new();
+
+    for di in program {
+        // Close any structured forward-branch regions whose target PC we just reached.
+        while let Some(top) = open_regions.last() {
+            if di.pc >= top.target_dw {
+                let region = open_regions.pop().unwrap();
+                if b.open_loops
+                    .last()
+                    .is_some_and(|l| open_regions.len() < l.regions_depth)
+                {
+                    // A branch from before a loop into its body.
+                    return Err(LowerError::UnsupportedBranch {
+                        pc: di.pc,
+                        target_dw: region.target_dw,
+                    });
+                }
+                let then_end_block = b.cur_block;
+                b.m.blocks[then_end_block].term = Terminator::Branch(region.merge_block);
+                b.cur_block = region.merge_block;
+
+                // Emit OpPhi in merge_block for any VGPR modified inside the taken branch.
+                let mut modified_vgprs: Vec<u8> = b.vgpr.keys().copied().collect();
+                modified_vgprs.sort_unstable();
+                for vreg in modified_vgprs {
+                    let after_val = b.vgpr[&vreg];
+                    let before_val = region
+                        .pre_vgpr
+                        .get(&vreg)
+                        .copied()
+                        .unwrap_or_else(|| b.m.emit(0, Ty::U32, SsaOp::ConstU32(0)));
+                    if after_val != before_val {
+                        let phi = b.m.emit(
+                            region.merge_block,
+                            Ty::U32,
+                            SsaOp::Phi {
+                                incoming: vec![
+                                    (then_end_block, after_val),
+                                    (region.header_block, before_val),
+                                ],
+                            },
+                        );
+                        b.vgpr.insert(vreg, phi);
+                    }
+                }
+                let mut modified_sgprs: Vec<u8> = b.sgpr.keys().copied().collect();
+                modified_sgprs.sort_unstable();
+                for sreg in modified_sgprs {
+                    let after_val = b.sgpr[&sreg];
+                    if let Some(&before_val) = region.pre_sgpr.get(&sreg) {
+                        if after_val != before_val {
+                            let phi = b.m.emit(
+                                region.merge_block,
+                                Ty::U32,
+                                SsaOp::Phi {
+                                    incoming: vec![
+                                        (then_end_block, after_val),
+                                        (region.header_block, before_val),
+                                    ],
+                                },
+                            );
+                            b.sgpr.insert(sreg, phi);
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        if let Some(&info) = b.loops.get(&di.pc) {
+            let test = match info.kind {
+                LoopKind::While { test_pc } if test_pc == di.pc => Some(&di.inst),
+                _ => None,
+            };
+            b.start_loop(info, open_regions.len(), test);
+            if test.is_some() {
+                continue; // the exit test became the header's branch
+            }
+        }
+
+        // Handle structured branches / loops first, then delegate non-branch instructions.
+        match &di.inst {
+            Inst::SCBranchExecz { target_dw }
+            | Inst::SCBranchExecnz { target_dw }
+            | Inst::SCBranchScc { target_dw, .. }
+            | Inst::SCBranchVccz { target_dw }
+            | Inst::SCBranchVccnz { target_dw } => {
+                if *target_dw <= di.pc {
+                    b.close_loop(di.pc, &di.inst, open_regions.len())?;
+                    continue;
+                }
+                // Mid-body loop break: forward conditional branch targeting past the innermost
+                // open loop's latch exits directly to `open.merge_block`.
+                if let Some(open) = b.open_loops.last() {
+                    if *target_dw > open.info.latch_pc {
+                        let loop_merge = open.merge_block;
+                        let header_pc = open.info.header_pc;
+                        let phi_regs: BTreeSet<LoopReg> =
+                            open.phis.iter().map(|(r, _)| *r).collect();
+                        let stay_cond = b.fallthrough_cond(&di.inst).expect("conditional branch");
+                        let blk = b.cur_block;
+                        let mut break_regs = HashMap::new();
+                        let known = b.known_regs();
+                        for r in &known {
+                            let val = b.reg_value(*r);
+                            break_regs.insert(*r, val);
+                        }
+                        let lacking: BTreeSet<LoopReg> =
+                            known.difference(&phi_regs).copied().collect();
+                        if !lacking.is_empty() {
+                            b.missing.entry(header_pc).or_default().extend(lacking);
+                        }
+                        b.open_loops
+                            .last_mut()
+                            .unwrap()
+                            .break_edges
+                            .push((blk, break_regs));
+                        let cont_block = b.m.new_block();
+                        b.m.blocks[blk].term = Terminator::BranchCond {
+                            cond: stay_cond,
+                            true_block: cont_block,
+                            false_block: loop_merge,
+                            merge_block: cont_block,
+                        };
+                        b.cur_block = cont_block;
+                        continue;
+                    }
+                }
+                // Condition for ENTERING the fallthrough body (not skipping to target_dw):
+                let enter_cond = b.fallthrough_cond(&di.inst).expect("conditional branch");
+                let blk = b.cur_block;
+
+                let body_block = b.m.new_block();
+                let merge_block = b.m.new_block();
+                b.m.blocks[blk].term = Terminator::BranchCond {
+                    cond: enter_cond,
+                    true_block: body_block,
+                    false_block: merge_block,
+                    merge_block,
+                };
+                open_regions.push(OpenRegion {
+                    target_dw: *target_dw,
+                    header_block: blk,
+                    merge_block,
+                    pre_vgpr: b.vgpr.clone(),
+                    pre_sgpr: b.sgpr.clone(),
+                });
+                b.cur_block = body_block;
+                // Inside a structured `SCBranchExecz` body, only active lanes reach this block.
+                if matches!(di.inst, Inst::SCBranchExecz { .. }) {
+                    b.exec_is_all_true = true;
+                }
+                continue;
+            }
+            Inst::SBranch { target_dw } => {
+                if *target_dw <= di.pc {
+                    b.close_loop(di.pc, &di.inst, open_regions.len())?;
+                    continue;
+                }
+                let blk = b.cur_block;
+                // Forward unconditional skip: branch directly to a new continuation block.
+                let next_blk = b.m.new_block();
+                b.m.blocks[blk].term = Terminator::Branch(next_blk);
+                b.cur_block = next_blk;
+                continue;
+            }
+            _ => {
+                b.lower_non_branch_inst(di, wave, opts)?;
+            }
+        }
+    }
+
+    // Close any remaining open regions at program end.
+    while let Some(region) = open_regions.pop() {
+        let then_end_block = b.cur_block;
+        b.m.blocks[then_end_block].term = Terminator::Branch(region.merge_block);
+        b.cur_block = region.merge_block;
+    }
+    if let Some(open) = b.open_loops.last() {
+        return Err(LowerError::UnsupportedBranch {
+            pc: open.info.latch_pc,
+            target_dw: open.info.header_pc,
+        });
+    }
+
+    b.m.spill_dwords = b.spill_frame.total_dwords();
+    b.m.spill_backing = b.spill_frame.choose_backing();
+    b.m.ray_query_loops = crate::rayquery::find_ray_loops(program)
+        .iter()
+        .filter(|l| l.liftable)
+        .count();
+    Ok((b.m, b.missing))
+}
+
+impl Builder {
+    fn new_for_stage(
+        workgroup_size: [u32; 3],
+        opts: &BuildOptions,
+        loops: HashMap<usize, LoopInfo>,
+        extra_phis: HashMap<usize, BTreeSet<LoopReg>>,
+        image_slots: HashMap<usize, u32>,
+    ) -> Self {
+        let stage = opts.stage;
+        let mut m = SsaModule::new(workgroup_size);
+        m.stage = stage;
+        m.texture_slots = opts.texture_slot_base;
+        m.storage_slots = opts.storage_slot_base;
+        m.stage_config.use_thread_dimensions = opts.use_thread_dimensions;
+        m.stage_config.requests_sample_id = opts.requests_sample_id;
+        m.stage_config.sig_registers = opts.sig_registers.clone();
+        m.stage_config.bindless_feedback = opts.bindless_feedback;
+        let initial: Vec<(u8, SsaOp)> = match stage {
+            Stage::Compute | Stage::Task | Stage::Mesh => vec![(0, SsaOp::ThreadId(0))],
+            Stage::Vertex => vec![
+                (0, SsaOp::StageInput(StageInput::VertexIndex)),
+                (3, SsaOp::StageInput(StageInput::InstanceIndex)),
+            ],
+            Stage::TessEval => vec![
+                (0, SsaOp::StageInput(StageInput::TessCoord(0))),
+                (1, SsaOp::StageInput(StageInput::TessCoord(1))),
+                (3, SsaOp::StageInput(StageInput::PrimitiveId)),
+            ],
+            Stage::TessControl => vec![(0, SsaOp::StageInput(StageInput::PrimitiveId))],
+            // Legacy GS ring offsets are not modelled: inputs come from memory.
+            Stage::Geometry => Vec::new(),
+            Stage::Pixel => {
+                let mut v = Vec::new();
+                if let Some(ps) = opts.ps_input_vgprs {
+                    if let Some(r) = ps.pos_x {
+                        v.push((r, SsaOp::StageInput(StageInput::FragCoord(0))));
+                    }
+                    if let Some(r) = ps.pos_y {
+                        v.push((r, SsaOp::StageInput(StageInput::FragCoord(1))));
+                    }
+                    if let Some(r) = ps.pos_z {
+                        v.push((r, SsaOp::StageInput(StageInput::FragCoord(2))));
+                    }
+                    if let Some(r) = ps.pos_w {
+                        v.push((r, SsaOp::StageInput(StageInput::FragCoord(3))));
+                    }
+                    if let Some(r) = ps.front_face {
+                        v.push((r, SsaOp::StageInput(StageInput::FrontFacing)));
+                    }
+                }
+                v
+            }
+        };
+        let initial: Vec<(u8, ValueId)> = initial
+            .into_iter()
+            .map(|(r, op)| (r, m.emit(0, Ty::U32, op)))
+            .collect();
+        let vcc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
+        let exec_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+        let scc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
+        let mut b = Builder {
+            m,
+            cur_block: 0,
+            sgpr: HashMap::new(),
+            vgpr: HashMap::new(),
+            mask_lanes: HashMap::new(),
+            vcc_lane: vcc_init,
+            vcc_ballot64: None,
+            exec_lane: exec_init,
+            exec_is_all_true: true,
+            scc: scc_init,
+            loops,
+            open_loops: Vec::new(),
+            extra_phis,
+            image_slots,
+            missing: HashMap::new(),
+            spill_frame: crate::spill::SpillFrame::default(),
+            src_override: Vec::new(),
+            read_mods: None,
+            pc_rel: HashMap::new(),
+            const_words: HashMap::new(),
+            float_mode: crate::alu::hwreg::MODE_DEFAULT,
+        };
+        for (r, v) in initial {
+            b.vgpr.insert(r, v);
+        }
+        b
+    }
+
+    fn lower_non_branch_inst(
+        &mut self,
+        di: &DecodedInst,
+        wave: &WaveAnalysis,
+        opts: &BuildOptions,
+    ) -> Result<(), LowerError> {
+        let b = self;
+        let blk = b.cur_block;
+        b.track_pc_rel(&di.inst);
+        if alu_lower::needs_ext(b, &di.inst) {
+            return b.lower_ext(di, wave, opts);
+        }
+        match &di.inst {
+            // Hull shaders write their tess-factor block through one
+            // descriptor at fixed offsets: those dwords are the patch levels.
+            Inst::BufferStore {
+                vdata,
+                count,
+                srsrc,
+                soffset: Operand::InlineInt(0),
+                offset,
+                offen: false,
+                idxen: false,
+                typed_format: None,
+                ..
+            } if b.m.stage == Stage::TessControl
+                && opts.tess_factor_srsrc == Some(*srsrc)
+                && offset.is_multiple_of(4) =>
+            {
+                for k in 0..*count {
+                    let index = u32::from(*offset / 4) + u32::from(k);
+                    let Ok(index) = u8::try_from(index) else {
+                        return Err(LowerError::Unsupported {
+                            pc: di.pc,
+                            desc: "a tess factor past the factor block",
+                        });
+                    };
+                    let v = b.read_vgpr(vdata.wrapping_add(k));
+                    let zero = b.konst(0);
+                    let blk = b.cur_block;
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::Export {
+                            target: ExportTarget::TessFactor(index),
+                            values: [v, zero, zero, zero],
+                        },
+                    );
+                }
+            }
+            Inst::Salu { .. }
+            | Inst::SSaveExec { .. }
+            | Inst::SMask2 { .. }
+            | Inst::SBitCmp { .. }
+            | Inst::SCmp64 { .. }
+            | Inst::SGetPc { .. }
+            | Inst::SSetPc { .. }
+            | Inst::SGetReg { .. }
+            | Inst::SSetReg { .. }
+            | Inst::SSetMode { .. }
+            | Inst::SMemTime { .. }
+            | Inst::SHint { .. }
+            | Inst::Valu { .. }
+            | Inst::VCmpx { .. }
+            | Inst::LaneMod { .. }
+            | Inst::Vop3Mod { .. }
+            | Inst::DsLoad { .. }
+            | Inst::DsStore { .. }
+            | Inst::DsLoad2 { .. }
+            | Inst::DsStore2 { .. }
+            | Inst::DsAtomic { .. }
+            | Inst::DsExchange2 { .. }
+            | Inst::GlobalLoadSub { .. }
+            | Inst::GlobalStoreSub { .. }
+            | Inst::ConstData { .. }
+            | Inst::Ext(_)
+            | Inst::Unlowered { .. } => return b.lower_ext(di, wave, opts),
+            Inst::SNop | Inst::SWaitcnt => {}
+            Inst::SEndpgm => {
+                if b.m.stage == Stage::Task {
+                    let [x, y, z] = [0, 1, 2].map(|r| b.read_vgpr(r));
+                    let blk = b.cur_block;
+                    b.m.emit(blk, Ty::U32, SsaOp::TaskCounts { x, y, z });
+                }
+            }
+            Inst::SBarrier => {
+                b.m.emit(blk, Ty::U32, SsaOp::WorkgroupBarrier);
+            }
+            Inst::SMovB32 { dst, src0 } => {
+                let v = b.read_op_u32(*src0);
+                b.sgpr.insert(*dst, v);
+            }
+            Inst::SMovkI32 { dst, simm16 } => {
+                let v =
+                    b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*simm16 as i32 as u32));
+                b.sgpr.insert(*dst, v);
+            }
+            Inst::SAddkI32 { dst, simm16 } => {
+                let a = b.read_sgpr(*dst);
+                let imm =
+                    b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*simm16 as i32 as u32));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AddU32(a, imm));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SMulkI32 { dst, simm16 } => {
+                let a = b.read_sgpr(*dst);
+                let imm =
+                    b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*simm16 as i32 as u32));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::MulU32(a, imm));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SAddU32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AddU32(x, y));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SSubU32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::SubU32(x, y));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SMulI32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::MulU32(x, y));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SAndB32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AndU32(x, y));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SOrB32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::OrU32(x, y));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SXorB32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::XorU32(x, y));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SLshlB32 { dst, src0, shift } => {
+                let x = b.read_op_u32(*src0);
+                let s = b.read_op_u32(*shift);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(x, s));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SLshrB32 { dst, src0, shift } => {
+                let x = b.read_op_u32(*src0);
+                let s = b.read_op_u32(*shift);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(x, s));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::SCmp { op, ty, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                b.scc = b.m.emit(
+                    blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: *op,
+                        ty: *ty,
+                        a: x,
+                        b: y,
+                    },
+                );
+            }
+
+            // --- 64-bit Wave Mask & EXEC Operations ---
+            Inst::SMovB64 { dst, src0 } => {
+                let m_val = b.read_mask_lane(*src0);
+                b.write_mask_lane(*dst, m_val);
+            }
+            Inst::SNotB64 { dst, src0 } => {
+                let m_val = b.read_mask_lane(*src0);
+                let inv = b.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(m_val));
+                b.write_mask_lane(*dst, inv);
+            }
+            Inst::SAndB64 { dst, src0, src1 } => {
+                let m0 = b.read_mask_lane(*src0);
+                let m1 = b.read_mask_lane(*src1);
+                let r = b.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(m0, m1));
+                b.write_mask_lane(*dst, r);
+            }
+            Inst::SOrB64 { dst, src0, src1 } => {
+                let m0 = b.read_mask_lane(*src0);
+                let m1 = b.read_mask_lane(*src1);
+                let r = b.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(m0, m1));
+                b.write_mask_lane(*dst, r);
+                if *dst == 126 {
+                    // Restoring EXEC from saved mask
+                    b.exec_is_all_true = false;
+                }
+            }
+            Inst::SXorB64 { dst, src0, src1 } => {
+                let m0 = b.read_mask_lane(*src0);
+                let m1 = b.read_mask_lane(*src1);
+                let r = b.m.emit(blk, Ty::Bool, SsaOp::LogicalXor(m0, m1));
+                b.write_mask_lane(*dst, r);
+            }
+            Inst::SAndN2B64 { dst, src0, src1 } => {
+                let m0 = b.read_mask_lane(*src0);
+                let m1 = b.read_mask_lane(*src1);
+                let n1 = b.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(m1));
+                let r = b.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(m0, n1));
+                b.write_mask_lane(*dst, r);
+            }
+            Inst::SOrN2B64 { dst, src0, src1 } => {
+                let m0 = b.read_mask_lane(*src0);
+                let m1 = b.read_mask_lane(*src1);
+                let n1 = b.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(m1));
+                let r = b.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(m0, n1));
+                b.write_mask_lane(*dst, r);
+            }
+            Inst::SAndSaveExecB64 { dst, src0 } => {
+                let old_exec = b.exec_lane;
+                b.write_mask_lane(*dst, old_exec);
+                let mask = b.read_mask_lane(*src0);
+                let new_exec = b.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(old_exec, mask));
+                b.exec_lane = new_exec;
+                b.exec_is_all_true = false;
+            }
+            Inst::SOrSaveExecB64 { dst, src0 } => {
+                let old_exec = b.exec_lane;
+                b.write_mask_lane(*dst, old_exec);
+                let mask = b.read_mask_lane(*src0);
+                let new_exec = b.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(old_exec, mask));
+                b.exec_lane = new_exec;
+                b.exec_is_all_true = false;
+            }
+
+            // Branches are handled by the enclosing CFG builder (`build_ssa_once` or
+            // `build_ssa_state_machine`).
+            Inst::SCBranchExecz { .. }
+            | Inst::SCBranchExecnz { .. }
+            | Inst::SCBranchScc { .. }
+            | Inst::SCBranchVccz { .. }
+            | Inst::SCBranchVccnz { .. }
+            | Inst::SBranch { .. } => {}
+
+            // --- Vector ALU ---
+            Inst::VMovB32 { dst, src0 } => {
+                let v = b.read_op_u32(*src0);
+                b.write_vgpr(*dst, v);
+            }
+            Inst::VReadFirstLaneB32 { dst, src } => {
+                let v = b.read_vgpr(*src);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::WaveReadFirstLane(v));
+                b.sgpr.insert(*dst, r);
+            }
+            Inst::VQuadBroadcast { dst, src, lane } => {
+                let v = b.read_vgpr(*src);
+                let r = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::QuadBroadcast {
+                        val: v,
+                        lane: *lane,
+                    },
+                );
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VQuadSwap {
+                dst,
+                src,
+                direction,
+            } => {
+                let v = b.read_vgpr(*src);
+                let r = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::QuadSwap {
+                        val: v,
+                        direction: *direction,
+                    },
+                );
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VLogF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::Log2F32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VExpF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::Exp2F32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VRcpF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::RcpF32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VRsqF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::RsqF32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VSqrtF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::SqrtF32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VFloorF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::FloorF32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VFractF32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::FractF32(fa));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VCvtF32U32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(a));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VCvtU32F32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(fa));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VCvtF32I32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::CvtF32I32(a));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VCvtI32F32 { dst, src0 } => {
+                let a = b.read_op_u32(*src0);
+                let fa = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(a));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::CvtI32F32(fa));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VAddU32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AddU32(x, y));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VSubU32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::SubU32(x, y));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VAndB32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AndU32(x, y));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VOrB32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::OrU32(x, y));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VXorB32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::XorU32(x, y));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VLshlRevB32 { dst, shift, src } => {
+                let s = b.read_op_u32(*shift);
+                let v = b.read_op_u32(*src);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(v, s));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VLshrRevB32 { dst, shift, src } => {
+                let s = b.read_op_u32(*shift);
+                let v = b.read_op_u32(*src);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(v, s));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VAshrRevI32 { dst, shift, src } => {
+                let s = b.read_op_u32(*shift);
+                let v = b.read_op_u32(*src);
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AshrI32(v, s));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VLshlAddU32 {
+                dst,
+                src0,
+                shift,
+                src2,
+            } => {
+                let v0 = b.read_op_u32(*src0);
+                let sh = b.read_op_u32(*shift);
+                let v2 = b.read_op_u32(*src2);
+                let shifted = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(v0, sh));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::AddU32(shifted, v2));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VBfeU32 {
+                dst,
+                src0,
+                offset,
+                width,
+            } => {
+                let v0 = b.read_op_u32(*src0);
+                let off_raw = b.read_op_u32(*offset);
+                let w_raw = b.read_op_u32(*width);
+                let k31 = b.konst(31);
+                let k32 = b.konst(32);
+                let off = b.m.emit(blk, Ty::U32, SsaOp::AndU32(off_raw, k31));
+                let w_masked = b.m.emit(blk, Ty::U32, SsaOp::AndU32(w_raw, k31));
+                let max_w = b.m.emit(blk, Ty::U32, SsaOp::SubU32(k32, off));
+                let w = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::Alu {
+                        op: crate::alu::AluOp::UMin,
+                        args: vec![w_masked, max_w],
+                    },
+                );
+                let r = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeU32 {
+                        src: v0,
+                        offset: off,
+                        width: w,
+                    },
+                );
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VAddF32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::AddF32(fx, fy));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VSubF32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::SubF32(fx, fy));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VMulF32 {
+                dst,
+                src0,
+                src1,
+                legacy,
+            } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fr = if *legacy {
+                    b.m.emit(blk, Ty::F32, SsaOp::MulLegacyF32(fx, fy))
+                } else {
+                    b.m.emit(blk, Ty::F32, SsaOp::MulF32(fx, fy))
+                };
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VMinF32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::MinF32(fx, fy));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VMaxF32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::MaxF32(fx, fy));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VFmacF32 { dst, src0, src1 } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let c = b.read_vgpr(*dst);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fc = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(c));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::FmaF32(fx, fy, fc));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VFmaF32 {
+                dst,
+                src0,
+                src1,
+                src2,
+                ..
+            } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let z = b.read_op_u32(*src2);
+                let fx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x));
+                let fy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y));
+                let fz = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(z));
+                let fr = b.m.emit(blk, Ty::F32, SsaOp::FmaF32(fx, fy, fz));
+                let r = b.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(fr));
+                b.write_vgpr(*dst, r);
+            }
+            Inst::VCmp {
+                op,
+                ty,
+                dst,
+                src0,
+                src1,
+            } => {
+                let x = b.read_op_u32(*src0);
+                let y = b.read_op_u32(*src1);
+                let (lhs, rhs) = if *ty == CmpType::F32 {
+                    (
+                        b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(x)),
+                        b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(y)),
+                    )
+                } else {
+                    (x, y)
+                };
+                let cmp = b.m.emit(
+                    blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: *op,
+                        ty: *ty,
+                        a: lhs,
+                        b: rhs,
+                    },
+                );
+                let dst_reg = dst.unwrap_or(106);
+                b.write_mask_lane(dst_reg, cmp);
+                // Wire `wave.rs` directly into lowering: if whole-live, emit WaveBallot64 now.
+                if wave.whole_live_pcs.contains(&di.pc) && dst_reg == 106 {
+                    let ballot = b.m.emit(blk, Ty::U64, SsaOp::WaveBallot64(cmp));
+                    b.vcc_ballot64 = Some(ballot);
+                }
+            }
+            Inst::VCndMaskB32 {
+                dst,
+                src0,
+                src1,
+                mask_src,
+            } => {
+                let f_val = b.read_op_u32(*src0);
+                let t_val = b.read_op_u32(*src1);
+                let cond = mask_src
+                    .map(|m_op| b.read_mask_lane(m_op))
+                    .unwrap_or(b.vcc_lane);
+                let r = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::SelectU32 {
+                        cond,
+                        t: t_val,
+                        f: f_val,
+                    },
+                );
+                b.write_vgpr(*dst, r);
+            }
+
+            // --- LDS Shared Memory (DS) ---
+            Inst::DsWriteB32 { addr, data, offset } => {
+                let base = b.read_vgpr(*addr);
+                let ea = if *offset == 0 {
+                    base
+                } else {
+                    let off = b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*offset as u32));
+                    b.m.emit(blk, Ty::U32, SsaOp::AddU32(base, off))
+                };
+                let val = b.read_vgpr(*data);
+                b.guarded(|b| {
+                    let blk = b.cur_block;
+                    b.m.emit(blk, Ty::U32, SsaOp::LdsStoreU32 { byte_addr: ea, val });
+                });
+            }
+            Inst::DsReadB32 { dst, addr, offset } => {
+                let base = b.read_vgpr(*addr);
+                let ea = if *offset == 0 {
+                    base
+                } else {
+                    let off = b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*offset as u32));
+                    b.m.emit(blk, Ty::U32, SsaOp::AddU32(base, off))
+                };
+                let r = b.m.emit(blk, Ty::U32, SsaOp::LdsLoadU32 { byte_addr: ea });
+                b.write_vgpr(*dst, r);
+            }
+            Inst::DsWriteB64 { addr, data, offset } => {
+                let base = b.read_vgpr(*addr);
+                for k in 0..2u32 {
+                    let off =
+                        b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*offset as u32 + k * 4));
+                    let ea = b.m.emit(blk, Ty::U32, SsaOp::AddU32(base, off));
+                    let val = b.read_vgpr(*data + k as u8);
+                    b.guarded(|b| {
+                        let blk = b.cur_block;
+                        b.m.emit(blk, Ty::U32, SsaOp::LdsStoreU32 { byte_addr: ea, val });
+                    });
+                }
+            }
+            Inst::DsReadB64 { dst, addr, offset } => {
+                let base = b.read_vgpr(*addr);
+                for k in 0..2u32 {
+                    let off =
+                        b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*offset as u32 + k * 4));
+                    let ea = b.m.emit(blk, Ty::U32, SsaOp::AddU32(base, off));
+                    let r = b.m.emit(blk, Ty::U32, SsaOp::LdsLoadU32 { byte_addr: ea });
+                    b.write_vgpr(*dst + k as u8, r);
+                }
+            }
+            Inst::DsAddU32 { addr, data, offset } => {
+                let base = b.read_vgpr(*addr);
+                let ea = if *offset == 0 {
+                    base
+                } else {
+                    let off = b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*offset as u32));
+                    b.m.emit(blk, Ty::U32, SsaOp::AddU32(base, off))
+                };
+                let val = b.read_vgpr(*data);
+                // Lanes EXEC masks off must not add: their operand becomes 0.
+                let add = if b.exec_is_all_true {
+                    val
+                } else {
+                    let zero = b.m.emit(blk, Ty::U32, SsaOp::ConstU32(0));
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: b.exec_lane,
+                            t: val,
+                            f: zero,
+                        },
+                    )
+                };
+                b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::LdsAtomicAddU32 {
+                        byte_addr: ea,
+                        val: add,
+                    },
+                );
+            }
+
+            // --- Per-Invocation Scratch Spill (SCRATCH, branchless memory_load_dwords) ---
+            Inst::ScratchLoad { dst, count, offset } => {
+                let base_slot = b.spill_frame.record_access(*offset, u32::from(*count));
+                let plan = crate::spill::lower_branchless_spill_load_dwords(
+                    *offset,
+                    u32::from(*count),
+                    b.spill_frame.total_dwords(),
+                );
+                for k in 0..*count {
+                    let blk = b.cur_block;
+                    let in_bounds = (plan.in_bounds_mask & (1u8 << k)) != 0;
+                    let val = if in_bounds {
+                        b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::SpillLoad {
+                                slot: base_slot + u32::from(k),
+                            },
+                        )
+                    } else {
+                        b.m.emit(blk, Ty::U32, SsaOp::ConstU32(0))
+                    };
+                    b.write_vgpr(*dst + k, val);
+                }
+            }
+            Inst::ScratchStore {
+                vdata,
+                count,
+                offset,
+            } => {
+                let base_slot = b.spill_frame.record_access(*offset, u32::from(*count));
+                let mut vals = Vec::with_capacity(*count as usize);
+                for k in 0..*count {
+                    vals.push(b.read_vgpr(*vdata + k));
+                }
+                b.guarded(|b| {
+                    let blk = b.cur_block;
+                    for (k, val) in vals.into_iter().enumerate() {
+                        b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::SpillStore {
+                                slot: base_slot + k as u32,
+                                val,
+                            },
+                        );
+                    }
+                });
+            }
+
+            // --- Global / Buffer / Scalar Memory ---
+            Inst::GlobalLoad {
+                dst,
+                count,
+                vaddr,
+                saddr,
+                offset,
+            } => {
+                let base_addr = b.build_bda_addr(*vaddr, *saddr);
+                let loaded = b.m.emit(
+                    blk,
+                    if *count == 4 { Ty::U32x4 } else { Ty::U32 },
+                    SsaOp::BdaLoad {
+                        addr: base_addr,
+                        byte_offset: (*offset).max(0) as u32,
+                        count: *count,
+                    },
+                );
+                if *count == 1 {
+                    b.write_vgpr(*dst, loaded);
+                } else {
+                    for k in 0..*count {
+                        let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
+                        b.write_vgpr(*dst + k, lane);
+                    }
+                }
+            }
+            Inst::GlobalStore {
+                vaddr,
+                vdata,
+                count,
+                saddr,
+                offset,
+            } => {
+                let base_addr = b.build_bda_addr(*vaddr, *saddr);
+                let mut vals = Vec::with_capacity(*count as usize);
+                for k in 0..*count {
+                    vals.push(b.read_vgpr(*vdata + k));
+                }
+                let byte_offset = (*offset).max(0) as u32;
+                b.guarded(|b| {
+                    let blk = b.cur_block;
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::BdaStore {
+                            addr: base_addr,
+                            byte_offset,
+                            values: vals,
+                        },
+                    );
+                });
+            }
+            Inst::BufferLoad {
+                dst,
+                count,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                typed_format: Some(fmt),
+            } => {
+                let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
+                let vals = if let Some(info) = gfx10_format(u16::from(*fmt)) {
+                    b.typed_load(addr, info, *count)
+                } else if let Some(packed) = gfx10_packed_format(u16::from(*fmt))
+                    && let Some(vals) = b.typed_load_packed(addr, packed, *count)
+                {
+                    vals
+                } else {
+                    return Err(LowerError::Unsupported {
+                        pc: di.pc,
+                        desc: "tbuffer format (packed / unknown)",
+                    });
+                };
+                for (k, v) in vals.into_iter().enumerate() {
+                    b.write_vgpr(*dst + k as u8, v);
+                }
+            }
+            Inst::BufferStore {
+                vdata,
+                count,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                typed_format: Some(fmt),
+            } => {
+                let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
+                let vals: Vec<ValueId> = (0..*count).map(|k| b.read_vgpr(*vdata + k)).collect();
+                if !b.write_typed_values(addr, *fmt, &vals) {
+                    return Err(LowerError::Unsupported {
+                        pc: di.pc,
+                        desc: "tbuffer format (packed / unknown)",
+                    });
+                }
+            }
+
+            Inst::BufferLoad {
+                dst,
+                count,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                ..
+            } => {
+                let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
+                let loaded = b.m.emit(
+                    blk,
+                    if *count == 4 { Ty::U32x4 } else { Ty::U32 },
+                    SsaOp::BdaLoad {
+                        addr,
+                        byte_offset: 0,
+                        count: *count,
+                    },
+                );
+                if *count == 1 {
+                    b.write_vgpr(*dst, loaded);
+                } else {
+                    for k in 0..*count {
+                        let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
+                        b.write_vgpr(*dst + k, lane);
+                    }
+                }
+            }
+            Inst::BufferStore {
+                vdata,
+                count,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+                ..
+            } => {
+                let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
+                let mut vals = Vec::with_capacity(*count as usize);
+                for k in 0..*count {
+                    vals.push(b.read_vgpr(*vdata + k));
+                }
+                b.guarded(|b| {
+                    let blk = b.cur_block;
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::BdaStore {
+                            addr,
+                            byte_offset: 0,
+                            values: vals,
+                        },
+                    );
+                });
+            }
+            Inst::SLoadDword {
+                dst,
+                count,
+                sbase,
+                offset,
+            } => {
+                let lo = b.read_sgpr(*sbase);
+                let hi = b.read_sgpr(*sbase + 1);
+                let addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
+                if *count <= 4 {
+                    let loaded = b.m.emit(
+                        blk,
+                        if *count == 4 { Ty::U32x4 } else { Ty::U32 },
+                        SsaOp::BdaLoad {
+                            addr,
+                            byte_offset: (*offset).max(0) as u32,
+                            count: *count,
+                        },
+                    );
+                    if *count == 1 {
+                        b.sgpr.insert(*dst, loaded);
+                    } else {
+                        for k in 0..*count {
+                            let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
+                            b.sgpr.insert(*dst + k, lane);
+                        }
+                    }
+                } else {
+                    for chunk in 0..(*count / 4) {
+                        let loaded = b.m.emit(
+                            blk,
+                            Ty::U32x4,
+                            SsaOp::BdaLoad {
+                                addr,
+                                byte_offset: (*offset).max(0) as u32 + (chunk as u32) * 16,
+                                count: 4,
+                            },
+                        );
+                        for k in 0..4u8 {
+                            let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
+                            b.sgpr.insert(*dst + chunk * 4 + k, lane);
+                        }
+                    }
+                }
+            }
+
+            // --- Inline BVH Ray-Box32 Intersection ---
+            Inst::ImageBvh64IntersectRay { dst, addr_vgpr, .. } => {
+                // RDNA2 BVH64 VGPR layout:
+                // v[a+0..a+1] = node_ptr (u64), v[a+2] = t_max, v[a+3..a+5] = origin,
+                // v[a+6..a+8] = dir, v[a+9..a+11] = inv_dir.
+                let lo = b.read_vgpr(*addr_vgpr);
+                let hi = b.read_vgpr(*addr_vgpr + 1);
+                let node_addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
+                let t_max_u = b.read_vgpr(*addr_vgpr + 2);
+                let ox_u = b.read_vgpr(*addr_vgpr + 3);
+                let oy_u = b.read_vgpr(*addr_vgpr + 4);
+                let oz_u = b.read_vgpr(*addr_vgpr + 5);
+                let idx_u = b.read_vgpr(*addr_vgpr + 9);
+                let idy_u = b.read_vgpr(*addr_vgpr + 10);
+                let idz_u = b.read_vgpr(*addr_vgpr + 11);
+
+                let t_max = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(t_max_u));
+                let ox = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(ox_u));
+                let oy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(oy_u));
+                let oz = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(oz_u));
+                let inv_dx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(idx_u));
+                let inv_dy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(idy_u));
+                let inv_dz = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(idz_u));
+
+                let hits = b.m.emit(
+                    blk,
+                    Ty::U32x4,
+                    SsaOp::Bvh64IntersectBox32 {
+                        node_addr,
+                        t_max,
+                        ox,
+                        oy,
+                        oz,
+                        inv_dx,
+                        inv_dy,
+                        inv_dz,
+                    },
+                );
+                for k in 0..4u8 {
+                    let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(hits, k));
+                    b.write_vgpr(*dst + k, lane);
+                }
+            }
+
+            // --- Images: one descriptor-set slot per instruction, in program
+            // order (`resource::image_bindings` numbers them the same way).
+            // The MIMG `dim` picks the image class (2D, 3D, cube, 2D array)
+            // and how many address VGPRs the coordinates take:
+            //   1D: x · 2D: x y · 3D: x y z · Cube: s t face · 1D array: x layer
+            //   2D array: x y layer · 2D MSAA: x y (fsample) · MSAA array: x y layer.
+            Inst::ImageSample {
+                dst,
+                addr_vgpr,
+                dmask,
+                dim,
+                mode,
+                offset,
+                clamp,
+                ..
+            } => {
+                let slot = b.image_slot(di.pc, false)?;
+                let class = ImageDim::from_mimg(*dim);
+                let mut cur = *addr_vgpr;
+                // GFX10 address order: offset, bias, z-compare, derivatives,
+                // coordinates, then LOD or clamp.
+                let mut ext = SampleExt::default();
+                if *offset {
+                    ext.offset = Some(b.read_vgpr(cur));
+                    cur += 1;
+                }
+                let any_bias = mode.has_bias();
+                let bias_val = if any_bias {
+                    let v = b.read_vgpr(cur);
+                    cur += 1;
+                    Some(b.as_f32(v))
+                } else {
+                    None
+                };
+                let bias = bias_val.filter(|_| matches!(mode, SampleMode::Bias));
+                ext.bias = bias_val.filter(|_| matches!(mode, SampleMode::CompareBias));
+                let dref = if mode.is_compare() {
+                    let v = b.read_vgpr(cur);
+                    cur += 1;
+                    Some(b.as_f32(v))
+                } else {
+                    None
+                };
+                if matches!(mode, SampleMode::Grad | SampleMode::CompareGrad) {
+                    // Per direction: 1D 1, 2D / arrays / cube (face s, t) 2,
+                    // 3D 3 (LLVM's AMDGPU gradient argument counts).
+                    let n = match *dim & 7 {
+                        0 | 4 => 1usize,
+                        2 => 3,
+                        _ => 2,
+                    };
+                    let zero = b.konst_f(0.0);
+                    let mut dx = [zero; 3];
+                    let mut dy = [zero; 3];
+                    for (k, d) in dx.iter_mut().enumerate().take(n) {
+                        let r = b.read_vgpr(cur + k as u8);
+                        *d = b.as_f32(r);
+                    }
+                    for (k, d) in dy.iter_mut().enumerate().take(n) {
+                        let r = b.read_vgpr(cur + (n + k) as u8);
+                        *d = b.as_f32(r);
+                    }
+                    cur += (2 * n) as u8;
+                    ext.grad = Some((dx, dy));
+                }
+                let (u, v, w, coord_regs) = b.float_coords(cur, *dim);
+                let lod = if mode.has_lod() && !mode.is_gather() {
+                    let l = b.read_vgpr(cur + coord_regs);
+                    Some(b.as_f32(l))
+                } else {
+                    None
+                };
+                if *clamp {
+                    let c = b.read_vgpr(cur + coord_regs);
+                    ext.min_lod = Some(b.as_f32(c));
+                }
+                let implicit = matches!(
+                    mode,
+                    SampleMode::Implicit
+                        | SampleMode::Bias
+                        | SampleMode::Compare
+                        | SampleMode::CompareBias
+                        | SampleMode::Gather
+                ) && b.m.stage == Stage::Pixel;
+                let blk = b.cur_block;
+                if mode.is_gather() {
+                    let comp = match *dmask {
+                        0x2 => 1,
+                        0x4 => 2,
+                        0x8 => 3,
+                        _ => 0,
+                    };
+                    // Gathers address 2D, cube and array images (never 3D).
+                    let class = if class == ImageDim::D3 {
+                        ImageDim::D2
+                    } else {
+                        class
+                    };
+                    let texel = b.m.emit(
+                        blk,
+                        Ty::U32x4,
+                        SsaOp::ImageGather {
+                            slot,
+                            dim: class,
+                            u,
+                            v,
+                            w,
+                            comp,
+                            dref,
+                            ext,
+                        },
+                    );
+                    b.write_dmask(*dst, 0xf, texel);
+                } else if let Some(dref_val) = dref {
+                    let res_f = b.m.emit(
+                        blk,
+                        Ty::F32,
+                        SsaOp::ImageSampleDref {
+                            slot,
+                            dim: class,
+                            u,
+                            v,
+                            w,
+                            dref: dref_val,
+                            lod,
+                            implicit,
+                            ext,
+                        },
+                    );
+                    let res_u = b.as_u32(res_f);
+                    b.write_vgpr(*dst, res_u);
+                } else {
+                    let texel = b.m.emit(
+                        blk,
+                        Ty::U32x4,
+                        SsaOp::ImageSample {
+                            slot,
+                            dim: class,
+                            u,
+                            v,
+                            w,
+                            lod,
+                            bias,
+                            implicit,
+                            ext,
+                        },
+                    );
+                    b.write_dmask(*dst, *dmask, texel);
+                }
+            }
+            Inst::ImageGetResInfo {
+                dst,
+                addr_vgpr,
+                dmask,
+                dim,
+                ..
+            } => {
+                let slot = b.image_slot(di.pc, false)?;
+                let lod = b.read_vgpr(*addr_vgpr);
+                let blk = b.cur_block;
+                let info = b.m.emit(
+                    blk,
+                    Ty::U32x4,
+                    SsaOp::ImageQuerySize {
+                        slot,
+                        dim: ImageDim::from_mimg(*dim).for_storage(),
+                        lod,
+                    },
+                );
+                b.write_dmask(*dst, *dmask, info);
+            }
+            Inst::ImageGetLod {
+                dst,
+                addr_vgpr,
+                dmask,
+                dim,
+                ..
+            } => {
+                let slot = b.image_slot(di.pc, false)?;
+                let class = ImageDim::from_mimg(*dim);
+                let u_raw = b.read_vgpr(*addr_vgpr);
+                let u = b.as_f32(u_raw);
+                let v = if ImageDim::mimg_is_1d_array(*dim) || (*dim & 7) == 0 {
+                    b.konst_f(0.5)
+                } else {
+                    let v_raw = b.read_vgpr(*addr_vgpr + 1);
+                    b.as_f32(v_raw)
+                };
+                let w = match class {
+                    ImageDim::D3 | ImageDim::Cube | ImageDim::D2Array => {
+                        let idx = if ImageDim::mimg_is_1d_array(*dim) {
+                            *addr_vgpr + 1
+                        } else {
+                            *addr_vgpr + 2
+                        };
+                        let w_raw = b.read_vgpr(idx);
+                        b.as_f32(w_raw)
+                    }
+                    ImageDim::D2 => b.konst_f(0.0),
+                };
+                let blk = b.cur_block;
+                let lod = b.m.emit(
+                    blk,
+                    Ty::U32x4,
+                    SsaOp::ImageQueryLod {
+                        slot,
+                        dim: class,
+                        u,
+                        v,
+                        w,
+                    },
+                );
+                b.write_dmask(*dst, *dmask, lod);
+            }
+            Inst::ImageAtomic {
+                op,
+                vdata,
+                addr_vgpr,
+                dmask,
+                dim,
+                glc,
+                ..
+            } => {
+                let slot = b.image_slot(di.pc, true)?;
+                let (x, y, z, _) = b.int_coords(*addr_vgpr, *dim);
+                let class = ImageDim::from_mimg(*dim).for_storage();
+                let (val, cmp) = if *op == AtomicOp::CmpSwap {
+                    (b.read_vgpr(*vdata), Some(b.read_vgpr(*vdata + 1)))
+                } else {
+                    (b.read_vgpr(*vdata), None)
+                };
+                let blk = b.cur_block;
+                let old = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::ImageAtomic {
+                        op: *op,
+                        slot,
+                        dim: class,
+                        x,
+                        y,
+                        z,
+                        val,
+                        cmp,
+                    },
+                );
+                if *glc && (*dmask & 1) != 0 {
+                    b.write_vgpr(*vdata, old);
+                }
+            }
+            Inst::VMadI24 {
+                dst,
+                src0,
+                src1,
+                src2,
+                signed,
+            } => {
+                let blk = b.cur_block;
+                let a = b.read_op_u32(*src0);
+                let bb = b.read_op_u32(*src1);
+                let c = b.read_op_u32(*src2);
+                let zero = b.konst(0);
+                let w24 = b.konst(24);
+                let (a24, b24) = if *signed {
+                    (
+                        b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeI32 {
+                                src: a,
+                                offset: zero,
+                                width: w24,
+                            },
+                        ),
+                        b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeI32 {
+                                src: bb,
+                                offset: zero,
+                                width: w24,
+                            },
+                        ),
+                    )
+                } else {
+                    (
+                        b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeU32 {
+                                src: a,
+                                offset: zero,
+                                width: w24,
+                            },
+                        ),
+                        b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeU32 {
+                                src: bb,
+                                offset: zero,
+                                width: w24,
+                            },
+                        ),
+                    )
+                };
+                let prod = b.m.emit(blk, Ty::U32, SsaOp::MulU32(a24, b24));
+                let sum = b.m.emit(blk, Ty::U32, SsaOp::AddU32(prod, c));
+                b.write_vgpr(*dst, sum);
+            }
+            Inst::VMadU64U32 {
+                dst,
+                src0,
+                src1,
+                src2,
+                signed: _,
+            } => {
+                // 32x32->64 multiply-add: dst[0..2] = u64(src0)*u64(src1) + u64(src2_lo, src2_hi)
+                let blk = b.cur_block;
+                let a = b.read_op_u32(*src0);
+                let bb = b.read_op_u32(*src1);
+                let c_lo = b.read_op_u32(*src2);
+                let c_hi = match src2 {
+                    Operand::Vgpr(v) => b.read_vgpr(v.wrapping_add(1)),
+                    Operand::Sgpr(s) => b.read_sgpr(s.wrapping_add(1)),
+                    _ => b.konst(0),
+                };
+                let zero = b.konst(0);
+                let c64 =
+                    b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: c_lo, hi: c_hi });
+                // Split 32-bit multiply into 16-bit halves using U64 addition to avoid needing MulU64
+                let mask16 = b.konst(0xffff);
+                let sh16 = b.konst(16);
+                let a_lo = b.m.emit(blk, Ty::U32, SsaOp::AndU32(a, mask16));
+                let a_hi = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(a, sh16));
+                let b_lo = b.m.emit(blk, Ty::U32, SsaOp::AndU32(bb, mask16));
+                let b_hi = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(bb, sh16));
+                let p_ll = b.m.emit(blk, Ty::U32, SsaOp::MulU32(a_lo, b_lo));
+                let p_lh = b.m.emit(blk, Ty::U32, SsaOp::MulU32(a_lo, b_hi));
+                let p_hl = b.m.emit(blk, Ty::U32, SsaOp::MulU32(a_hi, b_lo));
+                let p_hh = b.m.emit(blk, Ty::U32, SsaOp::MulU32(a_hi, b_hi));
+                let p_ll64 =
+                    b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: p_ll, hi: zero });
+                let mid1_lo = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(p_lh, sh16));
+                let mid1_hi = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(p_lh, sh16));
+                let mid1 = b.m.emit(
+                    blk,
+                    Ty::U64,
+                    SsaOp::PackU64 {
+                        lo: mid1_lo,
+                        hi: mid1_hi,
+                    },
+                );
+                let mid2_lo = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(p_hl, sh16));
+                let mid2_hi = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(p_hl, sh16));
+                let mid2 = b.m.emit(
+                    blk,
+                    Ty::U64,
+                    SsaOp::PackU64 {
+                        lo: mid2_lo,
+                        hi: mid2_hi,
+                    },
+                );
+                let hi64 =
+                    b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: zero, hi: p_hh });
+                let s1 = b.m.emit(blk, Ty::U64, SsaOp::AddU64(p_ll64, mid1));
+                let s2 = b.m.emit(blk, Ty::U64, SsaOp::AddU64(s1, mid2));
+                let s3 = b.m.emit(blk, Ty::U64, SsaOp::AddU64(s2, hi64));
+                let total = b.m.emit(blk, Ty::U64, SsaOp::AddU64(s3, c64));
+                let r_lo = b.m.emit(blk, Ty::U32, SsaOp::UnpackLoU64(total));
+                let r_hi = b.m.emit(blk, Ty::U32, SsaOp::UnpackHiU64(total));
+                b.write_vgpr(*dst, r_lo);
+                b.write_vgpr(dst.wrapping_add(1), r_hi);
+            }
+            Inst::VAddLshlU32 {
+                dst,
+                src0,
+                src1,
+                shift,
+            } => {
+                let blk = b.cur_block;
+                let a = b.read_op_u32(*src0);
+                let bb = b.read_op_u32(*src1);
+                let sh = b.read_op_u32(*shift);
+                let sum = b.m.emit(blk, Ty::U32, SsaOp::AddU32(a, bb));
+                let m31 = b.konst(31);
+                let sh_m = b.m.emit(blk, Ty::U32, SsaOp::AndU32(sh, m31));
+                let res = b.m.emit(blk, Ty::U32, SsaOp::ShlU32(sum, sh_m));
+                b.write_vgpr(*dst, res);
+            }
+            Inst::ImageLoad {
+                dst,
+                addr_vgpr,
+                dmask,
+                dim,
+                mip,
+                ..
+            } => {
+                let slot = b.image_slot(di.pc, false)?;
+                let (x, y, z, coord_regs) = b.int_coords(*addr_vgpr, *dim);
+                let lod = mip.then(|| b.read_vgpr(*addr_vgpr + coord_regs));
+                let blk = b.cur_block;
+                let texel = b.m.emit(
+                    blk,
+                    Ty::U32x4,
+                    SsaOp::ImageFetch {
+                        slot,
+                        dim: ImageDim::from_mimg(*dim).for_storage(),
+                        x,
+                        y,
+                        z,
+                        lod,
+                    },
+                );
+                b.write_dmask(*dst, *dmask, texel);
+            }
+            Inst::ImageStore {
+                vdata,
+                addr_vgpr,
+                dmask,
+                dim,
+                ..
+            } => {
+                let slot = b.image_slot(di.pc, true)?;
+                let (x, y, z, _) = b.int_coords(*addr_vgpr, *dim);
+                let class = ImageDim::from_mimg(*dim).for_storage();
+                let mut values = [ValueId(0); 4];
+                let mut reg = *vdata;
+                for (comp, value) in values.iter_mut().enumerate() {
+                    *value = if *dmask & (1 << comp) != 0 {
+                        reg += 1;
+                        b.read_vgpr(reg - 1)
+                    } else {
+                        b.konst(0)
+                    };
+                }
+                let values = [
+                    b.nan_to_zero_bits(values[0]),
+                    b.nan_to_zero_bits(values[1]),
+                    b.nan_to_zero_bits(values[2]),
+                    b.nan_to_zero_bits(values[3]),
+                ];
+                b.guarded(|b| {
+                    let blk = b.cur_block;
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::ImageStore {
+                            slot,
+                            dim: class,
+                            x,
+                            y,
+                            z,
+                            values,
+                        },
+                    );
+                });
+            }
+            Inst::SSendMsg { msg } => b.lower_sendmsg(*msg, di.pc)?,
+            Inst::SBufferLoadDword {
+                dst,
+                count,
+                srsrc,
+                offset,
+            } => {
+                let r0 = b.read_sgpr(*srsrc);
+                let r1 = b.read_sgpr(*srsrc + 1);
+                let mask16 = b.konst(0xffff);
+                let blk = b.cur_block;
+                let r1_hi = b.m.emit(blk, Ty::U32, SsaOp::AndU32(r1, mask16));
+                let addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: r0, hi: r1_hi });
+                let byte_off = (*offset).max(0) as u32;
+                for i in 0..*count {
+                    let val = b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::BdaLoad {
+                            addr,
+                            byte_offset: byte_off + u32::from(i) * 4,
+                            count: 1,
+                        },
+                    );
+                    b.sgpr.insert(*dst + i, val);
+                }
+            }
+            Inst::VPermlane16 {
+                dst,
+                src0,
+                src1,
+                swap_halves,
+                ..
+            } => {
+                let val = b.read_op_u32(*src0);
+                let sel = b.read_op_u32(*src1);
+                let mask = b.konst(0xf);
+                let blk = b.cur_block;
+                let mut lane = b.m.emit(blk, Ty::U32, SsaOp::AndU32(sel, mask));
+                if *swap_halves {
+                    let c16 = b.konst(16);
+                    let blk = b.cur_block;
+                    lane = b.m.emit(blk, Ty::U32, SsaOp::XorU32(lane, c16));
+                }
+                let blk = b.cur_block;
+                let res = b.m.emit(blk, Ty::U32, SsaOp::WaveShuffle { val, lane });
+                b.write_vgpr(*dst, res);
+            }
+            Inst::DsBpermuteB32 { dst, addr, data } | Inst::DsPermuteB32 { dst, addr, data } => {
+                let byte_addr = b.read_vgpr(*addr);
+                let two = b.konst(2);
+                let blk = b.cur_block;
+                let lane = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(byte_addr, two));
+                let val = b.read_vgpr(*data);
+                let res = b.m.emit(blk, Ty::U32, SsaOp::WaveShuffle { val, lane });
+                b.write_vgpr(*dst, res);
+            }
+            Inst::DsSwizzleB32 { dst, src, offset } => {
+                let value = b.read_vgpr(*src);
+                let blk = b.cur_block;
+                let res = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::WavePermute {
+                        op: crate::wave_ops::LanePermuteOp::DsSwizzle { offset16: *offset },
+                        value,
+                        aux: None,
+                    },
+                );
+                b.write_vgpr(*dst, res);
+            }
+            Inst::GlobalAtomic {
+                op,
+                dst,
+                vaddr,
+                vdata,
+                saddr,
+                offset,
+            } => {
+                let base = b.build_bda_addr(*vaddr, *saddr);
+                let addr = if *offset != 0 {
+                    let off_u = b.konst(*offset as u32);
+                    let high = b.konst((*offset >> 31) as u32);
+                    let blk = b.cur_block;
+                    let off64 = b.m.emit(
+                        blk,
+                        Ty::U64,
+                        SsaOp::PackU64 {
+                            lo: off_u,
+                            hi: high,
+                        },
+                    );
+                    b.m.emit(blk, Ty::U64, SsaOp::AddU64(base, off64))
+                } else {
+                    base
+                };
+                let val = b.read_vgpr(*vdata);
+                let cmp = matches!(op, AtomicOp::CmpSwap).then(|| b.read_vgpr(*vdata + 1));
+                let prev = b.guarded_value(|b| {
+                    let blk = b.cur_block;
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::BdaAtomic {
+                            op: *op,
+                            addr,
+                            val,
+                            cmp,
+                        },
+                    )
+                });
+                if let Some(d) = dst {
+                    b.write_vgpr(*d, prev);
+                }
+            }
+            Inst::BufferAtomic {
+                op,
+                dst,
+                vdata,
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+            } => {
+                let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
+                let val = b.read_vgpr(*vdata);
+                let cmp = matches!(op, AtomicOp::CmpSwap).then(|| b.read_vgpr(*vdata + 1));
+                let prev = b.guarded_value(|b| {
+                    let blk = b.cur_block;
+                    b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::BdaAtomic {
+                            op: *op,
+                            addr,
+                            val,
+                            cmp,
+                        },
+                    )
+                });
+                if let Some(d) = dst {
+                    b.write_vgpr(*d, prev);
+                }
+            }
+            Inst::VInterp {
+                dst,
+                op,
+                attr,
+                chan,
+            } => {
+                if b.m.stage != Stage::Pixel {
+                    return Err(LowerError::Unsupported {
+                        pc: di.pc,
+                        desc: "v_interp outside a pixel shader",
+                    });
+                }
+                let flat = *op == InterpOp::Mov;
+                let (mapped_loc, mapped_chan) = b
+                    .m
+                    .stage_config
+                    .sig_registers
+                    .iter()
+                    .find(|r| r.param_index == *attr)
+                    .map(|r| (r.location as u8, ((r.component as u8) + *chan).min(3)))
+                    .unwrap_or((*attr, *chan));
+                if *b.m.inputs.entry(mapped_loc).or_insert(flat) != flat {
+                    return Err(LowerError::Unsupported {
+                        pc: di.pc,
+                        desc: "a parameter read both flat and interpolated",
+                    });
+                }
+                // p1 then p2 build the interpolated value; both write it whole.
+                let v = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::StageInput(StageInput::Attr {
+                        loc: mapped_loc,
+                        chan: mapped_chan,
+                        flat,
+                    }),
+                );
+                b.write_vgpr(*dst, v);
+            }
+            Inst::Exp {
+                target,
+                en,
+                vsrc,
+                compr,
+                ..
+            } => {
+                let t = match (b.m.stage, *target) {
+                    (Stage::Pixel, t @ 0..=7) => Some(ExportTarget::Mrt(t)),
+                    (Stage::Pixel, 8) => Some(ExportTarget::Depth),
+                    (Stage::Vertex | Stage::Geometry | Stage::TessEval | Stage::Mesh, 12) => {
+                        Some(ExportTarget::Position)
+                    }
+                    (
+                        Stage::Vertex | Stage::Geometry | Stage::TessEval | Stage::Mesh,
+                        t @ 32..=63,
+                    ) => {
+                        let raw_param = t - 32;
+                        let mapped = b
+                            .m
+                            .stage_config
+                            .sig_registers
+                            .iter()
+                            .find(|r| r.param_index == raw_param)
+                            .map(|r| r.location as u8)
+                            .unwrap_or(raw_param);
+                        Some(ExportTarget::Param(mapped))
+                    }
+                    (Stage::Mesh, 20) => Some(ExportTarget::Primitive),
+                    // null, and pos1..3 (misc vector / clip distances), have no effect here.
+                    (Stage::Pixel, 9)
+                    | (Stage::Vertex | Stage::Geometry | Stage::TessEval | Stage::Mesh, 13..=15) => {
+                        None
+                    }
+                    (Stage::Compute | Stage::Task, _) => {
+                        return Err(LowerError::Unsupported {
+                            pc: di.pc,
+                            desc: "EXP in a compute shader",
+                        });
+                    }
+                    _ => {
+                        return Err(LowerError::Unsupported {
+                            pc: di.pc,
+                            desc: "EXP target this stage has no output for",
+                        });
+                    }
+                };
+                if let Some(target) = t {
+                    let mut values = [ValueId(0); 4];
+                    for v in values.iter_mut() {
+                        *v = b.konst(0);
+                    }
+                    if *compr {
+                        // Two VGPRs of packed halves: (x, y) and (z, w).
+                        for pair in 0..2 {
+                            if *en & (0b11 << (pair * 2)) == 0 {
+                                continue;
+                            }
+                            let packed = b.read_vgpr(vsrc[pair]);
+                            let sixteen = b.konst(16);
+                            let blk = b.cur_block;
+                            let high = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(packed, sixteen));
+                            for (k, half) in [packed, high].into_iter().enumerate() {
+                                let blk = b.cur_block;
+                                let f = b.m.emit(blk, Ty::F32, SsaOp::HalfToF32(half));
+                                values[pair * 2 + k] = b.as_u32(f);
+                            }
+                        }
+                    } else {
+                        for k in 0..4 {
+                            if *en & (1 << k) != 0 {
+                                values[k] = b.read_vgpr(vsrc[k]);
+                            }
+                        }
+                    }
+                    if matches!(target, ExportTarget::Mrt(_)) {
+                        values = values.map(|v| b.nan_to_zero_bits(v));
+                    }
+                    let blk = b.cur_block;
+                    b.m.emit(blk, Ty::U32, SsaOp::Export { target, values });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// State-machine CFG fallback wired to [`crate::structurizer`] for irreducible
+/// multi-entry cycles or multi-back-edge loops that cannot be lowered as single-header
+/// natural loops. Emits a SPIR-V 1.6-legal `OpLoopMerge` + `OpSwitch` state dispatcher
+/// and lowers all ALU/memory/LDS/image/export instructions inside each state block.
+fn build_ssa_state_machine(
+    program: &[DecodedInst],
+    wave: &WaveAnalysis,
+    workgroup_size: [u32; 3],
+    opts: &BuildOptions,
+) -> Result<SsaModule, LowerError> {
+    use crate::structurizer::{CfgBlock, structurize};
+
+    if program.is_empty() {
+        return Ok(SsaModule::new(workgroup_size));
+    }
+
+    // 1. Identify basic block leader PCs.
+    let mut leaders = BTreeSet::new();
+    leaders.insert(program[0].pc);
+    for (i, di) in program.iter().enumerate() {
+        if let Some(target) = is_branch(&di.inst) {
+            leaders.insert(target);
+            if let Some(next) = program.get(i + 1) {
+                leaders.insert(next.pc);
+            }
+        } else if matches!(di.inst, Inst::SEndpgm) {
+            if let Some(next) = program.get(i + 1) {
+                leaders.insert(next.pc);
+            }
+        }
+    }
+    let leader_pcs: Vec<usize> = leaders.into_iter().collect();
+    let pc_to_state: HashMap<usize, usize> = leader_pcs
+        .iter()
+        .enumerate()
+        .map(|(idx, &pc)| (pc, idx))
+        .collect();
+
+    // 2. Partition instructions into basic blocks and build CfgBlock list for structurizer.
+    let mut bb_insts: Vec<Vec<&DecodedInst>> = vec![Vec::new(); leader_pcs.len()];
+    let mut cur_state = 0usize;
+    for di in program {
+        if let Some(&s) = pc_to_state.get(&di.pc) {
+            cur_state = s;
+        }
+        bb_insts[cur_state].push(di);
+    }
+
+    let mut cfg_blocks = Vec::with_capacity(leader_pcs.len());
+    for (s, insts) in bb_insts.iter().enumerate() {
+        let mut succs = Vec::new();
+        if let Some(last) = insts.last() {
+            match &last.inst {
+                Inst::SEndpgm => {}
+                Inst::SBranch { target_dw } => {
+                    if let Some(&t) = pc_to_state.get(target_dw) {
+                        succs.push(t);
+                    }
+                }
+                other if is_branch(other).is_some() => {
+                    let target_dw = is_branch(other).unwrap();
+                    if let Some(&t) = pc_to_state.get(&target_dw) {
+                        succs.push(t);
+                    }
+                    if s + 1 < leader_pcs.len() {
+                        succs.push(s + 1);
+                    }
+                }
+                _ => {
+                    if s + 1 < leader_pcs.len() {
+                        succs.push(s + 1);
+                    }
+                }
+            }
+        }
+        cfg_blocks.push(CfgBlock {
+            id: s,
+            successors: succs,
+        });
+    }
+
+    // Run the structurizer + guard-tail analysis to classify the CFG and
+    // preserve post-loop epilogue blocks when exitless loops exist.
+    let _tree = structurize(&cfg_blocks, 0);
+    let guard_analysis = crate::structurizer::analyze_guard_tail(&cfg_blocks, 0);
+    let guard_tail_entry = guard_analysis.guard_tail.first().copied();
+    let guard_limit: u32 = std::env::var("STRATA_LOOP_GUARD_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000_000);
+
+    // 3. Emit a SPIR-V 1.6 structured state-machine loop with fixed-point register phi discovery:
+    //    entry(0) -> header -> switch(state) -> state_blocks -> switch_merge -> latch -> header / exit
+    let mut extra_regs: BTreeSet<LoopReg> = BTreeSet::new();
+    for _pass in 0..6 {
+        let mut b = Builder::new_for_stage(
+            workgroup_size,
+            opts,
+            HashMap::new(),
+            HashMap::new(),
+            plan_image_slots(program, opts),
+        );
+        b.m.require_full_quads = opts.require_full_quads && opts.stage == Stage::Pixel;
+        b.const_words = alu_lower::const_words(program);
+
+        let exit_sentinel = leader_pcs.len() as u32;
+        let c_init_state = b.m.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        let c_exit_state = b.m.emit(0, Ty::U32, SsaOp::ConstU32(exit_sentinel));
+
+        let header_blk = b.m.new_block();
+        let switch_blk = b.m.new_block();
+        let switch_merge_blk = b.m.new_block();
+        let latch_blk = b.m.new_block();
+        let exit_blk = b.m.new_block();
+
+        b.m.blocks[0].term = Terminator::Branch(header_blk);
+        b.m.blocks[header_blk].term = Terminator::Loop {
+            cond: None,
+            body: switch_blk,
+            merge: exit_blk,
+            continue_block: latch_blk,
+        };
+
+        // Header state phi (incoming from entry=0 and latch_blk).
+        let state_phi = b.m.emit(
+            header_blk,
+            Ty::U32,
+            SsaOp::Phi {
+                incoming: vec![(0, c_init_state), (latch_blk, c_exit_state)],
+            },
+        );
+        // Optional iteration-budget counter phi when a guard_tail epilogue exists.
+        let iter_phi = guard_tail_entry.map(|_| {
+            let c_zero = b.m.emit(0, Ty::U32, SsaOp::ConstU32(0));
+            b.m.emit(
+                header_blk,
+                Ty::U32,
+                SsaOp::Phi {
+                    incoming: vec![(0, c_zero), (latch_blk, c_zero)],
+                },
+            )
+        });
+
+        // Header register phis for every live/discovered register.
+        let mut regs = b.known_regs();
+        regs.extend(extra_regs.iter().copied());
+        let mut header_phis: Vec<(LoopReg, ValueId)> = Vec::with_capacity(regs.len());
+        for &r in &regs {
+            let init_val = b.reg_value(r);
+            let phi = b.m.emit(
+                header_blk,
+                Builder::reg_ty(r),
+                SsaOp::Phi {
+                    incoming: vec![(0, init_val), (latch_blk, init_val)],
+                },
+            );
+            header_phis.push((r, phi));
+        }
+
+        let mut targets = Vec::with_capacity(leader_pcs.len());
+        let mut merge_state_incomings = Vec::with_capacity(leader_pcs.len() + 1);
+        let mut merge_reg_incomings: Vec<Vec<(usize, ValueId)>> =
+            vec![Vec::with_capacity(leader_pcs.len() + 1); header_phis.len()];
+        let mut newly_discovered: BTreeSet<LoopReg> = BTreeSet::new();
+
+        for (s, insts) in bb_insts.iter().enumerate() {
+            let sblk = b.m.new_block();
+            targets.push((s as u32, sblk));
+            b.cur_block = sblk;
+            b.exec_is_all_true = false;
+            b.vcc_ballot64 = None;
+            for &(r, phi) in &header_phis {
+                b.set_reg(r, phi);
+            }
+
+            // Lower all non-branch instructions inside this basic block.
+            for di in insts {
+                if is_branch(&di.inst).is_none() && !matches!(di.inst, Inst::SEndpgm) {
+                    b.lower_non_branch_inst(di, wave, opts)?;
+                }
+            }
+
+            let end_blk = b.cur_block;
+            let next_state = match insts.last().map(|d| &d.inst) {
+                Some(Inst::SEndpgm) => c_exit_state,
+                Some(Inst::SBranch { target_dw }) => {
+                    let target_s = pc_to_state
+                        .get(target_dw)
+                        .copied()
+                        .map_or(exit_sentinel, |id| id as u32);
+                    b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(target_s))
+                }
+                Some(other) if is_branch(other).is_some() => {
+                    let target_dw = is_branch(other).unwrap();
+                    let taken_s = pc_to_state
+                        .get(&target_dw)
+                        .copied()
+                        .map_or(exit_sentinel, |id| id as u32);
+                    let fall_s = if s + 1 < leader_pcs.len() {
+                        (s + 1) as u32
+                    } else {
+                        exit_sentinel
+                    };
+                    let c_taken = b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(taken_s));
+                    let c_fall = b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(fall_s));
+                    let fall_cond = b
+                        .fallthrough_cond(other)
+                        .unwrap_or_else(|| b.m.emit(end_blk, Ty::Bool, SsaOp::ConstBool(true)));
+                    b.m.emit(
+                        end_blk,
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: fall_cond,
+                            t: c_fall,
+                            f: c_taken,
+                        },
+                    )
+                }
+                _ => {
+                    let fall_s = if s + 1 < leader_pcs.len() {
+                        (s + 1) as u32
+                    } else {
+                        exit_sentinel
+                    };
+                    b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(fall_s))
+                }
+            };
+
+            let final_blk = b.cur_block;
+            b.m.blocks[final_blk].term = Terminator::Branch(switch_merge_blk);
+            merge_state_incomings.push((final_blk, next_state));
+            for (idx, &(r, _)) in header_phis.iter().enumerate() {
+                let val = b.reg_value(r);
+                merge_reg_incomings[idx].push((final_blk, val));
+            }
+            for r in b.known_regs() {
+                if !regs.contains(&r) {
+                    newly_discovered.insert(r);
+                }
+            }
+        }
+
+        b.m.blocks[switch_blk].term = Terminator::Switch {
+            selector: state_phi,
+            default: switch_merge_blk,
+            targets,
+            merge_block: switch_merge_blk,
+        };
+
+        // Switch merge block (strictly inside the loop construct) merges next_state
+        // and all carried registers from all state blocks + default switch fallthrough.
+        merge_state_incomings.push((switch_blk, c_exit_state));
+        let next_state_phi = b.m.emit(
+            switch_merge_blk,
+            Ty::U32,
+            SsaOp::Phi {
+                incoming: merge_state_incomings,
+            },
+        );
+        let mut merge_reg_phis = Vec::with_capacity(header_phis.len());
+        for (idx, &(r, hphi)) in header_phis.iter().enumerate() {
+            let mut inc = std::mem::take(&mut merge_reg_incomings[idx]);
+            inc.push((switch_blk, hphi));
+            let mphi = b.m.emit(
+                switch_merge_blk,
+                Builder::reg_ty(r),
+                SsaOp::Phi { incoming: inc },
+            );
+            merge_reg_phis.push((hphi, mphi));
+        }
+        b.m.blocks[switch_merge_blk].term = Terminator::Branch(latch_blk);
+
+        // If a guard_tail exists, bound loop iterations and route to guard_tail[0] on budget exhaustion.
+        let latched_next_state = if let (Some(tail_state), Some(iter_id)) =
+            (guard_tail_entry, iter_phi)
+        {
+            let c_one = b.m.emit(0, Ty::U32, SsaOp::ConstU32(1));
+            let c_limit = b.m.emit(0, Ty::U32, SsaOp::ConstU32(guard_limit));
+            let c_tail = b.m.emit(0, Ty::U32, SsaOp::ConstU32(tail_state as u32));
+            let next_iter = b.m.emit(latch_blk, Ty::U32, SsaOp::AddU32(iter_id, c_one));
+            if let Some(inst) = b.m.blocks[header_blk]
+                .insts
+                .iter_mut()
+                .find(|i| i.id == iter_id)
+                && let SsaOp::Phi { incoming } = &mut inst.op
+            {
+                incoming[1].1 = next_iter;
+            }
+            let hit_guard = b.m.emit(
+                latch_blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: CmpOp::Ge,
+                    ty: CmpType::U32,
+                    a: next_iter,
+                    b: c_limit,
+                },
+            );
+            b.m.emit(
+                latch_blk,
+                Ty::U32,
+                SsaOp::SelectU32 {
+                    cond: hit_guard,
+                    t: c_tail,
+                    f: next_state_phi,
+                },
+            )
+        } else {
+            next_state_phi
+        };
+
+        // Patch header's state_phi and register phis' latch incoming values.
+        if let SsaOp::Phi { incoming } = &mut b.m.blocks[header_blk].insts[0].op {
+            incoming[1].1 = latched_next_state;
+        }
+        for (hphi, mphi) in merge_reg_phis {
+            if let Some(inst) = b.m.blocks[header_blk]
+                .insts
+                .iter_mut()
+                .find(|i| i.id == hphi)
+                && let SsaOp::Phi { incoming } = &mut inst.op
+            {
+                incoming[1].1 = mphi;
+            }
+        }
+
+        let keep_going = b.m.emit(
+            latch_blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Ne,
+                ty: CmpType::U32,
+                a: latched_next_state,
+                b: c_exit_state,
+            },
+        );
+        b.m.blocks[latch_blk].term = Terminator::BackEdge {
+            cond: Some(keep_going),
+            header: header_blk,
+            exit: exit_blk,
+        };
+        b.m.blocks[exit_blk].term = Terminator::Return;
+
+        if newly_discovered.is_empty() {
+            b.m.spill_dwords = b.spill_frame.total_dwords();
+            b.m.spill_backing = b.spill_frame.choose_backing();
+            b.m.ray_query_loops = crate::rayquery::find_ray_loops(program)
+                .iter()
+                .filter(|l| l.liftable)
+                .count();
+            return Ok(b.m);
+        }
+        extra_regs.extend(newly_discovered);
+    }
+
+    Err(LowerError::Unsupported {
+        pc: 0,
+        desc: "state-machine registers did not settle",
+    })
+}
+
+#[cfg(test)]
+mod halves_only_tests {
+    use super::*;
+
+    #[test]
+    fn halves_only_traces_phi_and_half_to_f32() {
+        let mut m = SsaModule::new([1, 1, 1]);
+        let s0 = m.emit(0, Ty::U32, SsaOp::PushConstSgpr(0));
+        let s1 = m.emit(0, Ty::U32, SsaOp::PushConstSgpr(1));
+        let c_mask = m.emit(0, Ty::U32, SsaOp::ConstU32(0xFFFF));
+        let c_one = m.emit(0, Ty::U32, SsaOp::ConstU32(1));
+
+        // Slot 0 flows through Phi -> ExtractLane -> HalfToF32 & AndU32(0xFFFF): half-only!
+        let phi0 = m.emit(0, Ty::U32, SsaOp::Phi { incoming: vec![(0, s0)] });
+        let ext0 = m.emit(0, Ty::U32, SsaOp::ExtractLane(phi0, 0));
+        let _ = m.emit(0, Ty::F32, SsaOp::HalfToF32(ext0));
+        let _ = m.emit(0, Ty::U32, SsaOp::AndU32(ext0, c_mask));
+
+        // Slot 1 flows through Phi -> AddU32 (full 32-bit use): NOT half-only!
+        let phi1 = m.emit(0, Ty::U32, SsaOp::Phi { incoming: vec![(0, s1)] });
+        let _ = m.emit(0, Ty::U32, SsaOp::AddU32(phi1, c_one));
+
+        assert_eq!(analyze_halves_only(&m), vec![0]);
+    }
+}

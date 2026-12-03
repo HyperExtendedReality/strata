@@ -1,0 +1,13 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 3333333..4444444 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -9120,6 +9120,10 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_queue_Signal(
+    if (FAILED(hr = vkd3d_queue_signal(queue, fence, value)))
+       return hr;
++   /* Wake waiting host fence threads immediately when STRATA_SIGNAL_EARLY is active. */
++   if (getenv("STRATA_SIGNAL_EARLY")) {
++      vkd3d_fence_notify_early(fence, value);
++   }
+    return S_OK;
+ }

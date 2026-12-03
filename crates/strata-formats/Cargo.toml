@@ -1,0 +1,19 @@
+[package]
+name = "strata-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Title-specific SGD5 archive scanner. Off by default: Strata finds shader
+# containers (XBCH / FSSM) in any file without it.
+sgd5 = []
+
+[dependencies]
+thiserror.workspace = true
+# MIT OR Apache-2.0, vendored (see third_party/bcpack-rs).
+bcpack-rs = { path = "../../third_party/bcpack-rs" }
+opus-pure = "=0.2.4"
+
+[lints]
+workspace = true

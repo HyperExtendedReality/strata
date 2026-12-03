@@ -1,0 +1,620 @@
+//! Deferred Vulkan Synchronization2 (`vkCmdPipelineBarrier2`) barrier coalescer.
+//!
+//! Batches consecutive UAV/memory, buffer, and image layout barriers into minimal
+//! `vkCmdPipelineBarrier2` calls and deduplicates equivalent memory barriers.
+
+use ash::vk;
+
+/// Telemetry counters for barrier coalescing efficiency.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierStats {
+    pub requests: u64,
+    pub coalesced_uav: u64,
+    pub dropped_noop: u64,
+    pub flushes: u64,
+    /// Provably redundant UAV barriers (resource had no write since prior UAV barrier, Item 13).
+    pub redundant_uav: u64,
+    pub aliasing_barriers: u64,
+    /// Aliasing barriers elided because neither resource is a placed/aliased allocation.
+    pub elided_committed_aliasing: u64,
+}
+
+/// Inline 8-element resource ID set that spills to `HashSet<u64>` only for large batches (Item 13).
+#[derive(Debug, Default)]
+pub struct SmallResourceSet {
+    inline: [u64; 8],
+    inline_len: usize,
+    overflow: Option<std::collections::HashSet<u64>>,
+}
+
+impl SmallResourceSet {
+    pub fn insert(&mut self, id: u64) -> bool {
+        if let Some(set) = &mut self.overflow {
+            return set.insert(id);
+        }
+        if self.inline[..self.inline_len].contains(&id) {
+            return false;
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = id;
+            self.inline_len += 1;
+            return true;
+        }
+        let mut set: std::collections::HashSet<u64> =
+            self.inline.iter().copied().collect();
+        let inserted = set.insert(id);
+        self.overflow = Some(set);
+        inserted
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        if let Some(set) = &self.overflow {
+            set.contains(&id)
+        } else {
+            self.inline[..self.inline_len].contains(&id)
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.inline_len = 0;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+        }
+    }
+}
+
+/// Deferred Synchronization2 barrier recorder for a single command buffer.
+#[derive(Debug, Default)]
+pub struct BarrierCoalescer {
+    memory_barriers: Vec<vk::MemoryBarrier2<'static>>,
+    buffer_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
+    image_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    stats: BarrierStats,
+}
+
+impl BarrierCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stats(&self) -> BarrierStats {
+        self.stats
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.memory_barriers.is_empty()
+            && self.buffer_barriers.is_empty()
+            && self.image_barriers.is_empty()
+    }
+
+    /// Deduplicate equivalent scopes without broadening stage/access dependencies.
+    pub fn push_memory(
+        &mut self,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) {
+        self.stats.requests += 1;
+        if self.memory_barriers.iter().any(|existing| {
+            existing.src_stage_mask == src_stage
+                && existing.src_access_mask == src_access
+                && existing.dst_stage_mask == dst_stage
+                && existing.dst_access_mask == dst_access
+        }) {
+            self.stats.coalesced_uav += 1;
+        } else {
+            self.memory_barriers.push(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access),
+            );
+        }
+    }
+
+    /// Convenience helper for a compute/shader UAV barrier.
+    pub fn push_uav(&mut self) {
+        self.push_memory(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
+    }
+
+    /// Record a D3D12 aliasing barrier, eliding it on the fast path when
+    /// neither resource is placed/aliased (committed textures own dedicated
+    /// backing memory and cannot alias another resource).
+    /// Returns `true` if a Vulkan memory barrier was queued, `false` if elided.
+    pub fn push_aliasing(&mut self, before_placed: bool, after_placed: bool) -> bool {
+        if !before_placed && !after_placed {
+            self.stats.requests += 1;
+            self.stats.dropped_noop += 1;
+            self.stats.elided_committed_aliasing += 1;
+            return false;
+        }
+        self.stats.aliasing_barriers += 1;
+        self.push_memory(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
+        true
+    }
+
+    /// Deduplicate equivalent buffer barriers without merging different scopes.
+    pub fn push_buffer(&mut self, barrier: vk::BufferMemoryBarrier2<'static>) {
+        self.stats.requests += 1;
+        if self.buffer_barriers.iter().any(|b| {
+            b.buffer == barrier.buffer
+                && b.offset == barrier.offset
+                && b.size == barrier.size
+                && b.src_queue_family_index == barrier.src_queue_family_index
+                && b.dst_queue_family_index == barrier.dst_queue_family_index
+                && b.src_stage_mask == barrier.src_stage_mask
+                && b.src_access_mask == barrier.src_access_mask
+                && b.dst_stage_mask == barrier.dst_stage_mask
+                && b.dst_access_mask == barrier.dst_access_mask
+                && b.p_next.is_null()
+                && barrier.p_next.is_null()
+        }) {
+            self.stats.coalesced_uav += 1;
+            return;
+        }
+        self.buffer_barriers.push(barrier);
+    }
+
+    /// Record an image layout transition barrier, dropping redundant read-only no-ops
+    /// and folding chained transitions on the same image/subresource.
+    pub fn push_image(&mut self, barrier: vk::ImageMemoryBarrier2<'static>) {
+        self.stats.requests += 1;
+        let has_write = barrier.src_access_mask.intersects(
+            vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_WRITE
+                | vk::AccessFlags2::HOST_WRITE
+                | vk::AccessFlags2::MEMORY_WRITE,
+        );
+        if barrier.old_layout == barrier.new_layout
+            && !has_write
+            && barrier.src_queue_family_index == barrier.dst_queue_family_index
+        {
+            self.stats.dropped_noop += 1;
+            return;
+        }
+        if let Some(prev) = self.image_barriers.iter_mut().find(|b| {
+            b.image == barrier.image
+                && same_subresource_range(b.subresource_range, barrier.subresource_range)
+                && b.new_layout == barrier.old_layout
+                && b.src_queue_family_index == barrier.src_queue_family_index
+                && b.dst_queue_family_index == barrier.dst_queue_family_index
+        }) {
+            prev.new_layout = barrier.new_layout;
+            prev.src_stage_mask |= barrier.src_stage_mask;
+            prev.src_access_mask |= barrier.src_access_mask;
+            prev.dst_stage_mask |= barrier.dst_stage_mask;
+            prev.dst_access_mask |= barrier.dst_access_mask;
+            self.stats.coalesced_uav += 1;
+            return;
+        }
+        self.image_barriers.push(barrier);
+    }
+
+    /// Flush all queued barriers into `cmd` via a single `vkCmdPipelineBarrier2`.
+    pub unsafe fn flush(&mut self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        if self.is_empty() {
+            return;
+        }
+        let dep = vk::DependencyInfo::default()
+            .memory_barriers(&self.memory_barriers)
+            .buffer_memory_barriers(&self.buffer_barriers)
+            .image_memory_barriers(&self.image_barriers);
+        device.cmd_pipeline_barrier2(cmd, &dep);
+        self.memory_barriers.clear();
+        self.buffer_barriers.clear();
+        self.image_barriers.clear();
+        self.stats.flushes += 1;
+    }
+
+    /// Clear pending barriers without issuing Vulkan commands (for unit tests or reset).
+    pub fn take_counts(&mut self) -> (usize, usize, usize) {
+        let counts = (
+            self.memory_barriers.len(),
+            self.buffer_barriers.len(),
+            self.image_barriers.len(),
+        );
+        self.memory_barriers.clear();
+        self.buffer_barriers.clear();
+        self.image_barriers.clear();
+        if counts != (0, 0, 0) {
+            self.stats.flushes += 1;
+        }
+        counts
+    }
+
+    /// Convenience helper for committed-vs-placed texture aliasing barriers (Item 1.10).
+    /// Returns `true` if an aliasing barrier was queued, `false` if elided because both
+    /// textures are committed (non-aliased).
+    pub fn push_aliasing_for_textures(
+        &mut self,
+        before_committed: bool,
+        after_committed: bool,
+    ) -> bool {
+        self.push_aliasing(!before_committed, !after_committed)
+    }
+}
+
+/// Configuration for consecutive resource barrier coalescing (Item 1.1).
+///
+/// Reads `STRATA_JOIN_BARRIERS` (default on), `STRATA_JOIN_BARRIERS_MORE` /
+/// `STRATA_JOIN_BARRIERS_MORE`, `STRATA_JOIN_CLAMP_BARRIERS`,
+/// and `STRATA_TARGET_BARRIERS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierJoinConfig {
+    pub join_barriers: bool,
+    pub join_more: bool,
+    pub join_clamp: bool,
+    pub target_barriers: bool,
+}
+
+impl Default for BarrierJoinConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl BarrierJoinConfig {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
+        let flag = |primary: &str, fallback: Option<&str>, default: bool| -> bool {
+            let val = get(primary).or_else(|| fallback.and_then(|fb| get(fb)));
+            match val {
+                None => default,
+                Some(v) => {
+                    let t = v.trim();
+                    t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
+                }
+            }
+        };
+        Self {
+            join_barriers: flag("STRATA_JOIN_BARRIERS", Some("STRATA_JOIN_BARRIERS"), true),
+            join_more: flag("STRATA_JOIN_BARRIERS_MORE", Some("STRATA_JOIN_BARRIERS_MORE"), false),
+            join_clamp: flag("STRATA_JOIN_CLAMP_BARRIERS", Some("STRATA_JOIN_CLAMP_BARRIERS"), false),
+            target_barriers: flag("STRATA_TARGET_BARRIERS", Some("STRATA_TARGET_BARRIERS"), false),
+        }
+    }
+}
+
+/// Returns whether `STRATA_JOIN_BARRIERS` is enabled (default `true`, Item 1.1).
+pub fn join_barriers_enabled() -> bool {
+    BarrierJoinConfig::from_env().join_barriers
+}
+
+/// A resource transition entry for consecutive barrier batching without reordering
+/// or merging same-resource transitions (Item 1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceTransition {
+    pub resource_id: u64,
+    pub subresource: u32,
+    pub before_state: u32,
+    pub after_state: u32,
+    pub is_committed: bool,
+}
+
+/// Batches consecutive resource barriers without reordering or merging same-resource
+/// transitions (Item 1.1). When a second transition touches a resource already present
+/// in the current batch, the batch is flushed first to preserve exact ordering.
+#[derive(Debug, Default)]
+pub struct ConsecutiveBarrierBatcher {
+    config: BarrierJoinConfig,
+    pending: Vec<ResourceTransition>,
+    seen_resources: SmallResourceSet,
+    pub batches_flushed: u64,
+    pub barriers_batched: u64,
+    pub aliasing_elided: u64,
+}
+
+impl ConsecutiveBarrierBatcher {
+    pub fn new(config: BarrierJoinConfig) -> Self {
+        Self {
+            config,
+            pending: Vec::new(),
+            seen_resources: SmallResourceSet::default(),
+            batches_flushed: 0,
+            barriers_batched: 0,
+            aliasing_elided: 0,
+        }
+    }
+
+    pub fn config(&self) -> BarrierJoinConfig {
+        self.config
+    }
+
+    /// Push a resource transition. If `join_barriers` is disabled, flushes immediately
+    /// as a single-item batch. If the same resource is already in the current batch,
+    /// flushes the current batch first so same-resource transitions are never reordered
+    /// or merged.
+    pub fn push_transition(
+        &mut self,
+        tr: ResourceTransition,
+    ) -> Option<Vec<ResourceTransition>> {
+        if tr.before_state == tr.after_state {
+            return None;
+        }
+        if !self.config.join_barriers {
+            self.batches_flushed += 1;
+            self.barriers_batched += 1;
+            return Some(vec![tr]);
+        }
+        let flushed = if self.seen_resources.contains(tr.resource_id) {
+            self.flush()
+        } else {
+            None
+        };
+        self.seen_resources.insert(tr.resource_id);
+        self.pending.push(tr);
+        self.barriers_batched += 1;
+        flushed
+    }
+
+    /// Record an aliasing barrier between two resources; skips it when both are committed
+    /// textures (Item 1.10).
+    pub fn should_emit_aliasing(&mut self, before_committed: bool, after_committed: bool) -> bool {
+        if before_committed && after_committed {
+            self.aliasing_elided += 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Flush all pending transitions in submission order.
+    pub fn flush(&mut self) -> Option<Vec<ResourceTransition>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.seen_resources.clear();
+        self.batches_flushed += 1;
+        Some(std::mem::take(&mut self.pending))
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+// ============================================================================
+// Item 1.7: Smart Resource Barrier Elision (STRATA_SMART_BARRIERS / VESPER_SMART_BARRIERS)
+// ============================================================================
+
+/// Returns `true` when smart resource barrier elision is enabled
+/// (`STRATA_SMART_BARRIERS` or `VESPER_SMART_BARRIERS`, default `true`).
+pub fn smart_barriers_enabled() -> bool {
+    smart_barriers_enabled_from(|k| std::env::var(k).ok())
+}
+
+pub fn smart_barriers_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
+    match get("STRATA_SMART_BARRIERS").or_else(|| get("VESPER_SMART_BARRIERS")) {
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        None => true,
+    }
+}
+
+/// Tracked state of a resource subresource for smart barrier elision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedSubresourceState {
+    pub state: u32,
+    pub dirty_write: bool,
+}
+
+/// Tracks per-`(resource_id, subresource)` state during command-buffer recording
+/// to elide redundant pipeline barriers and unnecessary layout/access transitions.
+#[derive(Debug, Default)]
+pub struct SmartBarrierTracker {
+    pub enabled: bool,
+    states: std::collections::HashMap<(u64, u32), TrackedSubresourceState>,
+    pub elided_count: u64,
+    pub emitted_count: u64,
+}
+
+impl SmartBarrierTracker {
+    pub fn from_env() -> Self {
+        Self::new(smart_barriers_enabled())
+    }
+
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            states: std::collections::HashMap::new(),
+            elided_count: 0,
+            emitted_count: 0,
+        }
+    }
+
+    /// Evaluates whether transitioning `(resource_id, subresource)` to `target_state`
+    /// (with `is_write` indicating a write/UAV/RT access) requires emitting a barrier.
+    /// Returns `true` if a barrier must be emitted, `false` if elided.
+    pub fn should_emit_transition(
+        &mut self,
+        resource_id: u64,
+        subresource: u32,
+        target_state: u32,
+        is_write: bool,
+    ) -> bool {
+        let key = (resource_id, subresource);
+        if !self.enabled {
+            self.states.insert(
+                key,
+                TrackedSubresourceState {
+                    state: target_state,
+                    dirty_write: is_write,
+                },
+            );
+            self.emitted_count += 1;
+            return true;
+        }
+
+        if let Some(prev) = self.states.get(&key).copied() {
+            // Same state and neither previous nor next is a write -> safe to elide.
+            if prev.state == target_state && !prev.dirty_write && !is_write {
+                self.elided_count += 1;
+                return false;
+            }
+        }
+
+        self.states.insert(
+            key,
+            TrackedSubresourceState {
+                state: target_state,
+                dirty_write: is_write,
+            },
+        );
+        self.emitted_count += 1;
+        true
+    }
+
+    /// Resets tracked state at command-buffer boundary.
+    pub fn reset(&mut self) {
+        self.states.clear();
+    }
+}
+
+fn same_subresource_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
+    a.aspect_mask == b.aspect_mask
+        && a.base_mip_level == b.base_mip_level
+        && a.level_count == b.level_count
+        && a.base_array_layer == b.base_array_layer
+        && a.layer_count == b.layer_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_distinct_memory_scopes() {
+        let mut c = BarrierCoalescer::new();
+        c.push_uav();
+        c.push_memory(
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::VERTEX_SHADER,
+            vk::AccessFlags2::SHADER_READ,
+        );
+        c.push_uav();
+        assert_eq!(c.take_counts(), (2, 0, 0));
+        assert_eq!(c.stats().coalesced_uav, 1);
+    }
+
+    #[test]
+    fn coalesces_uav_and_drops_noop_image_barriers() {
+        let mut c = BarrierCoalescer::new();
+        c.push_uav();
+        c.push_uav();
+        c.push_uav();
+
+        // No-op read-only transition should be dropped
+        c.push_image(
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_access_mask(vk::AccessFlags2::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ),
+        );
+
+        // Chained layout transition A -> B -> C should fold to A -> C
+        c.push_image(
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+        );
+        c.push_image(
+            vk::ImageMemoryBarrier2::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ),
+        );
+
+        let (m, b, i) = c.take_counts();
+        assert_eq!((m, b, i), (1, 0, 1));
+        let st = c.stats();
+        assert_eq!(st.requests, 6);
+        assert_eq!(st.coalesced_uav, 3);
+        assert_eq!(st.dropped_noop, 1);
+        assert_eq!(st.flushes, 1);
+    }
+
+    #[test]
+    fn committed_texture_aliasing_barrier_fast_path_elides_non_placed() {
+        let mut c = BarrierCoalescer::new();
+        // Committed -> committed: cannot alias, elided on fast path.
+        assert!(!c.push_aliasing(false, false));
+        assert_eq!(c.take_counts(), (0, 0, 0));
+        assert_eq!(c.stats().elided_committed_aliasing, 1);
+        assert_eq!(c.stats().aliasing_barriers, 0);
+
+        // Placed -> committed or placed -> placed: must emit aliasing barrier.
+        assert!(c.push_aliasing(true, false));
+        assert_eq!(c.take_counts(), (1, 0, 0));
+        assert_eq!(c.stats().aliasing_barriers, 1);
+
+        // Texture helper: committed -> committed is elided.
+        assert!(!c.push_aliasing_for_textures(true, true));
+        assert_eq!(c.stats().elided_committed_aliasing, 2);
+    }
+
+    #[test]
+    fn consecutive_barrier_batcher_respects_order_and_same_resource_split() {
+        let cfg = BarrierJoinConfig::from_lookup(|k| match k {
+            "STRATA_JOIN_BARRIERS" => Some("1".into()),
+            "STRATA_JOIN_BARRIERS_MORE" => Some("1".into()),
+            _ => None,
+        });
+        assert!(cfg.join_barriers);
+        assert!(cfg.join_more);
+        assert!(!cfg.join_clamp);
+
+        let mut b = ConsecutiveBarrierBatcher::new(cfg);
+        let t1 = ResourceTransition {
+            resource_id: 1,
+            subresource: 0,
+            before_state: 1,
+            after_state: 2,
+            is_committed: true,
+        };
+        let t2 = ResourceTransition {
+            resource_id: 2,
+            subresource: 0,
+            before_state: 1,
+            after_state: 4,
+            is_committed: true,
+        };
+        let t3 = ResourceTransition {
+            resource_id: 1,
+            subresource: 0,
+            before_state: 2,
+            after_state: 8,
+            is_committed: true,
+        };
+        assert!(b.push_transition(t1).is_none());
+        assert!(b.push_transition(t2).is_none());
+        // Same resource_id=1 flushes [t1, t2] before queueing t3
+        let flushed = b.push_transition(t3).expect("must flush prior batch");
+        assert_eq!(flushed, vec![t1, t2]);
+        let tail = b.flush().expect("must flush tail");
+        assert_eq!(tail, vec![t3]);
+        assert!(!b.should_emit_aliasing(true, true));
+        assert!(b.should_emit_aliasing(true, false));
+        assert_eq!(b.aliasing_elided, 1);
+    }
+}

@@ -1,0 +1,402 @@
+//! `PresentX` Frame-Pacing Clock, Atomic Disk `VkPipelineCache`, & No-API
+//! `VK_KHR_dynamic_rendering` Presenter.
+//!
+//! Ensures every console frame-event type due at a deadline fires together
+//! (preventing the black-screen hang seen in XCL when only one event type
+//! fired per deadline), and persists Vulkan pipeline caches via atomic
+//! temp-file rename (avoiding strata-fork's mapped-file device loss).
+
+use std::path::Path;
+
+/// Save raw `VkPipelineCache` bytes atomically (write `.tmp` then rename) so a
+/// live mapped cache file is never overwritten in place.
+pub fn save_pipeline_cache_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, data)
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+pub fn load_pipeline_cache(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameEventKind {
+    Origin = 0,
+    Present = 1,
+    CustomType2 = 2,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduledFrameEvent {
+    pub kind: FrameEventKind,
+    pub due_tick: u64,
+    pub fired: bool,
+}
+
+#[derive(Debug)]
+pub struct FramePacingClock {
+    pub current_tick: u64,
+    pub target_fps: u32,
+    pub presented_frames: u64,
+    events: Vec<ScheduledFrameEvent>,
+}
+
+impl FramePacingClock {
+    pub fn new(target_fps: u32) -> Self {
+        Self {
+            current_tick: 0,
+            target_fps: target_fps.max(1),
+            presented_frames: 0,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn schedule(&mut self, kind: FrameEventKind, due_tick: u64) {
+        self.events.push(ScheduledFrameEvent {
+            kind,
+            due_tick,
+            fired: false,
+        });
+    }
+
+    /// Advance the clock to `tick` and fire **all** event kinds due at or before `tick`.
+    pub fn advance_and_fire(&mut self, tick: u64) -> Vec<FrameEventKind> {
+        self.current_tick = self.current_tick.max(tick);
+        let mut fired = Vec::new();
+        for ev in &mut self.events {
+            if !ev.fired && ev.due_tick <= self.current_tick {
+                ev.fired = true;
+                fired.push(ev.kind);
+            }
+        }
+        self.events.retain(|e| !e.fired);
+        fired
+    }
+
+    pub fn record_present_x(&mut self) -> u64 {
+        self.presented_frames += 1;
+        self.presented_frames
+    }
+}
+
+/// Color space negotiated for Flip-Model / HDR10 swapchain presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresentColorSpace {
+    SdrSrgb,
+    Hdr10St2084,
+    ScRgbLinear,
+}
+
+impl PresentColorSpace {
+    /// Returns true if HDR10 / scRGB presentation is requested via `STRATA_HDR=1`.
+    pub fn hdr_requested_from_env() -> bool {
+        matches!(
+            std::env::var("STRATA_HDR")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "on" | "yes")
+        )
+    }
+}
+
+/// Native PC Flip-Model presentation mode (maps DXGI Flip-Discard/Sequential
+/// semantics onto Vulkan `VkPresentModeKHR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlipModelPresentMode {
+    FlipDiscardTearing,
+    FlipDiscardMailbox,
+    FlipSequentialVSync,
+}
+
+impl FlipModelPresentMode {
+    pub const fn allows_tearing(self) -> bool {
+        matches!(self, Self::FlipDiscardTearing)
+    }
+
+    pub const fn to_vk(self) -> ash::vk::PresentModeKHR {
+        match self {
+            Self::FlipDiscardTearing => ash::vk::PresentModeKHR::IMMEDIATE,
+            Self::FlipDiscardMailbox => ash::vk::PresentModeKHR::MAILBOX,
+            Self::FlipSequentialVSync => ash::vk::PresentModeKHR::FIFO,
+        }
+    }
+
+    pub fn select(supported: &[ash::vk::PresentModeKHR], vsync: bool) -> Self {
+        if vsync {
+            Self::FlipSequentialVSync
+        } else if supported.contains(&ash::vk::PresentModeKHR::IMMEDIATE) {
+            Self::FlipDiscardTearing
+        } else if supported.contains(&ash::vk::PresentModeKHR::MAILBOX) {
+            Self::FlipDiscardMailbox
+        } else {
+            Self::FlipSequentialVSync
+        }
+    }
+}
+
+/// Enumerated host display mode for Flip-Model / HDR10 negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub bits_per_pixel: u32,
+    pub color_space: PresentColorSpace,
+}
+
+/// Enumerate the active host display mode(s). On Windows this queries
+/// `EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, ...)`; on other
+/// platforms it returns a sensible desktop fallback.
+pub fn enumerate_host_display_modes() -> Vec<HostDisplayMode> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct DevModeW {
+            dm_device_name: [u16; 32],
+            dm_spec_version: u16,
+            dm_driver_version: u16,
+            dm_size: u16,
+            dm_driver_extra: u16,
+            dm_fields: u32,
+            _union: [u8; 16],
+            dm_color: i16,
+            dm_duplex: i16,
+            dm_y_resolution: i16,
+            dm_tt_option: i16,
+            dm_collate: i16,
+            dm_form_name: [u16; 32],
+            dm_log_pixels: u16,
+            dm_bits_per_pel: u32,
+            dm_pels_width: u32,
+            dm_pels_height: u32,
+            dm_display_flags: u32,
+            dm_display_frequency: u32,
+            dm_icm_method: u32,
+            dm_icm_intent: u32,
+            dm_media_type: u32,
+            dm_dither_type: u32,
+            dm_reserved1: u32,
+            dm_reserved2: u32,
+            dm_panning_width: u32,
+            dm_panning_height: u32,
+        }
+        const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
+        unsafe extern "system" {
+            fn EnumDisplaySettingsW(
+                device_name: *const u16,
+                mode_num: u32,
+                dev_mode: *mut DevModeW,
+            ) -> i32;
+        }
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        if ok != 0 && dm.dm_pels_width > 0 && dm.dm_pels_height > 0 {
+            let color_space = if PresentColorSpace::hdr_requested_from_env() {
+                PresentColorSpace::Hdr10St2084
+            } else {
+                PresentColorSpace::SdrSrgb
+            };
+            return vec![HostDisplayMode {
+                width: dm.dm_pels_width,
+                height: dm.dm_pels_height,
+                refresh_hz: dm.dm_display_frequency.max(60),
+                bits_per_pixel: dm.dm_bits_per_pel.max(32),
+                color_space,
+            }];
+        }
+    }
+    vec![HostDisplayMode {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        bits_per_pixel: 32,
+        color_space: PresentColorSpace::SdrSrgb,
+    }]
+}
+
+/// Captured screenshot payload produced by [`IdleScreenshotCapture`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub frame_index: u64,
+    pub color_space: PresentColorSpace,
+    pub rgba: Vec<u8>,
+}
+
+/// Zero-cost idle screenshot capture gate.
+///
+/// When idle (`armed == false`), the presenter hot path executes a single
+/// `AtomicBool::load(Ordering::Relaxed)` and performs zero allocations or
+/// GPU readbacks. Calling [`request_capture`] arms the gate for the next
+/// presented frame.
+#[derive(Debug, Default)]
+pub struct IdleScreenshotCapture {
+    armed: std::sync::atomic::AtomicBool,
+    last_frame: std::sync::Mutex<Option<CapturedFrame>>,
+}
+
+impl IdleScreenshotCapture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arm a one-shot screenshot capture for the next present.
+    pub fn request_capture(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Zero-cost check on the present hot path.
+    #[inline]
+    pub fn is_armed(&self) -> bool {
+        self.armed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Invoked by the presenter only when [`is_armed`] is true. Atomically
+    /// disarms the gate and invokes `capture_fn` to produce the frame bytes.
+    pub fn capture_if_armed<F>(
+        &self,
+        width: u32,
+        height: u32,
+        frame_index: u64,
+        color_space: PresentColorSpace,
+        capture_fn: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Vec<u8>,
+    {
+        if !self
+            .armed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        let rgba = capture_fn();
+        let mut guard = self.last_frame.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CapturedFrame {
+            width,
+            height,
+            frame_index,
+            color_space,
+            rgba,
+        });
+        true
+    }
+
+    /// Retrieve and clear the most recently captured screenshot, if any.
+    pub fn take_completed(&self) -> Option<CapturedFrame> {
+        let mut guard = self.last_frame.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fires_all_event_types_sharing_the_same_deadline() {
+        let mut clock = FramePacingClock::new(30);
+        clock.schedule(FrameEventKind::Origin, 100);
+        clock.schedule(FrameEventKind::CustomType2, 100);
+        clock.schedule(FrameEventKind::Present, 120);
+
+        let fired = clock.advance_and_fire(100);
+        assert_eq!(
+            fired,
+            vec![FrameEventKind::Origin, FrameEventKind::CustomType2]
+        );
+
+        let fired2 = clock.advance_and_fire(120);
+        assert_eq!(fired2, vec![FrameEventKind::Present]);
+        assert_eq!(clock.record_present_x(), 1);
+    }
+
+    #[test]
+    fn base_plane_fallback_drops_presenter_lock_before_recursing() {
+        let presenter = BasePlaneFallbackPresenter::new(0x1000);
+        // Presenting an unmapped overlay plane falls back to base plane 0x1000
+        // without deadlocking on the internal Mutex.
+        let presented_va = presenter.present_plane(0x2000, false);
+        assert_eq!(presented_va, Some(0x1000));
+        assert_eq!(presenter.fallback_count(), 1);
+        assert_eq!(presenter.present_count(), 1);
+    }
+}
+
+/// Presenter wrapper that explicitly drops its lock guard (never a reference)
+/// before invoking recursive base-plane fallback presentation (G3).
+#[derive(Debug)]
+pub struct BasePlaneFallbackPresenter {
+    state: std::sync::Mutex<PresenterPlaneState>,
+}
+
+#[derive(Debug)]
+struct PresenterPlaneState {
+    base_plane_va: u64,
+    present_count: u64,
+    fallback_count: u64,
+}
+
+impl BasePlaneFallbackPresenter {
+    pub fn new(base_plane_va: u64) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PresenterPlaneState {
+                base_plane_va,
+                present_count: 0,
+                fallback_count: 0,
+            }),
+        }
+    }
+
+    /// Presents `plane_va`. If `plane_ready` is false and `plane_va` differs from
+    /// the base plane, drops the mutex guard before recursively presenting the
+    /// base plane to avoid a self-deadlock.
+    pub fn present_plane(&self, plane_va: u64, plane_ready: bool) -> Option<u64> {
+        let fallback_va = {
+            let mut guard = self.state.lock().unwrap();
+            if plane_ready {
+                guard.present_count += 1;
+                return Some(plane_va);
+            }
+            if plane_va != guard.base_plane_va {
+                guard.fallback_count += 1;
+                Some(guard.base_plane_va)
+            } else {
+                None
+            }
+            // `guard` is dropped here before any recursive call.
+        };
+        if let Some(base_va) = fallback_va {
+            return self.present_plane(base_va, true);
+        }
+        None
+    }
+
+    pub fn present_count(&self) -> u64 {
+        self.state.lock().unwrap().present_count
+    }
+
+    pub fn fallback_count(&self) -> u64 {
+        self.state.lock().unwrap().fallback_count
+    }
+}

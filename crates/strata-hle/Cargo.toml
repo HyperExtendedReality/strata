@@ -1,0 +1,22 @@
+[package]
+name = "strata-hle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+ash.workspace = true
+strata-formats = { path = "../strata-formats" }
+strata-gpu = { path = "../strata-gpu" }
+strata-shader = { path = "../strata-shader" }
+strata-runtime-shaders = { path = "../strata-runtime-shaders" }
+
+[[bin]]
+name = "strata_probe"
+path = "src/bin/strata_probe.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true

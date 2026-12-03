@@ -1,0 +1,44 @@
+name: SteamGridDB Cover-Art Proxy Cache
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "Title search query for SteamGridDB"
+        required: true
+        default: "Example Title"
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-grid-metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Query SteamGridDB proxy metadata
+        env:
+          SGDB_API_KEY: ${{ secrets.STEAMGRIDDB_API_KEY }}
+          QUERY: ${{ github.event.inputs.query || 'Example Title' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          key = os.environ.get("SGDB_API_KEY", "").strip()
+          query = os.environ.get("QUERY", "Example Title")
+          out = {"query": query, "configured": bool(key), "grids": []}
+          if key:
+              url = f"https://www.steamgriddb.com/api/v2/search/autocomplete/{urllib.parse.quote(query)}"
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  out["grids"] = json.loads(resp.read().decode("utf-8")).get("data", [])
+          with open("steamgriddb-cache.json", "w", encoding="utf-8") as f:
+              json.dump(out, f, indent=2)
+          print(f"[OK] Wrote steamgriddb-cache.json (configured={out['configured']}, entries={len(out['grids'])})")
+          PY
+      - name: Upload grid metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamgriddb-cache
+          path: steamgriddb-cache.json

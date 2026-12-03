@@ -1,0 +1,233 @@
+//! Precompiled Slang runtime shaders (SPIR-V 1.6 with PhysicalStorageBuffer).
+
+/// Compiler version string recorded at build time from `slangc`.
+pub const SLANGC_VERSION: &str = env!("STRATA_SLANGC_VERSION");
+/// Compiler flags recorded at build time for reproducible Slang -> SPIR-V builds.
+pub const SLANGC_FLAGS: &str = env!("STRATA_SLANGC_FLAGS");
+
+pub const DIRTY_HASH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dirty_hash.spv"));
+pub const MIRROR_DIFF_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mirror_diff.spv"));
+pub const DETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv"));
+pub const BVH_ORACLE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bvh_oracle.spv"));
+pub const RAY_PROBE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ray_probe.spv"));
+/// BMA Mapping stage (3x3 tile convolution over sampled BVH paths).
+pub const BMA_MAPPING_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bma_mapping.spv"));
+pub const CLAMP_INDIRECT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/clamp_indirect.spv"));
+pub const TEX_CONVERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tex_convert.spv"));
+pub const MIP_GEN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mip_gen.spv"));
+pub const MSAA_RESOLVE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/msaa_resolve.spv"));
+pub const CHUNK_DIRTY_HASH_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/chunk_dirty_hash.spv"));
+pub const SCATTER_UPLOAD_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/scatter_upload.spv"));
+pub const RECT_EXPAND_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect_expand.spv"));
+pub const AMBIENT_CLAMP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ambient_clamp.spv"));
+pub const OVERLAY_HUD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_hud.spv"));
+pub const BCPACK_DECODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bcpack_decode.spv"));
+/// Edge-adaptive spatial upscale (`upscale.slang`).
+pub const UPSCALE_EASU_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/upscale_easu.spv"));
+/// Contrast-limited sharpening (`upscale.slang`).
+pub const UPSCALE_RCAS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/upscale_rcas.spv"));
+/// 9-tap (3x3) FidelityFX CAS with hue-preserving < 0.28 shadow lift (`cas_9tap.slang`).
+pub const CAS_9TAP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cas_9tap.spv"));
+pub const FRAME_INTERPOLATE_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/frame_interpolate.spv"));
+pub const COMPOSE_VS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compose_vs.spv"));
+pub const COMPOSE_FS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compose_fs.spv"));
+pub const HDR_TO_SDR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_to_sdr.spv"));
+pub const PRESENT_BLIT_VS_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/present_blit_vs.spv"));
+pub const PRESENT_BLIT_FS_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/present_blit_fs.spv"));
+pub const DEPTH24_CONVERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/depth24_convert.spv"));
+pub const RGB9E5_PACK_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rgb9e5_pack.spv"));
+pub const MESH_INDIRECT_TASK_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/mesh_indirect_task.spv"));
+pub const UPSCALE_BILINEAR_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/upscale_bilinear.spv"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_spv_header(name: &str, bytes: &[u8]) {
+        assert!(
+            bytes.len() >= 20 && bytes.len().is_multiple_of(4),
+            "{name} invalid length"
+        );
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(magic, 0x0723_0203, "{name} bad SPIR-V magic");
+        if std::env::var_os("STRATA_REQUIRE_SPIRV_VAL").is_some() {
+            let path = std::env::temp_dir()
+                .join(format!("strata-slang-{}-{name}.spv", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            // ComputeRunner enables scalarBlockLayout for Slang's natural BDA layout.
+            let result = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "--scalar-block-layout"])
+                .arg(&path)
+                .output();
+            let _ = std::fs::remove_file(&path);
+            let result = result.expect("spirv-val is required");
+            assert!(
+                result.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn all_slang_shaders_compiled_to_spirv() {
+        assert_valid_spv_header("dirty_hash", DIRTY_HASH_SPV);
+        assert_valid_spv_header("mirror_diff", MIRROR_DIFF_SPV);
+        assert_valid_spv_header("detile", DETILE_SPV);
+        assert_valid_spv_header("bvh_oracle", BVH_ORACLE_SPV);
+        assert_valid_spv_header("ray_probe", RAY_PROBE_SPV);
+        assert_valid_spv_header("bma_mapping", BMA_MAPPING_SPV);
+        assert_valid_spv_header("clamp_indirect", CLAMP_INDIRECT_SPV);
+        assert_valid_spv_header("tex_convert", TEX_CONVERT_SPV);
+        assert_valid_spv_header("mip_gen", MIP_GEN_SPV);
+        assert_valid_spv_header("msaa_resolve", MSAA_RESOLVE_SPV);
+        assert_valid_spv_header("chunk_dirty_hash", CHUNK_DIRTY_HASH_SPV);
+        assert_valid_spv_header("scatter_upload", SCATTER_UPLOAD_SPV);
+        assert_valid_spv_header("rect_expand", RECT_EXPAND_SPV);
+        assert_valid_spv_header("ambient_clamp", AMBIENT_CLAMP_SPV);
+        assert_valid_spv_header("upscale_easu", UPSCALE_EASU_SPV);
+        assert_valid_spv_header("upscale_rcas", UPSCALE_RCAS_SPV);
+        assert_valid_spv_header("cas_9tap", CAS_9TAP_SPV);
+        assert_valid_spv_header("frame_interpolate", FRAME_INTERPOLATE_SPV);
+        assert_valid_spv_header("overlay_hud", OVERLAY_HUD_SPV);
+        assert_valid_spv_header("bcpack_decode", BCPACK_DECODE_SPV);
+        assert_valid_spv_header("compose_vs", COMPOSE_VS_SPV);
+        assert_valid_spv_header("compose_fs", COMPOSE_FS_SPV);
+        assert_valid_spv_header("hdr_to_sdr", HDR_TO_SDR_SPV);
+        assert_valid_spv_header("present_blit_vs", PRESENT_BLIT_VS_SPV);
+        assert_valid_spv_header("present_blit_fs", PRESENT_BLIT_FS_SPV);
+        assert_valid_spv_header("depth24_convert", DEPTH24_CONVERT_SPV);
+        assert_valid_spv_header("rgb9e5_pack", RGB9E5_PACK_SPV);
+        assert_valid_spv_header("mesh_indirect_task", MESH_INDIRECT_TASK_SPV);
+        assert_valid_spv_header("upscale_bilinear", UPSCALE_BILINEAR_SPV);
+    }
+
+    /// Minimal SPIR-V push-constant block reflector: returns `(total_bytes, member_offsets)`
+    /// for the `PushConstant` `OpVariable` in a compiled SPIR-V module.
+    fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
+        use std::collections::HashMap;
+        if spv_bytes.len() < 20 || !spv_bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        let words: Vec<u32> = spv_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        // SPIR-V opcodes
+        const OP_TYPE_INT: u16 = 21;
+        const OP_TYPE_FLOAT: u16 = 22;
+        const OP_TYPE_VECTOR: u16 = 23;
+        const OP_TYPE_ARRAY: u16 = 28;
+        const OP_TYPE_STRUCT: u16 = 30;
+        const OP_TYPE_POINTER: u16 = 32;
+        const OP_CONSTANT: u16 = 43;
+        const OP_VARIABLE: u16 = 59;
+        const OP_MEMBER_DECORATE: u16 = 72;
+        const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
+        const DECORATION_OFFSET: u32 = 35;
+
+        let mut type_sizes: HashMap<u32, u32> = HashMap::new();
+        let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
+        let mut const_u32: HashMap<u32, u32> = HashMap::new();
+        let mut array_types: Vec<(u32, u32, u32)> = Vec::new();
+        let mut push_const_ptr_ty: Option<u32> = None;
+
+        let mut i = 5usize;
+        while i < words.len() {
+            let word = words[i];
+            let wc = (word >> 16) as usize;
+            let op = (word & 0xFFFF) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            let inst = &words[i..i + wc];
+            match op {
+                OP_TYPE_INT | OP_TYPE_FLOAT if wc >= 3 => {
+                    type_sizes.insert(inst[1], inst[2] / 8);
+                }
+                OP_TYPE_VECTOR if wc >= 4 => {
+                    if let Some(&elem) = type_sizes.get(&inst[2]) {
+                        type_sizes.insert(inst[1], elem * inst[3]);
+                    }
+                }
+                OP_CONSTANT if wc >= 4 => {
+                    const_u32.insert(inst[2], inst[3]);
+                }
+                OP_TYPE_ARRAY if wc >= 4 => {
+                    array_types.push((inst[1], inst[2], inst[3]));
+                }
+                OP_TYPE_STRUCT if wc >= 2 => {
+                    struct_members.insert(inst[1], inst[2..].to_vec());
+                }
+                OP_TYPE_POINTER if wc >= 4 => {
+                    ptr_pointee.insert(inst[1], inst[3]);
+                    // PhysicalStorageBuffer pointer (5349) is 64-bit (8 bytes)
+                    if inst[2] == 5349 {
+                        type_sizes.insert(inst[1], 8);
+                    }
+                }
+                OP_VARIABLE if wc >= 4 && inst[3] == STORAGE_CLASS_PUSH_CONSTANT => {
+                    push_const_ptr_ty = Some(inst[1]);
+                }
+                OP_MEMBER_DECORATE if wc >= 5 && inst[3] == DECORATION_OFFSET => {
+                    member_offsets.insert((inst[1], inst[2]), inst[4]);
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+
+        for (arr_ty, elem_ty, len_id) in array_types {
+            if let (Some(&elem), Some(&len)) = (type_sizes.get(&elem_ty), const_u32.get(&len_id)) {
+                type_sizes.insert(arr_ty, elem * len);
+            }
+        }
+
+        let struct_ty = *ptr_pointee.get(&push_const_ptr_ty?)?;
+        let members = struct_members.get(&struct_ty)?;
+        let mut offsets = Vec::with_capacity(members.len());
+        let mut max_end = 0u32;
+        for (idx, &mty) in members.iter().enumerate() {
+            let off = *member_offsets.get(&(struct_ty, idx as u32))?;
+            offsets.push(off);
+            let sz = type_sizes.get(&mty).copied().unwrap_or(4);
+            max_end = max_end.max(off + sz);
+        }
+        Some((max_end, offsets))
+    }
+
+    #[test]
+    fn reflected_push_constant_abi_matches_host_structs() {
+        assert!(!SLANGC_FLAGS.is_empty());
+        // detile.slang: DetilePush { u64 src, u64 dst, u32 w, u32 h, u32 bpp, u32 swizzle } = 32B
+        let (detile_sz, detile_offs) = reflect_push_constant_layout(DETILE_SPV)
+            .expect("detile.spv must expose PushConstant struct");
+        assert_eq!(detile_sz, 32, "DetilePush size mismatch");
+        assert_eq!(detile_offs, vec![0, 8, 16, 20, 24, 28]);
+
+        // msaa_resolve.slang: MsaaResolvePush { u64 src, u64 dst, u32 w, u32 h, u32 samples, u32 mode } = 32B
+        let (msaa_sz, msaa_offs) = reflect_push_constant_layout(MSAA_RESOLVE_SPV)
+            .expect("msaa_resolve.spv must expose PushConstant struct");
+        assert_eq!(msaa_sz, 32, "MsaaResolvePush size mismatch");
+        assert_eq!(msaa_offs, vec![0, 8, 16, 20, 24, 28]);
+
+        // bcpack_decode.slang: BcPackDecodePush { u64 ep, u64 ix, u64 dst, u32 count, u32 bytes, u32 fmt, u32 pad } = 40B
+        let (bc_sz, bc_offs) = reflect_push_constant_layout(BCPACK_DECODE_SPV)
+            .expect("bcpack_decode.spv must expose PushConstant struct");
+        assert_eq!(bc_sz, 40, "BcPackDecodePush size mismatch");
+        assert_eq!(bc_offs, vec![0, 8, 16, 24, 28, 32, 36]);
+    }
+}

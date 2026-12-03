@@ -1,0 +1,309 @@
+//! Bounded background compilation of registered host pipelines with:
+//! - 120 s stuck-pipeline warm-up deadline
+//! - Isolated single-pipeline retry before blacklisting
+//! - RDNA2 serialized mesh PSO builds
+//! - Known-bad AMD compiler-hang shader skip list (`39f0e9aeb156a61c`)
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use strata_gpu::graphics::GraphicsStages;
+use strata_gpu::runner::{ComputeRunner, spirv_hash};
+
+use crate::d3d12x::PipelineEntry;
+
+/// Maximum time a single pipeline warm-up compile may take before being flagged stuck.
+pub const STUCK_PIPELINE_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Known-bad AMD driver compiler-hang shader hashes skipped during warm-up.
+pub const KNOWN_BAD_AMD_HANG_SHADERS: &[u64] = &[0x39f0_e9ae_b156_a61c];
+
+/// Returns `true` if `hash` is on the known-bad AMD compiler-hang skip list.
+pub fn is_known_bad_hang_shader(hash: u64) -> bool {
+    KNOWN_BAD_AMD_HANG_SHADERS.contains(&hash)
+}
+
+/// Tracks stuck-pipeline deadlines, isolated single-pipeline retries before
+/// blacklisting, and RDNA2 serialized mesh PSO builds.
+#[derive(Debug)]
+pub struct WarmupPolicy {
+    pub deadline: Duration,
+    pub serialize_rdna2_mesh_pso: bool,
+    retried: HashSet<u64>,
+    blacklisted: HashSet<u64>,
+}
+
+impl Default for WarmupPolicy {
+    fn default() -> Self {
+        Self {
+            deadline: STUCK_PIPELINE_DEADLINE,
+            serialize_rdna2_mesh_pso: true,
+            retried: HashSet::new(),
+            blacklisted: HashSet::new(),
+        }
+    }
+}
+
+impl WarmupPolicy {
+    /// Returns `true` when `hash` must be skipped (known-bad AMD hang or blacklisted).
+    pub fn should_skip(&self, hash: u64) -> bool {
+        is_known_bad_hang_shader(hash) || self.blacklisted.contains(&hash)
+    }
+
+    /// Returns `true` if a compile has exceeded the 120 s stuck-pipeline deadline.
+    pub fn is_stuck(&self, elapsed: Duration) -> bool {
+        elapsed >= self.deadline
+    }
+
+    /// Records a warm-up failure for `hash`. Returns `true` on the first failure
+    /// so the caller performs an isolated single-pipeline retry; returns `false`
+    /// on the second failure and permanently blacklists `hash`.
+    pub fn record_failure_should_retry(&mut self, hash: u64) -> bool {
+        if self.retried.insert(hash) {
+            true
+        } else {
+            self.blacklisted.insert(hash);
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_blacklisted(&self, hash: u64) -> bool {
+        self.blacklisted.contains(&hash)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Compute(u64),
+    Graphics(u64),
+}
+
+impl Key {
+    fn hash_value(self) -> u64 {
+        match self {
+            Self::Compute(h) | Self::Graphics(h) => h,
+        }
+    }
+}
+
+struct Job {
+    key: Key,
+    pipeline: PipelineEntry,
+    formats: Vec<vk::Format>,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    pending: HashSet<Key>,
+    policy: WarmupPolicy,
+    stop: bool,
+}
+
+static RDNA2_MESH_PSO_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct Precompiler {
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Precompiler {
+    pub(crate) fn spawn(runner: &Arc<ComputeRunner>) -> Option<Self> {
+        let runner = Arc::downgrade(runner);
+        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let worker_queue = Arc::clone(&queue);
+        let worker = std::thread::Builder::new()
+            .name("strata-pso".into())
+            .spawn(move || {
+                crate::cpu_topology::apply_primary_ccd_affinity();
+                let (lock, ready) = &*worker_queue;
+                loop {
+                    let (job, serialize_mesh) = {
+                        let mut queue = ready
+                            .wait_while(lock.lock().unwrap(), |queue| {
+                                !queue.stop && queue.jobs.is_empty()
+                            })
+                            .unwrap();
+                        if queue.stop {
+                            return;
+                        }
+                        let next = queue
+                            .jobs
+                            .iter()
+                            .position(|job| matches!(job.key, Key::Compute(_)))
+                            .unwrap_or(0);
+                        let job = queue.jobs.remove(next).unwrap();
+                        (job, queue.policy.serialize_rdna2_mesh_pso)
+                    };
+                    let Some(runner) = runner.upgrade() else {
+                        return;
+                    };
+                    let hash = job.key.hash_value();
+                    if lock.lock().unwrap().policy.should_skip(hash) {
+                        lock.lock().unwrap().pending.remove(&job.key);
+                        continue;
+                    }
+                    let compile_once = || -> Result<(), String> {
+                        let pipeline = &job.pipeline;
+                        if matches!(job.key, Key::Compute(_)) {
+                            runner
+                                .pipeline_for(&pipeline.spirv, None)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        } else if let Some(mesh) = &pipeline.mesh {
+                            let _mesh_guard = serialize_mesh
+                                .then(|| RDNA2_MESH_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                            let stages = GraphicsStages::Mesh {
+                                task: pipeline.task.as_deref(),
+                                mesh,
+                                ps: &pipeline.spirv,
+                            };
+                            runner
+                                .precompile_graphics(
+                                    stages,
+                                    &job.formats,
+                                    &pipeline.gfx.clone().unwrap_or_default(),
+                                )
+                                .map_err(|e| e.to_string())
+                        } else if let Some(vs) = &pipeline.vertex {
+                            let stages = GraphicsStages::Classic {
+                                vs,
+                                hs: pipeline.hull.as_deref(),
+                                ds: pipeline.domain.as_deref(),
+                                gs: pipeline.geometry.as_deref(),
+                                ps: &pipeline.spirv,
+                            };
+                            runner
+                                .precompile_graphics(
+                                    stages,
+                                    &job.formats,
+                                    &pipeline.gfx.clone().unwrap_or_default(),
+                                )
+                                .map_err(|e| e.to_string())
+                        } else {
+                            Ok(())
+                        }
+                    };
+
+                    let started = Instant::now();
+                    let result = compile_once();
+                    let elapsed = started.elapsed();
+                    let mut q = lock.lock().unwrap();
+                    if q.policy.is_stuck(elapsed) {
+                        crate::crash::log_line(&format!(
+                            "pipeline warm-up exceeded {}s deadline for {hash:#018x}",
+                            q.policy.deadline.as_secs()
+                        ));
+                    }
+                    if let Err(error) = result {
+                        if q.policy.record_failure_should_retry(hash) {
+                            drop(q);
+                            // Isolated single-pipeline retry before blacklisting.
+                            if let Err(retry_err) = compile_once() {
+                                let mut q2 = lock.lock().unwrap();
+                                q2.policy.record_failure_should_retry(hash);
+                                crate::crash::log_line(&format!(
+                                    "background pipeline retry failed (blacklisted {hash:#018x}): {retry_err}"
+                                ));
+                                q2.pending.remove(&job.key);
+                                continue;
+                            }
+                            lock.lock().unwrap().pending.remove(&job.key);
+                            continue;
+                        }
+                        crate::crash::log_line(&format!(
+                            "background pipeline compilation: {error}"
+                        ));
+                    }
+                    q.pending.remove(&job.key);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            queue,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        graphics_key: Option<u64>,
+        pipeline: &PipelineEntry,
+        formats: Vec<vk::Format>,
+    ) {
+        let words = [
+            Some(pipeline.spirv.as_slice()),
+            pipeline.vertex.as_deref(),
+            pipeline.hull.as_deref(),
+            pipeline.domain.as_deref(),
+            pipeline.geometry.as_deref(),
+            pipeline.task.as_deref(),
+            pipeline.mesh.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(<[u32]>::len)
+        .sum::<usize>();
+        if words > 256 * 1024 || pipeline.spirv.is_empty() {
+            return;
+        }
+        let (lock, ready) = &*self.queue;
+        let key =
+            graphics_key.map_or_else(|| Key::Compute(spirv_hash(&pipeline.spirv)), Key::Graphics);
+        let mut queue = lock.lock().unwrap();
+        if queue.policy.should_skip(key.hash_value()) {
+            return;
+        }
+        if queue.pending.len() < 16 && queue.pending.insert(key) {
+            queue.jobs.push_back(Job {
+                key,
+                pipeline: pipeline.clone(),
+                formats,
+            });
+            ready.notify_one();
+        }
+    }
+}
+
+impl Drop for Precompiler {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.queue;
+        lock.lock().unwrap().stop = true;
+        ready.notify_one();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_known_bad_amd_hang_shader_and_retries_once_before_blacklist() {
+        let mut policy = WarmupPolicy::default();
+        assert!(policy.should_skip(0x39f0_e9ae_b156_a61c));
+        assert!(!policy.should_skip(0x1234_5678));
+
+        // First failure triggers isolated single-pipeline retry, not immediate blacklist.
+        assert!(policy.record_failure_should_retry(0x1234_5678));
+        assert!(!policy.is_blacklisted(0x1234_5678));
+
+        // Second failure blacklists the pipeline.
+        assert!(!policy.record_failure_should_retry(0x1234_5678));
+        assert!(policy.is_blacklisted(0x1234_5678));
+        assert!(policy.should_skip(0x1234_5678));
+    }
+
+    #[test]
+    fn enforces_120s_stuck_pipeline_deadline() {
+        let policy = WarmupPolicy::default();
+        assert!(!policy.is_stuck(Duration::from_secs(119)));
+        assert!(policy.is_stuck(Duration::from_secs(120)));
+    }
+}

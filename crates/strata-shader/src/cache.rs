@@ -1,0 +1,942 @@
+//! Content-addressed on-disk SPIR-V shader cache.
+//!
+//! Keys translated SPIR-V binaries by `(compiler_version, FNV-1a-64(rdna2_bytes))`
+//! using atomic `.tmp` rename writes so concurrent/crashed runs never corrupt cache entries.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const COMPILER_VERSION: u32 = 12;
+
+/// Deterministic FNV-1a 64-bit hash of all `crates/strata-shader/src/**/*.rs` files,
+/// computed at build time by `build.rs` from `CARGO_MANIFEST_DIR` (Item 2.15).
+pub const COMPILER_SOURCE_HASH: &str = env!("STRATA_SHADER_SOURCE_HASH");
+
+/// Parses [`COMPILER_SOURCE_HASH`] into a `u64` seed for cache key auto-invalidation.
+pub fn compiler_source_hash_u64() -> u64 {
+    u64::from_str_radix(COMPILER_SOURCE_HASH, 16).unwrap_or_else(|_| {
+        COMPILER_SOURCE_HASH
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+    })
+}
+
+/// Canonicalizes shader source/IR text by stripping `//` comments and outer
+/// indentation so cosmetically reformatted shaders share cache keys.
+pub fn canonicalize_shader_text(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let stripped = line.split("//").next().unwrap_or("").trim();
+        if !stripped.is_empty() {
+            out.push_str(stripped);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Fail-closed cache-only mode (`STRATA_SHADER_CACHE_ONLY=1`).
+pub fn cache_only_mode_enabled() -> bool {
+    std::env::var_os("STRATA_SHADER_CACHE_ONLY").is_some_and(|v| v != "0")
+}
+
+/// Per-component graphics/compute cache receipt v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheReceiptV2 {
+    pub compiler_version: u32,
+    pub stage_tag: u8,
+    pub key: u64,
+    pub spirv_words: usize,
+}
+
+impl CacheReceiptV2 {
+    /// Builds a v2 cache receipt from canonicalized shader text and stage tag.
+    pub fn from_canonical_text(stage_tag: u8, shader_text: &str, spirv_words: usize) -> Self {
+        let canon = canonicalize_shader_text(shader_text);
+        let key = canon.bytes().fold(
+            0xcbf2_9ce4_8422_2325u64 ^ u64::from(COMPILER_VERSION) ^ (u64::from(stage_tag) << 56),
+            |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3),
+        );
+        Self {
+            compiler_version: COMPILER_VERSION,
+            stage_tag,
+            key,
+            spirv_words,
+        }
+    }
+}
+
+/// Byte offset into the non-atomic bindless feedback BDA buffer for `slot`.
+pub const fn bindless_feedback_slot_offset(slot: u32) -> u64 {
+    (slot as u64) * 4
+}
+
+/// All shader-affecting `STRATA_*` environment flags that must participate in
+/// the disk/memory shader cache key so toggled compilation modes never collide.
+pub const SHADER_AFFECTING_ENV_FLAGS: &[&str] = &[
+    "STRATA_MINMAX_NONZERO",
+    "STRATA_MED3_CLAMP",
+    "STRATA_LEGACY_MUL_PLAIN",
+    "STRATA_BVH_BMA",
+    "STRATA_BVH_BMA_PRIOR",
+    "STRATA_RAY_QUERY",
+    "STRATA_WAVE64_FOLD",
+    "STRATA_LOOP_GUARD_LIMIT",
+    "STRATA_GROUP_PACK",
+    "STRATA_LDS_BOUNDS",
+    "STRATA_HOST_FLOAT",
+    "STRATA_RADV_BVH64",
+    "STRATA_SAMPLE_MASK_TWIN",
+    "STRATA_NAN_SCRUB",
+    "STRATA_WATER_TILE_SLOTS",
+    "STRATA_MAX_RECORD_BYTES",
+    "STRATA_NVIDIA_EXACT_FLOAT",
+    "STRATA_NONUNIFORM_SAMPLER",
+    "STRATA_BINDLESS_FEEDBACK",
+    "STRATA_FP16_ROUND_MODES",
+    "STRATA_WAVE32_PARTICLE_WIDEN",
+    "STRATA_LEGACY_MUL_FORMS",
+    "STRATA_PAIR_FIRST",
+    "STRATA_GUARD_LIVENESS",
+    "STRATA_LDS_BATCH",
+    "STRATA_NATIVE_COMPUTE",
+    "STRATA_NATIVE_GRAPHICS",
+    "STRATA_THREAD_TICKET",
+    "STRATA_FAST_RCP",
+    "STRATA_NARROW_BARRIER",
+    "STRATA_CS_LOOP_CAP",
+    "STRATA_DIRECT_DXIL",
+    "STRATA_SHADER_OPT",
+    "STRATA_LOOPS_WAVE",
+    "STRATA_LDS_FIRST_INIT",
+    "STRATA_BVH_MISS",
+    "STRATA_HDR_CLAMP",
+    "STRATA_LDS_INIT_HOIST",
+    "STRATA_LDS_LOOP_ATOMICS",
+    "STRATA_QUAD_DIVERGENT",
+    "STRATA_GUARD_RETRY",
+    "STRATA_PS_HALVES",
+    "STRATA_MESH_LINK",
+    "STRATA_MESH_EXPANSION",
+    "STRATA_MESH_EXPANSION_MB",
+    "STRATA_EXACT64",
+    "STRATA_QUAD_GUARD",
+    "STRATA_MESH_OUTPUT_STRICT",
+    "STRATA_MESH_ALLOC_COUNTS",
+    "STRATA_RDNA_OPT",
+    "STRATA_RDNA_FLOAT",
+    "STRATA_RDNA_WAVE32",
+    "STRATA_GATHER_LEVEL_CONST",
+    "STRATA_NULL_GUARD_PROOF",
+    "STRATA_PACK16",
+];
+
+/// Returns `true` when strict mesh-shader output validation (`STRATA_MESH_OUTPUT_STRICT=1`) is enabled (Item 2.16).
+pub fn mesh_output_strict_enabled() -> bool {
+    std::env::var_os("STRATA_MESH_OUTPUT_STRICT")
+        .or_else(|| std::env::var_os("VESPER_MESH_OUTPUT_STRICT"))
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when mesh-shader allocation-count tracking (`STRATA_MESH_ALLOC_COUNTS=1`) is enabled (Item 2.16).
+pub fn mesh_alloc_counts_enabled() -> bool {
+    std::env::var_os("STRATA_MESH_ALLOC_COUNTS")
+        .or_else(|| std::env::var_os("VESPER_MESH_ALLOC_COUNTS"))
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// RDNA float precision/contract mode controlled by `STRATA_RDNA_FLOAT` (Item 2.17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdnaFloatMode {
+    Default,
+    Strict,
+    Fast,
+}
+
+/// Returns the RDNA optimization level from `STRATA_RDNA_OPT` (default `1`, `0` disables optional passes) (Item 2.17).
+pub fn rdna_opt_level() -> u32 {
+    std::env::var("STRATA_RDNA_OPT")
+        .or_else(|_| std::env::var("VESPER_RDNA_OPT"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+}
+
+/// Returns the RDNA float lowering mode from `STRATA_RDNA_FLOAT` (Item 2.17).
+pub fn rdna_float_mode() -> RdnaFloatMode {
+    let val = std::env::var("STRATA_RDNA_FLOAT")
+        .or_else(|_| std::env::var("VESPER_RDNA_FLOAT"))
+        .unwrap_or_default();
+    match val.trim().to_ascii_lowercase().as_str() {
+        "strict" | "exact" | "1" => RdnaFloatMode::Strict,
+        "fast" | "2" => RdnaFloatMode::Fast,
+        _ => RdnaFloatMode::Default,
+    }
+}
+
+/// Returns `true` when Wave32 preference (`STRATA_RDNA_WAVE32=1`) is enabled (Item 2.17).
+pub fn rdna_wave32_enabled() -> bool {
+    std::env::var_os("STRATA_RDNA_WAVE32")
+        .or_else(|| std::env::var_os("VESPER_RDNA_WAVE32"))
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when constant-LOD gather lowering (`STRATA_GATHER_LEVEL_CONST=1`) is enabled (Item 2.18).
+pub fn gather_level_const_enabled() -> bool {
+    std::env::var_os("STRATA_GATHER_LEVEL_CONST")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when null-guard elision proof (`STRATA_NULL_GUARD_PROOF=1`) is enabled (Item 2.18).
+pub fn null_guard_proof_enabled() -> bool {
+    std::env::var_os("STRATA_NULL_GUARD_PROOF")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when 16-bit packing optimization (`STRATA_PACK16=1`) is enabled (Item 2.18).
+pub fn pack16_enabled() -> bool {
+    std::env::var_os("STRATA_PACK16")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when LDS-ordered 64-lane wave folding (`STRATA_EXACT64=1`) is enabled (Item 2.9).
+pub fn exact64_enabled() -> bool {
+    std::env::var_os("STRATA_EXACT64")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when pixel quad read inactive-lane guard (`STRATA_QUAD_GUARD=1`) is enabled (Item 2.11).
+pub fn quad_guard_enabled() -> bool {
+    std::env::var_os("STRATA_QUAD_GUARD")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when pixel-shader float color output HDR clamping
+/// (`STRATA_HDR_CLAMP`) is enabled (Item 2.8).
+pub fn hdr_clamp_enabled() -> bool {
+    std::env::var_os("STRATA_HDR_CLAMP")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER`).
+pub const DB_SHADER_CONTROL_EARLY_DEPTH_BIT: u32 = 1 << 12;
+
+/// Returns `true` when `STRATA_EARLY_DEPTH` (or `STRATA_EARLY_DEPTH`) is enabled.
+/// Default: `true`.
+pub fn early_depth_enabled() -> bool {
+    let strata = std::env::var_os("STRATA_EARLY_DEPTH").is_none_or(|v| v != "0");
+    strata
+}
+
+/// Selective per-container cache-key predicate for `STRATA_EARLY_DEPTH`:
+/// returns `true` only when `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER`)
+/// is set so shaders unaffected by `ForceEarlyDepthStencil` share cache entries.
+#[inline]
+pub const fn early_depth_affected(db_shader_control: u32) -> bool {
+    (db_shader_control & DB_SHADER_CONTROL_EARLY_DEPTH_BIT) != 0
+}
+
+/// Hashes RDNA2 code words with selective `STRATA_EARLY_DEPTH` keying based on
+/// `db_shader_control`.
+pub fn hash_rdna2_with_early_depth(words: &[u32], db_shader_control: u32) -> u64 {
+    let base = hash_rdna2(words);
+    if early_depth_affected(db_shader_control) && early_depth_enabled() {
+        (base ^ 0xE401_D3F7_9A2B_C105u64).wrapping_mul(0x0000_0100_0000_01b3)
+    } else {
+        base
+    }
+}
+
+/// Opt-in FP16 rounding-mode preservation (`STRATA_FP16_ROUND_MODES=1` or
+/// `STRATA_FP16_ROUND_MODES=1`). Included in the shader cache key.
+pub fn fp16_round_modes_enabled() -> bool {
+    std::env::var_os("STRATA_FP16_ROUND_MODES")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+fn semantic_flags_seed_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (idx, name) in SHADER_AFFECTING_ENV_FLAGS.iter().enumerate() {
+        if let Some(val) = lookup(name) {
+            if !val.is_empty() && val != "0" {
+                h ^= (idx as u64).wrapping_add(1) << 40;
+                for b in val.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+    }
+    h
+}
+
+fn semantic_flags_seed() -> u64 {
+    semantic_flags_seed_with(|name| std::env::var(name).ok())
+}
+
+pub fn hash_rdna2(words: &[u32]) -> u64 {
+    hash_words(
+        (0xcbf2_9ce4_8422_2325u64)
+            ^ u64::from(COMPILER_VERSION)
+            ^ compiler_source_hash_u64()
+            ^ semantic_flags_seed(),
+        words.iter().copied(),
+    )
+}
+
+/// Per-stage content hash so identical RDNA2 machine code compiled for
+/// different pipeline stages never collides in the disk cache.
+pub fn hash_rdna2_for_stage(stage: crate::ssa::Stage, words: &[u32]) -> u64 {
+    let stage_tag = match stage {
+        crate::ssa::Stage::Compute => 1u64,
+        crate::ssa::Stage::Vertex => 2,
+        crate::ssa::Stage::Pixel => 3,
+        crate::ssa::Stage::Geometry => 4,
+        crate::ssa::Stage::TessControl => 5,
+        crate::ssa::Stage::TessEval => 6,
+        crate::ssa::Stage::Task => 7,
+        crate::ssa::Stage::Mesh => 8,
+    };
+    hash_words(
+        (0xcbf2_9ce4_8422_2325u64)
+            ^ u64::from(COMPILER_VERSION)
+            ^ compiler_source_hash_u64()
+            ^ (stage_tag << 32)
+            ^ semantic_flags_seed(),
+        words.iter().copied(),
+    )
+}
+
+pub(crate) fn hash_words(mut h: u64, words: impl IntoIterator<Item = u32>) -> u64 {
+    for w in words {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+pub struct ShaderDiskCache {
+    dir: PathBuf,
+}
+
+impl ShaderDiskCache {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn entry_path(&self, key: u64) -> PathBuf {
+        self.dir.join(format!("v{COMPILER_VERSION}_{key:016x}.spv"))
+    }
+
+    pub fn load(&self, rdna2_words: &[u32]) -> Option<Vec<u32>> {
+        self.load_key(hash_rdna2(rdna2_words))
+    }
+
+    pub fn load_for_stage(
+        &self,
+        stage: crate::ssa::Stage,
+        rdna2_words: &[u32],
+    ) -> Option<Vec<u32>> {
+        self.load_key(hash_rdna2_for_stage(stage, rdna2_words))
+    }
+
+    pub fn store_for_stage(
+        &self,
+        stage: crate::ssa::Stage,
+        rdna2_words: &[u32],
+        spirv: &[u32],
+    ) -> std::io::Result<()> {
+        self.store_key(hash_rdna2_for_stage(stage, rdna2_words), spirv)
+    }
+
+    pub(crate) fn load_key(&self, key: u64) -> Option<Vec<u32>> {
+        read_spirv(&self.entry_path(key))
+    }
+
+    pub fn store(&self, rdna2_words: &[u32], spirv: &[u32]) -> std::io::Result<()> {
+        self.store_key(hash_rdna2(rdna2_words), spirv)
+    }
+
+    pub(crate) fn store_key(&self, key: u64, spirv: &[u32]) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.entry_path(key);
+        let (tmp, mut file) = loop {
+            let tmp = path.with_extension(format!(
+                "spv.{}.{}.tmp",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let result = file.write_all(&bytes);
+        drop(file);
+        match result.and_then(|()| std::fs::rename(&tmp, &path)) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) && read_spirv(&path).as_deref() == Some(spirv)
+                {
+                    return Ok(());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Every SPIR-V entry this compiler version wrote, for warming pipelines.
+    pub fn entries(&self) -> Vec<Vec<u32>> {
+        let prefix = format!("v{COMPILER_VERSION}_");
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(PathBuf, Vec<u32>)> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == "spv")
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+            })
+            .filter_map(|p| read_spirv(&p).map(|words| (p, words)))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// Trims on-disk `.spv` entries for this compiler version down to at most
+    /// `max_entries`, removing the oldest entries first. Returns the number of
+    /// removed files.
+    pub fn trim_to(&self, max_entries: usize) -> std::io::Result<usize> {
+        if max_entries == 0 {
+            return Ok(0);
+        }
+        let prefix = format!("v{COMPILER_VERSION}_");
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return Ok(0);
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == "spv")
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+            })
+            .map(|p| {
+                let mtime = p
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                (mtime, p)
+            })
+            .collect();
+        if files.len() <= max_entries {
+            return Ok(0);
+        }
+        // Oldest first; tie-break by path for determinism.
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let to_remove = files.len() - max_entries;
+        let mut removed = 0usize;
+        for (_, path) in files.into_iter().take(to_remove) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// Returns `true` when `STRATA_SKIP_PIPELINES` (or `STRATA_SKIP_PIPELINES`) is enabled.
+pub fn skip_pipelines_enabled() -> bool {
+    std::env::var_os("STRATA_SKIP_PIPELINES")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Parses a comma-, semicolon-, or whitespace-separated list of 64-bit shader
+/// hashes (hex with optional `0x` prefix, or decimal).
+pub fn parse_shader_hash_list(raw: &str) -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()
+        } else if t.len() >= 8 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            u64::from_str_radix(t, 16).ok()
+        } else {
+            t.parse::<u64>().ok()
+        };
+        if let Some(h) = parsed {
+            out.insert(h);
+        }
+    }
+    out
+}
+
+/// Returns the per-shader hash skip list parsed from `STRATA_SKIP_PIPELINES` or
+/// `STRATA_SKIP_PIPELINES` (Item 50).
+pub fn skip_pipeline_hashes_from_env() -> std::collections::HashSet<u64> {
+    std::env::var("STRATA_SKIP_PIPELINES")
+        .ok()
+        .map(|v| parse_shader_hash_list(&v))
+        .unwrap_or_default()
+}
+
+/// Early pre-compilation check for `STRATA_SKIP_PIPELINES`:
+/// returns `true` if `shader_digest` is present in the per-shader skip list.
+pub fn should_skip_pipeline(shader_digest: u64) -> bool {
+    let hashes = skip_pipeline_hashes_from_env();
+    !hashes.is_empty() && hashes.contains(&shader_digest)
+}
+
+/// Default `SHADER_OPT` bitmask (`63` = bits 0..5 enabled, cross-branch raw SRV reuse off).
+pub const SHADER_OPT_DEFAULT: u32 = 63;
+/// Bit 7 (`128`): experimental cross-branch raw SRV load reuse (`SHADER_OPT=191` = `63 | 128`).
+pub const SHADER_OPT_CROSS_BRANCH_RAW_SRV_REUSE: u32 = 1 << 7;
+
+/// Returns the active `STRATA_SHADER_OPT` / `SHADER_OPT` bitmask (Item 51).
+pub fn shader_opt_mask() -> u32 {
+    std::env::var("STRATA_SHADER_OPT")
+        .ok()
+        .or_else(|| std::env::var("SHADER_OPT").ok())
+        .and_then(|v| {
+            let t = v.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u32>().ok()
+            }
+        })
+        .unwrap_or(SHADER_OPT_DEFAULT)
+}
+
+/// Returns `true` when experimental cross-branch raw SRV load reuse is enabled
+/// (`STRATA_SHADER_OPT=191` or any mask with bit 7 set).
+pub fn cross_branch_raw_srv_reuse_enabled() -> bool {
+    (shader_opt_mask() & SHADER_OPT_CROSS_BRANCH_RAW_SRV_REUSE) != 0
+}
+
+/// Returns `true` when wave-loop lowering (`STRATA_LOOPS_WAVE`)
+/// is enabled (Item 53).
+pub fn loops_wave_enabled() -> bool {
+    std::env::var_os("STRATA_LOOPS_WAVE")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when LDS first-use zero-initialization (`STRATA_LDS_FIRST_INIT` /
+/// `STRATA_LDS_FIRST_INIT`) is enabled (Item 53).
+pub fn lds_first_init_enabled() -> bool {
+    std::env::var_os("STRATA_LDS_FIRST_INIT")
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns `true` when BVH miss-stub emission (`STRATA_BVH_MISS` /
+/// `BVH_MISS`) is enabled (Item 44).
+pub fn bvh_miss_enabled() -> bool {
+    std::env::var_os("STRATA_BVH_MISS")
+        .or_else(|| std::env::var_os("BVH_MISS"))
+        .is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Returns the RT-off shader hash skip list parsed from `STRATA_RT_OFF_SKIP_HASHES`
+/// or `STRATA_RT_OFF_SKIP_HASHES` (Item 44).
+pub fn rt_off_skip_hashes_from_env() -> std::collections::HashSet<u64> {
+    std::env::var("STRATA_RT_OFF_SKIP_HASHES")
+        .ok()
+        .map(|v| parse_shader_hash_list(&v))
+        .unwrap_or_default()
+}
+
+/// Returns `true` when `bvh_miss_enabled()` is active and `shader_digest` is in the
+/// RT-off shader hash skip list (Item 44).
+pub fn should_skip_rt_shader(shader_digest: u64) -> bool {
+    bvh_miss_enabled() && rt_off_skip_hashes_from_env().contains(&shader_digest)
+}
+
+/// Configuration for deferred / periodic shader library saving and trimming
+/// (`STRATA_LIBRARY_SAVE_S`, `STRATA_LIBRARY_STORE_LATER`, `STRATA_LIBRARY_TRIM`,
+/// `STRATA_SKIP_PIPELINES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderLibraryConfig {
+    /// Periodic flush interval in seconds (`0` = flush immediately).
+    pub save_interval_s: u64,
+    /// Stage compiled shaders in memory and defer disk writes until periodic flush.
+    pub store_later: bool,
+    /// Maximum on-disk entries kept after trimming (`0` = unlimited).
+    pub trim_max_entries: usize,
+    /// Skip persisting/loading pipeline cache entries (`STRATA_SKIP_PIPELINES`).
+    pub skip_pipelines: bool,
+}
+
+impl Default for ShaderLibraryConfig {
+    fn default() -> Self {
+        Self {
+            save_interval_s: 30,
+            store_later: true,
+            trim_max_entries: 4096,
+            skip_pipelines: false,
+        }
+    }
+}
+
+impl ShaderLibraryConfig {
+    pub fn from_env() -> Self {
+        let save_interval_s = std::env::var("STRATA_LIBRARY_SAVE_S")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30);
+        let store_later = std::env::var_os("STRATA_LIBRARY_STORE_LATER")
+            .is_none_or(|v| v != "0");
+        let trim_max_entries = std::env::var("STRATA_LIBRARY_TRIM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096);
+        Self {
+            save_interval_s,
+            store_later,
+            trim_max_entries,
+            skip_pipelines: skip_pipelines_enabled(),
+        }
+    }
+}
+
+/// Deferred / periodic shader library backed by [`ShaderDiskCache`].
+///
+/// Stages newly compiled SPIR-V binaries in memory when `store_later` is enabled,
+/// flushes them periodically every `save_interval_s` seconds, and trims excess
+/// entries to `trim_max_entries`.
+pub struct DeferredShaderLibrary {
+    disk: ShaderDiskCache,
+    cfg: ShaderLibraryConfig,
+    pending: std::collections::BTreeMap<u64, Vec<u32>>,
+    last_save: std::time::Instant,
+}
+
+impl DeferredShaderLibrary {
+    pub fn new(dir: impl Into<PathBuf>, cfg: ShaderLibraryConfig) -> Self {
+        Self {
+            disk: ShaderDiskCache::new(dir),
+            cfg,
+            pending: std::collections::BTreeMap::new(),
+            last_save: std::time::Instant::now(),
+        }
+    }
+
+    pub fn from_env(dir: impl Into<PathBuf>) -> Self {
+        Self::new(dir, ShaderLibraryConfig::from_env())
+    }
+
+    /// Loads a SPIR-V entry by key from pending memory first, then disk.
+    pub fn get(&self, key: u64) -> Option<Vec<u32>> {
+        if self.cfg.skip_pipelines {
+            return None;
+        }
+        if let Some(words) = self.pending.get(&key) {
+            return Some(words.clone());
+        }
+        self.disk.load_key(key)
+    }
+
+    /// Stores a SPIR-V entry by key, deferring disk write when `store_later` is set.
+    pub fn put(&mut self, key: u64, spirv: Vec<u32>) -> std::io::Result<()> {
+        if self.cfg.skip_pipelines {
+            return Ok(());
+        }
+        if self.cfg.store_later && self.cfg.save_interval_s > 0 {
+            self.pending.insert(key, spirv);
+            Ok(())
+        } else {
+            self.disk.store_key(key, &spirv)?;
+            if self.cfg.trim_max_entries > 0 {
+                let _ = self.disk.trim_to(self.cfg.trim_max_entries);
+            }
+            Ok(())
+        }
+    }
+
+    /// Flushes pending entries to disk if `save_interval_s` has elapsed.
+    pub fn maybe_flush_periodic(&mut self) -> std::io::Result<usize> {
+        if self.pending.is_empty() {
+            return Ok(0);
+        }
+        if self.last_save.elapsed() < std::time::Duration::from_secs(self.cfg.save_interval_s) {
+            return Ok(0);
+        }
+        self.flush_now()
+    }
+
+    /// Immediately flushes all pending entries to disk and trims the disk cache.
+    pub fn flush_now(&mut self) -> std::io::Result<usize> {
+        let mut flushed = 0usize;
+        let drained: Vec<(u64, Vec<u32>)> = std::mem::take(&mut self.pending).into_iter().collect();
+        for (key, words) in drained {
+            self.disk.store_key(key, &words)?;
+            flushed += 1;
+        }
+        if self.cfg.trim_max_entries > 0 {
+            let _ = self.disk.trim_to(self.cfg.trim_max_entries);
+        }
+        self.last_save = std::time::Instant::now();
+        Ok(flushed)
+    }
+
+    /// Number of entries currently staged in memory awaiting disk flush.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// Non-blocking asynchronous pipeline cache writer thread.
+///
+/// Enqueues `(key, spirv)` writes onto a background worker thread so shader
+/// compilation and rendering threads never block on disk I/O.
+pub struct AsyncPipelineCacheWriter {
+    tx: Option<std::sync::mpsc::Sender<(u64, Vec<u32>)>>,
+    handle: Option<std::thread::JoinHandle<usize>>,
+    skip: bool,
+}
+
+impl AsyncPipelineCacheWriter {
+    pub fn spawn(dir: impl Into<PathBuf>, trim_max_entries: usize) -> Self {
+        let skip = skip_pipelines_enabled();
+        let disk = ShaderDiskCache::new(dir);
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u32>)>();
+        let handle = std::thread::Builder::new()
+            .name("strata-shader-cache-writer".into())
+            .spawn(move || {
+                let mut written = 0usize;
+                while let Ok((key, spirv)) = rx.recv() {
+                    if disk.store_key(key, &spirv).is_ok() {
+                        written += 1;
+                    }
+                }
+                if trim_max_entries > 0 {
+                    let _ = disk.trim_to(trim_max_entries);
+                }
+                written
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            handle,
+            skip,
+        }
+    }
+
+    /// Enqueues a SPIR-V blob for asynchronous persistence. Never blocks on disk I/O.
+    pub fn enqueue(&self, key: u64, spirv: Vec<u32>) -> bool {
+        if self.skip {
+            return false;
+        }
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send((key, spirv)).is_ok())
+    }
+
+    /// Signals the background writer to finish all queued writes and joins it,
+    /// returning the total number of entries written.
+    pub fn flush_and_stop(mut self) -> usize {
+        self.tx.take();
+        self.handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for AsyncPipelineCacheWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_spirv(path: &Path) -> Option<Vec<u32>> {
+    let bytes = std::fs::read(path).ok()?;
+    let (words, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let words: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    let [0x0723_0203, _, _, bound, 0, instructions @ ..] = words.as_slice() else {
+        return None;
+    };
+    let mut instructions = instructions;
+    if *bound == 0 || instructions.is_empty() {
+        return None;
+    }
+    while let Some(&instruction) = instructions.first() {
+        let count = (instruction >> 16) as usize;
+        if count == 0 {
+            return None;
+        }
+        instructions = instructions.get(count..)?;
+    }
+    Some(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_spirv_through_atomic_disk_cache() {
+        let dir = std::env::temp_dir().join("strata_shader_cache_test");
+        let cache = ShaderDiskCache::new(&dir);
+        let key_prog = [0xbf81_0000u32, 0x1234_5678];
+        let spv = vec![0x0723_0203u32, 0x0001_0600, 0, 10, 0, 0x0002_0011, 1];
+
+        cache.store(&key_prog, &spv).unwrap();
+        let path = cache.entry_path(hash_rdna2(&key_prog));
+        assert_eq!(cache.load(&key_prog).as_ref(), Some(&spv));
+        std::fs::write(&path, &std::fs::read(&path).unwrap()[..24]).unwrap();
+        assert!(cache.load(&key_prog).is_none());
+        assert!(cache.entries().is_empty());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| cache.store(&key_prog, &spv).unwrap());
+            }
+        });
+        assert_eq!(cache.load(&key_prog), Some(spv));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_stage_cache_keys_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata_shader_stage_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ShaderDiskCache::new(&dir);
+        let words = [0xbf81_0000u32];
+        let k_cs = hash_rdna2_for_stage(crate::ssa::Stage::Compute, &words);
+        let k_vs = hash_rdna2_for_stage(crate::ssa::Stage::Vertex, &words);
+        let k_ps = hash_rdna2_for_stage(crate::ssa::Stage::Pixel, &words);
+        assert_ne!(k_cs, k_vs);
+        assert_ne!(k_vs, k_ps);
+        assert_ne!(k_cs, k_ps);
+
+        let spv_cs = vec![0x0723_0203, 0x0001_0600, 0, 1, 0, 0x0001_0000];
+        let spv_ps = vec![0x0723_0203, 0x0001_0600, 0, 2, 0, 0x0001_0000];
+        cache
+            .store_for_stage(crate::ssa::Stage::Compute, &words, &spv_cs)
+            .unwrap();
+        cache
+            .store_for_stage(crate::ssa::Stage::Pixel, &words, &spv_ps)
+            .unwrap();
+        assert_eq!(
+            cache.load_for_stage(crate::ssa::Stage::Compute, &words),
+            Some(spv_cs)
+        );
+        assert_eq!(
+            cache.load_for_stage(crate::ssa::Stage::Pixel, &words),
+            Some(spv_ps)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_key_hashes_all_shader_env_flags() {
+        let mut seen = std::collections::BTreeSet::new();
+        for &flag in SHADER_AFFECTING_ENV_FLAGS {
+            assert!(flag.starts_with("STRATA_"), "unexpected flag {flag}");
+            assert!(seen.insert(flag), "duplicate flag {flag}");
+        }
+        assert!(seen.contains("STRATA_WAVE64_FOLD"));
+        assert!(seen.contains("STRATA_GROUP_PACK"));
+        assert!(seen.contains("STRATA_RAY_QUERY"));
+        assert!(seen.contains("STRATA_RADV_BVH64"));
+        assert!(seen.contains("STRATA_HOST_FLOAT"));
+        assert!(seen.contains("STRATA_WATER_TILE_SLOTS"));
+        assert!(seen.contains("STRATA_MAX_RECORD_BYTES"));
+        assert!(seen.contains("STRATA_NVIDIA_EXACT_FLOAT"));
+        assert!(seen.contains("STRATA_NONUNIFORM_SAMPLER"));
+        assert!(seen.contains("STRATA_BINDLESS_FEEDBACK"));
+        assert!(seen.contains("STRATA_NAN_SCRUB"));
+
+        let base = semantic_flags_seed_with(|_| None);
+        let mut seeds = std::collections::BTreeSet::new();
+        seeds.insert(base);
+        for &flag in SHADER_AFFECTING_ENV_FLAGS {
+            let toggled = semantic_flags_seed_with(|n| (n == flag).then(|| "1".to_string()));
+            assert_ne!(toggled, base, "flag {flag} did not affect cache seed");
+            assert!(
+                seeds.insert(toggled),
+                "flag {flag} collided with another flag's cache seed"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_shader_library_stages_flushes_and_trims() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata_deferred_lib_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = ShaderLibraryConfig {
+            save_interval_s: 60,
+            store_later: true,
+            trim_max_entries: 2,
+            skip_pipelines: false,
+        };
+        let mut lib = DeferredShaderLibrary::new(&dir, cfg);
+        let spv1 = vec![0x0723_0203, 0x0001_0600, 0, 1, 0, 0x0001_0000];
+        let spv2 = vec![0x0723_0203, 0x0001_0600, 0, 2, 0, 0x0001_0000];
+        let spv3 = vec![0x0723_0203, 0x0001_0600, 0, 3, 0, 0x0001_0000];
+        lib.put(1, spv1.clone()).unwrap();
+        lib.put(2, spv2.clone()).unwrap();
+        lib.put(3, spv3.clone()).unwrap();
+        assert_eq!(lib.pending_len(), 3);
+        assert_eq!(lib.get(2), Some(spv2));
+        // Periodic flush before interval elapses does nothing.
+        assert_eq!(lib.maybe_flush_periodic().unwrap(), 0);
+        assert_eq!(lib.pending_len(), 3);
+        // Immediate flush writes all 3 and trims down to 2 on disk.
+        assert_eq!(lib.flush_now().unwrap(), 3);
+        assert_eq!(lib.pending_len(), 0);
+        let disk = ShaderDiskCache::new(&dir);
+        assert_eq!(disk.entries().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_pipeline_cache_writer_persists_in_background() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata_async_cache_writer_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writer = AsyncPipelineCacheWriter::spawn(&dir, 4);
+        let spv = vec![0x0723_0203, 0x0001_0600, 0, 5, 0, 0x0001_0000];
+        assert!(writer.enqueue(0xABCD, spv.clone()));
+        assert_eq!(writer.flush_and_stop(), 1);
+        let disk = ShaderDiskCache::new(&dir);
+        assert_eq!(disk.load_key(0xABCD), Some(spv));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

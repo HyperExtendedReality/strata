@@ -1,0 +1,5237 @@
+//! Direct SPIR-V 1.6 binary writer targeting No-API Vulkan (`PhysicalStorageBuffer64`).
+//!
+//! Emits `spirv-val`-clean compute shader modules directly from Strata's SSA IR:
+//! - 128-byte Push Constant block (`uint sgpr[32]`) for console User SGPRs
+//! - 64-bit `PhysicalStorageBuffer` pointer loads/stores (scalar & 128-bit coalesced)
+//! - Structured multi-block CFG (`OpSelectionMerge` / `OpLoopMerge` + `OpPhi`),
+//!   blocks written in dominance order, loop phis patched once their back-edge
+//!   values exist
+//! - Subgroup-size-agnostic Wave64 ballots (`OpGroupNonUniformBallot` + Workgroup `OpAtomicOr`)
+//! - Workgroup shared memory (LDS) + `OpControlBarrier`
+//! - Inline watertight BVH Box32 ray-AABB intersection
+
+#[path = "spirv_ext.rs"]
+mod ext_emit;
+use std::collections::HashMap;
+
+use crate::alu::AluOp;
+use crate::rdna2::{AtomicOp, CmpOp, CmpType};
+use crate::ssa::{
+    ExportTarget, ImageDim, MeshLayout, SsaModule, SsaOp, Stage, StageInput, Terminator,
+    TessControlLayout, Ty, ValueId,
+};
+
+// SPIR-V header constants
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
+
+// SPIR-V opcodes
+const OP_EXTENSION: u16 = 10;
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_CAPABILITY: u16 = 17;
+
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
+const OP_CONSTANT: u16 = 43;
+const OP_SPEC_CONSTANT: u16 = 50;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_PARAMETER: u16 = 55;
+const OP_FUNCTION_END: u16 = 56;
+const OP_FUNCTION_CALL: u16 = 57;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_GATHER: u16 = 96;
+const OP_IMAGE_DREF_GATHER: u16 = 97;
+const OP_IMAGE_WRITE: u16 = 99;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE: u16 = 100;
+const OP_IMAGE_QUERY_LOD: u16 = 105;
+const OP_IMAGE_TEXEL_POINTER: u16 = 60;
+const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const SC_IMAGE: u32 = 11;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_U_CONVERT: u16 = 113;
+const OP_CONVERT_U_TO_PTR: u16 = 120;
+const OP_BITCAST: u16 = 124;
+
+const OP_I_ADD: u16 = 128;
+const OP_F_ADD: u16 = 129;
+const OP_I_SUB: u16 = 130;
+const OP_F_SUB: u16 = 131;
+const OP_I_MUL: u16 = 132;
+const OP_F_MUL: u16 = 133;
+const OP_F_DIV: u16 = 136;
+
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
+const OP_SELECT: u16 = 169;
+
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN: u16 = 172;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_U_LESS_THAN_EQUAL: u16 = 178;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
+const OP_IS_NAN: u16 = 156;
+const OP_IS_INF: u16 = 157;
+const OP_S_CONVERT: u16 = 114;
+const OP_F_NEGATE: u16 = 127;
+const OP_BIT_FIELD_INSERT: u16 = 201;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
+const OP_READ_CLOCK_KHR: u16 = 5056;
+const CAP_SHADER_CLOCK_KHR: u32 = 5055;
+const GLSL_TRUNC: u32 = 3;
+const GLSL_FABS: u32 = 4;
+const GLSL_CEIL: u32 = 9;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_SMIN: u32 = 39;
+const GLSL_UMAX: u32 = 41;
+const GLSL_SMAX: u32 = 42;
+const GLSL_LDEXP: u32 = 53;
+const GLSL_FIND_ILSB: u32 = 73;
+const GLSL_FIND_SMSB: u32 = 74;
+const GLSL_FIND_UMSB: u32 = 75;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_UNORD_EQUAL: u16 = 181;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
+const OP_F_UNORD_LESS_THAN: u16 = 185;
+const OP_F_UNORD_GREATER_THAN: u16 = 187;
+const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
+const OP_F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
+const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_I_SUB: u16 = 235;
+const OP_ATOMIC_S_MIN: u16 = 236;
+const OP_ATOMIC_U_MIN: u16 = 237;
+const OP_ATOMIC_S_MAX: u16 = 238;
+const OP_ATOMIC_U_MAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
+const OP_PHI: u16 = 245;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
+const OP_RETURN: u16 = 253;
+const OP_RETURN_VALUE: u16 = 254;
+const OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR: u16 = 4447;
+
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
+const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
+
+// Capabilities
+const CAP_SHADER: u32 = 1;
+const CAP_INT64: u32 = 11;
+const CAP_SAMPLE_RATE_SHADING: u32 = 35;
+const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+const CAP_QUAD_CONTROL_KHR: u32 = 5087;
+
+// Storage classes
+const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_INPUT: u32 = 1;
+const SC_OUTPUT: u32 = 3;
+const SC_WORKGROUP: u32 = 4;
+const SC_FUNCTION: u32 = 7;
+const SC_PUSH_CONSTANT: u32 = 9;
+const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+
+// Decorations
+const DEC_SPEC_ID: u32 = 1;
+const DEC_BLOCK: u32 = 2;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_BUILTIN: u32 = 11;
+const DEC_BINDING: u32 = 33;
+const DEC_LOCATION: u32 = 30;
+const DEC_FLAT: u32 = 14;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
+
+// BuiltIns
+const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_FRAG_COORD: u32 = 15;
+const BUILTIN_FRONT_FACING: u32 = 17;
+const BUILTIN_SAMPLE_ID: u32 = 18;
+const BUILTIN_FRAG_DEPTH: u32 = 22;
+const BUILTIN_VERTEX_INDEX: u32 = 42;
+const BUILTIN_INSTANCE_INDEX: u32 = 43;
+const BUILTIN_WORKGROUP_ID: u32 = 26;
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+
+// Memory operands
+const MEM_ALIGNED: u32 = 0x2;
+
+// Image operands
+const IMG_OP_BIAS: u32 = 0x1;
+const IMG_OP_LOD: u32 = 0x2;
+const IMG_OP_GRAD: u32 = 0x4;
+
+/// Descriptor set 0 bindings images use (the runner's global layout).
+/// Each image class is its own binding (a SPIR-V image type fixes its
+/// dimensionality); a slot index means the same image in every class, and a
+/// slot is only ever read through the class its instruction names.
+pub const BINDING_TEXTURES: u32 = 0;
+pub const BINDING_SAMPLERS: u32 = 1;
+pub const BINDING_STORAGE_IMAGES: u32 = 2;
+pub const BINDING_TEXTURES_3D: u32 = 3;
+pub const BINDING_TEXTURES_CUBE: u32 = 4;
+pub const BINDING_TEXTURES_ARRAY: u32 = 5;
+pub const BINDING_STORAGE_3D: u32 = 6;
+pub const BINDING_STORAGE_ARRAY: u32 = 7;
+
+/// The sampled-image binding of an image class.
+pub fn texture_binding(dim: ImageDim) -> u32 {
+    match dim {
+        ImageDim::D2 => BINDING_TEXTURES,
+        ImageDim::D3 => BINDING_TEXTURES_3D,
+        ImageDim::Cube => BINDING_TEXTURES_CUBE,
+        ImageDim::D2Array => BINDING_TEXTURES_ARRAY,
+    }
+}
+
+/// The storage-image binding of an image class (cubes are written as arrays).
+pub fn storage_binding(dim: ImageDim) -> u32 {
+    match dim.for_storage() {
+        ImageDim::D3 => BINDING_STORAGE_3D,
+        ImageDim::D2Array | ImageDim::Cube => BINDING_STORAGE_ARRAY,
+        ImageDim::D2 => BINDING_STORAGE_IMAGES,
+    }
+}
+
+/// All image classes, in the order the emitter indexes them.
+pub const IMAGE_DIMS: [ImageDim; 4] = [
+    ImageDim::D2,
+    ImageDim::D3,
+    ImageDim::Cube,
+    ImageDim::D2Array,
+];
+
+fn dim_index(d: ImageDim) -> usize {
+    match d {
+        ImageDim::D2 => 0,
+        ImageDim::D3 => 1,
+        ImageDim::Cube => 2,
+        ImageDim::D2Array => 3,
+    }
+}
+
+/// `OpTypeImage` `Dim` and `Arrayed` operands of a class.
+fn spirv_dim(d: ImageDim) -> (u32, u32) {
+    match d {
+        ImageDim::D2 => (1, 0),
+        ImageDim::D3 => (2, 0),
+        ImageDim::Cube => (3, 0),
+        ImageDim::D2Array => (1, 1),
+    }
+}
+/// Array length of each binding.
+pub const IMAGE_ARRAY_LEN: u32 = crate::resource::MAX_IMAGE_SLOTS;
+
+const OP_MODULE_PROCESSED: u16 = 330;
+const IMAGE_SLOTS_TAG: &str = "strata-image-slots=";
+
+/// Descriptor-array capacity required by a Strata-translated module.
+pub fn required_image_slots(words: &[u32]) -> Option<u32> {
+    let mut rest = words.get(5..)?;
+    while let Some(&word) = rest.first() {
+        let len = (word >> 16) as usize;
+        if len == 0 {
+            return None;
+        }
+        let (inst, tail) = rest.split_at_checked(len)?;
+        if word as u16 == OP_FUNCTION {
+            break;
+        }
+        if word as u16 == OP_MODULE_PROCESSED {
+            let bytes: Vec<_> = inst[1..]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .take_while(|&b| b != 0)
+                .collect();
+            if let Some(slots) = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.strip_prefix(IMAGE_SLOTS_TAG))
+            {
+                return slots.parse().ok();
+            }
+        }
+        rest = tail;
+    }
+    None
+}
+
+// GLSL.std.450 opcodes
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_FRACT: u32 = 10;
+const GLSL_EXP2: u32 = 29;
+const GLSL_LOG2: u32 = 30;
+const GLSL_SQRT: u32 = 31;
+const GLSL_INV_SQRT: u32 = 32;
+const GLSL_FMIN: u32 = 37;
+const GLSL_FMAX: u32 = 40;
+const GLSL_NMIN: u32 = 79;
+const GLSL_NMAX: u32 = 80;
+const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
+
+/// `(capability, execution mode, bit_width)` triples for `MODE` that differ
+/// from the console default (round to nearest even, f32 denormals flushed).
+/// Covers both f32 (`MODE[1:0]`, `MODE[5:4]`) and f16 (`MODE[3:2]`, `MODE[7:6]`).
+pub fn float_control_modes(mode: u32) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    if mode == crate::alu::hwreg::MODE_DEFAULT {
+        return out;
+    }
+    match mode & 3 {
+        0 => out.push((4467, 4462, 32)), // RoundingModeRTE (f32)
+        3 => out.push((4468, 4463, 32)), // RoundingModeRTZ (f32)
+        _ => {}
+    }
+    match (mode >> 4) & 3 {
+        3 => out.push((4464, 4459, 32)), // DenormPreserve (f32)
+        0 => out.push((4465, 4460, 32)), // DenormFlushToZero (f32)
+        _ => {}
+    }
+    match (mode >> 2) & 3 {
+        0 if (mode >> 2) & 3 != (crate::alu::hwreg::MODE_DEFAULT >> 2) & 3 => {
+            out.push((4467, 4462, 16));
+        }
+        3 => out.push((4468, 4463, 16)), // RoundingModeRTZ (f16)
+        _ => {}
+    }
+    match (mode >> 6) & 3 {
+        3 if (mode >> 6) & 3 != (crate::alu::hwreg::MODE_DEFAULT >> 6) & 3 => {
+            out.push((4464, 4459, 16));
+        }
+        0 => out.push((4465, 4460, 16)), // DenormFlushToZero (f16)
+        _ => {}
+    }
+    out
+}
+
+pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
+    let mut w = Writer::new();
+
+    // Capabilities & Memory Model (post-opt capability pruning)
+    w.inst(OP_CAPABILITY, &[CAP_SHADER]);
+    let uses_int64 = module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| !i.dead)
+        .any(|i| {
+            matches!(i.ty, Ty::U64)
+                || matches!(
+                    &i.op,
+                    SsaOp::BdaLoad { .. }
+                        | SsaOp::BdaStore { .. }
+                        | SsaOp::BdaAtomic { .. }
+                        | SsaOp::PackU64 { .. }
+                        | SsaOp::UnpackLoU64(_)
+                        | SsaOp::UnpackHiU64(_)
+                        | SsaOp::WaveBallot64(_)
+                        | SsaOp::WaveBallot64Paired(_, _)
+                )
+        });
+    // PhysicalStorageBuffer64 requires Int64 whenever 64-bit address/BDA ops or
+    // 64-bit types are declared; always emit CAP_INT64 if any 64-bit op survives.
+    if uses_int64 || true {
+        w.inst(OP_CAPABILITY, &[CAP_INT64]);
+    }
+    let mut uses_quad = false;
+    let mut uses_subgroup = false;
+    for inst in module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| !i.dead)
+    {
+        match &inst.op {
+            SsaOp::QuadBroadcast { .. } | SsaOp::QuadSwap { .. } => {
+                uses_quad = true;
+                uses_subgroup = true;
+            }
+            SsaOp::WaveBallot64(_) | SsaOp::WaveBallot64Paired(_, _)
+            | SsaOp::WaveReadFirstLane(_)
+            | SsaOp::WaveShuffle { .. }
+            | SsaOp::WaveAny(_)
+            | SsaOp::ImageQuerySize { .. }
+            | SsaOp::Alu {
+                op: AluOp::ClockSubgroup,
+                ..
+            } => {
+                uses_subgroup = true;
+            }
+            _ => {}
+        }
+    }
+    if uses_subgroup || module.uses_wave64_ballot {
+        w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+        w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_VOTE]);
+        w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+        w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_SHUFFLE]);
+    }
+    if uses_quad {
+        w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_QUAD]);
+    }
+    let uses_image_query = module.texture_slots > 0
+        || module.storage_slots > 0
+        || module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            !i.dead
+                && matches!(
+                    &i.op,
+                    SsaOp::ImageQuerySize { .. } | SsaOp::ImageSample { .. }
+                )
+        });
+    if uses_image_query {
+        w.inst(OP_CAPABILITY, &[CAP_IMAGE_QUERY]);
+    }
+    w.inst(OP_CAPABILITY, &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES]);
+    // A program that sets MODE (`s_setreg` / `s_round_mode` / `s_denorm_mode`)
+    // gets the f32 float controls it asked for (SPIR-V 1.4+ core; the device
+    // must report them in VkPhysicalDeviceFloatControlsProperties).
+    let float_modes = float_control_modes(module.float_mode);
+    let mut emitted_caps = std::collections::BTreeSet::new();
+    for &(cap, _, _) in &float_modes {
+        if emitted_caps.insert(cap) {
+            w.inst(OP_CAPABILITY, &[cap]);
+        }
+    }
+    if module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        !i.dead
+            && matches!(
+                &i.op,
+                SsaOp::Alu {
+                    op: AluOp::ClockDevice | AluOp::ClockSubgroup,
+                    ..
+                }
+            )
+    }) {
+        w.inst(OP_CAPABILITY, &[CAP_SHADER_CLOCK_KHR]);
+    }
+    for cap in ext_emit::capabilities(module) {
+        w.inst(OP_CAPABILITY, &[cap]);
+    }
+    // Which image classes the live code reads (sampled) and writes (storage).
+    let mut tex_dims = [false; 4];
+    let mut stor_dims = [false; 4];
+    for i in module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| !i.dead)
+    {
+        match &i.op {
+            SsaOp::ImageSample { dim, .. }
+            | SsaOp::ImageSampleDref { dim, .. }
+            | SsaOp::ImageGather { dim, .. }
+            | SsaOp::ImageQuerySize { dim, .. }
+            | SsaOp::ImageQueryLod { dim, .. }
+            | SsaOp::ImageFetch { dim, .. } => tex_dims[dim_index(*dim)] = true,
+            SsaOp::ImageStore { dim, .. } | SsaOp::ImageAtomic { dim, .. } => {
+                stor_dims[dim_index(dim.for_storage())] = true
+            }
+            _ => {}
+        }
+    }
+    let uses_textures = module.texture_slots > 0 || tex_dims.iter().any(|&b| b);
+    let uses_storage = module.storage_slots > 0 || stor_dims.iter().any(|&b| b);
+    if uses_textures && !tex_dims.iter().any(|&b| b) {
+        tex_dims[0] = true;
+    }
+    if uses_storage && !stor_dims.iter().any(|&b| b) {
+        stor_dims[0] = true;
+    }
+    if uses_storage {
+        w.inst(OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
+    }
+    match module.stage {
+        Stage::Geometry => w.inst(OP_CAPABILITY, &[CAP_GEOMETRY]),
+        Stage::TessControl | Stage::TessEval => w.inst(OP_CAPABILITY, &[CAP_TESSELLATION]),
+        Stage::Task | Stage::Mesh => w.inst(OP_CAPABILITY, &[CAP_MESH_SHADING_EXT]),
+        _ => {}
+    }
+
+    // What the stage's interface needs.
+    let stage = module.stage;
+    let live = || {
+        module
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| !i.dead)
+    };
+    let mut exports: Vec<ExportTarget> = live()
+        .filter_map(|i| match i.op {
+            SsaOp::Export { target, .. } => Some(target),
+            _ => None,
+        })
+        .collect();
+    exports.sort();
+    exports.dedup();
+    let uses_vid = live().any(|i| i.op == SsaOp::StageInput(StageInput::VertexIndex));
+    let uses_iid = live().any(|i| i.op == SsaOp::StageInput(StageInput::InstanceIndex));
+    let uses_frag_coord =
+        live().any(|i| matches!(i.op, SsaOp::StageInput(StageInput::FragCoord(_))));
+    let uses_front_facing = live().any(|i| i.op == SsaOp::StageInput(StageInput::FrontFacing));
+    let uses_sample_id = stage == Stage::Pixel
+        && ((module.stage_config.requests_sample_id
+            && live().any(|i| i.op == SsaOp::StageInput(StageInput::SampleId)))
+            || live().any(|i| i.op == SsaOp::StageInput(StageInput::RawSampleId)));
+    if uses_sample_id {
+        w.inst(OP_CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]);
+    }
+    let use_thread_dims = stage == Stage::Compute && module.stage_config.use_thread_dimensions;
+    let has_barrier = live().any(|i| matches!(i.op, SsaOp::WorkgroupBarrier));
+    let full_quads = stage == Stage::Pixel
+        && module.require_full_quads
+        && live().any(|i| matches!(i.op, SsaOp::QuadSwap { .. } | SsaOp::QuadBroadcast { .. }));
+    let uses_ray_query = live().any(|i| matches!(i.op, SsaOp::RayQueryClosestHit { .. }));
+    if uses_ray_query {
+        w.inst(OP_CAPABILITY, &[crate::rayquery::CAP_RAY_QUERY_KHR]);
+    }
+    if full_quads {
+        w.inst(OP_CAPABILITY, &[CAP_QUAD_CONTROL_KHR]);
+    }
+    if uses_ray_query {
+        w.inst_str_plain(OP_EXTENSION, crate::rayquery::EXT_RAY_QUERY_KHR);
+    }
+    if full_quads {
+        w.inst_str_plain(OP_EXTENSION, "SPV_KHR_quad_control");
+    }
+
+    let uses_clock = live().any(|i| {
+        matches!(
+            &i.op,
+            SsaOp::Alu {
+                op: AluOp::ClockDevice | AluOp::ClockSubgroup,
+                ..
+            }
+        )
+    });
+    if uses_clock {
+        w.inst_str_plain(OP_EXTENSION, "SPV_KHR_shader_clock");
+    }
+    if matches!(stage, Stage::Task | Stage::Mesh) {
+        w.inst_str_plain(OP_EXTENSION, "SPV_EXT_mesh_shader");
+    }
+
+    let glsl_ext = w.id();
+    w.inst_str(OP_EXT_INST_IMPORT, glsl_ext, "GLSL.std.450");
+
+    let has_bvh_box = live().any(|i| matches!(i.op, SsaOp::Bvh64IntersectBox32 { .. }));
+    let use_radv_bvh64 = has_bvh_box && module.stage_config.use_radv_bvh64;
+    let use_bvh_residency_guard =
+        has_bvh_box && !use_radv_bvh64 && module.stage_config.bvh_residency_guard;
+    let radv_bvh64_ext = use_radv_bvh64.then(|| {
+        let id = w.id();
+        w.inst_str(OP_EXT_INST_IMPORT, id, crate::bvh::RADV_BVH64_EXT_NAME);
+        id
+    });
+
+    // AddressingModel = PhysicalStorageBuffer64 (5348), MemoryModel = GLSL450 (1)
+    w.inst(OP_MEMORY_MODEL, &[5348, 1]);
+
+    let main_fn = w.id();
+    let global_id_var = w.id(); // declared for compute only
+    // GROUP_PACK: pack K (2/4/8) barrier-free, LDS-free 32-thread compute groups
+    // into one host group (32*K, 1, 1) to improve warp occupancy.
+    let group_pack = if stage == Stage::Compute
+        && matches!(module.stage_config.group_pack_factor, 2 | 4 | 8)
+        && module.workgroup_size == [32, 1, 1]
+        && !has_barrier
+        && !module.uses_lds
+        && !module.uses_wave64_ballot
+    {
+        module.stage_config.group_pack_factor
+    } else {
+        1
+    };
+    let uses_group_id = live().any(|i| matches!(i.op, SsaOp::GroupId(_)));
+    let compute_id_vars = [
+        (uses_group_id.then(|| w.id()), BUILTIN_WORKGROUP_ID),
+        (
+            (live().any(|i| matches!(i.op, SsaOp::LocalThreadId(_)))
+                || (group_pack > 1 && uses_group_id))
+                .then(|| w.id()),
+            BUILTIN_LOCAL_INVOCATION_ID,
+        ),
+    ];
+    let push_var = w.id();
+    let uses_sg_local_id = live().any(|i| matches!(i.op, SsaOp::WavePermute { .. }));
+    let alu_uses = |pred: fn(AluOp) -> bool| {
+        live().any(|i| matches!(&i.op, SsaOp::Alu { op, .. } if pred(*op)))
+    };
+    let uses_lane64 = alu_uses(|o| matches!(o, AluOp::LaneId64 | AluOp::LaneBit));
+    let uses_sg_lane =
+        alu_uses(|o| matches!(o, AluOp::SubgroupLane)) || (uses_lane64 && !stage.has_workgroup());
+
+    let uses_wave_lds = stage == Stage::Compute && uses_sg_local_id;
+    let uses_bda_scratch = module.spill_dwords > 0
+        && matches!(
+            module.spill_backing,
+            crate::spill::SpillBacking::BdaScratch { .. }
+        );
+    // PairedLane2x keeps both 32-lane halves in host registers (zero LDS/barriers).
+    let paired_lane_2x =
+        module.stage_config.wave_strategy == crate::wave::WaveLoweringStrategy::PairedLane2x;
+    // These exchanges include workgroup barriers, so only insert them where
+    // every invocation reaches every ballot and PairedLane2x is not active.
+    let shared_ballots = module.uses_wave64_ballot
+        && !paired_lane_2x
+        && stage == Stage::Compute
+        && !use_thread_dims
+        && module
+            .blocks
+            .iter()
+            .all(|block| matches!(block.term, Terminator::Return | Terminator::Branch(_)));
+    let local_idx_var = if shared_ballots
+        || uses_wave_lds
+        || uses_bda_scratch
+        || live().any(|i| matches!(i.op, SsaOp::LocalThreadIndex))
+        || stage == Stage::Mesh
+        || (uses_lane64 && stage.has_workgroup())
+    {
+        Some(w.id())
+    } else {
+        None
+    };
+    let sg_local_id_var = (uses_sg_local_id || uses_sg_lane).then(|| w.id());
+    let ballot_shared_var = shared_ballots.then(|| w.id());
+    let wave_lds_var = uses_wave_lds.then(|| w.id());
+    let lds_var = if module.uses_lds { Some(w.id()) } else { None };
+    let tex_vars: [Option<u32>; 4] = tex_dims.map(|u| u.then(|| w.id()));
+    let samp_var = uses_textures.then(|| w.id());
+    let simg_vars: [Option<u32>; 4] = stor_dims.map(|u| u.then(|| w.id()));
+    // Image atomics need an integer image with an `R32ui` format: a second
+    // view of the same storage binding.
+    let mut atom_dims = [false; 4];
+    for i in module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| !i.dead)
+    {
+        if let SsaOp::ImageAtomic { dim, .. } = &i.op {
+            atom_dims[dim_index(dim.for_storage())] = true;
+        }
+    }
+    let aimg_vars: [Option<u32>; 4] = atom_dims.map(|u| u.then(|| w.id()));
+
+    let attr_vars: Vec<(u8, bool, u32)> = module
+        .inputs
+        .iter()
+        .map(|(&loc, &flat)| (loc, flat, w.id()))
+        .collect();
+    let vid_var = uses_vid.then(|| w.id());
+    let iid_var = uses_iid.then(|| w.id());
+    let frag_coord_var = uses_frag_coord.then(|| w.id());
+    let front_facing_var = uses_front_facing.then(|| w.id());
+    let sample_id_var = uses_sample_id.then(|| w.id());
+    let t_ptr_push_uvec3 = use_thread_dims.then(|| w.id());
+    let t_ptr_func_bool = (use_thread_dims && has_barrier).then(|| w.id());
+    let partial_active_var = (use_thread_dims && has_barrier).then(|| w.id());
+    // Tess factors and mesh primitives have their own variables.
+    let out_vars: Vec<(ExportTarget, u32)> = exports
+        .iter()
+        .filter(|t| !matches!(t, ExportTarget::Primitive | ExportTarget::TessFactor(_)))
+        .map(|&t| (t, w.id()))
+        .collect();
+    let mut prim = PrimIds::new(&mut w, module);
+
+    // EntryPoint: GLCompute (5), Vertex (0) or Fragment (4).
+    let model = match stage {
+        Stage::Compute => 5,
+        Stage::Vertex => 0,
+        Stage::Pixel => 4,
+        Stage::Geometry => 3,
+        Stage::TessControl => 1,
+        Stage::TessEval => 2,
+        Stage::Task => 5364,
+        Stage::Mesh => 5365,
+    };
+    let mut ep = vec![model, main_fn];
+    encode_str(&mut ep, "main");
+    if stage.has_workgroup() {
+        ep.push(global_id_var);
+    }
+    ep.extend(compute_id_vars.iter().filter_map(|&(var, _)| var));
+    ep.extend(prim.interface());
+    ep.extend(attr_vars.iter().map(|a| a.2));
+    ep.extend(vid_var.iter().chain(iid_var.iter()).copied());
+    ep.extend(
+        frag_coord_var
+            .iter()
+            .chain(front_facing_var.iter())
+            .chain(sample_id_var.iter())
+            .copied(),
+    );
+    ep.extend(out_vars.iter().map(|o| o.1));
+    ep.push(push_var);
+    if let Some(v) = local_idx_var {
+        ep.push(v);
+    }
+    if let Some(v) = sg_local_id_var {
+        ep.push(v);
+    }
+    if let Some(v) = ballot_shared_var {
+        ep.push(v);
+    }
+    if let Some(v) = wave_lds_var {
+        ep.push(v);
+    }
+    if let Some(v) = lds_var {
+        ep.push(v);
+    }
+    ep.extend(
+        tex_vars
+            .iter()
+            .flatten()
+            .chain(samp_var.iter())
+            .chain(simg_vars.iter().flatten())
+            .chain(aimg_vars.iter().flatten())
+            .copied(),
+    );
+    w.inst(OP_ENTRY_POINT, &ep);
+
+    match stage {
+        // ExecutionMode LocalSize (17)
+        Stage::Compute | Stage::Task | Stage::Mesh => w.inst(
+            OP_EXECUTION_MODE,
+            &[
+                main_fn,
+                17,
+                module.workgroup_size[0].saturating_mul(group_pack),
+                module.workgroup_size[1],
+                module.workgroup_size[2],
+            ],
+        ),
+        Stage::Pixel => {
+            w.inst(OP_EXECUTION_MODE, &[main_fn, 7]); // OriginUpperLeft
+            if exports.contains(&ExportTarget::Depth) {
+                w.inst(OP_EXECUTION_MODE, &[main_fn, 12]); // DepthReplacing
+            } else if module.stage_config.early_fragment_tests {
+                w.inst(OP_EXECUTION_MODE, &[main_fn, 9]); // EarlyFragmentTests
+            }
+            if full_quads {
+                w.inst(OP_EXECUTION_MODE, &[main_fn, 5089]); // RequireFullQuadsKHR
+            }
+        }
+        Stage::Vertex | Stage::Geometry | Stage::TessControl | Stage::TessEval => {}
+    }
+    for &(_, mode, width) in &float_modes {
+        w.inst(OP_EXECUTION_MODE, &[main_fn, mode, width]);
+    }
+    for mode in &module.stage_config.modes {
+        let mut ops = vec![main_fn];
+        ops.extend_from_slice(mode);
+        w.inst(OP_EXECUTION_MODE, &ops);
+    }
+
+    let image_array_len = module.texture_slots.max(module.storage_slots).max(1);
+    if uses_textures || uses_storage {
+        let mut tag = Vec::new();
+        encode_str(&mut tag, &format!("{IMAGE_SLOTS_TAG}{image_array_len}"));
+        w.inst(OP_MODULE_PROCESSED, &tag);
+    }
+
+    // Types
+    let t_i32 = w.id();
+    let t_ptr_in_i32 = w.id();
+    let t_ptr_in_bool = w.id();
+    let t_ptr_in_v4f = w.id();
+    let t_ptr_out_v4f = w.id();
+    let t_ptr_out_f32 = w.id();
+    let t_void = w.id();
+    let t_bool = w.id();
+    let t_u32 = w.id();
+    let t_u64 = w.id();
+    let t_f32 = w.id();
+    let t_uvec3 = w.id();
+    let t_uvec4 = w.id();
+    let t_fn = w.id();
+
+    let c_32 = w.id();
+    let t_sgpr_arr = w.id();
+    let t_push_struct = w.id();
+    let t_ptr_push_struct = w.id();
+    let t_ptr_push_u32 = w.id();
+    let t_ptr_in_uvec3 = w.id();
+    let t_ptr_in_u32 = w.id();
+
+    let c_2 = w.id();
+    let t_ballot_arr = w.id();
+    let t_ptr_wg_ballot_arr = w.id();
+    let t_ptr_wg_u32 = w.id();
+
+    let c_lds_len = w.id();
+    let t_lds_arr = w.id();
+    let t_ptr_wg_lds_arr = w.id();
+
+    let uses_spill = module.spill_dwords > 0 && !uses_bda_scratch;
+    let c_spill_len = uses_spill.then(|| w.id());
+    let t_spill_arr = uses_spill.then(|| w.id());
+    let t_ptr_func_spill_arr = uses_spill.then(|| w.id());
+    let scratch_spec_ids = uses_bda_scratch.then(|| (w.id(), w.id()));
+    let c_64 = uses_wave_lds.then(|| w.id());
+    let t_wave_lds_arr = uses_wave_lds.then(|| w.id());
+    let t_ptr_wg_wave_lds_arr = uses_wave_lds.then(|| w.id());
+    let t_accel_struct = uses_ray_query.then(|| w.id());
+    let t_ray_query = uses_ray_query.then(|| w.id());
+    let t_ptr_func_ray_query = uses_ray_query.then(|| w.id());
+    let ray_query_fn = uses_ray_query.then(|| (w.id(), w.id()));
+    let t_ptr_img_u32 = uses_storage.then(|| w.id());
+    // BMA traversal shortcuts (see `crate::bma`): compute shaders that test
+    // box nodes get the sampling / shortcut instrumentation.
+    let uses_bma = stage == Stage::Compute
+        && (module.bma || crate::bma::shader_instrumentation_enabled())
+        && has_bvh_box;
+    let uses_bma_prior = (uses_bma || module.bma_prior_threshold > 0.0) && has_bvh_box;
+    let bma_prior_spec = uses_bma_prior.then(|| w.id());
+    let bvh_page_dir_spec = use_bvh_residency_guard.then(|| (w.id(), w.id()));
+    let c_lds_max_idx = (module.uses_lds && !module.stage_config.exempt_lds_bounds).then(|| w.id());
+    let t_ptr_func_u32 = (uses_spill || uses_bma).then(|| w.id());
+    let spill_var = uses_spill.then(|| w.id());
+    // (table address low, high spec constants, per-invocation ray counter)
+    let bma_ids = uses_bma.then(|| (w.id(), w.id(), w.id()));
+
+    // PhysicalStorageBuffer pointer types (scalar u32 & 128-bit uvec4)
+    let t_bda_u32_struct = w.id();
+    let t_bda_u32_ptr = w.id();
+    let t_bda_u32_field_ptr = w.id();
+    let t_bda_uvec4_struct = w.id();
+    let t_bda_uvec4_ptr = w.id();
+    let t_bda_uvec4_field_ptr = w.id();
+
+    let t_v2f = w.id();
+    let t_v3f = w.id();
+    let t_v4f = w.id();
+    let t_uv2 = w.id();
+    // Per image class: image, sampled image, array, pointer to array, pointer.
+    let t_img: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_sampled: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_img_arr: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_ptr_img_arr: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_ptr_img: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_simg: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_simg_arr: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_aimg: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_aimg_arr: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_ptr_aimg_arr: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_ptr_aimg: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_ptr_simg_arr: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_ptr_simg: [u32; 4] = std::array::from_fn(|_| w.id());
+    let t_sampler = w.id();
+    let c_img_len = w.id();
+    let t_sampler_arr = w.id();
+    let t_ptr_sampler_arr = w.id();
+    let t_ptr_sampler = w.id();
+
+    // Decorations
+    if stage.has_workgroup() {
+        w.inst(
+            OP_DECORATE,
+            &[global_id_var, DEC_BUILTIN, BUILTIN_GLOBAL_INVOCATION_ID],
+        );
+    }
+    prim.decorate(&mut w);
+    for &(loc, flat, var) in &attr_vars {
+        w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(loc)]);
+        if flat {
+            w.inst(OP_DECORATE, &[var, DEC_FLAT]);
+        }
+    }
+    if let Some(v) = vid_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_VERTEX_INDEX]);
+    }
+    if let Some(v) = iid_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_INSTANCE_INDEX]);
+    }
+    if let Some(v) = frag_coord_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_FRAG_COORD]);
+    }
+    if let Some(v) = front_facing_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_FRONT_FACING]);
+    }
+    if let Some(v) = sample_id_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_SAMPLE_ID]);
+    }
+    for &(t, var) in &out_vars {
+        match t {
+            ExportTarget::Mrt(n) | ExportTarget::Param(n) => {
+                w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(n)])
+            }
+            // Mesh vertices' Position is a member of the per-vertex block.
+            ExportTarget::Position if stage == Stage::Mesh => {}
+            ExportTarget::Position => w.inst(OP_DECORATE, &[var, DEC_BUILTIN, BUILTIN_POSITION]),
+            ExportTarget::Depth => w.inst(OP_DECORATE, &[var, DEC_BUILTIN, BUILTIN_FRAG_DEPTH]),
+            ExportTarget::Primitive | ExportTarget::TessFactor(_) => {}
+        }
+    }
+    if let Some(v) = local_idx_var {
+        w.inst(
+            OP_DECORATE,
+            &[v, DEC_BUILTIN, BUILTIN_LOCAL_INVOCATION_INDEX],
+        );
+    }
+    for (var, builtin) in compute_id_vars {
+        if let Some(var) = var {
+            w.inst(OP_DECORATE, &[var, DEC_BUILTIN, builtin]);
+        }
+    }
+    if let Some(v) = sg_local_id_var {
+        w.inst(
+            OP_DECORATE,
+            &[v, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
+        );
+    }
+    if let Some((lo, hi, _)) = bma_ids {
+        w.inst(
+            OP_DECORATE,
+            &[lo, DEC_SPEC_ID, crate::bma::SPEC_ID_TABLE_LO],
+        );
+        w.inst(
+            OP_DECORATE,
+            &[hi, DEC_SPEC_ID, crate::bma::SPEC_ID_TABLE_HI],
+        );
+    }
+    if let Some(spec) = bma_prior_spec {
+        w.inst(
+            OP_DECORATE,
+            &[spec, DEC_SPEC_ID, crate::bma::SPEC_ID_PRIOR_THRESHOLD],
+        );
+    }
+    if let Some((slo, shi)) = scratch_spec_ids {
+        w.inst(
+            OP_DECORATE,
+            &[slo, DEC_SPEC_ID, crate::spill::SPEC_ID_SCRATCH_LO],
+        );
+        w.inst(
+            OP_DECORATE,
+            &[shi, DEC_SPEC_ID, crate::spill::SPEC_ID_SCRATCH_HI],
+        );
+    }
+    if let Some((plo, phi)) = bvh_page_dir_spec {
+        w.inst(
+            OP_DECORATE,
+            &[plo, DEC_SPEC_ID, crate::bvh::SPEC_ID_PAGE_DIR_LO],
+        );
+        w.inst(
+            OP_DECORATE,
+            &[phi, DEC_SPEC_ID, crate::bvh::SPEC_ID_PAGE_DIR_HI],
+        );
+    }
+    w.inst(OP_DECORATE, &[t_sgpr_arr, DEC_ARRAY_STRIDE, 4]);
+    w.inst(OP_DECORATE, &[t_push_struct, DEC_BLOCK]);
+    w.inst(OP_MEMBER_DECORATE, &[t_push_struct, 0, DEC_OFFSET, 0]);
+    if use_thread_dims {
+        w.inst(OP_MEMBER_DECORATE, &[t_push_struct, 1, DEC_OFFSET, 128]);
+    }
+    w.inst(OP_DECORATE, &[t_bda_u32_struct, DEC_BLOCK]);
+    w.inst(OP_MEMBER_DECORATE, &[t_bda_u32_struct, 0, DEC_OFFSET, 0]);
+    w.inst(OP_DECORATE, &[t_bda_uvec4_struct, DEC_BLOCK]);
+    w.inst(OP_MEMBER_DECORATE, &[t_bda_uvec4_struct, 0, DEC_OFFSET, 0]);
+    let image_vars = IMAGE_DIMS
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (tex_vars[i], texture_binding(d)))
+        .chain(std::iter::once((samp_var, BINDING_SAMPLERS)))
+        .chain(
+            IMAGE_DIMS
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (simg_vars[i], storage_binding(d))),
+        )
+        .chain(
+            IMAGE_DIMS
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (aimg_vars[i], storage_binding(d))),
+        )
+        .collect::<Vec<_>>();
+    for (var, binding) in image_vars {
+        if let Some(v) = var {
+            w.inst(OP_DECORATE, &[v, DEC_DESCRIPTOR_SET, 0]);
+            w.inst(OP_DECORATE, &[v, DEC_BINDING, binding]);
+        }
+    }
+
+    // Type definitions
+    w.inst(OP_TYPE_VOID, &[t_void]);
+    w.inst(OP_TYPE_BOOL, &[t_bool]);
+    w.inst(OP_TYPE_INT, &[t_u32, 32, 0]);
+    w.inst(OP_TYPE_INT, &[t_u64, 64, 0]);
+    w.inst(OP_TYPE_FLOAT, &[t_f32, 32]);
+    w.inst(OP_TYPE_VECTOR, &[t_uvec3, t_u32, 3]);
+    w.inst(OP_TYPE_VECTOR, &[t_uvec4, t_u32, 4]);
+    w.inst(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+    w.inst(OP_CONSTANT, &[t_u32, c_32, 32]);
+    w.inst(OP_TYPE_ARRAY, &[t_sgpr_arr, t_u32, c_32]);
+    if use_thread_dims {
+        w.inst(OP_TYPE_STRUCT, &[t_push_struct, t_sgpr_arr, t_uvec3]);
+    } else {
+        w.inst(OP_TYPE_STRUCT, &[t_push_struct, t_sgpr_arr]);
+    }
+    if let Some(t_p) = t_ptr_push_uvec3 {
+        w.inst(OP_TYPE_POINTER, &[t_p, SC_PUSH_CONSTANT, t_uvec3]);
+    }
+    if let Some(t_p) = t_ptr_func_bool {
+        w.inst(OP_TYPE_POINTER, &[t_p, SC_FUNCTION, t_bool]);
+    }
+    w.inst(
+        OP_TYPE_POINTER,
+        &[t_ptr_push_struct, SC_PUSH_CONSTANT, t_push_struct],
+    );
+    w.inst(OP_TYPE_POINTER, &[t_ptr_push_u32, SC_PUSH_CONSTANT, t_u32]);
+
+    w.inst(OP_TYPE_POINTER, &[t_ptr_in_uvec3, SC_INPUT, t_uvec3]);
+    w.inst(OP_TYPE_POINTER, &[t_ptr_in_u32, SC_INPUT, t_u32]);
+
+    w.inst(OP_CONSTANT, &[t_u32, c_2, 2]);
+    let ballot_dwords = if shared_ballots {
+        let lanes = module.workgroup_size.iter().product::<u32>();
+        lanes.div_ceil(64).max(1) * 2
+    } else {
+        2
+    };
+    let c_ballot_dwords = w.id();
+    w.inst(OP_CONSTANT, &[t_u32, c_ballot_dwords, ballot_dwords]);
+    w.inst(OP_TYPE_ARRAY, &[t_ballot_arr, t_u32, c_ballot_dwords]);
+    w.inst(
+        OP_TYPE_POINTER,
+        &[t_ptr_wg_ballot_arr, SC_WORKGROUP, t_ballot_arr],
+    );
+    w.inst(OP_TYPE_POINTER, &[t_ptr_wg_u32, SC_WORKGROUP, t_u32]);
+
+    const MAX_LDS_DWORDS: u32 = 16384;
+    let lds_dwords = if module.uses_lds {
+        let constants: HashMap<_, _> = live()
+            .filter_map(|inst| match inst.op {
+                SsaOp::ConstU32(bits) => Some((inst.id, bits)),
+                _ => None,
+            })
+            .collect();
+        // Keep the console LDS capacity when any address depends on runtime
+        // values. Constant-only kernels only need the highest referenced word.
+        live()
+            .filter_map(|inst| match inst.op {
+                SsaOp::LdsLoadU32 { byte_addr }
+                | SsaOp::LdsStoreU32 { byte_addr, .. }
+                | SsaOp::LdsAtomicAddU32 { byte_addr, .. }
+                | SsaOp::LdsAtomic { byte_addr, .. } => Some(byte_addr),
+                SsaOp::Alu {
+                    op: AluOp::Rmw { lds: true, .. },
+                    ref args,
+                } => Some(args[0]),
+                _ => None,
+            })
+            .try_fold(1, |size, address| {
+                constants
+                    .get(&address)
+                    .map(|&bytes| size.max((bytes / 4 + 1).min(MAX_LDS_DWORDS)))
+            })
+            .unwrap_or(MAX_LDS_DWORDS)
+    } else {
+        1
+    };
+    w.inst(OP_CONSTANT, &[t_u32, c_lds_len, lds_dwords]);
+    if let Some(c_max) = c_lds_max_idx {
+        w.inst(OP_CONSTANT, &[t_u32, c_max, lds_dwords.saturating_sub(1)]);
+    }
+    w.inst(OP_TYPE_ARRAY, &[t_lds_arr, t_u32, c_lds_len]);
+    w.inst(
+        OP_TYPE_POINTER,
+        &[t_ptr_wg_lds_arr, SC_WORKGROUP, t_lds_arr],
+    );
+
+    if uses_spill {
+        let c_len = c_spill_len.unwrap();
+        let t_arr = t_spill_arr.unwrap();
+        let t_ptr_arr = t_ptr_func_spill_arr.unwrap();
+        let t_ptr_el = t_ptr_func_u32.unwrap();
+        w.inst(OP_CONSTANT, &[t_u32, c_len, module.spill_dwords.max(1)]);
+        w.inst(OP_TYPE_ARRAY, &[t_arr, t_u32, c_len]);
+        w.inst(OP_TYPE_POINTER, &[t_ptr_arr, SC_FUNCTION, t_arr]);
+        w.inst(OP_TYPE_POINTER, &[t_ptr_el, SC_FUNCTION, t_u32]);
+    } else if let Some(t_ptr_el) = t_ptr_func_u32 {
+        w.inst(OP_TYPE_POINTER, &[t_ptr_el, SC_FUNCTION, t_u32]);
+    }
+    if let (Some(c64), Some(t_arr), Some(t_ptr_arr)) = (c_64, t_wave_lds_arr, t_ptr_wg_wave_lds_arr)
+    {
+        w.inst(OP_CONSTANT, &[t_u32, c64, 64]);
+        w.inst(OP_TYPE_ARRAY, &[t_arr, t_u32, c64]);
+        w.inst(OP_TYPE_POINTER, &[t_ptr_arr, SC_WORKGROUP, t_arr]);
+    }
+    if let Some(t_ptr) = t_ptr_img_u32 {
+        w.inst(OP_TYPE_POINTER, &[t_ptr, SC_IMAGE, t_u32]);
+    }
+    if let (Some(t_as), Some(t_rq), Some(t_ptr_rq)) =
+        (t_accel_struct, t_ray_query, t_ptr_func_ray_query)
+    {
+        w.inst(OP_TYPE_ACCELERATION_STRUCTURE_KHR, &[t_as]);
+        w.inst(crate::rayquery::OP_TYPE_RAY_QUERY_KHR, &[t_rq]);
+        w.inst(OP_TYPE_POINTER, &[t_ptr_rq, SC_FUNCTION, t_rq]);
+    }
+
+    w.inst(OP_TYPE_STRUCT, &[t_bda_u32_struct, t_u32]);
+    w.inst(
+        OP_TYPE_POINTER,
+        &[t_bda_u32_ptr, SC_PHYSICAL_STORAGE_BUFFER, t_bda_u32_struct],
+    );
+    w.inst(
+        OP_TYPE_POINTER,
+        &[t_bda_u32_field_ptr, SC_PHYSICAL_STORAGE_BUFFER, t_u32],
+    );
+
+    w.inst(OP_TYPE_STRUCT, &[t_bda_uvec4_struct, t_uvec4]);
+    w.inst(
+        OP_TYPE_POINTER,
+        &[
+            t_bda_uvec4_ptr,
+            SC_PHYSICAL_STORAGE_BUFFER,
+            t_bda_uvec4_struct,
+        ],
+    );
+    w.inst(
+        OP_TYPE_POINTER,
+        &[t_bda_uvec4_field_ptr, SC_PHYSICAL_STORAGE_BUFFER, t_uvec4],
+    );
+
+    w.inst(OP_TYPE_VECTOR, &[t_v2f, t_f32, 2]);
+    w.inst(OP_TYPE_VECTOR, &[t_v4f, t_f32, 4]);
+    w.inst(OP_TYPE_INT, &[t_i32, 32, 1]);
+    w.inst(OP_TYPE_POINTER, &[t_ptr_in_i32, SC_INPUT, t_i32]);
+    w.inst(OP_TYPE_POINTER, &[t_ptr_in_bool, SC_INPUT, t_bool]);
+    w.inst(OP_TYPE_POINTER, &[t_ptr_in_v4f, SC_INPUT, t_v4f]);
+    w.inst(OP_TYPE_POINTER, &[t_ptr_out_v4f, SC_OUTPUT, t_v4f]);
+    w.inst(OP_TYPE_POINTER, &[t_ptr_out_f32, SC_OUTPUT, t_f32]);
+    w.inst(OP_TYPE_VECTOR, &[t_uv2, t_u32, 2]);
+    w.inst(OP_TYPE_VECTOR, &[t_v3f, t_f32, 3]);
+    if let Some((fn_type, _)) = ray_query_fn {
+        w.inst(
+            OP_TYPE_FUNCTION,
+            &[
+                fn_type, t_f32, t_u64, t_u32, t_u32, t_v3f, t_f32, t_v3f, t_f32,
+            ],
+        );
+    }
+    if uses_textures || uses_storage {
+        // Float images of each class in use; format Unknown (the view says
+        // what it is).
+        w.inst(OP_CONSTANT, &[t_u32, c_img_len, image_array_len]);
+        for (i, &d) in IMAGE_DIMS.iter().enumerate() {
+            let (sdim, arrayed) = spirv_dim(d);
+            if tex_dims[i] {
+                w.inst(OP_TYPE_IMAGE, &[t_img[i], t_f32, sdim, 0, arrayed, 0, 1, 0]);
+                w.inst(OP_TYPE_SAMPLED_IMAGE, &[t_sampled[i], t_img[i]]);
+                w.inst(OP_TYPE_ARRAY, &[t_img_arr[i], t_img[i], c_img_len]);
+                w.inst(
+                    OP_TYPE_POINTER,
+                    &[t_ptr_img_arr[i], SC_UNIFORM_CONSTANT, t_img_arr[i]],
+                );
+                w.inst(
+                    OP_TYPE_POINTER,
+                    &[t_ptr_img[i], SC_UNIFORM_CONSTANT, t_img[i]],
+                );
+            }
+            if stor_dims[i] {
+                w.inst(
+                    OP_TYPE_IMAGE,
+                    &[t_simg[i], t_f32, sdim, 0, arrayed, 0, 2, 0],
+                );
+                w.inst(OP_TYPE_ARRAY, &[t_simg_arr[i], t_simg[i], c_img_len]);
+                if atom_dims[i] {
+                    // Sampled type u32, storage (2), format R32ui (33).
+                    w.inst(
+                        OP_TYPE_IMAGE,
+                        &[t_aimg[i], t_u32, sdim, 0, arrayed, 0, 2, 33],
+                    );
+                    w.inst(OP_TYPE_ARRAY, &[t_aimg_arr[i], t_aimg[i], c_img_len]);
+                    w.inst(
+                        OP_TYPE_POINTER,
+                        &[t_ptr_aimg_arr[i], SC_UNIFORM_CONSTANT, t_aimg_arr[i]],
+                    );
+                    w.inst(
+                        OP_TYPE_POINTER,
+                        &[t_ptr_aimg[i], SC_UNIFORM_CONSTANT, t_aimg[i]],
+                    );
+                }
+                w.inst(
+                    OP_TYPE_POINTER,
+                    &[t_ptr_simg_arr[i], SC_UNIFORM_CONSTANT, t_simg_arr[i]],
+                );
+                w.inst(
+                    OP_TYPE_POINTER,
+                    &[t_ptr_simg[i], SC_UNIFORM_CONSTANT, t_simg[i]],
+                );
+            }
+        }
+        w.inst(OP_TYPE_SAMPLER, &[t_sampler]);
+        w.inst(OP_TYPE_ARRAY, &[t_sampler_arr, t_sampler, c_img_len]);
+        w.inst(
+            OP_TYPE_POINTER,
+            &[t_ptr_sampler_arr, SC_UNIFORM_CONSTANT, t_sampler_arr],
+        );
+        w.inst(
+            OP_TYPE_POINTER,
+            &[t_ptr_sampler, SC_UNIFORM_CONSTANT, t_sampler],
+        );
+    }
+
+    // Constant pool
+    let mut const_u32: HashMap<u32, u32> = HashMap::new();
+    let mut const_u64: HashMap<u64, u32> = HashMap::new();
+    let mut const_f32: HashMap<u32, u32> = HashMap::new();
+    const_u32.insert(2, c_2);
+    const_u32.insert(32, c_32);
+
+    let c_true = w.id();
+    let c_false = w.id();
+    w.inst(OP_CONSTANT_TRUE, &[t_bool, c_true]);
+    w.inst(OP_CONSTANT_FALSE, &[t_bool, c_false]);
+
+    for val in [
+        0u32,
+        1,
+        3,
+        4,
+        5,
+        8,
+        31,
+        63,
+        64,
+        0x108,
+        0x7f80_0000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+    ] {
+        const_u32.entry(val).or_insert_with(|| {
+            let id = w.id();
+            w.inst(OP_CONSTANT, &[t_u32, id, val]);
+            id
+        });
+    }
+    let c_zero = const_u32[&0];
+    let c_one = const_u32[&1];
+    let c_two = const_u32[&2];
+    let c_scope_wg = c_two; // Scope::Workgroup = 2
+    let c_scope_subgroup = const_u32[&3]; // Scope::Subgroup = 3
+    let c_sem_wg = const_u32[&0x108]; // AcquireRelease | WorkgroupMemory
+    let c_invalid_node = const_u32[&0xffff_ffff];
+    let c_f32_exp_mask = const_u32[&0x7f80_0000];
+    let c_i32_max = const_u32[&0x7fff_ffff];
+    let c_i32_min = const_u32[&0x8000_0000];
+
+    let c_fzero = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fzero, 0.0f32.to_bits()]);
+    const_f32.insert(0.0f32.to_bits(), c_fzero);
+    let c_finf = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_finf, f32::INFINITY.to_bits()]);
+    const_f32.insert(f32::INFINITY.to_bits(), c_finf);
+
+    let c_fone = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fone, 1.0f32.to_bits()]);
+    const_f32.insert(1.0f32.to_bits(), c_fone);
+
+    // Saturation bounds for RDNA2 v_cvt_{u32,i32}_f32 (prevents SPIR-V OpConvertFTo{U,S} UB).
+    let c_fu32_max = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fu32_max, 0x4f7f_ffffu32]); // 4294967040.0
+    let c_fu32_hi = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fu32_hi, 0x4f80_0000u32]); // 4294967296.0
+    let c_fi32_min = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fi32_min, 0xcf00_0000u32]); // -2147483648.0
+    let c_fi32_max = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fi32_max, 0x4eff_ffffu32]); // 2147483520.0
+    let c_fi32_hi = w.id();
+    w.inst(OP_CONSTANT, &[t_f32, c_fi32_hi, 0x4f00_0000u32]); // 2147483648.0
+    let nan_scrub_enabled = std::env::var_os("STRATA_NAN_SCRUB").is_none_or(|v| v != "0");
+
+    let c_32_u64 = w.id();
+    w.inst(OP_CONSTANT, &[t_u64, c_32_u64, 32, 0]);
+    const_u64.insert(32, c_32_u64);
+
+    // Pre-emit constants referenced by live SSA instructions
+    let mut needs_bvh_offsets = false;
+    for block in &module.blocks {
+        for inst in &block.insts {
+            if inst.dead {
+                continue;
+            }
+            match &inst.op {
+                SsaOp::ConstU32(v) => {
+                    const_u32.entry(*v).or_insert_with(|| {
+                        let id = w.id();
+                        w.inst(OP_CONSTANT, &[t_u32, id, *v]);
+                        id
+                    });
+                }
+                SsaOp::ConstF32(bits) => {
+                    const_f32.entry(*bits).or_insert_with(|| {
+                        let id = w.id();
+                        w.inst(OP_CONSTANT, &[t_f32, id, *bits]);
+                        id
+                    });
+                }
+                SsaOp::PushConstSgpr(idx) => {
+                    const_u32.entry(*idx as u32).or_insert_with(|| {
+                        let id = w.id();
+                        w.inst(OP_CONSTANT, &[t_u32, id, *idx as u32]);
+                        id
+                    });
+                }
+                SsaOp::SpillLoad { slot } | SsaOp::SpillStore { slot, .. } => {
+                    const_u32.entry(*slot).or_insert_with(|| {
+                        let id = w.id();
+                        w.inst(OP_CONSTANT, &[t_u32, id, *slot]);
+                        id
+                    });
+                }
+                SsaOp::BdaLoad { byte_offset, .. } | SsaOp::BdaStore { byte_offset, .. } => {
+                    if *byte_offset != 0 {
+                        let off = *byte_offset as u64;
+                        const_u64.entry(off).or_insert_with(|| {
+                            let id = w.id();
+                            w.inst(OP_CONSTANT, &[t_u64, id, off as u32, (off >> 32) as u32]);
+                            id
+                        });
+                    }
+                    if let SsaOp::BdaStore { values, .. } = &inst.op
+                        && values.len() != 4
+                    {
+                        for lane in 1..values.len() {
+                            let off = lane as u64 * 4;
+                            const_u64.entry(off).or_insert_with(|| {
+                                let id = w.id();
+                                w.inst(OP_CONSTANT, &[t_u64, id, off as u32, (off >> 32) as u32]);
+                                id
+                            });
+                        }
+                    }
+                }
+                SsaOp::Bvh64IntersectBox32 { .. } => {
+                    if !use_radv_bvh64 {
+                        needs_bvh_offsets = true;
+                    }
+                }
+                SsaOp::ImageSample { slot, .. }
+                | SsaOp::ImageSampleDref { slot, .. }
+                | SsaOp::ImageQuerySize { slot, .. }
+                | SsaOp::ImageFetch { slot, .. }
+                | SsaOp::ImageStore { slot, .. } => {
+                    const_u32.entry(*slot).or_insert_with(|| {
+                        let id = w.id();
+                        w.inst(OP_CONSTANT, &[t_u32, id, *slot]);
+                        id
+                    });
+                }
+                SsaOp::WavePermute { op, .. } => {
+                    use crate::wave_ops::LanePermuteOp;
+                    let mut needed: Vec<u32> = Vec::new();
+                    match *op {
+                        LanePermuteOp::ReadLane { lane } | LanePermuteOp::WriteLane { lane } => {
+                            needed.push(lane);
+                        }
+                        LanePermuteOp::DsSwizzle { offset16 } => {
+                            if (offset16 & 0x8000) != 0 {
+                                needed.extend_from_slice(&[u32::from(offset16), 1, 3, !3u32]);
+                            } else {
+                                let and_m = u32::from(offset16 & 0x1F);
+                                let or_m = u32::from((offset16 >> 5) & 0x1F);
+                                let xor_m = u32::from((offset16 >> 10) & 0x1F);
+                                needed.extend_from_slice(&[and_m, or_m, xor_m, 31, !31u32]);
+                            }
+                        }
+                        LanePermuteOp::DsBpermute => {
+                            needed.push(2);
+                        }
+                        LanePermuteOp::PermLane16 { .. } | LanePermuteOp::PermLaneX16 { .. } => {
+                            needed.extend_from_slice(&[2, 7, 15, 16, !15u32]);
+                        }
+                        _ => {}
+                    }
+                    for k in needed {
+                        const_u32.entry(k).or_insert_with(|| {
+                            let id = w.id();
+                            w.inst(OP_CONSTANT, &[t_u32, id, k]);
+                            id
+                        });
+                    }
+                }
+                SsaOp::ImageGather { slot, comp, .. } => {
+                    for &k in &[*slot, *comp] {
+                        const_u32.entry(k).or_insert_with(|| {
+                            let id = w.id();
+                            w.inst(OP_CONSTANT, &[t_u32, id, k]);
+                            id
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Constants the image coordinate builders use (cube face decoding).
+    for val in [4u32, 6, 7, 8, 16] {
+        const_u32.entry(val).or_insert_with(|| {
+            let id = w.id();
+            w.inst(OP_CONSTANT, &[t_u32, id, val]);
+            id
+        });
+    }
+    for val in [1.5f32, 2.0, -1.0] {
+        const_f32.entry(val.to_bits()).or_insert_with(|| {
+            let id = w.id();
+            w.inst(OP_CONSTANT, &[t_f32, id, val.to_bits()]);
+            id
+        });
+    }
+    if let Some((lo, hi, _)) = bma_ids {
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, lo, 0]);
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, hi, 0]);
+        use crate::bma::{TABLE_HEADER_BYTES, hdr};
+        for off in [
+            hdr::MAP_BUILD,
+            hdr::TILES_X,
+            hdr::TILES_Y,
+            hdr::TILE_SHIFT,
+            hdr::RAYS,
+            hdr::DEPTH,
+            hdr::FLAGS,
+            hdr::ROOT_LO,
+            hdr::ROOT_HI,
+            hdr::SAMPLE_BUILD,
+            hdr::PATHS_OFFSET,
+            hdr::SINK,
+            TABLE_HEADER_BYTES,
+            crate::bma::BUILD_ID_BEFORE_ROOT,
+            crate::bma::SIZE_BEFORE_ROOT,
+            crate::bvh::Box32Meta::DEPTH_OFFSET as u64,
+        ] {
+            const_u64.entry(off).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u64, id, off as u32, (off >> 32) as u32]);
+                id
+            });
+        }
+        for val in [
+            1u32,
+            2,
+            4,
+            0xffff,
+            crate::bma::FLAG_ENABLED,
+            crate::bma::FLAG_PRIMARY,
+        ] {
+            const_u32.entry(val).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u32, id, val]);
+                id
+            });
+        }
+    }
+    if let Some(spec) = bma_prior_spec {
+        w.inst(
+            OP_SPEC_CONSTANT,
+            &[t_f32, spec, module.bma_prior_threshold.to_bits()],
+        );
+        for off in [120u64, 124u64] {
+            const_u64.entry(off).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u64, id, off as u32, 0]);
+                id
+            });
+        }
+    }
+    if let Some((slo, shi)) = scratch_spec_ids {
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, slo, 0]);
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, shi, 0]);
+        if let crate::spill::SpillBacking::BdaScratch { bytes_per_lane } = module.spill_backing {
+            let bpl = u64::from(bytes_per_lane);
+            const_u64.entry(bpl).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u64, id, bpl as u32, (bpl >> 32) as u32]);
+                id
+            });
+        }
+        for inst in live() {
+            if let SsaOp::SpillLoad { slot } | SsaOp::SpillStore { slot, .. } = inst.op {
+                let off = u64::from(slot) * 4;
+                const_u64.entry(off).or_insert_with(|| {
+                    let id = w.id();
+                    w.inst(OP_CONSTANT, &[t_u64, id, off as u32, (off >> 32) as u32]);
+                    id
+                });
+            }
+        }
+    }
+    if needs_bvh_offsets {
+        for off in (16u64..112).step_by(4) {
+            const_u64.entry(off).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u64, id, off as u32, 0]);
+                id
+            });
+        }
+    }
+    if let Some((plo, phi)) = bvh_page_dir_spec {
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, plo, 0]);
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, phi, 0]);
+        for off in [
+            0u64,
+            2u64,
+            crate::bvh::BVH_PAGE_SHIFT,
+            crate::bvh::BVH_BOX32_TAIL_OFFSET,
+        ] {
+            const_u64.entry(off).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u64, id, off as u32, (off >> 32) as u32]);
+                id
+            });
+        }
+    }
+
+    // Interface variables
+    if stage.has_workgroup() {
+        w.inst(OP_VARIABLE, &[t_ptr_in_uvec3, global_id_var, SC_INPUT]);
+    }
+    for (var, _) in compute_id_vars {
+        if let Some(var) = var {
+            w.inst(OP_VARIABLE, &[t_ptr_in_uvec3, var, SC_INPUT]);
+        }
+    }
+    let prim_types = PrimTypes {
+        t_u32,
+        t_i32,
+        t_f32,
+        t_v3f,
+        t_v4f,
+        t_uv2,
+        t_uvec3,
+        t_ptr_in_i32,
+        t_ptr_in_v4f,
+        t_ptr_out_v4f,
+    };
+    let mesh_param_arr = prim.declare(&mut w, &prim_types, &mut const_u32);
+    for &(_, _, var) in &attr_vars {
+        w.inst(OP_VARIABLE, &[t_ptr_in_v4f, var, SC_INPUT]);
+    }
+    for v in vid_var.iter().chain(iid_var.iter()) {
+        w.inst(OP_VARIABLE, &[t_ptr_in_i32, *v, SC_INPUT]);
+    }
+    if let Some(v) = frag_coord_var {
+        w.inst(OP_VARIABLE, &[t_ptr_in_v4f, v, SC_INPUT]);
+    }
+    if let Some(v) = front_facing_var {
+        w.inst(OP_VARIABLE, &[t_ptr_in_bool, v, SC_INPUT]);
+    }
+    if let Some(v) = sample_id_var {
+        w.inst(OP_VARIABLE, &[t_ptr_in_i32, v, SC_INPUT]);
+    }
+    for &(t, var) in &out_vars {
+        let ty = match (t, &prim.mesh) {
+            (ExportTarget::Position, Some(m)) => m.t_ptr_vtx_arr,
+            (_, Some(_)) => mesh_param_arr.expect("mesh shaders declare a parameter array"),
+            (ExportTarget::Depth, None) => t_ptr_out_f32,
+            (_, None) => t_ptr_out_v4f,
+        };
+        w.inst(OP_VARIABLE, &[ty, var, SC_OUTPUT]);
+    }
+    w.inst(
+        OP_VARIABLE,
+        &[t_ptr_push_struct, push_var, SC_PUSH_CONSTANT],
+    );
+    if let Some(v) = local_idx_var {
+        w.inst(OP_VARIABLE, &[t_ptr_in_u32, v, SC_INPUT]);
+    }
+    if let Some(v) = sg_local_id_var {
+        w.inst(OP_VARIABLE, &[t_ptr_in_u32, v, SC_INPUT]);
+    }
+    if let Some(v) = ballot_shared_var {
+        w.inst(OP_VARIABLE, &[t_ptr_wg_ballot_arr, v, SC_WORKGROUP]);
+    }
+    if let (Some(v), Some(t_ptr)) = (wave_lds_var, t_ptr_wg_wave_lds_arr) {
+        w.inst(OP_VARIABLE, &[t_ptr, v, SC_WORKGROUP]);
+    }
+    if let Some(v) = lds_var {
+        w.inst(OP_VARIABLE, &[t_ptr_wg_lds_arr, v, SC_WORKGROUP]);
+    }
+    for i in 0..4 {
+        if let Some(v) = tex_vars[i] {
+            w.inst(OP_VARIABLE, &[t_ptr_img_arr[i], v, SC_UNIFORM_CONSTANT]);
+        }
+    }
+    if let Some(v) = samp_var {
+        w.inst(OP_VARIABLE, &[t_ptr_sampler_arr, v, SC_UNIFORM_CONSTANT]);
+    }
+    for i in 0..4 {
+        if let Some(v) = simg_vars[i] {
+            w.inst(OP_VARIABLE, &[t_ptr_simg_arr[i], v, SC_UNIFORM_CONSTANT]);
+        }
+        if let Some(v) = aimg_vars[i] {
+            w.inst(OP_VARIABLE, &[t_ptr_aimg_arr[i], v, SC_UNIFORM_CONSTANT]);
+        }
+    }
+
+    let img_ids = ImgIds {
+        t_img,
+        t_ptr_img,
+        t_sampled,
+        tex_vars,
+        t_sampler,
+        t_ptr_sampler,
+        samp_var,
+    };
+    let ext_ids = ExtIds {
+        t_uv2,
+        t_uvec3,
+        glsl_ext,
+        c_bits: [const_u32[&0], const_u32[&8], const_u32[&16]],
+        c_six: const_u32[&6],
+    };
+    let cube_ids = CoordIds {
+        t_f32,
+        t_u32,
+        t_bool,
+        t_v2f,
+        t_v3f,
+        c_half3: const_f32[&1.5f32.to_bits()],
+        c_ftwo: const_f32[&2.0f32.to_bits()],
+        c_fone,
+        c_fmone: const_f32[&(-1.0f32).to_bits()],
+        c_u: [0u32, 1, 2, 3, 4, 5, 7].map(|k| const_u32[&k]),
+    };
+
+    let ext = ext_emit::ExtEmit::declare(
+        &mut w,
+        module,
+        ext_emit::SharedTypes {
+            bool_: t_bool,
+            u32_: t_u32,
+            u64_: t_u64,
+            f32_: t_f32,
+            ptr_wg_u32: t_ptr_wg_u32,
+            ptr_bda_u32_block: t_bda_u32_ptr,
+            ptr_bda_u32_field: t_bda_u32_field_ptr,
+            lds_var,
+        },
+    );
+
+    // Function body with multi-block labels
+    w.inst(OP_FUNCTION, &[t_void, main_fn, 0, t_fn]);
+    let block_labels: Vec<u32> = (0..module.blocks.len()).map(|_| w.id()).collect();
+    let mut val_map: HashMap<ValueId, u32> = HashMap::new();
+    // Phi operands defined later (loop back edges): `(word index, value)`.
+    let mut phi_patches: Vec<(usize, ValueId)> = Vec::new();
+
+    for bi in block_order(module) {
+        let block = &module.blocks[bi];
+        w.inst(OP_LABEL, &[block_labels[bi]]);
+
+        // SPIR-V requires Function-storage-class OpVariable declarations at the very
+        // start of the entry block (before any other instructions).
+        if bi == 0 {
+            if let (Some(sv), Some(t_ptr_arr)) = (spill_var, t_ptr_func_spill_arr) {
+                w.inst(OP_VARIABLE, &[t_ptr_arr, sv, SC_FUNCTION]);
+            }
+            if let (Some((_, _, counter)), Some(t_ptr)) = (bma_ids, t_ptr_func_u32) {
+                w.inst(OP_VARIABLE, &[t_ptr, counter, SC_FUNCTION, c_zero]);
+            }
+            if let (Some(pa), Some(t_ptr)) = (partial_active_var, t_ptr_func_bool) {
+                w.inst(OP_VARIABLE, &[t_ptr, pa, SC_FUNCTION]);
+            }
+            prim.prologue(&mut w, &prim_types, c_zero);
+            if let Some(t_ptr_dt) = t_ptr_push_uvec3 {
+                let gid = w.id();
+                w.inst(OP_LOAD, &[t_uvec3, gid, global_id_var]);
+                let dt_ptr = w.id();
+                w.inst(OP_ACCESS_CHAIN, &[t_ptr_dt, dt_ptr, push_var, c_one]);
+                let dt = w.id();
+                w.inst(OP_LOAD, &[t_uvec3, dt, dt_ptr]);
+                let gx = w.id();
+                let gy = w.id();
+                let gz = w.id();
+                w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, gx, gid, 0]);
+                w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, gy, gid, 1]);
+                w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, gz, gid, 2]);
+                let dx = w.id();
+                let dy = w.id();
+                let dz = w.id();
+                w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, dx, dt, 0]);
+                w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, dy, dt, 1]);
+                w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, dz, dt, 2]);
+                let lx = w.id();
+                let ly = w.id();
+                let lz = w.id();
+                w.inst(OP_U_LESS_THAN, &[t_bool, lx, gx, dx]);
+                w.inst(OP_U_LESS_THAN, &[t_bool, ly, gy, dy]);
+                w.inst(OP_U_LESS_THAN, &[t_bool, lz, gz, dz]);
+                let lxy = w.id();
+                let in_bounds = w.id();
+                w.inst(OP_LOGICAL_AND, &[t_bool, lxy, lx, ly]);
+                w.inst(OP_LOGICAL_AND, &[t_bool, in_bounds, lxy, lz]);
+                if let Some(pa) = partial_active_var {
+                    w.inst(OP_STORE, &[pa, in_bounds]);
+                } else {
+                    let ret_lbl = w.id();
+                    let cont_lbl = w.id();
+                    w.inst(OP_SELECTION_MERGE, &[cont_lbl, 0]);
+                    w.inst(OP_BRANCH_CONDITIONAL, &[in_bounds, cont_lbl, ret_lbl]);
+                    w.inst(OP_LABEL, &[ret_lbl]);
+                    w.inst(OP_RETURN, &[]);
+                    w.inst(OP_LABEL, &[cont_lbl]);
+                }
+            }
+        }
+
+        // SPIR-V requires all OpPhi instructions at the very start of the block.
+        for inst in &block.insts {
+            if inst.dead {
+                continue;
+            }
+            if let SsaOp::Phi { incoming } = &inst.op {
+                let res_ty = match inst.ty {
+                    Ty::Bool => t_bool,
+                    Ty::U32 => t_u32,
+                    Ty::F32 => t_f32,
+                    Ty::U64 => t_u64,
+                    Ty::U32x4 => t_uvec4,
+                };
+                let res = w.id();
+                let mut ops = vec![res_ty, res];
+                let first_word = w.body.len() + 1;
+                for &(pred_blk, val_id) in incoming {
+                    match val_map.get(&val_id) {
+                        Some(&id) => ops.push(id),
+                        None => {
+                            phi_patches.push((first_word + ops.len(), val_id));
+                            ops.push(0);
+                        }
+                    }
+                    ops.push(block_labels[pred_blk]);
+                }
+                w.inst(OP_PHI, &ops);
+                val_map.insert(inst.id, res);
+            }
+        }
+
+        for inst in &block.insts {
+            if inst.dead || matches!(inst.op, SsaOp::Phi { .. }) {
+                continue;
+            }
+            match &inst.op {
+                SsaOp::Phi { .. } => unreachable!(),
+                SsaOp::ConstU32(v) => {
+                    val_map.insert(inst.id, const_u32[v]);
+                }
+                SsaOp::ConstF32(bits) => {
+                    val_map.insert(inst.id, const_f32[bits]);
+                }
+                SsaOp::ConstBool(b) => {
+                    val_map.insert(inst.id, if *b { c_true } else { c_false });
+                }
+                SsaOp::PushConstSgpr(idx) => {
+                    let ptr = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[
+                            t_ptr_push_u32,
+                            ptr,
+                            push_var,
+                            c_zero,
+                            const_u32[&(*idx as u32)],
+                        ],
+                    );
+                    let res = w.id();
+                    w.inst(OP_LOAD, &[t_u32, res, ptr]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ThreadId(axis) | SsaOp::GroupId(axis) | SsaOp::LocalThreadId(axis) => {
+                    let input = match inst.op {
+                        SsaOp::GroupId(_) => compute_id_vars[0].0.unwrap(),
+                        SsaOp::LocalThreadId(_) => compute_id_vars[1].0.unwrap(),
+                        _ => global_id_var,
+                    };
+                    let ptr = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_ptr_in_u32, ptr, input, const_u32[&u32::from(*axis)]],
+                    );
+                    let raw = w.id();
+                    w.inst(OP_LOAD, &[t_u32, raw, ptr]);
+                    let res = if group_pack > 1 && *axis == 0 {
+                        match inst.op {
+                            SsaOp::LocalThreadId(0) => {
+                                let masked = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, masked, raw, const_u32[&31]]);
+                                masked
+                            }
+                            SsaOp::GroupId(0) => {
+                                let lid_ptr = w.id();
+                                w.inst(
+                                    OP_ACCESS_CHAIN,
+                                    &[t_ptr_in_u32, lid_ptr, compute_id_vars[1].0.unwrap(), c_zero],
+                                );
+                                let lid_x = w.id();
+                                w.inst(OP_LOAD, &[t_u32, lid_x, lid_ptr]);
+                                let sub_group = w.id();
+                                w.inst(
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u32, sub_group, lid_x, const_u32[&5]],
+                                );
+                                let base = w.id();
+                                w.inst(OP_I_MUL, &[t_u32, base, raw, const_u32[&group_pack]]);
+                                let packed_gid = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, packed_gid, base, sub_group]);
+                                packed_gid
+                            }
+                            _ => raw,
+                        }
+                    } else {
+                        raw
+                    };
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LocalThreadIndex => {
+                    let raw = w.id();
+                    w.inst(OP_LOAD, &[t_u32, raw, local_idx_var.unwrap()]);
+                    let res = if group_pack > 1 {
+                        let masked = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, masked, raw, const_u32[&31]]);
+                        masked
+                    } else {
+                        raw
+                    };
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::BitcastU32ToF32(a) => {
+                    let res = w.id();
+                    w.inst(OP_BITCAST, &[t_f32, res, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::BitcastF32ToU32(a) => {
+                    let res = w.id();
+                    w.inst(OP_BITCAST, &[t_u32, res, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::PackU64 { lo, hi } => {
+                    let lo64 = w.id();
+                    w.inst(OP_U_CONVERT, &[t_u64, lo64, val_map[lo]]);
+                    let hi64 = w.id();
+                    w.inst(OP_U_CONVERT, &[t_u64, hi64, val_map[hi]]);
+                    let hi_sh = w.id();
+                    w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u64, hi_sh, hi64, c_32_u64]);
+                    let res = w.id();
+                    w.inst(OP_BITWISE_OR, &[t_u64, res, lo64, hi_sh]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::UnpackLoU64(a) => {
+                    let res = w.id();
+                    w.inst(OP_U_CONVERT, &[t_u32, res, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::UnpackHiU64(a) => {
+                    let shifted = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u64, shifted, val_map[a], c_32_u64],
+                    );
+                    let res = w.id();
+                    w.inst(OP_U_CONVERT, &[t_u32, res, shifted]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::AddU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_I_ADD, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::SubU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_I_SUB, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::MulU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_I_MUL, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::AddU64(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_I_ADD, &[t_u64, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::AndU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_BITWISE_AND, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::OrU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_BITWISE_OR, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::XorU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_BITWISE_XOR, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ShlU32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LshrU32(a, b) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u32, res, val_map[a], val_map[b]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::AshrI32(a, b) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_ARITHMETIC,
+                        &[t_u32, res, val_map[a], val_map[b]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::BfeU32 { src, offset, width } => {
+                    let res = w.id();
+                    w.inst(
+                        OP_BIT_FIELD_U_EXTRACT,
+                        &[t_u32, res, val_map[src], val_map[offset], val_map[width]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::AddF32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_F_ADD, &[t_f32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::SubF32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_F_SUB, &[t_f32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::MulF32(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_F_MUL, &[t_f32, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::MulLegacyF32(a, b) => {
+                    if module.stage_config.nvidia_exact_float.is_some() {
+                        // NVIDIA host-float fast path (`STRATA_HOST_FLOAT` / `nvidia_exact_float`):
+                        // avoid integer bitcast domain crossings by testing float zero directly
+                        // (`FSETP` + `FSEL` on NVIDIA) while preserving `0 * Inf = 0`.
+                        let az = w.id();
+                        w.inst(OP_F_ORD_EQUAL, &[t_bool, az, val_map[a], c_fzero]);
+                        let bz = w.id();
+                        w.inst(OP_F_ORD_EQUAL, &[t_bool, bz, val_map[b], c_fzero]);
+                        let any_z = w.id();
+                        w.inst(OP_LOGICAL_OR, &[t_bool, any_z, az, bz]);
+                        let prod = w.id();
+                        w.inst(OP_F_MUL, &[t_f32, prod, val_map[a], val_map[b]]);
+                        let res = w.id();
+                        w.inst(OP_SELECT, &[t_f32, res, any_z, c_fzero, prod]);
+                        val_map.insert(inst.id, res);
+                    } else {
+                        // RDNA2 v_mul_legacy_f32 / v_mad_legacy_f32 / v_mac_legacy_f32:
+                        // flush subnormal factors (exponent == 0) to zero so 0 * Inf = 0
+                        // and subnormal * Inf = 0.
+                        let a_bits = w.id();
+                        w.inst(OP_BITCAST, &[t_u32, a_bits, val_map[a]]);
+                        let b_bits = w.id();
+                        w.inst(OP_BITCAST, &[t_u32, b_bits, val_map[b]]);
+                        let a_exp = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, a_exp, a_bits, c_f32_exp_mask]);
+                        let b_exp = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, b_exp, b_bits, c_f32_exp_mask]);
+                        let az = w.id();
+                        w.inst(OP_I_EQUAL, &[t_bool, az, a_exp, c_zero]);
+                        let bz = w.id();
+                        w.inst(OP_I_EQUAL, &[t_bool, bz, b_exp, c_zero]);
+                        let any_z = w.id();
+                        w.inst(OP_LOGICAL_OR, &[t_bool, any_z, az, bz]);
+                        let prod = w.id();
+                        w.inst(OP_F_MUL, &[t_f32, prod, val_map[a], val_map[b]]);
+                        let res = w.id();
+                        w.inst(OP_SELECT, &[t_f32, res, any_z, c_fzero, prod]);
+                        val_map.insert(inst.id, res);
+                    }
+                }
+                SsaOp::MinF32(a, b) => {
+                    let op_id = if module.stage_config.nvidia_exact_float.is_some() {
+                        GLSL_NMIN
+                    } else {
+                        GLSL_FMIN
+                    };
+                    let res = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, res, glsl_ext, op_id, val_map[a], val_map[b]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::MaxF32(a, b) => {
+                    let op_id = if module.stage_config.nvidia_exact_float.is_some() {
+                        GLSL_NMAX
+                    } else {
+                        GLSL_FMAX
+                    };
+                    let res = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, res, glsl_ext, op_id, val_map[a], val_map[b]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::FmaF32(a, b, c) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[
+                            t_f32, res, glsl_ext, GLSL_FMA, val_map[a], val_map[b], val_map[c],
+                        ],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::Log2F32(a) => {
+                    let res = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, res, glsl_ext, GLSL_LOG2, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::Exp2F32(a) => {
+                    let res = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, res, glsl_ext, GLSL_EXP2, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::RcpF32(a) => {
+                    let res = w.id();
+                    w.inst(OP_F_DIV, &[t_f32, res, c_fone, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::RsqF32(a) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, res, glsl_ext, GLSL_INV_SQRT, val_map[a]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::SqrtF32(a) => {
+                    let res = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, res, glsl_ext, GLSL_SQRT, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::FloorF32(a) => {
+                    let res = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, res, glsl_ext, GLSL_FLOOR, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::FractF32(a) => {
+                    let res = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, res, glsl_ext, GLSL_FRACT, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::CvtF32U32(a) => {
+                    let res = w.id();
+                    w.inst(OP_CONVERT_U_TO_F, &[t_f32, res, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::CvtU32F32(a) => {
+                    // Saturate to [0, u32::MAX] and map NaN -> 0 before OpConvertFToU.
+                    let x = val_map[a];
+                    let hi_clamped = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, hi_clamped, glsl_ext, GLSL_FMIN, x, c_fu32_max]);
+                    let clamped = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, clamped, glsl_ext, GLSL_FMAX, hi_clamped, c_fzero]);
+                    let conv = w.id();
+                    w.inst(OP_CONVERT_F_TO_U, &[t_u32, conv, clamped]);
+                    let is_nan = w.id();
+                    w.inst(OP_IS_NAN, &[t_bool, is_nan, x]);
+                    let is_neg = w.id();
+                    w.inst(OP_F_ORD_LESS_THAN, &[t_bool, is_neg, x, c_fzero]);
+                    let is_hi = w.id();
+                    w.inst(OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, is_hi, x, c_fu32_hi]);
+                    let r0 = w.id();
+                    w.inst(OP_SELECT, &[t_u32, r0, is_hi, c_invalid_node, conv]);
+                    let zero_out = w.id();
+                    w.inst(OP_LOGICAL_OR, &[t_bool, zero_out, is_nan, is_neg]);
+                    let res = w.id();
+                    w.inst(OP_SELECT, &[t_u32, res, zero_out, c_zero, r0]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::CvtF32I32(a) => {
+                    let res = w.id();
+                    w.inst(OP_CONVERT_S_TO_F, &[t_f32, res, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::CvtI32F32(a) => {
+                    // Saturate to [i32::MIN, i32::MAX] and map NaN -> 0 before OpConvertFToS.
+                    let x = val_map[a];
+                    let hi_clamped = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, hi_clamped, glsl_ext, GLSL_FMIN, x, c_fi32_max]);
+                    let clamped = w.id();
+                    w.inst(OP_EXT_INST, &[t_f32, clamped, glsl_ext, GLSL_FMAX, hi_clamped, c_fi32_min]);
+                    let conv = w.id();
+                    w.inst(OP_CONVERT_F_TO_S, &[t_u32, conv, clamped]);
+                    let is_nan = w.id();
+                    w.inst(OP_IS_NAN, &[t_bool, is_nan, x]);
+                    let is_hi = w.id();
+                    w.inst(OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, is_hi, x, c_fi32_hi]);
+                    let is_lo = w.id();
+                    w.inst(OP_F_ORD_LESS_THAN_EQUAL, &[t_bool, is_lo, x, c_fi32_min]);
+                    let r0 = w.id();
+                    w.inst(OP_SELECT, &[t_u32, r0, is_hi, c_i32_max, conv]);
+                    let r1 = w.id();
+                    w.inst(OP_SELECT, &[t_u32, r1, is_lo, c_i32_min, r0]);
+                    let res = w.id();
+                    w.inst(OP_SELECT, &[t_u32, res, is_nan, c_zero, r1]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::Cmp { op, ty, a, b } => {
+                    let spv_op = match (ty, op) {
+                        (CmpType::F32, CmpOp::Eq) => OP_F_ORD_EQUAL,
+                        (CmpType::F32, CmpOp::Ne) => OP_F_ORD_NOT_EQUAL,
+                        (CmpType::F32, CmpOp::Lt) => OP_F_ORD_LESS_THAN,
+                        (CmpType::F32, CmpOp::Le) => OP_F_ORD_LESS_THAN_EQUAL,
+                        (CmpType::F32, CmpOp::Gt) => OP_F_ORD_GREATER_THAN,
+                        (CmpType::F32, CmpOp::Ge) => OP_F_ORD_GREATER_THAN_EQUAL,
+                        (CmpType::U32, CmpOp::Eq) | (CmpType::I32, CmpOp::Eq) => OP_I_EQUAL,
+                        (CmpType::U32, CmpOp::Ne) | (CmpType::I32, CmpOp::Ne) => OP_I_NOT_EQUAL,
+                        (CmpType::U32, CmpOp::Lt) => OP_U_LESS_THAN,
+                        (CmpType::U32, CmpOp::Le) => OP_U_LESS_THAN_EQUAL,
+                        (CmpType::U32, CmpOp::Gt) => OP_U_GREATER_THAN,
+                        (CmpType::U32, CmpOp::Ge) => OP_U_GREATER_THAN_EQUAL,
+                        (CmpType::I32, CmpOp::Lt) => OP_S_LESS_THAN,
+                        (CmpType::I32, CmpOp::Le) => OP_S_LESS_THAN_EQUAL,
+                        (CmpType::I32, CmpOp::Gt) => OP_S_GREATER_THAN,
+                        (CmpType::I32, CmpOp::Ge) => OP_S_GREATER_THAN_EQUAL,
+                        (CmpType::F32, CmpOp::Nge) => OP_F_UNORD_LESS_THAN,
+                        (CmpType::F32, CmpOp::Nlg) => OP_F_UNORD_EQUAL,
+                        (CmpType::F32, CmpOp::Ngt) => OP_F_UNORD_LESS_THAN_EQUAL,
+                        (CmpType::F32, CmpOp::Nle) => OP_F_UNORD_GREATER_THAN,
+                        (CmpType::F32, CmpOp::Neq) => OP_F_UNORD_NOT_EQUAL,
+                        (CmpType::F32, CmpOp::Nlt) => OP_F_UNORD_GREATER_THAN_EQUAL,
+                        // `ssa.rs` lowers F/T/O/U/Class and the 16/64-bit
+                        // types into the predicates above.
+                        (ty, op) => unreachable!("Cmp {op:?} on {ty:?} reaches SPIR-V"),
+                    };
+                    let res = w.id();
+                    w.inst(spv_op, &[t_bool, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LogicalAnd(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_LOGICAL_AND, &[t_bool, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LogicalOr(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_LOGICAL_OR, &[t_bool, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LogicalXor(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_LOGICAL_NOT_EQUAL, &[t_bool, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LogicalNot(a) => {
+                    let res = w.id();
+                    w.inst(OP_LOGICAL_NOT, &[t_bool, res, val_map[a]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::SelectU32 { cond, t, f } => {
+                    let res = w.id();
+                    w.inst(
+                        OP_SELECT,
+                        &[t_u32, res, val_map[cond], val_map[t], val_map[f]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::WaveReadFirstLane(a) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                        &[t_u32, res, c_scope_subgroup, val_map[a]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::WaveBallot64Paired(lo_pred, hi_pred) => {
+                    // PairedLane2x register-only 64-lane ballot: bank 0 (lanes 0..31)
+                    // and bank 1 (lanes 32..63) each execute a host 32-lane ballot
+                    // with zero LDS and zero workgroup barriers.
+                    let ballot_lo = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[t_uvec4, ballot_lo, c_scope_subgroup, val_map[lo_pred]],
+                    );
+                    let ballot_hi = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[t_uvec4, ballot_hi, c_scope_subgroup, val_map[hi_pred]],
+                    );
+                    let lo = w.id();
+                    let hi = w.id();
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot_lo, 0]);
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot_hi, 0]);
+                    let lo64 = w.id();
+                    let hi64 = w.id();
+                    w.inst(OP_U_CONVERT, &[t_u64, lo64, lo]);
+                    w.inst(OP_U_CONVERT, &[t_u64, hi64, hi]);
+                    let hi_shifted = w.id();
+                    w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u64, hi_shifted, hi64, c_32_u64]);
+                    let full_mask = w.id();
+                    w.inst(OP_BITWISE_OR, &[t_u64, full_mask, lo64, hi_shifted]);
+                    val_map.insert(inst.id, full_mask);
+                }
+                SsaOp::WaveBallot64(pred) => {
+                    let (lo, hi) = if let Some(shared) = ballot_shared_var {
+                        // LocalInvocationIndex follows the guest's flattened
+                        // workgroup order even if the host's subgroup ordering
+                        // differs. Allocate a complete pair for every 64 lanes,
+                        // including the final partial wave.
+                        let tid = w.id();
+                        w.inst(OP_LOAD, &[t_u32, tid, local_idx_var.unwrap()]);
+                        let lane_bit = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, lane_bit, tid, const_u32[&31]]);
+                        let word = w.id();
+                        w.inst(OP_SHIFT_RIGHT_LOGICAL, &[t_u32, word, tid, const_u32[&5]]);
+                        let low_word = w.id();
+                        let high_word = w.id();
+                        let high_bit = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, high_bit, word, c_one]);
+                        w.inst(OP_I_SUB, &[t_u32, low_word, word, high_bit]);
+                        w.inst(OP_I_ADD, &[t_u32, high_word, low_word, c_one]);
+
+                        let p_lo = w.id();
+                        let p_hi = w.id();
+                        let p_word = w.id();
+                        for (ptr, index) in [(p_lo, low_word), (p_hi, high_word), (p_word, word)] {
+                            w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, shared, index]);
+                        }
+                        // Every lane clears both halves before any lane
+                        // contributes, so an absent upper half is defined.
+                        for ptr in [p_lo, p_hi] {
+                            let discarded = w.id();
+                            w.inst(
+                                OP_ATOMIC_EXCHANGE,
+                                &[t_u32, discarded, ptr, c_scope_wg, c_zero, c_zero],
+                            );
+                        }
+                        w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                        let bit = w.id();
+                        w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u32, bit, c_one, lane_bit]);
+                        let contribution = w.id();
+                        w.inst(
+                            OP_SELECT,
+                            &[t_u32, contribution, val_map[pred], bit, c_zero],
+                        );
+                        let discarded = w.id();
+                        w.inst(
+                            OP_ATOMIC_OR,
+                            &[t_u32, discarded, p_word, c_scope_wg, c_zero, contribution],
+                        );
+                        w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                        let lo = w.id();
+                        let hi = w.id();
+                        w.inst(OP_LOAD, &[t_u32, lo, p_lo]);
+                        w.inst(OP_LOAD, &[t_u32, hi, p_hi]);
+                        w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                        (lo, hi)
+                    } else {
+                        // Hardware subgroup semantics are required for an
+                        // unproven workgroup path. This emits no unsafe barrier
+                        // in divergent control flow or a graphics shader.
+                        let ballot = w.id();
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_BALLOT,
+                            &[t_uvec4, ballot, c_scope_subgroup, val_map[pred]],
+                        );
+                        let lo = w.id();
+                        let hi = w.id();
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot, 0]);
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot, 1]);
+                        (lo, hi)
+                    };
+                    let lo64 = w.id();
+                    let hi64 = w.id();
+                    w.inst(OP_U_CONVERT, &[t_u64, lo64, lo]);
+                    w.inst(OP_U_CONVERT, &[t_u64, hi64, hi]);
+                    let hi_shifted = w.id();
+                    w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u64, hi_shifted, hi64, c_32_u64]);
+                    let full_mask = w.id();
+                    w.inst(OP_BITWISE_OR, &[t_u64, full_mask, lo64, hi_shifted]);
+                    val_map.insert(inst.id, full_mask);
+                }
+                SsaOp::StageInput(input) => {
+                    let res = w.id();
+                    match *input {
+                        StageInput::VertexIndex | StageInput::InstanceIndex => {
+                            let var = if *input == StageInput::VertexIndex {
+                                vid_var
+                            } else {
+                                iid_var
+                            };
+                            let i = w.id();
+                            w.inst(OP_LOAD, &[t_i32, i, var.unwrap()]);
+                            w.inst(OP_BITCAST, &[t_u32, res, i]);
+                        }
+                        StageInput::FragCoord(chan) => {
+                            let v4 = w.id();
+                            w.inst(OP_LOAD, &[t_v4f, v4, frag_coord_var.unwrap()]);
+                            let f = w.id();
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, f, v4, u32::from(chan)]);
+                            w.inst(OP_BITCAST, &[t_u32, res, f]);
+                        }
+                        StageInput::FrontFacing => {
+                            let b = w.id();
+                            w.inst(OP_LOAD, &[t_bool, b, front_facing_var.unwrap()]);
+                            w.inst(OP_SELECT, &[t_u32, res, b, c_one, c_zero]);
+                        }
+                        StageInput::SampleId => {
+                            if let Some(sv) = sample_id_var {
+                                let i = w.id();
+                                w.inst(OP_LOAD, &[t_i32, i, sv]);
+                                let u = w.id();
+                                w.inst(OP_BITCAST, &[t_u32, u, i]);
+                                let c4 = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, c4, c_two, c_two]);
+                                let c8 = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, c8, c4, c4]);
+                                let c16 = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, c16, c8, c8]);
+                                let mask15 = w.id();
+                                w.inst(OP_I_SUB, &[t_u32, mask15, c16, c_one]);
+                                let low4 = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, low4, u, mask15]);
+                                w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u32, res, low4, c8]);
+                            } else {
+                                // ANCILLARY[11:8] sample index (defaults to 0 when SampleId builtin is not bound).
+                                w.inst(OP_BITWISE_OR, &[t_u32, res, c_zero, c_zero]);
+                            }
+                        }
+                        StageInput::RawSampleId => {
+                            if let Some(sv) = sample_id_var {
+                                let i = w.id();
+                                w.inst(OP_LOAD, &[t_i32, i, sv]);
+                                w.inst(OP_BITCAST, &[t_u32, res, i]);
+                            } else {
+                                w.inst(OP_BITWISE_OR, &[t_u32, res, c_zero, c_zero]);
+                            }
+                        }
+                        StageInput::PosFixedPt => {
+                            if let Some(fc) = frag_coord_var {
+                                let v4 = w.id();
+                                w.inst(OP_LOAD, &[t_v4f, v4, fc]);
+                                let fx = w.id();
+                                w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, fx, v4, 0]);
+                                let fy = w.id();
+                                w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, fy, v4, 1]);
+                                let ux = w.id();
+                                w.inst(OP_CONVERT_F_TO_U, &[t_u32, ux, fx]);
+                                let uy = w.id();
+                                w.inst(OP_CONVERT_F_TO_U, &[t_u32, uy, fy]);
+                                let c4 = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, c4, c_two, c_two]);
+                                let c8 = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, c8, c4, c4]);
+                                let c16 = w.id();
+                                w.inst(OP_I_ADD, &[t_u32, c16, c8, c8]);
+                                let hy = w.id();
+                                w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u32, hy, uy, c16]);
+                                w.inst(OP_BITWISE_OR, &[t_u32, res, ux, hy]);
+                            } else {
+                                w.inst(OP_BITWISE_OR, &[t_u32, res, c_zero, c_zero]);
+                            }
+                        }
+                        StageInput::TessCoord(chan) => {
+                            let v3 = w.id();
+                            w.inst(OP_LOAD, &[t_v3f, v3, prim.tess_coord.unwrap()]);
+                            let f = w.id();
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, f, v3, u32::from(chan)]);
+                            w.inst(OP_BITCAST, &[t_u32, res, f]);
+                        }
+                        StageInput::PrimitiveId | StageInput::InvocationId => {
+                            let var = if *input == StageInput::PrimitiveId {
+                                prim.primitive_id
+                            } else {
+                                prim.invocation_id
+                            };
+                            let i = w.id();
+                            w.inst(OP_LOAD, &[t_i32, i, var.unwrap()]);
+                            w.inst(OP_BITCAST, &[t_u32, res, i]);
+                        }
+                        StageInput::Attr { loc, chan, .. } => {
+                            let var = attr_vars.iter().find(|a| a.0 == loc).unwrap().2;
+                            let v4 = w.id();
+                            w.inst(OP_LOAD, &[t_v4f, v4, var]);
+                            let f = w.id();
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, f, v4, u32::from(chan)]);
+                            w.inst(OP_BITCAST, &[t_u32, res, f]);
+                        }
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::EmitVertex => {
+                    w.inst(OP_EMIT_VERTEX, &[]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::EndPrimitive => {
+                    w.inst(OP_END_PRIMITIVE, &[]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::SetMeshOutputs {
+                    vertices,
+                    primitives,
+                } => {
+                    let m = prim
+                        .mesh
+                        .as_ref()
+                        .expect("SetMeshOutputs outside a mesh shader");
+                    let v = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[
+                            t_u32,
+                            v,
+                            glsl_ext,
+                            GLSL_UMIN,
+                            val_map[vertices],
+                            m.c_max_vertices,
+                        ],
+                    );
+                    let p = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[
+                            t_u32,
+                            p,
+                            glsl_ext,
+                            GLSL_UMIN,
+                            val_map[primitives],
+                            m.c_max_primitives,
+                        ],
+                    );
+                    w.inst(OP_SET_MESH_OUTPUTS_EXT, &[v, p]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::TaskCounts { x, y, z } => {
+                    let vars = prim.task_counts.expect("TaskCounts outside a task shader");
+                    for (var, v) in vars.into_iter().zip([x, y, z]) {
+                        w.inst(OP_STORE, &[var, val_map[v]]);
+                    }
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::Export {
+                    target: ExportTarget::TessFactor(n),
+                    values,
+                } => {
+                    if let Some((var, index)) = prim.tess_factor(*n) {
+                        let f = w.id();
+                        w.inst(OP_BITCAST, &[t_f32, f, val_map[&values[0]]]);
+                        let ptr = w.id();
+                        w.inst(
+                            OP_ACCESS_CHAIN,
+                            &[t_ptr_out_f32, ptr, var, const_u32[&index]],
+                        );
+                        w.inst(OP_STORE, &[ptr, f]);
+                    }
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::Export {
+                    target: ExportTarget::Primitive,
+                    values,
+                } => {
+                    let m = prim
+                        .mesh
+                        .as_ref()
+                        .expect("a primitive export outside a mesh shader");
+                    let lane = w.id();
+                    w.inst(OP_LOAD, &[t_u32, lane, local_idx_var.unwrap()]);
+                    // NGG connectivity: 9-bit indices at bits 0, 10 and 20;
+                    // bit 31 marks a null primitive (made degenerate here).
+                    let packed = val_map[&values[0]];
+                    let null_bit = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u32, null_bit, packed, const_u32[&31]],
+                    );
+                    let is_null = w.id();
+                    w.inst(OP_I_EQUAL, &[t_bool, is_null, null_bit, c_one]);
+                    let mut idx = Vec::new();
+                    for k in 0..m.indices_per_primitive {
+                        let shifted = w.id();
+                        w.inst(
+                            OP_SHIFT_RIGHT_LOGICAL,
+                            &[t_u32, shifted, packed, const_u32[&(10 * k)]],
+                        );
+                        let masked = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, masked, shifted, const_u32[&0x1ff]]);
+                        let v = w.id();
+                        w.inst(OP_SELECT, &[t_u32, v, is_null, c_zero, masked]);
+                        idx.push(v);
+                    }
+                    let value = if idx.len() == 1 {
+                        idx[0]
+                    } else {
+                        let v = w.id();
+                        let mut ops = vec![m.t_index, v];
+                        ops.extend(&idx);
+                        w.inst(OP_COMPOSITE_CONSTRUCT, &ops);
+                        v
+                    };
+                    let ptr = w.id();
+                    w.inst(OP_ACCESS_CHAIN, &[m.t_ptr_index, ptr, m.prim_var, lane]);
+                    w.inst(OP_STORE, &[ptr, value]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::Export { target, values } => {
+                    let var = out_vars.iter().find(|o| o.0 == *target).unwrap().1;
+                    let fs: Vec<u32> = values
+                        .iter()
+                        .map(|v| {
+                            let f = w.id();
+                            w.inst(OP_BITCAST, &[t_f32, f, val_map[v]]);
+                            f
+                        })
+                        .collect();
+                    if *target == ExportTarget::Depth {
+                        w.inst(OP_STORE, &[var, fs[0]]);
+                    } else if stage == Stage::Mesh {
+                        // Lane i writes vertex i.
+                        let v4 = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_v4f, v4, fs[0], fs[1], fs[2], fs[3]],
+                        );
+                        let lane = w.id();
+                        w.inst(OP_LOAD, &[t_u32, lane, local_idx_var.unwrap()]);
+                        let ptr = w.id();
+                        if *target == ExportTarget::Position {
+                            w.inst(OP_ACCESS_CHAIN, &[t_ptr_out_v4f, ptr, var, lane, c_zero]);
+                        } else {
+                            w.inst(OP_ACCESS_CHAIN, &[t_ptr_out_v4f, ptr, var, lane]);
+                        }
+                        w.inst(OP_STORE, &[ptr, v4]);
+                    } else {
+                        let v4 = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_v4f, v4, fs[0], fs[1], fs[2], fs[3]],
+                        );
+                        w.inst(OP_STORE, &[var, v4]);
+                    }
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::AndU64(a, b) => {
+                    let res = w.id();
+                    w.inst(OP_BITWISE_AND, &[t_u64, res, val_map[a], val_map[b]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::BfeI32 { src, offset, width } => {
+                    let res = w.id();
+                    w.inst(
+                        OP_BIT_FIELD_S_EXTRACT,
+                        &[t_u32, res, val_map[src], val_map[offset], val_map[width]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::HalfToF32(a) => {
+                    let pair = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_v2f, pair, glsl_ext, GLSL_UNPACK_HALF_2X16, val_map[a]],
+                    );
+                    let res = w.id();
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, res, pair, 0]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::PackHalf2x16(a, b) => {
+                    let pair = w.id();
+                    w.inst(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[t_v2f, pair, val_map[a], val_map[b]],
+                    );
+                    let res = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_u32, res, glsl_ext, GLSL_PACK_HALF_2X16, pair],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::RoundEvenF32(a) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, res, glsl_ext, GLSL_ROUND_EVEN, val_map[a]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageSample {
+                    slot,
+                    dim,
+                    u,
+                    v,
+                    w: wc,
+                    lod,
+                    bias,
+                    implicit,
+                    ext,
+                } => {
+                    let di = dim_index(*dim);
+                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let (cu, cv, cw) = sample_ext_coords(
+                        &mut w,
+                        &cube_ids,
+                        &ext_ids,
+                        &img_ids,
+                        di,
+                        *dim,
+                        si,
+                        ext,
+                        lod.map(|l| val_map[&l]),
+                        [val_map[u], val_map[v], val_map[wc]],
+                        &val_map,
+                    );
+                    let coord = sample_coord(&mut w, &cube_ids, *dim, cu, cv, cw);
+                    let texel = w.id();
+                    let grad = ext.grad.filter(|_| *dim != ImageDim::Cube);
+                    if let Some((dx, dy)) = grad {
+                        let gx = grad_vec(&mut w, &cube_ids, *dim, dx.map(|x| val_map[&x]));
+                        let gy = grad_vec(&mut w, &cube_ids, *dim, dy.map(|x| val_map[&x]));
+                        w.inst(
+                            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                            &[t_v4f, texel, si, coord, IMG_OP_GRAD, gx, gy],
+                        );
+                    } else if let Some(min) = ext.min_lod {
+                        let base = if *implicit {
+                            query_lod(&mut w, &cube_ids, *dim, si, coord, [cu, cv, cw])
+                        } else {
+                            lod.map_or(c_fzero, |l| val_map[&l])
+                        };
+                        let lod_id = match bias {
+                            Some(b) => {
+                                let sum = w.id();
+                                w.inst(OP_F_ADD, &[t_f32, sum, base, val_map[b]]);
+                                sum
+                            }
+                            None => base,
+                        };
+                        let clamped = w.id();
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_f32, clamped, glsl_ext, GLSL_FMAX, lod_id, val_map[&min]],
+                        );
+                        w.inst(
+                            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                            &[t_v4f, texel, si, coord, IMG_OP_LOD, clamped],
+                        );
+                    } else if *implicit {
+                        let mut ops = vec![t_v4f, texel, si, coord];
+                        if let Some(b) = bias {
+                            ops.extend([IMG_OP_BIAS, val_map[b]]);
+                        }
+                        w.inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, &ops);
+                    } else {
+                        // Compute has no derivatives: implicit-LOD samples use level 0.
+                        let lod_id = lod.map_or(c_fzero, |l| val_map[&l]);
+                        let lod_id = match bias {
+                            Some(b) => {
+                                let sum = w.id();
+                                w.inst(OP_F_ADD, &[t_f32, sum, lod_id, val_map[b]]);
+                                sum
+                            }
+                            None => lod_id,
+                        };
+                        w.inst(
+                            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                            &[t_v4f, texel, si, coord, IMG_OP_LOD, lod_id],
+                        );
+                    }
+                    let res = w.id();
+                    w.inst(OP_BITCAST, &[t_uvec4, res, texel]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageSampleDref {
+                    slot,
+                    dim,
+                    u,
+                    v,
+                    w: wc,
+                    dref,
+                    lod,
+                    implicit,
+                    ext,
+                } => {
+                    let di = dim_index(*dim);
+                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let (cu, cv, cw) = sample_ext_coords(
+                        &mut w,
+                        &cube_ids,
+                        &ext_ids,
+                        &img_ids,
+                        di,
+                        *dim,
+                        si,
+                        ext,
+                        lod.map(|l| val_map[&l]),
+                        [val_map[u], val_map[v], val_map[wc]],
+                        &val_map,
+                    );
+                    let coord = sample_coord(&mut w, &cube_ids, *dim, cu, cv, cw);
+                    let res = w.id();
+                    let grad = ext.grad.filter(|_| *dim != ImageDim::Cube);
+                    if let Some((dx, dy)) = grad {
+                        let gx = grad_vec(&mut w, &cube_ids, *dim, dx.map(|x| val_map[&x]));
+                        let gy = grad_vec(&mut w, &cube_ids, *dim, dy.map(|x| val_map[&x]));
+                        w.inst(
+                            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                            &[t_f32, res, si, coord, val_map[dref], IMG_OP_GRAD, gx, gy],
+                        );
+                    } else if *implicit && ext.min_lod.is_none() {
+                        let mut ops = vec![t_f32, res, si, coord, val_map[dref]];
+                        if let Some(b) = ext.bias {
+                            ops.extend([IMG_OP_BIAS, val_map[&b]]);
+                        }
+                        w.inst(OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, &ops);
+                    } else {
+                        let base = if *implicit {
+                            query_lod(&mut w, &cube_ids, *dim, si, coord, [cu, cv, cw])
+                        } else {
+                            lod.map_or(c_fzero, |l| val_map[&l])
+                        };
+                        let biased = match ext.bias {
+                            Some(b) => {
+                                let sum = w.id();
+                                w.inst(OP_F_ADD, &[t_f32, sum, base, val_map[&b]]);
+                                sum
+                            }
+                            None => base,
+                        };
+                        let lod_id = match ext.min_lod {
+                            Some(m) => {
+                                let c = w.id();
+                                w.inst(
+                                    OP_EXT_INST,
+                                    &[t_f32, c, glsl_ext, GLSL_FMAX, biased, val_map[&m]],
+                                );
+                                c
+                            }
+                            None => biased,
+                        };
+                        w.inst(
+                            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                            &[t_f32, res, si, coord, val_map[dref], IMG_OP_LOD, lod_id],
+                        );
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageGather {
+                    slot,
+                    dim,
+                    u,
+                    v,
+                    w: wc,
+                    comp,
+                    dref,
+                    ext,
+                } => {
+                    let di = dim_index(*dim);
+                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let (cu, cv, cw) = sample_ext_coords(
+                        &mut w,
+                        &cube_ids,
+                        &ext_ids,
+                        &img_ids,
+                        di,
+                        *dim,
+                        si,
+                        ext,
+                        None,
+                        [val_map[u], val_map[v], val_map[wc]],
+                        &val_map,
+                    );
+                    let coord = sample_coord(&mut w, &cube_ids, *dim, cu, cv, cw);
+                    let texel = w.id();
+                    match dref {
+                        Some(d) => {
+                            w.inst(OP_IMAGE_DREF_GATHER, &[t_v4f, texel, si, coord, val_map[d]])
+                        }
+                        None => {
+                            w.inst(OP_IMAGE_GATHER, &[t_v4f, texel, si, coord, const_u32[comp]])
+                        }
+                    }
+                    let res = w.id();
+                    w.inst(OP_BITCAST, &[t_uvec4, res, texel]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageQuerySize { slot, dim, lod } => {
+                    let di = dim_index(*dim);
+                    let slot_idx = if module.stage_config.amd_rdna4_get_dimensions_split {
+                        let b = w.id();
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                            &[t_u32, b, c_scope_subgroup, const_u32[slot]],
+                        );
+                        b
+                    } else {
+                        const_u32[slot]
+                    };
+                    let pi = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_ptr_img[di], pi, tex_vars[di].unwrap(), slot_idx],
+                    );
+                    let img = w.id();
+                    w.inst(OP_LOAD, &[t_img[di], img, pi]);
+                    let res = w.id();
+                    if matches!(dim, ImageDim::D3 | ImageDim::D2Array) {
+                        let sz = w.id();
+                        w.inst(OP_IMAGE_QUERY_SIZE_LOD, &[t_uvec3, sz, img, val_map[lod]]);
+                        let (sx, sy, sz3) = (w.id(), w.id(), w.id());
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sx, sz, 0]);
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sy, sz, 1]);
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sz3, sz, 2]);
+                        w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uvec4, res, sx, sy, sz3, c_one]);
+                    } else {
+                        let sz2 = w.id();
+                        w.inst(OP_IMAGE_QUERY_SIZE_LOD, &[t_uv2, sz2, img, val_map[lod]]);
+                        let sx = w.id();
+                        let sy = w.id();
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sx, sz2, 0]);
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sy, sz2, 1]);
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_uvec4, res, sx, sy, c_one, c_one],
+                        );
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageQueryLod {
+                    slot,
+                    dim,
+                    u,
+                    v,
+                    w: wc,
+                } => {
+                    let di = dim_index(*dim);
+                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let coord =
+                        sample_coord(&mut w, &cube_ids, *dim, val_map[u], val_map[v], val_map[wc]);
+                    let lod2 = w.id();
+                    w.inst(OP_IMAGE_QUERY_LOD, &[t_v2f, lod2, si, coord]);
+                    let l0 = w.id();
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, l0, lod2, 0]);
+                    let l1 = w.id();
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, l1, lod2, 1]);
+                    let u0 = w.id();
+                    w.inst(OP_BITCAST, &[t_u32, u0, l0]);
+                    let u1 = w.id();
+                    w.inst(OP_BITCAST, &[t_u32, u1, l1]);
+                    let res = w.id();
+                    w.inst(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[t_uvec4, res, u0, u1, c_zero, c_zero],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageAtomic {
+                    op,
+                    slot,
+                    dim,
+                    x,
+                    y,
+                    z,
+                    val,
+                    cmp,
+                } => {
+                    let di = dim_index(dim.for_storage());
+                    let pi = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_ptr_aimg[di], pi, aimg_vars[di].unwrap(), const_u32[slot]],
+                    );
+                    let coord = if matches!(dim.for_storage(), ImageDim::D3 | ImageDim::D2Array) {
+                        let c = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_uvec3, c, val_map[x], val_map[y], val_map[z]],
+                        );
+                        c
+                    } else {
+                        let c = w.id();
+                        w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uv2, c, val_map[x], val_map[y]]);
+                        c
+                    };
+                    let texel_ptr = w.id();
+                    w.inst(
+                        OP_IMAGE_TEXEL_POINTER,
+                        &[t_ptr_img_u32.unwrap(), texel_ptr, pi, coord, c_zero],
+                    );
+                    let res = w.id();
+                    let v_id = val_map[val];
+                    match op {
+                        AtomicOp::Swap => w.inst(
+                            OP_ATOMIC_EXCHANGE,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::CmpSwap => {
+                            let c_id = cmp.map_or(c_zero, |c| val_map[&c]);
+                            w.inst(
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[t_u32, res, texel_ptr, c_one, c_zero, c_zero, v_id, c_id],
+                            );
+                        }
+                        AtomicOp::Add => w.inst(
+                            OP_ATOMIC_I_ADD,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::Sub => w.inst(
+                            OP_ATOMIC_I_SUB,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::SMin => w.inst(
+                            OP_ATOMIC_S_MIN,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::UMin => w.inst(
+                            OP_ATOMIC_U_MIN,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::SMax => w.inst(
+                            OP_ATOMIC_S_MAX,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::UMax => w.inst(
+                            OP_ATOMIC_U_MAX,
+                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                        ),
+                        AtomicOp::And => {
+                            w.inst(OP_ATOMIC_AND, &[t_u32, res, texel_ptr, c_one, c_zero, v_id])
+                        }
+                        AtomicOp::Or => {
+                            w.inst(OP_ATOMIC_OR, &[t_u32, res, texel_ptr, c_one, c_zero, v_id])
+                        }
+                        AtomicOp::Xor => {
+                            w.inst(OP_ATOMIC_XOR, &[t_u32, res, texel_ptr, c_one, c_zero, v_id])
+                        }
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::RayQueryClosestHit {
+                    tlas,
+                    flags,
+                    cull_mask,
+                    ox,
+                    oy,
+                    oz,
+                    t_min,
+                    dx,
+                    dy,
+                    dz,
+                    t_max,
+                } => {
+                    let origin = w.id();
+                    w.inst(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[t_v3f, origin, val_map[ox], val_map[oy], val_map[oz]],
+                    );
+                    let dir = w.id();
+                    w.inst(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[t_v3f, dir, val_map[dx], val_map[dy], val_map[dz]],
+                    );
+                    let res = w.id();
+                    w.inst(
+                        OP_FUNCTION_CALL,
+                        &[
+                            t_f32,
+                            res,
+                            ray_query_fn.unwrap().1,
+                            val_map[tlas],
+                            val_map[flags],
+                            val_map[cull_mask],
+                            origin,
+                            val_map[t_min],
+                            dir,
+                            val_map[t_max],
+                        ],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::BdaAtomic { op, addr, val, cmp } => {
+                    let res = w.id();
+                    let cmp = cmp.map_or(c_zero, |value| val_map[&value]);
+                    ext.call(
+                        &mut w,
+                        t_u32,
+                        res,
+                        (false, crate::ext::AtomicKind::Native(*op), false),
+                        [val_map[addr], val_map[val], cmp],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::WaveShuffle { val, lane } => {
+                    let res = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_SHUFFLE,
+                        &[t_u32, res, c_scope_subgroup, val_map[val], val_map[lane]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageFetch {
+                    slot,
+                    dim,
+                    x,
+                    y,
+                    z,
+                    lod,
+                } => {
+                    let di = dim_index(*dim);
+                    let pi = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_ptr_img[di], pi, tex_vars[di].unwrap(), const_u32[slot]],
+                    );
+                    let img = w.id();
+                    w.inst(OP_LOAD, &[t_img[di], img, pi]);
+                    let xy = w.id();
+                    if *dim == ImageDim::D2 {
+                        w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uv2, xy, val_map[x], val_map[y]]);
+                    } else {
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_uvec3, xy, val_map[x], val_map[y], val_map[z]],
+                        );
+                    }
+                    let texel = w.id();
+                    let lod_id = lod.map_or(c_zero, |l| val_map[&l]);
+                    w.inst(OP_IMAGE_FETCH, &[t_v4f, texel, img, xy, IMG_OP_LOD, lod_id]);
+                    let res = w.id();
+                    w.inst(OP_BITCAST, &[t_uvec4, res, texel]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::ImageStore {
+                    slot,
+                    dim,
+                    x,
+                    y,
+                    z,
+                    values,
+                } => {
+                    let di = dim_index(dim.for_storage());
+                    let pi = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_ptr_simg[di], pi, simg_vars[di].unwrap(), const_u32[slot]],
+                    );
+                    let img = w.id();
+                    w.inst(OP_LOAD, &[t_simg[di], img, pi]);
+                    let xy = w.id();
+                    if dim.for_storage() == ImageDim::D2 {
+                        w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uv2, xy, val_map[x], val_map[y]]);
+                    } else {
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_uvec3, xy, val_map[x], val_map[y], val_map[z]],
+                        );
+                    }
+                    let texel = if nan_scrub_enabled {
+                        // NAN_SCRUB: replace NaN lanes with 0.0 while preserving +/-Inf
+                        // (clamping +/-Inf to 65504 breaks volumetric sky/sun shaders).
+                        let mut fch = [0u32; 4];
+                        for (ci, &v) in values.iter().enumerate() {
+                            let fv = w.id();
+                            w.inst(OP_BITCAST, &[t_f32, fv, val_map[&v]]);
+                            let is_nan = w.id();
+                            w.inst(OP_IS_NAN, &[t_bool, is_nan, fv]);
+                            let clean = w.id();
+                            w.inst(OP_SELECT, &[t_f32, clean, is_nan, c_fzero, fv]);
+                            fch[ci] = clean;
+                        }
+                        let t = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[t_v4f, t, fch[0], fch[1], fch[2], fch[3]],
+                        );
+                        t
+                    } else {
+                        let bits = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[
+                                t_uvec4,
+                                bits,
+                                val_map[&values[0]],
+                                val_map[&values[1]],
+                                val_map[&values[2]],
+                                val_map[&values[3]],
+                            ],
+                        );
+                        let t = w.id();
+                        w.inst(OP_BITCAST, &[t_v4f, t, bits]);
+                        t
+                    };
+                    w.inst(OP_IMAGE_WRITE, &[img, xy, texel]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::WaveAny(pred) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_ANY,
+                        &[t_bool, res, c_scope_subgroup, val_map[pred]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::Alu { op, args } => {
+                    let arg = |i: usize| val_map[&args[i]];
+                    let rt = match inst.ty {
+                        Ty::Bool => t_bool,
+                        Ty::U32 => t_u32,
+                        Ty::F32 => t_f32,
+                        Ty::U64 => t_u64,
+                        Ty::U32x4 => t_uvec4,
+                    };
+                    let res = w.id();
+                    let lane64 = |w: &mut Writer| {
+                        let li = w.id();
+                        if let (true, Some(lvar)) = (stage.has_workgroup(), local_idx_var) {
+                            let t = w.id();
+                            w.inst(OP_LOAD, &[t_u32, t, lvar]);
+                            w.inst(OP_BITWISE_AND, &[t_u32, li, t, const_u32[&63]]);
+                        } else {
+                            w.inst(OP_LOAD, &[t_u32, li, sg_local_id_var.unwrap()]);
+                        }
+                        li
+                    };
+                    match op {
+                        AluOp::UMin | AluOp::UMax | AluOp::SMin | AluOp::SMax => {
+                            let g = match op {
+                                AluOp::UMin => GLSL_UMIN,
+                                AluOp::UMax => GLSL_UMAX,
+                                AluOp::SMin => GLSL_SMIN,
+                                _ => GLSL_SMAX,
+                            };
+                            w.inst(OP_EXT_INST, &[rt, res, glsl_ext, g, arg(0), arg(1)]);
+                        }
+                        AluOp::UMulHi | AluOp::SMulHi => {
+                            let conv = if *op == AluOp::UMulHi {
+                                OP_U_CONVERT
+                            } else {
+                                OP_S_CONVERT
+                            };
+                            let a64 = w.id();
+                            w.inst(conv, &[t_u64, a64, arg(0)]);
+                            let b64 = w.id();
+                            w.inst(conv, &[t_u64, b64, arg(1)]);
+                            let p = w.id();
+                            w.inst(OP_I_MUL, &[t_u64, p, a64, b64]);
+                            let hi = w.id();
+                            w.inst(OP_SHIFT_RIGHT_LOGICAL, &[t_u64, hi, p, c_32_u64]);
+                            w.inst(OP_U_CONVERT, &[t_u32, res, hi]);
+                        }
+                        AluOp::BitCount => w.inst(OP_BIT_COUNT, &[rt, res, arg(0)]),
+                        AluOp::BitReverse => w.inst(OP_BIT_REVERSE, &[rt, res, arg(0)]),
+                        AluOp::FindLsb | AluOp::FindUMsb | AluOp::FindSMsb => {
+                            let g = match op {
+                                AluOp::FindLsb => GLSL_FIND_ILSB,
+                                AluOp::FindUMsb => GLSL_FIND_UMSB,
+                                _ => GLSL_FIND_SMSB,
+                            };
+                            w.inst(OP_EXT_INST, &[rt, res, glsl_ext, g, arg(0)]);
+                        }
+                        AluOp::BitFieldInsert => w.inst(
+                            OP_BIT_FIELD_INSERT,
+                            &[rt, res, arg(0), arg(1), arg(2), arg(3)],
+                        ),
+                        AluOp::Not | AluOp::Not64 => w.inst(OP_NOT, &[rt, res, arg(0)]),
+                        AluOp::Shl64 => w.inst(OP_SHIFT_LEFT_LOGICAL, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Lshr64 => w.inst(OP_SHIFT_RIGHT_LOGICAL, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Ashr64 => {
+                            w.inst(OP_SHIFT_RIGHT_ARITHMETIC, &[rt, res, arg(0), arg(1)])
+                        }
+                        AluOp::Or64 => w.inst(OP_BITWISE_OR, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Xor64 => w.inst(OP_BITWISE_XOR, &[rt, res, arg(0), arg(1)]),
+                        AluOp::And64 => w.inst(OP_BITWISE_AND, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Sub64 => w.inst(OP_I_SUB, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Add64 => w.inst(OP_I_ADD, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Mul64 => w.inst(OP_I_MUL, &[rt, res, arg(0), arg(1)]),
+                        AluOp::SExt64 => w.inst(OP_S_CONVERT, &[rt, res, arg(0)]),
+                        AluOp::UConvert64 => w.inst(OP_U_CONVERT, &[rt, res, arg(0)]),
+                        AluOp::ULt64 => w.inst(OP_U_LESS_THAN, &[rt, res, arg(0), arg(1)]),
+                        AluOp::SLt64 => w.inst(OP_S_LESS_THAN, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Eq64 => w.inst(OP_I_EQUAL, &[rt, res, arg(0), arg(1)]),
+                        AluOp::Sin | AluOp::Cos | AluOp::Trunc | AluOp::Ceil | AluOp::Abs => {
+                            let g = match op {
+                                AluOp::Sin => GLSL_SIN,
+                                AluOp::Cos => GLSL_COS,
+                                AluOp::Trunc => GLSL_TRUNC,
+                                AluOp::Ceil => GLSL_CEIL,
+                                _ => GLSL_FABS,
+                            };
+                            w.inst(OP_EXT_INST, &[rt, res, glsl_ext, g, arg(0)]);
+                        }
+                        AluOp::Neg => w.inst(OP_F_NEGATE, &[rt, res, arg(0)]),
+                        AluOp::Ldexp => w.inst(
+                            OP_EXT_INST,
+                            &[rt, res, glsl_ext, GLSL_LDEXP, arg(0), arg(1)],
+                        ),
+                        AluOp::FDiv => w.inst(OP_F_DIV, &[rt, res, arg(0), arg(1)]),
+                        AluOp::IsNan => w.inst(OP_IS_NAN, &[rt, res, arg(0)]),
+                        AluOp::IsInf => w.inst(OP_IS_INF, &[rt, res, arg(0)]),
+                        AluOp::LaneId64 => {
+                            let li = lane64(&mut w);
+                            w.inst(OP_BITWISE_OR, &[rt, res, li, c_zero]);
+                        }
+                        AluOp::SubgroupLane => {
+                            w.inst(OP_LOAD, &[t_u32, res, sg_local_id_var.unwrap()]);
+                        }
+                        AluOp::LaneBit => {
+                            let li = lane64(&mut w);
+                            let sh = w.id();
+                            w.inst(OP_SHIFT_RIGHT_LOGICAL, &[t_u64, sh, arg(0), li]);
+                            let lo = w.id();
+                            w.inst(OP_U_CONVERT, &[t_u32, lo, sh]);
+                            let bit = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, bit, lo, c_one]);
+                            w.inst(OP_I_NOT_EQUAL, &[t_bool, res, bit, c_zero]);
+                        }
+                        AluOp::F64(prim) => {
+                            let ids: Vec<u32> = (0..args.len()).map(arg).collect();
+                            ext.f64_op(&mut w, glsl_ext, *prim, rt, res, &ids);
+                        }
+                        AluOp::Rmw { lds, kind, wide } => ext.call(
+                            &mut w,
+                            rt,
+                            res,
+                            (*lds, *kind, *wide),
+                            [arg(0), arg(1), arg(2)],
+                        ),
+                        AluOp::ClockDevice => w.inst(OP_READ_CLOCK_KHR, &[t_u64, res, c_one]),
+                        AluOp::ClockSubgroup => {
+                            w.inst(OP_READ_CLOCK_KHR, &[t_u64, res, c_scope_subgroup])
+                        }
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LdsAtomic {
+                    op,
+                    byte_addr,
+                    val,
+                    cmp,
+                } => {
+                    let lds = lds_var.unwrap();
+                    let raw_idx = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u32, raw_idx, val_map[byte_addr], c_two],
+                    );
+                    let dw_idx = if let Some(c_max) = c_lds_max_idx {
+                        let clamped = w.id();
+                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        clamped
+                    } else {
+                        raw_idx
+                    };
+                    let ptr = w.id();
+                    w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
+                    let res = w.id();
+                    if *op == AtomicOp::CmpSwap {
+                        let cmp_id = cmp.map_or(c_zero, |c| val_map[&c]);
+                        w.inst(
+                            OP_ATOMIC_COMPARE_EXCHANGE,
+                            &[
+                                t_u32,
+                                res,
+                                ptr,
+                                c_scope_wg,
+                                c_zero,
+                                c_zero,
+                                val_map[val],
+                                cmp_id,
+                            ],
+                        );
+                    } else if *op == AtomicOp::Sub {
+                        // Avoid Workgroup OpAtomicISub (triggers NVIDIA compiler assert):
+                        // two's-complement OpAtomicIAdd(ptr, 0 - val) is bit-exact for u32.
+                        let neg = w.id();
+                        w.inst(OP_I_SUB, &[t_u32, neg, c_zero, val_map[val]]);
+                        w.inst(OP_ATOMIC_I_ADD, &[t_u32, res, ptr, c_scope_wg, c_zero, neg]);
+                    } else {
+                        let spv_op = match op {
+                            AtomicOp::Swap => OP_ATOMIC_EXCHANGE,
+                            AtomicOp::Add => OP_ATOMIC_I_ADD,
+                            AtomicOp::Sub => unreachable!(),
+                            AtomicOp::SMin => OP_ATOMIC_S_MIN,
+                            AtomicOp::UMin => OP_ATOMIC_U_MIN,
+                            AtomicOp::SMax => OP_ATOMIC_S_MAX,
+                            AtomicOp::UMax => OP_ATOMIC_U_MAX,
+                            AtomicOp::And => OP_ATOMIC_AND,
+                            AtomicOp::Or => OP_ATOMIC_OR,
+                            AtomicOp::Xor => OP_ATOMIC_XOR,
+                            AtomicOp::CmpSwap => unreachable!(),
+                        };
+                        w.inst(spv_op, &[t_u32, res, ptr, c_scope_wg, c_zero, val_map[val]]);
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LdsAtomicAddU32 { byte_addr, val } => {
+                    let lds = lds_var.unwrap();
+                    let raw_idx = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u32, raw_idx, val_map[byte_addr], c_two],
+                    );
+                    let dw_idx = if let Some(c_max) = c_lds_max_idx {
+                        let clamped = w.id();
+                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        clamped
+                    } else {
+                        raw_idx
+                    };
+                    let ptr = w.id();
+                    w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
+                    let res = w.id();
+                    // Scope Workgroup, relaxed: DS atomics carry no ordering.
+                    w.inst(
+                        OP_ATOMIC_I_ADD,
+                        &[t_u32, res, ptr, c_scope_wg, c_zero, val_map[val]],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::QuadBroadcast { val, lane } => {
+                    let lane_id = const_u32[&u32::from(*lane)];
+                    let raw = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                        &[t_u32, raw, c_scope_subgroup, val_map[val], lane_id],
+                    );
+                    let active_v4 = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[t_uvec4, active_v4, c_scope_subgroup, c_true],
+                    );
+                    let active_lo = w.id();
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, active_lo, active_v4, 0]);
+                    let has_active = w.id();
+                    w.inst(OP_I_NOT_EQUAL, &[t_bool, has_active, active_lo, c_zero]);
+                    let res = w.id();
+                    w.inst(OP_SELECT, &[t_u32, res, has_active, raw, val_map[val]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::QuadSwap { val, direction } => {
+                    let dir_id = const_u32[&((*direction).min(2) as u32)];
+                    let raw = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                        &[t_u32, raw, c_scope_subgroup, val_map[val], dir_id],
+                    );
+                    let active_v4 = w.id();
+                    w.inst(
+                        OP_GROUP_NON_UNIFORM_BALLOT,
+                        &[t_uvec4, active_v4, c_scope_subgroup, c_true],
+                    );
+                    let active_lo = w.id();
+                    w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, active_lo, active_v4, 0]);
+                    let has_active = w.id();
+                    w.inst(OP_I_NOT_EQUAL, &[t_bool, has_active, active_lo, c_zero]);
+                    let res = w.id();
+                    w.inst(OP_SELECT, &[t_u32, res, has_active, raw, val_map[val]]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::WorkgroupBarrier => {
+                    w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::LdsLoadU32 { byte_addr } => {
+                    let lds = lds_var.unwrap();
+                    let raw_idx = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u32, raw_idx, val_map[byte_addr], c_two],
+                    );
+                    let dw_idx = if let Some(c_max) = c_lds_max_idx {
+                        let clamped = w.id();
+                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        clamped
+                    } else {
+                        raw_idx
+                    };
+                    let ptr = w.id();
+                    w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
+                    let res = w.id();
+                    w.inst(OP_LOAD, &[t_u32, res, ptr]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LdsStoreU32 { byte_addr, val } => {
+                    let lds = lds_var.unwrap();
+                    let raw_idx = w.id();
+                    w.inst(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[t_u32, raw_idx, val_map[byte_addr], c_two],
+                    );
+                    let dw_idx = if let Some(c_max) = c_lds_max_idx {
+                        let clamped = w.id();
+                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        clamped
+                    } else {
+                        raw_idx
+                    };
+                    let ptr = w.id();
+                    w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
+                    w.inst(OP_STORE, &[ptr, val_map[val]]);
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::BdaLoad {
+                    addr,
+                    byte_offset,
+                    count,
+                } => {
+                    let ea = if *byte_offset == 0 {
+                        val_map[addr]
+                    } else {
+                        let sum = w.id();
+                        w.inst(
+                            OP_I_ADD,
+                            &[t_u64, sum, val_map[addr], const_u64[&(*byte_offset as u64)]],
+                        );
+                        sum
+                    };
+                    if *count == 4 {
+                        let ptr = w.id();
+                        w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_uvec4_ptr, ptr, ea]);
+                        let field_ptr = w.id();
+                        w.inst(
+                            OP_ACCESS_CHAIN,
+                            &[t_bda_uvec4_field_ptr, field_ptr, ptr, c_zero],
+                        );
+                        let res = w.id();
+                        w.inst(OP_LOAD, &[t_uvec4, res, field_ptr, MEM_ALIGNED, 16]);
+                        val_map.insert(inst.id, res);
+                    } else {
+                        let ptr = w.id();
+                        w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, ptr, ea]);
+                        let field_ptr = w.id();
+                        w.inst(
+                            OP_ACCESS_CHAIN,
+                            &[t_bda_u32_field_ptr, field_ptr, ptr, c_zero],
+                        );
+                        let res = w.id();
+                        w.inst(OP_LOAD, &[t_u32, res, field_ptr, MEM_ALIGNED, 4]);
+                        val_map.insert(inst.id, res);
+                    }
+                }
+                SsaOp::ExtractLane(v, lane) => {
+                    let res = w.id();
+                    w.inst(
+                        OP_COMPOSITE_EXTRACT,
+                        &[t_u32, res, val_map[v], *lane as u32],
+                    );
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::BdaStore {
+                    addr,
+                    byte_offset,
+                    values,
+                } => {
+                    let ea = if *byte_offset == 0 {
+                        val_map[addr]
+                    } else {
+                        let sum = w.id();
+                        w.inst(
+                            OP_I_ADD,
+                            &[t_u64, sum, val_map[addr], const_u64[&(*byte_offset as u64)]],
+                        );
+                        sum
+                    };
+                    if values.len() == 4 {
+                        let vec = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[
+                                t_uvec4,
+                                vec,
+                                val_map[&values[0]],
+                                val_map[&values[1]],
+                                val_map[&values[2]],
+                                val_map[&values[3]],
+                            ],
+                        );
+                        let ptr = w.id();
+                        w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_uvec4_ptr, ptr, ea]);
+                        let field_ptr = w.id();
+                        w.inst(
+                            OP_ACCESS_CHAIN,
+                            &[t_bda_uvec4_field_ptr, field_ptr, ptr, c_zero],
+                        );
+                        w.inst(OP_STORE, &[field_ptr, vec, MEM_ALIGNED, 16]);
+                    } else {
+                        for (lane, value) in values.iter().enumerate() {
+                            let address = if lane == 0 {
+                                ea
+                            } else {
+                                let sum = w.id();
+                                w.inst(
+                                    OP_I_ADD,
+                                    &[t_u64, sum, ea, const_u64[&(lane as u64 * 4)]],
+                                );
+                                sum
+                            };
+                            let ptr = w.id();
+                            w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, ptr, address]);
+                            let field_ptr = w.id();
+                            w.inst(
+                                OP_ACCESS_CHAIN,
+                                &[t_bda_u32_field_ptr, field_ptr, ptr, c_zero],
+                            );
+                            w.inst(OP_STORE, &[field_ptr, val_map[value], MEM_ALIGNED, 4]);
+                        }
+                    }
+                }
+                SsaOp::Bvh64IntersectBox32 {
+                    node_addr,
+                    t_max,
+                    ox,
+                    oy,
+                    oz,
+                    inv_dx,
+                    inv_dy,
+                    inv_dz,
+                } => {
+                    let base = match bma_ids {
+                        Some((lo, hi, counter)) => emit_bma_shortcut(
+                            &mut w,
+                            &BmaTypes {
+                                t_bool,
+                                t_u32,
+                                t_u64,
+                                t_uvec3,
+                                t_bda_u32_ptr,
+                                t_bda_u32_field_ptr,
+                                const_u32: &const_u32,
+                                const_u64: &const_u64,
+                            },
+                            &BmaIds {
+                                spec_lo: lo,
+                                spec_hi: hi,
+                                counter,
+                                global_id: global_id_var,
+                                c_32_u64,
+                            },
+                            val_map[node_addr],
+                        ),
+                        None => val_map[node_addr],
+                    };
+                    if let Some(radv_ext) = radv_bvh64_ext {
+                        let res = w.id();
+                        w.inst(
+                            OP_EXT_INST,
+                            &[
+                                t_uvec4,
+                                res,
+                                radv_ext,
+                                crate::bvh::RADV_BVH64_OPCODE,
+                                base,
+                                val_map[t_max],
+                                val_map[ox],
+                                val_map[oy],
+                                val_map[oz],
+                                val_map[inv_dx],
+                                val_map[inv_dy],
+                                val_map[inv_dz],
+                            ],
+                        );
+                        val_map.insert(inst.id, res);
+                        continue;
+                    }
+                    let residency_blocks = bvh_page_dir_spec.map(|(plo, phi)| {
+                        let guard_entry = w.id();
+                        w.inst(OP_BRANCH, &[guard_entry]);
+                        w.inst(OP_LABEL, &[guard_entry]);
+
+                        let lo64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, lo64, plo]);
+                        let hi64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, hi64, phi]);
+                        let hi_sh = w.id();
+                        w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u64, hi_sh, hi64, c_32_u64]);
+                        let page_dir_base = w.id();
+                        w.inst(OP_BITWISE_OR, &[t_u64, page_dir_base, lo64, hi_sh]);
+                        let has_dir = w.id();
+                        w.inst(
+                            OP_I_NOT_EQUAL,
+                            &[t_bool, has_dir, page_dir_base, const_u64[&0]],
+                        );
+
+                        let check_lbl = w.id();
+                        let res_merge_lbl = w.id();
+                        w.inst(OP_SELECTION_MERGE, &[res_merge_lbl, 0]);
+                        w.inst(OP_BRANCH_CONDITIONAL, &[has_dir, check_lbl, res_merge_lbl]);
+
+                        w.inst(OP_LABEL, &[check_lbl]);
+                        let load_copy = |w: &mut Writer, addr: u32| -> u32 {
+                            let page = w.id();
+                            w.inst(
+                                OP_SHIFT_RIGHT_LOGICAL,
+                                &[t_u64, page, addr, const_u64[&crate::bvh::BVH_PAGE_SHIFT]],
+                            );
+                            let byte_off = w.id();
+                            w.inst(
+                                OP_SHIFT_LEFT_LOGICAL,
+                                &[t_u64, byte_off, page, const_u64[&2]],
+                            );
+                            let entry_ea = w.id();
+                            w.inst(OP_I_ADD, &[t_u64, entry_ea, page_dir_base, byte_off]);
+                            let p = w.id();
+                            w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, entry_ea]);
+                            let fp = w.id();
+                            w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
+                            let copy = w.id();
+                            w.inst(OP_LOAD, &[t_u32, copy, fp, MEM_ALIGNED, 4]);
+                            let ok = w.id();
+                            w.inst(OP_I_NOT_EQUAL, &[t_bool, ok, copy, c_zero]);
+                            ok
+                        };
+                        // Head (0..64) and tail (64..128) page-directory residency checks.
+                        let head_ok = load_copy(&mut w, base);
+                        let tail_addr = w.id();
+                        w.inst(
+                            OP_I_ADD,
+                            &[
+                                t_u64,
+                                tail_addr,
+                                base,
+                                const_u64[&crate::bvh::BVH_BOX32_TAIL_OFFSET],
+                            ],
+                        );
+                        let tail_ok = load_copy(&mut w, tail_addr);
+                        let both_ok = w.id();
+                        w.inst(OP_LOGICAL_AND, &[t_bool, both_ok, head_ok, tail_ok]);
+                        w.inst(OP_BRANCH, &[res_merge_lbl]);
+
+                        w.inst(OP_LABEL, &[res_merge_lbl]);
+                        let resident = w.id();
+                        w.inst(
+                            OP_PHI,
+                            &[t_bool, resident, c_true, guard_entry, both_ok, check_lbl],
+                        );
+
+                        let hit_lbl = w.id();
+                        let miss_lbl = w.id();
+                        let merge_lbl = w.id();
+                        w.inst(OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                        w.inst(OP_BRANCH_CONDITIONAL, &[resident, hit_lbl, miss_lbl]);
+                        w.inst(OP_LABEL, &[hit_lbl]);
+                        (hit_lbl, miss_lbl, merge_lbl)
+                    });
+                    let children_ptr = w.id();
+                    w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_uvec4_ptr, children_ptr, base]);
+                    let children_fp = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_bda_uvec4_field_ptr, children_fp, children_ptr, c_zero],
+                    );
+                    let children_vec = w.id();
+                    w.inst(
+                        OP_LOAD,
+                        &[t_uvec4, children_vec, children_fp, MEM_ALIGNED, 16],
+                    );
+
+                    // Optional BMH child-prior pruning (Box32Meta bytes 120..128: 4 × f16 priors)
+                    let child_priors = bma_prior_spec.map(|_| {
+                        let load_u32 = |w: &mut Writer, off: u64| -> u32 {
+                            let ea = w.id();
+                            w.inst(OP_I_ADD, &[t_u64, ea, base, const_u64[&off]]);
+                            let p = w.id();
+                            w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, ea]);
+                            let fp = w.id();
+                            w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
+                            let u = w.id();
+                            w.inst(OP_LOAD, &[t_u32, u, fp, MEM_ALIGNED, 4]);
+                            u
+                        };
+                        let w0 = load_u32(&mut w, 120);
+                        let w1 = load_u32(&mut w, 124);
+                        let p01 = w.id();
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_v2f, p01, glsl_ext, GLSL_UNPACK_HALF_2X16, w0],
+                        );
+                        let p23 = w.id();
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_v2f, p23, glsl_ext, GLSL_UNPACK_HALF_2X16, w1],
+                        );
+                        let mut p = [0u32; 4];
+                        for (i, (vec, comp)) in [(p01, 0), (p01, 1), (p23, 0), (p23, 1)]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let id = w.id();
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, id, vec, comp]);
+                            p[i] = id;
+                        }
+                        p
+                    });
+
+                    let mut out_ids = [0u32; 4];
+                    let mut out_dists = [0u32; 4];
+                    for child in 0..4u32 {
+                        let cid = w.id();
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, cid, children_vec, child]);
+                        let valid = w.id();
+                        w.inst(OP_I_NOT_EQUAL, &[t_bool, valid, cid, c_invalid_node]);
+
+                        let mut tmin = c_fzero;
+                        let mut tmax = val_map[t_max];
+                        let axes = [
+                            (
+                                val_map[ox],
+                                val_map[inv_dx],
+                                16u64 + (child as u64) * 12,
+                                64u64 + (child as u64) * 12,
+                            ),
+                            (
+                                val_map[oy],
+                                val_map[inv_dy],
+                                20u64 + (child as u64) * 12,
+                                68u64 + (child as u64) * 12,
+                            ),
+                            (
+                                val_map[oz],
+                                val_map[inv_dz],
+                                24u64 + (child as u64) * 12,
+                                72u64 + (child as u64) * 12,
+                            ),
+                        ];
+                        for (o, inv_d, min_off, max_off) in axes {
+                            let load_f32 = |w: &mut Writer, off: u64| -> u32 {
+                                let ea = w.id();
+                                w.inst(OP_I_ADD, &[t_u64, ea, base, const_u64[&off]]);
+                                let p = w.id();
+                                w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, ea]);
+                                let fp = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
+                                let u = w.id();
+                                w.inst(OP_LOAD, &[t_u32, u, fp, MEM_ALIGNED, 4]);
+                                let f = w.id();
+                                w.inst(OP_BITCAST, &[t_f32, f, u]);
+                                f
+                            };
+                            let bmin = load_f32(&mut w, min_off);
+                            let bmax = load_f32(&mut w, max_off);
+                            let d0 = w.id();
+                            w.inst(OP_F_SUB, &[t_f32, d0, bmin, o]);
+                            let t0 = w.id();
+                            w.inst(OP_F_MUL, &[t_f32, t0, d0, inv_d]);
+                            let d1 = w.id();
+                            w.inst(OP_F_SUB, &[t_f32, d1, bmax, o]);
+                            let t1 = w.id();
+                            w.inst(OP_F_MUL, &[t_f32, t1, d1, inv_d]);
+                            let lo = w.id();
+                            w.inst(OP_EXT_INST, &[t_f32, lo, glsl_ext, GLSL_FMIN, t0, t1]);
+                            let hi = w.id();
+                            w.inst(OP_EXT_INST, &[t_f32, hi, glsl_ext, GLSL_FMAX, t0, t1]);
+                            let next_min = w.id();
+                            w.inst(
+                                OP_EXT_INST,
+                                &[t_f32, next_min, glsl_ext, GLSL_FMAX, tmin, lo],
+                            );
+                            let next_max = w.id();
+                            w.inst(
+                                OP_EXT_INST,
+                                &[t_f32, next_max, glsl_ext, GLSL_FMIN, tmax, hi],
+                            );
+                            tmin = next_min;
+                            tmax = next_max;
+                        }
+                        let slab_hit = w.id();
+                        w.inst(OP_F_ORD_LESS_THAN_EQUAL, &[t_bool, slab_hit, tmin, tmax]);
+                        let mut hit = w.id();
+                        w.inst(OP_LOGICAL_AND, &[t_bool, hit, valid, slab_hit]);
+                        if let (Some(thresh), Some(priors)) = (bma_prior_spec, child_priors) {
+                            let d_pos = w.id();
+                            w.inst(
+                                OP_EXT_INST,
+                                &[t_f32, d_pos, glsl_ext, GLSL_FMAX, tmin, c_fzero],
+                            );
+                            let denom = w.id();
+                            w.inst(OP_F_ADD, &[t_f32, denom, c_fone, d_pos]);
+                            let prob = w.id();
+                            w.inst(OP_F_DIV, &[t_f32, prob, priors[child as usize], denom]);
+                            let disabled = w.id();
+                            w.inst(
+                                OP_F_ORD_LESS_THAN_EQUAL,
+                                &[t_bool, disabled, thresh, c_fzero],
+                            );
+                            let pass = w.id();
+                            w.inst(OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, pass, prob, thresh]);
+                            let keep = w.id();
+                            w.inst(OP_LOGICAL_OR, &[t_bool, keep, disabled, pass]);
+                            let pruned_hit = w.id();
+                            w.inst(OP_LOGICAL_AND, &[t_bool, pruned_hit, hit, keep]);
+                            hit = pruned_hit;
+                        }
+                        let res_id = w.id();
+                        w.inst(OP_SELECT, &[t_u32, res_id, hit, cid, c_invalid_node]);
+                        let res_dist = w.id();
+                        w.inst(OP_SELECT, &[t_f32, res_dist, hit, tmin, c_finf]);
+                        out_ids[child as usize] = res_id;
+                        out_dists[child as usize] = res_dist;
+                    }
+                    // 5-comparator sorting network (nearest hit first):
+                    // (0,2), (1,3), (0,1), (2,3), (1,2)
+                    for (a, b) in [(0usize, 2usize), (1, 3), (0, 1), (2, 3), (1, 2)] {
+                        let swap = w.id();
+                        w.inst(
+                            OP_F_ORD_LESS_THAN,
+                            &[t_bool, swap, out_dists[b], out_dists[a]],
+                        );
+                        let min_d = w.id();
+                        w.inst(OP_SELECT, &[t_f32, min_d, swap, out_dists[b], out_dists[a]]);
+                        let max_d = w.id();
+                        w.inst(OP_SELECT, &[t_f32, max_d, swap, out_dists[a], out_dists[b]]);
+                        let min_id = w.id();
+                        w.inst(OP_SELECT, &[t_u32, min_id, swap, out_ids[b], out_ids[a]]);
+                        let max_id = w.id();
+                        w.inst(OP_SELECT, &[t_u32, max_id, swap, out_ids[a], out_ids[b]]);
+                        out_dists[a] = min_d;
+                        out_dists[b] = max_d;
+                        out_ids[a] = min_id;
+                        out_ids[b] = max_id;
+                    }
+                    let hit_res = w.id();
+                    w.inst(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[
+                            t_uvec4, hit_res, out_ids[0], out_ids[1], out_ids[2], out_ids[3],
+                        ],
+                    );
+                    let res = if let Some((hit_lbl, miss_lbl, merge_lbl)) = residency_blocks {
+                        w.inst(OP_BRANCH, &[merge_lbl]);
+                        w.inst(OP_LABEL, &[miss_lbl]);
+                        let miss_res = w.id();
+                        w.inst(
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[
+                                t_uvec4,
+                                miss_res,
+                                c_invalid_node,
+                                c_invalid_node,
+                                c_invalid_node,
+                                c_invalid_node,
+                            ],
+                        );
+                        w.inst(OP_BRANCH, &[merge_lbl]);
+                        w.inst(OP_LABEL, &[merge_lbl]);
+                        let merged = w.id();
+                        w.inst(
+                            OP_PHI,
+                            &[t_uvec4, merged, hit_res, hit_lbl, miss_res, miss_lbl],
+                        );
+                        merged
+                    } else {
+                        hit_res
+                    };
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::WavePermute { op, value, aux } => {
+                    use crate::wave_ops::LanePermuteOp;
+                    let v = val_map[value];
+                    let res = w.id();
+                    match op {
+                        LanePermuteOp::ReadFirstLane => {
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                                &[t_u32, res, c_scope_subgroup, v],
+                            );
+                        }
+                        LanePermuteOp::ReadLane { lane } => {
+                            let l = const_u32[lane];
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                &[t_u32, res, c_scope_subgroup, v, l],
+                            );
+                        }
+                        LanePermuteOp::WriteLane { lane } => {
+                            // Write scalar `aux` into `v` only in `lane`, preserving all other lanes.
+                            let lid_var = sg_local_id_var.expect("sg_local_id_var");
+                            let lid = w.id();
+                            w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
+                            let is_target = w.id();
+                            w.inst(OP_I_EQUAL, &[t_bool, is_target, lid, const_u32[lane]]);
+                            let scalar = aux.map_or(c_zero, |a| val_map[&a]);
+                            w.inst(OP_SELECT, &[t_u32, res, is_target, scalar, v]);
+                        }
+                        LanePermuteOp::DsSwizzle { offset16 } => {
+                            if (offset16 & 0x8000) != 0 {
+                                // Quad-permute mode: src_lane = (lane & !3) | ((offset16 >> ((lane & 3) * 2)) & 3)
+                                let lid_var = sg_local_id_var.expect("sg_local_id_var");
+                                let lid = w.id();
+                                w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
+                                let quad_base = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, quad_base, lid, const_u32[&!3u32]]);
+                                let in_quad = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, in_quad, lid, const_u32[&3]]);
+                                let shift = w.id();
+                                w.inst(
+                                    OP_SHIFT_LEFT_LOGICAL,
+                                    &[t_u32, shift, in_quad, const_u32[&1]],
+                                );
+                                let shifted = w.id();
+                                w.inst(
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u32, shifted, const_u32[&u32::from(*offset16)], shift],
+                                );
+                                let pick = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, pick, shifted, const_u32[&3]]);
+                                let src_lane = w.id();
+                                w.inst(OP_BITWISE_OR, &[t_u32, src_lane, quad_base, pick]);
+                                w.inst(
+                                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                    &[t_u32, res, c_scope_subgroup, v, src_lane],
+                                );
+                            } else {
+                                let and_mask = u32::from(offset16 & 0x1F);
+                                let or_mask = u32::from((offset16 >> 5) & 0x1F);
+                                let xor_mask = u32::from((offset16 >> 10) & 0x1F);
+                                if and_mask == 0x1F && or_mask == 0 {
+                                    w.inst(
+                                        OP_GROUP_NON_UNIFORM_SHUFFLE_XOR,
+                                        &[t_u32, res, c_scope_subgroup, v, const_u32[&xor_mask]],
+                                    );
+                                } else {
+                                    // Full bit-mask mode: half | ((((lane & 31) & and_mask) | or_mask) ^ xor_mask)
+                                    let lid_var = sg_local_id_var.expect("sg_local_id_var");
+                                    let lid = w.id();
+                                    w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
+                                    let half = w.id();
+                                    w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&!31u32]]);
+                                    let low = w.id();
+                                    w.inst(
+                                        OP_BITWISE_AND,
+                                        &[t_u32, low, lid, const_u32[&and_mask]],
+                                    );
+                                    let ored = w.id();
+                                    w.inst(OP_BITWISE_OR, &[t_u32, ored, low, const_u32[&or_mask]]);
+                                    let xored = w.id();
+                                    w.inst(
+                                        OP_BITWISE_XOR,
+                                        &[t_u32, xored, ored, const_u32[&xor_mask]],
+                                    );
+                                    let src_lane = w.id();
+                                    w.inst(OP_BITWISE_OR, &[t_u32, src_lane, half, xored]);
+                                    w.inst(
+                                        OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                        &[t_u32, res, c_scope_subgroup, v, src_lane],
+                                    );
+                                }
+                            }
+                        }
+                        LanePermuteOp::DsBpermute => {
+                            // `aux` is a byte address (lane_id * 4); convert to lane index via >> 2.
+                            let addr_bytes = aux.map_or(c_zero, |a| val_map[&a]);
+                            let lane_idx = w.id();
+                            w.inst(
+                                OP_SHIFT_RIGHT_LOGICAL,
+                                &[t_u32, lane_idx, addr_bytes, const_u32[&2]],
+                            );
+                            if let (Some(wlds), Some(lvar)) = (wave_lds_var, local_idx_var) {
+                                // Wave64-on-Wave32 LDS cross-half bridge
+                                let li = w.id();
+                                w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                                let my_slot = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, my_slot, li, const_u32[&63]]);
+                                let wptr = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, wptr, wlds, my_slot]);
+                                w.inst(OP_STORE, &[wptr, v]);
+                                w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                                let src_slot = w.id();
+                                w.inst(
+                                    OP_BITWISE_AND,
+                                    &[t_u32, src_slot, lane_idx, const_u32[&63]],
+                                );
+                                let rptr = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, rptr, wlds, src_slot]);
+                                w.inst(OP_LOAD, &[t_u32, res, rptr]);
+                                w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                            } else {
+                                w.inst(
+                                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                    &[t_u32, res, c_scope_subgroup, v, lane_idx],
+                                );
+                            }
+                        }
+                        LanePermuteOp::PermLane16 { .. } | LanePermuteOp::PermLaneX16 { .. } => {
+                            let cross = matches!(op, LanePermuteOp::PermLaneX16 { .. });
+                            let lid_var = sg_local_id_var.expect("sg_local_id_var");
+                            let lid = w.id();
+                            w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
+                            let row = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, row, lid, const_u32[&!15u32]]);
+                            let src_row = if cross {
+                                let sr = w.id();
+                                w.inst(OP_BITWISE_XOR, &[t_u32, sr, row, const_u32[&16]]);
+                                sr
+                            } else {
+                                row
+                            };
+                            let in_row = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, in_row, lid, const_u32[&7]]);
+                            let shift = w.id();
+                            w.inst(
+                                OP_SHIFT_LEFT_LOGICAL,
+                                &[t_u32, shift, in_row, const_u32[&2]],
+                            );
+                            let sel = aux.map_or(c_zero, |a| val_map[&a]);
+                            let shifted = w.id();
+                            w.inst(OP_SHIFT_RIGHT_LOGICAL, &[t_u32, shifted, sel, shift]);
+                            let pick = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, pick, shifted, const_u32[&15]]);
+                            let src_lane = w.id();
+                            w.inst(OP_BITWISE_OR, &[t_u32, src_lane, src_row, pick]);
+                            if cross && let (Some(wlds), Some(lvar)) = (wave_lds_var, local_idx_var)
+                            {
+                                let li = w.id();
+                                w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                                let my_slot = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, my_slot, li, const_u32[&63]]);
+                                let wptr = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, wptr, wlds, my_slot]);
+                                w.inst(OP_STORE, &[wptr, v]);
+                                w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                                let src_slot = w.id();
+                                w.inst(
+                                    OP_BITWISE_AND,
+                                    &[t_u32, src_slot, src_lane, const_u32[&63]],
+                                );
+                                let rptr = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, rptr, wlds, src_slot]);
+                                w.inst(OP_LOAD, &[t_u32, res, rptr]);
+                                w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                            } else {
+                                w.inst(
+                                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                    &[t_u32, res, c_scope_subgroup, v, src_lane],
+                                );
+                            }
+                        }
+                        LanePermuteOp::DsPermute => {
+                            let lane_idx = aux.map_or(c_zero, |a| val_map[&a]);
+                            if let (Some(wlds), Some(lvar)) = (wave_lds_var, local_idx_var) {
+                                let li = w.id();
+                                w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                                let my_slot = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, my_slot, li, const_u32[&63]]);
+                                let wptr = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, wptr, wlds, my_slot]);
+                                w.inst(OP_STORE, &[wptr, v]);
+                                w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                                let src_slot = w.id();
+                                w.inst(
+                                    OP_BITWISE_AND,
+                                    &[t_u32, src_slot, lane_idx, const_u32[&63]],
+                                );
+                                let rptr = w.id();
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, rptr, wlds, src_slot]);
+                                w.inst(OP_LOAD, &[t_u32, res, rptr]);
+                                w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
+                            } else {
+                                w.inst(
+                                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                    &[t_u32, res, c_scope_subgroup, v, lane_idx],
+                                );
+                            }
+                        }
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::SpillLoad { slot } => {
+                    let res = w.id();
+                    if let (
+                        Some((slo, shi)),
+                        crate::spill::SpillBacking::BdaScratch { bytes_per_lane },
+                    ) = (scratch_spec_ids, module.spill_backing)
+                    {
+                        let lo64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, lo64, slo]);
+                        let hi64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, hi64, shi]);
+                        let hi_sh = w.id();
+                        w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u64, hi_sh, hi64, c_32_u64]);
+                        let base = w.id();
+                        w.inst(OP_BITWISE_OR, &[t_u64, base, lo64, hi_sh]);
+                        let li = w.id();
+                        w.inst(OP_LOAD, &[t_u32, li, local_idx_var.unwrap()]);
+                        let li64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, li64, li]);
+                        let lane_off = w.id();
+                        w.inst(
+                            OP_I_MUL,
+                            &[t_u64, lane_off, li64, const_u64[&u64::from(bytes_per_lane)]],
+                        );
+                        let lane_base = w.id();
+                        w.inst(OP_I_ADD, &[t_u64, lane_base, base, lane_off]);
+                        let ea = w.id();
+                        w.inst(
+                            OP_I_ADD,
+                            &[t_u64, ea, lane_base, const_u64[&(u64::from(*slot) * 4)]],
+                        );
+                        let p = w.id();
+                        w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, ea]);
+                        let fp = w.id();
+                        w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
+                        w.inst(OP_LOAD, &[t_u32, res, fp, MEM_ALIGNED, 4]);
+                    } else {
+                        let sv = spill_var.expect("spill_var must exist for SpillLoad");
+                        let t_ptr_el = t_ptr_func_u32.expect("t_ptr_func_u32");
+                        let ptr = w.id();
+                        w.inst(OP_ACCESS_CHAIN, &[t_ptr_el, ptr, sv, const_u32[slot]]);
+                        w.inst(OP_LOAD, &[t_u32, res, ptr]);
+                    }
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::SpillStore { slot, val } => {
+                    if let (
+                        Some((slo, shi)),
+                        crate::spill::SpillBacking::BdaScratch { bytes_per_lane },
+                    ) = (scratch_spec_ids, module.spill_backing)
+                    {
+                        let lo64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, lo64, slo]);
+                        let hi64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, hi64, shi]);
+                        let hi_sh = w.id();
+                        w.inst(OP_SHIFT_LEFT_LOGICAL, &[t_u64, hi_sh, hi64, c_32_u64]);
+                        let base = w.id();
+                        w.inst(OP_BITWISE_OR, &[t_u64, base, lo64, hi_sh]);
+                        let li = w.id();
+                        w.inst(OP_LOAD, &[t_u32, li, local_idx_var.unwrap()]);
+                        let li64 = w.id();
+                        w.inst(OP_U_CONVERT, &[t_u64, li64, li]);
+                        let lane_off = w.id();
+                        w.inst(
+                            OP_I_MUL,
+                            &[t_u64, lane_off, li64, const_u64[&u64::from(bytes_per_lane)]],
+                        );
+                        let lane_base = w.id();
+                        w.inst(OP_I_ADD, &[t_u64, lane_base, base, lane_off]);
+                        let ea = w.id();
+                        w.inst(
+                            OP_I_ADD,
+                            &[t_u64, ea, lane_base, const_u64[&(u64::from(*slot) * 4)]],
+                        );
+                        let p = w.id();
+                        w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, ea]);
+                        let fp = w.id();
+                        w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
+                        w.inst(OP_STORE, &[fp, val_map[val], MEM_ALIGNED, 4]);
+                    } else {
+                        let sv = spill_var.expect("spill_var must exist for SpillStore");
+                        let t_ptr_el = t_ptr_func_u32.expect("t_ptr_func_u32");
+                        let ptr = w.id();
+                        w.inst(OP_ACCESS_CHAIN, &[t_ptr_el, ptr, sv, const_u32[slot]]);
+                        w.inst(OP_STORE, &[ptr, val_map[val]]);
+                    }
+                    val_map.insert(inst.id, c_zero);
+                }
+            }
+        }
+
+        // Emit block terminator
+        match &block.term {
+            Terminator::Return => match prim.task_counts {
+                // A task shader ends by launching its mesh groups.
+                Some(vars) => {
+                    let counts = vars.map(|var| {
+                        let v = w.id();
+                        w.inst(OP_LOAD, &[t_u32, v, var]);
+                        v
+                    });
+                    w.inst(OP_EMIT_MESH_TASKS_EXT, &counts);
+                }
+                None => w.inst(OP_RETURN, &[]),
+            },
+            Terminator::Branch(target) => w.inst(OP_BRANCH, &[block_labels[*target]]),
+            Terminator::BranchCond {
+                cond,
+                true_block,
+                false_block,
+                merge_block,
+            } => {
+                w.inst(OP_SELECTION_MERGE, &[block_labels[*merge_block], 0]);
+                w.inst(
+                    OP_BRANCH_CONDITIONAL,
+                    &[
+                        val_map[cond],
+                        block_labels[*true_block],
+                        block_labels[*false_block],
+                    ],
+                );
+            }
+            Terminator::Loop {
+                cond,
+                body,
+                merge,
+                continue_block,
+            } => {
+                w.inst(
+                    OP_LOOP_MERGE,
+                    &[block_labels[*merge], block_labels[*continue_block], 0],
+                );
+                match cond {
+                    Some(c) => w.inst(
+                        OP_BRANCH_CONDITIONAL,
+                        &[val_map[c], block_labels[*body], block_labels[*merge]],
+                    ),
+                    None => w.inst(OP_BRANCH, &[block_labels[*body]]),
+                }
+            }
+            Terminator::BackEdge { cond, header, exit } => match cond {
+                Some(c) => w.inst(
+                    OP_BRANCH_CONDITIONAL,
+                    &[val_map[c], block_labels[*header], block_labels[*exit]],
+                ),
+                None => w.inst(OP_BRANCH, &[block_labels[*header]]),
+            },
+            Terminator::Switch {
+                selector,
+                default,
+                targets,
+                merge_block,
+            } => {
+                w.inst(OP_SELECTION_MERGE, &[block_labels[*merge_block], 0]);
+                let mut ops = Vec::with_capacity(2 + targets.len() * 2);
+                ops.push(val_map[selector]);
+                ops.push(block_labels[*default]);
+                for &(lit, target_blk) in targets {
+                    ops.push(lit);
+                    ops.push(block_labels[target_blk]);
+                }
+                w.inst(OP_SWITCH, &ops);
+            }
+        }
+    }
+
+    for (word, val_id) in phi_patches {
+        w.body[word] = val_map[&val_id];
+    }
+
+    w.inst(OP_FUNCTION_END, &[]);
+
+    if let (Some((fn_type, func)), Some(t_as), Some(t_ptr_rq)) =
+        (ray_query_fn, t_accel_struct, t_ptr_func_ray_query)
+    {
+        let types = [t_u64, t_u32, t_u32, t_v3f, t_f32, t_v3f, t_f32];
+        let params = types.map(|ty| {
+            let id = w.id();
+            (ty, id)
+        });
+        let [scene, flags, mask, origin, t_min, dir, t_max] = params.map(|(_, id)| id);
+        w.inst(OP_FUNCTION, &[t_f32, func, 0, fn_type]);
+        for (ty, id) in params {
+            w.inst(OP_FUNCTION_PARAMETER, &[ty, id]);
+        }
+        let [entry, header, step, next, exit, hit, result] = [0; 7].map(|_| w.id());
+        w.inst(OP_LABEL, &[entry]);
+        let query = w.id();
+        w.inst(OP_VARIABLE, &[t_ptr_rq, query, SC_FUNCTION]);
+        let tlas = w.id();
+        w.inst(
+            OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR,
+            &[t_as, tlas, scene],
+        );
+        w.inst(
+            crate::rayquery::OP_RAY_QUERY_INITIALIZE_KHR,
+            &[query, tlas, flags, mask, origin, t_min, dir, t_max],
+        );
+        w.inst(OP_BRANCH, &[header]);
+        w.inst(OP_LABEL, &[header]);
+        w.inst(OP_LOOP_MERGE, &[exit, next, 0]);
+        w.inst(OP_BRANCH, &[step]);
+        w.inst(OP_LABEL, &[step]);
+        let proceed = w.id();
+        w.inst(
+            crate::rayquery::OP_RAY_QUERY_PROCEED_KHR,
+            &[t_bool, proceed, query],
+        );
+        w.inst(OP_BRANCH_CONDITIONAL, &[proceed, next, exit]);
+        w.inst(OP_LABEL, &[next]);
+        w.inst(OP_BRANCH, &[header]);
+        w.inst(OP_LABEL, &[exit]);
+        let status = w.id();
+        w.inst(
+            crate::rayquery::OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
+            &[t_u32, status, query, c_one],
+        );
+        let found = w.id();
+        w.inst(OP_I_EQUAL, &[t_bool, found, status, c_one]);
+        w.inst(OP_SELECTION_MERGE, &[result, 0]);
+        w.inst(OP_BRANCH_CONDITIONAL, &[found, hit, result]);
+        w.inst(OP_LABEL, &[hit]);
+        let distance = w.id();
+        w.inst(
+            crate::rayquery::OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+            &[t_f32, distance, query, c_one],
+        );
+        w.inst(OP_BRANCH, &[result]);
+        w.inst(OP_LABEL, &[result]);
+        let t = w.id();
+        w.inst(OP_PHI, &[t_f32, t, t_max, exit, distance, hit]);
+        w.inst(OP_RETURN_VALUE, &[t]);
+        w.inst(OP_FUNCTION_END, &[]);
+    }
+    ext.functions(&mut w, c_two);
+    w.finish()
+}
+
+/// Reverse post-order from the entry block: every block after the blocks
+/// that dominate it, as SPIR-V requires (a loop's merge after its latch).
+/// Unreachable blocks follow.
+fn block_order(module: &SsaModule) -> Vec<usize> {
+    let n = module.blocks.len();
+    let mut seen = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    seen[0] = true;
+    while let Some((b, i)) = stack.pop() {
+        let succ = module.blocks[b].term.successors();
+        if let Some(&next) = succ.get(i) {
+            stack.push((b, i + 1));
+            if !seen[next] {
+                seen[next] = true;
+                stack.push((next, 0));
+            }
+        } else {
+            post.push(b);
+        }
+    }
+    post.reverse();
+    post.extend((0..n).filter(|&b| !seen[b]));
+    post
+}
+
+/// Type and variable ids the sampled-image accesses need.
+struct ImgIds {
+    t_img: [u32; 4],
+    t_ptr_img: [u32; 4],
+    t_sampled: [u32; 4],
+    tex_vars: [Option<u32>; 4],
+    t_sampler: u32,
+    t_ptr_sampler: u32,
+    samp_var: Option<u32>,
+}
+
+/// `textures*[slot]` of class `di` combined with `samplers[slot]`.
+fn sampled_image(
+    w: &mut Writer,
+    ids: &ImgIds,
+    di: usize,
+    slot: u32,
+    const_u32: &HashMap<u32, u32>,
+) -> u32 {
+    let pi = w.id();
+    w.inst(
+        OP_ACCESS_CHAIN,
+        &[
+            ids.t_ptr_img[di],
+            pi,
+            ids.tex_vars[di].unwrap(),
+            const_u32[&slot],
+        ],
+    );
+    let img = w.id();
+    w.inst(OP_LOAD, &[ids.t_img[di], img, pi]);
+    let ps = w.id();
+    w.inst(
+        OP_ACCESS_CHAIN,
+        &[
+            ids.t_ptr_sampler,
+            ps,
+            ids.samp_var.unwrap(),
+            const_u32[&slot],
+        ],
+    );
+    let smp = w.id();
+    w.inst(OP_LOAD, &[ids.t_sampler, smp, ps]);
+    let si = w.id();
+    w.inst(OP_SAMPLED_IMAGE, &[ids.t_sampled[di], si, img, smp]);
+    si
+}
+
+/// Ids the sample modifiers ([`SampleExt`]) need.
+struct ExtIds {
+    t_uv2: u32,
+    t_uvec3: u32,
+    glsl_ext: u32,
+    /// Bit offsets 0, 8 and 16 of the packed offset components.
+    c_bits: [u32; 3],
+    c_six: u32,
+}
+
+/// `(u, v, w)` with a packed `_o` texel offset applied: each signed 6-bit
+/// component divided by the image size at the sampled level (`lod`, else
+/// level 0). Vulkan allows non-constant offsets only on gathers, so the
+/// offset is folded into the coordinates instead. Cube offsets are ignored.
+#[allow(clippy::too_many_arguments)]
+fn sample_ext_coords(
+    w: &mut Writer,
+    c: &CoordIds,
+    e: &ExtIds,
+    ids: &ImgIds,
+    di: usize,
+    dim: ImageDim,
+    si: u32,
+    ext: &crate::ssa::SampleExt,
+    lod: Option<u32>,
+    mut uvw: [u32; 3],
+    val_map: &HashMap<ValueId, u32>,
+) -> (u32, u32, u32) {
+    let Some(off) = ext.offset.filter(|_| dim != ImageDim::Cube) else {
+        return (uvw[0], uvw[1], uvw[2]);
+    };
+    let off = val_map[&off];
+    let img = w.id();
+    w.inst(OP_IMAGE, &[ids.t_img[di], img, si]);
+    let level = match lod {
+        Some(l) => {
+            let u = w.id();
+            w.inst(OP_CONVERT_F_TO_U, &[c.t_u32, u, l]);
+            u
+        }
+        None => c.c_u[0],
+    };
+    let t_size = if dim == ImageDim::D2 {
+        e.t_uv2
+    } else {
+        e.t_uvec3
+    };
+    let size = w.id();
+    w.inst(OP_IMAGE_QUERY_SIZE_LOD, &[t_size, size, img, level]);
+    let comps = if dim == ImageDim::D3 { 3 } else { 2 };
+    for (k, coord) in uvw.iter_mut().enumerate().take(comps) {
+        let extent = w.id();
+        w.inst(OP_COMPOSITE_EXTRACT, &[c.t_u32, extent, size, k as u32]);
+        let fext = w.id();
+        w.inst(OP_CONVERT_U_TO_F, &[c.t_f32, fext, extent]);
+        let o = w.id();
+        w.inst(
+            OP_BIT_FIELD_S_EXTRACT,
+            &[c.t_u32, o, off, e.c_bits[k], e.c_six],
+        );
+        let fo = w.id();
+        w.inst(OP_CONVERT_S_TO_F, &[c.t_f32, fo, o]);
+        let d = w.id();
+        w.inst(OP_F_DIV, &[c.t_f32, d, fo, fext]);
+        let sum = w.id();
+        w.inst(OP_F_ADD, &[c.t_f32, sum, *coord, d]);
+        *coord = sum;
+    }
+    let _ = e.glsl_ext;
+    (uvw[0], uvw[1], uvw[2])
+}
+
+/// The derivative vector of class `dim` (2D and arrays: vec2, 3D: vec3).
+fn grad_vec(w: &mut Writer, c: &CoordIds, dim: ImageDim, d: [u32; 3]) -> u32 {
+    let id = w.id();
+    if dim == ImageDim::D3 {
+        w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v3f, id, d[0], d[1], d[2]]);
+    } else {
+        w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v2f, id, d[0], d[1]]);
+    }
+    id
+}
+
+/// The implicit LOD a pixel-shader sample would use (`OpImageQueryLod`,
+/// component 0: the level accessed), for clamping it explicitly.
+fn query_lod(
+    w: &mut Writer,
+    c: &CoordIds,
+    dim: ImageDim,
+    si: u32,
+    coord: u32,
+    uvw: [u32; 3],
+) -> u32 {
+    let qc = match dim {
+        ImageDim::D2 | ImageDim::D2Array => {
+            let id = w.id();
+            w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v2f, id, uvw[0], uvw[1]]);
+            id
+        }
+        ImageDim::D3 => {
+            let id = w.id();
+            w.inst(
+                OP_COMPOSITE_CONSTRUCT,
+                &[c.t_v3f, id, uvw[0], uvw[1], uvw[2]],
+            );
+            id
+        }
+        ImageDim::Cube => coord,
+    };
+    let q = w.id();
+    w.inst(OP_IMAGE_QUERY_LOD, &[c.t_v2f, q, si, qc]);
+    let lod = w.id();
+    w.inst(OP_COMPOSITE_EXTRACT, &[c.t_f32, lod, q, 0]);
+    lod
+}
+
+/// Types and constants the coordinate builders use.
+struct CoordIds {
+    t_f32: u32,
+    t_u32: u32,
+    t_bool: u32,
+    t_v2f: u32,
+    t_v3f: u32,
+    c_half3: u32,
+    c_ftwo: u32,
+    c_fone: u32,
+    c_fmone: u32,
+    /// u32 constants 0, 1, 2, 3, 4, 5 and 7.
+    c_u: [u32; 7],
+}
+
+/// The coordinate vector a sample of class `dim` takes from `(u, v, w)`.
+///
+/// A cube address on RDNA2 is face-relative: `s, t` in `[1, 2]` (the
+/// `v_cubesc / |v_cubema| + 1.5` convention: `v_cubema` returns twice the
+/// major axis) and the face id. SPIR-V samples cubes by direction, so the
+/// direction is rebuilt from the face's (sc, tc, ma) assignment:
+/// +X (-z, -y), -X (+z, -y), +Y (+x, +z), -Y (+x, -z), +Z (+x, -y), -Z (-x, -y).
+fn sample_coord(w: &mut Writer, c: &CoordIds, dim: ImageDim, u: u32, v: u32, wc: u32) -> u32 {
+    match dim {
+        ImageDim::D2 => {
+            let uv = w.id();
+            w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v2f, uv, u, v]);
+            uv
+        }
+        ImageDim::D3 | ImageDim::D2Array => {
+            let uvw = w.id();
+            w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v3f, uvw, u, v, wc]);
+            uvw
+        }
+        ImageDim::Cube => {
+            let unbias = |w: &mut Writer, x: u32| {
+                let d = w.id();
+                w.inst(OP_F_SUB, &[c.t_f32, d, x, c.c_half3]);
+                let m = w.id();
+                w.inst(OP_F_MUL, &[c.t_f32, m, d, c.c_ftwo]);
+                m
+            };
+            let a = unbias(w, u);
+            let b = unbias(w, v);
+            let neg = |w: &mut Writer, x: u32| {
+                let n = w.id();
+                w.inst(OP_F_MUL, &[c.t_f32, n, x, c.c_fmone]);
+                n
+            };
+            let na = neg(w, a);
+            let nb = neg(w, b);
+            let fi = w.id();
+            w.inst(OP_CONVERT_F_TO_U, &[c.t_u32, fi, wc]);
+            let face = w.id();
+            w.inst(OP_BITWISE_AND, &[c.t_u32, face, fi, c.c_u[6]]);
+            let is = |w: &mut Writer, k: usize| {
+                let e = w.id();
+                w.inst(OP_I_EQUAL, &[c.t_bool, e, face, c.c_u[k]]);
+                e
+            };
+            let f: [u32; 6] = std::array::from_fn(|k| is(w, k));
+            let sel = |w: &mut Writer, cond: u32, t: u32, e: u32| {
+                let r = w.id();
+                w.inst(OP_SELECT, &[c.t_f32, r, cond, t, e]);
+                r
+            };
+            // x: +X 1, -X -1, -Z -a, else a.
+            let x = sel(w, f[5], na, a);
+            let x = sel(w, f[1], c.c_fmone, x);
+            let x = sel(w, f[0], c.c_fone, x);
+            // y: +Y 1, -Y -1, else -b.
+            let y = sel(w, f[3], c.c_fmone, nb);
+            let y = sel(w, f[2], c.c_fone, y);
+            // z: +X -a, -X a, +Y b, -Y -b, +Z 1, -Z -1.
+            let z = sel(w, f[4], c.c_fone, c.c_fmone);
+            let z = sel(w, f[3], nb, z);
+            let z = sel(w, f[2], b, z);
+            let z = sel(w, f[1], a, z);
+            let z = sel(w, f[0], na, z);
+            let dir = w.id();
+            w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v3f, dir, x, y, z]);
+            dir
+        }
+    }
+}
+
+/// Type and constant ids [`emit_bma_shortcut`] needs.
+struct BmaTypes<'a> {
+    t_bool: u32,
+    t_u32: u32,
+    t_u64: u32,
+    t_uvec3: u32,
+    t_bda_u32_ptr: u32,
+    t_bda_u32_field_ptr: u32,
+    const_u32: &'a HashMap<u32, u32>,
+    const_u64: &'a HashMap<u64, u32>,
+}
+
+struct BmaIds {
+    spec_lo: u32,
+    spec_hi: u32,
+    counter: u32,
+    global_id: u32,
+    c_32_u64: u32,
+}
+
+/// BMA sampling and traversal shortcut around one box test (see
+/// [`crate::bma`] for the algorithm and the table layout). Returns the node
+/// address the box test uses.
+///
+/// Branch free, so it never splits the SSA block (phis and structured merges
+/// stay valid): every load reads the table, the registered root's header or
+/// the tested node, and masked-off writes go to the table's sink dword. A
+/// table whose flags are 0 leaves `node` unchanged.
+///
+/// - Each test of the registered root advances the invocation's ray counter
+///   (ray slot 0 = primary, 1.. = bounces).
+/// - The tile's centre invocation (the sampling pixel) records, per ray slot
+///   and depth, the first node of the root's structure it tests.
+/// - Every other invocation testing the root, with a shortcut mapped for its
+///   tile and ray slot from the same build generation, tests the shortcut
+///   node instead (slot 0 only with `FLAG_PRIMARY`).
+fn emit_bma_shortcut(w: &mut Writer, t: &BmaTypes<'_>, ids: &BmaIds, node: u32) -> u32 {
+    use crate::bma::{FLAG_ENABLED, FLAG_PRIMARY, TABLE_HEADER_BYTES, hdr};
+    let cu = |v: u32| t.const_u32[&v];
+    let cl = |v: u64| t.const_u64[&v];
+    let op = |w: &mut Writer, opc: u16, ty: u32, args: &[u32]| -> u32 {
+        let id = w.id();
+        let mut v = vec![ty, id];
+        v.extend_from_slice(args);
+        w.inst(opc, &v);
+        id
+    };
+    let field_ptr = |w: &mut Writer, addr: u32| -> u32 {
+        let p = op(w, OP_CONVERT_U_TO_PTR, t.t_bda_u32_ptr, &[addr]);
+        op(w, OP_ACCESS_CHAIN, t.t_bda_u32_field_ptr, &[p, cu(0)])
+    };
+    let ld = |w: &mut Writer, addr: u32| -> u32 {
+        let fp = field_ptr(w, addr);
+        let id = w.id();
+        w.inst(OP_LOAD, &[t.t_u32, id, fp, MEM_ALIGNED, 4]);
+        id
+    };
+    let add64 = |w: &mut Writer, a: u32, b: u32| op(w, OP_I_ADD, t.t_u64, &[a, b]);
+    let to64 = |w: &mut Writer, a: u32| op(w, OP_U_CONVERT, t.t_u64, &[a]);
+    let join64 = |w: &mut Writer, lo: u32, hi: u32| {
+        let l = op(w, OP_U_CONVERT, t.t_u64, &[lo]);
+        let h = op(w, OP_U_CONVERT, t.t_u64, &[hi]);
+        let hs = op(w, OP_SHIFT_LEFT_LOGICAL, t.t_u64, &[h, ids.c_32_u64]);
+        op(w, OP_BITWISE_OR, t.t_u64, &[l, hs])
+    };
+    let and = |w: &mut Writer, a: u32, b: u32| op(w, OP_LOGICAL_AND, t.t_bool, &[a, b]);
+    let ld_hdr = |w: &mut Writer, tbl: u32, off: u64| {
+        let a = add64(w, tbl, cl(off));
+        ld(w, a)
+    };
+
+    let tbl = join64(w, ids.spec_lo, ids.spec_hi);
+    let sink = add64(w, tbl, cl(hdr::SINK));
+    let flags = ld_hdr(w, tbl, hdr::FLAGS);
+    let root_lo = ld_hdr(w, tbl, hdr::ROOT_LO);
+    let root_hi = ld_hdr(w, tbl, hdr::ROOT_HI);
+    let root = join64(w, root_lo, root_hi);
+    let f_en = op(w, OP_BITWISE_AND, t.t_u32, &[flags, cu(FLAG_ENABLED)]);
+    let en = op(w, OP_I_NOT_EQUAL, t.t_bool, &[f_en, cu(0)]);
+    let at_root = op(w, OP_I_EQUAL, t.t_bool, &[node, root]);
+    let is_root = and(w, en, at_root);
+
+    // Ray slot: the counter after counting this root test, minus one.
+    let r_old = op(w, OP_LOAD, t.t_u32, &[ids.counter]);
+    let inc = op(w, OP_SELECT, t.t_u32, &[is_root, cu(1), cu(0)]);
+    let r_new = op(w, OP_I_ADD, t.t_u32, &[r_old, inc]);
+    w.inst(OP_STORE, &[ids.counter, r_new]);
+    let rr = op(w, OP_I_SUB, t.t_u32, &[r_new, cu(1)]);
+
+    // Tile of this invocation.
+    let gid = op(w, OP_LOAD, t.t_uvec3, &[ids.global_id]);
+    let gx = op(w, OP_COMPOSITE_EXTRACT, t.t_u32, &[gid, 0]);
+    let gy = op(w, OP_COMPOSITE_EXTRACT, t.t_u32, &[gid, 1]);
+    let shift = ld_hdr(w, tbl, hdr::TILE_SHIFT);
+    let tx = op(w, OP_SHIFT_RIGHT_LOGICAL, t.t_u32, &[gx, shift]);
+    let ty = op(w, OP_SHIFT_RIGHT_LOGICAL, t.t_u32, &[gy, shift]);
+    let tiles_x = ld_hdr(w, tbl, hdr::TILES_X);
+    let tiles_y = ld_hdr(w, tbl, hdr::TILES_Y);
+    let rays = ld_hdr(w, tbl, hdr::RAYS);
+    let depth = ld_hdr(w, tbl, hdr::DEPTH);
+    let in_x = op(w, OP_U_LESS_THAN, t.t_bool, &[tx, tiles_x]);
+    let in_y = op(w, OP_U_LESS_THAN, t.t_bool, &[ty, tiles_y]);
+    let in_r = op(w, OP_U_LESS_THAN, t.t_bool, &[rr, rays]);
+    let in_xy = and(w, in_x, in_y);
+    let in_range = and(w, in_xy, in_r);
+    let row = op(w, OP_I_MUL, t.t_u32, &[ty, tiles_x]);
+    let tile = op(w, OP_I_ADD, t.t_u32, &[row, tx]);
+    let tile_r = op(w, OP_I_MUL, t.t_u32, &[tile, rays]);
+    let slot = op(w, OP_I_ADD, t.t_u32, &[tile_r, rr]);
+    let edge = op(w, OP_SHIFT_LEFT_LOGICAL, t.t_u32, &[cu(1), shift]);
+    let half = op(w, OP_SHIFT_RIGHT_LOGICAL, t.t_u32, &[edge, cu(1)]);
+    let mask = op(w, OP_I_SUB, t.t_u32, &[edge, cu(1)]);
+    let px = op(w, OP_BITWISE_AND, t.t_u32, &[gx, mask]);
+    let py = op(w, OP_BITWISE_AND, t.t_u32, &[gy, mask]);
+    let sx = op(w, OP_I_EQUAL, t.t_bool, &[px, half]);
+    let sy = op(w, OP_I_EQUAL, t.t_bool, &[py, half]);
+    let is_sample = and(w, sx, sy);
+
+    // The root's header (build generation, size); the table when disabled.
+    let tbl_hdr_end = add64(w, tbl, cl(TABLE_HEADER_BYTES));
+    let hdr_base = op(w, OP_SELECT, t.t_u64, &[en, root, tbl_hdr_end]);
+    let a = op(
+        w,
+        OP_I_SUB,
+        t.t_u64,
+        &[hdr_base, cl(crate::bma::BUILD_ID_BEFORE_ROOT)],
+    );
+    let cur_build = ld(w, a);
+    let a = op(
+        w,
+        OP_I_SUB,
+        t.t_u64,
+        &[hdr_base, cl(crate::bma::SIZE_BEFORE_ROOT)],
+    );
+    let size = ld(w, a);
+    let map_build = ld_hdr(w, tbl, hdr::MAP_BUILD);
+
+    // Shortcut.
+    let f_pri = op(w, OP_BITWISE_AND, t.t_u32, &[flags, cu(FLAG_PRIMARY)]);
+    let pri_ok = op(w, OP_I_NOT_EQUAL, t.t_bool, &[f_pri, cu(0)]);
+    let secondary = op(w, OP_U_GREATER_THAN, t.t_bool, &[rr, cu(0)]);
+    let ray_ok = op(w, OP_LOGICAL_OR, t.t_bool, &[secondary, pri_ok]);
+    let not_sample = op(w, OP_LOGICAL_NOT, t.t_bool, &[is_sample]);
+    let e0 = and(w, is_root, in_range);
+    let e1 = and(w, e0, not_sample);
+    let ok_entry = and(w, e1, ray_ok);
+    let slot4 = op(w, OP_I_MUL, t.t_u32, &[slot, cu(4)]);
+    let slot4 = to64(w, slot4);
+    let entries = add64(w, tbl, cl(TABLE_HEADER_BYTES));
+    let entry_at = add64(w, entries, slot4);
+    let entry_addr = op(w, OP_SELECT, t.t_u64, &[ok_entry, entry_at, sink]);
+    let entry = ld(w, entry_addr);
+    let has = op(w, OP_I_NOT_EQUAL, t.t_bool, &[entry, cu(0)]);
+    let same_build = op(w, OP_I_EQUAL, t.t_bool, &[map_build, cur_build]);
+    let u0 = and(w, ok_entry, has);
+    let use_short = and(w, u0, same_build);
+    let off = op(w, OP_I_SUB, t.t_u32, &[entry, cu(1)]);
+    let off = to64(w, off);
+    let short = add64(w, root, off);
+    let eff = op(w, OP_SELECT, t.t_u64, &[use_short, short, node]);
+
+    // Sampling: the first node tested per (tile, ray slot, depth).
+    let ge_root = op(w, OP_U_GREATER_THAN_EQUAL, t.t_bool, &[eff, root]);
+    let base = op(w, OP_I_SUB, t.t_u64, &[root, cl(TABLE_HEADER_BYTES)]);
+    let size = to64(w, size);
+    let end = add64(w, base, size);
+    let lt_end = op(w, OP_U_LESS_THAN, t.t_bool, &[eff, end]);
+    let t0 = and(w, en, ge_root);
+    let in_tree = and(w, t0, lt_end);
+    let d_at = add64(w, eff, cl(crate::bvh::Box32Meta::DEPTH_OFFSET as u64));
+    let d_addr = op(w, OP_SELECT, t.t_u64, &[in_tree, d_at, sink]);
+    let d_word = ld(w, d_addr);
+    let d = op(w, OP_BITWISE_AND, t.t_u32, &[d_word, cu(0xffff)]);
+    let in_d = op(w, OP_U_LESS_THAN, t.t_bool, &[d, depth]);
+    let r0 = and(w, in_tree, is_sample);
+    let r1 = and(w, r0, in_range);
+    let rec = and(w, r1, in_d);
+    let paths_off = ld_hdr(w, tbl, hdr::PATHS_OFFSET);
+    let sd = op(w, OP_I_MUL, t.t_u32, &[slot, depth]);
+    let sdd = op(w, OP_I_ADD, t.t_u32, &[sd, d]);
+    let idx = op(w, OP_I_MUL, t.t_u32, &[sdd, cu(4)]);
+    let rel = op(w, OP_I_ADD, t.t_u32, &[paths_off, idx]);
+    let rel = to64(w, rel);
+    let path_at = add64(w, tbl, rel);
+    let path_addr = op(w, OP_SELECT, t.t_u64, &[rec, path_at, sink]);
+    let node_rel = op(w, OP_I_SUB, t.t_u64, &[eff, root]);
+    let node_rel = op(w, OP_U_CONVERT, t.t_u32, &[node_rel]);
+    let node_rel1 = op(w, OP_I_ADD, t.t_u32, &[node_rel, cu(1)]);
+    let pp = field_ptr(w, path_addr);
+    // Device scope, relaxed: the mapping pass runs after a queue barrier.
+    // First visit wins (compare against 0).
+    op(
+        w,
+        OP_ATOMIC_COMPARE_EXCHANGE,
+        t.t_u32,
+        &[pp, cu(1), cu(0), cu(0), node_rel1, cu(0)],
+    );
+    let sb_at = add64(w, tbl, cl(hdr::SAMPLE_BUILD));
+    let sb_addr = op(w, OP_SELECT, t.t_u64, &[rec, sb_at, sink]);
+    let sbp = field_ptr(w, sb_addr);
+    w.inst(OP_STORE, &[sbp, cur_build, MEM_ALIGNED, 4]);
+    eff
+}
+
+struct Writer {
+    next_id: u32,
+    body: Vec<u32>,
+}
+
+impl Writer {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            body: Vec::new(),
+        }
+    }
+
+    fn id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn inst(&mut self, op: u16, operands: &[u32]) {
+        let count = (1 + operands.len()) as u32;
+        self.body.push((count << 16) | (op as u32));
+        self.body.extend_from_slice(operands);
+    }
+
+    /// An instruction whose only operand is a literal string.
+    fn inst_str_plain(&mut self, op: u16, s: &str) {
+        let mut ops = Vec::new();
+        encode_str(&mut ops, s);
+        self.inst(op, &ops);
+    }
+
+    fn inst_str(&mut self, op: u16, res_id: u32, s: &str) {
+        let mut ops = vec![res_id];
+        encode_str(&mut ops, s);
+        self.inst(op, &ops);
+    }
+
+    fn finish(self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(5 + self.body.len());
+        out.push(SPIRV_MAGIC);
+        out.push(SPIRV_VERSION_1_6);
+        out.push(0); // Generator magic
+        out.push(self.next_id);
+        out.push(0); // Schema
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+fn encode_str(dst: &mut Vec<u32>, s: &str) {
+    let bytes = s.as_bytes();
+    let total = bytes.len() + 1;
+    let words = total.div_ceil(4);
+    for wi in 0..words {
+        let mut w = 0u32;
+        for bi in 0..4 {
+            let idx = wi * 4 + bi;
+            if idx < bytes.len() {
+                w |= (bytes[idx] as u32) << (bi * 8);
+            }
+        }
+        dst.push(w);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry / tessellation / task / mesh stage interfaces
+// ---------------------------------------------------------------------------
+
+const OP_EMIT_VERTEX: u16 = 218;
+const OP_END_PRIMITIVE: u16 = 219;
+const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
+const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+const CAP_GEOMETRY: u32 = 2;
+const CAP_TESSELLATION: u32 = 3;
+const CAP_MESH_SHADING_EXT: u32 = 5283;
+const SC_PRIVATE: u32 = 6;
+const DEC_PATCH: u32 = 15;
+const BUILTIN_PRIMITIVE_ID: u32 = 7;
+const BUILTIN_INVOCATION_ID: u32 = 8;
+const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
+const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
+const BUILTIN_TESS_COORD: u32 = 13;
+const GLSL_UMIN: u32 = 38;
+/// `gl_MaxPatchVertices`: the length of a control shader's input array.
+const MAX_PATCH_VERTICES: u32 = 32;
+
+/// Types the stage interfaces are built from.
+struct PrimTypes {
+    t_u32: u32,
+    t_i32: u32,
+    t_f32: u32,
+    t_v3f: u32,
+    t_v4f: u32,
+    t_uv2: u32,
+    t_uvec3: u32,
+    t_ptr_in_i32: u32,
+    t_ptr_in_v4f: u32,
+    t_ptr_out_v4f: u32,
+}
+
+struct TcsIds {
+    in_struct: u32,
+    out_struct: u32,
+    gl_in: u32,
+    gl_out: u32,
+    outer: u32,
+    inner: u32,
+    layout: TessControlLayout,
+}
+
+struct MeshIds {
+    vtx_struct: u32,
+    prim_var: u32,
+    index_builtin: u32,
+    indices_per_primitive: u32,
+    max_vertices: u32,
+    max_primitives: u32,
+    /// Set by [`PrimIds::declare`].
+    t_ptr_vtx_arr: u32,
+    t_index: u32,
+    t_ptr_index: u32,
+    c_max_vertices: u32,
+    c_max_primitives: u32,
+}
+
+/// Variables the geometry, tessellation, task and mesh stages add to a
+/// module's interface (none for compute, vertex and pixel shaders).
+struct PrimIds {
+    tess_coord: Option<u32>,
+    primitive_id: Option<u32>,
+    invocation_id: Option<u32>,
+    tcs: Option<TcsIds>,
+    mesh: Option<MeshIds>,
+    task_counts: Option<[u32; 3]>,
+    task_default: [u32; 3],
+}
+
+impl PrimIds {
+    fn new(w: &mut Writer, module: &SsaModule) -> Self {
+        let stage = module.stage;
+        let uses = |f: &dyn Fn(&SsaOp) -> bool| {
+            module
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| !i.dead && f(&i.op))
+        };
+        let tess_coord =
+            uses(&|op| matches!(op, SsaOp::StageInput(StageInput::TessCoord(_)))).then(|| w.id());
+        let primitive_id =
+            uses(&|op| *op == SsaOp::StageInput(StageInput::PrimitiveId)).then(|| w.id());
+        let invocation_id = (stage == Stage::TessControl
+            || uses(&|op| *op == SsaOp::StageInput(StageInput::InvocationId)))
+        .then(|| w.id());
+        let tcs = (stage == Stage::TessControl).then(|| TcsIds {
+            in_struct: w.id(),
+            out_struct: w.id(),
+            gl_in: w.id(),
+            gl_out: w.id(),
+            outer: w.id(),
+            inner: w.id(),
+            layout: module
+                .stage_config
+                .tess_control
+                .unwrap_or(TessControlLayout {
+                    output_control_points: 3,
+                    outer_factors: 3,
+                    inner_factors: 1,
+                }),
+        });
+        let mesh = (stage == Stage::Mesh).then(|| {
+            let wg = module.workgroup_size.iter().product::<u32>().max(1);
+            let layout = module.stage_config.mesh.unwrap_or(MeshLayout {
+                max_vertices: wg,
+                max_primitives: wg,
+                indices_per_primitive: 3,
+            });
+            let n = layout.indices_per_primitive.clamp(1, 3);
+            MeshIds {
+                vtx_struct: w.id(),
+                prim_var: w.id(),
+                // PrimitivePoint / Line / TriangleIndicesEXT
+                index_builtin: [5294, 5295, 5296][n as usize - 1],
+                indices_per_primitive: n,
+                max_vertices: layout.max_vertices.max(1),
+                max_primitives: layout.max_primitives.max(1),
+                t_ptr_vtx_arr: 0,
+                t_index: 0,
+                t_ptr_index: 0,
+                c_max_vertices: 0,
+                c_max_primitives: 0,
+            }
+        });
+        let task_counts = (stage == Stage::Task).then(|| [w.id(), w.id(), w.id()]);
+        Self {
+            tess_coord,
+            primitive_id,
+            invocation_id,
+            tcs,
+            mesh,
+            task_counts,
+            task_default: module.stage_config.task_default_groups.map(|g| g.max(1)),
+        }
+    }
+
+    /// Entry-point interface variables.
+    fn interface(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = [self.tess_coord, self.primitive_id, self.invocation_id]
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(t) = &self.tcs {
+            v.extend([t.gl_in, t.gl_out, t.outer, t.inner]);
+        }
+        if let Some(m) = &self.mesh {
+            v.push(m.prim_var);
+        }
+        v.extend(self.task_counts.iter().flatten());
+        v
+    }
+
+    fn decorate(&self, w: &mut Writer) {
+        for (var, builtin) in [
+            (self.tess_coord, BUILTIN_TESS_COORD),
+            (self.primitive_id, BUILTIN_PRIMITIVE_ID),
+            (self.invocation_id, BUILTIN_INVOCATION_ID),
+        ] {
+            if let Some(var) = var {
+                w.inst(OP_DECORATE, &[var, DEC_BUILTIN, builtin]);
+            }
+        }
+        if let Some(t) = &self.tcs {
+            for s in [t.in_struct, t.out_struct] {
+                w.inst(OP_DECORATE, &[s, DEC_BLOCK]);
+                w.inst(OP_MEMBER_DECORATE, &[s, 0, DEC_BUILTIN, BUILTIN_POSITION]);
+            }
+            w.inst(
+                OP_DECORATE,
+                &[t.outer, DEC_BUILTIN, BUILTIN_TESS_LEVEL_OUTER],
+            );
+            w.inst(OP_DECORATE, &[t.outer, DEC_PATCH]);
+            w.inst(
+                OP_DECORATE,
+                &[t.inner, DEC_BUILTIN, BUILTIN_TESS_LEVEL_INNER],
+            );
+            w.inst(OP_DECORATE, &[t.inner, DEC_PATCH]);
+        }
+        if let Some(m) = &self.mesh {
+            w.inst(OP_DECORATE, &[m.vtx_struct, DEC_BLOCK]);
+            w.inst(
+                OP_MEMBER_DECORATE,
+                &[m.vtx_struct, 0, DEC_BUILTIN, BUILTIN_POSITION],
+            );
+            w.inst(OP_DECORATE, &[m.prim_var, DEC_BUILTIN, m.index_builtin]);
+        }
+    }
+
+    /// Declares the stage's types, constants and variables (after the
+    /// module's constant pool). Returns a mesh shader's per-vertex
+    /// parameter array pointer type.
+    fn declare(
+        &mut self,
+        w: &mut Writer,
+        t: &PrimTypes,
+        const_u32: &mut HashMap<u32, u32>,
+    ) -> Option<u32> {
+        let mut cst = |w: &mut Writer, v: u32| {
+            *const_u32.entry(v).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t.t_u32, id, v]);
+                id
+            })
+        };
+        if let Some(var) = self.tess_coord {
+            let ptr = w.id();
+            w.inst(OP_TYPE_POINTER, &[ptr, SC_INPUT, t.t_v3f]);
+            w.inst(OP_VARIABLE, &[ptr, var, SC_INPUT]);
+        }
+        for var in [self.primitive_id, self.invocation_id]
+            .into_iter()
+            .flatten()
+        {
+            w.inst(OP_VARIABLE, &[t.t_ptr_in_i32, var, SC_INPUT]);
+        }
+        if let Some(tcs) = &self.tcs {
+            let c_in = cst(w, MAX_PATCH_VERTICES);
+            let c_cp = cst(w, tcs.layout.output_control_points.clamp(1, 32));
+            let c_4 = cst(w, 4);
+            let c_2 = cst(w, 2);
+            for (st, len, sc, var) in [
+                (tcs.in_struct, c_in, SC_INPUT, tcs.gl_in),
+                (tcs.out_struct, c_cp, SC_OUTPUT, tcs.gl_out),
+            ] {
+                let arr = w.id();
+                let ptr = w.id();
+                w.inst(OP_TYPE_STRUCT, &[st, t.t_v4f]);
+                w.inst(OP_TYPE_ARRAY, &[arr, st, len]);
+                w.inst(OP_TYPE_POINTER, &[ptr, sc, arr]);
+                w.inst(OP_VARIABLE, &[ptr, var, sc]);
+            }
+            for (len, var) in [(c_4, tcs.outer), (c_2, tcs.inner)] {
+                let arr = w.id();
+                let ptr = w.id();
+                w.inst(OP_TYPE_ARRAY, &[arr, t.t_f32, len]);
+                w.inst(OP_TYPE_POINTER, &[ptr, SC_OUTPUT, arr]);
+                w.inst(OP_VARIABLE, &[ptr, var, SC_OUTPUT]);
+            }
+            // Tess-factor array indices.
+            for k in 0..4 {
+                cst(w, k);
+            }
+        }
+        let mut param_arr = None;
+        if let Some(m) = &mut self.mesh {
+            m.c_max_vertices = cst(w, m.max_vertices);
+            m.c_max_primitives = cst(w, m.max_primitives);
+            for v in [10, 20, 31, 0x1ff] {
+                cst(w, v);
+            }
+            let vtx_arr = w.id();
+            m.t_ptr_vtx_arr = w.id();
+            w.inst(OP_TYPE_STRUCT, &[m.vtx_struct, t.t_v4f]);
+            w.inst(OP_TYPE_ARRAY, &[vtx_arr, m.vtx_struct, m.c_max_vertices]);
+            w.inst(OP_TYPE_POINTER, &[m.t_ptr_vtx_arr, SC_OUTPUT, vtx_arr]);
+            m.t_index = [t.t_u32, t.t_uv2, t.t_uvec3][m.indices_per_primitive as usize - 1];
+            let prim_arr = w.id();
+            let prim_ptr = w.id();
+            m.t_ptr_index = w.id();
+            w.inst(OP_TYPE_ARRAY, &[prim_arr, m.t_index, m.c_max_primitives]);
+            w.inst(OP_TYPE_POINTER, &[prim_ptr, SC_OUTPUT, prim_arr]);
+            w.inst(OP_TYPE_POINTER, &[m.t_ptr_index, SC_OUTPUT, m.t_index]);
+            w.inst(OP_VARIABLE, &[prim_ptr, m.prim_var, SC_OUTPUT]);
+            let arr = w.id();
+            let ptr = w.id();
+            w.inst(OP_TYPE_ARRAY, &[arr, t.t_v4f, m.c_max_vertices]);
+            w.inst(OP_TYPE_POINTER, &[ptr, SC_OUTPUT, arr]);
+            param_arr = Some(ptr);
+        }
+        if let Some(vars) = self.task_counts {
+            let ptr = w.id();
+            w.inst(OP_TYPE_POINTER, &[ptr, SC_PRIVATE, t.t_u32]);
+            for (var, g) in vars.into_iter().zip(self.task_default) {
+                let init = cst(w, g);
+                w.inst(OP_VARIABLE, &[ptr, var, SC_PRIVATE, init]);
+            }
+        }
+        param_arr
+    }
+
+    /// Entry-block code: a control shader passes its control point's
+    /// position through (`gl_out[id].Position = gl_in[id].Position`).
+    fn prologue(&self, w: &mut Writer, t: &PrimTypes, c_zero: u32) {
+        let (Some(tcs), Some(inv_var)) = (&self.tcs, self.invocation_id) else {
+            return;
+        };
+        let inv = w.id();
+        w.inst(OP_LOAD, &[t.t_i32, inv, inv_var]);
+        let src = w.id();
+        w.inst(
+            OP_ACCESS_CHAIN,
+            &[t.t_ptr_in_v4f, src, tcs.gl_in, inv, c_zero],
+        );
+        let pos = w.id();
+        w.inst(OP_LOAD, &[t.t_v4f, pos, src]);
+        let dst = w.id();
+        w.inst(
+            OP_ACCESS_CHAIN,
+            &[t.t_ptr_out_v4f, dst, tcs.gl_out, inv, c_zero],
+        );
+        w.inst(OP_STORE, &[dst, pos]);
+    }
+
+    /// The level variable and index tess-factor dword `n` writes, if any.
+    fn tess_factor(&self, n: u8) -> Option<(u32, u32)> {
+        let tcs = self.tcs.as_ref()?;
+        let n = u32::from(n);
+        let (outer, inner) = (
+            tcs.layout.outer_factors.min(4),
+            tcs.layout.inner_factors.min(2),
+        );
+        if n < outer {
+            Some((tcs.outer, n))
+        } else if n - outer < inner {
+            Some((tcs.inner, n - outer))
+        } else {
+            None
+        }
+    }
+}

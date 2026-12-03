@@ -1,0 +1,920 @@
+//! Clean-room PE32+ (x86-64) executable & import-table parser (zero external crates).
+
+use thiserror::Error;
+
+/// Kind of loader write target checked against [`Pe64Info::size_of_headers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderWriteTarget {
+    /// Import Address Table (IAT) thunk slot.
+    IatSlot,
+    /// Delay-load `IMAGE_DELAYLOAD_DESCRIPTOR` module handle (`HMODULE`) slot.
+    DelayLoadModuleHandle,
+    /// TLS directory `AddressOfIndex` (`u32`) slot.
+    TlsIndex,
+}
+
+#[derive(Debug, Error)]
+pub enum PeError {
+    #[error("file too small for PE32+ headers ({len} bytes)")]
+    TooSmall { len: usize },
+    #[error("missing MZ DOS signature")]
+    BadDosMagic,
+    #[error("missing PE\\0\\0 signature")]
+    BadPeMagic,
+    #[error("not a PE32+ (64-bit) image (magic=0x{magic:04x})")]
+    NotPe64 { magic: u16 },
+    #[error("invalid PE32+ optional header size or data directories")]
+    InvalidOptionalHeader,
+    #[error("PE section table is truncated")]
+    TruncatedSectionTable,
+    #[error("PE section {name} extends outside the image or file")]
+    BadSectionRange { name: String },
+    #[error("refusing {target:?} write at RVA 0x{rva:x} (len {len}) inside PE headers (size_of_headers=0x{size_of_headers:x})")]
+    WriteInsidePeHeaders {
+        target: HeaderWriteTarget,
+        rva: u64,
+        len: u64,
+        size_of_headers: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Section {
+    pub name: String,
+    pub virtual_addr: u32,
+    pub virtual_size: u32,
+    pub raw_offset: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDll {
+    pub dll_name: String,
+    pub first_thunk_rva: u32,
+    pub functions: Vec<String>,
+    /// Delay-load import (`IMAGE_DELAYLOAD_DESCRIPTOR`): RVA of the slot the
+    /// delay helper keeps the module handle in. `None` for ordinary imports.
+    pub delay_module_handle_rva: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFunc {
+    /// Export name, or empty string for ordinal-only exports.
+    pub name: String,
+    pub ordinal: u32,
+    /// Code/data RVA within the image, or `0` when `forwarder` is `Some(...)`.
+    pub rva: u32,
+    /// Forwarder string (e.g. `"KERNEL32.GetTickCount"` or `"OTHER.#12"`) when
+    /// the export RVA falls inside the export directory.
+    pub forwarder: Option<String>,
+}
+
+/// Parses a PE export forwarder string (`"TARGET.Export"` or `"TARGET.#42"`)
+/// into `(dll_name_with_ext, target_symbol_or_ordinal)`.
+pub fn parse_forwarder(fwd: &str) -> Option<(String, String)> {
+    let (raw_dll, raw_sym) = fwd.rsplit_once('.')?;
+    let raw_dll = raw_dll.trim();
+    let raw_sym = raw_sym.trim();
+    if raw_dll.is_empty() || raw_sym.is_empty() {
+        return None;
+    }
+    let dll = if raw_dll.to_ascii_lowercase().ends_with(".dll") {
+        raw_dll.to_ascii_lowercase()
+    } else {
+        format!("{}.dll", raw_dll.to_ascii_lowercase())
+    };
+    let sym = if let Some(ord) = raw_sym.strip_prefix('#') {
+        let parsed: u16 = ord.parse().ok()?;
+        format!("ordinal#{parsed}")
+    } else {
+        raw_sym.to_string()
+    };
+    Some((dll, sym))
+}
+
+#[derive(Debug, Clone)]
+pub struct Pe64Info {
+    /// `IMAGE_FILE_DLL` is set: the entry point is `DllMain`.
+    pub is_dll: bool,
+    pub image_base: u64,
+    pub entry_rva: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub reloc_dir_rva: u32,
+    pub reloc_dir_size: u32,
+    pub tls_dir_rva: u32,
+    pub tls_dir_size: u32,
+    pub sections: Vec<Section>,
+    pub imports: Vec<ImportDll>,
+    pub exports: Vec<ExportFunc>,
+}
+
+impl Pe64Info {
+    pub fn total_import_count(&self) -> usize {
+        self.imports.iter().map(|d| d.functions.len()).sum()
+    }
+
+    /// Finds an export entry by `name` or `ordinal#N`.
+    pub fn export_entry(&self, func: &str) -> Option<&ExportFunc> {
+        if let Some(ord) = func.strip_prefix("ordinal#") {
+            let ord: u16 = ord.parse().ok()?;
+            return self.exports.iter().find(|e| e.ordinal == u32::from(ord));
+        }
+        self.exports
+            .iter()
+            .find(|e| !e.name.is_empty() && e.name == func)
+    }
+
+    /// RVA of an export named `func`, or `ordinal#N`. Returns `None` for forwarded exports.
+    pub fn export_rva(&self, func: &str) -> Option<u32> {
+        let entry = self.export_entry(func)?;
+        if entry.forwarder.is_some() || entry.rva == 0 {
+            return None;
+        }
+        Some(entry.rva)
+    }
+
+    /// Guards loader writes (IAT slots, delay-load `HMODULE` slots, and TLS index
+    /// writes) against corrupting the mapped PE headers (`0..size_of_headers`) or
+    /// overflowing past `size_of_image`.
+    pub fn validate_write_target(
+        &self,
+        target: HeaderWriteTarget,
+        rva: u64,
+        len: u64,
+    ) -> Result<(), PeError> {
+        let headers = u64::from(self.size_of_headers);
+        let image_end = u64::from(self.size_of_image);
+        let end = match rva.checked_add(len) {
+            Some(e) if len > 0 => e,
+            _ => {
+                return Err(PeError::WriteInsidePeHeaders {
+                    target,
+                    rva,
+                    len,
+                    size_of_headers: self.size_of_headers,
+                });
+            }
+        };
+        if rva < headers || end > image_end {
+            return Err(PeError::WriteInsidePeHeaders {
+                target,
+                rva,
+                len,
+                size_of_headers: self.size_of_headers,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
+    if bytes.len() < 0x100 {
+        return Err(PeError::TooSmall { len: bytes.len() });
+    }
+    if &bytes[0..2] != b"MZ" {
+        return Err(PeError::BadDosMagic);
+    }
+
+    let pe_off = u32_at(bytes, 0x3c) as usize;
+    if pe_off + 24 + 0x70 > bytes.len() {
+        return Err(PeError::TooSmall { len: bytes.len() });
+    }
+    if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return Err(PeError::BadPeMagic);
+    }
+
+    let num_sections = u16_at(bytes, pe_off + 6) as usize;
+    let is_dll = u16_at(bytes, pe_off + 22) & 0x2000 != 0;
+    let opt_size = u16_at(bytes, pe_off + 20) as usize;
+    let opt_off = pe_off + 24;
+    let magic = u16_at(bytes, opt_off);
+    if magic != 0x20b {
+        return Err(PeError::NotPe64 { magic });
+    }
+    if opt_size < 112 || opt_off + opt_size > bytes.len() {
+        return Err(PeError::InvalidOptionalHeader);
+    }
+
+    let entry_rva = u32_at(bytes, opt_off + 16);
+    let image_base = u64_at(bytes, opt_off + 24);
+    let size_of_image = u32_at(bytes, opt_off + 56);
+    let size_of_headers = u32_at(bytes, opt_off + 60);
+    let num_rva_and_sizes = u32_at(bytes, opt_off + 108) as usize;
+    if num_rva_and_sizes > (opt_size - 112) / 8 {
+        return Err(PeError::InvalidOptionalHeader);
+    }
+
+    let (export_dir_rva, export_dir_size) = if num_rva_and_sizes >= 1 {
+        (
+            u32_at(bytes, opt_off + 112),
+            u32_at(bytes, opt_off + 112 + 4),
+        )
+    } else {
+        (0, 0)
+    };
+    let import_dir_rva = if num_rva_and_sizes >= 2 {
+        u32_at(bytes, opt_off + 112 + 8)
+    } else {
+        0
+    };
+    let (reloc_dir_rva, reloc_dir_size) = if num_rva_and_sizes >= 6 {
+        (
+            u32_at(bytes, opt_off + 112 + 5 * 8),
+            u32_at(bytes, opt_off + 112 + 5 * 8 + 4),
+        )
+    } else {
+        (0, 0)
+    };
+    let (tls_dir_rva, tls_dir_size) = if num_rva_and_sizes >= 10 {
+        (
+            u32_at(bytes, opt_off + 112 + 9 * 8),
+            u32_at(bytes, opt_off + 112 + 9 * 8 + 4),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let delay_dir_rva = if num_rva_and_sizes >= 14 {
+        u32_at(bytes, opt_off + 112 + 13 * 8)
+    } else {
+        0
+    };
+
+    let sec_table_off = opt_off + opt_size;
+    if sec_table_off + num_sections * 40 > bytes.len() {
+        return Err(PeError::TruncatedSectionTable);
+    }
+    let mut sections = Vec::with_capacity(num_sections);
+    for i in 0..num_sections {
+        let off = sec_table_off + i * 40;
+        let raw_name = &bytes[off..off + 8];
+        let name =
+            String::from_utf8_lossy(raw_name.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+        let section = Section {
+            name,
+            virtual_size: u32_at(bytes, off + 8),
+            virtual_addr: u32_at(bytes, off + 12),
+            raw_size: u32_at(bytes, off + 16),
+            raw_offset: u32_at(bytes, off + 20),
+            characteristics: u32_at(bytes, off + 36),
+        };
+        let span = u64::from(section.virtual_size.max(section.raw_size));
+        let image_end = u64::from(section.virtual_addr) + span;
+        let raw_end = u64::from(section.raw_offset) + u64::from(section.raw_size);
+        if (span != 0 && image_end > u64::from(size_of_image))
+            || (section.raw_size != 0 && raw_end > bytes.len() as u64)
+        {
+            return Err(PeError::BadSectionRange { name: section.name });
+        }
+        sections.push(section);
+    }
+
+    let mut imports = Vec::new();
+    if import_dir_rva != 0 {
+        if let Some(mut desc_off) = rva_to_offset(&sections, import_dir_rva) {
+            while desc_off + 20 <= bytes.len() {
+                let orig_first_thunk = u32_at(bytes, desc_off);
+                let name_rva = u32_at(bytes, desc_off + 12);
+                let first_thunk = u32_at(bytes, desc_off + 16);
+                if name_rva == 0 {
+                    break;
+                }
+
+                let dll_name = rva_to_offset(&sections, name_rva)
+                    .map(|o| read_cstr(bytes, o))
+                    .unwrap_or_default();
+
+                let thunk_rva = if orig_first_thunk != 0 {
+                    orig_first_thunk
+                } else {
+                    first_thunk
+                };
+                imports.push(ImportDll {
+                    dll_name,
+                    first_thunk_rva: first_thunk,
+                    functions: read_thunk_names(bytes, &sections, thunk_rva),
+                    delay_module_handle_rva: None,
+                });
+                desc_off += 20;
+            }
+        }
+    }
+
+    // Delay-load imports (#13): IMAGE_DELAYLOAD_DESCRIPTOR, 32 bytes each.
+    // Only the RVA-based form (Attributes bit 0) that every modern linker emits.
+    if delay_dir_rva != 0 {
+        if let Some(mut d_off) = rva_to_offset(&sections, delay_dir_rva) {
+            while d_off + 32 <= bytes.len() {
+                let attributes = u32_at(bytes, d_off);
+                let name_rva = u32_at(bytes, d_off + 4);
+                let handle_rva = u32_at(bytes, d_off + 8);
+                let iat_rva = u32_at(bytes, d_off + 12);
+                let int_rva = u32_at(bytes, d_off + 16);
+                if name_rva == 0 {
+                    break;
+                }
+                if attributes & 1 != 0 {
+                    let dll_name = rva_to_offset(&sections, name_rva)
+                        .map(|o| read_cstr(bytes, o))
+                        .unwrap_or_default();
+                    imports.push(ImportDll {
+                        dll_name,
+                        first_thunk_rva: iat_rva,
+                        functions: read_thunk_names(bytes, &sections, int_rva),
+                        delay_module_handle_rva: Some(handle_rva),
+                    });
+                }
+                d_off += 32;
+            }
+        }
+    }
+
+    // Parse Export Directory (#0) for companion title-local DLLs, including
+    // ordinal-only exports and forwarder strings (RVAs inside the export directory).
+    let mut exports = Vec::new();
+    if export_dir_rva != 0 {
+        if let Some(exp_off) = rva_to_offset(&sections, export_dir_rva) {
+            if exp_off + 40 <= bytes.len() {
+                let ord_base = u32_at(bytes, exp_off + 16);
+                let num_funcs = (u32_at(bytes, exp_off + 20) as usize).min(65536);
+                let num_names = (u32_at(bytes, exp_off + 24) as usize).min(65536);
+                let funcs_rva = u32_at(bytes, exp_off + 28);
+                let names_rva = u32_at(bytes, exp_off + 32);
+                let ords_rva = u32_at(bytes, exp_off + 36);
+                let exp_end_rva = export_dir_rva.checked_add(export_dir_size);
+
+                if let Some(f_off) = rva_to_offset(&sections, funcs_rva) {
+                    let mut names_by_idx: std::collections::HashMap<usize, Vec<String>> =
+                        std::collections::HashMap::new();
+                    if let (Some(n_off), Some(o_off)) = (
+                        rva_to_offset(&sections, names_rva),
+                        rva_to_offset(&sections, ords_rva),
+                    ) {
+                        for i in 0..num_names {
+                            if n_off + i * 4 + 4 > bytes.len() || o_off + i * 2 + 2 > bytes.len() {
+                                break;
+                            }
+                            let name_rva = u32_at(bytes, n_off + i * 4);
+                            let ord_idx = u16_at(bytes, o_off + i * 2) as usize;
+                            if ord_idx >= num_funcs {
+                                continue;
+                            }
+                            let name = rva_to_offset(&sections, name_rva)
+                                .map(|o| read_cstr(bytes, o))
+                                .unwrap_or_default();
+                            if !name.is_empty() {
+                                names_by_idx.entry(ord_idx).or_default().push(name);
+                            }
+                        }
+                    }
+
+                    for ord_idx in 0..num_funcs {
+                        if f_off + ord_idx * 4 + 4 > bytes.len() {
+                            break;
+                        }
+                        let fn_rva = u32_at(bytes, f_off + ord_idx * 4);
+                        if fn_rva == 0 {
+                            continue;
+                        }
+                        let is_forwarder = export_dir_size > 0
+                            && exp_end_rva
+                                .is_some_and(|end| fn_rva >= export_dir_rva && fn_rva < end);
+                        let (rva, forwarder) = if is_forwarder {
+                            let fwd = exp_end_rva.and_then(|end| {
+                                read_export_forwarder(bytes, &sections, fn_rva, end)
+                            });
+                            (0, fwd)
+                        } else {
+                            (fn_rva, None)
+                        };
+                        if is_forwarder && forwarder.is_none() {
+                            continue;
+                        }
+                        let Some(ordinal) = ord_base.checked_add(ord_idx as u32) else {
+                            continue;
+                        };
+                        if let Some(names) = names_by_idx.remove(&ord_idx) {
+                            for name in names {
+                                exports.push(ExportFunc {
+                                    name,
+                                    ordinal,
+                                    rva,
+                                    forwarder: forwarder.clone(),
+                                });
+                            }
+                        } else {
+                            exports.push(ExportFunc {
+                                name: String::new(),
+                                ordinal,
+                                rva,
+                                forwarder,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Pe64Info {
+        is_dll,
+        image_base,
+        entry_rva,
+        size_of_image,
+        size_of_headers,
+        reloc_dir_rva,
+        reloc_dir_size,
+        tls_dir_rva,
+        tls_dir_size,
+        sections,
+        imports,
+        exports,
+    })
+}
+
+/// Names of a 64-bit import name table: `ordinal#N` or the hint/name string.
+fn read_thunk_names(bytes: &[u8], sections: &[Section], thunk_rva: u32) -> Vec<String> {
+    let mut functions = Vec::new();
+    let Some(mut t_off) = rva_to_offset(sections, thunk_rva) else {
+        return functions;
+    };
+    while t_off + 8 <= bytes.len() {
+        let entry = u64_at(bytes, t_off);
+        if entry == 0 {
+            break;
+        }
+        if (entry >> 63) != 0 {
+            functions.push(format!("ordinal#{}", entry & 0xffff));
+        } else if let Some(hint_off) = rva_to_offset(sections, entry as u32) {
+            functions.push(read_cstr(bytes, hint_off + 2));
+        }
+        t_off += 8;
+    }
+    functions
+}
+
+pub(crate) fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
+    for s in sections {
+        let span = s.virtual_size.max(s.raw_size);
+        if rva >= s.virtual_addr && rva < s.virtual_addr.saturating_add(span) {
+            return Some((s.raw_offset + (rva - s.virtual_addr)) as usize);
+        }
+    }
+    None
+}
+
+// Forwarder strings must be terminated within both the export directory and
+// the file-backed section, rather than reading into unrelated file contents.
+fn read_export_forwarder(bytes: &[u8], sections: &[Section], rva: u32, dir_end: u32) -> Option<String> {
+    let section = sections.iter().find(|s| {
+        rva >= s.virtual_addr && rva - s.virtual_addr < s.raw_size
+    })?;
+    let relative = rva - section.virtual_addr;
+    let offset = usize::try_from(section.raw_offset.checked_add(relative)?).ok()?;
+    let max_len = usize::try_from((dir_end.checked_sub(rva)?).min(section.raw_size - relative)).ok()?;
+    let remaining = bytes.get(offset..)?.get(..max_len)?;
+    let end = remaining.iter().position(|&byte| byte == 0)?;
+    if end == 0 { return None; }
+    let value = std::str::from_utf8(&remaining[..end]).ok()?;
+    parse_forwarder(value)?;
+    Some(value.to_string())
+}
+
+fn read_cstr(bytes: &[u8], off: usize) -> String {
+    if off >= bytes.len() {
+        return String::new();
+    }
+    let slice = &bytes[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+pub(crate) fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+
+pub(crate) fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+pub(crate) fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Pre-allocation strict PE32+ layout validator: checks headers, entry point,
+/// section virtual/raw bounds, non-overlapping virtual ranges, and relocation/TLS
+/// data directory ranges against `size_of_image` and `file_len`.
+pub fn validate_pe_layout_strict(info: &Pe64Info, file_len: usize) -> Result<(), PeError> {
+    if info.size_of_headers == 0
+        || info.size_of_headers > info.size_of_image
+        || (info.size_of_headers as usize) > file_len
+    {
+        return Err(PeError::InvalidOptionalHeader);
+    }
+    if info.entry_rva != 0 && info.entry_rva >= info.size_of_image {
+        return Err(PeError::InvalidOptionalHeader);
+    }
+
+    let mut spans: Vec<(u32, u32, &str)> = Vec::with_capacity(info.sections.len());
+    for s in &info.sections {
+        let span = s.virtual_size.max(s.raw_size);
+        let Some(va_end) = s.virtual_addr.checked_add(span) else {
+            return Err(PeError::BadSectionRange {
+                name: s.name.clone(),
+            });
+        };
+        if va_end > info.size_of_image {
+            return Err(PeError::BadSectionRange {
+                name: s.name.clone(),
+            });
+        }
+        let Some(raw_end) = (s.raw_offset as usize).checked_add(s.raw_size as usize) else {
+            return Err(PeError::BadSectionRange {
+                name: s.name.clone(),
+            });
+        };
+        if raw_end > file_len {
+            return Err(PeError::BadSectionRange {
+                name: s.name.clone(),
+            });
+        }
+        if span > 0 {
+            spans.push((s.virtual_addr, va_end, s.name.as_str()));
+        }
+    }
+
+    spans.sort_unstable_by_key(|&(start, _, _)| start);
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(PeError::BadSectionRange {
+                name: pair[1].2.to_string(),
+            });
+        }
+    }
+
+    for (rva, size) in [
+        (info.reloc_dir_rva, info.reloc_dir_size),
+        (info.tls_dir_rva, info.tls_dir_size),
+    ] {
+        if size > 0 {
+            let Some(end) = rva.checked_add(size) else {
+                return Err(PeError::InvalidOptionalHeader);
+            };
+            if end > info.size_of_image {
+                return Err(PeError::InvalidOptionalHeader);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse `IMAGE_REL_BASED_DIR64` (type 10) relocation RVAs with strict bounds,
+/// `u32` overflow, and odd-block-size OOB guards.
+pub fn parse_dir64_relocations_checked(
+    reloc_bytes: &[u8],
+    size_of_image: u32,
+) -> Result<Vec<u32>, &'static str> {
+    const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+    const IMAGE_REL_BASED_DIR64: u16 = 10;
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < reloc_bytes.len() {
+        let Some(header_end) = cursor.checked_add(8) else {
+            return Err("relocation cursor overflow");
+        };
+        if header_end > reloc_bytes.len() {
+            return Err("truncated relocation block header");
+        }
+        let page_rva = u32_at(reloc_bytes, cursor);
+        let block_size = u32_at(reloc_bytes, cursor + 4) as usize;
+        if block_size < 8 {
+            return Err("relocation block_size < 8");
+        }
+        let Some(block_end) = cursor.checked_add(block_size) else {
+            return Err("relocation block_size overflow");
+        };
+        if block_end > reloc_bytes.len() {
+            return Err("relocation block extends past directory");
+        }
+        // Guard against odd block_size trailing byte causing OOB u16 read.
+        let entry_bytes = block_size - 8;
+        let entry_count = entry_bytes / 2;
+        for i in 0..entry_count {
+            let entry = u16_at(reloc_bytes, cursor + 8 + i * 2);
+            let kind = entry >> 12;
+            let off = u32::from(entry & 0x0FFF);
+            match kind {
+                IMAGE_REL_BASED_ABSOLUTE => {}
+                IMAGE_REL_BASED_DIR64 => {
+                    let rva = page_rva
+                        .checked_add(off)
+                        .ok_or("relocation RVA overflow")?;
+                    let end = rva
+                        .checked_add(8)
+                        .ok_or("relocation 64-bit target overflow")?;
+                    if end > size_of_image {
+                        return Err("relocation target exceeds SizeOfImage");
+                    }
+                    out.push(rva);
+                }
+                _ => {}
+            }
+        }
+        cursor = block_end;
+    }
+    Ok(out)
+}
+
+/// Summary of applying `IMAGE_REL_BASED_DIR64` relocations with out-of-RVA-bounds skip.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RelocApplyReport {
+    pub applied: usize,
+    pub skipped_oob: usize,
+}
+
+/// Applies `IMAGE_REL_BASED_DIR64` relocations in `reloc_bytes` to `image` by `delta`.
+/// Targets whose RVA overflows or extends past `image.len()` are **skipped** (never wrapped).
+pub fn apply_dir64_relocations_skip_oob(
+    image: &mut [u8],
+    reloc_bytes: &[u8],
+    delta: i64,
+) -> Result<RelocApplyReport, &'static str> {
+    const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+    const IMAGE_REL_BASED_DIR64: u16 = 10;
+
+    let mut report = RelocApplyReport::default();
+    let mut cursor = 0usize;
+    let img_len = image.len();
+    while cursor < reloc_bytes.len() {
+        let Some(header_end) = cursor.checked_add(8) else {
+            return Err("relocation cursor overflow");
+        };
+        if header_end > reloc_bytes.len() {
+            return Err("truncated relocation block header");
+        }
+        let page_rva = u32_at(reloc_bytes, cursor);
+        let block_size = u32_at(reloc_bytes, cursor + 4) as usize;
+        if block_size < 8 {
+            return Err("relocation block_size < 8");
+        }
+        let Some(block_end) = cursor.checked_add(block_size) else {
+            return Err("relocation block_size overflow");
+        };
+        if block_end > reloc_bytes.len() {
+            return Err("relocation block extends past directory");
+        }
+        let entry_count = (block_size - 8) / 2;
+        for i in 0..entry_count {
+            let entry = u16_at(reloc_bytes, cursor + 8 + i * 2);
+            let kind = entry >> 12;
+            let off = u32::from(entry & 0x0FFF);
+            match kind {
+                IMAGE_REL_BASED_ABSOLUTE => {}
+                IMAGE_REL_BASED_DIR64 => {
+                    let Some(rva) = page_rva.checked_add(off).map(|v| v as usize) else {
+                        report.skipped_oob += 1;
+                        continue;
+                    };
+                    let Some(end) = rva.checked_add(8) else {
+                        report.skipped_oob += 1;
+                        continue;
+                    };
+                    if end > img_len {
+                        report.skipped_oob += 1;
+                        continue;
+                    }
+                    let cur = u64::from_le_bytes(image[rva..end].try_into().unwrap());
+                    let patched = cur.wrapping_add_signed(delta);
+                    image[rva..end].copy_from_slice(&patched.to_le_bytes());
+                    report.applied += 1;
+                }
+                _ => {}
+            }
+        }
+        cursor = block_end;
+    }
+    Ok(report)
+}
+
+/// Top-of-memory checked range for instruction decoding within an image.
+pub fn checked_insn_range(
+    base: u64,
+    offset: u64,
+    len: usize,
+    image_size: u64,
+) -> Option<(u64, u64)> {
+    let end_off = offset.checked_add(len as u64)?;
+    if end_off > image_size {
+        return None;
+    }
+    let start = base.checked_add(offset)?;
+    let end = base.checked_add(end_off)?;
+    Some((start, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_pe() -> Pe64Info {
+        Pe64Info {
+            is_dll: false,
+            image_base: 0x14000_0000,
+            entry_rva: 0x1000,
+            size_of_image: 0x4000,
+            size_of_headers: 0x400,
+            reloc_dir_rva: 0x3000,
+            reloc_dir_size: 0x20,
+            tls_dir_rva: 0,
+            tls_dir_size: 0,
+            sections: vec![
+                Section {
+                    name: ".text".into(),
+                    virtual_addr: 0x1000,
+                    virtual_size: 0x1000,
+                    raw_offset: 0x400,
+                    raw_size: 0x1000,
+                    characteristics: 0x6000_0020,
+                },
+                Section {
+                    name: ".reloc".into(),
+                    virtual_addr: 0x3000,
+                    virtual_size: 0x1000,
+                    raw_offset: 0x1400,
+                    raw_size: 0x200,
+                    characteristics: 0x4200_0040,
+                },
+            ],
+            imports: Vec::new(),
+            exports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn strict_layout_rejects_overlapping_sections() {
+        let mut pe = sample_pe();
+        assert!(validate_pe_layout_strict(&pe, 0x2000).is_ok());
+        pe.sections[1].virtual_addr = 0x1800; // overlaps .text [0x1000..0x2000)
+        assert!(validate_pe_layout_strict(&pe, 0x2000).is_err());
+    }
+
+    #[test]
+    fn dir64_relocations_guard_odd_block_and_overflow() {
+        // Valid block: page_rva=0x1000, block_size=11 (odd! 1 entry + 1 trailing pad byte)
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x1000u32.to_le_bytes());
+        bytes.extend_from_slice(&11u32.to_le_bytes());
+        bytes.extend_from_slice(&((10u16 << 12) | 0x010).to_le_bytes());
+        bytes.push(0x00);
+        let relocs = parse_dir64_relocations_checked(&bytes, 0x4000).unwrap();
+        assert_eq!(relocs, vec![0x1010]);
+
+        // Overflowing page_rva
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        bad.extend_from_slice(&10u32.to_le_bytes());
+        bad.extend_from_slice(&((10u16 << 12) | 0x020).to_le_bytes());
+        assert!(parse_dir64_relocations_checked(&bad, 0xFFFF_FFFF).is_err());
+    }
+
+    #[test]
+    fn checked_insn_range_rejects_top_of_memory_wrap() {
+        assert_eq!(checked_insn_range(0x1000, 0x10, 15, 0x100), Some((0x1010, 0x101F)));
+        assert_eq!(checked_insn_range(u64::MAX - 4, 0, 8, 0x100), None);
+        assert_eq!(checked_insn_range(0x1000, 0xF8, 16, 0x100), None);
+    }
+
+    #[test]
+    fn header_write_target_guard_refuses_writes_inside_pe_headers() {
+        let info = Pe64Info {
+            is_dll: false,
+            image_base: 0x1_4000_0000,
+            entry_rva: 0x1000,
+            size_of_image: 0x4000,
+            size_of_headers: 0x400,
+            reloc_dir_rva: 0,
+            reloc_dir_size: 0,
+            tls_dir_rva: 0,
+            tls_dir_size: 0,
+            sections: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+        };
+        assert!(matches!(
+            info.validate_write_target(HeaderWriteTarget::IatSlot, 0x200, 8),
+            Err(PeError::WriteInsidePeHeaders { target: HeaderWriteTarget::IatSlot, .. })
+        ));
+        assert!(matches!(
+            info.validate_write_target(HeaderWriteTarget::DelayLoadModuleHandle, 0x3F8, 8),
+            Err(PeError::WriteInsidePeHeaders { target: HeaderWriteTarget::DelayLoadModuleHandle, .. })
+        ));
+        assert!(matches!(
+            info.validate_write_target(HeaderWriteTarget::TlsIndex, 0x0, 4),
+            Err(PeError::WriteInsidePeHeaders { target: HeaderWriteTarget::TlsIndex, .. })
+        ));
+        assert!(info.validate_write_target(HeaderWriteTarget::IatSlot, 0x400, 8).is_ok());
+        assert!(info.validate_write_target(HeaderWriteTarget::TlsIndex, 0x1000, 4).is_ok());
+        assert!(info.validate_write_target(HeaderWriteTarget::IatSlot, 0x3FF8, 16).is_err());
+    }
+
+    #[test]
+    fn parses_named_ordinal_only_and_forwarded_exports() {
+        // Build a minimal PE32+ with a .rdata section at RVA 0x2000 (raw 0x400)
+        // containing an Export Directory (size 0x100) with:
+        // - ordinal 10 (idx 0): named "NamedFn" -> RVA 0x1010
+        // - ordinal 11 (idx 1): ordinal-only -> RVA 0x1020
+        // - ordinal 12 (idx 2): named "FwdByName" -> forwarder "KERNEL32.GetTickCount"
+        // - ordinal 13 (idx 3): ordinal-only -> forwarder "OTHER.#42"
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 6..0x80 + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes()); // opt header size
+        pe[0x80 + 22..0x80 + 24].copy_from_slice(&0x2000u16.to_le_bytes()); // IMAGE_FILE_DLL
+        let opt = 0x80 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        pe[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
+        pe[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Export Directory (#0): RVA 0x2000, size 0x100
+        pe[opt + 112..opt + 116].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[opt + 116..opt + 120].copy_from_slice(&0x100u32.to_le_bytes());
+
+        // Section header at opt + 240: .rdata VA=0x2000, VSize=0x400, RawOff=0x400, RawSize=0x400
+        let sec = opt + 240;
+        pe[sec..sec + 6].copy_from_slice(b".rdata");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        // Export directory at raw 0x400 (RVA 0x2000)
+        let exp = 0x400;
+        pe[exp + 16..exp + 20].copy_from_slice(&10u32.to_le_bytes()); // Base = 10
+        pe[exp + 20..exp + 24].copy_from_slice(&4u32.to_le_bytes()); // NumberOfFunctions = 4
+        pe[exp + 24..exp + 28].copy_from_slice(&2u32.to_le_bytes()); // NumberOfNames = 2
+        pe[exp + 28..exp + 32].copy_from_slice(&0x2040u32.to_le_bytes()); // AddressOfFunctions
+        pe[exp + 32..exp + 36].copy_from_slice(&0x2060u32.to_le_bytes()); // AddressOfNames
+        pe[exp + 36..exp + 40].copy_from_slice(&0x2070u32.to_le_bytes()); // AddressOfNameOrdinals
+
+        // AddressOfFunctions at +0x40 (RVA 0x2040)
+        pe[exp + 0x40..exp + 0x44].copy_from_slice(&0x1010u32.to_le_bytes());
+        pe[exp + 0x44..exp + 0x48].copy_from_slice(&0x1020u32.to_le_bytes());
+        pe[exp + 0x48..exp + 0x4C].copy_from_slice(&0x2090u32.to_le_bytes()); // forwarder in dir
+        pe[exp + 0x4C..exp + 0x50].copy_from_slice(&0x20B0u32.to_le_bytes()); // forwarder in dir
+
+        // AddressOfNames at +0x60 (RVA 0x2060)
+        pe[exp + 0x60..exp + 0x64].copy_from_slice(&0x2078u32.to_le_bytes()); // "NamedFn"
+        pe[exp + 0x64..exp + 0x68].copy_from_slice(&0x2080u32.to_le_bytes()); // "FwdByName"
+
+        // AddressOfNameOrdinals at +0x70 (RVA 0x2070)
+        pe[exp + 0x70..exp + 0x72].copy_from_slice(&0u16.to_le_bytes());
+        pe[exp + 0x72..exp + 0x74].copy_from_slice(&2u16.to_le_bytes());
+
+        // Strings
+        pe[exp + 0x78..exp + 0x80].copy_from_slice(b"NamedFn\0");
+        pe[exp + 0x80..exp + 0x8A].copy_from_slice(b"FwdByName\0");
+        pe[exp + 0x90..exp + 0xA6].copy_from_slice(b"KERNEL32.GetTickCount\0");
+        pe[exp + 0xB0..exp + 0xBA].copy_from_slice(b"OTHER.#42\0");
+
+        let parsed = parse_pe64(&pe).expect("parse_pe64");
+        assert_eq!(parsed.export_rva("NamedFn"), Some(0x1010));
+        assert_eq!(parsed.export_rva("ordinal#11"), Some(0x1020));
+        // Forwarded exports must NOT return a code RVA!
+        assert_eq!(parsed.export_rva("FwdByName"), None);
+        assert_eq!(parsed.export_rva("ordinal#13"), None);
+
+        let fwd_named = parsed.export_entry("FwdByName").expect("FwdByName");
+        assert_eq!(fwd_named.forwarder.as_deref(), Some("KERNEL32.GetTickCount"));
+        assert_eq!(
+            parse_forwarder(fwd_named.forwarder.as_deref().unwrap()),
+            Some(("kernel32.dll".to_string(), "GetTickCount".to_string()))
+        );
+
+        let fwd_ord = parsed.export_entry("ordinal#13").expect("ordinal#13");
+        assert_eq!(fwd_ord.forwarder.as_deref(), Some("OTHER.#42"));
+        assert_eq!(
+            parse_forwarder(fwd_ord.forwarder.as_deref().unwrap()),
+            Some(("other.dll".to_string(), "ordinal#42".to_string()))
+        );
+
+        // An overflowing ordinal base must not alias a low ordinal.
+        pe[exp + 16..exp + 20].copy_from_slice(&65535u32.to_le_bytes());
+        let parsed = parse_pe64(&pe).unwrap();
+        assert_eq!(parsed.export_rva("ordinal#65535"), Some(0x1010));
+        assert!(parsed.export_entry("ordinal#0").is_none());
+        assert!(parsed.export_entry("ordinal#1").is_none());
+        assert_eq!(parsed.export_entry("FwdByName").unwrap().ordinal, 65537);
+
+        // A forwarder with its terminator beyond the export directory is invalid.
+        pe[exp + 16..exp + 20].copy_from_slice(&10u32.to_le_bytes());
+        pe[opt + 116..opt + 120].copy_from_slice(&0xA0u32.to_le_bytes());
+        let parsed = parse_pe64(&pe).unwrap();
+        assert!(parsed.export_entry("FwdByName").is_none());
+    }
+}

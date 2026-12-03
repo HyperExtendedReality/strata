@@ -1,0 +1,2248 @@
+//! SSA optimization passes run before SPIR-V emission:
+//! 1. **Bitcast cancellation** (`f32 -> u32 -> f32` and `u32 -> f32 -> u32`).
+//! 2. **Local Value Numbering / CSE** (per basic block, preserving CFG dominance).
+//! 3. **128-bit BDA load coalescing** (merges 4 adjacent 32-bit `BdaLoad`s from the
+//!    same base pointer into a single 16-byte aligned `BdaLoad { count: 4 }`).
+//! 4. **Dead Code Elimination (DCE)** across all blocks, terminators, and `Phi` nodes.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ssa::{SsaModule, SsaOp, Ty, ValueId};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OptStats {
+    pub before: usize,
+    pub after: usize,
+    pub coalesced_loads: usize,
+    pub folded_consts: usize,
+    pub elided_barriers: usize,
+    pub forwarded_loads: usize,
+    pub gvn_reused: usize,
+    pub facts_elided: usize,
+    pub licm_hoisted: usize,
+    pub collapsed_waterfalls: usize,
+    /// Raw SRV (`BdaLoad`) instructions reused across branches (`STRATA_SHADER_OPT=191`).
+    pub cross_branch_srv_reused: usize,
+    /// Dominated raw SRV (`BdaLoad`) instructions reused across blocks (Item 2.1).
+    pub dominated_srv_reused: usize,
+    /// Same-base `global_load_*` clusters within 256 bytes identified for coalescing (Item 2.6).
+    pub global_load_clusters: usize,
+}
+
+fn minmax_nonzero_enabled() -> bool {
+    std::env::var_os("STRATA_MINMAX_NONZERO").is_none_or(|v| v != "0")
+}
+
+fn legacy_mul_plain_enabled() -> bool {
+    std::env::var_os("STRATA_LEGACY_MUL_PLAIN").is_some_and(|v| v != "0")
+}
+
+pub fn optimize(module: &mut SsaModule) -> OptStats {
+    optimize_impl(module, true)
+}
+
+pub(crate) fn optimize_dword_aligned(module: &mut SsaModule) -> OptStats {
+    optimize_impl(module, false)
+}
+
+fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
+    let before = module.live_inst_count();
+
+    // Pass 0: Collapse RDNA2 sampler waterfall loops (`v_readfirstlane_b32` +
+    // `s_and_saveexec_b64` + `s_cbranch_execnz`) into straight-line NonUniformEXT
+    // indexing before constant folding, CSE, and DCE.
+    let collapsed_waterfalls = crate::sampler::rewrite_sampler_waterfalls(module)
+        .rewritten_loops
+        .len();
+
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut folded_consts = 0usize;
+    let mut elided_barriers = 0usize;
+    let mut forwarded_loads = 0usize;
+    let mut gvn_reused = 0usize;
+    let mut facts_elided = 0usize;
+    let mut licm_hoisted = 0usize;
+    let do_minmax_nonzero = minmax_nonzero_enabled();
+    let legacy_mul_plain = legacy_mul_plain_enabled();
+    let _ = legacy_mul_plain;
+
+    // Precompute single-predecessor branch facts (FACTS) and entry-block GVN table (REUSE).
+    let mut pred_count = vec![0usize; module.blocks.len()];
+    let mut block_facts: HashMap<usize, (ValueId, bool)> = HashMap::new();
+    for block in &module.blocks {
+        match block.term {
+            crate::ssa::Terminator::Branch(t) => {
+                if t < pred_count.len() {
+                    pred_count[t] += 1;
+                }
+            }
+            crate::ssa::Terminator::BranchCond {
+                cond,
+                true_block,
+                false_block,
+                ..
+            } => {
+                if true_block < pred_count.len() {
+                    pred_count[true_block] += 1;
+                    block_facts.insert(true_block, (cond, true));
+                }
+                if false_block < pred_count.len() {
+                    pred_count[false_block] += 1;
+                    block_facts.insert(false_block, (cond, false));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut entry_gvn: HashMap<SsaOp, ValueId> = HashMap::new();
+
+    // Pass 1: Per-block bitcast cancellation, constant folding (FOLD), trivial
+    // SelectU32 fold (FACTS), adjacent barrier elimination (BARRIERS),
+    // intra-block BDA store->load forwarding (LOADS), entry-dominator GVN (REUSE),
+    // and local CSE.
+    for (bi, block) in module.blocks.iter_mut().enumerate() {
+        let mut bitcast_u2f: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut bitcast_f2u: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut const_u32: HashMap<ValueId, u32> = HashMap::new();
+        let mut const_f32: HashMap<ValueId, f32> = HashMap::new();
+        let mut const_bool: HashMap<ValueId, bool> = HashMap::new();
+        let mut uniform_vals: HashSet<ValueId> = HashSet::new();
+        if pred_count.get(bi).copied().unwrap_or(0) == 1 {
+            if let Some(&(cond, known)) = block_facts.get(&bi) {
+                const_bool.insert(cond, known);
+            }
+        }
+        let mut bda_stores: HashMap<(ValueId, u32), ValueId> = HashMap::new();
+        let mut prev_was_barrier = false;
+        let mut cse: HashMap<SsaOp, ValueId> = HashMap::new();
+
+        for inst in &mut block.insts {
+            if inst.dead {
+                continue;
+            }
+            rewrite_operands(&mut inst.op, &repl);
+
+            // BARRIERS: eliminate consecutive redundant WorkgroupBarrier ops.
+            if matches!(inst.op, SsaOp::WorkgroupBarrier) {
+                if prev_was_barrier {
+                    inst.dead = true;
+                    elided_barriers += 1;
+                    continue;
+                }
+                prev_was_barrier = true;
+                bda_stores.clear();
+            } else {
+                prev_was_barrier = false;
+            }
+            if has_side_effect(&inst.op) {
+                if let SsaOp::BdaStore {
+                    addr,
+                    byte_offset,
+                    ref values,
+                } = inst.op
+                {
+                    if values.len() == 1 {
+                        // Distinct SSA address expressions can alias at runtime.
+                        // Preserve only disjoint offsets from the exact same base.
+                        bda_stores.retain(|(base, offset), _| {
+                            *base == addr && offset.abs_diff(byte_offset) >= 4
+                        });
+                        bda_stores.insert((addr, byte_offset), values[0]);
+                    } else {
+                        bda_stores.clear();
+                    }
+                } else {
+                    bda_stores.clear();
+                }
+            }
+
+            // LOADS: intra-block store-to-load forwarding for single-dword BDA.
+            if let SsaOp::BdaLoad {
+                addr,
+                byte_offset,
+                count: 1,
+            } = inst.op
+            {
+                if let Some(&stored) = bda_stores.get(&(addr, byte_offset)) {
+                    repl.insert(inst.id, stored);
+                    inst.dead = true;
+                    forwarded_loads += 1;
+                    continue;
+                }
+            }
+
+            // FOLD: integer constant folding.
+            let folded = match inst.op {
+                SsaOp::AddU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x.wrapping_add(y)),
+                SsaOp::SubU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x.wrapping_sub(y)),
+                SsaOp::MulU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x.wrapping_mul(y)),
+                SsaOp::AndU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x & y),
+                SsaOp::OrU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x | y),
+                SsaOp::XorU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x ^ y),
+                SsaOp::ShlU32(a, b) => const_u32
+                    .get(&a)
+                    .zip(const_u32.get(&b))
+                    .map(|(&x, &y)| x.wrapping_shl(y & 31)),
+                _ => None,
+            };
+            if let Some(val) = folded {
+                inst.op = SsaOp::ConstU32(val);
+                folded_consts += 1;
+            }
+
+            // Identity + constant folding for MinF32 / MaxF32 (`MINMAX_NONZERO`).
+            match inst.op {
+                SsaOp::MinF32(a, b) | SsaOp::MaxF32(a, b) if a == b => {
+                    repl.insert(inst.id, a);
+                    inst.dead = true;
+                    folded_consts += 1;
+                    continue;
+                }
+                SsaOp::MinF32(a, b) if do_minmax_nonzero => {
+                    if let (Some(&fa), Some(&fb)) = (const_f32.get(&a), const_f32.get(&b)) {
+                        let r = if fa.is_nan() {
+                            fb
+                        } else if fb.is_nan() {
+                            fa
+                        } else if fa == 0.0 && fb == 0.0 {
+                            if fa.to_bits() & 0x8000_0000 != 0 {
+                                fa
+                            } else {
+                                fb
+                            }
+                        } else {
+                            fa.min(fb)
+                        };
+                        inst.op = SsaOp::ConstF32(r.to_bits());
+                        folded_consts += 1;
+                    }
+                }
+                SsaOp::MaxF32(a, b) if do_minmax_nonzero => {
+                    if let (Some(&fa), Some(&fb)) = (const_f32.get(&a), const_f32.get(&b)) {
+                        let r = if fa.is_nan() {
+                            fb
+                        } else if fb.is_nan() {
+                            fa
+                        } else if fa == 0.0 && fb == 0.0 {
+                            if fa.to_bits() & 0x8000_0000 == 0 {
+                                fa
+                            } else {
+                                fb
+                            }
+                        } else {
+                            fa.max(fb)
+                        };
+                        inst.op = SsaOp::ConstF32(r.to_bits());
+                        folded_consts += 1;
+                    }
+                }
+                _ => {}
+            }
+
+            // LEGACY_MUL_PLAIN: when opt-in STRATA_LEGACY_MUL_PLAIN=1, fold
+            // 0.0 * x -> 0.0 without NaN-preserving legacy semantics.
+            if legacy_mul_plain {
+                if let SsaOp::MulF32(a, b) = inst.op {
+                    if const_f32.get(&a) == Some(&0.0) {
+                        repl.insert(inst.id, a);
+                        inst.dead = true;
+                        folded_consts += 1;
+                        continue;
+                    }
+                    if const_f32.get(&b) == Some(&0.0) {
+                        repl.insert(inst.id, b);
+                        inst.dead = true;
+                        folded_consts += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // FIRST: WaveReadFirstLane of a known-uniform value (constant or PushConstSgpr)
+            // is a no-op; replace directly with its operand.
+            if let SsaOp::WaveReadFirstLane(src) = inst.op {
+                if const_u32.contains_key(&src)
+                    || const_f32.contains_key(&src)
+                    || const_bool.contains_key(&src)
+                    || uniform_vals.contains(&src)
+                {
+                    repl.insert(inst.id, src);
+                    inst.dead = true;
+                    gvn_reused += 1;
+                    continue;
+                }
+            }
+
+            // FACTS: trivial SelectU32 folding (including branch-condition facts).
+            if let SsaOp::SelectU32 { cond, t, f } = inst.op {
+                if t == f {
+                    repl.insert(inst.id, t);
+                    inst.dead = true;
+                    folded_consts += 1;
+                    continue;
+                }
+                if let Some(&c) = const_bool.get(&cond) {
+                    repl.insert(inst.id, if c { t } else { f });
+                    inst.dead = true;
+                    folded_consts += 1;
+                    facts_elided += 1;
+                    continue;
+                }
+            }
+
+            match inst.op {
+                SsaOp::ConstU32(v) => {
+                    const_u32.insert(inst.id, v);
+                }
+                SsaOp::ConstF32(bits) => {
+                    const_f32.insert(inst.id, f32::from_bits(bits));
+                }
+                SsaOp::ConstBool(b) => {
+                    const_bool.insert(inst.id, b);
+                }
+                SsaOp::PushConstSgpr(_) => {
+                    uniform_vals.insert(inst.id);
+                }
+                SsaOp::BitcastU32ToF32(src) => {
+                    if let Some(&orig_f) = bitcast_f2u.get(&src) {
+                        repl.insert(inst.id, orig_f);
+                        inst.dead = true;
+                        continue;
+                    }
+                    bitcast_u2f.insert(inst.id, src);
+                }
+                SsaOp::BitcastF32ToU32(src) => {
+                    if let Some(&orig_u) = bitcast_u2f.get(&src) {
+                        repl.insert(inst.id, orig_u);
+                        inst.dead = true;
+                        continue;
+                    }
+                    bitcast_f2u.insert(inst.id, src);
+                }
+                _ => {}
+            }
+
+            if is_pure(&inst.op) {
+                if let Some(&existing) = cse.get(&inst.op).or_else(|| entry_gvn.get(&inst.op)) {
+                    repl.insert(inst.id, existing);
+                    inst.dead = true;
+                    gvn_reused += 1;
+                    continue;
+                }
+                cse.insert(inst.op.clone(), inst.id);
+                if bi == 0 {
+                    entry_gvn.insert(inst.op.clone(), inst.id);
+                }
+            }
+        }
+
+        if let Some(cond) = block.term.cond_mut() {
+            *cond = resolve(&repl, *cond);
+        }
+    }
+
+    // A loop header's phi reads values its body defines later; rewrite every
+    // operand once more now that all replacements are known.
+    for block in &mut module.blocks {
+        for inst in &mut block.insts {
+            if !inst.dead {
+                rewrite_operands(&mut inst.op, &repl);
+            }
+        }
+        if let Some(cond) = block.term.cond_mut() {
+            *cond = resolve(&repl, *cond);
+        }
+    }
+
+    // Pass 1b (LICM): hoist pure loop-invariant constants/push-constants out of
+    // non-entry loop bodies into entry block 0 so loop bodies stay lean.
+    if module.blocks.len() > 1 {
+        let mut hoisted = Vec::new();
+        for bi in 1..module.blocks.len() {
+            if matches!(
+                module.blocks[bi].term,
+                crate::ssa::Terminator::BackEdge { .. }
+            ) {
+                for inst in &mut module.blocks[bi].insts {
+                    if !inst.dead
+                        && matches!(
+                            inst.op,
+                            SsaOp::ConstU32(_) | SsaOp::ConstF32(_) | SsaOp::PushConstSgpr(_)
+                        )
+                    {
+                        hoisted.push(inst.clone());
+                        inst.dead = true;
+                        licm_hoisted += 1;
+                    }
+                }
+            }
+        }
+        if !hoisted.is_empty() {
+            module.blocks[0].insts.extend(hoisted);
+        }
+    }
+
+    // Pass 2: 128-bit BDA load coalescing (4 consecutive 4-byte loads -> 1x 16-byte load)
+    let coalesced_loads = if vector_alignment {
+        coalesce_bda_loads(module)
+    } else {
+        0
+    };
+
+    // Pass 3: Dead Code Elimination across all blocks, terminators, and Phis
+    let mut used: HashSet<ValueId> = HashSet::new();
+    let mut worklist: Vec<ValueId> = Vec::new();
+    let mut def_map: HashMap<ValueId, (usize, usize)> = HashMap::new();
+
+    for (bi, block) in module.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            def_map.insert(inst.id, (bi, ii));
+            if !inst.dead && has_side_effect(&inst.op) && used.insert(inst.id) {
+                worklist.push(inst.id);
+            }
+        }
+        if let Some(cond) = block.term.cond()
+            && used.insert(cond)
+        {
+            worklist.push(cond);
+        }
+    }
+
+    while let Some(v) = worklist.pop() {
+        if let Some(&(bi, ii)) = def_map.get(&v) {
+            for_each_operand(&module.blocks[bi].insts[ii].op, |op_v| {
+                if used.insert(op_v) {
+                    worklist.push(op_v);
+                }
+            });
+        }
+    }
+
+    for block in &mut module.blocks {
+        for inst in &mut block.insts {
+            if !used.contains(&inst.id) {
+                inst.dead = true;
+            }
+        }
+    }
+
+    let dominated_srv_reused = reuse_dominated_raw_srv_loads(module);
+    let cross_branch_srv_reused = if crate::cache::cross_branch_raw_srv_reuse_enabled() {
+        run_cross_branch_raw_srv_reuse(module)
+    } else {
+        0
+    };
+    let global_load_clusters = find_same_base_global_load_clusters(module).len();
+
+    let after = module.live_inst_count();
+    OptStats {
+        before,
+        after,
+        coalesced_loads,
+        folded_consts,
+        elided_barriers,
+        forwarded_loads,
+        gvn_reused,
+        facts_elided,
+        licm_hoisted,
+        collapsed_waterfalls,
+        cross_branch_srv_reused,
+        dominated_srv_reused,
+        global_load_clusters,
+    }
+}
+
+/// Experimental cross-branch raw SRV (`BdaLoad`) load reuse pass (`STRATA_SHADER_OPT=191`, Item 51).
+///
+/// When the module has no `BdaStore` or `BdaAtomic` instructions (read-only raw SRV
+/// buffer accesses), any `BdaLoad` in the entry block (block 0) dominates all
+/// downstream branches and can be reused across branches without re-issuing the load.
+pub fn run_cross_branch_raw_srv_reuse(module: &mut SsaModule) -> usize {
+    if module.blocks.len() < 2 {
+        return 0;
+    }
+    let has_bda_write = module.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            !i.dead
+                && matches!(
+                    i.op,
+                    SsaOp::BdaStore { .. } | SsaOp::BdaAtomic { .. } | SsaOp::WorkgroupBarrier
+                )
+        })
+    });
+    if has_bda_write {
+        return 0;
+    }
+    let mut entry_loads: HashMap<(ValueId, u32, u8), ValueId> = HashMap::new();
+    for inst in &module.blocks[0].insts {
+        if inst.dead {
+            continue;
+        }
+        if let SsaOp::BdaLoad {
+            addr,
+            byte_offset,
+            count,
+        } = inst.op
+        {
+            entry_loads
+                .entry((addr, byte_offset, count))
+                .or_insert(inst.id);
+        }
+    }
+    if entry_loads.is_empty() {
+        return 0;
+    }
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut reused = 0usize;
+    for block in module.blocks.iter_mut().skip(1) {
+        for inst in &mut block.insts {
+            if inst.dead {
+                continue;
+            }
+            if let SsaOp::BdaLoad {
+                addr,
+                byte_offset,
+                count,
+            } = inst.op
+            {
+                if let Some(&dom_id) = entry_loads.get(&(addr, byte_offset, count)) {
+                    repl.insert(inst.id, dom_id);
+                    inst.dead = true;
+                    reused += 1;
+                }
+            }
+        }
+    }
+    if reused > 0 {
+        for block in &mut module.blocks {
+            for inst in &mut block.insts {
+                if !inst.dead {
+                    rewrite_operands(&mut inst.op, &repl);
+                }
+            }
+        }
+    }
+    reused
+}
+
+fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
+    let mut coalesced = 0usize;
+
+    for block_idx in 0..module.blocks.len() {
+        let mut by_addr: HashMap<ValueId, HashMap<u32, (usize, ValueId)>> = HashMap::new();
+        let mut merges: Vec<(ValueId, u32, [ValueId; 4])> = Vec::new();
+
+        for (i, inst) in module.blocks[block_idx].insts.iter().enumerate() {
+            if inst.dead {
+                continue;
+            }
+            match &inst.op {
+                op if has_side_effect(op) => by_addr.clear(),
+                SsaOp::BdaLoad {
+                    addr,
+                    byte_offset,
+                    count: 1,
+                } => {
+                    let entry = by_addr.entry(*addr).or_default();
+                    entry.insert(*byte_offset, (i, inst.id));
+                    let aligned_base = byte_offset & !15;
+                    if let (Some(&(_, v0)), Some(&(_, v1)), Some(&(_, v2)), Some(&(_, v3))) = (
+                        entry.get(&aligned_base),
+                        entry.get(&(aligned_base + 4)),
+                        entry.get(&(aligned_base + 8)),
+                        entry.get(&(aligned_base + 12)),
+                    ) {
+                        merges.push((*addr, aligned_base, [v0, v1, v2, v3]));
+                        entry.remove(&aligned_base);
+                        entry.remove(&(aligned_base + 4));
+                        entry.remove(&(aligned_base + 8));
+                        entry.remove(&(aligned_base + 12));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if merges.is_empty() {
+            continue;
+        }
+
+        let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+        for (addr, base_off, ids) in merges {
+            let first_pos = module.blocks[block_idx]
+                .insts
+                .iter()
+                .position(|ins| ids.contains(&ins.id))
+                .unwrap();
+
+            let vec_id = ValueId(module.next_id);
+            module.next_id += 1;
+            let mut lanes = [ValueId(0); 4];
+            for k in 0..4u8 {
+                let lid = ValueId(module.next_id);
+                module.next_id += 1;
+                lanes[k as usize] = lid;
+                repl.insert(ids[k as usize], lid);
+            }
+
+            for ins in &mut module.blocks[block_idx].insts {
+                if ids.contains(&ins.id) {
+                    ins.dead = true;
+                }
+            }
+
+            let mut replacement_insts = Vec::with_capacity(5);
+            replacement_insts.push(crate::ssa::SsaInst {
+                id: vec_id,
+                ty: Ty::U32x4,
+                op: SsaOp::BdaLoad {
+                    addr,
+                    byte_offset: base_off,
+                    count: 4,
+                },
+                dead: false,
+            });
+            for k in 0..4u8 {
+                replacement_insts.push(crate::ssa::SsaInst {
+                    id: lanes[k as usize],
+                    ty: Ty::U32,
+                    op: SsaOp::ExtractLane(vec_id, k),
+                    dead: false,
+                });
+            }
+            module.blocks[block_idx]
+                .insts
+                .splice(first_pos..first_pos, replacement_insts);
+            coalesced += 1;
+        }
+
+        for blk in &mut module.blocks {
+            for ins in &mut blk.insts {
+                if !ins.dead {
+                    rewrite_operands(&mut ins.op, &repl);
+                }
+            }
+        }
+    }
+
+    coalesced
+}
+
+pub(crate) fn is_pure(op: &SsaOp) -> bool {
+    matches!(
+        op,
+        SsaOp::ConstU32(_)
+            | SsaOp::ConstF32(_)
+            | SsaOp::ConstBool(_)
+            | SsaOp::PushConstSgpr(_)
+            | SsaOp::ThreadId(_)
+            | SsaOp::GroupId(_)
+            | SsaOp::LocalThreadId(_)
+            | SsaOp::LocalThreadIndex
+            | SsaOp::StageInput(_)
+            | SsaOp::BitcastU32ToF32(_)
+            | SsaOp::BitcastF32ToU32(_)
+            | SsaOp::PackU64 { .. }
+            | SsaOp::UnpackLoU64(_)
+            | SsaOp::UnpackHiU64(_)
+            | SsaOp::AddU32(_, _)
+            | SsaOp::SubU32(_, _)
+            | SsaOp::MulU32(_, _)
+            | SsaOp::AddU64(_, _)
+            | SsaOp::AndU64(_, _)
+            | SsaOp::BfeI32 { .. }
+            | SsaOp::HalfToF32(_)
+            | SsaOp::PackHalf2x16(_, _)
+            | SsaOp::RoundEvenF32(_)
+            | SsaOp::AndU32(_, _)
+            | SsaOp::OrU32(_, _)
+            | SsaOp::XorU32(_, _)
+            | SsaOp::ShlU32(_, _)
+            | SsaOp::LshrU32(_, _)
+            | SsaOp::AshrI32(_, _)
+            | SsaOp::BfeU32 { .. }
+            | SsaOp::AddF32(_, _)
+            | SsaOp::SubF32(_, _)
+            | SsaOp::MulF32(_, _)
+            | SsaOp::MulLegacyF32(_, _)
+            | SsaOp::MinF32(_, _)
+            | SsaOp::MaxF32(_, _)
+            | SsaOp::FmaF32(_, _, _)
+            | SsaOp::Log2F32(_)
+            | SsaOp::Exp2F32(_)
+            | SsaOp::RcpF32(_)
+            | SsaOp::RsqF32(_)
+            | SsaOp::SqrtF32(_)
+            | SsaOp::FloorF32(_)
+            | SsaOp::FractF32(_)
+            | SsaOp::CvtF32U32(_)
+            | SsaOp::CvtU32F32(_)
+            | SsaOp::CvtF32I32(_)
+            | SsaOp::CvtI32F32(_)
+            | SsaOp::Cmp { .. }
+            | SsaOp::LogicalAnd(_, _)
+            | SsaOp::LogicalOr(_, _)
+            | SsaOp::LogicalXor(_, _)
+            | SsaOp::LogicalNot(_)
+            | SsaOp::SelectU32 { .. }
+            | SsaOp::ExtractLane(_, _)
+    ) || matches!(op, SsaOp::Alu { op, .. } if op.is_pure())
+}
+
+pub(crate) fn has_side_effect(op: &SsaOp) -> bool {
+    matches!(
+        op,
+        SsaOp::BdaStore { .. }
+            | SsaOp::BdaAtomic { .. }
+            | SsaOp::LdsStoreU32 { .. }
+            | SsaOp::LdsAtomicAddU32 { .. }
+            | SsaOp::LdsAtomic { .. }
+            | SsaOp::Alu {
+                op: crate::alu::AluOp::Rmw { .. },
+                ..
+            }
+            | SsaOp::SpillStore { .. }
+            | SsaOp::ImageStore { .. }
+            | SsaOp::ImageAtomic { .. }
+            | SsaOp::Export { .. }
+            | SsaOp::EmitVertex
+            | SsaOp::EndPrimitive
+            | SsaOp::SetMeshOutputs { .. }
+            | SsaOp::TaskCounts { .. }
+            | SsaOp::WorkgroupBarrier
+            | SsaOp::WaveBallot64(_)
+            | SsaOp::WaveBallot64Paired(_, _)
+    )
+}
+
+pub(crate) fn resolve(map: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    while let Some(&r) = map.get(&v) {
+        v = r;
+    }
+    v
+}
+
+pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>) {
+    let f = |v: &mut ValueId| *v = resolve(repl, *v);
+    match op {
+        SsaOp::ConstU32(_)
+        | SsaOp::ConstF32(_)
+        | SsaOp::ConstBool(_)
+        | SsaOp::PushConstSgpr(_)
+        | SsaOp::ThreadId(_)
+        | SsaOp::GroupId(_)
+        | SsaOp::LocalThreadId(_)
+        | SsaOp::LocalThreadIndex
+        | SsaOp::StageInput(_)
+        | SsaOp::SpillLoad { .. }
+        | SsaOp::WorkgroupBarrier => {}
+        SsaOp::Phi { incoming } => {
+            for (_, v) in incoming {
+                f(v);
+            }
+        }
+        SsaOp::Alu { args, .. } => {
+            for v in args {
+                f(v);
+            }
+        }
+        SsaOp::LdsAtomic {
+            byte_addr,
+            val,
+            cmp,
+            ..
+        } => {
+            f(byte_addr);
+            f(val);
+            if let Some(c) = cmp {
+                f(c);
+            }
+        }
+        SsaOp::BitcastU32ToF32(a)
+        | SsaOp::BitcastF32ToU32(a)
+        | SsaOp::UnpackLoU64(a)
+        | SsaOp::UnpackHiU64(a)
+        | SsaOp::Log2F32(a)
+        | SsaOp::Exp2F32(a)
+        | SsaOp::RcpF32(a)
+        | SsaOp::RsqF32(a)
+        | SsaOp::SqrtF32(a)
+        | SsaOp::FloorF32(a)
+        | SsaOp::FractF32(a)
+        | SsaOp::CvtF32U32(a)
+        | SsaOp::CvtU32F32(a)
+        | SsaOp::CvtF32I32(a)
+        | SsaOp::CvtI32F32(a)
+        | SsaOp::LogicalNot(a)
+        | SsaOp::WaveReadFirstLane(a)
+        | SsaOp::WaveBallot64(a) => f(a),
+        SsaOp::WaveBallot64Paired(a, b) => {
+            f(a);
+            f(b);
+        }
+        | SsaOp::WaveAny(a)
+        | SsaOp::QuadSwap { val: a, .. }
+        | SsaOp::QuadBroadcast { val: a, .. }
+        | SsaOp::LdsLoadU32 { byte_addr: a }
+        | SsaOp::SpillStore { val: a, .. }
+        | SsaOp::ExtractLane(a, _)
+        | SsaOp::HalfToF32(a)
+        | SsaOp::RoundEvenF32(a)
+        | SsaOp::BdaLoad { addr: a, .. } => f(a),
+        SsaOp::ImageSample {
+            u,
+            v,
+            w,
+            lod,
+            bias,
+            ext,
+            ..
+        } => {
+            f(u);
+            f(v);
+            f(w);
+            lod.iter_mut().for_each(&f);
+            bias.iter_mut().for_each(&f);
+            ext.values_mut().for_each(&f);
+        }
+        SsaOp::ImageSampleDref {
+            u,
+            v,
+            w,
+            dref,
+            lod,
+            ext,
+            ..
+        } => {
+            f(u);
+            f(v);
+            f(w);
+            f(dref);
+            lod.iter_mut().for_each(&f);
+            ext.values_mut().for_each(&f);
+        }
+        SsaOp::ImageGather {
+            u, v, w, dref, ext, ..
+        } => {
+            f(u);
+            f(v);
+            f(w);
+            dref.iter_mut().for_each(&f);
+            ext.values_mut().for_each(&f);
+        }
+        SsaOp::ImageQuerySize { lod, .. } => {
+            f(lod);
+        }
+        SsaOp::ImageQueryLod { u, v, w, .. } => {
+            f(u);
+            f(v);
+            f(w);
+        }
+        SsaOp::ImageAtomic {
+            x, y, z, val, cmp, ..
+        } => {
+            f(x);
+            f(y);
+            f(z);
+            f(val);
+            if let Some(c) = cmp {
+                f(c);
+            }
+        }
+        SsaOp::RayQueryClosestHit {
+            tlas,
+            flags,
+            cull_mask,
+            ox,
+            oy,
+            oz,
+            t_min,
+            dx,
+            dy,
+            dz,
+            t_max,
+            ..
+        } => {
+            f(tlas);
+            f(flags);
+            f(cull_mask);
+            f(ox);
+            f(oy);
+            f(oz);
+            f(t_min);
+            f(dx);
+            f(dy);
+            f(dz);
+            f(t_max);
+        }
+        SsaOp::ImageFetch { x, y, z, lod, .. } => {
+            f(x);
+            f(y);
+            f(z);
+            lod.iter_mut().for_each(&f);
+        }
+        SsaOp::ImageStore {
+            x, y, z, values, ..
+        } => {
+            f(x);
+            f(y);
+            f(z);
+            values.iter_mut().for_each(&f);
+        }
+        SsaOp::BdaAtomic { addr, val, cmp, .. } => {
+            f(addr);
+            f(val);
+            cmp.iter_mut().for_each(&f);
+        }
+        SsaOp::WaveShuffle { val, lane } => {
+            f(val);
+            f(lane);
+        }
+        SsaOp::Export { values, .. } => values.iter_mut().for_each(&f),
+        SsaOp::EmitVertex | SsaOp::EndPrimitive => {}
+        SsaOp::SetMeshOutputs {
+            vertices,
+            primitives,
+        } => {
+            f(vertices);
+            f(primitives);
+        }
+        SsaOp::TaskCounts { x, y, z } => {
+            f(x);
+            f(y);
+            f(z);
+        }
+        SsaOp::PackU64 { lo: a, hi: b }
+        | SsaOp::AddU32(a, b)
+        | SsaOp::SubU32(a, b)
+        | SsaOp::MulU32(a, b)
+        | SsaOp::AddU64(a, b)
+        | SsaOp::AndU64(a, b)
+        | SsaOp::PackHalf2x16(a, b)
+        | SsaOp::AndU32(a, b)
+        | SsaOp::OrU32(a, b)
+        | SsaOp::XorU32(a, b)
+        | SsaOp::ShlU32(a, b)
+        | SsaOp::LshrU32(a, b)
+        | SsaOp::AshrI32(a, b)
+        | SsaOp::AddF32(a, b)
+        | SsaOp::SubF32(a, b)
+        | SsaOp::MulF32(a, b)
+        | SsaOp::MulLegacyF32(a, b)
+        | SsaOp::MinF32(a, b)
+        | SsaOp::MaxF32(a, b)
+        | SsaOp::Cmp { a, b, .. }
+        | SsaOp::LogicalAnd(a, b)
+        | SsaOp::LogicalOr(a, b)
+        | SsaOp::LogicalXor(a, b)
+        | SsaOp::LdsStoreU32 {
+            byte_addr: a,
+            val: b,
+        }
+        | SsaOp::LdsAtomicAddU32 {
+            byte_addr: a,
+            val: b,
+        } => {
+            f(a);
+            f(b);
+        }
+        SsaOp::FmaF32(a, b, c)
+        | SsaOp::BfeU32 {
+            src: a,
+            offset: b,
+            width: c,
+        }
+        | SsaOp::BfeI32 {
+            src: a,
+            offset: b,
+            width: c,
+        }
+        | SsaOp::SelectU32 {
+            cond: a,
+            t: b,
+            f: c,
+        } => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        SsaOp::BdaStore { addr, values, .. } => {
+            f(addr);
+            for v in values {
+                f(v);
+            }
+        }
+        SsaOp::WavePermute { value, aux, .. } => {
+            f(value);
+            if let Some(a) = aux {
+                f(a);
+            }
+        }
+        SsaOp::Bvh64IntersectBox32 {
+            node_addr,
+            t_max,
+            ox,
+            oy,
+            oz,
+            inv_dx,
+            inv_dy,
+            inv_dz,
+        } => {
+            f(node_addr);
+            f(t_max);
+            f(ox);
+            f(oy);
+            f(oz);
+            f(inv_dx);
+            f(inv_dy);
+            f(inv_dz);
+        }
+    }
+}
+
+pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
+    match op {
+        SsaOp::ConstU32(_)
+        | SsaOp::ConstF32(_)
+        | SsaOp::ConstBool(_)
+        | SsaOp::PushConstSgpr(_)
+        | SsaOp::ThreadId(_)
+        | SsaOp::GroupId(_)
+        | SsaOp::LocalThreadId(_)
+        | SsaOp::LocalThreadIndex
+        | SsaOp::StageInput(_)
+        | SsaOp::SpillLoad { .. }
+        | SsaOp::WorkgroupBarrier => {}
+        SsaOp::Phi { incoming } => {
+            for &(_, v) in incoming {
+                f(v);
+            }
+        }
+        SsaOp::Alu { args, .. } => {
+            for &v in args {
+                f(v);
+            }
+        }
+        SsaOp::LdsAtomic {
+            byte_addr,
+            val,
+            cmp,
+            ..
+        } => {
+            f(*byte_addr);
+            f(*val);
+            if let Some(c) = cmp {
+                f(*c);
+            }
+        }
+        SsaOp::BitcastU32ToF32(a)
+        | SsaOp::BitcastF32ToU32(a)
+        | SsaOp::UnpackLoU64(a)
+        | SsaOp::UnpackHiU64(a)
+        | SsaOp::Log2F32(a)
+        | SsaOp::Exp2F32(a)
+        | SsaOp::RcpF32(a)
+        | SsaOp::RsqF32(a)
+        | SsaOp::SqrtF32(a)
+        | SsaOp::FloorF32(a)
+        | SsaOp::FractF32(a)
+        | SsaOp::CvtF32U32(a)
+        | SsaOp::CvtU32F32(a)
+        | SsaOp::CvtF32I32(a)
+        | SsaOp::CvtI32F32(a)
+        | SsaOp::LogicalNot(a)
+        | SsaOp::WaveReadFirstLane(a)
+        | SsaOp::WaveBallot64(a) => f(*a),
+        SsaOp::WaveBallot64Paired(a, b) => {
+            f(*a);
+            f(*b);
+        }
+        SsaOp::WaveAny(a)
+        | SsaOp::QuadSwap { val: a, .. }
+        | SsaOp::QuadBroadcast { val: a, .. }
+        | SsaOp::LdsLoadU32 { byte_addr: a }
+        | SsaOp::SpillStore { val: a, .. }
+        | SsaOp::ExtractLane(a, _)
+        | SsaOp::HalfToF32(a)
+        | SsaOp::RoundEvenF32(a)
+        | SsaOp::BdaLoad { addr: a, .. } => f(*a),
+        SsaOp::ImageSample {
+            u,
+            v,
+            w,
+            lod,
+            bias,
+            ext,
+            ..
+        } => {
+            f(*u);
+            f(*v);
+            f(*w);
+            lod.iter().chain(bias.iter()).for_each(|&x| f(x));
+            ext.values().for_each(&mut f);
+        }
+        SsaOp::ImageSampleDref {
+            u,
+            v,
+            w,
+            dref,
+            lod,
+            ext,
+            ..
+        } => {
+            f(*u);
+            f(*v);
+            f(*w);
+            f(*dref);
+            lod.iter().for_each(|&x| f(x));
+            ext.values().for_each(&mut f);
+        }
+        SsaOp::ImageGather {
+            u, v, w, dref, ext, ..
+        } => {
+            f(*u);
+            f(*v);
+            f(*w);
+            dref.iter().for_each(|&x| f(x));
+            ext.values().for_each(&mut f);
+        }
+        SsaOp::ImageQuerySize { lod, .. } => {
+            f(*lod);
+        }
+        SsaOp::ImageQueryLod { u, v, w, .. } => {
+            f(*u);
+            f(*v);
+            f(*w);
+        }
+        SsaOp::ImageAtomic {
+            x, y, z, val, cmp, ..
+        } => {
+            f(*x);
+            f(*y);
+            f(*z);
+            f(*val);
+            cmp.iter().for_each(|&c| f(c));
+        }
+        SsaOp::RayQueryClosestHit {
+            tlas,
+            flags,
+            cull_mask,
+            ox,
+            oy,
+            oz,
+            t_min,
+            dx,
+            dy,
+            dz,
+            t_max,
+            ..
+        } => {
+            f(*tlas);
+            f(*flags);
+            f(*cull_mask);
+            f(*ox);
+            f(*oy);
+            f(*oz);
+            f(*t_min);
+            f(*dx);
+            f(*dy);
+            f(*dz);
+            f(*t_max);
+        }
+        SsaOp::ImageFetch { x, y, z, lod, .. } => {
+            f(*x);
+            f(*y);
+            f(*z);
+            lod.iter().for_each(|&l| f(l));
+        }
+        SsaOp::ImageStore {
+            x, y, z, values, ..
+        } => {
+            f(*x);
+            f(*y);
+            f(*z);
+            values.iter().for_each(|&v| f(v));
+        }
+        SsaOp::BdaAtomic { addr, val, cmp, .. } => {
+            f(*addr);
+            f(*val);
+            cmp.iter().for_each(|&c| f(c));
+        }
+        SsaOp::WaveShuffle { val, lane } => {
+            f(*val);
+            f(*lane);
+        }
+        SsaOp::Export { values, .. } => values.iter().for_each(|&v| f(v)),
+        SsaOp::EmitVertex | SsaOp::EndPrimitive => {}
+        SsaOp::SetMeshOutputs {
+            vertices,
+            primitives,
+        } => {
+            f(*vertices);
+            f(*primitives);
+        }
+        SsaOp::TaskCounts { x, y, z } => {
+            f(*x);
+            f(*y);
+            f(*z);
+        }
+        SsaOp::PackU64 { lo: a, hi: b }
+        | SsaOp::AddU32(a, b)
+        | SsaOp::SubU32(a, b)
+        | SsaOp::MulU32(a, b)
+        | SsaOp::AddU64(a, b)
+        | SsaOp::AndU64(a, b)
+        | SsaOp::PackHalf2x16(a, b)
+        | SsaOp::AndU32(a, b)
+        | SsaOp::OrU32(a, b)
+        | SsaOp::XorU32(a, b)
+        | SsaOp::ShlU32(a, b)
+        | SsaOp::LshrU32(a, b)
+        | SsaOp::AshrI32(a, b)
+        | SsaOp::AddF32(a, b)
+        | SsaOp::SubF32(a, b)
+        | SsaOp::MulF32(a, b)
+        | SsaOp::MulLegacyF32(a, b)
+        | SsaOp::MinF32(a, b)
+        | SsaOp::MaxF32(a, b)
+        | SsaOp::Cmp { a, b, .. }
+        | SsaOp::LogicalAnd(a, b)
+        | SsaOp::LogicalOr(a, b)
+        | SsaOp::LogicalXor(a, b)
+        | SsaOp::LdsStoreU32 {
+            byte_addr: a,
+            val: b,
+        }
+        | SsaOp::LdsAtomicAddU32 {
+            byte_addr: a,
+            val: b,
+        } => {
+            f(*a);
+            f(*b);
+        }
+        SsaOp::FmaF32(a, b, c)
+        | SsaOp::BfeU32 {
+            src: a,
+            offset: b,
+            width: c,
+        }
+        | SsaOp::BfeI32 {
+            src: a,
+            offset: b,
+            width: c,
+        }
+        | SsaOp::SelectU32 {
+            cond: a,
+            t: b,
+            f: c,
+        } => {
+            f(*a);
+            f(*b);
+            f(*c);
+        }
+        SsaOp::BdaStore { addr, values, .. } => {
+            f(*addr);
+            for &v in values {
+                f(v);
+            }
+        }
+        SsaOp::WavePermute { value, aux, .. } => {
+            f(*value);
+            if let Some(a) = aux {
+                f(*a);
+            }
+        }
+        SsaOp::Bvh64IntersectBox32 {
+            node_addr,
+            t_max,
+            ox,
+            oy,
+            oz,
+            inv_dx,
+            inv_dy,
+            inv_dz,
+        } => {
+            f(*node_addr);
+            f(*t_max);
+            f(*ox);
+            f(*oy);
+            f(*oz);
+            f(*inv_dx);
+            f(*inv_dy);
+            f(*inv_dz);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2::AtomicOp;
+
+    #[test]
+    fn overlapping_address_expressions_block_store_forwarding() {
+        let mut module = SsaModule::new([1, 1, 1]);
+        let zero = module.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        let base_lo = module.emit(0, Ty::U32, SsaOp::ConstU32(0x1000));
+        let four_lo = module.emit(0, Ty::U32, SsaOp::ConstU32(4));
+        let base = module.emit(0, Ty::U64, SsaOp::PackU64 { lo: base_lo, hi: zero });
+        let four = module.emit(0, Ty::U64, SsaOp::PackU64 { lo: four_lo, hi: zero });
+        let alias = module.emit(0, Ty::U64, SsaOp::AddU64(base, four));
+        let value = module.emit(0, Ty::U32, SsaOp::ConstU32(17));
+        let replacement = module.emit(0, Ty::U32, SsaOp::ConstU32(23));
+        let store = |addr, byte_offset, value| SsaOp::BdaStore {
+            addr,
+            byte_offset,
+            values: vec![value],
+        };
+        module.emit(0, Ty::U32, store(base, 4, value));
+        module.emit(0, Ty::U32, store(alias, 0, replacement));
+        let load = module.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr: base,
+                byte_offset: 4,
+                count: 1,
+            },
+        );
+        module.emit(0, Ty::U32, store(base, 8, load));
+        assert_eq!(optimize(&mut module).forwarded_loads, 0);
+    }
+
+    #[test]
+    fn coalescing_does_not_move_reads_before_an_atomic_or_barrier() {
+        let mut module = SsaModule::new([1, 1, 1]);
+        let hi = module.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        let lo = module.emit(0, Ty::U32, SsaOp::ConstU32(0x1000));
+        let addr = module.emit(0, Ty::U64, SsaOp::PackU64 { lo, hi });
+        let one = module.emit(0, Ty::U32, SsaOp::ConstU32(1));
+        let load = |byte_offset| SsaOp::BdaLoad {
+            addr,
+            byte_offset,
+            count: 1,
+        };
+        module.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+        let first = module.emit(0, Ty::U32, load(0));
+        module.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+        module.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaAtomic {
+                op: AtomicOp::Add,
+                addr,
+                val: one,
+                cmp: None,
+            },
+        );
+        let mut values = vec![first];
+        for offset in [4, 8, 12] {
+            values.push(module.emit(0, Ty::U32, load(offset)));
+        }
+        module.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 16,
+                values,
+            },
+        );
+        let stats = optimize(&mut module);
+        assert_eq!(stats.elided_barriers, 0);
+        assert_eq!(stats.coalesced_loads, 0);
+    }
+
+    #[test]
+    fn wave_read_first_lane_of_push_const_sgpr_folds() {
+        let mut module = SsaModule::new([64, 1, 1]);
+        let sgpr = module.emit(0, Ty::U32, SsaOp::PushConstSgpr(2));
+        let first = module.emit(0, Ty::U32, SsaOp::WaveReadFirstLane(sgpr));
+        let zero = module.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        let addr = module.emit(0, Ty::U64, SsaOp::PackU64 { lo: sgpr, hi: zero });
+        module.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 0,
+                values: vec![first],
+            },
+        );
+        let stats = optimize(&mut module);
+        assert!(stats.gvn_reused >= 1);
+    }
+
+    #[test]
+    fn opt_passes_preserve_cpu_oracle_parity() {
+        let mut unopt = SsaModule::new([8, 1, 1]);
+        let sgpr = unopt.emit(0, Ty::U32, SsaOp::PushConstSgpr(0));
+        let first = unopt.emit(0, Ty::U32, SsaOp::WaveReadFirstLane(sgpr));
+        let c5 = unopt.emit(0, Ty::U32, SsaOp::ConstU32(5));
+        let c7 = unopt.emit(0, Ty::U32, SsaOp::ConstU32(7));
+        let sum1 = unopt.emit(0, Ty::U32, SsaOp::AddU32(c5, c7));
+        let sum2 = unopt.emit(0, Ty::U32, SsaOp::AddU32(c5, c7));
+        let total = unopt.emit(0, Ty::U32, SsaOp::AddU32(sum1, sum2));
+        let out = unopt.emit(0, Ty::U32, SsaOp::AddU32(total, first));
+        unopt.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+        unopt.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+        let tid = unopt.emit(0, Ty::U32, SsaOp::ThreadId(0));
+        let four = unopt.emit(0, Ty::U32, SsaOp::ConstU32(4));
+        let off = unopt.emit(0, Ty::U32, SsaOp::MulU32(tid, four));
+        unopt.emit(0, Ty::U32, SsaOp::LdsStoreU32 { byte_addr: off, val: out });
+
+        let mut opt_mod = unopt.clone();
+        let stats = optimize(&mut opt_mod);
+        assert!(stats.elided_barriers >= 1);
+        assert!(stats.folded_consts >= 1);
+
+        let mut oracle_a = crate::interp::CpuShaderOracle::new();
+        let mut oracle_b = crate::interp::CpuShaderOracle::new();
+        let mut cfg = crate::interp::OracleConfig::default();
+        cfg.user_sgprs[0] = 42;
+        let _ = oracle_a.run_cfg(&unopt, &cfg, 1024);
+        let _ = oracle_b.run_cfg(&opt_mod, &cfg, 1024);
+        assert_eq!(oracle_a.lds, oracle_b.lds);
+        assert_eq!(oracle_b.lds.get(&0).copied(), Some(66));
+    }
+
+    #[test]
+    fn finds_same_base_global_load_clusters_within_256b_and_splits_on_barrier() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let base = m.emit(0, Ty::U64, SsaOp::ConstU32(0));
+        let _l0 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr: base,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        let _l1 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr: base,
+                byte_offset: 32,
+                count: 1,
+            },
+        );
+        let _l2 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr: base,
+                byte_offset: 60,
+                count: 1,
+            },
+        );
+        m.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+        let _l3 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr: base,
+                byte_offset: 64,
+                count: 1,
+            },
+        );
+        let clusters = find_same_base_global_load_clusters(&m);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].loads.len(), 3);
+        assert_eq!(clusters[0].min_offset, 0);
+        assert_eq!(clusters[0].max_end_offset, 64);
+        assert_eq!(clusters[0].dwordx4_chunks, 4);
+    }
+
+    #[test]
+    fn wave_uniform_smem_marks_s_load_dword_uniform() {
+        use crate::rdna2::{DecodedInst, Inst};
+        let prog = vec![
+            DecodedInst {
+                pc: 0,
+                len_dw: 2,
+                inst: Inst::SLoadDword {
+                    dst: 4,
+                    sbase: 0,
+                    offset: 0,
+                    count: 4,
+                },
+            },
+            DecodedInst {
+                pc: 2,
+                len_dw: 2,
+                inst: Inst::SLoadDword {
+                    dst: 8,
+                    sbase: 4,
+                    offset: 16,
+                    count: 1,
+                },
+            },
+        ];
+        let analysis = analyze_wave_uniform_smem(&prog);
+        assert!(analysis.uniform_smem_pcs.contains(&0));
+        assert!(analysis.uniform_smem_pcs.contains(&2));
+        assert!(analysis.nonuniform_smem_pcs.is_empty());
+    }
+}
+
+/// A cluster of 2+ consecutive same-base `BdaLoad`s within a 256-byte window
+/// that can share 1 directory lookup, 1 fault check, and vectorized `dwordx4` loads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalLoadCluster {
+    pub block_idx: usize,
+    pub base_addr: ValueId,
+    pub min_offset: u32,
+    pub max_end_offset: u32,
+    pub loads: Vec<(ValueId, u32, u8)>,
+    /// Number of vectorized `dwordx4` (16B) chunks covering `[min_offset, max_end_offset)`.
+    pub dwordx4_chunks: u32,
+}
+
+/// Identifies clusters of 2+ same-base `BdaLoad`s within a 256-byte span in each
+/// basic block, flushing clusters across side-effecting instructions.
+pub fn find_same_base_global_load_clusters(module: &SsaModule) -> Vec<GlobalLoadCluster> {
+    const MAX_SPAN_BYTES: u32 = 256;
+    let mut clusters = Vec::new();
+
+    for (block_idx, block) in module.blocks.iter().enumerate() {
+        let mut active: HashMap<ValueId, Vec<(ValueId, u32, u8)>> = HashMap::new();
+        let flush = |active: &mut HashMap<ValueId, Vec<(ValueId, u32, u8)>>,
+                     clusters: &mut Vec<GlobalLoadCluster>| {
+            for (base_addr, mut items) in active.drain() {
+                if items.len() < 2 {
+                    continue;
+                }
+                items.sort_by_key(|&(_, off, _)| off);
+                let mut start = 0usize;
+                while start < items.len() {
+                    let min_off = items[start].1;
+                    let mut end = start + 1;
+                    let mut max_end = min_off + u32::from(items[start].2) * 4;
+                    while end < items.len() {
+                        let cand_end = items[end].1 + u32::from(items[end].2) * 4;
+                        if cand_end.saturating_sub(min_off) <= MAX_SPAN_BYTES {
+                            max_end = max_end.max(cand_end);
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if end - start >= 2 {
+                        let span_bytes = max_end - min_off;
+                        let dwordx4_chunks = span_bytes.div_ceil(16);
+                        clusters.push(GlobalLoadCluster {
+                            block_idx,
+                            base_addr,
+                            min_offset: min_off,
+                            max_end_offset: max_end,
+                            loads: items[start..end].to_vec(),
+                            dwordx4_chunks,
+                        });
+                    }
+                    start = end;
+                }
+            }
+        };
+
+        for inst in &block.insts {
+            if inst.dead {
+                continue;
+            }
+            match &inst.op {
+                op if has_side_effect(op) => flush(&mut active, &mut clusters),
+                SsaOp::BdaLoad {
+                    addr,
+                    byte_offset,
+                    count,
+                } => {
+                    active
+                        .entry(*addr)
+                        .or_default()
+                        .push((inst.id, *byte_offset, *count));
+                }
+                _ => {}
+            }
+        }
+        flush(&mut active, &mut clusters);
+    }
+
+    clusters
+}
+
+/// Classification of SMEM `s_load_dword*` instructions whose base SGPR is
+/// wave-uniform (`nonuniform = false`), avoiding non-uniform descriptor waterfalls.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SmemUniformAnalysis {
+    /// PCs of `s_load_dword*` instructions proven wave-uniform (`nonuniform = false`).
+    pub uniform_smem_pcs: HashSet<usize>,
+    /// PCs of `s_load_dword*` instructions requiring dynamic/non-uniform handles.
+    pub nonuniform_smem_pcs: HashSet<usize>,
+}
+
+/// Analyzes decoded RDNA2 instructions to identify wave-uniform `s_load_dword*`
+/// operations (scalar base registers not fed by divergent per-lane operations).
+pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemUniformAnalysis {
+    use crate::rdna2::Inst;
+    let mut out = SmemUniformAnalysis::default();
+    let mut divergent_sgprs: HashSet<u8> = HashSet::new();
+
+    for di in program {
+        match &di.inst {
+            Inst::VReadFirstLaneB32 { dst, .. } => {
+                divergent_sgprs.remove(dst);
+            }
+            Inst::SLoadDword { sbase, .. } => {
+                let s0 = *sbase;
+                let s1 = sbase.saturating_add(1);
+                if divergent_sgprs.contains(&s0) || divergent_sgprs.contains(&s1) {
+                    out.nonuniform_smem_pcs.insert(di.pc);
+                } else {
+                    out.uniform_smem_pcs.insert(di.pc);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// S5: Reuses dominated raw SRV `BdaLoad` instructions across basic blocks when
+/// no intervening store, atomic, or barrier can invalidate the address.
+///
+/// Returns the number of redundant loads eliminated.
+pub fn reuse_dominated_raw_srv_loads(module: &mut SsaModule) -> usize {
+    let n = module.blocks.len();
+    if n == 0 {
+        return 0;
+    }
+
+    // Build predecessor lists from block terminators.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, blk) in module.blocks.iter().enumerate() {
+        for succ in blk.term.successors() {
+            if succ < n {
+                preds[succ].push(bi);
+            }
+        }
+    }
+
+    // Compute immediate dominators (Cooper-Harvey-Kennedy iterative dataflow).
+    let mut dom: Vec<HashSet<usize>> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                let mut s = HashSet::new();
+                s.insert(0);
+                s
+            } else {
+                (0..n).collect()
+            }
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for b in 1..n {
+            if preds[b].is_empty() {
+                continue;
+            }
+            let mut new_dom: Option<HashSet<usize>> = None;
+            for &p in &preds[b] {
+                new_dom = Some(match new_dom {
+                    None => dom[p].clone(),
+                    Some(cur) => cur.intersection(&dom[p]).copied().collect(),
+                });
+            }
+            let mut set = new_dom.unwrap_or_default();
+            set.insert(b);
+            if set != dom[b] {
+                dom[b] = set;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Check if any block has a memory-invalidating side effect (store/atomic/barrier).
+    let mut block_has_mem_write = vec![false; n];
+    for (bi, blk) in module.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if !inst.dead && is_mem_write_or_barrier(&inst.op) {
+                block_has_mem_write[bi] = true;
+                break;
+            }
+        }
+    }
+
+    // Record first (addr, byte_offset, count) -> ValueId in each clean block.
+    let mut block_loads: Vec<HashMap<(ValueId, u32, u8), ValueId>> = vec![HashMap::new(); n];
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut reused = 0usize;
+
+    for bi in 0..n {
+        let mut available: HashMap<(ValueId, u32, u8), ValueId> = HashMap::new();
+        // Inherit from strict dominators that have no memory writes.
+        for &d in &dom[bi] {
+            if d != bi && !block_has_mem_write[d] {
+                for (&k, &v) in &block_loads[d] {
+                    available.entry(k).or_insert(v);
+                }
+            }
+        }
+        for inst in &mut module.blocks[bi].insts {
+            if inst.dead {
+                continue;
+            }
+            if is_mem_write_or_barrier(&inst.op) {
+                available.clear();
+                continue;
+            }
+            if let SsaOp::BdaLoad {
+                addr,
+                byte_offset,
+                count,
+            } = inst.op
+            {
+                let key = (addr, byte_offset, count);
+                if let Some(&prev) = available.get(&key) {
+                    replacements.insert(inst.id, prev);
+                    inst.dead = true;
+                    reused += 1;
+                } else {
+                    available.insert(key, inst.id);
+                    block_loads[bi].entry(key).or_insert(inst.id);
+                }
+            }
+        }
+    }
+
+    if !replacements.is_empty() {
+        rewrite_all_uses(module, &replacements);
+    }
+    reused
+}
+
+fn is_mem_write_or_barrier(op: &SsaOp) -> bool {
+    matches!(
+        op,
+        SsaOp::BdaStore { .. } | SsaOp::BdaAtomic { .. } | SsaOp::WorkgroupBarrier
+    )
+}
+
+fn rewrite_all_uses(module: &mut SsaModule, map: &HashMap<ValueId, ValueId>) {
+    for blk in &mut module.blocks {
+        for inst in &mut blk.insts {
+            if inst.dead {
+                continue;
+            }
+            rewrite_operands(&mut inst.op, map);
+        }
+        if let Some(cond) = blk.term.cond_mut() {
+            if let Some(&r) = map.get(cond) {
+                *cond = r;
+            }
+        }
+    }
+}
+
+/// S6: Descriptor window check reuse, shared carry window, and `rodata` probe skipping.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DescriptorWindowPlan {
+    /// Number of scalar `BdaLoad` window bounds checks reused within the same 64 KiB window.
+    pub reused_window_checks: usize,
+    /// Number of flat loads sharing a carry-add base window.
+    pub shared_carry_windows: usize,
+    /// True when the shader contains no `s_getpc_b64` and can skip `rodata` probes.
+    pub skip_rodata_probes: bool,
+}
+
+/// Returns `true` when the decoded RDNA2 program contains an `s_getpc_b64`
+/// instruction and therefore needs `rodata` address probes (S6).
+pub fn program_needs_rodata_probe(program: &[crate::rdna2::DecodedInst]) -> bool {
+    use crate::rdna2::Inst;
+    program
+        .iter()
+        .any(|di| matches!(di.inst, Inst::SGetPc { .. }))
+}
+
+/// Analyzes descriptor window bounds-check reuse and shared carry windows
+/// across `BdaLoad`s in `module` (S6).
+pub fn analyze_descriptor_windows(
+    module: &SsaModule,
+    program: &[crate::rdna2::DecodedInst],
+) -> DescriptorWindowPlan {
+    const WINDOW_BYTES: u32 = 64 * 1024;
+    let mut plan = DescriptorWindowPlan {
+        skip_rodata_probes: !program_needs_rodata_probe(program),
+        ..Default::default()
+    };
+
+    for blk in &module.blocks {
+        let mut seen_windows: HashSet<(ValueId, u32)> = HashSet::new();
+        let mut carry_bases: HashMap<ValueId, usize> = HashMap::new();
+        for inst in &blk.insts {
+            if inst.dead {
+                continue;
+            }
+            if let SsaOp::BdaLoad {
+                addr, byte_offset, ..
+            } = inst.op
+            {
+                let window_idx = byte_offset / WINDOW_BYTES;
+                if !seen_windows.insert((addr, window_idx)) {
+                    plan.reused_window_checks += 1;
+                }
+                let count = carry_bases.entry(addr).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    plan.shared_carry_windows += 1;
+                }
+            }
+        }
+    }
+
+    plan
+}
+
+#[cfg(test)]
+mod s5_s6_tests {
+    use super::*;
+    use crate::ssa::{SsaModule, SsaOp, Terminator, Ty};
+
+    #[test]
+    fn dominated_raw_srv_load_reused_across_blocks() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let addr = m.emit(b0, Ty::U64, SsaOp::ConstU32(0x1000));
+        let l0 = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 16,
+                count: 1,
+            },
+        );
+        m.blocks[b0].term = Terminator::Branch(b1);
+
+        let l1 = m.emit(
+            b1,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 16,
+                count: 1,
+            },
+        );
+        let sum = m.emit(b1, Ty::U32, SsaOp::AddU32(l0, l1));
+        m.blocks[b1].term = Terminator::Return;
+
+        let reused = reuse_dominated_raw_srv_loads(&mut m);
+        assert_eq!(reused, 1);
+        // Verify l1 was marked dead and sum now uses (l0, l0).
+        let sum_inst = m.blocks[b1].insts.iter().find(|i| i.id == sum).unwrap();
+        assert_eq!(sum_inst.op, SsaOp::AddU32(l0, l0));
+    }
+
+    #[test]
+    fn descriptor_window_reuse_and_skip_rodata_probe() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let b0 = m.new_block();
+        let addr = m.emit(b0, Ty::U64, SsaOp::ConstU32(0x2000));
+        let _a = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        let _b = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 16,
+                count: 1,
+            },
+        );
+        let _c = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 64,
+                count: 1,
+            },
+        );
+
+        let plan_no_getpc = analyze_descriptor_windows(&m, &[]);
+        assert!(plan_no_getpc.skip_rodata_probes);
+        assert_eq!(plan_no_getpc.reused_window_checks, 2);
+        assert_eq!(plan_no_getpc.shared_carry_windows, 2);
+
+        let prog_with_getpc = vec![crate::rdna2::DecodedInst {
+            pc: 0,
+            len_dw: 1,
+            inst: crate::rdna2::Inst::SGetPc {
+                dst: 0,
+                next_byte: 4,
+            },
+        }];
+        let plan_with_getpc = analyze_descriptor_windows(&m, &prog_with_getpc);
+        assert!(!plan_with_getpc.skip_rodata_probes);
+    }
+
+    #[test]
+    fn static_lds_alias_and_init_hoist_folding() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let b0 = m.new_block();
+        let addr0 = m.emit(b0, Ty::U32, SsaOp::ConstU32(64));
+        let val = m.emit(b0, Ty::U32, SsaOp::ConstU32(0x1234_5678));
+        let _st = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::LdsStoreU32 {
+                byte_addr: addr0,
+                val,
+            },
+        );
+        let ld = m.emit(b0, Ty::U32, SsaOp::LdsLoadU32 { byte_addr: addr0 });
+        let use_ld = m.emit(b0, Ty::U32, SsaOp::AddU32(ld, val));
+        m.blocks[b0].term = Terminator::Return;
+
+        let stats = fold_static_lds_aliases_and_hoist_inits(&mut m);
+        assert_eq!(stats.folded_static_loads, 1);
+        let inst = m.blocks[b0].insts.iter().find(|i| i.id == use_ld).unwrap();
+        assert_eq!(inst.op, SsaOp::AddU32(val, val));
+    }
+}
+
+/// Statistics from static LDS alias & init-hoist folding (S8).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StaticLdsFoldStats {
+    /// Number of static-address `LdsLoadU32`s folded directly to their dominating constant/init store.
+    pub folded_static_loads: usize,
+    /// Number of constant-offset LDS stores identified as hoistable init writes.
+    pub hoistable_init_stores: usize,
+}
+
+/// S8: Folds static-offset `LdsLoadU32`s to their dominating `LdsStoreU32` values when
+/// no barrier or aliasing dynamic LDS write intervenes, and counts hoistable
+/// static LDS init stores.
+pub fn fold_static_lds_aliases_and_hoist_inits(module: &mut SsaModule) -> StaticLdsFoldStats {
+    let mut const_u32: HashMap<ValueId, u32> = HashMap::new();
+    for blk in &module.blocks {
+        for inst in &blk.insts {
+            if !inst.dead {
+                if let SsaOp::ConstU32(c) = inst.op {
+                    const_u32.insert(inst.id, c);
+                }
+            }
+        }
+    }
+
+    let mut stats = StaticLdsFoldStats::default();
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+
+    for blk in &mut module.blocks {
+        let mut known_lds: HashMap<u32, ValueId> = HashMap::new();
+        for inst in &mut blk.insts {
+            if inst.dead {
+                continue;
+            }
+            match inst.op {
+                SsaOp::WorkgroupBarrier => {
+                    known_lds.clear();
+                }
+                SsaOp::LdsStoreU32 { byte_addr, val } => {
+                    if let Some(&off) = const_u32.get(&byte_addr) {
+                        if const_u32.contains_key(&val) && !known_lds.contains_key(&off) {
+                            stats.hoistable_init_stores += 1;
+                        }
+                        known_lds.insert(off, val);
+                    } else {
+                        // Dynamic LDS store may alias any static slot.
+                        known_lds.clear();
+                    }
+                }
+                SsaOp::LdsLoadU32 { byte_addr } => {
+                    if let Some(&off) = const_u32.get(&byte_addr) {
+                        if let Some(&stored) = known_lds.get(&off) {
+                            replacements.insert(inst.id, stored);
+                            inst.dead = true;
+                            stats.folded_static_loads += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !replacements.is_empty() {
+        rewrite_all_uses(module, &replacements);
+    }
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 2.6: Extended `bounded()` Value-Range Analysis & `fma(a, a, c)` Floor Fix
+// ---------------------------------------------------------------------------
+
+/// Strips transparent bitcast wrappers (`u32 <-> f32`) when inspecting float
+/// value-range properties in `fmin`/`fmax` and `bounded()`.
+fn strip_bitcast<'a>(defs: &'a HashMap<ValueId, &'a SsaOp>, mut v: ValueId) -> ValueId {
+    for _ in 0..8 {
+        match defs.get(&v) {
+            Some(SsaOp::BitcastU32ToF32(inner)) | Some(SsaOp::BitcastF32ToU32(inner)) => {
+                v = *inner;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// Returns `Some(f32)` if `v` is a finite `ConstF32` (unwrapping bitcasts).
+fn finite_const_f32<'a>(defs: &'a HashMap<ValueId, &'a SsaOp>, v: ValueId) -> Option<f32> {
+    let s = strip_bitcast(defs, v);
+    if let Some(SsaOp::ConstF32(bits)) = defs.get(&s) {
+        let f = f32::from_bits(*bits);
+        if f.is_finite() {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `v` is provably an exact non-negative finite float
+/// (`>= 0.0`, never NaN, never negative).
+pub fn exact_nonneg<'a>(
+    defs: &'a HashMap<ValueId, &'a SsaOp>,
+    v: ValueId,
+    budget: &mut usize,
+    visited: &mut HashSet<ValueId>,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let s = strip_bitcast(defs, v);
+    if !visited.insert(s) {
+        return false;
+    }
+    *budget -= 1;
+
+    let res = match defs.get(&s) {
+        Some(SsaOp::ConstF32(bits)) => {
+            let f = f32::from_bits(*bits);
+            f.is_finite() && f >= 0.0
+        }
+        Some(SsaOp::CvtF32U32(_)) => true,
+        Some(SsaOp::MulF32(a, b)) if a == b => bounded_in(defs, *a, budget, visited),
+        Some(SsaOp::FmaF32(a, b, c)) if a == b => {
+            bounded_in(defs, *a, budget, visited) && exact_nonneg(defs, *c, budget, visited)
+        }
+        Some(SsaOp::SqrtF32(x)) => exact_nonneg(defs, *x, budget, visited),
+        Some(SsaOp::Exp2F32(x)) => bounded_in(defs, *x, budget, visited),
+        Some(SsaOp::AddF32(a, b)) => {
+            exact_nonneg(defs, *a, budget, visited) && exact_nonneg(defs, *b, budget, visited)
+        }
+        Some(SsaOp::SubF32(a, b)) if finite_const_f32(defs, *b) == Some(0.0) => {
+            exact_nonneg(defs, *a, budget, visited)
+        }
+        Some(SsaOp::MaxF32(a, b)) => {
+            exact_nonneg(defs, *a, budget, visited) || exact_nonneg(defs, *b, budget, visited)
+        }
+        Some(SsaOp::Phi { incoming }) if !incoming.is_empty() => incoming
+            .iter()
+            .all(|(_, val)| exact_nonneg(defs, *val, budget, visited)),
+        _ => false,
+    };
+
+    visited.remove(&s);
+    res
+}
+
+/// Extended value-range `bounded()` analysis: returns `true` when `v` is
+/// provably finite (never NaN/Inf), covering:
+/// - finite constants & integer-to-float conversions,
+/// - zero-identity `AddF32` / `SubF32` (`x + 0.0`, `x - 0.0`),
+/// - budgeted acyclic `Phi` nodes,
+/// - `exp2` / `sqrt` via `exact_nonneg`,
+/// - float division by finite non-zero constant (`MulF32(x, RcpF32(c))`),
+/// - `strip_bitcast` in `MinF32` / `MaxF32`,
+/// - `FmaF32(a, a, c)` and `FloorF32` with corrected `fma(a, a, c)` floor bound.
+pub fn bounded_in<'a>(
+    defs: &'a HashMap<ValueId, &'a SsaOp>,
+    v: ValueId,
+    budget: &mut usize,
+    visited: &mut HashSet<ValueId>,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let s = strip_bitcast(defs, v);
+    if !visited.insert(s) {
+        return false;
+    }
+    *budget -= 1;
+
+    let res = match defs.get(&s) {
+        Some(SsaOp::ConstF32(bits)) => f32::from_bits(*bits).is_finite(),
+        Some(SsaOp::CvtF32U32(_)) | Some(SsaOp::CvtF32I32(_)) => true,
+        // Zero-identity Add / Sub: x + 0.0 or x - 0.0 preserves boundedness of x.
+        Some(SsaOp::AddF32(a, b)) => {
+            let zero_identity = finite_const_f32(defs, *a) == Some(0.0)
+                || finite_const_f32(defs, *b) == Some(0.0);
+            if zero_identity {
+                if finite_const_f32(defs, *a) == Some(0.0) {
+                    bounded_in(defs, *b, budget, visited)
+                } else {
+                    bounded_in(defs, *a, budget, visited)
+                }
+            } else {
+                bounded_in(defs, *a, budget, visited) && bounded_in(defs, *b, budget, visited)
+            }
+        }
+        Some(SsaOp::SubF32(a, b)) => {
+            if finite_const_f32(defs, *b) == Some(0.0) {
+                bounded_in(defs, *a, budget, visited)
+            } else {
+                bounded_in(defs, *a, budget, visited) && bounded_in(defs, *b, budget, visited)
+            }
+        }
+        // Float div by finite non-zero constant (encoded as x * rcp(c) or x * (1/c)).
+        Some(SsaOp::MulF32(a, b)) => {
+            let b_div_const = match defs.get(&strip_bitcast(defs, *b)) {
+                Some(SsaOp::RcpF32(c)) => finite_const_f32(defs, *c).is_some_and(|f| f != 0.0),
+                _ => finite_const_f32(defs, *b).is_some_and(|f| f != 0.0),
+            };
+            if b_div_const {
+                bounded_in(defs, *a, budget, visited)
+            } else {
+                bounded_in(defs, *a, budget, visited) && bounded_in(defs, *b, budget, visited)
+            }
+        }
+        // `strip` in fmin/fmax: either operand finite guarantees finite result under IEEE min/max.
+        Some(SsaOp::MinF32(a, b)) | Some(SsaOp::MaxF32(a, b)) => {
+            let sa = strip_bitcast(defs, *a);
+            let sb = strip_bitcast(defs, *b);
+            bounded_in(defs, sa, budget, visited) || bounded_in(defs, sb, budget, visited)
+        }
+        Some(SsaOp::SqrtF32(x)) => exact_nonneg(defs, *x, budget, visited),
+        Some(SsaOp::Exp2F32(x)) => bounded_in(defs, *x, budget, visited),
+        Some(SsaOp::FmaF32(a, b, c)) => {
+            bounded_in(defs, *a, budget, visited)
+                && (a == b || bounded_in(defs, *b, budget, visited))
+                && bounded_in(defs, *c, budget, visited)
+        }
+        Some(SsaOp::FloorF32(x)) => bounded_in(defs, *x, budget, visited),
+        // Budgeted acyclic Phi: bounded if all incoming values are bounded.
+        Some(SsaOp::Phi { incoming }) if !incoming.is_empty() => incoming
+            .iter()
+            .all(|(_, val)| bounded_in(defs, *val, budget, visited)),
+        _ => false,
+    };
+
+    visited.remove(&s);
+    res
+}
+
+/// Top-level entry point for extended `bounded()` analysis on an `SsaModule`.
+pub fn is_value_bounded(module: &SsaModule, v: ValueId) -> bool {
+    let mut defs: HashMap<ValueId, &SsaOp> = HashMap::new();
+    for blk in &module.blocks {
+        for inst in &blk.insts {
+            if !inst.dead {
+                defs.insert(inst.id, &inst.op);
+            }
+        }
+    }
+    let mut budget = 32usize;
+    let mut visited = HashSet::new();
+    bounded_in(&defs, v, &mut budget, &mut visited)
+}
+
+/// Computes the exact lower bound of `floor(fma(a, a, c))` when `c` is a finite
+/// constant: because `a * a >= 0.0`, `fma(a, a, c) >= c`, so
+/// `floor(fma(a, a, c)) >= c.floor()` (fixing the bug where negative `c` was
+/// wrongly clamped to `0.0`).
+#[inline]
+pub fn fma_square_floor_lower_bound(c: f32) -> Option<f32> {
+    c.is_finite().then(|| c.floor())
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    use crate::ssa::{SsaModule, Terminator};
+
+    #[test]
+    fn extended_bounded_covers_zero_identity_phi_sqrt_exp2_and_fma_floor() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let b0 = m.new_block();
+        let c0 = m.emit(b0, Ty::F32, SsaOp::ConstF32(0.0f32.to_bits()));
+        let c2 = m.emit(b0, Ty::F32, SsaOp::ConstF32(2.0f32.to_bits()));
+        let u_in = m.emit(b0, Ty::U32, SsaOp::ConstU32(7));
+        let f_in = m.emit(b0, Ty::F32, SsaOp::CvtF32U32(u_in));
+
+        // Zero-identity Add/Sub
+        let add0 = m.emit(b0, Ty::F32, SsaOp::AddF32(f_in, c0));
+        let sub0 = m.emit(b0, Ty::F32, SsaOp::SubF32(add0, c0));
+        // Sqrt & Exp2 via exact_nonneg
+        let sq = m.emit(b0, Ty::F32, SsaOp::SqrtF32(sub0));
+        let ex = m.emit(b0, Ty::F32, SsaOp::Exp2F32(sq));
+        // Div by finite non-zero constant via rcp
+        let rcp2 = m.emit(b0, Ty::F32, SsaOp::RcpF32(c2));
+        let div2 = m.emit(b0, Ty::F32, SsaOp::MulF32(ex, rcp2));
+        // Acyclic Phi
+        let phi = m.emit(
+            b0,
+            Ty::F32,
+            SsaOp::Phi {
+                incoming: vec![(0, div2), (0, c2)],
+            },
+        );
+        // fma(a, a, c) + floor
+        let neg_c = m.emit(b0, Ty::F32, SsaOp::ConstF32((-1.5f32).to_bits()));
+        let fma_sq = m.emit(b0, Ty::F32, SsaOp::FmaF32(phi, phi, neg_c));
+        let fl = m.emit(b0, Ty::F32, SsaOp::FloorF32(fma_sq));
+        m.blocks[b0].term = Terminator::Return;
+
+        assert!(is_value_bounded(&m, add0));
+        assert!(is_value_bounded(&m, sub0));
+        assert!(is_value_bounded(&m, sq));
+        assert!(is_value_bounded(&m, ex));
+        assert!(is_value_bounded(&m, div2));
+        assert!(is_value_bounded(&m, phi));
+        assert!(is_value_bounded(&m, fl));
+
+        // fma(a, a, -1.5) floor lower bound is -2.0 (not 0.0)
+        assert_eq!(fma_square_floor_lower_bound(-1.5), Some(-2.0));
+        assert_eq!(fma_square_floor_lower_bound(f32::NAN), None);
+    }
+}

@@ -1,0 +1,252 @@
+#requires -Version 7.0
+[CmdletBinding(DefaultParameterSetName = 'Create')]
+param(
+    [Parameter(Mandatory, ParameterSetName = 'Create')]
+    [string]$Runner,
+    [Parameter(Mandatory, ParameterSetName = 'Create')]
+    [string]$Output,
+    [Parameter(Mandatory, ParameterSetName = 'Verify')]
+    [string]$Verify,
+    [Parameter(Mandatory, ParameterSetName = 'Install')]
+    [string]$Install,
+    [Parameter(Mandatory, ParameterSetName = 'Install')]
+    [ValidatePattern('^[0-9a-fA-F]{64}$')]
+    [string]$ExpectedSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Install')]
+    [Parameter(Mandatory, ParameterSetName = 'Rollback')]
+    [Parameter(Mandatory, ParameterSetName = 'Current')]
+    [string]$InstallRoot,
+    [Parameter(Mandatory, ParameterSetName = 'Rollback')]
+    [switch]$Rollback,
+    [Parameter(Mandatory, ParameterSetName = 'Current')]
+    [switch]$Current
+)
+$ErrorActionPreference = 'Stop'
+
+function Get-Sha256([IO.Stream]$stream) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
+}
+
+# Limits apply to uncompressed data, including the checksum manifest.
+$maxPackageEntries = 4096
+$maxPackageEntryBytes = 2GB
+$maxPackageBytes = 8GB
+
+function Copy-BoundedEntry([IO.Compression.ZipArchiveEntry]$entry, [IO.Stream]$destination) {
+    $inputStream = $entry.Open()
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    $buffer = [byte[]]::new(65536)
+    [long]$total = 0
+    try {
+        while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $total += $count
+            if ($total -gt $entry.Length -or $total -gt $maxPackageEntryBytes) {
+                throw "Expanded package entry exceeds its declared size: '$($entry.FullName)'."
+            }
+            $hash.AppendData($buffer, 0, $count)
+            if ($null -ne $destination) { $destination.Write($buffer, 0, $count) }
+        }
+        if ($total -ne $entry.Length) { throw "Truncated package entry '$($entry.FullName)'." }
+        [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
+    } finally { $hash.Dispose(); $inputStream.Dispose() }
+}
+
+function Assert-Package([string]$path, [string]$expectedDigest, [string]$extractTo) {
+    $archive = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+    $zip = $null
+    try {
+        if ($expectedDigest) {
+            if ((Get-Sha256 $archive) -cne $expectedDigest) {
+                throw 'Release archive digest does not match the expected SHA-256.'
+            }
+            $archive.Position = 0
+        }
+        $zip = [IO.Compression.ZipArchive]::new($archive, 'Read', $true)
+        if ($zip.Entries.Count -gt $maxPackageEntries) { throw 'Release archive has too many entries.' }
+        [long]$expandedBytes = 0
+        $files = [Collections.Generic.Dictionary[string, IO.Compression.ZipArchiveEntry]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $zip.Entries) {
+            if ($entry.Length -gt $maxPackageEntryBytes -or $entry.Length -gt ($maxPackageBytes - $expandedBytes)) {
+                throw 'Release archive exceeds the expanded size limit.'
+            }
+            $expandedBytes += $entry.Length
+            $unixType = ($entry.ExternalAttributes -shr 28) -band 15
+            if ($unixType -notin @(0, 8) -or
+                ($entry.FullName -split '/') -match '(^\.|\.$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$))' -or
+                $entry.FullName -cnotmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' -or
+                -not $files.TryAdd($entry.FullName, $entry)) {
+                throw "Invalid or duplicate package entry '$($entry.FullName)'."
+            }
+        }
+        $manifest = $null
+        if (-not $files.TryGetValue('SHA256SUMS.txt', [ref]$manifest) -or $manifest.Length -gt 1MB) {
+            throw 'The release checksum manifest is missing or exceeds 1 MiB.'
+        }
+
+        # Enforce the actual expanded length before allowing StreamReader to
+        # buffer arbitrary lines from an untrusted manifest.
+        $manifestBuffer = [IO.MemoryStream]::new()
+        try {
+            [void](Copy-BoundedEntry $manifest $manifestBuffer)
+            $manifestBuffer.Position = 0
+        } catch {
+            $manifestBuffer.Dispose()
+            throw
+        }
+        $reader = [IO.StreamReader]::new($manifestBuffer)
+        $verified = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($line -cnotmatch '^([a-f0-9]{64})  (\S+)$') { throw 'Malformed release checksum manifest.' }
+                $digest = $Matches[1]
+                $member = $Matches[2]
+                $entry = $null
+                if ($member -ieq 'SHA256SUMS.txt' -or -not $verified.Add($member) -or
+                    -not $files.TryGetValue($member, [ref]$entry) -or $entry.FullName -cne $member) {
+                    throw "Invalid manifest entry '$member'."
+                }
+                if ((Copy-BoundedEntry $entry $null) -cne $digest) { throw "Checksum mismatch for '$member'." }
+            }
+        } finally { $reader.Dispose() }
+        if ($verified.Count -ne $files.Count - 1 -or $verified.Count -eq 0) {
+            throw 'The release manifest must cover every package member.'
+        }
+        if ($extractTo) {
+            [void][IO.Directory]::CreateDirectory($extractTo)
+            foreach ($entry in $zip.Entries) {
+                $target = Join-Path $extractTo $entry.FullName
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+                $outputStream = [IO.File]::Open($target, 'CreateNew', 'Write', 'None')
+                try { [void](Copy-BoundedEntry $entry $outputStream) } finally { $outputStream.Dispose() }
+            }
+        }
+        [pscustomobject]@{ schemaVersion = 1; verifiedFiles = $verified.Count; package = $path }
+    } finally {
+        if ($zip) { $zip.Dispose() }
+        $archive.Dispose()
+    }
+}
+
+if ($Verify) { Assert-Package ([IO.Path]::GetFullPath($Verify)); return }
+
+function Write-ReleaseSelection([string]$path, [string]$active, [string]$previous) {
+    $temporary = "$path.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $selection = @{ schemaVersion = 1; active = $active; previous = $previous }
+        $stream = [IO.File]::Open($temporary, 'CreateNew')
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($selection | ConvertTo-Json))
+            $stream.Write($bytes)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($temporary, $path, $true)
+    } finally {
+        if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+    }
+}
+
+if ($InstallRoot) {
+    $root = [IO.Path]::GetFullPath($InstallRoot)
+    $versions = Join-Path $root 'releases'
+    [void][IO.Directory]::CreateDirectory($versions)
+    $selectionPath = Join-Path $root 'current.json'
+    $lockPath = Join-Path $root 'update.lock'
+    $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $selection = if ([IO.File]::Exists($selectionPath)) {
+            Get-Content -LiteralPath $selectionPath -Raw | ConvertFrom-Json -AsHashtable
+        }
+        if ($null -ne $selection -and ($selection.schemaVersion -ne 1 -or
+            $selection.active -cnotmatch '^[0-9a-f]{64}$' -or
+            ($selection.previous -and $selection.previous -cnotmatch '^[0-9a-f]{64}$'))) {
+            throw 'The release selection file is invalid.'
+        }
+        $active = if ($selection) { [string]$selection.active } else { '' }
+        if ($Install) {
+            $archive = [IO.Path]::GetFullPath($Install)
+            $digest = $ExpectedSha256.ToLowerInvariant()
+            $destination = Join-Path $versions $digest
+            $pending = if (-not [IO.Directory]::Exists($destination)) {
+                Join-Path $versions ('.pending-' + [Guid]::NewGuid().ToString('N'))
+            }
+            try {
+                [void](Assert-Package $archive $digest $pending)
+                if ($pending) { [IO.Directory]::Move($pending, $destination) }
+            } finally {
+                if ($pending -and [IO.Directory]::Exists($pending)) {
+                    [IO.Directory]::Delete($pending, $true)
+                }
+            }
+            if ($active -cne $digest) { Write-ReleaseSelection $selectionPath $digest $active }
+            $active = $digest
+        } elseif ($Rollback) {
+            if (-not $selection.previous -or -not [IO.Directory]::Exists((Join-Path $versions $selection.previous))) {
+                throw 'No previous installed runner is available for rollback.'
+            }
+            Write-ReleaseSelection $selectionPath $selection.previous $active
+            $active = $selection.previous
+        }
+        if (-not $active) { throw 'No release is selected.' }
+        $path = Join-Path $versions $active
+        if (-not [IO.Directory]::Exists($path)) { throw 'The selected release directory is missing.' }
+        [pscustomobject]@{ schemaVersion = 1; active = $active; releaseRoot = $path }
+    } finally { $lock.Dispose() }
+    return
+}
+
+$runnerPath = [IO.Path]::GetFullPath($Runner)
+if (-not [IO.File]::Exists($runnerPath)) { throw 'Build strata-cli before packaging.' }
+$outputPath = [IO.Path]::GetFullPath($Output)
+$windowsRunner = [IO.Path]::GetExtension($runnerPath) -ieq '.exe'
+$members = [ordered]@{
+    'LICENSE' = Join-Path $PSScriptRoot '../LICENSE'
+    'README.md' = Join-Path $PSScriptRoot '../README.md'
+    'VERIFY.md' = Join-Path $PSScriptRoot '../VERIFY.md'
+    'THIRD_PARTY_NOTICES.md' = Join-Path $PSScriptRoot '../THIRD_PARTY_NOTICES.md'
+    'docs/launcher.md' = Join-Path $PSScriptRoot '../docs/launcher.md'
+    'scripts/package-release.ps1' = Join-Path $PSScriptRoot 'package-release.ps1'
+    'scripts/support-bundle.ps1' = Join-Path $PSScriptRoot 'support-bundle.ps1'
+}
+if ($windowsRunner) {
+    $members['strata-cli.exe'] = $runnerPath
+    $members['scripts/launcher.ps1'] = Join-Path $PSScriptRoot 'launcher.ps1'
+    $members['scripts/launcher-runtime.ps1'] = Join-Path $PSScriptRoot 'launcher-runtime.ps1'
+} else {
+    $members['strata-cli'] = $runnerPath
+    $members['scripts/launch_linux.sh'] = Join-Path $PSScriptRoot 'launch_linux.sh'
+    $members['scripts/check-host-runners.sh'] = Join-Path $PSScriptRoot 'check-host-runners.sh'
+}
+
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($outputPath))
+$temporary = "$outputPath.$([Guid]::NewGuid().ToString('N')).tmp"
+try {
+    $zip = [IO.Compression.ZipFile]::Open($temporary, 'Create')
+    try {
+        $checksums = [Collections.Generic.List[string]]::new()
+        foreach ($name in $members.Keys) {
+            $entry = $zip.CreateEntry($name)
+            $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+            if ($name -in @('strata-cli', 'scripts/launch_linux.sh', 'scripts/check-host-runners.sh')) {
+                # ZIP stores the POSIX file type and permissions in the high half of the attributes.
+                $entry.ExternalAttributes = [int]::MinValue -bor (0x1ed -shl 16)
+            }
+            $stream = [IO.File]::OpenRead($members[$name])
+            try {
+                $checksums.Add("$(Get-Sha256 $stream)  $name")
+                $stream.Position = 0
+                $destination = $entry.Open()
+                try { $stream.CopyTo($destination) } finally { $destination.Dispose() }
+            } finally { $stream.Dispose() }
+        }
+        $manifest = $zip.CreateEntry('SHA256SUMS.txt')
+        $manifest.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+        $writer = [IO.StreamWriter]::new($manifest.Open())
+        try { $writer.Write(($checksums -join "`n") + "`n") } finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+    $result = Assert-Package $temporary
+    [IO.File]::Move($temporary, $outputPath, $false)
+    $result.package = $outputPath
+    $result
+} finally {
+    if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+}

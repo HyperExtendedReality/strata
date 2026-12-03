@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "about": "Strata's official optional upscaler and frame-generation components: what the launcher or CLI may download beside strata-cli. Each URL must be one of the makers' own official release sites, and each file or archive is verified against its SHA-256 before it is placed; anything else is refused. DLLs only, never an executable that is run.",
+  "components": [
+    {
+      "id": "ffx",
+      "maker": "AMD",
+      "name": "AMD FidelityFX SDK (FSR)",
+      "version": "2.4.0 (FSR 4.1.2)",
+      "purpose": "AMD FSR upscaling and frame generation",
+      "for": "",
+      "source": "github.com/GPUOpen-LibrariesAndSDKs",
+      "sizeMB": 84,
+      "dir": "ffx",
+      "base": "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX",
+      "files": [
+        { "path": "signedbin/amd_fidelityfx_loader_dx12.dll", "sha256": "e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb" },
+        { "path": "signedbin/amd_fidelityfx_upscaler_dx12.dll", "sha256": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace" },
+        { "path": "signedbin/amd_fidelityfx_framegeneration_dx12.dll", "sha256": "e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6" }
+      ],
+      "license": [ "docs/license.md", "LICENSE-AMD-FidelityFX.md" ]
+    },
+    {
+      "id": "streamline",
+      "maker": "NVIDIA",
+      "name": "NVIDIA DLSS",
+      "version": "Streamline 2.14.16",
+      "purpose": "NVIDIA DLSS upscaling and frame generation",
+      "for": "nvidia",
+      "source": "github.com/NVIDIA-RTX",
+      "sizeMB": 276,
+      "dir": "streamline",
+      "zip": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+      "zipSha256": "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b",
+      "files": [
+        { "path": "bin/x64/sl.interposer.dll" },
+        { "path": "bin/x64/sl.common.dll" },
+        { "path": "bin/x64/sl.dlss.dll" },
+        { "path": "bin/x64/sl.dlss_g.dll" },
+        { "path": "bin/x64/sl.reflex.dll" },
+        { "path": "bin/x64/sl.pcl.dll" },
+        { "path": "bin/x64/nvngx_dlss.dll" },
+        { "path": "bin/x64/nvngx_dlssg.dll" }
+      ],
+      "license": [ "license.txt", "LICENSE-NVIDIA-Streamline.txt" ]
+    },
+    {
+      "id": "xess",
+      "maker": "Intel",
+      "name": "Intel XeSS",
+      "version": "3.0.2",
+      "purpose": "Intel XeSS upscaling and frame generation",
+      "for": "",
+      "source": "github.com/intel",
+      "sizeMB": 77,
+      "dir": "xess",
+      "zip": "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
+      "zipSha256": "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990",
+      "files": [
+        { "path": "bin/libxess.dll" },
+        { "path": "bin/libxess_fg.dll" },
+        { "path": "bin/libxell.dll" }
+      ],
+      "license": [ "LICENSE.txt", "LICENSE-Intel-XeSS.txt" ]
+    }
+  ]
+}

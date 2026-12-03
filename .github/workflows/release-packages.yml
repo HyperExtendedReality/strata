@@ -1,0 +1,62 @@
+name: Portable release packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      attest:
+        description: Generate signed GitHub build attestations
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            binary: strata-cli.exe
+          - os: ubuntu-latest
+            platform: linux-x64
+            binary: strata-cli
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.363.0
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p strata-cli
+      - name: Package and verify runner
+        shell: pwsh
+        run: |
+          ./scripts/test-launcher.ps1
+          $package = "dist/strata-${{ matrix.platform }}.zip"
+          ./scripts/package-release.ps1 -Runner "target/release/${{ matrix.binary }}" -Output $package
+          ./scripts/package-release.ps1 -Verify $package
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()
+          $installed = ./scripts/package-release.ps1 -Install $package -ExpectedSha256 $hash -InstallRoot (Join-Path $env:RUNNER_TEMP 'strata-portable')
+          & (Join-Path $installed.releaseRoot '${{ matrix.binary }}') shader-fingerprint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$hash  $([IO.Path]::GetFileName($package))" | Set-Content -LiteralPath "dist/strata-${{ matrix.platform }}.sha256"
+      - name: Attest archive provenance
+        if: inputs.attest
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/strata-${{ matrix.platform }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,176 @@
+#requires -Version 7.0
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'launcher-runtime.ps1')
+
+function Assert($value, [string]$message) {
+    if (-not $value) { throw $message }
+}
+
+function Wait-Fixture($job, [string]$action) {
+    if (-not $job.Process.WaitForExit(5000)) { throw 'The fake runner timed out.' }
+    $tasks = [Threading.Tasks.Task[]]@($job.Stdout, $job.Stderr)
+    if (-not [Threading.Tasks.Task]::WaitAll($tasks, 5000)) { throw 'The fake runner output did not close.' }
+    Receive-StrataRunner $job $action
+}
+
+$runner = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+$root = Join-Path ([IO.Path]::GetTempPath()) ("Strata launcher fixture " + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($root)
+$active = $null
+try {
+    $data = Join-Path $root 'data'
+    $cache = Join-Path $root 'cache'
+    $exe = Join-Path $root 'test title.exe'
+    $titleSettings = @{ exe = $exe; name = 'Original fixture'; output = '640X480'; offline = $true }
+    $plan = New-StrataLaunchPlan $titleSettings $runner $data $cache 'Automatic' 4GB 16GB
+    Assert ($plan.protocolVersion -eq 1 -and $plan.preset -eq 'Memory Light') 'Low-memory preset not selected.'
+    Assert ($plan.arguments[1] -ceq $exe -and $plan.arguments -contains '640x480') 'Launch arguments were changed.'
+    Assert ($plan.arguments -contains '--offline' -and $plan.arguments -contains '4') 'Preset switches missing.'
+    Assert ($plan.environment.STRATA_CACHE_DIR -ceq $cache) 'Cache path missing.'
+    $headlessProfile = Join-Path $root 'profile.json'
+    $titleSettings | ConvertTo-Json | Set-Content -LiteralPath $headlessProfile
+    $headless = & (Join-Path $PSScriptRoot 'launcher.ps1') -DataRoot $data -CacheRoot $cache -Runner $runner -Plan $headlessProfile -Preset 'Balanced' |
+        ConvertFrom-Json
+    Assert ($headless.arguments[1] -ceq $exe -and -not [IO.Directory]::Exists($data)) 'Headless plan wrote data or lost arguments.'
+    [void][IO.Directory]::CreateDirectory($data)
+    $library = Join-Path $data 'titles.json'
+    [IO.File]::WriteAllText($library, '{damaged')
+    ConvertTo-Json -InputObject @($titleSettings) | Set-Content -LiteralPath "$library.bak"
+    $preflight = & (Join-Path $PSScriptRoot 'launcher.ps1') -DataRoot $data -Runner $runner -Check
+    Assert ($preflight.Titles -eq 1 -and $preflight.LibraryRecovery) 'The launcher did not read its last good library.'
+    $titleSettings.output = '4294967296x480'
+    $invalid = $false
+    try { [void](New-StrataLaunchPlan $titleSettings $runner $data $cache) } catch { $invalid = $true }
+    Assert $invalid 'Out-of-range window width was accepted.'
+
+    $fixture = Join-Path $PSScriptRoot 'fake-runner.ps1'
+    foreach ($action in @('play', 'probe', 'warm', 'data-path')) {
+        $log = if ($action -in @('play', 'warm')) { Join-Path $root 'logs' } else { '' }
+        $active = Start-StrataRunner $runner @('-NoProfile', '-File', $fixture, '-Action', $action, '-EchoValue', $exe) $root @{} $log
+        $result = Wait-Fixture $active $action
+        Assert ($result.state -eq 'succeeded' -and $result.protocolVersion -eq 1) "$action did not complete."
+        if ($action -eq 'play') { Assert ($result.stdout.Trim() -ceq $exe) 'The runner did not receive the exact argument.' }
+        if ($action -eq 'warm') { Assert (($result.stdout | ConvertFrom-Json).done -eq 1) 'Warm progress was lost.' }
+        Close-StrataRunner $active
+        $active = $null
+    }
+
+    $active = Start-StrataRunner $runner @('-NoProfile', '-File', $fixture, '-Action', 'probe', '-ExitCode', '3') $root
+    $result = Wait-Fixture $active 'probe'
+    Assert ($result.state -eq 'failed' -and $result.exitCode -eq 3 -and $result.stderr -match 'Synthetic runner failure') 'Runner failure details were lost.'
+    Close-StrataRunner $active
+    $active = Start-StrataRunner $runner @('-NoProfile', '-File', $fixture, '-Action', 'warm', '-Wait') $root @{
+        STRATA_CACHE_DIR = $cache
+    } (Join-Path $root 'logs')
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([IO.FileInfo]::new($active.OutFile).Length -eq 0 -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 50
+    }
+    Assert (-not $active.Process.HasExited -and (Get-Content -LiteralPath $active.OutFile -Raw) -match 'warm-fixture') 'Warm progress did not arrive while the runner was active.'
+    Stop-StrataRunner $active
+    $result = Wait-Fixture $active 'warm'
+    Assert ($result.state -eq 'canceled') 'Runner cancellation was misclassified.'
+    Close-StrataRunner $active
+    $active = $null
+
+    $installRoot = Join-Path $root 'installed'
+    $packTool = Join-Path $PSScriptRoot 'package-release.ps1'
+    $previous = $null
+    foreach ($name in @('strata-cli', 'strata-cli.exe')) {
+        $binary = Join-Path $root $name
+        $package = Join-Path $root "$name.zip"
+        [IO.File]::WriteAllText($binary, 'Synthetic portable runner')
+        $built = & (Join-Path $PSScriptRoot 'package-release.ps1') -Runner $binary -Output $package
+        $verified = & (Join-Path $PSScriptRoot 'package-release.ps1') -Verify $package
+        Assert ($verified.verifiedFiles -eq $built.verifiedFiles -and $verified.verifiedFiles -ge 5) 'Portable package verification failed.'
+        $archiveDigest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+        $installed = & $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot
+        Assert ([IO.File]::Exists((Join-Path $installed.releaseRoot $name))) 'Portable install is missing its runner.'
+        if ($previous) {
+            $versions = Join-Path $installRoot 'releases'
+            [void][IO.Directory]::CreateDirectory((Join-Path $versions '.pending-fixture'))
+            $current = & $packTool -Current -InstallRoot $installRoot
+            Assert ($current.active -ceq $installed.active) 'Interrupted extraction changed the selected runner.'
+        }
+        $zip = [IO.Compression.ZipFile]::Open($package, 'Update')
+        try { [void]$zip.CreateEntry('unlisted.txt') } finally { $zip.Dispose() }
+        $invalid = $false
+        try { [void](& (Join-Path $PSScriptRoot 'package-release.ps1') -Verify $package) } catch { $invalid = $true }
+        Assert $invalid 'Verifier accepted an unlisted package entry.'
+        $invalid = $false
+        try { [void](& $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot) } catch { $invalid = $true }
+        Assert $invalid 'Installer accepted an archive altered since hashing.'
+        if ($previous) {
+            $current = & $packTool -Current -InstallRoot $installRoot
+            Assert ($current.active -ceq $installed.active) 'Integrity failure changed the selected runner.'
+            $rollback = & $packTool -Rollback -InstallRoot $installRoot
+            Assert ($rollback.active -ceq $previous.active) 'Rollback did not select the previous runner.'
+        }
+        $previous = $installed
+    }
+
+    # An otherwise valid archive whose entries collide as file/directory names
+    # fails during extraction, after staging has already begun.
+    $collisionPackage = Join-Path $root 'collision.zip'
+    $zip = [IO.Compression.ZipFile]::Open($collisionPackage, 'Create')
+    try {
+        $emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+        [void]$zip.CreateEntry('a')
+        [void]$zip.CreateEntry('a/b')
+        $manifest = $zip.CreateEntry('SHA256SUMS.txt')
+        $writer = [IO.StreamWriter]::new($manifest.Open(), [Text.UTF8Encoding]::new($false))
+        try { $writer.Write("$emptyHash  a`n$emptyHash  a/b`n") } finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+    $before = [IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json'))
+    $invalid = $false
+    try {
+        [void](& $packTool -Install $collisionPackage -ExpectedSha256 (Get-FileHash $collisionPackage -Algorithm SHA256).Hash -InstallRoot $installRoot)
+    } catch { $invalid = $true }
+    Assert $invalid 'Installer accepted colliding file and directory entries.'
+    Assert ([Convert]::ToBase64String($before) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json')))) 'Failed extraction changed the selection.'
+    $pending = @(Get-ChildItem -LiteralPath (Join-Path $installRoot 'releases') -Force -Filter '.pending-*' | Where-Object Name -ne '.pending-fixture')
+    Assert ($pending.Count -eq 0) 'Failed extraction left its staging directory behind.'
+
+    $manyPackage = Join-Path $root 'many.zip'
+    $zip = [IO.Compression.ZipFile]::Open($manyPackage, 'Create')
+    try { for ($i = 0; $i -lt 4097; $i++) { [void]$zip.CreateEntry("entry$i") } } finally { $zip.Dispose() }
+    $invalid = $false
+    try { [void](& $packTool -Verify $manyPackage) } catch { $invalid = $true }
+    Assert $invalid 'Verifier accepted too many archive entries.'
+
+    $largeManifestPackage = Join-Path $root 'large-manifest.zip'
+    $zip = [IO.Compression.ZipFile]::Open($largeManifestPackage, 'Create')
+    try {
+        $manifest = $zip.CreateEntry('SHA256SUMS.txt')
+        $stream = $manifest.Open()
+        try {
+            $bytes = [byte[]]::new(1MB + 1)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+    } finally { $zip.Dispose() }
+    $invalid = $false
+    try { [void](& $packTool -Verify $largeManifestPackage) } catch { $invalid = $true }
+    Assert $invalid 'Verifier accepted an oversized checksum manifest.'
+
+    $privateLog = Join-Path $root 'secret-user.log'
+    $bundle = Join-Path $root 'support.zip'
+    [IO.File]::WriteAllLines($privateLog, @('[WARN] C:\Users\secret-user', 'TOKEN=secret-token'))
+    [void](& (Join-Path $PSScriptRoot 'support-bundle.ps1') -Log $privateLog -Output $bundle)
+    $zip = [IO.Compression.ZipFile]::OpenRead($bundle)
+    try {
+        $reader = [IO.StreamReader]::new($zip.GetEntry('support-summary.json').Open())
+        try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        Assert ($body -notmatch 'secret-(user|token)' -and ($body | ConvertFrom-Json).logInventory[0].lineCounts.warnings -eq 1) 'Support bundle redaction or inventory failed.'
+    } finally { $zip.Dispose() }
+    Write-Host 'Launcher, portable release and support bundle fixtures passed.'
+} finally {
+    if ($active) {
+        try { Stop-StrataRunner $active } finally { Close-StrataRunner $active }
+    }
+    $resolved = [IO.Path]::GetFullPath($root)
+    $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+    if ([IO.Path]::GetDirectoryName($resolved) -eq $tempRoot -and
+        [IO.Path]::GetFileName($resolved) -match '^Strata launcher fixture [0-9a-f]{32}$') {
+        [IO.Directory]::Delete($resolved, $true)
+    }
+}

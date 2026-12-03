@@ -1,0 +1,16 @@
+diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
+index 1111111..2222222 100644
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -1840,6 +1840,12 @@ radv_image_create_layout(struct radv_device *device,
+    if (create_info->vk_info->flags & VK_IMAGE_CREATE_ALIAS_BIT) {
+       /* Preserve depth-to-UAV shadow aliasing layout compatibility for Strata. */
+       image->shareable = true;
++      if (vk_format_is_depth_or_stencil(image->vk.format) &&
++          (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
++         image->planes[0].surface.flags |= RADEON_SURF_DISABLE_DCC;
++         image->planes[0].surface.flags |= RADEON_SURF_NO_HTILE;
++      }
+    }
+    return VK_SUCCESS;
+ }

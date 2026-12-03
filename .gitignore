@@ -1,0 +1,11 @@
+/target
+/to-do
+**/*.rs.bk
+*.pdb
+*.log
+cache/
+data/
+strata.toml
+launcher/node_modules/
+launcher/dist/
+launcher/src-tauri/target/

@@ -1,0 +1,19 @@
+{
+  "app.title": "Strata Başlatıcı",
+  "nav.play": "Oyna",
+  "nav.settings": "Ayarlar",
+  "nav.saves": "Kayıtlar",
+  "nav.missions": "Görevler",
+  "action.launch": "Başlat",
+  "action.stop": "Durdur",
+  "action.fixShaders": "Gölgelendiricileri Düzelt (Önbelleği Sıfırla)",
+  "action.importPs5Save": "PS5 Kaydı İçe Aktar",
+  "action.exportSave": "Kaydı Dışa Aktar",
+  "action.importSave": "Kaydı İçe Aktar",
+  "action.runMission": "A/B Görevi Çalıştır",
+  "panel.upscaler": "Ölçekleyici ve Kare Oluşturma",
+  "panel.preload": "Gölgelendirici Önbelleği Ön Yükleme",
+  "panel.language": "Dil",
+  "status.warming": "Gölgelendirici önbelleği ısıtılıyor...",
+  "status.ready": "Hazır"
+}

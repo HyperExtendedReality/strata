@@ -1,0 +1,19 @@
+[package]
+name = "strata-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strata-shader = { path = "../strata-shader" }
+strata-runtime-shaders = { path = "../strata-runtime-shaders" }
+strata-gpu = { path = "../strata-gpu" }
+
+[target.'cfg(windows)'.dependencies]
+strata-hle = { path = "../strata-hle" }
+
+[lints]
+workspace = true

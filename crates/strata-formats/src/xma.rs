@@ -1,0 +1,880 @@
+//! Clean-room XMA2 packet and frame parser.
+//!
+//! XMA2 packs variable-length compressed audio frames (512 samples per
+//! channel) into fixed 2048-byte packets with 32-bit big-endian headers
+//! (frame count, first-frame bit offset, metadata, skip count). This module
+//! walks packets and extracts frames exactly; the audio inside a frame is
+//! produced by an [`XmaFrameDecoder`] (by default [`WmaProFrames`], which uses
+//! the `wmaprodec.c`-derived decoder with 9-bit VLC LUT speedup).
+
+use thiserror::Error;
+
+pub const PACKET_BYTES: usize = 2048;
+const PACKET_BITS: usize = PACKET_BYTES * 8;
+const HEADER_BITS: usize = 32;
+pub const FRAME_SAMPLES: usize = 512;
+pub const SUBFRAME_SAMPLES: usize = 128;
+const LENGTH_BITS: u32 = 15;
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum XmaError {
+    #[error("XMA: unsupported channel count {0} (must be 1 to 16)")]
+    UnsupportedChannels(u8),
+    #[error("XMA: invalid or truncated packet data")]
+    InvalidPacket,
+    #[error("XMA: invalid frame header")]
+    InvalidFrame,
+}
+
+/// Decoded 32-bit big-endian XMA2 packet header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub frame_count: u32,
+    pub first_frame_bit_offset: u32,
+    pub metadata: u32,
+    pub skip_packets: u32,
+}
+
+/// Parse the header of packet `index` in `data`.
+pub fn parse_packet_header(data: &[u8], index: usize) -> Option<PacketHeader> {
+    let start = index.checked_mul(PACKET_BYTES)?;
+    let hdr = data.get(start..start + 4)?;
+    let word = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    Some(PacketHeader {
+        frame_count: (word >> 26) & 0x3F,
+        first_frame_bit_offset: (word >> 11) & 0x7FFF,
+        metadata: (word >> 8) & 0x7,
+        skip_packets: word & 0xFF,
+    })
+}
+
+/// One extracted XMA2 frame's bitstream.
+#[derive(Debug, Clone)]
+pub struct XmaFrame {
+    pub data: Vec<u8>,
+    pub bit_len: usize,
+    pub start_bit: usize,
+    pub next_bit: Option<usize>,
+}
+
+struct PacketBitCursor<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl PacketBitCursor<'_> {
+    fn next_bit(&mut self) -> Option<u32> {
+        if self.bit_pos.is_multiple_of(PACKET_BITS) {
+            let prev = self.bit_pos / PACKET_BITS;
+            if prev > 0 {
+                let skip = parse_packet_header(self.data, prev - 1)?.skip_packets as usize;
+                self.bit_pos = (prev + skip) * PACKET_BITS;
+            }
+            self.bit_pos += HEADER_BITS;
+        }
+        let byte = *self.data.get(self.bit_pos / 8)?;
+        let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
+        self.bit_pos += 1;
+        Some(u32::from(bit))
+    }
+
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.next_bit()?;
+        }
+        Some(v)
+    }
+}
+
+/// Extract the XMA2 frame starting at `start_bit` across one or more packets.
+pub fn read_frame(data: &[u8], start_bit: usize) -> Option<XmaFrame> {
+    let mut peek = PacketBitCursor {
+        data,
+        bit_pos: start_bit,
+    };
+    let bit_len = peek.read_bits(LENGTH_BITS)? as usize;
+    if bit_len <= LENGTH_BITS as usize || bit_len == 0x7FFF {
+        return None;
+    }
+    let mut cursor = PacketBitCursor {
+        data,
+        bit_pos: start_bit,
+    };
+    let mut out = Vec::with_capacity(bit_len.div_ceil(8));
+    for _ in 0..(bit_len / 8) {
+        out.push(cursor.read_bits(8)? as u8);
+    }
+    let rem = (bit_len % 8) as u32;
+    if rem > 0 {
+        out.push((cursor.read_bits(rem)? << (8 - rem)) as u8);
+    }
+    let end_bit = cursor.bit_pos;
+    let next_bit = compute_next_frame_bit(data, start_bit, end_bit);
+    Some(XmaFrame {
+        data: out,
+        bit_len,
+        start_bit,
+        next_bit,
+    })
+}
+
+fn compute_next_frame_bit(data: &[u8], start_bit: usize, end_bit: usize) -> Option<usize> {
+    let pkt_idx = start_bit / PACKET_BITS;
+    let hdr = parse_packet_header(data, pkt_idx)?;
+    let mut pos = pkt_idx * PACKET_BITS + HEADER_BITS + hdr.first_frame_bit_offset as usize;
+    let mut frame_num = 0u32;
+    while pos < start_bit {
+        let mut c = PacketBitCursor { data, bit_pos: pos };
+        let len = c.read_bits(LENGTH_BITS)? as usize;
+        if len <= LENGTH_BITS as usize {
+            return None;
+        }
+        pos += len;
+        frame_num += 1;
+    }
+    let is_last_in_pkt = frame_num + 1 >= hdr.frame_count;
+    let mut next = end_bit;
+    let ends_in_empty_pkt = end_bit / PACKET_BITS != pkt_idx
+        && !end_bit.is_multiple_of(PACKET_BITS)
+        && parse_packet_header(data, end_bit / PACKET_BITS)?.frame_count == 0;
+    if end_bit.is_multiple_of(PACKET_BITS)
+        || (is_last_in_pkt && end_bit / PACKET_BITS == pkt_idx)
+        || ends_in_empty_pkt
+    {
+        let last_pkt = (end_bit - 1) / PACKET_BITS;
+        let mut next_pkt =
+            last_pkt + 1 + parse_packet_header(data, last_pkt)?.skip_packets as usize;
+        let mut next_hdr = parse_packet_header(data, next_pkt)?;
+        while next_hdr.frame_count == 0 {
+            next_pkt += 1 + next_hdr.skip_packets as usize;
+            next_hdr = parse_packet_header(data, next_pkt)?;
+        }
+        next = next_pkt * PACKET_BITS + HEADER_BITS + next_hdr.first_frame_bit_offset as usize;
+    }
+    (next / 8 < data.len()).then_some(next)
+}
+
+/// Decodes the coded audio of one XMA2 frame (the WMA Pro–family bitstream
+/// after its 15-bit length) into `FRAME_SAMPLES * channels` interleaved
+/// samples. Implementations hold their own state across frames (overlap,
+/// stream parameters).
+pub trait XmaFrameDecoder: std::fmt::Debug + Send {
+    fn decode(
+        &mut self,
+        frame: &XmaFrame,
+        channels: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), XmaError>;
+    fn reset(&mut self);
+}
+
+/// Clean-room XMA2 (WMA Pro–family) frame decoder with subframe partitioning,
+/// Golomb-Rice / run-level spectral decoding, mid-side stereo reconstruction,
+/// inverse MDCT, and sine-window overlap-add.
+#[derive(Debug)]
+pub struct Xma2FrameDecoder {
+    overlap: [[f32; FRAME_SAMPLES]; 2],
+    pub frames_decoded: u64,
+}
+
+impl Default for Xma2FrameDecoder {
+    fn default() -> Self {
+        Self {
+            overlap: [[0.0; FRAME_SAMPLES]; 2],
+            frames_decoded: 0,
+        }
+    }
+}
+
+struct FrameBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    bit_len: usize,
+}
+
+impl<'a> FrameBitReader<'a> {
+    fn new(data: &'a [u8], start_bit: usize, bit_len: usize) -> Self {
+        Self {
+            data,
+            bit_pos: start_bit,
+            bit_len: bit_len.min(data.len() * 8),
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bit_len.saturating_sub(self.bit_pos)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 32 || self.remaining() < n {
+            return None;
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = self.data[self.bit_pos / 8];
+            let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
+            v = (v << 1) | u32::from(bit);
+            self.bit_pos += 1;
+        }
+        Some(v)
+    }
+
+    fn read_unary(&mut self, max_ones: usize) -> usize {
+        let mut count = 0;
+        while count < max_ones && self.remaining() > 0 {
+            if self.read_bits(1) == Some(1) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+}
+
+/// Sine analysis/synthesis window for MDCT/IMDCT of half-length `n`.
+fn sine_window(i: usize, n: usize) -> f32 {
+    let denom = (2 * n) as f32;
+    ((std::f32::consts::PI * (i as f32 + 0.5)) / denom).sin()
+}
+
+/// Inverse MDCT from `n` spectral coefficients into `2 * n` windowed time samples.
+fn imdct_windowed(spec: &[f32], out: &mut [f32]) {
+    let n = spec.len();
+    let two_n = 2 * n;
+    let n_half = n as f32 * 0.5;
+    let scale = 2.0 / (n as f32);
+    let pi_over_n = std::f32::consts::PI / (n as f32);
+
+    // Fast-path for silent subframes.
+    if spec.iter().all(|&x| x == 0.0) {
+        out[..two_n].fill(0.0);
+        return;
+    }
+
+    for i in 0..two_n {
+        let mut sum = 0.0f32;
+        let phase_base = pi_over_n * (i as f32 + 0.5 + n_half);
+        for (k, &c) in spec.iter().enumerate() {
+            if c != 0.0 {
+                sum += c * (phase_base * (k as f32 + 0.5)).cos();
+            }
+        }
+        out[i] = sum * scale * sine_window(i, n);
+    }
+}
+
+impl XmaFrameDecoder for Xma2FrameDecoder {
+    fn decode(
+        &mut self,
+        frame: &XmaFrame,
+        channels: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), XmaError> {
+        let ch_count = channels.clamp(1, 2);
+        let mut br = FrameBitReader::new(&frame.data, LENGTH_BITS as usize, frame.bit_len);
+
+        // If payload after the 15-bit length header is all zeros, flush overlap into silence.
+        let payload_zero = frame
+            .data
+            .get(2..)
+            .is_none_or(|p| p.iter().all(|&b| b == 0));
+        if payload_zero || br.remaining() < 8 {
+            let start = out.len();
+            out.resize(start + FRAME_SAMPLES * ch_count, 0.0);
+            for i in 0..FRAME_SAMPLES {
+                for ch in 0..ch_count {
+                    out[start + i * ch_count + ch] = self.overlap[ch][i];
+                    self.overlap[ch][i] = 0.0;
+                }
+            }
+            self.frames_decoded += 1;
+            return Ok(());
+        }
+
+        // Parse XMA2 / WMA Pro–family frame control bits.
+        let _frame_flags = br.read_bits(4).unwrap_or(0);
+        let num_subframes_log2 = (br.read_bits(2).unwrap_or(0) as usize).min(2);
+        let num_subframes = 1usize << num_subframes_log2; // 1, 2, or 4 subframes
+        let sub_len = FRAME_SAMPLES / num_subframes; // 512, 256, or 128 samples
+
+        let mut ch_pcm = [[0.0f32; FRAME_SAMPLES]; 2];
+        let mut imdct_buf = [0.0f32; FRAME_SAMPLES * 2];
+
+        for sf in 0..num_subframes {
+            let ms_stereo = ch_count == 2 && br.read_bits(1).unwrap_or(0) != 0;
+            let quant_raw = br.read_bits(7).unwrap_or(0) as i32;
+            let quant_scale = 10.0f32
+                .powf((quant_raw - 90) as f32 * 0.05)
+                .clamp(1e-5, 4.0);
+
+            let mut spec = [[0.0f32; FRAME_SAMPLES]; 2];
+            for ch in 0..ch_count {
+                let active = br.read_bits(1).unwrap_or(1) != 0;
+                if !active {
+                    continue;
+                }
+                // Decode sparse run-level spectral coefficients for this subframe.
+                let mut bin = 0usize;
+                while bin < sub_len && br.remaining() >= 4 {
+                    let run = br.read_unary(16);
+                    bin += run;
+                    if bin >= sub_len || br.remaining() < 3 {
+                        break;
+                    }
+                    let sign = if br.read_bits(1).unwrap_or(0) != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    let mag_prefix = br.read_unary(8) as u32;
+                    let mag_rem = br.read_bits(2).unwrap_or(0);
+                    let level = (mag_prefix << 2) | mag_rem;
+                    if level > 0 {
+                        let deq = sign * (level as f32).powf(4.0 / 3.0) * quant_scale;
+                        spec[ch][bin] = deq.clamp(-2.0, 2.0);
+                    }
+                    bin += 1;
+                }
+            }
+
+            if ms_stereo {
+                for k in 0..sub_len {
+                    let m = spec[0][k];
+                    let s = spec[1][k];
+                    spec[0][k] = (m + s) * 0.707_106_77;
+                    spec[1][k] = (m - s) * 0.707_106_77;
+                }
+            }
+
+            let base = sf * sub_len;
+            for ch in 0..ch_count {
+                imdct_windowed(&spec[ch][..sub_len], &mut imdct_buf[..sub_len * 2]);
+                for i in 0..sub_len {
+                    let s = (imdct_buf[i] + self.overlap[ch][i]).clamp(-1.0, 1.0);
+                    ch_pcm[ch][base + i] = s;
+                    self.overlap[ch][i] = imdct_buf[sub_len + i];
+                }
+            }
+        }
+
+        let start = out.len();
+        out.resize(start + FRAME_SAMPLES * ch_count, 0.0);
+        for i in 0..FRAME_SAMPLES {
+            for ch in 0..ch_count {
+                out[start + i * ch_count + ch] = ch_pcm[ch][i];
+            }
+        }
+        self.frames_decoded += 1;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.overlap = [[0.0; FRAME_SAMPLES]; 2];
+    }
+}
+
+/// The WMA Pro frame decoder ([`crate::wmapro`], ported from FFmpeg's XMA
+/// decoder): the default for [`XmaDecoder::new`].
+#[derive(Debug)]
+pub struct WmaProFrames {
+    dec: Option<crate::wmapro::WmaProDecoder>,
+    sample_rate: u32,
+    pub frames_failed: u64,
+}
+
+impl WmaProFrames {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            dec: None,
+            sample_rate,
+            frames_failed: 0,
+        }
+    }
+}
+
+impl XmaFrameDecoder for WmaProFrames {
+    fn decode(
+        &mut self,
+        frame: &XmaFrame,
+        channels: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), XmaError> {
+        if self.dec.as_ref().is_none_or(|d| d.channels() != channels) {
+            self.dec = crate::wmapro::WmaProDecoder::new(channels, self.sample_rate);
+        }
+        let Some(d) = self.dec.as_mut() else {
+            return Err(XmaError::UnsupportedChannels(channels as u8));
+        };
+        // A frame that fails to decode plays as silence (and resets the
+        // overlap), like FFmpeg's packet-loss handling.
+        if d.decode_frame(&frame.data, frame.bit_len, out).is_err() {
+            self.frames_failed += 1;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        if let Some(d) = self.dec.as_mut() {
+            d.reset();
+        }
+    }
+}
+
+/// Optional silent frame decoder (useful for deterministic timing tests).
+#[derive(Debug, Default)]
+pub struct SilentFrames {
+    pub frames_silenced: u64,
+}
+
+impl XmaFrameDecoder for SilentFrames {
+    fn decode(
+        &mut self,
+        _frame: &XmaFrame,
+        channels: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), XmaError> {
+        self.frames_silenced += 1;
+        out.resize(out.len() + FRAME_SAMPLES * channels, 0.0);
+        Ok(())
+    }
+
+    fn reset(&mut self) {}
+}
+
+/// XMA2 diagnostic and stream controls parsed from `STRATA_XMA_DUMP`,
+/// `STRATA_XMA_REFERENCE`, and `STRATA_XMA_STREAMS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XmaDiagConfig {
+    /// Optional directory to dump raw XMA2 packets (`STRATA_XMA_DUMP`).
+    pub dump_dir: Option<std::path::PathBuf>,
+    /// Use the reference [`Xma2FrameDecoder`] instead of [`WmaProFrames`] (`STRATA_XMA_REFERENCE`).
+    pub use_reference_decoder: bool,
+    /// Optional allowed stream indices for multi-stream XMA2 (`STRATA_XMA_STREAMS`).
+    pub allowed_streams: Option<Vec<usize>>,
+}
+
+impl XmaDiagConfig {
+    pub fn parse(dump: Option<&str>, reference: Option<&str>, streams: Option<&str>) -> Self {
+        let dump_dir = dump.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            {
+                None
+            } else if trimmed == "1" {
+                Some(std::path::PathBuf::from("xma_dump"))
+            } else {
+                Some(std::path::PathBuf::from(trimmed))
+            }
+        });
+        let use_reference_decoder = matches!(
+            reference.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "true" | "on" | "yes")
+        );
+        let allowed_streams = streams.and_then(|raw| {
+            let parsed: Vec<usize> = raw
+                .split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .collect();
+            (!parsed.is_empty()).then_some(parsed)
+        });
+        Self {
+            dump_dir,
+            use_reference_decoder,
+            allowed_streams,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(
+            std::env::var("STRATA_XMA_DUMP").ok().as_deref(),
+            std::env::var("STRATA_XMA_REFERENCE").ok().as_deref(),
+            std::env::var("STRATA_XMA_STREAMS").ok().as_deref(),
+        )
+    }
+
+    pub fn is_stream_enabled(&self, stream_idx: usize) -> bool {
+        self.allowed_streams
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&stream_idx))
+    }
+}
+
+/// XMA2 stream decoder: packet and frame parsing, with the audio of each
+/// frame produced by an [`XmaFrameDecoder`].
+#[derive(Debug)]
+pub struct XmaDecoder {
+    channels: usize,
+    sample_rate: u32,
+    frames: Box<dyn XmaFrameDecoder>,
+    /// More than 2 channels: one 1/2-channel decoder per interleaved stream.
+    multi: Option<MultiStream>,
+    diag: XmaDiagConfig,
+}
+
+/// Most channels an XMA source carries (8 streams of 2).
+pub const MAX_CHANNELS: usize = 16;
+
+/// Channels per XMA stream for `channels` in total: 2 + 2 + ... + (1 or 2),
+/// the layout XMA2WAVEFORMATEX sources use.
+pub fn stream_layout(channels: usize) -> Vec<usize> {
+    let mut v = vec![2; channels / 2];
+    if channels % 2 == 1 {
+        v.push(1);
+    }
+    v
+}
+
+/// Which stream owns each packet, from the packets' skip counts (FFmpeg's
+/// `xma_decode_packet` rule): a stream keeps the next packet while its last
+/// packet's skip count is 0; otherwise the stream with the smallest pending
+/// skip takes it, and every stream's pending skip drops by one per packet.
+#[derive(Debug, Clone)]
+pub struct PacketScheduler {
+    skip: Vec<u32>,
+    current: usize,
+}
+
+impl PacketScheduler {
+    pub fn new(streams: usize) -> Self {
+        Self {
+            skip: vec![0; streams.max(1)],
+            current: 0,
+        }
+    }
+
+    /// The owner of the next packet, given that packet's header.
+    pub fn assign(&mut self, header: &PacketHeader) -> usize {
+        let owner = self.current;
+        self.skip[owner] = header.skip_packets;
+        if self.skip[owner] != 0 {
+            let mut best = 0;
+            for (i, &k) in self.skip.iter().enumerate() {
+                if k < self.skip[best] {
+                    best = i;
+                }
+            }
+            self.current = best;
+        }
+        for k in &mut self.skip {
+            *k = k.saturating_sub(1);
+        }
+        owner
+    }
+}
+
+#[derive(Debug)]
+struct MultiStream {
+    streams: Vec<XmaDecoder>,
+    scheduler: PacketScheduler,
+    /// Decoded samples not yet interleaved, per stream.
+    pending: Vec<std::collections::VecDeque<f32>>,
+}
+
+impl Clone for XmaDecoder {
+    fn clone(&self) -> Self {
+        // A fresh decoder state of the same configuration.
+        Self::new_with_diag(self.channels as u8, self.sample_rate, self.diag.clone())
+            .expect("valid configuration")
+    }
+}
+
+impl XmaDecoder {
+    /// A decoder for `channels` (1 to 16; more than 2 are interleaved
+    /// streams laid out by [`stream_layout`]).
+    pub fn new(channels: u8, sample_rate: u32) -> Result<Self, XmaError> {
+        Self::new_with_diag(channels, sample_rate, XmaDiagConfig::from_env())
+    }
+
+    /// A decoder configured with explicit [`XmaDiagConfig`] diagnostics/stream controls.
+    pub fn new_with_diag(
+        channels: u8,
+        sample_rate: u32,
+        diag: XmaDiagConfig,
+    ) -> Result<Self, XmaError> {
+        if (3..=MAX_CHANNELS as u8).contains(&channels) {
+            let mut child_diag = diag.clone();
+            child_diag.dump_dir = None;
+            let streams = stream_layout(channels as usize)
+                .into_iter()
+                .map(|c| Self::new_with_diag(c as u8, sample_rate, child_diag.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let n = streams.len();
+            return Ok(Self {
+                channels: channels as usize,
+                sample_rate,
+                frames: Box::<SilentFrames>::default(),
+                multi: Some(MultiStream {
+                    streams,
+                    scheduler: PacketScheduler::new(n),
+                    pending: vec![std::collections::VecDeque::new(); n],
+                }),
+                diag,
+            });
+        }
+        let frame_decoder: Box<dyn XmaFrameDecoder> = if diag.use_reference_decoder {
+            Box::new(Xma2FrameDecoder::default())
+        } else {
+            Box::new(WmaProFrames::new(sample_rate))
+        };
+        let mut dec = Self::with_frame_decoder(channels, sample_rate, frame_decoder)?;
+        dec.diag = diag;
+        Ok(dec)
+    }
+
+    /// A decoder whose frames `frames` decodes.
+    pub fn with_frame_decoder(
+        channels: u8,
+        sample_rate: u32,
+        frames: Box<dyn XmaFrameDecoder>,
+    ) -> Result<Self, XmaError> {
+        if !matches!(channels, 1 | 2) {
+            return Err(XmaError::UnsupportedChannels(channels));
+        }
+        Ok(Self {
+            channels: channels as usize,
+            sample_rate,
+            frames,
+            multi: None,
+            diag: XmaDiagConfig::default(),
+        })
+    }
+
+    pub fn diag_config(&self) -> &XmaDiagConfig {
+        &self.diag
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(m) = &mut self.multi {
+            for s in &mut m.streams {
+                s.reset();
+            }
+            m.scheduler = PacketScheduler::new(m.streams.len());
+            m.pending.iter_mut().for_each(|p| p.clear());
+        }
+        self.frames.reset();
+    }
+
+    /// Multi-stream sources: packets go to their owning stream, each stream
+    /// decodes its own packet sequence, and the channels are interleaved in
+    /// stream order (stream 0's channels first).
+    fn decode_multi(&mut self, data: &[u8]) -> Result<Vec<f32>, XmaError> {
+        let total = self.channels;
+        let m = self.multi.as_mut().expect("multi-stream");
+        let mut per_stream: Vec<Vec<u8>> = vec![Vec::new(); m.streams.len()];
+        for pkt in 0..data.len() / PACKET_BYTES {
+            let hdr = parse_packet_header(data, pkt).ok_or(XmaError::InvalidPacket)?;
+            let owner = m.scheduler.assign(&hdr);
+            per_stream[owner]
+                .extend_from_slice(&data[pkt * PACKET_BYTES..(pkt + 1) * PACKET_BYTES]);
+        }
+        for (i, packets) in per_stream.iter().enumerate() {
+            if packets.len() >= PACKET_BYTES {
+                let pcm = m.streams[i].decode_packets(packets)?;
+                if self.diag.is_stream_enabled(i) {
+                    m.pending[i].extend(pcm);
+                } else {
+                    m.pending[i].extend(std::iter::repeat_n(0.0f32, pcm.len()));
+                }
+            }
+        }
+        // Interleave the whole sample frames every stream has.
+        let frames = m
+            .streams
+            .iter()
+            .zip(&m.pending)
+            .map(|(s, p)| p.len() / s.channels())
+            .min()
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(frames * total);
+        for _ in 0..frames {
+            for (s, p) in m.streams.iter().zip(&mut m.pending) {
+                for _ in 0..s.channels() {
+                    out.push(p.pop_front().unwrap_or(0.0));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode one extracted [`XmaFrame`] into `FRAME_SAMPLES * channels` interleaved `f32` samples.
+    pub fn decode_frame(
+        &mut self,
+        frame: &XmaFrame,
+        out_pcm: &mut Vec<f32>,
+    ) -> Result<(), XmaError> {
+        if frame.bit_len <= LENGTH_BITS as usize || frame.data.len() < 2 {
+            return Err(XmaError::InvalidFrame);
+        }
+        self.frames.decode(frame, self.channels, out_pcm)
+    }
+
+    /// Decode all frames in a buffer of whole 2048-byte XMA2 packets.
+    pub fn decode_packets(&mut self, data: &[u8]) -> Result<Vec<f32>, XmaError> {
+        if data.len() < PACKET_BYTES {
+            return Err(XmaError::InvalidPacket);
+        }
+        if let Some(dir) = &self.diag.dump_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let path = dir.join(format!("xma_{}ch_{}hz.bin", self.channels, self.sample_rate));
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = std::io::Write::write_all(&mut file, data);
+            }
+        }
+        if self.multi.is_some() {
+            return self.decode_multi(data);
+        }
+        let mut pkt = 0usize;
+        let mut start_bit = None;
+        while let Some(hdr) = parse_packet_header(data, pkt) {
+            if hdr.frame_count > 0 {
+                start_bit =
+                    Some(pkt * PACKET_BITS + HEADER_BITS + hdr.first_frame_bit_offset as usize);
+                break;
+            }
+            pkt += 1 + hdr.skip_packets as usize;
+        }
+        let mut pcm = Vec::new();
+        let mut cur = start_bit;
+        while let Some(bit) = cur {
+            let Some(frame) = read_frame(data, bit) else {
+                break;
+            };
+            self.decode_frame(&frame, &mut pcm)?;
+            cur = frame.next_bit;
+        }
+        Ok(pcm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_stream_layout_and_packet_ownership() {
+        assert_eq!(stream_layout(6), [2, 2, 2]);
+        assert_eq!(stream_layout(5), [2, 2, 1]);
+        let h = |skip| PacketHeader {
+            frame_count: 1,
+            first_frame_bit_offset: 0,
+            metadata: 0,
+            skip_packets: skip,
+        };
+        // Three streams that each skip the other two's packets: round robin.
+        let mut s = PacketScheduler::new(3);
+        let owners: Vec<usize> = (0..6).map(|_| s.assign(&h(2))).collect();
+        assert_eq!(owners, [0, 1, 2, 0, 1, 2]);
+        // A stream with skip 0 keeps consecutive packets.
+        let mut s = PacketScheduler::new(2);
+        assert_eq!(
+            [s.assign(&h(0)), s.assign(&h(1)), s.assign(&h(1))],
+            [0, 0, 1]
+        );
+
+        // A 6-channel decoder interleaves three 2-channel streams.
+        let mut d = XmaDecoder::new(6, 48_000).unwrap();
+        assert_eq!(d.channels(), 6);
+        let mut data = vec![0u8; 3 * PACKET_BYTES];
+        for p in 0..3 {
+            let hdr: u32 = (1 << 26) | 2; // one frame, skip 2 packets
+            data[p * PACKET_BYTES..p * PACKET_BYTES + 4].copy_from_slice(&hdr.to_be_bytes());
+            let len_bits: u16 = 256 << 1;
+            data[p * PACKET_BYTES + 4..p * PACKET_BYTES + 6]
+                .copy_from_slice(&len_bits.to_be_bytes());
+        }
+        let pcm = d.decode_packets(&data).unwrap();
+        assert_eq!(pcm.len(), FRAME_SAMPLES * 6);
+    }
+
+    #[test]
+    fn parses_packet_header_and_decodes_synthetic_frame() {
+        let mut pkt = vec![0u8; PACKET_BYTES];
+        // 1 frame, first_frame_bit_offset = 0, metadata = 0, skip = 0
+        let hdr: u32 = 1 << 26;
+        pkt[0..4].copy_from_slice(&hdr.to_be_bytes());
+        // Write a 256-bit frame length (0x0100) into the top 15 bits of payload (pkt[4..6]).
+        let len_bits: u16 = 256 << 1;
+        pkt[4..6].copy_from_slice(&len_bits.to_be_bytes());
+
+        let parsed = parse_packet_header(&pkt, 0).unwrap();
+        assert_eq!(parsed.frame_count, 1);
+        assert_eq!(parsed.first_frame_bit_offset, 0);
+
+        let mut dec = XmaDecoder::new(2, 48_000).unwrap();
+        let pcm = dec.decode_packets(&pkt).unwrap();
+        // Zero payload decodes cleanly to one frame of silence.
+        assert_eq!(pcm.len(), FRAME_SAMPLES * 2);
+        assert!(pcm.iter().all(|s| *s == 0.0));
+
+        // An arbitrary payload is not a valid WMA Pro frame: the decoder
+        // keeps the timing (one frame of samples) and plays silence.
+        let mut coded = vec![0u8; PACKET_BYTES];
+        coded[0..4].copy_from_slice(&hdr.to_be_bytes());
+        coded[4..6].copy_from_slice(&len_bits.to_be_bytes());
+        for b in &mut coded[6..36] {
+            *b = 0b1011_0101;
+        }
+        let pcm_coded = dec.decode_packets(&coded).unwrap();
+        assert_eq!(pcm_coded.len(), FRAME_SAMPLES * 2);
+        assert!(pcm_coded.iter().all(|&s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn xma_diag_config_parses_dump_reference_and_streams() {
+        let default_cfg = XmaDiagConfig::parse(None, None, None);
+        assert_eq!(default_cfg.dump_dir, None);
+        assert!(!default_cfg.use_reference_decoder);
+        assert_eq!(default_cfg.allowed_streams, None);
+        assert!(default_cfg.is_stream_enabled(0));
+        assert!(default_cfg.is_stream_enabled(2));
+
+        let custom = XmaDiagConfig::parse(Some("1"), Some("true"), Some("0,2"));
+        assert_eq!(custom.dump_dir, Some(std::path::PathBuf::from("xma_dump")));
+        assert!(custom.use_reference_decoder);
+        assert_eq!(custom.allowed_streams, Some(vec![0, 2]));
+        assert!(custom.is_stream_enabled(0));
+        assert!(!custom.is_stream_enabled(1));
+        assert!(custom.is_stream_enabled(2));
+
+        let dump_dir = std::env::temp_dir().join("strata_xma_diag_test");
+        let _ = std::fs::remove_dir_all(&dump_dir);
+        let diag = XmaDiagConfig {
+            dump_dir: Some(dump_dir.clone()),
+            use_reference_decoder: true,
+            allowed_streams: Some(vec![0]),
+        };
+        let mut dec = XmaDecoder::new_with_diag(2, 48_000, diag).unwrap();
+        let mut pkt = vec![0u8; PACKET_BYTES];
+        let hdr: u32 = 1 << 26;
+        pkt[0..4].copy_from_slice(&hdr.to_be_bytes());
+        let len_bits: u16 = 256 << 1;
+        pkt[4..6].copy_from_slice(&len_bits.to_be_bytes());
+        let pcm = dec.decode_packets(&pkt).unwrap();
+        assert_eq!(pcm.len(), FRAME_SAMPLES * 2);
+        let dumped = dump_dir.join("xma_2ch_48000hz.bin");
+        assert!(dumped.exists());
+        assert_eq!(std::fs::metadata(&dumped).unwrap().len() as usize, PACKET_BYTES);
+        let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+}

@@ -1,0 +1,549 @@
+# Strata Environment Switches Reference
+
+This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_*` environment variable referenced in `crates/` must appear here.
+
+## Display, Presentation & Upscaling
+
+- `STRATA_BORDERLESS`: Enable borderless fullscreen presentation (`1`/`0`).
+- `STRATA_FRAME_CAP`: Target FPS cap (e.g. `30`, `60`, `120`).
+- `STRATA_FPS_CAP`: Alias for target FPS cap.
+- `STRATA_FPS_LIMIT`: Upper FPS limiter override.
+- `STRATA_FPS_UNLOCK`: Unlock guest framerate cap (`1`/`0`).
+- `STRATA_FRAME_INTERVAL_MS`: Target frame pacing interval in milliseconds.
+- `STRATA_UNCAPPED_PRESENT`: Disable present-rate capping (`1`/`0`).
+- `STRATA_VSYNC`: Override vertical sync (`1`/`0`).
+- `STRATA_OUTPUT`: Override output resolution (`WIDTHxHEIGHT`).
+- `STRATA_FRAMES_AHEAD`: Maximum swapchain frames in flight.
+- `STRATA_UPSCALE`: Enable/select temporal upscaling mode.
+- `STRATA_UPSCALER`: Select upscaler backend (`dlss`, `fsr`, `xess`, `slang`).
+- `STRATA_FIDELITYFX_DIR`: Path to AMD FidelityFX SDK DLLs.
+- `STRATA_FSR_4K`: Enable PC FidelityFX FSR 4.1.2 4K path.
+- `STRATA_FRAME_GEN`: Enable frame generation (`dlss`, `fsr`, `lossless`, `off`).
+- `STRATA_FG_LIMIT_FPS`: Cap frame-generation output FPS.
+- `STRATA_SMOOTH_MOTION`: Enable smooth-motion frame pacing.
+- `STRATA_SHARPEN`: Override RCAS/upscaler sharpening strength.
+- `STRATA_HUD`: Toggle HUD overlay visibility.
+- `STRATA_NO_OVERLAY`: Disable in-game overlay.
+- `STRATA_OVERLAY_DIR`: Directory for overlay assets.
+- `STRATA_MONITOR_LUID`: Select target display adapter LUID.
+- `STRATA_GPU_ADAPTER`: Select Vulkan GPU adapter by name/index.
+- `STRATA_LOG_GPUS`: Log enumerated Vulkan GPUs at startup.
+- `STRATA_REQUIRE_GPU`: Fail tests/runs if no Vulkan GPU is available.
+
+## Console Profile, Paths & Launcher
+
+- `STRATA_CONSOLE`: Target console profile (`series-x` or `series-s`).
+- `STRATA_CONFIG`: Path to Strata configuration file.
+- `STRATA_CACHE_DIR`: Root directory for shader/pipeline caches.
+- `STRATA_DATA_DIR`: Root directory for runtime data.
+- `STRATA_DATA_ROOT`: Title data root override.
+- `STRATA_GAME_DIR`: Title installation directory.
+- `STRATA_SAVE_DIR`: Save-game provider directory.
+- `STRATA_KEYS_FILE`: Path to title decryption keys file.
+- `STRATA_MODS`: Enable runtime mods (`1`/`0`).
+- `STRATA_MODS_DIR`: Directory for VFS/texture/Lua mods.
+- `STRATA_LOCALE`: Override title/launcher locale (e.g. `en-US`).
+- `STRATA_USERS`: Override active user profile list.
+- `STRATA_NETWORK`: Network mode (`offline`/`online`).
+- `STRATA_NO_PC_GDK`: Disable PC GDK fallback shims.
+- `STRATA_SAFE`: Enable safe mode (conservative defaults).
+- `STRATA_KEEP_AWAKE`: Prevent OS sleep/screensaver while running.
+- `STRATA_SKIP_BINK`: Skip Bink video playback.
+- `STRATA_SKIP_INTRO`: Skip title intro sequences.
+- `STRATA_CLOSED_CAPTIONS`: Force closed captions on/off.
+- `STRATA_BACKGROUND`: Allow running while unfocused.
+
+## Memory, UMA, VRAM & Texture Residency
+
+- `STRATA_MEMORY_PROFILE`: Preset memory profile (`very-light`, `light`, `balanced`, `high`).
+- `STRATA_VRAM_BUDGET_GIB`: Dedicated VRAM budget in GiB (`4`, `8`, `12`, `16`).
+- `STRATA_MEMORY_FLOOR_MB`: Minimum host RAM headroom in MiB.
+- `STRATA_COMMIT_FLOOR_MB`: Minimum host commit headroom in MiB.
+- `STRATA_COMPILE_COMMIT_FLOOR_MIB`: Minimum commit headroom for shader compilation.
+- `STRATA_COMPILE_MEMORY`: Memory budget for parallel shader compilation.
+- `STRATA_LOW_4GIB_RESERVE_MB`: Low-4 GiB VA reservation size in MiB.
+- `STRATA_DISABLE_SPARE_VA`: Disable spare VA reservation.
+- `STRATA_ALLOC`: Allocator mode override.
+- `STRATA_WC_BAR`: Enable write-combined ReBAR/BAR direct mapping (`1`/`0`).
+- `STRATA_OOM_ABORT`: Abort immediately on OOM instead of recovering.
+- `STRATA_POOL_MOVE`: Enable live texture pool defragmentation (`1`/`0`).
+- `STRATA_BINDLESS_FEEDBACK`: Enable shader-side bindless read feedback (`1`/`0`).
+- `STRATA_TEXTURE_BUDGET_MB`: Texture pool budget in MiB.
+- `STRATA_TEXTURE_MAX_DIM`: Maximum texture dimension cap.
+- `STRATA_TEXTURE_MAX_DIM_AUX`: Maximum auxiliary texture dimension cap.
+- `STRATA_TEXTURE_DIRTY_TRACKING`: Enable dirty-mip texture tracking.
+- `STRATA_TEXTURE_PREFETCH`: Enable texture prefetching.
+- `STRATA_TEXTURE_PRESSURE_CAP`: Cap texture residency under pressure.
+- `STRATA_TEXTURE_STORE`: Enable persistent texture store.
+- `STRATA_LEVELS_ON_DEMAND`: Stream mip levels on demand.
+- `STRATA_ASYNC_TEXTURE_UPLOAD`: Enable async texture upload queue.
+- `STRATA_MAX_ANISO`: Maximum anisotropic filtering level.
+- `STRATA_MIN_ANISO`: Minimum anisotropic filtering level.
+- `STRATA_MIP_LOD_BIAS`: Global mip LOD bias override.
+- `STRATA_NULL_SAMPLER_3D_LINEAR`: Use 3D linear null sampler fallback.
+- `STRATA_LUT_BAKE_WAIT`: Wait for LUT bake completion before sampling.
+- `STRATA_WATER_TILE_SLOTS`: Water tile slot table override.
+
+## Shaders, Compiler & Pipelines
+
+- `STRATA_CACHE_ONLY`: Use cached pipelines only (no runtime compile).
+- `STRATA_SHADER_CACHE_ONLY`: Use cached shaders only.
+- `STRATA_PERSIST_ALL_PSOS`: Persist all compiled PSOs to disk.
+- `STRATA_PIPELINE_EAGER`: Bounded eager pipeline compilation count.
+- `STRATA_PIPELINE_FORECAST`: Enable predictive scene-order pipeline forecasting.
+- `STRATA_FORECAST_SEGMENT`: Pipeline forecast segment size.
+- `STRATA_FORECAST_SIBLINGS`: Pipeline forecast sibling lookahead count.
+- `STRATA_FORECAST_WINDOW`: Pipeline forecast sliding window size.
+- `STRATA_PIPELINE_WAIT_CAP_MS`: Max milliseconds to wait for an in-flight PSO compile.
+- `STRATA_GROUP_PACK`: Compute workgroup packing factor.
+- `STRATA_WAVE64_FOLD`: Enable Wave64 fold optimization.
+- `STRATA_NAN_SCRUB`: Enable NaN scrubbing (preserving `±Inf`).
+- `STRATA_NVIDIA_EXACT_FLOAT`: Enable NVIDIA exact-float lowering workarounds.
+- `STRATA_HOST_FLOAT`: Use host float semantics where applicable.
+- `STRATA_LEGACY_MUL_PLAIN`: Lower legacy mul without subnormal flush.
+- `STRATA_MED3_CLAMP`: Enable `v_med3` denorm/signed-zero clamp.
+- `STRATA_MINMAX_NONZERO`: Enable min/max non-zero clamping.
+- `STRATA_LDS_BOUNDS`: Enable LDS bounds checking.
+- `STRATA_LOOP_GUARD_LIMIT`: Maximum loop iteration guard limit.
+- `STRATA_NONUNIFORM_SAMPLER`: Force `NonUniform` decoration on dynamic samplers.
+- `STRATA_SAMPLE_MASK_TWIN`: Enable sample-mask twin shader path.
+- `STRATA_KEEP_SPV`: Keep intermediate SPIR-V binaries on disk.
+- `STRATA_ISA_VERBOSE`: Verbose RDNA2 ISA disassembly logging.
+- `STRATA_REQUIRE_SPIRV_VAL`: Require `spirv-val` validation in tests.
+- `STRATA_DXC`: Path to `dxc` shader compiler.
+- `STRATA_SLANGC`: Path to `slangc` shader compiler.
+
+## GPU Runtime, Queues, Readback & Ambient Fixes
+
+- `STRATA_ASYNC_COMPUTE`: Enable async compute queue.
+- `STRATA_ASYNC_LAND`: Enable async copy-back landing recycling.
+- `STRATA_ASYNC_MIRROR_DIFF`: Enable async mirror diffing.
+- `STRATA_ASYNC_READS_AS_IS`: Leave async reads untransformed.
+- `STRATA_BURY_ASYNC`: Defer async compute work.
+- `STRATA_CARD_BATCH`: Enable single-dispatch card compare/rehash batching.
+- `STRATA_CARD_STEPS`: Enable GPU-side `CARD_STEPS` fill/copy execution.
+- `STRATA_GPU_DETILE`: Enable GPU compute texture detiling.
+- `STRATA_GPU_HASH`: Enable GPU compute dirty-page hashing.
+- `STRATA_GPU_MIRROR_DIFF`: Enable GPU compute mirror diffing.
+- `STRATA_GPU_ONLY_COPYBACK`: Enable GPU-only disjoint-range copy-back elision.
+- `STRATA_VERIFY_MIRROR_DIFF`: Verify GPU mirror diff against CPU reference.
+- `STRATA_INDIRECT_GUARD`: Enable GPU indirect draw/dispatch argument guard shader.
+- `STRATA_INDIRECT_MAX_GROUPS`: Maximum dispatch groups allowed by indirect guard.
+- `STRATA_SUBMIT_SPLIT`: Enable submission pipelining split.
+- `STRATA_SERIAL_LISTS`: Force serial command list execution.
+- `STRATA_RELAY_EACH`: Relay each command list individually.
+- `STRATA_JOIN_CAP`: Maximum joined copy-back piece runs.
+- `STRATA_FBT_TWO_PASS`: Enable two-pass FBT handling.
+- `STRATA_AMBIENT_ALPHA`: Enable ambient alpha floor/particle glitter fix.
+- `STRATA_AMBIENT_BLUE`: Enable RADV blue probe-resolve artifact filter.
+- `STRATA_AMBIENT_GREEN`: Enable RADV green probe-resolve artifact filter.
+- `STRATA_AMBIENT_CLAMP`: Clamp ambient probe radiance.
+- `STRATA_AMBIENT_CLEAN`: Enable near-surface ambient probe cleanup.
+- `STRATA_AMBIENT_FILTER`: Enable ambient probe filter pass.
+
+## Ray Tracing & BVH
+
+- `STRATA_RT_MODE`: Ray tracing mode (`off`, `sw`, `hw`).
+- `STRATA_RT_PRESET`: Runtime RT quality preset (`balanced`, `performance`, `quality`).
+- `STRATA_RT_DIFF`: Enable SW-BVH vs HW-RT differential validator.
+- `STRATA_RAY_QUERY`: Enable hardware `VK_KHR_ray_query` path.
+- `STRATA_RADV_BVH64`: Enable RADV 64-bit BVH workaround.
+- `STRATA_REHYDRATE_PREP`: Enable BVH page residency `rehydrate_prep` check.
+- `STRATA_BVH_ONE_ARENA`: Use unified BVH raw-UAV arena pool.
+- `STRATA_BVH_MAX_MB`: Maximum BVH arena memory in MiB.
+- `STRATA_BVH_INPUT_SKIP`: Skip unchanged BVH build inputs.
+- `STRATA_BVH_SIZE_COPY`: Copy BVH size metadata on device.
+- `STRATA_BVH_BMA`: Enable BVH BMA path.
+- `STRATA_BVH_BMA_PRIMARY`: BVH BMA primary rays flag.
+- `STRATA_BVH_BMA_PRIOR`: BVH BMA prior frame flag.
+- `STRATA_BVH_BMA_TILE`: BVH BMA tile size.
+
+## CPU, Affinity, Input, Audio & Storage
+
+- `STRATA_CCD`: Target AMD X3D CCD index for die-pinning.
+- `STRATA_OWN_CPUS`: Explicit CPU mask owned by Strata.
+- `STRATA_REPORT_CORES`: Core count reported to the guest title.
+- `STRATA_LANE_CORE`: Pin GPU submission lane to dedicated physical core.
+- `STRATA_RAW_AFFINITY`: Use raw OS affinity masks without remapping.
+- `STRATA_UNPIN_AFFINITY`: Disable thread affinity pinning.
+- `STRATA_IGNORE_RLIMIT_NICE`: Suppress Linux `RLIMIT_NICE` warning.
+- `STRATA_KEEP_TITLE_WATCHDOG`: Keep guest title watchdog thread active.
+- `STRATA_EXIT_THREAD_ONLY`: Exit only the calling thread on termination.
+- `STRATA_BINDINGS_INI`: Path to keyboard/mouse `bindings.ini`.
+- `STRATA_KBM_ACTION`: Enable action keyboard/mouse preset mapping.
+- `STRATA_MNK_PROMPTS`: Enable dynamic keyboard/mouse button prompts.
+- `STRATA_GFX_KEYCAPS`: Enable Scaleform GFX keycap prompt rewriting.
+- `STRATA_NO_HID_PADS`: Disable HID gamepad enumeration.
+- `STRATA_OPUS_BACKEND`: Select Opus audio decoder backend.
+- `STRATA_OPUS_DEBUG`: Enable Opus decoder debug logging.
+- `STRATA_OPUS_DIR`: Directory for external Opus libraries.
+- `STRATA_DSTORAGE_CACHE_MB`: DirectStorage read cache size in MiB.
+- `STRATA_DSTORAGE_FAILURE_DETAILS`: Log detailed DirectStorage failure info.
+- `STRATA_DIRECTSTORAGE_PAYLOAD_1234`: DirectStorage test payload selector.
+- `STRATA_DS_TRIPWIRE`: Enable DirectStorage tripwire diagnostics.
+
+## Diagnostics, Replay, Profiling & Testing
+
+- `STRATA_LOG`: Log level/filter specification.
+- `STRATA_AB`: Enable scene-aligned A/B comparison mode.
+- `STRATA_CAPTURE_FRAME`: Frame index to capture for replay/inspection.
+- `STRATA_DRAW_RECORD`: Enable draw-call recording.
+- `STRATA_MAX_RECORD_BYTES`: Maximum replay recording size in bytes.
+- `STRATA_MAX_STEP_MS`: Maximum step duration in milliseconds.
+- `STRATA_DUMP_ON`: File path trigger for on-demand frame dumps.
+- `STRATA_DROP_REPORT_SECONDS`: Interval for dropped-draw/dispatch summary reports.
+- `STRATA_HANG_WATCH_S`: Watchdog timeout in seconds for thread hang dumps.
+- `STRATA_THREAD_DUMP_AT`: Trigger thread stack dump at specified timestamp/frame.
+- `STRATA_STACKS`: Capture call stacks on diagnostics events.
+- `STRATA_NO_DRAWS`: Skip draw submission for CPU-ceiling profiling.
+- `STRATA_SKIP_DRAWS`: Alias to skip draw calls.
+- `STRATA_TRACE_CLZERO`: Trace `CLZERO` emulation faults.
+- `STRATA_TRACE_FAULTS`: Trace VEH/page-fault events.
+- `STRATA_TRACE_HANDLES`: Trace kernel handle allocation/release.
+- `STRATA_UNDOC_FLAG`: Unit-test fixture flag used by config/switch tests.
+- `STRATA_BENCH_SCRIPT`: Path to a deterministic 7-scene benchmark circuit JSON script.
+- `STRATA_INPUT_RECORD`: Output path for gameplay-anchored input recording.
+- `STRATA_INPUT_PLAY`: Input path for deterministic gameplay-anchored input playback.
+- `STRATA_SAMPLE`: Enable built-in in-process sampling stack profiler (`1` or interval in ms).
+- `STRATA_HOT_AB`: Path to a hot-reloaded `KEY=VALUE` A/B switch file polled at runtime.
+- `STRATA_HOME`: Relocatable Strata home directory for `cache/`, `driver-cache/`, `saves/`, `logs/`, and `presets/`.
+- `STRATA_UI_PLANE`: Override UI plane resolution (`WxH`, e.g. `2560x1440`).
+- `STRATA_UI_VIEWBOX`: Override UI viewbox rectangle (`x,y,w,h` in pixels).
+- `STRATA_REBAR_DIRECT`: Enable direct PCIe Resizable BAR single-copy window path.
+- `STRATA_VRAM_MARGIN_MB`: Hard VRAM reservation margin in MiB for 4 GB / low-VRAM GPUs.
+- `STRATA_SAFE_TEXTURE_SHOW`: Gate texture presentation on residency upload completion to prevent 1-frame black textures.
+- `STRATA_SUBMIT_FRAMES`: Maximum in-flight submission frames ahead (default `2`, `3` for low-VRAM throughput).
+- `STRATA_TABLED_BITS`: Reduce descriptor heap lock contention by taking texture queue lock only when queued.
+- `STRATA_ALIAS_TARGETS`: Enable (`1`) or disable (`0`, safe default) physical-page aliasing for transient RTs/depth/UAVs.
+- `STRATA_COMMIT_VALVE`: Enable Windows commit-charge headroom valve to throttle caches before pagefile OOM.
+- `STRATA_CARD_STEPS`: Safe-mode card-step submission pacing (`1` for low-VRAM/16 GB RAM).
+- `STRATA_WC_NO_BACK_MIN_KB`: Minimum write-combined unbacked allocation size in KiB.
+- `STRATA_FILE_PHYSICAL`: Enable physical-memory file backing in safe-mode low-RAM presets.
+- `STRATA_SKIP_TO_IIS`: Skip directly to the interactive initial scene (IIS).
+- `STRATA_KEEP_AWAKE`: Prevent system sleep/screensaver via `SetThreadExecutionState` while running.
+- `STRATA_FG_RECT`: Restrict frame generation to the active letterbox rectangle.
+- `STRATA_FG_BARS_CLEAR`: Clear letterbox bars during frame generation presentation.
+- `STRATA_FG_HUDLESS`: Enable HUD-less frame generation pass.
+- `STRATA_GPU_BCPACK`: Enable native GPU compute shader BCPack decoder (`1`).
+- `STRATA_GPU_DETILE`: Enable native GPU compute shader texture detiler (`1`).
+- `STRATA_HEAP_HOOKS`: Enable direct title descriptor-copy and heap-write site hooks (`1`).
+- `STRATA_ASYNC_QUEUE`: Two-queue async compute planner mode (`plan` or `1`).
+- `STRATA_INDIRECT_MERGE`: Merge adjacent `ExecuteIndirect` records on the same command list (`1`).
+- `STRATA_JOIN_BARRIERS`: Coalesce adjacent resource-state transition barriers (`1`).
+- `STRATA_CARD_BATCH`: Batch dirty-page compare/rehash spans into a single dispatch (`1`).
+- `STRATA_PARTIAL_WRITTEN`: Re-read partly mapped textures on the frame after a write (`1`).
+- `STRATA_TEXBACK_PARALLEL`: Enable parallel zero-alloc texback readbacks (`1`).
+- `STRATA_RELAY_COPY`: Async compute queue mode for relay card readbacks (`2`).
+- `STRATA_BATCH_FREE`: Batch dynamic descriptor table releases under a single heap lock (`1`).
+- `STRATA_BIG_DIRECT`: Route large allocations directly to OS virtual memory (`1`).
+- `STRATA_SOFT_PAGES`: Enable full GPU software page-table backing (`1`).
+- `STRATA_VRAM_LEDGER`: Enable per-owner VRAM and shared system memory ledger (`1`).
+- `STRATA_WINDOWS_BAR_MB`: Single-copy BAR window budget in MiB (e.g. `12288`).
+- `STRATA_CARD_PULL`: Use dedicated copy queue for card-resident title memory reads (`1`).
+- `STRATA_UPLOAD_RESIDENT`: Allocate upload staging buffers directly resident (`1`).
+- `STRATA_RANGE_LOCK`: Enable per-address-range `RwLock` for memory tracking (`1`).
+- `STRATA_HOST_FLOAT`: Emit NVIDIA exact float forms for `max`/`min`/`med3` and `mul_legacy` (`1`).
+- `STRATA_LEGACY_MUL_FORMS`: Optimize `v_mul_legacy_f32` for squares and finite constants (`1`).
+- `STRATA_EARLY_DEPTH`: Emit `ForceEarlyDepthStencil` for eligible pixel shaders (`1`).
+- `STRATA_PAIR_FIRST`: Enable Wave64-to-Wave32 paired-lane folding (`1`).
+- `STRATA_GUARD_LIVENESS`: Enable per-lane SSA liveness to elide dead `guard_select` (`1`).
+- `STRATA_LDS_BATCH`: Batch one-half LDS runs to reduce barrier count (`1`).
+- `STRATA_SKIP_PIPELINES`: Comma-separated list of blacklisted PSO hashes to skip before creation.
+- `STRATA_NATIVE_MOUSE`: Enable native 1:1 mouse camera aiming hook (`1`).
+- `STRATA_MOUSE_CLIP`: Clip mouse cursor to the active game window (`1`).
+- `STRATA_FLASH_DIAG`: Enable foliage/frame flash diagnostics (`1`).
+- `STRATA_SIGNAL_STATS`: Log per-frame queue-signal wait breakdown (`1`).
+- `STRATA_ADAPTIVE_FPS`: Target FPS for adaptive LOD/FPS governor.
+- `STRATA_AMBIENT`: Override ambient lighting clamp mode.
+- `STRATA_AMBIENT_AIR_PROBES`: Enable bounded air-probe ambient lighting without RT.
+- `STRATA_AMBIENT_ONCE`: Evaluate ambient clamp once per frame.
+- `STRATA_AMBIENT_RT`: Toggle RT ambient contribution.
+- `STRATA_AMBIENT_SHADE`: Override ambient shading scale.
+- `STRATA_AMBIENT_SPECULAR`: Override ambient specular clamp.
+- `STRATA_ARENA_MIRROR_MAX_MB`: Maximum arena mirror budget in MiB.
+- `STRATA_ASK_FIRST`: Query write-watch alongside initial submission steps.
+- `STRATA_A_PULSE_FILE`: Path for live A-pulse telemetry output.
+- `STRATA_BATCH_HEAP_READS`: Batch descriptor heap readbacks.
+- `STRATA_CAS`: Enable 9-tap Contrast Adaptive Sharpening (`1`).
+- `STRATA_COPY_PLAIN`: Use plain copy path for staging uploads.
+- `STRATA_DEFAULTS`: Enable (`1`) or disable (`0`) measured bare-launch hardware defaults.
+- `STRATA_DLSS`: Enable NVIDIA Streamline DLSS Super Resolution (`1`).
+- `STRATA_DLSS_JITTER`: Override DLSS camera jitter scale.
+- `STRATA_DLSS_MODE`: Select DLSS quality preset (`performance|balanced|quality|dlaa`).
+- `STRATA_DLSS_MV`: Override DLSS motion-vector scale/polarity.
+- `STRATA_DLSS_PRESET`: Select DLSS neural preset (`A`..`F`).
+- `STRATA_DLSS_REACTIVE`: Enable DLSS reactive mask binding.
+- `STRATA_DSTORAGE_RAM_ACCOUNTING`: Track DirectStorage staging buffers in RAM budget.
+- `STRATA_EVICT_AS_ROOM`: Enable unified room-weighted texture eviction.
+- `STRATA_EXACT_TRIM`: Trim unused memory pools to exact watermark.
+- `STRATA_FG`: Enable frame generation (`1`).
+- `STRATA_FP16_ROUND_MODES`: Enforce exact FP16 rounding modes in shader lowering.
+- `STRATA_FRAMEGEN`: Select frame generation backend (`off|dlss|fsr3|fsr4|xess3`).
+- `STRATA_FRAMEGEN_HUDLESS`: Enable HUD-less frame generation capture.
+- `STRATA_GLASS_SSR`: Enable screen-space reflections on glass surfaces.
+- `STRATA_GUEST_IN_PLACE`: Keep eligible guest buffers in-place without shadow copies.
+- `STRATA_HEAP_SYNC_AT_SUBMIT`: Defer descriptor heap record sync until submit time.
+- `STRATA_INDEX_HEAP_SPANS`: Maintain indexed heap buffer spans as descriptor slots change.
+- `STRATA_INLINE_CBV0`: Inline root CBV 0 directly into push/inline buffer.
+- `STRATA_INPLACE`: Enable in-place memory placement optimization.
+- `STRATA_INPLACE_MB`: In-place memory pool budget in MiB.
+- `STRATA_LAUNCHER_SETTINGS`: Path to launcher settings JSON passed to runtime.
+- `STRATA_LISTED_REFS`: Track listed resource references for residency.
+- `STRATA_LOST_WORK`: Log lost/dropped GPU work telemetry.
+- `STRATA_MAP_THREADS`: Number of worker threads for memory mapping.
+- `STRATA_NATIVE_COMPUTE`: Enable per-draw native compute pipeline variants.
+- `STRATA_NATIVE_GRAPHICS`: Enable per-draw native graphics pipeline variants.
+- `STRATA_OFF_LINE`: Move card-step slot work off the main thread.
+- `STRATA_OPT_PATCHES`: Enable optional runtime optimization patches.
+- `STRATA_OPT_RT_GATE`: Gate optional ray-tracing passes.
+- `STRATA_PAGES_SEEN`: Demote cold pages seen during read-through waves.
+- `STRATA_PERF`: Enable performance telemetry logging.
+- `STRATA_PERF_MODE`: Select performance mode preset.
+- `STRATA_PLACED_COPIED`: Track copied placed resources.
+- `STRATA_PLACED_NORMAL`: Use normal placement policy for placed resources.
+- `STRATA_POOL_IDLE_BLOCKS`: Maximum idle blocks retained in memory pools.
+- `STRATA_POOL_TIGHTEST`: Enable tightest-hole-first pool allocation.
+- `STRATA_PORT_DESCRIPTORS`: Enable direct renderer port descriptor hooks.
+- `STRATA_PROBE_NEUTRAL`: Use neutral probe fallback when RT is disabled.
+- `STRATA_RAM_LADDER`: Enable RAM ladder residency sweep.
+- `STRATA_REFLECT_MOST`: Cap reflections to half room ambient.
+- `STRATA_SCRATCH_SPARE_MB`: Spare scratch buffer pool size in MiB.
+- `STRATA_SEND_OWN_SLAB_MB`: Dedicated send-own slab size in MiB.
+- `STRATA_SIGNAL_EARLY`: Signal submission fences early to reduce CPU stalls.
+- `STRATA_SNAPSHOT_POOL_MB`: Snapshot pool budget in MiB.
+- `STRATA_SPIN`: Automated right-stick camera-spin benchmark mode (deterministic panning turn rate/duration for reproducible frame-time benchmarks).
+- `STRATA_STAGING_PACK`: Pack small staging uploads together.
+- `STRATA_STAGING_SPARES`: Number of spare staging buffers kept warm.
+- `STRATA_STREAMLINE_DIR`: Directory containing NVIDIA Streamline SDK DLLs.
+- `STRATA_STREAMLINE_PRESENT`: Route present through Streamline swapchain hook.
+- `STRATA_STREAM_LOG`: Enable single-line-per-frame texture stream telemetry.
+- `STRATA_TELL_FIRST`: Notify queue worker before finalizing command list.
+- `STRATA_TILE_IDLE_RELEASE`: Release idle sparse tiles after grace period.
+- `STRATA_TILE_KINDS`: Filter sparse tile kinds tracked by residency.
+- `STRATA_TITLE_AFFINITY`: CPU core affinity policy (`default|pcores|spread`).
+- `STRATA_TITLE_PRIORITIES`: Honor title-requested thread priorities.
+- `STRATA_WARM`: Enable startup pipeline pre-warming.
+- `STRATA_WAVE32_PARTICLE_WIDEN`: Widen GPU particle emitters on Wave32 targets.
+- `STRATA_WC_SUBRANGE_NO_BACK`: Avoid backing write-combined subranges in system RAM.
+- `STRATA_WINDOW_TAILS`: Trim trailing unused pages on shadow windows.
+- `STRATA_WRITTEN_RANGE`: Track dirty written byte ranges per resource.
+- `STRATA_ALLOW_TEARING`: Allow DXGI/Vulkan tearing (VRR/immediate present).
+- `STRATA_CAR_AIM`: Override KBM vehicle aim binding.
+- `STRATA_CAR_FIRE`: Override KBM vehicle fire binding.
+- `STRATA_DSTORAGE_HALF`: Use half-rate DirectStorage queue batching.
+- `STRATA_DSTORAGE_RETRIES`: Maximum DirectStorage I/O retry count.
+- `STRATA_DSTORAGE_STAGING_MB`: DirectStorage staging buffer size in MiB.
+- `STRATA_FFX_SCALE`: Override FidelityFX internal render scale factor.
+- `STRATA_FRAMEGEN_VERSION`: Select FidelityFX Frame Generation API version (`3` or `4`).
+- `STRATA_FSR_PC`: Enable PC FSR 4.1.2 at title sizes (`1`).
+- `STRATA_PROMPTS`: Override in-game button prompt icon set (`keyboard|playstation|xbox`).
+- `STRATA_SAMPLED_MARKS`: Track sampled texture mark diagnostics across frames (`1`).
+- `STRATA_OVERLAY`: Enable in-game overlay HUD and live atomic switch panel (`1`).
+- `STRATA_WATCHDRAW`: Filter draw calls for deep frame inspection (e.g. `pso:0x1234`).
+- `STRATA_LIGHTPROBE`: Enable irradiance/SH light-probe NaN/Inf diagnostics (`1`).
+- `STRATA_TEXLATE`: Track texture mip-streaming latency across frames (`1`).
+- `STRATA_HDR`: Enable HDR10 PQ / Flip-Model presentation (`1`).
+- `STRATA_LOW_LATENCY`: Enable Reflex / Anti-Lag 2 / XeLL low-latency mode (`1`).
+- `STRATA_LOW_LATENCY_BOOST`: Enable low-latency GPU clock boost mode (`1`).
+- `STRATA_LIBRARY_SAVE_S`: Periodic shader library save interval in seconds.
+- `STRATA_LIBRARY_STORE_LATER`: Defer shader library disk flush until periodic save (`1`).
+- `STRATA_BIND_BACKSTOP_MS`: Per-draw graphics PSO bind backstop timeout in milliseconds (default `3000`).
+- `STRATA_FRAME_STALL_BUDGET_MS`: Cumulative per-frame PSO bind stall budget in milliseconds (default `1000`).
+- `STRATA_PSO_MANIFEST`: Path or toggle for translator-independent raw console-shader PSO manifest recording/replay.
+- `STRATA_SUBMIT_PREP`: Enable submission-time command-list preparation off-lock (`1`/`0`).
+- `STRATA_LAND_ASIDE`: Reset landed/completed command lists on a dedicated helper thread (`1`/`0`).
+- `STRATA_MAX_JOINED_SUBMISSIONS`: Maximum number of joined submissions per GPU submit batch (default `4` on low-VRAM).
+- `STRATA_FETCH_CHECK`: Enable async relay copy-back torn-piece validation (`1`/`0`).
+- `STRATA_FILL_TITLE`: Avoid full copy-back wait on small title constant-ring fills (`1`/`0`).
+- `STRATA_IDLE_THIN_BYTES`: Byte budget cap for retained idle thin command-list recording buffers.
+- `STRATA_WAIT_RESIDENT`: Residency wait mode (`textures` skips buffer residency waits while keeping texture waits).
+- `STRATA_TRANSLUCENT_BACKLIGHT`: Opt-out (`1`) of clearing translucent back-light after final gather when RT is off.
+- `STRATA_RAW_VIEW_CLAMP`: Clamp dynamic raw buffer view sizes to their host buffer (RDNA4/RX 9000 fix, `1`/`0`).
+- `STRATA_THREAD_TICKET`: Enable group-counter thread ticket numbering for split waves (`1`/`0`).
+- `STRATA_FAST_RCP`: Collapse IEEE `v_div_scale..v_div_fixup` sequences into strict `fdiv` (`1`/`0`).
+- `STRATA_NARROW_BARRIER`: Narrow workgroup/memory barriers in translated shaders where safe (`1`/`0`).
+- `STRATA_CS_LOOP_CAP`: Maximum iteration cap for compute shader jump loops (default `4096`).
+- `STRATA_DIRECT_DXIL`: Enable direct standalone DXIL emitter with DXC fallback and split cache (`1`/`0`).
+- `STRATA_TEXTURE_NO_WAIT`: Allow draw calls to proceed without blocking on pending texture uploads (`1`/`0`).
+- `STRATA_TEXTURE_STAGE_MS`: Per-pass texture staging time budget in milliseconds.
+- `STRATA_TEXTURE_STAGE_MB`: Per-pass texture staging size budget in MiB.
+- `STRATA_TEXTURE_QUEUE_MB`: Per-frame texture upload queue size budget in MiB.
+- `STRATA_TEXTURE_QUEUE_MS`: Per-frame texture upload queue time budget in milliseconds.
+- `STRATA_TEXTURE_CATCHUP`: Enable texture upload catchup mode when queue falls behind (`1`/`0`).
+- `STRATA_PARTIAL_DETILE`: Detile only changed sub-regions of hash-checked textures (`1`/`0`).
+- `STRATA_SAMPLED_EVICT`: Allow evicting previously sampled textures under VRAM pressure (`1`/`0`).
+- `STRATA_STREAM_BOUND`: Bound vertex-stream shadow copies using the live texture index (`1`/`0`).
+- `STRATA_WIDE_THREADS`: Override worker concurrency for chunked `wide_each` parallel loops.
+- `STRATA_DEFER_FREE_FRAMES`: Number of frames to defer freeing retired GPU resources (default `2`).
+- `STRATA_POOL_TILE_KINDS`: Enable pool-mirror tile-kind census (textures vs. buffers/views vs. both, `1`/`0`).
+- `STRATA_TILE_KINDS_FILE`: Output file path for dumping the arena tile-kind layout census.
+- `STRATA_FRAMEGEN_DEBUG`: Enable AMD FidelityFX Frame Generation debug view overlay (`1`/`0`).
+- `STRATA_INPLACE_HOT`: Enable hot in-place zero-copy pool extension above 4 GiB (`1`/`0`).
+- `STRATA_INPLACE_HOT_MB`: MiB budget for hot in-place pool extension above 4 GiB (default `384`–`512`).
+- `STRATA_WATCH_DEVICE`: Install x64 hardware debug-register write watchpoints on the title's D3D12 device (`1`/`0`).
+- `STRATA_WATCH_DMA`: Install x64 hardware debug-register write watchpoints on the title's DMA list (`1`/`0`).
+- `STRATA_LIBRARY_TRIM`: Trim unused shader library entries on flush (`1`).
+- `STRATA_XAUDIO2_HOST`: Enable host XAudio2 passthrough audio backend (`1`).
+- `STRATA_MFG_UNLOCKER`: Enable RTX 20/30 DLSS Multi-Frame Generation unlocker (`1`) paired with `strata-cli get-mfg`.
+- `STRATA_RAM_WATCHDOG`: Enable runtime system-RAM exhaustion watchdog (`1`), exiting cleanly before OS OOM freeze.
+- `STRATA_RAM_MAX_GB`: Maximum used host RAM in GiB before `STRATA_RAM_WATCHDOG` triggers (default `27.0`).
+- `STRATA_RAM_MIN_FREE_GB`: Minimum free host RAM in GiB before `STRATA_RAM_WATCHDOG` triggers (default `1.5`).
+- `STRATA_GENERIC_PADS`: Enable (`1`, default) or disable (`0`) generic HID/DirectInput controller support.
+- `STRATA_PAD_BUTTONS`: Custom button remapping for generic HID/DirectInput pads (e.g. `a=0,b=1,x=2,y=3`), probed with `strata-cli pads`.
+- `STRATA_OVERLAY_LANG`: In-game overlay HUD language (`en`, `es`, `fr`, `de`, `ja`, `zh`, `ar`, `tr`, `ru`, `pt`).
+- `STRATA_WARMUP_RESTART`: Enable version-keyed `warmed` marker + automatic first-run shader warming per build (`1`).
+- `STRATA_FIRST_START_RESTART`: Opt-in first-run auto-restart delay in seconds (default `30`) after world entry to clear the new-build 14 fps lock.
+- `STRATA_SHADER_OPT`: Experimental shader optimization bitmask (e.g. `63` or `191` for cross-branch raw SRV load reuse), keyed into shader cache.
+- `STRATA_LOOPS_WAVE`: Enable wave-loop shader lowering switch, keyed into shader cache (`1`).
+- `STRATA_LDS_FIRST_INIT`: Enable LDS first-initialization shader lowering switch, keyed into shader cache (`1`).
+- `STRATA_BVH_MISS`: Enable BVH miss-stub shader emission toggle paired with RT-off shader hash skip list (`1`).
+- `STRATA_FSR_HOST`: Substitute host FSR 4 into the title's own upscaler at arbitrary profile sizes (`1`).
+- `STRATA_PRESENT_TIMING`: Enable Present duration, render-present count, and display timestamp telemetry (`1`).
+- `STRATA_OWN_UPSCALER`: Force title's own upscaler at 0.5x scale on 4-6 GB non-DLSS GPUs (`1`).
+- `STRATA_PAGE_SAMPLE`: Enable BVH traversal shader-page residency sampling (`1`).
+- `STRATA_LOOP_PROBE`: Shader hash for BVH traversal loop probe diagnostics.
+- `STRATA_ASK_RESERVATION`: Opt-in OS local VRAM reservation request (`1`).
+- `STRATA_ROOM_REAL`: Enforce 256 MiB real-budget VRAM headroom guard (`1`).
+- `STRATA_TEXTURE_KEEP_PERCENT`: VRAM texture keep-percent budget (40-95%).
+- `STRATA_TEXTURE_MAX`: Maximum texture dimension cap (e.g. `512` or `1024`).
+- `STRATA_CARD_WINDOW_IDLE_MS`: Idle eviction timeout in ms for card shadow windows (default `1000`).
+- `STRATA_TEXTURES_IN_PC`: Enable system-RAM texture fallback when VRAM is full (`1`).
+- `STRATA_TEXTURES_BACK`: Migrate system-RAM fallback textures back to VRAM when headroom returns (`1`).
+- `STRATA_PAGE_ADAPTIVE`: Adaptive discretionary page migration budget feedback loop (`1`).
+- `STRATA_FAULT_ASK`: Atomic opening-bit fast path to avoid `VirtualQuery` in write-fault handler (`1`).
+- `STRATA_FAULT_UNLOCKED`: Unlocked write-fault handler fast path (`1`).
+- `STRATA_STORE_BESIDE`: Guarded memory store fast path (`1`).
+- `STRATA_GUARD_HOT`: Hot-guard threshold to reduce guard waits and page-protection churn.
+- `STRATA_ASYNC_COMPUTE_RELAY`: Enable async compute relay queue with timeline-semaphore handoff (`1`).
+- `STRATA_ASYNC_LAND_RECYCLE`: Enable async staging/memory-land recycling (`1`).
+- `STRATA_BURY_ASIDE`: Enable dedicated background thread for releasing retired GPU objects (`1`).
+- `STRATA_LIST_CREATE_POOL`: Reuse idle host command lists during thin-replay materialization (`1`).
+- `STRATA_THIN_BAKE`: Translate character/clothing bake draws synchronously (`1`).
+- `STRATA_KEEP_SHOWN`: Retain previous texture view until async upload completes (`1`).
+- `STRATA_KEEP_FULL`: Retain full previous texture view set during descriptor rewrite (`1`).
+- `STRATA_BEFORE_FINE`: Fine-grained parallel descriptor heap sync before submission (`1`).
+- `STRATA_PAGES_FINE`: Fine-grained parallel page sync for descriptor heaps (`1`).
+- `STRATA_PORT_CONSTANTS`: Enable renderer port patch 1 (constants) (`1`).
+- `STRATA_PORT_CBV`: Enable renderer port patch 3 (CBV) (`1`).
+- `STRATA_PORT_GUARD`: Enable renderer port patch 4 (guard) (`1`).
+- `STRATA_PORT_JOURNAL`: Enable renderer port patch 5 (journal) (`1`).
+- `STRATA_FIRST_HOLD`: Hold last complete cutscene frame (up to 120s) during first-run pipeline compile (`1`).
+- `STRATA_PIPELINE_WAIT_MS`: Non-screen PSO bind wait budget in milliseconds (default `80`).
+- `STRATA_SCREEN_WAIT_MS`: Screen-pass PSO bind wait budget in milliseconds (default `10000`).
+- `STRATA_LEAVE_OUT`: Comma-separated list of expensive/broken pass names or hashes to omit.
+- `STRATA_RECORD_LIMIT_S`: Frame recorder capture timeout in seconds (default `20`).
+- `STRATA_KEEP_GPU_WRITTEN`: Preserve individual GPU-written mips through deferred uploads (`1`).
+- `STRATA_HELPER_PRIORITY`: Lower emulator helper-thread priority on 6-8 core CPUs to reduce audio stutter.
+- `STRATA_MAP_HELD`: Acquire page-mapping locks once per batch call for faster streaming (`1`).
+- `STRATA_VEHICLE_AUTO_CENTER`: Toggle live vehicle camera auto-center bypass (`0`/`1`, also toggled via F8).
+- `STRATA_LOAD_HOLD`: Hold title startup/load progression until initial shader/asset warm gate clears (`1`).
+- `STRATA_RT_OFF_SKIP_HASHES`: Comma-separated list of ray-tracing shader hashes to skip when RT is disabled.
+- `STRATA_FRAME_TRACE`: Enable opt-in per-frame diagnostic trace logging (`1`).
+- `STRATA_CENSUS`: Enable opt-in runtime XMem allocation census reporting (`1`).
+- `STRATA_SAFE_START`: Force safe-start launch defaults (equivalent to holding Shift at launch) (`1`).
+- `STRATA_REPLAY_STEPWISE`: Submit replay contents `N` parts at a time to pinpoint failing GPU command groups (`>= 1`).
+- `STRATA_LOADING_SCREEN`: Enable interactive data-streaming loading screen overlay with DirectStorage MB/s, pipeline hydration progress, auto-muted audio, and `F3` peek (`1`).
+- `STRATA_ASYNC_AB`: Periodically (`>= 5` seconds) toggle async compute on/off within a single session and log per-phase FPS/lows/draws.
+- `STRATA_SLOW_FRAMES`: Log every frame exceeding 150 ms with itemized wait causes alongside a 10 s rolling average baseline (`1`).
+- `STRATA_JOIN_BARRIERS_MORE`: Aggressive consecutive resource barrier coalescing (`1`).
+- `STRATA_JOIN_CLAMP_BARRIERS`: Coalesce indirect-clamp barriers with adjacent transitions (`1`).
+- `STRATA_TARGET_BARRIERS`: Batch render-target transition barriers (`1`).
+- `STRATA_COMPILER_GUARD`: Enable VEH compiler-crash survival guard on pipeline worker threads (`1`).
+- `STRATA_WARM_BAD`: Path or toggle for recording driver-crashing pipelines into `warm-bad.txt`.
+- `STRATA_PIPELINE_MESH_WAIT_MS`: Dedicated mesh-shader PSO bind wait budget in milliseconds (default `16`).
+- `STRATA_PIPELINE_GATE_S`: Global upper bound in seconds across all pipeline compilation wait gates.
+- `STRATA_GPU_DETILE_BATCH_MB`: Maximum scratch-buffer batch size in MiB for GPU detiling.
+- `STRATA_GPU_ONLY_MIN_MB`: Minimum buffer size in MiB for GPU-only copyback promotion.
+- `STRATA_ULTRAWIDE_DLL`: Path to runtime ultrawide mod DLL loaded after title mapping.
+- `STRATA_FRESH_OPEN`: Disable host command-list `leave_open` reuse and force fresh open per boundary (`1`).
+- `STRATA_FILL_FORWARD`: Forward small constant/buffer fill bytes directly without in-flight GPU waits (`1`).
+- `STRATA_TEXTURE_SWEEP`: Periodic stale texture descriptor sweep mode (`0` / `count` / active).
+- `STRATA_MESH_ONE_DIM`: Normalize 1D indirect mesh dispatches `(n, 0, 0)` to `(n, 1, 1)` (`1`).
+- `STRATA_HDR_CLAMP`: Clamp pixel-shader float color outputs to FP16 finite range `[-65024, 65024]` (`1`).
+- `STRATA_LDS_INIT_HOIST`: Hoist LDS first-initialization writes out of loops (`1`).
+- `STRATA_LDS_LOOP_ATOMICS`: Separate loop-local LDS atomics to avoid unnecessary barrier meets (`1`).
+- `STRATA_QUAD_DIVERGENT`: Lower pixel quad reads inside divergent control flow in-place (`1`).
+- `STRATA_GUARD_RETRY`: Retry failed shader translations with loose guards (`1`).
+- `STRATA_PS_HALVES`: Execute 32-lane pixel shaders per half-wave on 64-lane hardware (`1`).
+- `STRATA_MESH_LINK`: Cross-stage mesh-shader to pixel-shader interface link optimization (`1`).
+- `STRATA_WINDOW_KB`: Shadow window slice size in KiB.
+- `STRATA_WINDOW_IDLE_MS`: Idle timeout in milliseconds before trimming shadow windows.
+- `STRATA_LIBRARY_IDLE_MS`: Idle timeout in milliseconds before trimming pipeline library buffers.
+- `STRATA_CLZERO_BULK`: Enable counted-loop `CLZERO` bulk-clearing acceleration (`1`).
+- `STRATA_CLZERO_ASK`: Prompt/log `CLZERO` bulk-clearing prover diagnostics (`1`).
+- `STRATA_CPU_INSN_STATS`: Emit emulated CPU instruction (`CLZERO`/`RDPRU`) statistics (`1`).
+- `STRATA_PAGE_LIST`: Control DirectStorage page-destination list read timing mode.
+- `STRATA_DSP_CONVOLVE`: Enable or disable runtime audio DSP partitioned convolution (`0`/`1`).
+- `STRATA_DSP_GAIN`: Runtime audio DSP output gain multiplier (default `2.0`).
+- `STRATA_XMA_REFILL`: Enable XMA ring-buffer whole-block refill mode (`1`).
+- `STRATA_CARD_COMPARE_HOT`: Enable hot-piece card compare tracking & deferred readback (`1`).
+- `STRATA_CARD_COMPARE_HOT_SPAN`: Submission span (default `90`) for hot-piece card compare deferral.
+- `STRATA_IME_ENGLISH`: Lock process keyboard layout / IME to English on startup (`1`).
+- `STRATA_RT_SKIP_DEAD`: Skip dead ray-tracing passes when RT is disabled or bypassed (`1`).
+- `STRATA_RT_SKIP_GATHER_COPY`: Skip RT gather-copy dispatches when RT is disabled or bypassed (`1`).
+- `STRATA_CRASH_PIPE`: Launcher IPC pipe or file path for structured JSON crash/panic reports.
+- `STRATA_FPS_ONLY`: Enable compact single-line FPS-only HUD overlay mode (`1`).
+- `STRATA_MENU_LANG`: Override F1 modmenu language (`en`, `tr`, `pt-BR`, `fr`, `ar`).
+- `STRATA_SPIN`: Enable synthetic camera-spin benchmark (`1` or yaw rate in `[-1.0, 1.0]`).
+- `STRATA_SPIN_CYCLE`: Alternating spin/still camera-spin cycle period in seconds.
+- `STRATA_BC7_DICTIONARY`: Enable BC7 shared-dictionary texture compression cache (`1`).
+- `STRATA_BVH_QUARANTINE`: Enable bad-BVH quarantine table to isolate malformed TLAS/BLAS (`1`).
+- `STRATA_CAPTURE_RAY_INTERSECTIONS`: Capture per-frame ray-intersection telemetry (`1`).
+- `STRATA_CARD_ROOM_FOR_TARGETS_MB`: Target VRAM headroom in MiB reserved for render targets.
+- `STRATA_CARD_ROOM_FOR_TARGETS_SETTLE_MS`: Settle window in ms before reclaiming render-target VRAM headroom.
+- `STRATA_DEPTH_TWINS`: Enable depth UAV twin aliasing (`1`).
+- `STRATA_DYNAMIC_CHUNK`: Enable 256-slot per-thread dynamic descriptor chunk pooling (`1`).
+- `STRATA_EXACT64`: Enforce exact 64-bit float/integer shader lowering (`1`).
+- `STRATA_FACES_FIX`: Enable face-mesh relocation fix (`1`).
+- `STRATA_FRAMEGEN_FRAMES`: Override frame-generation multiplier (`1`..`4`).
+- `STRATA_GATHER_LEVEL_CONST`: Constant-fold texture gather LOD level (`1`).
+- `STRATA_LEAN_SUBMIT`: Enable lean submit preparation offloader (`1`).
+- `STRATA_LIVE_RESERVED`: Enable live reserved sparse texture pool (`1`).
+- `STRATA_MEMORY_CENSUS`: Enable detailed memory census reporting (`1`).
+- `STRATA_MESH_ALLOC_COUNTS`: Log mesh-shader allocation counts (`1`).
+- `STRATA_MESH_EXPANSION`: Enable mesh-shader expansion path (`1`).
+- `STRATA_MESH_EXPANSION_MB`: Mesh-shader expansion buffer budget in MiB.
+- `STRATA_MESH_OUTPUT_STRICT`: Enforce strict mesh-shader output validation (`1`).
+- `STRATA_MOUSE_INVERT_Y`: Invert vertical mouse camera axis (`1`).
+- `STRATA_MOUSE_SENS`: Mouse camera sensitivity multiplier (float).
+- `STRATA_NULL_GUARD_PROOF`: Enable null-guard proof elimination in shader SSA (`1`).
+- `STRATA_PACK16`: Enable FP16 2x16 packing optimization in shader lowering (`1`).
+- `STRATA_PARALLEL_READBACK`: Enable parallel GPU readback workers (`1`).
+- `STRATA_POOL_COHERENT`: Enable coherent memory pool backing (`1`).
+- `STRATA_POOL_COHERENT_DIFF`: Enable coherent pool dirty-diff tracking (`1`).
+- `STRATA_POOL_COHERENT_NARROW`: Narrow coherent pool sync ranges (`1`).
+- `STRATA_POOL_SMALL`: Enable small-allocation pool path (`1`).
+- `STRATA_PRESSURE_FREE_MB`: Free-memory pressure threshold in MiB.
+- `STRATA_PRESSURE_PHYSICAL`: Enable physical-memory pressure monitoring (`1`).
+- `STRATA_PRESS_HOLD`: Default key-press hold duration in seconds for input playback.
+- `STRATA_QUAD_GUARD`: Enable quad-lane helper guard in shader lowering (`1`).
+- `STRATA_RDNA_FLOAT`: Enable RDNA-specific float lowering optimizations (`1`).
+- `STRATA_RDNA_OPT`: Enable RDNA shader optimization passes (`1`).
+- `STRATA_RDNA_WAVE32`: Prefer Wave32 shader lowering on RDNA GPUs (`1`).
+- `STRATA_REBAR_STAGING`: Enable Resizable BAR staging buffer path (`1`).
+- `STRATA_REBAR_UPLOAD`: Enable direct Resizable BAR upload path (`1`).
+- `STRATA_REBAR_WINDOW_MB`: Resizable BAR upload window size in MiB.
+- `STRATA_RT_HAIR_VB`: Enable ray-tracing hair vertex-buffer handling (`1`).
+- `STRATA_RT_MISS`: Enable ray-tracing reflection miss program (`1`).
+- `STRATA_RT_RESOLVE`: Enable ray-tracing resolve pass (`1`).
+- `STRATA_RT_SKIN`: Enable ray-tracing skinned geometry pass (`1`).
+- `STRATA_RT_TRACE`: Enable ray-tracing trace pass (`1`).
+- `STRATA_SECTION_MB`: Virtual memory section chunk size in MiB.
+- `STRATA_SHADER_SOURCE_HASH`: Include shader source hash in pipeline cache keys (`1`).
+- `STRATA_SKIP_RT_SHADOW`: Skip ray-traced shadow pass (`1`).
+- `STRATA_SMALL_CULL`: Enable small-primitive culling optimization (`1`).
+- `STRATA_SMART_BARRIERS`: Enable smart barrier tracker to elide redundant transitions (`1`).
+- `STRATA_TIME_SCALE`: Gameplay input/clock time-scale multiplier (float).
+- `STRATA_UNDER_FUSED`: Enable fused under-allocation path (`1`).
+- `STRATA_UNDER_THREADS`: Worker thread count for under-allocation tasks.
+- `STRATA_UNDER_WIDE`: Enable wide under-allocation batching (`1`).
+- `STRATA_UNDER_WORDS`: Word width for under-allocation transfers.
+- `STRATA_UPLOAD_SKIP_CLEAN`: Skip uploading clean/unmodified memory pages (`1`).
+- `STRATA_VEHICLE_LOD_BIAS`: Override vehicle LOD bias (float).
+- `STRATA_WINDOWS_BAR_LINE`: Windows BAR cache-line alignment override.
+- `STRATA_AUDIO_CAPTURE_WAV`: Optional local WAV output path for opt-in audio capture.
+- `STRATA_SLANGC_FLAGS`: Extra compiler flags passed to `slangc` during runtime shader builds.
+- `STRATA_SLANGC_VERSION`: Expected or recorded `slangc` version string for shader build provenance.
+- `STRATA_XMA_DUMP`: Dump raw XMA audio packets to disk for diagnostics (`1`).
+- `STRATA_XMA_REFERENCE`: Compare XMA decoder output against reference PCM (`1`).
+- `STRATA_XMA_STREAMS`: Filter active XMA audio stream indices (comma-separated).

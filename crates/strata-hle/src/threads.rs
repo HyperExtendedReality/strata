@@ -1,0 +1,272 @@
+//! Guest thread and stack management for console titles.
+//!
+//! Tracks guest-created threads, stack reserve/commit sizes, guard pages,
+//! 8-core Zen 2 affinity masks, and thread names so the loader can cleanly
+//! manage thread lifecycles and crash diagnostics.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub const DEFAULT_STACK_RESERVE: usize = 2 * 1024 * 1024; // 2 MiB
+pub const DEFAULT_STACK_COMMIT: usize = 64 * 1024; // 64 KiB
+pub const CONSOLE_CORE_MASK: u64 = 0xFF; // 8 Zen 2 logical cores
+
+/// Win32 thread priority constants used by [`map_title_priority`].
+pub const THREAD_PRIORITY_IDLE: i32 = -15;
+pub const THREAD_PRIORITY_LOWEST: i32 = -2;
+pub const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+pub const THREAD_PRIORITY_NORMAL: i32 = 0;
+pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+pub const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+
+/// Title thread-priority remapping mode (`STRATA_TITLE_PRIORITIES` /
+/// `STRATA_TITLE_PRIORITIES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlePriorityMode {
+    /// `0`: Pass guest priorities through untouched.
+    Raw = 0,
+    /// `1` (default): Lift `IDLE`..=`LOWEST` to `BELOW_NORMAL`.
+    LiftIdle = 1,
+    /// `2`: Balanced 8-core PC scheduling — lift `IDLE`..=`LOWEST` streaming
+    /// pager threads (`rage::pgStreamer`) to `NORMAL` (0) and cap `HIGHEST` (+2)
+    /// to `ABOVE_NORMAL` (+1) while keeping `TIME_CRITICAL` (+15) intact.
+    Balanced8Core = 2,
+}
+
+impl TitlePriorityMode {
+    /// Parse from an environment variable value (`"0"`, `"1"`, `"2"`).
+    pub fn from_env_str(val: Option<&str>) -> Self {
+        match val.map(str::trim) {
+            Some("0") => Self::Raw,
+            Some("2") => Self::Balanced8Core,
+            _ => Self::LiftIdle,
+        }
+    }
+
+    /// Resolve from `STRATA_TITLE_PRIORITIES` (or legacy `STRATA_TITLE_PRIORITIES`).
+    pub fn from_env() -> Self {
+        let val = std::env::var("STRATA_TITLE_PRIORITIES")
+            .ok();
+        Self::from_env_str(val.as_deref())
+    }
+}
+
+/// Configures the current emulator helper thread using [`crate::cores`]:
+/// pins to `STRATA_LANE_CORE` (if selected) and applies `STRATA_HELPER_PRIORITY`.
+pub fn configure_helper_thread() -> (Option<u8>, bool) {
+    let pinned = crate::cores::pin_current_thread_to_lane_core();
+    let prio_applied = crate::cores::apply_helper_priority_for_current_thread();
+    (pinned, prio_applied)
+}
+
+/// Maps a guest `SetThreadPriority` value according to `mode`.
+pub fn map_title_priority(asked: i32, mode: TitlePriorityMode) -> i32 {
+    match mode {
+        TitlePriorityMode::Raw => asked,
+        TitlePriorityMode::LiftIdle => match asked {
+            THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_LOWEST => THREAD_PRIORITY_BELOW_NORMAL,
+            other => other,
+        },
+        TitlePriorityMode::Balanced8Core => match asked {
+            THREAD_PRIORITY_IDLE..=THREAD_PRIORITY_LOWEST => THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_ABOVE_NORMAL,
+            other => other,
+        },
+    }
+}
+
+/// Win32 `SetThreadPriority` hook applying [`map_title_priority`].
+#[cfg(windows)]
+pub unsafe extern "system" fn hook_set_thread_priority(
+    thread: *mut std::ffi::c_void,
+    priority: i32,
+) -> i32 {
+    unsafe extern "system" {
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    static MODE: std::sync::OnceLock<TitlePriorityMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(TitlePriorityMode::from_env);
+    let mapped = map_title_priority(priority, mode);
+    unsafe { SetThreadPriority(thread, mapped) }
+}
+
+#[derive(Debug, Clone)]
+pub struct GuestThreadInfo {
+    pub id: u32,
+    pub os_tid: u32,
+    pub name: String,
+    pub stack_reserve: usize,
+    pub stack_commit: usize,
+    pub affinity_mask: u64,
+    pub priority: i32,
+    pub alive: bool,
+}
+
+#[derive(Debug)]
+pub struct ThreadManager {
+    next_id: AtomicU32,
+    threads: HashMap<u32, GuestThreadInfo>,
+    pub max_cores: u32,
+}
+
+impl Default for ThreadManager {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}
+
+impl ThreadManager {
+    pub fn new(max_cores: u32) -> Self {
+        Self {
+            next_id: AtomicU32::new(1),
+            threads: HashMap::new(),
+            max_cores: max_cores.clamp(1, 64),
+        }
+    }
+
+    /// Normalize a guest-requested stack size to console page-aligned bounds.
+    pub fn normalize_stack_size(requested: usize) -> usize {
+        if requested == 0 {
+            DEFAULT_STACK_RESERVE
+        } else {
+            requested
+                .clamp(DEFAULT_STACK_COMMIT, 16 * 1024 * 1024)
+                .next_multiple_of(4096)
+        }
+    }
+
+    /// Clamp a guest affinity mask to the host/console core topology.
+    pub fn clamp_affinity(&self, requested: u64) -> u64 {
+        let valid_mask = if self.max_cores >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.max_cores) - 1
+        };
+        let masked = requested & valid_mask;
+        if masked == 0 { valid_mask } else { masked }
+    }
+
+    pub fn register_thread(
+        &mut self,
+        os_tid: u32,
+        name: impl Into<String>,
+        stack_size: usize,
+    ) -> u32 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let reserve = Self::normalize_stack_size(stack_size);
+        self.threads.insert(
+            id,
+            GuestThreadInfo {
+                id,
+                os_tid,
+                name: name.into(),
+                stack_reserve: reserve,
+                stack_commit: DEFAULT_STACK_COMMIT.min(reserve),
+                affinity_mask: self.clamp_affinity(CONSOLE_CORE_MASK),
+                priority: 0,
+                alive: true,
+            },
+        );
+        id
+    }
+
+    pub fn set_name(&mut self, id: u32, name: impl Into<String>) {
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.name = name.into();
+        }
+    }
+
+    pub fn set_affinity(&mut self, id: u32, mask: u64) -> Option<u64> {
+        let clamped = self.clamp_affinity(mask);
+        let t = self.threads.get_mut(&id)?;
+        let prev = t.affinity_mask;
+        t.affinity_mask = clamped;
+        Some(prev)
+    }
+
+    pub fn mark_exited(&mut self, id: u32) {
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.alive = false;
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.threads.values().filter(|t| t.alive).count()
+    }
+
+    pub fn get(&self, id: u32) -> Option<&GuestThreadInfo> {
+        self.threads.get(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_manager_normalizes_stacks_and_affinity() {
+        let mut tm = ThreadManager::new(8);
+        let id = tm.register_thread(1001, "RenderThread", 100_000);
+        let info = tm.get(id).unwrap();
+        assert_eq!(info.stack_reserve % 4096, 0);
+        assert_eq!(tm.clamp_affinity(0xFFFF_FFFF), 0xFF);
+        assert_eq!(tm.active_count(), 1);
+        tm.mark_exited(id);
+        assert_eq!(tm.active_count(), 0);
+    }
+
+    #[test]
+    fn title_priority_modes_map_streaming_and_high_threads_correctly() {
+        // Raw mode passes everything through untouched.
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_IDLE, TitlePriorityMode::Raw),
+            THREAD_PRIORITY_IDLE
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_HIGHEST, TitlePriorityMode::Raw),
+            THREAD_PRIORITY_HIGHEST
+        );
+
+        // LiftIdle (default mode 1) lifts IDLE..=LOWEST to BELOW_NORMAL.
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_IDLE, TitlePriorityMode::LiftIdle),
+            THREAD_PRIORITY_BELOW_NORMAL
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_LOWEST, TitlePriorityMode::LiftIdle),
+            THREAD_PRIORITY_BELOW_NORMAL
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_HIGHEST, TitlePriorityMode::LiftIdle),
+            THREAD_PRIORITY_HIGHEST
+        );
+
+        // Balanced8Core (mode 2) lifts IDLE..=LOWEST to NORMAL, caps HIGHEST to ABOVE_NORMAL,
+        // and preserves TIME_CRITICAL.
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_IDLE, TitlePriorityMode::Balanced8Core),
+            THREAD_PRIORITY_NORMAL
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_LOWEST, TitlePriorityMode::Balanced8Core),
+            THREAD_PRIORITY_NORMAL
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_BELOW_NORMAL, TitlePriorityMode::Balanced8Core),
+            THREAD_PRIORITY_BELOW_NORMAL
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_HIGHEST, TitlePriorityMode::Balanced8Core),
+            THREAD_PRIORITY_ABOVE_NORMAL
+        );
+        assert_eq!(
+            map_title_priority(THREAD_PRIORITY_TIME_CRITICAL, TitlePriorityMode::Balanced8Core),
+            THREAD_PRIORITY_TIME_CRITICAL
+        );
+
+        assert_eq!(TitlePriorityMode::from_env_str(Some("0")), TitlePriorityMode::Raw);
+        assert_eq!(TitlePriorityMode::from_env_str(Some("2")), TitlePriorityMode::Balanced8Core);
+        assert_eq!(TitlePriorityMode::from_env_str(None), TitlePriorityMode::LiftIdle);
+    }
+}

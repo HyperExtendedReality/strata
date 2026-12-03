@@ -1,0 +1,683 @@
+//! Host pages whose CPU writes Windows records (`MEM_WRITE_WATCH`).
+//!
+//! The console's CPU and GPU share memory; a PC's do not. A Tier 2 mirror
+//! keeps the title's bytes in host pages like these and a copy in VRAM:
+//! before GPU work only the pages the title wrote since the last look are
+//! uploaded, page-exact, instead of hashing or re-sending whole buffers.
+
+use std::ffi::c_void;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+    fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+    fn GetWriteWatch(
+        flags: u32,
+        base: *mut c_void,
+        size: usize,
+        addresses: *mut *mut c_void,
+        count: *mut usize,
+        granularity: *mut u32,
+    ) -> u32;
+    fn ResetWriteWatch(base: *mut c_void, size: usize) -> u32;
+    fn VirtualProtect(
+        addr: *mut c_void,
+        size: usize,
+        new_protect: u32,
+        old_protect: *mut u32,
+    ) -> i32;
+}
+
+const MEM_COMMIT_RESERVE_WATCH: u32 = 0x1000 | 0x2000 | 0x20_0000;
+const MEM_RELEASE: u32 = 0x8000;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_GUARD: u32 = 0x100;
+const WRITE_WATCH_FLAG_RESET: u32 = 1;
+pub const PAGE: usize = 4096;
+
+/// A block of write-watched, committed, read-write host memory.
+pub struct WatchedPages {
+    ptr: *mut u8,
+    size: usize,
+}
+
+// SAFETY: plain process memory; access is synchronised by the owner.
+unsafe impl Send for WatchedPages {}
+
+impl WatchedPages {
+    /// `size` rounded up to whole pages, zeroed.
+    #[cfg(windows)]
+    pub fn new(size: usize) -> Option<Self> {
+        let size = size.max(1).next_multiple_of(PAGE);
+        // SAFETY: a fresh allocation.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_COMMIT_RESERVE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        (!ptr.is_null()).then(|| Self {
+            ptr: ptr as *mut u8,
+            size,
+        })
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Byte ranges `(offset, len)` the CPU wrote since the last reset,
+    /// adjacent pages joined. `reset` clears the record as it reads it.
+    #[cfg(windows)]
+    pub fn dirty_ranges(&self, reset: bool) -> Vec<(usize, usize)> {
+        let pages = self.size / PAGE;
+        let mut addrs: Vec<*mut c_void> = vec![std::ptr::null_mut(); pages];
+        let mut count = pages;
+        let mut granularity = 0u32;
+        // SAFETY: `addrs` holds `count` entries; the range is ours.
+        let failed = unsafe {
+            GetWriteWatch(
+                if reset { WRITE_WATCH_FLAG_RESET } else { 0 },
+                self.ptr as *mut c_void,
+                self.size,
+                addrs.as_mut_ptr(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+        if failed {
+            // Unknown: treat everything as written.
+            return vec![(0, self.size)];
+        }
+        let page = (granularity as usize).max(PAGE);
+        let mut offsets: Vec<usize> = addrs[..count]
+            .iter()
+            .map(|&a| a as usize - self.ptr as usize)
+            .collect();
+        offsets.sort_unstable();
+        join_pages(&offsets, page)
+    }
+
+    /// Forgets writes in `offset..offset+len` (e.g. bytes Strata itself
+    /// copied in from the GPU).
+    #[cfg(windows)]
+    pub fn reset_range(&self, offset: usize, len: usize) {
+        let start = offset / PAGE * PAGE;
+        let end = (offset + len).next_multiple_of(PAGE).min(self.size);
+        if start < end {
+            // SAFETY: a sub-range of our allocation.
+            unsafe { ResetWriteWatch(self.ptr.add(start) as *mut c_void, end - start) };
+        }
+    }
+
+    /// Queries dirty ranges capped to `policy.max_dirty_mip_spans` by coalescing
+    /// tail spans, preventing unbounded dirty-span bursts during texture refresh.
+    #[cfg(windows)]
+    pub fn dirty_ranges_hardened(
+        &self,
+        reset: bool,
+        policy: &WriteWatchHardeningPolicy,
+    ) -> Vec<(usize, usize)> {
+        let mut ranges = self.dirty_ranges(reset);
+        let max_spans = policy.max_dirty_mip_spans.max(1);
+        if ranges.len() > max_spans {
+            let tail_start = ranges[max_spans - 1].0;
+            let tail_end = ranges
+                .last()
+                .map(|&(off, len)| off.saturating_add(len))
+                .unwrap_or(tail_start);
+            ranges.truncate(max_spans - 1);
+            ranges.push((tail_start, tail_end.saturating_sub(tail_start)));
+        }
+        ranges
+    }
+
+    /// Resets write-watch for `offset..offset+len` only if `observed_epoch` is
+    /// still current in `guard`, preventing stale `CleanCache` races.
+    #[cfg(windows)]
+    pub fn reset_range_if_epoch_current(
+        &self,
+        offset: usize,
+        len: usize,
+        guard: &CleanCacheEpochGuard,
+        observed_epoch: u64,
+    ) -> bool {
+        if !guard.is_epoch_current(observed_epoch) {
+            return false;
+        }
+        self.reset_range(offset, len);
+        true
+    }
+}
+
+impl Drop for WatchedPages {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: allocated by `new`.
+        unsafe {
+            VirtualFree(self.ptr as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
+
+/// Sorted page offsets -> `(offset, len)` runs of adjacent pages.
+pub fn join_pages(offsets: &[usize], page: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &off in offsets {
+        match out.last_mut() {
+            Some((start, len)) if *start + *len == off => *len += page,
+            _ => out.push((off, page)),
+        }
+    }
+    out
+}
+
+/// `PAGE_GUARD`-based dirty-page tracker for arbitrary title memory ranges
+/// that were not allocated with `MEM_WRITE_WATCH`.
+pub struct PageGuardTracker {
+    base: usize,
+    size: usize,
+    dirty_pages: std::sync::Mutex<Vec<usize>>,
+}
+
+impl PageGuardTracker {
+    pub fn new(base: usize, size: usize) -> Self {
+        Self {
+            base,
+            size: size.next_multiple_of(PAGE),
+            dirty_pages: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Arms `PAGE_GUARD` on every page in this range so the next CPU write
+    /// raises `STATUS_GUARD_PAGE_VIOLATION` and notifies [`Self::record_fault`].
+    #[cfg(windows)]
+    pub fn arm_guards(&self) -> bool {
+        if self.base == 0 || self.size == 0 {
+            return false;
+        }
+        let mut old = 0u32;
+        unsafe {
+            VirtualProtect(
+                self.base as *mut c_void,
+                self.size,
+                PAGE_READWRITE | PAGE_GUARD,
+                &mut old,
+            ) != 0
+        }
+    }
+
+    /// Records a `PAGE_GUARD` fault address if it falls inside this tracker's range.
+    pub fn record_fault(&self, fault_addr: usize) -> bool {
+        if fault_addr < self.base || fault_addr >= self.base.saturating_add(self.size) {
+            return false;
+        }
+        let page_off = (fault_addr - self.base) & !(PAGE - 1);
+        self.dirty_pages.lock().unwrap().push(page_off);
+        true
+    }
+
+    /// Drains all faulted pages since the last check, coalesced into contiguous ranges.
+    pub fn drain_dirty_ranges(&self) -> Vec<(usize, usize)> {
+        let mut guard = self.dirty_pages.lock().unwrap();
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        guard.sort_unstable();
+        guard.dedup();
+        let ranges = join_pages(&guard, PAGE);
+        guard.clear();
+        ranges
+    }
+}
+
+/// Snapshot of a watched console VA region and its currently dirty byte ranges.
+#[derive(Debug, Clone)]
+pub struct WatchedRegionSnapshot {
+    pub console_va: u64,
+    pub size: u64,
+    pub dirty_ranges: Vec<(u64, u64)>,
+}
+
+/// Planned refresh work for a single command list.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListRefreshPlan {
+    pub list_index: usize,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+/// Shared `RwLock`-guarded watch registry allowing parallel per-command-list
+/// refresh planning under a single shared read lock with per-block atomic claims.
+#[derive(Debug, Default)]
+pub struct SharedWatchRegistry {
+    regions: std::sync::RwLock<Vec<WatchedRegionSnapshot>>,
+    claimed_blocks: std::sync::RwLock<Vec<std::sync::atomic::AtomicBool>>,
+}
+
+impl SharedWatchRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update_regions(&self, regions: Vec<WatchedRegionSnapshot>) {
+        let count = regions.len();
+        let mut guard = self.regions.write().unwrap_or_else(|e| e.into_inner());
+        *guard = regions;
+        let mut claims = self
+            .claimed_blocks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *claims = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+    }
+
+    /// Atomically claims a watched block index under the shared guard lock so
+    /// parallel refresh planners do not double-refresh the same dirty block.
+    pub fn try_claim_block(&self, block_idx: usize) -> bool {
+        let claims = self
+            .claimed_blocks
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        claims.get(block_idx).is_some_and(|flag| {
+            flag.compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        })
+    }
+
+    /// Resets all per-block claims for the next submission/refresh epoch.
+    pub fn reset_claims(&self) {
+        let claims = self
+            .claimed_blocks
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        for flag in claims.iter() {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Plan dirty-range refreshes for multiple command lists in parallel while
+    /// holding a single shared `RwLock` read guard.
+    pub fn plan_parallel_refreshes(
+        &self,
+        list_requests: &[Vec<(u64, u64)>],
+    ) -> Vec<ListRefreshPlan> {
+        let guard = self.regions.read().unwrap_or_else(|e| e.into_inner());
+        let regions = guard.as_slice();
+        if list_requests.len() <= 1 {
+            return list_requests
+                .iter()
+                .enumerate()
+                .map(|(idx, reqs)| plan_one_list(idx, reqs, regions))
+                .collect();
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = list_requests
+                .iter()
+                .enumerate()
+                .map(|(idx, reqs)| scope.spawn(move || plan_one_list(idx, reqs, regions)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("refresh planner thread panicked"))
+                .collect()
+        })
+    }
+}
+
+fn plan_one_list(
+    list_index: usize,
+    requests: &[(u64, u64)],
+    regions: &[WatchedRegionSnapshot],
+) -> ListRefreshPlan {
+    let mut ranges = Vec::new();
+    for &(req_va, req_len) in requests {
+        if req_len == 0 {
+            continue;
+        }
+        let req_end = req_va.saturating_add(req_len);
+        for reg in regions {
+            let reg_end = reg.console_va.saturating_add(reg.size);
+            if reg.console_va >= req_end || reg_end <= req_va {
+                continue;
+            }
+            for &(d_va, d_len) in &reg.dirty_ranges {
+                let d_end = d_va.saturating_add(d_len);
+                let start = d_va.max(req_va);
+                let end = d_end.min(req_end);
+                if start < end {
+                    ranges.push((start, end - start));
+                }
+            }
+        }
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    ListRefreshPlan { list_index, ranges }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_rwlock_plans_parallel_per_list_refreshes() {
+        let reg = SharedWatchRegistry::new();
+        reg.update_regions(vec![
+            WatchedRegionSnapshot {
+                console_va: 0x1000_0000,
+                size: 0x4000,
+                dirty_ranges: vec![(0x1000_0000, 0x1000), (0x1000_2000, 0x1000)],
+            },
+            WatchedRegionSnapshot {
+                console_va: 0x2000_0000,
+                size: 0x2000,
+                dirty_ranges: vec![(0x2000_1000, 0x1000)],
+            },
+        ]);
+        let plans = reg.plan_parallel_refreshes(&[
+            vec![(0x1000_0000, 0x1800)],
+            vec![(0x1000_2000, 0x2000), (0x2000_0000, 0x2000)],
+            vec![(0x3000_0000, 0x1000)],
+        ]);
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].ranges, vec![(0x1000_0000, 0x1000)]);
+        assert_eq!(
+            plans[1].ranges,
+            vec![(0x1000_2000, 0x1000), (0x2000_1000, 0x1000)]
+        );
+        assert!(plans[2].ranges.is_empty());
+        assert!(reg.try_claim_block(0));
+        assert!(!reg.try_claim_block(0));
+        reg.reset_claims();
+        assert!(reg.try_claim_block(0));
+    }
+
+    #[test]
+    fn reports_exactly_the_pages_written() {
+        let pages = WatchedPages::new(8 * PAGE).unwrap();
+        assert!(pages.dirty_ranges(true).is_empty() || pages.dirty_ranges(true).is_empty());
+        unsafe {
+            *pages.as_ptr() = 1;
+            *pages.as_ptr().add(PAGE + 5) = 2;
+            *pages.as_ptr().add(5 * PAGE) = 3;
+        }
+        assert_eq!(pages.dirty_ranges(false), [(0, 2 * PAGE), (5 * PAGE, PAGE)]);
+        pages.reset_range(5 * PAGE, 1);
+        assert_eq!(pages.dirty_ranges(true), [(0, 2 * PAGE)]);
+        assert!(pages.dirty_ranges(false).is_empty());
+    }
+
+    #[test]
+    fn joins_adjacent_pages_only() {
+        assert_eq!(
+            join_pages(&[0, 4096, 12288], 4096),
+            [(0, 8192), (12288, 4096)]
+        );
+        assert!(join_pages(&[], 4096).is_empty());
+    }
+}
+
+
+/// Per-reservation write-watch, shadow window sizing, dirty-mip span limit,
+/// `CleanCache` epoch hardening, and 200 ms watch hot-rest spiral prevention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteWatchHardeningPolicy {
+    /// Shadow window size in bytes (256 KiB on `<24 GiB` RAM PCs, 1 MiB otherwise).
+    pub shadow_window_bytes: u64,
+    /// Maximum dirty-mip spans emitted per texture refresh.
+    pub max_dirty_mip_spans: usize,
+    /// Minimum cooldown in milliseconds before re-entering hot-rest (200 ms).
+    pub hot_rest_cooldown_ms: u64,
+    /// Separate sparse shadow refresh requests from dense uploads.
+    pub separate_sparse_refresh: bool,
+    /// Apply host pressure to idle CPU snapshots.
+    pub pressure_on_idle_snapshots: bool,
+}
+
+impl WriteWatchHardeningPolicy {
+    pub const LOW_RAM_THRESHOLD_GIB: u64 = 24;
+
+    pub fn for_system_ram_gib(ram_gib: u64) -> Self {
+        let shadow_window_bytes = if ram_gib < Self::LOW_RAM_THRESHOLD_GIB {
+            256 * 1024
+        } else {
+            1024 * 1024
+        };
+        Self {
+            shadow_window_bytes,
+            max_dirty_mip_spans: 16,
+            hot_rest_cooldown_ms: 200,
+            separate_sparse_refresh: true,
+            pressure_on_idle_snapshots: true,
+        }
+    }
+
+    /// Returns `true` if a hot-rest transition is allowed (prevents 200 ms spiral).
+    pub fn allow_hot_rest(&self, elapsed_since_last_rest_ms: u64) -> bool {
+        elapsed_since_last_rest_ms >= self.hot_rest_cooldown_ms
+    }
+}
+
+/// Monotonic `CleanCache` epoch guard preventing stale invalidations from
+/// racing with newer writes.
+#[derive(Debug, Default)]
+pub struct CleanCacheEpochGuard {
+    current_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl CleanCacheEpochGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn advance_epoch(&self) -> u64 {
+        self.current_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    pub fn is_epoch_current(&self, observed_epoch: u64) -> bool {
+        self.current_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == observed_epoch
+    }
+}
+
+/// Batched submission view-memory write-watch guard (4.7).
+///
+/// Coalesces all view-memory ranges refreshed by a submission into a single
+/// guarded pass and computes the refresh helper count once per submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedSubmissionWatchGuard {
+    pub coalesced_ranges: Vec<(u64, u64)>,
+    pub helper_count: usize,
+    pub total_guarded_bytes: u64,
+}
+
+impl BatchedSubmissionWatchGuard {
+    /// Builds a batched guard for all view-memory ranges in a submission,
+    /// coalescing overlapping/adjacent spans and computing `helper_count` once.
+    pub fn prepare(raw_ranges: &[(u64, u64)], max_helpers: usize) -> Self {
+        let mut coalesced: Vec<(u64, u64)> = raw_ranges
+            .iter()
+            .copied()
+            .filter(|&(_, len)| len > 0)
+            .collect();
+        crate::dirty_log::compact_ranges(&mut coalesced);
+        let total_guarded_bytes: u64 = coalesced.iter().map(|&(_, len)| len).sum();
+        let helper_count = Self::compute_helper_count(coalesced.len(), total_guarded_bytes, max_helpers);
+        Self {
+            coalesced_ranges: coalesced,
+            helper_count,
+            total_guarded_bytes,
+        }
+    }
+
+    /// Computes refresh helper concurrency once per submission based on
+    /// coalesced range count and total byte volume.
+    pub fn compute_helper_count(range_count: usize, total_bytes: u64, max_helpers: usize) -> usize {
+        if range_count <= 1 || max_helpers <= 1 || total_bytes < 256 * 1024 {
+            return 1;
+        }
+        let by_ranges = range_count.div_ceil(4);
+        let by_bytes = (total_bytes / (256 * 1024)) as usize;
+        by_ranges.min(by_bytes).clamp(1, max_helpers)
+    }
+
+    /// Guards all coalesced ranges in `dirty_log` in a single batched pass.
+    pub fn arm_in_dirty_log(&self) -> usize {
+        crate::dirty_log::watch_batch(&self.coalesced_ranges)
+    }
+}
+
+/// Per-reservation OS write-watch entry (4.8).
+///
+/// Tracks an OS virtual-memory reservation so `GetWriteWatch` is queried once
+/// per reservation per submission instead of once per individual buffer/texture range.
+#[derive(Debug, Clone)]
+pub struct ReservationWatchEntry {
+    pub reservation_id: u64,
+    pub base_va: u64,
+    pub size: u64,
+    pub last_queried_submission: u64,
+    pub cached_dirty_ranges: Vec<(u64, u64)>,
+}
+
+/// Per-reservation OS write-watch registry (4.8).
+#[derive(Debug, Default)]
+pub struct ReservationWatchRegistry {
+    reservations: std::collections::HashMap<u64, ReservationWatchEntry>,
+    pub os_queries: u64,
+    pub cache_hits: u64,
+}
+
+impl ReservationWatchRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_reservation(&mut self, reservation_id: u64, base_va: u64, size: u64) {
+        self.reservations.insert(
+            reservation_id,
+            ReservationWatchEntry {
+                reservation_id,
+                base_va,
+                size,
+                last_queried_submission: 0,
+                cached_dirty_ranges: Vec::new(),
+            },
+        );
+    }
+
+    /// Queries the OS write-watch at most once per `submission_id` for
+    /// `reservation_id` using `query_fn`, then slices the cached dirty spans
+    /// intersecting `[range_va, range_va + range_len)`.
+    pub fn dirty_ranges_for_subrange<F>(
+        &mut self,
+        reservation_id: u64,
+        submission_id: u64,
+        range_va: u64,
+        range_len: u64,
+        query_fn: F,
+    ) -> Vec<(u64, u64)>
+    where
+        F: FnOnce(u64, u64) -> Vec<(u64, u64)>,
+    {
+        if range_len == 0 {
+            return Vec::new();
+        }
+        let Some(entry) = self.reservations.get_mut(&reservation_id) else {
+            return Vec::new();
+        };
+        if entry.last_queried_submission != submission_id {
+            let mut dirty = query_fn(entry.base_va, entry.size);
+            crate::dirty_log::compact_ranges(&mut dirty);
+            entry.cached_dirty_ranges = dirty;
+            entry.last_queried_submission = submission_id;
+            self.os_queries += 1;
+        } else {
+            self.cache_hits += 1;
+        }
+        let req_end = range_va.saturating_add(range_len);
+        let mut out = Vec::new();
+        for &(d_va, d_len) in &entry.cached_dirty_ranges {
+            let d_end = d_va.saturating_add(d_len);
+            let start = d_va.max(range_va);
+            let end = d_end.min(req_end);
+            if start < end {
+                out.push((start, end - start));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod write_watch_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_window_sizing_hot_rest_and_epoch_guard() {
+        let low = WriteWatchHardeningPolicy::for_system_ram_gib(16);
+        assert_eq!(low.shadow_window_bytes, 256 * 1024);
+        let high = WriteWatchHardeningPolicy::for_system_ram_gib(32);
+        assert_eq!(high.shadow_window_bytes, 1024 * 1024);
+
+        assert!(!low.allow_hot_rest(150));
+        assert!(low.allow_hot_rest(200));
+
+        let guard = CleanCacheEpochGuard::new();
+        let e1 = guard.advance_epoch();
+        assert!(guard.is_epoch_current(e1));
+        let e2 = guard.advance_epoch();
+        assert!(!guard.is_epoch_current(e1));
+        assert!(guard.is_epoch_current(e2));
+    }
+
+    #[test]
+    fn batched_submission_watch_guard_and_per_reservation_query() {
+        let batch = BatchedSubmissionWatchGuard::prepare(
+            &[
+                (0x1000_0000, 0x40000),
+                (0x1004_0000, 0x40000),
+                (0x2000_0000, 0x40000),
+                (0x3000_0000, 0x40000),
+                (0x4000_0000, 0x40000),
+                (0x5000_0000, 0x40000),
+            ],
+            4,
+        );
+        assert_eq!(batch.coalesced_ranges.len(), 5);
+        assert!(batch.helper_count >= 2 && batch.helper_count <= 4);
+
+        let mut reg = ReservationWatchRegistry::new();
+        reg.register_reservation(1, 0x1000_0000, 0x10_0000);
+        let r1 = reg.dirty_ranges_for_subrange(1, 42, 0x1000_0000, 0x2000, |_, _| {
+            vec![(0x1000_1000, 0x1000), (0x1000_8000, 0x1000)]
+        });
+        assert_eq!(r1, vec![(0x1000_1000, 0x1000)]);
+        // Second subrange in same submission hits cache (no second OS query).
+        let r2 = reg.dirty_ranges_for_subrange(1, 42, 0x1000_8000, 0x2000, |_, _| {
+            panic!("should not re-query OS write watch in same submission")
+        });
+        assert_eq!(r2, vec![(0x1000_8000, 0x1000)]);
+        assert_eq!(reg.os_queries, 1);
+        assert_eq!(reg.cache_hits, 1);
+    }
+}

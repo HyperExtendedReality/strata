@@ -1,0 +1,12 @@
+{
+  "wave": 1,
+  "channel": "main",
+  "date": "2026-12-02",
+  "runtime_exe": "strata-cli.exe",
+  "launcher_exe": "Strata Launcher.exe",
+  "source_branch": "main",
+  "source_commit": "6cc5d89",
+  "launcher_source_branch": "main",
+  "launcher_source_commit": "6cc5d89",
+  "notes": "Strata Xbox Series X|S native Vulkan 1.3+ compatibility layer release provenance manifest."
+}

@@ -1,0 +1,6827 @@
+//! The title-facing Direct3D 12 objects: COM objects whose vtables follow
+//! the published `d3d12.h` slot order (`IUnknown` → `ID3D12Object` →
+//! `ID3D12DeviceChild` → each interface and its numbered successors), so
+//! titles calling methods by slot reach real implementations.
+//!
+//! Coverage: `ID3D12Device` through `ID3D12Device5` (65 slots),
+//! `ID3D12GraphicsCommandList` through `ID3D12GraphicsCommandList6` (80
+//! slots), command queues, fences (with events and waits), resources
+//! (committed, placed, reserved), descriptor heaps, root signatures,
+//! pipeline states (desc and stream forms), command allocators, heaps, query
+//! heaps and command signatures.
+//!
+//! No-API model: every resource, heap and descriptor lives in title memory
+//! the GPU addresses directly (UMA, 64-bit BDA). Views are console
+//! descriptor dwords written into heap memory (see [`crate::d3d12_types`]);
+//! command lists record [`ThinCommand`]s; queues hand them to the engine
+//! ([`crate::d3d12x::D3D12CommandQueueX`]), which runs translated shaders
+//! with dynamic rendering, one bindless set and push constants. Nothing
+//! Vulkan exists per D3D12 object.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use strata_gpu::graphics::GraphicsPsoState;
+use strata_gpu::runner::ComputeRunner;
+use strata_gpu::texture::TextureCache;
+use strata_gpu::thin_list::{
+    AccelBuild, AccelGeometry, ClearAspects, IndirectArg, IndirectLayout, PipelineKey, Surface,
+    TextureCopy, ThinCommand, ThinCommandList,
+};
+use strata_gpu::uma::UmaManager;
+use strata_shader::descriptor::ImageKind;
+
+use crate::d3d12_types::*;
+use crate::d3d12x::{D3D12CommandQueueX, PipelineTable, SharedTextures};
+
+pub const S_OK: i32 = 0;
+pub const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+const E_FAIL: i32 = 0x8000_4005u32 as i32;
+const HRESULT_WAIT_TIMEOUT: i32 = 0x8007_0102u32 as i32;
+pub const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+pub const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
+pub const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004u32 as i32;
+pub const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
+
+/// `IUnknown` slots (0..3).
+pub const SLOT_QUERY_INTERFACE: usize = 0;
+pub const SLOT_ADD_REF: usize = 1;
+pub const SLOT_RELEASE: usize = 2;
+/// `ID3D12Object` slots (3..7).
+pub const SLOT_GET_PRIVATE_DATA: usize = 3;
+pub const SLOT_SET_PRIVATE_DATA: usize = 4;
+pub const SLOT_SET_PRIVATE_DATA_INTERFACE: usize = 5;
+pub const SLOT_SET_NAME: usize = 6;
+/// `ID3D12DeviceChild` slot (7).
+pub const SLOT_GET_DEVICE: usize = 7;
+
+/// `ID3D12Fence` slots (8..11).
+pub const FENCE_SLOT_GET_COMPLETED_VALUE: usize = 8;
+pub const FENCE_SLOT_SET_EVENT_ON_COMPLETION: usize = 9;
+pub const FENCE_SLOT_SIGNAL: usize = 10;
+pub const FENCE_VTABLE_LEN: usize = 11;
+
+/// `ID3D12Resource` slots (8..15).
+pub const RESOURCE_SLOT_MAP: usize = 8;
+pub const RESOURCE_SLOT_UNMAP: usize = 9;
+pub const RESOURCE_SLOT_GET_DESC: usize = 10;
+pub const RESOURCE_SLOT_GET_GPU_VA: usize = 11;
+pub const RESOURCE_SLOT_WRITE_TO_SUBRESOURCE: usize = 12;
+pub const RESOURCE_SLOT_READ_FROM_SUBRESOURCE: usize = 13;
+pub const RESOURCE_SLOT_GET_HEAP_PROPERTIES: usize = 14;
+pub const RESOURCE_VTABLE_LEN: usize = 15;
+
+/// `ID3D12CommandQueue` slots (8..19).
+pub const QUEUE_SLOT_UPDATE_TILE_MAPPINGS: usize = 8;
+pub const QUEUE_SLOT_COPY_TILE_MAPPINGS: usize = 9;
+pub const QUEUE_SLOT_EXECUTE_COMMAND_LISTS: usize = 10;
+pub const QUEUE_SLOT_SET_MARKER: usize = 11;
+pub const QUEUE_SLOT_BEGIN_EVENT: usize = 12;
+pub const QUEUE_SLOT_END_EVENT: usize = 13;
+pub const QUEUE_SLOT_SIGNAL: usize = 14;
+pub const QUEUE_SLOT_WAIT: usize = 15;
+pub const QUEUE_SLOT_GET_TIMESTAMP_FREQUENCY: usize = 16;
+pub const QUEUE_SLOT_GET_CLOCK_CALIBRATION: usize = 17;
+pub const QUEUE_SLOT_GET_DESC: usize = 18;
+pub const QUEUE_SLOT_SUSPEND_X: usize = 23;
+pub const QUEUE_SLOT_RESUME_X: usize = 24;
+pub const QUEUE_SLOT_PRESENT_X: usize = 32;
+pub const QUEUE_VTABLE_LEN: usize = QUEUE_SLOT_PRESENT_X + 1;
+
+/// `ID3D12GraphicsCommandList` slots (8..60), then `…List1`..`…List6`.
+pub const CMDLIST_SLOT_GET_TYPE: usize = 8;
+pub const CMDLIST_SLOT_CLOSE: usize = 9;
+pub const CMDLIST_SLOT_RESET: usize = 10;
+pub const CMDLIST_SLOT_CLEAR_STATE: usize = 11;
+pub const CMDLIST_SLOT_DRAW_INSTANCED: usize = 12;
+pub const CMDLIST_SLOT_DRAW_INDEXED_INSTANCED: usize = 13;
+pub const CMDLIST_SLOT_DISPATCH: usize = 14;
+pub const CMDLIST_SLOT_COPY_BUFFER_REGION: usize = 15;
+pub const CMDLIST_SLOT_COPY_TEXTURE_REGION: usize = 16;
+pub const CMDLIST_SLOT_COPY_RESOURCE: usize = 17;
+pub const CMDLIST_SLOT_COPY_TILES: usize = 18;
+pub const CMDLIST_SLOT_RESOLVE_SUBRESOURCE: usize = 19;
+pub const CMDLIST_SLOT_IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
+pub const CMDLIST_SLOT_RS_SET_VIEWPORTS: usize = 21;
+pub const CMDLIST_SLOT_RS_SET_SCISSOR_RECTS: usize = 22;
+pub const CMDLIST_SLOT_OM_SET_BLEND_FACTOR: usize = 23;
+pub const CMDLIST_SLOT_OM_SET_STENCIL_REF: usize = 24;
+pub const CMDLIST_SLOT_SET_PIPELINE_STATE: usize = 25;
+pub const CMDLIST_SLOT_RESOURCE_BARRIER: usize = 26;
+pub const CMDLIST_SLOT_EXECUTE_BUNDLE: usize = 27;
+pub const CMDLIST_SLOT_SET_DESCRIPTOR_HEAPS: usize = 28;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_SIGNATURE: usize = 29;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_SIGNATURE: usize = 30;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 31;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE: usize = 32;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_32BIT_CONSTANT: usize = 33;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_32BIT_CONSTANT: usize = 34;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_32BIT_CONSTANTS: usize = 35;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_32BIT_CONSTANTS: usize = 36;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_CBV: usize = 37;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_CBV: usize = 38;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_SRV: usize = 39;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_SRV: usize = 40;
+pub const CMDLIST_SLOT_SET_COMPUTE_ROOT_UAV: usize = 41;
+pub const CMDLIST_SLOT_SET_GRAPHICS_ROOT_UAV: usize = 42;
+pub const CMDLIST_SLOT_IA_SET_INDEX_BUFFER: usize = 43;
+pub const CMDLIST_SLOT_IA_SET_VERTEX_BUFFERS: usize = 44;
+pub const CMDLIST_SLOT_SO_SET_TARGETS: usize = 45;
+pub const CMDLIST_SLOT_OM_SET_RENDER_TARGETS: usize = 46;
+pub const CMDLIST_SLOT_CLEAR_DEPTH_STENCIL_VIEW: usize = 47;
+pub const CMDLIST_SLOT_CLEAR_RENDER_TARGET_VIEW: usize = 48;
+pub const CMDLIST_SLOT_CLEAR_UAV_UINT: usize = 49;
+pub const CMDLIST_SLOT_CLEAR_UAV_FLOAT: usize = 50;
+pub const CMDLIST_SLOT_DISCARD_RESOURCE: usize = 51;
+pub const CMDLIST_SLOT_BEGIN_QUERY: usize = 52;
+pub const CMDLIST_SLOT_END_QUERY: usize = 53;
+pub const CMDLIST_SLOT_RESOLVE_QUERY_DATA: usize = 54;
+pub const CMDLIST_SLOT_SET_PREDICATION: usize = 55;
+pub const CMDLIST_SLOT_SET_MARKER: usize = 56;
+pub const CMDLIST_SLOT_BEGIN_EVENT: usize = 57;
+pub const CMDLIST_SLOT_END_EVENT: usize = 58;
+pub const CMDLIST_SLOT_EXECUTE_INDIRECT: usize = 59;
+pub const CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT: usize = 60;
+pub const CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT64: usize = 61;
+pub const CMDLIST_SLOT_OM_SET_DEPTH_BOUNDS: usize = 62;
+pub const CMDLIST_SLOT_SET_SAMPLE_POSITIONS: usize = 63;
+pub const CMDLIST_SLOT_RESOLVE_SUBRESOURCE_REGION: usize = 64;
+pub const CMDLIST_SLOT_SET_VIEW_INSTANCE_MASK: usize = 65;
+pub const CMDLIST_SLOT_WRITE_BUFFER_IMMEDIATE: usize = 66;
+pub const CMDLIST_SLOT_SET_PROTECTED_RESOURCE_SESSION: usize = 67;
+pub const CMDLIST_SLOT_BEGIN_RENDER_PASS: usize = 68;
+pub const CMDLIST_SLOT_END_RENDER_PASS: usize = 69;
+pub const CMDLIST_SLOT_INITIALIZE_META_COMMAND: usize = 70;
+pub const CMDLIST_SLOT_EXECUTE_META_COMMAND: usize = 71;
+pub const CMDLIST_SLOT_BUILD_RAYTRACING_AS: usize = 72;
+pub const CMDLIST_SLOT_EMIT_RAYTRACING_AS_POSTBUILD_INFO: usize = 73;
+pub const CMDLIST_SLOT_COPY_RAYTRACING_AS: usize = 74;
+pub const CMDLIST_SLOT_SET_PIPELINE_STATE1: usize = 75;
+pub const CMDLIST_SLOT_DISPATCH_RAYS: usize = 76;
+pub const CMDLIST_SLOT_RS_SET_SHADING_RATE: usize = 77;
+pub const CMDLIST_SLOT_RS_SET_SHADING_RATE_IMAGE: usize = 78;
+pub const CMDLIST_SLOT_DISPATCH_MESH: usize = 79;
+/// Console command lists have slots past the PC interface (#148
+/// `AllocateUploadMemory`).
+pub const CMDLIST_VTABLE_LEN: usize = 160;
+pub const CMDLIST_SLOT_ALLOCATE_UPLOAD_MEMORY: usize = 148;
+
+/// `ID3D12Device` slots (7..44), then `ID3D12Device1`..`ID3D12Device5`.
+pub const DEVICE_SLOT_GET_NODE_COUNT: usize = 7;
+pub const DEVICE_SLOT_CREATE_COMMAND_QUEUE: usize = 8;
+pub const DEVICE_SLOT_CREATE_COMMAND_ALLOCATOR: usize = 9;
+pub const DEVICE_SLOT_CREATE_GRAPHICS_PSO: usize = 10;
+pub const DEVICE_SLOT_CREATE_COMPUTE_PSO: usize = 11;
+pub const DEVICE_SLOT_CREATE_COMMAND_LIST: usize = 12;
+pub const DEVICE_SLOT_CHECK_FEATURE_SUPPORT: usize = 13;
+pub const DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP: usize = 14;
+pub const DEVICE_SLOT_GET_DESCRIPTOR_HANDLE_INC: usize = 15;
+pub const DEVICE_SLOT_CREATE_ROOT_SIGNATURE: usize = 16;
+pub const DEVICE_SLOT_CREATE_CBV: usize = 17;
+pub const DEVICE_SLOT_CREATE_SRV: usize = 18;
+pub const DEVICE_SLOT_CREATE_UAV: usize = 19;
+pub const DEVICE_SLOT_CREATE_RTV: usize = 20;
+pub const DEVICE_SLOT_CREATE_DSV: usize = 21;
+pub const DEVICE_SLOT_CREATE_SAMPLER: usize = 22;
+pub const DEVICE_SLOT_COPY_DESCRIPTORS: usize = 23;
+pub const DEVICE_SLOT_COPY_DESCRIPTORS_SIMPLE: usize = 24;
+pub const DEVICE_SLOT_GET_RESOURCE_ALLOCATION_INFO: usize = 25;
+pub const DEVICE_SLOT_GET_CUSTOM_HEAP_PROPERTIES: usize = 26;
+pub const DEVICE_SLOT_CREATE_COMMITTED_RESOURCE: usize = 27;
+pub const DEVICE_SLOT_CREATE_HEAP: usize = 28;
+pub const DEVICE_SLOT_CREATE_PLACED_RESOURCE: usize = 29;
+pub const DEVICE_SLOT_CREATE_RESERVED_RESOURCE: usize = 30;
+pub const DEVICE_SLOT_CREATE_SHARED_HANDLE: usize = 31;
+pub const DEVICE_SLOT_OPEN_SHARED_HANDLE: usize = 32;
+pub const DEVICE_SLOT_OPEN_SHARED_HANDLE_BY_NAME: usize = 33;
+pub const DEVICE_SLOT_MAKE_RESIDENT: usize = 34;
+pub const DEVICE_SLOT_EVICT: usize = 35;
+pub const DEVICE_SLOT_CREATE_FENCE: usize = 36;
+pub const DEVICE_SLOT_GET_DEVICE_REMOVED_REASON: usize = 37;
+pub const DEVICE_SLOT_GET_COPYABLE_FOOTPRINTS: usize = 38;
+pub const DEVICE_SLOT_CREATE_QUERY_HEAP: usize = 39;
+pub const DEVICE_SLOT_SET_STABLE_POWER_STATE: usize = 40;
+pub const DEVICE_SLOT_CREATE_COMMAND_SIGNATURE: usize = 41;
+pub const DEVICE_SLOT_GET_RESOURCE_TILING: usize = 42;
+pub const DEVICE_SLOT_GET_ADAPTER_LUID: usize = 43;
+pub const DEVICE_SLOT_CREATE_PIPELINE_LIBRARY: usize = 44;
+pub const DEVICE_SLOT_SET_EVENT_ON_MULTIPLE_FENCE_COMPLETION: usize = 45;
+pub const DEVICE_SLOT_SET_RESIDENCY_PRIORITY: usize = 46;
+pub const DEVICE_SLOT_CREATE_PIPELINE_STATE: usize = 47;
+pub const DEVICE_SLOT_OPEN_EXISTING_HEAP_FROM_ADDRESS: usize = 48;
+pub const DEVICE_SLOT_OPEN_EXISTING_HEAP_FROM_FILE_MAPPING: usize = 49;
+pub const DEVICE_SLOT_ENQUEUE_MAKE_RESIDENT: usize = 50;
+pub const DEVICE_SLOT_CREATE_COMMAND_LIST1: usize = 51;
+pub const DEVICE_SLOT_CREATE_PROTECTED_RESOURCE_SESSION: usize = 52;
+pub const DEVICE_SLOT_CREATE_COMMITTED_RESOURCE1: usize = 53;
+pub const DEVICE_SLOT_CREATE_HEAP1: usize = 54;
+pub const DEVICE_SLOT_CREATE_RESERVED_RESOURCE1: usize = 55;
+pub const DEVICE_SLOT_GET_RESOURCE_ALLOCATION_INFO1: usize = 56;
+pub const DEVICE_SLOT_CREATE_LIFETIME_TRACKER: usize = 57;
+pub const DEVICE_SLOT_REMOVE_DEVICE: usize = 58;
+pub const DEVICE_SLOT_ENUMERATE_META_COMMANDS: usize = 59;
+pub const DEVICE_SLOT_ENUMERATE_META_COMMAND_PARAMETERS: usize = 60;
+pub const DEVICE_SLOT_CREATE_META_COMMAND: usize = 61;
+pub const DEVICE_SLOT_CREATE_STATE_OBJECT: usize = 62;
+pub const DEVICE_SLOT_GET_RAYTRACING_AS_PREBUILD_INFO: usize = 63;
+pub const DEVICE_SLOT_CHECK_DRIVER_MATCHING_IDENTIFIER: usize = 64;
+pub const DEVICE_VTABLE_LEN: usize = 65;
+
+/// Legacy names kept for callers of the earlier ABI module.
+pub type D3D12ResourceDesc = ResourceDesc;
+pub type D3D12HeapProperties = HeapProperties;
+
+/// ABI-compatible `D3D12_COMMAND_QUEUE_DESC`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct D3D12CommandQueueDesc {
+    pub list_type: u32,
+    pub priority: i32,
+    pub flags: u32,
+    pub node_mask: u32,
+}
+
+/// A single ABI-compatible COM vtable function pointer slot.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct VTableSlot(pub *const ());
+
+// SAFETY: VTableSlot only holds immutable static function pointers.
+unsafe impl Sync for VTableSlot {}
+unsafe impl Send for VTableSlot {}
+
+macro_rules! slot {
+    ($f:expr) => {
+        VTableSlot($f as *const ())
+    };
+}
+
+unsafe extern "system" fn stub_ok(_this: *mut c_void) -> i32 {
+    S_OK
+}
+
+unsafe extern "system" fn stub_void(_this: *mut c_void) {}
+
+unsafe extern "system" fn stub_notimpl(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+/// Logs `what` once per process (unsupported paths a title reaches).
+fn log_once(what: &'static str) {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if !seen.contains(&what) {
+        seen.push(what);
+        crate::crash::log_line(what);
+    }
+}
+
+// ============================================================================
+// Shared COM plumbing
+// ============================================================================
+
+/// `ID3D12Object` private data and debug name.
+#[derive(Default)]
+pub struct ObjectMeta {
+    pub name: String,
+    pub private_data: HashMap<[u8; 16], Vec<u8>>,
+    /// `SetPrivateDataInterface` objects (AddRef'd, released with us).
+    pub interfaces: HashMap<[u8; 16], usize>,
+}
+
+/// The header every Strata D3D12 object starts with.
+#[repr(C)]
+pub struct ComBase {
+    pub vtable: *const VTableSlot,
+    pub refs: AtomicU32,
+    /// `+0x10`: a pipeline state's packet head (`+0x10..+0x2C`, the 28
+    /// bytes a title's inlined `SetPipelineState` copies into the stream:
+    /// marker, 0, the object's own address, flags, tail). 0 elsewhere.
+    pub packet_head: std::sync::atomic::AtomicU64,
+    /// `+0x18..+0x38`: the console inline-writer fields (write cursor,
+    /// buffer start / end). Command lists point them at their own inline
+    /// buffer; pipeline states hold the rest of their packet there (self,
+    /// flags, tail 0); other objects leave them null.
+    pub inline: crate::console_list::InlineRecordSlots,
+    /// `+0x38..+0x550`: further fields a title's inlined code reads and
+    /// writes (`+0x140` flags, `+0x344` root parameter headers, `+0x544`
+    /// current pipeline). Nothing Strata keeps lives here.
+    pub console: crate::console_list::ConsoleFields,
+    /// The `ID3D12Device` that made the object (`GetDevice`).
+    pub device: *mut c_void,
+    pub meta: Mutex<ObjectMeta>,
+    drop_fn: unsafe fn(*mut c_void),
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(ComBase, packet_head) == 0x10);
+    assert!(std::mem::offset_of!(ComBase, inline) == 0x18);
+    assert!(std::mem::offset_of!(ComBase, console) == crate::console_list::CONSOLE_FIELDS_START);
+    assert!(
+        std::mem::offset_of!(ComBase, console)
+            + std::mem::size_of::<crate::console_list::ConsoleFields>()
+            == crate::console_list::CONSOLE_FIELDS_END
+    );
+    assert!(
+        std::mem::offset_of!(ComBase, inline)
+            + std::mem::offset_of!(crate::console_list::InlineRecordSlots, buf_start)
+            == 0x28
+    );
+    assert!(
+        std::mem::offset_of!(ComBase, inline)
+            + std::mem::offset_of!(crate::console_list::InlineRecordSlots, buf_end)
+            == 0x30
+    );
+};
+
+/// A COM object: the header, then the interface's own state.
+#[repr(C)]
+pub struct Com<T> {
+    pub base: ComBase,
+    pub inner: T,
+}
+
+unsafe fn drop_com<T>(p: *mut c_void) {
+    unsafe { drop(Box::from_raw(p as *mut Com<T>)) };
+}
+
+impl<T> Com<T> {
+    pub fn boxed(vtable: &'static [VTableSlot], device: *mut c_void, inner: T) -> *mut Self {
+        if !device.is_null() {
+            // Children keep their device alive (GetDevice hands it out).
+            unsafe { com_add_ref(device) };
+        }
+        Box::into_raw(Box::new(Self {
+            base: ComBase {
+                vtable: vtable.as_ptr(),
+                refs: AtomicU32::new(1),
+                packet_head: Default::default(),
+                inline: Default::default(),
+                console: Default::default(),
+                device,
+                meta: Mutex::new(ObjectMeta::default()),
+                drop_fn: drop_com::<T>,
+            },
+            inner,
+        }))
+    }
+
+    /// # Safety
+    /// `p` is a live `Com<T>`.
+    pub unsafe fn from<'a>(p: *mut c_void) -> &'a Self {
+        unsafe { &*(p as *const Self) }
+    }
+
+    /// The object's vtable as a slice of `n` slots (tests).
+    ///
+    /// # Safety
+    /// The vtable has at least `n` slots.
+    pub unsafe fn vtable(&self, n: usize) -> &[VTableSlot] {
+        unsafe { std::slice::from_raw_parts(self.base.vtable, n) }
+    }
+}
+
+/// `inner` of a `Com<T>` behind `p`, or `None` for null.
+unsafe fn inner<'a, T>(p: *mut c_void) -> Option<&'a T> {
+    (!p.is_null()).then(|| unsafe { &Com::<T>::from(p).inner })
+}
+
+unsafe extern "system" fn com_qi(
+    this: *mut c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        com_add_ref(this);
+        *out = this;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn com_add_ref(this: *mut c_void) -> u32 {
+    let b = unsafe { &*(this as *const ComBase) };
+    b.refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
+    let b = unsafe { &*(this as *const ComBase) };
+    let prev = b.refs.fetch_sub(1, Ordering::Release);
+    if prev != 1 {
+        return prev - 1;
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    let device = b.device;
+    let interfaces: Vec<usize> = b
+        .meta
+        .lock()
+        .unwrap()
+        .interfaces
+        .values()
+        .copied()
+        .collect();
+    let drop_fn = b.drop_fn;
+    unsafe {
+        drop_fn(this);
+        for i in interfaces {
+            release(i as *mut c_void);
+        }
+        if !device.is_null() {
+            release(device);
+        }
+    }
+    0
+}
+
+/// Calls `Release` (slot 2) on any COM object.
+unsafe fn release(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    unsafe {
+        let vt = *(p as *const *const VTableSlot);
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(2)).0);
+        f(p);
+    }
+}
+
+/// Calls `AddRef` (slot 1) on any COM object.
+unsafe fn add_ref(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    unsafe {
+        let vt = *(p as *const *const VTableSlot);
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(1)).0);
+        f(p);
+    }
+}
+
+unsafe extern "system" fn com_get_private_data(
+    this: *mut c_void,
+    guid: *const [u8; 16],
+    data_size: *mut u32,
+    out_data: *mut c_void,
+) -> i32 {
+    if guid.is_null() || data_size.is_null() {
+        return E_INVALIDARG;
+    }
+    let b = unsafe { &*(this as *const ComBase) };
+    let key = unsafe { *guid };
+    let guard = b.meta.lock().unwrap();
+    let bytes: Vec<u8> = if let Some(bytes) = guard.private_data.get(&key) {
+        bytes.clone()
+    } else if let Some(&iface) = guard.interfaces.get(&key) {
+        if !out_data.is_null() {
+            unsafe { add_ref(iface as *mut c_void) };
+        }
+        (iface as u64).to_le_bytes().to_vec()
+    } else {
+        unsafe { *data_size = 0 };
+        return DXGI_ERROR_NOT_FOUND;
+    };
+    let cap = unsafe { *data_size } as usize;
+    unsafe { *data_size = bytes.len() as u32 };
+    if !out_data.is_null() {
+        if cap < bytes.len() {
+            return 0x887A_0003u32 as i32; // DXGI_ERROR_MORE_DATA
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_data.cast::<u8>(), bytes.len())
+        };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn com_set_private_data(
+    this: *mut c_void,
+    guid: *const [u8; 16],
+    data_size: u32,
+    data: *const c_void,
+) -> i32 {
+    if guid.is_null() {
+        return E_INVALIDARG;
+    }
+    let b = unsafe { &*(this as *const ComBase) };
+    let key = unsafe { *guid };
+    let mut guard = b.meta.lock().unwrap();
+    if data.is_null() || data_size == 0 {
+        guard.private_data.remove(&key);
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size as usize) };
+        guard.private_data.insert(key, slice.to_vec());
+    }
+    S_OK
+}
+
+unsafe extern "system" fn com_set_private_data_interface(
+    this: *mut c_void,
+    guid: *const [u8; 16],
+    iface: *mut c_void,
+) -> i32 {
+    if guid.is_null() {
+        return E_INVALIDARG;
+    }
+    let b = unsafe { &*(this as *const ComBase) };
+    let key = unsafe { *guid };
+    let old = {
+        let mut guard = b.meta.lock().unwrap();
+        if iface.is_null() {
+            guard.interfaces.remove(&key)
+        } else {
+            unsafe { add_ref(iface) };
+            guard.interfaces.insert(key, iface as usize)
+        }
+    };
+    if let Some(o) = old {
+        unsafe { release(o as *mut c_void) };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn com_set_name(this: *mut c_void, name: *const u16) -> i32 {
+    if name.is_null() {
+        return E_INVALIDARG;
+    }
+    let b = unsafe { &*(this as *const ComBase) };
+    let mut len = 0usize;
+    unsafe {
+        while *name.add(len) != 0 && len < 4096 {
+            len += 1;
+        }
+        b.meta.lock().unwrap().name =
+            String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+    }
+    S_OK
+}
+
+unsafe extern "system" fn com_get_device(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let b = unsafe { &*(this as *const ComBase) };
+    if b.device.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+        return E_NOINTERFACE;
+    }
+    unsafe { com_qi(b.device, riid, out) }
+}
+
+/// Slots 0..8 every device child shares.
+const fn base_slots<const N: usize>() -> [VTableSlot; N] {
+    let mut vt = [VTableSlot(stub_notimpl as *const ()); N];
+    vt[SLOT_QUERY_INTERFACE] = slot!(com_qi);
+    vt[SLOT_ADD_REF] = slot!(com_add_ref);
+    vt[SLOT_RELEASE] = slot!(com_release);
+    vt[SLOT_GET_PRIVATE_DATA] = slot!(com_get_private_data);
+    vt[SLOT_SET_PRIVATE_DATA] = slot!(com_set_private_data);
+    vt[SLOT_SET_PRIVATE_DATA_INTERFACE] = slot!(com_set_private_data_interface);
+    vt[SLOT_SET_NAME] = slot!(com_set_name);
+    if N > SLOT_GET_DEVICE {
+        vt[SLOT_GET_DEVICE] = slot!(com_get_device);
+    }
+    vt
+}
+
+/// Writes a freshly made object to `out` (`QueryInterface` semantics: `out`
+/// null only checks parameters).
+unsafe fn hand_out<T>(obj: *mut Com<T>, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        unsafe { com_release(obj.cast()) };
+        return 1; // S_FALSE: parameters valid, nothing created
+    }
+    unsafe { *out = obj.cast() };
+    S_OK
+}
+
+// ============================================================================
+// The device backend
+// ============================================================================
+
+/// What a device shares with every object it makes: the GPU, console
+/// memory, and the pipeline and texture tables its queues execute with.
+pub struct Backend {
+    pub runner: Arc<ComputeRunner>,
+    pub uma: Arc<Mutex<UmaManager>>,
+    pub pipelines: PipelineTable,
+    pub textures: SharedTextures,
+    pub residency: crate::d3d12x::SharedResidency,
+    precompiler: Option<crate::pipeline_warm::Precompiler>,
+}
+
+static SHADER_TRANSLATIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub fn shader_translation_counts() -> (u64, u64) {
+    (
+        SHADER_TRANSLATIONS[1].load(Ordering::Relaxed),
+        SHADER_TRANSLATIONS[0].load(Ordering::Relaxed),
+    )
+}
+
+fn record_shader_translation(backend: &Backend, key: PipelineKey) {
+    let translated = backend.pipelines.lock().unwrap().contains_key(&key);
+    SHADER_TRANSLATIONS[usize::from(translated)].fetch_add(1, Ordering::Relaxed);
+}
+
+// SAFETY: the runner is internally synchronised; the rest is behind mutexes.
+unsafe impl Send for Backend {}
+unsafe impl Sync for Backend {}
+
+/// Title-visible memory: a console allocation, its host pointer and its GPU
+/// address.
+#[derive(Debug, Clone, Copy)]
+pub struct Block {
+    pub console_va: u64,
+    pub host: u64,
+    pub gpu_va: u64,
+    pub size: u64,
+    /// Freed when its owner goes (false for placed resources and views).
+    pub owned: bool,
+    /// From the GPU's UMA (false: plain host memory without a GPU address).
+    pub uma: bool,
+}
+
+impl Backend {
+    /// GPU-visible memory of `size` bytes, zeroed.
+    fn alloc(&self, size: u64) -> Option<Block> {
+        let mut u = self.uma.lock().unwrap();
+        let a = u.allocate_resource(&self.runner, size.max(256)).ok()?;
+        let host = a.cpu_ptr()? as u64;
+        Some(Block {
+            console_va: a.console_va,
+            host,
+            gpu_va: a.host_bda,
+            size: a.size,
+            owned: true,
+            uma: true,
+        })
+    }
+
+    fn free(&self, b: &Block) {
+        if b.owned && b.uma {
+            self.uma
+                .lock()
+                .unwrap()
+                .free_allocation(&self.runner, b.console_va);
+        }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        drop(self.precompiler.take());
+        // A queue keeps its device alive, so the backend outlives all of
+        // its queues and can retire their shared images and upload tickets.
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .destroy(&self.runner);
+        if let Err(error) = self.runner.flush_pipeline_cache() {
+            crate::crash::log_line(&format!("pipeline cache: {error}"));
+        }
+        crate::pipeline_cache::released(self);
+    }
+}
+
+/// Memory an object owns, freed through its device when the object goes.
+pub struct Owned {
+    pub dev: *mut c_void,
+    pub mem: Block,
+}
+
+// SAFETY: the device pointer is a COM reference the owner keeps alive.
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        free_block(self.dev, &self.mem);
+    }
+}
+
+/// Plain host memory for a device without a GPU (headless tests): the GPU
+/// address is the host address.
+fn host_layout(size: u64) -> Option<std::alloc::Layout> {
+    // 64 KiB alignment, like D3D12 resource placement (and T# base addresses
+    // need 256 bytes).
+    let aligned = size.max(256).checked_next_multiple_of(65536)?;
+    std::alloc::Layout::from_size_align(usize::try_from(aligned).ok()?, 65536).ok()
+}
+
+fn host_block(size: u64) -> Option<Block> {
+    let layout = host_layout(size)?;
+    // SAFETY: a non-zero-sized layout.
+    let p = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
+    (p != 0).then_some(Block {
+        console_va: p,
+        host: p,
+        gpu_va: p,
+        size: layout.size() as u64,
+        owned: true,
+        uma: false,
+    })
+}
+
+fn free_host_block(b: &Block) {
+    if b.owned && !b.uma && b.host != 0 {
+        // SAFETY: allocated by host_block with this layout.
+        unsafe { std::alloc::dealloc(b.host as *mut u8, host_layout(b.size).expect("allocated layout")) };
+    }
+}
+
+/// `ID3D12Device` state.
+pub struct DeviceInner {
+    pub backend: Option<Arc<Backend>>,
+}
+
+pub type StandardDevice = Com<DeviceInner>;
+
+fn device_inner<'a>(dev: *mut c_void) -> &'a DeviceInner {
+    // SAFETY: callers pass the device that made them (a live StandardDevice).
+    unsafe { &Com::<DeviceInner>::from(dev).inner }
+}
+
+fn alloc_block(dev: *mut c_void, size: u64) -> Option<Block> {
+    if size > isize::MAX as u64 {
+        return None;
+    }
+    if dev.is_null() {
+        return host_block(size);
+    }
+    match &device_inner(dev).backend {
+        Some(b) => b.alloc(size),
+        None => host_block(size),
+    }
+}
+
+fn free_block(dev: *mut c_void, b: &Block) {
+    if !b.uma {
+        free_host_block(b);
+        return;
+    }
+    if !dev.is_null()
+        && let Some(be) = &device_inner(dev).backend
+    {
+        be.free(b);
+    }
+}
+
+// ============================================================================
+// ID3D12Fence (11 slots)
+// ============================================================================
+
+pub struct FenceInner {
+    progress: Arc<FenceProgress>,
+    /// `(value, event)` pairs `SetEventOnCompletion` is waiting on.
+    waiters: Mutex<Vec<(u64, FenceEvent)>>,
+    pub cv: Condvar,
+    pub cv_lock: Mutex<()>,
+}
+
+struct FenceProgress {
+    value: AtomicU64,
+    released: AtomicBool,
+}
+
+impl Drop for FenceInner {
+    fn drop(&mut self) {
+        self.progress.released.store(true, Ordering::Release);
+    }
+}
+
+pub type StandardFence = Com<FenceInner>;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn SetEvent(h_event: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn DuplicateHandle(
+        source_process: *mut c_void,
+        source: *mut c_void,
+        target_process: *mut c_void,
+        target: *mut *mut c_void,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn QueryPerformanceCounter(count: *mut i64) -> i32;
+}
+
+#[cfg(not(windows))]
+unsafe fn SetEvent(_h: *mut c_void) -> i32 {
+    1
+}
+
+struct FenceEvent(usize);
+
+impl FenceEvent {
+    fn duplicate(event: *mut c_void) -> Result<Self, i32> {
+        #[cfg(windows)]
+        unsafe {
+            let process = GetCurrentProcess();
+            let mut handle = std::ptr::null_mut();
+            const DUPLICATE_SAME_ACCESS: u32 = 2;
+            if DuplicateHandle(process, event, process, &mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
+                == 0
+            {
+                return Err(E_INVALIDARG);
+            }
+            Ok(Self(handle as usize))
+        }
+        #[cfg(not(windows))]
+        Ok(Self(event as usize))
+    }
+
+    fn signal(self) {
+        if crate::wait_handles::enabled() {
+            crate::wait_handles::record_signal(self.0, crate::wait_handles::capture_callers());
+        }
+        unsafe { SetEvent(self.0 as *mut c_void) };
+    }
+}
+
+impl Drop for FenceEvent {
+    fn drop(&mut self) {
+        if crate::wait_handles::enabled() {
+            crate::wait_handles::record_close(self.0);
+        }
+        #[cfg(windows)]
+        unsafe { CloseHandle(self.0 as *mut c_void) };
+    }
+}
+
+impl FenceInner {
+    /// Completes the fence to `v`: fires the events waiting for it and wakes
+    /// blocked waiters.
+    pub fn signal(&self, v: u64) {
+        let ready = {
+            let mut waiters = self.waiters.lock().unwrap();
+            self.progress.value.store(v, Ordering::Release);
+            let (ready, pending): (Vec<_>, Vec<_>) =
+                waiters.drain(..).partition(|(target, _)| *target <= v);
+            *waiters = pending;
+            ready
+        };
+        for (_, event) in ready {
+            event.signal();
+        }
+        let _g = self.cv_lock.lock().unwrap();
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, v: u64, timeout: std::time::Duration, device: *mut c_void) -> i32 {
+        let _stall_guard = crate::live_stall::enter_stage(crate::live_stall::StallSample {
+            stage: crate::live_stall::Stage::FenceWait,
+            since: std::time::Instant::now(),
+            tid: 0,
+            pipeline: 0,
+            shader: 0,
+            target: Some(v),
+            queue: None,
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.cv_lock.lock().unwrap();
+        loop {
+            if device_removed(device) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            if self.progress.value.load(Ordering::Acquire) >= v {
+                return S_OK;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return HRESULT_WAIT_TIMEOUT;
+            }
+            let interval = (deadline - now).min(std::time::Duration::from_millis(50));
+            g = self.cv.wait_timeout(g, interval).unwrap().0;
+        }
+    }
+}
+
+unsafe extern "system" fn fence_get_completed(this: *mut c_void) -> u64 {
+    let fence = unsafe { Com::<FenceInner>::from(this) };
+    if device_removed(fence.base.device) {
+        u64::MAX
+    } else {
+        fence.inner.progress.value.load(Ordering::Acquire)
+    }
+}
+
+unsafe extern "system" fn fence_set_event_on_completion(
+    this: *mut c_void,
+    value: u64,
+    h_event: *mut c_void,
+) -> i32 {
+    let fence = unsafe { Com::<FenceInner>::from(this) };
+    let f = &fence.inner;
+    if device_removed(fence.base.device) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if h_event.is_null() {
+        // A null event blocks until the value is reached.
+        return f.wait(value, std::time::Duration::from_secs(10), fence.base.device);
+    }
+    let event = match FenceEvent::duplicate(h_event) {
+        Ok(event) => event,
+        Err(error) => return error,
+    };
+    let mut waiters = f.waiters.lock().unwrap();
+    if f.progress.value.load(Ordering::Acquire) < value {
+        waiters.push((value, event));
+    } else {
+        drop(waiters);
+        event.signal();
+    }
+    S_OK
+}
+
+unsafe extern "system" fn fence_signal(this: *mut c_void, val: u64) -> i32 {
+    let fence = unsafe { Com::<FenceInner>::from(this) };
+    if device_removed(fence.base.device) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    fence.inner.signal(val);
+    S_OK
+}
+
+static FENCE_VTABLE: [VTableSlot; FENCE_VTABLE_LEN] = {
+    let mut vt = base_slots::<FENCE_VTABLE_LEN>();
+    vt[FENCE_SLOT_GET_COMPLETED_VALUE] = slot!(fence_get_completed);
+    vt[FENCE_SLOT_SET_EVENT_ON_COMPLETION] = slot!(fence_set_event_on_completion);
+    vt[FENCE_SLOT_SIGNAL] = slot!(fence_signal);
+    vt
+};
+
+impl Com<FenceInner> {
+    pub fn new_boxed(initial: u64) -> *mut Self {
+        Self::new_boxed_with_device(initial, std::ptr::null_mut())
+    }
+
+    pub fn new_boxed_with_device(initial: u64, device: *mut c_void) -> *mut Self {
+        Com::boxed(
+            &FENCE_VTABLE,
+            device,
+            FenceInner {
+                progress: Arc::new(FenceProgress {
+                    value: AtomicU64::new(initial),
+                    released: AtomicBool::new(false),
+                }),
+                waiters: Mutex::new(Vec::new()),
+                cv: Condvar::new(),
+                cv_lock: Mutex::new(()),
+            },
+        )
+    }
+}
+
+// ============================================================================
+// ID3D12Resource (15 slots)
+// ============================================================================
+
+pub struct ResourceInner {
+    pub desc: ResourceDesc,
+    pub heap_props: HeapProperties,
+    pub mem: Block,
+    /// A placed resource's heap (kept alive while the resource lives).
+    pub heap: *mut c_void,
+    /// The resource's own memory (committed and reserved resources).
+    _owned: Option<Owned>,
+}
+
+// SAFETY: the heap pointer is a COM object reference only.
+unsafe impl Send for ResourceInner {}
+unsafe impl Sync for ResourceInner {}
+
+impl Drop for ResourceInner {
+    fn drop(&mut self) {
+        if straight_sparse_rgba8(&self.desc)
+            && let Some(owner) = &self._owned
+            && !owner.dev.is_null()
+            && let Some(backend) = &device_inner(owner.dev).backend
+        {
+            if let Err(error) = backend.runner.release_sparse_resource(self.mem.gpu_va) {
+                crate::crash::log_line(&format!("Sparse resource release: {error}"));
+            }
+            backend.uma.lock().unwrap().sparse_pool.release_range(self.mem.gpu_va, self.mem.size);
+        }
+
+        if !self.heap.is_null() {
+            unsafe { release(self.heap) };
+        }
+    }
+}
+
+pub type StandardResource = Com<ResourceInner>;
+
+/// Recognises a resource produced by our device before interpreting its COM body.
+pub(crate) unsafe fn is_present_resource(p: *mut c_void) -> bool {
+    crate::d3d12x::readable(p as u64, size_of::<StandardResource>())
+        && unsafe { p.cast::<*const VTableSlot>().read_unaligned() } == RESOURCE_VTABLE.as_ptr()
+}
+
+impl ResourceInner {
+    fn layout(&self) -> TextureLayout {
+        TextureLayout::of(&self.desc)
+    }
+
+    /// Byte offset of subresource `sub` (0 for buffers).
+    fn subresource_offset(&self, sub: u32) -> u64 {
+        if self.desc.dimension == DIMENSION_BUFFER {
+            return 0;
+        }
+        let t = self.layout();
+        let (m, s) = t.subresource(sub);
+        t.offset(m, s)
+    }
+
+    pub fn view(&self) -> ViewResource {
+        ViewResource {
+            gpu_va: self.mem.gpu_va,
+            desc: self.desc,
+        }
+    }
+}
+
+unsafe fn resource<'a>(p: *mut c_void) -> Option<&'a ResourceInner> {
+    unsafe { inner::<ResourceInner>(p) }
+}
+
+unsafe extern "system" fn res_map(
+    this: *mut c_void,
+    sub: u32,
+    read_range: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let resource = unsafe { Com::<ResourceInner>::from(this) };
+    let r = &resource.inner;
+    if !out.is_null() {
+        if r.mem.uma && !resource.base.device.is_null() {
+            let start = r.subresource_offset(sub);
+            let length = r.mem.size.saturating_sub(start);
+            let [begin, end] = if read_range.is_null() {
+                [0, length as usize]
+            } else {
+                unsafe { read_range.cast::<[usize; 2]>().read_unaligned() }
+            };
+            let end = (end as u64).min(length);
+            let device = unsafe { Com::<DeviceInner>::from(resource.base.device) };
+            if end > begin as u64
+                && let Some(backend) = &device.inner.backend
+                && let Err(error) = backend.uma.lock().unwrap().readback(
+                    &backend.runner,
+                    r.mem.console_va + start + begin as u64,
+                    end - begin as u64,
+                )
+            {
+                crate::crash::log_line(&format!("resource map readback: {error}"));
+                return E_FAIL;
+            }
+        }
+        unsafe { *out = (r.mem.host + r.subresource_offset(sub)) as *mut c_void };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn res_unmap(_this: *mut c_void, _sub: u32, _range: *const c_void) {}
+
+unsafe extern "system" fn res_get_desc(
+    this: *mut c_void,
+    out: *mut ResourceDesc,
+) -> *mut ResourceDesc {
+    let r = unsafe { &Com::<ResourceInner>::from(this).inner };
+    if !out.is_null() {
+        unsafe { *out = r.desc };
+    }
+    out
+}
+
+unsafe extern "system" fn res_get_gpu_va(this: *mut c_void) -> u64 {
+    unsafe { Com::<ResourceInner>::from(this) }.inner.mem.gpu_va
+}
+
+/// Copies between a subresource and caller memory, row by row.
+#[allow(clippy::too_many_arguments)]
+unsafe fn subresource_copy(
+    r: &ResourceInner,
+    sub: u32,
+    bx: *const Box3,
+    user: *mut u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+    to_resource: bool,
+) -> i32 {
+    if user.is_null() {
+        return E_INVALIDARG;
+    }
+    if r.desc.dimension == DIMENSION_BUFFER {
+        let (start, end) = if bx.is_null() {
+            (0, r.mem.size)
+        } else {
+            let b = unsafe { *bx };
+            (u64::from(b.left), u64::from(b.right).min(r.mem.size))
+        };
+        let n = end.saturating_sub(start) as usize;
+        unsafe {
+            let res = (r.mem.host + start) as *mut u8;
+            if to_resource {
+                std::ptr::copy_nonoverlapping(user, res, n);
+            } else {
+                std::ptr::copy_nonoverlapping(res, user, n);
+            }
+        }
+        return S_OK;
+    }
+    let t = r.layout();
+    let (m, s) = t.subresource(sub);
+    let (w, h) = t.extent(m);
+    let b = if bx.is_null() {
+        Box3 {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: if t.is_3d { t.slices(m) } else { 1 },
+        }
+    } else {
+        unsafe { *bx }
+    };
+    let bpe = u64::from(t.bytes);
+    let blk = t.block;
+    let row_bytes = u64::from(b.right.saturating_sub(b.left).div_ceil(blk)) * bpe;
+    let rows = b.bottom.saturating_sub(b.top).div_ceil(blk);
+    let pitch = t.row_pitch(m);
+    for z in b.front..b.back {
+        let slice = if t.is_3d { z } else { s };
+        let base = r.mem.host + t.offset(m, slice);
+        for y in 0..rows {
+            let res = base + u64::from(b.top / blk + y) * pitch + u64::from(b.left / blk) * bpe;
+            let usr = unsafe {
+                user.add(
+                    ((z - b.front) as usize) * depth_pitch as usize
+                        + y as usize * row_pitch as usize,
+                )
+            };
+            unsafe {
+                if to_resource {
+                    std::ptr::copy_nonoverlapping(usr, res as *mut u8, row_bytes as usize);
+                } else {
+                    std::ptr::copy_nonoverlapping(res as *const u8, usr, row_bytes as usize);
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn res_write_to_subresource(
+    this: *mut c_void,
+    dst_sub: u32,
+    dst_box: *const Box3,
+    src: *const c_void,
+    src_row_pitch: u32,
+    src_depth_pitch: u32,
+) -> i32 {
+    let r = unsafe { &Com::<ResourceInner>::from(this).inner };
+    unsafe {
+        subresource_copy(
+            r,
+            dst_sub,
+            dst_box,
+            src as *mut u8,
+            src_row_pitch,
+            src_depth_pitch,
+            true,
+        )
+    }
+}
+
+unsafe extern "system" fn res_read_from_subresource(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_row_pitch: u32,
+    dst_depth_pitch: u32,
+    src_sub: u32,
+    src_box: *const Box3,
+) -> i32 {
+    let r = unsafe { &Com::<ResourceInner>::from(this).inner };
+    unsafe {
+        subresource_copy(
+            r,
+            src_sub,
+            src_box,
+            dst as *mut u8,
+            dst_row_pitch,
+            dst_depth_pitch,
+            false,
+        )
+    }
+}
+
+unsafe extern "system" fn res_get_heap_props(
+    this: *mut c_void,
+    out_props: *mut HeapProperties,
+    out_flags: *mut u32,
+) -> i32 {
+    let r = unsafe { &Com::<ResourceInner>::from(this).inner };
+    if !out_props.is_null() {
+        unsafe { *out_props = r.heap_props };
+    }
+    if !out_flags.is_null() {
+        unsafe { *out_flags = 0 };
+    }
+    S_OK
+}
+
+static RESOURCE_VTABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = {
+    let mut vt = base_slots::<RESOURCE_VTABLE_LEN>();
+    vt[RESOURCE_SLOT_MAP] = slot!(res_map);
+    vt[RESOURCE_SLOT_UNMAP] = slot!(res_unmap);
+    vt[RESOURCE_SLOT_GET_DESC] = slot!(res_get_desc);
+    vt[RESOURCE_SLOT_GET_GPU_VA] = slot!(res_get_gpu_va);
+    vt[RESOURCE_SLOT_WRITE_TO_SUBRESOURCE] = slot!(res_write_to_subresource);
+    vt[RESOURCE_SLOT_READ_FROM_SUBRESOURCE] = slot!(res_read_from_subresource);
+    vt[RESOURCE_SLOT_GET_HEAP_PROPERTIES] = slot!(res_get_heap_props);
+    vt
+};
+
+impl Com<ResourceInner> {
+    /// A committed resource: its own memory, sized by Strata's layout.
+    pub fn new_boxed(
+        desc: ResourceDesc,
+        heap_props: HeapProperties,
+        device: *mut c_void,
+    ) -> *mut Self {
+        let size = resource_size(&desc);
+        let Some(mem) = alloc_block(device, size) else {
+            return std::ptr::null_mut();
+        };
+        Self::with_memory(desc, heap_props, device, mem, std::ptr::null_mut())
+    }
+
+    fn with_memory(
+        desc: ResourceDesc,
+        heap_props: HeapProperties,
+        device: *mut c_void,
+        mem: Block,
+        heap: *mut c_void,
+    ) -> *mut Self {
+        Com::boxed(
+            &RESOURCE_VTABLE,
+            device,
+            ResourceInner {
+                desc,
+                heap_props,
+                mem,
+                heap,
+                _owned: mem.owned.then_some(Owned { dev: device, mem }),
+            },
+        )
+    }
+}
+
+// ============================================================================
+// Simple device children
+// ============================================================================
+
+pub struct DescriptorHeapInner {
+    pub desc: DescriptorHeapDesc,
+    pub mem: Block,
+    _owned: Owned,
+}
+
+unsafe extern "system" fn heap_get_desc(
+    this: *mut c_void,
+    out: *mut DescriptorHeapDesc,
+) -> *mut DescriptorHeapDesc {
+    if !out.is_null() {
+        unsafe { *out = Com::<DescriptorHeapInner>::from(this).inner.desc };
+    }
+    out
+}
+
+unsafe extern "system" fn heap_cpu_start(this: *mut c_void, out: *mut u64) -> *mut u64 {
+    if !out.is_null() {
+        unsafe { *out = Com::<DescriptorHeapInner>::from(this).inner.mem.host };
+    }
+    out
+}
+
+unsafe extern "system" fn heap_gpu_start(this: *mut c_void, out: *mut u64) -> *mut u64 {
+    if !out.is_null() {
+        unsafe { *out = Com::<DescriptorHeapInner>::from(this).inner.mem.gpu_va };
+    }
+    out
+}
+
+static DESCRIPTOR_HEAP_VTABLE: [VTableSlot; 11] = {
+    let mut vt = base_slots::<11>();
+    vt[8] = slot!(heap_get_desc);
+    vt[9] = slot!(heap_cpu_start);
+    vt[10] = slot!(heap_gpu_start);
+    vt
+};
+
+pub struct RootSignatureInner {
+    pub layout: Arc<RootLayout>,
+    /// The static samplers' S# table.
+    pub samplers: Option<Block>,
+    _owned: Option<Owned>,
+}
+
+static ROOT_SIGNATURE_VTABLE: [VTableSlot; 8] = base_slots::<8>();
+
+pub struct PipelineStateInner {
+    pub key: PipelineKey,
+    pub compute: bool,
+    pub root: Option<Arc<RootLayout>>,
+}
+
+unsafe extern "system" fn pso_get_cached_blob(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *out = crate::thunks::ComBlob::new_boxed(Vec::new()) as *mut c_void };
+    S_OK
+}
+
+static PIPELINE_STATE_VTABLE: [VTableSlot; 9] = {
+    let mut vt = base_slots::<9>();
+    vt[8] = slot!(pso_get_cached_blob);
+    vt
+};
+
+pub struct AllocatorInner {
+    pub list_type: u32,
+}
+
+static ALLOCATOR_VTABLE: [VTableSlot; 9] = {
+    let mut vt = base_slots::<9>();
+    vt[8] = slot!(stub_ok); // Reset
+    vt
+};
+
+pub struct HeapInner {
+    pub desc: HeapDesc,
+    pub mem: Block,
+    _owned: Owned,
+}
+
+impl Drop for HeapInner {
+    fn drop(&mut self) {
+        if !self._owned.dev.is_null()
+            && let Some(backend) = &device_inner(self._owned.dev).backend
+        {
+            backend.runner.release_sparse_heap(self.mem.gpu_va);
+            backend.uma.lock().unwrap().sparse_pool.release_heap(self.mem.gpu_va);
+        }
+    }
+}
+
+unsafe extern "system" fn d3d_heap_get_desc(
+    this: *mut c_void,
+    out: *mut HeapDesc,
+) -> *mut HeapDesc {
+    if !out.is_null() {
+        unsafe { *out = Com::<HeapInner>::from(this).inner.desc };
+    }
+    out
+}
+
+static HEAP_VTABLE: [VTableSlot; 9] = {
+    let mut vt = base_slots::<9>();
+    vt[8] = slot!(d3d_heap_get_desc);
+    vt
+};
+
+pub struct QueryHeapInner {
+    pub desc: QueryHeapDesc,
+    pub mem: Block,
+    pub stride: u64,
+    _owned: Owned,
+}
+
+static QUERY_HEAP_VTABLE: [VTableSlot; 8] = base_slots::<8>();
+
+pub struct CommandSignatureInner {
+    pub layout: Arc<IndirectLayout>,
+}
+
+static COMMAND_SIGNATURE_VTABLE: [VTableSlot; 8] = base_slots::<8>();
+
+// ============================================================================
+// ID3D12GraphicsCommandList (80 slots)
+// ============================================================================
+
+/// What the root of one pipeline type (graphics or compute) holds.
+#[derive(Clone)]
+struct RootState {
+    layout: Option<Arc<RootLayout>>,
+    shadow: [u32; 256],
+    sampler_table: u64,
+}
+
+impl Default for RootState {
+    fn default() -> Self {
+        Self {
+            layout: None,
+            shadow: [0; 256],
+            sampler_table: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ListState {
+    graphics: RootState,
+    compute: RootState,
+    /// Which root signature (graphics or compute) was most recently bound.
+    active_root_graphics: bool,
+    /// Which root the engine last received (graphics or compute), and
+    /// whether it changed since.
+    pushed: Option<bool>,
+    dirty: bool,
+    /// Ending-access resolves recorded in `BeginRenderPass`, flushed by `EndRenderPass`.
+    render_pass_resolves: Vec<ThinCommand>,
+}
+
+pub struct CommandListInner {
+    pub list_type: u32,
+    pub closed: AtomicBool,
+    pub thin: Mutex<ThinCommandList>,
+    state: Mutex<ListState>,
+    /// The buffer `+0x18` / `+0x28` / `+0x30` point at: what a title's
+    /// inlined fast paths write ([`crate::console_list`]).
+    pub inline_buf: crate::console_list::InlineBuffer,
+    inline_draining: AtomicBool,
+    /// `AllocateUploadMemory` blocks of this list.
+    upload: Mutex<UploadArena>,
+}
+
+/// GPU-visible title memory a list hands out with `AllocateUploadMemory`.
+/// A recording's blocks are reused only three recordings later: the GPU
+/// may still read them after the list is reset (only an allocator reset
+/// guarantees it has finished, and Strata does not track allocators).
+#[derive(Default)]
+struct UploadArena {
+    /// `(start, capacity)` of the block being carved, and bytes used in it.
+    cur: Option<(usize, usize)>,
+    used: usize,
+    /// Blocks of the current recording.
+    blocks: Vec<(usize, usize)>,
+    /// Blocks of the previous recordings, newest last.
+    retired: std::collections::VecDeque<Vec<(usize, usize)>>,
+    /// Blocks free for reuse.
+    free: Vec<(usize, usize)>,
+}
+
+const UPLOAD_BLOCK: usize = 1 << 20;
+const UPLOAD_KEEP_RECORDINGS: usize = 3;
+
+impl UploadArena {
+    fn take(&mut self, size: usize, align: usize) -> Option<usize> {
+        let align = align.max(16).next_power_of_two();
+        let size = size.max(16);
+        if let Some((start, cap)) = self.cur {
+            let at = (start + self.used).next_multiple_of(align);
+            if at + size <= start + cap {
+                self.used = at + size - start;
+                return Some(at);
+            }
+        }
+        let need = (size + align).max(UPLOAD_BLOCK);
+        let block = match self.free.iter().position(|&(_, c)| c >= need) {
+            Some(i) => self.free.swap_remove(i),
+            None => {
+                // SAFETY: XMem allocation, GPU-visible through the UMA.
+                let p = unsafe {
+                    crate::thunks::xmem_virtual_alloc(std::ptr::null_mut(), need, 0x3000, 4)
+                };
+                if p.is_null() {
+                    return None;
+                }
+                (p as usize, need)
+            }
+        };
+        self.blocks.push(block);
+        self.cur = Some(block);
+        let at = block.0.next_multiple_of(align);
+        self.used = at + size - block.0;
+        Some(at)
+    }
+
+    /// A new recording: this one's blocks retire; old enough ones are reused.
+    fn next_recording(&mut self) {
+        let done = std::mem::take(&mut self.blocks);
+        self.retired.push_back(done);
+        while self.retired.len() > UPLOAD_KEEP_RECORDINGS {
+            let old = self.retired.pop_front().unwrap_or_default();
+            self.free.extend(old);
+        }
+        self.cur = None;
+        self.used = 0;
+    }
+}
+
+impl Drop for UploadArena {
+    fn drop(&mut self) {
+        let all = self
+            .blocks
+            .drain(..)
+            .chain(self.retired.drain(..).flatten())
+            .chain(self.free.drain(..));
+        for (p, _) in all {
+            // SAFETY: blocks from `xmem_virtual_alloc`; MEM_RELEASE.
+            unsafe { crate::thunks::xmem_virtual_free(p as *mut c_void, 0, 0x8000) };
+        }
+    }
+}
+
+/// #148 `AllocateUploadMemory(size, alignment)`: CPU-writable, GPU-visible
+/// memory for this recording (null when it cannot be had).
+unsafe extern "system" fn cl_allocate_upload_memory(
+    this: *mut c_void,
+    size: usize,
+    align: usize,
+) -> *mut u8 {
+    let l = cl(this);
+    let mut a = l.upload.lock().unwrap_or_else(|e| e.into_inner());
+    a.take(size, align)
+        .map_or(std::ptr::null_mut(), |p| p as *mut u8)
+}
+
+pub type StandardCommandList = Com<CommandListInner>;
+
+/// The list behind `this`, after draining what the title wrote inline
+/// since the last call: every vtable method goes through here, so inline
+/// and vtable-recorded commands keep the title's order.
+fn cl<'a>(this: *mut c_void) -> &'a CommandListInner {
+    // SAFETY: called from this list's own vtable methods.
+    let com = unsafe { Com::<CommandListInner>::from(this) };
+    drain_inline(this, com);
+    &com.inner
+}
+
+fn inline_index_buffer(va: u64, count: u32, index_type: u32) -> ThinCommand {
+    let size = (crate::console_list::index_size(index_type) * u64::from(count))
+        .min(u64::from(u32::MAX)) as u32;
+    match index_type {
+        0 | 1 => ThinCommand::SetIndexBuffer {
+            va,
+            size,
+            index32: index_type == 1,
+        },
+        2 => ThinCommand::SetIndexBuffer8 { va, size },
+        _ => ThinCommand::SetIndexBuffer {
+            va: 0,
+            size: 0,
+            index32: false,
+        },
+    }
+}
+
+fn indexed_draw_signature() -> Arc<IndirectLayout> {
+    static SIGNATURE: std::sync::OnceLock<Arc<IndirectLayout>> = std::sync::OnceLock::new();
+    Arc::clone(SIGNATURE.get_or_init(|| {
+        Arc::new(IndirectLayout {
+            stride: IndirectArg::DrawIndexed.bytes(),
+            args: vec![IndirectArg::DrawIndexed],
+        })
+    }))
+}
+
+fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
+    let l = &com.inner;
+    if l.inline_buf.read.load(Ordering::Acquire) >= com.base.inline.written() {
+        return;
+    }
+    // Decoded draws flush the root through `cl` again: no re-entry.
+    if l.inline_draining.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let before = l.inline_buf.undecoded.load(Ordering::Relaxed);
+    use crate::console_list::InlineOp as Op;
+    use crate::console_list::RecordParam;
+    let map_params = |lay: &Arc<RootLayout>| {
+        lay.params
+            .iter()
+            .map(|p| match p {
+                RootParam::Constants { .. } => RecordParam::Constants,
+                RootParam::Table { .. } => RecordParam::Table,
+                RootParam::Descriptor { .. } => RecordParam::Descriptor,
+            })
+            .collect()
+    };
+    let (compute_params, graphics_params, graphics_active) = {
+        let st = l.state.lock().unwrap();
+        (
+            st.compute.layout.as_ref().map(map_params),
+            st.graphics.layout.as_ref().map(map_params),
+            st.active_root_graphics,
+        )
+    };
+    for op in l.inline_buf.drain(
+        &com.base.inline,
+        &crate::console_list::HostMemory,
+        compute_params,
+        graphics_params,
+        graphics_active,
+    ) {
+        match op {
+            Op::Draw {
+                vertex_count,
+                instance_count,
+            } => {
+                flush_root(this, true);
+                l.thin
+                    .lock()
+                    .unwrap()
+                    .draw_instanced(vertex_count, instance_count, 0, 0);
+            }
+            Op::DrawIndexed {
+                index_va,
+                max_indices,
+                index_type,
+                index_count,
+                first_index,
+                instance_count,
+            } => {
+                flush_root(this, true);
+                let mut thin = l.thin.lock().unwrap();
+                thin.push(inline_index_buffer(index_va, max_indices, index_type));
+                thin.draw_indexed_instanced(index_count, instance_count, first_index, 0, 0);
+            }
+            Op::DrawIndirect {
+                args_va,
+                indexed,
+                index_va,
+                max_indices,
+                index_type,
+            } => {
+                flush_root(this, true);
+                let mut thin = l.thin.lock().unwrap();
+                if indexed {
+                    thin.push(inline_index_buffer(index_va, max_indices, index_type));
+                    thin.push(ThinCommand::ExecuteIndirect {
+                        layout: indexed_draw_signature(),
+                        max_count: 1,
+                        args_va,
+                        count_va: 0,
+                    });
+                } else {
+                    thin.draw_indirect(args_va, u32::MAX, u32::MAX);
+                }
+            }
+            Op::DrawIndirectMulti {
+                args_va,
+                count_va,
+                max_count,
+                stride,
+                indexed,
+                index_va,
+                max_indices,
+                index_type,
+            } => {
+                flush_root(this, true);
+                let mut thin = l.thin.lock().unwrap();
+                let arg = if indexed {
+                    thin.push(inline_index_buffer(index_va, max_indices, index_type));
+                    IndirectArg::DrawIndexed
+                } else {
+                    IndirectArg::Draw
+                };
+                let stride = if stride != 0 { stride } else { arg.bytes() };
+                thin.push(ThinCommand::ExecuteIndirect {
+                    layout: Arc::new(IndirectLayout {
+                        stride,
+                        args: vec![arg],
+                    }),
+                    max_count,
+                    args_va,
+                    count_va,
+                });
+            }
+            Op::Dispatch {
+                x,
+                y,
+                z,
+                is_thread_count,
+            } => {
+                flush_root(this, false);
+                l.thin
+                    .lock()
+                    .unwrap()
+                    .dispatch(x, y, z, [1, 1, 1], is_thread_count);
+            }
+            Op::DispatchIndirect { args_va } => {
+                flush_root(this, false);
+                l.thin.lock().unwrap().dispatch_indirect(args_va);
+            }
+            Op::DispatchMesh { x, y, z } => {
+                flush_root(this, true);
+                l.thin
+                    .lock()
+                    .unwrap()
+                    .push(ThinCommand::DispatchMesh { x, y, z });
+            }
+            Op::DispatchMeshIndirectMulti {
+                args_va,
+                count_va,
+                max_count,
+                stride,
+            } => {
+                flush_root(this, true);
+                let stride = if stride != 0 {
+                    stride
+                } else {
+                    IndirectArg::DispatchMesh.bytes()
+                };
+                l.thin.lock().unwrap().push(ThinCommand::ExecuteIndirect {
+                    layout: Arc::new(IndirectLayout {
+                        stride,
+                        args: vec![IndirectArg::DispatchMesh],
+                    }),
+                    max_count,
+                    args_va,
+                    count_va,
+                });
+            }
+            Op::UserData {
+                offset_dw, values, ..
+            } => l.thin.lock().unwrap().push_sgprs(offset_dw, &values),
+            Op::Topology(t) => l.thin.lock().unwrap().push(ThinCommand::SetTopology(t)),
+            Op::WriteMemory { va, values } => {
+                let mut thin = l.thin.lock().unwrap();
+                for (k, v) in values.into_iter().enumerate() {
+                    thin.push(ThinCommand::FillMemory {
+                        va: va + 4 * k as u64,
+                        len: 4,
+                        pattern: [v, 0, 0, 0],
+                        dwords: 1,
+                    });
+                }
+            }
+            Op::CopyMemory { dst, src, bytes } => {
+                l.thin.lock().unwrap().push(ThinCommand::CopyMemory {
+                    dst,
+                    src,
+                    len: bytes,
+                })
+            }
+            Op::FillMemory { va, bytes, value } => {
+                l.thin.lock().unwrap().push(ThinCommand::FillMemory {
+                    va,
+                    len: bytes,
+                    pattern: [value; 4],
+                    dwords: 1,
+                })
+            }
+            Op::Timestamp { va } => l
+                .thin
+                .lock()
+                .unwrap()
+                .push(ThinCommand::WriteTimestamp { va }),
+            Op::RootArg {
+                graphics,
+                index,
+                kind,
+                offset_dw,
+                values,
+            } => match kind {
+                RecordParam::Constants => root_constants(this, graphics, index, &values, offset_dw),
+                RecordParam::Table => root_address(this, graphics, index, u64::from(values[0])),
+                RecordParam::Descriptor => root_address(
+                    this,
+                    graphics,
+                    index,
+                    u64::from(values[0]) | (u64::from(values[1]) << 32),
+                ),
+            },
+            Op::SetPipeline { pso } => unsafe { cl_set_pso(this, pso as usize as *mut c_void) },
+            Op::Predication { va, skip_if_zero } => l
+                .thin
+                .lock()
+                .unwrap()
+                .push(ThinCommand::SetPredication { va, skip_if_zero }),
+        }
+    }
+    if l.inline_buf.overflowed() {
+        log_once("inline command stream: write cursor overflowed inline buffer");
+    }
+    if l.inline_buf.undecoded.load(Ordering::Relaxed) != before {
+        log_once("inline command stream: packets Strata does not decode were skipped");
+    }
+    l.inline_draining.store(false, Ordering::Release);
+}
+
+fn record(this: *mut c_void, cmd: ThinCommand) {
+    cl(this).thin.lock().unwrap().push(cmd);
+}
+
+/// Before a draw (`graphics`) or dispatch: the engine gets that root's
+/// SGPRs and layout if they changed or the other root was pushed last.
+fn flush_root(this: *mut c_void, graphics: bool) {
+    let l = cl(this);
+    let mut st = l.state.lock().unwrap();
+    if st.pushed == Some(graphics) && !st.dirty {
+        return;
+    }
+    let root = if graphics { &st.graphics } else { &st.compute };
+    let (dwords, spilled, vt) = root.layout.as_ref().map_or((32, false, 30), |r| {
+        (r.dwords.max(32), r.spilled, r.vertex_table_sgpr)
+    });
+    let values = root.shadow[..dwords.min(256) as usize].to_vec();
+    let mut thin = l.thin.lock().unwrap();
+    thin.push(ThinCommand::SetRootLayout {
+        dwords,
+        spilled,
+        vertex_table_sgpr: vt,
+    });
+    thin.push_sgprs(0, &values);
+    st.pushed = Some(graphics);
+    st.dirty = false;
+}
+
+/// Writes root values: `sgpr` onward of the chosen root.
+fn set_root(this: *mut c_void, graphics: bool, sgpr: usize, values: &[u32]) {
+    let mut st = cl(this).state.lock().unwrap();
+    let root = if graphics {
+        &mut st.graphics
+    } else {
+        &mut st.compute
+    };
+    for (i, &v) in values.iter().enumerate() {
+        if let Some(s) = root.shadow.get_mut(sgpr + i) {
+            *s = v;
+        }
+    }
+    st.dirty = true;
+}
+
+/// The user SGPR of root parameter `idx` of the chosen root.
+fn param_sgpr(this: *mut c_void, graphics: bool, idx: u32) -> Option<(usize, RootParam)> {
+    let st = cl(this).state.lock().unwrap();
+    let root = if graphics { &st.graphics } else { &st.compute };
+    let p = root.layout.as_ref()?.params.get(idx as usize)?.clone();
+    Some((p.sgpr() as usize, p))
+}
+
+unsafe extern "system" fn cl_get_type(this: *mut c_void) -> u32 {
+    cl(this).list_type
+}
+
+unsafe extern "system" fn cl_close(this: *mut c_void) -> i32 {
+    cl(this).closed.store(true, Ordering::Release);
+    S_OK
+}
+
+unsafe extern "system" fn cl_reset(
+    this: *mut c_void,
+    _alloc: *mut c_void,
+    pso: *mut c_void,
+) -> i32 {
+    let l = cl(this);
+    l.closed.store(false, Ordering::Release);
+    l.thin.lock().unwrap().reset();
+    l.upload
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .next_recording();
+    l.inline_buf
+        .reset(unsafe { &Com::<CommandListInner>::from(this).base.inline });
+    *l.state.lock().unwrap() = ListState::default();
+    if !pso.is_null() {
+        unsafe { cl_set_pso(this, pso) };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
+    *cl(this).state.lock().unwrap() = ListState::default();
+    if !pso.is_null() {
+        unsafe { cl_set_pso(this, pso) };
+    }
+}
+
+unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vc: u32, ic: u32, sv: u32, si: u32) {
+    flush_root(this, true);
+    cl(this).thin.lock().unwrap().draw_instanced(vc, ic, sv, si);
+}
+
+unsafe extern "system" fn cl_draw_indexed_instanced(
+    this: *mut c_void,
+    index_count: u32,
+    ic: u32,
+    start_index: u32,
+    base_vertex: i32,
+    si: u32,
+) {
+    flush_root(this, true);
+    cl(this).thin.lock().unwrap().draw_indexed_instanced(
+        index_count,
+        ic,
+        start_index,
+        base_vertex,
+        si,
+    );
+}
+
+unsafe extern "system" fn cl_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    flush_root(this, false);
+    cl(this)
+        .thin
+        .lock()
+        .unwrap()
+        .dispatch(x, y, z, [1, 1, 1], false);
+}
+
+unsafe extern "system" fn cl_copy_buffer_region(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_offset: u64,
+    src: *mut c_void,
+    src_offset: u64,
+    num_bytes: u64,
+) {
+    let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
+        return;
+    };
+    record(
+        this,
+        ThinCommand::CopyMemory {
+            dst: d.mem.gpu_va + dst_offset,
+            src: s.mem.gpu_va + src_offset,
+            len: num_bytes,
+        },
+    );
+}
+
+/// A copy location as a surface: address, pitches, element size, and the
+/// subresource's extent in elements.
+fn copy_surface(loc: &TextureCopyLocation) -> Option<(Surface, [u32; 3], u32)> {
+    let r = unsafe { resource(loc.resource) }?;
+    if loc.copy_type == 1 {
+        // Placed footprint: offset, then format, width, height, depth, row pitch.
+        let offset = u64::from(loc.u[0]) | (u64::from(loc.u[1]) << 32);
+        let (fmt, w, h, d, pitch) = (loc.u[2], loc.u[3], loc.u[4], loc.u[5], loc.u[6]);
+        let (bytes, block) = dxgi_bytes(fmt);
+        let rows = h.div_ceil(block);
+        Some((
+            Surface {
+                va: r.mem.gpu_va + offset,
+                row_pitch: u64::from(pitch),
+                slice_pitch: u64::from(pitch) * u64::from(rows),
+                bpe: bytes,
+            },
+            [w.div_ceil(block), rows, d.max(1)],
+            block,
+        ))
+    } else if r.desc.dimension == DIMENSION_BUFFER {
+        None
+    } else {
+        let t = TextureLayout::of(&r.desc);
+        let (m, s) = t.subresource(loc.u[0]);
+        let (w, h) = t.extent(m);
+        Some((
+            Surface {
+                va: r.mem.gpu_va + t.offset(m, if t.is_3d { 0 } else { s }),
+                row_pitch: t.row_pitch(m),
+                slice_pitch: t.slice_bytes(m),
+                bpe: t.bytes,
+            },
+            [
+                w.div_ceil(t.block),
+                h.div_ceil(t.block),
+                if t.is_3d { t.slices(m) } else { 1 },
+            ],
+            t.block,
+        ))
+    }
+}
+
+unsafe extern "system" fn cl_copy_texture_region(
+    this: *mut c_void,
+    dst: *const TextureCopyLocation,
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    src: *const TextureCopyLocation,
+    src_box: *const Box3,
+) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    let (Some((ds, dext, dblk)), Some((ss, sext, sblk))) = (
+        copy_surface(unsafe { &*dst }),
+        copy_surface(unsafe { &*src }),
+    ) else {
+        log_once("CopyTextureRegion: buffer-to-buffer or unknown resource location");
+        return;
+    };
+    if ds.bpe == 0 || ds.bpe != ss.bpe {
+        log_once("CopyTextureRegion: incompatible source/destination element size");
+        return;
+    }
+    if dblk > 1 && (dx % dblk != 0 || dy % dblk != 0) {
+        log_once("CopyTextureRegion: unaligned block-compressed destination origin");
+        return;
+    }
+    let (origin, extent) = if src_box.is_null() {
+        ([0, 0, 0], sext)
+    } else {
+        let b = unsafe { *src_box };
+        if b.left >= b.right || b.top >= b.bottom || b.front >= b.back {
+            log_once("CopyTextureRegion: empty or inverted source box");
+            return;
+        }
+        if sblk > 1 && (b.left % sblk != 0 || b.top % sblk != 0) {
+            log_once("CopyTextureRegion: unaligned block-compressed source box origin");
+            return;
+        }
+        (
+            [b.left / sblk, b.top / sblk, b.front],
+            [
+                (b.right - b.left).div_ceil(sblk),
+                (b.bottom - b.top).div_ceil(sblk),
+                b.back - b.front,
+            ],
+        )
+    };
+    let dst_origin = [dx / dblk, dy / dblk, dz];
+    let in_bounds = |orig: [u32; 3], ext: [u32; 3], lim: [u32; 3]| -> bool {
+        orig[0].checked_add(ext[0]).is_some_and(|e| e <= lim[0])
+            && orig[1].checked_add(ext[1]).is_some_and(|e| e <= lim[1])
+            && orig[2].checked_add(ext[2]).is_some_and(|e| e <= lim[2])
+    };
+    if !in_bounds(origin, extent, sext) || !in_bounds(dst_origin, extent, dext) {
+        log_once("CopyTextureRegion: copy box exceeds source or destination bounds");
+        return;
+    }
+    record(
+        this,
+        ThinCommand::CopyTexture(Box::new(TextureCopy {
+            dst: ds,
+            dst_origin,
+            src: ss,
+            src_origin: origin,
+            extent,
+        })),
+    );
+}
+
+unsafe extern "system" fn cl_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+    let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
+        return;
+    };
+    // Same desc, same layout: the bytes copy as they are.
+    let len = if s.desc.dimension == DIMENSION_BUFFER {
+        s.desc.width
+    } else {
+        TextureLayout::of(&s.desc).total_bytes()
+    };
+    record(
+        this,
+        ThinCommand::CopyMemory {
+            dst: d.mem.gpu_va,
+            src: s.mem.gpu_va,
+            len: len.min(d.mem.size).min(s.mem.size),
+        },
+    );
+}
+
+unsafe extern "system" fn cl_resolve_subresource(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_sub: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    _format: u32,
+) {
+    // Strata renders single-sampled: a resolve is a subresource copy.
+    let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
+        return;
+    };
+    let t = TextureLayout::of(&s.desc);
+    let (m, _) = t.subresource(src_sub);
+    record(
+        this,
+        ThinCommand::CopyMemory {
+            dst: d.mem.gpu_va + d.subresource_offset(dst_sub),
+            src: s.mem.gpu_va + s.subresource_offset(src_sub),
+            len: t.slice_bytes(m),
+        },
+    );
+}
+
+unsafe extern "system" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
+    // Console D3D_PRIMITIVE_TOPOLOGY_RECTLIST (13): marked so the draw runs
+    // as a triangle list through the rect geometry shader (`strata_shader::rect`).
+    let vk_t = if t == strata_shader::rect::RECTLIST_TOPOLOGY_ID {
+        strata_shader::rect::RECTLIST_VK_MARKER
+    } else {
+        vk_topology(t)
+    };
+    record(this, ThinCommand::SetTopology(vk_t));
+}
+
+unsafe extern "system" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *const Viewport) {
+    if n == 0 || vps.is_null() {
+        return;
+    }
+    let v = unsafe { *vps };
+    record(
+        this,
+        ThinCommand::SetViewport(
+            [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits),
+        ),
+    );
+}
+
+unsafe extern "system" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rects: *const Rect) {
+    if n == 0 || rects.is_null() {
+        return;
+    }
+    let r = unsafe { *rects };
+    record(
+        this,
+        ThinCommand::SetScissor([r.left, r.top, r.right, r.bottom]),
+    );
+}
+
+unsafe extern "system" fn cl_om_set_blend_factor(this: *mut c_void, f: *const f32) {
+    let v = if f.is_null() {
+        [1.0; 4]
+    } else {
+        unsafe { std::ptr::read_unaligned(f as *const [f32; 4]) }
+    };
+    record(this, ThinCommand::SetBlendFactor(v.map(f32::to_bits)));
+}
+
+unsafe extern "system" fn cl_om_set_stencil_ref(this: *mut c_void, r: u32) {
+    record(this, ThinCommand::SetStencilRef(r));
+}
+
+unsafe extern "system" fn cl_set_pso(this: *mut c_void, pso: *mut c_void) {
+    let Some(p) = (unsafe { inner::<PipelineStateInner>(pso) }) else {
+        return;
+    };
+    let key = p.key;
+    cl(this).thin.lock().unwrap().bind_pipeline(key);
+    let com = unsafe { Com::<CommandListInner>::from(this) };
+    com.base.console.set_current_pipeline(pso as u64);
+}
+
+unsafe extern "system" fn cl_resource_barrier(
+    this: *mut c_void,
+    n: u32,
+    barriers: *const ResourceBarrier,
+) {
+    if n == 0 || barriers.is_null() {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(barriers, n as usize) };
+    let mut thin = cl(this).thin.lock().unwrap();
+    for b in slice {
+        let va = unsafe { resource(b.resource) }.map_or(0, |r| r.mem.gpu_va);
+        thin.resource_barrier(va, b.u[1], b.u[2]);
+    }
+}
+
+unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_void) {
+    let Some(b) = (unsafe { inner::<CommandListInner>(bundle) }) else {
+        return;
+    };
+    let cmds: Vec<ThinCommand> = b.thin.lock().unwrap().commands().to_vec();
+    let mut t = cl(this).thin.lock().unwrap();
+    for c in cmds {
+        t.push(c);
+    }
+    // The bundle's binds may have changed the engine's root.
+    cl(this).state.lock().unwrap().dirty = true;
+}
+
+unsafe extern "system" fn cl_set_descriptor_heaps(
+    _this: *mut c_void,
+    _n: u32,
+    _heaps: *const *mut c_void,
+) {
+    // Descriptor handles are absolute addresses: nothing to bind.
+}
+
+fn set_root_signature(this: *mut c_void, rs: *mut c_void, graphics: bool) {
+    let Some(r) = (unsafe { inner::<RootSignatureInner>(rs) }) else {
+        return;
+    };
+    let mut st = cl(this).state.lock().unwrap();
+    st.active_root_graphics = graphics;
+    let root = if graphics {
+        &mut st.graphics
+    } else {
+        &mut st.compute
+    };
+    if root
+        .layout
+        .as_ref()
+        .is_some_and(|l| Arc::ptr_eq(l, &r.layout))
+    {
+        return;
+    }
+    root.layout = Some(Arc::clone(&r.layout));
+    // The headers a title's inlined root-argument writes start from.
+    let com = unsafe { Com::<CommandListInner>::from(this) };
+    for i in 0..crate::console_list::MAX_ROOT_PARAMS {
+        com.base.console.set_param_header(i);
+    }
+    root.shadow = [0; 256];
+    root.sampler_table = r.samplers.map_or(0, |b| b.gpu_va);
+    if let (Some(s), true) = (r.layout.sampler_table_sgpr, root.sampler_table != 0) {
+        let a = root.sampler_table;
+        root.shadow[s as usize] = a as u32;
+        root.shadow[s as usize + 1] = (a >> 32) as u32;
+    }
+    st.dirty = true;
+}
+
+unsafe extern "system" fn cl_set_compute_root_signature(this: *mut c_void, rs: *mut c_void) {
+    set_root_signature(this, rs, false);
+}
+
+unsafe extern "system" fn cl_set_graphics_root_signature(this: *mut c_void, rs: *mut c_void) {
+    set_root_signature(this, rs, true);
+}
+
+fn root_address(this: *mut c_void, graphics: bool, idx: u32, va: u64) {
+    match param_sgpr(this, graphics, idx) {
+        Some((s, _)) => set_root(this, graphics, s, &[va as u32, (va >> 32) as u32]),
+        None => log_once("root parameter set without a root signature"),
+    }
+}
+
+unsafe extern "system" fn cl_set_compute_root_table(this: *mut c_void, idx: u32, handle: u64) {
+    root_address(this, false, idx, handle);
+}
+
+unsafe extern "system" fn cl_set_graphics_root_table(this: *mut c_void, idx: u32, handle: u64) {
+    root_address(this, true, idx, handle);
+}
+
+fn root_constants(this: *mut c_void, graphics: bool, idx: u32, values: &[u32], offset: u32) {
+    match param_sgpr(this, graphics, idx) {
+        Some((s, _)) => set_root(this, graphics, s + offset as usize, values),
+        // No root signature yet (the D3D12.X test path): constants go to SGPRs from 0.
+        None => set_root(this, graphics, offset as usize, values),
+    }
+}
+
+unsafe extern "system" fn cl_set_compute_root_constant(
+    this: *mut c_void,
+    idx: u32,
+    v: u32,
+    off: u32,
+) {
+    root_constants(this, false, idx, &[v], off);
+}
+
+unsafe extern "system" fn cl_set_graphics_root_constant(
+    this: *mut c_void,
+    idx: u32,
+    v: u32,
+    off: u32,
+) {
+    root_constants(this, true, idx, &[v], off);
+}
+
+unsafe fn slice_u32<'a>(p: *const u32, n: u32) -> &'a [u32] {
+    if p.is_null() || n == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p, n as usize) }
+    }
+}
+
+unsafe extern "system" fn cl_set_compute_root_constants(
+    this: *mut c_void,
+    idx: u32,
+    n: u32,
+    src: *const u32,
+    off: u32,
+) {
+    root_constants(this, false, idx, unsafe { slice_u32(src, n) }, off);
+}
+
+unsafe extern "system" fn cl_set_graphics_root_constants(
+    this: *mut c_void,
+    idx: u32,
+    n: u32,
+    src: *const u32,
+    off: u32,
+) {
+    root_constants(this, true, idx, unsafe { slice_u32(src, n) }, off);
+}
+
+unsafe extern "system" fn cl_set_compute_root_view(this: *mut c_void, idx: u32, va: u64) {
+    root_address(this, false, idx, va);
+}
+
+unsafe extern "system" fn cl_set_graphics_root_view(this: *mut c_void, idx: u32, va: u64) {
+    root_address(this, true, idx, va);
+}
+
+unsafe extern "system" fn cl_ia_set_index_buffer(this: *mut c_void, view: *const IndexBufferView) {
+    let cmd = if view.is_null() {
+        ThinCommand::SetIndexBuffer {
+            va: 0,
+            size: 0,
+            index32: false,
+        }
+    } else {
+        let v = unsafe { *view };
+        ThinCommand::SetIndexBuffer {
+            va: v.location,
+            size: v.size,
+            index32: v.format == 42,
+        }
+    };
+    record(this, cmd);
+}
+
+unsafe extern "system" fn cl_ia_set_vertex_buffers(
+    this: *mut c_void,
+    start: u32,
+    n: u32,
+    views: *const VertexBufferView,
+) {
+    let views = if views.is_null() {
+        vec![(0, 0, 0); n as usize]
+    } else {
+        unsafe { std::slice::from_raw_parts(views, n as usize) }
+            .iter()
+            .map(|v| (v.location, v.size, v.stride))
+            .collect()
+    };
+    record(
+        this,
+        ThinCommand::SetVertexBuffers {
+            start_slot: start,
+            views,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_so_set_targets(
+    this: *mut c_void,
+    start: u32,
+    n: u32,
+    views: *const c_void,
+) {
+    if n == 0 || views.is_null() {
+        record(
+            this,
+            ThinCommand::SetStreamOutputTargets {
+                start_slot: start,
+                views: Vec::new(),
+            },
+        );
+        return;
+    }
+    // D3D12_STREAM_OUTPUT_BUFFER_VIEW: BufferLocation (u64), SizeInBytes (u64), BufferFilledSizeLocation (u64)
+    let raw = unsafe { std::slice::from_raw_parts(views as *const [u64; 3], n as usize) };
+    let out = raw.iter().map(|v| (v[0], v[1], v[2])).collect();
+    record(
+        this,
+        ThinCommand::SetStreamOutputTargets {
+            start_slot: start,
+            views: out,
+        },
+    );
+}
+
+/// The 8 dwords a CPU descriptor handle points at.
+fn read_descriptor(handle: u64) -> Option<[u32; 8]> {
+    (handle != 0).then(|| unsafe { std::ptr::read_unaligned(handle as *const [u32; 8]) })
+}
+
+unsafe extern "system" fn cl_om_set_render_targets(
+    this: *mut c_void,
+    n: u32,
+    rtvs: *const u64,
+    single_range: i32,
+    dsv: *const u64,
+) {
+    let colors = (0..n.min(8) as usize)
+        .map(|i| {
+            if rtvs.is_null() {
+                return None;
+            }
+            let h = if single_range != 0 {
+                (unsafe { *rtvs }) + 32 * i as u64
+            } else {
+                unsafe { *rtvs.add(i) }
+            };
+            read_descriptor(h).filter(|words| *words != [0; 8])
+        })
+        .collect();
+    let depth = if dsv.is_null() {
+        None
+    } else {
+        read_descriptor(unsafe { *dsv })
+    };
+    record(this, ThinCommand::BindTargets { colors, depth });
+}
+
+unsafe extern "system" fn cl_clear_dsv(
+    this: *mut c_void,
+    handle: u64,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    _n: u32,
+    _rects: *const Rect,
+) {
+    let Some(words) = read_descriptor(handle) else {
+        return;
+    };
+    record(
+        this,
+        ThinCommand::ClearImage {
+            words,
+            aspects: ClearAspects {
+                color: false,
+                depth: flags & 1 != 0,
+                stencil: flags & 2 != 0,
+            },
+            color: [0; 4],
+            depth: depth.to_bits(),
+            stencil: u32::from(stencil),
+        },
+    );
+}
+
+unsafe extern "system" fn cl_clear_rtv(
+    this: *mut c_void,
+    handle: u64,
+    color: *const f32,
+    _n: u32,
+    _rects: *const Rect,
+) {
+    let Some(words) = read_descriptor(handle) else {
+        return;
+    };
+    let c = if color.is_null() {
+        [0.0; 4]
+    } else {
+        unsafe { std::ptr::read_unaligned(color as *const [f32; 4]) }
+    };
+    record(
+        this,
+        ThinCommand::ClearImage {
+            words,
+            aspects: ClearAspects {
+                color: true,
+                ..Default::default()
+            },
+            color: c.map(f32::to_bits),
+            depth: 0,
+            stencil: 0,
+        },
+    );
+}
+
+/// Strata marks buffer views it writes into heaps: `'SB'` in dword 5's top
+/// half, the byte length in dwords 6–7.
+const BUFFER_VIEW_MAGIC: u32 = 0x5342_0000;
+
+fn clear_uav(this: *mut c_void, cpu_handle: u64, values: [u32; 4]) {
+    let Some(w) = read_descriptor(cpu_handle) else {
+        return;
+    };
+    if w[5] & 0xffff_0000 == BUFFER_VIEW_MAGIC {
+        let va = u64::from(w[0]) | (u64::from(w[1] & 0xffff) << 32);
+        let len = u64::from(w[6]) | (u64::from(w[7]) << 32);
+        record(
+            this,
+            ThinCommand::FillMemory {
+                va,
+                len,
+                pattern: [values[0]; 4],
+                dwords: 1,
+            },
+        );
+    } else {
+        record(
+            this,
+            ThinCommand::ClearImage {
+                words: w,
+                aspects: ClearAspects {
+                    color: true,
+                    ..Default::default()
+                },
+                color: values,
+                depth: 0,
+                stencil: 0,
+            },
+        );
+    }
+}
+
+unsafe extern "system" fn cl_clear_uav_uint(
+    this: *mut c_void,
+    _gpu: u64,
+    cpu: u64,
+    _res: *mut c_void,
+    values: *const u32,
+    _n: u32,
+    _rects: *const Rect,
+) {
+    let v = if values.is_null() {
+        [0; 4]
+    } else {
+        unsafe { std::ptr::read_unaligned(values as *const [u32; 4]) }
+    };
+    // Images are float views: the integers clear as their float values.
+    let w = read_descriptor(cpu);
+    let as_image = w.is_some_and(|w| w[5] & 0xffff_0000 != BUFFER_VIEW_MAGIC);
+    clear_uav(
+        this,
+        cpu,
+        if as_image {
+            v.map(|x| (x as f32).to_bits())
+        } else {
+            v
+        },
+    );
+}
+
+unsafe extern "system" fn cl_clear_uav_float(
+    this: *mut c_void,
+    _gpu: u64,
+    cpu: u64,
+    _res: *mut c_void,
+    values: *const f32,
+    _n: u32,
+    _rects: *const Rect,
+) {
+    let v = if values.is_null() {
+        [0.0; 4]
+    } else {
+        unsafe { std::ptr::read_unaligned(values as *const [f32; 4]) }
+    };
+    clear_uav(this, cpu, v.map(f32::to_bits));
+}
+
+unsafe extern "system" fn cl_discard_resource(
+    _this: *mut c_void,
+    _res: *mut c_void,
+    _region: *const c_void,
+) {
+}
+
+unsafe extern "system" fn cl_begin_query(this: *mut c_void, heap: *mut c_void, t: u32, i: u32) {
+    let Some(h) = (unsafe { inner::<QueryHeapInner>(heap) }) else {
+        return;
+    };
+    let va = h.mem.gpu_va + h.stride * u64::from(i);
+    record(this, ThinCommand::BeginQuery { va, query_type: t });
+}
+
+unsafe extern "system" fn cl_end_query(this: *mut c_void, heap: *mut c_void, t: u32, i: u32) {
+    let Some(h) = (unsafe { inner::<QueryHeapInner>(heap) }) else {
+        return;
+    };
+    let va = h.mem.gpu_va + h.stride * u64::from(i);
+    record(this, ThinCommand::EndQuery { va, query_type: t });
+}
+
+unsafe extern "system" fn cl_resolve_query_data(
+    this: *mut c_void,
+    heap: *mut c_void,
+    _t: u32,
+    start: u32,
+    n: u32,
+    dst: *mut c_void,
+    dst_offset: u64,
+) {
+    let (Some(h), Some(d)) = (unsafe { inner::<QueryHeapInner>(heap) }, unsafe {
+        resource(dst)
+    }) else {
+        return;
+    };
+    let Some((clamped_start, clamped_n)) = crate::indirect_guard::sanitize_resolve_query_data(
+        start,
+        n,
+        h.stride,
+        dst_offset,
+        d.mem.size,
+    ) else {
+        return;
+    };
+    record(
+        this,
+        ThinCommand::CopyMemory {
+            dst: d.mem.gpu_va + dst_offset,
+            src: h.mem.gpu_va + h.stride * u64::from(clamped_start),
+            len: h.stride * u64::from(clamped_n),
+        },
+    );
+}
+
+unsafe extern "system" fn cl_set_predication(
+    this: *mut c_void,
+    buf: *mut c_void,
+    offset: u64,
+    op: u32,
+) {
+    let va = unsafe { resource(buf) }.map_or(0, |r| r.mem.gpu_va + offset);
+    record(
+        this,
+        ThinCommand::SetPredication {
+            va,
+            skip_if_zero: op == 0,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_marker(
+    _this: *mut c_void,
+    _meta: u32,
+    _data: *const c_void,
+    _size: u32,
+) {
+}
+
+unsafe extern "system" fn cl_end_event(_this: *mut c_void) {}
+
+unsafe extern "system" fn cl_execute_indirect(
+    this: *mut c_void,
+    sig: *mut c_void,
+    max_count: u32,
+    args: *mut c_void,
+    args_offset: u64,
+    count: *mut c_void,
+    count_offset: u64,
+) {
+    let (Some(s), Some(a)) = (unsafe { inner::<CommandSignatureInner>(sig) }, unsafe {
+        resource(args)
+    }) else {
+        return;
+    };
+    let graphics = s.layout.args.iter().any(|x| {
+        matches!(
+            x,
+            IndirectArg::Draw | IndirectArg::DrawIndexed | IndirectArg::DispatchMesh
+        )
+    });
+    flush_root(this, graphics);
+    let limits = crate::indirect_guard::IndirectGuardLimits::default();
+    let clamped_max_count = max_count.min(limits.max_command_count);
+    if a.mem.host != 0
+        && s.layout.args.len() == 1
+        && matches!(s.layout.args[0], IndirectArg::Draw)
+        && s.layout.stride >= std::mem::size_of::<crate::indirect_guard::DrawIndirectArgs>() as u32
+    {
+        let stride = u64::from(s.layout.stride);
+        for i in 0..u64::from(clamped_max_count) {
+            let off = args_offset.saturating_add(i.saturating_mul(stride));
+            if off
+                .saturating_add(std::mem::size_of::<crate::indirect_guard::DrawIndirectArgs>() as u64)
+                > a.mem.size
+            {
+                break;
+            }
+            let ptr = (a.mem.host as usize + off as usize)
+                as *mut crate::indirect_guard::DrawIndirectArgs;
+            unsafe {
+                let mut draw_args = std::ptr::read_unaligned(ptr);
+                if crate::indirect_guard::guard_draw_args(&mut draw_args, &limits)
+                    == crate::indirect_guard::GuardAction::ZeroedOutOfRange
+                {
+                    std::ptr::write_unaligned(ptr, draw_args);
+                }
+            }
+        }
+    }
+    let count_va = unsafe { resource(count) }.map_or(0, |c| c.mem.gpu_va + count_offset);
+    record(
+        this,
+        ThinCommand::ExecuteIndirect {
+            layout: Arc::clone(&s.layout),
+            max_count: clamped_max_count,
+            args_va: a.mem.gpu_va + args_offset,
+            count_va,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_atomic_copy_buffer(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_offset: u64,
+    src: *mut c_void,
+    src_offset: u64,
+    _n_deps: u32,
+    _deps: *const *mut c_void,
+    _ranges: *const c_void,
+) {
+    // Execution is serial: a plain copy is atomic with respect to the GPU.
+    let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
+        return;
+    };
+    record(
+        this,
+        ThinCommand::CopyMemory {
+            dst: d.mem.gpu_va + dst_offset,
+            src: s.mem.gpu_va + src_offset,
+            len: 8,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_om_set_depth_bounds(this: *mut c_void, min: f32, max: f32) {
+    record(
+        this,
+        ThinCommand::SetDepthBounds {
+            min: min.to_bits(),
+            max: max.to_bits(),
+        },
+    );
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TiledResourceCoordinate {
+    x: u32,
+    y: u32,
+    z: u32,
+    subresource: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TileRegionSize {
+    num_tiles: u32,
+    use_box: i32,
+    width: u32,
+    height: u16,
+    depth: u16,
+}
+
+unsafe extern "system" fn cl_copy_tiles(
+    this: *mut c_void,
+    tiled_resource: *mut c_void,
+    tile_region_start_coordinate: *const c_void,
+    tile_region_size: *const u32,
+    buffer: *mut c_void,
+    buffer_start_offset: u64,
+    flags: u32,
+) {
+    let (Some(tr), Some(buf)) = (unsafe { resource(tiled_resource) }, unsafe {
+        resource(buffer)
+    }) else {
+        return;
+    };
+    let start = if tile_region_start_coordinate.is_null() {
+        TiledResourceCoordinate {
+            x: 0,
+            y: 0,
+            z: 0,
+            subresource: 0,
+        }
+    } else {
+        unsafe { *(tile_region_start_coordinate as *const TiledResourceCoordinate) }
+    };
+    let (num_tiles, use_box, region_extent) = if tile_region_size.is_null() {
+        (1u32, false, [1, 1, 1])
+    } else {
+        let r = unsafe { *(tile_region_size as *const TileRegionSize) };
+        let use_box = r.use_box != 0;
+        let extent = if use_box {
+            [r.width.max(1), u32::from(r.height).max(1), u32::from(r.depth).max(1)]
+        } else {
+            [r.num_tiles.max(1), 1, 1]
+        };
+        (r.num_tiles.max(1), use_box, extent)
+    };
+    let tl = TextureLayout::of(&tr.desc);
+    let (mip, _) = tl.subresource(start.subresource);
+    let (mw, mh) = tl.extent(mip);
+    // Standard 64 KiB tile grid dimensions (approximate 256x256 / 128x128 texel tiles -> at least 1).
+    let tile_dim = match tl.bytes {
+        16 => 64u32,
+        8 => 128u32,
+        4 => 128u32,
+        2 => 256u32,
+        _ => 256u32,
+    };
+    let row_tiles = mw.div_ceil(tile_dim).max(1);
+    let slice_tiles = row_tiles.saturating_mul(mh.div_ceil(tile_dim).max(1)).max(1);
+    // D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE = 2
+    let to_tiled = (flags & 2) != 0;
+    let Some(buffer_va) = buf.mem.gpu_va.checked_add(buffer_start_offset) else {
+        log_once("CopyTiles: buffer_start_offset overflow");
+        return;
+    };
+    record(
+        this,
+        ThinCommand::CopyTiles {
+            tiled_va: tr.mem.gpu_va.saturating_add(tr.subresource_offset(start.subresource)),
+            buffer_va,
+            tile_count: num_tiles,
+            tile_bytes: 65_536,
+            to_tiled,
+            start_coord: [start.x, start.y, start.z],
+            region_extent,
+            use_box,
+            row_tiles,
+            slice_tiles,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_resolve_subresource_region(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_sub: u32,
+    dst_x: u32,
+    dst_y: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    src_rect: *const Rect,
+    format: u32,
+    mode: u32,
+) {
+    let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
+        return;
+    };
+    let dt = TextureLayout::of(&d.desc);
+    let st = TextureLayout::of(&s.desc);
+    let (dm, _) = dt.subresource(dst_sub);
+    let (sm, _) = st.subresource(src_sub);
+    let (dw, dh) = dt.extent(dm);
+    let (sw, sh) = st.extent(sm);
+    let [sx, sy, rw, rh] = if src_rect.is_null() {
+        [0, 0, sw, sh]
+    } else {
+        let r = unsafe { *src_rect };
+        if r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top {
+            log_once("ResolveSubresourceRegion: invalid or empty source rect");
+            return;
+        }
+        [
+            r.left as u32,
+            r.top as u32,
+            (r.right - r.left) as u32,
+            (r.bottom - r.top) as u32,
+        ]
+    };
+    if sx.checked_add(rw).is_none_or(|e| e > sw)
+        || sy.checked_add(rh).is_none_or(|e| e > sh)
+        || dst_x.checked_add(rw).is_none_or(|e| e > dw)
+        || dst_y.checked_add(rh).is_none_or(|e| e > dh)
+    {
+        log_once("ResolveSubresourceRegion: rect exceeds source or destination bounds");
+        return;
+    }
+    record(
+        this,
+        ThinCommand::ResolveSubresourceRegion {
+            dst: Surface {
+                va: d.mem.gpu_va + d.subresource_offset(dst_sub),
+                row_pitch: dt.row_pitch(dm),
+                slice_pitch: dt.slice_bytes(dm),
+                bpe: dt.bytes,
+            },
+            dst_origin: [dst_x, dst_y],
+            src: Surface {
+                va: s.mem.gpu_va + s.subresource_offset(src_sub),
+                row_pitch: st.row_pitch(sm),
+                slice_pitch: st.slice_bytes(sm),
+                bpe: st.bytes,
+            },
+            src_rect: [sx, sy, rw, rh],
+            sample_count: s.desc.sample_count.max(1),
+            format,
+            resolve_mode: mode,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_end_render_pass(this: *mut c_void) {
+    let resolves = {
+        let Some(cl) = (unsafe { inner::<CommandListInner>(this) }) else {
+            return;
+        };
+        let mut s = cl.state.lock().unwrap();
+        std::mem::take(&mut s.render_pass_resolves)
+    };
+    for cmd in resolves {
+        record(this, cmd);
+    }
+}
+
+unsafe extern "system" fn cl_write_buffer_immediate(
+    this: *mut c_void,
+    n: u32,
+    params: *const [u32; 4],
+    _modes: *const u32,
+) {
+    if params.is_null() {
+        return;
+    }
+    // D3D12_WRITEBUFFERIMMEDIATE_PARAMETER: Dest (u64), Value (u32), padding.
+    for p in unsafe { std::slice::from_raw_parts(params, n as usize) } {
+        let va = u64::from(p[0]) | (u64::from(p[1]) << 32);
+        record(
+            this,
+            ThinCommand::FillMemory {
+                va,
+                len: 4,
+                pattern: [p[2]; 4],
+                dwords: 1,
+            },
+        );
+    }
+}
+
+/// `BeginRenderPass`: binds the targets and runs the `CLEAR` beginning
+/// accesses. Layouts: `D3D12_RENDER_PASS_RENDER_TARGET_DESC` is 88 bytes
+/// (handle, beginning access type at 8, clear format at 12, colour at 16);
+/// `D3D12_RENDER_PASS_DEPTH_STENCIL_DESC` is 168 bytes (handle, depth
+/// beginning access at 8 with its depth at 16, stencil access at 32 with its
+/// stencil at 44).
+unsafe extern "system" fn cl_begin_render_pass(
+    this: *mut c_void,
+    n: u32,
+    rts: *const u8,
+    ds: *const u8,
+    _flags: u32,
+) {
+    let rd32 = |p: *const u8, o: usize| unsafe { (p.add(o) as *const u32).read_unaligned() };
+    let rd64 = |p: *const u8, o: usize| unsafe { (p.add(o) as *const u64).read_unaligned() };
+    let mut colors = Vec::new();
+    for i in 0..n.min(8) as usize {
+        if rts.is_null() {
+            colors.push(None);
+            continue;
+        }
+        let d = unsafe { rts.add(88 * i) };
+        let handle = rd64(d, 0);
+        let Some(words) = read_descriptor(handle).filter(|words| *words != [0; 8]) else {
+            colors.push(None);
+            continue;
+        };
+        if rd32(d, 8) == 2 {
+            let c = [rd32(d, 16), rd32(d, 20), rd32(d, 24), rd32(d, 28)];
+            record(
+                this,
+                ThinCommand::ClearImage {
+                    words,
+                    aspects: ClearAspects {
+                        color: true,
+                        ..Default::default()
+                    },
+                    color: c,
+                    depth: 0,
+                    stencil: 0,
+                },
+            );
+        }
+        colors.push(Some(words));
+    }
+    let depth = if ds.is_null() {
+        None
+    } else {
+        let words = read_descriptor(rd64(ds, 0));
+        if let Some(w) = words {
+            let (cd, cs) = (rd32(ds, 8) == 2, rd32(ds, 32) == 2);
+            if cd || cs {
+                record(
+                    this,
+                    ThinCommand::ClearImage {
+                        words: w,
+                        aspects: ClearAspects {
+                            color: false,
+                            depth: cd,
+                            stencil: cs,
+                        },
+                        color: [0; 4],
+                        depth: rd32(ds, 16),
+                        stencil: rd32(ds, 44) & 0xff,
+                    },
+                );
+            }
+        }
+        words
+    };
+    record(this, ThinCommand::BindTargets { colors, depth });
+}
+
+/// The geometries of a bottom-level build, from title memory.
+unsafe fn build_inputs(inputs: &BuildRaytracingInputs) -> (Vec<AccelGeometry>, (u64, u32)) {
+    if inputs.as_type == 0 {
+        // TOP_LEVEL: `descs` is the instance array's GPU address.
+        return (Vec::new(), (inputs.descs, inputs.num_descs));
+    }
+    let mut geoms = Vec::new();
+    for i in 0..inputs.num_descs as usize {
+        let d: RaytracingGeometryDesc = unsafe {
+            if inputs.descs_layout == 1 {
+                // ARRAY_OF_POINTERS
+                let pp = *(inputs.descs as *const *const RaytracingGeometryDesc).add(i);
+                *pp
+            } else {
+                *(inputs.descs as *const RaytracingGeometryDesc).add(i)
+            }
+        };
+        let q = |k: usize| u64::from(d.u[k]) | (u64::from(d.u[k + 1]) << 32);
+        let opaque = d.flags & 1 != 0;
+        geoms.push(if d.geometry_type == 0 {
+            AccelGeometry::Triangles {
+                transform: q(0),
+                index_format: d.u[2],
+                vertex_format: d.u[3],
+                index_count: d.u[4],
+                vertex_count: d.u[5],
+                index_va: q(6),
+                vertex_va: q(8),
+                vertex_stride: q(10),
+                opaque,
+            }
+        } else {
+            AccelGeometry::Aabbs {
+                count: q(0),
+                va: q(2),
+                stride: q(4),
+                opaque,
+            }
+        });
+    }
+    (geoms, (0, 0))
+}
+
+unsafe extern "system" fn cl_build_raytracing_as(
+    this: *mut c_void,
+    desc: *const BuildRaytracingDesc,
+    n_post: u32,
+    post: *const [u64; 2],
+) {
+    if desc.is_null() {
+        return;
+    }
+    let d = unsafe { *desc };
+    let (geometries, instances) = unsafe { build_inputs(&d.inputs) };
+    let prims: u64 = if d.inputs.as_type == 0 {
+        u64::from(d.inputs.num_descs)
+    } else {
+        geometries
+            .iter()
+            .map(|g| match g {
+                AccelGeometry::Triangles {
+                    index_count,
+                    vertex_count,
+                    index_format,
+                    ..
+                } => u64::from(
+                    if *index_format == 0 {
+                        *vertex_count
+                    } else {
+                        *index_count
+                    } / 3,
+                ),
+                AccelGeometry::Aabbs { count, .. } => *count,
+            })
+            .sum()
+    };
+    let leaf = if d.inputs.as_type == 0 {
+        crate::d3d12_rt::INSTANCE_BYTES
+    } else {
+        crate::d3d12_rt::TRIANGLE_BYTES
+    };
+    record(
+        this,
+        ThinCommand::BuildAccel(Box::new(AccelBuild {
+            dest: d.dest,
+            dest_size: crate::d3d12_rt::max_size(prims, leaf),
+            top_level: d.inputs.as_type == 0,
+            geometries,
+            instances,
+        })),
+    );
+    if n_post > 0 && !post.is_null() {
+        let srcs = [d.dest];
+        unsafe { cl_emit_postbuild(this, post as *const u8, 1, srcs.as_ptr()) };
+    }
+}
+
+/// `EmitRaytracingAccelerationStructurePostbuildInfo`: every info type is
+/// answered from the structure's used size (header bytes 8..16).
+unsafe extern "system" fn cl_emit_postbuild(
+    this: *mut c_void,
+    desc: *const u8,
+    n: u32,
+    srcs: *const u64,
+) {
+    if desc.is_null() || srcs.is_null() {
+        return;
+    }
+    let dest = unsafe { (desc as *const u64).read_unaligned() };
+    let info = unsafe { (desc.add(8) as *const u32).read_unaligned() };
+    for i in 0..n as u64 {
+        let src = unsafe { *srcs.add(i as usize) };
+        let stride = if info == 2 { 16 } else { 8 };
+        record(
+            this,
+            ThinCommand::CopyMemory {
+                dst: dest + i * stride,
+                src: src + 8,
+                len: 8,
+            },
+        );
+        if info == 2 {
+            record(
+                this,
+                ThinCommand::WriteU64 {
+                    va: dest + i * stride + 8,
+                    value: 0,
+                },
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn cl_copy_raytracing_as(this: *mut c_void, dst: u64, src: u64, _mode: u32) {
+    record(this, ThinCommand::CopyAccel { dst, src });
+}
+
+unsafe extern "system" fn cl_set_pipeline_state1(this: *mut c_void, so: *mut c_void) {
+    if let Some(s) = unsafe { inner::<StateObjectInner>(so) } {
+        record(this, ThinCommand::BindPipeline(s.key));
+    }
+}
+
+unsafe extern "system" fn cl_dispatch_rays(this: *mut c_void, desc: *const c_void) {
+    if desc.is_null() {
+        return;
+    }
+    // D3D12_DISPATCH_RAYS_DESC (104 bytes = 26 u32s):
+    //   0..4:   RayGenerationShaderRecord { StartAddress: u64, SizeInBytes: u64 }
+    //   4..10:  MissShaderTable { StartAddress: u64, SizeInBytes: u64, StrideInBytes: u64 }
+    //   10..16: HitGroupTable { StartAddress: u64, SizeInBytes: u64, StrideInBytes: u64 }
+    //   16..22: CallableShaderTable { StartAddress: u64, SizeInBytes: u64, StrideInBytes: u64 }
+    //   22..25: Width, Height, Depth (u32 each)
+    let d = unsafe { std::slice::from_raw_parts(desc as *const u32, 26) };
+    let q = |k: usize| u64::from(d[k]) | (u64::from(d[k + 1]) << 32);
+    flush_root(this, false);
+    record(
+        this,
+        ThinCommand::DispatchRays {
+            raygen: (q(0), q(2)),
+            miss: (q(4), q(6), q(8)),
+            hit: (q(10), q(12), q(14)),
+            callable: (q(16), q(18), q(20)),
+            width: d[22],
+            height: d[23],
+            depth: d[24],
+        },
+    );
+}
+
+unsafe extern "system" fn cl_rs_set_shading_rate(
+    this: *mut c_void,
+    rate: u32,
+    combiners: *const u32,
+) {
+    // D3D12_SHADING_RATE: X shift in bits [3:2], Y shift in bits [1:0].
+    let width = 1u32 << ((rate >> 2) & 0x3);
+    let height = 1u32 << (rate & 0x3);
+    let comb = if combiners.is_null() {
+        [0, 0]
+    } else {
+        unsafe { [*combiners, *combiners.add(1)] }
+    };
+    record(
+        this,
+        ThinCommand::SetShadingRate {
+            width,
+            height,
+            combiners: comb,
+        },
+    );
+}
+
+unsafe extern "system" fn cl_rs_set_shading_rate_image(this: *mut c_void, image: *mut c_void) {
+    let va = unsafe { resource(image) }.map_or(0, |r| r.mem.gpu_va);
+    record(this, ThinCommand::SetShadingRateImage { va });
+}
+
+unsafe extern "system" fn cl_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+    flush_root(this, true);
+    record(this, ThinCommand::DispatchMesh { x, y, z });
+}
+
+static CMDLIST_VTABLE: [VTableSlot; CMDLIST_VTABLE_LEN] = {
+    let mut vt = base_slots::<CMDLIST_VTABLE_LEN>();
+    let mut i = 8;
+    while i < CMDLIST_VTABLE_LEN {
+        vt[i] = slot!(stub_void);
+        i += 1;
+    }
+    vt[CMDLIST_SLOT_GET_TYPE] = slot!(cl_get_type);
+    vt[CMDLIST_SLOT_ALLOCATE_UPLOAD_MEMORY] = slot!(cl_allocate_upload_memory);
+    vt[CMDLIST_SLOT_CLOSE] = slot!(cl_close);
+    vt[CMDLIST_SLOT_RESET] = slot!(cl_reset);
+    vt[CMDLIST_SLOT_CLEAR_STATE] = slot!(cl_clear_state);
+    vt[CMDLIST_SLOT_DRAW_INSTANCED] = slot!(cl_draw_instanced);
+    vt[CMDLIST_SLOT_DRAW_INDEXED_INSTANCED] = slot!(cl_draw_indexed_instanced);
+    vt[CMDLIST_SLOT_DISPATCH] = slot!(cl_dispatch);
+    vt[CMDLIST_SLOT_COPY_BUFFER_REGION] = slot!(cl_copy_buffer_region);
+    vt[CMDLIST_SLOT_COPY_TEXTURE_REGION] = slot!(cl_copy_texture_region);
+    vt[CMDLIST_SLOT_COPY_RESOURCE] = slot!(cl_copy_resource);
+    vt[CMDLIST_SLOT_COPY_TILES] = slot!(cl_copy_tiles);
+    vt[CMDLIST_SLOT_RESOLVE_SUBRESOURCE] = slot!(cl_resolve_subresource);
+    vt[CMDLIST_SLOT_IA_SET_PRIMITIVE_TOPOLOGY] = slot!(cl_ia_set_topology);
+    vt[CMDLIST_SLOT_RS_SET_VIEWPORTS] = slot!(cl_rs_set_viewports);
+    vt[CMDLIST_SLOT_RS_SET_SCISSOR_RECTS] = slot!(cl_rs_set_scissor_rects);
+    vt[CMDLIST_SLOT_OM_SET_BLEND_FACTOR] = slot!(cl_om_set_blend_factor);
+    vt[CMDLIST_SLOT_OM_SET_STENCIL_REF] = slot!(cl_om_set_stencil_ref);
+    vt[CMDLIST_SLOT_SET_PIPELINE_STATE] = slot!(cl_set_pso);
+    vt[CMDLIST_SLOT_RESOURCE_BARRIER] = slot!(cl_resource_barrier);
+    vt[CMDLIST_SLOT_EXECUTE_BUNDLE] = slot!(cl_execute_bundle);
+    vt[CMDLIST_SLOT_SET_DESCRIPTOR_HEAPS] = slot!(cl_set_descriptor_heaps);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_SIGNATURE] = slot!(cl_set_compute_root_signature);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_SIGNATURE] = slot!(cl_set_graphics_root_signature);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_DESCRIPTOR_TABLE] = slot!(cl_set_compute_root_table);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE] = slot!(cl_set_graphics_root_table);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_32BIT_CONSTANT] = slot!(cl_set_compute_root_constant);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_32BIT_CONSTANT] = slot!(cl_set_graphics_root_constant);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_32BIT_CONSTANTS] = slot!(cl_set_compute_root_constants);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_32BIT_CONSTANTS] = slot!(cl_set_graphics_root_constants);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_CBV] = slot!(cl_set_compute_root_view);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_CBV] = slot!(cl_set_graphics_root_view);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_SRV] = slot!(cl_set_compute_root_view);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_SRV] = slot!(cl_set_graphics_root_view);
+    vt[CMDLIST_SLOT_SET_COMPUTE_ROOT_UAV] = slot!(cl_set_compute_root_view);
+    vt[CMDLIST_SLOT_SET_GRAPHICS_ROOT_UAV] = slot!(cl_set_graphics_root_view);
+    vt[CMDLIST_SLOT_IA_SET_INDEX_BUFFER] = slot!(cl_ia_set_index_buffer);
+    vt[CMDLIST_SLOT_IA_SET_VERTEX_BUFFERS] = slot!(cl_ia_set_vertex_buffers);
+    vt[CMDLIST_SLOT_SO_SET_TARGETS] = slot!(cl_so_set_targets);
+    vt[CMDLIST_SLOT_OM_SET_RENDER_TARGETS] = slot!(cl_om_set_render_targets);
+    vt[CMDLIST_SLOT_CLEAR_DEPTH_STENCIL_VIEW] = slot!(cl_clear_dsv);
+    vt[CMDLIST_SLOT_CLEAR_RENDER_TARGET_VIEW] = slot!(cl_clear_rtv);
+    vt[CMDLIST_SLOT_CLEAR_UAV_UINT] = slot!(cl_clear_uav_uint);
+    vt[CMDLIST_SLOT_CLEAR_UAV_FLOAT] = slot!(cl_clear_uav_float);
+    vt[CMDLIST_SLOT_DISCARD_RESOURCE] = slot!(cl_discard_resource);
+    vt[CMDLIST_SLOT_BEGIN_QUERY] = slot!(cl_begin_query);
+    vt[CMDLIST_SLOT_END_QUERY] = slot!(cl_end_query);
+    vt[CMDLIST_SLOT_RESOLVE_QUERY_DATA] = slot!(cl_resolve_query_data);
+    vt[CMDLIST_SLOT_SET_PREDICATION] = slot!(cl_set_predication);
+    vt[CMDLIST_SLOT_SET_MARKER] = slot!(cl_marker);
+    vt[CMDLIST_SLOT_BEGIN_EVENT] = slot!(cl_marker);
+    vt[CMDLIST_SLOT_END_EVENT] = slot!(cl_end_event);
+    vt[CMDLIST_SLOT_EXECUTE_INDIRECT] = slot!(cl_execute_indirect);
+    vt[CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT] = slot!(cl_atomic_copy_buffer);
+    vt[CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT64] = slot!(cl_atomic_copy_buffer);
+    vt[CMDLIST_SLOT_OM_SET_DEPTH_BOUNDS] = slot!(cl_om_set_depth_bounds);
+    vt[CMDLIST_SLOT_RESOLVE_SUBRESOURCE_REGION] = slot!(cl_resolve_subresource_region);
+    vt[CMDLIST_SLOT_WRITE_BUFFER_IMMEDIATE] = slot!(cl_write_buffer_immediate);
+    vt[CMDLIST_SLOT_BEGIN_RENDER_PASS] = slot!(cl_begin_render_pass);
+    vt[CMDLIST_SLOT_END_RENDER_PASS] = slot!(cl_end_render_pass);
+    vt[CMDLIST_SLOT_BUILD_RAYTRACING_AS] = slot!(cl_build_raytracing_as);
+    vt[CMDLIST_SLOT_EMIT_RAYTRACING_AS_POSTBUILD_INFO] = slot!(cl_emit_postbuild);
+    vt[CMDLIST_SLOT_COPY_RAYTRACING_AS] = slot!(cl_copy_raytracing_as);
+    vt[CMDLIST_SLOT_SET_PIPELINE_STATE1] = slot!(cl_set_pipeline_state1);
+    vt[CMDLIST_SLOT_DISPATCH_RAYS] = slot!(cl_dispatch_rays);
+    vt[CMDLIST_SLOT_RS_SET_SHADING_RATE] = slot!(cl_rs_set_shading_rate);
+    vt[CMDLIST_SLOT_RS_SET_SHADING_RATE_IMAGE] = slot!(cl_rs_set_shading_rate_image);
+    vt[CMDLIST_SLOT_DISPATCH_MESH] = slot!(cl_dispatch_mesh);
+    vt
+};
+
+impl Com<CommandListInner> {
+    pub fn new_boxed(list_type: u32, device: *mut c_void) -> *mut Self {
+        let l = Com::boxed(
+            &CMDLIST_VTABLE,
+            device,
+            CommandListInner {
+                list_type,
+                closed: AtomicBool::new(false),
+                thin: Mutex::new(ThinCommandList::new()),
+                state: Mutex::new(ListState::default()),
+                inline_buf: crate::console_list::InlineBuffer::default(),
+                inline_draining: AtomicBool::new(false),
+                upload: Mutex::new(UploadArena::default()),
+            },
+        );
+        // The buffer is heap-owned by the list, so the pointers stay valid.
+        unsafe { (*l).base.inline.attach(&(*l).inner.inline_buf) };
+        l
+    }
+}
+
+// ============================================================================
+// ID3D12CommandQueue (19 slots)
+// ============================================================================
+
+pub struct QueueInner {
+    pub desc: D3D12CommandQueueDesc,
+    /// The engine that executes this queue's lists (`None`: no GPU).
+    pub engine: Option<EnginePtr>,
+    pub executed_batches: AtomicU64,
+    pub executed_lists: AtomicU64,
+    pub suspended: AtomicBool,
+    /// Keeps a CPU-visible Signal after earlier list work on this logical queue.
+    submission: Mutex<()>,
+}
+
+/// An owned engine queue (released with the D3D12 queue).
+pub struct EnginePtr(pub *mut D3D12CommandQueueX);
+
+// SAFETY: the engine is internally synchronised.
+unsafe impl Send for EnginePtr {}
+unsafe impl Sync for EnginePtr {}
+
+impl Drop for EnginePtr {
+    fn drop(&mut self) {
+        unsafe { release(self.0.cast()) };
+    }
+}
+
+pub type StandardCommandQueue = Com<QueueInner>;
+
+unsafe extern "system" fn q_execute_command_lists(
+    this: *mut c_void,
+    n: u32,
+    lists: *const *mut c_void,
+) {
+    let q = unsafe { &Com::<QueueInner>::from(this).inner };
+    q.executed_batches.fetch_add(1, Ordering::Relaxed);
+    q.executed_lists.fetch_add(u64::from(n), Ordering::Relaxed);
+    if lists.is_null() || n == 0 {
+        return;
+    }
+    let Some(e) = &q.engine else {
+        return;
+    };
+    let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
+    if unsafe { (*e.0).gpu_runner.as_ref() }.is_some_and(|runner| runner.is_device_lost()) {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(lists, n as usize) };
+    if slice.len() == 1 {
+        if let Some(l) = unsafe { inner::<CommandListInner>(slice[0]) } {
+            unsafe { (*e.0).prepare_submission() };
+            let thin = l.thin.lock().unwrap();
+            unsafe { (*e.0).execute_thin(&thin) };
+        }
+        return;
+    }
+    let prepare = strata_gpu::perf::start();
+    let mut batch = Vec::with_capacity(slice.len());
+    for &p in slice {
+        if let Some(l) = unsafe { inner::<CommandListInner>(p) } {
+            let thin = l.thin.lock().unwrap();
+            let mut copy = ThinCommandList::new();
+            for cmd in thin.commands() {
+                copy.push(cmd.clone());
+            }
+            copy.hoisted_clamps = thin.hoisted_clamps.clone();
+            batch.push(copy);
+        }
+    }
+    if let Some(prepare) = prepare {
+        strata_gpu::perf::preparation_ns(prepare.elapsed().as_nanos() as u64);
+    }
+    if !batch.is_empty() {
+        unsafe { (*e.0).execute_command_lists(batch) };
+    }
+}
+
+unsafe extern "system" fn q_present_x(
+    this: *mut c_void,
+    plane_count: u32,
+    planes: *const c_void,
+    _params: *const c_void,
+) -> i32 {
+    let device = unsafe { Com::<QueueInner>::from(this).base.device };
+    if device_removed(device) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    let result = unsafe { crate::thunks::present_frame(plane_count, planes) };
+    if device_removed(device) { DXGI_ERROR_DEVICE_REMOVED } else { result }
+}
+
+unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    match unsafe { inner::<FenceInner>(fence) } {
+        Some(f) => {
+            let queue = unsafe { Com::<QueueInner>::from(this) };
+            let q = &queue.inner;
+            let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
+            if device_removed(queue.base.device) {
+                return DXGI_ERROR_DEVICE_REMOVED;
+            }
+            f.signal(value);
+            S_OK
+        }
+        None => E_INVALIDARG,
+    }
+}
+
+unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    let Some(fence) = (unsafe { inner::<FenceInner>(fence) }) else {
+        return E_INVALIDARG;
+    };
+    let queue = unsafe { Com::<QueueInner>::from(this) };
+    // The synchronous path must keep later work on this logical queue behind
+    // the dependency. Other logical queues and CPU fence signals can proceed.
+    let _submission = queue.inner.submission.lock().unwrap_or_else(|e| e.into_inner());
+    let status = fence.wait(value, std::time::Duration::from_secs(2), queue.base.device);
+    if status == HRESULT_WAIT_TIMEOUT {
+        log_once("ID3D12CommandQueue::Wait timed out (fence never signalled)");
+    }
+    status
+}
+
+unsafe extern "system" fn q_get_timestamp_frequency(_this: *mut c_void, out: *mut u64) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { *out = 1_000_000_000 };
+    S_OK
+}
+
+unsafe extern "system" fn q_get_clock_calibration(
+    this: *mut c_void,
+    gpu: *mut u64,
+    cpu: *mut u64,
+) -> i32 {
+    let q = unsafe { &Com::<QueueInner>::from(this).inner };
+    if !gpu.is_null() {
+        // The engine's timestamps count nanoseconds from the queue's start.
+        let ns = match &q.engine {
+            Some(e) => unsafe { (*e.0).timestamp_ns() },
+            None => 0,
+        };
+        unsafe { *gpu = ns };
+    }
+    if !cpu.is_null() {
+        #[cfg(windows)]
+        unsafe {
+            let mut c = 0i64;
+            QueryPerformanceCounter(&mut c);
+            *cpu = c as u64;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn q_get_desc(
+    this: *mut c_void,
+    out: *mut D3D12CommandQueueDesc,
+) -> *mut D3D12CommandQueueDesc {
+    if !out.is_null() {
+        unsafe { *out = Com::<QueueInner>::from(this).inner.desc };
+    }
+    out
+}
+
+fn straight_sparse_rgba8(desc: &ResourceDesc) -> bool {
+    desc.dimension == DIMENSION_TEXTURE2D
+        && desc.width == 256
+        && desc.height == 256
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels == 1
+        && desc.format == 28 // DXGI_FORMAT_R8G8B8A8_UNORM
+        && desc.sample_count == 1
+        && desc.layout == 2 // D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE
+}
+
+fn straight_sparse_tile_index(coords: [u32; 4], tile_shape: [u32; 3]) -> Option<u32> {
+    let [x, y, z, subresource] = coords;
+    if coords == [0; 4] {
+        return Some(0);
+    }
+    let [w, h, _] = tile_shape;
+    if z != 0 || subresource != 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let columns = 256u32.div_ceil(w);
+    let rows = 256u32.div_ceil(h);
+    (x < columns && y < rows).then(|| y * columns + x)
+}
+
+fn tile_range_origin(
+    runner: Option<&strata_gpu::runner::ComputeRunner>,
+    desc: &ResourceDesc,
+    coords: [u32; 4],
+) -> Option<u32> {
+    if coords == [0; 4] {
+        return Some(0);
+    }
+    if !straight_sparse_rgba8(desc) {
+        return None;
+    }
+    let (shape, _, tail) = runner?.sparse_rgba8_tiling().ok()??;
+    if tail {
+        return None;
+    }
+    straight_sparse_tile_index(coords, shape)
+}
+
+unsafe extern "system" fn q_update_tile_mappings(
+    this: *mut c_void,
+    res: *mut c_void,
+    num_regions: u32,
+    region_coords: *const c_void,
+    region_sizes: *const c_void,
+    heap: *mut c_void,
+    num_ranges: u32,
+    range_flags: *const u32,
+    heap_offsets: *const u32,
+    range_tile_counts: *const u32,
+    _flags: u32,
+) {
+    let q = unsafe { &Com::<QueueInner>::from(this).inner };
+    let (Some(e), Some(r)) = (&q.engine, unsafe { resource(res) }) else {
+        return;
+    };
+    let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = unsafe { &*e.0 };
+    if num_regions != 1 || (!region_sizes.is_null() && unsafe { *region_sizes.cast::<u32>().add(1) != 0 }) {
+        return;
+    }
+    let coords = if region_coords.is_null() { [0; 4] } else { unsafe { region_coords.cast::<[u32; 4]>().read() } };
+    let Some(first_tile) = tile_range_origin(engine.gpu_runner.as_deref(), &r.desc, coords) else {
+        return;
+    };
+    let compat = straight_sparse_rgba8(&r.desc);
+    let region_end = if region_sizes.is_null() {
+        r.mem.size.div_ceil(65_536)
+    } else {
+        u64::from(first_tile) + u64::from(unsafe { *region_sizes.cast::<u32>() })
+    };
+    let h = unsafe { inner::<HeapInner>(heap) };
+    let heap_va = h.map_or(0, |h| h.mem.gpu_va);
+    let mut tile_cursor = first_tile;
+    let mut validated = Vec::new();
+    for i in 0..num_ranges as usize {
+        let flags = if range_flags.is_null() { 0 } else { unsafe { *range_flags.add(i) } };
+        let count = if range_tile_counts.is_null() {
+            h.map_or(1, |h| (h.desc.size / 65_536).min(u64::from(u32::MAX)) as u32)
+        } else {
+            unsafe { *range_tile_counts.add(i) }
+        };
+        let Some(next) = tile_cursor.checked_add(count) else { return };
+        if u64::from(next) > region_end.min(r.mem.size.div_ceil(65_536)) {
+            return;
+        }
+        let start = tile_cursor;
+        tile_cursor = next;
+        if count == 0 || flags == 2 {
+            continue; // Skip this region without modifying existing mappings.
+        }
+        if !matches!(flags, 0 | 1 | 4) {
+            return;
+        }
+        let unbind = flags == 1 || heap.is_null();
+        let heap_offset = if heap_offsets.is_null() {
+            0
+        } else {
+            unsafe { *heap_offsets.add(i) }
+        };
+        let reuse_single = flags == 4;
+        let heap_count = if reuse_single { 1 } else { count };
+        if !unbind && h.is_none_or(|h| {
+            heap_va == 0 || u64::from(heap_offset) + u64::from(heap_count) > h.desc.size / 65_536
+        }) {
+            return;
+        }
+        validated.push((start, count, heap_offset, unbind, reuse_single));
+    }
+    for (start, count, heap_offset, unbind, reuse_single) in validated {
+        if let Some(uma) = &engine.uma {
+            let mut uma = uma.lock().unwrap();
+            if reuse_single && !unbind {
+                if let Some(base) = r.mem.gpu_va.checked_add(u64::from(start) * 65_536) {
+                    uma.sparse_pool.map_heap_range_with_reuse(base, count, heap_va, heap_offset, true);
+                }
+            } else {
+                uma.update_heap_tile_mappings(r.mem.gpu_va, start, count, heap_va, heap_offset, unbind);
+            }
+        }
+        if compat
+            && let Some(runner) = &engine.gpu_runner
+            && let Err(error) = runner.bind_sparse_heap_range(
+                r.mem.gpu_va, start, count, heap_va, heap_offset, unbind, reuse_single,
+            )
+        {
+            crate::crash::log_line(&format!("UpdateTileMappings: Vulkan sparse bind failed: {error}"));
+        }
+    }
+}
+
+unsafe extern "system" fn q_copy_tile_mappings(
+    this: *mut c_void,
+    dst_res: *mut c_void,
+    dst_coord: *const c_void,
+    src_res: *mut c_void,
+    src_coord: *const c_void,
+    region_size: *const c_void,
+    _flags: u32,
+) {
+    let q = unsafe { &Com::<QueueInner>::from(this).inner };
+    let (Some(e), Some(dst), Some(src)) = (&q.engine, unsafe { resource(dst_res) }, unsafe {
+        resource(src_res)
+    }) else {
+        return;
+    };
+    let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = unsafe { &*e.0 };
+    if !region_size.is_null() && unsafe { *region_size.cast::<u32>().add(1) != 0 } {
+        return;
+    }
+    let coord = |p: *const c_void| if p.is_null() { [0; 4] } else { unsafe { p.cast::<[u32; 4]>().read() } };
+    let runner = engine.gpu_runner.as_deref();
+    let (Some(dst_start), Some(src_start)) = (
+        tile_range_origin(runner, &dst.desc, coord(dst_coord)),
+        tile_range_origin(runner, &src.desc, coord(src_coord)),
+    ) else {
+        return;
+    };
+    let remaining = dst.mem.size.div_ceil(65_536).saturating_sub(u64::from(dst_start))
+        .min(src.mem.size.div_ceil(65_536).saturating_sub(u64::from(src_start)));
+    let tiles = if region_size.is_null() {
+        remaining.min(u64::from(u32::MAX)) as u32
+    } else {
+        unsafe { *region_size.cast::<u32>() }
+    };
+    if tiles == 0 || u64::from(tiles) > remaining {
+        return;
+    }
+    if let Some(uma) = &engine.uma
+        && let (Some(dst), Some(src)) = (
+            dst.mem.gpu_va.checked_add(u64::from(dst_start) * 65_536),
+            src.mem.gpu_va.checked_add(u64::from(src_start) * 65_536),
+        )
+    {
+        uma.lock().unwrap().copy_tile_mappings(dst, src, tiles);
+    }
+    if straight_sparse_rgba8(&dst.desc) && straight_sparse_rgba8(&src.desc)
+        && let Some(runner) = runner
+        && let Err(error) = runner.copy_sparse_tile_range(dst.mem.gpu_va, dst_start, src.mem.gpu_va, src_start, tiles)
+    {
+        crate::crash::log_line(&format!("CopyTileMappings: Vulkan sparse bind failed: {error}"));
+    }
+}
+unsafe extern "system" fn q_suspend_x(this: *mut c_void, _flags: u32) -> i32 {
+    if !this.is_null() {
+        let q = unsafe { &(*(this as *const Com<QueueInner>)).inner };
+        q.suspended.store(true, Ordering::Release);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn q_resume_x(this: *mut c_void) -> i32 {
+    if !this.is_null() {
+        let q = unsafe { &(*(this as *const Com<QueueInner>)).inner };
+        q.suspended.store(false, Ordering::Release);
+    }
+    S_OK
+}
+
+static QUEUE_VTABLE: [VTableSlot; QUEUE_VTABLE_LEN] = {
+    let mut vt = base_slots::<QUEUE_VTABLE_LEN>();
+    vt[QUEUE_SLOT_UPDATE_TILE_MAPPINGS] = slot!(q_update_tile_mappings);
+    vt[QUEUE_SLOT_COPY_TILE_MAPPINGS] = slot!(q_copy_tile_mappings);
+    vt[QUEUE_SLOT_EXECUTE_COMMAND_LISTS] = slot!(q_execute_command_lists);
+    vt[QUEUE_SLOT_SET_MARKER] = slot!(stub_void);
+    vt[QUEUE_SLOT_BEGIN_EVENT] = slot!(stub_void);
+    vt[QUEUE_SLOT_END_EVENT] = slot!(stub_void);
+    vt[QUEUE_SLOT_SIGNAL] = slot!(q_signal);
+    vt[QUEUE_SLOT_WAIT] = slot!(q_wait);
+    vt[QUEUE_SLOT_GET_TIMESTAMP_FREQUENCY] = slot!(q_get_timestamp_frequency);
+    vt[QUEUE_SLOT_GET_CLOCK_CALIBRATION] = slot!(q_get_clock_calibration);
+    vt[QUEUE_SLOT_GET_DESC] = slot!(q_get_desc);
+    let mut i = QUEUE_SLOT_GET_DESC + 1;
+    while i < QUEUE_VTABLE_LEN {
+        vt[i] = slot!(stub_ok);
+        i += 1;
+    }
+    vt[QUEUE_SLOT_SUSPEND_X] = slot!(q_suspend_x);
+    vt[QUEUE_SLOT_RESUME_X] = slot!(q_resume_x);
+    vt[QUEUE_SLOT_PRESENT_X] = slot!(q_present_x);
+    vt
+};
+
+impl Com<QueueInner> {
+    pub fn new_boxed(desc: D3D12CommandQueueDesc, device: *mut c_void) -> *mut Self {
+        let engine = (!device.is_null())
+            .then(|| device_inner(device).backend.clone())
+            .flatten()
+            .map(|b| {
+                let engine = D3D12CommandQueueX::new_boxed_shared(
+                    Some(Arc::clone(&b.runner)),
+                    Some(Arc::clone(&b.uma)),
+                    Arc::clone(&b.pipelines),
+                    Arc::clone(&b.textures),
+                );
+                // SAFETY: just created; nothing else references it yet.
+                unsafe { (*engine).residency = Arc::clone(&b.residency) };
+                EnginePtr(engine)
+            });
+        Com::boxed(
+            &QUEUE_VTABLE,
+            device,
+            QueueInner {
+                desc,
+                engine,
+                executed_batches: AtomicU64::new(0),
+                executed_lists: AtomicU64::new(0),
+                suspended: AtomicBool::new(false),
+                submission: Mutex::new(()),
+            },
+        )
+    }
+}
+
+// ============================================================================
+// ID3D12Device (65 slots)
+// ============================================================================
+
+unsafe extern "system" fn dev_get_node_count(_this: *mut c_void) -> u32 {
+    1
+}
+
+fn device_removed(device: *mut c_void) -> bool {
+    !device.is_null()
+        && device_inner(device).backend.as_ref().is_some_and(|backend| backend.runner.is_device_lost())
+}
+
+unsafe extern "system" fn dev_get_removed_reason(this: *mut c_void) -> i32 {
+    if device_removed(this) { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
+}
+
+unsafe extern "system" fn dev_create_command_queue(
+    this: *mut c_void,
+    desc: *const D3D12CommandQueueDesc,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let d = if desc.is_null() {
+        D3D12CommandQueueDesc::default()
+    } else {
+        unsafe { *desc }
+    };
+    unsafe { hand_out(Com::<QueueInner>::new_boxed(d, this), out) }
+}
+
+unsafe extern "system" fn dev_create_command_allocator(
+    this: *mut c_void,
+    list_type: u32,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        hand_out(
+            Com::boxed(&ALLOCATOR_VTABLE, this, AllocatorInner { list_type }),
+            out,
+        )
+    }
+}
+
+/// The first RDNA2 program in shader bytecode (XBCH / FSSM containers, or
+/// raw code).
+fn program_of(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let name = if bytes.starts_with(b"DXBC") {
+        "pso.dxbc"
+    } else {
+        "pso.rdna2"
+    };
+    strata_shader::coverage::extract_programs(name, bytes)
+        .into_iter()
+        .next()
+        .map(|p| p.words)
+}
+
+fn next_pso_key() -> PipelineKey {
+    static NEXT_PSO: AtomicU64 = AtomicU64::new(1);
+    // Keys above 2^48 never collide with addresses older callers used.
+    PipelineKey((1 << 48) | NEXT_PSO.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Fixed-function state of a graphics PSO description.
+fn pso_state(d: &GraphicsPipelineStateDesc) -> GraphicsPsoState {
+    use ash::vk;
+    let mut s = GraphicsPsoState {
+        topology: match d.primitive_topology_type {
+            1 => vk::PrimitiveTopology::POINT_LIST,
+            2 => vk::PrimitiveTopology::LINE_LIST,
+            4 => vk::PrimitiveTopology::PATCH_LIST,
+            _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+        },
+        ..Default::default()
+    };
+    let r = &d.rasterizer;
+    s.polygon_mode = if r.fill_mode == 2 {
+        vk::PolygonMode::LINE
+    } else {
+        vk::PolygonMode::FILL
+    };
+    s.cull_mode = match r.cull_mode {
+        2 => vk::CullModeFlags::FRONT,
+        3 => vk::CullModeFlags::BACK,
+        _ => vk::CullModeFlags::NONE,
+    };
+    s.front_face = if r.front_counter_clockwise != 0 {
+        vk::FrontFace::COUNTER_CLOCKWISE
+    } else {
+        vk::FrontFace::CLOCKWISE
+    };
+    s.depth_bias_enable = r.depth_bias != 0 || r.slope_scaled_depth_bias != 0.0;
+    s.depth_bias_constant = r.depth_bias as f32;
+    s.depth_bias_slope = r.slope_scaled_depth_bias;
+    s.depth_clamp = r.depth_clip_enable == 0;
+    let ds = &d.depth_stencil;
+    s.depth_test_enable = ds.depth_enable != 0;
+    s.depth_write_enable = ds.depth_enable != 0 && ds.depth_write_mask != 0;
+    s.depth_compare_op = vk::CompareOp::from_raw(vk_compare(ds.depth_func));
+    s.stencil_test_enable = ds.stencil_enable != 0;
+    let face = |f: &DepthStencilOpDesc| {
+        vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::from_raw(vk_stencil_op(f.fail_op)))
+            .depth_fail_op(vk::StencilOp::from_raw(vk_stencil_op(f.depth_fail_op)))
+            .pass_op(vk::StencilOp::from_raw(vk_stencil_op(f.pass_op)))
+            .compare_op(vk::CompareOp::from_raw(vk_compare(f.func)))
+            .compare_mask(u32::from(ds.stencil_read_mask))
+            .write_mask(u32::from(ds.stencil_write_mask))
+    };
+    s.stencil_front = face(&ds.front);
+    s.stencil_back = face(&ds.back);
+    s.alpha_to_coverage = d.blend.alpha_to_coverage != 0;
+    s.depth_format = dxgi_format(d.dsv_format)
+        .and_then(|f| f.depth)
+        .map(vk::Format::from_raw);
+    s.blend_attachments = (0..d.num_render_targets.min(8) as usize)
+        .map(|i| {
+            let b = if d.blend.independent_blend != 0 {
+                &d.blend.render_target[i]
+            } else {
+                &d.blend.render_target[0]
+            };
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(b.blend_enable != 0)
+                .src_color_blend_factor(vk::BlendFactor::from_raw(vk_blend(b.src_blend)))
+                .dst_color_blend_factor(vk::BlendFactor::from_raw(vk_blend(b.dest_blend)))
+                .color_blend_op(vk::BlendOp::from_raw(vk_blend_op(b.blend_op)))
+                .src_alpha_blend_factor(vk::BlendFactor::from_raw(vk_blend(b.src_blend_alpha)))
+                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(vk_blend(b.dest_blend_alpha)))
+                .alpha_blend_op(vk::BlendOp::from_raw(vk_blend_op(b.blend_op_alpha)))
+                .color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(
+                    b.write_mask & 0xf,
+                )))
+        })
+        .collect();
+    s
+}
+
+fn root_of(rs: *mut c_void) -> Option<Arc<RootLayout>> {
+    unsafe { inner::<RootSignatureInner>(rs) }.map(|r| Arc::clone(&r.layout))
+}
+
+fn translate_dxil_graphics_pso(
+    vertex: &[u8],
+    pixel: &[u8],
+    state: GraphicsPsoState,
+) -> Result<crate::d3d12x::PipelineEntry, strata_shader::dxil::DxilError> {
+    let (vertex, pixel) = strata_shader::dxil::compile_dxil_graphics_pair(vertex, pixel)?;
+    Ok(crate::d3d12x::PipelineEntry {
+        spirv: pixel,
+        vertex: Some(vertex),
+        hull: None,
+        domain: None,
+        geometry: None,
+        task: None,
+        mesh: None,
+        images: Vec::new(),
+        gfx: Some(state),
+        half_views: Vec::new(),
+    })
+}
+
+/// Translates and registers a graphics PSO; the PSO object exists even when
+/// translation fails (its draws are then skipped and logged), since titles
+/// treat creation failure as fatal.
+fn make_graphics_pso(
+    dev: *mut c_void,
+    d: &GraphicsPipelineStateDesc,
+    as_bytes: Option<&[u8]>,
+    ms: Option<&[u8]>,
+) -> *mut Com<PipelineStateInner> {
+    let key = next_pso_key();
+    if let Some(b) = &device_inner(dev).backend {
+        let state = pso_state(d);
+        if let Some(ms_raw) = ms {
+            let ms_prog = program_of(ms_raw);
+            let as_prog = as_bytes.and_then(program_of);
+            let ps_raw = unsafe { d.ps.bytes() };
+            let ps_prog = program_of(ps_raw);
+            let flags = crate::d3d12x::TranslateFlags {
+                early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(ps_raw),
+                amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
+            };
+            if let Some(ms_w) = ms_prog {
+                match crate::d3d12x::translate_mesh_with_flags(
+                    as_prog.as_deref(),
+                    &ms_w,
+                    ps_prog.as_deref(),
+                    b.runner.quad_control,
+                    Some(state),
+                    flags,
+                ) {
+                    Ok(e) => {
+                        b.pipelines.lock().unwrap().insert(key, e);
+                    }
+                    Err(e) => crate::crash::log_line(&format!("mesh PSO not translated: {e}")),
+                }
+            } else {
+                log_once("mesh PSO has no RDNA2 program");
+            }
+        } else {
+            let vs_raw = unsafe { d.vs.bytes() };
+            let ps_raw = unsafe { d.ps.bytes() };
+            let hs_raw = unsafe { d.hs.bytes() };
+            let ds_raw = unsafe { d.ds.bytes() };
+            let gs_raw = unsafe { d.gs.bytes() };
+            let vs = program_of(vs_raw);
+            let ps = program_of(ps_raw);
+            let hs = program_of(hs_raw);
+            let ds = program_of(ds_raw);
+            let gs = program_of(gs_raw);
+            let flags = crate::d3d12x::TranslateFlags {
+                early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(ps_raw),
+                amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
+            };
+            match (vs, ps) {
+                (Some(vs), Some(ps)) => match crate::d3d12x::translate_graphics_full_with_flags(
+                    &vs,
+                    &ps,
+                    hs.as_deref(),
+                    ds.as_deref(),
+                    gs.as_deref(),
+                    b.runner.quad_control,
+                    Some(state),
+                    flags,
+                ) {
+                    Ok(e) => {
+                        b.pipelines.lock().unwrap().insert(key, e);
+                    }
+                    Err(e) => crate::crash::log_line(&format!("graphics PSO not translated: {e}")),
+                },
+                _ if vs_raw.starts_with(b"DXBC")
+                    && ps_raw.starts_with(b"DXBC")
+                    && hs_raw.is_empty()
+                    && ds_raw.is_empty()
+                    && gs_raw.is_empty() =>
+                {
+                    match translate_dxil_graphics_pso(vs_raw, ps_raw, state) {
+                        Ok(entry) => {
+                            b.pipelines.lock().unwrap().insert(key, entry);
+                        }
+                        Err(e) => crate::crash::log_line(&format!("DXIL graphics PSO not translated: {e}")),
+                    }
+                }
+                _ => log_once("graphics PSO has no usable vertex/pixel programs"),
+            }
+        }
+        record_shader_translation(b, key);
+    }
+    if let Some(b) = &device_inner(dev).backend
+        && let Some(worker) = &b.precompiler
+        && let Some(formats) = d.rtv_formats[..d.num_render_targets.min(8) as usize]
+            .iter()
+            .map(|&format| {
+                if format == 0 {
+                    return Some(ash::vk::Format::UNDEFINED);
+                }
+                let format = dxgi_format(format)?;
+                let (vk, _, _) = strata_gpu::texture::texel_format(format.gfx10).ok()?;
+                Some(strata_gpu::texture::rgba8_order(
+                    vk,
+                    format.bgra,
+                    format.srgb,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+        && let Some(pipeline) = b.pipelines.lock().unwrap().get(&key)
+    {
+        worker.enqueue(Some(key.0), pipeline, formats);
+    }
+    pso_boxed(
+        dev,
+        PipelineStateInner {
+            key,
+            compute: false,
+            root: root_of(d.root_signature),
+        },
+    )
+}
+
+fn workgroup_size_of(bytes: &[u8]) -> [u32; 3] {
+    if bytes.starts_with(b"FSSM")
+        && let Ok(p) = strata_shader::container::parse_fssm(bytes)
+        && let Some(wg) = p.workgroup_size
+    {
+        return wg;
+    }
+    if bytes.starts_with(b"XBCH")
+        && let Ok(fssm) = strata_shader::container::unpack_xbch(bytes)
+        && let Ok(p) = strata_shader::container::parse_fssm(&fssm)
+        && let Some(wg) = p.workgroup_size
+    {
+        return wg;
+    }
+    [64, 1, 1]
+}
+
+/// A pipeline state with its console packet at `+0x10`: what a title's
+/// inlined `SetPipelineState` copies into the command stream.
+fn pso_boxed(dev: *mut c_void, inner: PipelineStateInner) -> *mut Com<PipelineStateInner> {
+    let p = Com::boxed(&PIPELINE_STATE_VTABLE, dev, inner);
+    // SAFETY: just boxed.
+    let base = unsafe { &(*p).base };
+    base.packet_head.store(
+        u64::from(crate::console_list::PIPE_MARKER),
+        Ordering::Release,
+    );
+    base.inline.write_ptr.store(p.cast(), Ordering::Release);
+    p
+}
+
+fn make_compute_pso(
+    dev: *mut c_void,
+    cs: &[u8],
+    rs: *mut c_void,
+) -> Result<*mut Com<PipelineStateInner>, i32> {
+    let key = next_pso_key();
+    let root = root_of(rs);
+    if let Some(b) = &device_inner(dev).backend {
+        let wg = workgroup_size_of(cs);
+        match program_of(cs) {
+            Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
+                Ok(e) => {
+                    b.pipelines.lock().unwrap().insert(key, e);
+                }
+                Err(e) => crate::crash::log_line(&format!("compute PSO not translated: {e}")),
+            },
+            None if cs.starts_with(b"DXBC") => match translate_dx_compute(cs, root.as_deref()) {
+                Ok(entry) => {
+                    b.pipelines.lock().unwrap().insert(key, entry);
+                }
+                Err(error) => {
+                    crate::crash::log_line(&format!("DX compute PSO not translated: {error}"));
+                    record_shader_translation(b, key);
+                    return Err(E_NOTIMPL);
+                }
+            },
+            None => log_once("compute PSO has no supported program"),
+        }
+        record_shader_translation(b, key);
+    }
+    if let Some(b) = &device_inner(dev).backend
+        && let Some(worker) = &b.precompiler
+        && let Some(pipeline) = b.pipelines.lock().unwrap().get(&key)
+    {
+        worker.enqueue(None, pipeline, Vec::new());
+    }
+    Ok(pso_boxed(
+        dev,
+        PipelineStateInner {
+            key,
+            compute: true,
+            root,
+        },
+    ))
+}
+
+fn translate_dx_compute(
+    bytes: &[u8],
+    root: Option<&RootLayout>,
+) -> Result<crate::d3d12x::PipelineEntry, strata_shader::dxil::DxilError> {
+    use strata_shader::dxil::{DxilError, RawBuffer, RootBuffer, compile_dx_compute};
+    if root.is_some_and(|root| root.spilled) {
+        return Err(DxilError::InvalidProgram(
+            "DX compute root descriptor spill is unsupported",
+        ));
+    }
+    let bindings: Vec<_> = root
+        .into_iter()
+        .flat_map(|root| &root.params)
+        .filter_map(|param| {
+            let RootParam::Descriptor {
+                sgpr,
+                kind,
+                register,
+                space,
+                visibility: 0,
+            } = *param
+            else {
+                return None;
+            };
+            let resource = match kind {
+                3 => RawBuffer::Srv { register, space },
+                4 => RawBuffer::Uav { register, space },
+                _ => return None,
+            };
+            Some(RootBuffer { resource, sgpr })
+        })
+        .collect();
+    Ok(crate::d3d12x::PipelineEntry {
+        spirv: compile_dx_compute(bytes, &bindings)?,
+        vertex: None,
+        hull: None,
+        domain: None,
+        geometry: None,
+        task: None,
+        mesh: None,
+        images: Vec::new(),
+        gfx: None,
+        half_views: Vec::new(),
+    })
+}
+
+unsafe extern "system" fn dev_create_graphics_pso(
+    this: *mut c_void,
+    desc: *const GraphicsPipelineStateDesc,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { hand_out(make_graphics_pso(this, &*desc, None, None), out) }
+}
+
+unsafe extern "system" fn dev_create_compute_pso(
+    this: *mut c_void,
+    desc: *const ComputePipelineStateDesc,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { &*desc };
+    unsafe { create_compute_pso(this, d.cs.bytes(), d.root_signature, out) }
+}
+
+unsafe fn create_compute_pso(
+    dev: *mut c_void,
+    cs: &[u8],
+    rs: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    match make_compute_pso(dev, cs, rs) {
+        Ok(pso) => unsafe { hand_out(pso, out) },
+        Err(hr) => {
+            if !out.is_null() {
+                unsafe { out.write(std::ptr::null_mut()) };
+            }
+            hr
+        }
+    }
+}
+unsafe extern "system" fn dev_create_command_list(
+    this: *mut c_void,
+    _node: u32,
+    list_type: u32,
+    _alloc: *mut c_void,
+    pso: *mut c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let l = Com::<CommandListInner>::new_boxed(list_type, this);
+    if !pso.is_null() {
+        unsafe { cl_set_pso(l.cast(), pso) };
+    }
+    unsafe { hand_out(l, out) }
+}
+
+unsafe extern "system" fn dev_create_command_list1(
+    this: *mut c_void,
+    _node: u32,
+    list_type: u32,
+    _flags: u32,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let l = Com::<CommandListInner>::new_boxed(list_type, this);
+    unsafe { (*l).inner.closed.store(true, Ordering::Release) };
+    unsafe { hand_out(l, out) }
+}
+
+/// `CheckFeatureSupport`: what Strata's model provides (resource binding
+/// tier 3, UMA, feature level 12_2, shader model 6.6, root signature 1.1).
+unsafe extern "system" fn dev_check_feature_support(
+    _this: *mut c_void,
+    feature: u32,
+    data: *mut u8,
+    size: u32,
+) -> i32 {
+    if data.is_null() {
+        return E_INVALIDARG;
+    }
+    let w32 = |o: usize, v: u32| unsafe {
+        if o + 4 <= size as usize {
+            (data.add(o) as *mut u32).write_unaligned(v)
+        }
+    };
+    let r32 = |o: usize| unsafe {
+        if o + 4 <= size as usize {
+            (data.add(o) as *const u32).read_unaligned()
+        } else {
+            0
+        }
+    };
+    match feature {
+        0 => {
+            // D3D12_OPTIONS: zero everything, then the tiers.
+            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+            w32(8, 3); // ResourceBindingTier 3
+            w32(16, 3); // TiledResourcesTier 3
+            w32(20, 3); // ResourceHeapTier... (CrossNode etc stay 0)
+            w32(32, 2); // ResourceHeapTier 2
+        }
+        1 => {
+            // ARCHITECTURE: NodeIndex, TileBasedRenderer, UMA, CacheCoherentUMA.
+            w32(4, 0);
+            w32(8, 1);
+            w32(12, 1);
+        }
+        2 => {
+            // FEATURE_LEVELS: NumFeatureLevels, pFeatureLevelsRequested, MaxSupported.
+            if size < 24 {
+                return E_INVALIDARG;
+            }
+            let n = r32(0) as usize;
+            let req = unsafe { (data.add(8) as *const *const u32).read_unaligned() };
+            let mut best = 0;
+            if !req.is_null() {
+                for i in 0..n {
+                    let l = unsafe { *req.add(i) };
+                    if l <= 0xc200 && l > best {
+                        best = l;
+                    }
+                }
+            }
+            w32(16, best);
+        }
+        3 => {
+            // FORMAT_SUPPORT: Format, Support1, Support2.
+            let known = dxgi_format(r32(0)).is_some();
+            w32(4, if known { 0xffff_ffff } else { 0 });
+            w32(8, if known { 0x7fff } else { 0 });
+        }
+        4 => {
+            // MULTISAMPLE_QUALITY_LEVELS: Format, SampleCount, Flags, NumQualityLevels.
+            w32(12, u32::from(r32(4) == 1));
+        }
+        5 => {
+            // FORMAT_INFO: Format, PlaneCount (u8).
+            let planes = match dxgi_format(r32(0)).and_then(|f| f.depth) {
+                Some(VK_D24_UNORM_S8_UINT) | Some(VK_D32_SFLOAT_S8_UINT) => 2,
+                _ => 1,
+            };
+            unsafe {
+                if size >= 5 {
+                    *data.add(4) = planes;
+                }
+            }
+        }
+        6 => {
+            // GPU_VIRTUAL_ADDRESS_SUPPORT.
+            w32(0, 40);
+            w32(4, 47);
+        }
+        7 => {
+            // SHADER_MODEL: HighestShaderModel (in/out).
+            w32(0, r32(0).min(0x66));
+        }
+        12 => {
+            // ROOT_SIGNATURE: HighestVersion (in/out).
+            w32(0, r32(0).min(2));
+        }
+        _ => {
+            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+            return E_INVALIDARG;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dev_create_descriptor_heap(
+    this: *mut c_void,
+    desc: *const DescriptorHeapDesc,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { *desc };
+    let size = u64::from(d.num_descriptors.max(1)) * u64::from(descriptor_increment(d.heap_type));
+    let Some(mem) = alloc_block(this, size) else {
+        return E_OUTOFMEMORY;
+    };
+    let inner = DescriptorHeapInner {
+        desc: d,
+        mem,
+        _owned: Owned { dev: this, mem },
+    };
+    unsafe { hand_out(Com::boxed(&DESCRIPTOR_HEAP_VTABLE, this, inner), out) }
+}
+
+unsafe extern "system" fn dev_get_descriptor_handle_inc(_this: *mut c_void, heap_type: u32) -> u32 {
+    descriptor_increment(heap_type)
+}
+
+unsafe extern "system" fn dev_create_root_signature(
+    this: *mut c_void,
+    _node: u32,
+    blob: *const u8,
+    len: usize,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if blob.is_null() || len == 0 {
+        return E_INVALIDARG;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(blob, len) };
+    if bytes.len() >= 24 {
+        let raw_flags = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let (_stripped, force_mem_abi) =
+            strata_shader::container::strip_xbox_root_sig_flags(raw_flags);
+        if force_mem_abi {
+            log_once("root signature sets FORCE_MEMORY_BASED_ABI (0x0200_0000)");
+        }
+    }
+    let Some(layout) = RootLayout::parse(bytes) else {
+        crate::crash::log_line("CreateRootSignature: blob is not a serialized root signature");
+        return E_INVALIDARG;
+    };
+    if layout.spilled {
+        log_once("root signature exceeds 32 user SGPRs: root arguments spill to memory");
+    }
+    let samplers = if layout.static_samplers.is_empty() {
+        None
+    } else {
+        let b = alloc_block(this, 16 * layout.static_samplers.len() as u64);
+        if let Some(b) = &b {
+            for (i, s) in layout.static_samplers.iter().enumerate() {
+                unsafe { ((b.host + 16 * i as u64) as *mut [u32; 4]).write_unaligned(*s) };
+            }
+        }
+        b
+    };
+    unsafe {
+        hand_out(
+            Com::boxed(
+                &ROOT_SIGNATURE_VTABLE,
+                this,
+                RootSignatureInner {
+                    layout: Arc::new(layout),
+                    samplers,
+                    _owned: samplers.map(|mem| Owned { dev: this, mem }),
+                },
+            ),
+            out,
+        )
+    }
+}
+
+/// Writes 8 descriptor dwords at a CPU handle.
+fn write_descriptor(handle: u64, w: [u32; 8]) {
+    if handle != 0 {
+        unsafe { (handle as *mut [u32; 8]).write_unaligned(w) };
+    }
+}
+
+/// A buffer view as heap dwords: the V#, and Strata's `'SB'` marker with the
+/// view's byte length (for UAV clears).
+fn buffer_view(base: u64, stride: u32, records: u32, format: u16, bytes: u64) -> [u32; 8] {
+    let v = buffer_descriptor(base, stride, records, format);
+    [
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        0,
+        BUFFER_VIEW_MAGIC,
+        bytes as u32,
+        (bytes >> 32) as u32,
+    ]
+}
+
+unsafe extern "system" fn dev_create_cbv(
+    _this: *mut c_void,
+    desc: *const ConstantBufferViewDesc,
+    handle: u64,
+) {
+    if desc.is_null() {
+        return;
+    }
+    let d = unsafe { *desc };
+    write_descriptor(
+        handle,
+        buffer_view(d.location, 0, d.size, 0, u64::from(d.size)),
+    );
+}
+
+/// The image kind of an SRV/UAV/RTV dimension and its mip/slice selection.
+fn view_kind(dim: u32, srv: bool) -> ImageKind {
+    match (dim, srv) {
+        (2, _) => ImageKind::Tex1D,
+        (3, _) => ImageKind::Tex1DArray,
+        (4, _) => ImageKind::Tex2D,
+        (5, _) => ImageKind::Tex2DArray,
+        (6, true) => ImageKind::Tex2DMsaa,
+        (7, true) => ImageKind::Tex2DMsaaArray,
+        (8, _) => ImageKind::Tex3D,
+        (9, true) => ImageKind::Cube,
+        (10, true) => ImageKind::Cube,
+        _ => ImageKind::Tex2D,
+    }
+}
+
+/// The default view of a whole resource (a null view desc).
+fn default_kind(r: &ResourceInner) -> ImageKind {
+    match r.desc.dimension {
+        DIMENSION_TEXTURE1D if r.desc.depth_or_array_size > 1 => ImageKind::Tex1DArray,
+        DIMENSION_TEXTURE1D => ImageKind::Tex1D,
+        DIMENSION_TEXTURE3D => ImageKind::Tex3D,
+        _ if r.desc.depth_or_array_size > 1 => ImageKind::Tex2DArray,
+        _ => ImageKind::Tex2D,
+    }
+}
+
+unsafe extern "system" fn dev_create_srv(
+    _this: *mut c_void,
+    res: *mut c_void,
+    desc: *const ShaderResourceViewDesc,
+    handle: u64,
+) {
+    let r = unsafe { resource(res) };
+    let d = (!desc.is_null()).then(|| unsafe { *desc });
+    match (r, d) {
+        // Null resource: a null descriptor (reads return zero).
+        (None, _) => write_descriptor(handle, [0; 8]),
+        (Some(r), Some(d)) if d.dimension == 1 => {
+            // BUFFER: FirstElement, NumElements, StructureByteStride, Flags (bit 0 RAW).
+            let raw = d.u[4] & 1 != 0;
+            let (stride, fmt) = if d.u[3] != 0 {
+                (d.u[3], 0)
+            } else if raw {
+                (4, 0)
+            } else {
+                let f = dxgi_format(d.format);
+                (f.map_or(4, |f| f.bytes), f.map_or(0, |f| f.gfx10))
+            };
+            let base = r.mem.gpu_va + d.first_element() * u64::from(stride);
+            let records = if d.u[3] != 0 { d.u[2] } else { d.u[2] * stride };
+            write_descriptor(
+                handle,
+                buffer_view(
+                    base,
+                    if d.u[3] != 0 { stride } else { 0 },
+                    records,
+                    fmt,
+                    u64::from(d.u[2]) * u64::from(stride),
+                ),
+            );
+        }
+        (Some(r), Some(d)) if d.dimension == 11 => {
+            // RAYTRACING_ACCELERATION_STRUCTURE: its address as a raw buffer.
+            let va = d.first_element();
+            write_descriptor(handle, buffer_view(va, 0, u32::MAX, 0, 0));
+            let _ = r;
+        }
+        (Some(r), d) => {
+            let (kind, mip, levels, first, slices, mapping) = match d {
+                None => (default_kind(r), 0, u32::MAX, 0, 0, 0x1688),
+                Some(d) => {
+                    let u = d.u;
+                    let (mip, levels, first, slices) = match d.dimension {
+                        2 | 4 | 8 | 9 => (u[0], u[1], 0, 0),
+                        3 | 5 => (u[0], u[1], u[2], u[3]),
+                        6 => (0, 1, 0, 0),
+                        7 => (0, 1, u[0], u[1]),
+                        10 => (u[0], u[1], u[2], u[3] * 6),
+                        _ => (0, u32::MAX, 0, 0),
+                    };
+                    (
+                        view_kind(d.dimension, true),
+                        mip,
+                        levels,
+                        first,
+                        slices,
+                        d.component_mapping,
+                    )
+                }
+            };
+            let fmt = d.map_or(0, |d| d.format);
+            let levels = if levels == u32::MAX { 0 } else { levels };
+            match image_descriptor(
+                &r.view(),
+                fmt,
+                kind,
+                mip,
+                if levels == 0 { u32::MAX } else { levels },
+                first,
+                slices,
+                mapping,
+            ) {
+                Some(w) => {
+                    let norm = strata_gpu::descriptors::RawDescriptor { words: w }
+                        .normalized(8)
+                        .words;
+                    write_descriptor(handle, norm);
+                    crate::d3d12x::queue_srv_prefetch(norm);
+                }
+                None => log_once("CreateShaderResourceView: unsupported format"),
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn dev_create_uav(
+    _this: *mut c_void,
+    res: *mut c_void,
+    _counter: *mut c_void,
+    desc: *const UnorderedAccessViewDesc,
+    handle: u64,
+) {
+    let Some(r) = (unsafe { resource(res) }) else {
+        write_descriptor(handle, [0; 8]);
+        return;
+    };
+    let d = (!desc.is_null()).then(|| unsafe { *desc });
+    if r.desc.dimension == DIMENSION_BUFFER || d.is_some_and(|d| d.dimension == 1) {
+        let d = d.unwrap_or_default();
+        // BUFFER: FirstElement (u64), NumElements, StructureByteStride,
+        // CounterOffsetInBytes (u64), Flags (bit 0 RAW).
+        let raw = d.u[6] & 1 != 0;
+        let (stride, fmt) = if d.u[3] != 0 {
+            (d.u[3], 0)
+        } else if raw {
+            (4, 0)
+        } else {
+            let f = dxgi_format(d.format);
+            (f.map_or(4, |f| f.bytes), f.map_or(0, |f| f.gfx10))
+        };
+        let n = if d.u[2] == 0 {
+            (r.desc.width / u64::from(stride)) as u32
+        } else {
+            d.u[2]
+        };
+        let base = r.mem.gpu_va + d.first_element() * u64::from(stride);
+        let records = if d.u[3] != 0 { n } else { n * stride };
+        write_descriptor(
+            handle,
+            buffer_view(
+                base,
+                if d.u[3] != 0 { stride } else { 0 },
+                records,
+                fmt,
+                u64::from(n) * u64::from(stride),
+            ),
+        );
+        return;
+    }
+    let (kind, mip, first, slices, fmt) = match d {
+        None => (default_kind(r), 0, 0, 0, 0),
+        Some(d) => {
+            let u = d.u;
+            let (mip, first, slices) = match d.dimension {
+                2 | 4 => (u[0], 0, 0),
+                3 | 5 => (u[0], u[1], u[2]),
+                8 => (u[0], 0, 0),
+                _ => (0, 0, 0),
+            };
+            (view_kind(d.dimension, false), mip, first, slices, d.format)
+        }
+    };
+    match image_descriptor(&r.view(), fmt, kind, mip, 1, first, slices, 0x1688) {
+        Some(w) => {
+            let norm = strata_gpu::descriptors::RawDescriptor { words: w }
+                .normalized(8)
+                .words;
+            write_descriptor(handle, norm);
+        }
+        None => log_once("CreateUnorderedAccessView: unsupported format"),
+    }
+}
+
+unsafe extern "system" fn dev_create_rtv(
+    _this: *mut c_void,
+    res: *mut c_void,
+    desc: *const RenderTargetViewDesc,
+    handle: u64,
+) {
+    let Some(r) = (unsafe { resource(res) }) else {
+        write_descriptor(handle, [0; 8]);
+        return;
+    };
+    let d = (!desc.is_null()).then(|| unsafe { *desc });
+    let (mip, first, slices, fmt) = match d {
+        None => (0, 0, 1, 0),
+        Some(d) => {
+            let u = d.u;
+            match d.dimension {
+                2 | 4 => (u[0], 0, 1, d.format),
+                3 | 5 => (u[0], u[1], u[2].max(1), d.format),
+                7 => (0, u[0], u[1].max(1), d.format),
+                8 => (u[0], u[1], u[2].max(1), d.format),
+                _ => (0, 0, 1, d.format),
+            }
+        }
+    };
+    // A render target is one subresource (or a slice range) at one level:
+    // described as a standalone 2D surface / 2D array there.
+    let kind = if slices > 1 {
+        ImageKind::Tex2DArray
+    } else {
+        ImageKind::Tex2D
+    };
+    match image_descriptor(&r.view(), fmt, kind, mip, 1, first, slices, 0x1688) {
+        Some(w) => write_descriptor(handle, w),
+        None => log_once("CreateRenderTargetView: unsupported format"),
+    }
+}
+
+unsafe extern "system" fn dev_create_dsv(
+    _this: *mut c_void,
+    res: *mut c_void,
+    desc: *const DepthStencilViewDesc,
+    handle: u64,
+) {
+    let Some(r) = (unsafe { resource(res) }) else {
+        write_descriptor(handle, [0; 8]);
+        return;
+    };
+    let d = (!desc.is_null()).then(|| unsafe { *desc });
+    let (mip, first, slices, fmt) = match d {
+        None => (0, 0, 1, r.desc.format),
+        Some(d) => {
+            let u = d.u;
+            let f = if d.format == 0 {
+                r.desc.format
+            } else {
+                d.format
+            };
+            match d.dimension {
+                1 | 3 => (u[0], 0, 1, f),
+                2 | 4 => (u[0], u[1], u[2].max(1), f),
+                6 => (0, u[0], u[1].max(1), f),
+                _ => (0, 0, 1, f),
+            }
+        }
+    };
+    let kind = if slices > 1 {
+        ImageKind::Tex2DArray
+    } else {
+        ImageKind::Tex2D
+    };
+    match image_descriptor(&r.view(), fmt, kind, mip, 1, first, slices, 0x1688) {
+        Some(w) => write_descriptor(handle, w),
+        None => log_once("CreateDepthStencilView: unsupported format"),
+    }
+}
+
+unsafe extern "system" fn dev_create_sampler(
+    _this: *mut c_void,
+    desc: *const SamplerDesc,
+    handle: u64,
+) {
+    if desc.is_null() || handle == 0 {
+        return;
+    }
+    let s = sampler_descriptor(unsafe { &*desc });
+    unsafe { (handle as *mut [u32; 4]).write_unaligned(s) };
+}
+
+unsafe extern "system" fn dev_copy_descriptors(
+    _this: *mut c_void,
+    n_dst: u32,
+    dst_starts: *const u64,
+    dst_sizes: *const u32,
+    n_src: u32,
+    src_starts: *const u64,
+    src_sizes: *const u32,
+    heap_type: u32,
+) {
+    let inc = u64::from(descriptor_increment(heap_type));
+    let range = |starts: *const u64, sizes: *const u32, n: u32| -> Vec<u64> {
+        let mut v = Vec::new();
+        for i in 0..n as usize {
+            let start = unsafe { *starts.add(i) };
+            let len = if sizes.is_null() {
+                1
+            } else {
+                unsafe { *sizes.add(i) }
+            };
+            for k in 0..u64::from(len) {
+                v.push(start + k * inc);
+            }
+        }
+        v
+    };
+    if dst_starts.is_null() || src_starts.is_null() {
+        return;
+    }
+    let dst = range(dst_starts, dst_sizes, n_dst);
+    let src = range(src_starts, src_sizes, n_src);
+    for (d, s) in dst.iter().zip(&src) {
+        unsafe { std::ptr::copy(*s as *const u8, *d as *mut u8, inc as usize) };
+    }
+}
+
+unsafe extern "system" fn dev_copy_descriptors_simple(
+    _this: *mut c_void,
+    n: u32,
+    dst: u64,
+    src: u64,
+    heap_type: u32,
+) {
+    if dst == 0 || src == 0 {
+        return;
+    }
+    let bytes = u64::from(n) * u64::from(descriptor_increment(heap_type));
+    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize) };
+}
+
+/// Disambiguates `(this, out)` for struct-returning D3D12.X device methods where
+/// MSVC vs Clang/console ABI may pass either `(this, out, ...)` or `(out, this, ...)`.
+/// If both pointers appear to be valid device objects (e.g., the caller's stack return
+/// buffer contains a stale device vtable pointer), the pointer closer to the current
+/// stack frame is treated as the return buffer `out`.
+pub fn disambiguate_this_and_out(
+    arg0: *mut c_void,
+    arg1: *mut c_void,
+    is_device: impl Fn(*const c_void) -> bool,
+) -> (*mut c_void, *mut c_void) {
+    let d0 = !arg0.is_null() && is_device(arg0);
+    let d1 = !arg1.is_null() && is_device(arg1);
+    match (d0, d1) {
+        (true, false) => (arg0, arg1),
+        (false, true) => (arg1, arg0),
+        (true, true) => {
+            let stack_anchor = 0usize;
+            let sp = (&stack_anchor as *const usize) as usize;
+            let dist0 = (arg0 as usize).abs_diff(sp);
+            let dist1 = (arg1 as usize).abs_diff(sp);
+            if dist0 < dist1 {
+                (arg1, arg0)
+            } else {
+                (arg0, arg1)
+            }
+        }
+        (false, false) => (arg0, arg1),
+    }
+}
+
+/// CPU-side queue for `Write64BitValueBottomOfPipeX` writes targeting host memory
+/// outside GPU-visible UMA; flushed atomically when the command queue finishes.
+#[derive(Debug, Default)]
+pub struct BottomOfPipeCpuWrites {
+    pending: std::sync::Mutex<Vec<(usize, u64)>>,
+}
+
+impl BottomOfPipeCpuWrites {
+    pub const fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn enqueue(&self, addr: usize, value: u64) {
+        if addr == 0 {
+            return;
+        }
+        if let Ok(mut q) = self.pending.lock() {
+            q.push((addr, value));
+        }
+    }
+
+    /// Flushes all pending 64-bit bottom-of-pipe writes to their target addresses.
+    ///
+    /// # Safety
+    /// Every enqueued address must point to valid, writable 8-byte aligned memory.
+    pub unsafe fn flush(&self) -> usize {
+        let writes: Vec<(usize, u64)> = match self.pending.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => return 0,
+        };
+        let count = writes.len();
+        for (addr, value) in writes {
+            unsafe {
+                std::ptr::write_volatile(addr as *mut u64, value);
+            }
+        }
+        count
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().map(|q| q.len()).unwrap_or(0)
+    }
+}
+
+unsafe extern "system" fn dev_get_resource_allocation_info(
+    arg0: *mut c_void,
+    arg1: *mut c_void,
+    _mask: u32,
+    n: u32,
+    descs: *const ResourceDesc,
+) -> *mut ResourceAllocationInfo {
+    let (_this, out_raw) = disambiguate_this_and_out(arg0, arg1, |p| {
+        // Device objects in Strata are heap-allocated, never on the caller's stack.
+        let stack_anchor = 0usize;
+        (p as usize).abs_diff((&stack_anchor as *const usize) as usize) > 0x10_0000
+    });
+    let out = out_raw as *mut ResourceAllocationInfo;
+    let mut size = 0u64;
+    if !descs.is_null() {
+        for i in 0..n as usize {
+            size = size.saturating_add(resource_size(unsafe { &*descs.add(i) }));
+        }
+    }
+    if !out.is_null() {
+        unsafe {
+            *out = ResourceAllocationInfo {
+                size,
+                alignment: 65536,
+            }
+        };
+    }
+    out
+}
+
+unsafe extern "system" fn dev_get_resource_allocation_info1(
+    this: *mut c_void,
+    out: *mut c_void,
+    mask: u32,
+    n: u32,
+    descs: *const ResourceDesc,
+    info1: *mut [u64; 3],
+) -> *mut ResourceAllocationInfo {
+    if !info1.is_null() && !descs.is_null() {
+        let mut off = 0u64;
+        for i in 0..n as usize {
+            let s = resource_size(unsafe { &*descs.add(i) });
+            unsafe { *info1.add(i) = [off, 65536, s] };
+            off = off.saturating_add(s);
+        }
+    }
+    unsafe { dev_get_resource_allocation_info(this, out, mask, n, descs) }
+}
+
+unsafe extern "system" fn dev_get_custom_heap_properties(
+    _this: *mut c_void,
+    out: *mut HeapProperties,
+    _node: u32,
+    heap_type: u32,
+) -> *mut HeapProperties {
+    if !out.is_null() {
+        // UMA: every heap is write-back CPU memory in the L0 pool.
+        let cpu_page = match heap_type {
+            2 => 3, // UPLOAD: WRITE_COMBINE
+            3 => 3, // READBACK: WRITE_BACK in D3D terms; one pool either way
+            _ => 1, // DEFAULT: NOT_AVAILABLE
+        };
+        unsafe {
+            *out = HeapProperties {
+                heap_type: 4, // CUSTOM
+                cpu_page_property: cpu_page,
+                memory_pool_preference: 1, // L0
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            }
+        };
+    }
+    out
+}
+
+unsafe extern "system" fn dev_create_committed_resource(
+    this: *mut c_void,
+    heap_props: *const HeapProperties,
+    _heap_flags: u32,
+    desc: *const ResourceDesc,
+    _state: u32,
+    _clear: *const c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let hp = if heap_props.is_null() {
+        HeapProperties::default()
+    } else {
+        unsafe { *heap_props }
+    };
+    let r = Com::<ResourceInner>::new_boxed(unsafe { *desc }, hp, this);
+    if r.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    unsafe { hand_out(r, out) }
+}
+
+unsafe extern "system" fn dev_create_committed_resource1(
+    this: *mut c_void,
+    heap_props: *const HeapProperties,
+    heap_flags: u32,
+    desc: *const ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    _session: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe {
+        dev_create_committed_resource(this, heap_props, heap_flags, desc, state, clear, riid, out)
+    }
+}
+
+unsafe extern "system" fn dev_create_heap(
+    this: *mut c_void,
+    desc: *const HeapDesc,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { *desc };
+    let Some(mem) = alloc_block(this, d.size) else {
+        return E_OUTOFMEMORY;
+    };
+    let inner = HeapInner {
+        desc: d,
+        mem,
+        _owned: Owned { dev: this, mem },
+    };
+    unsafe { hand_out(Com::boxed(&HEAP_VTABLE, this, inner), out) }
+}
+
+unsafe extern "system" fn dev_create_heap1(
+    this: *mut c_void,
+    desc: *const HeapDesc,
+    _session: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { dev_create_heap(this, desc, riid, out) }
+}
+
+unsafe extern "system" fn dev_create_placed_resource(
+    this: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const ResourceDesc,
+    _state: u32,
+    _clear: *const c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let (Some(h), false) = (unsafe { inner::<HeapInner>(heap) }, desc.is_null()) else {
+        return E_INVALIDARG;
+    };
+    let d = unsafe { *desc };
+    let size = resource_size(&d);
+    if offset.checked_add(size).is_none_or(|end| end > h.mem.size || end > h.desc.size) {
+        return E_INVALIDARG;
+    }
+    let mem = Block {
+        console_va: h.mem.console_va + offset,
+        host: h.mem.host + offset,
+        gpu_va: h.mem.gpu_va + offset,
+        size,
+        owned: false,
+        uma: h.mem.uma,
+    };
+    unsafe { add_ref(heap) };
+    let r = Com::<ResourceInner>::with_memory(d, h.desc.properties, this, mem, heap);
+    unsafe { hand_out(r, out) }
+}
+
+unsafe extern "system" fn dev_create_reserved_resource(
+    this: *mut c_void,
+    desc: *const ResourceDesc,
+    _state: u32,
+    _clear: *const c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    // Whole host backing is the fallback for layouts unavailable as sparse Vulkan images.
+    let r = Com::<ResourceInner>::new_boxed(unsafe { *desc }, HeapProperties::default(), this);
+    if r.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    unsafe { hand_out(r, out) }
+}
+
+unsafe extern "system" fn dev_create_reserved_resource1(
+    this: *mut c_void,
+    desc: *const ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    _session: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { dev_create_reserved_resource(this, desc, state, clear, riid, out) }
+}
+
+unsafe extern "system" fn dev_create_fence(
+    this: *mut c_void,
+    initial: u64,
+    flags: u32,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    let _sanitized_flags = crate::indirect_guard::sanitize_fence_flags(flags);
+    unsafe { hand_out(Com::<FenceInner>::new_boxed_with_device(initial, this), out) }
+}
+
+unsafe extern "system" fn dev_set_residency_priority(
+    _this: *mut c_void,
+    num_objects: u32,
+    _objects: *const *mut c_void,
+    priorities: *const u32,
+) -> i32 {
+    if !priorities.is_null() {
+        for i in 0..num_objects as usize {
+            let raw = unsafe { *priorities.add(i) };
+            let _sanitized = crate::indirect_guard::sanitize_residency_priority(raw);
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dev_get_copyable_footprints(
+    _this: *mut c_void,
+    desc: *const ResourceDesc,
+    first: u32,
+    n: u32,
+    base: u64,
+    layouts: *mut PlacedSubresourceFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+) {
+    if desc.is_null() {
+        return;
+    }
+    let mk = |p: *mut PlacedSubresourceFootprint| {
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(p, n as usize) })
+    };
+    let rows =
+        (!rows.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(rows, n as usize) });
+    let row_sizes = (!row_sizes.is_null())
+        .then(|| unsafe { std::slice::from_raw_parts_mut(row_sizes, n as usize) });
+    let t = copyable_footprints(
+        unsafe { &*desc },
+        first,
+        n,
+        base,
+        mk(layouts),
+        rows,
+        row_sizes,
+    );
+    if !total.is_null() {
+        unsafe { *total = t };
+    }
+}
+
+unsafe extern "system" fn dev_create_query_heap(
+    this: *mut c_void,
+    desc: *const QueryHeapDesc,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { *desc };
+    // Results are u64s; pipeline statistics are 11 of them, SO statistics 2.
+    let stride = match d.query_type {
+        3 => 88,
+        4..=7 => 16,
+        _ => 8,
+    };
+    let Some(mem) = alloc_block(this, stride * u64::from(d.count.max(1))) else {
+        return E_OUTOFMEMORY;
+    };
+    let inner = QueryHeapInner {
+        desc: d,
+        mem,
+        stride,
+        _owned: Owned { dev: this, mem },
+    };
+    unsafe { hand_out(Com::boxed(&QUERY_HEAP_VTABLE, this, inner), out) }
+}
+
+unsafe extern "system" fn dev_create_command_signature(
+    this: *mut c_void,
+    desc: *const CommandSignatureDesc,
+    root: *mut c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { *desc };
+    let _sanitized_node_mask =
+        crate::indirect_guard::sanitize_command_signature_node_mask(d.node_mask);
+    let layout = root_of(root);
+    let sgpr_of = |idx: u32| -> u16 {
+        layout
+            .as_ref()
+            .and_then(|l| l.params.get(idx as usize))
+            .map_or(0, |p| u16::from(p.sgpr()))
+    };
+    let mut args = Vec::new();
+    for i in 0..d.num_argument_descs as usize {
+        let a = unsafe { *d.argument_descs.add(i) };
+        args.push(match a.arg_type {
+            0 => IndirectArg::Draw,
+            1 => IndirectArg::DrawIndexed,
+            2 => IndirectArg::Dispatch,
+            3 => IndirectArg::VertexBuffer { slot: a.u[0] },
+            4 => IndirectArg::IndexBuffer,
+            5 => IndirectArg::Constants {
+                sgpr: sgpr_of(a.u[0]) + a.u[1] as u16,
+                count: a.u[2] as u16,
+            },
+            6..=8 => IndirectArg::RootAddress {
+                sgpr: sgpr_of(a.u[0]),
+            },
+            9 => IndirectArg::DispatchRays,
+            10 => IndirectArg::DispatchMesh,
+            _ => {
+                return E_INVALIDARG;
+            }
+        });
+    }
+    unsafe {
+        hand_out(
+            Com::boxed(
+                &COMMAND_SIGNATURE_VTABLE,
+                this,
+                CommandSignatureInner {
+                    layout: Arc::new(IndirectLayout {
+                        stride: d.byte_stride,
+                        args,
+                    }),
+                },
+            ),
+            out,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PackedMipInfo {
+    standard_mips: u8,
+    packed_mips: u8,
+    packed_tiles: u32,
+    first_tile: u32,
+}
+
+#[repr(C)]
+struct SubresourceTiling {
+    width: u32,
+    height: u16,
+    depth: u16,
+    first_tile: u32,
+}
+
+unsafe extern "system" fn dev_get_resource_tiling(
+    this: *mut c_void,
+    res: *mut c_void,
+    num_tiles: *mut u32,
+    packed: *mut PackedMipInfo,
+    shape: *mut [u32; 3],
+    num_sub: *mut u32,
+    first: u32,
+    tilings: *mut SubresourceTiling,
+) {
+    let info = (unsafe { resource(res) })
+        .filter(|resource| straight_sparse_rgba8(&resource.desc))
+        .and_then(|_| device_inner(this).backend.as_ref())
+        .and_then(|backend| backend.runner.sparse_rgba8_tiling().ok().flatten());
+    let (granularity, tiles, tail) = info.unwrap_or(([0; 3], 0, false));
+    unsafe {
+        if let Some(out) = num_tiles.as_mut() {
+            *out = tiles;
+        }
+        if let Some(out) = packed.as_mut() {
+            *out = PackedMipInfo {
+                standard_mips: u8::from(info.is_some() && !tail),
+                packed_mips: u8::from(tail),
+                packed_tiles: if tail { tiles } else { 0 },
+                first_tile: 0,
+            };
+        }
+        if let Some(out) = shape.as_mut() {
+            *out = if tail { [0; 3] } else { granularity };
+        }
+        if let Some(count) = num_sub.as_mut() {
+            let write = *count != 0 && first == 0 && !tilings.is_null() && info.is_some();
+            *count = u32::from(write);
+            if write {
+                tilings.write(if tail {
+                    SubresourceTiling { width: 0, height: 0, depth: 0, first_tile: u32::MAX }
+                } else {
+                    SubresourceTiling {
+                        width: 256u32.div_ceil(granularity[0]),
+                        height: 256u32.div_ceil(granularity[1]) as u16,
+                        depth: 1,
+                        first_tile: 0,
+                    }
+                });
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn dev_get_adapter_luid(
+    _this: *mut c_void,
+    out: *mut [u32; 2],
+) -> *mut [u32; 2] {
+    if !out.is_null() {
+        unsafe { *out = [0x5354_5241, 0] }; // 'STRA'
+    }
+    out
+}
+
+// ============================================================================
+// ID3D12PipelineLibrary (backed by strata_gpu::indirect_upload::PipelineLibrary)
+// ============================================================================
+
+struct PipelineLibraryInner {
+    lib: Mutex<strata_gpu::indirect_upload::PipelineLibrary>,
+}
+
+unsafe fn wide_to_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *p.add(len) } != 0 && len < 1024 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+unsafe extern "system" fn plib_store_pipeline(
+    this: *mut c_void,
+    name: *const u16,
+    pso: *mut c_void,
+) -> i32 {
+    if name.is_null() || pso.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = unsafe { wide_to_string(name) };
+    let blob = (pso as usize).to_le_bytes().to_vec();
+    unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
+        .lib
+        .lock()
+        .unwrap()
+        .store(key, blob);
+    S_OK
+}
+
+unsafe extern "system" fn plib_load_graphics(
+    this: *mut c_void,
+    name: *const u16,
+    desc: *const c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if name.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = unsafe { wide_to_string(name) };
+    let found = unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
+        .lib
+        .lock()
+        .unwrap()
+        .load(&key)
+        .is_some();
+    if !found {
+        return E_INVALIDARG;
+    }
+    let dev = unsafe { Com::<PipelineLibraryInner>::from(this).base.device };
+    unsafe { dev_create_graphics_pso(dev, desc.cast(), riid, out) }
+}
+
+unsafe extern "system" fn plib_load_compute(
+    this: *mut c_void,
+    name: *const u16,
+    desc: *const c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if name.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let key = unsafe { wide_to_string(name) };
+    let found = unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
+        .lib
+        .lock()
+        .unwrap()
+        .load(&key)
+        .is_some();
+    if !found {
+        return E_INVALIDARG;
+    }
+    let dev = unsafe { Com::<PipelineLibraryInner>::from(this).base.device };
+    unsafe { dev_create_compute_pso(dev, desc.cast(), riid, out) }
+}
+
+unsafe extern "system" fn plib_get_serialized_size(this: *mut c_void) -> usize {
+    unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
+        .lib
+        .lock()
+        .unwrap()
+        .serialize()
+        .len()
+}
+
+unsafe extern "system" fn plib_serialize(
+    this: *mut c_void,
+    data: *mut c_void,
+    size_in_bytes: usize,
+) -> i32 {
+    if data.is_null() {
+        return E_INVALIDARG;
+    }
+    let bytes = unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
+        .lib
+        .lock()
+        .unwrap()
+        .serialize();
+    if size_in_bytes < bytes.len() {
+        return E_INVALIDARG;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
+    }
+    S_OK
+}
+
+static PIPELINE_LIBRARY_VTABLE: [VTableSlot; 14] = {
+    let mut vt = base_slots::<14>();
+    vt[8] = slot!(plib_store_pipeline);
+    vt[9] = slot!(plib_load_graphics);
+    vt[10] = slot!(plib_load_compute);
+    vt[11] = slot!(plib_get_serialized_size);
+    vt[12] = slot!(plib_serialize);
+    vt[13] = slot!(plib_load_compute); // LoadPipeline (ID3D12PipelineLibrary1)
+    vt
+};
+
+unsafe extern "system" fn dev_create_pipeline_library(
+    this: *mut c_void,
+    blob: *const c_void,
+    blob_len: usize,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let lib = if !blob.is_null() && blob_len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), blob_len) };
+        strata_gpu::indirect_upload::PipelineLibrary::deserialize(slice).unwrap_or_default()
+    } else {
+        strata_gpu::indirect_upload::PipelineLibrary::default()
+    };
+    let obj = Com::boxed(
+        &PIPELINE_LIBRARY_VTABLE,
+        this,
+        PipelineLibraryInner {
+            lib: Mutex::new(lib),
+        },
+    );
+    unsafe { *out = obj.cast() };
+    S_OK
+}
+
+unsafe extern "system" fn dev_open_existing_heap_from_address(
+    this: *mut c_void,
+    address: *const c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if address.is_null() {
+        return E_INVALIDARG;
+    }
+    let addr = address as u64;
+    let mem = Block {
+        console_va: addr,
+        host: addr,
+        gpu_va: addr,
+        size: 0,
+        owned: false,
+        uma: false,
+    };
+    let desc = HeapDesc {
+        size: 0,
+        properties: HeapProperties {
+            heap_type: 4, // D3D12_HEAP_TYPE_CUSTOM
+            cpu_page_property: 3, // D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+            memory_pool_preference: 1, // D3D12_MEMORY_POOL_L0
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+        alignment: 65_536,
+        flags: 0,
+    };
+    let inner = HeapInner {
+        desc,
+        mem,
+        _owned: Owned { dev: this, mem },
+    };
+    unsafe { hand_out(Com::boxed(&HEAP_VTABLE, this, inner), out) }
+}
+
+unsafe extern "system" fn dev_unsupported(_this: *mut c_void) -> i32 {
+    DXGI_ERROR_UNSUPPORTED
+}
+
+unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
+    this: *mut c_void,
+    fences: *const *mut c_void,
+    values: *const u64,
+    n: u32,
+    flags: u32,
+    event: *mut c_void,
+) -> i32 {
+    if fences.is_null() || values.is_null() || n == 0 || flags > 1 {
+        return E_INVALIDARG;
+    }
+    if device_removed(this) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    let mut pairs = Vec::new();
+    if pairs.try_reserve_exact(n as usize).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    for i in 0..n as usize {
+        let Some(fence) = (unsafe { inner::<FenceInner>(*fences.add(i)) }) else {
+            return E_INVALIDARG;
+        };
+        pairs.push((Arc::clone(&fence.progress), unsafe { *values.add(i) }));
+    }
+    let runner = device_inner(this)
+        .backend
+        .as_ref()
+        .map(|backend| Arc::downgrade(&backend.runner));
+    let done = move || {
+        if runner.as_ref().and_then(std::sync::Weak::upgrade)
+            .is_some_and(|runner| runner.is_device_lost())
+        {
+            return Err(DXGI_ERROR_DEVICE_REMOVED);
+        }
+        let mut ready = 0;
+        let mut pending = 0;
+        for (fence, target) in &pairs {
+            let released = fence.released.load(Ordering::Acquire);
+            if fence.value.load(Ordering::Acquire) >= *target {
+                ready += 1;
+            } else if !released {
+                pending += 1;
+            }
+        }
+        if flags == 1 {
+            if ready + pending == 0 {
+                Err(E_FAIL)
+            } else {
+                Ok(ready > 0)
+            }
+        } else if ready + pending == pairs.len() {
+            Ok(pending == 0)
+        } else {
+            Err(E_FAIL)
+        }
+    };
+    let interval = std::time::Duration::from_millis(1);
+    if event.is_null() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match done() {
+                Ok(true) => return S_OK,
+                Err(error) => return error,
+                Ok(false) if std::time::Instant::now() >= deadline => return HRESULT_WAIT_TIMEOUT,
+                Ok(false) => std::thread::sleep(interval),
+            }
+        }
+    }
+    let event = match FenceEvent::duplicate(event) {
+        Ok(event) => event,
+        Err(error) => return error,
+    };
+    match done() {
+        Ok(true) => event.signal(),
+        Err(error) => return error,
+        Ok(false) => {
+            let worker = std::thread::Builder::new()
+                .name("strata-fence-event".into())
+                .spawn(move || loop {
+                    match done() {
+                        Ok(true) | Err(DXGI_ERROR_DEVICE_REMOVED) => return event.signal(),
+                        Err(_) => return,
+                        Ok(false) => std::thread::sleep(interval),
+                    }
+                });
+            if worker.is_err() {
+                return E_OUTOFMEMORY;
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dev_create_pipeline_state(
+    this: *mut c_void,
+    desc: *const [u64; 2],
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let [size, stream] = unsafe { *desc };
+    let bytes = unsafe { std::slice::from_raw_parts(stream as *const u8, size as usize) };
+    match parse_pso_stream(bytes) {
+        Some(PsoStream::Compute { cs, root }) => unsafe {
+            create_compute_pso(this, &cs, root as *mut c_void, out)
+        },
+        Some(PsoStream::Graphics(d, as_b, ms)) => unsafe {
+            hand_out(
+                make_graphics_pso(this, &d, as_b.as_deref(), ms.as_deref()),
+                out,
+            )
+        },
+        None => E_INVALIDARG,
+    }
+}
+
+enum PsoStream {
+    Compute {
+        cs: Vec<u8>,
+        root: usize,
+    },
+    Graphics(
+        Box<GraphicsPipelineStateDesc>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    ),
+}
+
+/// A `D3D12_PIPELINE_STATE_STREAM_DESC` stream: pointer-aligned subobjects,
+/// each a type dword then its desc (at offset 8 when the desc holds
+/// pointers, else 4).
+fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
+    let mut d: GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
+    d.sample_mask = u32::MAX;
+    d.rasterizer.depth_clip_enable = 1;
+    d.rasterizer.fill_mode = 3;
+    d.rasterizer.cull_mode = 3;
+    d.depth_stencil.depth_enable = 1;
+    d.depth_stencil.depth_write_mask = 1;
+    d.depth_stencil.depth_func = 2;
+    d.primitive_topology_type = 3;
+    for rt in &mut d.blend.render_target {
+        rt.write_mask = 0xf;
+        rt.src_blend = 2;
+        rt.dest_blend = 1;
+        rt.blend_op = 1;
+        rt.src_blend_alpha = 2;
+        rt.dest_blend_alpha = 1;
+        rt.blend_op_alpha = 1;
+    }
+    let mut cs: Option<Vec<u8>> = None;
+    let mut as_b: Option<Vec<u8>> = None;
+    let mut ms: Option<Vec<u8>> = None;
+    let mut o = 0usize;
+    let rd = |o: usize, n: usize| o.checked_add(n).and_then(|end| b.get(o..end));
+    let copy_into = |dst: *mut u8, src: &[u8]| unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len())
+    };
+    while o.checked_add(4).is_some_and(|end| end <= b.len()) {
+        let ty = u32::from_le_bytes(rd(o, 4)?.try_into().ok()?);
+        let (align, size) = match ty {
+            0 => (8, 8),
+            1..=6 | 24 | 25 => (8, 16),
+            7 => (8, 32),
+            8 => (4, 328),
+            9 | 13 | 14 | 16 | 18 | 20 => (4, 4),
+            10 => (4, 44),
+            11 => (4, 52),
+            12 | 19 => (8, 16),
+            15 => (4, 36),
+            17 => (4, 8),
+            21 => (4, 56),
+            22 => (8, 24),
+            _ => return None,
+        };
+        let at = o.checked_add(align)?;
+        let v = rd(at, size)?;
+        let bytecode = |v: &[u8]| -> Vec<u8> {
+            let p = u64::from_le_bytes(v[0..8].try_into().unwrap()) as *const u8;
+            let n = u64::from_le_bytes(v[8..16].try_into().unwrap()) as usize;
+            if p.is_null() || n == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(p, n) }.to_vec()
+            }
+        };
+        match ty {
+            0 => d.root_signature = u64::from_le_bytes(v.try_into().ok()?) as *mut c_void,
+            1 => copy_into(&mut d.vs as *mut ShaderBytecode as *mut u8, v),
+            2 => copy_into(&mut d.ps as *mut ShaderBytecode as *mut u8, v),
+            3 => copy_into(&mut d.ds as *mut ShaderBytecode as *mut u8, v),
+            4 => copy_into(&mut d.hs as *mut ShaderBytecode as *mut u8, v),
+            5 => copy_into(&mut d.gs as *mut ShaderBytecode as *mut u8, v),
+            6 => cs = Some(bytecode(v)),
+            24 => as_b = Some(bytecode(v)),
+            25 => ms = Some(bytecode(v)),
+            8 => copy_into(&mut d.blend as *mut BlendDesc as *mut u8, v),
+            9 => d.sample_mask = u32::from_le_bytes(v.try_into().ok()?),
+            10 => copy_into(&mut d.rasterizer as *mut RasterizerDesc as *mut u8, v),
+            11 | 21 => copy_into(
+                &mut d.depth_stencil as *mut DepthStencilDesc as *mut u8,
+                &v[..52],
+            ),
+            14 => d.primitive_topology_type = u32::from_le_bytes(v.try_into().ok()?),
+            15 => {
+                for i in 0..8 {
+                    d.rtv_formats[i] = u32::from_le_bytes(v[4 * i..4 * i + 4].try_into().ok()?);
+                }
+                d.num_render_targets = u32::from_le_bytes(v[32..36].try_into().ok()?);
+            }
+            16 => d.dsv_format = u32::from_le_bytes(v.try_into().ok()?),
+            _ => {}
+        }
+        o = (at + size).next_multiple_of(8);
+    }
+    Some(match cs {
+        Some(cs) => PsoStream::Compute {
+            cs,
+            root: d.root_signature as usize,
+        },
+        None => PsoStream::Graphics(Box::new(d), as_b, ms),
+    })
+}
+
+/// The VRAM budget residency is tracked against (the device heap budget,
+/// else 4 GiB).
+fn runner_budget(runner: &ComputeRunner) -> u64 {
+    runner
+        .texture_heap_budget()
+        .map(|(_, b)| b)
+        .filter(|&b| b > 0)
+        .unwrap_or(4 << 30)
+}
+
+/// A pageable object's memory (`ID3D12Resource` / `ID3D12Heap`).
+unsafe fn pageable_block(p: *mut c_void) -> Option<Block> {
+    if p.is_null() || !crate::d3d12x::readable(p as u64, size_of::<*const VTableSlot>()) {
+        return None;
+    }
+    let vt = unsafe { p.cast::<*const VTableSlot>().read_unaligned() };
+    if vt == RESOURCE_VTABLE.as_ptr() {
+        return unsafe { resource(p) }.map(|r| r.mem);
+    }
+    if vt == HEAP_VTABLE.as_ptr() {
+        return unsafe { inner::<HeapInner>(p) }.map(|h| h.mem);
+    }
+    None
+}
+
+/// `ID3D12Device::MakeResident` / `Evict`: reference-counted residency per
+/// object (created resident). An object whose count reaches zero has its
+/// sampled images dropped (they are re-read from title memory on the next
+/// bind); `MakeResident` only restores the count.
+unsafe fn residency_change(
+    this: *mut c_void,
+    n: u32,
+    objs: *const *mut c_void,
+    resident: bool,
+) -> i32 {
+    if n == 0 {
+        return S_OK;
+    }
+    if objs.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(b) = device_inner(this).backend.as_ref() else {
+        return S_OK;
+    };
+    let objs = unsafe { std::slice::from_raw_parts(objs, n as usize) };
+    let mut evicted = Vec::new();
+    {
+        let mut r = b.residency.lock().unwrap();
+        for &o in objs {
+            let Some(block) = (unsafe { pageable_block(o) }) else {
+                continue;
+            };
+            let id = o as u64;
+            if !r.is_known(id) {
+                r.register(id, block.size, 0);
+            }
+            if resident {
+                r.make_resident(id, 0);
+            } else if r.evict(id) && !r.is_resident(id) {
+                evicted.push(block);
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        let mut t = b.textures.lock().unwrap();
+        for block in evicted {
+            t.evict_range(&b.runner, block.gpu_va, block.size);
+            if block.console_va != block.gpu_va {
+                t.evict_range(&b.runner, block.console_va, block.size);
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dev_make_resident(
+    this: *mut c_void,
+    n: u32,
+    objs: *const *mut c_void,
+) -> i32 {
+    unsafe { residency_change(this, n, objs, true) }
+}
+
+unsafe extern "system" fn dev_evict(this: *mut c_void, n: u32, objs: *const *mut c_void) -> i32 {
+    unsafe { residency_change(this, n, objs, false) }
+}
+
+unsafe extern "system" fn dev_enqueue_make_resident(
+    _this: *mut c_void,
+    _flags: u32,
+    _n: u32,
+    _objs: *const *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> i32 {
+    // Everything is always resident.
+    if let Some(f) = unsafe { inner::<FenceInner>(fence) } {
+        f.signal(value);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dev_enumerate_meta_commands(
+    _this: *mut c_void,
+    n: *mut u32,
+    _descs: *mut c_void,
+) -> i32 {
+    if !n.is_null() {
+        unsafe { *n = 0 };
+    }
+    S_OK
+}
+
+/// `ID3D12StateObject` / `ID3D12StateObjectProperties` for DXR ray tracing pipelines.
+///
+/// Under Strata's No-API approach, DXR libraries (RDNA2 or DXIL) are compiled
+/// into a pipeline entry keyed by `key`, and `GetShaderIdentifier` hands out
+/// stable 32-byte shader identifiers (containing the pipeline key + export hash)
+/// that titles write into their SBT buffers in title memory.
+pub struct StateObjectInner {
+    pub key: PipelineKey,
+    pub stack_size: std::sync::atomic::AtomicU64,
+    pub shader_ids: Mutex<std::collections::HashMap<String, Box<[u8; 32]>>>,
+}
+
+unsafe extern "system" fn so_get_shader_identifier(
+    this: *mut c_void,
+    export_name: *const u16,
+) -> *mut c_void {
+    let Some(so) = (unsafe { inner::<StateObjectInner>(this) }) else {
+        return std::ptr::null_mut();
+    };
+    let name = if export_name.is_null() {
+        String::new()
+    } else {
+        let mut len = 0usize;
+        unsafe {
+            while *export_name.add(len) != 0 && len < 256 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(export_name, len))
+        }
+    };
+    let mut map = so.shader_ids.lock().unwrap();
+    let entry = map.entry(name.clone()).or_insert_with(|| {
+        let mut id = [0u8; 32];
+        id[0..8].copy_from_slice(&so.key.0.to_le_bytes());
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in name.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        id[8..16].copy_from_slice(&h.to_le_bytes());
+        Box::new(id)
+    });
+    entry.as_mut_ptr() as *mut c_void
+}
+
+unsafe extern "system" fn so_get_shader_stack_size(
+    _this: *mut c_void,
+    _export_name: *const u16,
+) -> u64 {
+    256
+}
+
+unsafe extern "system" fn so_get_pipeline_stack_size(this: *mut c_void) -> u64 {
+    unsafe { inner::<StateObjectInner>(this) }
+        .map_or(4096, |s| s.stack_size.load(Ordering::Relaxed))
+}
+
+unsafe extern "system" fn so_set_pipeline_stack_size(this: *mut c_void, size: u64) {
+    if let Some(s) = unsafe { inner::<StateObjectInner>(this) } {
+        s.stack_size.store(size, Ordering::Relaxed);
+    }
+}
+
+static STATE_OBJECT_VTABLE: [VTableSlot; 12] = {
+    let mut vt = base_slots::<12>();
+    // ID3D12StateObjectProperties methods sit at slots 3..7 on QI, and we also
+    // expose them at slots 8..12 so both ID3D12StateObject and
+    // ID3D12StateObjectProperties work without a separate wrapper allocation.
+    vt[8] = slot!(so_get_shader_identifier);
+    vt[9] = slot!(so_get_shader_stack_size);
+    vt[10] = slot!(so_get_pipeline_stack_size);
+    vt[11] = slot!(so_set_pipeline_stack_size);
+    vt
+};
+
+/// `D3D12_STATE_OBJECT_DESC` -> `ID3D12StateObject`.
+unsafe extern "system" fn dev_create_state_object(
+    this: *mut c_void,
+    desc: *const c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    // D3D12_STATE_OBJECT_DESC: Type (u32), NumSubobjects (u32), pSubobjects (*const [u64; 2])
+    let hdr = unsafe { *(desc as *const [u64; 2]) };
+    let num_subobjects = (hdr[0] >> 32) as usize;
+    let subobjects_ptr = hdr[1] as *const [u64; 2];
+    let key = next_pso_key();
+    if let Some(b) = &device_inner(this).backend {
+        let mut compiled = false;
+        if !subobjects_ptr.is_null() {
+            for i in 0..num_subobjects {
+                let sub = unsafe { *subobjects_ptr.add(i) };
+                let sub_ty = (sub[0] & 0xffff_ffff) as u32;
+                let sub_desc = sub[1] as *const u8;
+                // D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY = 5: first 16 bytes are ShaderBytecode
+                if sub_ty == 5 && !sub_desc.is_null() {
+                    let bc = unsafe { *(sub_desc as *const ShaderBytecode) };
+                    let bytes = unsafe { bc.bytes() };
+                    if let Some(words) = program_of(bytes) {
+                        if let Ok(entry) = crate::d3d12x::translate_compute(&words, [8, 8, 1]) {
+                            b.pipelines.lock().unwrap().insert(key, entry);
+                            compiled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !compiled {
+            log_once("ray tracing state object has no translated RDNA2 program");
+        }
+        record_shader_translation(b, key);
+    }
+    let obj = Com::boxed(
+        &STATE_OBJECT_VTABLE,
+        this,
+        StateObjectInner {
+            key,
+            stack_size: std::sync::atomic::AtomicU64::new(4096),
+            shader_ids: Mutex::new(std::collections::HashMap::new()),
+        },
+    );
+    unsafe { hand_out(obj, out) }
+}
+
+// ============================================================================
+// Shared handles (in-process registry for CreateSharedHandle / OpenSharedHandle*)
+// ============================================================================
+
+static SHARED_HANDLES: Mutex<Option<std::collections::HashMap<usize, (usize, Option<String>)>>> =
+    Mutex::new(None);
+static NEXT_SHARED_HANDLE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0x57A0_0001);
+
+unsafe extern "system" fn dev_create_shared_handle(
+    _this: *mut c_void,
+    object: *mut c_void,
+    _attributes: *const c_void,
+    _access: u32,
+    name: *const u16,
+    out_handle: *mut *mut c_void,
+) -> i32 {
+    if object.is_null() || out_handle.is_null() {
+        return E_INVALIDARG;
+    }
+    let name_str = if name.is_null() {
+        None
+    } else {
+        let mut len = 0usize;
+        unsafe {
+            while *name.add(len) != 0 && len < 260 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                name, len,
+            )))
+        }
+    };
+    // AddRef the shared object so it stays alive while referenced by the handle.
+    unsafe {
+        let vt = *(object as *const *const VTableSlot);
+        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute((*vt.add(1)).0);
+        add_ref(object);
+    }
+    let h = NEXT_SHARED_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let mut g = SHARED_HANDLES.lock().unwrap();
+    g.get_or_insert_with(std::collections::HashMap::new)
+        .insert(h, (object as usize, name_str));
+    unsafe { *out_handle = h as *mut c_void };
+    S_OK
+}
+
+unsafe extern "system" fn dev_open_shared_handle(
+    _this: *mut c_void,
+    handle: *mut c_void,
+    _riid: *const c_void,
+    out_obj: *mut *mut c_void,
+) -> i32 {
+    if out_obj.is_null() {
+        return E_INVALIDARG;
+    }
+    let g = SHARED_HANDLES.lock().unwrap();
+    let Some(&(obj_addr, _)) = g.as_ref().and_then(|m| m.get(&(handle as usize))) else {
+        return E_INVALIDARG;
+    };
+    let obj = obj_addr as *mut c_void;
+    unsafe {
+        let vt = *(obj as *const *const VTableSlot);
+        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute((*vt.add(1)).0);
+        add_ref(obj);
+        *out_obj = obj;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dev_open_shared_handle_by_name(
+    _this: *mut c_void,
+    name: *const u16,
+    _access: u32,
+    out_handle: *mut *mut c_void,
+) -> i32 {
+    if name.is_null() || out_handle.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut len = 0usize;
+    let needle = unsafe {
+        while *name.add(len) != 0 && len < 260 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
+    };
+    let g = SHARED_HANDLES.lock().unwrap();
+    if let Some((&h, _)) = g.as_ref().and_then(|m| {
+        m.iter()
+            .find(|(_, (_, n))| n.as_deref() == Some(needle.as_str()))
+    }) {
+        unsafe { *out_handle = h as *mut c_void };
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
+}
+
+unsafe extern "system" fn dev_get_raytracing_prebuild_info(
+    _this: *mut c_void,
+    inputs: *const BuildRaytracingInputs,
+    info: *mut RaytracingPrebuildInfo,
+) {
+    if inputs.is_null() || info.is_null() {
+        return;
+    }
+    let i = unsafe { *inputs };
+    let (prims, leaf) = if i.as_type == 0 {
+        (u64::from(i.num_descs), crate::d3d12_rt::INSTANCE_BYTES)
+    } else {
+        let (geoms, _) = unsafe { build_inputs(&i) };
+        let p = geoms
+            .iter()
+            .map(|g| match g {
+                AccelGeometry::Triangles {
+                    index_count,
+                    vertex_count,
+                    index_format,
+                    ..
+                } => u64::from(
+                    if *index_format == 0 {
+                        *vertex_count
+                    } else {
+                        *index_count
+                    } / 3,
+                ),
+                AccelGeometry::Aabbs { count, .. } => *count,
+            })
+            .sum();
+        (p, crate::d3d12_rt::TRIANGLE_BYTES)
+    };
+    let size = crate::d3d12_rt::max_size(prims, leaf).next_multiple_of(256);
+    unsafe {
+        *info = RaytracingPrebuildInfo {
+            result_max_size: size,
+            // Strata builds on the CPU: no scratch is read.
+            scratch_size: 256,
+            update_scratch_size: 256,
+        }
+    };
+}
+
+unsafe extern "system" fn dev_check_driver_matching_identifier(
+    _this: *mut c_void,
+    _kind: u32,
+    _id: *const c_void,
+) -> u32 {
+    0 // D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE
+}
+
+static DEVICE_VTABLE: [VTableSlot; DEVICE_VTABLE_LEN] = {
+    let mut vt = base_slots::<DEVICE_VTABLE_LEN>();
+    vt[DEVICE_SLOT_GET_NODE_COUNT] = slot!(dev_get_node_count);
+    vt[DEVICE_SLOT_CREATE_COMMAND_QUEUE] = slot!(dev_create_command_queue);
+    vt[DEVICE_SLOT_CREATE_COMMAND_ALLOCATOR] = slot!(dev_create_command_allocator);
+    vt[DEVICE_SLOT_CREATE_GRAPHICS_PSO] = slot!(dev_create_graphics_pso);
+    vt[DEVICE_SLOT_CREATE_COMPUTE_PSO] = slot!(dev_create_compute_pso);
+    vt[DEVICE_SLOT_CREATE_COMMAND_LIST] = slot!(dev_create_command_list);
+    vt[DEVICE_SLOT_CHECK_FEATURE_SUPPORT] = slot!(dev_check_feature_support);
+    vt[DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP] = slot!(dev_create_descriptor_heap);
+    vt[DEVICE_SLOT_GET_DESCRIPTOR_HANDLE_INC] = slot!(dev_get_descriptor_handle_inc);
+    vt[DEVICE_SLOT_CREATE_ROOT_SIGNATURE] = slot!(dev_create_root_signature);
+    vt[DEVICE_SLOT_CREATE_CBV] = slot!(dev_create_cbv);
+    vt[DEVICE_SLOT_CREATE_SRV] = slot!(dev_create_srv);
+    vt[DEVICE_SLOT_CREATE_UAV] = slot!(dev_create_uav);
+    vt[DEVICE_SLOT_CREATE_RTV] = slot!(dev_create_rtv);
+    vt[DEVICE_SLOT_CREATE_DSV] = slot!(dev_create_dsv);
+    vt[DEVICE_SLOT_CREATE_SAMPLER] = slot!(dev_create_sampler);
+    vt[DEVICE_SLOT_COPY_DESCRIPTORS] = slot!(dev_copy_descriptors);
+    vt[DEVICE_SLOT_COPY_DESCRIPTORS_SIMPLE] = slot!(dev_copy_descriptors_simple);
+    vt[DEVICE_SLOT_GET_RESOURCE_ALLOCATION_INFO] = slot!(dev_get_resource_allocation_info);
+    vt[DEVICE_SLOT_GET_CUSTOM_HEAP_PROPERTIES] = slot!(dev_get_custom_heap_properties);
+    vt[DEVICE_SLOT_CREATE_COMMITTED_RESOURCE] = slot!(dev_create_committed_resource);
+    vt[DEVICE_SLOT_CREATE_HEAP] = slot!(dev_create_heap);
+    vt[DEVICE_SLOT_CREATE_PLACED_RESOURCE] = slot!(dev_create_placed_resource);
+    vt[DEVICE_SLOT_CREATE_RESERVED_RESOURCE] = slot!(dev_create_reserved_resource);
+    vt[DEVICE_SLOT_CREATE_SHARED_HANDLE] = slot!(dev_create_shared_handle);
+    vt[DEVICE_SLOT_OPEN_SHARED_HANDLE] = slot!(dev_open_shared_handle);
+    vt[DEVICE_SLOT_OPEN_SHARED_HANDLE_BY_NAME] = slot!(dev_open_shared_handle_by_name);
+    vt[DEVICE_SLOT_MAKE_RESIDENT] = slot!(dev_make_resident);
+    vt[DEVICE_SLOT_EVICT] = slot!(dev_evict);
+    vt[DEVICE_SLOT_CREATE_FENCE] = slot!(dev_create_fence);
+    vt[DEVICE_SLOT_GET_DEVICE_REMOVED_REASON] = slot!(dev_get_removed_reason);
+    vt[DEVICE_SLOT_GET_COPYABLE_FOOTPRINTS] = slot!(dev_get_copyable_footprints);
+    vt[DEVICE_SLOT_CREATE_QUERY_HEAP] = slot!(dev_create_query_heap);
+    vt[DEVICE_SLOT_SET_STABLE_POWER_STATE] = slot!(stub_ok);
+    vt[DEVICE_SLOT_CREATE_COMMAND_SIGNATURE] = slot!(dev_create_command_signature);
+    vt[DEVICE_SLOT_GET_RESOURCE_TILING] = slot!(dev_get_resource_tiling);
+    vt[DEVICE_SLOT_GET_ADAPTER_LUID] = slot!(dev_get_adapter_luid);
+    vt[DEVICE_SLOT_CREATE_PIPELINE_LIBRARY] = slot!(dev_create_pipeline_library);
+    vt[DEVICE_SLOT_SET_EVENT_ON_MULTIPLE_FENCE_COMPLETION] =
+        slot!(dev_set_event_on_multiple_fence_completion);
+    vt[DEVICE_SLOT_SET_RESIDENCY_PRIORITY] = slot!(dev_set_residency_priority);
+    vt[DEVICE_SLOT_CREATE_PIPELINE_STATE] = slot!(dev_create_pipeline_state);
+    vt[DEVICE_SLOT_OPEN_EXISTING_HEAP_FROM_ADDRESS] = slot!(dev_open_existing_heap_from_address);
+    vt[DEVICE_SLOT_OPEN_EXISTING_HEAP_FROM_FILE_MAPPING] = slot!(dev_unsupported);
+    vt[DEVICE_SLOT_ENQUEUE_MAKE_RESIDENT] = slot!(dev_enqueue_make_resident);
+    vt[DEVICE_SLOT_CREATE_COMMAND_LIST1] = slot!(dev_create_command_list1);
+    vt[DEVICE_SLOT_CREATE_PROTECTED_RESOURCE_SESSION] = slot!(dev_unsupported);
+    vt[DEVICE_SLOT_CREATE_COMMITTED_RESOURCE1] = slot!(dev_create_committed_resource1);
+    vt[DEVICE_SLOT_CREATE_HEAP1] = slot!(dev_create_heap1);
+    vt[DEVICE_SLOT_CREATE_RESERVED_RESOURCE1] = slot!(dev_create_reserved_resource1);
+    vt[DEVICE_SLOT_GET_RESOURCE_ALLOCATION_INFO1] = slot!(dev_get_resource_allocation_info1);
+    vt[DEVICE_SLOT_CREATE_LIFETIME_TRACKER] = slot!(dev_unsupported);
+    vt[DEVICE_SLOT_REMOVE_DEVICE] = slot!(stub_void);
+    vt[DEVICE_SLOT_ENUMERATE_META_COMMANDS] = slot!(dev_enumerate_meta_commands);
+    vt[DEVICE_SLOT_ENUMERATE_META_COMMAND_PARAMETERS] = slot!(dev_unsupported);
+    vt[DEVICE_SLOT_CREATE_META_COMMAND] = slot!(dev_unsupported);
+    vt[DEVICE_SLOT_CREATE_STATE_OBJECT] = slot!(dev_create_state_object);
+    vt[DEVICE_SLOT_GET_RAYTRACING_AS_PREBUILD_INFO] = slot!(dev_get_raytracing_prebuild_info);
+    vt[DEVICE_SLOT_CHECK_DRIVER_MATCHING_IDENTIFIER] = slot!(dev_check_driver_matching_identifier);
+    vt
+};
+
+impl Com<DeviceInner> {
+    /// A device on the first Vulkan 1.3 GPU (or GPU-less, when none).
+    // UMA allocations are host pages any thread may use; the manager is only
+    // reached through its mutex (Backend is Send + Sync for that reason).
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub fn new_boxed() -> *mut Self {
+        let config = crate::config::runtime();
+        let backend = ComputeRunner::new_on(config.gpu_adapter.as_deref())
+            .ok()
+            .map(|runner| {
+                let runner = Arc::new(runner);
+                let budget = runner_budget(&runner);
+                let mut textures = TextureCache::new();
+                let residency_budget = if let Some(preset) = config.vram_budget_gib {
+                    let total = (u64::from(preset) << 30).min(budget);
+                    let texture_budget = total / 4 * 3;
+                    textures.configure_eviction(30, texture_budget, texture_budget / 4 * 3);
+                    total
+                } else {
+                    budget
+                };
+                let precompiler = crate::pipeline_cache::background_warmup_enabled()
+                    .then(|| crate::pipeline_warm::Precompiler::spawn(&runner))
+                    .flatten();
+                let backend = Arc::new(Backend {
+                    runner,
+                    uma: Arc::new(Mutex::new(UmaManager::new())),
+                    pipelines: Arc::new(Mutex::new(HashMap::new())),
+                    textures: Arc::new(Mutex::new(textures)),
+                    residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(
+                        residency_budget,
+                    ))),
+                    precompiler,
+                });
+                crate::pipeline_cache::register(&backend);
+                backend
+            });
+        Self::with_backend(backend)
+    }
+
+    /// A device without a GPU: objects work, lists record, nothing executes.
+    pub fn new_headless() -> *mut Self {
+        Self::with_backend(None)
+    }
+
+    pub fn with_backend(backend: Option<Arc<Backend>>) -> *mut Self {
+        Com::boxed(
+            &DEVICE_VTABLE,
+            std::ptr::null_mut(),
+            DeviceInner { backend },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn multiple_fence_events_wait_for_the_selected_targets() {
+        unsafe extern "system" {
+            fn CreateEventW(attributes: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+            fn WaitForSingleObject(event: *mut c_void, milliseconds: u32) -> u32;
+        }
+        unsafe {
+            let device = StandardDevice::new_headless().cast::<c_void>();
+            let first = StandardFence::new_boxed_with_device(0, device).cast::<c_void>();
+            let second = StandardFence::new_boxed_with_device(0, device).cast::<c_void>();
+            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            assert!(!event.is_null());
+            let register: unsafe extern "system" fn(
+                *mut c_void, *const *mut c_void, *const u64, u32, u32, *mut c_void,
+            ) -> i32 = f(device, DEVICE_SLOT_SET_EVENT_ON_MULTIPLE_FENCE_COMPLETION);
+            let fences = [first, second];
+            assert_eq!(register(device, fences.as_ptr(), [1, 1].as_ptr(), 2, 0, event), S_OK);
+            assert_eq!(fence_signal(first, 1), S_OK);
+            assert_eq!(WaitForSingleObject(event, 20), 0x102);
+            assert_eq!(fence_signal(second, 1), S_OK);
+            assert_eq!(WaitForSingleObject(event, 1000), 0);
+
+            assert_eq!(register(device, fences.as_ptr(), [2, 2].as_ptr(), 2, 1, event), S_OK);
+            release(first);
+            assert_eq!(fence_signal(second, 2), S_OK);
+            release(second);
+            assert_eq!(WaitForSingleObject(event, 1000), 0);
+            CloseHandle(event);
+            release(device);
+        }
+    }
+
+    unsafe fn f<T: Copy>(p: *mut c_void, slot: usize) -> T {
+        unsafe {
+            let vt = *(p as *const *const VTableSlot);
+            std::mem::transmute_copy(&(*vt.add(slot)).0)
+        }
+    }
+
+    #[test]
+    fn resource_tiling_unavailable_writes_only_the_packed_mip_abi_size() {
+        #[repr(C)]
+        struct Output {
+            packed: PackedMipInfo,
+            sentinel: [u32; 2],
+        }
+        let mut output = Output {
+            packed: PackedMipInfo { standard_mips: 3, packed_mips: 2, packed_tiles: 1, first_tile: 4 },
+            sentinel: [0xdead_beef, 0xfeed_face],
+        };
+        assert_eq!(std::mem::size_of::<PackedMipInfo>(), 12);
+        assert_eq!(std::mem::size_of::<SubresourceTiling>(), 12);
+        let null = std::ptr::null_mut();
+        unsafe {
+            dev_get_resource_tiling(null, null, std::ptr::null_mut(), &mut output.packed,
+                std::ptr::null_mut(), std::ptr::null_mut(), 0, std::ptr::null_mut());
+        }
+        assert_eq!(output.sentinel, [0xdead_beef, 0xfeed_face]);
+        assert_eq!(output.packed.standard_mips, 0);
+        assert_eq!(output.packed.packed_tiles, 0);
+    }
+
+    #[test]
+    fn a_headless_device_makes_every_object_and_records_lists() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            let get_nodes: unsafe extern "system" fn(*mut c_void) -> u32 =
+                f(dev, DEVICE_SLOT_GET_NODE_COUNT);
+            assert_eq!(get_nodes(dev), 1);
+            let inc: unsafe extern "system" fn(*mut c_void, u32) -> u32 =
+                f(dev, DEVICE_SLOT_GET_DESCRIPTOR_HANDLE_INC);
+            assert_eq!((inc(dev, 0), inc(dev, 1)), (32, 16));
+
+            // Fence: events, signal, private data.
+            let create_fence: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                u32,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_FENCE);
+            let mut fence = std::ptr::null_mut();
+            assert_eq!(create_fence(dev, 10, 0, std::ptr::null(), &mut fence), S_OK);
+            let completed: unsafe extern "system" fn(*mut c_void) -> u64 =
+                f(fence, FENCE_SLOT_GET_COMPLETED_VALUE);
+            assert_eq!(completed(fence), 10);
+            let guid = [0x11u8; 16];
+            let set_pd: unsafe extern "system" fn(
+                *mut c_void,
+                *const [u8; 16],
+                u32,
+                *const c_void,
+            ) -> i32 = f(fence, SLOT_SET_PRIVATE_DATA);
+            let get_pd: unsafe extern "system" fn(
+                *mut c_void,
+                *const [u8; 16],
+                *mut u32,
+                *mut c_void,
+            ) -> i32 = f(fence, SLOT_GET_PRIVATE_DATA);
+            assert_eq!(
+                set_pd(fence, &guid, 4, [1u8, 2, 3, 4].as_ptr().cast()),
+                S_OK
+            );
+            let (mut buf, mut sz) = ([0u8; 4], 4u32);
+            assert_eq!(get_pd(fence, &guid, &mut sz, buf.as_mut_ptr().cast()), S_OK);
+            assert_eq!(buf, [1, 2, 3, 4]);
+
+            // Queue signal.
+            let create_q: unsafe extern "system" fn(
+                *mut c_void,
+                *const D3D12CommandQueueDesc,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_COMMAND_QUEUE);
+            let mut q = std::ptr::null_mut();
+            assert_eq!(
+                create_q(
+                    dev,
+                    &D3D12CommandQueueDesc::default(),
+                    std::ptr::null(),
+                    &mut q
+                ),
+                S_OK
+            );
+            let signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32 =
+                f(q, QUEUE_SLOT_SIGNAL);
+            assert_eq!(signal(q, fence, 42), S_OK);
+            assert_eq!(completed(fence), 42);
+
+            // A 2D texture: SRV written into a descriptor heap as a T#.
+            let create_heap: unsafe extern "system" fn(
+                *mut c_void,
+                *const DescriptorHeapDesc,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP);
+            let mut heap = std::ptr::null_mut();
+            let hd = DescriptorHeapDesc {
+                heap_type: 0,
+                num_descriptors: 4,
+                flags: 1,
+                node_mask: 0,
+            };
+            assert_eq!(create_heap(dev, &hd, std::ptr::null(), &mut heap), S_OK);
+            let cpu_start: unsafe extern "system" fn(*mut c_void, *mut u64) -> *mut u64 =
+                f(heap, 9);
+            let mut cpu = 0u64;
+            cpu_start(heap, &mut cpu);
+            assert_ne!(cpu, 0);
+
+            let create_res: unsafe extern "system" fn(
+                *mut c_void,
+                *const HeapProperties,
+                u32,
+                *const ResourceDesc,
+                u32,
+                *const c_void,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_COMMITTED_RESOURCE);
+            let tex_desc = ResourceDesc {
+                dimension: DIMENSION_TEXTURE2D,
+                width: 64,
+                height: 64,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                ..Default::default()
+            };
+            let mut tex = std::ptr::null_mut();
+            assert_eq!(
+                create_res(
+                    dev,
+                    &HeapProperties::default(),
+                    0,
+                    &tex_desc,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut tex
+                ),
+                S_OK
+            );
+            let create_srv: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *const ShaderResourceViewDesc,
+                u64,
+            ) = f(dev, DEVICE_SLOT_CREATE_SRV);
+            create_srv(dev, tex, std::ptr::null(), cpu);
+            let t = std::ptr::read_unaligned(cpu as *const [u32; 8]);
+            let d = strata_shader::descriptor::ImageDescriptor::decode(t);
+            assert_eq!((d.width, d.height, d.format), (64, 64, 56));
+            let va: unsafe extern "system" fn(*mut c_void) -> u64 =
+                f(tex, RESOURCE_SLOT_GET_GPU_VA);
+            assert_eq!(d.base_address, va(tex));
+
+            // A list records state, clears and draws; ExecuteCommandLists counts it.
+            let create_cl: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_COMMAND_LIST);
+            let mut list = std::ptr::null_mut();
+            assert_eq!(
+                create_cl(
+                    dev,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut list
+                ),
+                S_OK
+            );
+            let vp = Viewport {
+                width: 64.0,
+                height: 64.0,
+                max_depth: 1.0,
+                ..Default::default()
+            };
+            let set_vp: unsafe extern "system" fn(*mut c_void, u32, *const Viewport) =
+                f(list, CMDLIST_SLOT_RS_SET_VIEWPORTS);
+            set_vp(list, 1, &vp);
+            let clear_rtv: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                *const f32,
+                u32,
+                *const Rect,
+            ) = f(list, CMDLIST_SLOT_CLEAR_RENDER_TARGET_VIEW);
+            clear_rtv(
+                list,
+                cpu,
+                [1.0f32, 0.0, 0.0, 1.0].as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
+                f(list, CMDLIST_SLOT_DRAW_INSTANCED);
+            draw(list, 3, 1, 0, 0);
+            let close: unsafe extern "system" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
+            assert_eq!(close(list), S_OK);
+            let cmds = (*(list as *const StandardCommandList))
+                .inner
+                .thin
+                .lock()
+                .unwrap()
+                .commands()
+                .to_vec();
+            assert!(matches!(cmds[0], ThinCommand::SetViewport(_)));
+            assert!(matches!(cmds[1], ThinCommand::ClearImage { .. }));
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                ThinCommand::DrawInstanced {
+                    vertex_count: 3,
+                    ..
+                }
+            )));
+            let exec: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+                f(q, QUEUE_SLOT_EXECUTE_COMMAND_LISTS);
+            exec(q, 1, &list);
+            assert_eq!(
+                (*(q as *const StandardCommandQueue))
+                    .inner
+                    .executed_lists
+                    .load(Ordering::Relaxed),
+                1
+            );
+
+            // Feature support answers the feature-level query.
+            let check: unsafe extern "system" fn(*mut c_void, u32, *mut u8, u32) -> i32 =
+                f(dev, DEVICE_SLOT_CHECK_FEATURE_SUPPORT);
+            let levels = [0xb000u32, 0xc000, 0xc100];
+            let mut fl = [0u8; 24];
+            (fl.as_mut_ptr() as *mut u32).write_unaligned(3);
+            (fl.as_mut_ptr().add(8) as *mut *const u32).write_unaligned(levels.as_ptr());
+            assert_eq!(check(dev, 2, fl.as_mut_ptr(), 24), S_OK);
+            assert_eq!((fl.as_ptr().add(16) as *const u32).read_unaligned(), 0xc100);
+
+            for o in [list, tex, heap, q, fence] {
+                release(o);
+            }
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = f(dev, SLOT_RELEASE);
+            assert_eq!(rel(dev), 0);
+        }
+    }
+
+    #[test]
+    fn root_parameters_land_in_the_user_sgprs_the_layout_assigns() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            // Constants(2 dwords) + table: SGPRs 0-1 and 2-3.
+            #[repr(C)]
+            struct Param {
+                ty: u32,
+                pad: u32,
+                a: u64,
+                b: u64,
+                vis: u32,
+                pad2: u32,
+            }
+            let range = [0u32, 4, 0, 0, 0];
+            let params = [
+                Param {
+                    ty: 1,
+                    pad: 0,
+                    a: 0,
+                    b: 2,
+                    vis: 0,
+                    pad2: 0,
+                },
+                Param {
+                    ty: 0,
+                    pad: 0,
+                    a: 1,
+                    b: range.as_ptr() as u64,
+                    vis: 0,
+                    pad2: 0,
+                },
+            ];
+            let desc: [u64; 5] = [2, params.as_ptr() as u64, 0, 0, 0];
+            let blob = serialize_root_signature(desc.as_ptr() as *const u8, 1);
+            let create_rs: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const u8,
+                usize,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_ROOT_SIGNATURE);
+            let mut rs = std::ptr::null_mut();
+            assert_eq!(
+                create_rs(dev, 0, blob.as_ptr(), blob.len(), std::ptr::null(), &mut rs),
+                S_OK
+            );
+
+            let list = StandardCommandList::new_boxed(0, dev) as *mut c_void;
+            let set_rs: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_SIGNATURE);
+            let set_c: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_32BIT_CONSTANTS);
+            let set_t: unsafe extern "system" fn(*mut c_void, u32, u64) =
+                f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE);
+            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
+                f(list, CMDLIST_SLOT_DRAW_INSTANCED);
+            set_rs(list, rs);
+            set_c(list, 0, 2, [7u32, 8].as_ptr(), 0);
+            set_t(list, 1, 0x1234_5678_9abc);
+            draw(list, 3, 1, 0, 0);
+            let cmds = (*(list as *const StandardCommandList))
+                .inner
+                .thin
+                .lock()
+                .unwrap()
+                .commands()
+                .to_vec();
+            let pushed = cmds
+                .iter()
+                .find_map(|c| match c {
+                    ThinCommand::PushUserSgprs {
+                        offset_dw: 0,
+                        values,
+                    } => Some(values.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(&pushed[..4], &[7, 8, 0x5678_9abc, 0x1234]);
+            release(list);
+            release(rs);
+            release(dev);
+        }
+    }
+
+    #[test]
+    fn a_pso_stream_parses_into_graphics_state() {
+        // Topology (type 14) = LINE (2), DSV format (16) = D32_FLOAT (40).
+        let mut s = Vec::new();
+        for (ty, v) in [(14u32, 2u32), (16, 40)] {
+            s.extend_from_slice(&ty.to_le_bytes());
+            s.extend_from_slice(&v.to_le_bytes());
+        }
+        match parse_pso_stream(&s) {
+            Some(PsoStream::Graphics(d, None, None)) => {
+                assert_eq!(d.primitive_topology_type, 2);
+                assert_eq!(d.dsv_format, 40);
+                let st = pso_state(&d);
+                assert_eq!(st.topology, ash::vk::PrimitiveTopology::LINE_LIST);
+                assert_eq!(st.depth_format, Some(ash::vk::Format::D32_SFLOAT));
+            }
+            _ => panic!("expected a graphics stream"),
+        }
+    }
+
+    #[test]
+    fn upload_arena_reuses_blocks_only_after_three_recordings() {
+        let mut buf = vec![0u8; 2 * UPLOAD_BLOCK + 64];
+        let base = buf.as_mut_ptr() as usize;
+        let mut a = UploadArena::default();
+        a.free.push((base, UPLOAD_BLOCK + 32));
+        let p = a.take(100, 256).expect("from the free block");
+        assert_eq!(p % 256, 0);
+        let q = a.take(8, 16).unwrap();
+        assert!(q >= p + 100);
+        for _ in 0..UPLOAD_KEEP_RECORDINGS {
+            a.next_recording();
+            assert!(a.free.is_empty(), "still possibly in use by the GPU");
+        }
+        a.next_recording();
+        assert_eq!(a.free.len(), 1);
+        // Not freed through XMem: the test owns the memory.
+        a.free.clear();
+        drop(buf);
+    }
+
+    /// A title's inlined fast path writes through `+0x18` (bounded by
+    /// `+0x28..+0x30`) without corrupting the object, and its commands
+    /// land in order with the vtable calls around them.
+    #[test]
+    fn inline_writes_at_0x18_interleave_with_vtable_calls() {
+        use crate::console_list::{
+            PKT3_DISPATCH_DIRECT, PKT3_DRAW_INDEX_AUTO, PKT3_DRAW_INDEX_INDIRECT, PKT3_INDEX_BASE,
+            PKT3_INDEX_BUFFER_SIZE, PKT3_INDEX_TYPE, PKT3_SET_BASE, pkt3,
+        };
+        unsafe {
+            let list = StandardCommandList::new_boxed(0, std::ptr::null_mut()) as *mut c_void;
+            let obj = list as *mut u8;
+            let slot = |off: usize| obj.add(off) as *mut *mut u32;
+            let (start, end) = (*slot(0x28), *slot(0x30));
+            assert!(!start.is_null() && end > start);
+            assert_eq!(*slot(0x18), start, "an empty stream");
+            let title_write = |words: &[u32]| {
+                let cur = *slot(0x18);
+                assert!(cur.add(words.len()) <= *slot(0x30));
+                cur.copy_from_nonoverlapping(words.as_ptr(), words.len());
+                *slot(0x18) = cur.add(words.len());
+            };
+            let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) =
+                f(list, CMDLIST_SLOT_DISPATCH);
+            let close: unsafe extern "system" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
+            let reset: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+                f(list, CMDLIST_SLOT_RESET);
+
+            title_write(&[pkt3(PKT3_DRAW_INDEX_AUTO, 2), 3, 2]);
+            dispatch(list, 7, 1, 1);
+            title_write(&[pkt3(PKT3_DISPATCH_DIRECT, 4), 2, 1, 1, 1]);
+            title_write(&[
+                pkt3(PKT3_INDEX_TYPE, 1),
+                2,
+                pkt3(PKT3_INDEX_BASE, 2),
+                0x1000,
+                1,
+                pkt3(PKT3_INDEX_BUFFER_SIZE, 1),
+                300,
+                pkt3(PKT3_SET_BASE, 3),
+                1,
+                0x8000,
+                0,
+                pkt3(PKT3_DRAW_INDEX_INDIRECT, 4),
+                0x40,
+                0,
+                0,
+                0,
+            ]);
+            assert_eq!(close(list), S_OK);
+
+            // The object's own state survived the inline writes.
+            let l = &(*(list as *const StandardCommandList)).inner;
+            assert!(l.closed.load(Ordering::Acquire));
+            let shape: Vec<_> = l
+                .thin
+                .lock()
+                .unwrap()
+                .commands()
+                .iter()
+                .filter_map(|c| match c {
+                    ThinCommand::DrawInstanced { vertex_count, .. } => {
+                        Some(("draw", *vertex_count))
+                    }
+                    ThinCommand::Dispatch { x, .. } => Some(("dispatch", *x)),
+                    ThinCommand::SetIndexBuffer8 { va, size } => {
+                        assert_eq!(*va, 0x1_0000_1000);
+                        Some(("index", *size))
+                    }
+                    ThinCommand::ExecuteIndirect {
+                        layout,
+                        max_count,
+                        args_va,
+                        count_va,
+                    } => {
+                        assert_eq!(layout.args, [IndirectArg::DrawIndexed]);
+                        assert_eq!(layout.stride, 20);
+                        assert_eq!((*max_count, *count_va), (1, 0));
+                        Some(("indexed indirect", *args_va as u32))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                shape,
+                [
+                    ("draw", 3),
+                    ("dispatch", 7),
+                    ("dispatch", 2),
+                    ("index", 300),
+                    ("indexed indirect", 0x8040)
+                ]
+            );
+
+            assert_eq!(
+                reset(list, std::ptr::null_mut(), std::ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!(*slot(0x18), start, "Reset rewinds the inline cursor");
+            assert!(l.thin.lock().unwrap().commands().is_empty());
+            com_release(list);
+        }
+    }
+
+    #[test]
+    fn queue_suspend_and_resume_x() {
+        let q = Com::<QueueInner>::new_boxed(D3D12CommandQueueDesc::default(), std::ptr::null_mut());
+        let raw = q as *mut c_void;
+        unsafe {
+            assert_eq!(QUEUE_SLOT_SUSPEND_X * 8, 0xb8);
+            assert_eq!(QUEUE_SLOT_RESUME_X * 8, 0xc0);
+            let vt = *(raw as *const *const *const c_void);
+            let suspend: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(*vt.add(QUEUE_SLOT_SUSPEND_X));
+            let resume: unsafe extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(*vt.add(QUEUE_SLOT_RESUME_X));
+            assert!(!(*q).inner.suspended.load(Ordering::Acquire));
+            assert_eq!(suspend(raw, 0), S_OK);
+            assert!((*q).inner.suspended.load(Ordering::Acquire));
+            assert_eq!(resume(raw), S_OK);
+            assert!(!(*q).inner.suspended.load(Ordering::Acquire));
+            com_release(raw);
+        }
+    }
+
+    #[test]
+    fn all_com_vtables_have_zero_stub_notimpl_and_open_existing_heap_works() {
+        let notimpl = stub_notimpl as *const ();
+        let tables: &[(&str, &[VTableSlot])] = &[
+            ("DEVICE", &DEVICE_VTABLE),
+            ("QUEUE", &QUEUE_VTABLE),
+            ("CMDLIST", &CMDLIST_VTABLE),
+            ("RESOURCE", &RESOURCE_VTABLE),
+            ("FENCE", &FENCE_VTABLE),
+            ("HEAP", &HEAP_VTABLE),
+            ("DESCRIPTOR_HEAP", &DESCRIPTOR_HEAP_VTABLE),
+            ("PIPELINE_STATE", &PIPELINE_STATE_VTABLE),
+            ("ALLOCATOR", &ALLOCATOR_VTABLE),
+            ("ROOT_SIGNATURE", &ROOT_SIGNATURE_VTABLE),
+            ("QUERY_HEAP", &QUERY_HEAP_VTABLE),
+            ("COMMAND_SIGNATURE", &COMMAND_SIGNATURE_VTABLE),
+            ("PIPELINE_LIBRARY", &PIPELINE_LIBRARY_VTABLE),
+            ("STATE_OBJECT", &STATE_OBJECT_VTABLE),
+        ];
+        for &(name, vt) in tables {
+            for (idx, slot) in vt.iter().enumerate() {
+                assert_ne!(
+                    slot.0, notimpl,
+                    "{name}_VTABLE slot {idx} is still stub_notimpl"
+                );
+            }
+        }
+
+        let dev = Com::<DeviceInner>::new_headless();
+        let raw_dev = dev as *mut c_void;
+        let mut backing = vec![0u8; 65_536];
+        let mut heap = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                dev_open_existing_heap_from_address(
+                    raw_dev,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut heap
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                dev_open_existing_heap_from_address(
+                    raw_dev,
+                    backing.as_mut_ptr().cast(),
+                    std::ptr::null(),
+                    &mut heap
+                ),
+                S_OK
+            );
+            assert!(!heap.is_null());
+            let mut desc = HeapDesc::default();
+            d3d_heap_get_desc(heap, &mut desc);
+            assert_eq!(desc.alignment, 65_536);
+            assert_eq!(desc.properties.heap_type, 4);
+            com_release(heap);
+            com_release(raw_dev);
+        }
+    }
+}

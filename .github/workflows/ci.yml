@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # spirv-val must run: the per-opcode ISA test validates every translated module.
+  STRATA_REQUIRE_SPIRV_VAL: "1"
+
+jobs:
+  clippy:
+    name: Clippy
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.363.0
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Tests & Asset Policy
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.363.0
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Asset policy check
+        run: cargo xtask asset-check
+      - name: Unit & integration tests
+        run: pwsh -NoProfile -File scripts/test.ps1
+      - name: Headless launcher and package tests
+        run: pwsh -NoProfile -File scripts/test-launcher.ps1
+      - name: RDNA2 ISA coverage report
+        run: cargo run --locked -p strata-cli -- isa-coverage
+      - name: Synthetic Vulkan smoke report
+        run: cargo run --locked -p strata-cli -- smoke
+
+  linux:
+    name: Linux headless
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.363.0
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa Vulkan software driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+      - name: Test the workspace, including the Linux PE mapper
+        run: pwsh -NoProfile -File scripts/test.ps1
+      - name: Headless launcher and package tests
+        run: pwsh -NoProfile -File scripts/test-launcher.ps1
+      - name: Require offscreen Vulkan smoke
+        run: |
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+          if [ ! -f "$VK_DRIVER_FILES" ]; then
+            export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          fi
+          test -f "$VK_DRIVER_FILES"
+          cargo run --locked -p strata-cli -- smoke --require-gpu
+
+  launcher:
+    name: Launcher (Tauri & Frontend)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+      - name: Tauri Rust format check
+        run: cargo fmt --manifest-path launcher/src-tauri/Cargo.toml -- --check
+      - name: Tauri Rust tests (locked)
+        run: cargo test --manifest-path launcher/src-tauri/Cargo.toml --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Frontend typecheck & build
+        working-directory: launcher
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+  check:
+    needs: [clippy, test, linux, launcher]
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require all jobs to pass
+        run: |
+          if ('${{ needs.clippy.result }}' -ne 'success' -or
+              '${{ needs.test.result }}' -ne 'success' -or
+              '${{ needs.linux.result }}' -ne 'success' -or
+              '${{ needs.launcher.result }}' -ne 'success') {
+            exit 1
+          }

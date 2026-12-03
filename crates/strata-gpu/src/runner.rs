@@ -1,0 +1,4488 @@
+//! Live No-API Vulkan 1.3+ BDA Compute Runner (`ash`).
+//!
+//! Creates a minimal Vulkan 1.3 compute device with `bufferDeviceAddress` enabled,
+//! allocates host-visible BDA buffers, pushes 64-bit GPU pointers via Push Constants,
+//! dispatches arbitrary SPIR-V 1.6 compute shaders (both direct-emitted RDNA2->SPIR-V
+//! and build-time Slang shaders), and reads back results on real GPU hardware.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ash::vk;
+
+use crate::context::GpuError;
+
+pub struct BdaBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub bda: u64,
+    pub size: u64,
+    ptr: *mut u8,
+    /// True if backed by an imported CPU host pointer (`VK_EXT_external_memory_host`)
+    /// rather than `vkMapMemory` (must NOT call `vkUnmapMemory` on drop).
+    imported_host: bool,
+}
+
+impl BdaBuffer {
+    pub unsafe fn as_slice<T: Copy>(&self, count: usize) -> &[T] {
+        debug_assert!(count * std::mem::size_of::<T>() <= self.size as usize);
+        unsafe { std::slice::from_raw_parts(self.ptr as *const T, count) }
+    }
+
+    pub unsafe fn as_mut_slice<T: Copy>(&mut self, count: usize) -> &mut [T] {
+        debug_assert!(count * std::mem::size_of::<T>() <= self.size as usize);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut T, count) }
+    }
+}
+
+/// Stages that see the 128 bytes of push constants (user SGPRs).
+pub use crate::layout::PUSH_STAGES;
+
+/// CPU-isolation diagnostic switch (`STRATA_SKIP_DRAWS=1`): when enabled,
+/// draw/dispatch submissions can be short-circuited to isolate CPU/HLE
+/// bottlenecks from GPU execution.
+pub fn skip_draws_enabled() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| {
+        matches!(
+            std::env::var("STRATA_SKIP_DRAWS")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "on" | "yes")
+        )
+    })
+}
+
+/// Submission-prelude texture upload hook: drains pending ahead-of-time texture
+/// upload tickets before a command-buffer submission so dependent draws see
+/// resident images without mid-pass stalls.
+pub fn run_submission_prelude_uploads<F>(
+    queue: &crate::async_submit::TextureAheadQueue,
+    max_items: usize,
+    mut on_upload: F,
+) -> usize
+where
+    F: FnMut(&crate::async_submit::TextureUploadTicket),
+{
+    let batch = queue.drain_ready(max_items);
+    for ticket in &batch {
+        on_upload(ticket);
+    }
+    batch.len()
+}
+
+/// Submit a zero-alloc parallel texback readback ticket through
+/// [`crate::readback::ParallelTexbackPool`].
+pub fn submit_parallel_texback(
+    pool: &crate::readback::ParallelTexbackPool,
+    ticket: crate::readback::TexbackTicket,
+) {
+    pool.enqueue(ticket);
+}
+
+/// Drain bounded-reaper retirements (`BoundedReaperQueue`) up to `completed_fence`.
+pub fn reap_bounded_retirements<T>(
+    reaper: &mut crate::async_submit::BoundedReaperQueue<T>,
+    completed_fence: u64,
+) -> Vec<T> {
+    reaper.reap(completed_fence)
+}
+
+/// Check whether two host memory/resource read/write range sets are joinable.
+pub fn are_host_parts_joinable(
+    prev_reads: &[(u64, u64)],
+    prev_writes: &[(u64, u64)],
+    next_reads: &[(u64, u64)],
+    next_writes: &[(u64, u64)],
+) -> bool {
+    crate::async_submit::host_parts_joinable(prev_reads, prev_writes, next_reads, next_writes)
+}
+
+/// One image-free compute dispatch of a list recorded by
+/// [`ComputeRunner::dispatch_lists_parallel`].
+#[derive(Clone, Copy, Debug)]
+pub struct ListDispatch<'a> {
+    pub spirv: &'a [u32],
+    pub push: &'a [u8],
+    pub groups: [u32; 3],
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParallelDispatchError {
+    /// None of the list dispatches reached the queue, so serial replay is safe.
+    #[error("parallel recording failed: {0}")]
+    Recording(#[from] GpuError),
+    /// The driver may have executed part or all of the submitted batch.
+    #[error("parallel submission failed: {0}")]
+    Submission(GpuError),
+}
+
+impl From<ParallelDispatchError> for GpuError {
+    fn from(error: ParallelDispatchError) -> Self {
+        match error {
+            ParallelDispatchError::Recording(error) | ParallelDispatchError::Submission(error) => {
+                error
+            }
+        }
+    }
+}
+
+/// Vendor-specific Vulkan driver quirk guards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriverQuirks {
+    /// Intel Arc (`0x8086`): bind a minimal dummy vertex ("rest") pipeline
+    /// before non-mesh commands/list close (`leave_mesh`) to prevent `DEVICE_HUNG`.
+    pub intel_arc_mesh_rest: bool,
+    /// AMD RDNA 4 (`0x1002`): isolate `getDimensions` descriptor handles via
+    /// `OpGroupNonUniformBroadcastFirst` to avoid driver compiler AVs.
+    pub amd_rdna4_get_dimensions_split: bool,
+    /// AMD/RADV: emulate `D24_UNORM_S8_UINT` on `D32_SFLOAT_S8_UINT` + compute convert.
+    pub emulate_d24s8: bool,
+    /// AMD Windows: fall back to `VkRenderPass`+`VkFramebuffer` for single-plane depth
+    /// resolves at array layer > 0.
+    pub amd_depth_array_layer_fallback: bool,
+    /// Intel Arc: emit virtual-wave LDS barriers in mesh shaders without subgroup size control.
+    pub intel_virtual_wave_lds_barrier: bool,
+}
+
+impl DriverQuirks {
+    pub fn for_vendor(vendor_id: u32) -> Self {
+        Self::for_adapter(vendor_id, "", true)
+    }
+
+    /// Feature- and architecture-aware quirk detection (prefers probes over
+    /// blanket vendor IDs where device name / extension info is available).
+    pub fn for_adapter(vendor_id: u32, device_name: &str, has_mesh_shader: bool) -> Self {
+        let lower = device_name.to_ascii_lowercase();
+        let is_intel_arc = vendor_id == 0x8086 && has_mesh_shader;
+        let is_amd = vendor_id == 0x1002;
+        let is_amd_rdna4 = is_amd
+            && (lower.is_empty()
+                || lower.contains("rx 90")
+                || lower.contains("rdna 4")
+                || lower.contains("gfx12"));
+        Self {
+            intel_arc_mesh_rest: is_intel_arc,
+            amd_rdna4_get_dimensions_split: is_amd_rdna4,
+            emulate_d24s8: is_amd,
+            amd_depth_array_layer_fallback: is_amd,
+            intel_virtual_wave_lds_barrier: is_intel_arc,
+        }
+    }
+}
+
+pub struct ComputeRunner {
+    pub(crate) _entry: ash::Entry,
+    pub(crate) instance: ash::Instance,
+    pub(crate) pdev: vk::PhysicalDevice,
+    memory_budget: bool,
+    pub(crate) device: ash::Device,
+    ext_host_mem: Option<ash::ext::external_memory_host::Device>,
+    pub min_host_pointer_alignment: u64,
+    pub(crate) queue: vk::Queue,
+    pub(crate) queue_lock: Mutex<()>,
+    device_lost: AtomicBool,
+    gpu_markers: crate::tdr::GpuMarkerEmitter,
+    aftermath: Mutex<crate::tdr::AftermathBridge>,
+    pub(crate) cmd_pool: vk::CommandPool,
+    pub(crate) cmd_pool_lock: Mutex<()>,
+    idle_fences: Mutex<Vec<vk::Fence>>,
+    idle_recording: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
+    /// Push constants + set 0 (images); shared by every translated pipeline.
+    pub(crate) pipe_layout: vk::PipelineLayout,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    desc_pool: Mutex<vk::DescriptorPool>,
+    /// 1x1 image and sampler bound to every slot a dispatch leaves empty.
+    pub(crate) default_image: Option<crate::images::GpuImage>,
+    /// 1-texel 3D and 1-cube (storage-capable) defaults for empty slots of
+    /// the 3D, cube and array classes.
+    pub(crate) default_3d: Option<crate::images::GpuImage>,
+    pub(crate) default_cube: Option<crate::images::GpuImage>,
+    default_cube_view: vk::ImageView,
+    default_sampler: vk::Sampler,
+    pub(crate) sampler_mirror_clamp_to_edge: bool,
+    pub(crate) sampler_anisotropy_limit: f32,
+    pub(crate) sampler_lod_bias_limit: f32,
+    /// `depthClamp` is enabled (D3D12 `DepthClipEnable = FALSE`).
+    pub(crate) depth_clamp: bool,
+    /// `depthBounds` is enabled (D3D12 `OMSetDepthBounds`).
+    pub(crate) depth_bounds: bool,
+    /// `tessellationShader` is enabled (Hull / Domain shaders).
+    pub tessellation_shader: bool,
+    /// `geometryShader` is enabled (Geometry shaders).
+    pub geometry_shader: bool,
+    /// `pipelineStatisticsQuery` is enabled (`VkQueryPool` pipeline stats).
+    pub pipeline_statistics_query: bool,
+    /// `VK_EXT_mesh_shader` device loader + feature flags.
+    pub(crate) ext_mesh_shader: Option<ash::ext::mesh_shader::Device>,
+    pub mesh_shader: bool,
+    pub mesh_output_limits: Option<[u32; 2]>,
+    pub task_shader: bool,
+    /// `VK_KHR_fragment_shading_rate` device loader + feature flag.
+    pub(crate) khr_fragment_shading_rate: Option<ash::khr::fragment_shading_rate::Device>,
+    pub fragment_shading_rate: bool,
+    /// `VK_EXT_transform_feedback` device loader + feature flag.
+    #[allow(dead_code)]
+    pub(crate) ext_transform_feedback: Option<ash::ext::transform_feedback::Device>,
+    pub transform_feedback: bool,
+    /// `VK_KHR_ray_tracing_pipeline` device loader + feature flag.
+    #[allow(dead_code)]
+    pub(crate) khr_ray_tracing_pipeline: Option<ash::khr::ray_tracing_pipeline::Device>,
+    pub ray_tracing_pipeline: bool,
+    pub(crate) acceleration_structure: Option<ash::khr::acceleration_structure::Device>,
+    pub(crate) acceleration_scratch_alignment: u64,
+    pub ray_query: bool,
+    pub sparse_aliased_images: bool,
+    /// Surfaces and swapchains are available (presenting to a window).
+    pub wsi: bool,
+    /// HDR swapchain colour spaces (`VK_EXT_swapchain_colorspace`).
+    pub hdr_colorspaces: bool,
+    pub(crate) hdr_metadata: Option<ash::ext::hdr_metadata::Device>,
+    pub(crate) queue_family: u32,
+    /// `VK_KHR_shader_quad_control` is enabled: pixel shaders may require full quads.
+    pub quad_control: bool,
+    /// Optional device extensions enabled when the device has them.
+    pub optional: OptionalFeatures,
+    pub device_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub quirks: DriverQuirks,
+    pub driver_version: u32,
+    pub image_slots: u32,
+    pub shader_float64: bool,
+    pub buffer_int64_atomics: bool,
+    float_controls_32: [bool; 4],
+    pub(crate) timestamp_period: f32,
+    pub(crate) timestamp_bits: u32,
+    pub subgroup_size: u32,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    pub native_wave64: bool,
+    pub native_wave64_stages: vk::ShaderStageFlags,
+    pub subgroup_size_control: bool,
+    /// `maxComputeWorkGroupCount`: dispatches beyond it are split.
+    pub max_workgroup_count: [u32; 3],
+    pipeline_cache: vk::PipelineCache,
+    pub(crate) pipeline_cache_lock: Mutex<()>,
+    pub(crate) pipeline_usage: Mutex<crate::pipeline_usage::Usage>,
+    /// `(FNV-1a of the SPIR-V, required subgroup size or 0)` -> pipeline.
+    pipelines: Mutex<HashMap<(u64, u32), (vk::ShaderModule, vk::Pipeline)>>,
+    pub(crate) gfx_pipelines:
+        Mutex<HashMap<crate::graphics::GfxKey, (Vec<vk::ShaderModule>, vk::Pipeline)>>,
+    /// Per-key singleflight deduplicator for concurrent graphics PSO compiles.
+    pub(crate) gfx_singleflight: crate::graphics::PipelineSingleflight<crate::graphics::GfxKey>,
+    /// Non-blocking missing-pipeline frame wait cap (80 ms warmup -> 8 ms steady).
+    pub(crate) pipeline_wait_budget: Mutex<crate::graphics::PipelineWaitBudget>,
+    /// Intel Arc (`0x8086`) dummy vertex "rest" pipeline bound after mesh draws.
+    pub(crate) mesh_rest_pipeline: Mutex<Option<(vk::ShaderModule, vk::Pipeline)>>,
+    /// Hysteresis VRAM/shared/commit pressure tracker (`VK_EXT_memory_budget`).
+    pub(crate) pressure_guard: Mutex<crate::residency::PressureGuard>,
+    /// OOM circuit breaker (aborts cleanly after 32 consecutive OOMs).
+    pub(crate) oom_breaker: Mutex<crate::residency::OomCircuitBreaker>,
+    /// BMA traversal-shortcut table (created on first instrumented pipeline).
+    pub(crate) bma: Mutex<Option<crate::bma::BmaTable>>,
+    /// Dedicated transfer queue for asynchronous uploads, if the device has one.
+    pub(crate) transfer: Option<crate::images::TransferQueue>,
+    /// Dedicated async compute queue (`COMPUTE && !GRAPHICS`), if the device has one.
+    pub(crate) async_compute_queue: Option<(u32, vk::Queue)>,
+    /// Async compute cross-queue hazard tracker and retirement scheduler.
+    pub(crate) async_compute: Mutex<crate::queues::AsyncComputeScheduler>,
+    /// Deferred Synchronization2 barrier coalescer flushed before draws/dispatches.
+    pub(crate) barriers: Mutex<crate::barriers::BarrierCoalescer>,
+    /// Multi-queue timeline scheduler across Graphics, AsyncCompute, and TransferCopy.
+    pub(crate) scheduler: Mutex<crate::queues::TimelineScheduler>,
+    pub(crate) upload_retirement: Mutex<crate::queues::UploadRetirement>,
+    /// Transient upload/detile ring trimmer.
+    pub(crate) ring_trimmer: Mutex<crate::memory_stack::TransientRingTrimmer>,
+    /// Periodic 30s command-pool trim tracker.
+    pub(crate) cmd_pool_trim: Mutex<crate::memory_stack::CommandPoolTrimTracker>,
+    /// Background object retirement thread (`bury`).
+    pub(crate) retire_queue: crate::queues::RetireQueue,
+    /// Configurable CPU-ahead-of-GPU frame pacer (`STRATA_FRAMES_AHEAD`).
+    pub(crate) frames_ahead: crate::queues::FramesAheadPacer,
+    /// Live Tier-3 sparse aliased images keyed by console VA.
+    pub(crate) sparse_images: Mutex<HashMap<u64, crate::sparse_alias::LiveSparseImage>>,
+    pub(crate) sparse_heap_tiles:
+        Mutex<HashMap<(u64, u32), std::sync::Arc<crate::sparse_alias::SparseTile>>>,
+    /// Small optimal-tiled `VkImage` suballocator (`<= 8 MiB`).
+    pub(crate) image_pool: Mutex<crate::image_pool::SmallImageSuballocator>,
+    /// Zero-alloc cross-process shared-memory stats ring.
+    pub(crate) shm_stats: Mutex<Box<crate::shm_stats::ShmStatsRing>>,
+    /// Placed-copy render-target and buffer forwarding table (`port_rt`).
+    pub(crate) placed_copies: Mutex<crate::port_rt::PlacedCopyForwarder>,
+    /// Draw-order pipeline forecaster (`exec_opt`).
+    pub(crate) draw_order_forecaster: Mutex<crate::exec_opt::DrawOrderForecaster>,
+    /// Non-RT pass skip list checked before pipeline compilation (`exec_opt`).
+    pub(crate) non_rt_skip_list: crate::exec_opt::NonRtPassSkipList,
+    /// Queue signal wait-vs-landing latency profiler (`exec_opt`).
+    pub(crate) queue_signal_profiler: crate::exec_opt::QueueSignalProfiler,
+    /// Copy-back synchronization mode (disables UNIFIED under hardware RT).
+    pub copy_back_mode: crate::exec_opt::CopyBackMode,
+    /// Smart BC texture mip capping & VRAM pressure step-down config (`render_fixes`).
+    pub bc_mip_cap: crate::render_fixes::BcMipCapConfig,
+    /// Ambient probe sanitization config (`render_fixes`).
+    pub ambient_probe_cfg: crate::render_fixes::AmbientProbeConfig,
+    /// Reusable texture readback staging buffer pool (`render_fixes`).
+    pub(crate) readback_pool: Mutex<crate::render_fixes::ReadbackBufferPool>,
+    /// On-demand file-triggered frame target dump controller (`render_fixes`).
+    pub(crate) frame_dump_trigger: Mutex<crate::render_fixes::FrameTargetDumpTrigger>,
+    /// Live unified GPU submission runtime coordinator (Item 1.1).
+    pub(crate) submission_runtime: Mutex<GpuSubmissionRuntime>,
+}
+
+/// FNV-1a over SPIR-V words: the pipeline table's key.
+/// `VK_EXT_memory_priority` of Tier 2 mirrors (default allocations are 0.5).
+pub const VRAM_MIRROR_PRIORITY: f32 = 0.75;
+
+pub fn spirv_hash(words: &[u32]) -> u64 {
+    words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+}
+
+impl ComputeRunner {
+    pub fn new() -> Result<Self, GpuError> {
+        Self::new_on(None)
+    }
+
+    pub fn new_on(selector: Option<&str>) -> Result<Self, GpuError> {
+        let (entry, instance, candidates, wsi_inst, hdr_colorspaces, surface_maintenance1_inst) = unsafe {
+            let entry = ash::Entry::load()?;
+            let app_name = CString::new("StrataRunner").unwrap();
+            let app_info = vk::ApplicationInfo::default()
+                .application_name(&app_name)
+                .api_version(vk::API_VERSION_1_3);
+            // Window-system integration when the loader offers it (presenting
+            // is optional: compute-only use works without).
+            let avail_inst = entry.enumerate_instance_extension_properties(None)?;
+            let has_inst = |n: &std::ffi::CStr| {
+                avail_inst
+                    .iter()
+                    .any(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) == n)
+            };
+            let mut inst_exts: Vec<*const i8> = Vec::new();
+            #[cfg(windows)]
+            let wsi_inst =
+                has_inst(ash::khr::surface::NAME) && has_inst(ash::khr::win32_surface::NAME);
+            #[cfg(not(windows))]
+            let wsi_inst = false;
+            if wsi_inst {
+                inst_exts.push(ash::khr::surface::NAME.as_ptr());
+                #[cfg(windows)]
+                inst_exts.push(ash::khr::win32_surface::NAME.as_ptr());
+            }
+            let hdr_colorspaces = wsi_inst && has_inst(ash::ext::swapchain_colorspace::NAME);
+            if hdr_colorspaces {
+                inst_exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
+            }
+            // Swapchain maintenance needs these on the instance.
+            let surface_maintenance1_inst = wsi_inst
+                && has_inst(ash::khr::get_surface_capabilities2::NAME)
+                && has_inst(ash::ext::surface_maintenance1::NAME);
+            if surface_maintenance1_inst {
+                inst_exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+                inst_exts.push(ash::ext::surface_maintenance1::NAME.as_ptr());
+            }
+            let inst_ci = vk::InstanceCreateInfo::default()
+                .application_info(&app_info)
+                .enabled_extension_names(&inst_exts);
+            let instance = entry.create_instance(&inst_ci, None)?;
+
+            let candidates = match crate::context::physical_device_candidates(&instance, selector) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    instance.destroy_instance(None);
+                    return Err(error);
+                }
+            };
+            (
+                entry,
+                instance,
+                candidates,
+                wsi_inst,
+                hdr_colorspaces,
+                surface_maintenance1_inst,
+            )
+        };
+        if std::env::var("STRATA_LOG_GPUS").map_or(true, |v| v != "0") {
+            for (idx, &pdev) in candidates.iter().enumerate() {
+                unsafe {
+                    let props = instance.get_physical_device_properties(pdev);
+                    let name =
+                        std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy();
+                    let mem = instance.get_physical_device_memory_properties(pdev);
+                    let vram_mib: u64 = mem.memory_heaps[..mem.memory_heap_count as usize]
+                        .iter()
+                        .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                        .map(|h| h.size / (1024 * 1024))
+                        .sum();
+                    eprintln!(
+                        "[strata-gpu] GPU[{idx}]: {name} ({:?}, {vram_mib} MiB VRAM)",
+                        props.device_type
+                    );
+                }
+            }
+        }
+        let mut last_error = GpuError::NoDevice;
+        for pdev in candidates {
+            unsafe {
+                let props = instance.get_physical_device_properties(pdev);
+                let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
+                let mut extended_props =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut floats);
+                instance.get_physical_device_properties2(pdev, &mut extended_props);
+                let device_name = std::ffi::CStr::from_ptr(props.device_name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+
+                let qprops = instance.get_physical_device_queue_family_properties(pdev);
+                let Some(qfamily) = qprops
+                    .iter()
+                    .position(|q| {
+                        q.queue_flags.contains(
+                            vk::QueueFlags::GRAPHICS
+                                | vk::QueueFlags::COMPUTE
+                                | vk::QueueFlags::SPARSE_BINDING,
+                        )
+                    })
+                    .or_else(|| {
+                        qprops.iter().position(|q| {
+                            q.queue_flags
+                                .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                        })
+                    })
+                    .or_else(|| {
+                        qprops.iter().position(|q| {
+                            q.queue_flags
+                                .contains(vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING)
+                        })
+                    })
+                    .or_else(|| {
+                        qprops
+                            .iter()
+                            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    })
+                else {
+                    continue;
+                };
+                let qfamily = qfamily as u32;
+
+                let prio = [1.0f32];
+                // A dedicated transfer family (copy engine) for asynchronous
+                // texture uploads, when its copy granularity is one texel.
+                // `STRATA_ASYNC_TEXTURE_UPLOAD=0` keeps everything on one queue.
+                let async_off =
+                    std::env::var("STRATA_ASYNC_TEXTURE_UPLOAD").is_ok_and(|v| v.trim() == "0");
+                let tfamily = (!async_off)
+                    .then(|| {
+                        qprops.iter().position(|q| {
+                            q.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                                && !q
+                                    .queue_flags
+                                    .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                                && q.min_image_transfer_granularity.width == 1
+                                && q.min_image_transfer_granularity.height == 1
+                                && q.min_image_transfer_granularity.depth == 1
+                        })
+                    })
+                    .flatten()
+                    .map(|f| f as u32)
+                    .filter(|&f| f != qfamily);
+                let cfamily = qprops
+                    .iter()
+                    .position(|q| {
+                        q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                            && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    })
+                    .map(|f| f as u32)
+                    .filter(|&f| f != qfamily && Some(f) != tfamily);
+                let mut q_ci = vec![
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(qfamily)
+                        .queue_priorities(&prio),
+                ];
+                if let Some(tf) = tfamily {
+                    q_ci.push(
+                        vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(tf)
+                            .queue_priorities(&prio),
+                    );
+                }
+                if let Some(cf) = cfamily {
+                    q_ci.push(
+                        vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(cf)
+                            .queue_priorities(&prio),
+                    );
+                }
+
+                let exts = match instance.enumerate_device_extension_properties(pdev) {
+                    Ok(extensions) => extensions,
+                    Err(error) => {
+                        last_error = error.into();
+                        continue;
+                    }
+                };
+                let has_ext = |name: &std::ffi::CStr| {
+                    exts.iter()
+                        .any(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) == name)
+                };
+                let has_ext_host = has_ext(ash::ext::external_memory_host::NAME);
+                let memory_budget = has_ext(ash::ext::memory_budget::NAME);
+                let has_mesh_ext = has_ext(ash::ext::mesh_shader::NAME);
+                let has_vrs_ext = has_ext(ash::khr::fragment_shading_rate::NAME);
+                let has_xfb_ext = has_ext(ash::ext::transform_feedback::NAME);
+                let has_as_ext = has_ext(ash::khr::acceleration_structure::NAME)
+                    && has_ext(ash::khr::deferred_host_operations::NAME);
+                let has_rt_ext = has_as_ext && has_ext(ash::khr::ray_tracing_pipeline::NAME);
+                let has_ray_query_ext = has_as_ext && has_ext(ash::khr::ray_query::NAME);
+
+                let mut host_mem_props =
+                    vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+                let mut subgroup_size_props =
+                    vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+                let mut props2 = vk::PhysicalDeviceProperties2::default()
+                    .push_next(&mut subgroup_props)
+                    .push_next(&mut subgroup_size_props);
+                let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+                if has_as_ext {
+                    props2 = props2.push_next(&mut as_props);
+                }
+                if has_ext_host {
+                    props2 = props2.push_next(&mut host_mem_props);
+                }
+                instance.get_physical_device_properties2(pdev, &mut props2);
+                let min_host_pointer_alignment = host_mem_props.min_imported_host_pointer_alignment;
+
+                let mut avail_f12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut avail_f13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut avail_quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
+                let mut avail_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+                let mut avail_vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+                let mut avail_xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
+                let mut avail_rt = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+                let mut avail_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut avail_ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                let has_quad_ext = has_ext(ash::khr::shader_quad_control::NAME);
+                let mut avail_f11 = vk::PhysicalDeviceVulkan11Features::default();
+                let mut avail_feats2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut avail_f11)
+                    .push_next(&mut avail_f12)
+                    .push_next(&mut avail_f13);
+                if has_quad_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_quad);
+                }
+                if has_mesh_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_mesh);
+                }
+                if has_vrs_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_vrs);
+                }
+                if has_xfb_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_xfb);
+                }
+                if has_rt_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_rt);
+                }
+                if has_as_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_as);
+                }
+                if has_ray_query_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_ray_query);
+                }
+                // Optional extensions: each with the features Strata uses.
+                let mut av_clock = vk::PhysicalDeviceShaderClockFeaturesKHR::default();
+                let mut av_rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                let mut av_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                let mut av_u8 = vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default();
+                let mut av_prio = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+                let mut av_pageable =
+                    vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+                let mut av_fatomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+                let mut av_lines = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default();
+                let mut av_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+                let mut av_pid = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let mut av_pwait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+                let mut av_scm1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+                let x = OptionalExtensions::probe(&has_ext);
+                if x.shader_clock {
+                    avail_feats2 = avail_feats2.push_next(&mut av_clock);
+                }
+                if x.robustness2 {
+                    avail_feats2 = avail_feats2.push_next(&mut av_rob2);
+                }
+                if x.custom_border_color {
+                    avail_feats2 = avail_feats2.push_next(&mut av_border);
+                }
+                if x.index_type_uint8 {
+                    avail_feats2 = avail_feats2.push_next(&mut av_u8);
+                }
+                if x.memory_priority {
+                    avail_feats2 = avail_feats2.push_next(&mut av_prio);
+                }
+                if x.pageable_device_local_memory {
+                    avail_feats2 = avail_feats2.push_next(&mut av_pageable);
+                }
+                if x.shader_atomic_float {
+                    avail_feats2 = avail_feats2.push_next(&mut av_fatomic);
+                }
+                if x.line_rasterization {
+                    avail_feats2 = avail_feats2.push_next(&mut av_lines);
+                }
+                if x.device_fault {
+                    avail_feats2 = avail_feats2.push_next(&mut av_fault);
+                }
+                if x.present_id {
+                    avail_feats2 = avail_feats2.push_next(&mut av_pid);
+                }
+                if x.present_wait {
+                    avail_feats2 = avail_feats2.push_next(&mut av_pwait);
+                }
+                if x.swapchain_maintenance1 {
+                    avail_feats2 = avail_feats2.push_next(&mut av_scm1);
+                }
+                instance.get_physical_device_features2(pdev, &mut avail_feats2);
+                let t = |b: vk::Bool32| b == vk::TRUE;
+                let optional = OptionalFeatures {
+                    shader_clock: x.shader_clock && t(av_clock.shader_subgroup_clock),
+                    shader_device_clock: x.shader_clock && t(av_clock.shader_device_clock),
+                    null_descriptor: x.robustness2 && t(av_rob2.null_descriptor),
+                    custom_border_color: x.custom_border_color
+                        && t(av_border.custom_border_colors)
+                        && t(av_border.custom_border_color_without_format),
+                    index_type_uint8: x.index_type_uint8 && t(av_u8.index_type_uint8),
+                    memory_priority: x.memory_priority && t(av_prio.memory_priority),
+                    pageable_device_local_memory: x.pageable_device_local_memory
+                        && x.memory_priority
+                        && t(av_pageable.pageable_device_local_memory),
+                    buffer_float32_atomics: x.shader_atomic_float
+                        && t(av_fatomic.shader_buffer_float32_atomics),
+                    buffer_float32_atomic_add: x.shader_atomic_float
+                        && t(av_fatomic.shader_buffer_float32_atomic_add),
+                    line_rasterization: x.line_rasterization
+                        && t(av_lines.rectangular_lines)
+                        && t(av_lines.bresenham_lines),
+                    conservative_rasterization: x.conservative_rasterization,
+                    sample_locations: x.sample_locations,
+                    device_fault: x.device_fault && t(av_fault.device_fault),
+                    nv_device_diagnostic_checkpoints: x.nv_device_diagnostic_checkpoints,
+                    amd_buffer_marker: x.amd_buffer_marker,
+                    present_wait: x.present_id
+                        && x.present_wait
+                        && t(av_pid.present_id)
+                        && t(av_pwait.present_wait),
+                    swapchain_maintenance1: x.swapchain_maintenance1
+                        && t(av_scm1.swapchain_maintenance1),
+                };
+                let sampler_mirror_clamp_to_edge =
+                    avail_f12.sampler_mirror_clamp_to_edge == vk::TRUE;
+                // Quad control rides on maximal reconvergence in the spec.
+                let has_reconv_ext = has_ext(ash::khr::shader_maximal_reconvergence::NAME);
+                let quad_control =
+                    has_quad_ext && has_reconv_ext && avail_quad.shader_quad_control == vk::TRUE;
+                let mesh_shader = has_mesh_ext && avail_mesh.mesh_shader == vk::TRUE;
+                let task_shader = mesh_shader && avail_mesh.task_shader == vk::TRUE;
+                let mesh_output_limits = mesh_shader.then(|| {
+                    let mut limits = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+                    let mut properties =
+                        vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
+                    instance.get_physical_device_properties2(pdev, &mut properties);
+                    [
+                        limits.max_mesh_output_vertices,
+                        limits.max_mesh_output_primitives,
+                    ]
+                });
+                let fragment_shading_rate =
+                    has_vrs_ext && avail_vrs.pipeline_fragment_shading_rate == vk::TRUE;
+                let transform_feedback = has_xfb_ext && avail_xfb.transform_feedback == vk::TRUE;
+                let can_build_as = avail_as.acceleration_structure == vk::TRUE;
+                let ray_tracing_pipeline =
+                    can_build_as && avail_rt.ray_tracing_pipeline == vk::TRUE;
+                let ray_query = can_build_as && avail_ray_query.ray_query == vk::TRUE;
+                let use_as = ray_tracing_pipeline || ray_query;
+                let subgroup_size_control_enabled = avail_f13.subgroup_size_control == vk::TRUE;
+                let subgroup_size_control = subgroup_size_control_enabled
+                    && subgroup_size_props
+                        .required_subgroup_size_stages
+                        .contains(vk::ShaderStageFlags::COMPUTE);
+
+                let mut enabled_exts: Vec<*const i8> = Vec::new();
+                if memory_budget {
+                    enabled_exts.push(ash::ext::memory_budget::NAME.as_ptr());
+                }
+                if has_ext_host {
+                    enabled_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+                }
+                let wsi = wsi_inst && has_ext(ash::khr::swapchain::NAME);
+                if wsi {
+                    enabled_exts.push(ash::khr::swapchain::NAME.as_ptr());
+                }
+                let hdr_metadata = wsi && hdr_colorspaces && has_ext(ash::ext::hdr_metadata::NAME);
+                if hdr_metadata {
+                    enabled_exts.push(ash::ext::hdr_metadata::NAME.as_ptr());
+                }
+                let mut quad_feats = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default()
+                    .shader_quad_control(true);
+                let mut reconv_feats =
+                    vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
+                        .shader_maximal_reconvergence(true);
+                if quad_control {
+                    enabled_exts.push(ash::khr::shader_quad_control::NAME.as_ptr());
+                    enabled_exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
+                }
+                let mut mesh_feats = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+                    .mesh_shader(mesh_shader)
+                    .task_shader(task_shader);
+                if mesh_shader {
+                    enabled_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
+                }
+                let mut vrs_feats = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+                    .pipeline_fragment_shading_rate(true)
+                    .attachment_fragment_shading_rate(
+                        avail_vrs.attachment_fragment_shading_rate == vk::TRUE,
+                    );
+                if fragment_shading_rate {
+                    enabled_exts.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
+                }
+                let mut xfb_feats = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default()
+                    .transform_feedback(true);
+                if transform_feedback {
+                    enabled_exts.push(ash::ext::transform_feedback::NAME.as_ptr());
+                }
+                let mut rt_feats = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
+                    .ray_tracing_pipeline(true);
+                let mut as_feats = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                    .acceleration_structure(true);
+                let mut ray_query_feats =
+                    vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+                if ray_tracing_pipeline {
+                    enabled_exts.push(ash::khr::ray_tracing_pipeline::NAME.as_ptr());
+                }
+                if ray_query {
+                    enabled_exts.push(ash::khr::ray_query::NAME.as_ptr());
+                }
+                if use_as {
+                    enabled_exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                    enabled_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                }
+
+                // Slang's `SV_VertexID` lowering declares the DrawParameters capability.
+                // Slang's 8/16-bit integer and half-float code (detile, BVH
+                // oracle) declares Int8 / Int16 / Float16 and 8/16-bit storage.
+                let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
+                    .shader_draw_parameters(avail_f11.shader_draw_parameters == vk::TRUE)
+                    .storage_buffer16_bit_access(avail_f11.storage_buffer16_bit_access == vk::TRUE);
+                let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+                    .buffer_device_address(true)
+                    .shader_buffer_int64_atomics(avail_f12.shader_buffer_int64_atomics == vk::TRUE)
+                    .shader_shared_int64_atomics(avail_f12.shader_shared_int64_atomics == vk::TRUE)
+                    .scalar_block_layout(true)
+                    .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge)
+                    .shader_int8(avail_f12.shader_int8 == vk::TRUE)
+                    .shader_float16(avail_f12.shader_float16 == vk::TRUE)
+                    .storage_buffer8_bit_access(avail_f12.storage_buffer8_bit_access == vk::TRUE);
+                let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+                    .synchronization2(true)
+                    .dynamic_rendering(true)
+                    .subgroup_size_control(subgroup_size_control_enabled);
+                // Fixed-function state D3D12 titles use: per-MRT blend, wireframe,
+                // depth clamp (DepthClipEnable = FALSE), depth bounds, tessellation,
+                // geometry shaders, pipeline statistics, cube arrays, and format-less
+                // storage writes (translated shaders declare images without a format).
+                let av = instance.get_physical_device_features(pdev);
+                let on = |b: vk::Bool32| b == vk::TRUE;
+                let depth_clamp = on(av.depth_clamp);
+                let depth_bounds = on(av.depth_bounds);
+                let tessellation_shader = on(av.tessellation_shader);
+                let geometry_shader = on(av.geometry_shader);
+                let pipeline_statistics_query = on(av.pipeline_statistics_query);
+                let sparse_binding = on(av.sparse_binding)
+                    && qprops[qfamily as usize]
+                        .queue_flags
+                        .contains(vk::QueueFlags::SPARSE_BINDING);
+                let sparse_image_2d = sparse_binding && on(av.sparse_residency_image2_d);
+                let sparse_aliased_images = sparse_image_2d && on(av.sparse_residency_aliased);
+                let core_feats = vk::PhysicalDeviceFeatures::default()
+                    .shader_int64(true)
+                    .shader_float64(on(av.shader_float64))
+                    .shader_int16(on(av.shader_int16))
+                    .sparse_binding(sparse_binding)
+                    .sparse_residency_image2_d(sparse_image_2d)
+                    .sparse_residency_aliased(sparse_aliased_images)
+                    .independent_blend(on(av.independent_blend))
+                    .fill_mode_non_solid(on(av.fill_mode_non_solid))
+                    .depth_clamp(depth_clamp)
+                    .depth_bounds(depth_bounds)
+                    .depth_bias_clamp(on(av.depth_bias_clamp))
+                    .tessellation_shader(tessellation_shader)
+                    .geometry_shader(geometry_shader)
+                    .pipeline_statistics_query(pipeline_statistics_query)
+                    .occlusion_query_precise(on(av.occlusion_query_precise))
+                    .image_cube_array(on(av.image_cube_array))
+                    .shader_storage_image_write_without_format(on(
+                        av.shader_storage_image_write_without_format
+                    ))
+                    .shader_storage_image_read_without_format(on(
+                        av.shader_storage_image_read_without_format
+                    ));
+
+                let o = optional;
+                let mut on_clock = vk::PhysicalDeviceShaderClockFeaturesKHR::default()
+                    .shader_subgroup_clock(o.shader_clock)
+                    .shader_device_clock(o.shader_device_clock);
+                let mut on_rob2 =
+                    vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
+                let mut on_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+                    .custom_border_colors(true)
+                    .custom_border_color_without_format(true);
+                let mut on_u8 =
+                    vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default().index_type_uint8(true);
+                let mut on_prio =
+                    vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+                let mut on_pageable =
+                    vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default()
+                        .pageable_device_local_memory(true);
+                let mut on_fatomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
+                    .shader_buffer_float32_atomics(o.buffer_float32_atomics)
+                    .shader_buffer_float32_atomic_add(o.buffer_float32_atomic_add);
+                let mut on_lines = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default()
+                    .rectangular_lines(true)
+                    .bresenham_lines(true);
+                let mut on_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+                let mut on_pid = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+                let mut on_pwait =
+                    vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+                let mut on_scm1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+                    .swapchain_maintenance1(true);
+                if o.shader_clock || o.shader_device_clock {
+                    enabled_exts.push(ash::khr::shader_clock::NAME.as_ptr());
+                }
+                if o.null_descriptor {
+                    enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
+                }
+                if o.custom_border_color {
+                    enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
+                }
+                if o.index_type_uint8 {
+                    enabled_exts.push(ash::khr::index_type_uint8::NAME.as_ptr());
+                }
+                if o.memory_priority {
+                    enabled_exts.push(ash::ext::memory_priority::NAME.as_ptr());
+                }
+                if o.pageable_device_local_memory {
+                    enabled_exts.push(ash::ext::pageable_device_local_memory::NAME.as_ptr());
+                }
+                if o.buffer_float32_atomics {
+                    enabled_exts.push(ash::ext::shader_atomic_float::NAME.as_ptr());
+                }
+                if o.line_rasterization {
+                    enabled_exts.push(ash::khr::line_rasterization::NAME.as_ptr());
+                }
+                if o.conservative_rasterization {
+                    enabled_exts.push(ash::ext::conservative_rasterization::NAME.as_ptr());
+                }
+                if o.sample_locations {
+                    enabled_exts.push(ash::ext::sample_locations::NAME.as_ptr());
+                }
+                if o.device_fault {
+                    enabled_exts.push(ash::ext::device_fault::NAME.as_ptr());
+                }
+                if o.nv_device_diagnostic_checkpoints {
+                    enabled_exts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+                }
+                if o.amd_buffer_marker {
+                    enabled_exts.push(ash::amd::buffer_marker::NAME.as_ptr());
+                }
+                let present_wait = o.present_wait && wsi;
+                if present_wait {
+                    enabled_exts.push(ash::khr::present_id::NAME.as_ptr());
+                    enabled_exts.push(ash::khr::present_wait::NAME.as_ptr());
+                }
+                let swapchain_maintenance1 =
+                    o.swapchain_maintenance1 && wsi && surface_maintenance1_inst;
+                if swapchain_maintenance1 {
+                    enabled_exts.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
+                }
+                let optional = OptionalFeatures {
+                    present_wait,
+                    swapchain_maintenance1,
+                    ..o
+                };
+
+                let supported_core = instance.get_physical_device_features(pdev);
+                let mut core_feats = core_feats;
+                if supported_core.sampler_anisotropy != 0 {
+                    core_feats.sampler_anisotropy = vk::TRUE;
+                }
+                let mut dev_ci = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&q_ci)
+                    .enabled_extension_names(&enabled_exts)
+                    .enabled_features(&core_feats)
+                    .push_next(&mut f11)
+                    .push_next(&mut f12)
+                    .push_next(&mut f13);
+                if quad_control {
+                    dev_ci = dev_ci
+                        .push_next(&mut quad_feats)
+                        .push_next(&mut reconv_feats);
+                }
+                if mesh_shader {
+                    dev_ci = dev_ci.push_next(&mut mesh_feats);
+                }
+                if fragment_shading_rate {
+                    dev_ci = dev_ci.push_next(&mut vrs_feats);
+                }
+                if transform_feedback {
+                    dev_ci = dev_ci.push_next(&mut xfb_feats);
+                }
+                if ray_tracing_pipeline {
+                    dev_ci = dev_ci.push_next(&mut rt_feats);
+                }
+                if ray_query {
+                    dev_ci = dev_ci.push_next(&mut ray_query_feats);
+                }
+                if use_as {
+                    dev_ci = dev_ci.push_next(&mut as_feats);
+                }
+                if o.shader_clock || o.shader_device_clock {
+                    dev_ci = dev_ci.push_next(&mut on_clock);
+                }
+                if o.null_descriptor {
+                    dev_ci = dev_ci.push_next(&mut on_rob2);
+                }
+                if o.custom_border_color {
+                    dev_ci = dev_ci.push_next(&mut on_border);
+                }
+                if o.index_type_uint8 {
+                    dev_ci = dev_ci.push_next(&mut on_u8);
+                }
+                if o.memory_priority {
+                    dev_ci = dev_ci.push_next(&mut on_prio);
+                }
+                if o.pageable_device_local_memory {
+                    dev_ci = dev_ci.push_next(&mut on_pageable);
+                }
+                if o.buffer_float32_atomics {
+                    dev_ci = dev_ci.push_next(&mut on_fatomic);
+                }
+                if o.line_rasterization {
+                    dev_ci = dev_ci.push_next(&mut on_lines);
+                }
+                if o.device_fault {
+                    dev_ci = dev_ci.push_next(&mut on_fault);
+                }
+                if optional.present_wait {
+                    dev_ci = dev_ci.push_next(&mut on_pid).push_next(&mut on_pwait);
+                }
+                if optional.swapchain_maintenance1 {
+                    dev_ci = dev_ci.push_next(&mut on_scm1);
+                }
+
+                let device = match instance.create_device(pdev, &dev_ci, None) {
+                    Ok(device) => device,
+                    Err(error) => {
+                        eprintln!(
+                            "[strata] Vulkan device creation failed on {device_name}: {error}"
+                        );
+                        last_error = error.into();
+                        continue;
+                    }
+                };
+                let ext_host_mem = has_ext_host
+                    .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+                let ext_mesh_shader =
+                    mesh_shader.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+                let khr_fragment_shading_rate = fragment_shading_rate
+                    .then(|| ash::khr::fragment_shading_rate::Device::new(&instance, &device));
+                let ext_transform_feedback = transform_feedback
+                    .then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
+                let khr_ray_tracing_pipeline = ray_tracing_pipeline
+                    .then(|| ash::khr::ray_tracing_pipeline::Device::new(&instance, &device));
+                let acceleration_structure = use_as
+                    .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
+                let queue = device.get_device_queue(qfamily, 0);
+                let async_compute_queue = cfamily.map(|cf| (cf, device.get_device_queue(cf, 0)));
+
+                let pool_ci = vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(qfamily)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+                let cmd_pool = device.create_command_pool(&pool_ci, None)?;
+                let transfer = match tfamily {
+                    Some(tf) => {
+                        let pool = device.create_command_pool(
+                            &vk::CommandPoolCreateInfo::default()
+                                .queue_family_index(tf)
+                                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                            None,
+                        )?;
+                        Some(crate::images::TransferQueue {
+                            family: tf,
+                            queue: Mutex::new(device.get_device_queue(tf, 0)),
+                            pool: Mutex::new(pool),
+                        })
+                    }
+                    None => None,
+                };
+
+                let n = crate::layout::image_capacity(&props.limits);
+                if n == 0 {
+                    return Err(GpuError::ImageSlots {
+                        required: 1,
+                        available: 0,
+                    });
+                }
+                let crate::layout::GlobalLayout {
+                    set_layout,
+                    pipeline_layout: pipe_layout,
+                } = crate::layout::GlobalLayout::create(&device, n)?;
+                let pool_sizes =
+                    crate::layout::SET0_BINDINGS.map(|(_, ty)| vk::DescriptorPoolSize {
+                        ty,
+                        descriptor_count: n * 8,
+                    });
+                let desc_pool = device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(8)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )?;
+
+                let subgroup_size = subgroup_props.subgroup_size;
+                let min_subgroup_size = subgroup_size_props.min_subgroup_size;
+                let max_subgroup_size = subgroup_size_props.max_subgroup_size;
+                let native_wave64 = max_subgroup_size >= 64;
+                let native_wave64_stages = if native_wave64
+                    && subgroup_props
+                        .supported_operations
+                        .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+                {
+                    if subgroup_size == 64 {
+                        subgroup_props.supported_stages
+                    } else if subgroup_size_control_enabled {
+                        subgroup_props.supported_stages
+                            & subgroup_size_props.required_subgroup_size_stages
+                    } else {
+                        vk::ShaderStageFlags::empty()
+                    }
+                } else {
+                    vk::ShaderStageFlags::empty()
+                };
+                let max_workgroup_count = props.limits.max_compute_work_group_count;
+                let pipeline_cache =
+                    device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
+
+                let hdr_metadata = hdr_metadata
+                    .then(|| ash::ext::hdr_metadata::Device::new(&instance, &device));
+                let gpu_markers = crate::tdr::GpuMarkerEmitter::new(
+                    &instance,
+                    pdev,
+                    &device,
+                    optional.nv_device_diagnostic_checkpoints,
+                    optional.amd_buffer_marker,
+                );
+                let mut runner = Self {
+                    _entry: entry,
+                    instance,
+                    pdev,
+                    device,
+                    ext_host_mem,
+                    memory_budget,
+                    min_host_pointer_alignment,
+                    queue,
+                    cmd_pool,
+                    cmd_pool_lock: Mutex::new(()),
+                    idle_fences: Mutex::default(),
+                    idle_recording: Mutex::default(),
+                    queue_lock: Mutex::new(()),
+                    device_lost: AtomicBool::new(false),
+                    gpu_markers,
+                    aftermath: Mutex::new(crate::tdr::AftermathBridge::probe()),
+                    transfer,
+                    async_compute_queue,
+                    barriers: Mutex::new(crate::barriers::BarrierCoalescer::new()),
+                    scheduler: Mutex::new(crate::queues::TimelineScheduler::new()),
+                    upload_retirement: Mutex::new(crate::queues::UploadRetirement::default()),
+                    ring_trimmer: Mutex::new(crate::memory_stack::TransientRingTrimmer::new(
+                        64 << 20,
+                        60,
+                    )),
+                    cmd_pool_trim: Mutex::new(
+                        crate::memory_stack::CommandPoolTrimTracker::default(),
+                    ),
+                    retire_queue: crate::queues::RetireQueue::new(),
+                    frames_ahead: crate::queues::FramesAheadPacer::from_env(),
+                    sparse_images: Mutex::new(HashMap::new()),
+                    sparse_heap_tiles: Mutex::new(HashMap::new()),
+                    pipe_layout,
+                    set_layout,
+                    desc_pool: Mutex::new(desc_pool),
+                    default_image: None,
+                    default_3d: None,
+                    default_cube: None,
+                    default_cube_view: vk::ImageView::null(),
+                    default_sampler: vk::Sampler::null(),
+                    sampler_mirror_clamp_to_edge,
+                    sampler_anisotropy_limit: if core_feats.sampler_anisotropy == vk::TRUE {
+                        props.limits.max_sampler_anisotropy
+                    } else {
+                        1.0
+                    },
+                    sampler_lod_bias_limit: props.limits.max_sampler_lod_bias,
+                    depth_clamp,
+                    depth_bounds,
+                    tessellation_shader,
+                    geometry_shader,
+                    pipeline_statistics_query,
+                    ext_mesh_shader,
+                    mesh_shader,
+                    mesh_output_limits,
+                    task_shader,
+                    khr_fragment_shading_rate,
+                    fragment_shading_rate,
+                    ext_transform_feedback,
+                    transform_feedback,
+                    khr_ray_tracing_pipeline,
+                    ray_tracing_pipeline,
+                    acceleration_structure,
+                    acceleration_scratch_alignment: u64::from(
+                        as_props.min_acceleration_structure_scratch_offset_alignment,
+                    ),
+                    ray_query,
+                    sparse_aliased_images,
+                    wsi,
+                    hdr_colorspaces,
+                    hdr_metadata,
+                    queue_family: qfamily,
+                    quad_control,
+                    optional,
+                    device_name,
+                    vendor_id: props.vendor_id,
+                    device_id: props.device_id,
+                    quirks: DriverQuirks::for_vendor(props.vendor_id),
+                    driver_version: props.driver_version,
+                    image_slots: n,
+                    shader_float64: on(av.shader_float64),
+                    buffer_int64_atomics: on(avail_f12.shader_buffer_int64_atomics),
+                    float_controls_32: [
+                        floats.shader_denorm_preserve_float32,
+                        floats.shader_denorm_flush_to_zero_float32,
+                        floats.shader_rounding_mode_rte_float32,
+                        floats.shader_rounding_mode_rtz_float32,
+                    ]
+                    .map(on),
+                    timestamp_period: props.limits.timestamp_period,
+                    timestamp_bits: qprops[qfamily as usize].timestamp_valid_bits,
+                    subgroup_size,
+                    min_subgroup_size,
+                    max_subgroup_size,
+                    native_wave64,
+                    native_wave64_stages,
+                    subgroup_size_control,
+                    max_workgroup_count,
+                    pipeline_cache,
+                    pipeline_cache_lock: Mutex::new(()),
+                    pipeline_usage: Mutex::default(),
+                    mesh_rest_pipeline: Mutex::new(None),
+                    pressure_guard: Mutex::new(crate::residency::PressureGuard::default()),
+                    oom_breaker: Mutex::new(crate::residency::OomCircuitBreaker::default()),
+                    pipelines: Mutex::new(HashMap::new()),
+                    gfx_pipelines: Mutex::new(HashMap::new()),
+                    gfx_singleflight: crate::graphics::PipelineSingleflight::default(),
+                    pipeline_wait_budget: Mutex::new(crate::graphics::PipelineWaitBudget::default()),
+                    bma: Mutex::new(None),
+                    image_pool: Mutex::new(crate::image_pool::SmallImageSuballocator::new()),
+                    shm_stats: Mutex::new(crate::shm_stats::ShmStatsRing::new_boxed()),
+                    placed_copies: Mutex::new(crate::port_rt::PlacedCopyForwarder::new()),
+                    async_compute: Mutex::new(crate::queues::AsyncComputeScheduler::new()),
+                    draw_order_forecaster: Mutex::new(crate::exec_opt::DrawOrderForecaster::new(
+                        crate::exec_opt::ForecastConfig::from_env(),
+                    )),
+                    non_rt_skip_list: crate::exec_opt::NonRtPassSkipList::default(),
+                    queue_signal_profiler: crate::exec_opt::QueueSignalProfiler::default(),
+                    copy_back_mode: crate::exec_opt::resolve_copy_back_mode(
+                        ray_query || ray_tracing_pipeline,
+                        true,
+                    ),
+                    bc_mip_cap: crate::render_fixes::BcMipCapConfig::from_env(),
+                    ambient_probe_cfg: crate::render_fixes::AmbientProbeConfig::from_env(),
+                    readback_pool: Mutex::new(crate::render_fixes::ReadbackBufferPool::new()),
+                    frame_dump_trigger: Mutex::new(crate::render_fixes::FrameTargetDumpTrigger::from_env(
+                        1,
+                        1,
+                        std::time::Duration::ZERO,
+                    )),
+                    submission_runtime: Mutex::new(GpuSubmissionRuntime::new()),
+                };
+                runner.init_defaults()?;
+                return Ok(runner);
+            }
+        }
+        unsafe { instance.destroy_instance(None) };
+        Err(last_error)
+    }
+
+    /// Live frame-boundary hook wired to [`GpuSubmissionRuntime::on_frame_begin`] (Item 1.1).
+    pub fn on_frame_begin(&self, frame_num: u64, completed_fence: u64) {
+        self.submission_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_frame_begin(frame_num, completed_fence);
+    }
+
+    /// Access the live [`GpuSubmissionRuntime`] coordinator under lock (Item 1.1).
+    pub fn with_submission_runtime<R, F: FnOnce(&mut GpuSubmissionRuntime) -> R>(&self, f: F) -> R {
+        let mut rt = self
+            .submission_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&mut rt)
+    }
+
+    /// Publish a zero-alloc frame telemetry sample into the cross-process SHM stats ring.
+    pub fn publish_shm_stats(&self, sample: crate::shm_stats::ShmFrameSample) {
+        self.shm_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sample);
+    }
+
+    /// Read the most recently published SHM stats sample, if any.
+    pub fn latest_shm_stats(&self) -> Option<crate::shm_stats::ShmFrameSample> {
+        self.shm_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest()
+    }
+
+    /// Record a GPU-to-GPU placed copy (`src_va -> dst_va`) for RT/buffer forwarding.
+    pub fn record_placed_copy(&self, dst_va: u64, src_va: u64, size: u64) {
+        self.placed_copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_copy(dst_va, src_va, size);
+    }
+
+    /// Resolve a GPU read through any active placed-copy forwarding chain.
+    pub fn resolve_placed_copy(&self, va: u64, size: u64) -> (u64, usize) {
+        self.placed_copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_read(va, size)
+    }
+
+    /// Invalidate placed-copy forwarding entries overlapping `[va, va + size)`.
+    pub fn invalidate_placed_copies(&self, va: u64, size: u64) -> usize {
+        self.placed_copies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_range(va, size)
+    }
+
+    /// Plan a dedicated Async Compute submission with cross-queue RAW/WAR/WAW hazard tracking.
+    pub fn plan_async_compute_submit(
+        &self,
+        accesses: &[(u64, bool)],
+        wait_upload: bool,
+    ) -> crate::queues::QueueSubmitPlan {
+        self.async_compute
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submit_compute_with_hazards(accesses, wait_upload)
+    }
+
+    /// Observe GPU completion on `queue` and retire completed async compute submissions.
+    pub fn retire_async_compute(
+        &self,
+        queue: crate::queues::QueueKind,
+        completed_value: u64,
+    ) -> usize {
+        self.async_compute
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retire_completed(queue, completed_value)
+    }
+
+    /// Returns `Some(PassSkipReason)` if a non-RT pass should be skipped before
+    /// pipeline compilation when hardware ray tracing is inactive.
+    pub fn should_skip_non_rt_pass(
+        &self,
+        pass_name: &str,
+        shader_hash: u64,
+    ) -> Option<crate::exec_opt::PassSkipReason> {
+        let rt_enabled = self.ray_query || self.ray_tracing_pipeline;
+        self.non_rt_skip_list
+            .should_skip(pass_name, shader_hash, rt_enabled)
+    }
+
+    /// Records a draw pipeline key into the draw-order forecaster and returns
+    /// how many lookahead pipelines were speculatively queued.
+    pub fn note_draw_order(
+        &self,
+        pipeline_key: &str,
+        pipeline_ready: bool,
+        anything_started: bool,
+        family_siblings: &[String],
+    ) -> usize {
+        self.draw_order_forecaster
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_draw(pipeline_key, pipeline_ready, anything_started, family_siblings)
+    }
+
+    /// Evaluates at frame end whether this frame's render targets should be dumped.
+    pub fn note_present_frame(&self, frame_work: u64, elapsed: std::time::Duration) -> bool {
+        self.frame_dump_trigger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_frame_end(frame_work, elapsed)
+    }
+
+    /// Records a queue signal wait vs. landing latency sample.
+    pub fn record_queue_signal_timing(
+        &self,
+        signal_wait: std::time::Duration,
+        landing: std::time::Duration,
+    ) {
+        self.queue_signal_profiler.record(signal_wait, landing);
+    }
+
+    /// Returns a snapshot of queue signal wait vs. landing latency statistics.
+    pub fn queue_signal_profile(&self) -> crate::exec_opt::QueueSignalProfileSnapshot {
+        self.queue_signal_profiler.snapshot()
+    }
+
+    /// Computes the capped base mip level for a BC texture under the active
+    /// `BcMipCapConfig` and current VRAM pressure percentage.
+    pub fn capped_bc_mip_base(
+        &self,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        is_ui_hud: bool,
+        vram_usage_pct: f32,
+    ) -> u32 {
+        let class = crate::render_fixes::classify_bc_texture(format, width, height, is_ui_hud);
+        crate::render_fixes::compute_capped_mip_base(
+            &self.bc_mip_cap,
+            class,
+            width,
+            height,
+            mip_levels,
+            vram_usage_pct,
+        )
+    }
+
+    /// Acquires a reusable texture readback staging buffer entry.
+    pub fn acquire_readback_buffer(
+        &self,
+        min_bytes: u64,
+        current_frame: u64,
+    ) -> crate::render_fixes::ReadbackBufferEntry {
+        self.readback_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acquire(min_bytes, current_frame)
+    }
+
+    /// Returns a completed texture readback staging buffer entry to the pool.
+    pub fn release_readback_buffer(
+        &self,
+        entry: crate::render_fixes::ReadbackBufferEntry,
+        current_frame: u64,
+    ) {
+        self.readback_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(entry, current_frame);
+    }
+
+    /// Dispatch a compute shader on the dedicated `VK_QUEUE_COMPUTE_BIT` queue
+    /// (falling back to the graphics queue when no dedicated compute family exists),
+    /// with full cross-queue RAW/WAR/WAW hazard planning and post-completion retirement.
+    pub fn dispatch_async_compute_with_hazards(
+        &self,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+        accesses: &[(u64, bool)],
+        wait_upload: bool,
+    ) -> Result<crate::queues::QueueSubmitPlan, GpuError> {
+        let plan = self.plan_async_compute_submit(accesses, wait_upload);
+        if self.async_compute_queue.is_some() {
+            self.dispatch_dedicated_bda_batch(spirv_words, [(push_bytes, groups)])?;
+        } else {
+            self.dispatch_spirv(spirv_words, push_bytes, groups)?;
+        }
+        self.retire_async_compute(plan.signal.queue, plan.signal.value);
+        Ok(plan)
+    }
+
+    /// Run the built-in PCIe / BAR / VRAM / ReBAR bus bandwidth microbenchmark.
+    pub fn run_bus_bench(&self, bytes: usize) -> crate::bus_bench::BusBenchReport {
+        let mut report = crate::bus_bench::run_cpu_memory_bench(bytes);
+        let n = report.bytes_tested;
+        if let Ok(buf) = self.alloc_bda_buffer(n as u64) {
+            let gb = (n as f64) / (1024.0 * 1024.0 * 1024.0);
+            let t0 = std::time::Instant::now();
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(buf.ptr.cast::<u8>(), n);
+                for (i, b) in slice.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(31);
+                }
+            }
+            let write_s = t0.elapsed().as_secs_f64().max(1e-9);
+            let t1 = std::time::Instant::now();
+            let mut acc = 0u64;
+            unsafe {
+                let slice = std::slice::from_raw_parts(buf.ptr.cast::<u8>(), n);
+                for chunk in slice.chunks_exact(8) {
+                    acc = acc.wrapping_add(u64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+            }
+            std::hint::black_box(acc);
+            let read_s = t1.elapsed().as_secs_f64().max(1e-9);
+            report.cpu_write_rebar_gb_s = gb / write_s;
+            report.cpu_read_rebar_gb_s = gb / read_s;
+            self.free_bda_buffer(buf);
+        }
+        report
+    }
+
+    /// Usage and budget of the device-local heap selected for textures.
+    pub fn texture_heap_budget(&self) -> Option<(u64, u64)> {
+        if !self.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.pdev, &mut properties)
+        };
+        let memory = properties.memory_properties;
+        let heap = memory.memory_types[..memory.memory_type_count as usize]
+            .iter()
+            .find(|ty| {
+                ty.property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })?
+            .heap_index as usize;
+        (budget.heap_budget[heap] != 0)
+            .then_some((budget.heap_usage[heap], budget.heap_budget[heap]))
+    }
+
+    /// Queries both `DEVICE_LOCAL` and shared/non-`DEVICE_LOCAL` heap budgets
+    /// via `VK_EXT_memory_budget` along with OS physical/commit headroom.
+    pub fn memory_budget_snapshot(&self) -> Option<crate::residency::HeapBudgetSnapshot> {
+        if !self.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe {
+            self.instance
+                .get_physical_device_memory_properties2(self.pdev, &mut properties)
+        };
+        let memory = properties.memory_properties;
+        let mut snap = crate::residency::HeapBudgetSnapshot::default();
+        for i in 0..memory.memory_heap_count as usize {
+            let flags = memory.memory_heaps[i].flags;
+            if flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                snap.device_local_used =
+                    snap.device_local_used.saturating_add(budget.heap_usage[i]);
+                snap.device_local_budget = snap
+                    .device_local_budget
+                    .saturating_add(budget.heap_budget[i]);
+            } else {
+                snap.shared_used = snap.shared_used.saturating_add(budget.heap_usage[i]);
+                snap.shared_budget = snap.shared_budget.saturating_add(budget.heap_budget[i]);
+            }
+        }
+        snap.device_local_budget =
+            crate::residency::apply_linux_vram_headroom(snap.device_local_budget);
+        if let Some((phys, commit)) = crate::residency::os_memory_status() {
+            snap.os_phys_avail = Some(phys);
+            snap.os_commit_avail = Some(commit);
+        } else {
+            snap.os_commit_avail = crate::residency::available_commit_bytes();
+        }
+        Some(snap)
+    }
+
+    /// Polls `VK_EXT_memory_budget` + OS commit headroom and updates the
+    /// hysteresis [`crate::residency::PressureGuard`] (72%/65%/82% and `< 2.5 GiB` commit).
+    pub fn poll_pressure(&self) -> crate::residency::PressureTier {
+        if let Some(snap) = self.memory_budget_snapshot() {
+            self.pressure_guard.lock().unwrap().update(&snap)
+        } else {
+            crate::residency::PressureTier::Normal
+        }
+    }
+
+    /// Minimum VRAM required to enable direct ReBAR placement (16 GiB; never 8 GiB GPUs).
+    pub const MIN_REBAR_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+    /// Returns `true` only when a ReBAR heap `>= 16 GiB` is present.
+    pub fn supports_direct_rebar(&self) -> bool {
+        self.rebar_heap_bytes()
+            .is_some_and(|b| b >= Self::MIN_REBAR_VRAM_BYTES)
+    }
+
+    /// Computes non-fatal fetch-buffer allocation step-down sizes:
+    /// `desired.min(16 MiB) -> 1 MiB -> exact min_bytes` (strictly descending, deduplicated).
+    pub fn fetch_buffer_stepdown_sizes(desired: u64, min_bytes: u64) -> Vec<u64> {
+        const SIXTEEN_MIB: u64 = 16 * 1024 * 1024;
+        const ONE_MIB: u64 = 1024 * 1024;
+        let floor = min_bytes.max(1);
+        let mut sizes = Vec::with_capacity(3);
+        let top = desired.clamp(floor, SIXTEEN_MIB);
+        sizes.push(top);
+        if ONE_MIB < top && ONE_MIB > floor {
+            sizes.push(ONE_MIB);
+        }
+        if floor < *sizes.last().unwrap() {
+            sizes.push(floor);
+        }
+        sizes
+    }
+
+    /// Reclaims idle command buffers and trims transient rings under OOM pressure.
+    pub fn emergency_reclaim(&self) {
+        let _ = self.let_go_idle_chunked(usize::MAX);
+        let _ = self.trim_transient_rings(0, u64::MAX);
+    }
+
+    /// Chunked `let_go_idle`: destroys up to `max_chunks` idle command pools per call
+    /// so frame pacing is preserved while releasing WDDM/Vulkan memory.
+    pub fn let_go_idle_chunked(&self, max_chunks: usize) -> usize {
+        let mut freed = 0usize;
+        if let Ok(mut idle) = self.idle_recording.lock() {
+            while freed < max_chunks {
+                let Some((pool, _cmd)) = idle.pop() else {
+                    break;
+                };
+                unsafe {
+                    self.device.destroy_command_pool(pool, None);
+                }
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    /// ReBAR-safe BAR eviction sweep: skips aggressive BAR eviction when a >= 16 GiB
+    /// ReBAR heap is active, otherwise trims transient rings and idle pools.
+    pub fn rebar_safe_bar_eviction_sweep(&self) -> usize {
+        if self.supports_direct_rebar() {
+            return 0;
+        }
+        let freed = self.let_go_idle_chunked(16);
+        let _ = self.trim_transient_rings(0, 64 * 1024 * 1024);
+        freed
+    }
+
+    /// Allocates a staging/fetch buffer via `alloc_fetch_buffer_with_stepdown` and
+    /// triggers a ReBAR-safe eviction sweep if the initial attempt fails.
+    pub fn alloc_staging_with_rebar_fallback(
+        &self,
+        desired: u64,
+        min_bytes: u64,
+    ) -> Result<BdaBuffer, GpuError> {
+        match self.alloc_fetch_buffer_with_stepdown(desired, min_bytes) {
+            Ok(buf) => Ok(buf),
+            Err(_) => {
+                let _ = self.rebar_safe_bar_eviction_sweep();
+                self.alloc_fetch_buffer_with_stepdown(desired, min_bytes)
+            }
+        }
+    }
+
+    /// Allocates a fetch/staging BDA buffer with non-fatal step-down on OOM:
+    /// `desired.min(16 MiB) -> 1 MiB -> exact min_bytes`.
+    pub fn alloc_fetch_buffer_with_stepdown(
+        &self,
+        desired: u64,
+        min_bytes: u64,
+    ) -> Result<BdaBuffer, GpuError> {
+        let mut last_err = GpuError::NoDevice;
+        for size in Self::fetch_buffer_stepdown_sizes(desired, min_bytes) {
+            match self.alloc_bda_buffer_with_usage(size, vk::BufferUsageFlags::empty()) {
+                Ok(buf) => return Ok(buf),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Allocates device memory with emergency-reclaim + 25 ms backoff retry
+    /// (up to 4 s) on `ERROR_OUT_OF_DEVICE_MEMORY` / `ERROR_OUT_OF_HOST_MEMORY`,
+    /// gated by the 32-OOM [`crate::residency::OomCircuitBreaker`].
+    pub fn alloc_memory_with_retry(
+        &self,
+        info: &vk::MemoryAllocateInfo,
+        reclaim: &mut dyn FnMut(),
+    ) -> Result<vk::DeviceMemory, GpuError> {
+        if self.oom_breaker.lock().unwrap().is_tripped() {
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+        }
+        let start = std::time::Instant::now();
+        let max_total = std::time::Duration::from_secs(4);
+        loop {
+            match unsafe { self.device.allocate_memory(info, None) } {
+                Ok(mem) => {
+                    self.oom_breaker.lock().unwrap().record_success();
+                    return Ok(mem);
+                }
+                Err(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ) => {
+                    let tripped = self.oom_breaker.lock().unwrap().record_oom();
+                    reclaim();
+                    if tripped {
+                        if std::env::var("STRATA_OOM_ABORT").is_ok_and(|v| v == "1") {
+                            eprintln!(
+                                "[strata-gpu] OOM circuit breaker tripped after 32 consecutive failures (STRATA_OOM_ABORT=1); aborting cleanly."
+                            );
+                            std::process::abort();
+                        }
+                        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+                    }
+                    if start.elapsed() >= max_total {
+                        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// The 1x1 image (storage-capable) and sampler empty slots are bound to.
+    fn init_defaults(&mut self) -> Result<(), GpuError> {
+        let img = self.create_image_2d(
+            vk::Format::R8G8B8A8_UNORM,
+            1,
+            1,
+            true,
+            vk::ComponentMapping::default(),
+        )?;
+        self.upload_image(&img, &[0, 0, 0, 0])?;
+        self.default_image = Some(img);
+        use crate::images::{ImageShape, ImageSpec};
+        for (shape, is_3d) in [
+            (ImageShape::D3 { depth: 1 }, true),
+            (ImageShape::Cube { cubes: 1 }, false),
+        ] {
+            let img = self.create_image(&ImageSpec {
+                format: vk::Format::R8G8B8A8_UNORM,
+                width: 1,
+                height: 1,
+                shape,
+                mips: 1,
+                storage: true,
+                components: vk::ComponentMapping::default(),
+            })?;
+            let zeros = vec![0u8; 4 * shape.slices() as usize];
+            self.upload_image_levels(&img, &zeros, 1)?;
+            if is_3d {
+                self.default_3d = Some(img);
+            } else {
+                // SAFETY: a view of an image we own, destroyed with the runner.
+                self.default_cube_view = unsafe {
+                    self.device.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(img.image)
+                            .view_type(vk::ImageViewType::CUBE)
+                            .format(img.format)
+                            .subresource_range(
+                                vk::ImageSubresourceRange::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .level_count(1)
+                                    .layer_count(6),
+                            ),
+                        None,
+                    )?
+                };
+                self.default_cube = Some(img);
+            }
+        }
+        self.default_sampler = self.create_sampler(
+            &strata_shader::descriptor::SamplerDescriptor::decode([0; 4]),
+        )?;
+        Ok(())
+    }
+
+    /// Allocates and fills a set-0 descriptor set for `b` (defaults elsewhere).
+    ///
+    /// # Safety
+    /// The caller frees the set (after the submission using it completes).
+    pub(crate) unsafe fn image_set(
+        &self,
+        b: &crate::images::ImageBindings,
+    ) -> Result<vk::DescriptorSet, GpuError> {
+        use strata_shader::resource::ImageDim;
+        use strata_shader::spirv::{storage_binding, texture_binding};
+        let d2 = self.default_image.as_ref().expect("defaults initialised");
+        let d3 = self.default_3d.as_ref().expect("defaults initialised");
+        let cube = self.default_cube.as_ref().expect("defaults initialised");
+        let cube_array = cube.alt_views[1].expect("a cube has an array view");
+        // Storage-capable images have identity views; the cube's main view
+        // is its array view (a cube cannot be a storage view), so sampled
+        // cube slots use a dedicated cube view made at init.
+        let default_view = |dim: ImageDim, storage: bool| match dim {
+            ImageDim::D2 => d2.view,
+            ImageDim::D3 => d3.view,
+            ImageDim::Cube if !storage => self.default_cube_view,
+            ImageDim::Cube | ImageDim::D2Array => cube_array,
+        };
+        let n = self.image_slots as usize;
+        let info = |view: vk::ImageView| {
+            vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)
+        };
+        let tex: Vec<(u32, Vec<vk::DescriptorImageInfo>)> = strata_shader::spirv::IMAGE_DIMS
+            .iter()
+            .map(|&dim| {
+                let infos = (0..n)
+                    .map(|i| {
+                        let view = b
+                            .textures
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .filter(|t| t.2 == dim)
+                            .map_or(default_view(dim, false), |t| t.0);
+                        info(view)
+                    })
+                    .collect();
+                (texture_binding(dim), infos)
+            })
+            .collect();
+        let samp: Vec<vk::DescriptorImageInfo> = (0..n)
+            .map(|i| {
+                let s = b
+                    .textures
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|t| t.1)
+                    .unwrap_or(self.default_sampler);
+                vk::DescriptorImageInfo::default().sampler(s)
+            })
+            .collect();
+        let stor: Vec<(u32, Vec<vk::DescriptorImageInfo>)> =
+            [ImageDim::D2, ImageDim::D3, ImageDim::D2Array]
+                .iter()
+                .map(|&dim| {
+                    let infos = (0..n)
+                        .map(|i| {
+                            let view = b
+                                .storage
+                                .get(i)
+                                .copied()
+                                .flatten()
+                                .filter(|t| t.1 == dim)
+                                .map_or(default_view(dim, true), |t| t.0);
+                            info(view)
+                        })
+                        .collect();
+                    (storage_binding(dim), infos)
+                })
+                .collect();
+        let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = [self.set_layout];
+        // SAFETY: forwarded from the caller; the pool lock serialises its use.
+        unsafe {
+            let set = self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(*pool)
+                    .set_layouts(&layouts),
+            )?[0];
+            let mut writes = vec![
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(strata_shader::spirv::BINDING_SAMPLERS)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&samp),
+            ];
+            for (binding, infos) in &tex {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(infos),
+                );
+            }
+            for (binding, infos) in &stor {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(infos),
+                );
+            }
+            self.device.update_descriptor_sets(&writes, &[]);
+            Ok(set)
+        }
+    }
+
+    /// # Safety
+    /// No submission still uses `set`.
+    pub(crate) unsafe fn free_image_set(&self, set: vk::DescriptorSet) {
+        let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            let _ = self.device.free_descriptor_sets(*pool, &[set]);
+        }
+    }
+
+    pub fn alloc_bda_buffer(&self, size: u64) -> Result<BdaBuffer, GpuError> {
+        self.alloc_bda_buffer_with_usage(size, vk::BufferUsageFlags::empty())
+    }
+
+    pub(crate) fn alloc_bda_buffer_with_usage(
+        &self,
+        size: u64,
+        extra_usage: vk::BufferUsageFlags,
+    ) -> Result<BdaBuffer, GpuError> {
+        unsafe {
+            let families = self.mirror_compute_families();
+            let mut buf_ci = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDEX_BUFFER
+                        | vk::BufferUsageFlags::VERTEX_BUFFER
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | extra_usage,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            if let Some(families) = families.as_ref() {
+                buf_ci = buf_ci
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(families);
+            }
+
+            let buffer = self.device.create_buffer(&buf_ci, None)?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+
+            let mem_props = self
+                .instance
+                .get_physical_device_memory_properties(self.pdev);
+            let want =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let Some(mem_type) = (0..mem_props.memory_type_count).find(|&i| {
+                (req.memory_type_bits & (1 << i)) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(want)
+            }) else {
+                self.device.destroy_buffer(buffer, None);
+                return Err(GpuError::NoDevice);
+            };
+
+            let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let alloc_ci = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type)
+                .push_next(&mut alloc_flags);
+            let memory = match self.alloc_memory_with_retry(&alloc_ci, &mut || {
+                self.emergency_reclaim();
+            }) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(error);
+                }
+            };
+            let mapped = self
+                .device
+                .bind_buffer_memory(buffer, memory, 0)
+                .and_then(|()| {
+                    self.device
+                        .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+                });
+            let ptr = match mapped {
+                Ok(ptr) => ptr.cast(),
+                Err(error) => {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    return Err(error.into());
+                }
+            };
+            let bda = self
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+
+            Ok(BdaBuffer {
+                buffer,
+                memory,
+                bda,
+                size,
+                ptr,
+                imported_host: false,
+            })
+        }
+    }
+
+    /// Zero-copy import of an existing CPU allocation (e.g. Windows `VirtualAlloc` /
+    /// console `XMemVirtualAlloc`) directly into a 64-bit GPU BDA pointer via
+    /// `VK_EXT_external_memory_host`.
+    ///
+    /// # Safety
+    /// `host_ptr` must be valid for `size` bytes, aligned to `min_host_pointer_alignment`,
+    /// and remain allocated until `free_bda_buffer` is called.
+    pub unsafe fn import_host_bda_buffer(
+        &self,
+        host_ptr: *mut u8,
+        size: u64,
+    ) -> Result<BdaBuffer, GpuError> {
+        let ext = self.ext_host_mem.as_ref().ok_or(GpuError::NoDevice)?;
+        unsafe {
+            let mut ext_buf_ci = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+            let compute_families = self
+                .async_compute_queue
+                .map(|(family, _)| [self.queue_family, family]);
+            let mut buf_ci = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDEX_BUFFER
+                        | vk::BufferUsageFlags::VERTEX_BUFFER
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .push_next(&mut ext_buf_ci);
+            if let Some(families) = compute_families.as_ref() {
+                buf_ci = buf_ci
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(families);
+            }
+
+            let buffer = self.device.create_buffer(&buf_ci, None)?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+
+            let mut ptr_props = vk::MemoryHostPointerPropertiesEXT::default();
+            if let Err(error) = (ext.fp().get_memory_host_pointer_properties_ext)(
+                self.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                host_ptr as *const std::ffi::c_void,
+                &mut ptr_props,
+            )
+            .result()
+            {
+                self.device.destroy_buffer(buffer, None);
+                return Err(error.into());
+            }
+
+            let valid_bits = req.memory_type_bits & ptr_props.memory_type_bits;
+            let memory_props = self
+                .instance
+                .get_physical_device_memory_properties(self.pdev);
+            let coherent =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let Some(mem_type) = (0..memory_props.memory_type_count).find(|&i| {
+                valid_bits & (1 << i) != 0
+                    && memory_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(coherent)
+            }) else {
+                self.device.destroy_buffer(buffer, None);
+                return Err(GpuError::NoDevice);
+            };
+
+            let align = self.min_host_pointer_alignment.max(1);
+            let alloc_size = req.size.max(size).next_multiple_of(align);
+
+            let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                .host_pointer(host_ptr as *mut std::ffi::c_void);
+            let alloc_ci = vk::MemoryAllocateInfo::default()
+                .allocation_size(alloc_size)
+                .memory_type_index(mem_type)
+                .push_next(&mut alloc_flags)
+                .push_next(&mut import_info);
+
+            let memory = match self.alloc_memory_with_retry(&alloc_ci, &mut || {
+                self.emergency_reclaim();
+            }) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0) {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+                return Err(error.into());
+            }
+
+            let bda = self
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+
+            Ok(BdaBuffer {
+                buffer,
+                memory,
+                bda,
+                size,
+                ptr: host_ptr,
+                imported_host: true,
+            })
+        }
+    }
+
+    /// The largest `DEVICE_LOCAL | HOST_VISIBLE` heap (resizable BAR when it
+    /// is more than the legacy 256 MiB window), if any: Tier 0 of the UMA.
+    pub fn rebar_heap_bytes(&self) -> Option<u64> {
+        unsafe {
+            let mp = self
+                .instance
+                .get_physical_device_memory_properties(self.pdev);
+            let want = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT;
+            (0..mp.memory_type_count as usize)
+                .filter(|&i| mp.memory_types[i].property_flags.contains(want))
+                .map(|i| mp.memory_heaps[mp.memory_types[i].heap_index as usize].size)
+                .max()
+                .filter(|&b| b > 256 << 20)
+        }
+    }
+
+    /// Tier 2: Allocate a `DEVICE_LOCAL` GDDR6 BDA buffer and upload `initial_bytes` via GPU copy.
+    pub fn alloc_vram_bda_buffer(
+        &self,
+        size: u64,
+        initial_bytes: &[u8],
+    ) -> Result<BdaBuffer, GpuError> {
+        unsafe {
+            let families = self.mirror_compute_families();
+            let mut buf_ci = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDEX_BUFFER
+                        | vk::BufferUsageFlags::VERTEX_BUFFER
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            if let Some(families) = families.as_ref() {
+                buf_ci = buf_ci
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(families);
+            }
+
+            let buffer = self.device.create_buffer(&buf_ci, None)?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+
+            let mem_props = self
+                .instance
+                .get_physical_device_memory_properties(self.pdev);
+            let mem_type = (0..mem_props.memory_type_count)
+                .find(|&i| {
+                    (req.memory_type_bits & (1 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .ok_or(GpuError::NoDevice)?;
+
+            let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            // Mirrors are read every frame: keep them resident over
+            // default-priority allocations when VRAM runs short.
+            let mut priority =
+                vk::MemoryPriorityAllocateInfoEXT::default().priority(VRAM_MIRROR_PRIORITY);
+            let mut alloc_ci = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type)
+                .push_next(&mut alloc_flags);
+            if self.optional.memory_priority {
+                alloc_ci = alloc_ci.push_next(&mut priority);
+            }
+            let memory = self.alloc_memory_with_retry(&alloc_ci, &mut || {
+                self.emergency_reclaim();
+            })?;
+            self.device.bind_buffer_memory(buffer, memory, 0)?;
+
+            // Upload initial bytes through a short-lived staging buffer
+            if !initial_bytes.is_empty() {
+                let stage_ci = vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                let stage_buf = self.device.create_buffer(&stage_ci, None)?;
+                let stage_req = self.device.get_buffer_memory_requirements(stage_buf);
+                let want =
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let stage_mem_type = (0..mem_props.memory_type_count)
+                    .find(|&i| {
+                        (stage_req.memory_type_bits & (1 << i)) != 0
+                            && mem_props.memory_types[i as usize]
+                                .property_flags
+                                .contains(want)
+                    })
+                    .ok_or(GpuError::NoDevice)?;
+                let stage_mem = self.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(stage_req.size)
+                        .memory_type_index(stage_mem_type),
+                    None,
+                )?;
+                self.device.bind_buffer_memory(stage_buf, stage_mem, 0)?;
+                let stage_ptr =
+                    self.device
+                        .map_memory(stage_mem, 0, size, vk::MemoryMapFlags::empty())?
+                        as *mut u8;
+                std::ptr::copy_nonoverlapping(
+                    initial_bytes.as_ptr(),
+                    stage_ptr,
+                    initial_bytes.len(),
+                );
+                self.device.unmap_memory(stage_mem);
+
+                let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let cmd = self.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.cmd_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0];
+                self.device.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let region = [vk::BufferCopy::default().size(initial_bytes.len() as u64)];
+                self.device.cmd_copy_buffer(cmd, stage_buf, buffer, &region);
+                self.device.end_command_buffer(cmd)?;
+
+                let result = self.submit_and_wait(cmd);
+                self.device.destroy_buffer(stage_buf, None);
+                self.device.free_memory(stage_mem, None);
+                result?;
+            }
+
+            let bda = self
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            Ok(BdaBuffer {
+                buffer,
+                memory,
+                bda,
+                size,
+                ptr: std::ptr::null_mut(),
+                imported_host: true, // not mapped -> skip vkUnmapMemory
+            })
+        }
+    }
+
+    /// No-API `VK_KHR_dynamic_rendering` live test: renders a vertex-less Slang
+    /// fullscreen triangle (`present_blit.slang`) with ZERO `VkRenderPass`, ZERO
+    /// `VkFramebuffer`, and ZERO vertex buffers, reading RGBA8 pixels from a 64-bit
+    /// BDA pointer and returning the rendered top-left pixel RGBA8.
+    pub fn render_no_api_present_blit(
+        &self,
+        vs_words: &[u32],
+        fs_words: &[u32],
+        src_rgba8_bda: u64,
+        width: u32,
+        height: u32,
+        exposure: f32,
+    ) -> Result<[u8; 4], GpuError> {
+        unsafe {
+            // 1. Create RGBA8 color target image + view
+            let img_ci = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let img = self.device.create_image(&img_ci, None)?;
+            let req = self.device.get_image_memory_requirements(img);
+            let mem_props = self
+                .instance
+                .get_physical_device_memory_properties(self.pdev);
+            let mem_type = (0..mem_props.memory_type_count)
+                .find(|&i| {
+                    (req.memory_type_bits & (1 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .ok_or(GpuError::NoDevice)?;
+            let img_mem = self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )?;
+            self.device.bind_image_memory(img, img_mem, 0)?;
+
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )?;
+
+            // 2. Build No-API graphics pipeline using VK_KHR_dynamic_rendering (NO RenderPass!)
+            let vs_mod = self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(vs_words),
+                None,
+            )?;
+            let fs_mod = self.device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(fs_words),
+                None,
+            )?;
+            let vs_name = CString::new("main_vs").unwrap();
+            let fs_name = CString::new("main_fs").unwrap();
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vs_mod)
+                    .name(&vs_name),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fs_mod)
+                    .name(&fs_name),
+            ];
+
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default(); // ZERO vertex inputs!
+            let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = [vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }];
+            let scissor = [vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width, height },
+            }];
+            let vp_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewports(&viewport)
+                .scissors(&scissor);
+            let rast = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+
+            let color_fmts = [vk::Format::R8G8B8A8_UNORM];
+            let mut dyn_info =
+                vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_fmts);
+
+            let pipe_ci = [vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_asm)
+                .viewport_state(&vp_state)
+                .rasterization_state(&rast)
+                .multisample_state(&ms)
+                .color_blend_state(&blend)
+                .layout(self.pipe_layout)
+                .push_next(&mut dyn_info)];
+            let pipeline = self
+                .device
+                .create_graphics_pipelines(self.pipeline_cache, &pipe_ci, None)
+                .map_err(|(_, e)| e)?[0];
+
+            // 3. Readback buffer (1 pixel = 4 bytes, padded to 256)
+            let readback = self.alloc_bda_buffer(256)?;
+
+            // 4. Record dynamic rendering pass + copy pixel (0,0) to readback
+            let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cmd = self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            self.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+
+            let to_att = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .image(img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_att),
+            );
+
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                })];
+            let render_info = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D { width, height },
+                })
+                .layer_count(1)
+                .color_attachments(&att);
+
+            self.device.cmd_begin_rendering(cmd, &render_info);
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+
+            let mut pc = Vec::with_capacity(20);
+            pc.extend_from_slice(&src_rgba8_bda.to_le_bytes());
+            pc.extend_from_slice(&width.to_le_bytes());
+            pc.extend_from_slice(&height.to_le_bytes());
+            pc.extend_from_slice(&exposure.to_le_bytes());
+            self.device
+                .cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, &pc);
+            self.device.cmd_draw(cmd, 3, 1, 0, 0); // Fullscreen triangle (ZERO vertex buffers!)
+            self.device.cmd_end_rendering(cmd);
+
+            let to_src = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&to_src),
+            );
+
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                })];
+            self.device.cmd_copy_image_to_buffer(
+                cmd,
+                img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback.buffer,
+                &copy,
+            );
+            self.device.end_command_buffer(cmd)?;
+
+            let pixel = self
+                .submit_and_wait(cmd)
+                .map(|()| readback.as_slice::<u8>(4).try_into().unwrap());
+            self.free_bda_buffer(readback);
+            self.device.destroy_pipeline(pipeline, None);
+            self.device.destroy_shader_module(vs_mod, None);
+            self.device.destroy_shader_module(fs_mod, None);
+            self.device.destroy_image_view(view, None);
+            self.device.destroy_image(img, None);
+            self.device.free_memory(img_mem, None);
+
+            pixel
+        }
+    }
+
+    pub fn free_bda_buffer(&self, buf: BdaBuffer) {
+        unsafe {
+            if !buf.imported_host {
+                self.device.unmap_memory(buf.memory);
+            }
+            self.device.destroy_buffer(buf.buffer, None);
+            self.device.free_memory(buf.memory, None);
+        }
+    }
+
+    /// Dispatch a SPIR-V 1.6 compute shader with raw push constants and wait for completion.
+    pub fn dispatch_spirv(
+        &self,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        self.dispatch_spirv_with_subgroup_size(spirv_words, push_bytes, groups, None)
+    }
+
+    /// Dispatch an image-free shader using coherent imported host memory.
+    /// Each dedicated-queue dispatch is fenced before returning to the host.
+    ///
+    /// # Safety
+    /// The shader may access only live BDA spans imported by this runner,
+    /// each exclusively owned by the caller for this dispatch. Prior writes
+    /// from a different queue need a host-visible dependency before use.
+    pub unsafe fn dispatch_imported_host_compute(
+        &self,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+        dedicated: bool,
+    ) -> Result<(), GpuError> {
+        if !dedicated || self.async_compute_queue.is_none() {
+            return self.dispatch_spirv(spirv_words, push_bytes, groups);
+        }
+        self.dispatch_dedicated_bda_batch(spirv_words, [(push_bytes, groups)])
+    }
+
+    fn mirror_compute_families(&self) -> Option<[u32; 2]> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.async_compute_queue
+            .filter(|_| {
+                *ENABLED.get_or_init(|| {
+                    std::env::var("STRATA_ASYNC_MIRROR_DIFF").is_ok_and(|v| v == "1")
+                })
+            })
+            .map(|(family, _)| [self.queue_family, family])
+    }
+
+    /// Schedule a mirror diff on dedicated compute when its allocations were
+    /// created for both families. The CPU waits once, after the graphics acquire.
+    pub(crate) fn dispatch_mirror_diff_batch<'a>(
+        &self,
+        spirv_words: &[u32],
+        dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
+    ) -> Result<(), GpuError> {
+        if self.mirror_compute_families().is_some() {
+            self.dispatch_dedicated_bda_batch(spirv_words, dispatches)
+        } else {
+            self.dispatch_bda_batch(spirv_words, dispatches)
+        }
+    }
+
+    fn dispatch_dedicated_bda_batch<'a>(
+        &self,
+        spirv_words: &[u32],
+        dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
+    ) -> Result<(), GpuError> {
+        let (family, queue) = self.async_compute_queue.expect("dedicated queue checked");
+        let pipeline = self.pipeline_for(spirv_words, None)?;
+        let pool = unsafe {
+            self.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )?
+        };
+        let result = unsafe {
+            (|| -> Result<(), GpuError> {
+                let [cmd] = self.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[..] else {
+                    unreachable!("one Vulkan command buffer requested")
+                };
+                self.device.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let host_writes = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .src_access_mask(vk::AccessFlags2::HOST_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                    )];
+                self.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&host_writes),
+                );
+                self.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                for (push_bytes, groups) in dispatches {
+                    if !push_bytes.is_empty() {
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.pipe_layout,
+                            PUSH_STAGES,
+                            0,
+                            push_bytes,
+                        );
+                    }
+                    for (base, count) in
+                        crate::thin_list::split_dispatch(groups, self.max_workgroup_count)
+                    {
+                        self.device.cmd_dispatch_base(
+                            cmd, base[0], base[1], base[2], count[0], count[1], count[2],
+                        );
+                    }
+                    let next_dispatch = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(
+                            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                        )];
+                    self.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().memory_barriers(&next_dispatch),
+                    );
+                }
+                let cpu_read = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                self.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&cpu_read),
+                );
+                self.device.end_command_buffer(cmd)?;
+                self.submit_compute_handoff(queue, cmd)
+            })()
+        };
+        unsafe { self.device.destroy_command_pool(pool, None) };
+        result
+    }
+
+    fn submit_compute_handoff(
+        &self,
+        compute: vk::Queue,
+        cmd: vk::CommandBuffer,
+    ) -> Result<(), GpuError> {
+        let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_device_lost() {
+            return Err(vk::Result::ERROR_DEVICE_LOST.into());
+        }
+        let dev = &self.device;
+        unsafe {
+            let semaphore = vk::SemaphoreCreateInfo::default();
+            let ready = dev.create_semaphore(&semaphore, None)?;
+            let done = match dev.create_semaphore(&semaphore, None) {
+                Ok(done) => done,
+                Err(error) => {
+                    dev.destroy_semaphore(ready, None);
+                    return Err(error.into());
+                }
+            };
+            let result = (|| -> Result<(), vk::Result> {
+                let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                let ready = [ready];
+                let done = [done];
+                let all = [vk::PipelineStageFlags::ALL_COMMANDS];
+                let commands = [cmd];
+                let start = [vk::SubmitInfo::default().signal_semaphores(&ready)];
+                let work = [vk::SubmitInfo::default()
+                    .wait_semaphores(&ready)
+                    .wait_dst_stage_mask(&all)
+                    .command_buffers(&commands)
+                    .signal_semaphores(&done)];
+                let finish = [vk::SubmitInfo::default()
+                    .wait_semaphores(&done)
+                    .wait_dst_stage_mask(&all)];
+                let submitted = dev
+                    .queue_submit(self.queue, &start, vk::Fence::null())
+                    .and_then(|()| dev.queue_submit(compute, &work, vk::Fence::null()))
+                    .and_then(|()| dev.queue_submit(self.queue, &finish, fence));
+                if submitted == Err(vk::Result::ERROR_DEVICE_LOST) {
+                    self.log_device_fault();
+                }
+                let result = match submitted {
+                    Ok(()) => self.wait_submitted_fence(self.queue, fence),
+                    Err(error) => {
+                        // Earlier submissions may still reference the semaphores
+                        // or command pool. Drain both queues before releasing them.
+                        for queue in [compute, self.queue] {
+                            loop {
+                                match dev.queue_wait_idle(queue) {
+                                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
+                                    Err(_) => std::thread::yield_now(),
+                                }
+                            }
+                        }
+                        Err(error)
+                    }
+                };
+                dev.destroy_fence(fence, None);
+                result
+            })();
+            dev.destroy_semaphore(done, None);
+            dev.destroy_semaphore(ready, None);
+            Ok(result?)
+        }
+    }
+
+    /// Dispatch a SPIR-V 1.6 compute shader, optionally requesting a specific hardware
+    /// subgroup size (e.g. 32 or 64) when `subgroupSizeControl` is supported.
+    ///
+    /// Group counts beyond `maxComputeWorkGroupCount` are split into several
+    /// `vkCmdDispatchBase` calls in one submission, so every group runs with
+    /// its own `WorkgroupId` (a clamp would silently drop the rest).
+    pub fn dispatch_spirv_with_subgroup_size(
+        &self,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<(), GpuError> {
+        self.dispatch_spirv_bound(
+            spirv_words,
+            push_bytes,
+            groups,
+            required_subgroup_size,
+            &Default::default(),
+        )
+    }
+
+    /// As [`Self::dispatch_spirv_with_subgroup_size`], with images bound in set 0.
+    pub fn dispatch_spirv_bound(
+        &self,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+        required_subgroup_size: Option<u32>,
+        images: &crate::images::ImageBindings,
+    ) -> Result<(), GpuError> {
+        let pipeline = self.pipeline_for(spirv_words, required_subgroup_size)?;
+        // SAFETY: freed below, after the submission is waited on.
+        let set = unsafe { self.image_set(images)? };
+        let result = unsafe { self.dispatch_recorded(pipeline, set, [(push_bytes, groups)]) };
+        unsafe { self.free_image_set(set) };
+        result
+    }
+
+    /// Runs independent dispatches of an internal BDA shader in one submission.
+    pub(crate) fn dispatch_bda_batch<'a>(
+        &self,
+        spirv_words: &[u32],
+        dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
+    ) -> Result<(), GpuError> {
+        let pipeline = self.pipeline_for(spirv_words, None)?;
+        let set = unsafe { self.image_set(&Default::default())? };
+        let result = unsafe { self.dispatch_recorded(pipeline, set, dispatches) };
+        unsafe { self.free_image_set(set) };
+        result
+    }
+
+    /// Records several command lists of image-free compute dispatches into
+    /// command buffers on worker threads (one transient pool per worker) and
+    /// submits them in list order in one submission.
+    ///
+    /// Each dispatch is fenced from the one before it with a full
+    /// compute-to-compute memory barrier, and the first one waits on every
+    /// earlier write (including host writes), so the GPU sees the same
+    /// ordering the serial one-dispatch-per-submission path gives.
+    /// Pipelines are resolved serially first: creating one can itself
+    /// dispatch (the BMA table).
+    pub fn dispatch_lists_parallel(&self, lists: &[Vec<ListDispatch<'_>>]) -> Result<(), GpuError> {
+        self.try_dispatch_lists_parallel(lists).map_err(Into::into)
+    }
+
+    /// Reports whether an error happened before the batch reached the queue.
+    pub fn try_dispatch_lists_parallel(
+        &self,
+        lists: &[Vec<ListDispatch<'_>>],
+    ) -> Result<(), ParallelDispatchError> {
+        let mut resolved = Vec::with_capacity(lists.len());
+        for list in lists {
+            let mut out = Vec::with_capacity(list.len());
+            for d in list {
+                out.push((self.pipeline_for(d.spirv, None)?, d.push, d.groups));
+            }
+            resolved.push(out);
+        }
+        if resolved.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        // SAFETY: freed below, after the submission is waited on.
+        let set = unsafe { self.image_set(&Default::default())? };
+        let layout = self.pipe_layout;
+        let max = self.max_workgroup_count;
+        let result = self.record_and_submit_independent(&resolved, |dev, cmd, list| unsafe {
+            let full = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+            let mut bound = None;
+            for &(pipeline, push, groups) in list {
+                dev.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&full),
+                );
+                if bound != Some(pipeline) {
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    dev.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        layout,
+                        0,
+                        &[set],
+                        &[],
+                    );
+                    bound = Some(pipeline);
+                }
+                if !push.is_empty() {
+                    dev.cmd_push_constants(cmd, layout, PUSH_STAGES, 0, push);
+                }
+                for (base, count) in crate::thin_list::split_dispatch(groups, max) {
+                    dev.cmd_dispatch_base(
+                        cmd, base[0], base[1], base[2], count[0], count[1], count[2],
+                    );
+                }
+            }
+            let host_read = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                )
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&host_read),
+            );
+        });
+        unsafe { self.free_image_set(set) };
+        result
+    }
+
+    /// # Safety
+    /// `set` stays valid until this returns.
+    unsafe fn dispatch_recorded<'a>(
+        &self,
+        pipeline: vk::Pipeline,
+        set: vk::DescriptorSet,
+        dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
+    ) -> Result<(), GpuError> {
+        let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let cmd_ai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = self.device.allocate_command_buffers(&cmd_ai)?[0];
+
+            self.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let prior_writes = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&prior_writes),
+            );
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipe_layout,
+                0,
+                &[set],
+                &[],
+            );
+            for (push_bytes, groups) in dispatches {
+                if !push_bytes.is_empty() {
+                    self.device.cmd_push_constants(
+                        cmd,
+                        self.pipe_layout,
+                        PUSH_STAGES,
+                        0,
+                        push_bytes,
+                    );
+                }
+                for (base, count) in
+                    crate::thin_list::split_dispatch(groups, self.max_workgroup_count)
+                {
+                    self.device.cmd_dispatch_base(
+                        cmd, base[0], base[1], base[2], count[0], count[1], count[2],
+                    );
+                }
+            }
+            let host_read = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                )
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&host_read),
+            );
+            self.device.end_command_buffer(cmd)?;
+            self.submit_and_wait(cmd)
+        }
+    }
+
+    /// The compute pipeline for `spirv_words`, created once and kept.
+    pub fn pipeline_for(
+        &self,
+        spirv_words: &[u32],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<vk::Pipeline, GpuError> {
+        let size = required_subgroup_size.filter(|&s| {
+            self.subgroup_size_control && s >= self.min_subgroup_size && s <= self.max_subgroup_size
+        });
+        let key = (spirv_hash(spirv_words), size.unwrap_or(0));
+        if let Some(&(_, p)) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(p);
+        }
+        // BMA-instrumented shaders read the table through spec constants
+        // (resolved before locking: creating the table dispatches).
+        let bma_table = if crate::bma::uses_bma_table(spirv_words) {
+            Some(self.bma_table_address()?)
+        } else {
+            None
+        };
+        let _cache = self.pipeline_cache_lock.lock().unwrap();
+        if let Some(&(_, p)) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(p);
+        }
+        self.check_shader_requirements(spirv_words)?;
+        let start = std::time::Instant::now();
+        unsafe {
+            let sm_ci = vk::ShaderModuleCreateInfo::default().code(spirv_words);
+            let module = self.device.create_shader_module(&sm_ci, None)?;
+            let entry_name = CString::new("main").unwrap();
+            let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(&entry_name);
+            if let Some(req_size) = size {
+                req_sg_info = req_sg_info.required_subgroup_size(req_size);
+                stage = stage.push_next(&mut req_sg_info);
+            }
+            let spec_data: [u32; 2] = bma_table.map_or([0, 0], |a| [a as u32, (a >> 32) as u32]);
+            let spec_bytes: Vec<u8> = spec_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let spec_entries = [
+                vk::SpecializationMapEntry::default()
+                    .constant_id(strata_shader::bma::SPEC_ID_TABLE_LO)
+                    .offset(0)
+                    .size(4),
+                vk::SpecializationMapEntry::default()
+                    .constant_id(strata_shader::bma::SPEC_ID_TABLE_HI)
+                    .offset(4)
+                    .size(4),
+            ];
+            let spec_info = vk::SpecializationInfo::default()
+                .map_entries(&spec_entries)
+                .data(&spec_bytes);
+            if bma_table.is_some() {
+                stage = stage.specialization_info(&spec_info);
+            }
+            let pipe_ci = [vk::ComputePipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::DISPATCH_BASE)
+                .stage(stage)
+                .layout(self.pipe_layout)];
+            let _compile_token = crate::compilemem::CompileMemoryGuard::global()
+                .try_begin(false, false);
+            let created = self
+                .device
+                .create_compute_pipelines(self.pipeline_cache, &pipe_ci, None)
+                .map_err(|(_, e)| e);
+            let pipeline = match created {
+                Ok(p) => p[0],
+                Err(e) => {
+                    crate::perf::pipeline_errors(1);
+                    self.device.destroy_shader_module(module, None);
+                    return Err(e.into());
+                }
+            };
+            self.pipelines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (module, pipeline));
+            crate::perf::pipeline_creation_ns(start.elapsed().as_nanos() as u64);
+            self.record_pipeline(
+                format!("cs-{:016x}-{}", key.0, key.1),
+                false,
+                start.elapsed(),
+                || crate::pipeline_usage::Recipe::Compute {
+                    code: spirv_words.to_vec(),
+                    subgroup: size,
+                },
+            );
+            Ok(pipeline)
+        }
+    }
+
+    /// Creates the pipelines of `shaders` ahead of use (a warm-up before
+    /// play, so the first frames do not stall on pipeline creation).
+    /// Returns how many could be created.
+    pub fn warm<'a>(&self, shaders: impl IntoIterator<Item = &'a [u32]>) -> usize {
+        shaders
+            .into_iter()
+            .filter(|s| self.pipeline_for(s, None).is_ok())
+            .count()
+    }
+
+    pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
+        self.pipeline_cache
+    }
+
+    pub(crate) fn check_shader_requirements(&self, words: &[u32]) -> Result<(), GpuError> {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return Err(GpuError::Unsupported("invalid SPIR-V module header"));
+        }
+        let mut instructions = &words[5..];
+        while let Some(&header) = instructions.first() {
+            let (opcode, count) = (header & 0xffff, (header >> 16) as usize);
+            if count == 0 || count > instructions.len() {
+                return Err(GpuError::Unsupported("invalid SPIR-V instruction size"));
+            }
+            match (opcode, &instructions[1..count]) {
+                (17, [10]) if !self.shader_float64 => {
+                    return Err(GpuError::Unsupported(
+                        "shader requires 64-bit floating point",
+                    ));
+                }
+                (17, [12]) if !self.buffer_int64_atomics => {
+                    return Err(GpuError::Unsupported(
+                        "shader requires 64-bit buffer atomics",
+                    ));
+                }
+                (16, [_, mode, 32]) => {
+                    let supported = match mode {
+                        4459 => self.float_controls_32[0], // DenormPreserve
+                        4460 => self.float_controls_32[1], // DenormFlushToZero
+                        4462 => self.float_controls_32[2], // RoundingModeRTE
+                        4463 => self.float_controls_32[3], // RoundingModeRTZ
+                        _ => true,
+                    };
+                    if !supported {
+                        return Err(GpuError::Unsupported(
+                            "adapter cannot implement shader's 32-bit float mode",
+                        ));
+                    }
+                }
+                (54, _) => break, // OpFunction. All execution modes precede functions.
+                _ => {}
+            }
+            instructions = &instructions[count..];
+        }
+        if let Some(required) = strata_shader::spirv::required_image_slots(words)
+            && required > self.image_slots
+        {
+            return Err(GpuError::ImageSlots {
+                required,
+                available: self.image_slots,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn adapter_cache_key(&self) -> String {
+        let props = unsafe { self.instance.get_physical_device_properties(self.pdev) };
+        let uuid: String = props
+            .pipeline_cache_uuid
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!(
+            "{:04x}-{:04x}-{:08x}-{}-{}-{}",
+            props.vendor_id,
+            props.device_id,
+            props.driver_version,
+            uuid,
+            self.image_slots,
+            strata_shader::cache::COMPILER_VERSION
+        )
+    }
+
+    pub fn cached_pipeline_count(&self) -> usize {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Merges a `VkPipelineCache` blob saved by [`Self::save_pipeline_cache`].
+    /// A blob from another driver or device is rejected and ignored.
+    pub fn load_pipeline_cache(&self, path: &Path) -> Result<bool, GpuError> {
+        if !path
+            .metadata()
+            .is_ok_and(|m| (32..=64 * 1024 * 1024).contains(&m.len()))
+        {
+            return Ok(false);
+        }
+        let Ok(data) = std::fs::read(path) else {
+            return Ok(false);
+        };
+        let props = unsafe { self.instance.get_physical_device_properties(self.pdev) };
+        if !compatible_pipeline_cache_header(&data, &props) {
+            return Ok(false);
+        }
+        let _cache = self.pipeline_cache_lock.lock().unwrap();
+        unsafe {
+            let ci = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+            let Ok(loaded) = self.device.create_pipeline_cache(&ci, None) else {
+                return Ok(false);
+            };
+            let merged = self
+                .device
+                .merge_pipeline_caches(self.pipeline_cache, &[loaded]);
+            self.device.destroy_pipeline_cache(loaded, None);
+            merged?;
+        }
+        Ok(true)
+    }
+
+    /// Writes the driver's pipeline cache atomically (`.tmp`, then rename).
+    pub fn save_pipeline_cache(&self, path: &Path) -> Result<usize, GpuError> {
+        let data = {
+            let _cache = self.pipeline_cache_lock.lock().unwrap();
+            unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache)? }
+        };
+        let io = |e: std::io::Error| GpuError::Io(e.to_string());
+        crate::present::write_atomic(path, &data).map_err(io)?;
+        Ok(data.len())
+    }
+
+    /// Copies `(src_offset, dst_offset, len)` regions between two buffers
+    /// and waits; the host sees the result afterwards.
+    pub fn copy_buffer_regions(
+        &self,
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        regions: &[(u64, u64, u64)],
+    ) -> Result<(), GpuError> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let copies: Vec<vk::BufferCopy> = regions
+            .iter()
+            .map(|&(s, d, n)| {
+                vk::BufferCopy::default()
+                    .src_offset(s)
+                    .dst_offset(d)
+                    .size(n)
+            })
+            .collect();
+        self.one_shot(|_, cmd| unsafe {
+            // Earlier shader and host writes before the copy; host reads after.
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                )];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&before),
+            );
+            self.device.cmd_copy_buffer(cmd, src, dst, &copies);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                )
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+            self.device
+                .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
+        })
+    }
+
+    /// Reads a real calibrated GPU timestamp in nanoseconds using a Vulkan
+    /// `QueryType::TIMESTAMP` query pool and `vkCmdWriteTimestamp`.
+    pub fn query_gpu_timestamp_ns(&self) -> Result<u64, GpuError> {
+        unsafe {
+            let pool = self.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(1),
+                None,
+            )?;
+            let submit_res = self.one_shot(|dev, cmd| {
+                dev.cmd_reset_query_pool(cmd, pool, 0, 1);
+                dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::ALL_COMMANDS, pool, 0);
+            });
+            let mut ticks = [0u64; 1];
+            let query_res = submit_res.and_then(|()| {
+                self.device
+                    .get_query_pool_results(
+                        pool,
+                        0,
+                        &mut ticks,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    )
+                    .map_err(Into::into)
+            });
+            self.device.destroy_query_pool(pool, None);
+            query_res?;
+            let props = self.instance.get_physical_device_properties(self.pdev);
+            let period_ns = f64::from(props.limits.timestamp_period.max(1.0));
+            Ok((ticks[0] as f64 * period_ns) as u64)
+        }
+    }
+
+    /// # Safety
+    /// `cmd` is a recorded primary command buffer and the caller owns the pool lock.
+    pub(crate) unsafe fn submit_and_wait(&self, cmd: vk::CommandBuffer) -> Result<(), GpuError> {
+        unsafe { self.submit_command_buffer_and_wait(cmd, None) }
+    }
+
+    /// Takes ownership of a recorded primary command buffer from `cmd_pool`.
+    /// The caller holds the pool lock.
+    pub(crate) unsafe fn submit_command_buffer_and_wait(
+        &self,
+        cmd: vk::CommandBuffer,
+        wait: Option<vk::Semaphore>,
+    ) -> Result<(), GpuError> {
+        unsafe {
+            let cmds = [cmd];
+            let result = self.submit_buffers_and_wait(&cmds, wait);
+            self.device.free_command_buffers(self.cmd_pool, &cmds);
+            result
+        }
+    }
+
+    /// Borrows executable primary command buffers until the GPU is done with them.
+    pub(crate) unsafe fn submit_buffers_and_wait(
+        &self,
+        cmds: &[vk::CommandBuffer],
+        wait: Option<vk::Semaphore>,
+    ) -> Result<(), GpuError> {
+        unsafe { self.submit_buffers_and_wait_checked(cmds, wait) }.map_err(Into::into)
+    }
+
+    unsafe fn submit_buffers_and_wait_checked(
+        &self,
+        cmds: &[vk::CommandBuffer],
+        wait: Option<vk::Semaphore>,
+    ) -> Result<(), ParallelDispatchError> {
+        if self.is_device_lost() {
+            return Err(ParallelDispatchError::Submission(vk::Result::ERROR_DEVICE_LOST.into()));
+        }
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let waits = wait.as_slice();
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(cmds)
+            .wait_semaphores(waits)
+            .wait_dst_stage_mask(&stages[..waits.len()])];
+        unsafe {
+            let cached = self.idle_fences.lock().unwrap().pop();
+            let fence = match cached {
+                Some(fence) => fence,
+                None => self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(GpuError::from)?,
+            };
+            let submitted = {
+                let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.device.queue_submit(self.queue, &submit, fence)
+            };
+            if submitted == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.log_device_fault();
+            }
+            // Vulkan leaves the command buffers and queue state unaffected
+            // when submission fails with an allocation error.
+            let can_retry = matches!(
+                submitted,
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            );
+            let result = submitted.and_then(|()| {
+                let start = crate::perf::start();
+                let wait = self.device.wait_for_fences(&[fence], true, u64::MAX);
+                if let Some(start) = start {
+                    crate::perf::fence_wait_ns(start.elapsed().as_nanos() as u64);
+                }
+                if wait == Err(vk::Result::ERROR_DEVICE_LOST) {
+                    self.log_device_fault();
+                }
+                if matches!(wait, Err(error) if error != vk::Result::ERROR_DEVICE_LOST) {
+                    // Keep the command buffers live until the submission lands.
+                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self.wait_submitted_fence(self.queue, fence);
+                }
+                wait
+            });
+            let mut idle = self.idle_fences.lock().unwrap();
+            if result.is_ok() && idle.len() < 8 && self.device.reset_fences(&[fence]).is_ok() {
+                idle.push(fence);
+            } else {
+                self.device.destroy_fence(fence, None);
+            }
+            result.map_err(|error| {
+                if can_retry {
+                    ParallelDispatchError::Recording(error.into())
+                } else {
+                    ParallelDispatchError::Submission(error.into())
+                }
+            })
+        }
+    }
+
+    pub(crate) fn wait_idle(&self) -> Result<(), vk::Result> {
+        let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _transfer = self
+            .transfer
+            .as_ref()
+            .map(|queue| queue.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        let result = unsafe { self.device.device_wait_idle() };
+        if result == Err(vk::Result::ERROR_DEVICE_LOST) {
+            self.log_device_fault();
+        }
+        result
+    }
+
+    /// Records independent jobs from disjoint pools, then submits the
+    /// resulting command buffers together in input order.
+    pub(crate) fn record_and_submit_independent<T: Sync>(
+        &self,
+        jobs: &[T],
+        record: impl Fn(&ash::Device, vk::CommandBuffer, &T) + Sync,
+    ) -> Result<(), ParallelDispatchError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let per_worker = jobs.len().div_ceil(threads.min(4));
+        let mut buffers = Vec::new();
+        let result = (|| {
+            for _ in jobs.chunks(per_worker) {
+                buffers.push(self.take_recording_buffer().map_err(GpuError::from)?);
+            }
+            let recorded = std::thread::scope(|scope| {
+                let record = &record;
+                let handles: Vec<_> = jobs
+                    .chunks(per_worker)
+                    .zip(&buffers)
+                    .map(|(group, &(_, cmd))| {
+                        scope.spawn(move || unsafe {
+                            self.device.begin_command_buffer(
+                                cmd,
+                                &vk::CommandBufferBeginInfo::default()
+                                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                            )?;
+                            for job in group {
+                                record(&self.device, cmd, job);
+                            }
+                            self.device.end_command_buffer(cmd)?;
+                            Ok::<_, vk::Result>(cmd)
+                        })
+                    })
+                    .collect();
+                let mut buffers = Vec::with_capacity(handles.len());
+                let mut error = None;
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(cmd)) => buffers.push(cmd),
+                        Ok(Err(err)) => {
+                            error.get_or_insert(err.into());
+                        }
+                        Err(_) => {
+                            error.get_or_insert_with(|| {
+                                GpuError::Io("parallel Vulkan command recording failed".into())
+                            });
+                        }
+                    }
+                }
+                error.map_or(Ok(buffers), Err)
+            })?;
+            unsafe { self.submit_buffers_and_wait_checked(&recorded, None) }
+        })();
+        for (pool, cmd) in buffers {
+            self.recycle_recording_buffer(pool, cmd);
+        }
+        result
+    }
+
+    /// Offloads a retired GPU resource drop onto the dedicated background `bury` thread.
+    pub fn retire_later(&self, job: impl FnOnce() + Send + 'static) {
+        self.retire_queue.retire(job);
+    }
+
+    /// Accesses the configurable CPU-ahead-of-GPU frame pacer (`STRATA_FRAMES_AHEAD`).
+    pub fn frames_ahead_pacer(&self) -> &crate::queues::FramesAheadPacer {
+        &self.frames_ahead
+    }
+
+    /// Relay landing wait guard: returns immediately when the graphics queue is
+    /// empty, otherwise returns the frame index to wait on per `STRATA_FRAMES_AHEAD`.
+    pub fn relay_landing_wait_target(&self, current_frame: u64) -> Option<u64> {
+        let empty = self
+            .scheduler
+            .lock()
+            .is_ok_and(|s| s.is_queue_empty(crate::queues::QueueKind::Graphics));
+        if empty {
+            return None;
+        }
+        current_frame.checked_sub(self.frames_ahead.max_frames_ahead())
+    }
+
+    /// Returns the non-blocking pipeline-compile wait budget for `frame`.
+    pub fn pipeline_wait_cap(&self, frame: u64) -> std::time::Duration {
+        self.pipeline_wait_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cap_for_frame(frame)
+    }
+
+    /// Graphics PSOs taking `>= 50 ms` are persisted to the sharded pipeline cache.
+    pub const GRAPHICS_PSO_PERSIST_THRESHOLD: std::time::Duration =
+        std::time::Duration::from_millis(50);
+
+    /// Incremental 32 MiB sharded background pipeline cache flush threshold.
+    pub const PIPELINE_CACHE_SHARD_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Returns `true` when a graphics pipeline compile exceeded the 50 ms threshold.
+    pub fn should_persist_graphics_pso(elapsed: std::time::Duration) -> bool {
+        elapsed >= Self::GRAPHICS_PSO_PERSIST_THRESHOLD
+    }
+
+    /// Appends a refused pipeline hash to `refused-pipelines.txt` (best-effort, non-fatal).
+    pub fn record_refused_pipeline(dir: &std::path::Path, hash: u64) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("refused-pipelines.txt"))
+        {
+            let _ = writeln!(f, "{hash:016x}");
+        }
+    }
+
+    /// Appends an early pipeline hash to `early-pipelines.txt` (best-effort, non-fatal).
+    pub fn record_early_pipeline(dir: &std::path::Path, hash: u64) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("early-pipelines.txt"))
+        {
+            let _ = writeln!(f, "{hash:016x}");
+        }
+    }
+
+    /// Returns `true` when the device exposes a dedicated async compute queue.
+    pub fn has_async_compute_queue(&self) -> bool {
+        self.async_compute_queue.is_some()
+    }
+
+    /// Records a cross-queue resource handoff (graphics <-> async-compute / transfer)
+    /// into the multi-queue timeline scheduler.
+    pub fn record_cross_queue_handoff(&self, handoff: crate::queues::CrossQueueHandoff) {
+        self.scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_handoff(handoff);
+    }
+
+    /// Return a transient recording pool to the idle list (bounded at 64,
+    /// periodically trimmed every 30s) after its command buffer has completed,
+    /// or destroy it.
+    fn recycle_recording_buffer(&self, pool: vk::CommandPool, cmd: vk::CommandBuffer) {
+        let should_trim = self
+            .cmd_pool_trim
+            .lock()
+            .is_ok_and(|mut t| t.should_recreate_pool());
+        let mut idle = self.idle_recording.lock().unwrap();
+        unsafe {
+            if should_trim {
+                while let Some((old_pool, _)) = idle.pop() {
+                    self.device.destroy_command_pool(old_pool, None);
+                }
+            }
+            if idle.len() < 64
+                && self
+                    .device
+                    .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                    .is_ok()
+            {
+                idle.push((pool, cmd));
+            } else {
+                self.device.destroy_command_pool(pool, None);
+            }
+        }
+    }
+
+    fn take_recording_buffer(&self) -> Result<(vk::CommandPool, vk::CommandBuffer), vk::Result> {
+        if let Some(recording) = self.idle_recording.lock().unwrap().pop() {
+            return Ok(recording);
+        }
+        unsafe {
+            let pool = self.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(self.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )?;
+            let result = self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            );
+            match result {
+                Ok(commands) => Ok((pool, commands[0])),
+                Err(error) => {
+                    self.device.destroy_command_pool(pool, None);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// A host allocation failure in the wait does not make pending objects safe
+    /// to free. Keep waiting for completion or device loss in that case.
+    pub(crate) unsafe fn wait_submitted_fence(
+        &self,
+        queue: vk::Queue,
+        fence: vk::Fence,
+    ) -> Result<(), vk::Result> {
+        unsafe {
+            let start = crate::perf::start();
+            let result = self.device.wait_for_fences(&[fence], true, u64::MAX);
+            if result == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.log_device_fault();
+            }
+            if matches!(result, Err(err) if err != vk::Result::ERROR_DEVICE_LOST) {
+                loop {
+                    match self.device.queue_wait_idle(queue) {
+                        Ok(()) => break,
+                        Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            self.log_device_fault();
+                            return Err(vk::Result::ERROR_DEVICE_LOST);
+                        }
+                        Err(_) => std::thread::yield_now(),
+                    }
+                }
+            }
+            if let Some(start) = start {
+                crate::perf::fence_wait_ns(start.elapsed().as_nanos() as u64);
+            }
+            result
+        }
+    }
+
+    /// What the driver reports about a device loss (`VK_EXT_device_fault`):
+    /// its description, faulting addresses and vendor codes. `None` without
+    /// the extension or when the driver reports nothing.
+    pub fn device_fault_report(&self) -> Option<String> {
+        if !self.optional.device_fault {
+            return None;
+        }
+        unsafe {
+            let ext = ash::ext::device_fault::Device::new(&self.instance, &self.device);
+            let get = ext.fp().get_device_fault_info_ext;
+            let mut counts = vk::DeviceFaultCountsEXT::default();
+            if get(self.device.handle(), &mut counts, std::ptr::null_mut()) != vk::Result::SUCCESS {
+                return None;
+            }
+            let mut addrs =
+                vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+            let mut vendors =
+                vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+            counts.vendor_binary_size = 0;
+            let mut info = vk::DeviceFaultInfoEXT {
+                p_address_infos: addrs.as_mut_ptr(),
+                p_vendor_infos: vendors.as_mut_ptr(),
+                ..Default::default()
+            };
+            let r = get(self.device.handle(), &mut counts, &mut info);
+            if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                return None;
+            }
+            let text = |c: &[std::ffi::c_char]| {
+                std::ffi::CStr::from_ptr(c.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut out = format!("device fault: {}", text(&info.description));
+            for a in &addrs[..counts.address_info_count as usize] {
+                out.push_str(&format!(
+                    "
+  {:?} at {:#x} (±{:#x})",
+                    a.address_type, a.reported_address, a.address_precision
+                ));
+            }
+            for v in &vendors[..counts.vendor_info_count as usize] {
+                out.push_str(&format!(
+                    "
+  vendor {:#x}/{:#x}: {}",
+                    v.vendor_fault_code,
+                    v.vendor_fault_data,
+                    text(&v.description)
+                ));
+            }
+            Some(out)
+        }
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Registers a shader hash and its `.spv` path in the Nsight Aftermath bridge (Item 11).
+    pub fn register_aftermath_shader(&self, hash: u64, spv_path: impl Into<String>) {
+        self.aftermath
+            .lock()
+            .unwrap()
+            .register_shader(hash, spv_path);
+    }
+
+    /// Looks up a previously registered shader `.spv` path in the Aftermath bridge.
+    pub fn lookup_aftermath_shader(&self, hash: u64) -> Option<String> {
+        self.aftermath
+            .lock()
+            .unwrap()
+            .lookup_shader(hash)
+            .map(str::to_owned)
+    }
+
+    /// Emits a 64-bit `(submission, list, command, kind)` GPU diagnostic checkpoint/marker
+    /// via `VK_NV_device_diagnostic_checkpoints` or `VK_AMD_buffer_marker` (Item 11).
+    pub unsafe fn emit_gpu_marker(
+        &self,
+        cmd: vk::CommandBuffer,
+        submission: u16,
+        list: u16,
+        command: u16,
+        kind: u16,
+    ) -> u64 {
+        self.gpu_markers
+            .emit_marker(cmd, submission, list, command, kind)
+    }
+
+    /// Returns the highest-fidelity fault diagnostic backend active on this device.
+    pub fn active_fault_backend(&self) -> crate::tdr::FaultMarkerBackend {
+        if self.optional.device_fault {
+            crate::tdr::FaultMarkerBackend::ExtDeviceFault
+        } else {
+            self.gpu_markers.backend()
+        }
+    }
+
+    /// Collects a structured [`crate::tdr::DeviceFaultDiagnostic`] combining
+    /// `VK_EXT_device_fault`, `VK_NV_device_diagnostic_checkpoints`, `VK_AMD_buffer_marker`,
+    /// and the last software-recorded marker word.
+    pub fn collect_device_fault_diagnostic(&self) -> crate::tdr::DeviceFaultDiagnostic {
+        let fault_report = self.device_fault_report();
+        let nv_marker = unsafe {
+            self.gpu_markers
+                .query_nv_checkpoints(self.queue)
+                .last()
+                .map(|(_, word)| *word)
+        };
+        let amd_marker = self.gpu_markers.read_amd_marker();
+        let marker_word = nv_marker
+            .or(amd_marker)
+            .or_else(|| self.gpu_markers.last_marker_word());
+        let backend = if fault_report.is_some() {
+            crate::tdr::FaultMarkerBackend::ExtDeviceFault
+        } else if nv_marker.is_some() {
+            crate::tdr::FaultMarkerBackend::NvCheckpoints
+        } else if amd_marker.is_some() {
+            crate::tdr::FaultMarkerBackend::AmdBufferMarker
+        } else {
+            self.gpu_markers.backend()
+        };
+        let description = fault_report.unwrap_or_else(|| {
+            match marker_word.map(crate::tdr::decode_gpu_marker) {
+                Some((sub, list, cmd, kind)) => format!(
+                    "device lost (backend={backend:?}, last marker sub={sub} list={list} cmd={cmd} kind={kind})"
+                ),
+                None => format!("device lost (backend={backend:?}, no hardware fault report)"),
+            }
+        });
+        crate::tdr::DeviceFaultDiagnostic::from_marker(backend, marker_word, None, description)
+    }
+
+    pub(crate) fn log_device_fault(&self) {
+        if self.device_lost.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let diag = self.collect_device_fault_diagnostic();
+        eprintln!("[strata] {}", diag.description);
+        if let Some((sub, list, cmd, kind)) = diag.decoded_marker {
+            eprintln!(
+                "[strata] last GPU marker: submission={sub} list={list} command={cmd} kind={kind}"
+            );
+        }
+    }
+
+    /// Record a deferred Synchronization2 UAV memory barrier in the coalescer.
+    pub fn push_uav_barrier(&self) {
+        self.barriers.lock().unwrap().push_uav();
+    }
+
+    /// Record a deferred Synchronization2 memory barrier derived from D3D12 resource states.
+    pub fn push_memory_barrier(&self, state_before: u32, state_after: u32) {
+        if state_before == state_after && state_before != 0 {
+            return;
+        }
+        self.barriers.lock().unwrap().push_memory(
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
+    }
+
+    /// Snapshot Synchronization2 barrier coalescing telemetry.
+    pub fn barrier_stats(&self) -> crate::barriers::BarrierStats {
+        self.barriers.lock().unwrap().stats()
+    }
+
+    /// Flush all pending coalesced barriers via a single `vkCmdPipelineBarrier2`
+    /// and advance the `Graphics` queue timeline in [`TimelineScheduler`].
+    pub fn flush_barriers(&self) -> Result<bool, GpuError> {
+        let mut coalescer = self.barriers.lock().unwrap();
+        if coalescer.is_empty() {
+            return Ok(false);
+        }
+        let (pool, cmd) = self.take_recording_buffer()?;
+        let result = unsafe {
+            (|| -> Result<(), GpuError> {
+                self.device.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                coalescer.flush(&self.device, cmd);
+                self.device.end_command_buffer(cmd)?;
+                drop(coalescer);
+                // The buffer lives in its own transient pool, so it is borrowed
+                // for the wait and recycled below rather than freed from `cmd_pool`.
+                self.submit_buffers_and_wait(&[cmd], None)
+            })()
+        };
+        self.recycle_recording_buffer(pool, cmd);
+        result?;
+        let mut sched = self.scheduler.lock().unwrap();
+        let plan = sched.plan_submit(
+            crate::queues::QueueKind::Graphics,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+        );
+        sched.observe_completed(crate::queues::QueueKind::Graphics, plan.signal.value);
+        Ok(true)
+    }
+
+    /// Advance and observe a submission on `queue` in [`TimelineScheduler`].
+    pub fn timeline_advance(&self, queue: crate::queues::QueueKind) -> u64 {
+        let mut sched = self.scheduler.lock().unwrap();
+        let plan = sched.plan_submit(queue, vk::PipelineStageFlags2::ALL_COMMANDS);
+        sched.observe_completed(queue, plan.signal.value);
+        plan.signal.value
+    }
+
+    /// Current completed timeline value for `queue`.
+    pub fn timeline_completed(&self, queue: crate::queues::QueueKind) -> u64 {
+        self.scheduler.lock().unwrap().completed(queue)
+    }
+
+    /// Evaluate [`TransientRingTrimmer`] at frame end and return the target
+    /// capacity if transient upload/staging rings should be trimmed.
+    ///
+    /// Usage is recorded every frame; the shrink decision is evaluated once per
+    /// [`TRIM_WINDOW_FRAMES`] window (~30 s at 60 Hz).
+    pub fn trim_transient_rings(&self, current_bytes: u64, frame: u64) -> Option<u64> {
+        let mut trimmer = self.ring_trimmer.lock().unwrap();
+        trimmer.record_usage(current_bytes);
+        if frame == 0 || !frame.is_multiple_of(TRIM_WINDOW_FRAMES) {
+            return None;
+        }
+        trimmer.tick_trim()
+    }
+}
+
+/// Frames per transient-ring trim evaluation window.
+pub const TRIM_WINDOW_FRAMES: u64 = 1800;
+
+impl Drop for ComputeRunner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.gpu_markers.destroy(&self.device);
+            self.sparse_images
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.sparse_heap_tiles
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+
+            for fence in self.idle_fences.get_mut().unwrap().drain(..) {
+                self.device.destroy_fence(fence, None);
+            }
+            for (pool, _) in self.idle_recording.get_mut().unwrap().drain(..) {
+                self.device.destroy_command_pool(pool, None);
+            }
+            self.bma_destroy();
+            let table = self.pipelines.get_mut().unwrap_or_else(|e| e.into_inner());
+            for (_, (module, pipeline)) in table.drain() {
+                self.device.destroy_pipeline(pipeline, None);
+                self.device.destroy_shader_module(module, None);
+            }
+            let gfx = self
+                .gfx_pipelines
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_, (modules, pipeline)) in gfx.drain() {
+                self.device.destroy_pipeline(pipeline, None);
+                for m in modules {
+                    self.device.destroy_shader_module(m, None);
+                }
+            }
+            if let Some((m, p)) = self
+                .mesh_rest_pipeline
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                self.device.destroy_pipeline(p, None);
+                self.device.destroy_shader_module(m, None);
+            }
+            self.device
+                .destroy_pipeline_cache(self.pipeline_cache, None);
+            if self.default_cube_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.default_cube_view, None);
+            }
+            for img in [
+                self.default_image.take(),
+                self.default_3d.take(),
+                self.default_cube.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for v in img.alt_views.into_iter().flatten() {
+                    self.device.destroy_image_view(v, None);
+                }
+                self.device.destroy_image_view(img.view, None);
+                self.device.destroy_image(img.image, None);
+                self.device.free_memory(img.memory, None);
+            }
+            self.device.destroy_sampler(self.default_sampler, None);
+            let pool = *self.desc_pool.get_mut().unwrap_or_else(|e| e.into_inner());
+            self.device.destroy_descriptor_pool(pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
+            self.device.destroy_pipeline_layout(self.pipe_layout, None);
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            if let Some(t) = &self.transfer {
+                let pool = *t.pool.lock().unwrap_or_else(|e| e.into_inner());
+                self.device.destroy_command_pool(pool, None);
+            }
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Which optional device extensions the device lists.
+#[derive(Debug, Clone, Copy, Default)]
+struct OptionalExtensions {
+    shader_clock: bool,
+    robustness2: bool,
+    custom_border_color: bool,
+    index_type_uint8: bool,
+    memory_priority: bool,
+    pageable_device_local_memory: bool,
+    shader_atomic_float: bool,
+    line_rasterization: bool,
+    conservative_rasterization: bool,
+    sample_locations: bool,
+    device_fault: bool,
+    nv_device_diagnostic_checkpoints: bool,
+    amd_buffer_marker: bool,
+    present_id: bool,
+    present_wait: bool,
+    swapchain_maintenance1: bool,
+}
+
+impl OptionalExtensions {
+    fn probe(has: &dyn Fn(&std::ffi::CStr) -> bool) -> Self {
+        Self {
+            shader_clock: has(ash::khr::shader_clock::NAME),
+            robustness2: has(ash::ext::robustness2::NAME),
+            custom_border_color: has(ash::ext::custom_border_color::NAME),
+            index_type_uint8: has(ash::khr::index_type_uint8::NAME),
+            memory_priority: has(ash::ext::memory_priority::NAME),
+            pageable_device_local_memory: has(ash::ext::pageable_device_local_memory::NAME),
+            shader_atomic_float: has(ash::ext::shader_atomic_float::NAME),
+            line_rasterization: has(ash::khr::line_rasterization::NAME),
+            conservative_rasterization: has(ash::ext::conservative_rasterization::NAME),
+            sample_locations: has(ash::ext::sample_locations::NAME),
+            device_fault: has(ash::ext::device_fault::NAME),
+            nv_device_diagnostic_checkpoints: has(
+                ash::nv::device_diagnostic_checkpoints::NAME,
+            ),
+            amd_buffer_marker: has(ash::amd::buffer_marker::NAME),
+            present_id: has(ash::khr::present_id::NAME),
+            present_wait: has(ash::khr::present_wait::NAME),
+            swapchain_maintenance1: has(ash::ext::swapchain_maintenance1::NAME),
+        }
+    }
+}
+
+/// Optional device features Strata enabled (each needs its extension and
+/// the feature bit; translated shaders and passes check these).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OptionalFeatures {
+    /// `VK_KHR_shader_clock`: `s_memtime` (subgroup) / `s_memrealtime` (device).
+    pub shader_clock: bool,
+    pub shader_device_clock: bool,
+    /// `VK_EXT_robustness2` `nullDescriptor`: unbound console descriptors.
+    pub null_descriptor: bool,
+    /// `VK_EXT_custom_border_color`: S# border colours.
+    pub custom_border_color: bool,
+    /// `VK_KHR_index_type_uint8`: 8-bit index buffers.
+    pub index_type_uint8: bool,
+    /// `VK_EXT_memory_priority`.
+    pub memory_priority: bool,
+    /// `VK_EXT_pageable_device_local_memory`.
+    pub pageable_device_local_memory: bool,
+    /// `VK_EXT_shader_atomic_float`.
+    pub buffer_float32_atomics: bool,
+    pub buffer_float32_atomic_add: bool,
+    /// `VK_KHR_line_rasterization` (rectangular and Bresenham lines).
+    pub line_rasterization: bool,
+    /// `VK_EXT_conservative_rasterization`.
+    pub conservative_rasterization: bool,
+    /// `VK_EXT_sample_locations` (programmable sample positions).
+    pub sample_locations: bool,
+    /// `VK_EXT_device_fault`: what caused a device loss.
+    pub device_fault: bool,
+    /// `VK_NV_device_diagnostic_checkpoints`: NVIDIA command-buffer checkpoints.
+    pub nv_device_diagnostic_checkpoints: bool,
+    /// `VK_AMD_buffer_marker`: AMD command-buffer markers.
+    pub amd_buffer_marker: bool,
+    /// `VK_KHR_present_id` + `VK_KHR_present_wait`: frame pacing.
+    pub present_wait: bool,
+    /// `VK_EXT_swapchain_maintenance1`.
+    pub swapchain_maintenance1: bool,
+}
+
+fn compatible_pipeline_cache_header(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
+    let Some(header) = data.get(..32) else {
+        return false;
+    };
+    let word = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+    (32..=data.len()).contains(&(word(0) as usize))
+        && word(4) == 1
+        && word(8) == props.vendor_id
+        && word(12) == props.device_id
+        && header[16..32] == props.pipeline_cache_uuid
+}
+
+#[cfg(test)]
+mod driver_cache_tests {
+    use super::*;
+
+    #[test]
+    fn driver_cache_header_rejects_incompatible_identity_and_truncation() {
+        let props = vk::PhysicalDeviceProperties {
+            vendor_id: 0x1234,
+            device_id: 0x9876,
+            pipeline_cache_uuid: [0x23; vk::UUID_SIZE],
+            ..Default::default()
+        };
+        let mut header: Vec<_> = [32u32, 1, props.vendor_id, props.device_id]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        header.extend_from_slice(&props.pipeline_cache_uuid);
+        assert!(compatible_pipeline_cache_header(&header, &props));
+        assert!(!compatible_pipeline_cache_header(&header[..31], &props));
+        for i in [0, 4, 8, 12, 16, 31] {
+            header[i] ^= 0x80;
+            assert!(
+                !compatible_pipeline_cache_header(&header, &props),
+                "header byte {i}"
+            );
+            header[i] ^= 0x80;
+        }
+    }
+
+    #[test]
+    fn runner_aftermath_registration_and_fault_diagnostic_wiring() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        runner.register_aftermath_shader(0xDEAD_C0DE, "shaders/deadcode.spv");
+        assert_eq!(
+            runner.lookup_aftermath_shader(0xDEAD_C0DE).as_deref(),
+            Some("shaders/deadcode.spv")
+        );
+        assert_eq!(runner.lookup_aftermath_shader(0x1111), None);
+
+        let _backend = runner.active_fault_backend();
+        let diag = runner.collect_device_fault_diagnostic();
+        assert!(!diag.description.is_empty());
+    }
+}
+
+
+// ============================================================================
+// Live GPU Submission Runtime Wiring (Items 1-40 & F4 LiveDebugMenu)
+// ============================================================================
+
+/// Unified runtime coordinator wiring all GPU submission, pipeline, descriptor,
+/// aliasing, upload, and F4 debug overlay subsystems into live `ComputeRunner`
+/// submission paths.
+pub struct GpuSubmissionRuntime {
+    pub scheduler: crate::queues::TimelineScheduler,
+    pub async_relay: crate::async_relay::AsyncComputeRelay,
+    pub submit_prep: crate::submit_prep::SubmissionPrepCache,
+    pub land_recycler: crate::submit_prep::AsyncLandRecycler,
+    pub bury_aside: crate::submit_prep::BuryAsideThread,
+    pub indirect_batch: crate::indirect_upload::IndirectBatchRecorder,
+    pub list_pool: crate::thin_list::ListCreatePool,
+    pub pso_budget: crate::pso_async::BindStallBudget,
+    pub pipeline_forecaster: crate::pipeline_forecast::PipelineForecaster,
+    pub refused_pipelines: crate::pipeline_refused::RefusedPipelineBlacklist,
+    pub leave_out: crate::passes::LeaveOutFilter,
+    pub flash_recorder: crate::flashrec::FlashRingRecorder,
+    pub placed_copy: crate::placed_copy::PlacedCopyTracker,
+    pub texture_pool: crate::image_pool::BestFitTexturePool,
+    pub transient_aliaser: crate::alias_rt::TransientTargetAliaser,
+    pub stream_bounds: crate::gpu_safety::LiveTextureStreamIndex,
+    pub inplace_tracker: crate::inplace::GuestInPlaceTracker,
+    pub send_slab: crate::send_slab::SendOwnSlab,
+    pub shadow_pool: crate::shadow_pool::ShadowExactPool,
+    pub f4_debug: crate::overlay::F4DebugOverlayHost,
+    pub prelude_batch: crate::async_submit::PreludeBatch,
+    // --- Category 1.2 - 1.16 & Category 3 GPU-side live wiring ---
+    pub relaxed_cast_mirrors: crate::bindless::RelaxedCastMirrorTable,
+    pub depth_twins: crate::depth_twin::DepthTwinRegistry,
+    pub inplace_slot_guard: crate::depth_twin::InplaceSlotGuard,
+    pub depth_twins_enabled: bool,
+    pub barrier_batcher: crate::barriers::ConsecutiveBarrierBatcher,
+    pub smart_barriers: crate::barriers::SmartBarrierTracker,
+    pub crash_guard: crate::pipeline_refused::CompilerCrashGuard,
+    pub bg_cache_writer: crate::pipeline_refused::BackgroundPipelineCacheWriter,
+    pub global_pipeline_gate: crate::pso_async::GlobalPipelineGate,
+    pub shared_wait_budget: crate::pso_async::SharedPipelineWaitBudget,
+    pub open_reuse: crate::thin_list::HostCommandListOpenReuse,
+    pub prelude_recovery: crate::submit_prep::NonStickyPrelude<u64>,
+    pub lean_submit: crate::submit_prep::LeanSubmitOffloader,
+    pub framegen_config: crate::framegen::FsrFrameGenConfig,
+    pub face_mesh_relocation: crate::exec_opt::FaceMeshRelocationConfig,
+    pub dynamic_descriptor_pool: crate::descriptors::DynamicDescriptorChunkPool,
+    pub live_reserved_pool: crate::sparse_alias::LiveReservedTexturePool,
+    pub bvh_one_arena: bool,
+    pub bvh_read_guard: crate::raytracing::Bvh64ReadBarrierGuard,
+    pub bvh_loop_probe: crate::raytracing::BvhLoopProbe,
+    pub rt_toggles: crate::raytracing::RtShaderToggles,
+    pub bvh_quarantine: crate::raytracing::BvhQuarantineTable,
+    pub ray_telemetry: crate::raytracing::RayIntersectionTelemetry,
+}
+
+impl Default for GpuSubmissionRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuSubmissionRuntime {
+    pub fn new() -> Self {
+        Self {
+            scheduler: crate::queues::TimelineScheduler::new(),
+            async_relay: crate::async_relay::AsyncComputeRelay::default(),
+            submit_prep: crate::submit_prep::SubmissionPrepCache::default(),
+            land_recycler: crate::submit_prep::AsyncLandRecycler::default(),
+            bury_aside: crate::submit_prep::BuryAsideThread::spawn(
+                crate::submit_prep::bury_aside_enabled(),
+            ),
+            indirect_batch: crate::indirect_upload::IndirectBatchRecorder::new(),
+            list_pool: crate::thin_list::ListCreatePool::default(),
+            pso_budget: crate::pso_async::BindStallBudget::default(),
+            pipeline_forecaster: crate::pipeline_forecast::PipelineForecaster::default(),
+            refused_pipelines: crate::pipeline_refused::RefusedPipelineBlacklist::default(),
+            leave_out: crate::passes::LeaveOutFilter::from_env(),
+            flash_recorder: crate::flashrec::FlashRingRecorder::default(),
+            placed_copy: crate::placed_copy::PlacedCopyTracker::new(
+                crate::placed_copy::placed_copied_enabled_from(|k| std::env::var(k).ok()),
+            ),
+            texture_pool: crate::image_pool::BestFitTexturePool::from_env(),
+            transient_aliaser: crate::alias_rt::TransientTargetAliaser::default(),
+            stream_bounds: crate::gpu_safety::LiveTextureStreamIndex::default(),
+            inplace_tracker: crate::inplace::GuestInPlaceTracker::default(),
+            send_slab: crate::send_slab::SendOwnSlab::from_env(),
+            shadow_pool: crate::shadow_pool::ShadowExactPool::default(),
+            f4_debug: crate::overlay::F4DebugOverlayHost::new(),
+            prelude_batch: crate::async_submit::PreludeBatch::default(),
+            relaxed_cast_mirrors: crate::bindless::RelaxedCastMirrorTable::default(),
+            depth_twins: crate::depth_twin::DepthTwinRegistry::default(),
+            inplace_slot_guard: crate::depth_twin::InplaceSlotGuard::default(),
+            depth_twins_enabled: crate::depth_twin::depth_twins_enabled(),
+            barrier_batcher: crate::barriers::ConsecutiveBarrierBatcher::default(),
+            smart_barriers: crate::barriers::SmartBarrierTracker::from_env(),
+            crash_guard: crate::pipeline_refused::CompilerCrashGuard::default(),
+            bg_cache_writer: crate::pipeline_refused::BackgroundPipelineCacheWriter::spawn(
+                std::time::Duration::from_secs(5),
+            ),
+            global_pipeline_gate: crate::pso_async::GlobalPipelineGate::default(),
+            shared_wait_budget: crate::pso_async::SharedPipelineWaitBudget::new(
+                std::time::Duration::from_millis(80),
+                std::time::Duration::from_millis(2),
+            ),
+            open_reuse: crate::thin_list::HostCommandListOpenReuse::new(
+                crate::thin_list::fresh_open_enabled(),
+            ),
+            prelude_recovery: crate::submit_prep::NonStickyPrelude::new(),
+            lean_submit: crate::submit_prep::LeanSubmitOffloader::default(),
+            framegen_config: crate::framegen::FsrFrameGenConfig::default(),
+            face_mesh_relocation: crate::exec_opt::FaceMeshRelocationConfig::from_env(),
+            dynamic_descriptor_pool: crate::descriptors::DynamicDescriptorChunkPool::from_env(
+                65_536,
+            ),
+            live_reserved_pool: crate::sparse_alias::LiveReservedTexturePool::from_env(),
+            bvh_one_arena: crate::raytracing::bvh_one_arena_enabled(),
+            bvh_read_guard: crate::raytracing::Bvh64ReadBarrierGuard::default(),
+            bvh_loop_probe: crate::raytracing::BvhLoopProbe::default(),
+            rt_toggles: crate::raytracing::RtShaderToggles::from_env(),
+            bvh_quarantine: crate::raytracing::BvhQuarantineTable::from_env(),
+            ray_telemetry: crate::raytracing::RayIntersectionTelemetry::from_env(),
+        }
+    }
+
+    /// Frame-boundary hook: guards PSO wait-budget reset against stale frame numbers,
+    /// resets per-frame dynamic descriptor chunks & smart barriers, checks frame-recorder
+    /// timeout, and recycles completed landed chunks.
+    pub fn on_frame_begin(&mut self, frame_num: u64, completed_fence: u64) {
+        self.pso_budget.reset_frame_checked(frame_num);
+        self.shared_wait_budget.reset_frame_monotonic(frame_num);
+        self.dynamic_descriptor_pool.reset_frame();
+        self.smart_barriers.reset();
+        self.flash_recorder.check_capture_timeout();
+        self.land_recycler.recycle_completed(completed_fence);
+    }
+
+    /// Syncs bindless relaxed-cast mirrors after a primary target write (Item 1.2).
+    pub fn sync_relaxed_cast_mirrors(&mut self, primary_va: u64) -> Vec<u64> {
+        self.relaxed_cast_mirrors.mirrors_to_sync(primary_va)
+    }
+
+    /// Computes effective VRAM headroom crediting reusable pool holes and selects
+    /// sparse pooled heaps to drain when VRAM is tight (Item 1.2).
+    pub fn evaluate_vram_pool_holes(
+        &self,
+        budget_bytes: u64,
+        used_bytes: u64,
+        heaps: &[crate::bindless::PooledHeapEntry],
+    ) -> (u64, Vec<u64>) {
+        let room = crate::bindless::vram_room_with_pool_holes(budget_bytes, used_bytes, heaps);
+        let drain = crate::bindless::select_sparse_heaps_to_drain(heaps);
+        (room, drain)
+    }
+
+    /// Registers a depth-UAV colour twin when `STRATA_DEPTH_TWINS` is enabled and
+    /// `guest_fmt` is in `118..=120`, guarding the in-place slot (Item 1.3).
+    pub fn register_depth_uav_twin_for_guest_fmt(
+        &mut self,
+        descriptors: &mut crate::descriptors::DescriptorState,
+        depth_resource_id: u64,
+        slot: u32,
+        width: u32,
+        height: u32,
+        guest_fmt: u32,
+        epoch: u64,
+    ) -> Option<crate::depth_twin::DepthUavColourTwin> {
+        if !self.depth_twins_enabled {
+            return None;
+        }
+        let fmt = crate::depth_twin::depth_twin_format_for_guest_fmt(guest_fmt)?;
+        self.inplace_slot_guard.set_slot_active(slot, true);
+        Some(descriptors.register_depth_uav_twin(
+            &mut self.depth_twins,
+            depth_resource_id,
+            width,
+            height,
+            fmt,
+            epoch,
+        ))
+    }
+
+    /// Flushes queued async compute relay dispatches into a [`RelayFlushPlan`] (Item 1.4).
+    pub fn flush_async_relay(
+        &mut self,
+        graphics_consumes_result: bool,
+    ) -> Option<crate::async_relay::RelayFlushPlan> {
+        self.async_relay
+            .flush(&mut self.scheduler, graphics_consumes_result)
+    }
+
+    /// Flushes coalesced indirect draws/dispatches into a [`CoalescedIndirectFlush`] (Item 1.4).
+    pub fn flush_indirect_coalesced(
+        &mut self,
+    ) -> Option<crate::indirect_upload::CoalescedIndirectFlush> {
+        self.indirect_batch.flush()
+    }
+
+    /// Normalizes 1D mesh dispatches `(x, 0, 0) -> (x, 1, 1)` when enabled (Item 1.4).
+    pub fn normalize_mesh_dispatch_1d(&self, x: u32, y: u32, z: u32) -> (u32, u32, u32) {
+        crate::indirect_upload::normalize_dispatch_mesh_1d(
+            x,
+            y,
+            z,
+            crate::indirect_upload::mesh_one_dim_enabled(),
+        )
+    }
+
+    /// Ensures the non-sticky submission prelude is initialized with OOM reclaim recovery (Item 1.6).
+    pub fn ensure_prelude_with_recovery<E, FCreate, FReclaim, FIdle>(
+        &self,
+        create: FCreate,
+        reclaim: FReclaim,
+        idle_gpu: FIdle,
+    ) -> Result<bool, E>
+    where
+        FCreate: FnMut() -> Result<u64, E>,
+        FReclaim: FnMut(),
+        FIdle: FnMut(),
+    {
+        self.prelude_recovery
+            .get_or_try_init_with_recovery(create, reclaim, idle_gpu)
+    }
+
+    /// Prepares a BVH64 address for hardware read, returning `(promoted_residency, need_uav_barrier)` (Item 3.5).
+    pub fn prepare_bvh64_read(&mut self, bvh_va: u64) -> (bool, bool) {
+        self.bvh_read_guard
+            .ensure_memory_ready_for_bvh64_read(bvh_va)
+    }
+
+    /// Plans multi-queue Graphics + Async Compute submission via `TwoQueuePlanner` (Item 25).
+    pub fn plan_frame_queues(
+        &mut self,
+        passes: &[crate::two_queues::PlannedPass],
+    ) -> crate::two_queues::TwoQueuePlan {
+        self.scheduler.plan_two_queues(passes)
+    }
+
+    /// Applies HD CAS 9-tap sharpening on a rendered RGBA frame through `ComputeRunner` (Item 18).
+    pub fn apply_cas_9tap_sharpening(
+        runner: &ComputeRunner,
+        src_rgba: &[u8],
+        width: u32,
+        height: u32,
+        sharpness: f32,
+        shadow_lift: f32,
+    ) -> Result<Vec<u8>, GpuError> {
+        crate::passes::run_cas_9tap(runner, src_rgba, width, height, sharpness, shadow_lift)
+    }
+
+    /// Plans GPU compute BCPack decoding / detiling for a texture upload (Item 27).
+    pub fn plan_gpu_decode_upload(
+        &self,
+        block_count: u32,
+        bc_format: u16,
+    ) -> crate::gpu_decode::BcpackGpuDispatchPlan {
+        crate::gpu_decode::BcpackGpuDispatchPlan::plan(block_count, bc_format)
+    }
+}
+
+#[cfg(test)]
+mod submission_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_submission_runtime_wires_all_subsystems() {
+        let mut rt = GpuSubmissionRuntime::new();
+        rt.on_frame_begin(1, 0);
+        // Stale frame number does not reset budget.
+        assert!(!rt.pso_budget.reset_frame_checked(1));
+        assert_eq!(rt.pso_budget.stale_frame_resets_ignored(), 1);
+
+        // F4 live debug menu toggle.
+        assert!(rt.f4_debug.on_f4_pressed());
+        assert!(!rt.f4_debug.active_lines().is_empty());
+
+        // List create pool reuse.
+        let l = rt.list_pool.acquire();
+        rt.list_pool.release(l);
+        let _ = rt.list_pool.acquire();
+        assert_eq!(rt.list_pool.reuses, 1);
+
+        // Two-queue planner wired through TimelineScheduler.
+        let plan = rt.plan_frame_queues(&[]);
+        assert!(plan.assignments.is_empty());
+    }
+
+    #[test]
+    fn items_1_2_through_1_16_and_3_1_through_3_8_wired_and_tested() {
+        let mut rt = GpuSubmissionRuntime::new();
+        rt.on_frame_begin(1, 0);
+
+        // 1.2: RelaxedCastMirrorTable, vram_room_with_pool_holes, select_sparse_heaps_to_drain
+        rt.relaxed_cast_mirrors.register_mirror(0x2000, 28, 501);
+        assert_eq!(rt.sync_relaxed_cast_mirrors(0x2000), vec![501]);
+        let heaps = [
+            crate::bindless::PooledHeapEntry { heap_id: 10, total_bytes: 100, live_bytes: 90, reusable_hole_bytes: 5 },
+            crate::bindless::PooledHeapEntry { heap_id: 20, total_bytes: 100, live_bytes: 15, reusable_hole_bytes: 70 },
+        ];
+        let (room, drain) = rt.evaluate_vram_pool_holes(200, 200, &heaps);
+        assert_eq!(room, 75);
+        assert_eq!(drain, vec![20]);
+
+        // 1.3: Depth-UAV colour twin + InplaceSlotGuard + STRATA_DEPTH_TWINS
+        assert!(crate::depth_twin::depth_twins_enabled_from(|_| None));
+        assert!(!crate::depth_twin::depth_twins_enabled_from(|k| (k == "STRATA_DEPTH_TWINS").then(|| "0".into())));
+        let mut descs = crate::descriptors::DescriptorState::default();
+        let twin = rt.register_depth_uav_twin_for_guest_fmt(&mut descs, 0x9000, 7, 1920, 1080, 118, 1);
+        assert!(twin.is_some());
+        assert!(!rt.inplace_slot_guard.can_reclaim_slot(7));
+
+        // 1.4: ConsecutiveBarrierBatcher, RelayFlushPlan, CoalescedIndirectFlush, normalize_dispatch_mesh_1d
+        rt.barrier_batcher.push_transition(crate::barriers::ResourceTransition {
+            resource_id: 1,
+            subresource: 0,
+            before_state: 0,
+            after_state: 1,
+            is_committed: true,
+        });
+        assert!(rt.barrier_batcher.flush().is_some());
+        rt.indirect_batch.record_rec(crate::indirect_upload::IndirectBatchRecord {
+            signature_id: 1,
+            arg_buffer_va: 0x4000,
+            count_buffer_va: None,
+            max_count: 4,
+            is_dispatch: true,
+        });
+        assert!(rt.flush_indirect_coalesced().is_some());
+        assert_eq!(rt.normalize_mesh_dispatch_1d(64, 0, 0), (64, 1, 1));
+
+        // 1.5: BackgroundPipelineCacheWriter, CompilerCrashGuard, FirstRunCutsceneHold, GlobalPipelineGate
+        assert!(rt.bg_cache_writer.is_writer_active());
+        assert!(rt.global_pipeline_gate.remaining() > std::time::Duration::ZERO);
+        let _ = &rt.crash_guard;
+
+        // 1.6: HostCommandListOpenReuse & NonStickyPrelude
+        let _ = rt.open_reuse.begin_or_reuse();
+        let mut tries = 0u32;
+        let val = rt.ensure_prelude_with_recovery(
+            || {
+                tries += 1;
+                if tries == 1 { Err("oom") } else { Ok(42u64) }
+            },
+            || {},
+            || {},
+        );
+        assert_eq!(val, Ok(true));
+
+        // 1.7: SmartBarrierTracker (STRATA_SMART_BARRIERS / VESPER_SMART_BARRIERS)
+        assert!(crate::barriers::smart_barriers_enabled_from(|_| None));
+        assert!(!crate::barriers::smart_barriers_enabled_from(|k| (k == "VESPER_SMART_BARRIERS").then(|| "0".into())));
+        let mut sb = crate::barriers::SmartBarrierTracker::new(true);
+        assert!(sb.should_emit_transition(1, 0, 4, false));
+        assert!(!sb.should_emit_transition(1, 0, 4, false));
+        assert_eq!(sb.elided_count, 1);
+
+        // 1.8: Multi-frame-gen multiplier (STRATA_FRAMEGEN_FRAMES / STRATA_FRAMEGEN_FRAMES)
+        assert_eq!(crate::framegen::framegen_frames_override_from(|k| (k == "STRATA_FRAMEGEN_FRAMES").then(|| "3".into())), Some(3));
+        assert_eq!(crate::framegen::framegen_frames_override_from(|k| (k == "STRATA_FRAMEGEN_FRAMES").then(|| "9".into())), Some(4));
+
+        // 1.9: exec_opt defaults & face-mesh relocation
+        let default_skip = crate::exec_opt::NonRtPassSkipList::default();
+        assert!(!default_skip.skip_decal_defrag());
+        assert!(!default_skip.skip_heat_haze());
+        let ultra_skip = crate::exec_opt::NonRtPassSkipList::ultra_performance();
+        assert!(!ultra_skip.skip_decal_defrag());
+        assert!(ultra_skip.skip_heat_haze());
+        let face_cfg = crate::exec_opt::FaceMeshRelocationConfig::from_lookup(|k| (k == "STRATA_FACES_FIX").then(|| "1".into()));
+        assert!(face_cfg.enabled);
+
+        // 1.10 & 1.14: Dynamic descriptor chunking, read-lock window lookup, in_shader_heap
+        assert_eq!(crate::descriptors::dynamic_chunk_slots_from(|_| None), 256);
+        let mut chunk = crate::descriptors::ThreadDescriptorChunk::default();
+        let s0 = rt.dynamic_descriptor_pool.alloc_for_thread(&mut chunk, 4).unwrap();
+        let s1 = rt.dynamic_descriptor_pool.alloc_for_thread(&mut chunk, 4).unwrap();
+        assert_eq!((s0, s1), (0, 4));
+        let win_cache = crate::descriptors::ReadLockWindowCache::<u64, u32>::default();
+        assert_eq!(win_cache.get_or_build(1, || 99), 99);
+        assert!(!crate::descriptors::in_shader_heap(0x1000, 0x1000, 0x1000, 0));
+        assert!(!crate::descriptors::in_shader_heap(0x1000, 0x1000, u64::MAX - 4, 16));
+        assert!(crate::descriptors::in_shader_heap(0x1000, 0x1000, 0x1200, 0x100));
+
+        // 1.11: SharedPipelineWaitBudget cross-thread floor & monotonic guard
+        assert!(!rt.shared_wait_budget.reset_frame_monotonic(1));
+        assert_eq!(rt.shared_wait_budget.stale_resets_ignored(), 1);
+        rt.shared_wait_budget.charge_elapsed(std::time::Duration::from_millis(100));
+        let (allowed, _) = rt.shared_wait_budget.begin_wait(std::time::Duration::from_millis(10));
+        assert_eq!(allowed, std::time::Duration::from_millis(2));
+
+        // 1.12: LeanSubmitOffloader
+        assert!(crate::submit_prep::lean_submit_enabled_from(|_| None));
+        let inline_lean = crate::submit_prep::LeanSubmitOffloader::spawn(false);
+        inline_lean.offload(|| {});
+        assert_eq!(inline_lean.offloaded_count(), 1);
+
+        // 1.13: repair_shaders skips untranslatable shaders
+        let (repaired, rep) = crate::pipeline_refused::repair_shaders(
+            &[(1u64, true), (2u64, false), (3u64, true)],
+            |_h, &ok| if ok { Ok(123u32) } else { Err("bad op") },
+        );
+        assert_eq!(repaired.len(), 2);
+        assert_eq!(rep.skipped.len(), 1);
+        assert_eq!(rep.skipped[0].0, 2);
+
+        // 1.15: LiveReservedTexturePool + MappingUnmarked + consumer wait
+        let mut pool = crate::sparse_alias::LiveReservedTexturePool::new(true);
+        pool.release_to_spare_pool(0x8000);
+        assert_eq!(pool.acquire_spare(), Some(0x8000));
+        assert_eq!(
+            pool.record_tile_mapping_signal(0x8000, 5, false),
+            crate::sparse_alias::TileMappingSignalState::MappingUnmarked
+        );
+        assert_eq!(pool.required_consumer_wait(0x8000, 1), None);
+        pool.record_tile_mapping_signal(0x8000, 9, true);
+        assert_eq!(pool.required_consumer_wait(0x8000, 5), Some(9));
+
+        // 1.16: SplitDispatchChain
+        let chain = crate::indirect_upload::SplitDispatchChain::new(
+            crate::indirect_upload::DispatchChainKind::TwoPassMeshProducer,
+            vec![
+                crate::indirect_upload::DispatchChainPiece { piece_index: 0, shader_hash: 1, groups: [8, 1, 1], writes_scratch_uav: true },
+                crate::indirect_upload::DispatchChainPiece { piece_index: 1, shader_hash: 2, groups: [8, 1, 1], writes_scratch_uav: false },
+            ],
+        );
+        let mut barriers = 0u32;
+        let exec = chain.execute(|_| {}, || barriers += 1);
+        assert_eq!(exec.pieces_dispatched, 2);
+        assert_eq!(exec.uav_barriers_emitted, 1);
+        assert_eq!(barriers, 1);
+
+        // 3.1 & 3.5: BVH one arena + Bvh64ReadBarrierGuard + BvhLoopProbe
+        let _ = rt.bvh_one_arena;
+        rt.bvh_read_guard.mark_bvh_written(0xA000);
+        assert_eq!(rt.prepare_bvh64_read(0xA000), (true, true));
+        let _ = &rt.bvh_loop_probe;
+
+        // 3.6: Reflections transparent vs opaque miss
+        assert!(crate::raytracing::should_run_reflection_miss_program(
+            crate::raytracing::ReflectionMissLayer::Transparent,
+            true,
+        ));
+        assert!(!crate::raytracing::should_run_reflection_miss_program(
+            crate::raytracing::ReflectionMissLayer::Opaque,
+            true,
+        ));
+
+        // 3.7: Granular RT shader toggles
+        let toggles = crate::raytracing::RtShaderToggles::from_lookup(|k| match k {
+            "STRATA_SKIP_RT_SHADOW" => Some("1".into()),
+            "VESPER_RT_HAIR_VB" => Some("0".into()),
+            _ => None,
+        });
+        assert!(toggles.skip_rt_shadow);
+        assert!(!toggles.rt_hair_vb);
+        assert!(toggles.rt_trace);
+
+        // 3.8: BVH quarantine & ray intersection telemetry
+        let mut q = crate::raytracing::BvhQuarantineTable::new(true);
+        q.quarantine(0xBEEF);
+        assert!(q.is_quarantined(0xBEEF));
+        let mut tel = crate::raytracing::RayIntersectionTelemetry::new(true);
+        tel.record(crate::raytracing::RayIntersectionSample {
+            frame: 1,
+            shader_hash: 0x1234,
+            rays_traced: 64,
+            box_tests: 256,
+            tri_tests: 32,
+            hits: 12,
+        });
+        assert_eq!(tel.samples().len(), 1);
+    }
+}

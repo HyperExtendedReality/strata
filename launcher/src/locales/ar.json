@@ -1,0 +1,19 @@
+{
+  "app.title": "مشغّل ستراتا",
+  "nav.play": "تشغيل",
+  "nav.settings": "الإعدادات",
+  "nav.saves": "ملفات الحفظ",
+  "nav.missions": "المهام",
+  "action.launch": "تشغيل",
+  "action.stop": "إيقاف",
+  "action.fixShaders": "إصلاح المظللات (إعادة تعيين الذاكرة المؤقتة)",
+  "action.importPs5Save": "استيراد حفظ PS5",
+  "action.exportSave": "تصدير الحفظ",
+  "action.importSave": "استيراد الحفظ",
+  "action.runMission": "تشغيل مهمة A/B",
+  "panel.upscaler": "تحسين الدقة وتوليد الإطارات",
+  "panel.preload": "التحميل المسبق لذاكرة المظللات",
+  "panel.language": "اللغة",
+  "status.warming": "جارٍ تجهيز ذاكرة المظللات...",
+  "status.ready": "جاهز"
+}

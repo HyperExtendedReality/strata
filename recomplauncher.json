@@ -1,0 +1,30 @@
+{
+  "$schema": "https://raw.githubusercontent.com/elripalda/RecompLauncher-SDK/main/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Strata",
+  "repo": "HyperExtendedReality/strata",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your own dump of the game for Xbox Series: the folder with game_scarlett_master.exe in it. Nothing is copied or moved.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "game_scarlett_master.exe" }
+    }
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "json",
+      "file": [{ "path": "{local}/Strata/launcher-settings.json" }],
+      "game_path": "gamePath"
+    }
+  ],
+  "start": {
+    "program": ["strata-cli.exe", "strata-cli"]
+  },
+  "saves": ["{local}/Strata/saves"],
+  "folders": {
+    "logs": [{ "path": "{local}/Strata/logs" }],
+    "cache": [{ "path": "{local}/Strata/cache" }]
+  }
+}

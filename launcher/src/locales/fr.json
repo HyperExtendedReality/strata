@@ -1,0 +1,19 @@
+{
+  "app.title": "Strata Launcher",
+  "nav.play": "Jouer",
+  "nav.settings": "Paramètres",
+  "nav.saves": "Sauvegardes",
+  "nav.missions": "Missions",
+  "action.launch": "Lancer",
+  "action.stop": "Arrêter",
+  "action.fixShaders": "Réparer les shaders (vider le cache)",
+  "action.importPs5Save": "Importer une sauvegarde PS5",
+  "action.exportSave": "Exporter la sauvegarde",
+  "action.importSave": "Importer la sauvegarde",
+  "action.runMission": "Lancer une mission A/B",
+  "panel.upscaler": "Mise à l'échelle & Frame Generation",
+  "panel.preload": "Préchargement du cache shaders",
+  "panel.language": "Langue",
+  "status.warming": "Préparation du cache shaders...",
+  "status.ready": "Prêt"
+}

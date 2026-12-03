@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Strata — Compatibility Layer</title>
+    <style>
+      .precompile-banner {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 16px;
+        background: rgba(16, 255, 106, 0.08);
+        border-bottom: 1px solid rgba(16, 255, 106, 0.25);
+        font-size: 12px;
+      }
+      .precompile-banner[hidden] {
+        display: none;
+      }
+      .precompile-info {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        white-space: nowrap;
+      }
+      .precompile-label {
+        color: #d7ffe7;
+        font-weight: 600;
+      }
+      .precompile-failed {
+        color: #ff6b6b;
+        font-weight: 600;
+      }
+      .precompile-bar {
+        flex: 1;
+        height: 8px;
+        accent-color: #10ff6a;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Custom Frameless Software Titlebar -->
+      <header class="titlebar" data-tauri-drag-region>
+        <div class="titlebar-brand" data-tauri-drag-region>
+          <svg class="strata-logo" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="3.2" rx="1" fill="#10ff6a" />
+            <rect x="3" y="8" width="18" height="3.2" rx="1" fill="#10ff6a" fill-opacity="0.75" />
+            <rect x="3" y="13" width="18" height="3.2" rx="1" fill="#10ff6a" fill-opacity="0.5" />
+            <rect x="3" y="18" width="18" height="3.2" rx="1" fill="#10ff6a" fill-opacity="0.3" />
+          </svg>
+          <span class="brand-name">STRATA</span>
+          <span class="brand-tag">NO-API VULKAN 1.3+</span>
+          <span id="runner-badge" class="runner-badge">Checking runner…</span>
+        </div>
+
+        <div class="window-controls">
+          <button type="button" id="btn-win-min" class="win-btn" aria-label="Minimize window">—</button>
+          <button type="button" id="btn-win-max" class="win-btn" aria-label="Maximize or restore window">□</button>
+          <button type="button" id="btn-win-close" class="win-btn win-close" aria-label="Close window">✕</button>
+        </div>
+      </header>
+
+      <!-- Main Toolbar -->
+      <section class="toolbar" aria-label="Primary actions">
+        <div class="toolbar-left">
+          <button type="button" id="btn-load-build" class="primary-btn">
+            + Load Game Build
+          </button>
+          <button type="button" id="btn-settings" class="secondary-btn">
+            ⚙ Settings
+          </button>
+          <button type="button" id="btn-probe" class="ghost-btn">
+            GPU Probe
+          </button>
+        </div>
+        <div id="status-text" class="status-text" aria-live="polite">Ready</div>
+      </section>
+
+      <!-- Shader Precompile Progress Banner (Item 64) -->
+      <section id="precompile-banner" class="precompile-banner" aria-live="polite" hidden>
+        <div class="precompile-info">
+          <span id="precompile-label" class="precompile-label">Precompiling shaders… 0 / 0</span>
+          <span id="precompile-failed" class="precompile-failed" hidden>0 failed</span>
+        </div>
+        <progress id="precompile-bar" class="precompile-bar" value="0" max="100"></progress>
+        <button type="button" id="btn-skip-precompile" class="ghost-btn small-btn">Skip Precompile</button>
+      </section>
+
+      <!-- Main Workspace: Builds List + Live Console -->
+      <main class="workspace">
+        <section class="builds-panel" aria-labelledby="builds-heading">
+          <div class="panel-header">
+            <h1 id="builds-heading">Game Builds</h1>
+            <span id="builds-count" class="panel-meta">0 loaded</span>
+          </div>
+
+          <div id="builds-list" class="builds-list"></div>
+        </section>
+
+        <section class="console-panel" aria-labelledby="console-heading">
+          <div class="panel-header">
+            <h2 id="console-heading">Runner Output</h2>
+            <div class="console-actions">
+              <button type="button" id="btn-stop-active" class="danger-btn" hidden>Stop Running</button>
+              <button type="button" id="btn-clear-log" class="ghost-btn small-btn">Clear</button>
+            </div>
+          </div>
+          <pre id="console-output" class="console-output">Strata launcher initialized. Load an unpacked game build or run GPU Probe.</pre>
+        </section>
+      </main>
+    </div>
+
+    <!-- Settings Modal (Graphics / Runtime / Debugging) -->
+    <dialog id="settings-dialog" aria-labelledby="settings-dialog-title">
+      <div class="dialog-header">
+        <h1 id="settings-dialog-title">Strata Settings</h1>
+        <form method="dialog">
+          <button type="submit" value="cancel" class="win-btn" aria-label="Close settings">✕</button>
+        </form>
+      </div>
+
+      <div class="tabs-bar" role="tablist" aria-label="Settings categories">
+        <button type="button" role="tab" class="tab-btn active" data-tab="graphics" aria-selected="true">Graphics</button>
+        <button type="button" role="tab" class="tab-btn" data-tab="runtime" aria-selected="false">Runtime</button>
+        <button type="button" role="tab" class="tab-btn" data-tab="debugging" aria-selected="false">Debugging</button>
+      </div>
+
+      <form id="settings-form" class="dialog-body">
+        <!-- Graphics Tab -->
+        <div class="tab-panel" data-panel="graphics">
+          <div class="form-grid">
+            <div class="form-row">
+              <label for="set-gpu-adapter">GPU Adapter (`STRATA_GPU_ADAPTER`)</label>
+              <input id="set-gpu-adapter" type="text" placeholder="Auto (or NVIDIA, Radeon, Arc, 0)" autofocus />
+            </div>
+            <div class="form-row">
+              <label for="set-output-res">Output Resolution (`--output`)</label>
+              <select id="set-output-res">
+                <option value="">Native / Match Title</option>
+                <option value="1280x720">1280×720 (720p)</option>
+                <option value="1920x1080">1920×1080 (1080p)</option>
+                <option value="2560x1440">2560×1440 (1440p)</option>
+                <option value="3840x2160">3840×2160 (4K)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="set-vram">VRAM Budget (`--vram-budget-gib`)</label>
+              <select id="set-vram">
+                <option value="Automatic">Automatic</option>
+                <option value="4">4 GiB</option>
+                <option value="8">8 GiB</option>
+                <option value="12">12 GiB</option>
+                <option value="16">16 GiB</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="set-fsr">Upscale Quality / FSR 4K (`STRATA_FSR_4K`)</label>
+              <select id="set-fsr">
+                <option value="off">Off</option>
+                <option value="quality">Quality</option>
+                <option value="balanced">Balanced</option>
+                <option value="performance">Performance</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="set-framegen">Frame Generation (`STRATA_FRAME_GEN`)</label>
+              <select id="set-framegen">
+                <option value="off">Off</option>
+                <option value="dlss">NVIDIA DLSS Frame Generation</option>
+                <option value="fsr">AMD FidelityFX FSR Frame Generation</option>
+                <option value="lossless">Lossless Scaling (start it yourself)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="set-vsync">VSync (`STRATA_VSYNC`)</label>
+              <select id="set-vsync">
+                <option value="default">Default</option>
+                <option value="on">Force On</option>
+                <option value="off">Force Off (VRR / Tearing)</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-row">
+            <input id="set-uncapped" type="checkbox" />
+            <span>Uncap host presentation (`--uncapped-present`)</span>
+          </label>
+        </div>
+
+        <!-- Runtime Tab -->
+        <div class="tab-panel" data-panel="runtime" hidden>
+          <div class="form-grid">
+            <div class="form-row">
+              <label for="set-console">Console Profile (`--console`)</label>
+              <select id="set-console">
+                <option value="series-x">Xbox Series X (`series-x`)</option>
+                <option value="series-s">Xbox Series S (`series-s`)</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-row">
+            <input id="set-offline" type="checkbox" />
+            <span>Offline networking (`--offline` — stubs Winsock / WinHTTP)</span>
+          </label>
+          <label class="check-row">
+            <input id="set-mods" type="checkbox" />
+            <span>Enable read-only `mods/` VFS overlay (`STRATA_MODS=1`)</span>
+          </label>
+          <label class="check-row">
+            <input id="set-no-prewarm" type="checkbox" />
+            <span>Skip pipeline prewarming (`--no-prewarm`)</span>
+          </label>
+        </div>
+
+        <!-- Debugging Tab -->
+        <div class="tab-panel" data-panel="debugging" hidden>
+          <div class="form-grid">
+            <div class="form-row">
+              <label for="set-unimpl">Unimplemented Import Policy (`--unimplemented`)</label>
+              <select id="set-unimpl">
+                <option value="trap">Trap (fail fast on missing import)</option>
+                <option value="zero">Return Zero</option>
+                <option value="notimpl">Return E_NOTIMPL</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="set-runner-override">Custom `strata-cli.exe` / Community Runner Path</label>
+              <input id="set-runner-override" type="text" placeholder="Auto-discovered from target/{diag,release,debug}" />
+            </div>
+            <div class="form-row">
+              <label for="set-sgdb-proxy">SteamGridDB Artwork Proxy (`sgdb-proxy`)</label>
+              <input id="set-sgdb-proxy" type="url" placeholder="http://127.0.0.1:8787" />
+            </div>
+          </div>
+          <label class="check-row">
+            <input id="set-hud" type="checkbox" />
+            <span>Enable GPU stats HUD overlay (`STRATA_HUD=1`)</span>
+          </label>
+          <label class="check-row">
+            <input id="set-ambient" type="checkbox" />
+            <span>Enable ambient / NaN clamp pass (`STRATA_AMBIENT_CLAMP=1`)</span>
+          </label>
+          <label class="check-row">
+            <input id="set-rayquery" type="checkbox" />
+            <span>Enable hardware `SPV_KHR_ray_query` lifting (`STRATA_RAY_QUERY=1`)</span>
+          </label>
+          <label class="check-row">
+            <input id="set-stacks" type="checkbox" />
+            <span>Enable all-thread stack dumps on fault (`STRATA_STACKS=1`)</span>
+          </label>
+        </div>
+
+        <div class="dialog-footer">
+          <button type="button" id="btn-reset-settings" class="ghost-btn">Reset Defaults</button>
+          <button type="submit" class="primary-btn">Save Settings</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+    <script type="module">
+      import { invoke } from '@tauri-apps/api/core';
+      import { listen } from '@tauri-apps/api/event';
+
+      const banner = document.getElementById('precompile-banner');
+      const label = document.getElementById('precompile-label');
+      const failedBadge = document.getElementById('precompile-failed');
+      const bar = document.getElementById('precompile-bar');
+      const btnSkip = document.getElementById('btn-skip-precompile');
+
+      const updatePrecompileUi = (p) => {
+        if (!banner || !label || !failedBadge || !bar || !btnSkip) return;
+        if (!p || (!p.active && !p.skipped && p.total === 0)) {
+          banner.hidden = true;
+          btnSkip.disabled = false;
+          return;
+        }
+        if (p.skipped || !p.active) {
+          banner.hidden = true;
+          btnSkip.disabled = false;
+          return;
+        }
+        banner.hidden = false;
+        const total = Math.max(1, Number(p.total) || 1);
+        const done = Math.min(total, Math.max(0, Number(p.done) || 0));
+        const failed = Math.max(0, Number(p.failed) || 0);
+        const pct = Math.round((done / total) * 100);
+        bar.max = total;
+        bar.value = done;
+        label.textContent = `Precompiling shaders… ${done} / ${total} (${pct}%)`;
+        if (failed > 0) {
+          failedBadge.textContent = `${failed} failed`;
+          failedBadge.hidden = false;
+        } else {
+          failedBadge.hidden = true;
+        }
+      };
+
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        listen('precompile-progress', (event) => {
+          updatePrecompileUi(event.payload);
+        });
+        listen('runner-exit', () => {
+          updatePrecompileUi(null);
+        });
+        btnSkip?.addEventListener('click', async () => {
+          btnSkip.disabled = true;
+          try {
+            await invoke('skip_precompile');
+            updatePrecompileUi(null);
+          } catch (err) {
+            btnSkip.disabled = false;
+            console.error('skip_precompile failed:', err);
+          }
+        });
+      }
+    </script>
+  </body>
+</html>

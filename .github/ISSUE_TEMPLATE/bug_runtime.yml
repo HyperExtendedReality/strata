@@ -1,0 +1,97 @@
+name: Runtime / Compatibility Bug Report
+description: Report a reproducible runtime, graphics, audio, input, or launcher issue in Strata.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include reproducible environment details and, if useful, a support summary
+        generated with `pwsh -NoProfile -File scripts/support-bundle.ps1 -Log <path> -Output support.zip`.
+        The summary contains line counts only; it does not include log messages or hardware details.
+        Review any additional diagnostics before sharing them.
+        Do **not** attach proprietary game binaries, copyrighted assets, or unredacted user paths/tokens.
+
+  - type: input
+    id: commit
+    attributes:
+      label: Strata Build / Git Commit
+      description: Output of `git rev-parse --short HEAD` or launcher version.
+      placeholder: "e.g. 3fca554 / launcher 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating System & Runner
+      description: OS version and whether running natively on Windows, Linux native, Wine, or Proton.
+      placeholder: "e.g. Windows 11 24H2 / Ubuntu 24.04 (native)"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, VRAM & Vulkan Driver
+      description: Adapter name, VRAM size, and driver version (from `strata-cli smoke --require-gpu`).
+      placeholder: "e.g. AMD RX 7800 XT (16 GiB), Adrenalin 25.x / Vulkan 1.4.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration & Environment Switches
+      description: Relevant `strata.toml` settings, launcher preset, and any `STRATA_*` environment variables.
+      placeholder: |
+        Preset: Balanced
+        STRATA_SERIAL_LISTS=0
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal, repeatable steps to trigger the issue.
+      placeholder: |
+        1. Run `strata-cli ...`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: input
+    id: frequency
+    attributes:
+      label: Reproduction Frequency
+      description: Number of failures and attempts, and whether the issue is specific to a cold or warm cache.
+      placeholder: "e.g. 3 of 5 attempts, cold shader cache"
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant Diagnostic Messages
+      description: Optional manually reviewed and redacted error messages, stage diagnostics, or the support summary. The summary itself does not include log text.
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What you expected to happen and what actually happened (include error codes/messages).
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Diagnostics & Privacy Checklist
+      options:
+        - label: I reviewed attachments and removed personal paths, tokens, proprietary binaries, and other private information.
+          required: true
+        - label: Verified `strata-cli smoke --require-gpu` output on this machine.
+          required: false

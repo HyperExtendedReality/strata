@@ -1,0 +1,13 @@
+diff --git a/dlls/ntdll/virtual.c b/dlls/ntdll/virtual.c
+index 7777777..8888888 100644
+--- a/dlls/ntdll/virtual.c
++++ b/dlls/ntdll/virtual.c
+@@ -5210,6 +5210,12 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *size_ptr,
+     if (type & MEM_RESERVE_PLACEHOLDER)
+     {
++        /* Ensure 64 KiB aligned placeholder reservations for Strata UMA/xmem rings. */
++        if (*size_ptr & 0xffff)
++            *size_ptr = (*size_ptr + 0xffff) & ~(SIZE_T)0xffff;
+     }
+     return status;
+ }

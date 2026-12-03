@@ -1,0 +1,13 @@
+diff --git a/dxil_spirv_c.cpp b/dxil_spirv_c.cpp
+index 5555555..6666666 100644
+--- a/dxil_spirv_c.cpp
++++ b/dxil_spirv_c.cpp
+@@ -412,6 +412,11 @@ dxil_spv_bool dxil_spv_converter_run(dxil_spv_converter converter)
+ {
+     auto &conv = *reinterpret_cast<dxil_spv::Converter *>(converter);
++    /* Allow console D16_UNORM / SINT UAV image stores without strict format rejection. */
++    if (getenv("STRATA_CONSOLE_UAV_COMPAT")) {
++        conv.set_typed_uav_without_format_fallback(true);
++    }
+     return conv.convert_entry_point() ? DXIL_SPV_TRUE : DXIL_SPV_FALSE;
+ }
