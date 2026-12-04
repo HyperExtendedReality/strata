@@ -172,13 +172,18 @@ pub fn parse_fssm(bytes: &[u8]) -> Result<FssmProgram<'_>, ContainerError> {
     if bytes.len() < 0x108 || &bytes[0..4] != b"FSSM" {
         return Err(ContainerError::BadMagic);
     }
-    let code_rel = u64::from_le_bytes(bytes[0xC0..0xC8].try_into().unwrap()) as usize;
-    let code_size = u64::from_le_bytes(bytes[0xC8..0xD0].try_into().unwrap()) as usize;
-    let code_start = 0x10usize.saturating_add(code_rel);
-    if code_start + code_size > bytes.len() {
-        return Err(ContainerError::OutOfBounds {
-            offset: code_start + code_size,
-        });
+    let code_rel = usize::try_from(u64::from_le_bytes(bytes[0xC0..0xC8].try_into().unwrap()))
+        .map_err(|_| ContainerError::OutOfBounds { offset: usize::MAX })?;
+    let code_size = usize::try_from(u64::from_le_bytes(bytes[0xC8..0xD0].try_into().unwrap()))
+        .map_err(|_| ContainerError::OutOfBounds { offset: usize::MAX })?;
+    let code_start = 0x10usize
+        .checked_add(code_rel)
+        .ok_or(ContainerError::OutOfBounds { offset: usize::MAX })?;
+    let code_end = code_start
+        .checked_add(code_size)
+        .ok_or(ContainerError::OutOfBounds { offset: usize::MAX })?;
+    if code_end > bytes.len() {
+        return Err(ContainerError::OutOfBounds { offset: code_end });
     }
     // Stage descriptor byte at +0x101 (AA = API stage: 0=VS, 1=PS, 2=GS, 3=CS, 4=HS, 5=DS, 6=MS, 7=AS, 8=LIB)
     let api_stage = bytes[0x101];
@@ -246,7 +251,7 @@ pub fn parse_fssm(bytes: &[u8]) -> Result<FssmProgram<'_>, ContainerError> {
     };
     Ok(FssmProgram {
         stage,
-        code_dwords: &bytes[code_start..code_start + code_size],
+        code_dwords: &bytes[code_start..code_end],
         workgroup_size,
         db_shader_control,
         sig_registers,
@@ -288,6 +293,24 @@ pub fn parse_fssm_signature_registers(table: &[u8]) -> Vec<FssmSigRegister> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fssm_rejects_overflowing_code_ranges() {
+        let mut bytes = vec![0; 0x108];
+        bytes[..4].copy_from_slice(b"FSSM");
+        bytes[0xC0..0xC8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_fssm(&bytes),
+            Err(ContainerError::OutOfBounds { .. })
+        ));
+
+        bytes[0xC0..0xC8].copy_from_slice(&0u64.to_le_bytes());
+        bytes[0xC8..0xD0].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            parse_fssm(&bytes),
+            Err(ContainerError::OutOfBounds { .. })
+        ));
+    }
 
     #[test]
     fn parses_synthetic_dxbc_with_xdat() {
@@ -419,7 +442,9 @@ pub fn parse_fspx(bytes: &[u8]) -> Result<FspxContainer<'_>, ContainerError> {
         .position(|w| w == b"FSSM")
         .map(|pos| &bytes[pos..]);
     if dxbc_payload.is_none() && fssm_payload.is_none() {
-        return Err(ContainerError::OutOfBounds { offset: bytes.len() });
+        return Err(ContainerError::OutOfBounds {
+            offset: bytes.len(),
+        });
     }
     Ok(FspxContainer {
         version,

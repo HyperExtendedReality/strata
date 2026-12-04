@@ -1509,7 +1509,7 @@ mod tests {
     fn waiters_fire_once_and_never_after_unregister_or_terminate() {
         use std::sync::atomic::AtomicUsize;
         unsafe extern "system" {
-            fn CreateEventW(sa: *mut c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+            fn CreateEventW(sa: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
             fn SetEvent(h: *mut c_void) -> i32;
             fn CloseHandle(h: *mut c_void) -> i32;
         }
@@ -1525,7 +1525,7 @@ mod tests {
         unsafe {
             let mut q = std::ptr::null_mut();
             assert_eq!(xtq_create(2, 2, &mut q), S_OK);
-            let ev = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            let ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
             assert!(!ev.is_null());
             let mut token = 0u64;
             assert_eq!(
@@ -1546,7 +1546,7 @@ mod tests {
             assert_eq!(FIRED.load(Ordering::SeqCst), 1);
 
             // A pending waiter on a terminated queue is dropped, not invoked.
-            let ev2 = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            let ev2 = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
             assert_eq!(xtq_register_waiter(q, 0, ev2, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
             assert_eq!(xtq_terminate(q, true, std::ptr::null_mut(), None), S_OK);
             SetEvent(ev2);

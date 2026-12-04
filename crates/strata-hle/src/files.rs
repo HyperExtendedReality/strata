@@ -273,7 +273,7 @@ macro_rules! wrap1 {
 /// Both sides are translated before the call and their overlay mutations are
 /// committed only if the call succeeds; a move whites out its lower source.
 macro_rules! wrap2 {
-    ($name:ident, $char:ty, $text:ident, $encode:ident, $from:expr, $to:expr, $moves:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*)) => {
+    ($name:ident, $char:ty, $text:ident, $encode:ident, $from:expr, $to:expr, $moves:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*), $no_replace:expr) => {
         unsafe extern "system" fn $name(from: *const $char, to: *const $char, $($a: $t),*) -> i32 {
             type F = unsafe extern "system" fn(*const $char, *const $char, $($t),*) -> i32;
             // SAFETY: the host export has exactly this signature.
@@ -291,6 +291,12 @@ macro_rules! wrap2 {
                 Translated::Host(p, txn) => (Some(p), txn),
                 Translated::Fail(code) => { drop(f_txn); unsafe { set_last_error(code) }; return 0; }
             };
+            if $no_replace && t_txn.as_ref().is_some_and(|txn| txn.visible_exists()) {
+                drop(t_txn);
+                drop(f_txn);
+                unsafe { set_last_error(80) }; // ERROR_FILE_EXISTS
+                return 0;
+            }
             let r = unsafe {
                 real(f.as_ref().map_or(from, |v| v.as_ptr()), t.as_ref().map_or(to, |v| v.as_ptr()), $($a),*)
             };
@@ -644,18 +650,18 @@ wrap1!(get_file_attributes_ex_w, W, Intent::Read, "kernel32.dll", "GetFileAttrib
 wrap1!(get_file_attributes_ex_a, A, Intent::Read, "kernel32.dll", "GetFileAttributesExA", (level: u32, info: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
 wrap1!(create_directory_w, W, Intent::Create, "kernel32.dll", "CreateDirectoryW", (sa: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
 wrap1!(create_directory_a, A, Intent::Create, "kernel32.dll", "CreateDirectoryA", (sa: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
-wrap2!(move_file_ex_w, u16, wide_text, encode_w, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExW", (flags: u32));
-wrap2!(move_file_ex_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExA", (flags: u32));
-wrap2!(copy_file_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileW", (fail: i32));
-wrap2!(copy_file_a, i8, narrow_text, encode_a, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileA", (fail: i32));
-wrap2!(move_file_w, u16, wide_text, encode_w, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileW", ());
-wrap2!(move_file_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileA", ());
+wrap2!(move_file_ex_w, u16, wide_text, encode_w, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExW", (flags: u32), flags & 1 == 0);
+wrap2!(move_file_ex_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExA", (flags: u32), flags & 1 == 0);
+wrap2!(copy_file_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileW", (fail: i32), fail != 0);
+wrap2!(copy_file_a, i8, narrow_text, encode_a, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileA", (fail: i32), fail != 0);
+wrap2!(move_file_w, u16, wide_text, encode_w, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileW", (), true);
+wrap2!(move_file_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileA", (), true);
 wrap1!(set_file_attributes_w, W, Intent::Modify, "kernel32.dll", "SetFileAttributesW", (attrs: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
 wrap1!(set_file_attributes_a, A, Intent::Modify, "kernel32.dll", "SetFileAttributesA", (attrs: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
 wrap1!(get_full_path_name_w, W, Intent::Read, "kernel32.dll", "GetFullPathNameW", (len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32, fail = 0, ok = |r: &u32| *r != 0);
 wrap1!(get_full_path_name_a, A, Intent::Read, "kernel32.dll", "GetFullPathNameA", (len: u32, buf: *mut i8, file_part: *mut *mut i8) -> u32, fail = 0, ok = |r: &u32| *r != 0);
 wrap1!(get_disk_free_space_ex_w, W, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceExW", (avail: *mut u64, total: *mut u64, free: *mut u64) -> i32, fail = 0, ok = |r: &i32| *r != 0);
-wrap2!(create_directory_ex_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CreateDirectoryExW", (sa: Ptr));
+wrap2!(create_directory_ex_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CreateDirectoryExW", (sa: Ptr), true);
 wrap1!(crt_fopen, A, mode_intent(&narrow_text(mode)), "ucrtbase.dll", "fopen", (mode: *const i8) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
 wrap1!(crt_wfopen, W, mode_intent(&wide_text(mode)), "ucrtbase.dll", "_wfopen", (mode: *const u16) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
 wrap1!(crt_open, A, oflag_intent(oflag), "ucrtbase.dll", "_open", (oflag: i32, pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r >= 0);

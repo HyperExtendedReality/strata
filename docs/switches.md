@@ -40,6 +40,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_DATA_ROOT`: Title data root override.
 - `STRATA_GAME_DIR`: Title installation directory.
 - `STRATA_SAVE_DIR`: Save-game provider directory.
+- `STRATA_PLS_QUOTA_MB`: Override persistent local storage quota in MiB; a positive value takes precedence over the title manifest.
 - `STRATA_KEYS_FILE`: Path to title decryption keys file.
 - `STRATA_MODS`: Enable runtime mods (`1`/`0`).
 - `STRATA_MODS_DIR`: Directory for VFS/texture/Lua mods.
@@ -113,6 +114,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_REQUIRE_SPIRV_VAL`: Require `spirv-val` validation in tests.
 - `STRATA_DXC`: Path to `dxc` shader compiler.
 - `STRATA_SLANGC`: Path to `slangc` shader compiler.
+- `STRATA_SLANGC_REQUIRE_VERSION`: Require the build-time `slangc` version output to contain this nonempty string.
+- `STRATA_SLANG_MANIFEST_HASH`: Build-generated shader manifest hash embedded in the runtime shader crate; not a user-configurable switch.
 
 ## GPU Runtime, Queues, Readback & Ambient Fixes
 

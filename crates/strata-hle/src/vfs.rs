@@ -394,9 +394,13 @@ impl Vfs {
     }
 
     /// Resolves a relative path against lexicographically ordered `mods/`
-    /// subdirectories (read-only). Single `AtomicBool` fast-path when off.
+    /// subdirectories (read-only). Links escaping the mods root are ignored.
+    /// Single `AtomicBool` fast-path when off.
     pub fn resolve_mod_read(&self, rel: &Path) -> Option<PathBuf> {
         if !mods_enabled() {
+            return None;
+        }
+        if rel.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
             return None;
         }
         let mods_root = self.mods_root.as_ref()?;
@@ -408,7 +412,7 @@ impl Vfs {
         subdirs.sort();
         for dir in subdirs {
             let cand = join_guest_path(&dir, rel);
-            if cand.exists() {
+            if contained(mods_root, &cand) && cand.exists() {
                 return Some(cand);
             }
         }
@@ -817,7 +821,10 @@ impl Vfs {
                     .collect();
                 subdirs.sort();
                 for mod_root in subdirs {
-                    dir_found |= push_layer(&join_guest_path(&mod_root, &rel_dir), true, &mut entries);
+                    let mod_dir = join_guest_path(&mod_root, &rel_dir);
+                    if contained(mods_root, &mod_dir) {
+                        dir_found |= push_layer(&mod_dir, true, &mut entries);
+                    }
                 }
             }
             // 3. Lower directory, skipping whited-out and shadowed entries.
@@ -1215,8 +1222,48 @@ mod tests {
             vfs.rewrite_for(r"D:\foo.bin", Intent::Delete),
             Some(data.join("foo.bin"))
         );
+        assert!(vfs.resolve_mod_read(Path::new("../foo.bin")).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn mods_overlay_does_not_follow_links_outside_mods_root() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as symlink;
+        let root = std::env::temp_dir().join(format!(
+            "strata-vfs-mod-link-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let data = root.join("data");
+        let mods = root.join("mods");
+        let outside = root.join("outside");
+        let upper = root.join("upper");
+        for path in [&data, &mods, &outside, &upper] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(outside.join("secret.bin"), b"secret").unwrap();
+        if let Err(error) = symlink(&outside, mods.join("01_escape")) {
+            std::fs::remove_dir_all(root).unwrap();
+            // Creating symlinks on Windows may require developer mode or privilege.
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) || error.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!("skipping symlink test: {error}");
+                return;
+            }
+            panic!("could not create test symlink: {error}");
+        }
+        let mut vfs = Vfs::new();
+        vfs.mount('D', &data);
+        vfs.overlay('D', &upper);
+        vfs.set_mods_root(&mods);
+        assert_eq!(vfs.rewrite_for(r"D:\secret.bin", Intent::Read), Some(data.join("secret.bin")));
+        let entries = vfs.enumerate_overlay_dir(r"D:\*").unwrap();
+        assert!(!entries.iter().any(|entry| entry.name == "secret.bin"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
