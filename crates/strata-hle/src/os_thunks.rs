@@ -373,8 +373,75 @@ unsafe extern "system" fn winhttp_close(_h: *mut c_void) -> i32 {
     1
 }
 
-unsafe extern "system" fn winhttp_fail_offline() -> i32 {
+unsafe fn winhttp_offline_error() {
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" {
+            fn SetLastError(code: u32);
+        }
+        SetLastError(12029); // ERROR_WINHTTP_CANNOT_CONNECT
+    }
+}
+
+unsafe extern "system" fn winhttp_receive_offline(
+    _request: *mut c_void,
+    _reserved: *mut c_void,
+) -> i32 {
+    unsafe { winhttp_offline_error() };
     0
+}
+
+unsafe extern "system" fn winhttp_query_data_offline(
+    _request: *mut c_void,
+    available: *mut u32,
+) -> i32 {
+    if !available.is_null() {
+        unsafe { *available = 0 };
+    }
+    unsafe { winhttp_offline_error() };
+    0
+}
+
+unsafe extern "system" fn winhttp_read_write_offline(
+    _request: *mut c_void,
+    _buffer: *mut c_void,
+    _length: u32,
+    transferred: *mut u32,
+) -> i32 {
+    if !transferred.is_null() {
+        unsafe { *transferred = 0 };
+    }
+    unsafe { winhttp_offline_error() };
+    0
+}
+
+/// Return only WinHTTP operations which do not initiate network traffic. These
+/// operate on real host handles; fabricated handles cannot safely be mixed with
+/// WinHTTP APIs. Network-establishing operations are always intercepted.
+fn resolve_offline_winhttp(name: &str) -> Option<usize> {
+    if matches!(name, "WinHttpConnect" | "WinHttpSendRequest") {
+        return crate::netoff::resolve("winhttp.dll", name);
+    }
+    match name {
+        "WinHttpReceiveResponse" => Some(winhttp_receive_offline as *const () as usize),
+        "WinHttpQueryDataAvailable" => Some(winhttp_query_data_offline as *const () as usize),
+        "WinHttpReadData" | "WinHttpWriteData" => {
+            Some(winhttp_read_write_offline as *const () as usize)
+        }
+        "WinHttpOpen"
+        | "WinHttpOpenRequest"
+        | "WinHttpCloseHandle"
+        | "WinHttpAddRequestHeaders"
+        | "WinHttpCrackUrl"
+        | "WinHttpSetOption"
+        | "WinHttpSetStatusCallback"
+        | "WinHttpSetTimeouts"
+        | "WinHttpQueryHeaders" => {
+            let address = crate::loader::host_export("winhttp.dll", name);
+            (address != 0).then_some(address)
+        }
+        _ => None,
+    }
 }
 
 // ============================================================================
@@ -611,18 +678,19 @@ pub fn resolve_os_hle(dll_lower: &str, func_name: &str) -> Option<usize> {
             "gethostname" => wsa_gethostname as *const () as usize,
             _ => return None,
         }),
-        "winhttp.dll" | "wininet.dll" => Some(match func_name {
-            "WinHttpOpen" | "WinHttpConnect" | "WinHttpOpenRequest" | "InternetOpenW"
-            | "InternetOpenA" => winhttp_open as *const () as usize,
-            "WinHttpCloseHandle" | "InternetCloseHandle" => winhttp_close as *const () as usize,
-            "WinHttpSendRequest" | "WinHttpReceiveResponse" | "WinHttpQueryHeaders" => {
-                winhttp_fail_offline as *const () as usize
-            }
+        "winhttp.dll" => resolve_offline_winhttp(func_name),
+        "wininet.dll" => Some(match func_name {
+            "InternetOpenW" | "InternetOpenA" => winhttp_open as *const () as usize,
+            "InternetCloseHandle" => winhttp_close as *const () as usize,
             _ => return None,
         }),
         "xcurl.dll" => Some(match func_name {
-            "curl_global_init" | "curl_easy_setopt" | "curl_easy_getinfo"
-            | "curl_multi_cleanup" | "curl_multi_add_handle" | "curl_multi_remove_handle"
+            "curl_global_init"
+            | "curl_easy_setopt"
+            | "curl_easy_getinfo"
+            | "curl_multi_cleanup"
+            | "curl_multi_add_handle"
+            | "curl_multi_remove_handle"
             | "curl_multi_setopt" => xcurl_ok as *const () as usize,
             "curl_global_cleanup" | "curl_easy_cleanup" | "curl_slist_free_all" => {
                 xcurl_noop as *const () as usize
@@ -649,12 +717,14 @@ pub fn resolve_os_hle(dll_lower: &str, func_name: &str) -> Option<usize> {
             "UuidCompare" => uuid_compare as *const () as usize,
             _ => return None,
         }),
-        "kernel32.dll" | "kernelbase.dll" if reported_core_count().is_some() => Some(match func_name {
-            "GetActiveProcessorCount" | "GetMaximumProcessorCount" => {
-                kernel32_get_reported_processor_count as *const () as usize
-            }
-            _ => return None,
-        }),
+        "kernel32.dll" | "kernelbase.dll" if reported_core_count().is_some() => {
+            Some(match func_name {
+                "GetActiveProcessorCount" | "GetMaximumProcessorCount" => {
+                    kernel32_get_reported_processor_count as *const () as usize
+                }
+                _ => return None,
+            })
+        }
         _ => None,
     }
 }
@@ -662,11 +732,7 @@ pub fn resolve_os_hle(dll_lower: &str, func_name: &str) -> Option<usize> {
 /// Parses `STRATA_REPORT_CORES=<n>` (clamped to `1..=64`).
 pub fn parse_report_cores(raw: &str) -> Option<u32> {
     let n = raw.trim().parse::<u32>().ok()?;
-    if n == 0 {
-        None
-    } else {
-        Some(n.min(64))
-    }
+    if n == 0 { None } else { Some(n.min(64)) }
 }
 
 /// Returns the spoofed CPU core count when `STRATA_REPORT_CORES=<n>` is set.
@@ -706,10 +772,7 @@ unsafe extern "C" fn xcurl_strerror(_code: i32) -> *const i8 {
     c"Offline (Strata)".as_ptr()
 }
 
-unsafe extern "C" fn xcurl_multi_perform(
-    _multi: *mut c_void,
-    running_handles: *mut i32,
-) -> i32 {
+unsafe extern "C" fn xcurl_multi_perform(_multi: *mut c_void, running_handles: *mut i32) -> i32 {
     if !running_handles.is_null() {
         unsafe { *running_handles = 0 };
     }
@@ -748,6 +811,59 @@ pub fn unpin_affinity_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_winhttp_data_operations_fail_and_clear_output_counts() {
+        let mut count = 99;
+        assert_eq!(
+            unsafe { winhttp_query_data_offline(std::ptr::null_mut(), &mut count) },
+            0
+        );
+        assert_eq!(count, 0);
+        count = 99;
+        assert_eq!(
+            unsafe {
+                winhttp_read_write_offline(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut count,
+                )
+            },
+            0
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            unsafe { winhttp_receive_offline(std::ptr::null_mut(), std::ptr::null_mut()) },
+            0
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_winhttp_uses_real_session_handles_and_blocks_connect() {
+        use std::ffi::c_void;
+        type Open =
+            unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
+        type Timeouts = unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32) -> i32;
+        type Connect = unsafe extern "system" fn(*mut c_void, *const u16, u16, u32) -> *mut c_void;
+        type Close = unsafe extern "system" fn(*mut c_void) -> i32;
+        let open: Open =
+            unsafe { std::mem::transmute(resolve_offline_winhttp("WinHttpOpen").unwrap()) };
+        let timeouts: Timeouts =
+            unsafe { std::mem::transmute(resolve_offline_winhttp("WinHttpSetTimeouts").unwrap()) };
+        let connect: Connect =
+            unsafe { std::mem::transmute(resolve_offline_winhttp("WinHttpConnect").unwrap()) };
+        let close: Close =
+            unsafe { std::mem::transmute(resolve_offline_winhttp("WinHttpCloseHandle").unwrap()) };
+        let session = unsafe { open(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), 0) };
+        assert!(!session.is_null());
+        assert_ne!(unsafe { timeouts(session, 1000, 1000, 1000, 1000) }, 0);
+        let host: Vec<u16> = "example.com\0".encode_utf16().collect();
+        assert!(unsafe { connect(session, host.as_ptr(), 443, 0) }.is_null());
+        assert_ne!(unsafe { close(session) }, 0);
+        assert!(resolve_offline_winhttp("WinHttpWebSocketSend").is_none());
+    }
 
     #[test]
     fn rpc_uuid_create_and_roundtrip() {
@@ -799,7 +915,10 @@ mod tests {
         assert!(resolve_os_hle("xcurl.dll", "curl_multi_perform").is_some());
         let h = unsafe { xcurl_alloc_handle() };
         assert!(!h.is_null());
-        assert_eq!(unsafe { xcurl_perform_offline(h) }, CURLE_COULDNT_RESOLVE_HOST);
+        assert_eq!(
+            unsafe { xcurl_perform_offline(h) },
+            CURLE_COULDNT_RESOLVE_HOST
+        );
         let mut running = 7;
         assert_eq!(unsafe { xcurl_multi_perform(h, &mut running) }, CURLE_OK);
         assert_eq!(running, 0);

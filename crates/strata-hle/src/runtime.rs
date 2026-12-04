@@ -25,7 +25,7 @@ pub fn classify_dll(dll_name: &str) -> DllClass {
     let lower = dll_name.to_ascii_lowercase();
     match lower.as_str() {
         "ws2_32.dll" | "winhttp.dll" | "wininet.dll" | "iphlpapi.dll"
-            if crate::config::runtime().offline_network =>
+            if crate::netoff::enabled() =>
         {
             DllClass::StrataHle
         }

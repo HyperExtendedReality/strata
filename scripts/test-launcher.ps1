@@ -86,6 +86,24 @@ try {
         $archiveDigest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
         $installed = & $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot
         Assert ([IO.File]::Exists((Join-Path $installed.releaseRoot $name))) 'Portable install is missing its runner.'
+        if (-not $IsWindows -and $name -ceq 'strata-cli') {
+            # Let the OS apply the current umask to a control file, including
+            # masks that deliberately remove owner execute permission.
+            $controlPath = Join-Path $root 'mode-control'
+            $controlOptions = [IO.FileStreamOptions]::new()
+            $controlOptions.Mode = [IO.FileMode]::CreateNew
+            $controlOptions.Access = [IO.FileAccess]::Write
+            $controlOptions.UnixCreateMode = [IO.UnixFileMode]0x1ed
+            $control = [IO.FileStream]::new($controlPath, $controlOptions)
+            $control.Dispose()
+            $expectedExecute = [IO.File]::GetUnixFileMode($controlPath) -band [IO.UnixFileMode]0x49
+            foreach ($executable in @('strata-cli', 'scripts/launch_linux.sh', 'scripts/check-host-runners.sh')) {
+                $mode = [IO.File]::GetUnixFileMode((Join-Path $installed.releaseRoot $executable))
+                Assert (($mode -band [IO.UnixFileMode]0x49) -eq $expectedExecute) "Installed executable has incorrect execute permissions: $executable"
+            }
+            $docMode = [IO.File]::GetUnixFileMode((Join-Path $installed.releaseRoot 'README.md'))
+            Assert (($docMode -band [IO.UnixFileMode]::UserExecute) -eq 0) 'A non-executable package member became executable.'
+        }
         $runnerFile = Join-Path $installed.releaseRoot $name
         $originalRunner = [IO.File]::ReadAllBytes($runnerFile)
         $selectionBefore = [IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json'))

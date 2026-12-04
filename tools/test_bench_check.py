@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('bench_check', Path(__file__).with_name('bench-check.py'))
 bench = importlib.util.module_from_spec(spec)
@@ -65,6 +66,17 @@ class ReportValidation(unittest.TestCase):
         digest = hashlib.sha256(raw).hexdigest()
         self.assertEqual([], bench.verify_report(self.report(raw_log_sha256=digest), raw_bytes=raw))
         self.assertTrue(bench.verify_report(self.report(raw_log_sha256=digest), raw_bytes=b'other'))
+
+    def test_raw_log_file_is_bounded_and_hashes_exact_bytes(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory, patch.object(bench, 'MAX_INPUT_BYTES', 8):
+            path = Path(directory) / 'raw.log'
+            path.write_bytes(b'\xef\xbb\xbfhi\r\n!')
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual([], bench.verify_report(self.report(raw_log_sha256=digest), raw_log_path=path))
+            path.write_bytes(b'x' * 9)
+            with self.assertRaisesRegex(ValueError, 'raw log exceeds'):
+                bench.verify_report(self.report(raw_log_sha256=digest), raw_log_path=path)
 
     def test_cli_reports_bad_input_and_continues_to_next_report(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -15,6 +15,24 @@ param(
 
 $ErrorActionPreference = "Stop"
 if ($Pairs -lt 6 -or $Pairs % 2 -ne 0) { throw "ABBA requires an even number of pairs, at least 6." }
+
+function ConvertTo-EnvironmentOverrides([string]$Spec) {
+    $overrides = @{}
+    if (-not $Spec) { return $overrides }
+    foreach ($entry in $Spec.Split(';')) {
+        if ($entry -notmatch '^([^=;]+)=(.*)$' -or [string]::IsNullOrWhiteSpace($matches[1])) {
+            throw "Invalid environment override '$entry'; expected NAME=VALUE."
+        }
+        $name = $matches[1]
+        if ($overrides.ContainsKey($name)) { throw "Duplicate environment override '$name'." }
+        $overrides[$name] = $matches[2]
+    }
+    return $overrides
+}
+
+# Validate both arms before starting any benchmark or changing the environment.
+$overridesA = ConvertTo-EnvironmentOverrides $EnvA
+$overridesB = ConvertTo-EnvironmentOverrides $EnvB
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $order = @()
@@ -31,22 +49,18 @@ foreach ($arm in $order) {
     $csv = Join-Path $OutDir ("run_{0:D2}_{1}.csv" -f $runIdx, $arm)
     if (Test-Path -LiteralPath $csv) { throw "Refusing to reuse existing run: $csv" }
     Write-Host "[ABBA] Run $runIdx/$($order.Count) Arm=$arm -> $csv"
-    $envSpec = if ($arm -eq "A") { $EnvA } else { $EnvB }
+    $overrides = if ($arm -eq "A") { $overridesA } else { $overridesB }
     $saved = @{}
-    if ($envSpec) {
-        foreach ($kv in $envSpec.Split(';')) {
-            if ($kv -match '^([^=]+)=(.*)$') {
-                $saved[$matches[1]] = [Environment]::GetEnvironmentVariable($matches[1])
-                [Environment]::SetEnvironmentVariable($matches[1], $matches[2])
-            }
-        }
-    }
     try {
+        foreach ($name in $overrides.Keys) {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            [Environment]::SetEnvironmentVariable($name, $overrides[$name], 'Process')
+        }
         & cargo run --release -p strata-cli -- run $ExePath --window --frame-times $csv --offline
         if ($LASTEXITCODE -ne 0) { throw "Benchmark run $runIdx failed with exit code $LASTEXITCODE" }
     } finally {
         foreach ($k in $saved.Keys) {
-            [Environment]::SetEnvironmentVariable($k, $saved[$k])
+            [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process')
         }
     }
     if ($arm -eq "A") { $aFiles += $csv } else { $bFiles += $csv }

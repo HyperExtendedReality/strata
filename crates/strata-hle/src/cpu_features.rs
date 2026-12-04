@@ -61,7 +61,13 @@ fn detected(_: &str) -> bool {
 /// Prints one warning per missing feature (call once at startup).
 pub fn warn_missing() {
     for (f, what) in missing_console_features() {
-        eprintln!("[strata] warning: host CPU lacks {f} ({what}); titles that use it may fail");
+        if f == "sse4a" && cfg!(all(windows, target_arch = "x86_64")) {
+            eprintln!(
+                "[strata] warning: host CPU lacks {f} ({what}); supported instructions are emulated on illegal-instruction faults"
+            );
+        } else {
+            eprintln!("[strata] warning: host CPU lacks {f} ({what}); titles that use it may fail");
+        }
     }
 }
 

@@ -86,6 +86,7 @@ pub mod watchpoint;
 pub mod wgs;
 pub mod xasync;
 pub mod xcurl;
+mod xdsp;
 pub mod xg;
 pub mod xgameruntime;
 pub mod xmem_breakdown;

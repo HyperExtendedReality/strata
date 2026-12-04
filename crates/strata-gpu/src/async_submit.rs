@@ -882,21 +882,27 @@ impl<T> BoundedReaperQueue<T> {
 }
 
 /// Checks whether two submission parts can be joined without introducing an
-/// in-place write hazard (`host::joinable` fix: never join a part reading title
-/// memory with a part writing the same range).
+/// in-place memory hazard. Ranges are `(start, length)` half-open intervals.
+/// Any unrepresentable interval is rejected conservatively.
 pub fn host_parts_joinable(
     prev_reads: &[(u64, u64)],
     prev_writes: &[(u64, u64)],
     next_reads: &[(u64, u64)],
     next_writes: &[(u64, u64)],
 ) -> bool {
+    if prev_reads.iter().chain(prev_writes).chain(next_reads).chain(next_writes)
+        .any(|&(start, len)| start.checked_add(len).is_none())
+    {
+        return false;
+    }
     let overlaps = |a: (u64, u64), b: (u64, u64)| {
-        let a_end = a.0.saturating_add(a.1);
-        let b_end = b.0.saturating_add(b.1);
+        if a.1 == 0 || b.1 == 0 { return false; }
+        let a_end = a.0 + a.1;
+        let b_end = b.0 + b.1;
         a.0 < b_end && b.0 < a_end
     };
     for &w in prev_writes {
-        if next_reads.iter().any(|&r| overlaps(w, r)) {
+        if next_reads.iter().chain(next_writes).any(|&r| overlaps(w, r)) {
             return false;
         }
     }
@@ -932,6 +938,10 @@ mod overlapped_submit_tests {
         assert!(host_parts_joinable(&[(0x1000, 64)], &[], &[(0x2000, 64)], &[(0x3000, 64)]));
         assert!(!host_parts_joinable(&[(0x1000, 64)], &[], &[], &[(0x1020, 64)]));
         assert!(!host_parts_joinable(&[], &[(0x1000, 64)], &[(0x1000, 32)], &[]));
+        assert!(!host_parts_joinable(&[], &[(0x1000, 64)], &[], &[(0x1020, 64)]));
+        assert!(host_parts_joinable(&[], &[(0x1000, 64)], &[], &[(0x1040, 64)]));
+        assert!(host_parts_joinable(&[], &[(0x1000, 64)], &[], &[(0x1020, 0)]));
+        assert!(!host_parts_joinable(&[], &[(u64::MAX, 1)], &[], &[]));
     }
 }
 

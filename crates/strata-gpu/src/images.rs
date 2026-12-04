@@ -645,6 +645,8 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<(), GpuError> {
+        validate_detile_jobs(jobs, src.len(), tight_len)?;
+        validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         let pipeline = self.pipeline_for(&detile_words(), None)?;
         let regions = copy_regions(img, tight_len, block);
         let mut staging = self.alloc_bda_buffer(src.len().max(16) as u64)?;
@@ -709,16 +711,22 @@ impl ComputeRunner {
     /// Patches a device-local raw-texture mirror with dirty `(dword, value)`
     /// writes (`scatter_upload.slang`), then detiles the mirror into `img`
     /// (`detile.slang`), all in one submission: only the changed dwords cross
-    /// the bus. `mirror_bda` holds the title-memory layout `jobs` read.
+    /// the bus. `mirror` holds the title-memory layout `jobs` read.
     pub fn patch_mirror_and_detile(
         &self,
         img: &GpuImage,
-        mirror_bda: u64,
+        mirror: &crate::runner::BdaBuffer,
         entries: &[(u32, u32)],
         jobs: &[GpuDetileJob],
         tight_len: usize,
         block: u32,
     ) -> Result<(), GpuError> {
+        validate_mirror_patch(jobs, mirror.size, tight_len, entries)?;
+        validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
+        if (entries.len() as u64).div_ceil(64) > u64::from(self.max_workgroup_count[0]) {
+            return Err(GpuError::Unsupported("GPU mirror patch exceeds dispatch limits"));
+        }
+        let mirror_bda = mirror.bda;
         let detile = self.pipeline_for(&detile_words(), None)?;
         let scatter = if entries.is_empty() {
             None
@@ -783,6 +791,8 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<PendingUpload, GpuError> {
+        validate_detile_jobs(jobs, src.len(), tight_len)?;
+        validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         let pipeline = self.pipeline_for(&detile_words(), None)?;
         let regions = copy_regions(img, tight_len, block);
         let mut staging = self.alloc_bda_buffer(src.len().max(16) as u64)?;
@@ -1876,6 +1886,73 @@ pub struct GpuDetileJob {
     pub mode: u32,
 }
 
+/// Reject malformed jobs before GPU buffer-device-address accesses. The output
+/// must be entirely covered exactly once, so the image copy cannot read
+/// uninitialized bytes and concurrent invocations cannot race on output.
+fn validate_detile_jobs(jobs: &[GpuDetileJob], src_len: usize, tight_len: usize) -> Result<(), GpuError> {
+    let invalid = || GpuError::Unsupported("invalid GPU detile job or buffer range");
+    let mut outputs = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if job.width == 0 || job.height == 0 || job.width > u32::MAX - 7
+            || !matches!(job.bpp, 1 | 2 | 4 | 8 | 16)
+            || !matches!(job.mode, 0 | 1 | 2 | 25 | 26 | 27)
+        {
+            return Err(invalid());
+        }
+        let (w, h, bpp) = (u64::from(job.width), u64::from(job.height), u64::from(job.bpp));
+        let linear = w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).ok_or_else(invalid)?;
+        let tiled = match job.mode {
+            0 => Some(linear),
+            2 => w.checked_mul(bpp).and_then(|n| n.checked_add(255))
+                .map(|n| n & !255).and_then(|pitch| pitch.checked_mul(h)),
+            _ => w.div_ceil(8).checked_mul(h.div_ceil(8))
+                .and_then(|n| n.checked_mul(64)).and_then(|n| n.checked_mul(bpp)),
+        }.ok_or_else(invalid)?;
+        let src_end = job.src_offset.checked_add(tiled).ok_or_else(invalid)?;
+        let dst_end = job.dst_offset.checked_add(linear).ok_or_else(invalid)?;
+        if src_end > src_len as u64 || dst_end > tight_len as u64
+            || job.src_offset % bpp != 0 || job.dst_offset % bpp != 0 {
+            return Err(invalid());
+        }
+        outputs.push((job.dst_offset, dst_end));
+    }
+    outputs.sort_unstable();
+    let mut cursor = 0;
+    for (start, end) in outputs {
+        if start != cursor { return Err(invalid()); }
+        cursor = end;
+    }
+    if cursor != tight_len as u64 || cursor == 0 { return Err(invalid()); }
+    Ok(())
+}
+
+fn validate_mirror_patch(
+    jobs: &[GpuDetileJob], mirror_size: u64, tight_len: usize, entries: &[(u32, u32)],
+) -> Result<(), GpuError> {
+    let invalid = || GpuError::Unsupported("invalid GPU mirror patch or buffer range");
+    let size = usize::try_from(mirror_size).map_err(|_| invalid())?;
+    validate_detile_jobs(jobs, size, tight_len)?;
+    u32::try_from(entries.len()).map_err(|_| invalid())?;
+    let mut offsets = std::collections::HashSet::with_capacity(entries.len());
+    for &(offset, _) in entries {
+        // Scatter invocations run concurrently; duplicate destinations would race.
+        if u64::from(offset) * 4 + 4 > mirror_size || !offsets.insert(offset) {
+            return Err(invalid());
+        }
+    }
+    entries.len().checked_mul(8).ok_or_else(invalid)?;
+    Ok(())
+}
+
+fn validate_detile_dispatch_limits(jobs: &[GpuDetileJob], limits: [u32; 3]) -> Result<(), GpuError> {
+    if limits[2] == 0 || jobs.iter().any(|job| {
+        job.width.div_ceil(8) > limits[0] || job.height.div_ceil(8) > limits[1]
+    }) {
+        return Err(GpuError::Unsupported("GPU detile exceeds dispatch limits"));
+    }
+    Ok(())
+}
+
 /// The dedicated transfer (copy engine) queue of a [`ComputeRunner`].
 pub struct TransferQueue {
     pub(crate) family: u32,
@@ -2180,7 +2257,7 @@ mod detile_upload_tests {
         src[len - 4..].copy_from_slice(&7u32.to_le_bytes());
         let writes = [(100, 0xA1B2_C3D4), ((len / 4 - 1) as u32, 7)];
         runner
-            .patch_mirror_and_detile(&img, mirror.bda, &writes, &jobs, len, 1)
+            .patch_mirror_and_detile(&img, &mirror, &writes, &jobs, len, 1)
             .unwrap();
         assert_eq!(runner.read_image(&img, len).unwrap(), src);
         runner.free_bda_buffer(mirror);
@@ -2258,5 +2335,47 @@ mod queue_conformance {
         D24S8EmulationHelper::quantize_depth_slice(&mut d32, 0.0);
         let roundtrip = D24S8EmulationHelper::pack_d32s8_for_readback(&d32, &s8);
         assert_eq!(roundtrip, src);
+    }
+}
+
+#[cfg(test)]
+mod detile_job_validation_tests {
+    use super::*;
+
+    #[test]
+    fn mirror_patch_rejects_out_of_bounds_and_racing_writes() {
+        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 4, height: 4, bpp: 4, mode: 0 };
+        assert!(validate_mirror_patch(&[job], 64, 64, &[(0, 1), (15, 2)]).is_ok());
+        assert!(validate_mirror_patch(&[job], 64, 64, &[(16, 1)]).is_err());
+        assert!(validate_mirror_patch(&[job], 64, 64, &[(1, 1), (1, 2)]).is_err());
+        assert!(validate_mirror_patch(&[job], 63, 64, &[]).is_err());
+    }
+
+    #[test]
+    fn rejects_dispatches_exceeding_device_limits() {
+        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 9, height: 17, bpp: 4, mode: 0 };
+        assert!(validate_detile_dispatch_limits(&[job], [2, 3, 1]).is_ok());
+        assert!(validate_detile_dispatch_limits(&[job], [1, 3, 1]).is_err());
+        assert!(validate_detile_dispatch_limits(&[job], [2, 2, 1]).is_err());
+        assert!(validate_detile_dispatch_limits(&[job], [2, 3, 0]).is_err());
+    }
+
+    #[test]
+    fn rejects_short_buffers_overlaps_gaps_and_unsupported_modes() {
+        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 9, height: 9, bpp: 4, mode: 1 };
+        assert!(validate_detile_jobs(&[job], 1024, 324).is_ok());
+        assert!(validate_detile_jobs(&[job], 1023, 324).is_err());
+        assert!(validate_detile_jobs(&[job], 1024, 323).is_err());
+        assert!(validate_detile_jobs(&[job, job], 1024, 648).is_err());
+        assert!(validate_detile_jobs(&[GpuDetileJob { dst_offset: 4, ..job }], 1024, 328).is_err());
+        assert!(validate_detile_jobs(&[GpuDetileJob { mode: 0x101, ..job }], 1024, 324).is_err());
+        assert!(validate_detile_jobs(&[GpuDetileJob { src_offset: u64::MAX, ..job }], 1024, 324).is_err());
+    }
+
+    #[test]
+    fn validates_pitched_rows_and_partial_tiles() {
+        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 3, height: 2, bpp: 4, mode: 2 };
+        assert!(validate_detile_jobs(&[job], 512, 24).is_ok());
+        assert!(validate_detile_jobs(&[job], 511, 24).is_err());
     }
 }

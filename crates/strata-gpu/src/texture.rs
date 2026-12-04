@@ -1866,7 +1866,7 @@ impl TextureCache {
                     && runner
                         .patch_mirror_and_detile(
                             &e.image,
-                            mirror.0.bda,
+                            &mirror.0,
                             &writes,
                             jobs,
                             *tight_len,
@@ -1891,7 +1891,7 @@ impl TextureCache {
                     let mirror = runner.alloc_vram_bda_buffer(src.len() as u64, src)?;
                     let done = runner.patch_mirror_and_detile(
                         &e.image,
-                        mirror.bda,
+                        &mirror,
                         &[],
                         jobs,
                         *tight_len,

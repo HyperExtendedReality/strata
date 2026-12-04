@@ -430,7 +430,17 @@ unsafe extern "system" fn file_get_information(this: *mut c_void, out: *mut [u32
         return E_INVALIDARG;
     }
     let f = &unsafe { com::<Arc<FileInner>>(this) }.inner;
-    let size = std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(0);
+    // Query the open file, not its original path: it may have been renamed
+    // or replaced since OpenFile. A closed or invalid handle must not look
+    // like a successfully queried empty file.
+    let guard = f.file.lock().unwrap();
+    let Some(file) = guard.as_ref() else {
+        return E_HANDLE;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return E_FAIL;
+    };
+    let size = metadata.len();
     let mut info = [0u32; 13];
     info[0] = 0x80; // FILE_ATTRIBUTE_NORMAL
     info[8] = (size >> 32) as u32;
@@ -1802,6 +1812,35 @@ mod tests {
         empty.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(gdeflate_pure_rust(&empty, 0), Ok(Vec::new()));
         assert_eq!(gdeflate_pure_rust(&empty, 1), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn file_information_uses_open_handle_and_rejects_closed_file() {
+        let path = std::env::temp_dir().join(format!(
+            "strata_ds_info_{}_{}",
+            std::process::id(),
+            NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, b"1234567").unwrap();
+        let file = File::open(&path).unwrap();
+        let inner = Arc::new(FileInner {
+            id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
+            // Deliberately unrelated to the open handle.
+            path: path.with_extension("missing"),
+            file: Mutex::new(Some(file)),
+        });
+        let object = boxed(&FILE_VTABLE, inner);
+        let mut info = [0u32; 13];
+        unsafe {
+            assert_eq!(file_get_information(object, &mut info), S_OK);
+            assert_eq!((info[8], info[9]), (0, 7));
+            file_close(object);
+            info[9] = 99;
+            assert_eq!(file_get_information(object, &mut info), E_HANDLE);
+            assert_eq!(info[9], 99);
+            release::<Arc<FileInner>>(object);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

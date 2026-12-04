@@ -78,20 +78,33 @@ fn resolve_sample_offsets(module: &mut ssa::SsaModule) -> Result<(), CompileErro
     use std::collections::HashMap;
 
     let mut consts: HashMap<ValueId, u32> = HashMap::new();
-    // Two passes resolve `AndU32(const, const)` (the 1D offset mask) whose
-    // operands may be defined in a later block.
-    for _ in 0..2 {
-        for inst in module.blocks.iter().flat_map(|b| &b.insts) {
-            let v = match inst.op {
-                SsaOp::ConstU32(c) => Some(c),
-                SsaOp::AndU32(a, b) => consts
-                    .get(&a)
-                    .zip(consts.get(&b))
-                    .map(|(a, b)| a & b),
-                _ => None,
-            };
-            if let Some(v) = v {
-                consts.insert(inst.id, v);
+    // Blocks need not be in definition order. Propagate through the whole
+    // constant AND graph rather than limiting the number of passes, which
+    // incorrectly rejects valid offsets with longer dependency chains.
+    let mut dependents: HashMap<ValueId, Vec<(ValueId, ValueId, ValueId)>> = HashMap::new();
+    let mut ready = std::collections::VecDeque::new();
+    for inst in module.blocks.iter().flat_map(|b| &b.insts) {
+        match inst.op {
+            SsaOp::ConstU32(value) => {
+                consts.insert(inst.id, value);
+                ready.push_back(inst.id);
+            }
+            SsaOp::AndU32(a, b) => {
+                dependents.entry(a).or_default().push((inst.id, a, b));
+                if a != b {
+                    dependents.entry(b).or_default().push((inst.id, a, b));
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(value) = ready.pop_front() {
+        for &(id, a, b) in dependents.get(&value).into_iter().flatten() {
+            if !consts.contains_key(&id) {
+                if let (Some(a), Some(b)) = (consts.get(&a), consts.get(&b)) {
+                    consts.insert(id, a & b);
+                    ready.push_back(id);
+                }
             }
         }
     }
@@ -741,6 +754,36 @@ mod tests {
         );
         m.blocks[0].insts[0].dead = true;
         assert!(resolve_sample_offsets(&mut m).is_ok());
+    }
+
+    #[test]
+    fn sample_offset_constants_propagate_through_reversed_chains() {
+        use ssa::{ImageDim, SampleExt, SsaInst, SsaOp, Ty, ValueId};
+        let v = ValueId(99);
+        let mut m = offset_module(SsaOp::ImageSample {
+            slot: 0, dim: ImageDim::D2, u: v, v, w: v,
+            lod: None, bias: None, implicit: true,
+            ext: SampleExt { offset: Some(ValueId(5)), ..Default::default() },
+        }, None);
+        let mut sample = m.blocks[0].insts.pop().unwrap();
+        sample.id = ValueId(10);
+        // Definitions are deliberately in reverse order, and include an AND
+        // with the same value on both inputs.
+        for (id, a, b) in [(5, 4, 4), (4, 3, 1), (3, 2, 1)] {
+            m.blocks[0].insts.push(SsaInst {
+                id: ValueId(id), ty: Ty::U32,
+                op: SsaOp::AndU32(ValueId(a), ValueId(b)), dead: false,
+            });
+        }
+        for (id, value) in [(1, 0x3f), (2, 0x3f)] {
+            m.blocks[0].insts.push(SsaInst {
+                id: ValueId(id), ty: Ty::U32, op: SsaOp::ConstU32(value), dead: false,
+            });
+        }
+        m.blocks[0].insts.push(sample);
+        resolve_sample_offsets(&mut m).unwrap();
+        assert_eq!(resolved_ext(&m).const_offset, Some([-1, 0, 0]));
+        assert_eq!(resolved_ext(&m).offset, None);
     }
 
     fn assert_spirv_valid(words: &[u32], tag: &str) {

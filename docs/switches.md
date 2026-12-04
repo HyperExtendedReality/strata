@@ -30,6 +30,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_LOG_GPUS`: Log enumerated Vulkan GPUs at startup.
 - `STRATA_REQUIRE_GPU`: Fail tests/runs if no Vulkan GPU is available.
 - `STRATA_RUN_GPU_TESTS`: Enable opt-in GPU parity tests; requires a usable Vulkan device.
+- `STRATA_CORPUS_CASE`, `STRATA_CORPUS_OUTPUT`: Internal variables used by shader corpus test subprocesses to select a case and its output file; they are not runtime configuration.
 
 ## Console Profile, Paths & Launcher
 

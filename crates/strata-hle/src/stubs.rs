@@ -41,7 +41,7 @@ const E_NOTIMPL: u64 = 0x8000_4001;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum UnimplementedPolicy {
-    /// Log, break into an attached debugger, then abort. The default:
+    /// Log, break into an attached debugger, then exit with a failure code. The default:
     /// carrying on usually crashes later, further from the cause.
     #[default]
     Trap = 0,
@@ -148,7 +148,7 @@ extern "system" fn on_unimplemented(site: &'static ImportSite) -> u64 {
                     DebugBreak();
                 }
             }
-            std::process::abort();
+            std::process::exit(1);
         }
     }
 }
@@ -233,7 +233,13 @@ pub fn stub_inventory() -> Vec<(String, String, u64)> {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.stubs
         .iter()
-        .map(|(_, s)| (s.dll.clone(), s.symbol.clone(), s.calls.load(Ordering::Relaxed)))
+        .map(|(_, s)| {
+            (
+                s.dll.clone(),
+                s.symbol.clone(),
+                s.calls.load(Ordering::Relaxed),
+            )
+        })
         .collect()
 }
 
@@ -285,6 +291,32 @@ mod tests {
             called_stubs()
                 .iter()
                 .any(|(_, s, n)| s == "StrataTestStubCall" && *n == 2)
+        );
+    }
+
+    #[test]
+    fn trap_reports_import_and_exits_without_breakpoint() {
+        const CHILD: &str = "STRATA_TEST_UNIMPLEMENTED_TRAP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            set_policy(UnimplementedPolicy::Trap);
+            let addr = stub_for("example.dll", "MissingExample").unwrap();
+            let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr) };
+            f();
+            panic!("trap returned");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stubs::tests::trap_reports_import_and_exits_without_breakpoint",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("unimplemented import example.dll!MissingExample called")
         );
     }
 

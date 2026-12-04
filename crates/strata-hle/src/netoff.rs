@@ -1,11 +1,12 @@
-//! System-wide offline network isolation (`STRATA_NETWORK=0` / `XCL_NETWORK=0`).
+//! Offline network filtering for imports resolved through Strata.
 //!
-//! Extends title-import stubs to system `winhttp.dll`, `wininet.dll`, and `ws2_32.dll`
+//! Filters selected imports from `winhttp.dll`, `wininet.dll`, and `ws2_32.dll`
 //! while preserving loopback connections (`127.0.0.0/8`, `::1`) and local name resolution
-//! (`""`, `"localhost"`, `"127.*"`, `"::1"`, and this machine's hostname).
+//! (`""`, `"localhost"`, `"127.*"`, and `"::1"`). This does not hook
+//! host system DLLs process-wide or filter network APIs outside this resolver.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007;
 pub const WSAENETUNREACH: i32 = 10051;
@@ -28,7 +29,9 @@ pub fn enabled() -> bool {
     if let Some(v) = OFFLINE_HERE.with(|o| o.get()) {
         return v;
     }
-    std::env::var("STRATA_NETWORK").is_ok_and(|v| v.trim() == "0")
+    crate::config::runtime().offline_network
+        || std::env::var("STRATA_NETWORK")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "offline"))
         || std::env::var("XCL_NETWORK").is_ok_and(|v| v.trim() == "0")
 }
 
@@ -58,7 +61,6 @@ pub unsafe fn is_loopback_sockaddr(name: *const u8, len: i32) -> bool {
 }
 
 static BLOCKED_CALLS: AtomicU32 = AtomicU32::new(0);
-static SYSTEM_HOOKS_INSTALLED: AtomicUsize = AtomicUsize::new(0);
 
 pub fn blocked_call_count() -> u32 {
     BLOCKED_CALLS.load(Ordering::Relaxed)
@@ -166,6 +168,48 @@ unsafe extern "system" fn netoff_connect(s: usize, name: *const u8, len: i32) ->
     -1
 }
 
+// Only permit binding loopback interfaces. A wildcard bind would expose the
+// process to remote peers even if outgoing connections were filtered.
+unsafe extern "system" fn netoff_bind(s: usize, name: *const u8, len: i32) -> i32 {
+    if unsafe { is_loopback_sockaddr(name, len) } {
+        let addr = crate::loader::host_export("ws2_32.dll", "bind");
+        if addr != 0 {
+            let f: unsafe extern "system" fn(usize, *const u8, i32) -> i32 =
+                unsafe { std::mem::transmute(addr) };
+            return unsafe { f(s, name, len) };
+        }
+    }
+    note_blocked();
+    unsafe { set_wsa_error(WSAENETUNREACH) };
+    -1
+}
+
+unsafe fn peer_is_loopback(s: usize) -> bool {
+    let addr = crate::loader::host_export("ws2_32.dll", "getpeername");
+    if addr == 0 {
+        return false;
+    }
+    let f: unsafe extern "system" fn(usize, *mut u8, *mut i32) -> i32 =
+        unsafe { std::mem::transmute(addr) };
+    let mut peer = [0u8; 128];
+    let mut len = peer.len() as i32;
+    unsafe { f(s, peer.as_mut_ptr(), &mut len) == 0 && is_loopback_sockaddr(peer.as_ptr(), len) }
+}
+
+unsafe extern "system" fn netoff_send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
+    if unsafe { peer_is_loopback(s) } {
+        let addr = crate::loader::host_export("ws2_32.dll", "send");
+        if addr != 0 {
+            let f: unsafe extern "system" fn(usize, *const u8, i32, i32) -> i32 =
+                unsafe { std::mem::transmute(addr) };
+            return unsafe { f(s, buf, len, flags) };
+        }
+    }
+    note_blocked();
+    unsafe { set_wsa_error(WSAENETUNREACH) };
+    -1
+}
+
 unsafe extern "system" fn netoff_sendto(
     s: usize,
     buf: *const u8,
@@ -174,7 +218,9 @@ unsafe extern "system" fn netoff_sendto(
     to: *const u8,
     tolen: i32,
 ) -> i32 {
-    if to.is_null() || unsafe { is_loopback_sockaddr(to, tolen) } {
+    if (to.is_null() && unsafe { peer_is_loopback(s) })
+        || (!to.is_null() && unsafe { is_loopback_sockaddr(to, tolen) })
+    {
         let orig = crate::loader::host_export("ws2_32.dll", "sendto");
         if orig != 0 {
             let f: unsafe extern "system" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32 =
@@ -306,6 +352,39 @@ unsafe extern "system" fn netoff_getaddrinfo_ex(
     WSAHOST_NOT_FOUND
 }
 
+/// Translate the standard Winsock 1 ordinal imports before offline dispatch.
+/// Unknown ordinals remain unresolved rather than escaping the offline policy.
+pub fn winsock_ordinal_name(symbol: &str) -> Option<&'static str> {
+    Some(
+        match symbol.strip_prefix("ordinal#")?.parse::<u16>().ok()? {
+            1 => "accept",
+            2 => "bind",
+            3 => "closesocket",
+            4 => "connect",
+            6 => "getsockname",
+            7 => "getsockopt",
+            9 => "htons",
+            10 => "inet_ntoa",
+            11 => "inet_addr",
+            13 => "ioctlsocket",
+            16 => "recv",
+            17 => "recvfrom",
+            18 => "select",
+            19 => "send",
+            20 => "sendto",
+            21 => "setsockopt",
+            22 => "shutdown",
+            23 => "socket",
+            52 => "gethostbyname",
+            57 => "gethostname",
+            111 => "WSAGetLastError",
+            115 => "WSAStartup",
+            151 => "__WSAFDIsSet",
+            _ => return None,
+        },
+    )
+}
+
 /// Resolves offline-isolated network exports for `winhttp.dll`, `wininet.dll`, and `ws2_32.dll`.
 pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
     match (dll_lower, func_name) {
@@ -323,6 +402,8 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
             "wininet.dll",
             "HttpSendRequestA" | "HttpSendRequestW" | "HttpSendRequestExA" | "HttpSendRequestExW",
         ) => Some(netoff_inet_send_request as *const () as usize),
+        ("ws2_32.dll", "bind") => Some(netoff_bind as *const () as usize),
+        ("ws2_32.dll", "send") => Some(netoff_send as *const () as usize),
         ("ws2_32.dll", "connect") => Some(netoff_connect as *const () as usize),
         ("ws2_32.dll", "sendto") => Some(netoff_sendto as *const () as usize),
         ("ws2_32.dll", "WSAConnect") => Some(netoff_wsa_connect as *const () as usize),
@@ -331,6 +412,19 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
         ("ws2_32.dll", "getaddrinfo") => Some(netoff_getaddrinfo as *const () as usize),
         ("ws2_32.dll", "GetAddrInfoW") => Some(netoff_getaddrinfo_w as *const () as usize),
         ("ws2_32.dll", "GetAddrInfoExW") => Some(netoff_getaddrinfo_ex as *const () as usize),
+        // These operations do not choose a remote destination. Real host
+        // sockets and the host WSA error state must be used consistently with
+        // the guarded connect/bind/send functions above.
+        (
+            "ws2_32.dll",
+            "accept" | "closesocket" | "getsockname" | "getsockopt" | "htons" | "inet_ntoa"
+            | "inet_addr" | "ioctlsocket" | "recv" | "recvfrom" | "select" | "setsockopt"
+            | "shutdown" | "socket" | "gethostname" | "WSAStartup" | "WSACleanup"
+            | "WSAGetLastError" | "WSASetLastError" | "__WSAFDIsSet",
+        ) => {
+            let addr = crate::loader::host_export("ws2_32.dll", func_name);
+            (addr != 0).then_some(addr)
+        }
         _ => None,
     }
 }
@@ -348,6 +442,8 @@ pub fn system_hook_targets() -> &'static [(&'static str, &'static str)] {
         ("wininet.dll", "HttpSendRequestW"),
         ("wininet.dll", "HttpSendRequestExA"),
         ("wininet.dll", "HttpSendRequestExW"),
+        ("ws2_32.dll", "bind"),
+        ("ws2_32.dll", "send"),
         ("ws2_32.dll", "connect"),
         ("ws2_32.dll", "WSAConnect"),
         ("ws2_32.dll", "sendto"),
@@ -359,16 +455,105 @@ pub fn system_hook_targets() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
-/// Marks system-wide offline network isolation as active for the process.
+/// Process-wide hooks are not installed; import filtering is handled by `resolve`.
+/// Returns the number of installed hooks (currently zero).
 pub fn install_system_hooks() -> usize {
-    let count = system_hook_targets().len();
-    SYSTEM_HOOKS_INSTALLED.store(count, Ordering::Release);
-    count
+    0
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reported_winhttp_calls_have_offline_handlers() {
+        for name in [
+            "WinHttpAddRequestHeaders",
+            "WinHttpCrackUrl",
+            "WinHttpQueryDataAvailable",
+            "WinHttpReadData",
+            "WinHttpSetOption",
+            "WinHttpSetStatusCallback",
+            "WinHttpSetTimeouts",
+            "WinHttpWriteData",
+        ] {
+            assert!(
+                crate::os_thunks::resolve_os_hle("winhttp.dll", name).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn winsock_ordinals_are_translated_without_guessing_unknowns() {
+        assert_eq!(
+            super::winsock_ordinal_name("ordinal#115"),
+            Some("WSAStartup")
+        );
+        assert_eq!(super::winsock_ordinal_name("ordinal#4"), Some("connect"));
+        assert_eq!(super::winsock_ordinal_name("ordinal#20"), Some("sendto"));
+        assert_eq!(super::winsock_ordinal_name("ordinal#65535"), None);
+        assert_eq!(super::winsock_ordinal_name("connect"), None);
+    }
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn reported_ordinals_resolve_through_guarded_offline_dispatch() {
+        OFFLINE_HERE.with(|v| v.set(Some(true)));
+        for ordinal in [
+            111, 115, 151, 1, 2, 3, 4, 52, 57, 6, 7, 9, 11, 10, 13, 16, 17, 18, 19, 20, 21, 22, 23,
+        ] {
+            let symbol = format!("ordinal#{ordinal}");
+            let name = winsock_ordinal_name(&symbol).unwrap();
+            let expected = resolve("ws2_32.dll", name).expect(&symbol);
+            assert_eq!(
+                crate::thunks::resolve_hle("WS2_32.dll", &symbol),
+                Some(expected),
+                "{symbol}"
+            );
+        }
+        assert_eq!(
+            crate::runtime::classify_dll("WS2_32.dll"),
+            crate::runtime::DllClass::StrataHle
+        );
+        assert_eq!(
+            crate::thunks::resolve_hle("ws2_32.dll", "ordinal#65535"),
+            None
+        );
+        OFFLINE_HERE.with(|v| v.set(None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_sockets_use_host_errors_and_block_remote_destinations() {
+        OFFLINE_HERE.with(|v| v.set(Some(true)));
+        unsafe {
+            let startup: unsafe extern "system" fn(u16, *mut u8) -> i32 =
+                std::mem::transmute(resolve("ws2_32.dll", "WSAStartup").unwrap());
+            let socket: unsafe extern "system" fn(i32, i32, i32) -> usize =
+                std::mem::transmute(resolve("ws2_32.dll", "socket").unwrap());
+            let close: unsafe extern "system" fn(usize) -> i32 =
+                std::mem::transmute(resolve("ws2_32.dll", "closesocket").unwrap());
+            let get_error: unsafe extern "system" fn() -> i32 =
+                std::mem::transmute(resolve("ws2_32.dll", "WSAGetLastError").unwrap());
+            let cleanup: unsafe extern "system" fn() -> i32 =
+                std::mem::transmute(resolve("ws2_32.dll", "WSACleanup").unwrap());
+            let mut data = [0u64; 64];
+            assert_eq!(startup(0x0202, data.as_mut_ptr().cast()), 0);
+            let s = socket(2, 1, 6);
+            assert_ne!(s, usize::MAX);
+            let mut remote = [0u8; 16];
+            remote[..2].copy_from_slice(&2u16.to_le_bytes());
+            remote[4..8].copy_from_slice(&[8, 8, 8, 8]);
+            assert_eq!(netoff_connect(s, remote.as_ptr(), 16), -1);
+            assert_eq!(get_error(), WSAENETUNREACH);
+            assert_eq!(netoff_bind(s, remote.as_ptr(), 16), -1);
+            assert_eq!(get_error(), WSAENETUNREACH);
+            assert_eq!(close(s), 0);
+            assert_eq!(cleanup(), 0);
+        }
+        OFFLINE_HERE.with(|v| v.set(None));
+    }
 
     #[test]
     fn detects_ipv4_and_ipv6_loopback_sockaddrs() {
@@ -418,8 +603,11 @@ mod tests {
     #[test]
     fn resolves_all_system_hook_targets() {
         for &(dll, sym) in system_hook_targets() {
-            assert!(resolve(dll, sym).is_some(), "missing netoff resolve for {dll}!{sym}");
+            assert!(
+                resolve(dll, sym).is_some(),
+                "missing netoff resolve for {dll}!{sym}"
+            );
         }
-        assert_eq!(install_system_hooks(), system_hook_targets().len());
+        assert_eq!(install_system_hooks(), 0);
     }
 }

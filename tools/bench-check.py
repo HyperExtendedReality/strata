@@ -66,8 +66,16 @@ def compute_digest(data: dict) -> str:
 
 
 def raw_file_sha256(path: Path) -> str:
-    """Compute SHA-256 over the exact raw bytes of a file (preserving BOM/CRLF)."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """Hash exact raw bytes, enforcing the same input limit as report parsing."""
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(min(1024 * 1024, MAX_INPUT_BYTES + 1 - total)):
+            total += len(chunk)
+            if total > MAX_INPUT_BYTES:
+                raise ValueError(f"raw log exceeds {MAX_INPUT_BYTES} bytes")
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def extract_wrapped_json(raw_bytes: bytes) -> dict:

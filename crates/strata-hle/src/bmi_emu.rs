@@ -298,18 +298,20 @@ fn write_gpr_sized(gpr: &mut [u64; 16], dst: u8, val: u64, bytes: u8) {
     }
 }
 
-/// Executes a decoded BMI1 / BMI2 / MOVBE / LZCNT / TZCNT instruction on `gpr[0..16]`.
+/// Executes an instruction and returns the mask and values of updated flags.
+/// Currently the returned flags cover the defined CF and ZF results of LZCNT/TZCNT.
 pub fn execute<E, R, W>(
     insn: &BmiInsn,
     gpr: &mut [u64; 16],
     mut ea: E,
     mut read_mem: R,
     mut write_mem: W,
-) where
+) -> (u32, u32) where
     E: FnMut(Mem) -> u64,
     R: FnMut(u64, &mut [u8]),
     W: FnMut(u64, &[u8]),
 {
+    let mut flags = (0, 0);
     match insn.op {
         BmiOp::Andn { dst, vsrc, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
@@ -475,6 +477,7 @@ pub fn execute<E, R, W>(
                 _ => u64::from(s.leading_zeros()),
             };
             write_gpr_sized(gpr, dst, out, bytes);
+            flags = (0x41, u32::from(s == 0) | (u32::from(out == 0) << 6));
         }
         BmiOp::Tzcnt { dst, src, bytes } => {
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
@@ -484,8 +487,10 @@ pub fn execute<E, R, W>(
                 _ => u64::from(s.trailing_zeros()),
             };
             write_gpr_sized(gpr, dst, out, bytes);
+            flags = (0x41, u32::from(s == 0) | (u32::from(out == 0) << 6));
         }
     }
+    flags
 }
 
 /// Summary of `LZCNT`/`TZCNT` binary patching across `.pdata` function ranges.
@@ -688,6 +693,22 @@ pub fn patch_lzcnt_tzcnt_in_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_instructions_report_defined_flags() {
+        for (op, input, expected) in [
+            (BmiOp::Lzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 0, 1),
+            (BmiOp::Lzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 0x8000_0000, 0x40),
+            (BmiOp::Tzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 0, 1),
+            (BmiOp::Tzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 1, 0x40),
+            (BmiOp::Tzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 2, 0),
+        ] {
+            let mut regs = [0; 16];
+            regs[1] = input;
+            let flags = execute(&BmiInsn { op, len: 4 }, &mut regs, |_| 0, |_, _| {}, |_, _| {});
+            assert_eq!(flags, (0x41, expected));
+        }
+    }
 
     #[test]
     fn patchers_reject_overflowing_addresses_without_modifying_code() {

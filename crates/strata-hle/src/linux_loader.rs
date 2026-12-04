@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::pe::{Pe64Info, PeError, parse_pe64, u16_at, u32_at, u64_at};
+use crate::pe::{Pe64Info, PeError, parse_pe64, u32_at, u64_at};
 use crate::thunks::{logged_unimplemented_stub, resolve_hle};
 
 const REL_BASED_DIR64: u16 = 10;
@@ -264,6 +264,8 @@ pub struct LinuxBindReport {
     pub unresolved: Vec<String>,
     /// Every import seen, in table order.
     pub imports: Vec<LinuxImport>,
+    /// Structural errors that prevented a complete inspection of required imports.
+    pub malformed: Vec<String>,
 }
 
 impl LinuxBindReport {
@@ -285,10 +287,11 @@ impl LinuxBindReport {
 
     /// Fails with every unresolved required import named.
     pub fn ensure_required_resolved(&self) -> Result<(), LinuxLoadError> {
-        let missing: Vec<String> = self
+        let mut missing: Vec<String> = self
             .required_unresolved()
             .map(|i| format!("{}!{}", i.dll, i.symbol))
             .collect();
+        missing.extend(self.malformed.iter().cloned());
         if missing.is_empty() {
             Ok(())
         } else {
@@ -310,15 +313,26 @@ fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
 /// thunks (and logged unimplemented stubs for unknown imports).
 pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) -> LinuxBindReport {
     let mut report = LinuxBindReport::default();
-    let Some((imp_rva, _imp_size)) = data_directory(raw, DIR_IMPORT) else {
+    let Some((imp_rva, imp_size)) = data_directory(raw, DIR_IMPORT) else {
+        // Delay imports are an independent directory and can exist even when
+        // the ordinary import directory is absent.
+        record_delay_imports(raw, &mut report);
         return report;
     };
     let mut desc_off = imp_rva as usize;
-    while desc_off + 20 <= image_buf.len() {
+    let directory_end = desc_off.checked_add(imp_size as usize);
+    let Some(directory_end) = directory_end.filter(|end| *end <= image_buf.len()) else {
+        report.malformed.push("<import directory outside image>".into());
+        record_delay_imports(raw, &mut report);
+        return report;
+    };
+    let mut terminated = false;
+    while desc_off.checked_add(20).is_some_and(|end| end <= directory_end) {
         let orig_first_thunk = u32_at(image_buf, desc_off) as usize;
         let name_rva = u32_at(image_buf, desc_off + 12) as usize;
         let first_thunk = u32_at(image_buf, desc_off + 16) as usize;
-        if name_rva == 0 && first_thunk == 0 {
+        if image_buf[desc_off..desc_off + 20].iter().all(|byte| *byte == 0) {
+            terminated = true;
             break;
         }
         let dll_name = read_cstr(image_buf, name_rva)
@@ -329,11 +343,24 @@ pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) ->
         } else {
             first_thunk
         };
+        if first_thunk == 0 {
+            report.malformed.push(format!("{dll_name}!<missing IAT>"));
+            desc_off += 20;
+            continue;
+        }
         let mut idx = 0usize;
         loop {
-            let l_off = lookup_base.saturating_add(idx * 8);
-            let iat_off = first_thunk.saturating_add(idx * 8);
-            if l_off + 8 > image_buf.len() || iat_off + 8 > image_buf.len() {
+            let Some(offset) = idx.checked_mul(8) else {
+                report.malformed.push(format!("{dll_name}!<import table overflow>"));
+                break;
+            };
+            let (Some(l_off), Some(iat_off)) = (lookup_base.checked_add(offset), first_thunk.checked_add(offset)) else {
+                report.malformed.push(format!("{dll_name}!<import table overflow>"));
+                break;
+            };
+            if l_off.checked_add(8).is_none_or(|end| end > image_buf.len())
+                || iat_off.checked_add(8).is_none_or(|end| end > image_buf.len()) {
+                report.malformed.push(format!("{dll_name}!<truncated import table>"));
                 break;
             }
             let entry = u64_at(image_buf, l_off);
@@ -344,13 +371,12 @@ pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) ->
             let func_name = if (entry & (1u64 << 63)) != 0 {
                 format!("ordinal#{}", entry & 0xffff)
             } else {
-                let hint_name_rva = (entry & 0x7fff_ffff) as usize;
-                let _hint = if hint_name_rva + 2 <= image_buf.len() {
-                    u16_at(image_buf, hint_name_rva)
-                } else {
-                    0
-                };
-                read_cstr(image_buf, hint_name_rva + 2)
+                // A PE32+ import-by-name value is a 31-bit RVA. Do not mask
+                // malformed high bits into a different, valid symbol name.
+                let hint_name_rva = entry as usize;
+                (entry <= 0x7fff_ffff)
+                    .then(|| hint_name_rva.checked_add(2).and_then(|off| read_cstr(image_buf, off)))
+                    .flatten()
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| format!("<invalid import name at RVA 0x{hint_name_rva:x}>"))
             };
@@ -376,6 +402,9 @@ pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) ->
             idx += 1;
         }
         desc_off += 20;
+    }
+    if !terminated {
+        report.malformed.push("<unterminated import directory>".into());
     }
     record_delay_imports(raw, &mut report);
     report
@@ -653,6 +682,12 @@ mod tests {
         assert_eq!(u64_at(&image, 0x240), stub);
         assert_eq!(u64_at(&image, 0x248), stub);
 
+        // High bits on a name RVA must not be truncated into the valid
+        // "Missing" name at 0x280.
+        image[0x200..0x208].copy_from_slice(&0x1_0000_0280u64.to_le_bytes());
+        let malformed_rva = bind_iat_in_buffer(&raw, &info, &mut image);
+        assert_eq!(malformed_rva.imports[0].symbol, "<invalid import name at RVA 0x100000280>");
+
         image[0x10c..0x110].copy_from_slice(&0x900u32.to_le_bytes());
         image[0x200..0x208].copy_from_slice(&0x800u64.to_le_bytes());
         let malformed = bind_iat_in_buffer(&raw, &info, &mut image);
@@ -664,6 +699,36 @@ mod tests {
                 "<invalid DLL name at RVA 0x900>!ordinal#42"
             ]
         );
+    }
+
+    #[test]
+    fn malformed_required_import_tables_fail_closed() {
+        let mut raw = crate::testpe::TestPe::default().build();
+        let info = parse_pe64(&raw).unwrap();
+        let pe_off = u32_at(&raw, 0x3c) as usize;
+        let dir = pe_off + 24 + OPT_DIRS + DIR_IMPORT * 8;
+        raw[dir..dir + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        raw[dir + 4..dir + 8].copy_from_slice(&40u32.to_le_bytes());
+        let mut image = vec![0u8; 0x400];
+        image[0x100..0x104].copy_from_slice(&0x3fcu32.to_le_bytes());
+        image[0x10c..0x110].copy_from_slice(&0x180u32.to_le_bytes());
+        image[0x110..0x114].copy_from_slice(&0x240u32.to_le_bytes());
+        image[0x180..0x18c].copy_from_slice(b"unknown.dll\0");
+        let report = bind_iat_in_buffer(&raw, &info, &mut image);
+        assert_eq!(report.malformed, ["unknown.dll!<truncated import table>"]);
+        assert!(report.ensure_required_resolved().is_err());
+
+        // The descriptor itself fits, but there is no terminating descriptor
+        // inside the directory declared by the image.
+        raw[dir + 4..dir + 8].copy_from_slice(&20u32.to_le_bytes());
+        let report = bind_iat_in_buffer(&raw, &info, &mut image);
+        assert!(report.malformed.iter().any(|s| s == "<unterminated import directory>"));
+        assert!(report.ensure_required_resolved().is_err());
+
+        raw[dir + 4..dir + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        let report = bind_iat_in_buffer(&raw, &info, &mut image);
+        assert_eq!(report.malformed, ["<import directory outside image>"]);
+        assert!(report.ensure_required_resolved().is_err());
     }
 
     #[test]
@@ -713,6 +778,25 @@ mod tests {
             .collect();
         assert_eq!(optional, ["strata_missing.dll!Later"]);
         assert!(report.imports.iter().any(|i| i.binding == ImportBinding::Untouched));
+    }
+
+    #[test]
+    fn delay_imports_are_reported_without_an_ordinary_import_directory() {
+        use crate::testpe::{RDATA, TestPe, at};
+        let mut pe = TestPe::default();
+        let delay = [1, RDATA + 0x40, 0, RDATA + 0x60, RDATA + 0x70, 0, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        at(&mut pe.rdata, 0, &delay);
+        at(&mut pe.rdata, 0x40, b"missing.dll\0");
+        at(&mut pe.rdata, 0x70, &[u64::from(RDATA + 0x90), 0].map(u64::to_le_bytes).concat());
+        at(&mut pe.rdata, 0x92, b"Later\0");
+        pe.dirs = vec![(13, RDATA, 64)];
+        let raw = pe.build();
+        let (_, report) = dry_run_linux_load(&raw, crate::testpe::BASE).unwrap();
+        assert_eq!(report.optional_unresolved().map(|i| i.symbol.as_str()).collect::<Vec<_>>(), ["Later"]);
+        assert_eq!(report.imports[0].dll, "missing.dll");
+        assert_eq!(report.imports[0].binding, ImportBinding::Untouched);
     }
 
     #[test]

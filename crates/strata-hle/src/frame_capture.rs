@@ -173,36 +173,47 @@ pub struct CapturedScreenshot {
 #[derive(Default)]
 pub struct ScreenshotReadbackHook {
     pending: AtomicBool,
-    latest: Mutex<Option<CapturedScreenshot>>,
-    last_error: Mutex<Option<String>>,
+    result: Mutex<ScreenshotResult>,
+}
+
+#[derive(Default)]
+struct ScreenshotResult {
+    latest: Option<CapturedScreenshot>,
+    last_error: Option<String>,
 }
 
 impl ScreenshotReadbackHook {
     pub const fn new() -> Self {
         Self {
             pending: AtomicBool::new(false),
-            latest: Mutex::new(None),
-            last_error: Mutex::new(None),
+            result: Mutex::new(ScreenshotResult { latest: None, last_error: None }),
         }
     }
 
     /// Ends a pending request whose readback failed, keeping the reason.
     /// Returns `false` when no request was pending.
     pub fn on_present_failed(&self, reason: impl Into<String>) -> bool {
+        let mut result = self.result.lock().unwrap();
         if !self.pending.swap(false, Ordering::AcqRel) {
             return false;
         }
-        *self.last_error.lock().unwrap() = Some(reason.into());
+        result.latest = None;
+        result.last_error = Some(reason.into());
         true
     }
 
     /// Takes the reason the most recent request failed, if it did.
     pub fn take_error(&self) -> Option<String> {
-        self.last_error.lock().unwrap().take()
+        self.result.lock().unwrap().last_error.take()
     }
 
     /// Requests a GPU readback on the next presented frame.
     pub fn request_screenshot(&self) {
+        let mut result = self.result.lock().unwrap();
+        if !self.pending.load(Ordering::Acquire) {
+            result.latest = None;
+            result.last_error = None;
+        }
         self.pending.store(true, Ordering::Release);
     }
 
@@ -213,19 +224,20 @@ impl ScreenshotReadbackHook {
 
     /// Called by the presenter on frame completion; copies `rgba8` only when armed.
     pub fn on_present_rgba8(&self, width: u32, height: u32, rgba8: &[u8]) -> bool {
+        let mut result = self.result.lock().unwrap();
         if !self.pending.swap(false, Ordering::AcqRel) {
             return false;
         }
         let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).filter(|&n| n > 0) else {
-            *self.last_error.lock().unwrap() = Some(format!("invalid screenshot size {width}x{height}"));
+            result.last_error = Some(format!("invalid screenshot size {width}x{height}"));
             return false;
         };
         if rgba8.len() < expected {
-            *self.last_error.lock().unwrap() = Some("screenshot readback returned a truncated image".into());
+            result.last_error = Some("screenshot readback returned a truncated image".into());
             return false;
         }
-        *self.last_error.lock().unwrap() = None;
-        *self.latest.lock().unwrap() = Some(CapturedScreenshot {
+        result.last_error = None;
+        result.latest = Some(CapturedScreenshot {
             width,
             height,
             rgba8: rgba8[..expected].to_vec(),
@@ -235,7 +247,7 @@ impl ScreenshotReadbackHook {
 
     /// Takes the most recently captured screenshot buffer, if ready.
     pub fn take_screenshot(&self) -> Option<CapturedScreenshot> {
-        self.latest.lock().unwrap().take()
+        self.result.lock().unwrap().latest.take()
     }
 }
 
@@ -336,6 +348,22 @@ mod tests {
         assert!(!hook.is_pending());
         assert_eq!(hook.take_error().as_deref(), Some("device lost"));
         assert!(hook.take_screenshot().is_none());
+    }
+
+    #[test]
+    fn new_screenshot_request_discards_previous_result() {
+        let hook = ScreenshotReadbackHook::new();
+        hook.request_screenshot();
+        assert!(hook.on_present_rgba8(1, 1, &[1, 2, 3, 4]));
+        hook.request_screenshot();
+        assert!(hook.take_screenshot().is_none());
+        assert!(hook.on_present_failed("device lost"));
+        assert!(hook.take_screenshot().is_none());
+        hook.request_screenshot();
+        assert!(hook.take_error().is_none());
+        assert!(!hook.on_present_rgba8(1, 1, &[0; 2]));
+        assert!(hook.take_screenshot().is_none());
+        assert!(hook.take_error().unwrap().contains("truncated"));
     }
 
     #[test]

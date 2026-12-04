@@ -39,6 +39,15 @@ unsafe extern "system" {
         context_pointers: *mut c_void,
     ) -> *mut c_void;
     fn RtlCaptureContext(context: *mut Context);
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn ReadProcessMemory(
+        process: *mut c_void,
+        base: *const c_void,
+        buffer: *mut c_void,
+        size: usize,
+        bytes_read: *mut usize,
+    ) -> i32;
 }
 
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
@@ -251,12 +260,26 @@ pub fn log_line(text: &str) {
     }
 }
 
+/// Returns the current crash-log destination.
+pub fn log_destination() -> PathBuf {
+    log_path().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn announce_log_destination() {
+    let path = log_destination();
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(_) => eprintln!("[strata] crash log: {}", path.display()),
+        Err(error) => eprintln!("[strata] warning: cannot write crash log {}: {error}", path.display()),
+    }
+}
+
 /// Installs the reporter. `log` overrides the default `%TEMP%\strata-crash.log`.
 #[cfg(windows)]
 pub fn install(log: Option<PathBuf>) {
     if let Some(log) = log {
         *log_path().lock().unwrap_or_else(|e| e.into_inner()) = log;
     }
+    announce_log_destination();
     install_panic_hook();
     // SAFETY: installs a process-wide filter; the previous one is dropped.
     unsafe { SetUnhandledExceptionFilter(Some(unhandled)) };
@@ -268,6 +291,7 @@ pub fn install(log: Option<PathBuf>) {
     if let Some(log) = log {
         *log_path().lock().unwrap_or_else(|e| e.into_inner()) = log;
     }
+    announce_log_destination();
     install_panic_hook();
 }
 
@@ -301,6 +325,42 @@ pub fn describe_address(addr: usize) -> String {
     format!("{name}+0x{:x}", addr - module as usize)
 }
 
+/// Reads process memory without dereferencing an address supplied by a faulting
+/// thread. Unreadable or partially readable pages produce no bytes.
+#[cfg(windows)]
+fn read_process_bytes(address: usize, length: usize) -> Option<Vec<u8>> {
+    if length == 0 || address.checked_add(length).is_none() {
+        return None;
+    }
+    let mut bytes = vec![0; length];
+    let mut read = 0;
+    // SAFETY: the output buffer is valid; Windows validates the source range.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            bytes.as_mut_ptr().cast(),
+            length,
+            &mut read,
+        )
+    };
+    (ok != 0 && read == length).then_some(bytes)
+}
+
+#[cfg(windows)]
+fn breakpoint_instruction_bytes(address: usize) -> Option<String> {
+    // Read from the exception address itself. A read across a page boundary
+    // may fail, so retry the first byte for a minimally useful diagnostic.
+    let bytes = read_process_bytes(address, 8).or_else(|| read_process_bytes(address, 1))?;
+    Some(
+        bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// Return addresses of the stack `ctx` describes, innermost first.
 #[cfg(windows)]
 pub fn walk_stack(ctx: &Context) -> Vec<usize> {
@@ -321,11 +381,15 @@ pub fn walk_stack(ctx: &Context) -> Vec<usize> {
             if rsp == 0 || !rsp.is_multiple_of(8) {
                 break;
             }
-            // SAFETY: the thread's own stack; a bad pointer here would fault
-            // inside the reporter, which is acceptable for a dying process.
-            let ret = unsafe { (rsp as *const u64).read() };
+            let Some(bytes) = read_process_bytes(rsp as usize, 8) else {
+                break;
+            };
+            let ret = u64::from_le_bytes(bytes.try_into().unwrap());
+            let Some(next_rsp) = rsp.checked_add(8) else {
+                break;
+            };
             ctx.set_reg(CONTEXT_RIP, ret);
-            ctx.set_reg(CONTEXT_RSP, rsp + 8);
+            ctx.set_reg(CONTEXT_RSP, next_rsp);
         } else {
             let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
             // SAFETY: `entry` belongs to `image_base`; `ctx` is a full CONTEXT.
@@ -364,8 +428,10 @@ fn exception_name(code: u32) -> &'static str {
 
 #[cfg(windows)]
 unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
+    // Capture before logging or cleanup can change the faulting thread's error.
+    let last_error = unsafe { GetLastError() };
     crate::input::stop_all_rumble();
-    if info.is_null() {
+    if info.is_null() || unsafe { (*info).record.is_null() || (*info).context.is_null() } {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // SAFETY: the OS hands us valid pointers for the faulting thread.
@@ -387,6 +453,23 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         rec.code
     );
     log_line(&headline);
+    if rec.code == 0x8000_0003 {
+        log_line(&format!(
+            "breakpoint context: thread GetLastError={last_error} (0x{last_error:08X}), flags=0x{:08X}",
+            rec.flags
+        ));
+        log_line(&format!(
+            "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
+            ctx.reg(0xf8), ctx.reg(0x98), ctx.reg(0xa0), ctx.reg(0x78),
+            ctx.reg(0x80), ctx.reg(0x88), ctx.reg(0xb8), ctx.reg(0xc0),
+        ));
+        if let Some(bytes) = breakpoint_instruction_bytes(rec.address as usize) {
+            log_line(&format!("bytes at exception address: {bytes}"));
+        }
+        log_line(
+            "breakpoint was not handled; its source cannot be inferred from unresolved imports alone",
+        );
+    }
     let mut backtrace = Vec::new();
     for (i, pc) in walk_stack(ctx).into_iter().enumerate() {
         let frame = describe_address(pc);
@@ -433,6 +516,18 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_memory_reads_reject_invalid_addresses() {
+        let bytes = [0xcc, 0x90, 0xc3];
+        assert_eq!(
+            read_process_bytes(bytes.as_ptr() as usize, bytes.len()),
+            Some(bytes.to_vec())
+        );
+        assert_eq!(read_process_bytes(1, 8), None);
+        assert_eq!(read_process_bytes(usize::MAX, 2), None);
+        assert_eq!(read_process_bytes(bytes.as_ptr() as usize, 0), None);
+    }
+
+    #[test]
     fn names_common_exception_codes() {
         assert_eq!(exception_name(0xC000_0005), "access violation");
         assert_eq!(exception_name(0x1234), "exception");
@@ -440,10 +535,8 @@ mod tests {
 
     #[test]
     fn emits_structured_crash_report_to_ipc_pipe() {
-        let tmp = std::env::temp_dir().join(format!(
-            "strata-crash-ipc-{}.jsonl",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("strata-crash-ipc-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         set_ipc_pipe(Some(tmp.clone()));
         let report = CrashReport {

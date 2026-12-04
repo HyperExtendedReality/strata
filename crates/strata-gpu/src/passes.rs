@@ -1441,6 +1441,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bcpack_rejects_truncated_streams_before_allocating_or_dispatching() {
+        for format in 1..=7 {
+            let block_bytes = if matches!(format, 1 | 4) { 8 } else { 16 };
+            let required = 2 * block_bytes as usize / 2;
+            let full = vec![0; required];
+            let short = vec![0; required - 1];
+            for (endpoints, indices) in [(&short, &full), (&full, &short)] {
+                let backend = FaultyBackend::default();
+                assert!(bcpack_decode_with(&backend, endpoints, indices, 2, block_bytes, format).is_err());
+                assert_eq!(backend.allocs.get(), 0, "format {format}");
+                assert_eq!(backend.dispatches.get(), 0, "format {format}");
+            }
+        }
+    }
+
     /// Runs every multi-buffer pass with each allocation failing in turn and
     /// with a failing dispatch: all buffers must be released, none early.
     #[test]

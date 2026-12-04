@@ -439,15 +439,24 @@ impl InputRecorder {
             if pad_fields.len() != 7 {
                 return Err(format!("invalid pad fields on line {}", idx + 1));
             }
+            let axis = |index: usize, min: f32, max: f32| -> Result<f32, String> {
+                let value: f32 = pad_fields[index]
+                    .parse()
+                    .map_err(|_| format!("invalid pad value on line {}", idx + 1))?;
+                if !value.is_finite() || !(min..=max).contains(&value) {
+                    return Err(format!("out-of-range pad value on line {}", idx + 1));
+                }
+                Ok(value)
+            };
             let gamepad = GamepadState {
                 buttons: u32::from_str_radix(pad_fields[0], 16)
                     .map_err(|_| format!("invalid buttons on line {}", idx + 1))?,
-                left_trigger: pad_fields[1].parse().unwrap_or(0.0),
-                right_trigger: pad_fields[2].parse().unwrap_or(0.0),
-                left_thumbstick_x: pad_fields[3].parse().unwrap_or(0.0),
-                left_thumbstick_y: pad_fields[4].parse().unwrap_or(0.0),
-                right_thumbstick_x: pad_fields[5].parse().unwrap_or(0.0),
-                right_thumbstick_y: pad_fields[6].parse().unwrap_or(0.0),
+                left_trigger: axis(1, 0.0, 1.0)?,
+                right_trigger: axis(2, 0.0, 1.0)?,
+                left_thumbstick_x: axis(3, -1.0, 1.0)?,
+                left_thumbstick_y: axis(4, -1.0, 1.0)?,
+                right_thumbstick_x: axis(5, -1.0, 1.0)?,
+                right_thumbstick_y: axis(6, -1.0, 1.0)?,
             };
             let keys_str = parts[2]
                 .strip_prefix("keys:")
@@ -457,8 +466,9 @@ impl InputRecorder {
             } else {
                 keys_str
                     .split(',')
-                    .filter_map(|hex| u8::from_str_radix(hex, 16).ok())
-                    .collect()
+                    .map(|hex| u8::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid key on line {}", idx + 1)))
+                    .collect::<Result<Vec<_>, _>>()?
             };
             frames.push(RecordedInputFrame {
                 gameplay_frame,
@@ -532,6 +542,8 @@ pub struct GameInputManager {
     reading_callbacks: Vec<ReadingCallbackEntry>,
     current_gamepad: GamepadState,
     current_mouse: MouseState,
+    #[cfg(windows)]
+    mouse_baseline_valid: bool,
     current_keys: Vec<u8>,
     raw_keyboard: RawInputKeyboard,
     playback: Option<KeyPlayback>,
@@ -592,6 +604,20 @@ fn input_recorder_roundtrips_gameplay_anchored_frames() {
     assert_eq!(frame.gameplay_frame, 10);
     assert_eq!(frame.gamepad.buttons, BTN_A | BTN_X);
     assert_eq!(frame.keys_down, vec![b'W', b' ']);
+}
+
+#[test]
+fn input_recorder_rejects_invalid_controls() {
+    for record in [
+        "frame:1 pad:00000000,bad,0,0,0,0,0 keys:",
+        "frame:1 pad:00000000,NaN,0,0,0,0,0 keys:",
+        "frame:1 pad:00000000,1.1,0,0,0,0,0 keys:",
+        "frame:1 pad:00000000,0,0,-1.1,0,0,0 keys:",
+        "frame:1 pad:00000000,0,0,0,0,0,0 keys:57,nope",
+    ] {
+        assert!(InputRecorder::parse(record).is_err(), "accepted {record}");
+    }
+    assert!(InputRecorder::parse("frame:1 pad:00000000,1,0,-1,1,0,0 keys:57").is_ok());
 }
 
 #[test]
@@ -786,6 +812,8 @@ impl GameInputManager {
             reading_callbacks: Vec::new(),
             current_gamepad: GamepadState::default(),
             current_mouse: MouseState::default(),
+            #[cfg(windows)]
+            mouse_baseline_valid: false,
             current_keys: Vec::new(),
             raw_keyboard: RawInputKeyboard::new(),
             playback: PLAYBACK.get().cloned(),
@@ -897,6 +925,8 @@ impl GameInputManager {
         #[cfg(windows)]
         {
             let milliseconds = self.current_timestamp_us() / 1000;
+            let mut cursor = [0i32; 2];
+            let have_cursor = !scripted && focused && unsafe { GetCursorPos(cursor.as_mut_ptr()) } != 0;
             if let Some(playback) = &mut self.playback {
                 playback.advance(crate::thunks::frame_counts().0, milliseconds);
                 keys.extend(playback.pressed.iter().copied());
@@ -932,11 +962,10 @@ impl GameInputManager {
                     if k(0x27) {
                         gp.right_thumbstick_x += 1.0;
                     }
-                    let mut p = [0i32; 2];
-                    if !scripted && focused && unsafe { GetCursorPos(p.as_mut_ptr()) } != 0 {
+                    if have_cursor && self.mouse_baseline_valid {
                         let (dx, dy) = (
-                            p[0] as i64 - self.current_mouse.position_x,
-                            p[1] as i64 - self.current_mouse.position_y,
+                            cursor[0] as i64 - self.current_mouse.position_x,
+                            cursor[1] as i64 - self.current_mouse.position_y,
                         );
                         let (sx, sy) = self.live_controls.apply_mouse_delta(dx, dy);
                         gp.right_thumbstick_x += sx;
@@ -980,8 +1009,7 @@ impl GameInputManager {
                     gp.right_trigger = 1.0;
                 }
             }
-            let mut p = [0i32; 2];
-            if scripted || unsafe { GetCursorPos(p.as_mut_ptr()) } != 0 {
+            if have_cursor || scripted {
                 let mut buttons = 0;
                 for (bit, vk) in [(1, 0x01), (2, 0x02), (4, 0x04), (8, 0x05), (16, 0x06)] {
                     if pressed(vk) {
@@ -990,11 +1018,14 @@ impl GameInputManager {
                 }
                 self.current_mouse = MouseState {
                     buttons,
-                    position_x: i64::from(p[0]),
-                    position_y: i64::from(p[1]),
+                    position_x: if have_cursor { i64::from(cursor[0]) } else { self.current_mouse.position_x },
+                    position_y: if have_cursor { i64::from(cursor[1]) } else { self.current_mouse.position_y },
                     ..self.current_mouse
                 };
+            } else if !focused {
+                self.current_mouse.buttons = 0;
             }
+            self.mouse_baseline_valid = have_cursor;
         }
         #[cfg(not(windows))]
         {

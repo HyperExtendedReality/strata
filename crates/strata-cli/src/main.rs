@@ -2848,7 +2848,7 @@ fn cmd_run(path: &str) {
             .collect();
         let [read, modify, create, delete, remove_dir] = strata_hle::vfs::operation_counts();
         let (translated, translation_failed) = strata_hle::d3d12_abi::shader_translation_counts();
-        let data = serde_json::json!({"schema_version": 1, "title": path, "status": if result.is_ok() && capture_error.is_none() { "finished" } else { "failed" },
+        let data = serde_json::json!({"schema_version": 1, "title": path, "status": if matches!(result, Ok(0)) && capture_error.is_none() { "finished" } else { "failed" },
             "capture_error": capture_error,
             "exit_code": result.as_ref().ok(), "title_error": result.as_ref().err().map(ToString::to_string),
             "unimplemented_stub_calls": strata_hle::thunks::unimplemented_stub_call_count(),
@@ -2908,13 +2908,17 @@ fn cmd_run(path: &str) {
     }
     match result {
         Ok(exit_code) => {
+            let label = if exit_code == 0 { "PASS" } else { "FAIL" };
             println!(
-                "[PASS] Title exited with code {exit_code} (unimplemented_stubs={}, audio_stubs={})",
+                "[{label}] Title exited with code {exit_code} (0x{exit_code:08X}; unimplemented_stubs={}, audio_stubs={})",
                 strata_hle::thunks::unimplemented_stub_call_count(),
                 strata_hle::thunks::audio_stub_call_count(),
             );
             for (dll, sym, n) in strata_hle::stubs::called_stubs() {
                 println!("[WARN]   {dll}!{sym} called {n}x");
+            }
+            if exit_code != 0 {
+                std::process::exit(exit_code as i32);
             }
         }
         Err(e) => {

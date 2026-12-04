@@ -228,8 +228,12 @@ impl AddressSpace {
             }
         }
         for alias_va in aliased_vas {
-            if let Some((&base, reg)) = self.regions.range_mut(..=alias_va).next_back() {
-                if alias_va - base < reg.size {
+            // A physical view covers a whole page, and registered ranges may
+            // start within that page. Record the epoch for every overlapping
+            // range so unmapping the view cannot erase an outstanding hazard.
+            let page_end = alias_va.saturating_add(Self::PAGE_SIZE);
+            for (&base, reg) in self.regions.range_mut(..page_end) {
+                if base.saturating_add(reg.size) > alias_va {
                     reg.last_gpu_write_epoch = reg.last_gpu_write_epoch.max(epoch);
                 }
             }
@@ -483,6 +487,23 @@ mod address_space_alias_hazard_tests {
             kind: BackingKind::VramMirror,
             last_gpu_write_epoch: 0,
         }
+    }
+
+    #[test]
+    fn alias_write_marks_all_unaligned_ranges_in_page_before_unmap() {
+        let mut space = AddressSpace::new();
+        space.try_register(region(0x1000_1000, 0x1000)).unwrap();
+        space.try_register(region(0x2000_1000, 0x1000)).unwrap();
+        space.try_register(region(0x2000_4000, 0x1000)).unwrap();
+        space.try_register(region(0x2001_1000, 0x1000)).unwrap();
+        space.map_physical_view(7, 0x1000_1000);
+        space.map_physical_view(7, 0x2000_1000);
+        space.mark_gpu_write(0x1000_1000, 42);
+        space.unmap_physical_view(0x2000_1000);
+        assert_eq!(space.cpu_read_hazard_epoch(0x2000_1000, 41), 42);
+        assert_eq!(space.cpu_read_hazard_epoch(0x2000_4000, 41), 42);
+        assert_eq!(space.cpu_read_hazard_epoch(0x2001_1000, 41), 0);
+        assert_eq!(space.cpu_read_hazard_epoch(0x2000_4000, 42), 0);
     }
 
     #[test]

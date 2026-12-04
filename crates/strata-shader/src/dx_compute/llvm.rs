@@ -13,6 +13,17 @@ use crate::ssa::{
 
 const BAD_IR: DxilError = DxilError::InvalidProgram("malformed DXIL IR");
 
+// SSA currently represents only a group execution barrier with workgroup
+// memory semantics. Do not replace UAV fences or memory-only barriers with
+// that stronger execution rendezvous and weaker memory scope.
+fn check_barrier_mode(arg: &str) -> Result<(), DxilError> {
+    let mode = arg.strip_prefix("i32 ").and_then(|s| s.trim().parse::<u32>().ok());
+    match mode {
+        Some(1 | 9) => Ok(()),
+        _ => Err(DxilError::UnsupportedInstruction(format!("DXIL barrier mode {arg}"))),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Value {
     Word(ValueId),
@@ -490,7 +501,8 @@ pub(crate) fn compile_graphics(
                             lower.emit(Ty::U32, SsaOp::EndPrimitive);
                             None
                         }
-                        ("dx.op.barrier", ["i32 80", _]) => {
+                        ("dx.op.barrier", ["i32 80", mode]) => {
+                            check_barrier_mode(mode)?;
                             lower.emit(Ty::U32, SsaOp::WorkgroupBarrier);
                             None
                         }
@@ -1071,6 +1083,18 @@ entry:
         let spv = compile_ir(ir, &[]).unwrap();
         assert_eq!(spv[0], 0x0723_0203);
     }
+
+    #[test]
+    fn dxil_barrier_modes_do_not_silently_lose_scope() {
+        for mode in [1, 9] {
+            let ir = format!("; NumThreads=(1,1,1)\n; EntryFunctionName: main\ndefine void @main() {{\nentry:\n  call void @dx.op.barrier(i32 80, i32 {mode})\n  ret void\n}}\n");
+            assert!(compile_ir(&ir, &[]).is_ok(), "mode {mode}");
+        }
+        for mode in [0, 2, 4, 8, 10, 13, 16] {
+            let ir = format!("; NumThreads=(1,1,1)\n; EntryFunctionName: main\ndefine void @main() {{\nentry:\n  call void @dx.op.barrier(i32 80, i32 {mode})\n  ret void\n}}\n");
+            assert!(matches!(compile_ir(&ir, &[]), Err(DxilError::UnsupportedInstruction(_))), "mode {mode}");
+        }
+    }
 }
 
 fn signature_channel(source: &str) -> Result<usize, DxilError> {
@@ -1403,6 +1427,7 @@ fn call(
             lower.emit(Ty::U32, SsaOp::LocalThreadIndex),
         ))),
         ("dx.op.barrier", "80", 2) => {
+            check_barrier_mode(args[1])?;
             lower.emit(Ty::U32, SsaOp::WorkgroupBarrier);
             Ok(None)
         }

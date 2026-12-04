@@ -2341,18 +2341,33 @@ fn start_audio_thread() {
                         None
                     }
                 };
-                let pass = (rate / 100) as usize; // 10 ms
-                let start = std::time::Instant::now();
+                let pass = (rate / 100).max(1) as usize; // 10 ms
+                let mut start = std::time::Instant::now();
+                let mut retry_at = start + std::time::Duration::from_secs(1);
                 let mut rendered: u64 = 0;
                 loop {
+                    if cfg!(windows) && sink.is_none() && std::time::Instant::now() >= retry_at {
+                        sink = crate::audio::WasapiSink::open(rate).ok();
+                        retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    }
                     let frames = match &sink {
                         Some(s) => {
-                            let free = s.writable_frames() as usize;
-                            if free < pass {
+                            let device_pass = pass.min(s.buffer_frames as usize);
+                            let free = match s.writable_frames() {
+                                Ok(free) => free as usize,
+                                Err(hr) => {
+                                    crate::crash::log_line(&format!("audio: device lost (0x{hr:08x}); retrying"));
+                                    sink = None;
+                                    start = std::time::Instant::now();
+                                    rendered = 0;
+                                    continue;
+                                }
+                            };
+                            if free < device_pass {
                                 std::thread::sleep(std::time::Duration::from_millis(2));
                                 continue;
                             }
-                            pass
+                            device_pass
                         }
                         None => {
                             // Keep real time without a device.
@@ -2373,7 +2388,12 @@ fn start_audio_thread() {
                     deliver(&events);
                     engine_callbacks(&cbs, 1);
                     if let Some(s) = &mut sink {
-                        let _ = s.write_f32(&pcm);
+                        if let Err(hr) = s.write_f32(&pcm) {
+                            crate::crash::log_line(&format!("audio: output failed (0x{hr:08x}); retrying"));
+                            sink = None;
+                            start = std::time::Instant::now();
+                            rendered = 0;
+                        }
                     }
                     rendered += frames as u64;
                 }
@@ -3962,6 +3982,14 @@ pub unsafe extern "system" fn logged_unimplemented_stub() -> i32 {
 /// Resolve a console HLE import (`dll_name`, `func_name`) to a concrete function pointer.
 pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
     let dll = dll_name.to_ascii_lowercase();
+    let func_name = if dll == "ws2_32.dll" {
+        crate::netoff::winsock_ordinal_name(func_name).unwrap_or(func_name)
+    } else {
+        func_name
+    };
+    if let Some(addr) = crate::xdsp::resolve(&dll, func_name) {
+        return Some(addr);
+    }
     if let Some(addr) = crate::cpu_topology::resolve(&dll, func_name) {
         return Some(addr);
     }
@@ -3981,10 +4009,15 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
     if let Some(addr) = crate::mfplat::resolve(&dll, func_name) {
         return Some(addr);
     }
-    if crate::netoff::enabled()
-        && let Some(addr) = crate::netoff::resolve(&dll, func_name)
-    {
-        return Some(addr);
+    if crate::netoff::enabled() {
+        if let Some(addr) = crate::netoff::resolve(&dll, func_name) {
+            return Some(addr);
+        }
+        // Never fall back to fake Winsock handles when host socket operations
+        // are unavailable: the guarded operations above use real host sockets.
+        if dll == "ws2_32.dll" {
+            return None;
+        }
     }
     if let Some(addr) = crate::os_thunks::resolve_os_hle(&dll, func_name) {
         return Some(addr);

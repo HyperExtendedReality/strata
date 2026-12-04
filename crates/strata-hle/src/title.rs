@@ -1037,11 +1037,21 @@ unsafe extern "system" fn hook_get_proc_address(module: Handle, name: *const i8)
             0
         });
     }
-    // A host module: our override of it where import binding would use one.
-    if let Some(dll) = host_module_name(module)
-        && let Some(addr) = import_override(&dll, &func)
-    {
-        return addr;
+    // A title can receive a real host handle (for example from a delay-load
+    // descriptor or GetModuleHandleEx(FROM_ADDRESS)). Apply the same offline
+    // policy as static imports and never fall back to an unguarded export.
+    if let Some(dll) = host_module_name(module) {
+        if crate::netoff::enabled()
+            && matches!(dll.as_str(), "ws2_32.dll" | "winhttp.dll" | "wininet.dll" | "iphlpapi.dll")
+        {
+            return crate::thunks::resolve_hle(&dll, &func).unwrap_or_else(|| {
+                unsafe { SetLastError(ERROR_PROC_NOT_FOUND) };
+                0
+            });
+        }
+        if let Some(addr) = import_override(&dll, &func) {
+            return addr;
+        }
     }
     type F = unsafe extern "system" fn(Handle, *const i8) -> usize;
     // SAFETY: the host export has this signature.
@@ -1376,6 +1386,26 @@ mod tests {
             0
         );
         assert_eq!(unsafe { hook_free_library(h) }, 1);
+    }
+
+    #[test]
+    fn offline_dynamic_resolution_guards_real_and_delay_loaded_handles() {
+        crate::netoff::OFFLINE_HERE.with(|v| v.set(Some(true)));
+        // Obtain a real handle directly, as may happen through another host API.
+        type Load = unsafe extern "system" fn(*const i8) -> Handle;
+        let load: Load = unsafe { std::mem::transmute(crate::loader::host_export("kernel32.dll", "LoadLibraryA")) };
+        let host = unsafe { load(c"ws2_32.dll".as_ptr()) };
+        assert!(!host.is_null());
+        let guarded = unsafe { hook_get_proc_address(host, c"connect".as_ptr()) };
+        assert_eq!(Some(guarded), crate::thunks::resolve_hle("ws2_32.dll", "connect"));
+        assert_ne!(guarded, crate::loader::host_export("ws2_32.dll", "connect"));
+        assert_eq!(unsafe { hook_get_proc_address(host, c"WSAEventSelect".as_ptr()) }, 0);
+        let ordinal = unsafe { hook_get_proc_address(host, 4usize as *const i8) };
+        assert_eq!(ordinal, guarded);
+        let pseudo = crate::loader::HostResolver.module_handle("ws2_32.dll").unwrap();
+        assert_eq!(crate::hooks::pseudo_dll(pseudo).as_deref(), Some("ws2_32.dll"));
+        assert_eq!(unsafe { hook_get_proc_address(pseudo as Handle, c"connect".as_ptr()) }, guarded);
+        crate::netoff::OFFLINE_HERE.with(|v| v.set(None));
     }
 
     #[test]

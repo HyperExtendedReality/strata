@@ -1829,8 +1829,26 @@ impl WasapiSink {
         use std::ffi::c_void;
         use wasapi_ffi::*;
         unsafe {
-            // Multithreaded apartment; S_FALSE / RPC_E_CHANGED_MODE are fine.
-            let _ = CoInitializeEx(std::ptr::null_mut(), 0);
+            // Initialize once per audio thread, including across device reopen attempts.
+            thread_local! {
+                static COM_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            let hr = COM_INITIALIZED.with(|initialized| {
+                if initialized.get() {
+                    return 0;
+                }
+                let hr = CoInitializeEx(std::ptr::null_mut(), 0);
+                // RPC_E_CHANGED_MODE means the thread already has an apartment.
+                if hr >= 0 || hr == 0x8001_0106u32 as i32 {
+                    initialized.set(true);
+                    0
+                } else {
+                    hr
+                }
+            });
+            if hr < 0 {
+                return Err(hr);
+            }
             let mut enumerator = std::ptr::null_mut();
             let hr = CoCreateInstance(
                 &CLSID_MM_DEVICE_ENUMERATOR,
@@ -1916,7 +1934,11 @@ impl WasapiSink {
             }
             let get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = slot(client, 4);
             let mut buffer_frames = 0u32;
-            get_size(client, &mut buffer_frames);
+            let hr = get_size(client, &mut buffer_frames);
+            if hr < 0 || buffer_frames == 0 {
+                release(client);
+                return Err(if hr < 0 { hr } else { 0x8000_4005u32 as i32 });
+            }
             let get_service: unsafe extern "system" fn(
                 *mut c_void,
                 *const Guid,
@@ -1929,7 +1951,12 @@ impl WasapiSink {
                 return Err(hr);
             }
             let start: unsafe extern "system" fn(*mut c_void) -> i32 = slot(client, 10);
-            start(client);
+            let hr = start(client);
+            if hr < 0 {
+                release(render);
+                release(client);
+                return Err(hr);
+            }
             Ok(Self {
                 client,
                 render,
@@ -1947,26 +1974,30 @@ impl WasapiSink {
 
     /// Frames the device buffer can take now.
     #[cfg(windows)]
-    pub fn writable_frames(&self) -> u32 {
+    pub fn writable_frames(&self) -> Result<u32, i32> {
         unsafe {
             let padding: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
                 wasapi_ffi::slot(self.client, 6);
             let mut p = 0u32;
-            if padding(self.client, &mut p) < 0 {
-                return 0;
+            let hr = padding(self.client, &mut p);
+            if hr < 0 {
+                return Err(hr);
             }
-            self.buffer_frames.saturating_sub(p)
+            Ok(self.buffer_frames.saturating_sub(p))
         }
     }
 
     #[cfg(not(windows))]
-    pub fn writable_frames(&self) -> u32 {
-        0
+    pub fn writable_frames(&self) -> Result<u32, i32> {
+        Err(0x8000_4001u32 as i32)
     }
 
     /// Writes interleaved stereo frames (at most [`Self::writable_frames`]).
     #[cfg(windows)]
     pub fn write_f32(&mut self, stereo: &[f32]) -> Result<(), i32> {
+        if stereo.len() % 2 != 0 || stereo.len() / 2 > u32::MAX as usize {
+            return Err(0x8007_0057u32 as i32);
+        }
         let frames = (stereo.len() / 2) as u32;
         if frames == 0 {
             return Ok(());
@@ -1982,7 +2013,10 @@ impl WasapiSink {
                 return Err(hr);
             }
             std::ptr::copy_nonoverlapping(stereo.as_ptr(), data, frames as usize * 2);
-            rel(self.render, frames, 0);
+            let hr = rel(self.render, frames, 0);
+            if hr < 0 {
+                return Err(hr);
+            }
         }
         self.frames_written += u64::from(frames);
         Ok(())

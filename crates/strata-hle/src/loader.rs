@@ -1389,6 +1389,9 @@ impl ImportResolver for HostResolver {
         resolve_without_title(dll, func)
     }
     fn module_handle(&mut self, dll: &str) -> Option<usize> {
+        if classify_dll(dll) == DllClass::StrataHle {
+            return crate::hooks::hook_load_library(dll);
+        }
         let h = load_host_dll(dll);
         (!h.is_null()).then_some(h as usize)
     }

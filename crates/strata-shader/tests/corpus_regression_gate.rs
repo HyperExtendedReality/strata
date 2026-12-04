@@ -4,13 +4,43 @@
 //! compute, divergent branches, structured loops, mid-loop breaks, nested loops,
 //! irreducible CFGs, LDS/barriers, and explicit error rejection for invalid inputs.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use strata_shader::compile_rdna2_to_spirv;
 use strata_shader::dxil;
 use strata_shader::rdna2::encode;
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+struct TemporaryOutput(std::path::PathBuf);
+
+impl Drop for TemporaryOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Reap the child on timeout as well as on normal completion. This helper is
+/// shared by both compiler and validator processes so the deadline is tested.
+fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            // The process can exit between try_wait and kill. Always reap it.
+            if let Err(error) = child.kill() {
+                if let Some(status) = child.try_wait()? { return Ok(Some(status)); }
+                return Err(error);
+            }
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedOutcome {
@@ -58,12 +88,13 @@ fn corpus_digest(corpus: &[CorpusCase]) -> u64 {
     h
 }
 
-fn validate_spirv(words: &[u32], name: &str) {
+fn validate_spirv(path: &std::path::Path, name: &str) {
+    // The parent owns the validator, so its deadline can kill and reap it even
+    // when validation hangs. File-backed input avoids blocking on a full pipe.
+    let input = std::fs::File::open(path).expect("open translated SPIR-V");
     let mut child = match Command::new("spirv-val")
         .args(["--target-env", "vulkan1.3", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::from(input))
         .spawn()
     {
         Ok(child) => child,
@@ -76,19 +107,10 @@ fn validate_spirv(words: &[u32], name: &str) {
         }
         Err(e) => panic!("cannot start spirv-val for {name}: {e}"),
     };
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&bytes)
-        .expect("write SPIR-V to validator");
-    let output = child.wait_with_output().expect("wait for SPIR-V validator");
-    assert!(
-        output.status.success(),
-        "spirv-val rejected {name}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let status = wait_with_timeout(&mut child, Duration::from_secs(30))
+        .expect("wait for SPIR-V validator")
+        .unwrap_or_else(|| panic!("spirv-val timed out for {name}"));
+    assert!(status.success(), "spirv-val rejected {name}: {status}");
 }
 
 /// `s_add_u32 sdst, ssrc0, ssrc1` (SOP2 op 0x00).
@@ -167,7 +189,7 @@ fn build_corpus() -> Vec<CorpusCase> {
     irreducible_cfg.push(encode::s_movk_i32(7, 0));
     irreducible_cfg.push(encode::s_cmp_eq_u32(4, 7));
     irreducible_cfg.push(encode::s_cbranch_scc1(3)); // jump into middle of loop (pc=9)
-    // loop header A (pc=6):
+                                                     // loop header A (pc=6):
     irreducible_cfg.extend_from_slice(&encode::v_mov_b32_literal(0, 1));
     irreducible_cfg.push(s_add_u32(4, 4, 6));
     // loop entry B (pc=9):
@@ -245,41 +267,98 @@ fn fixed_corpus_shader_translation_regression_gate() {
         1_996_382_244_549_676_342,
         "corpus identity changed; review the cases and update the pinned digest"
     );
-    let mut compiled_ok = 0usize;
-    let mut compiled_err = 0usize;
-
+    // Run each case in its own process: a compiler or validator hang must not
+    // stall the whole regression suite. A panic, crash, or timeout fails closed.
+    let exe = std::env::current_exe().expect("locate corpus test executable");
     for case in &corpus {
-        let result = compile_rdna2_to_spirv(&case.words, case.workgroup);
-        match (case.expected, result) {
-            (ExpectedOutcome::CompileOk, Ok(shader)) => {
-                assert!(
-                    !shader.spirv.is_empty() && shader.spirv[0] == SPIRV_MAGIC,
-                    "corpus case '{}' produced invalid SPIR-V header",
-                    case.name
-                );
-                validate_spirv(&shader.spirv, case.name);
-                compiled_ok += 1;
-            }
-            (ExpectedOutcome::CompileOk, Err(err)) => {
-                panic!(
-                    "corpus regression: '{}' failed to compile: {err}",
-                    case.name
-                );
-            }
-            (ExpectedOutcome::CompileErr, Err(_)) => {
-                compiled_err += 1;
-            }
-            (ExpectedOutcome::CompileErr, Ok(_)) => {
-                panic!(
-                    "corpus regression: '{}' unexpectedly compiled instead of failing",
-                    case.name
-                );
-            }
+        let output_path = std::env::temp_dir().join(format!(
+            "strata-corpus-{}-{}.spv",
+            std::process::id(),
+            case.name
+        ));
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output_path)
+            .expect("create corpus output");
+        drop(output);
+        // Remove the file during panic unwinding too, including validation
+        // failures and timeouts. Never remove a file that we failed to create.
+        let _cleanup = TemporaryOutput(output_path.clone());
+        let mut child = Command::new(&exe)
+            .args(["--exact", "corpus_case_subprocess", "--nocapture"])
+            .env("STRATA_CORPUS_CASE", case.name)
+            .env("STRATA_CORPUS_OUTPUT", &output_path)
+            .spawn()
+            .expect("start corpus case subprocess");
+        let status = wait_with_timeout(&mut child, Duration::from_secs(30))
+            .expect("wait for corpus case")
+            .unwrap_or_else(|| panic!("corpus case '{}' timed out after 30 seconds", case.name));
+        assert!(status.success(), "corpus case '{}' failed: {status}", case.name);
+        if case.expected == ExpectedOutcome::CompileOk {
+            let mut header = [0; 4];
+            std::fs::File::open(&output_path)
+                .expect("open corpus output")
+                .read_exact(&mut header)
+                .expect("read SPIR-V header");
+            assert_eq!(u32::from_le_bytes(header), SPIRV_MAGIC);
+            validate_spirv(&output_path, case.name);
         }
     }
+}
 
-    assert_eq!(compiled_ok, 7);
-    assert_eq!(compiled_err, 1);
+// This test is a no-op in the ordinary test run and executes exactly one case
+// when invoked by the parent gate. Keep the test filter exact to avoid recursion.
+#[test]
+fn corpus_case_subprocess() {
+    let Some(name) = std::env::var_os("STRATA_CORPUS_CASE") else {
+        return;
+    };
+    if name == "__timeout_fixture" {
+        std::thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let corpus = build_corpus();
+    let case = corpus
+        .iter()
+        .find(|case| name == case.name)
+        .expect("unknown corpus case");
+    let result = compile_rdna2_to_spirv(&case.words, case.workgroup);
+    match (case.expected, result) {
+        (ExpectedOutcome::CompileOk, Ok(shader)) => {
+            assert!(
+                shader.spirv.first() == Some(&SPIRV_MAGIC),
+                "corpus case '{}' produced invalid SPIR-V header",
+                case.name
+            );
+            let path = std::env::var_os("STRATA_CORPUS_OUTPUT").expect("missing corpus output");
+            let mut file = std::fs::File::create(path).expect("open corpus output");
+            for word in shader.spirv {
+                file.write_all(&word.to_le_bytes())
+                    .expect("write corpus output");
+            }
+        }
+        (ExpectedOutcome::CompileErr, Err(_)) => {}
+        (ExpectedOutcome::CompileOk, Err(err)) => panic!(
+            "corpus regression: '{}' failed to compile: {err}",
+            case.name
+        ),
+        (ExpectedOutcome::CompileErr, Ok(_)) => panic!(
+            "corpus regression: '{}' unexpectedly compiled instead of failing",
+            case.name
+        ),
+    }
+}
+
+#[test]
+fn timed_out_corpus_child_is_terminated_and_reaped() {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "corpus_case_subprocess"])
+        .env("STRATA_CORPUS_CASE", "__timeout_fixture")
+        .spawn()
+        .expect("start timeout fixture");
+    assert!(wait_with_timeout(&mut child, Duration::from_millis(200)).unwrap().is_none());
+    assert!(child.try_wait().unwrap().is_some(), "timed-out child was not reaped");
 }
 
 #[test]

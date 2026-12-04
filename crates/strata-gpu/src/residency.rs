@@ -2,6 +2,11 @@
 //! heaps (occlusion, binary occlusion, timestamp, pipeline statistics).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Reservation IDs are process-wide, so a token cannot release a hold made by
+// another manager. Exhaustion fails closed rather than reusing an active ID.
+static NEXT_RESERVATION_ID: AtomicU64 = AtomicU64::new(0);
 
 // ============================================================================
 // Sparse Tile Mapping (`UpdateTileMappings` / `CopyTiles`)
@@ -246,7 +251,6 @@ pub struct ResidencyManager {
     /// Outstanding [`ResidencyReservation`]s by id, counted against the budget.
     reservations: HashMap<u64, u64>,
     reserved_bytes: u64,
-    next_reservation: u64,
 }
 
 /// Budget held for an allocation that has not been registered yet.
@@ -289,7 +293,6 @@ impl ResidencyManager {
             objects: HashMap::new(),
             reservations: HashMap::new(),
             reserved_bytes: 0,
-            next_reservation: 0,
         }
     }
 
@@ -383,8 +386,7 @@ impl ResidencyManager {
         if projected > self.budget_bytes {
             return None;
         }
-        let id = self.next_reservation;
-        self.next_reservation = self.next_reservation.wrapping_add(1);
+        let id = NEXT_RESERVATION_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
         self.reservations.insert(id, bytes);
         self.reserved_bytes += bytes;
         Some(ResidencyReservation { id, bytes })
@@ -405,7 +407,8 @@ impl ResidencyManager {
     /// Converts a reservation into an owned resident registration of
     /// `size_bytes` (which may differ from the reserved amount, e.g. after
     /// driver alignment). Returns `false`, registering nothing, for a
-    /// reservation this manager does not hold.
+    /// reservation this manager does not hold or if the actual size exceeds
+    /// the available budget. A valid reservation is released on either outcome.
     pub fn commit_reservation(
         &mut self,
         reservation: ResidencyReservation,
@@ -414,9 +417,17 @@ impl ResidencyManager {
         size_bytes: u64,
         frame: u64,
     ) -> bool {
-        if !self.release_reservation(reservation) {
+        let Some(&held) = self.reservations.get(&reservation.id) else {
             return false;
-        }
+        };
+        let replaced = self.objects.get(&id).filter(|o| o.residency_count > 0)
+            .map_or(0, |o| o.size_bytes);
+        let fits = self.resident_bytes.checked_sub(replaced)
+            .and_then(|used| used.checked_add(self.reserved_bytes - held))
+            .and_then(|used| used.checked_add(size_bytes))
+            .is_some_and(|used| used <= self.budget_bytes);
+        self.release_reservation(reservation);
+        if !fits { return false; }
         self.register_owned(id, owner, size_bytes, frame);
         true
     }
@@ -1739,10 +1750,32 @@ mod duplicate_residency_and_prospective_budget_tests {
         assert_eq!(mgr.resident_bytes, 720);
         assert_eq!(mgr.ledger.total_dedicated_bytes(), 720);
         // Stale or foreign reservations are refused and register nothing.
-        let forged = ResidencyReservation { id: 999, bytes: 10 };
+        let forged = ResidencyReservation { id: u64::MAX, bytes: 10 };
         assert!(!mgr.commit_reservation(forged, 3, TextureStream, 10, 3));
         assert!(!mgr.is_known(3));
         assert!(mgr.accounting_consistent());
+    }
+
+    #[test]
+    fn reservation_commit_enforces_actual_size_and_manager_ownership() {
+        use crate::vram_ledger::VramOwner::TextureStream;
+        let mut a = ResidencyManager::new(100);
+        let mut b = ResidencyManager::new(100);
+        a.register_owned(1, TextureStream, 60, 0);
+        let foreign = a.reserve(20).unwrap();
+        let local = b.reserve(20).unwrap();
+        assert!(!b.release_reservation(foreign));
+        assert_eq!(b.reserved_bytes(), 20);
+        assert!(b.release_reservation(local));
+        let r = a.reserve(20).unwrap();
+        assert!(!a.commit_reservation(r, 2, TextureStream, 21, 1));
+        assert_eq!(a.resident_bytes, 60);
+        assert_eq!(a.reserved_bytes(), 20);
+        // Replacing an existing object counts only the new size.
+        let r = a.reserve(20).unwrap();
+        assert!(a.commit_reservation(r, 1, TextureStream, 80, 2));
+        assert_eq!(a.resident_bytes, 80);
+        assert!(a.accounting_consistent());
     }
 
     #[test]

@@ -132,17 +132,18 @@ fn wildcard_match_plain(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Staged overlay mutation that commits whiteout changes only on
-/// [`OverlayTxn::commit`] and rolls back staged files/directories on drop.
+/// Staged overlay mutation; deleting stages a whiteout before the host call,
+/// and dropping an uncommitted transaction rolls back staged entries.
 #[derive(Debug)]
 pub struct OverlayTxn {
     target: PathBuf,
     intent: Intent,
     whiteout: Option<PathBuf>,
-    lower_exists: bool,
     visible_exists: bool,
     staged_file: Option<PathBuf>,
     staged_dir: Option<PathBuf>,
+    /// A newly created delete whiteout, removed if the host mutation fails.
+    staged_whiteout: Option<PathBuf>,
     /// Marker files removed from an upper directory before removing it;
     /// recreated if the host call fails.
     cleared_markers: Vec<PathBuf>,
@@ -182,14 +183,9 @@ impl OverlayTxn {
                 }
             }
             Intent::Delete | Intent::RemoveDir => {
-                if self.lower_exists
-                    && let Some(wh) = self.whiteout.take()
-                {
-                    if let Some(parent) = wh.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&wh, b"")?;
-                }
+                // The whiteout was installed before the host deletion so a
+                // failure to create it cannot reveal the underlying entry.
+                self.staged_whiteout.take();
             }
             Intent::Read => {}
         }
@@ -204,6 +200,9 @@ impl OverlayTxn {
     }
 
     fn rollback_inner(&mut self) {
+        if let Some(wh) = self.staged_whiteout.take() {
+            let _ = std::fs::remove_file(wh);
+        }
         if let Some(f) = self.staged_file.take() {
             let _ = std::fs::remove_file(f);
         }
@@ -221,6 +220,14 @@ impl Drop for OverlayTxn {
         if !self.committed {
             self.rollback_inner();
         }
+    }
+}
+
+fn stage_delete_placeholder(path: &Path, directory: bool) -> std::io::Result<()> {
+    if directory {
+        std::fs::create_dir(path)
+    } else {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop)
     }
 }
 
@@ -562,10 +569,10 @@ impl Vfs {
                 target: lower,
                 intent,
                 whiteout: None,
-                lower_exists: false,
                 visible_exists,
                 staged_file: None,
                 staged_dir: None,
+                staged_whiteout: None,
                 cleared_markers: Vec::new(),
                 lower_is_dir: false,
                 committed: false,
@@ -605,10 +612,10 @@ impl Vfs {
                     target,
                     intent,
                     whiteout: None,
-                    lower_exists,
                     visible_exists: exists_up || lower_exists,
                     staged_file: None,
                     staged_dir: None,
+                    staged_whiteout: None,
                     cleared_markers: Vec::new(),
                     lower_is_dir,
                     committed: true,
@@ -634,10 +641,10 @@ impl Vfs {
                     target: upper,
                     intent,
                     whiteout: own_whiteout.then_some(wh),
-                    lower_exists,
                     visible_exists: exists_up || lower_exists,
                     staged_file,
                     staged_dir: None,
+                    staged_whiteout: None,
                     cleared_markers: Vec::new(),
                     lower_is_dir: own_whiteout && lower_is_dir,
                     committed: false,
@@ -651,11 +658,12 @@ impl Vfs {
                     // Win32 refuses to remove a directory that still lists
                     // entries; through the overlay that is the merged view.
                     let pattern = format!("{}\\*", console_path.trim_end_matches(['\\', '/']));
-                    if self
-                        .enumerate_overlay_dir_checked(&pattern)
-                        .and_then(Result::ok)
-                        .is_some_and(|entries| entries.iter().any(|e| e.name != "." && e.name != ".."))
-                    {
+                    let entries = match self.enumerate_overlay_dir_checked(&pattern) {
+                        Some(Ok(entries)) => entries,
+                        Some(Err(EnumerateError::PathNotFound)) => return Err(std::io::Error::from_raw_os_error(3)),
+                        Some(Err(EnumerateError::Denied)) | None => return Err(denied()),
+                    };
+                    if entries.iter().any(|e| e.name != "." && e.name != "..") {
                         return Err(std::io::Error::from_raw_os_error(ERROR_DIR_NOT_EMPTY));
                     }
                     // Markers inside the upper directory would make the host
@@ -682,25 +690,42 @@ impl Vfs {
                         std::fs::create_dir_all(parent)?;
                     }
                     if intent == Intent::Delete {
-                        std::fs::write(&upper, b"")?;
+                        // Another mutation may have created an upper file
+                        // since exists_up was checked. Never truncate it to
+                        // make a deletion placeholder.
+                        stage_delete_placeholder(&upper, false)?;
                         staged_file = Some(upper.clone());
                     } else {
-                        std::fs::create_dir_all(&upper)?;
+                        // As with files, fail if another operation created
+                        // the target rather than later removing its directory
+                        // as though it were our own placeholder.
+                        stage_delete_placeholder(&upper, true)?;
                         staged_dir = Some(upper.clone());
                     }
                 }
-                Ok(Some(OverlayTxn {
+                let mut txn = OverlayTxn {
                     target: upper,
                     intent,
-                    whiteout: lower_exists.then_some(wh),
-                    lower_exists,
+                    whiteout: None,
                     visible_exists: exists_up || lower_exists,
                     staged_file,
                     staged_dir,
+                    staged_whiteout: None,
                     cleared_markers,
                     lower_is_dir,
                     committed: false,
-                }))
+                };
+                if lower_exists {
+                    if let Some(parent) = wh.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    // Never truncate an existing marker or follow a marker
+                    // symlink. Failure drops the transaction and its staged
+                    // placeholder, leaving the lower entry visible.
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(&wh)?;
+                    txn.staged_whiteout = Some(wh);
+                }
+                Ok(Some(txn))
             }
         }
     }
@@ -771,19 +796,24 @@ impl Vfs {
         }
 
         // 1. Upper directory: collect whiteouts, then its own entries.
-        if let Ok(rd) = std::fs::read_dir(&upper_dir) {
-            for entry in rd.filter_map(Result::ok) {
+        match std::fs::read_dir(&upper_dir) {
+            Ok(rd) => for entry in rd {
+                let Ok(entry) = entry else { return Some(Err(EnumerateError::Denied)); };
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if let Some(stem) = name.strip_suffix(WHITEOUT) {
                     whited_out.insert(fold_case(stem));
                 }
-            }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(_) => return Some(Err(EnumerateError::Denied)),
         }
-        let mut push_layer = |dir: &Path, honor_whiteouts: bool, entries: &mut Vec<MergedDirEntry>| {
-            let Ok(rd) = std::fs::read_dir(dir) else {
-                return false;
+        let mut push_layer = |root: &Path, dir: &Path, honor_whiteouts: bool, entries: &mut Vec<MergedDirEntry>| {
+            let rd = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(_) => return Err(EnumerateError::Denied),
             };
-            let mut items: Vec<_> = rd.filter_map(Result::ok).collect();
+            let mut items: Vec<_> = rd.collect::<std::io::Result<_>>().map_err(|_| EnumerateError::Denied)?;
             items.sort_by_key(|e| e.file_name());
             for entry in items {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -794,9 +824,14 @@ impl Vfs {
                 if honor_whiteouts && whited_out.contains(&key) {
                     continue;
                 }
-                if seen.insert(key)
-                    && let Ok(meta) = entry.metadata()
-                {
+                if seen.insert(key) {
+                    // Metadata follows links. Do not expose targets outside
+                    // this layer. Keep the name shadowed, matching lookup of
+                    // an inaccessible upper entry.
+                    if !contained(root, &entry.path()) {
+                        continue;
+                    }
+                    let meta = entry.metadata().map_err(|_| EnumerateError::Denied)?;
                     entries.push(MergedDirEntry {
                         name,
                         host_path: entry.path(),
@@ -805,9 +840,9 @@ impl Vfs {
                     });
                 }
             }
-            true
+            Ok(true)
         };
-        push_layer(&upper_dir, false, &mut entries);
+        if let Err(e) = push_layer(upper_root, &upper_dir, false, &mut entries) { return Some(Err(e)); }
 
         if lower_visible {
             // 2. Mods directories (if enabled) in lexicographic order.
@@ -823,12 +858,18 @@ impl Vfs {
                 for mod_root in subdirs {
                     let mod_dir = join_guest_path(&mod_root, &rel_dir);
                     if contained(mods_root, &mod_dir) {
-                        dir_found |= push_layer(&mod_dir, true, &mut entries);
+                        match push_layer(mods_root, &mod_dir, true, &mut entries) {
+                            Ok(found) => dir_found |= found,
+                            Err(e) => return Some(Err(e)),
+                        }
                     }
                 }
             }
             // 3. Lower directory, skipping whited-out and shadowed entries.
-            dir_found |= push_layer(&lower_dir, true, &mut entries);
+            match push_layer(lower_root, &lower_dir, true, &mut entries) {
+                Ok(found) => dir_found |= found,
+                Err(e) => return Some(Err(e)),
+            }
         }
 
         if !dir_found {
@@ -1266,6 +1307,75 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn enumeration_does_not_expose_escaping_link() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let root = std::env::temp_dir().join(format!(
+            "strata-vfs-enumeration-link-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let lower = root.join("lower");
+        let upper = root.join("upper");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(lower.join("file.bin"), b"safe").unwrap();
+        std::fs::write(root.join("outside.bin"), b"secret outside").unwrap();
+        if let Err(error) = symlink(root.join("outside.bin"), upper.join("file.bin")) {
+            std::fs::remove_dir_all(root).unwrap();
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) || error.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!("skipping symlink test: {error}");
+                return;
+            }
+            panic!("could not create test symlink: {error}");
+        }
+        let mut vfs = Vfs::new();
+        vfs.mount('D', &lower);
+        vfs.overlay('D', &upper);
+        let entries = vfs.enumerate_overlay_dir(r"D:\*").unwrap();
+        assert!(!entries.iter().any(|entry| entry.name == "file.bin"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enumeration_errors_do_not_allow_directory_removal() {
+        let dir = std::env::temp_dir().join(format!("strata-enumerate-error-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let lower = dir.join("lower");
+        let upper = dir.join("upper");
+        std::fs::create_dir_all(lower.join("folder")).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(lower.join("folder/child"), b"keep").unwrap();
+        // An upper file shadows the lower directory and cannot be enumerated.
+        std::fs::write(upper.join("folder"), b"upper").unwrap();
+        let mut v = Vfs::new();
+        v.mount('D', &lower);
+        v.overlay('D', &upper);
+        assert!(matches!(v.enumerate_overlay_dir_checked(r"D:\folder\*"), Some(Err(EnumerateError::Denied))));
+        assert!(v.prepare_overlay_mutation(r"D:\folder", Intent::RemoveDir).is_err());
+        assert_eq!(std::fs::read(upper.join("folder")).unwrap(), b"upper");
+        assert!(lower.join("folder/child").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_placeholders_do_not_overwrite_concurrent_entries() {
+        let dir = std::env::temp_dir().join(format!("strata-delete-stage-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("save");
+        std::fs::write(&file, b"concurrent write").unwrap();
+        assert_eq!(stage_delete_placeholder(&file, false).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file).unwrap(), b"concurrent write");
+        let subdir = dir.join("folder");
+        std::fs::create_dir(&subdir).unwrap();
+        assert_eq!(stage_delete_placeholder(&subdir, true).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(subdir.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn copy_up_does_not_overwrite_existing_upper_file() {
         let dir = std::env::temp_dir().join(format!("strata-copy-up-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -1344,7 +1454,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(txn.target_path().exists());
-            // Do NOT commit -> rollback removes placeholder and never writes whiteout.
+            assert!(whiteout_of(&upper.join("keep.sav")).is_file());
+            // Do NOT commit -> rollback removes both placeholder and whiteout.
         }
         assert!(!upper.join("keep.sav").exists());
         assert!(!whiteout_of(&upper.join("keep.sav")).exists());
@@ -1362,6 +1473,28 @@ mod tests {
         txn.commit().unwrap();
         assert!(whiteout_of(&upper.join("keep.sav")).exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_whiteout_creation_aborts_delete_without_losing_lower_file() {
+        let root = std::env::temp_dir().join(format!("strata-vfs-whiteout-failure-{}", std::process::id()));
+        let lower = root.join("lower");
+        let upper = root.join("upper");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(lower.join("keep.sav"), b"lower-bytes").unwrap();
+        // A directory at the marker path makes create_new fail on all hosts.
+        std::fs::create_dir(whiteout_of(&upper.join("keep.sav"))).unwrap();
+        let mut vfs = Vfs::new();
+        vfs.mount('D', &lower);
+        vfs.overlay('D', &upper);
+
+        assert!(vfs.prepare_overlay_mutation(r"D:\keep.sav", Intent::Delete).is_err());
+        assert!(!upper.join("keep.sav").exists());
+        assert_eq!(std::fs::read(lower.join("keep.sav")).unwrap(), b"lower-bytes");
+        assert_eq!(vfs.rewrite_for(r"D:\keep.sav", Intent::Read), Some(lower.join("keep.sav")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

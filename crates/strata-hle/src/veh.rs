@@ -63,7 +63,9 @@ struct ExceptionRecord {
 #[cfg(windows)]
 #[repr(C)]
 struct ContextX64 {
-    _pad0: [u8; 0x78],
+    _pad0: [u8; 0x44],
+    eflags: u32,
+    _pad1: [u8; 0x30],
     rax: u64,
     rcx: u64,
     rdx: u64,
@@ -430,7 +432,7 @@ unsafe fn run_bmi(ctx: &mut ContextX64, i: &crate::bmi_emu::BmiInsn) {
     ];
     let next_rip = ctx.rip + i.len as u64;
     let gpr_snap = gpr;
-    crate::bmi_emu::execute(
+    let (flag_mask, flags) = crate::bmi_emu::execute(
         i,
         &mut gpr,
         |m| {
@@ -450,6 +452,7 @@ unsafe fn run_bmi(ctx: &mut ContextX64, i: &crate::bmi_emu::BmiInsn) {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), a as *mut u8, bytes.len())
         },
     );
+    ctx.eflags = (ctx.eflags & !flag_mask) | flags;
     ctx.rax = gpr[0];
     ctx.rcx = gpr[1];
     ctx.rdx = gpr[2];

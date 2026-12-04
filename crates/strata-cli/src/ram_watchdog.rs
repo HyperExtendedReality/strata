@@ -376,8 +376,9 @@ fn apply_level(
 /// Linux RAM telemetry over an injectable reader, so restricted `/proc`,
 /// missing cgroup mounts and permission failures can be tested anywhere.
 /// `/proc/meminfo` is required; cgroup v2 limits are applied at every level
-/// from the process's cgroup up to the mount root, and cgroup v1 `memory`
-/// limits at the process's cgroup (or the namespaced mount root).
+/// from the process's cgroup up to the mount root. Cgroup v1 `memory`
+/// limits are also sampled at each visible ancestor, conservatively accounting
+/// for hierarchical limits shared with other processes.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn sample_linux_with(
     read: impl Fn(&std::path::Path, u64) -> std::io::Result<String>,
@@ -412,20 +413,25 @@ pub(crate) fn sample_linux_with(
         let nested = root.join(relative);
         // With a cgroup namespace or a container-private mount, the host path
         // in /proc/self/cgroup does not exist and the mount root is our cgroup.
-        let dir = if relative.is_empty()
+        let mut dir = if relative.is_empty()
             || read_optional(&read, &nested.join("memory.limit_in_bytes"), 128)?.is_some()
         {
             nested
         } else {
             root.to_path_buf()
         };
-        sample = apply_level(
-            &read,
-            sample,
-            &dir,
-            "memory.limit_in_bytes",
-            "memory.usage_in_bytes",
-        )?;
+        loop {
+            sample = apply_level(
+                &read,
+                sample,
+                &dir,
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+            )?;
+            if dir == root || !dir.pop() || !dir.starts_with(root) {
+                break;
+            }
+        }
     }
     Ok(sample)
 }
@@ -672,6 +678,26 @@ mod tests {
         assert_eq!(s.total_bytes, 16 * GIB_U);
         assert_eq!(cgroup_v1_memory_path("4:memory:/../x\n"), None);
         assert_eq!(cgroup_v1_memory_path("4:memory_extra:/x\n"), None);
+    }
+
+    #[test]
+    fn linux_sampling_applies_v1_ancestor_limits() {
+        use std::io::ErrorKind;
+        let base = [
+            ("/proc/meminfo", Ok(MEMINFO)),
+            ("/proc/self/cgroup", Ok("4:memory:/pod/ctr\n")),
+            ("/sys/fs/cgroup/memory/pod/ctr/memory.limit_in_bytes", Ok("8589934592\n")),
+            ("/sys/fs/cgroup/memory/pod/ctr/memory.usage_in_bytes", Ok("1073741824\n")),
+            ("/sys/fs/cgroup/memory/pod/memory.limit_in_bytes", Ok("4294967296\n")),
+            ("/sys/fs/cgroup/memory/pod/memory.usage_in_bytes", Ok("3221225472\n")),
+        ];
+        let sample = sample_linux_with(fake_reader(Files::from(base))).unwrap();
+        assert_eq!(sample.total_bytes, 4 * GIB_U);
+        assert_eq!(sample.free_bytes, GIB_U);
+
+        let mut files = Files::from(base);
+        files.insert("/sys/fs/cgroup/memory/pod/memory.usage_in_bytes", Err(ErrorKind::PermissionDenied));
+        assert!(matches!(sample_linux_with(fake_reader(files)), Err(RamTelemetryError::LimitWithoutUsage { .. })));
     }
 
     #[test]

@@ -207,7 +207,19 @@ function Assert-Package([string]$path, [string]$expectedDigest, [string]$extract
             foreach ($entry in $zip.Entries) {
                 $target = Join-Path $extractTo $entry.FullName
                 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-                $outputStream = [IO.File]::Open($target, 'CreateNew', 'Write', 'None')
+                if ($IsWindows) {
+                    $outputStream = [IO.File]::Open($target, 'CreateNew', 'Write', 'None')
+                } else {
+                    # Request the ZIP's execute bits when creating the file.
+                    # The OS applies umask atomically to the requested mode.
+                    $archiveMode = ($entry.ExternalAttributes -shr 16) -band 0x1ff
+                    $options = [IO.FileStreamOptions]::new()
+                    $options.Mode = [IO.FileMode]::CreateNew
+                    $options.Access = [IO.FileAccess]::Write
+                    $options.Share = [IO.FileShare]::None
+                    $options.UnixCreateMode = [IO.UnixFileMode](0x1b6 -bor ($archiveMode -band 0x49))
+                    $outputStream = [IO.FileStream]::new($target, $options)
+                }
                 try { [void](Copy-BoundedEntry $entry $outputStream) } finally { $outputStream.Dispose() }
             }
         }
