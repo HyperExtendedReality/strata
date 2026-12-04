@@ -63,14 +63,41 @@ impl SmallResourceSet {
     }
 }
 
+/// One `vkCmdPipelineBarrier2` worth of barriers, sealed so later barriers
+/// are ordered after it.
+#[derive(Debug, Default)]
+struct SealedBatch {
+    memory: Vec<vk::MemoryBarrier2<'static>>,
+    buffer: Vec<vk::BufferMemoryBarrier2<'static>>,
+    image: Vec<vk::ImageMemoryBarrier2<'static>>,
+}
+
 /// Deferred Synchronization2 barrier recorder for a single command buffer.
+///
+/// Callers must flush before recording any work that the pending barriers
+/// protect; everything pushed between flushes is treated as having no
+/// intervening work. Barriers in one `vkCmdPipelineBarrier2` are unordered
+/// with respect to each other, so an image barrier that overlaps a pending
+/// one but cannot be folded into it seals the pending batch, and `flush`
+/// emits the batches in order.
 #[derive(Debug, Default)]
 pub struct BarrierCoalescer {
+    sealed: Vec<SealedBatch>,
     memory_barriers: Vec<vk::MemoryBarrier2<'static>>,
     buffer_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
     image_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
     stats: BarrierStats,
 }
+
+const WRITE_ACCESS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::SHADER_WRITE.as_raw()
+        | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::TRANSFER_WRITE.as_raw()
+        | vk::AccessFlags2::HOST_WRITE.as_raw()
+        | vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+);
 
 impl BarrierCoalescer {
     pub fn new() -> Self {
@@ -82,7 +109,8 @@ impl BarrierCoalescer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.memory_barriers.is_empty()
+        self.sealed.is_empty()
+            && self.memory_barriers.is_empty()
             && self.buffer_barriers.is_empty()
             && self.image_barriers.is_empty()
     }
@@ -167,54 +195,98 @@ impl BarrierCoalescer {
         self.buffer_barriers.push(barrier);
     }
 
-    /// Record an image layout transition barrier, dropping redundant read-only no-ops
-    /// and folding chained transitions on the same image/subresource.
+    /// Record an image layout transition barrier.
+    ///
+    /// A barrier is dropped only when it changes no layout, transfers no queue
+    /// ownership and orders no write on either side (read-after-read needs no
+    /// dependency; write-after-read still needs the execution dependency).
+    /// `A -> B` followed by `B -> C` on the identical subresource range folds
+    /// into `A -> C` with the union of both scopes, which is equivalent because
+    /// no work is recorded between pushes. Any other overlap with a pending
+    /// barrier on the same image seals the pending batch to keep the order.
     pub fn push_image(&mut self, barrier: vk::ImageMemoryBarrier2<'static>) {
         self.stats.requests += 1;
-        let has_write = barrier.src_access_mask.intersects(
-            vk::AccessFlags2::SHADER_WRITE
-                | vk::AccessFlags2::SHADER_STORAGE_WRITE
-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags2::TRANSFER_WRITE
-                | vk::AccessFlags2::HOST_WRITE
-                | vk::AccessFlags2::MEMORY_WRITE,
-        );
+        let ownership_transfer = barrier.src_queue_family_index != barrier.dst_queue_family_index;
         if barrier.old_layout == barrier.new_layout
-            && !has_write
-            && barrier.src_queue_family_index == barrier.dst_queue_family_index
+            && !barrier.src_access_mask.intersects(WRITE_ACCESS)
+            && !barrier.dst_access_mask.intersects(WRITE_ACCESS)
+            && !ownership_transfer
         {
             self.stats.dropped_noop += 1;
             return;
         }
-        if let Some(prev) = self.image_barriers.iter_mut().find(|b| {
+        let last_overlap = self.image_barriers.iter().rposition(|b| {
             b.image == barrier.image
-                && same_subresource_range(b.subresource_range, barrier.subresource_range)
-                && b.new_layout == barrier.old_layout
-                && b.src_queue_family_index == barrier.src_queue_family_index
-                && b.dst_queue_family_index == barrier.dst_queue_family_index
-        }) {
-            prev.new_layout = barrier.new_layout;
-            prev.src_stage_mask |= barrier.src_stage_mask;
-            prev.src_access_mask |= barrier.src_access_mask;
-            prev.dst_stage_mask |= barrier.dst_stage_mask;
-            prev.dst_access_mask |= barrier.dst_access_mask;
-            self.stats.coalesced_uav += 1;
-            return;
+                && ranges_overlap(b.subresource_range, barrier.subresource_range)
+        });
+        if let Some(index) = last_overlap {
+            let prev = &mut self.image_barriers[index];
+            let foldable = !ownership_transfer
+                && prev.src_queue_family_index == prev.dst_queue_family_index
+                && same_subresource_range(prev.subresource_range, barrier.subresource_range)
+                && prev.new_layout == barrier.old_layout
+                && prev.p_next.is_null()
+                && barrier.p_next.is_null();
+            let only_overlap = self.image_barriers[..index].iter().all(|b| {
+                b.image != barrier.image
+                    || !ranges_overlap(b.subresource_range, barrier.subresource_range)
+            });
+            if foldable && only_overlap {
+                let prev = &mut self.image_barriers[index];
+                prev.new_layout = barrier.new_layout;
+                prev.src_stage_mask |= barrier.src_stage_mask;
+                prev.src_access_mask |= barrier.src_access_mask;
+                prev.dst_stage_mask |= barrier.dst_stage_mask;
+                prev.dst_access_mask |= barrier.dst_access_mask;
+                self.stats.coalesced_uav += 1;
+                return;
+            }
+            self.seal();
         }
         self.image_barriers.push(barrier);
     }
 
-    /// Flush all queued barriers into `cmd` via a single `vkCmdPipelineBarrier2`.
+    /// Close the pending batch so later barriers are emitted after it.
+    fn seal(&mut self) {
+        self.sealed.push(SealedBatch {
+            memory: std::mem::take(&mut self.memory_barriers),
+            buffer: std::mem::take(&mut self.buffer_barriers),
+            image: std::mem::take(&mut self.image_barriers),
+        });
+    }
+
+    /// Number of `vkCmdPipelineBarrier2` calls the next flush will record.
+    pub fn pending_batches(&self) -> usize {
+        if self.is_empty() {
+            0
+        } else {
+            self.sealed.len() + 1
+        }
+    }
+
+    /// Flush all queued barriers into `cmd`, one `vkCmdPipelineBarrier2` per
+    /// sealed batch in push order (normally a single call).
     pub unsafe fn flush(&mut self, device: &ash::Device, cmd: vk::CommandBuffer) {
         if self.is_empty() {
             return;
         }
-        let dep = vk::DependencyInfo::default()
-            .memory_barriers(&self.memory_barriers)
-            .buffer_memory_barriers(&self.buffer_barriers)
-            .image_memory_barriers(&self.image_barriers);
-        device.cmd_pipeline_barrier2(cmd, &dep);
+        for batch in std::mem::take(&mut self.sealed) {
+            let dep = vk::DependencyInfo::default()
+                .memory_barriers(&batch.memory)
+                .buffer_memory_barriers(&batch.buffer)
+                .image_memory_barriers(&batch.image);
+            unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+        }
+        if !(self.memory_barriers.is_empty()
+            && self.buffer_barriers.is_empty()
+            && self.image_barriers.is_empty())
+        {
+            let dep = vk::DependencyInfo::default()
+                .memory_barriers(&self.memory_barriers)
+                .buffer_memory_barriers(&self.buffer_barriers)
+                .image_memory_barriers(&self.image_barriers);
+            unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+        }
         self.memory_barriers.clear();
         self.buffer_barriers.clear();
         self.image_barriers.clear();
@@ -223,11 +295,16 @@ impl BarrierCoalescer {
 
     /// Clear pending barriers without issuing Vulkan commands (for unit tests or reset).
     pub fn take_counts(&mut self) -> (usize, usize, usize) {
-        let counts = (
+        let mut counts = (
             self.memory_barriers.len(),
             self.buffer_barriers.len(),
             self.image_barriers.len(),
         );
+        for batch in self.sealed.drain(..) {
+            counts.0 += batch.memory.len();
+            counts.1 += batch.buffer.len();
+            counts.2 += batch.image.len();
+        }
         self.memory_barriers.clear();
         self.buffer_barriers.clear();
         self.image_barriers.clear();
@@ -487,6 +564,27 @@ impl SmartBarrierTracker {
     }
 }
 
+/// Whether two subresource ranges share any subresource. `REMAINING` counts
+/// are treated as extending to the end of the image.
+fn ranges_overlap(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
+    fn span(base: u32, count: u32) -> (u64, u64) {
+        let end = if count == vk::REMAINING_MIP_LEVELS {
+            u64::MAX
+        } else {
+            u64::from(base) + u64::from(count)
+        };
+        (u64::from(base), end)
+    }
+    let overlap = |(a0, a1): (u64, u64), (b0, b1): (u64, u64)| a0 < b1 && b0 < a1;
+    same_subresource_range(a, b)
+        || a.aspect_mask.intersects(b.aspect_mask)
+        && overlap(span(a.base_mip_level, a.level_count), span(b.base_mip_level, b.level_count))
+        && overlap(
+            span(a.base_array_layer, a.layer_count),
+            span(b.base_array_layer, b.layer_count),
+        )
+}
+
 fn same_subresource_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
     a.aspect_mask == b.aspect_mask
         && a.base_mip_level == b.base_mip_level
@@ -552,6 +650,69 @@ mod tests {
         assert_eq!(st.coalesced_uav, 3);
         assert_eq!(st.dropped_noop, 1);
         assert_eq!(st.flushes, 1);
+    }
+
+    fn image_barrier(
+        old: vk::ImageLayout,
+        new: vk::ImageLayout,
+        src: vk::AccessFlags2,
+        dst: vk::AccessFlags2,
+        mips: (u32, u32),
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        vk::ImageMemoryBarrier2::default()
+            .image(ash::vk::Handle::from_raw(0x1234))
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(src)
+            .dst_access_mask(dst)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: mips.0,
+                level_count: mips.1,
+                base_array_layer: 0,
+                layer_count: vk::REMAINING_ARRAY_LAYERS,
+            })
+    }
+
+    #[test]
+    fn same_layout_write_after_read_barrier_is_kept() {
+        use vk::{AccessFlags2 as A, ImageLayout as L};
+        let mut c = BarrierCoalescer::new();
+        c.push_image(image_barrier(L::GENERAL, L::GENERAL, A::SHADER_READ, A::SHADER_WRITE, (0, 1)));
+        assert_eq!(c.take_counts(), (0, 0, 1));
+        c.push_image(image_barrier(L::GENERAL, L::GENERAL, A::SHADER_READ, A::SHADER_READ, (0, 1)));
+        assert_eq!(c.take_counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn overlapping_unfoldable_image_barriers_are_split_in_order() {
+        use vk::{AccessFlags2 as A, ImageLayout as L};
+        let mut c = BarrierCoalescer::new();
+        // Whole image to TRANSFER_DST, then only mip 0 onward: ranges differ.
+        c.push_image(image_barrier(L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, A::NONE, A::TRANSFER_WRITE, (0, vk::REMAINING_MIP_LEVELS)));
+        c.push_image(image_barrier(L::TRANSFER_DST_OPTIMAL, L::GENERAL, A::TRANSFER_WRITE, A::SHADER_READ, (0, 1)));
+        assert_eq!(c.pending_batches(), 2);
+        // Disjoint mip on the same image stays in the current batch.
+        c.push_image(image_barrier(L::UNDEFINED, L::GENERAL, A::NONE, A::SHADER_WRITE, (5, 1)));
+        assert_eq!(c.pending_batches(), 2);
+        // Identical range chained after the split folds into the latest batch.
+        c.push_image(image_barrier(L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL, A::SHADER_WRITE, A::SHADER_READ, (0, 1)));
+        assert_eq!(c.pending_batches(), 2);
+        assert_eq!(c.take_counts(), (0, 0, 3));
+        assert_eq!(c.pending_batches(), 0);
+    }
+
+    #[test]
+    fn queue_ownership_transfers_are_never_folded_or_dropped() {
+        use vk::{AccessFlags2 as A, ImageLayout as L};
+        let mut c = BarrierCoalescer::new();
+        let mut release = image_barrier(L::GENERAL, L::GENERAL, A::NONE, A::NONE, (0, 1));
+        release.src_queue_family_index = 1;
+        release.dst_queue_family_index = 0;
+        c.push_image(release);
+        c.push_image(image_barrier(L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL, A::SHADER_WRITE, A::SHADER_READ, (0, 1)));
+        assert_eq!(c.pending_batches(), 2);
+        assert_eq!(c.take_counts(), (0, 0, 2));
     }
 
     #[test]

@@ -205,32 +205,112 @@ pub fn decode_bcpack_16lane_fallback(encoded_deltas: &[u8], out: &mut [u8]) {
     }
 }
 
-/// RDNA2/GFX10.3 swizzle mode for the GPU compute texture detiler.
+/// Console swizzle modes the GPU compute detiler reproduces.
+///
+/// Discriminants are the GFX10 `SW_MODE` values (`64KB_S_X` = 25,
+/// `64KB_D_X` = 26, `64KB_R_X` = 27). The address model is Strata's CPU
+/// texture model ([`crate::texture::detile`], the one `strata-hle::xg`
+/// reports to titles), not AMD's full address equations; modes the CPU
+/// model refuses have no variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gfx10SwizzleMode {
+    /// `SW_MODE` 0: rows padded to 256 bytes.
     Linear = 0,
+    Sw4KbS = 5,
+    Sw4KbD = 6,
     Sw64KbS = 9,
     Sw64KbD = 10,
-    Sw64KbRX = 26,
     Sw64KbSX = 25,
-    Sw64KbDX = 27,
+    Sw64KbDX = 26,
+    Sw64KbRX = 27,
 }
 
 impl Gfx10SwizzleMode {
+    /// The mode for a descriptor `SW_MODE`, or `None` when Strata's texture
+    /// model does not cover it (the CPU path refuses those too).
+    pub const fn from_sw_mode(sw_mode: u8) -> Option<Self> {
+        Some(match sw_mode {
+            0 => Self::Linear,
+            5 => Self::Sw4KbS,
+            6 => Self::Sw4KbD,
+            9 => Self::Sw64KbS,
+            10 => Self::Sw64KbD,
+            25 => Self::Sw64KbSX,
+            26 => Self::Sw64KbDX,
+            27 => Self::Sw64KbRX,
+            _ => return None,
+        })
+    }
+
     /// Encode into `detile.slang`'s `DetilePush::swizzle_mode` low byte:
-    /// `0` = Linear, `1` = 64KB_S (8×8 Morton), `2` = 64KB_D (display 2D interleaved),
-    /// `3` = 64KB_*_X (8×8 Morton + pipe-bank XOR).
+    /// `2` = 256-byte-pitch linear, `1` = 8×8 Morton, `25..=27` = Morton
+    /// with the matching bank XOR (`0`, tight linear, is not a console mode).
     pub const fn to_shader_mode(self) -> u32 {
         match self {
-            Self::Linear => 0,
-            Self::Sw64KbS => 1,
-            Self::Sw64KbD => 2,
-            Self::Sw64KbSX | Self::Sw64KbRX | Self::Sw64KbDX => 3,
+            Self::Linear => SHADER_MODE_PITCHED_LINEAR,
+            Self::Sw4KbS | Self::Sw4KbD | Self::Sw64KbS | Self::Sw64KbD => SHADER_MODE_MORTON,
+            Self::Sw64KbSX => 25,
+            Self::Sw64KbDX => 26,
+            Self::Sw64KbRX => 27,
         }
     }
 }
 
-/// Dispatch parameters for one RDNA2/GFX10.3 GPU compute detile pass.
+/// `detile.slang` mode: tightly packed linear rows.
+pub const SHADER_MODE_TIGHT_LINEAR: u32 = 0;
+/// `detile.slang` mode: 8×8 Morton micro-tiles.
+pub const SHADER_MODE_MORTON: u32 = 1;
+/// `detile.slang` mode: linear rows padded to 256 bytes (`SW_MODE` 0).
+pub const SHADER_MODE_PITCHED_LINEAR: u32 = 2;
+/// `detile.slang` flag: retile (linear -> tiled) instead of detile.
+pub const SHADER_MODE_RETILE: u32 = 0x100;
+
+/// Row pitch of a `SW_MODE` 0 surface (`width * bpp` padded to 256 bytes).
+fn pitched_row_bytes(width: u32, bpp: u32) -> Option<u64> {
+    u64::from(width)
+        .checked_mul(u64::from(bpp))?
+        .checked_next_multiple_of(256)
+}
+
+/// Byte offset of element `(x, y)` in the tiled side of a `detile.slang`
+/// dispatch, mirroring the shader's `computeTiledOffset` exactly.
+pub fn shader_tiled_offset(x: u32, y: u32, width: u32, bpp: u32, mode: u32) -> u64 {
+    let sw = mode & 0xFF;
+    let bpp64 = u64::from(bpp);
+    match sw {
+        SHADER_MODE_TIGHT_LINEAR => (u64::from(y) * u64::from(width) + u64::from(x)) * bpp64,
+        SHADER_MODE_PITCHED_LINEAR => {
+            let pitch = (u64::from(width) * bpp64).next_multiple_of(256);
+            u64::from(y) * pitch + u64::from(x) * bpp64
+        }
+        _ => {
+            let (tile_x, tile_y) = (x >> 3, y >> 3);
+            let tiles_per_row = u64::from(width.div_ceil(8));
+            let (mut lx, ly) = (x & 7, y & 7);
+            let bank_xor = match sw {
+                25 => Some(tile_y & 3),
+                26 => Some((tile_y & 3) ^ ((tile_x & 3) << 1)),
+                27 => Some((tile_y & 7) ^ (tile_x & 3)),
+                _ => None,
+            };
+            if let Some(bank) = bank_xor {
+                lx ^= bank & 7;
+            }
+            let intra = (lx & 1)
+                | ((ly & 1) << 1)
+                | ((lx & 2) << 1)
+                | ((ly & 2) << 2)
+                | ((lx & 4) << 2)
+                | ((ly & 4) << 3);
+            (((u64::from(tile_y) * tiles_per_row + u64::from(tile_x)) << 6) | u64::from(intra))
+                * bpp64
+        }
+    }
+}
+
+/// Dispatch parameters for one GPU compute detile pass over a single level:
+/// `depth_or_slices` equally sized slices that follow one another on both
+/// sides. `width` and `height` count elements (texels, or 4×4 BCn blocks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuDetileJob {
     pub width: u32,
@@ -262,27 +342,30 @@ impl GpuDetileJob {
     }
 
     /// Encoded `DetilePush::swizzle_mode` word matching `detile.slang`:
-    /// low 8 bits select the swizzle family, bit 8 (`0x100`) selects retile (`linear -> tiled`).
+    /// the low 8 bits select the swizzle family, [`SHADER_MODE_RETILE`]
+    /// selects retile (`linear -> tiled`).
     pub const fn shader_swizzle_mode(&self) -> u32 {
         let base = self.swizzle_mode.to_shader_mode();
         if self.tile_to_linear {
             base
         } else {
-            base | 0x100
+            base | SHADER_MODE_RETILE
         }
     }
 
-    /// Byte size of one linear slice (`width * height * bytes_per_element`), checked for overflow.
+    /// Byte size of one tightly packed slice (`width * height * bytes_per_element`).
     pub fn linear_slice_bytes(&self) -> Option<u64> {
         u64::from(self.width)
             .checked_mul(u64::from(self.height))?
             .checked_mul(u64::from(self.bytes_per_element))
     }
 
-    /// Byte size of one tiled slice (padded to 8×8 micro-tiles when non-linear), checked for overflow.
+    /// Byte size of one console-layout slice: 256-byte-pitch rows for
+    /// [`Gfx10SwizzleMode::Linear`], else whole 8×8 micro-tiles.
     pub fn tiled_slice_bytes(&self) -> Option<u64> {
         if self.swizzle_mode == Gfx10SwizzleMode::Linear {
-            return self.linear_slice_bytes();
+            return pitched_row_bytes(self.width, self.bytes_per_element)?
+                .checked_mul(u64::from(self.height));
         }
         let tiles_x = u64::from(self.width.div_ceil(8));
         let tiles_y = u64::from(self.height.div_ceil(8));
@@ -322,7 +405,7 @@ impl GpuDetileJob {
     }
 
     /// Build the 32-byte `DetilePush` payload matching `crates/strata-runtime-shaders/shaders/common.slang`
-    /// for slice `slice_index` (`0..depth_or_slices`).
+    /// for slice `slice_index` (`0..depth_or_slices`). `None` on address overflow.
     pub fn to_slice_push_constants(
         &self,
         src_bda: u64,
@@ -352,19 +435,9 @@ impl GpuDetileJob {
         Some(out)
     }
 
-    /// Build the 32-byte `DetilePush` payload for slice 0, matching `common.slang::DetilePush`.
-    pub fn to_push_constants(&self, src_bda: u64, dst_bda: u64) -> [u8; 32] {
+    /// Build the 32-byte `DetilePush` payload for slice 0. `None` on address overflow.
+    pub fn to_push_constants(&self, src_bda: u64, dst_bda: u64) -> Option<[u8; 32]> {
         self.to_slice_push_constants(src_bda, dst_bda, 0)
-            .unwrap_or_else(|| {
-                let mut out = [0u8; 32];
-                out[0..8].copy_from_slice(&src_bda.wrapping_add(self.src_offset).to_le_bytes());
-                out[8..16].copy_from_slice(&dst_bda.wrapping_add(self.dst_offset).to_le_bytes());
-                out[16..20].copy_from_slice(&self.width.to_le_bytes());
-                out[20..24].copy_from_slice(&self.height.to_le_bytes());
-                out[24..28].copy_from_slice(&self.bytes_per_element.to_le_bytes());
-                out[28..32].copy_from_slice(&self.shader_swizzle_mode().to_le_bytes());
-                out
-            })
     }
 
     /// Validate job dimensions, element size, and buffer bounds before dispatch.
@@ -378,6 +451,10 @@ impl GpuDetileJob {
             return Err(GpuError::Unsupported(
                 "detile bytes_per_element must be 1, 2, 4, 8, or 16",
             ));
+        }
+        // detile.slang indexes texels with 32-bit coordinates.
+        if self.width.checked_mul(self.height).is_none() {
+            return Err(GpuError::Unsupported("detile slice element count overflows u32"));
         }
         let src_req = self
             .src_required_bytes()
@@ -394,16 +471,17 @@ impl GpuDetileJob {
     }
 }
 
-/// CPU reference implementation matching `detile.slang` for all supported modes,
-/// partial 8×8 tiles, retile/detile directions, and multi-slice surfaces.
+/// CPU mirror of `detile.slang` for every supported mode, partial 8×8 tiles,
+/// retile/detile directions, and multi-slice surfaces. Parity against the
+/// independent live CPU detiler ([`crate::texture::detile`]) is tested below.
 pub fn detile_cpu_reference(job: &GpuDetileJob, src: &[u8], dst: &mut [u8]) -> Result<(), GpuError> {
     job.validate(src.len() as u64, dst.len() as u64)?;
     let bpp = job.bytes_per_element as usize;
-    let sw = job.shader_swizzle_mode() & 0xFF;
+    let mode = job.shader_swizzle_mode();
     let retile = !job.tile_to_linear;
+    // validate() proved these fit and lie within the slices.
     let tiled_stride = job.tiled_slice_bytes().unwrap() as usize;
     let linear_stride = job.linear_slice_bytes().unwrap() as usize;
-    let tiles_per_row = job.width.div_ceil(8) as usize;
 
     for slice in 0..job.depth_or_slices as usize {
         let src_base = job.src_offset as usize + slice * if retile { linear_stride } else { tiled_stride };
@@ -411,27 +489,8 @@ pub fn detile_cpu_reference(job: &GpuDetileJob, src: &[u8], dst: &mut [u8]) -> R
         for y in 0..job.height {
             for x in 0..job.width {
                 let linear_off = ((y as usize) * (job.width as usize) + (x as usize)) * bpp;
-                let tiled_off = if sw == 0 {
-                    linear_off
-                } else {
-                    let tile_x = (x >> 3) as usize;
-                    let tile_y = (y >> 3) as usize;
-                    let lx = x & 7;
-                    let ly = y & 7;
-                    let mut intra = ((lx & 1)
-                        | ((ly & 1) << 1)
-                        | ((lx & 2) << 1)
-                        | ((ly & 2) << 2)
-                        | ((lx & 4) << 2)
-                        | ((ly & 4) << 3)) as usize;
-                    if sw == 2 {
-                        intra = (intra & 0x0F) | (((intra >> 4) ^ (intra & 3)) << 4);
-                    } else if sw == 3 {
-                        let xor_bits = ((tile_x ^ tile_y) & 3) << 4;
-                        intra ^= xor_bits;
-                    }
-                    (((tile_y * tiles_per_row + tile_x) << 6) | intra) * bpp
-                };
+                let tiled_off =
+                    shader_tiled_offset(x, y, job.width, job.bytes_per_element, mode) as usize;
                 let s = src_base + if retile { linear_off } else { tiled_off };
                 let d = dst_base + if retile { tiled_off } else { linear_off };
                 dst[d..d + bpp].copy_from_slice(&src[s..s + bpp]);
@@ -619,14 +678,15 @@ mod tests {
         };
         assert_eq!(job.workgroups(), [32, 16, 1]);
         assert_eq!(job.byte_size(), 256 * 128 * 4);
-        let pc = job.to_push_constants(0x10000, 0x20000);
+        let pc = job.to_push_constants(0x10000, 0x20000).unwrap();
         assert_eq!(pc.len(), 32);
         assert_eq!(u64::from_le_bytes(pc[0..8].try_into().unwrap()), 0x10040);
         assert_eq!(u64::from_le_bytes(pc[8..16].try_into().unwrap()), 0x20080);
         assert_eq!(u32::from_le_bytes(pc[16..20].try_into().unwrap()), 256);
         assert_eq!(u32::from_le_bytes(pc[20..24].try_into().unwrap()), 128);
         assert_eq!(u32::from_le_bytes(pc[24..28].try_into().unwrap()), 4);
-        assert_eq!(u32::from_le_bytes(pc[28..32].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(pc[28..32].try_into().unwrap()), 27);
+        assert!(job.to_push_constants(u64::MAX, 0).is_none());
         assert_eq!(gfx10_morton_2d(3, 2), 0b1101);
     }
 
@@ -634,6 +694,8 @@ mod tests {
     fn detile_push_constants_validation_and_roundtrip_parity() {
         for mode in [
             Gfx10SwizzleMode::Linear,
+            Gfx10SwizzleMode::Sw4KbS,
+            Gfx10SwizzleMode::Sw4KbD,
             Gfx10SwizzleMode::Sw64KbS,
             Gfx10SwizzleMode::Sw64KbD,
             Gfx10SwizzleMode::Sw64KbSX,
@@ -657,13 +719,14 @@ mod tests {
             };
             assert_eq!(
                 retile_job.shader_swizzle_mode(),
-                mode.to_shader_mode() | 0x100
+                mode.to_shader_mode() | SHADER_MODE_RETILE
             );
             assert_eq!(detile_job.shader_swizzle_mode(), mode.to_shader_mode());
 
             let lin_bytes = retile_job.src_required_bytes().unwrap() as usize;
             let tiled_bytes = retile_job.dst_required_bytes().unwrap() as usize;
-            if mode != Gfx10SwizzleMode::Linear {
+            {
+                // Partial tiles and 256-byte row padding both enlarge the tiled side.
                 assert!(tiled_bytes > lin_bytes);
                 // Short tiled buffer must be rejected.
                 assert!(detile_job.validate(lin_bytes as u64, lin_bytes as u64).is_err());
@@ -675,6 +738,143 @@ mod tests {
             detile_cpu_reference(&retile_job, &linear_in, &mut tiled).unwrap();
             detile_cpu_reference(&detile_job, &tiled, &mut linear_out).unwrap();
             assert_eq!(linear_out, linear_in, "roundtrip mismatch for {mode:?}");
+        }
+    }
+
+    /// The shader mirror must agree with the live CPU texture detiler, an
+    /// independent implementation, for every mode it accepts, in both
+    /// directions, for partial tiles and every element size.
+    #[test]
+    fn shader_mirror_matches_live_cpu_texture_model() {
+        use crate::texture::{detile, retile, source_layout};
+        use strata_shader::descriptor::ImageDescriptor;
+        for sw in 0u8..=31 {
+            let Some(mode) = Gfx10SwizzleMode::from_sw_mode(sw) else {
+                let mut d = ImageDescriptor::decode([0; 8]);
+                (d.width, d.height, d.sw_mode) = (8, 8, sw);
+                assert!(source_layout(&d, 4).is_err(), "CPU model accepts SW_MODE {sw}");
+                continue;
+            };
+            assert_eq!(mode as u8, sw);
+            for bpp in [1u32, 2, 4, 8, 16] {
+                for (w, h) in [(1u32, 1u32), (13, 11), (40, 17), (64, 8)] {
+                    let mut d = ImageDescriptor::decode([0; 8]);
+                    (d.width, d.height, d.sw_mode) = (w, h, sw);
+                    let (tiling, foot) = source_layout(&d, bpp as usize).unwrap();
+                    let job = GpuDetileJob {
+                        width: w,
+                        height: h,
+                        depth_or_slices: 2,
+                        bytes_per_element: bpp,
+                        swizzle_mode: mode,
+                        src_offset: 0,
+                        dst_offset: 0,
+                        tile_to_linear: true,
+                    };
+                    assert_eq!(job.tiled_slice_bytes(), Some(foot as u64), "SW {sw} {w}x{h}");
+                    let tiled: Vec<u8> = (0..2 * foot).map(|i| (i * 31 + 7) as u8).collect();
+                    let mut gpu = vec![0u8; job.dst_required_bytes().unwrap() as usize];
+                    detile_cpu_reference(&job, &tiled, &mut gpu).unwrap();
+                    let tight = (w * h * bpp) as usize;
+                    for slice in 0..2 {
+                        let cpu = detile(&d, bpp as usize, tiling, &tiled[slice * foot..][..foot]);
+                        assert_eq!(&gpu[slice * tight..][..tight], &cpu[..], "SW {sw} bpp {bpp} {w}x{h}");
+                    }
+                    // Retile: compare only bytes the model owns (row padding is kept).
+                    let retile_job = GpuDetileJob { tile_to_linear: false, ..job };
+                    let mut gpu_tiled = tiled.clone();
+                    detile_cpu_reference(&retile_job, &gpu, &mut gpu_tiled).unwrap();
+                    let mut cpu_tiled = tiled.clone();
+                    for slice in 0..2 {
+                        retile(
+                            &d,
+                            bpp as usize,
+                            tiling,
+                            &gpu[slice * tight..][..tight],
+                            &mut cpu_tiled[slice * foot..][..foot],
+                        );
+                    }
+                    assert_eq!(gpu_tiled, cpu_tiled, "retile SW {sw} bpp {bpp} {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detile_validation_rejects_bad_jobs() {
+        let job = GpuDetileJob {
+            width: 8,
+            height: 8,
+            depth_or_slices: 1,
+            bytes_per_element: 4,
+            swizzle_mode: Gfx10SwizzleMode::Sw64KbS,
+            src_offset: 0,
+            dst_offset: 0,
+            tile_to_linear: true,
+        };
+        assert!(job.validate(256, 256).is_ok());
+        assert!(GpuDetileJob { bytes_per_element: 3, ..job }.validate(u64::MAX, u64::MAX).is_err());
+        assert!(GpuDetileJob { width: 0, ..job }.validate(u64::MAX, u64::MAX).is_err());
+        assert!(GpuDetileJob { depth_or_slices: 0, ..job }.validate(u64::MAX, u64::MAX).is_err());
+        assert!(GpuDetileJob { src_offset: u64::MAX, ..job }.validate(u64::MAX, u64::MAX).is_err());
+        assert!(
+            GpuDetileJob { width: 1 << 16, height: 1 << 16, ..job }
+                .validate(u64::MAX, u64::MAX)
+                .is_err()
+        );
+        assert!(job.validate(255, 256).is_err());
+        assert!(job.validate(256, 255).is_err());
+    }
+
+    /// Hardware parity: `detile.slang` against the shader mirror for every
+    /// mode, partial tiles, both directions and several slices.
+    #[test]
+    fn detile_shader_matches_cpu_reference_on_device() {
+        let runner = match ComputeRunner::new() {
+            Ok(runner) => runner,
+            Err(error) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping detile GPU parity: {error}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let words = crate::passes::spirv_words(strata_runtime_shaders::DETILE_SPV);
+        let mut ring = GpuDetileRing::new(true, 1 << 20, 1 << 22, 4);
+        for sw in [0u8, 5, 6, 9, 10, 25, 26, 27] {
+            let mode = Gfx10SwizzleMode::from_sw_mode(sw).unwrap();
+            for bpp in [1u32, 4, 16] {
+                for tile_to_linear in [true, false] {
+                    let job = GpuDetileJob {
+                        width: 19,
+                        height: 13,
+                        depth_or_slices: 3,
+                        bytes_per_element: bpp,
+                        swizzle_mode: mode,
+                        src_offset: 16,
+                        dst_offset: 32,
+                        tile_to_linear,
+                    };
+                    let src_len = job.src_required_bytes().unwrap() as usize;
+                    let dst_len = job.dst_required_bytes().unwrap() as usize;
+                    let src: Vec<u8> = (0..src_len).map(|i| (i * 13 + 5) as u8).collect();
+                    let mut expected = vec![0xA5u8; dst_len];
+                    detile_cpu_reference(&job, &src, &mut expected).unwrap();
+                    let mut src_buf = runner.alloc_bda_buffer(src_len as u64).unwrap();
+                    let mut dst_buf = runner.alloc_bda_buffer(dst_len as u64).unwrap();
+                    // SAFETY: both buffers hold the lengths written here.
+                    unsafe {
+                        src_buf.as_mut_slice::<u8>(src_len).copy_from_slice(&src);
+                        dst_buf.as_mut_slice::<u8>(dst_len).fill(0xA5);
+                    }
+                    let result = ring.dispatch_detile(&runner, &words, job, &src_buf, &mut dst_buf);
+                    // SAFETY: the dispatch waited for completion.
+                    let actual = unsafe { dst_buf.as_slice::<u8>(dst_len).to_vec() };
+                    runner.free_bda_buffer(src_buf);
+                    runner.free_bda_buffer(dst_buf);
+                    result.unwrap();
+                    assert_eq!(actual, expected, "SW {sw} bpp {bpp} detile {tile_to_linear}");
+                }
+            }
         }
     }
 }

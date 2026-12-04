@@ -308,14 +308,16 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
         if let Some(mut d_off) = rva_to_offset(&sections, delay_dir_rva) {
             while d_off + 32 <= bytes.len() {
                 let attributes = u32_at(bytes, d_off);
-                let name_rva = u32_at(bytes, d_off + 4);
-                let handle_rva = u32_at(bytes, d_off + 8);
-                let iat_rva = u32_at(bytes, d_off + 12);
-                let int_rva = u32_at(bytes, d_off + 16);
-                if name_rva == 0 {
+                let field = |at: usize| delay_field_rva(attributes, u32_at(bytes, d_off + at), image_base);
+                if u32_at(bytes, d_off + 4) == 0 {
                     break;
                 }
-                if attributes & 1 != 0 {
+                // The legacy form (Attributes bit 0 clear) holds VAs based at
+                // the preferred `ImageBase`; a field that is not inside the
+                // image is reported as 0 and the descriptor skipped.
+                let (name_rva, handle_rva, iat_rva, int_rva) =
+                    (field(4), field(8), field(12), field(16));
+                if name_rva != 0 && iat_rva != 0 && int_rva != 0 {
                     let dll_name = rva_to_offset(&sections, name_rva)
                         .map(|o| read_cstr(bytes, o))
                         .unwrap_or_default();
@@ -334,7 +336,13 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
     // Parse Export Directory (#0) for companion title-local DLLs, including
     // ordinal-only exports and forwarder strings (RVAs inside the export directory).
     let mut exports = Vec::new();
-    if export_dir_rva != 0 {
+    // An invalid directory range must not cause forwarder strings to be
+    // interpreted as executable RVAs when the range wraps or exceeds the image.
+    let valid_export_directory = export_dir_size >= 40
+        && export_dir_rva != 0
+        && export_dir_rva.checked_add(export_dir_size)
+            .is_some_and(|end| end <= size_of_image);
+    if valid_export_directory {
         if let Some(exp_off) = rva_to_offset(&sections, export_dir_rva) {
             if exp_off + 40 <= bytes.len() {
                 let ord_base = u32_at(bytes, exp_off + 16);
@@ -361,10 +369,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                             if ord_idx >= num_funcs {
                                 continue;
                             }
-                            let name = rva_to_offset(&sections, name_rva)
-                                .map(|o| read_cstr(bytes, o))
-                                .unwrap_or_default();
-                            if !name.is_empty() {
+                            if let Some(name) = read_export_name(bytes, &sections, name_rva) {
                                 names_by_idx.entry(ord_idx).or_default().push(name);
                             }
                         }
@@ -375,7 +380,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                             break;
                         }
                         let fn_rva = u32_at(bytes, f_off + ord_idx * 4);
-                        if fn_rva == 0 {
+                        if fn_rva == 0 || fn_rva >= size_of_image {
                             continue;
                         }
                         let is_forwarder = export_dir_size > 0
@@ -434,7 +439,31 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
     })
 }
 
+/// An `IMAGE_DELAYLOAD_DESCRIPTOR` field as an RVA. Version 1 descriptors
+/// (`Attributes` bit 0 set) hold RVAs; the legacy form holds VAs based at the
+/// preferred image base. Returns 0 for an absent or out-of-range field.
+fn delay_field_rva(attributes: u32, value: u32, image_base: u64) -> u32 {
+    if attributes & 1 != 0 || value == 0 {
+        return value;
+    }
+    u64::from(value)
+        .checked_sub(image_base)
+        .and_then(|rva| u32::try_from(rva).ok())
+        .unwrap_or(0)
+}
+
+/// Prefix of the placeholder name [`read_thunk_names`] gives an import whose
+/// hint/name entry cannot be read, so it is reported (and bound to a stub)
+/// rather than dropped.
+pub const INVALID_IMPORT_NAME_PREFIX: &str = "<invalid import name at RVA ";
+
 /// Names of a 64-bit import name table: `ordinal#N` or the hint/name string.
+///
+/// Exactly one name per thunk, so `functions[i]` always belongs to IAT slot
+/// `i`: an entry whose hint/name cannot be read (outside the file-backed
+/// sections, unterminated, empty, or with the reserved bits 31..62 set)
+/// becomes a placeholder rather than being skipped, which would shift every
+/// later import into the wrong slot.
 fn read_thunk_names(bytes: &[u8], sections: &[Section], thunk_rva: u32) -> Vec<String> {
     let mut functions = Vec::new();
     let Some(mut t_off) = rva_to_offset(sections, thunk_rva) else {
@@ -447,8 +476,14 @@ fn read_thunk_names(bytes: &[u8], sections: &[Section], thunk_rva: u32) -> Vec<S
         }
         if (entry >> 63) != 0 {
             functions.push(format!("ordinal#{}", entry & 0xffff));
-        } else if let Some(hint_off) = rva_to_offset(sections, entry as u32) {
-            functions.push(read_cstr(bytes, hint_off + 2));
+        } else {
+            let name = u32::try_from(entry)
+                .ok()
+                .filter(|&rva| rva & 0x8000_0000 == 0)
+                .and_then(|rva| read_export_name(bytes, sections, rva.checked_add(2)?));
+            functions.push(name.unwrap_or_else(|| {
+                format!("{INVALID_IMPORT_NAME_PREFIX}{:#x}>", entry & 0x7fff_ffff_ffff_ffff)
+            }));
         }
         t_off += 8;
     }
@@ -457,12 +492,29 @@ fn read_thunk_names(bytes: &[u8], sections: &[Section], thunk_rva: u32) -> Vec<S
 
 pub(crate) fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
     for s in sections {
-        let span = s.virtual_size.max(s.raw_size);
-        if rva >= s.virtual_addr && rva < s.virtual_addr.saturating_add(span) {
-            return Some((s.raw_offset + (rva - s.virtual_addr)) as usize);
+        // An RVA in the zero-filled virtual tail has no corresponding file
+        // bytes. Mapping it to raw_offset + relative could read a different
+        // section or unrelated trailing data as imports or exports.
+        if let Some(relative) = rva.checked_sub(s.virtual_addr) {
+            if relative < s.raw_size {
+                return usize::try_from(u64::from(s.raw_offset) + u64::from(relative)).ok();
+            }
         }
     }
     None
+}
+
+// Export names must terminate within the file-backed section. Otherwise a
+// malformed name can read bytes from a different section or an appended file.
+fn read_export_name(bytes: &[u8], sections: &[Section], rva: u32) -> Option<String> {
+    let section = sections.iter().find(|s| rva >= s.virtual_addr && rva - s.virtual_addr < s.raw_size)?;
+    let relative = rva - section.virtual_addr;
+    let offset = usize::try_from(u64::from(section.raw_offset) + u64::from(relative)).ok()?;
+    let length = usize::try_from(section.raw_size - relative).ok()?;
+    let available = bytes.get(offset..offset.checked_add(length)?)?;
+    let end = available.iter().position(|&b| b == 0)?;
+    if end == 0 { return None; }
+    Some(std::str::from_utf8(&available[..end]).ok()?.to_owned())
 }
 
 // Forwarder strings must be terminated within both the export directory and
@@ -720,6 +772,33 @@ pub fn checked_insn_range(
 mod tests {
     use super::*;
 
+    #[test]
+    fn file_rva_mapping_rejects_zero_filled_tail_and_does_not_wrap() {
+        let section = Section {
+            name: ".data".into(),
+            virtual_addr: 0x1000,
+            virtual_size: 0x300,
+            raw_offset: 0x400,
+            raw_size: 0x100,
+            characteristics: 0,
+        };
+        assert_eq!(
+            rva_to_offset(std::slice::from_ref(&section), 0x10ff),
+            Some(0x4ff)
+        );
+        assert_eq!(rva_to_offset(std::slice::from_ref(&section), 0x1100), None);
+        assert_eq!(rva_to_offset(std::slice::from_ref(&section), 0x0fff), None);
+        let large = Section {
+            raw_offset: u32::MAX - 1,
+            raw_size: 8,
+            ..section
+        };
+        assert_eq!(
+            rva_to_offset(&[large], 0x1004),
+            usize::try_from(u64::from(u32::MAX) + 3).ok()
+        );
+    }
+
     fn sample_pe() -> Pe64Info {
         Pe64Info {
             is_dll: false,
@@ -885,6 +964,16 @@ mod tests {
         let parsed = parse_pe64(&pe).expect("parse_pe64");
         assert_eq!(parsed.export_rva("NamedFn"), Some(0x1010));
         assert_eq!(parsed.export_rva("ordinal#11"), Some(0x1020));
+        // A name cannot continue into bytes beyond its section, even if a
+        // terminating NUL exists immediately afterward in the file.
+        let mut malformed_name = pe.clone();
+        malformed_name[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        malformed_name[exp + 0x60..exp + 0x64].copy_from_slice(&0x21ffu32.to_le_bytes());
+        malformed_name[0x5ff] = b'X';
+        malformed_name[0x600] = 0;
+        let parsed_name = parse_pe64(&malformed_name).unwrap();
+        assert!(parsed_name.export_entry("X").is_none());
+        assert_eq!(parsed_name.export_rva("ordinal#10"), Some(0x1010));
         // Forwarded exports must NOT return a code RVA!
         assert_eq!(parsed.export_rva("FwdByName"), None);
         assert_eq!(parsed.export_rva("ordinal#13"), None);
@@ -903,6 +992,18 @@ mod tests {
             Some(("other.dll".to_string(), "ordinal#42".to_string()))
         );
 
+        // An exported address must lie inside the mapped image, and an
+        // overflowing or out-of-image export directory must not turn its
+        // forwarder strings into apparently callable code addresses.
+        let mut malformed = pe.clone();
+        malformed[exp + 0x40..exp + 0x44].copy_from_slice(&0x4000u32.to_le_bytes());
+        assert!(parse_pe64(&malformed).unwrap().export_entry("NamedFn").is_none());
+        for size in [0xffff_ffffu32, 0x3000, 39] {
+            let mut malformed = pe.clone();
+            malformed[opt + 116..opt + 120].copy_from_slice(&size.to_le_bytes());
+            assert!(parse_pe64(&malformed).unwrap().exports.is_empty());
+        }
+
         // An overflowing ordinal base must not alias a low ordinal.
         pe[exp + 16..exp + 20].copy_from_slice(&65535u32.to_le_bytes());
         let parsed = parse_pe64(&pe).unwrap();
@@ -916,5 +1017,51 @@ mod tests {
         pe[opt + 116..opt + 120].copy_from_slice(&0xA0u32.to_le_bytes());
         let parsed = parse_pe64(&pe).unwrap();
         assert!(parsed.export_entry("FwdByName").is_none());
+    }
+
+    #[test]
+    fn unreadable_import_names_keep_their_iat_slot() {
+        use crate::testpe::{RDATA, TestPe, at};
+        let mut pe = TestPe::default();
+        // Descriptor (+ null terminator), ILT at 0x40, IAT at 0x80, names after.
+        let desc = [RDATA + 0x40, 0, 0, RDATA + 0xC0, RDATA + 0x80]
+            .map(u32::to_le_bytes)
+            .concat();
+        at(&mut pe.rdata, 0, &desc);
+        let ilt = [
+            u64::from(RDATA + 0xD0),
+            0x7000,              // outside every section
+            0x1_0000_2000,       // reserved bits set
+            (1u64 << 63) | 9,    // by ordinal
+            u64::from(RDATA + 0xE0),
+            0,
+        ]
+        .map(u64::to_le_bytes)
+        .concat();
+        at(&mut pe.rdata, 0x40, &ilt);
+        at(&mut pe.rdata, 0x80, &ilt);
+        at(&mut pe.rdata, 0xC0, b"title.dll\0");
+        at(&mut pe.rdata, 0xD2, b"First\0");
+        at(&mut pe.rdata, 0xE2, b"Last\0");
+        pe.dirs = vec![(1, RDATA, 40)];
+        let parsed = parse_pe64(&pe.build()).unwrap();
+        let funcs = &parsed.imports[0].functions;
+        assert_eq!(funcs.len(), 5, "{funcs:?}");
+        assert_eq!(funcs[0], "First");
+        assert!(funcs[1].starts_with(INVALID_IMPORT_NAME_PREFIX), "{}", funcs[1]);
+        assert!(funcs[2].starts_with(INVALID_IMPORT_NAME_PREFIX), "{}", funcs[2]);
+        assert_eq!(funcs[3], "ordinal#9");
+        assert_eq!(funcs[4], "Last");
+    }
+
+    #[test]
+    fn delay_load_fields_convert_legacy_vas_to_rvas() {
+        let base = 0x1_4000_0000u64;
+        assert_eq!(delay_field_rva(1, 0x2000, base), 0x2000);
+        assert_eq!(delay_field_rva(0, 0, base), 0);
+        // Legacy VA fields are 32-bit, so only a low image base can hold them.
+        assert_eq!(delay_field_rva(0, 0x0040_2000, 0x0040_0000), 0x2000);
+        assert_eq!(delay_field_rva(0, 0x2000, 0x0040_0000), 0);
+        assert_eq!(delay_field_rva(0, 0x2000, base), 0);
     }
 }

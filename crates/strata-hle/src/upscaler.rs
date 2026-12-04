@@ -3,10 +3,17 @@
 
 use std::ffi::c_void;
 
-const FFX_API_RETURN_OK: u32 = 0;
 const FFX_API_RETURN_NO_PROVIDER: u32 = 4;
 const FFX_API_RETURN_ERROR_PARAMETER: u32 = 6;
-const STREAMLINE_CTX_SENTINEL: usize = 0x514C_D155;
+
+/// FidelityFX API calls cannot be served by Streamline: no translation from
+/// FFX descriptors (`ffxCreateContextDescUpscale`, `ffxDispatchDescUpscale`,
+/// ...) to Streamline's tagged resources and constants exists, so a
+/// Streamline-only host reports no FFX provider and the title falls back.
+fn ffx_without_provider(entry: &'static str) -> u32 {
+    crate::crash::log_line(entry);
+    FFX_API_RETURN_NO_PROVIDER
+}
 
 /// Pre-HUD temporal upscaler provider selection (Vulkan Streamline DLSS,
 /// FidelityFX FSR 4/3.1, Intel XeSS, or Strata's built-in Slang EASU/RCAS).
@@ -249,15 +256,9 @@ pub unsafe extern "system" fn ffx_create_context(
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => {
             unsafe { ffi.create_context(ctx_out, desc, mem_cb) }
         }
-        Some(NativeUpscalerBridge::Streamline(sl)) => {
-            // Verify DLSS feature support via Streamline before returning context handle.
-            let supported = unsafe { sl.is_feature_supported(SL_FEATURE_DLSS, std::ptr::null()) };
-            if supported != 0 {
-                return FFX_API_RETURN_NO_PROVIDER;
-            }
-            unsafe { ctx_out.write(STREAMLINE_CTX_SENTINEL as *mut c_void) };
-            FFX_API_RETURN_OK
-        }
+        Some(NativeUpscalerBridge::Streamline(_)) => ffx_without_provider(
+            "ffxCreateContext: only Streamline is loaded; FFX descriptors are not translated to DLSS",
+        ),
         _ => FFX_API_RETURN_NO_PROVIDER,
     }
 }
@@ -268,13 +269,8 @@ pub unsafe extern "system" fn ffx_destroy_context(
 ) -> u32 {
     match active_bridge() {
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.destroy_context(ctx, mem_cb) },
-        Some(NativeUpscalerBridge::Streamline(sl)) => {
-            if !ctx.is_null() {
-                unsafe { *ctx = std::ptr::null_mut() };
-            }
-            let _ = unsafe { sl.shutdown() };
-            FFX_API_RETURN_OK
-        }
+        // No FFX context is ever created over Streamline, and destroying a
+        // guest context must not shut down the host's Streamline instance.
         _ => FFX_API_RETURN_NO_PROVIDER,
     }
 }
@@ -282,15 +278,15 @@ pub unsafe extern "system" fn ffx_destroy_context(
 pub unsafe extern "system" fn ffx_configure(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
     match active_bridge() {
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.configure(ctx, desc) },
-        Some(NativeUpscalerBridge::Streamline(_)) => FFX_API_RETURN_OK,
         _ => FFX_API_RETURN_NO_PROVIDER,
     }
 }
 
 pub unsafe extern "system" fn ffx_query(ctx: *mut *mut c_void, desc: *mut c_void) -> u32 {
     match active_bridge() {
+        // Over Streamline a query would "succeed" without writing its
+        // outputs (render size, jitter, ...), so it fails instead.
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.query(ctx, desc) },
-        Some(NativeUpscalerBridge::Streamline(_)) => FFX_API_RETURN_OK,
         _ => FFX_API_RETURN_NO_PROVIDER,
     }
 }
@@ -878,32 +874,16 @@ impl NativeUpscalerBridge {
     }
 }
 
-/// Dispatches to the loaded FidelityFX provider or Streamline DLSS interception
-/// when available, or returns `FFX_API_RETURN_NO_PROVIDER` so the display falls
-/// back to Slang EASU+RCAS.
+/// Dispatches to the loaded FidelityFX provider, or returns
+/// `FFX_API_RETURN_NO_PROVIDER` so the display falls back to Slang EASU+RCAS.
+/// An FFX dispatch descriptor is not a Streamline input structure, so it is
+/// never handed to `slEvaluateFeature`.
 pub unsafe extern "system" fn ffx_dispatch(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
     match active_bridge() {
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.dispatch(ctx, desc) },
-        Some(NativeUpscalerBridge::Streamline(sl)) => {
-            if ctx.is_null() || desc.is_null() {
-                return FFX_API_RETURN_ERROR_PARAMETER;
-            }
-            let inputs = [desc];
-            let rc = unsafe {
-                sl.evaluate_feature(
-                    SL_FEATURE_DLSS,
-                    std::ptr::null(),
-                    inputs.as_ptr(),
-                    inputs.len() as u32,
-                    *ctx,
-                )
-            };
-            if rc == 0 {
-                FFX_API_RETURN_OK
-            } else {
-                FFX_API_RETURN_NO_PROVIDER
-            }
-        }
+        Some(NativeUpscalerBridge::Streamline(_)) => ffx_without_provider(
+            "ffxDispatch: only Streamline is loaded; FFX descriptors are not translated to DLSS",
+        ),
         _ => FFX_API_RETURN_NO_PROVIDER,
     }
 }

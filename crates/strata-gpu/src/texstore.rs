@@ -3,15 +3,23 @@
 
 use std::path::{Path, PathBuf};
 
-/// Fast 64-bit content hash for texture cache keying, powered by hardware
-/// AES-NI (`aes_ni_texture_digest`, 4.18) with deterministic software fallback.
+/// Stable 64-bit content hash for persistent texture cache keying.
+/// Its algorithm must not depend on host CPU instruction support.
 pub fn hash_texture_key(format_code: u32, width: u32, height: u32, raw_bytes: &[u8]) -> u64 {
-    let digest = aes_ni_texture_digest(raw_bytes);
+    let digest = aes_soft_digest(raw_bytes);
     let lo = digest as u64;
     let hi = (digest >> 64) as u64;
     let meta = (u64::from(format_code) << 32) ^ (u64::from(width) << 16) ^ u64::from(height);
     let mixed = lo ^ hi.rotate_left(29) ^ meta.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     mixed ^ (mixed >> 33)
+}
+
+/// Header magic of entries carrying their full source identity.
+const IDENTIFIED_MAGIC: &[u8; 8] = b"STRATEX2";
+
+/// Host-independent 128-bit content digest used for cache identities.
+pub fn content_digest(bytes: &[u8]) -> u128 {
+    aes_soft_digest(bytes)
 }
 
 /// Persistent on-disk store for converted/detiled textures kept between runs.
@@ -38,25 +46,164 @@ impl TextureStore {
     }
 
     pub fn get(&mut self, key: u64) -> Option<Vec<u8>> {
-        let path = self.path_for(key);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                self.hits += 1;
-                Some(bytes)
+        // A length check alone cannot detect a truncated-and-replaced or modified
+        // entry of the same size. Old headerless entries are deliberately misses.
+        let decoded = std::fs::read(self.path_for(key)).ok().and_then(|bytes| {
+            const HEADER: usize = 40;
+            if bytes.len() < HEADER || &bytes[..8] != b"STRATEX1" {
+                return None;
             }
-            Err(_) => {
-                self.misses += 1;
-                None
+            let stored_key = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+            let length = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+            let digest = u128::from_le_bytes(bytes[24..40].try_into().ok()?);
+            let payload = &bytes[HEADER..];
+            if stored_key != key
+                || u64::try_from(payload.len()).ok()? != length
+                || aes_soft_digest(payload) != digest
+            {
+                return None;
             }
+            Some(payload.to_vec())
+        });
+        if decoded.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
         }
+        decoded
     }
 
-    /// Atomically persist converted texture bytes to disk.
+    /// Read a cache entry only when its declared and actual payload sizes match
+    /// the surface being restored. This bounds reads of damaged cache files.
+    pub fn get_sized(&mut self, key: u64, expected: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+
+        let decoded = (|| {
+            let mut file = std::fs::File::open(self.path_for(key)).ok()?;
+            let mut header = [0u8; 40];
+            file.read_exact(&mut header).ok()?;
+            if &header[..8] != b"STRATEX1"
+                || u64::from_le_bytes(header[8..16].try_into().ok()?) != key
+                || u64::from_le_bytes(header[16..24].try_into().ok()?)
+                    != u64::try_from(expected).ok()?
+            {
+                return None;
+            }
+            let digest = u128::from_le_bytes(header[24..40].try_into().ok()?);
+            let mut payload = Vec::new();
+            file.by_ref()
+                .take(u64::try_from(expected).ok()?.checked_add(1)?)
+                .read_to_end(&mut payload)
+                .ok()?;
+            if payload.len() != expected || aes_soft_digest(&payload) != digest {
+                return None;
+            }
+            Some(payload)
+        })();
+        if decoded.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        decoded
+    }
+
+    /// Persist a self-validating texture entry via a unique temporary file.
     pub fn put(&self, key: u64, data: &[u8]) -> std::io::Result<()> {
+        let mut header = Vec::with_capacity(40);
+        header.extend_from_slice(b"STRATEX1");
+        header.extend_from_slice(&key.to_le_bytes());
+        header.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        header.extend_from_slice(&aes_soft_digest(data).to_le_bytes());
+        self.write_entry(key, &header, data)
+    }
+
+    /// Write `header` then `data` to a unique temporary file and rename it
+    /// over the entry, removing the temporary file on failure.
+    fn write_entry(&self, key: u64, header: &[u8], data: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let final_path = self.path_for(key);
-        let tmp_path = self.root.join(format!("{key:016x}.tmp"));
-        std::fs::write(&tmp_path, data)?;
-        std::fs::rename(tmp_path, final_path)
+        let tmp_path = self.root.join(format!(
+            "{key:016x}.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(header)?;
+            file.write_all(data)?;
+            drop(file);
+            std::fs::rename(&tmp_path, final_path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result
+    }
+
+    /// Read an entry written by [`Self::put_identified`]: the stored identity
+    /// must equal `identity` byte for byte (so a 64-bit key collision is a
+    /// miss, not a wrong texture) and the payload must be `expected` bytes
+    /// with a matching digest. Reads are bounded by the expected sizes.
+    pub fn get_identified(&mut self, key: u64, identity: &[u8], expected: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+
+        let decoded = (|| {
+            let mut file = std::fs::File::open(self.path_for(key)).ok()?;
+            let mut header = [0u8; 20];
+            file.read_exact(&mut header).ok()?;
+            if &header[..8] != IDENTIFIED_MAGIC
+                || u64::from_le_bytes(header[8..16].try_into().ok()?) != key
+                || u32::from_le_bytes(header[16..20].try_into().ok()?) as usize != identity.len()
+            {
+                return None;
+            }
+            let mut stored_identity = vec![0u8; identity.len()];
+            file.read_exact(&mut stored_identity).ok()?;
+            if stored_identity != identity {
+                return None;
+            }
+            let mut sizes = [0u8; 24];
+            file.read_exact(&mut sizes).ok()?;
+            if u64::from_le_bytes(sizes[..8].try_into().ok()?) != u64::try_from(expected).ok()? {
+                return None;
+            }
+            let digest = u128::from_le_bytes(sizes[8..24].try_into().ok()?);
+            let mut payload = Vec::new();
+            file.by_ref()
+                .take(u64::try_from(expected).ok()?.checked_add(1)?)
+                .read_to_end(&mut payload)
+                .ok()?;
+            if payload.len() != expected || aes_soft_digest(&payload) != digest {
+                return None;
+            }
+            Some(payload)
+        })();
+        if decoded.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        decoded
+    }
+
+    /// Persist `data` with its full source identity (see [`Self::get_identified`]).
+    pub fn put_identified(&self, key: u64, identity: &[u8], data: &[u8]) -> std::io::Result<()> {
+        let identity_len = u32::try_from(identity.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "identity too long"))?;
+        let mut header = Vec::with_capacity(20 + identity.len() + 24);
+        header.extend_from_slice(IDENTIFIED_MAGIC);
+        header.extend_from_slice(&key.to_le_bytes());
+        header.extend_from_slice(&identity_len.to_le_bytes());
+        header.extend_from_slice(identity);
+        header.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        header.extend_from_slice(&aes_soft_digest(data).to_le_bytes());
+        self.write_entry(key, &header, data)
     }
 
     pub fn root(&self) -> &Path {
@@ -108,6 +255,74 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_and_legacy_entries_are_misses() {
+        let dir =
+            std::env::temp_dir().join(format!("strata_texstore_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = TextureStore::open(&dir).unwrap();
+        store.put(42, &[1, 2, 3, 4]).unwrap();
+        let path = store.path_for(42);
+        let mut entry = std::fs::read(&path).unwrap();
+        *entry.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &entry).unwrap();
+        assert_eq!(store.get(42), None);
+        std::fs::write(&path, [1, 2, 3, 4]).unwrap();
+        assert_eq!(store.get(42), None);
+        assert_eq!(store.misses, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sized_read_rejects_wrong_lengths_and_trailing_data() {
+        use std::io::Write;
+        let dir =
+            std::env::temp_dir().join(format!("strata_texstore_sized_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = TextureStore::open(&dir).unwrap();
+        store.put(7, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(store.get_sized(7, 4).as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(store.get_sized(7, 3), None);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.path_for(7))
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
+        assert_eq!(store.get_sized(7, 4), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn identified_entries_reject_collisions_corruption_and_legacy_format() {
+        let dir =
+            std::env::temp_dir().join(format!("strata_texstore_ident_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = TextureStore::open(&dir).unwrap();
+        store.put_identified(9, b"layout-a", &[1, 2, 3, 4]).unwrap();
+        assert_eq!(store.get_identified(9, b"layout-a", 4).as_deref(), Some(&[1, 2, 3, 4][..]));
+        // Same key, different identity (a key collision) is a miss.
+        assert_eq!(store.get_identified(9, b"layout-b", 4), None);
+        assert_eq!(store.get_identified(9, b"layout-aa", 4), None);
+        assert_eq!(store.get_identified(9, b"layout-a", 5), None);
+        // Corrupt payload byte.
+        let path = store.path_for(9);
+        let mut entry = std::fs::read(&path).unwrap();
+        *entry.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &entry).unwrap();
+        assert_eq!(store.get_identified(9, b"layout-a", 4), None);
+        // Truncated entry.
+        std::fs::write(&path, &entry[..entry.len() - 2]).unwrap();
+        assert_eq!(store.get_identified(9, b"layout-a", 4), None);
+        // Legacy STRATEX1 entries are misses for identified reads.
+        store.put(9, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(store.get_identified(9, b"layout-a", 4), None);
+        assert!(!std::fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "tmp")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn aes_ni_texture_digest_is_deterministic_and_sensitive() {
         let a = [0x11u8; 64];
         let mut b = a;
@@ -137,11 +352,11 @@ pub fn aes_ni_texture_digest(data: &[u8]) -> u128 {
 #[target_feature(enable = "aes")]
 unsafe fn aes_ni_digest_x86_64(data: &[u8]) -> u128 {
     use std::arch::x86_64::*;
-    let mut state = _mm_set_epi64x(
-        0x243f_6a88_85a3_08d3_u64 as i64,
-        (data.len() as u64) as i64,
+    let mut state = _mm_set_epi64x(0x243f_6a88_85a3_08d3_u64 as i64, (data.len() as u64) as i64);
+    let key = _mm_set_epi64x(
+        0x9e37_79b9_7f4a_7c15_u64 as i64,
+        0xbf58_476d_1ce4_e5b9_u64 as i64,
     );
-    let key = _mm_set_epi64x(0x9e37_79b9_7f4a_7c15_u64 as i64, 0xbf58_476d_1ce4_e5b9_u64 as i64);
     let mut chunks = data.chunks_exact(16);
     for chunk in &mut chunks {
         let block = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };

@@ -78,7 +78,8 @@ pub fn select_auto_defaults(
     free_commit_bytes: u64,
 ) -> AutoDefaults {
     let cores = physical_cores.max(1);
-    let commit_warning = free_commit_bytes > 0 && free_commit_bytes < MIN_RECOMMENDED_COMMIT_GIB * GIB;
+    let commit_warning =
+        free_commit_bytes > 0 && free_commit_bytes < MIN_RECOMMENDED_COMMIT_GIB * GIB;
     if vram_bytes <= 6 * GIB {
         AutoDefaults {
             tier: HardwareTier::Tier4Gb,
@@ -153,18 +154,20 @@ pub fn select_auto_defaults(
 /// Pure-Rust SHA-256 (FIPS 180-4) for executable startup banner & content audit.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
@@ -220,12 +223,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Windows pagefile / commit memory status queried via `GlobalMemoryStatusEx`.
+/// Host memory and commit status. On Linux the pagefile fields represent the
+/// kernel's CommitLimit and remaining uncommitted allowance, not swap size.
+/// `commit_available` distinguishes an exhausted allowance from an unavailable one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct HostMemoryStatus {
     pub total_phys_bytes: u64,
     pub total_pagefile_bytes: u64,
     pub avail_pagefile_bytes: u64,
+    pub commit_available: bool,
 }
 
 #[cfg(windows)]
@@ -263,13 +269,68 @@ pub fn query_host_memory_status() -> HostMemoryStatus {
             total_phys_bytes: status.ull_total_phys,
             total_pagefile_bytes: status.ull_total_page_file,
             avail_pagefile_bytes: status.ull_avail_page_file,
+            commit_available: true,
         }
     } else {
         HostMemoryStatus::default()
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_memory_status(text: &str) -> HostMemoryStatus {
+    #[derive(Clone, Copy)]
+    enum Metric {
+        Missing,
+        Value(u64),
+        Invalid,
+    }
+    let mut total = Metric::Missing;
+    let mut limit = Metric::Missing;
+    let mut committed = Metric::Missing;
+    for line in text.lines().take(256) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let mut fields = value.split_whitespace();
+        let parsed = fields
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|_| fields.next() == Some("kB"))
+            .and_then(|v| v.checked_mul(1024));
+        // A repeated metric is ambiguous: mark it unavailable rather than
+        // trusting whichever copy came last.
+        let slot = match name {
+            "MemTotal" => &mut total,
+            "CommitLimit" => &mut limit,
+            "Committed_AS" => &mut committed,
+            _ => continue,
+        };
+        *slot = match slot {
+            Metric::Missing => parsed.map_or(Metric::Invalid, Metric::Value),
+            _ => Metric::Invalid,
+        };
+    }
+    let value = |m: Metric| match m {
+        Metric::Value(v) => Some(v),
+        _ => None,
+    };
+    let (total, limit, committed) = (value(total), value(limit), value(committed));
+    HostMemoryStatus {
+        total_phys_bytes: total.unwrap_or(0),
+        total_pagefile_bytes: limit.unwrap_or(0),
+        avail_pagefile_bytes: limit.zip(committed).map_or(0, |(l, c)| l.saturating_sub(c)),
+        commit_available: limit.is_some() && committed.is_some(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn query_host_memory_status() -> HostMemoryStatus {
+    crate::ram_watchdog::read_bounded(Path::new("/proc/meminfo"), 64 * 1024)
+        .map(|text| parse_linux_memory_status(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn query_host_memory_status() -> HostMemoryStatus {
     HostMemoryStatus::default()
 }
@@ -301,6 +362,8 @@ pub struct PreflightReport {
     pub host_memory: HostMemoryStatus,
     /// Available physical memory estimate; null when host telemetry is unavailable.
     pub ram_sample: Option<crate::ram_watchdog::RamSample>,
+    /// Why `ram_sample` is null (restricted `/proc`, unreadable cgroup limit, ...).
+    pub ram_telemetry_error: Option<String>,
     pub pagefile_warning: Option<String>,
     pub commit_stamp: Option<String>,
     pub defaults: AutoDefaults,
@@ -322,9 +385,13 @@ pub fn run_preflight(target: Option<&Path>, json: bool) -> Result<(), String> {
         vram_bytes,
         false,
         physical_cores,
-        host_memory.avail_pagefile_bytes,
+        if cfg!(windows) {
+            host_memory.avail_pagefile_bytes
+        } else {
+            0
+        },
     );
-    let pagefile_warning = if defaults.commit_warning {
+    let pagefile_warning = if defaults.commit_warning && cfg!(windows) {
         Some(format!(
             "Available Windows commit/pagefile ({:.1} GiB) is below recommended {} GiB; run scripts/pagefile_16gb_ram.ps1 to avoid WDDM commit exhaustion.",
             host_memory.avail_pagefile_bytes as f64 / GIB as f64,
@@ -339,18 +406,23 @@ pub fn run_preflight(target: Option<&Path>, json: bool) -> Result<(), String> {
     if let Some(path) = target
         && path.is_file()
     {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         target_sha256 = Some(sha256_hex(&bytes));
     }
 
     let depth_uav = probe_depth_uav_capability();
+    let (ram_sample, ram_telemetry_error) = match crate::ram_watchdog::try_sample_system_ram() {
+        Ok(sample) => (Some(sample), None),
+        Err(reason) => (None, Some(reason.to_string())),
+    };
     let report = PreflightReport {
         logical_cores,
         adapter_name,
         vram_mib: vram_bytes / (1024 * 1024),
         host_memory,
-        ram_sample: crate::ram_watchdog::sample_system_ram(),
+        ram_sample,
+        ram_telemetry_error,
         pagefile_warning,
         commit_stamp,
         defaults,
@@ -376,9 +448,16 @@ pub fn run_preflight(target: Option<&Path>, json: bool) -> Result<(), String> {
             eprintln!("[WARN] {warn}");
         }
         if let Some(ram) = report.ram_sample {
-            println!("[OK] RAM: {:.2} GiB available of {:.2} GiB", ram.free_gb(), ram.total_bytes as f64 / GIB as f64);
+            println!(
+                "[OK] RAM: {:.2} GiB available of {:.2} GiB",
+                ram.free_gb(),
+                ram.total_bytes as f64 / GIB as f64
+            );
         } else {
-            eprintln!("[WARN] RAM telemetry unavailable");
+            eprintln!(
+                "[WARN] RAM telemetry unavailable: {}",
+                report.ram_telemetry_error.as_deref().unwrap_or("unknown reason")
+            );
         }
         if let Some(commit) = &report.commit_stamp {
             println!("[OK] build commit: {commit}");
@@ -559,7 +638,9 @@ pub fn run_bus_bench(json: bool) -> Result<(), String> {
                 gpu.pcie_d2h_gib_s
             );
         } else {
-            println!("[WARN] bus-bench GPU: no Vulkan adapter available, skipped PCIe/VRAM/ReBAR probe");
+            println!(
+                "[WARN] bus-bench GPU: no Vulkan adapter available, skipped PCIe/VRAM/ReBAR probe"
+            );
         }
     }
     Ok(())
@@ -567,6 +648,33 @@ pub fn run_bus_bench(json: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linux_commit_telemetry_rejects_incomplete_and_overflowing_fields() {
+        let valid = super::parse_linux_memory_status(
+            "MemTotal: 8192 kB\nCommitLimit: 4096 kB\nCommitted_AS: 1024 kB\n",
+        );
+        assert_eq!(valid.total_phys_bytes, 8192 * 1024);
+        assert_eq!(valid.total_pagefile_bytes, 4096 * 1024);
+        assert_eq!(valid.avail_pagefile_bytes, 3072 * 1024);
+        assert!(valid.commit_available);
+        let invalid = super::parse_linux_memory_status(
+            "MemTotal: 18446744073709551615 kB\nCommitLimit: 42 MB\nCommitted_AS: 3 kB\n",
+        );
+        assert_eq!(invalid, super::HostMemoryStatus::default());
+        let missing = super::parse_linux_memory_status("CommitLimit: 4 kB\n");
+        assert_eq!(missing.avail_pagefile_bytes, 0);
+        assert!(!missing.commit_available);
+        let exhausted = super::parse_linux_memory_status("CommitLimit: 4 kB\nCommitted_AS: 8 kB\n");
+        assert_eq!(exhausted.avail_pagefile_bytes, 0);
+        assert!(exhausted.commit_available);
+        // Duplicated metrics are ambiguous and become unavailable.
+        let duplicated = super::parse_linux_memory_status(
+            "MemTotal: 8192 kB\nCommitLimit: 4096 kB\nCommitLimit: 9999 kB\nCommitted_AS: 1 kB\n",
+        );
+        assert_eq!(duplicated.total_phys_bytes, 8192 * 1024);
+        assert!(!duplicated.commit_available);
+        assert_eq!(duplicated.total_pagefile_bytes, 0);
+    }
     use super::*;
 
     #[test]

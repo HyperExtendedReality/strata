@@ -4,6 +4,12 @@
 pub const SLANGC_VERSION: &str = env!("STRATA_SLANGC_VERSION");
 /// Compiler flags recorded at build time for reproducible Slang -> SPIR-V builds.
 pub const SLANGC_FLAGS: &str = env!("STRATA_SLANGC_FLAGS");
+/// Build provenance: compiler name and version, options, and per shader its
+/// entry point, stage and every transitively included source with a
+/// content hash (relative paths only, no timestamps).
+pub const SLANG_BUILD_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/slang_manifest.txt"));
+/// FNV-1a 64 of [`SLANG_BUILD_MANIFEST`], for quick provenance comparison.
+pub const SLANG_BUILD_MANIFEST_HASH: &str = env!("STRATA_SLANG_MANIFEST_HASH");
 
 pub const DIRTY_HASH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dirty_hash.spv"));
 pub const MIRROR_DIFF_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mirror_diff.spv"));
@@ -48,6 +54,150 @@ pub const MESH_INDIRECT_TASK_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh_indirect_task.spv"));
 pub const UPSCALE_BILINEAR_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/upscale_bilinear.spv"));
+
+/// Minimal SPIR-V push-constant block reflector: returns `(total_bytes, member_offsets)`
+/// for the `PushConstant` `OpVariable` in a compiled SPIR-V module.
+pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
+    use std::collections::HashMap;
+    if spv_bytes.len() < 20 || !spv_bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    // SPIR-V opcodes
+    const OP_TYPE_INT: u16 = 21;
+    const OP_TYPE_FLOAT: u16 = 22;
+    const OP_TYPE_VECTOR: u16 = 23;
+    const OP_TYPE_ARRAY: u16 = 28;
+    const OP_TYPE_STRUCT: u16 = 30;
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_CONSTANT: u16 = 43;
+    const OP_VARIABLE: u16 = 59;
+    const OP_MEMBER_DECORATE: u16 = 72;
+    const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
+    const DECORATION_OFFSET: u32 = 35;
+
+    let mut type_sizes: HashMap<u32, u32> = HashMap::new();
+    let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
+    let mut const_u32: HashMap<u32, u32> = HashMap::new();
+    let mut array_types: Vec<(u32, u32, u32)> = Vec::new();
+    let mut push_const_ptr_ty: Option<u32> = None;
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        let inst = &words[i..i + wc];
+        match op {
+            OP_TYPE_INT | OP_TYPE_FLOAT if wc >= 3 => {
+                type_sizes.insert(inst[1], inst[2] / 8);
+            }
+            OP_TYPE_VECTOR if wc >= 4 => {
+                if let Some(&elem) = type_sizes.get(&inst[2]) {
+                    type_sizes.insert(inst[1], elem * inst[3]);
+                }
+            }
+            OP_CONSTANT if wc >= 4 => {
+                const_u32.insert(inst[2], inst[3]);
+            }
+            OP_TYPE_ARRAY if wc >= 4 => {
+                array_types.push((inst[1], inst[2], inst[3]));
+            }
+            OP_TYPE_STRUCT if wc >= 2 => {
+                struct_members.insert(inst[1], inst[2..].to_vec());
+            }
+            OP_TYPE_POINTER if wc >= 4 => {
+                ptr_pointee.insert(inst[1], inst[3]);
+                // PhysicalStorageBuffer pointer (5349) is 64-bit (8 bytes)
+                if inst[2] == 5349 {
+                    type_sizes.insert(inst[1], 8);
+                }
+            }
+            OP_VARIABLE if wc >= 4 && inst[3] == STORAGE_CLASS_PUSH_CONSTANT => {
+                push_const_ptr_ty = Some(inst[1]);
+            }
+            OP_MEMBER_DECORATE if wc >= 5 && inst[3] == DECORATION_OFFSET => {
+                member_offsets.insert((inst[1], inst[2]), inst[4]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    for (arr_ty, elem_ty, len_id) in array_types {
+        if let (Some(&elem), Some(&len)) = (type_sizes.get(&elem_ty), const_u32.get(&len_id)) {
+            type_sizes.insert(arr_ty, elem * len);
+        }
+    }
+
+    let struct_ty = *ptr_pointee.get(&push_const_ptr_ty?)?;
+    let members = struct_members.get(&struct_ty)?;
+    let mut offsets = Vec::with_capacity(members.len());
+    let mut max_end = 0u32;
+    for (idx, &mty) in members.iter().enumerate() {
+        let off = *member_offsets.get(&(struct_ty, idx as u32))?;
+        offsets.push(off);
+        let sz = type_sizes.get(&mty).copied().unwrap_or(4);
+        max_end = max_end.max(off + sz);
+    }
+    Some((max_end, offsets))
+}
+
+
+/// Descriptor `(set, binding)` pairs a SPIR-V module declares, sorted. The
+/// BDA-only internal passes must declare none: their host wrappers bind
+/// nothing but push constants.
+pub fn reflect_descriptor_bindings(spv_bytes: &[u8]) -> Option<Vec<(u32, u32)>> {
+    use std::collections::BTreeMap;
+    if spv_bytes.len() < 20 || !spv_bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    const OP_DECORATE: u16 = 71;
+    const DECORATION_BINDING: u32 = 33;
+    const DECORATION_DESCRIPTOR_SET: u32 = 34;
+    let mut sets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return None;
+        }
+        let inst = &words[i..i + wc];
+        if op == OP_DECORATE && wc >= 4 {
+            match inst[2] {
+                DECORATION_BINDING => {
+                    bindings.insert(inst[1], inst[3]);
+                }
+                DECORATION_DESCRIPTOR_SET => {
+                    sets.insert(inst[1], inst[3]);
+                }
+                _ => {}
+            }
+        }
+        i += wc;
+    }
+    let mut out: Vec<(u32, u32)> = bindings
+        .iter()
+        .map(|(id, &binding)| (sets.get(id).copied().unwrap_or(0), binding))
+        .collect();
+    out.sort_unstable();
+    Some(out)
+}
 
 #[cfg(test)]
 mod tests {
@@ -112,101 +262,42 @@ mod tests {
         assert_valid_spv_header("upscale_bilinear", UPSCALE_BILINEAR_SPV);
     }
 
-    /// Minimal SPIR-V push-constant block reflector: returns `(total_bytes, member_offsets)`
-    /// for the `PushConstant` `OpVariable` in a compiled SPIR-V module.
-    fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
-        use std::collections::HashMap;
-        if spv_bytes.len() < 20 || !spv_bytes.len().is_multiple_of(4) {
-            return None;
+    #[test]
+    fn build_manifest_records_compiler_options_and_transitive_sources() {
+        assert!(SLANG_BUILD_MANIFEST.contains(&format!("flags {SLANGC_FLAGS}")));
+        assert!(SLANG_BUILD_MANIFEST.contains(&format!("version {SLANGC_VERSION}")));
+        assert_eq!(SLANG_BUILD_MANIFEST.matches("
+shader ").count(), 29);
+        let detile = SLANG_BUILD_MANIFEST
+            .split("
+shader ")
+            .find(|s| s.starts_with("detile.slang"))
+            .expect("detile entry");
+        assert!(detile.contains("source detile.slang "), "{detile}");
+        assert!(detile.contains("source common.slang "), "{detile}");
+        assert!(!SLANG_BUILD_MANIFEST.contains(":\\") && !SLANG_BUILD_MANIFEST.contains("/home/"));
+        assert_eq!(SLANG_BUILD_MANIFEST_HASH.len(), 16);
+    }
+
+    #[test]
+    fn bda_only_passes_declare_no_descriptor_bindings() {
+        for (name, spv) in [
+            ("detile", DETILE_SPV),
+            ("msaa_resolve", MSAA_RESOLVE_SPV),
+            ("bcpack_decode", BCPACK_DECODE_SPV),
+            ("chunk_dirty_hash", CHUNK_DIRTY_HASH_SPV),
+            ("scatter_upload", SCATTER_UPLOAD_SPV),
+            ("rect_expand", RECT_EXPAND_SPV),
+            ("ambient_clamp", AMBIENT_CLAMP_SPV),
+            ("overlay_hud", OVERLAY_HUD_SPV),
+            ("cas_9tap", CAS_9TAP_SPV),
+        ] {
+            assert_eq!(
+                reflect_descriptor_bindings(spv),
+                Some(Vec::new()),
+                "{name} declares descriptor bindings its host wrapper never binds"
+            );
         }
-        let words: Vec<u32> = spv_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-
-        // SPIR-V opcodes
-        const OP_TYPE_INT: u16 = 21;
-        const OP_TYPE_FLOAT: u16 = 22;
-        const OP_TYPE_VECTOR: u16 = 23;
-        const OP_TYPE_ARRAY: u16 = 28;
-        const OP_TYPE_STRUCT: u16 = 30;
-        const OP_TYPE_POINTER: u16 = 32;
-        const OP_CONSTANT: u16 = 43;
-        const OP_VARIABLE: u16 = 59;
-        const OP_MEMBER_DECORATE: u16 = 72;
-        const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
-        const DECORATION_OFFSET: u32 = 35;
-
-        let mut type_sizes: HashMap<u32, u32> = HashMap::new();
-        let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
-        let mut const_u32: HashMap<u32, u32> = HashMap::new();
-        let mut array_types: Vec<(u32, u32, u32)> = Vec::new();
-        let mut push_const_ptr_ty: Option<u32> = None;
-
-        let mut i = 5usize;
-        while i < words.len() {
-            let word = words[i];
-            let wc = (word >> 16) as usize;
-            let op = (word & 0xFFFF) as u16;
-            if wc == 0 || i + wc > words.len() {
-                break;
-            }
-            let inst = &words[i..i + wc];
-            match op {
-                OP_TYPE_INT | OP_TYPE_FLOAT if wc >= 3 => {
-                    type_sizes.insert(inst[1], inst[2] / 8);
-                }
-                OP_TYPE_VECTOR if wc >= 4 => {
-                    if let Some(&elem) = type_sizes.get(&inst[2]) {
-                        type_sizes.insert(inst[1], elem * inst[3]);
-                    }
-                }
-                OP_CONSTANT if wc >= 4 => {
-                    const_u32.insert(inst[2], inst[3]);
-                }
-                OP_TYPE_ARRAY if wc >= 4 => {
-                    array_types.push((inst[1], inst[2], inst[3]));
-                }
-                OP_TYPE_STRUCT if wc >= 2 => {
-                    struct_members.insert(inst[1], inst[2..].to_vec());
-                }
-                OP_TYPE_POINTER if wc >= 4 => {
-                    ptr_pointee.insert(inst[1], inst[3]);
-                    // PhysicalStorageBuffer pointer (5349) is 64-bit (8 bytes)
-                    if inst[2] == 5349 {
-                        type_sizes.insert(inst[1], 8);
-                    }
-                }
-                OP_VARIABLE if wc >= 4 && inst[3] == STORAGE_CLASS_PUSH_CONSTANT => {
-                    push_const_ptr_ty = Some(inst[1]);
-                }
-                OP_MEMBER_DECORATE if wc >= 5 && inst[3] == DECORATION_OFFSET => {
-                    member_offsets.insert((inst[1], inst[2]), inst[4]);
-                }
-                _ => {}
-            }
-            i += wc;
-        }
-
-        for (arr_ty, elem_ty, len_id) in array_types {
-            if let (Some(&elem), Some(&len)) = (type_sizes.get(&elem_ty), const_u32.get(&len_id)) {
-                type_sizes.insert(arr_ty, elem * len);
-            }
-        }
-
-        let struct_ty = *ptr_pointee.get(&push_const_ptr_ty?)?;
-        let members = struct_members.get(&struct_ty)?;
-        let mut offsets = Vec::with_capacity(members.len());
-        let mut max_end = 0u32;
-        for (idx, &mty) in members.iter().enumerate() {
-            let off = *member_offsets.get(&(struct_ty, idx as u32))?;
-            offsets.push(off);
-            let sz = type_sizes.get(&mty).copied().unwrap_or(4);
-            max_end = max_end.max(off + sz);
-        }
-        Some((max_end, offsets))
     }
 
     #[test]

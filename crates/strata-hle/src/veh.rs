@@ -271,7 +271,7 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     }
     let ctx = unsafe { &mut *(*info).context_record };
     let code = unsafe { std::slice::from_raw_parts(ctx.rip as *const u8, 15) };
-    if let Some(i) = crate::bmi_emu::lookup_patched_cnt(ctx.rip).or_else(|| crate::bmi_emu::decode(code)) {
+    if let Some(i) = crate::bmi_emu::lookup_patched_cnt_at(ctx.rip, code).or_else(|| crate::bmi_emu::decode(code)) {
         unsafe { run_bmi(ctx, &i) };
         ctx.rip += i.len as u64;
         EMULATED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);

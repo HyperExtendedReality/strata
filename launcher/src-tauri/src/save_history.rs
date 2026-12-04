@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -119,6 +119,12 @@ pub fn validate_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(format!("unsafe path segment '{segment}' in '{raw}'"));
         }
+        if !is_portable_segment(segment) {
+            return Err(format!(
+                "non-portable path segment '{segment}' in '{raw}' (reserved device name, \
+                 control character, wildcard, or trailing dot/space)"
+            ));
+        }
         let seg_path = Path::new(segment);
         let mut comps = seg_path.components();
         match (comps.next(), comps.next()) {
@@ -130,6 +136,46 @@ pub fn validate_archive_rel_path(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("empty normalized path for '{raw}'"));
     }
     Ok(clean)
+}
+
+/// Rejects segments Windows would reinterpret: reserved device names (with or
+/// without an extension), trailing dots or spaces that Win32 silently strips,
+/// control characters and characters invalid in Win32 file names. Applied on
+/// every platform so a snapshot restores identically everywhere.
+fn is_portable_segment(segment: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        return false;
+    }
+    if segment
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    !RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
+/// True for symlinks, Windows junctions and any other directory reparse
+/// point. Following one would let a snapshot read or a restore write escape
+/// the saves directory.
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_files(
@@ -144,8 +190,11 @@ fn collect_files(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("metadata {}: {e}", root.display())),
     };
-    if root_meta.file_type().is_symlink() {
-        return Err(format!("refusing to follow symlink {}", root.display()));
+    if is_link_like(&root_meta) {
+        return Err(format!(
+            "refusing to follow symlink or reparse point {}",
+            root.display()
+        ));
     }
     if !root_meta.is_dir() {
         return Err(format!("expected directory at {}", root.display()));
@@ -157,8 +206,11 @@ fn collect_files(
         let p = entry.path();
         let meta =
             fs::symlink_metadata(&p).map_err(|e| format!("metadata {}: {e}", p.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to archive symlink {}", p.display()));
+        if is_link_like(&meta) {
+            return Err(format!(
+                "refusing to archive symlink or reparse point {}",
+                p.display()
+            ));
         }
         if meta.is_dir() {
             collect_files(&p, base, limits, total_bytes, out)?;
@@ -184,12 +236,29 @@ fn collect_files(
                 .to_string_lossy()
                 .replace('\\', "/");
             validate_archive_rel_path(&rel)?;
-            let bytes = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            *total_bytes = next_total;
+            // A save can grow after metadata was sampled. Limit the actual read,
+            // and account for the bytes read rather than the stale file length.
+            let remaining = limits.max_expanded_bytes - *total_bytes;
+            let file = fs::File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
+            let bytes =
+                read_bounded(file, remaining).map_err(|e| format!("read {}: {e}", p.display()))?;
+            *total_bytes += bytes.len() as u64;
             out.push((rel, bytes));
         }
     }
     Ok(())
+}
+
+fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("save directory exceeds maximum snapshot size".into());
+    }
+    Ok(bytes)
 }
 
 /// Writes an uncompressed (STORE) ZIP archive from `(name, data)` pairs.
@@ -264,7 +333,56 @@ fn write_stored_zip(path: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), St
     out.write_all(&central_offset.to_le_bytes()).unwrap();
     out.write_all(&0u16.to_le_bytes()).unwrap();
 
-    fs::write(path, out).map_err(|e| format!("write zip {}: {e}", path.display()))
+    write_file_atomic(path, &out)
+}
+
+/// Writes `data` to a uniquely named temporary sibling, flushes it to disk and
+/// renames it over `path`, so an interrupted write never leaves a truncated
+/// file under the final name.
+fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", path.display()))?
+        .to_string_lossy();
+    let tmp = parent.join(format!(".{name}.{}_{}.tmp", std::process::id(), now_nanos()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        file.write_all(data)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Picks a snapshot path that does not overwrite an existing snapshot (two
+/// snapshots of the same kind can be taken within one second).
+fn unique_snapshot_path(history_dir: &Path, id: &str) -> Result<(String, PathBuf), String> {
+    for n in 0..1000u32 {
+        let candidate = if n == 0 {
+            id.to_string()
+        } else {
+            format!("{id}_{n}")
+        };
+        let path = history_dir.join(format!("{candidate}.zip"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((candidate, path)),
+            Err(e) => return Err(format!("stat {}: {e}", path.display())),
+            Ok(_) => continue,
+        }
+    }
+    Err(format!("too many snapshots named {id} in {}", history_dir.display()))
 }
 
 fn read_stored_zip_bounded(
@@ -287,7 +405,14 @@ fn read_stored_zip_bounded(
         ));
     }
 
-    let bytes = fs::read(path).map_err(|e| format!("read zip {}: {e}", path.display()))?;
+    // The archive can grow after it was stat'ed: bound the bytes actually read.
+    let file = fs::File::open(path).map_err(|e| format!("open zip {}: {e}", path.display()))?;
+    let bytes = read_bounded(file, limits.max_archive_bytes).map_err(|_| {
+        format!(
+            "archive size exceeds maximum allowed {} bytes",
+            limits.max_archive_bytes
+        )
+    })?;
     let mut pos = 0usize;
     let mut out = Vec::new();
     let mut seen_names = HashSet::new();
@@ -410,8 +535,10 @@ pub fn create_snapshot_bounded(
     let mut zip_entries = files;
     zip_entries.push((MANIFEST_ENTRY_NAME.to_string(), manifest_bytes));
 
-    let id = format!("snap_{}_{}", created_at, kind.replace(' ', "_"));
-    let zip_path: PathBuf = history_dir.join(format!("{id}.zip"));
+    fs::create_dir_all(history_dir)
+        .map_err(|e| format!("create {}: {e}", history_dir.display()))?;
+    let base_id = format!("snap_{}_{}", created_at, kind.replace(' ', "_"));
+    let (id, zip_path) = unique_snapshot_path(history_dir, &base_id)?;
     write_stored_zip(&zip_path, &zip_entries)?;
 
     Ok(SaveSnapshotMeta {
@@ -448,12 +575,21 @@ pub fn import_snapshot_with_recovery_bounded(
     limits: ArchiveLimits,
 ) -> Result<SaveSnapshotMeta, String> {
     if let Ok(meta) = fs::symlink_metadata(saves_dir) {
-        if meta.file_type().is_symlink() {
+        if is_link_like(&meta) {
             return Err(format!(
-                "refusing to restore into symlinked saves directory {}",
+                "refusing to restore into symlinked or reparse-point saves directory {}",
                 saves_dir.display()
             ));
         }
+    }
+    // Finish or roll back a restore that a crash or power loss interrupted
+    // before touching the saves again.
+    let interrupted = recover_interrupted_restore(saves_dir)?;
+    if let Some(previous) = interrupted.orphaned_previous.first() {
+        return Err(format!(
+            "an earlier restore left the previous saves at {}; review and remove it before importing again",
+            previous.display()
+        ));
     }
 
     let entries = read_stored_zip_bounded(zip_path, limits)?;
@@ -470,12 +606,21 @@ pub fn import_snapshot_with_recovery_bounded(
 
     // Validate exact 1-to-1 correspondence between manifest entries and non-manifest archive entries.
     let mut manifest_seen = HashSet::with_capacity(manifest.files.len());
+    // Case-insensitive file systems (NTFS, APFS defaults) would silently merge
+    // entries that differ only by case.
+    let mut folded_seen = HashSet::with_capacity(manifest.files.len());
     let mut validated_files: Vec<(PathBuf, &[u8])> = Vec::with_capacity(manifest.files.len());
     for expected in &manifest.files {
         let rel_path = validate_archive_rel_path(&expected.rel_path)?;
         if !manifest_seen.insert(expected.rel_path.as_str()) {
             return Err(format!(
                 "duplicate entry '{}' in manifest",
+                expected.rel_path
+            ));
+        }
+        if !folded_seen.insert(expected.rel_path.to_lowercase()) {
+            return Err(format!(
+                "entry '{}' differs from another entry only by letter case",
                 expected.rel_path
             ));
         }
@@ -512,10 +657,11 @@ pub fn import_snapshot_with_recovery_bounded(
         .ok_or_else(|| format!("saves_dir {} has no parent directory", saves_dir.display()))?;
     fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
 
+    let (staging_prefix, prev_prefix) = restore_prefixes(saves_dir)?;
     let nonce = format!("{}_{}", std::process::id(), now_nanos());
-    let staging_dir = parent_dir.join(format!(".strata-restore-staging-{nonce}"));
-    let prev_dir = parent_dir.join(format!(".strata-restore-prev-{nonce}"));
-    fs::create_dir_all(&staging_dir)
+    let staging_dir = parent_dir.join(format!("{staging_prefix}{nonce}"));
+    let prev_dir = parent_dir.join(format!("{prev_prefix}{nonce}"));
+    fs::create_dir(&staging_dir)
         .map_err(|e| format!("create staging {}: {e}", staging_dir.display()))?;
 
     let write_res: Result<(), String> = (|| {
@@ -524,7 +670,15 @@ pub fn import_snapshot_with_recovery_bounded(
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::write(&dest, data).map_err(|e| format!("write {}: {e}", dest.display()))?;
+            // create_new: never write through anything already at the path.
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|e| format!("create {}: {e}", dest.display()))?;
+            file.write_all(data)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("write {}: {e}", dest.display()))?;
         }
         Ok(())
     })();
@@ -534,33 +688,171 @@ pub fn import_snapshot_with_recovery_bounded(
         return Err(err);
     }
 
-    // Atomic directory swap with rollback if moving staged saves into place fails.
-    let had_existing = saves_dir.exists();
+    swap_into_place(&staging_dir, saves_dir, &prev_dir, |from, to| fs::rename(from, to))?;
+    Ok(recovery)
+}
+
+/// Directory-name prefixes for restore staging and the displaced previous
+/// saves. They include the saves directory name so recovery never touches
+/// another saves directory sharing the same parent.
+fn restore_prefixes(saves_dir: &Path) -> Result<(String, String), String> {
+    let name = saves_dir
+        .file_name()
+        .ok_or_else(|| format!("saves_dir {} has no directory name", saves_dir.display()))?
+        .to_string_lossy();
+    Ok((
+        format!(".strata-restore-staging-{name}-"),
+        format!(".strata-restore-prev-{name}-"),
+    ))
+}
+
+/// Moves `saves_dir` aside to `prev_dir`, activates `staging_dir`, then
+/// removes `prev_dir`. On activation failure the previous saves are moved
+/// back; if that also fails, the error names where they are.
+fn swap_into_place(
+    staging_dir: &Path,
+    saves_dir: &Path,
+    prev_dir: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let had_existing = fs::symlink_metadata(saves_dir).is_ok();
     if had_existing {
-        if let Err(e) = fs::rename(saves_dir, &prev_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
+        if let Err(e) = rename(saves_dir, prev_dir) {
+            let _ = fs::remove_dir_all(staging_dir);
             return Err(format!("stage swap backup failed: {e}"));
         }
     }
 
-    if let Err(e) = fs::rename(&staging_dir, saves_dir) {
+    if let Err(e) = rename(staging_dir, saves_dir) {
+        let _ = fs::remove_dir_all(staging_dir);
         if had_existing {
-            let _ = fs::rename(&prev_dir, saves_dir);
+            if let Err(restore) = rename(prev_dir, saves_dir) {
+                return Err(format!(
+                    "stage swap activate failed: {e}; restoring the previous saves also failed ({restore}); \
+                     they remain at {}",
+                    prev_dir.display()
+                ));
+            }
         }
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(format!("stage swap activate failed: {e}"));
+        return Err(format!(
+            "stage swap activate failed: {e}; previous saves were left in place"
+        ));
     }
 
     if had_existing {
-        let _ = fs::remove_dir_all(&prev_dir);
+        // The import succeeded; failing to delete the displaced copy is not an
+        // import failure, and recovery reports the leftover next time.
+        let _ = fs::remove_dir_all(prev_dir);
     }
+    Ok(())
+}
 
-    Ok(recovery)
+/// What [`recover_interrupted_restore`] found and did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RestoreRecovery {
+    /// The previous saves were moved back because the saves directory was missing.
+    pub restored_previous: Option<PathBuf>,
+    /// Incomplete staging directories that were deleted.
+    pub removed_staging: Vec<PathBuf>,
+    /// Displaced previous saves left in place because the saves directory
+    /// exists; they need review rather than silent deletion.
+    pub orphaned_previous: Vec<PathBuf>,
+}
+
+/// Repairs the state left by a restore interrupted between staging and
+/// cleanup. Staging directories only contain data from the archive and are
+/// removed. If the saves directory is missing, the single displaced previous
+/// copy is moved back (more than one is ambiguous and reported as an error).
+/// Previous copies next to an existing saves directory are reported, not
+/// deleted. Links and non-directories with matching names are never followed.
+pub fn recover_interrupted_restore(saves_dir: &Path) -> Result<RestoreRecovery, String> {
+    let mut report = RestoreRecovery::default();
+    let Some(parent) = saves_dir.parent() else {
+        return Ok(report);
+    };
+    let (staging_prefix, prev_prefix) = restore_prefixes(saves_dir)?;
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(format!("read_dir {}: {e}", parent.display())),
+    };
+    let mut previous = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry {}: {e}", parent.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_staging = name.starts_with(&staging_prefix);
+        let is_prev = name.starts_with(&prev_prefix);
+        if !is_staging && !is_prev {
+            continue;
+        }
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+        if is_link_like(&meta) || !meta.is_dir() {
+            return Err(format!(
+                "unexpected non-directory restore leftover {}; remove it manually",
+                path.display()
+            ));
+        }
+        if is_staging {
+            fs::remove_dir_all(&path)
+                .map_err(|e| format!("remove stale staging {}: {e}", path.display()))?;
+            report.removed_staging.push(path);
+        } else {
+            previous.push(path);
+        }
+    }
+    previous.sort();
+
+    let saves_exists = match fs::symlink_metadata(saves_dir) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("metadata {}: {e}", saves_dir.display())),
+    };
+    if saves_exists {
+        report.orphaned_previous = previous;
+        return Ok(report);
+    }
+    match previous.len() {
+        0 => {}
+        1 => {
+            let prev = previous.remove(0);
+            fs::rename(&prev, saves_dir).map_err(|e| {
+                format!(
+                    "restore previous saves {} to {}: {e}",
+                    prev.display(),
+                    saves_dir.display()
+                )
+            })?;
+            report.restored_previous = Some(prev);
+        }
+        _ => {
+            return Err(format!(
+                "saves directory {} is missing and {} interrupted restores left previous copies; \
+                 choose one manually: {}",
+                saves_dir.display(),
+                previous.len(),
+                previous
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_read_enforces_actual_bytes() {
+        assert_eq!(read_bounded(&b"abc"[..], 3).unwrap(), b"abc");
+        assert!(read_bounded(&b"abcd"[..], 3).is_err());
+        assert!(read_bounded(&b"a"[..], 0).is_err());
+    }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -767,6 +1059,244 @@ mod tests {
                 .unwrap_err();
         assert!(err.contains("expanded size"), "unexpected err: {err}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn snapshot_zip(base: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let zip_path = base.join(name);
+        let mut entries: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|(n, d)| ((*n).to_string(), d.to_vec()))
+            .collect();
+        entries.push((MANIFEST_ENTRY_NAME.into(), build_manifest_bytes(files)));
+        write_stored_zip(&zip_path, &entries).unwrap();
+        zip_path
+    }
+
+    #[test]
+    fn archive_paths_reject_windows_reserved_and_lossy_names() {
+        for bad in [
+            "CON",
+            "aux.sav",
+            "dir/nul.txt",
+            "Com1.bin",
+            "lpt9",
+            "slot.",
+            "slot ",
+            "a?b",
+            "a*b",
+            "a|b",
+            "tab\there",
+            "bell\u{7}",
+        ] {
+            assert!(
+                validate_archive_rel_path(bad).is_err(),
+                "expected path {bad:?} to be rejected"
+            );
+        }
+        for good in ["console.sav", "nul_backup/slot0.sav", "COM10", "a.b.c"] {
+            assert!(validate_archive_rel_path(good).is_ok(), "rejected {good}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_entries_differing_only_by_case() {
+        let base = temp_test_dir("casefold");
+        let saves = base.join("saves");
+        let history = base.join("history");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("keep.sav"), b"keep").unwrap();
+        let zip = snapshot_zip(&base, "case.zip", &[("Slot0.sav", b"a"), ("slot0.sav", b"b")]);
+        let err = import_snapshot_with_recovery(&zip, &saves, &history).unwrap_err();
+        assert!(err.contains("letter case"), "unexpected err: {err}");
+        assert_eq!(fs::read(saves.join("keep.sav")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshots_taken_together_do_not_overwrite_each_other() {
+        let base = temp_test_dir("unique");
+        let saves = base.join("saves");
+        let history = base.join("history");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot0.sav"), b"first").unwrap();
+        let first = create_snapshot(&saves, &history, "a", "manual").unwrap();
+        fs::write(saves.join("slot0.sav"), b"second").unwrap();
+        let second = create_snapshot(&saves, &history, "b", "manual").unwrap();
+        assert_ne!(first.path, second.path);
+        let a = read_stored_zip_bounded(Path::new(&first.path), ArchiveLimits::default()).unwrap();
+        let b = read_stored_zip_bounded(Path::new(&second.path), ArchiveLimits::default()).unwrap();
+        assert_eq!(a[0].1, b"first");
+        assert_eq!(b[0].1, b"second");
+        // No temporary files are left beside completed snapshots.
+        let leftovers: Vec<_> = fs::read_dir(&history)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_restores_previous_saves_after_interrupted_swap() {
+        let base = temp_test_dir("interrupted");
+        let saves = base.join("saves");
+        let history = base.join("history");
+        // Simulate a crash after the saves were moved aside and while staging
+        // was only partially written.
+        let prev = base.join(".strata-restore-prev-saves-1_2");
+        let staging = base.join(".strata-restore-staging-saves-1_2");
+        fs::create_dir_all(&prev).unwrap();
+        fs::write(prev.join("slot0.sav"), b"original").unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("slot0.sav"), b"parti").unwrap();
+        // A restore for a different saves directory must be left alone.
+        let other = base.join(".strata-restore-staging-other-1_2");
+        fs::create_dir_all(&other).unwrap();
+
+        let report = recover_interrupted_restore(&saves).unwrap();
+        assert_eq!(report.restored_previous.as_deref(), Some(prev.as_path()));
+        assert_eq!(report.removed_staging, vec![staging.clone()]);
+        assert!(report.orphaned_previous.is_empty());
+        assert_eq!(fs::read(saves.join("slot0.sav")).unwrap(), b"original");
+        assert!(!staging.exists() && !prev.exists() && other.exists());
+
+        // A later import works and its recovery snapshot holds the restored saves.
+        let zip = snapshot_zip(&base, "new.zip", &[("slot0.sav", b"imported")]);
+        let recovery = import_snapshot_with_recovery(&zip, &saves, &history).unwrap();
+        assert_eq!(fs::read(saves.join("slot0.sav")).unwrap(), b"imported");
+        let backup =
+            read_stored_zip_bounded(Path::new(&recovery.path), ArchiveLimits::default()).unwrap();
+        assert_eq!(backup[0].1, b"original");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_reports_ambiguous_and_orphaned_previous_saves() {
+        let base = temp_test_dir("orphan");
+        let saves = base.join("saves");
+        let history = base.join("history");
+        let prev_a = base.join(".strata-restore-prev-saves-1_1");
+        let prev_b = base.join(".strata-restore-prev-saves-1_2");
+        fs::create_dir_all(&prev_a).unwrap();
+        fs::create_dir_all(&prev_b).unwrap();
+        let err = recover_interrupted_restore(&saves).unwrap_err();
+        assert!(err.contains("choose one manually"), "unexpected err: {err}");
+        assert!(prev_a.exists() && prev_b.exists() && !saves.exists());
+
+        fs::remove_dir_all(&prev_b).unwrap();
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot0.sav"), b"current").unwrap();
+        let report = recover_interrupted_restore(&saves).unwrap();
+        assert_eq!(report.orphaned_previous, vec![prev_a.clone()]);
+        let zip = snapshot_zip(&base, "new.zip", &[("slot0.sav", b"imported")]);
+        let err = import_snapshot_with_recovery(&zip, &saves, &history).unwrap_err();
+        assert!(err.contains("earlier restore"), "unexpected err: {err}");
+        assert_eq!(fs::read(saves.join("slot0.sav")).unwrap(), b"current");
+        assert!(prev_a.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_activation_rolls_back_or_names_the_previous_copy() {
+        let base = temp_test_dir("swap");
+        let saves = base.join("saves");
+        let staging = base.join("staging");
+        let prev = base.join("prev");
+        let setup = || {
+            fs::create_dir_all(&saves).unwrap();
+            fs::write(saves.join("slot0.sav"), b"original").unwrap();
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join("slot0.sav"), b"new").unwrap();
+        };
+
+        setup();
+        let mut calls = 0;
+        let err = swap_into_place(&staging, &saves, &prev, |from, to| {
+            calls += 1;
+            if calls == 2 {
+                Err(std::io::Error::other("injected activation failure"))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("previous saves were left in place"), "{err}");
+        assert_eq!(fs::read(saves.join("slot0.sav")).unwrap(), b"original");
+        assert!(!staging.exists() && !prev.exists());
+
+        fs::remove_dir_all(&saves).unwrap();
+        setup();
+        let mut calls = 0;
+        let err = swap_into_place(&staging, &saves, &prev, |from, to| {
+            calls += 1;
+            if calls >= 2 {
+                Err(std::io::Error::other("injected failure"))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains(&prev.display().to_string()), "{err}");
+        assert_eq!(fs::read(prev.join("slot0.sav")).unwrap(), b"original");
+        // This test used an unprefixed name, so recovery must not claim it.
+        let report = recover_interrupted_restore(&saves).unwrap();
+        assert!(report.restored_previous.is_none(), "prev is not a restore leftover name");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        // Junctions need no privilege, unlike directory symlinks.
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn snapshot_and_restore_refuse_linked_directories() {
+        let base = temp_test_dir("links");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside").unwrap();
+        let saves = base.join("saves");
+        let history = base.join("history");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot0.sav"), b"save").unwrap();
+        if !make_dir_link(&outside, &saves.join("linked")) {
+            eprintln!("skipping: cannot create a directory link here");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let err = create_snapshot(&saves, &history, "x", "manual").unwrap_err();
+        assert!(err.contains("symlink or reparse point"), "unexpected err: {err}");
+
+        let linked_saves = base.join("linked_saves");
+        assert!(make_dir_link(&outside, &linked_saves));
+        let zip = snapshot_zip(&base, "new.zip", &[("secret.txt", b"overwritten")]);
+        let err = import_snapshot_with_recovery(&zip, &linked_saves, &history).unwrap_err();
+        assert!(err.contains("reparse-point saves directory"), "unexpected err: {err}");
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"outside");
+        // Remove links before the tree so cleanup never follows them.
+        let _ = fs::remove_dir(saves.join("linked"));
+        let _ = fs::remove_dir(&linked_saves);
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(saves.join("linked"));
+            let _ = fs::remove_file(&linked_saves);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

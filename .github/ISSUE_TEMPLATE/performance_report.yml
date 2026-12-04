@@ -1,0 +1,88 @@
+name: Performance / Benchmark Report
+description: Report a reproducible performance regression or share benchmark results measured with Strata's tools.
+title: "[Perf]: "
+labels: ["performance", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Follow `docs/MEASUREMENT.md`. Results are comparable only when the scenario,
+        cache state, run counts and environment are recorded. A single run, or a
+        number without its CSV, cannot be checked.
+        Do **not** attach proprietary game binaries, copyrighted assets, save files,
+        or unredacted user paths/tokens.
+
+  - type: input
+    id: commit
+    attributes:
+      label: Strata Build / Git Commit
+      description: "`git rev-parse --short HEAD` or the release digest from `current.json`. For a comparison, give both builds."
+      placeholder: "A: 3fca554  B: 8f3cb1c"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, CPU, RAM, GPU, VRAM & Driver
+      description: Include the runner (native, Wine, Proton) and power state (AC / battery).
+      placeholder: "Windows 11 24H2 · Ryzen 7 5800X3D · 32 GiB · RX 7800 XT 16 GiB · Adrenalin 25.x · AC power"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration & Switches
+      description: Launcher preset, resolution, `strata.toml` changes and every `STRATA_*` variable that differs from the defaults.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Scenario
+      description: The repeatable sequence measured, warmup and capture duration, and whether shader/pipeline caches were cold or pre-warmed (with isolated `-DataRoot` / `-CacheRoot`).
+      placeholder: |
+        Load the same save, wait 60 s warmup, capture 120 s of the same route.
+        Cache: pre-warmed with `strata-cli warm`, separate cache root per arm.
+    validations:
+      required: true
+
+  - type: input
+    id: runs
+    attributes:
+      label: Run Counts
+      description: Runs per configuration, or ABBA blocks for a comparison (at least 6 blocks for a 95% interval). Report failed or discarded runs too.
+      placeholder: "8 ABBA blocks (16 runs per arm), 1 run discarded: game crashed"
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: "`tools/ab_compare.py` JSON for comparisons, or `tools/fps-session.py` output for single configurations, plus `tools/bench-check.py` output. Attach the raw CSVs where possible."
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Observations
+      description: Stutters, hitches, memory pressure (`ram_watchdog` / `strata-cli preflight` output), thermals, or anything that varied between runs.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Measurement & Privacy Checklist
+      options:
+        - label: I reviewed attachments and removed personal paths, tokens, saves, proprietary binaries and other private information.
+          required: true
+        - label: Each arm used the same scenario, duration, settings and cache state, apart from the change being measured.
+          required: false
+        - label: Runs were collected in ABBA order with `scripts/game-abba.ps1` (comparisons only).
+          required: false

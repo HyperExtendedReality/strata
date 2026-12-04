@@ -1346,6 +1346,138 @@ pub struct PipelineStateInner {
     pub key: PipelineKey,
     pub compute: bool,
     pub root: Option<Arc<RootLayout>>,
+    /// Digest of the creating descriptor's content (shaders, fixed state,
+    /// input layout, root layout): the identity a pipeline library stores
+    /// and checks, stable across processes because it holds no addresses.
+    pub identity: u64,
+}
+
+/// FNV-1a over length-prefixed fields of a pipeline descriptor.
+struct PsoDigest(u64);
+
+impl PsoDigest {
+    fn new(kind: &[u8]) -> Self {
+        let mut d = Self(0xcbf2_9ce4_8422_2325);
+        d.field(kind);
+        d
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn field(&mut self, bytes: &[u8]) {
+        self.raw(&(bytes.len() as u64).to_le_bytes());
+        self.raw(bytes);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.raw(&v.to_le_bytes());
+    }
+
+    /// A root signature by its parsed layout (absent: an empty field).
+    fn root(&mut self, root: Option<&RootLayout>) {
+        self.field(root.map(|r| format!("{r:?}")).unwrap_or_default().as_bytes());
+    }
+
+    /// A NUL-terminated guest string (semantic names), bounded.
+    ///
+    /// # Safety
+    /// `p` is null or a readable C string.
+    unsafe fn c_str(&mut self, p: *const u8) {
+        let mut len = 0usize;
+        if !p.is_null() {
+            while len < 256 && unsafe { *p.add(len) } != 0 {
+                len += 1;
+            }
+        }
+        let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(p, len) } };
+        self.field(bytes);
+    }
+}
+
+/// D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT.
+const MAX_INPUT_ELEMENTS: u32 = 32;
+/// Stream-output declaration entries beyond which a desc is not walked.
+const MAX_SO_ENTRIES: u32 = 512;
+
+fn compute_pso_identity(cs: &[u8], root: Option<&RootLayout>) -> u64 {
+    let mut d = PsoDigest::new(b"compute");
+    d.field(cs);
+    d.root(root);
+    d.0
+}
+
+/// The identity of a graphics descriptor: every field that defines the
+/// pipeline, with pointers replaced by what they point at.
+///
+/// # Safety
+/// The descriptor's shader, input-layout and stream-output pointers are
+/// null or readable for their stated counts.
+unsafe fn graphics_pso_identity(
+    g: &GraphicsPipelineStateDesc,
+    as_bytes: Option<&[u8]>,
+    ms: Option<&[u8]>,
+) -> u64 {
+    let mut d = PsoDigest::new(b"graphics");
+    for stage in [g.vs, g.ps, g.ds, g.hs, g.gs] {
+        d.field(unsafe { stage.bytes() });
+    }
+    d.field(as_bytes.unwrap_or_default());
+    d.field(ms.unwrap_or_default());
+    d.root(root_of(g.root_signature).as_deref());
+    d.field(format!("{:?}{:?}{:?}", g.blend, g.rasterizer, g.depth_stencil).as_bytes());
+    for v in [
+        g.sample_mask,
+        g.ib_strip_cut_value,
+        g.primitive_topology_type,
+        g.num_render_targets,
+        g.dsv_format,
+        g.sample_count,
+        g.sample_quality,
+        g.flags,
+    ]
+    .into_iter()
+    .chain(g.rtv_formats)
+    {
+        d.u32(v);
+    }
+    // D3D12_INPUT_ELEMENT_DESC (32 bytes): SemanticName, then six dwords.
+    let il = g.input_layout;
+    d.u32(il.num_elements);
+    if !il.elements.is_null() && il.num_elements <= MAX_INPUT_ELEMENTS {
+        for i in 0..il.num_elements as usize {
+            let e = unsafe { il.elements.add(32 * i) };
+            unsafe {
+                d.c_str((e as *const *const u8).read_unaligned());
+                d.raw(std::slice::from_raw_parts(e.add(8), 24));
+            }
+        }
+    }
+    // D3D12_SO_DECLARATION_ENTRY (24 bytes): Stream, SemanticName,
+    // SemanticIndex, StartComponent, ComponentCount, OutputSlot.
+    let so = g.stream_output;
+    d.u32(so.num_entries);
+    if !so.decl.is_null() && so.num_entries <= MAX_SO_ENTRIES {
+        for i in 0..so.num_entries as usize {
+            let e = unsafe { so.decl.add(24 * i) };
+            unsafe {
+                d.u32((e as *const u32).read_unaligned());
+                d.c_str((e.add(8) as *const *const u8).read_unaligned());
+                d.raw(std::slice::from_raw_parts(e.add(16), 7));
+            }
+        }
+    }
+    d.u32(so.num_strides);
+    if !so.strides.is_null() && so.num_strides <= 4 {
+        for i in 0..so.num_strides as usize {
+            d.u32(unsafe { so.strides.add(i).read_unaligned() });
+        }
+    }
+    d.u32(so.rasterized_stream);
+    d.0
 }
 
 unsafe extern "system" fn pso_get_cached_blob(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
@@ -1413,6 +1545,36 @@ pub struct QueryHeapInner {
 }
 
 static QUERY_HEAP_VTABLE: [VTableSlot; 8] = base_slots::<8>();
+
+// Heap types and query types are distinct D3D12 enums. In particular,
+// pipeline-statistics heaps are type 2 while their queries are type 3.
+fn query_heap_stride(heap_type: u32) -> Option<u64> {
+    match heap_type {
+        0 | 1 | 5 => Some(8), // occlusion and timestamps
+        2 => Some(88),       // pipeline statistics
+        3 => Some(16),       // stream-output statistics
+        _ => None,
+    }
+}
+
+fn query_type_matches_heap(heap_type: u32, query_type: u32) -> bool {
+    matches!((heap_type, query_type), (0, 0 | 1) | (1 | 5, 2) | (2, 3) | (3, 4..=7))
+}
+
+fn query_range_address(h: &QueryHeapInner, query_type: u32, start: u32, count: u32) -> Option<(u64, u64)> {
+    if !query_type_matches_heap(h.desc.query_type, query_type)
+        || count == 0
+        || start.checked_add(count)? > h.desc.count
+    {
+        return None;
+    }
+    let offset = h.stride.checked_mul(u64::from(start))?;
+    let len = h.stride.checked_mul(u64::from(count))?;
+    if offset.checked_add(len)? > h.mem.size {
+        return None;
+    }
+    Some((h.mem.gpu_va.checked_add(offset)?, len))
+}
 
 pub struct CommandSignatureInner {
     pub layout: Arc<IndirectLayout>,
@@ -1967,30 +2129,75 @@ unsafe extern "system" fn cl_copy_buffer_region(
     );
 }
 
+/// D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: placed footprint offsets.
+const TEXTURE_DATA_PLACEMENT_ALIGNMENT: u64 = 512;
+/// D3D12_TEXTURE_DATA_PITCH_ALIGNMENT: placed footprint row pitches.
+const TEXTURE_DATA_PITCH_ALIGNMENT: u64 = 256;
+
+/// Bytes a placed footprint of `rows` block rows and `depth` slices spans
+/// from its offset: whole pitches except the last row, which only needs
+/// `row_bytes`. `None` on an invalid footprint or overflow.
+fn placed_footprint_span(row_bytes: u64, pitch: u64, rows: u32, depth: u32) -> Option<u64> {
+    if row_bytes == 0 || rows == 0 || depth == 0 || pitch < row_bytes {
+        return None;
+    }
+    let slice_pitch = pitch.checked_mul(u64::from(rows))?;
+    slice_pitch
+        .checked_mul(u64::from(depth - 1))?
+        .checked_add(pitch.checked_mul(u64::from(rows - 1))?)?
+        .checked_add(row_bytes)
+}
+
 /// A copy location as a surface: address, pitches, element size, and the
-/// subresource's extent in elements.
+/// subresource's extent in elements. `None` (after logging) for a location
+/// whose subresource or footprint does not lie inside its resource.
 fn copy_surface(loc: &TextureCopyLocation) -> Option<(Surface, [u32; 3], u32)> {
     let r = unsafe { resource(loc.resource) }?;
     if loc.copy_type == 1 {
         // Placed footprint: offset, then format, width, height, depth, row pitch.
+        if r.desc.dimension != DIMENSION_BUFFER {
+            log_once("CopyTextureRegion: placed footprint on a non-buffer resource");
+            return None;
+        }
         let offset = u64::from(loc.u[0]) | (u64::from(loc.u[1]) << 32);
         let (fmt, w, h, d, pitch) = (loc.u[2], loc.u[3], loc.u[4], loc.u[5], loc.u[6]);
+        if dxgi_format(fmt).is_none() {
+            log_once("CopyTextureRegion: placed footprint has an unknown format");
+            return None;
+        }
         let (bytes, block) = dxgi_bytes(fmt);
+        let pitch = u64::from(pitch);
         let rows = h.div_ceil(block);
+        let row_bytes = u64::from(w.div_ceil(block)) * u64::from(bytes);
+        let span = placed_footprint_span(row_bytes, pitch, rows, d);
+        if offset % TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0
+            || pitch % TEXTURE_DATA_PITCH_ALIGNMENT != 0
+            || span
+                .and_then(|span| offset.checked_add(span))
+                .is_none_or(|end| end > r.mem.size)
+        {
+            log_once("CopyTextureRegion: placed footprint is misaligned or exceeds its buffer");
+            return None;
+        }
         Some((
             Surface {
-                va: r.mem.gpu_va + offset,
-                row_pitch: u64::from(pitch),
-                slice_pitch: u64::from(pitch) * u64::from(rows),
+                va: r.mem.gpu_va.checked_add(offset)?,
+                row_pitch: pitch,
+                slice_pitch: pitch * u64::from(rows),
                 bpe: bytes,
             },
-            [w.div_ceil(block), rows, d.max(1)],
+            [w.div_ceil(block), rows, d],
             block,
         ))
     } else if r.desc.dimension == DIMENSION_BUFFER {
         None
     } else {
         let t = TextureLayout::of(&r.desc);
+        let layers = if t.is_3d { 1 } else { t.depth_or_layers };
+        if u64::from(loc.u[0]) >= u64::from(t.mips) * u64::from(layers) {
+            log_once("CopyTextureRegion: subresource index out of range");
+            return None;
+        }
         let (m, s) = t.subresource(loc.u[0]);
         let (w, h) = t.extent(m);
         Some((
@@ -2008,6 +2215,33 @@ fn copy_surface(loc: &TextureCopyLocation) -> Option<(Surface, [u32; 3], u32)> {
             t.block,
         ))
     }
+}
+
+/// The source box of a `CopyTextureRegion` in elements (blocks for BCn):
+/// `(origin, extent)`. A block-compressed box must start on a block and end
+/// on a block or at the subresource edge (`ext`, in blocks).
+fn copy_source_box(b: Box3, blk: u32, ext: [u32; 3]) -> Option<([u32; 3], [u32; 3])> {
+    if b.left >= b.right || b.top >= b.bottom || b.front >= b.back {
+        return None;
+    }
+    if blk > 1 {
+        let edge_ok = |end: u32, lim: u32| end % blk == 0 || end.div_ceil(blk) == lim;
+        if b.left % blk != 0
+            || b.top % blk != 0
+            || !edge_ok(b.right, ext[0])
+            || !edge_ok(b.bottom, ext[1])
+        {
+            return None;
+        }
+    }
+    Some((
+        [b.left / blk, b.top / blk, b.front],
+        [
+            b.right.div_ceil(blk) - b.left / blk,
+            b.bottom.div_ceil(blk) - b.top / blk,
+            b.back - b.front,
+        ],
+    ))
 }
 
 unsafe extern "system" fn cl_copy_texture_region(
@@ -2040,23 +2274,13 @@ unsafe extern "system" fn cl_copy_texture_region(
     let (origin, extent) = if src_box.is_null() {
         ([0, 0, 0], sext)
     } else {
-        let b = unsafe { *src_box };
-        if b.left >= b.right || b.top >= b.bottom || b.front >= b.back {
-            log_once("CopyTextureRegion: empty or inverted source box");
-            return;
+        match copy_source_box(unsafe { *src_box }, sblk, sext) {
+            Some(b) => b,
+            None => {
+                log_once("CopyTextureRegion: empty, inverted or block-misaligned source box");
+                return;
+            }
         }
-        if sblk > 1 && (b.left % sblk != 0 || b.top % sblk != 0) {
-            log_once("CopyTextureRegion: unaligned block-compressed source box origin");
-            return;
-        }
-        (
-            [b.left / sblk, b.top / sblk, b.front],
-            [
-                (b.right - b.left).div_ceil(sblk),
-                (b.bottom - b.top).div_ceil(sblk),
-                b.back - b.front,
-            ],
-        )
     };
     let dst_origin = [dx / dblk, dy / dblk, dz];
     let in_bounds = |orig: [u32; 3], ext: [u32; 3], lim: [u32; 3]| -> bool {
@@ -2100,28 +2324,34 @@ unsafe extern "system" fn cl_copy_resource(this: *mut c_void, dst: *mut c_void, 
     );
 }
 
+/// `D3D12_RESOLVE_MODE_DECOMPRESS`: same sample count on both sides.
+const RESOLVE_MODE_DECOMPRESS: u32 = 0;
+/// `D3D12_RESOLVE_MODE_AVERAGE`: what `ResolveSubresource` performs.
+const RESOLVE_MODE_AVERAGE: u32 = 3;
+
 unsafe extern "system" fn cl_resolve_subresource(
     this: *mut c_void,
     dst: *mut c_void,
     dst_sub: u32,
     src: *mut c_void,
     src_sub: u32,
-    _format: u32,
+    format: u32,
 ) {
-    // Strata renders single-sampled: a resolve is a subresource copy.
-    let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
-        return;
+    // The whole subresource, averaged: the region path with a null rect.
+    unsafe {
+        cl_resolve_subresource_region(
+            this,
+            dst,
+            dst_sub,
+            0,
+            0,
+            src,
+            src_sub,
+            std::ptr::null(),
+            format,
+            RESOLVE_MODE_AVERAGE,
+        )
     };
-    let t = TextureLayout::of(&s.desc);
-    let (m, _) = t.subresource(src_sub);
-    record(
-        this,
-        ThinCommand::CopyMemory {
-            dst: d.mem.gpu_va + d.subresource_offset(dst_sub),
-            src: s.mem.gpu_va + s.subresource_offset(src_sub),
-            len: t.slice_bytes(m),
-        },
-    );
 }
 
 unsafe extern "system" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
@@ -2135,11 +2365,43 @@ unsafe extern "system" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
     record(this, ThinCommand::SetTopology(vk_t));
 }
 
+/// D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE.
+const MAX_VIEWPORTS: u32 = 16;
+
+/// How many of `items` a draw sees: Strata's draw state holds one viewport
+/// and one scissor, so a list whose later entries differ from the first
+/// (selected by `SV_ViewportArrayIndex`) cannot be honoured. `Err` names why
+/// the call is rejected or only partly applied.
+fn first_of_list<'a, T: PartialEq>(
+    items: &'a [T],
+    what: [&'static str; 2],
+) -> Result<&'a T, &'static str> {
+    let first = items.first().ok_or(what[0])?;
+    if items.len() > MAX_VIEWPORTS as usize {
+        return Err(what[0]);
+    }
+    if items[1..].iter().any(|i| i != first) {
+        // Applied below anyway: viewport 0 is what most draws index.
+        log_once(what[1]);
+    }
+    Ok(first)
+}
+
 unsafe extern "system" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *const Viewport) {
-    if n == 0 || vps.is_null() {
+    if n == 0 || vps.is_null() || n > MAX_VIEWPORTS {
+        log_once("RSSetViewports: empty, null or over-long viewport list ignored");
         return;
     }
-    let v = unsafe { *vps };
+    let list = unsafe { std::slice::from_raw_parts(vps, n as usize) };
+    let Ok(&v) = first_of_list(
+        list,
+        [
+            "RSSetViewports: invalid viewport list",
+            "RSSetViewports: distinct viewports past index 0 are not supported; only viewport 0 is applied",
+        ],
+    ) else {
+        return;
+    };
     record(
         this,
         ThinCommand::SetViewport(
@@ -2149,10 +2411,20 @@ unsafe extern "system" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *c
 }
 
 unsafe extern "system" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rects: *const Rect) {
-    if n == 0 || rects.is_null() {
+    if n == 0 || rects.is_null() || n > MAX_VIEWPORTS {
+        log_once("RSSetScissorRects: empty, null or over-long rect list ignored");
         return;
     }
-    let r = unsafe { *rects };
+    let list = unsafe { std::slice::from_raw_parts(rects, n as usize) };
+    let Ok(&r) = first_of_list(
+        list,
+        [
+            "RSSetScissorRects: invalid rect list",
+            "RSSetScissorRects: distinct scissors past index 0 are not supported; only rect 0 is applied",
+        ],
+    ) else {
+        return;
+    };
     record(
         this,
         ThinCommand::SetScissor([r.left, r.top, r.right, r.bottom]),
@@ -2395,6 +2667,11 @@ unsafe extern "system" fn cl_so_set_targets(
         );
         return;
     }
+    // D3D12_SO_BUFFER_SLOT_COUNT: slots past it do not exist.
+    if start.checked_add(n).is_none_or(|end| end > 4) {
+        log_once("SOSetTargets: slot range exceeds the 4 stream-output slots");
+        return;
+    }
     // D3D12_STREAM_OUTPUT_BUFFER_VIEW: BufferLocation (u64), SizeInBytes (u64), BufferFilledSizeLocation (u64)
     let raw = unsafe { std::slice::from_raw_parts(views as *const [u64; 3], n as usize) };
     let out = raw.iter().map(|v| (v[0], v[1], v[2])).collect();
@@ -2591,7 +2868,17 @@ unsafe extern "system" fn cl_begin_query(this: *mut c_void, heap: *mut c_void, t
     let Some(h) = (unsafe { inner::<QueryHeapInner>(heap) }) else {
         return;
     };
-    let va = h.mem.gpu_va + h.stride * u64::from(i);
+    if t == 2 {
+        log_once("BeginQuery: timestamp queries have no begin operation");
+        return;
+    }
+    let Some((va, _)) = query_range_address(h, t, i, 1) else {
+        log_once("BeginQuery: query type does not match its heap or index out of range");
+        return;
+    };
+    if (4..=7).contains(&t) {
+        log_once("BeginQuery: stream-output statistics are not collected (no transform feedback)");
+    }
     record(this, ThinCommand::BeginQuery { va, query_type: t });
 }
 
@@ -2599,14 +2886,17 @@ unsafe extern "system" fn cl_end_query(this: *mut c_void, heap: *mut c_void, t: 
     let Some(h) = (unsafe { inner::<QueryHeapInner>(heap) }) else {
         return;
     };
-    let va = h.mem.gpu_va + h.stride * u64::from(i);
+    let Some((va, _)) = query_range_address(h, t, i, 1) else {
+        log_once("EndQuery: query type does not match its heap or index out of range");
+        return;
+    };
     record(this, ThinCommand::EndQuery { va, query_type: t });
 }
 
 unsafe extern "system" fn cl_resolve_query_data(
     this: *mut c_void,
     heap: *mut c_void,
-    _t: u32,
+    t: u32,
     start: u32,
     n: u32,
     dst: *mut c_void,
@@ -2617,21 +2907,22 @@ unsafe extern "system" fn cl_resolve_query_data(
     }) else {
         return;
     };
-    let Some((clamped_start, clamped_n)) = crate::indirect_guard::sanitize_resolve_query_data(
-        start,
-        n,
-        h.stride,
-        dst_offset,
-        d.mem.size,
-    ) else {
+    let Some((src, len)) = query_range_address(h, t, start, n) else {
+        log_once("ResolveQueryData: query type does not match its heap or range out of bounds");
         return;
     };
+    // D3D12 requires 8-byte aligned destination offsets.
+    if dst_offset % 8 != 0 || dst_offset.checked_add(len).is_none_or(|end| end > d.mem.size) {
+        log_once("ResolveQueryData: destination misaligned or out of bounds");
+        return;
+    }
+    let Some(dst) = d.mem.gpu_va.checked_add(dst_offset) else { return; };
     record(
         this,
         ThinCommand::CopyMemory {
-            dst: d.mem.gpu_va + dst_offset,
-            src: h.mem.gpu_va + h.stride * u64::from(clamped_start),
-            len: h.stride * u64::from(clamped_n),
+            dst,
+            src,
+            len,
         },
     );
 }
@@ -2776,6 +3067,82 @@ struct TileRegionSize {
     depth: u16,
 }
 
+/// Bytes in one D3D12 tile.
+const TILE_BYTES: u64 = 65_536;
+
+/// D3D12's standard 64 KiB tile shape in elements (texels, or blocks for
+/// BCn) for an element size, as documented for `D3D12_TILE_SHAPE`.
+/// `None` for element sizes without a standard shape.
+fn standard_tile_shape(bpe: u32, is_3d: bool) -> Option<[u32; 3]> {
+    Some(match (bpe, is_3d) {
+        (1, false) => [256, 256, 1],
+        (2, false) => [256, 128, 1],
+        (4, false) => [128, 128, 1],
+        (8, false) => [128, 64, 1],
+        (16, false) => [64, 64, 1],
+        (1, true) => [64, 32, 32],
+        (2, true) => [32, 32, 32],
+        (4, true) => [32, 32, 16],
+        (8, true) => [32, 16, 16],
+        (16, true) => [16, 16, 16],
+        _ => return None,
+    })
+}
+
+/// The tile coordinates a `CopyTiles` region covers, in copy order, inside a
+/// subresource of `grid` tiles. A box region (`use_box`) must hold exactly
+/// `num_tiles` tiles; a linear region runs `num_tiles` tiles in x, then y,
+/// then z order from `start`. Regions leaving the subresource are rejected.
+fn copy_tile_coords(
+    start: [u32; 3],
+    use_box: bool,
+    extent: [u32; 3],
+    num_tiles: u32,
+    grid: [u32; 3],
+) -> Result<Vec<[u32; 3]>, &'static str> {
+    if grid.contains(&0) {
+        return Err("CopyTiles: empty tile grid");
+    }
+    if start[0] >= grid[0] || start[1] >= grid[1] || start[2] >= grid[2] {
+        return Err("CopyTiles: start coordinate outside the subresource");
+    }
+    let total = u64::from(grid[0]) * u64::from(grid[1]) * u64::from(grid[2]);
+    if use_box {
+        let n = u64::from(extent[0]) * u64::from(extent[1]) * u64::from(extent[2]);
+        if n == 0 || n != u64::from(num_tiles) {
+            return Err("CopyTiles: box region size does not match NumTiles");
+        }
+        if (0..3).any(|i| u64::from(start[i]) + u64::from(extent[i]) > u64::from(grid[i])) {
+            return Err("CopyTiles: box region exceeds the subresource");
+        }
+        let mut out = Vec::with_capacity(n as usize);
+        for z in 0..extent[2] {
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    out.push([start[0] + x, start[1] + y, start[2] + z]);
+                }
+            }
+        }
+        Ok(out)
+    } else {
+        let first = (u64::from(start[2]) * u64::from(grid[1]) + u64::from(start[1]))
+            * u64::from(grid[0])
+            + u64::from(start[0]);
+        if first + u64::from(num_tiles) > total {
+            // Spanning into following subresources is not modelled.
+            return Err("CopyTiles: linear region runs past the subresource");
+        }
+        let (gx, gy) = (u64::from(grid[0]), u64::from(grid[1]));
+        Ok((first..first + u64::from(num_tiles))
+            .map(|i| [(i % gx) as u32, ((i / gx) % gy) as u32, (i / (gx * gy)) as u32])
+            .collect())
+    }
+}
+
+/// `CopyTiles`: Strata stores textures linearly, so each 64 KiB tile becomes
+/// a texture copy between the tile's texel box and a row-major tile in the
+/// buffer (the documented linear-buffer side of the copy). Edge tiles are
+/// clipped to the subresource; the buffer still advances a whole tile.
 unsafe extern "system" fn cl_copy_tiles(
     this: *mut c_void,
     tiled_resource: *mut c_void,
@@ -2790,62 +3157,124 @@ unsafe extern "system" fn cl_copy_tiles(
     }) else {
         return;
     };
-    let start = if tile_region_start_coordinate.is_null() {
-        TiledResourceCoordinate {
-            x: 0,
-            y: 0,
-            z: 0,
-            subresource: 0,
-        }
-    } else {
-        unsafe { *(tile_region_start_coordinate as *const TiledResourceCoordinate) }
-    };
-    let (num_tiles, use_box, region_extent) = if tile_region_size.is_null() {
-        (1u32, false, [1, 1, 1])
-    } else {
-        let r = unsafe { *(tile_region_size as *const TileRegionSize) };
-        let use_box = r.use_box != 0;
-        let extent = if use_box {
-            [r.width.max(1), u32::from(r.height).max(1), u32::from(r.depth).max(1)]
-        } else {
-            [r.num_tiles.max(1), 1, 1]
-        };
-        (r.num_tiles.max(1), use_box, extent)
-    };
+    if tile_region_start_coordinate.is_null() || tile_region_size.is_null() {
+        log_once("CopyTiles: null region start or size");
+        return;
+    }
+    // D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE = 2,
+    // ..._SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER = 4.
+    if flags & 6 == 6 {
+        log_once("CopyTiles: both copy directions requested");
+        return;
+    }
+    let to_tiled = flags & 2 != 0;
+    let start = unsafe { *(tile_region_start_coordinate as *const TiledResourceCoordinate) };
+    let r = unsafe { *(tile_region_size as *const TileRegionSize) };
+    if r.num_tiles == 0 {
+        return;
+    }
+    if tr.desc.dimension == DIMENSION_BUFFER || tr.desc.sample_count > 1 {
+        log_once("CopyTiles: buffer or multisampled tiled resources are not supported");
+        return;
+    }
     let tl = TextureLayout::of(&tr.desc);
-    let (mip, _) = tl.subresource(start.subresource);
-    let (mw, mh) = tl.extent(mip);
-    // Standard 64 KiB tile grid dimensions (approximate 256x256 / 128x128 texel tiles -> at least 1).
-    let tile_dim = match tl.bytes {
-        16 => 64u32,
-        8 => 128u32,
-        4 => 128u32,
-        2 => 256u32,
-        _ => 256u32,
-    };
-    let row_tiles = mw.div_ceil(tile_dim).max(1);
-    let slice_tiles = row_tiles.saturating_mul(mh.div_ceil(tile_dim).max(1)).max(1);
-    // D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE = 2
-    let to_tiled = (flags & 2) != 0;
-    let Some(buffer_va) = buf.mem.gpu_va.checked_add(buffer_start_offset) else {
-        log_once("CopyTiles: buffer_start_offset overflow");
+    let layers = if tl.is_3d { 1 } else { tl.depth_or_layers };
+    if u64::from(start.subresource) >= u64::from(tl.mips) * u64::from(layers) {
+        log_once("CopyTiles: subresource index out of range");
+        return;
+    }
+    let Some(shape) = standard_tile_shape(tl.bytes, tl.is_3d) else {
+        log_once("CopyTiles: element size has no standard tile shape");
         return;
     };
-    record(
-        this,
-        ThinCommand::CopyTiles {
-            tiled_va: tr.mem.gpu_va.saturating_add(tr.subresource_offset(start.subresource)),
-            buffer_va,
-            tile_count: num_tiles,
-            tile_bytes: 65_536,
-            to_tiled,
-            start_coord: [start.x, start.y, start.z],
-            region_extent,
-            use_box,
-            row_tiles,
-            slice_tiles,
-        },
-    );
+    let (mip, _) = tl.subresource(start.subresource);
+    let (mw, mh) = tl.extent(mip);
+    let ext = [
+        mw.div_ceil(tl.block),
+        mh.div_ceil(tl.block),
+        if tl.is_3d { tl.slices(mip) } else { 1 },
+    ];
+    let grid = [0, 1, 2].map(|i| ext[i].div_ceil(shape[i]));
+    let box_extent = [r.width, u32::from(r.height), u32::from(r.depth)];
+    let coords = match copy_tile_coords(
+        [start.x, start.y, start.z],
+        r.use_box != 0,
+        box_extent,
+        r.num_tiles,
+        grid,
+    ) {
+        Ok(c) => c,
+        Err(what) => {
+            log_once(what);
+            return;
+        }
+    };
+    let bytes = u64::from(r.num_tiles) * TILE_BYTES;
+    if buffer_start_offset
+        .checked_add(bytes)
+        .is_none_or(|end| end > buf.mem.size)
+    {
+        log_once("CopyTiles: buffer range exceeds the buffer");
+        return;
+    }
+    let texture = Surface {
+        va: tr.mem.gpu_va + tr.subresource_offset(start.subresource),
+        row_pitch: tl.row_pitch(mip),
+        slice_pitch: tl.slice_bytes(mip),
+        bpe: tl.bytes,
+    };
+    let row = u64::from(shape[0]) * u64::from(tl.bytes);
+    for (i, c) in coords.into_iter().enumerate() {
+        let origin = [0, 1, 2].map(|k| c[k] * shape[k]);
+        let extent = [0, 1, 2].map(|k| shape[k].min(ext[k] - origin[k]));
+        let tile = Surface {
+            va: buf.mem.gpu_va + buffer_start_offset + i as u64 * TILE_BYTES,
+            row_pitch: row,
+            slice_pitch: row * u64::from(shape[1]),
+            bpe: tl.bytes,
+        };
+        let copy = if to_tiled {
+            TextureCopy { dst: texture, dst_origin: origin, src: tile, src_origin: [0; 3], extent }
+        } else {
+            TextureCopy { dst: tile, dst_origin: [0; 3], src: texture, src_origin: origin, extent }
+        };
+        record(this, ThinCommand::CopyTexture(Box::new(copy)));
+    }
+}
+
+/// Checks a resolve against the D3D12 contract Strata can execute: both
+/// subresources exist, both resources are textures, DECOMPRESS keeps the
+/// sample count, MIN/MAX/AVERAGE write a single-sampled destination, and the
+/// sampler-feedback transcodes (modes 4 and 5) are reported unsupported.
+fn resolve_contract(
+    dst: &ResourceDesc,
+    dst_sub: u32,
+    src: &ResourceDesc,
+    src_sub: u32,
+    mode: u32,
+) -> Result<(), &'static str> {
+    if dst.dimension == DIMENSION_BUFFER || src.dimension == DIMENSION_BUFFER {
+        return Err("ResolveSubresource: buffer resources cannot be resolved");
+    }
+    let in_range = |desc: &ResourceDesc, sub: u32| {
+        let t = TextureLayout::of(desc);
+        let layers = if t.is_3d { 1 } else { t.depth_or_layers };
+        u64::from(sub) < u64::from(t.mips) * u64::from(layers)
+    };
+    if !in_range(dst, dst_sub) || !in_range(src, src_sub) {
+        return Err("ResolveSubresource: subresource index out of range");
+    }
+    let (ds, ss) = (dst.sample_count.max(1), src.sample_count.max(1));
+    match mode {
+        RESOLVE_MODE_DECOMPRESS if ds != ss => {
+            Err("ResolveSubresource: DECOMPRESS needs matching sample counts")
+        }
+        RESOLVE_MODE_DECOMPRESS => Ok(()),
+        1..=3 if ds != 1 => Err("ResolveSubresource: destination must be single-sampled"),
+        1..=3 => Ok(()),
+        4 | 5 => Err("ResolveSubresource: sampler-feedback transcoding is not supported"),
+        _ => Err("ResolveSubresource: unknown resolve mode"),
+    }
 }
 
 unsafe extern "system" fn cl_resolve_subresource_region(
@@ -2863,6 +3292,10 @@ unsafe extern "system" fn cl_resolve_subresource_region(
     let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
         return;
     };
+    if let Err(what) = resolve_contract(&d.desc, dst_sub, &s.desc, src_sub, mode) {
+        log_once(what);
+        return;
+    }
     let dt = TextureLayout::of(&d.desc);
     let st = TextureLayout::of(&s.desc);
     let (dm, _) = dt.subresource(dst_sub);
@@ -3229,11 +3662,19 @@ unsafe extern "system" fn cl_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z:
     record(this, ThinCommand::DispatchMesh { x, y, z });
 }
 
+/// A command-list method Strata does not implement (sample positions,
+/// view-instance masks, meta commands, protected sessions, ...). These
+/// return nothing, so the drop cannot be reported to the caller; it is
+/// logged instead of passing silently.
+unsafe extern "system" fn cl_unimplemented(_this: *mut c_void) {
+    log_once("ID3D12GraphicsCommandList: an unimplemented method was called and dropped");
+}
+
 static CMDLIST_VTABLE: [VTableSlot; CMDLIST_VTABLE_LEN] = {
     let mut vt = base_slots::<CMDLIST_VTABLE_LEN>();
     let mut i = 8;
     while i < CMDLIST_VTABLE_LEN {
-        vt[i] = slot!(stub_void);
+        vt[i] = slot!(cl_unimplemented);
         i += 1;
     }
     vt[CMDLIST_SLOT_GET_TYPE] = slot!(cl_get_type);
@@ -4034,6 +4475,7 @@ fn make_graphics_pso(
             key,
             compute: false,
             root: root_of(d.root_signature),
+            identity: unsafe { graphics_pso_identity(d, as_bytes, ms) },
         },
     )
 }
@@ -4110,6 +4552,7 @@ fn make_compute_pso(
         PipelineStateInner {
             key,
             compute: true,
+            identity: compute_pso_identity(cs, root.as_deref()),
             root,
         },
     ))
@@ -4231,10 +4674,152 @@ unsafe extern "system" fn dev_create_command_list1(
     unsafe { hand_out(l, out) }
 }
 
-/// `CheckFeatureSupport`: what Strata's model provides (resource binding
-/// tier 3, UMA, feature level 12_2, shader model 6.6, root signature 1.1).
+/// What the device's backend provides, for `CheckFeatureSupport`. A
+/// headless device (no GPU) reports Strata's model without hardware limits.
+#[derive(Debug, Clone, Copy)]
+struct DeviceCaps {
+    sparse: bool,
+    conservative_raster: bool,
+    feature_level_12_2: bool,
+}
+
+impl DeviceCaps {
+    fn of(dev: *mut c_void) -> Self {
+        let runner = (!dev.is_null())
+            .then(|| device_inner(dev).backend.as_ref().map(|b| b.runner.clone()))
+            .flatten();
+        match runner {
+            Some(r) => Self {
+                sparse: r.sparse_aliased_images,
+                conservative_raster: r.optional.conservative_rasterization,
+                // 12_2 needs mesh shaders, DXR 1.1 (inline ray queries) and
+                // variable-rate shading on top of 12_1.
+                feature_level_12_2: r.mesh_shader && r.ray_query && r.fragment_shading_rate,
+            },
+            None => Self {
+                sparse: false,
+                conservative_raster: false,
+                feature_level_12_2: true,
+            },
+        }
+    }
+
+    /// The highest D3D_FEATURE_LEVEL reported.
+    fn max_feature_level(self) -> u32 {
+        if self.feature_level_12_2 { 0xc200 } else { 0xc000 }
+    }
+}
+
+/// Sizes of the `D3D12_FEATURE_DATA_*` structures Strata answers, by
+/// `D3D12_FEATURE` value (64-bit layouts from `d3d12.h`). Shorter buffers
+/// are rejected rather than partly filled.
+fn feature_data_size(feature: u32) -> Option<u32> {
+    Some(match feature {
+        0 => 60,  // D3D12_OPTIONS
+        1 => 16,  // ARCHITECTURE
+        2 => 24,  // FEATURE_LEVELS
+        3 => 12,  // FORMAT_SUPPORT
+        4 => 16,  // MULTISAMPLE_QUALITY_LEVELS
+        5 => 8,   // FORMAT_INFO
+        6 => 8,   // GPU_VIRTUAL_ADDRESS_SUPPORT
+        7 => 4,   // SHADER_MODEL
+        12 => 4,  // ROOT_SIGNATURE
+        _ => return None,
+    })
+}
+
+/// DXGI integer (UINT / SINT) formats: not filterable, blendable or
+/// resolvable.
+fn dxgi_is_integer(f: u32) -> bool {
+    matches!(
+        f,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59
+            | 62 | 64
+    )
+}
+
+/// DXGI typeless formats: storage only until a view types them.
+fn dxgi_is_typeless(f: u32) -> bool {
+    matches!(
+        f,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82
+            | 90 | 92 | 94 | 97
+    )
+}
+
+/// `(Support1, Support2)` for a format Strata maps: only the uses Strata's
+/// model implements (no stream output, video, display-only or logic-op
+/// claims; MSAA resolve only where `ResolveSubresource` executes it).
+fn format_support(dxgi: u32, caps: DeviceCaps) -> (u32, u32) {
+    let Some(f) = dxgi_format(dxgi) else {
+        return (0, 0);
+    };
+    // D3D12_FORMAT_SUPPORT1 bits.
+    const BUFFER: u32 = 0x1;
+    const IA_VERTEX_BUFFER: u32 = 0x2;
+    const IA_INDEX_BUFFER: u32 = 0x4;
+    const TEXTURES: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+    const SHADER_LOAD: u32 = 0x100;
+    const SHADER_SAMPLE: u32 = 0x200;
+    const SHADER_SAMPLE_COMPARISON: u32 = 0x400;
+    const MIP: u32 = 0x1000;
+    const RENDER_TARGET: u32 = 0x4000;
+    const BLENDABLE: u32 = 0x8000;
+    const DEPTH_STENCIL: u32 = 0x10000;
+    const MULTISAMPLE_RESOLVE: u32 = 0x40000;
+    const CAST_WITHIN_BIT_LAYOUT: u32 = 0x10_0000;
+    const SHADER_GATHER: u32 = 0x80_0000;
+    const TYPED_UAV: u32 = 0x200_0000;
+    const SHADER_GATHER_COMPARISON: u32 = 0x400_0000;
+    // D3D12_FORMAT_SUPPORT2 bits.
+    const UAV_ATOMICS: u32 = 0x3f;
+    const UAV_TYPED_LOAD_STORE: u32 = 0x40 | 0x80;
+    const TILED: u32 = 0x200;
+
+    let block = f.block > 1;
+    let mut s1 = TEXTURES | MIP | CAST_WITHIN_BIT_LAYOUT;
+    let mut s2 = if caps.sparse { TILED } else { 0 };
+    if !block {
+        s1 |= BUFFER;
+    }
+    if dxgi_is_typeless(dxgi) {
+        return (s1, s2);
+    }
+    s1 |= SHADER_LOAD;
+    if f.depth.is_some() {
+        s1 |= DEPTH_STENCIL | SHADER_SAMPLE | SHADER_SAMPLE_COMPARISON | SHADER_GATHER_COMPARISON;
+        return (s1, s2);
+    }
+    if !dxgi_is_integer(dxgi) {
+        s1 |= SHADER_SAMPLE | SHADER_GATHER;
+    }
+    if block {
+        return (s1, s2);
+    }
+    s1 |= IA_VERTEX_BUFFER | RENDER_TARGET | TYPED_UAV;
+    s2 |= UAV_TYPED_LOAD_STORE;
+    if !dxgi_is_integer(dxgi) {
+        s1 |= BLENDABLE;
+    }
+    if matches!(dxgi, 42 | 57) {
+        s1 |= IA_INDEX_BUFFER;
+    }
+    if matches!(dxgi, 42 | 43) {
+        s2 |= UAV_ATOMICS;
+    }
+    if (1..=3).any(|mode| {
+        crate::d3d12x::resolve_shader_format_mode(dxgi, mode, f.bytes, f.bytes).is_some()
+    }) {
+        s1 |= MULTISAMPLE_RESOLVE;
+    }
+    (s1, s2)
+}
+
+/// `CheckFeatureSupport`: what Strata's model and the device's backend
+/// provide. Unknown features and undersized structures return
+/// `E_INVALIDARG`.
 unsafe extern "system" fn dev_check_feature_support(
-    _this: *mut c_void,
+    this: *mut c_void,
     feature: u32,
     data: *mut u8,
     size: u32,
@@ -4242,72 +4827,76 @@ unsafe extern "system" fn dev_check_feature_support(
     if data.is_null() {
         return E_INVALIDARG;
     }
-    let w32 = |o: usize, v: u32| unsafe {
-        if o + 4 <= size as usize {
-            (data.add(o) as *mut u32).write_unaligned(v)
-        }
+    let Some(need) = feature_data_size(feature) else {
+        return E_INVALIDARG;
     };
-    let r32 = |o: usize| unsafe {
-        if o + 4 <= size as usize {
-            (data.add(o) as *const u32).read_unaligned()
-        } else {
-            0
-        }
-    };
+    if size < need {
+        return E_INVALIDARG;
+    }
+    let caps = DeviceCaps::of(this);
+    let w32 = |o: usize, v: u32| unsafe { (data.add(o) as *mut u32).write_unaligned(v) };
+    let r32 = |o: usize| unsafe { (data.add(o) as *const u32).read_unaligned() };
     match feature {
         0 => {
-            // D3D12_OPTIONS: zero everything, then the tiers.
-            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
-            w32(8, 3); // ResourceBindingTier 3
-            w32(16, 3); // TiledResourcesTier 3
-            w32(20, 3); // ResourceHeapTier... (CrossNode etc stay 0)
-            w32(32, 2); // ResourceHeapTier 2
+            // D3D12_FEATURE_DATA_D3D12_OPTIONS (60 bytes): zero, then what
+            // Strata implements. Double precision, min precision, typed UAV
+            // load formats, ROVs, stencil export, standard swizzle and
+            // VP/RT array index from any stage stay 0 (unsupported).
+            unsafe { std::ptr::write_bytes(data, 0, need as usize) };
+            w32(12, if caps.sparse { 2 } else { 0 }); // TiledResourcesTier
+            w32(16, 3); // ResourceBindingTier (bindless heaps)
+            w32(32, u32::from(caps.conservative_raster)); // ConservativeRasterizationTier
+            w32(36, 40); // MaxGPUVirtualAddressBitsPerResource
+            w32(56, 2); // ResourceHeapTier (one UMA heap holds every kind)
         }
         1 => {
-            // ARCHITECTURE: NodeIndex, TileBasedRenderer, UMA, CacheCoherentUMA.
+            // ARCHITECTURE: NodeIndex (in), TileBasedRenderer, UMA, CacheCoherentUMA.
+            if r32(0) != 0 {
+                return E_INVALIDARG;
+            }
             w32(4, 0);
             w32(8, 1);
             w32(12, 1);
         }
         2 => {
             // FEATURE_LEVELS: NumFeatureLevels, pFeatureLevelsRequested, MaxSupported.
-            if size < 24 {
-                return E_INVALIDARG;
-            }
             let n = r32(0) as usize;
             let req = unsafe { (data.add(8) as *const *const u32).read_unaligned() };
-            let mut best = 0;
-            if !req.is_null() {
-                for i in 0..n {
-                    let l = unsafe { *req.add(i) };
-                    if l <= 0xc200 && l > best {
-                        best = l;
-                    }
-                }
+            if n == 0 || req.is_null() || n > 64 {
+                return E_INVALIDARG;
+            }
+            let max = caps.max_feature_level();
+            let best = (0..n)
+                .map(|i| unsafe { req.add(i).read_unaligned() })
+                .filter(|&l| l <= max)
+                .max()
+                .unwrap_or(0);
+            if best == 0 {
+                return DXGI_ERROR_UNSUPPORTED;
             }
             w32(16, best);
         }
         3 => {
-            // FORMAT_SUPPORT: Format, Support1, Support2.
-            let known = dxgi_format(r32(0)).is_some();
-            w32(4, if known { 0xffff_ffff } else { 0 });
-            w32(8, if known { 0x7fff } else { 0 });
+            // FORMAT_SUPPORT: Format (in), Support1, Support2.
+            let (s1, s2) = format_support(r32(0), caps);
+            w32(4, s1);
+            w32(8, s2);
         }
         4 => {
             // MULTISAMPLE_QUALITY_LEVELS: Format, SampleCount, Flags, NumQualityLevels.
-            w32(12, u32::from(r32(4) == 1));
+            // Strata renders single-sampled: only one sample is offered.
+            w32(12, u32::from(r32(4) == 1 && dxgi_format(r32(0)).is_some()));
         }
         5 => {
-            // FORMAT_INFO: Format, PlaneCount (u8).
-            let planes = match dxgi_format(r32(0)).and_then(|f| f.depth) {
+            // FORMAT_INFO: Format (in), PlaneCount (u8).
+            let Some(f) = dxgi_format(r32(0)) else {
+                return E_INVALIDARG;
+            };
+            let planes = match f.depth {
                 Some(VK_D24_UNORM_S8_UINT) | Some(VK_D32_SFLOAT_S8_UINT) => 2,
                 _ => 1,
             };
-            unsafe {
-                if size >= 5 {
-                    *data.add(4) = planes;
-                }
-            }
+            unsafe { *data.add(4) = planes };
         }
         6 => {
             // GPU_VIRTUAL_ADDRESS_SUPPORT.
@@ -4319,13 +4908,14 @@ unsafe extern "system" fn dev_check_feature_support(
             w32(0, r32(0).min(0x66));
         }
         12 => {
-            // ROOT_SIGNATURE: HighestVersion (in/out).
-            w32(0, r32(0).min(2));
+            // ROOT_SIGNATURE: HighestVersion (in/out); 1.0 = 1, 1.1 = 2.
+            let v = r32(0);
+            if v == 0 {
+                return E_INVALIDARG;
+            }
+            w32(0, v.min(2));
         }
-        _ => {
-            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
-            return E_INVALIDARG;
-        }
+        _ => return E_INVALIDARG,
     }
     S_OK
 }
@@ -5126,13 +5716,9 @@ unsafe extern "system" fn dev_create_query_heap(
         return E_INVALIDARG;
     }
     let d = unsafe { *desc };
-    // Results are u64s; pipeline statistics are 11 of them, SO statistics 2.
-    let stride = match d.query_type {
-        3 => 88,
-        4..=7 => 16,
-        _ => 8,
-    };
-    let Some(mem) = alloc_block(this, stride * u64::from(d.count.max(1))) else {
+    if d.count == 0 { return E_INVALIDARG; }
+    let Some(stride) = query_heap_stride(d.query_type) else { return E_NOTIMPL; };
+    let Some(mem) = alloc_block(this, stride * u64::from(d.count)) else {
         return E_OUTOFMEMORY;
     };
     let inner = QueryHeapInner {
@@ -5288,90 +5874,188 @@ struct PipelineLibraryInner {
     lib: Mutex<strata_gpu::indirect_upload::PipelineLibrary>,
 }
 
-unsafe fn wide_to_string(p: *const u16) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    while unsafe { *p.add(len) } != 0 && len < 1024 {
-        len += 1;
-    }
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+/// `D3D12_ERROR_DRIVER_VERSION_MISMATCH`: a serialized library from another
+/// Strata pipeline-library format; titles then start an empty library.
+pub const D3D12_ERROR_DRIVER_VERSION_MISMATCH: i32 = 0x887E_0002u32 as i32;
+
+/// The library's format tag, stored under a name no guest can use (guest
+/// names are NUL-terminated wide strings, so cannot contain NUL).
+const PLIB_VERSION_KEY: &str = "\0strata-pipeline-library";
+const PLIB_FORMAT: &[u8; 4] = b"SPL1";
+const PLIB_KIND_GRAPHICS: u8 = 0;
+const PLIB_KIND_COMPUTE: u8 = 1;
+/// Longest pipeline name accepted, in UTF-16 units.
+const PLIB_MAX_NAME: usize = 4096;
+
+fn plib_new() -> strata_gpu::indirect_upload::PipelineLibrary {
+    let mut lib = strata_gpu::indirect_upload::PipelineLibrary::default();
+    lib.store(PLIB_VERSION_KEY, PLIB_FORMAT.to_vec());
+    lib
 }
 
+/// An entry: the format tag, the PSO kind and its descriptor identity.
+fn plib_entry(kind: u8, identity: u64) -> Vec<u8> {
+    let mut v = PLIB_FORMAT.to_vec();
+    v.push(kind);
+    v.extend_from_slice(&identity.to_le_bytes());
+    v
+}
+
+fn plib_parse_entry(b: &[u8]) -> Option<(u8, u64)> {
+    if b.len() != 13 || &b[..4] != PLIB_FORMAT {
+        return None;
+    }
+    Some((b[4], u64::from_le_bytes(b[5..13].try_into().ok()?)))
+}
+
+/// A guest pipeline name: `None` when null, empty, unterminated within
+/// `PLIB_MAX_NAME` units or not valid UTF-16 (names are compared exactly,
+/// so a lossy conversion could alias two names).
+unsafe fn plib_name(p: *const u16) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *p.add(len) } != 0 {
+        len += 1;
+        if len > PLIB_MAX_NAME {
+            return None;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    String::from_utf16(unsafe { std::slice::from_raw_parts(p, len) }).ok()
+}
+
+fn plib_of<'a>(this: *mut c_void) -> &'a Mutex<strata_gpu::indirect_upload::PipelineLibrary> {
+    &unsafe { &Com::<PipelineLibraryInner>::from(this).inner }.lib
+}
+
+/// `StorePipeline`: records the PSO's kind and descriptor identity under
+/// `name`. An existing name is `E_INVALIDARG`, as in D3D12.
 unsafe extern "system" fn plib_store_pipeline(
     this: *mut c_void,
     name: *const u16,
     pso: *mut c_void,
 ) -> i32 {
-    if name.is_null() || pso.is_null() {
+    let Some(key) = (unsafe { plib_name(name) }) else {
+        return E_INVALIDARG;
+    };
+    if pso.is_null()
+        || unsafe { *(pso as *const *const VTableSlot) } != PIPELINE_STATE_VTABLE.as_ptr()
+    {
         return E_INVALIDARG;
     }
-    let key = unsafe { wide_to_string(name) };
-    let blob = (pso as usize).to_le_bytes().to_vec();
-    unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
-        .lib
-        .lock()
-        .unwrap()
-        .store(key, blob);
+    let p = unsafe { &Com::<PipelineStateInner>::from(pso).inner };
+    let kind = if p.compute { PLIB_KIND_COMPUTE } else { PLIB_KIND_GRAPHICS };
+    let mut lib = plib_of(this).lock().unwrap();
+    if lib.load(&key).is_some() {
+        return E_INVALIDARG;
+    }
+    lib.store(key, plib_entry(kind, p.identity));
     S_OK
+}
+
+/// Checks `name` holds a `kind` pipeline whose identity is `identity`:
+/// D3D12 fails a load whose descriptor does not match the stored one.
+unsafe fn plib_check(this: *mut c_void, name: *const u16, kind: u8, identity: u64) -> i32 {
+    let Some(key) = (unsafe { plib_name(name) }) else {
+        return E_INVALIDARG;
+    };
+    let lib = plib_of(this).lock().unwrap();
+    match lib.load(&key).and_then(plib_parse_entry) {
+        Some((k, id)) if k == kind && id == identity => S_OK,
+        _ => E_INVALIDARG,
+    }
+}
+
+/// Clears `out` and returns `hr` (a failed load hands out no object).
+unsafe fn plib_fail(out: *mut *mut c_void, hr: i32) -> i32 {
+    unsafe { *out = std::ptr::null_mut() };
+    hr
 }
 
 unsafe extern "system" fn plib_load_graphics(
     this: *mut c_void,
     name: *const u16,
-    desc: *const c_void,
+    desc: *const GraphicsPipelineStateDesc,
     riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    if name.is_null() || out.is_null() {
+    if out.is_null() {
         return E_INVALIDARG;
     }
-    let key = unsafe { wide_to_string(name) };
-    let found = unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
-        .lib
-        .lock()
-        .unwrap()
-        .load(&key)
-        .is_some();
-    if !found {
-        return E_INVALIDARG;
+    if desc.is_null() {
+        return unsafe { plib_fail(out, E_INVALIDARG) };
+    }
+    let identity = unsafe { graphics_pso_identity(&*desc, None, None) };
+    let hr = unsafe { plib_check(this, name, PLIB_KIND_GRAPHICS, identity) };
+    if hr != S_OK {
+        return unsafe { plib_fail(out, hr) };
     }
     let dev = unsafe { Com::<PipelineLibraryInner>::from(this).base.device };
-    unsafe { dev_create_graphics_pso(dev, desc.cast(), riid, out) }
+    unsafe { dev_create_graphics_pso(dev, desc, riid, out) }
 }
 
 unsafe extern "system" fn plib_load_compute(
     this: *mut c_void,
     name: *const u16,
-    desc: *const c_void,
+    desc: *const ComputePipelineStateDesc,
     riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    if name.is_null() || out.is_null() {
+    if out.is_null() {
         return E_INVALIDARG;
     }
-    let key = unsafe { wide_to_string(name) };
-    let found = unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
-        .lib
-        .lock()
-        .unwrap()
-        .load(&key)
-        .is_some();
-    if !found {
-        return E_INVALIDARG;
+    if desc.is_null() {
+        return unsafe { plib_fail(out, E_INVALIDARG) };
+    }
+    let d = unsafe { &*desc };
+    let identity = compute_pso_identity(unsafe { d.cs.bytes() }, root_of(d.root_signature).as_deref());
+    let hr = unsafe { plib_check(this, name, PLIB_KIND_COMPUTE, identity) };
+    if hr != S_OK {
+        return unsafe { plib_fail(out, hr) };
     }
     let dev = unsafe { Com::<PipelineLibraryInner>::from(this).base.device };
-    unsafe { dev_create_compute_pso(dev, desc.cast(), riid, out) }
+    unsafe { dev_create_compute_pso(dev, desc, riid, out) }
+}
+
+/// `ID3D12PipelineLibrary1::LoadPipeline`: a `D3D12_PIPELINE_STATE_STREAM_DESC`
+/// parsed like `CreatePipelineState`, then checked like the typed loads.
+unsafe extern "system" fn plib_load_stream(
+    this: *mut c_void,
+    name: *const u16,
+    desc: *const [u64; 2],
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = (unsafe { pso_stream_bytes(desc) }) else {
+        return unsafe { plib_fail(out, E_INVALIDARG) };
+    };
+    let (kind, identity) = match parse_pso_stream(bytes) {
+        Some(PsoStream::Compute { cs, root }) => (
+            PLIB_KIND_COMPUTE,
+            compute_pso_identity(&cs, root_of(root as *mut c_void).as_deref()),
+        ),
+        Some(PsoStream::Graphics(d, as_b, ms)) => (PLIB_KIND_GRAPHICS, unsafe {
+            graphics_pso_identity(&d, as_b.as_deref(), ms.as_deref())
+        }),
+        None => return unsafe { plib_fail(out, E_INVALIDARG) },
+    };
+    let hr = unsafe { plib_check(this, name, kind, identity) };
+    if hr != S_OK {
+        return unsafe { plib_fail(out, hr) };
+    }
+    let dev = unsafe { Com::<PipelineLibraryInner>::from(this).base.device };
+    unsafe { dev_create_pipeline_state(dev, desc, riid, out) }
 }
 
 unsafe extern "system" fn plib_get_serialized_size(this: *mut c_void) -> usize {
-    unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
-        .lib
-        .lock()
-        .unwrap()
-        .serialize()
-        .len()
+    plib_of(this).lock().unwrap().serialize().len()
 }
 
 unsafe extern "system" fn plib_serialize(
@@ -5382,11 +6066,7 @@ unsafe extern "system" fn plib_serialize(
     if data.is_null() {
         return E_INVALIDARG;
     }
-    let bytes = unsafe { &Com::<PipelineLibraryInner>::from(this).inner }
-        .lib
-        .lock()
-        .unwrap()
-        .serialize();
+    let bytes = plib_of(this).lock().unwrap().serialize();
     if size_in_bytes < bytes.len() {
         return E_INVALIDARG;
     }
@@ -5403,7 +6083,7 @@ static PIPELINE_LIBRARY_VTABLE: [VTableSlot; 14] = {
     vt[10] = slot!(plib_load_compute);
     vt[11] = slot!(plib_get_serialized_size);
     vt[12] = slot!(plib_serialize);
-    vt[13] = slot!(plib_load_compute); // LoadPipeline (ID3D12PipelineLibrary1)
+    vt[13] = slot!(plib_load_stream); // LoadPipeline (ID3D12PipelineLibrary1)
     vt
 };
 
@@ -5417,11 +6097,21 @@ unsafe extern "system" fn dev_create_pipeline_library(
     if out.is_null() {
         return E_INVALIDARG;
     }
+    unsafe { *out = std::ptr::null_mut() };
+    if (blob.is_null() && blob_len != 0) || blob_len > isize::MAX as usize {
+        return E_INVALIDARG;
+    }
     let lib = if !blob.is_null() && blob_len > 0 {
         let slice = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), blob_len) };
-        strata_gpu::indirect_upload::PipelineLibrary::deserialize(slice).unwrap_or_default()
+        match strata_gpu::indirect_upload::PipelineLibrary::deserialize(slice) {
+            Some(lib) if lib.load(PLIB_VERSION_KEY) == Some(&PLIB_FORMAT[..]) => lib,
+            // Well-formed but from another format (e.g. one that stored
+            // process addresses): the documented "recreate" result.
+            Some(_) => return D3D12_ERROR_DRIVER_VERSION_MISMATCH,
+            None => return E_INVALIDARG,
+        }
     } else {
-        strata_gpu::indirect_upload::PipelineLibrary::default()
+        plib_new()
     };
     let obj = Com::boxed(
         &PIPELINE_LIBRARY_VTABLE,
@@ -5578,8 +6268,9 @@ unsafe extern "system" fn dev_create_pipeline_state(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    let [size, stream] = unsafe { *desc };
-    let bytes = unsafe { std::slice::from_raw_parts(stream as *const u8, size as usize) };
+    let Some(bytes) = (unsafe { pso_stream_bytes(desc) }) else {
+        return E_INVALIDARG;
+    };
     match parse_pso_stream(bytes) {
         Some(PsoStream::Compute { cs, root }) => unsafe {
             create_compute_pso(this, &cs, root as *mut c_void, out)
@@ -5592,6 +6283,23 @@ unsafe extern "system" fn dev_create_pipeline_state(
         },
         None => E_INVALIDARG,
     }
+}
+
+/// The subobject bytes of a `D3D12_PIPELINE_STATE_STREAM_DESC`
+/// (`SizeInBytes`, `pPipelineStateSubobjectStream`); `None` when null,
+/// empty or larger than an address space allows.
+///
+/// # Safety
+/// `desc` is null or readable, and its stream readable for its size.
+unsafe fn pso_stream_bytes<'a>(desc: *const [u64; 2]) -> Option<&'a [u8]> {
+    if desc.is_null() {
+        return None;
+    }
+    let [size, stream] = unsafe { desc.read_unaligned() };
+    if stream == 0 || size == 0 || size > isize::MAX as u64 {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(stream as *const u8, size as usize) })
 }
 
 enum PsoStream {
@@ -6217,6 +6925,41 @@ impl Com<DeviceInner> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn query_heap_types_strides_and_bounds_are_checked() {
+        assert_eq!((query_heap_stride(0), query_heap_stride(1), query_heap_stride(2), query_heap_stride(3)),
+                   (Some(8), Some(8), Some(88), Some(16)));
+        assert_eq!(query_heap_stride(4), None);
+        let mem = Block { console_va: 0, host: 0, gpu_va: 0x1000, size: 176, owned: false, uma: false };
+        let h = QueryHeapInner {
+            desc: QueryHeapDesc { query_type: 2, count: 2, node_mask: 0 },
+            mem, stride: 88, _owned: Owned { dev: std::ptr::null_mut(), mem },
+        };
+        assert_eq!(query_range_address(&h, 3, 1, 1), Some((0x1058, 88)));
+        assert_eq!(query_range_address(&h, 3, 1, 2), None);
+        assert_eq!(query_range_address(&h, 3, u32::MAX, 2), None);
+        assert_eq!(query_range_address(&h, 2, 0, 1), None);
+        assert_eq!(query_range_address(&h, 3, 0, 0), None);
+    }
+
+    #[test]
+    fn pipeline_library_rejects_invalid_blob_and_unsupported_stream() {
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        let invalid = b"not a library";
+        assert_eq!(unsafe { dev_create_pipeline_library(std::ptr::null_mut(), invalid.as_ptr().cast(), invalid.len(), std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+        out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(unsafe { dev_create_pipeline_library(std::ptr::null_mut(), std::ptr::null(), 1, std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+        out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(unsafe { dev_create_pipeline_library(std::ptr::null_mut(), std::ptr::dangling::<c_void>(), (isize::MAX as usize) + 1, std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+        out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(unsafe { plib_load_stream(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+        assert_eq!(unsafe { plib_load_stream(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, E_INVALIDARG);
+    }
+
     #[cfg(windows)]
     #[test]
     fn multiple_fence_events_wait_for_the_selected_targets() {
@@ -6822,6 +7565,292 @@ mod tests {
             assert_eq!(desc.properties.heap_type, 4);
             com_release(heap);
             com_release(raw_dev);
+        }
+    }
+}
+
+#[cfg(test)]
+mod abi_contract_tests {
+    use super::*;
+
+    unsafe fn f<T: Copy>(p: *mut c_void, slot: usize) -> T {
+        unsafe {
+            let vt = *(p as *const *const VTableSlot);
+            std::mem::transmute_copy(&(*vt.add(slot)).0)
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    unsafe fn committed(dev: *mut c_void, desc: &ResourceDesc) -> *mut c_void {
+        let create: unsafe extern "system" fn(
+            *mut c_void,
+            *const HeapProperties,
+            u32,
+            *const ResourceDesc,
+            u32,
+            *const c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32 = unsafe { f(dev, DEVICE_SLOT_CREATE_COMMITTED_RESOURCE) };
+        let mut out = std::ptr::null_mut();
+        let hr = unsafe {
+            create(dev, &HeapProperties::default(), 0, desc, 0, std::ptr::null(), std::ptr::null(), &mut out)
+        };
+        assert_eq!(hr, S_OK);
+        out
+    }
+
+    fn texture(width: u64, height: u32, format: u32, samples: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format,
+            sample_count: samples,
+            ..Default::default()
+        }
+    }
+
+    fn buffer(bytes: u64) -> ResourceDesc {
+        ResourceDesc { dimension: DIMENSION_BUFFER, width: bytes, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1, ..Default::default() }
+    }
+
+    unsafe fn list(dev: *mut c_void) -> *mut c_void {
+        let create: unsafe extern "system" fn(
+            *mut c_void, u32, u32, *mut c_void, *mut c_void, *const c_void, *mut *mut c_void,
+        ) -> i32 = unsafe { f(dev, DEVICE_SLOT_CREATE_COMMAND_LIST) };
+        let mut l = std::ptr::null_mut();
+        let null = std::ptr::null_mut();
+        assert_eq!(unsafe { create(dev, 0, 0, null, null, std::ptr::null(), &mut l) }, S_OK);
+        l
+    }
+
+    unsafe fn commands(l: *mut c_void) -> Vec<ThinCommand> {
+        unsafe { &*(l as *const StandardCommandList) }.inner.thin.lock().unwrap().commands().to_vec()
+    }
+
+    #[test]
+    fn placed_footprints_and_source_boxes_are_bounded() {
+        // 4 rows of 64 bytes, pitch 256, 2 slices: the last row needs only its bytes.
+        assert_eq!(placed_footprint_span(64, 256, 4, 2), Some(256 * 4 + 256 * 3 + 64));
+        assert_eq!(placed_footprint_span(300, 256, 1, 1), None, "pitch below row bytes");
+        assert_eq!(placed_footprint_span(64, 256, 0, 1), None);
+        assert_eq!(placed_footprint_span(64, u64::MAX, 2, u32::MAX), None, "overflow");
+
+        let b = |l, t, r, bo| Box3 { left: l, top: t, front: 0, right: r, bottom: bo, back: 1 };
+        // BC (4x4 blocks) on a 10x10 texture = 3x3 blocks: an edge-ending box is fine.
+        assert_eq!(copy_source_box(b(4, 0, 10, 8), 4, [3, 3, 1]), Some(([1, 0, 0], [2, 2, 1])));
+        assert_eq!(copy_source_box(b(2, 0, 8, 8), 4, [3, 3, 1]), None, "unaligned start");
+        assert_eq!(copy_source_box(b(0, 0, 6, 8), 4, [3, 3, 1]), None, "unaligned interior end");
+        assert_eq!(copy_source_box(b(5, 0, 5, 1), 1, [8, 8, 1]), None, "empty");
+    }
+
+    #[test]
+    fn tile_shapes_and_regions_follow_the_d3d12_contract() {
+        assert_eq!(standard_tile_shape(4, false), Some([128, 128, 1]));
+        assert_eq!(standard_tile_shape(2, false), Some([256, 128, 1]));
+        assert_eq!(standard_tile_shape(8, true), Some([32, 16, 16]));
+        assert_eq!(standard_tile_shape(12, false), None);
+        let grid = [4, 2, 1];
+        // Linear regions wrap rows from a nonzero start.
+        assert_eq!(copy_tile_coords([3, 0, 0], false, [0; 3], 3, grid), Ok(vec![[3, 0, 0], [0, 1, 0], [1, 1, 0]]));
+        assert!(copy_tile_coords([3, 1, 0], false, [0; 3], 2, grid).is_err(), "runs past the subresource");
+        // Boxes must hold exactly NumTiles and stay inside.
+        assert_eq!(copy_tile_coords([1, 0, 0], true, [2, 2, 1], 4, grid), Ok(vec![[1, 0, 0], [2, 0, 0], [1, 1, 0], [2, 1, 0]]));
+        assert!(copy_tile_coords([1, 0, 0], true, [2, 2, 1], 3, grid).is_err());
+        assert!(copy_tile_coords([3, 0, 0], true, [2, 1, 1], 2, grid).is_err());
+        assert!(copy_tile_coords([4, 0, 0], false, [0; 3], 1, grid).is_err());
+    }
+
+    #[test]
+    fn resolve_contract_checks_modes_samples_and_subresources() {
+        let ms = texture(64, 64, 28, 4);
+        let ss = texture(64, 64, 28, 1);
+        assert_eq!(resolve_contract(&ss, 0, &ms, 0, RESOLVE_MODE_AVERAGE), Ok(()));
+        assert!(resolve_contract(&ms, 0, &ms, 0, RESOLVE_MODE_AVERAGE).is_err());
+        assert_eq!(resolve_contract(&ms, 0, &ms, 0, RESOLVE_MODE_DECOMPRESS), Ok(()));
+        assert!(resolve_contract(&ss, 0, &ms, 0, RESOLVE_MODE_DECOMPRESS).is_err());
+        assert!(resolve_contract(&ss, 1, &ms, 0, RESOLVE_MODE_AVERAGE).is_err(), "one subresource only");
+        assert!(resolve_contract(&ss, 0, &ms, 0, 4).is_err(), "sampler feedback");
+        assert!(resolve_contract(&buffer(256), 0, &ms, 0, 3).is_err());
+    }
+
+    #[test]
+    fn viewport_lists_report_unsupported_entries() {
+        let a = Viewport { width: 8.0, height: 8.0, max_depth: 1.0, ..Default::default() };
+        let b = Viewport { x: 8.0, ..a };
+        let what = ["bad", "partial"];
+        assert_eq!(first_of_list(&[a, a], what), Ok(&a));
+        assert_eq!(first_of_list(&[a, b], what), Ok(&a), "applied, but logged");
+        assert_eq!(first_of_list::<Viewport>(&[], what), Err("bad"));
+        assert_eq!(first_of_list(&[a; 17], what), Err("bad"));
+    }
+
+    #[test]
+    fn copy_tiles_resolve_and_viewports_record_validated_commands() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            let tex = committed(dev, &texture(512, 256, 28, 1)); // 4 x 2 tiles of 128x128
+            let buf = committed(dev, &buffer(8 * 65_536));
+            let l = list(dev);
+            let copy_tiles: unsafe extern "system" fn(
+                *mut c_void, *mut c_void, *const c_void, *const u32, *mut c_void, u64, u32,
+            ) = f(l, CMDLIST_SLOT_COPY_TILES);
+            let start = TiledResourceCoordinate { x: 3, y: 0, z: 0, subresource: 0 };
+            let size = TileRegionSize { num_tiles: 2, use_box: 0, width: 0, height: 0, depth: 0 };
+            copy_tiles(l, tex, (&raw const start).cast(), (&raw const size).cast(), buf, 65_536, 4);
+            // Out-of-range region and both-direction flags record nothing.
+            let bad = TileRegionSize { num_tiles: 9, ..size };
+            copy_tiles(l, tex, (&raw const start).cast(), (&raw const bad).cast(), buf, 0, 4);
+            copy_tiles(l, tex, (&raw const start).cast(), (&raw const size).cast(), buf, 0, 6);
+            let cmds = commands(l);
+            assert_eq!(cmds.len(), 2);
+            let (tex_va, buf_va) = (resource(tex).unwrap().mem.gpu_va, resource(buf).unwrap().mem.gpu_va);
+            match (&cmds[0], &cmds[1]) {
+                (ThinCommand::CopyTexture(a), ThinCommand::CopyTexture(b)) => {
+                    assert_eq!((a.src.va, a.src_origin, a.extent), (tex_va, [384, 0, 0], [128, 128, 1]));
+                    assert_eq!((a.dst.va, a.dst.row_pitch), (buf_va + 65_536, 512));
+                    assert_eq!((b.src_origin, b.dst.va), ([0, 128, 0], buf_va + 2 * 65_536));
+                }
+                other => panic!("unexpected commands {other:?}"),
+            }
+
+            // ResolveSubresource: the whole subresource, averaged, format kept.
+            let ms = committed(dev, &texture(64, 32, 28, 4));
+            let ss = committed(dev, &texture(64, 32, 28, 1));
+            let l2 = list(dev);
+            let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32) =
+                f(l2, CMDLIST_SLOT_RESOLVE_SUBRESOURCE);
+            resolve(l2, ss, 0, ms, 0, 28);
+            resolve(l2, ms, 0, ms, 0, 28); // MSAA destination: rejected
+            let set_vp: unsafe extern "system" fn(*mut c_void, u32, *const Viewport) =
+                f(l2, CMDLIST_SLOT_RS_SET_VIEWPORTS);
+            let vps = [Viewport::default(); 17];
+            set_vp(l2, 17, vps.as_ptr());
+            let cmds = commands(l2);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(
+                cmds[0],
+                ThinCommand::ResolveSubresourceRegion {
+                    src_rect: [0, 0, 64, 32],
+                    sample_count: 4,
+                    format: 28,
+                    resolve_mode: RESOLVE_MODE_AVERAGE,
+                    ..
+                }
+            ));
+            for o in [l, l2, tex, buf, ms, ss] {
+                release(o);
+            }
+            release(dev);
+        }
+    }
+
+    #[test]
+    fn feature_support_rejects_short_structures_and_reports_implemented_caps() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            let check: unsafe extern "system" fn(*mut c_void, u32, *mut u8, u32) -> i32 =
+                f(dev, DEVICE_SLOT_CHECK_FEATURE_SUPPORT);
+            let mut opts = [0xffu8; 64];
+            assert_eq!(check(dev, 0, opts.as_mut_ptr(), 56), E_INVALIDARG);
+            assert_eq!(check(dev, 0, opts.as_mut_ptr(), 60), S_OK);
+            let at = |o: usize| u32::from_le_bytes(opts[o..o + 4].try_into().unwrap());
+            assert_eq!((at(8), at(12), at(16), at(20), at(56)), (0, 0, 3, 0, 2));
+            assert_eq!(&opts[60..], &[0xff; 4], "nothing written past the structure");
+
+            // FORMAT_SUPPORT: integer formats are not blendable; no video bits.
+            let mut fmt = [0u8; 12];
+            fmt[..4].copy_from_slice(&42u32.to_le_bytes()); // R32_UINT
+            assert_eq!(check(dev, 3, fmt.as_mut_ptr(), 12), S_OK);
+            let s1 = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+            let s2 = u32::from_le_bytes(fmt[8..12].try_into().unwrap());
+            assert_eq!(s1 & 0x8000, 0);
+            assert_ne!(s1 & 0x4, 0, "index buffer");
+            assert_eq!(s1 & 0x7800_0000, 0);
+            assert_eq!(s2 & 0x3f, 0x3f, "R32_UINT atomics");
+            fmt[..4].copy_from_slice(&28u32.to_le_bytes());
+            assert_eq!(check(dev, 3, fmt.as_mut_ptr(), 12), S_OK);
+            let s1 = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+            assert_ne!(s1 & 0x8000, 0);
+            assert_ne!(s1 & 0x40000, 0, "RGBA8 UNORM resolves");
+            assert_eq!(check(dev, 3, fmt.as_mut_ptr(), 8), E_INVALIDARG);
+
+            let mut info = [0u8; 8];
+            info[..4].copy_from_slice(&0xdeadu32.to_le_bytes());
+            assert_eq!(check(dev, 5, info.as_mut_ptr(), 8), E_INVALIDARG, "unknown format");
+
+            let levels = [0xd000u32];
+            let mut fl = [0u8; 24];
+            (fl.as_mut_ptr() as *mut u32).write_unaligned(1);
+            (fl.as_mut_ptr().add(8) as *mut *const u32).write_unaligned(levels.as_ptr());
+            assert_eq!(check(dev, 2, fl.as_mut_ptr(), 24), DXGI_ERROR_UNSUPPORTED);
+            release(dev);
+        }
+    }
+
+    #[test]
+    fn pipeline_library_stores_identities_not_addresses() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            let cs_a = [1u8, 2, 3, 4];
+            let cs_b = [9u8, 9, 9, 9];
+            let desc = |cs: &[u8]| ComputePipelineStateDesc {
+                root_signature: std::ptr::null_mut(),
+                cs: ShaderBytecode { ptr: cs.as_ptr(), len: cs.len() },
+                node_mask: 0,
+                cached_pso: CachedPipelineState { blob: std::ptr::null(), size: 0 },
+                flags: 0,
+            };
+            let (da, db) = (desc(&cs_a), desc(&cs_b));
+            let mut pso = std::ptr::null_mut();
+            assert_eq!(dev_create_compute_pso(dev, &da, std::ptr::null(), &mut pso), S_OK);
+
+            let mut lib = std::ptr::null_mut();
+            assert_eq!(dev_create_pipeline_library(dev, std::ptr::null(), 0, std::ptr::null(), &mut lib), S_OK);
+            let name = wide("blur");
+            assert_eq!(plib_store_pipeline(lib, name.as_ptr(), pso), S_OK);
+            assert_eq!(plib_store_pipeline(lib, name.as_ptr(), pso), E_INVALIDARG, "duplicate name");
+            assert_eq!(plib_store_pipeline(lib, wide("").as_ptr(), pso), E_INVALIDARG);
+            assert_eq!(plib_store_pipeline(lib, wide("x").as_ptr(), lib), E_INVALIDARG, "not a PSO");
+
+            // Serialize: no process address, and it reloads in a new library.
+            let n = plib_get_serialized_size(lib);
+            let mut blob = vec![0u8; n];
+            assert_eq!(plib_serialize(lib, blob.as_mut_ptr().cast(), n), S_OK);
+            let addr = (pso as usize).to_le_bytes();
+            assert!(!blob.windows(addr.len()).any(|w| w == addr));
+            let mut lib2 = std::ptr::null_mut();
+            assert_eq!(dev_create_pipeline_library(dev, blob.as_ptr().cast(), n, std::ptr::null(), &mut lib2), S_OK);
+
+            let mut out = std::ptr::null_mut();
+            assert_eq!(plib_load_compute(lib2, name.as_ptr(), &da, std::ptr::null(), &mut out), S_OK);
+            assert!(!out.is_null());
+            release(out);
+            out = std::ptr::dangling_mut();
+            assert_eq!(plib_load_compute(lib2, name.as_ptr(), &db, std::ptr::null(), &mut out), E_INVALIDARG, "mismatched descriptor");
+            assert!(out.is_null());
+            assert_eq!(plib_load_compute(lib2, wide("missing").as_ptr(), &da, std::ptr::null(), &mut out), E_INVALIDARG);
+
+            // A well-formed library of another format must be recreated.
+            let mut old = strata_gpu::indirect_upload::PipelineLibrary::default();
+            old.store("blur", (pso as usize).to_le_bytes().to_vec());
+            let old = old.serialize();
+            let mut lib3 = std::ptr::null_mut();
+            assert_eq!(
+                dev_create_pipeline_library(dev, old.as_ptr().cast(), old.len(), std::ptr::null(), &mut lib3),
+                D3D12_ERROR_DRIVER_VERSION_MISMATCH
+            );
+            assert!(lib3.is_null());
+            for o in [pso, lib, lib2] {
+                release(o);
+            }
+            release(dev);
         }
     }
 }

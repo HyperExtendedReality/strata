@@ -24,7 +24,11 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn IsDebuggerPresent() -> i32;
     fn DebugBreak();
+    fn SetLastError(code: u32);
 }
+
+/// `ERROR_CALL_NOT_IMPLEMENTED`: what `GetLastError` reports after a stub ran.
+const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
 const PAGE_READWRITE: u32 = 0x04;
@@ -118,8 +122,16 @@ extern "system" fn on_unimplemented(site: &'static ImportSite) -> u64 {
     match policy() {
         UnimplementedPolicy::ReturnZero | UnimplementedPolicy::ReturnNotImpl => {
             if previous == 0 {
-                eprintln!("[strata] unimplemented import {dll}!{symbol} called");
+                let text = format!("unimplemented import {dll}!{symbol} called (not performed)");
+                eprintln!("[strata] {text}");
+                crate::crash::log_line(&text);
             }
+            // The call did not happen: a caller that checks `GetLastError`
+            // after a FALSE/NULL return learns why rather than reading a
+            // stale code. (A zero return is still success to an HRESULT
+            // caller; `ReturnNotImpl` is the policy that reports failure.)
+            // SAFETY: no preconditions.
+            unsafe { SetLastError(ERROR_CALL_NOT_IMPLEMENTED) };
             if policy() == UnimplementedPolicy::ReturnZero {
                 0
             } else {
@@ -215,6 +227,16 @@ pub fn site_of(addr: usize) -> Option<&'static ImportSite> {
     reg.stubs.iter().find(|(a, _)| *a == addr).map(|(_, s)| *s)
 }
 
+/// Every stub made so far, called or not: `(dll, symbol, calls)`. Each is an
+/// import bound to something that does not perform it.
+pub fn stub_inventory() -> Vec<(String, String, u64)> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.stubs
+        .iter()
+        .map(|(_, s)| (s.dll.clone(), s.symbol.clone(), s.calls.load(Ordering::Relaxed)))
+        .collect()
+}
+
 /// Every stub that was called at least once: `(dll, symbol, calls)`.
 pub fn called_stubs() -> Vec<(String, String, u64)> {
     let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -245,7 +267,17 @@ mod tests {
         let _policy = policy_lock(UnimplementedPolicy::ReturnNotImpl);
         let addr = stub_for("xstore.dll", "StrataTestStubCall").unwrap();
         let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
+        unsafe { SetLastError(0) };
         assert_eq!(f(1, 2), E_NOTIMPL);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_CALL_NOT_IMPLEMENTED as i32)
+        );
+        assert!(
+            stub_inventory()
+                .iter()
+                .any(|(d, s, _)| d == "xstore.dll" && s == "StrataTestStubCall")
+        );
         set_policy(UnimplementedPolicy::ReturnZero);
         assert_eq!(f(1, 2), 0);
         assert_eq!(site_of(addr).unwrap().calls.load(Ordering::Relaxed), 2);

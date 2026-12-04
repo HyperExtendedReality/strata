@@ -19,7 +19,7 @@
 use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use thiserror::Error;
 
@@ -265,6 +265,10 @@ pub enum MapError {
     Tls(&'static str),
     #[error("entry point execution failed: {0}")]
     ExecFailed(String),
+    #[error("cannot bind imports: {0}")]
+    Bind(String),
+    #[error("DLL_PROCESS_ATTACH of {module} failed: {reason}")]
+    AttachFailed { module: String, reason: String },
 }
 
 #[derive(Debug, Default)]
@@ -274,7 +278,23 @@ pub struct BindReport {
     /// Bound to an export of a DLL the title ships.
     pub resolved_title: usize,
     pub deferred_title_local: usize,
+    /// `dll!function` of every import bound to a stub because it was left to a
+    /// title DLL that was not available (see `deferred_title_local`).
+    pub deferred: Vec<String>,
     pub unresolved: Vec<String>,
+}
+
+impl BindReport {
+    /// Imports bound to a stub instead of an implementation: calling one does
+    /// not perform the requested operation.
+    pub fn stubbed(&self) -> usize {
+        self.unresolved.len() + self.deferred.len()
+    }
+
+    /// Imports bound to an implementation (HLE, host or title DLL).
+    pub fn bound(&self) -> usize {
+        self.resolved_hle + self.resolved_host + self.resolved_title
+    }
 }
 
 /// A PE32+ title mapped by the Windows loader, with its IAT bound to Strata
@@ -295,7 +315,88 @@ pub struct MappedImage {
     pub exports: Vec<crate::pe::ExportFunc>,
     /// The Windows loader tells this image of every thread (entry thunk in place).
     pub thread_notices: bool,
-    attached: std::sync::Arc<AtomicBool>,
+    /// [`AttachState`] as a `u8`, shared with the entry thunk's target.
+    attached: std::sync::Arc<AtomicU8>,
+    /// `(rva, insn)` sites patched to `UD2`, registered at `base` while mapped.
+    patched_cnt_sites: Vec<(u32, crate::bmi_emu::BmiInsn)>,
+    /// The OS mapping was released early by [`Self::release_mapping`].
+    released: AtomicBool,
+}
+
+/// Where an image is in its process-attach lifecycle.
+///
+/// Thread notifications reach only an [`AttachState::Attached`] image: a
+/// thread that starts while `DllMain(DLL_PROCESS_ATTACH)` is still running is
+/// not told of itself before the image's process attach has completed, and
+/// none is told once process detach has begun.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AttachState {
+    Detached = 0,
+    Attaching = 1,
+    Attached = 2,
+    Detaching = 3,
+}
+
+impl AttachState {
+    fn load(cell: &AtomicU8) -> Self {
+        match cell.load(Ordering::SeqCst) {
+            1 => Self::Attaching,
+            2 => Self::Attached,
+            3 => Self::Detaching,
+            _ => Self::Detached,
+        }
+    }
+}
+
+/// The stage of loading or running an image an error or diagnostic belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStage {
+    /// Reading and parsing headers, directories and section tables.
+    Parse,
+    /// Rewriting the copy handed to the OS loader.
+    Prepare,
+    /// Writing the prepared copy and mapping it with the OS loader.
+    Map,
+    /// Binding the import address table.
+    Bind,
+    /// Static TLS setup.
+    Tls,
+    /// `DLL_PROCESS_ATTACH` (TLS callbacks and `DllMain`).
+    Attach,
+    /// Running the entry point.
+    Entry,
+}
+
+impl std::fmt::Display for LoadStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Parse => "parse",
+            Self::Prepare => "prepare",
+            Self::Map => "map",
+            Self::Bind => "bind",
+            Self::Tls => "tls",
+            Self::Attach => "attach",
+            Self::Entry => "entry",
+        })
+    }
+}
+
+impl MapError {
+    /// The load stage that failed, for per-stage diagnostics.
+    pub fn stage(&self) -> LoadStage {
+        match self {
+            Self::Pe(_) | Self::InvalidSection { .. } | Self::Pe32Skipped => LoadStage::Parse,
+            Self::Prepare(_) => LoadStage::Prepare,
+            Self::Io { .. } | Self::AlreadyLoaded { .. } | Self::LoadFailed { .. } => {
+                LoadStage::Map
+            }
+            Self::Bind(_) => LoadStage::Bind,
+            Self::Tls(_) => LoadStage::Tls,
+            Self::AttachFailed { .. } => LoadStage::Attach,
+            Self::ExecFailed(_) => LoadStage::Entry,
+        }
+    }
 }
 
 // SAFETY: the pointers name process-global memory (the mapped image); the
@@ -393,6 +494,8 @@ impl MappedImage {
         let base = module as *mut u8;
         crate::bmi_emu::register_patched_cnt_sites(base as u64, &prepared.patched_cnt_sites);
         let size = pe.size_of_image as usize;
+        // From here on `image`'s `Drop` unmaps the module and unregisters the
+        // patch sites, so every early return below cleans up after itself.
         let relocated = base as u64 != pe.image_base;
         let mut image = Self {
             module,
@@ -414,11 +517,13 @@ impl MappedImage {
             is_dll: pe.is_dll,
             exports: pe.exports.clone(),
             thread_notices: false,
-            attached: std::sync::Arc::new(AtomicBool::new(false)),
+            attached: std::sync::Arc::new(AtomicU8::new(AttachState::Detached as u8)),
+            patched_cnt_sites: prepared.patched_cnt_sites,
+            released: AtomicBool::new(false),
         };
         resolver.mapped(&image, &pe);
         // SAFETY: the image is mapped at `base` and nothing runs it yet.
-        image.bind_report = unsafe { patch_iat(&pe, base, size, resolver) };
+        image.bind_report = unsafe { patch_iat(&pe, base, size, resolver) }?;
         // SAFETY: as above.
         image.tls = unsafe { TlsSetup::init_for_loaded_image(base, &pe, original_callbacks) }
             .map_err(MapError::Tls)?;
@@ -442,15 +547,14 @@ impl MappedImage {
                 );
             // SAFETY: the slot is inside the image's `.strata` section, which
             // lies past the original `SizeOfImage`.
-            unsafe {
+            image.thread_notices = unsafe {
                 write_iat_slots(
                     base,
                     slot as usize + 8,
                     slot as usize,
                     &[entry_notify as *const () as usize],
-                );
-            }
-            image.thread_notices = true;
+                )
+            };
         }
         Ok(image)
     }
@@ -459,35 +563,62 @@ impl MappedImage {
     /// thread, the first time only (as the Windows loader would before the
     /// entry point). [`Self::execute_entry_point`] calls this itself.
     ///
+    /// For a DLL this is the whole Windows-loader attach: TLS callbacks, then
+    /// `DllMain(DLL_PROCESS_ATTACH)`. Returns `false` if `DllMain` refused;
+    /// the image is then detached again and receives no thread notices.
+    ///
+    /// The image counts as attached only once the notification has returned
+    /// successfully. A nested call while the attach is still running (its
+    /// `DllMain` loading itself) returns `true`, as a nested `LoadLibrary` of
+    /// a module being initialized does. Callers serialize attaches of one
+    /// image (Strata's title loader does so under its loader lock).
+    ///
     /// # Safety
     /// The callbacks are title code: the IAT must be bound to what they need.
-    ///
-    /// For a DLL this is the whole Windows-loader attach: TLS callbacks, then
-    /// `DllMain(DLL_PROCESS_ATTACH)`. Returns `false` if `DllMain` refused.
     pub unsafe fn attach(&self) -> bool {
-        if self.attached.swap(true, Ordering::SeqCst) {
-            return true;
+        match self.attached.compare_exchange(
+            AttachState::Detached as u8,
+            AttachState::Attaching as u8,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {}
+            Err(state) => return state != AttachState::Detaching as u8,
         }
         // SAFETY: forwarded from the caller.
         let ok = unsafe { self.notify(DLL_PROCESS_ATTACH) };
-        if !ok {
-            self.attached.store(false, Ordering::SeqCst);
-        }
+        let next = if ok {
+            AttachState::Attached
+        } else {
+            AttachState::Detached
+        };
+        self.attached.store(next as u8, Ordering::SeqCst);
         ok
     }
 
     /// Detaches an attached image by running TLS callbacks and `DllMain` with
-    /// `DLL_PROCESS_DETACH` (once), clearing the attached flag first so no
-    /// concurrent thread notifications fire during teardown.
+    /// `DLL_PROCESS_DETACH` (once). Thread notices stop before the detach
+    /// notification runs. Does nothing for an image that is not attached.
     ///
     /// # Safety
     /// The image's imports must still be valid.
     pub unsafe fn detach(&self) {
-        if !self.attached.swap(false, Ordering::SeqCst) {
+        if self
+            .attached
+            .compare_exchange(
+                AttachState::Attached as u8,
+                AttachState::Detaching as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
             return;
         }
         // SAFETY: forwarded from the caller.
         let _ = unsafe { self.notify(DLL_PROCESS_DETACH) };
+        self.attached
+            .store(AttachState::Detached as u8, Ordering::SeqCst);
     }
 
     /// Tells the image of a thread or process event as the Windows loader
@@ -510,9 +641,15 @@ impl MappedImage {
         true
     }
 
-    /// Whether [`Self::attach`] has run.
+    /// Whether [`Self::attach`] has completed successfully (and no detach
+    /// has started since).
     pub fn is_attached(&self) -> bool {
-        self.attached.load(Ordering::SeqCst)
+        self.attach_state() == AttachState::Attached
+    }
+
+    /// The image's current attach state.
+    pub fn attach_state(&self) -> AttachState {
+        AttachState::load(&self.attached)
     }
 
     /// Runs the TLS callbacks for `DLL_PROCESS_ATTACH` (once) on the calling
@@ -521,12 +658,57 @@ impl MappedImage {
     /// # Safety
     /// The image's imports must be bound.
     pub unsafe fn attach_main_thread(&self) {
-        if self.attached.swap(true, Ordering::SeqCst) {
+        if self
+            .attached
+            .compare_exchange(
+                AttachState::Detached as u8,
+                AttachState::Attaching as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
             return;
         }
         if let Some(tls) = &self.tls {
             // SAFETY: forwarded from the caller.
             unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, DLL_PROCESS_ATTACH) };
+        }
+        self.attached
+            .store(AttachState::Attached as u8, Ordering::SeqCst);
+    }
+
+    /// Unmaps the image ahead of `Drop`, for an owner that cannot drop it (a
+    /// title module that other threads may still name). Afterwards the image
+    /// is no longer attached, receives no thread notices, and no address in
+    /// it may be used. Idempotent.
+    ///
+    /// # Safety
+    /// No code or data of the image may be in use or used again.
+    pub unsafe fn release_mapping(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.attached
+            .store(AttachState::Detached as u8, Ordering::SeqCst);
+        self.unregister_and_unmap();
+    }
+
+    /// Whether [`Self::release_mapping`] has unmapped the image.
+    pub fn is_released(&self) -> bool {
+        self.released.load(Ordering::SeqCst)
+    }
+
+    fn unregister_and_unmap(&self) {
+        notify_targets()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.base as usize));
+        crate::bmi_emu::unregister_patched_cnt_sites(self.base as u64, &self.patched_cnt_sites);
+        if !self.module.is_null() {
+            // SAFETY: loaded by `load_with`; `tls` (and its thunk page)
+            // is dropped after this, once no code of the image remains.
+            unsafe { FreeLibrary(self.module) };
         }
     }
 
@@ -545,13 +727,24 @@ impl MappedImage {
         }
         let ep = self.entry_point;
         let module = self.module as usize;
-        let callbacks = if self.attached.swap(true, Ordering::SeqCst) {
-            Vec::new()
-        } else {
+        // The guest thread runs the attach callbacks itself; the image counts
+        // as attached from here, as `attach_main_thread` would mark it.
+        let first = self
+            .attached
+            .compare_exchange(
+                AttachState::Detached as u8,
+                AttachState::Attached as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        let callbacks = if first {
             self.tls
                 .as_ref()
                 .map(|t| t.callbacks.clone())
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let handle = std::thread::Builder::new()
             .name("strata-guest-main".into())
@@ -574,14 +767,8 @@ impl MappedImage {
 
 impl Drop for MappedImage {
     fn drop(&mut self) {
-        notify_targets()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(self.base as usize));
-        if !self.module.is_null() {
-            // SAFETY: loaded by `load_from_bytes`; `tls` (and its thunk page)
-            // is dropped after this, once no code of the image remains.
-            unsafe { FreeLibrary(self.module) };
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.unregister_and_unmap();
         }
     }
 }
@@ -690,7 +877,14 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
     for sec in &pe.sections {
         if sec.characteristics & SCN_MEM_EXECUTE != 0 && sec.raw_size > 0 {
             let start = sec.raw_offset as usize;
-            if let Some(end) = start.checked_add(sec.raw_size as usize)
+            // Only `VirtualSize` bytes of a section are mapped: file bytes
+            // past it never execute and their "RVAs" belong to what follows.
+            let mapped = if sec.virtual_size == 0 {
+                sec.raw_size
+            } else {
+                sec.raw_size.min(sec.virtual_size)
+            };
+            if let Some(end) = start.checked_add(mapped as usize)
                 && end <= out.len()
             {
                 let _ = crate::patch::rewrite_console_insns_checked(&mut out, start..end);
@@ -709,11 +903,18 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
         let missing = crate::cpu_features::missing_console_features();
         let lack_lzcnt = missing.iter().any(|(f, _)| *f == "lzcnt");
         let lack_tzcnt = missing.iter().any(|(f, _)| *f == "bmi1");
-        let (_report, sites) = crate::bmi_emu::patch_lzcnt_tzcnt_in_sections(
+        // Bytes the OS loader rebases are pointers, not instructions: a
+        // pattern overlapping one must not be patched (the rebase would also
+        // corrupt the `UD2`).
+        let mut reloc_targets = Vec::new();
+        for_each_dir64_reloc(bytes, pe, |_, rva| reloc_targets.push(rva));
+        reloc_targets.sort_unstable();
+        let (_report, sites) = crate::bmi_emu::patch_lzcnt_tzcnt_in_sections_filtered(
             &mut out,
             &exec_sections,
             lack_lzcnt,
             lack_tzcnt,
+            |rva, len| !overlaps_dir64_target(&reloc_targets, rva, len),
         );
         sites
     } else {
@@ -802,7 +1003,7 @@ struct NotifyTarget {
     callbacks: Vec<usize>,
     /// The original `DllMain`, for DLLs.
     dll_main: Option<usize>,
-    attached: std::sync::Arc<AtomicBool>,
+    attached: std::sync::Arc<AtomicU8>,
 }
 
 fn notify_targets() -> &'static std::sync::RwLock<std::collections::HashMap<usize, NotifyTarget>> {
@@ -828,7 +1029,9 @@ unsafe extern "system" fn entry_notify(
         .read()
         .ok()
         .and_then(|t| t.get(&(module as usize)).cloned());
-    let Some(t) = target.filter(|t| t.attached.load(Ordering::SeqCst)) else {
+    let Some(t) =
+        target.filter(|t| AttachState::load(&t.attached) == AttachState::Attached)
+    else {
         return 1;
     };
     // SAFETY: the image's imports are bound (it is attached).
@@ -946,6 +1149,18 @@ fn for_each_dir64_reloc(bytes: &[u8], pe: &Pe64Info, mut f: impl FnMut(usize, u3
         }
         off = block_end;
     }
+}
+
+/// Whether `[rva, rva + len)` overlaps any 8-byte DIR64 target in the sorted
+/// `targets`.
+fn overlaps_dir64_target(targets: &[u32], rva: u32, len: usize) -> bool {
+    let start = u64::from(rva);
+    let end = start + len as u64;
+    // First target whose 8 bytes end after `start`.
+    let first = targets.partition_point(|&t| u64::from(t) + 8 <= start);
+    targets
+        .get(first)
+        .is_some_and(|&t| u64::from(t) < end)
 }
 
 fn neutralize_dir64_reloc(out: &mut [u8], pe: &Pe64Info, target_rva: u32) {
@@ -1227,6 +1442,12 @@ pub fn unresolved_stub(dll: &str, func: &str) -> usize {
     crate::stubs::stub_for(dll, func).unwrap_or(logged_unimplemented_stub as *const () as usize)
 }
 
+/// Binds every import slot of `pe` in the image at `base`.
+///
+/// Fails when a descriptor's IAT (or delay-load handle slot) lies in the
+/// headers or outside the image, or cannot be written: leaving such slots
+/// unbound would make the title jump through import-name RVAs.
+///
 /// # Safety
 /// `base` is a mapped image of `size` bytes that `pe` describes.
 unsafe fn patch_iat(
@@ -1234,7 +1455,7 @@ unsafe fn patch_iat(
     base: *mut u8,
     size: usize,
     resolver: &mut dyn ImportResolver,
-) -> BindReport {
+) -> Result<BindReport, MapError> {
     let mut report = BindReport::default();
 
     for dll in &pe.imports {
@@ -1255,6 +1476,7 @@ unsafe fn patch_iat(
                 }
                 Resolution::Deferred => {
                     report.deferred_title_local += 1;
+                    report.deferred.push(format!("{}!{}", dll.dll_name, func));
                     // Left alone, the slot would hold the name's RVA and a
                     // call through it would jump to a low address.
                     unresolved_stub(&dll.dll_name, func)
@@ -1266,43 +1488,59 @@ unsafe fn patch_iat(
             };
             slots.push(addr);
         }
-        let iat_len = (slots.len() * 8) as u64;
-        if pe
-            .validate_write_target(HeaderWriteTarget::IatSlot, u64::from(dll.first_thunk_rva), iat_len)
-            .is_ok()
-        {
+        if !slots.is_empty() {
+            let iat_len = (slots.len() * 8) as u64;
+            pe.validate_write_target(
+                HeaderWriteTarget::IatSlot,
+                u64::from(dll.first_thunk_rva),
+                iat_len,
+            )
+            .map_err(|e| MapError::Bind(format!("import table of {}: {e}", dll.dll_name)))?;
             // SAFETY: forwarded from the caller and validated outside PE headers.
-            unsafe { write_iat_slots(base, size, dll.first_thunk_rva as usize, &slots) };
+            if !unsafe { write_iat_slots(base, size, dll.first_thunk_rva as usize, &slots) } {
+                return Err(MapError::Bind(format!(
+                    "cannot write the import table of {} at RVA {:#x}",
+                    dll.dll_name, dll.first_thunk_rva
+                )));
+            }
         }
         // Delay-load slots are bound eagerly above, so the title's delay
         // helper never runs; its handle slot still gets the module.
         if let Some(handle_rva) = dll.delay_module_handle_rva
+            && handle_rva != 0
             && let Some(handle) = resolver.module_handle(&dll.dll_name)
-            && pe
-                .validate_write_target(
-                    HeaderWriteTarget::DelayLoadModuleHandle,
-                    u64::from(handle_rva),
-                    8,
-                )
-                .is_ok()
         {
+            pe.validate_write_target(
+                HeaderWriteTarget::DelayLoadModuleHandle,
+                u64::from(handle_rva),
+                8,
+            )
+            .map_err(|e| MapError::Bind(format!("delay-load handle of {}: {e}", dll.dll_name)))?;
             // SAFETY: forwarded from the caller and validated outside PE headers.
-            unsafe { write_iat_slots(base, size, handle_rva as usize, &[handle]) };
+            if !unsafe { write_iat_slots(base, size, handle_rva as usize, &[handle]) } {
+                return Err(MapError::Bind(format!(
+                    "cannot write the delay-load handle of {}",
+                    dll.dll_name
+                )));
+            }
         }
     }
 
-    report
+    Ok(report)
 }
 
 /// Writes consecutive 8-byte IAT slots, lifting the OS-applied protection
 /// (the IAT usually sits in read-only `.rdata`) for the span and restoring it.
 ///
+/// Returns `false` (writing nothing) when the span is outside the image or
+/// its protection cannot be changed.
+///
 /// # Safety
 /// `base` is a mapped image of `size` bytes.
-unsafe fn write_iat_slots(base: *mut u8, size: usize, offset: usize, values: &[usize]) {
+unsafe fn write_iat_slots(base: *mut u8, size: usize, offset: usize, values: &[usize]) -> bool {
     let len = values.len() * 8;
     if values.is_empty() || offset.checked_add(len).is_none_or(|end| end > size) {
-        return;
+        return false;
     }
     // SAFETY: the span is inside the image (checked above).
     let at = unsafe { base.add(offset) };
@@ -1310,7 +1548,7 @@ unsafe fn write_iat_slots(base: *mut u8, size: usize, offset: usize, values: &[u
     // Writable *and* executable while patching: the page may hold code another
     // thread runs meanwhile (the entry thunk on thread start, merged sections).
     if unsafe { VirtualProtect(at as *mut c_void, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-        return;
+        return false;
     }
     for (i, &value) in values.iter().enumerate() {
         // SAFETY: inside the span made writable above.
@@ -1318,6 +1556,7 @@ unsafe fn write_iat_slots(base: *mut u8, size: usize, offset: usize, values: &[u
     }
     // SAFETY: restoring what VirtualProtect reported.
     unsafe { VirtualProtect(at as *mut c_void, len, old, &mut old) };
+    true
 }
 
 /// Dry-run import check without mapping the executable into memory.
@@ -1347,6 +1586,9 @@ pub fn check_import_binding(pe: &Pe64Info) -> BindReport {
             }
             DllClass::TitleLocal => {
                 report.deferred_title_local += dll.functions.len();
+                report
+                    .deferred
+                    .extend(dll.functions.iter().map(|f| format!("{}!{}", dll.dll_name, f)));
             }
             DllClass::NeedsStub => {
                 for func in &dll.functions {
@@ -1767,5 +2009,72 @@ mod tests {
             !mapped.is_attached(),
             "attached flag must be cleared when DllMain returns FALSE"
         );
+    }
+
+    #[test]
+    fn import_table_outside_the_image_fails_the_bind_stage() {
+        let _policy = crate::stubs::policy_lock(crate::stubs::UnimplementedPolicy::ReturnNotImpl);
+        let mut pe = TestPe::default();
+        // FirstThunk 0x100 lies in the PE headers: binding must not write it.
+        let desc = [RDATA + 0x40, 0, 0, RDATA + 0x80, 0x100]
+            .map(u32::to_le_bytes)
+            .concat();
+        at(&mut pe.rdata, 0x00, &desc);
+        at(
+            &mut pe.rdata,
+            0x40,
+            &[u64::from(RDATA + 0x90), 0].map(u64::to_le_bytes).concat(),
+        );
+        at(&mut pe.rdata, 0x80, b"kernel32.dll\0");
+        at(&mut pe.rdata, 0x92, b"GetTickCount\0");
+        // Distinct bytes from other tests' images (the prepared copy is cached by hash).
+        at(&mut pe.data, 0, b"strata-bind-stage-test");
+        pe.dirs = vec![(1, RDATA, 40)];
+        let err = MappedImage::load_from_bytes(&pe.build())
+            .err()
+            .expect("an IAT inside the headers must fail");
+        assert!(matches!(err, MapError::Bind(_)), "{err}");
+        assert_eq!(err.stage(), LoadStage::Bind);
+    }
+
+    #[test]
+    fn dll_attach_state_tracks_success_and_detach() {
+        // DllMain counts calls per reason in .data and returns TRUE.
+        let mut pe = TestPe {
+            dll: true,
+            ..Default::default()
+        };
+        at(&mut pe.text, 0x00, &[0x89, 0xD2, 0x48, 0x8D, 0x05]);
+        at(&mut pe.text, 0x05, &rel(TEXT + 2, 7, DATA));
+        at(
+            &mut pe.text,
+            0x09,
+            &[0xFF, 0x04, 0x90, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+        );
+        at(&mut pe.data, 0x20, b"strata-attach-state-test");
+        let mapped = MappedImage::load_from_bytes(&pe.build()).expect("map dll");
+        let counts = |reason: usize| unsafe {
+            (mapped.base.add(DATA as usize + reason * 4) as *const u32).read_volatile()
+        };
+        assert_eq!(mapped.attach_state(), AttachState::Detached);
+        assert!(unsafe { mapped.attach() });
+        assert_eq!(mapped.attach_state(), AttachState::Attached);
+        // A second attach is not a second DLL_PROCESS_ATTACH.
+        assert!(unsafe { mapped.attach() });
+        assert_eq!(counts(DLL_PROCESS_ATTACH as usize), 1);
+        unsafe { mapped.detach() };
+        unsafe { mapped.detach() };
+        assert_eq!(mapped.attach_state(), AttachState::Detached);
+        assert_eq!(counts(DLL_PROCESS_DETACH as usize), 1);
+    }
+
+    #[test]
+    fn relocation_targets_block_overlapping_patch_sites() {
+        let targets = [0x1000, 0x1010];
+        assert!(overlaps_dir64_target(&targets, 0x1004, 4));
+        assert!(overlaps_dir64_target(&targets, 0x0FFE, 4));
+        assert!(!overlaps_dir64_target(&targets, 0x1008, 4));
+        assert!(overlaps_dir64_target(&targets, 0x100C, 5));
+        assert!(!overlaps_dir64_target(&[], 0x1000, 4));
     }
 }

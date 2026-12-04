@@ -7,10 +7,16 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Bitflags matching GameInputKind.
-pub const GAME_INPUT_KIND_GAMEPAD: u32 = 0x0002_0000;
+/// Bitflags matching GameInputKind (public `GameInput.h` v0). `0x0002_0000`
+/// is `GameInputKindFlightStick`; the gamepad bit is `0x0004_0000`.
+pub const GAME_INPUT_KIND_GAMEPAD: u32 = 0x0004_0000;
 pub const GAME_INPUT_KIND_KEYBOARD: u32 = 0x0000_0010;
 pub const GAME_INPUT_KIND_MOUSE: u32 = 0x0000_0020;
+pub const GAME_INPUT_KIND_UI_NAVIGATION: u32 = 0x0100_0000;
+
+/// `GameInputDeviceStatus` bits reported for Strata's always-present devices.
+pub const DEVICE_STATUS_CONNECTED: u32 = 0x0000_0001;
+pub const DEVICE_STATUS_INPUT_ENABLED: u32 = 0x0000_0002;
 
 /// Bitflags matching GameInputGamepadButtons.
 pub const BTN_MENU: u32 = 0x0000_0001;
@@ -758,7 +764,7 @@ impl GameInputManager {
             InputDeviceInfo {
                 id: 1,
                 name: "Strata Virtual Controller 0".into(),
-                supported_kinds: GAME_INPUT_KIND_GAMEPAD,
+                supported_kinds: GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_UI_NAVIGATION,
                 connected: true,
             },
             InputDeviceInfo {
@@ -866,7 +872,11 @@ impl GameInputManager {
     pub fn poll_host(&mut self) {
         let mut gp = GamepadState::default();
         let mut keys = Vec::new();
+        let mouse_before = self.current_mouse;
         let scripted = self.playback.is_some();
+        // Unfocused titles see neutral input (GameInput's default focus
+        // policy) unless `STRATA_BACKGROUND=run`; scripted playback is exempt.
+        let focused = scripted || crate::input::host_input_allowed();
         let pad = (!scripted).then(crate::input::first_controller).flatten();
         let hid = (!scripted).then(crate::hid_pad::first_pad).flatten();
         let (family, suppress_hid_dup) =
@@ -876,7 +886,10 @@ impl GameInputManager {
         } else {
             family
         };
-        if let Some((_, s)) = pad {
+        if !focused {
+            // Controllers stay detected (prompt family, device name) but
+            // contribute no state while the title is in the background.
+        } else if let Some((_, s)) = pad {
             gp = gamepad_from_xinput(&s.to_gamepad());
         } else if !suppress_hid_dup && let Some((_, s)) = hid {
             gp = gamepad_from_xinput(&s);
@@ -889,13 +902,17 @@ impl GameInputManager {
                 keys.extend(playback.pressed.iter().copied());
             } else {
                 keys = self.raw_keyboard.snapshot_keys(milliseconds);
+                if !focused {
+                    keys.clear();
+                }
             }
             let pressed = |vk: i32| -> bool {
                 if let Some(playback) = &self.playback {
                     playback.pressed.contains(&(vk as u8))
                 } else {
-                    keys.contains(&(vk as u8))
-                        || unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+                    focused
+                        && (keys.contains(&(vk as u8))
+                            || unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 })
                 }
             };
             if pad.is_none() && hid.is_none() {
@@ -916,7 +933,7 @@ impl GameInputManager {
                         gp.right_thumbstick_x += 1.0;
                     }
                     let mut p = [0i32; 2];
-                    if !scripted && unsafe { GetCursorPos(p.as_mut_ptr()) } != 0 {
+                    if !scripted && focused && unsafe { GetCursorPos(p.as_mut_ptr()) } != 0 {
                         let (dx, dy) = (
                             p[0] as i64 - self.current_mouse.position_x,
                             p[1] as i64 - self.current_mouse.position_y,
@@ -987,6 +1004,9 @@ impl GameInputManager {
                 keys.extend(playback.pressed.iter().copied());
             } else {
                 keys = self.raw_keyboard.snapshot_keys(milliseconds);
+                if !focused {
+                    keys.clear();
+                }
             }
             if pad.is_none() && hid.is_none() {
                 let k = |vk: u8| keys.contains(&vk);
@@ -1032,13 +1052,23 @@ impl GameInputManager {
             (None, Some((crate::hid_pad::PadKind::DualShock4, _))) => "DualShock 4".into(),
             (None, None) => "Strata Virtual Controller 0 (keyboard and mouse)".into(),
         };
+        let kbm_changed = keys != self.current_keys || self.current_mouse != mouse_before;
         self.current_keys = keys;
         self.apply_camera_spin(&mut gp);
         self.apply_a_pulse(&mut gp);
-        if gp != self.current_gamepad || self.history.is_empty() {
+        // A reading is recorded when a device's state changes, and whenever
+        // the bounded history no longer holds one for that device, so a
+        // current reading is always available for each kind.
+        if gp != self.current_gamepad || !self.history_has_device(1) {
             self.push_gamepad(gp);
         }
-        self.record(GAME_INPUT_KIND_KEYBOARD | GAME_INPUT_KIND_MOUSE, 2);
+        if kbm_changed || !self.history_has_device(2) {
+            self.record(GAME_INPUT_KIND_KEYBOARD | GAME_INPUT_KIND_MOUSE, 2);
+        }
+    }
+
+    fn history_has_device(&self, device_id: u32) -> bool {
+        self.history.iter().any(|r| r.device_id == device_id)
     }
 
     /// `IGameInputDevice::SetRumbleState`: forwarded to the controller.
@@ -1067,10 +1097,18 @@ impl GameInputManager {
 
     /// The reading nearest `timestamp_us` (at or before it).
     pub fn get_temporal_reading(&self, timestamp_us: u64) -> Option<&InputReading> {
-        self.history
-            .iter()
-            .rev()
-            .find(|r| r.timestamp_us <= timestamp_us)
+        self.get_temporal_reading_for_device(timestamp_us, None)
+    }
+
+    /// As [`Self::get_temporal_reading`], restricted to one device's history.
+    pub fn get_temporal_reading_for_device(
+        &self,
+        timestamp_us: u64,
+        device_id: Option<u32>,
+    ) -> Option<&InputReading> {
+        self.history.iter().rev().find(|r| {
+            r.timestamp_us <= timestamp_us && device_id.is_none_or(|d| r.device_id == d)
+        })
     }
 
     /// Inject a gamepad state snapshot (used by host adapters or tests).
@@ -1081,7 +1119,8 @@ impl GameInputManager {
     /// Inject a gamepad state snapshot for a specific device ID.
     pub fn push_gamepad_for_device(&mut self, device_id: u32, state: GamepadState) -> u64 {
         self.current_gamepad = state;
-        self.record(GAME_INPUT_KIND_GAMEPAD, device_id)
+        // A gamepad reading also answers UI navigation queries.
+        self.record(GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_UI_NAVIGATION, device_id)
     }
 
     pub fn push_mouse(&mut self, state: MouseState) -> u64 {

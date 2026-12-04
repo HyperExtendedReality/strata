@@ -587,14 +587,50 @@ impl AsyncLandRecycler {
     }
 }
 
+/// Default bound on releases waiting for a GPU fence in [`BuryAsideThread`].
+pub const DEFAULT_BURY_PENDING_LIMIT: usize = 4096;
+
+type ReleaseJob = Box<dyn FnOnce() + Send>;
+
+/// A release that must not run until GPU work through `retire_fence` completed.
+struct FenceGatedRelease {
+    retire_fence: u64,
+    job: ReleaseJob,
+}
+
+/// Returned by [`BuryAsideThread::bury_after`] when the fence-gated queue is
+/// full. The release is handed back unrun: the caller must wait for GPU
+/// progress (and call [`BuryAsideThread::release_completed`]) or keep the
+/// object alive itself. Freeing it early would race in-flight work.
+pub struct BuryQueueFull(pub Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for BuryQueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BuryQueueFull")
+    }
+}
+
 /// Dedicated background thread (`STRATA_BURY_ASIDE`) that
-/// releases retired GPU objects and slot references off the submit thread,
-/// eliminating 10–27 ms scene-start stalls.
+/// releases retired GPU objects and slot references off the submit thread.
+///
+/// Two retirement contracts are offered:
+/// - [`Self::bury`] runs the release as soon as possible. Use it only for
+///   objects no submitted GPU work can still reference.
+/// - [`Self::bury_after`] holds the release until the caller observes the
+///   given fence/timeline value complete ([`Self::release_completed`]), or the
+///   device is idle or lost ([`Self::release_all_after_idle`]). Submission
+///   alone never makes an object releasable.
+///
+/// Fence-gated releases still pending when the thread is dropped are leaked
+/// rather than run: without an idle or device-lost observation, running them
+/// could free memory the GPU is still using.
 pub struct BuryAsideThread {
     enabled: bool,
-    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    tx: Option<std::sync::mpsc::Sender<ReleaseJob>>,
     handle: Option<JoinHandle<()>>,
     buried_count: Arc<std::sync::atomic::AtomicU64>,
+    pending: Mutex<VecDeque<FenceGatedRelease>>,
+    pending_limit: usize,
 }
 
 impl std::fmt::Debug for BuryAsideThread {
@@ -605,22 +641,33 @@ impl std::fmt::Debug for BuryAsideThread {
                 "buried_count",
                 &self.buried_count.load(std::sync::atomic::Ordering::Relaxed),
             )
+            .field("pending_fence_gated", &self.pending_count())
+            .field("pending_limit", &self.pending_limit)
             .finish()
     }
 }
 
 impl BuryAsideThread {
     pub fn spawn(enabled: bool) -> Self {
+        Self::spawn_with_limit(enabled, DEFAULT_BURY_PENDING_LIMIT)
+    }
+
+    /// As [`Self::spawn`], bounding the number of fence-gated releases that
+    /// may wait at once (minimum 1).
+    pub fn spawn_with_limit(enabled: bool, pending_limit: usize) -> Self {
         let buried_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pending_limit = pending_limit.max(1);
         if !enabled {
             return Self {
                 enabled: false,
                 tx: None,
                 handle: None,
                 buried_count,
+                pending: Mutex::new(VecDeque::new()),
+                pending_limit,
             };
         }
-        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let (tx, rx) = std::sync::mpsc::channel::<ReleaseJob>();
         let counter = Arc::clone(&buried_count);
         let handle = thread::Builder::new()
             .name("strata-bury-aside".into())
@@ -636,31 +683,121 @@ impl BuryAsideThread {
             tx: handle.as_ref().map(|_| tx),
             handle,
             buried_count,
+            pending: Mutex::new(VecDeque::new()),
+            pending_limit,
         }
     }
 
-    /// Retires an object/closure for release on the background thread (or inline if disabled).
+    /// Retires an object/closure for release on the background thread (or
+    /// inline if disabled). The object must not be referenced by GPU work that
+    /// may still be executing; use [`Self::bury_after`] otherwise.
     pub fn bury<F: FnOnce() + Send + 'static>(&self, release_fn: F) {
+        self.dispatch(Box::new(release_fn));
+    }
+
+    fn dispatch(&self, job: ReleaseJob) {
         if let Some(tx) = &self.tx {
-            if let Err(send_err) = tx.send(Box::new(release_fn)) {
+            if let Err(send_err) = tx.send(job) {
                 (send_err.0)();
                 self.buried_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         } else {
-            release_fn();
+            job();
             self.buried_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Queues `release_fn` until GPU work through `retire_fence` is observed
+    /// complete. Returns the release unrun if the bounded queue is full.
+    pub fn bury_after<F: FnOnce() + Send + 'static>(
+        &self,
+        retire_fence: u64,
+        release_fn: F,
+    ) -> Result<(), BuryQueueFull> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() >= self.pending_limit {
+            return Err(BuryQueueFull(Box::new(release_fn)));
+        }
+        pending.push_back(FenceGatedRelease {
+            retire_fence,
+            job: Box::new(release_fn),
+        });
+        Ok(())
+    }
+
+    /// Releases every fence-gated object whose `retire_fence <= completed_fence`.
+    /// Returns how many releases were dispatched.
+    pub fn release_completed(&self, completed_fence: u64) -> usize {
+        let ready: Vec<FenceGatedRelease> = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready, waiting): (VecDeque<_>, VecDeque<_>) = pending
+                .drain(..)
+                .partition(|entry| entry.retire_fence <= completed_fence);
+            *pending = waiting;
+            ready.into()
+        };
+        let count = ready.len();
+        for entry in ready {
+            self.dispatch(entry.job);
+        }
+        count
+    }
+
+    /// Releases every fence-gated object. Only valid once the caller has
+    /// observed the device idle (`vkDeviceWaitIdle` succeeded) or lost, the
+    /// two states in which Vulkan permits destroying objects regardless of
+    /// prior submissions. Blocks until all releases, including earlier
+    /// [`Self::bury`] calls, have run.
+    pub fn release_all_after_idle(&self) -> usize {
+        let count = self.release_completed(u64::MAX);
+        self.wait_for_dispatched();
+        count
+    }
+
+    /// Blocks until every release already handed to the background thread ran.
+    pub fn wait_for_dispatched(&self) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if tx
+            .send(Box::new(move || {
+                let _ = done_tx.send(());
+            }))
+            .is_ok()
+        {
+            let _ = done_rx.recv();
         }
     }
 
     pub fn buried_count(&self) -> u64 {
         self.buried_count.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Fence-gated releases still waiting for GPU completion.
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 impl Drop for BuryAsideThread {
     fn drop(&mut self) {
+        let pending = std::mem::take(
+            self.pending.get_mut().unwrap_or_else(|e| e.into_inner()),
+        );
+        if !pending.is_empty() {
+            eprintln!(
+                "[strata] bury-aside: leaking {} fence-gated release(s) with no observed GPU completion",
+                pending.len()
+            );
+            // No completion was observed for these objects: leaking them is
+            // the only choice that cannot free memory still in use by the GPU.
+            for entry in pending {
+                std::mem::forget(entry.job);
+            }
+        }
         self.tx.take();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -691,6 +828,52 @@ mod async_land_and_bury_tests {
         let reused = recycler.acquire(2048).expect("reused land");
         assert_eq!(reused.land_id, 1);
         assert_eq!(recycler.reused_count, 1);
+    }
+
+    #[test]
+    fn fence_gated_releases_wait_for_completion_not_submission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for enabled in [true, false] {
+            let released = Arc::new(AtomicUsize::new(0));
+            let bury = BuryAsideThread::spawn_with_limit(enabled, 2);
+            for fence in [5u64, 9] {
+                let counter = Arc::clone(&released);
+                bury.bury_after(fence, move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })
+                .unwrap();
+            }
+            // The queue is bounded and hands the release back unrun.
+            let overflow = Arc::clone(&released);
+            let rejected = bury
+                .bury_after(12, move || {
+                    overflow.fetch_add(100, Ordering::SeqCst);
+                })
+                .unwrap_err();
+            drop(rejected);
+
+            assert_eq!(bury.release_completed(4), 0);
+            bury.wait_for_dispatched();
+            assert_eq!(released.load(Ordering::SeqCst), 0);
+            assert_eq!(bury.release_completed(5), 1);
+            bury.wait_for_dispatched();
+            assert_eq!(released.load(Ordering::SeqCst), 1);
+            assert_eq!(bury.pending_count(), 1);
+            assert_eq!(bury.release_all_after_idle(), 1);
+            assert_eq!(released.load(Ordering::SeqCst), 2);
+            assert_eq!(bury.pending_count(), 0);
+        }
+    }
+
+    #[test]
+    fn dropping_with_in_flight_releases_leaks_instead_of_freeing() {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&released);
+        let bury = BuryAsideThread::spawn(true);
+        bury.bury_after(7, move || flag.store(true, std::sync::atomic::Ordering::SeqCst))
+            .unwrap();
+        drop(bury);
+        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

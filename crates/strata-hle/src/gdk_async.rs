@@ -24,6 +24,7 @@ use crate::gdk_services::{E_ABORT, E_INVALIDARG, E_PENDING, S_OK, XAsyncBlock};
 
 const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007A_u32 as i32;
 const E_HANDLE: i32 = 0x8007_0006_u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
 #[cfg(not(windows))]
 const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 const QUEUE_MAGIC: u64 = 0x5354_5251_5545_5545; // "STRQUEUE"
@@ -258,30 +259,147 @@ impl Queue {
         let Some(p) = self.port(port) else {
             return E_INVALIDARG;
         };
-        let guard = {
+        let mut pending = Some(w);
+        let buffered = matches!(p.mode, Mode::Manual | Mode::SerializedThreadPool);
+        {
             let (mu, _) = &*self.lifecycle;
             let mut st = mu.lock().unwrap();
             if st.terminated {
                 drop(st);
-                w.run(true);
+                pending.take().unwrap().run(true);
                 return E_ABORT;
             }
             st.in_flight += 1;
-            InFlightGuard {
+            let guard = InFlightGuard {
                 lifecycle: Arc::clone(&self.lifecycle),
+            };
+            let w = pending.take().unwrap();
+            pending = Some(Work::Rust(Box::new(move |canceled| {
+                let _guard = guard;
+                w.run(canceled);
+            })));
+            // A terminating queue must not scan a buffered port between
+            // admission and insertion: it would miss the work and wait
+            // forever for an item no thread will dispatch.
+            if buffered {
+                p.submit(self.id, pending.take().unwrap());
             }
-        };
-        let wrapped = Work::Rust(Box::new(move |canceled| {
-            let _guard = guard;
-            w.run(canceled);
-        }));
+        }
         let monitors = self.monitors.lock().unwrap().clone();
-        p.submit(self.id, wrapped);
+        // Immediate callbacks can reenter the queue, so never run them while
+        // holding the lifecycle lock. Thread-pool jobs likewise run outside it.
+        if let Some(wrapped) = pending {
+            p.submit(self.id, wrapped);
+        }
         for (_, cb, ctx) in monitors {
             // SAFETY: a title monitor callback with its context.
             unsafe { cb(ctx as *mut c_void, handle, port) };
         }
         S_OK
+    }
+
+    /// Admits work that will be delivered later (delayed callbacks, waiters):
+    /// it counts as in flight from now on, so `XTaskQueueTerminate` waits for
+    /// it and never reports termination while it can still run. Returns the
+    /// guarded work, or `None` when the queue is already terminated (the
+    /// work is handed back untouched for the caller to dispose of).
+    fn admit_later(&self, w: Work) -> Result<Work, Work> {
+        let (mu, _) = &*self.lifecycle;
+        let mut st = mu.lock().unwrap();
+        if st.terminated {
+            return Err(w);
+        }
+        st.in_flight += 1;
+        let guard = InFlightGuard {
+            lifecycle: Arc::clone(&self.lifecycle),
+        };
+        Ok(Work::Rust(Box::new(move |canceled| {
+            let _guard = guard;
+            w.run(canceled);
+        })))
+    }
+
+    /// Delivers work admitted by [`Self::admit_later`] to `port`. Work that
+    /// reaches a terminated queue runs cancelled, before the termination
+    /// callback (it is still counted in flight).
+    fn deliver_admitted(&self, handle: *mut Queue, port: u32, admitted: Work) {
+        let Some(p) = self.port(port) else {
+            admitted.run(true);
+            return;
+        };
+        let buffered = matches!(p.mode, Mode::Manual | Mode::SerializedThreadPool);
+        let mut pending = Some(admitted);
+        {
+            let (mu, _) = &*self.lifecycle;
+            let st = mu.lock().unwrap();
+            if st.terminated {
+                drop(st);
+                pending.take().unwrap().run(true);
+                return;
+            }
+            // Same rule as `submit`: insert into a buffered port while the
+            // lifecycle lock excludes a concurrent termination scan.
+            if buffered {
+                p.submit(self.id, pending.take().unwrap());
+            }
+        }
+        let monitors = self.monitors.lock().unwrap().clone();
+        if let Some(w) = pending {
+            p.submit(self.id, w);
+        }
+        for (_, cb, ctx) in monitors {
+            // SAFETY: a title monitor callback with its context.
+            unsafe { cb(ctx as *mut c_void, handle, port) };
+        }
+    }
+
+    /// Submits `w` after `delay`. The item is admitted now: termination wakes
+    /// the timer early and runs it cancelled, and terminate waits for it.
+    fn submit_delayed(&self, handle: *mut Queue, port: u32, delay: Duration, w: Work) -> i32 {
+        if self.port(port).is_none() {
+            return E_INVALIDARG;
+        }
+        let admitted = match self.admit_later(w) {
+            Ok(admitted) => admitted,
+            Err(w) => {
+                w.run(true);
+                return E_ABORT;
+            }
+        };
+        // The timer thread holds a reference so the handle stays valid.
+        self.refs.fetch_add(1, Ordering::AcqRel);
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let hq = handle as usize;
+        let spawned = std::thread::Builder::new()
+            .name("strata-taskq-delay".into())
+            .spawn(move || {
+                let deadline = Instant::now() + delay;
+                {
+                    let (mu, cv) = &*lifecycle;
+                    let mut st = mu.lock().unwrap();
+                    while !st.terminated {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        st = cv.wait_timeout(st, deadline - now).unwrap().0;
+                    }
+                }
+                // SAFETY: the reference taken above keeps the handle valid;
+                // queue allocations are never freed.
+                let q = unsafe { &*(hq as *const Queue) };
+                q.deliver_admitted(hq as *mut Queue, port, admitted);
+                unsafe { xtq_close(hq as *mut Queue) };
+            });
+        match spawned {
+            Ok(_) => S_OK,
+            Err(_) => {
+                // The closure (and its in-flight guard) was dropped without
+                // running the callback; report the failure instead.
+                self.refs.fetch_sub(1, Ordering::AcqRel);
+                E_OUTOFMEMORY
+            }
+        }
     }
 }
 
@@ -486,22 +604,12 @@ unsafe extern "system" fn xtq_submit_delayed(
     if delay_ms == 0 {
         return q.submit(h, port, Work::Native(cb, ctx as usize));
     }
-    if q.lifecycle.0.lock().unwrap().terminated {
-        unsafe { cb(ctx, true) };
-        return E_ABORT;
-    }
-    q.refs.fetch_add(1, Ordering::AcqRel);
-    let (hq, c) = (h as usize, ctx as usize);
-    let _ = std::thread::Builder::new()
-        .name("strata-taskq-delay".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
-            if let Some(q) = queue(hq as *mut Queue) {
-                q.submit(hq as *mut Queue, port, Work::Native(cb, c));
-            }
-            unsafe { xtq_close(hq as *mut Queue) };
-        });
-    S_OK
+    q.submit_delayed(
+        h,
+        port,
+        Duration::from_millis(u64::from(delay_ms)),
+        Work::Native(cb, ctx as usize),
+    )
 }
 
 #[cfg(windows)]
@@ -531,29 +639,49 @@ unsafe extern "system" fn xtq_register_waiter(
     }
     #[cfg(windows)]
     {
+        if wait.is_null() {
+            return E_INVALIDARG;
+        }
+        // The callback is admitted now so termination waits for the waiter
+        // thread to settle instead of racing a late signal.
+        let Ok(admitted) = q.admit_later(Work::Native(cb, ctx as usize)) else {
+            return E_ABORT;
+        };
         let t = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         q.waiters.lock().unwrap().insert(t, Arc::clone(&stop));
-        unsafe { *token = t };
-        let (hq, w, c) = (h as usize, wait as usize, ctx as usize);
-        let _ = std::thread::Builder::new()
+        let (hq, w) = (h as usize, wait as usize);
+        let spawned = std::thread::Builder::new()
             .name("strata-taskq-wait".into())
             .spawn(move || {
+                // SAFETY: queue allocations are never freed; `queue` checks
+                // the handle is still open.
+                let q = unsafe { &*(hq as *const Queue) };
                 while !stop.load(Ordering::Acquire) {
                     // WAIT_OBJECT_0 = 0; a failed wait ends the waiter.
                     match unsafe { WaitForSingleObject(w as *mut c_void, 50) } {
                         0 => {
-                            if let Some(q) = queue(hq as *mut Queue) {
-                                q.waiters.lock().unwrap().remove(&t);
-                                q.submit(hq as *mut Queue, port, Work::Native(cb, c));
+                            // Only the party that removes the token may act:
+                            // an unregistered, closed or terminated waiter
+                            // never fires (its admitted work is dropped).
+                            if q.waiters.lock().unwrap().remove(&t).is_some() {
+                                q.deliver_admitted(hq as *mut Queue, port, admitted);
                             }
                             return;
                         }
                         0x102 => {} // WAIT_TIMEOUT
-                        _ => return,
+                        _ => break,
                     }
                 }
+                q.waiters.lock().unwrap().remove(&t);
+                // Dropping `admitted` releases its in-flight count without
+                // invoking the callback.
             });
+        if spawned.is_err() {
+            q.waiters.lock().unwrap().remove(&t);
+            return E_OUTOFMEMORY;
+        }
+        unsafe { *token = t };
         S_OK
     }
 }
@@ -599,8 +727,10 @@ unsafe extern "system" fn xtq_terminate(
         return E_HANDLE;
     };
     {
-        let (mu, _) = &*q.lifecycle;
+        let (mu, cv) = &*q.lifecycle;
         mu.lock().unwrap().terminated = true;
+        // Wake delayed callbacks so they run cancelled now.
+        cv.notify_all();
     }
     for (_, stop) in q.waiters.lock().unwrap().drain() {
         stop.store(true, Ordering::Release);
@@ -814,16 +944,12 @@ unsafe extern "system" fn xasync_schedule(block: *mut XAsyncBlock, delay_ms: u32
     if delay_ms == 0 {
         return queue_ref.submit(q, 0, Work::Rust(Box::new(run)));
     }
-    let hq = q as usize;
-    let _ = std::thread::Builder::new()
-        .name("strata-xasync-delay".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
-            if let Some(q) = queue(hq as *mut Queue) {
-                q.submit(hq as *mut Queue, 0, Work::Rust(Box::new(run)));
-            }
-        });
-    S_OK
+    queue_ref.submit_delayed(
+        q,
+        0,
+        Duration::from_millis(u64::from(delay_ms)),
+        Work::Rust(Box::new(run)),
+    )
 }
 
 unsafe extern "system" fn xasync_complete(block: *mut XAsyncBlock, hr: i32, required: usize) {
@@ -1283,6 +1409,156 @@ mod tests {
                 st.finished.load(Ordering::Acquire),
                 "xtq_terminate(wait=true) must wait for in-flight callbacks"
             );
+            xtq_close(q);
+        }
+    }
+
+    #[test]
+    fn termination_cannot_miss_a_manual_callback_being_enqueued() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        unsafe {
+            let mut q = std::ptr::null_mut();
+            assert_eq!(xtq_create(2, 2, &mut q), S_OK);
+            let port = Arc::clone(&(*q).work);
+            let lifecycle = Arc::clone(&(*q).lifecycle);
+            // Stall insertion after the submitter has acquired lifecycle.
+            let held_items = port.items.lock().unwrap();
+            let canceled = Arc::new(AtomicUsize::new(0));
+            let result = Arc::clone(&canceled);
+            let handle = q as usize;
+            let (started_tx, started_rx) = mpsc::channel();
+            let submitter = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let q = handle as *mut Queue;
+                queue(q).unwrap().submit(q, 0, Work::Rust(Box::new(move |is_canceled| {
+                    if is_canceled {
+                        result.fetch_add(1, Ordering::Relaxed);
+                    }
+                })))
+            });
+            started_rx.recv().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while lifecycle.0.try_lock().is_ok() {
+                assert!(Instant::now() < deadline, "submitter did not reach admission");
+                std::thread::yield_now();
+            }
+            let (done_tx, done_rx) = mpsc::channel();
+            let terminator = std::thread::spawn(move || {
+                let status = xtq_terminate(handle as *mut Queue, true, std::ptr::null_mut(), None);
+                done_tx.send(status).unwrap();
+            });
+            drop(held_items);
+            assert_eq!(submitter.join().unwrap(), S_OK);
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
+            terminator.join().unwrap();
+            assert_eq!(canceled.load(Ordering::Relaxed), 1);
+            xtq_close(q);
+        }
+    }
+
+    #[test]
+    fn terminate_cancels_delayed_callbacks_before_the_terminated_callback() {
+        use std::sync::atomic::AtomicUsize;
+        struct Rec {
+            canceled: AtomicUsize,
+            ran: AtomicUsize,
+            canceled_at_termination: AtomicUsize,
+        }
+        unsafe extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+            let r = unsafe { &*(ctx as *const Rec) };
+            if canceled {
+                r.canceled.fetch_add(1, Ordering::SeqCst);
+            } else {
+                r.ran.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe extern "system" fn done(ctx: *mut c_void) {
+            let r = unsafe { &*(ctx as *const Rec) };
+            r.canceled_at_termination
+                .store(r.canceled.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        }
+        unsafe {
+            let mut q = std::ptr::null_mut();
+            assert_eq!(xtq_create(2, 2, &mut q), S_OK);
+            let rec = Rec {
+                canceled: AtomicUsize::new(0),
+                ran: AtomicUsize::new(0),
+                canceled_at_termination: AtomicUsize::new(0),
+            };
+            let ctx = (&rec as *const Rec).cast_mut().cast();
+            assert_eq!(xtq_submit_delayed(q, 0, 60_000, ctx, Some(cb)), S_OK);
+            assert_eq!(xtq_submit_delayed(q, 1, 60_000, ctx, Some(cb)), S_OK);
+            assert_eq!(xtq_submit_delayed(q, 7, 10, ctx, Some(cb)), E_INVALIDARG);
+            let start = Instant::now();
+            assert_eq!(xtq_terminate(q, true, ctx, Some(done)), S_OK);
+            assert!(start.elapsed() < Duration::from_secs(10), "terminate must wake delayed work");
+            assert_eq!(rec.canceled.load(Ordering::SeqCst), 2);
+            assert_eq!(rec.ran.load(Ordering::SeqCst), 0);
+            // The terminated callback observed both cancellations already.
+            assert_eq!(rec.canceled_at_termination.load(Ordering::SeqCst), 3);
+            assert_eq!(xtq_submit_delayed(q, 0, 5, ctx, Some(cb)), E_ABORT);
+            assert_eq!(rec.canceled.load(Ordering::SeqCst), 3);
+            xtq_close(q);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn waiters_fire_once_and_never_after_unregister_or_terminate() {
+        use std::sync::atomic::AtomicUsize;
+        unsafe extern "system" {
+            fn CreateEventW(sa: *mut c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+            fn SetEvent(h: *mut c_void) -> i32;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        static FIRED: AtomicUsize = AtomicUsize::new(0);
+        static CANCELED_WAITS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn on_wait(_: *mut c_void, canceled: bool) {
+            if canceled {
+                CANCELED_WAITS.fetch_add(1, Ordering::SeqCst);
+            } else {
+                FIRED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe {
+            let mut q = std::ptr::null_mut();
+            assert_eq!(xtq_create(2, 2, &mut q), S_OK);
+            let ev = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            assert!(!ev.is_null());
+            let mut token = 0u64;
+            assert_eq!(
+                xtq_register_waiter(q, 0, std::ptr::null_mut(), std::ptr::null_mut(), Some(on_wait), &mut token),
+                E_INVALIDARG
+            );
+
+            // Unregistered before the signal: never fires.
+            assert_eq!(xtq_register_waiter(q, 0, ev, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
+            xtq_unregister_waiter(q, token);
+            SetEvent(ev);
+            assert!(!xtq_dispatch(q, 0, 200));
+
+            // Signalled (manual-reset event still set): fires exactly once.
+            assert_eq!(xtq_register_waiter(q, 0, ev, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
+            assert!(xtq_dispatch(q, 0, 2000));
+            assert!(!xtq_dispatch(q, 0, 150));
+            assert_eq!(FIRED.load(Ordering::SeqCst), 1);
+
+            // A pending waiter on a terminated queue is dropped, not invoked.
+            let ev2 = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            assert_eq!(xtq_register_waiter(q, 0, ev2, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
+            assert_eq!(xtq_terminate(q, true, std::ptr::null_mut(), None), S_OK);
+            SetEvent(ev2);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(FIRED.load(Ordering::SeqCst), 1);
+            assert_eq!(CANCELED_WAITS.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                xtq_register_waiter(q, 0, ev2, std::ptr::null_mut(), Some(on_wait), &mut token),
+                E_ABORT
+            );
+            CloseHandle(ev);
+            CloseHandle(ev2);
             xtq_close(q);
         }
     }

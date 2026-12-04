@@ -55,7 +55,7 @@ pub enum TextureError {
 
 /// Schema version mixed into persistent texture-cache keys so detiler/layout
 /// algorithm changes cleanly invalidate stale on-disk entries.
-pub const TEXTURE_CACHE_SCHEMA_VERSION: u32 = 2;
+pub const TEXTURE_CACHE_SCHEMA_VERSION: u32 = 4;
 
 /// Expected byte length of the tightly packed detiled output for `model`.
 pub fn surface_tight_bytes(model: &SurfaceModel) -> usize {
@@ -70,45 +70,47 @@ pub fn surface_tight_bytes(model: &SurfaceModel) -> usize {
     total
 }
 
-/// Deterministic, cross-host persistent texture-cache key incorporating the
-/// schema version, complete surface layout (format, dimensions, swizzle mode,
-/// bpe, block size, shape/slices, mip range), and raw source bytes.
-pub fn surface_cache_key(model: &SurfaceModel, src: &[u8]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mut h = FNV_OFFSET;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-    };
-    mix(&TEXTURE_CACHE_SCHEMA_VERSION.to_le_bytes());
-    mix(&(model.format.as_raw() as u32).to_le_bytes());
-    mix(&model.desc.width.to_le_bytes());
-    mix(&model.desc.height.to_le_bytes());
-    mix(&[model.desc.sw_mode]);
-    mix(&model.desc.format.to_le_bytes());
-    mix(&(model.bpe as u32).to_le_bytes());
-    mix(&model.block.to_le_bytes());
-    mix(&model.first_level.to_le_bytes());
-    mix(&model.levels.to_le_bytes());
+/// The complete identity of a detiled surface for the persistent cache:
+/// schema version, every field [`SurfaceModel::detile_levels`] depends on
+/// (Vulkan and T# format, dimensions, swizzle mode, element size, block
+/// size, shape and slice count, mip range) and the source length plus a
+/// host-independent 128-bit digest of the source bytes. Linear row pitch,
+/// level and slice offsets are derived from these fields.
+pub fn surface_cache_identity(model: &SurfaceModel, src: &[u8]) -> Vec<u8> {
+    let mut id = Vec::with_capacity(80);
+    id.extend_from_slice(&TEXTURE_CACHE_SCHEMA_VERSION.to_le_bytes());
+    id.extend_from_slice(&(model.format.as_raw() as u32).to_le_bytes());
+    id.extend_from_slice(&model.desc.width.to_le_bytes());
+    id.extend_from_slice(&model.desc.height.to_le_bytes());
+    id.push(model.desc.sw_mode);
+    id.extend_from_slice(&model.desc.format.to_le_bytes());
+    id.extend_from_slice(&(model.bpe as u32).to_le_bytes());
+    id.extend_from_slice(&model.block.to_le_bytes());
+    id.extend_from_slice(&model.first_level.to_le_bytes());
+    id.extend_from_slice(&model.levels.to_le_bytes());
     let (shape_tag, shape_val) = match model.shape {
         ImageShape::D2 { layers } => (2u32, layers),
         ImageShape::Cube { cubes } => (3u32, cubes),
         ImageShape::D3 { depth } => (4u32, depth),
     };
-    mix(&shape_tag.to_le_bytes());
-    mix(&shape_val.to_le_bytes());
-    mix(&(src.len() as u64).to_le_bytes());
-    let content_hash = crate::texstore::hash_texture_key(
-        model.format.as_raw() as u32,
-        model.desc.width,
-        model.desc.height,
-        src,
-    );
-    mix(&content_hash.to_le_bytes());
-    h
+    id.extend_from_slice(&shape_tag.to_le_bytes());
+    id.extend_from_slice(&shape_val.to_le_bytes());
+    id.extend_from_slice(&(src.len() as u64).to_le_bytes());
+    id.extend_from_slice(&crate::texstore::content_digest(src).to_le_bytes());
+    id
+}
+
+/// Deterministic, cross-host persistent texture-cache key: FNV-1a of
+/// [`surface_cache_identity`]. Entries also store the identity itself, so a
+/// key collision is detected on read.
+pub fn surface_cache_key(model: &SurfaceModel, src: &[u8]) -> u64 {
+    surface_cache_key_of(&surface_cache_identity(model, src))
+}
+
+fn surface_cache_key_of(identity: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    identity.iter().fold(FNV_OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
 }
 
 /// The Vulkan format a translated shader may read a GFX10 format as.
@@ -707,7 +709,9 @@ impl SurfaceModel {
 
     /// The `detile.slang` jobs for every level and slice, and the packed
     /// size, when the GPU detiler reproduces [`Self::detile_all`] exactly:
-    /// 8×8 Morton surfaces with 1, 2, 4, 8 or 16-byte elements.
+    /// every swizzle mode this model covers (256-byte-pitch linear, 8×8
+    /// Morton and the bank-XOR variants; parity is tested in
+    /// `gpu_decode::tests`) with 1, 2, 4, 8 or 16-byte elements.
     pub fn gpu_detile_jobs(&self) -> Option<(Vec<crate::images::GpuDetileJob>, usize)> {
         if !matches!(self.bpe, 1 | 2 | 4 | 8 | 16)
             || crate::images::packed_stencil_offset(self.format).is_some()
@@ -717,10 +721,10 @@ impl SurfaceModel {
         let mut jobs = Vec::new();
         let mut cursor = 0usize;
         for m in self.first_level..self.first_level + self.levels {
-            let (d, tiling, foot) = self.slice_layout(m).ok()?;
-            if !matches!(tiling, Tiling::Morton) {
-                return None;
-            }
+            let (d, _tiling, foot) = self.slice_layout(m).ok()?;
+            let mode = crate::gpu_decode::Gfx10SwizzleMode::from_sw_mode(d.sw_mode)?;
+            // detile.slang indexes elements with 32-bit coordinates.
+            d.width.checked_mul(d.height)?;
             let mut at = self.level_offset(m).ok()?;
             for _ in 0..self.slices(m) {
                 jobs.push(crate::images::GpuDetileJob {
@@ -729,7 +733,7 @@ impl SurfaceModel {
                     width: d.width,
                     height: d.height,
                     bpp: self.bpe as u32,
-                    mode: 1,
+                    mode: mode.to_shader_mode(),
                 });
                 cursor += (d.width * d.height) as usize * self.bpe;
                 at += foot;
@@ -1725,7 +1729,7 @@ impl TextureCache {
             && depth.is_none()
             && src.len() >= self.async_min
             && self.pending_bytes.saturating_add(footprint as u64) <= self.staging_limit;
-        // Large Morton surfaces: detile on the GPU without waiting.
+        // Large modelled surfaces: detile on the GPU without waiting.
         if async_ok
             && self.store.is_none()
             && src.len() >= self.gpu_detile_min
@@ -1962,22 +1966,20 @@ impl TextureCache {
         model: &SurfaceModel,
         src: &[u8],
     ) -> Result<Vec<u8>, TextureError> {
-        let store_key = self
+        let identity = self
             .store
             .as_ref()
-            .map(|_| surface_cache_key(model, src));
-        if let (Some(store), Some(sk)) = (self.store.as_mut(), store_key)
-            && let Some(cached) = store.get(sk)
+            .map(|_| surface_cache_identity(model, src));
+        let store_key = identity.as_deref().map(surface_cache_key_of);
+        if let (Some(store), Some(sk), Some(id)) = (self.store.as_mut(), store_key, &identity)
+            && let Some(cached) = store.get_identified(sk, id, surface_tight_bytes(model))
         {
-            let expected_len = surface_tight_bytes(model);
-            if cached.len() == expected_len {
-                self.store_hits += 1;
-                return Ok(cached);
-            }
+            self.store_hits += 1;
+            return Ok(cached);
         }
         let tight = model.detile_all(src)?;
-        if let (Some(store), Some(sk)) = (self.store.as_ref(), store_key) {
-            let _ = store.put(sk, &tight);
+        if let (Some(store), Some(sk), Some(id)) = (self.store.as_ref(), store_key, &identity) {
+            let _ = store.put_identified(sk, id, &tight);
         }
         Ok(tight)
     }
@@ -2379,32 +2381,41 @@ mod tests {
         let (jobs, tight_len) = m.gpu_detile_jobs().unwrap();
         assert_eq!(jobs.len(), 6);
         assert_eq!(tight_len, cpu.len());
-        // What detile.slang mode 1 computes, per job.
-        let mut gpu = vec![0u8; tight_len];
-        for j in &jobs {
-            let bpp = j.bpp as usize;
-            for y in 0..j.height as usize {
-                for x in 0..j.width as usize {
-                    let t = j.src_offset as usize + morton_offset(x, y, j.width as usize, bpp);
-                    let o = j.dst_offset as usize + (y * j.width as usize + x) * bpp;
-                    gpu[o..o + bpp].copy_from_slice(&src[t..t + bpp]);
+        // What detile.slang computes, per job (its CPU mirror).
+        let detile_like_gpu = |m: &SurfaceModel, src: &[u8]| {
+            let (jobs, tight_len) = m.gpu_detile_jobs().unwrap();
+            let mut gpu = vec![0u8; tight_len];
+            for j in &jobs {
+                let bpp = j.bpp as usize;
+                for y in 0..j.height {
+                    for x in 0..j.width {
+                        let t = j.src_offset as usize
+                            + crate::gpu_decode::shader_tiled_offset(x, y, j.width, j.bpp, j.mode)
+                                as usize;
+                        let o = j.dst_offset as usize
+                            + (y as usize * j.width as usize + x as usize) * bpp;
+                        gpu[o..o + bpp].copy_from_slice(&src[t..t + bpp]);
+                    }
                 }
             }
+            gpu
+        };
+        assert_eq!(detile_like_gpu(&m, &src), cpu);
+        // Linear (256-byte pitch) and bank-XOR surfaces, including BCn
+        // blocks, take the GPU path with identical output.
+        for (sw, format) in [(0u8, 56u16), (25, 56), (26, 109), (27, 121)] {
+            let mut d = desc(21, 10, sw);
+            d.format = format;
+            d.kind = ImageKind::Tex2DArray;
+            d.depth = 3;
+            d.last_level = 1;
+            let m = TextureCache::model(&d.encode(), None).unwrap();
+            let src: Vec<u8> = (0..m.footprint().unwrap()).map(|i| (i * 7 + 3) as u8).collect();
+            assert_eq!(detile_like_gpu(&m, &src), m.detile_levels(&src).unwrap(), "SW {sw}");
         }
-        assert_eq!(gpu, cpu);
-        // Linear and bank-XOR surfaces stay on the CPU path.
-        assert!(
-            TextureCache::model(&desc(16, 16, 0).encode(), None)
-                .unwrap()
-                .gpu_detile_jobs()
-                .is_none()
-        );
-        assert!(
-            TextureCache::model(&desc(16, 16, 25).encode(), None)
-                .unwrap()
-                .gpu_detile_jobs()
-                .is_none()
-        );
+        // Modes the CPU model refuses have no GPU jobs either.
+        assert!(TextureCache::model(&desc(16, 16, 24).encode(), None)
+            .is_ok_and(|m| m.gpu_detile_jobs().is_none()));
     }
 
     #[test]
@@ -2421,6 +2432,9 @@ mod tests {
             (0, ImageKind::Tex2DArray, 2, 56),
             (9, ImageKind::Tex2D, 1, 109),
             (9, ImageKind::Tex3D, 5, 56),
+            (25, ImageKind::Tex2D, 1, 56),
+            (26, ImageKind::Tex2DArray, 2, 109),
+            (27, ImageKind::Tex2D, 1, 56),
         ] {
             let mut descriptor = desc(19, 11, mode);
             descriptor.kind = kind;
@@ -3259,5 +3273,66 @@ mod streaming_budget_and_eviction_tests {
         arrayed.shape = ImageShape::D2 { layers: 2 };
         assert_ne!(surface_cache_key(&arrayed, &bytes), k_base);
         assert_eq!(surface_tight_bytes(&arrayed), 16 * 16 * 4 * 2);
+
+        // Linear row pitch is derived from width and element size, so a
+        // change of either must invalidate an otherwise identical source.
+        let mut wider = base_model;
+        wider.desc.width = 65;
+        assert_ne!(surface_cache_key(&wider, &bytes), k_base);
+        let mut element_size = base_model;
+        element_size.bpe = 8;
+        assert_ne!(surface_cache_key(&element_size, &bytes), k_base);
+        let mut first_mip = base_model;
+        first_mip.first_level = 1;
+        assert_ne!(surface_cache_key(&first_mip, &bytes), k_base);
+        let mut blocked = base_model;
+        blocked.block = 4;
+        assert_ne!(surface_cache_key(&blocked, &bytes), k_base);
+        let mut changed_bytes = bytes.clone();
+        changed_bytes[123] ^= 1;
+        assert_ne!(surface_cache_key(&base_model, &changed_bytes), k_base);
+    }
+
+    #[test]
+    fn persistent_store_round_trips_through_the_live_detile_path() {
+        let dir = std::env::temp_dir()
+            .join(format!("strata_texture_store_live_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cache = TextureCache::new();
+        cache.attach_store(crate::texstore::TextureStore::open(&dir).unwrap());
+        let model_for = |sw: u8, layers: u32, last_level: u8| {
+            let mut d = ImageDescriptor::decode([0; 8]);
+            (d.width, d.height, d.sw_mode, d.format) = (24, 16, sw, 56);
+            d.kind = if layers > 1 { ImageKind::Tex2DArray } else { ImageKind::Tex2D };
+            d.depth = layers;
+            d.last_level = last_level;
+            TextureCache::model(&d.encode(), None).unwrap()
+        };
+        let base = model_for(9, 1, 0);
+        let src: Vec<u8> = (0..base.footprint().unwrap()).map(|i| (i * 11) as u8).collect();
+        let first = cache.detile_or_store(&base, &src).unwrap();
+        assert_eq!(cache.store_hits, 0);
+        assert_eq!(cache.detile_or_store(&base, &src).unwrap(), first);
+        assert_eq!(cache.store_hits, 1);
+        // Same bytes under other layouts never reuse the stored entry.
+        for other in [model_for(25, 1, 0), model_for(26, 1, 0), model_for(0, 1, 0)] {
+            let bytes = &src[..other.footprint().unwrap().min(src.len())];
+            if bytes.len() < other.footprint().unwrap() {
+                continue;
+            }
+            let tight = cache.detile_or_store(&other, bytes).unwrap();
+            assert_eq!(tight, other.detile_levels(bytes).unwrap());
+        }
+        assert_eq!(cache.store_hits, 1);
+        // A corrupted entry is recomputed, not trusted.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let mut bytes = std::fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 0xFF;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        assert_eq!(cache.detile_or_store(&base, &src).unwrap(), first);
+        assert_eq!(cache.store_hits, 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

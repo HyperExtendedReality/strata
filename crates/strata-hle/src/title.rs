@@ -74,8 +74,13 @@ pub struct TitleModule {
     /// Where it was read from.
     pub path: PathBuf,
     pub image: MappedImage,
-    /// Reference count for `LoadLibrary` / `FreeLibrary` lifecycle tracking.
+    /// References held on the module: one per successful `LoadLibrary`, one
+    /// per title module that imports from it, and one for the executable.
+    /// At zero the module is detached, unregistered and unmapped.
     pub ref_count: AtomicU32,
+    /// Title modules this one imports from (each holding one reference),
+    /// released when this one is unloaded.
+    deps: Mutex<Vec<&'static TitleModule>>,
 }
 
 impl TitleModule {
@@ -202,6 +207,9 @@ fn may_be_title_dll(dll: &str) -> bool {
 
 struct TitleResolver {
     name: String,
+    /// Title modules (file names) the image's imports were bound into,
+    /// forwarder hops included.
+    deps: Vec<String>,
 }
 
 impl ImportResolver for TitleResolver {
@@ -216,10 +224,19 @@ impl ImportResolver for TitleResolver {
     fn resolve(&mut self, dll: &str, func: &str) -> Resolution {
         match crate::loader::resolve_without_title(dll, func) {
             r @ (Resolution::Hle(_) | Resolution::Host(_) | Resolution::Title(_)) => r,
-            other if may_be_title_dll(dll) => match title_export(dll, func) {
-                Some(addr) => Resolution::Title(addr),
-                None if title_dll_file(&module_file_name(dll)).is_some() => Resolution::Unresolved,
-                None => other,
+            other if may_be_title_dll(dll) => match title_export_tracked(dll, func) {
+                (Some(addr), visited) => {
+                    for name in visited {
+                        if name != self.name && !self.deps.contains(&name) {
+                            self.deps.push(name);
+                        }
+                    }
+                    Resolution::Title(addr)
+                }
+                (None, _) if title_dll_file(&module_file_name(dll)).is_some() => {
+                    Resolution::Unresolved
+                }
+                (None, _) => other,
             },
             other => other,
         }
@@ -240,8 +257,21 @@ impl ImportResolver for TitleResolver {
 /// `dll!func` from a title DLL, mapping the DLL first if needed, and following
 /// PE export forwarders with cycle and depth protection.
 fn title_export(dll: &str, func: &str) -> Option<usize> {
+    title_export_tracked(dll, func).0
+}
+
+/// As [`title_export`], also returning every title module (file name) the
+/// lookup passed through, forwarder hops included.
+fn title_export_tracked(dll: &str, func: &str) -> (Option<usize>, Vec<String>) {
     let mut visited = Vec::new();
-    title_export_inner(dll, func, &mut visited)
+    let addr = title_export_inner(dll, func, &mut visited);
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in visited {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (addr, names)
 }
 
 fn resolve_export_from_list(
@@ -258,7 +288,11 @@ fn resolve_export_from_list(
     if let Some(ref fwd) = entry.forwarder {
         return Some(Err(fwd.clone()));
     }
-    (entry.rva != 0).then(|| Ok(base + entry.rva as usize))
+    if entry.rva == 0 {
+        None
+    } else {
+        base.checked_add(entry.rva as usize).map(Ok)
+    }
 }
 
 fn title_export_inner(
@@ -343,21 +377,32 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
         path: path.to_owned(),
         source,
     })?;
-    let result = MappedImage::load_with(
-        &bytes,
-        &mut TitleResolver {
-            name: name.to_owned(),
-        },
-    );
-    let mut reg = registry();
-    reg.pending.retain(|(n, ..)| n != name);
+    let mut resolver = TitleResolver {
+        name: name.to_owned(),
+        deps: Vec::new(),
+    };
+    let result = MappedImage::load_with(&bytes, &mut resolver);
+    registry().pending.retain(|(n, ..)| n != name);
     let image = result?;
+    // Each title module bound into holds a reference for this importer.
+    // (A module still being bound further up the stack, an import cycle,
+    // is not registered yet and is not counted.)
+    let deps: Vec<&'static TitleModule> = resolver
+        .deps
+        .iter()
+        .filter_map(|dep| find_module(dep))
+        .collect();
+    for dep in &deps {
+        dep.ref_count.fetch_add(1, Ordering::AcqRel);
+    }
     let module: &'static TitleModule = Box::leak(Box::new(TitleModule {
         name: name.to_owned(),
         path: path.to_owned(),
         image,
-        ref_count: AtomicU32::new(1),
+        ref_count: AtomicU32::new(0),
+        deps: Mutex::new(deps),
     }));
+    let mut reg = registry();
     reg.modules.push(module);
     if module.image.is_dll {
         reg.unattached.push(module);
@@ -365,31 +410,110 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
     Ok(module)
 }
 
+/// Drops one reference to `m`. At zero it is detached (`DLL_PROCESS_DETACH`),
+/// unregistered, its own references on its dependencies are dropped in turn,
+/// and it is unmapped, so a later `LoadLibrary` maps it afresh. The
+/// executable is never unloaded. Returns `false` when `m` held no reference.
+fn release_module(m: &'static TitleModule) -> bool {
+    let _lock = lock_loader();
+    if registry().main.is_some_and(|main| std::ptr::eq(main, m)) {
+        return true;
+    }
+    let previous = m
+        .ref_count
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    match previous {
+        Err(_) => false,
+        Ok(1) => {
+            // SAFETY: the module's imports remain bound while detaching.
+            unsafe { m.image.detach() };
+            retire_modules(&[m]);
+            true
+        }
+        Ok(_) => true,
+    }
+}
+
+/// Unregisters `batch` (modules being unloaded together, none attached any
+/// more), drops their references on modules outside the batch, and unmaps
+/// them.
+fn retire_modules(batch: &[&'static TitleModule]) {
+    let in_batch = |m: &TitleModule| batch.iter().any(|b| std::ptr::eq(*b, m));
+    {
+        let mut reg = registry();
+        reg.modules.retain(|m| !in_batch(m));
+        reg.unattached.retain(|m| !in_batch(m));
+    }
+    for m in batch {
+        let deps = std::mem::take(&mut *m.deps.lock().unwrap_or_else(|e| e.into_inner()));
+        for dep in deps.into_iter().filter(|d| !in_batch(d)) {
+            release_module(dep);
+        }
+    }
+    for m in batch {
+        crate::crash::log_line(&format!("unloaded title module {}", m.name));
+        // SAFETY: unregistered and detached: no title code reaches it through
+        // the loader any more. (Code still running in it would fault, as it
+        // would after `FreeLibrary` on Windows.)
+        unsafe { m.image.release_mapping() };
+    }
+}
+
+/// Unloads the modules queued for attach from position `start` on: those a
+/// failed load mapped and bound before it failed. Earlier entries belong to
+/// an outer load still in progress on this thread (a `DllMain` loading).
+fn discard_unattached_from(start: usize) {
+    let _lock = lock_loader();
+    let batch: Vec<_> = {
+        let mut reg = registry();
+        let start = start.min(reg.unattached.len());
+        reg.unattached.drain(start..).collect()
+    };
+    if !batch.is_empty() {
+        retire_modules(&batch);
+    }
+}
+
 /// Attaches every DLL bound since the last call, dependencies first.
-/// If any `DllMain` returns `FALSE`, rolls back (detaches in reverse order)
-/// the DLLs attached in this batch and removes the failed module from the
-/// active module registry.
+///
+/// If any `DllMain` returns `FALSE`, the whole batch fails as one load does
+/// on Windows: the DLLs attached in it are detached in reverse order, and
+/// they, the failed one and the ones not yet attached are unregistered and
+/// unmapped, dropping their references on modules loaded earlier. None of
+/// them is left registered half-initialized.
 fn attach_pending() -> Result<(), String> {
+    attach_pending_from(0)
+}
+
+/// As [`attach_pending`] for the queue entries from `start` on, which a load
+/// nested in an outer one's `DllMain` added (the outer entries are the outer
+/// load's to attach or roll back).
+fn attach_pending_from(start: usize) -> Result<(), String> {
     let _lock = lock_loader();
     let mut attached_this_batch: Vec<&'static TitleModule> = Vec::new();
     loop {
         let next = {
             let mut reg = registry();
-            if reg.unattached.is_empty() {
+            if reg.unattached.len() <= start {
                 return Ok(());
             }
-            reg.unattached.remove(0)
+            reg.unattached.remove(start)
         };
         // SAFETY: the DLL's imports are bound; this is its loader attach.
         if !unsafe { next.image.attach() } {
             crate::crash::log_line(&format!("DllMain of {} returned FALSE", next.name));
-            // Roll back any dependencies attached in this batch in reverse order.
-            for dep in attached_this_batch.into_iter().rev() {
+            for dep in attached_this_batch.iter().rev() {
+                // SAFETY: attached above; imports still bound.
                 unsafe { dep.image.detach() };
             }
-            let mut reg = registry();
-            reg.modules.retain(|m| m.base() != next.base());
-            reg.unattached.clear();
+            let mut batch = attached_this_batch;
+            batch.push(next);
+            {
+                let mut reg = registry();
+                let start = start.min(reg.unattached.len());
+                batch.extend(reg.unattached.drain(start..));
+            }
+            retire_modules(&batch);
             return Err(next.name.clone());
         }
         attached_this_batch.push(next);
@@ -498,7 +622,35 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
         .or_else(|| path.parent().map(Path::to_path_buf));
     registry().search_dir = dir;
     let name = module_file_name(&path.to_string_lossy());
-    let main = load_module(&name, path)?;
+    let main = match load_module(&name, path) {
+        Ok(main) => main,
+        Err(e) => {
+            discard_unattached_from(0);
+            crate::crash::log_line(&format!(
+                "cannot load {} at the {} stage: {e}",
+                path.display(),
+                e.stage()
+            ));
+            return Err(e);
+        }
+    };
+    // The executable holds itself; it is never unloaded.
+    main.ref_count.fetch_add(1, Ordering::AcqRel);
+    let report = &main.image.bind_report;
+    if report.stubbed() > 0 {
+        crate::crash::log_line(&format!(
+            "{name}: {} import(s) bound to implementations, {} to stubs that do not perform the call: {}",
+            report.bound(),
+            report.stubbed(),
+            report
+                .unresolved
+                .iter()
+                .chain(&report.deferred)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if crate::loader::looks_like_pc_exe(&[name.as_str()]) {
         eprintln!(
             "[strata-hle] WARNING: '{name}' appears to be a standard PC binary rather than an Xbox/GDK console title"
@@ -776,6 +928,8 @@ fn load_library_for_title(raw: &str, flags: u32) -> Option<Handle> {
         return crate::hooks::hook_load_library(&name).map(|h| h as Handle);
     }
     if let Some(m) = find_module(&name) {
+        // A module still in a pending batch (its load running further up
+        // this thread's stack) is handed out as Windows does for nested loads.
         m.ref_count.fetch_add(1, Ordering::AcqRel);
         return Some(m.image.module);
     }
@@ -786,9 +940,14 @@ fn load_library_for_title(raw: &str, flags: u32) -> Option<Handle> {
         return None;
     }
     let path = title_dll_file(&name)?;
+    let _lock = lock_loader();
+    let start = registry().unattached.len();
     match load_module(&name, &path) {
-        Ok(m) => match attach_pending() {
-            Ok(()) => Some(m.image.module),
+        Ok(m) => match attach_pending_from(start) {
+            Ok(()) => {
+                m.ref_count.fetch_add(1, Ordering::AcqRel);
+                Some(m.image.module)
+            }
             Err(failed) => {
                 crate::crash::log_line(&format!(
                     "LoadLibrary({raw}) failed: DllMain of {failed} returned FALSE"
@@ -799,7 +958,12 @@ fn load_library_for_title(raw: &str, flags: u32) -> Option<Handle> {
             }
         },
         Err(e) => {
-            crate::crash::log_line(&format!("LoadLibrary({raw}) failed: {e}"));
+            // Dependencies mapped for it are not left registered unattached.
+            discard_unattached_from(start);
+            crate::crash::log_line(&format!(
+                "LoadLibrary({raw}) failed at the {} stage: {e}",
+                e.stage()
+            ));
             // SAFETY: no preconditions.
             unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
             Some(std::ptr::null_mut())
@@ -864,7 +1028,10 @@ unsafe extern "system" fn hook_get_proc_address(module: Handle, name: *const i8)
         });
     }
     if let Some(m) = module_by_handle(module as usize) {
-        return m.image.export(&func).unwrap_or_else(|| {
+        // Resolve through the same forwarder-aware path as import binding.
+        // `MappedImage::export` intentionally excludes forwarder RVAs, which
+        // are strings in the export directory rather than callable addresses.
+        return title_export(&m.name, &func).unwrap_or_else(|| {
             // SAFETY: no preconditions.
             unsafe { SetLastError(ERROR_PROC_NOT_FOUND) };
             0
@@ -1061,14 +1228,14 @@ unsafe extern "system" fn hook_free_library(module: Handle) -> i32 {
         return 1;
     }
     if let Some(m) = module_by_handle(module as usize) {
-        let prev = m.ref_count.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            // SAFETY: module's imports remain mapped while detaching.
-            unsafe { m.image.detach() };
-            let mut reg = registry();
-            reg.modules.retain(|entry| entry.base() != m.base());
+        // An unloaded module is unregistered and unmapped, so a stale handle
+        // reaches the host below, which rejects it.
+        if release_module(m) {
+            return 1;
         }
-        return 1;
+        // SAFETY: no preconditions.
+        unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
+        return 0;
     }
     type F = unsafe extern "system" fn(Handle) -> i32;
     // SAFETY: the host export has this signature.
@@ -1133,6 +1300,43 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_exports_resolve_forwarders_and_reject_cycles() {
+        fn export(name: &str, ordinal: u32, rva: u32, forwarder: Option<&str>) -> ExportFunc {
+            ExportFunc { name: name.into(), ordinal, rva, forwarder: forwarder.map(str::to_owned) }
+        }
+        let a = "strata_forward_test_a.dll";
+        let b = "strata_forward_test_b.dll";
+        {
+            let mut reg = registry();
+            reg.pending.push((a.into(), 0x10000, vec![
+                export("Entry", 1, 0, Some("strata_forward_test_b.#7")),
+                export("Cycle", 2, 0, Some("strata_forward_test_b.Cycle")),
+                export("MultiHop", 3, 0, Some("strata_forward_test_b.Next")),
+                export("Invalid", 4, 0, Some("not-a-forwarder")),
+            ]));
+            reg.pending.push((b.into(), 0x20000, vec![
+                export("", 7, 0x123, None),
+                export("Cycle", 8, 0, Some("strata_forward_test_a.Cycle")),
+                export("Next", 9, 0, Some("strata_forward_test_b.#7")),
+            ]));
+        }
+        let resolved = title_export(a, "Entry");
+        let cycle = title_export(a, "Cycle");
+        let missing = title_export(a, "Missing");
+        let multihop = title_export(a, "MultiHop");
+        let invalid = title_export(a, "Invalid");
+        let ordinal = title_export(b, "ordinal#7");
+        registry().pending.retain(|(name, ..)| name != a && name != b);
+        assert_eq!(resolved, Some(0x20123));
+        assert_eq!(cycle, None);
+        assert_eq!(missing, None);
+        assert_eq!(multihop, Some(0x20123));
+        assert_eq!(ordinal, Some(0x20123));
+        assert_eq!(invalid, None);
+        assert_eq!(resolve_export_from_list(usize::MAX, &[export("Bad", 1, 1, None)], "Bad"), None);
+    }
 
     #[test]
     fn module_names_normalise_like_the_windows_loader() {
@@ -1211,5 +1415,98 @@ mod tests {
             CloseHandle(h);
         }
         assert_eq!(code, 42);
+    }
+
+    /// A DLL whose `DllMain` counts calls per reason in `.data` and returns
+    /// `ret`; exports `Probe` (returns the process-attach count). Optionally
+    /// imports `import.0!import.1`.
+    fn lifecycle_dll(name: &str, ret: u8, import: Option<(&str, &str)>) -> Vec<u8> {
+        use crate::testpe::{DATA, RDATA, TEXT, TestPe, at, rel};
+        let mut pe = TestPe {
+            dll: true,
+            dll_name: name.into(),
+            ..Default::default()
+        };
+        at(&mut pe.text, 0x00, &[0x89, 0xD2, 0x48, 0x8D, 0x05]);
+        at(&mut pe.text, 0x05, &rel(TEXT + 2, 7, DATA));
+        at(&mut pe.text, 0x09, &[0xFF, 0x04, 0x90, 0xB8, ret, 0x00, 0x00, 0x00, 0xC3]);
+        at(&mut pe.text, 0x20, &[0x8B, 0x05]);
+        at(&mut pe.text, 0x22, &rel(TEXT + 0x20, 6, DATA + 4));
+        at(&mut pe.text, 0x26, &[0xC3]);
+        at(&mut pe.data, 0, &[0; 16]);
+        if let Some((dll, func)) = import {
+            let desc = [RDATA + 0x40, 0, 0, RDATA + 0x80, RDATA + 0x60]
+                .map(u32::to_le_bytes)
+                .concat();
+            at(&mut pe.rdata, 0, &desc);
+            for table in [0x40, 0x60] {
+                at(
+                    &mut pe.rdata,
+                    table,
+                    &[u64::from(RDATA + 0xC0), 0].map(u64::to_le_bytes).concat(),
+                );
+            }
+            at(&mut pe.rdata, 0x80, format!("{dll}\0").as_bytes());
+            at(&mut pe.rdata, 0xC2, format!("{func}\0").as_bytes());
+            at(&mut pe.rdata, 0xFF, &[0]);
+            pe.dirs = vec![(1, RDATA, 40)];
+        }
+        pe.exports = vec![("Probe".into(), TEXT + 0x20)];
+        pe.build()
+    }
+
+    #[test]
+    fn title_dll_references_unload_and_failed_attach_rolls_back() {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _policy = crate::stubs::policy_lock(UnimplementedPolicy::ReturnNotImpl);
+        let dir = std::env::temp_dir().join(format!("strata-title-life-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = "strata_life_a.dll";
+        let b = "strata_life_b.dll";
+        let c = "strata_life_c.dll";
+        std::fs::write(dir.join(a), lifecycle_dll(a, 1, None)).unwrap();
+        std::fs::write(dir.join(b), lifecycle_dll(b, 1, Some((c, "Probe")))).unwrap();
+        std::fs::write(dir.join(c), lifecycle_dll(c, 0, None)).unwrap();
+        let saved = registry().search_dir.replace(dir.clone());
+
+        let probe = |h: Handle| {
+            let p = unsafe { hook_get_proc_address(h, c"Probe".as_ptr()) };
+            assert_ne!(p, 0);
+            let f: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute(p) };
+            unsafe { f() }
+        };
+
+        // Two loads, one attach; the module stays until the last free.
+        let h1 = load_library_for_title(a, 0).expect("title dll").cast::<c_void>();
+        assert!(!h1.is_null());
+        let h2 = load_library_for_title(a, 0).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(probe(h1), 1);
+        assert_eq!(find_module(a).unwrap().ref_count.load(Ordering::SeqCst), 2);
+        assert_eq!(unsafe { hook_free_library(h1) }, 1);
+        assert!(find_module(a).is_some_and(|m| m.image.is_attached()));
+        assert_eq!(unsafe { hook_free_library(h1) }, 1);
+        assert!(find_module(a).is_none(), "released at zero references");
+
+        // A reload maps the image afresh (its .data starts over).
+        let h3 = load_library_for_title(a, 0).unwrap();
+        assert!(!h3.is_null());
+        assert_eq!(probe(h3), 1);
+        assert_eq!(unsafe { hook_free_library(h3) }, 1);
+        assert!(find_module(a).is_none());
+
+        // b imports from c, whose DllMain fails: the whole load fails and
+        // neither is left registered or queued half-initialized.
+        let hb = load_library_for_title(b, 0).unwrap();
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert!(hb.is_null());
+        assert_eq!(err, Some(ERROR_DLL_INIT_FAILED as i32));
+        assert!(find_module(b).is_none());
+        assert!(find_module(c).is_none());
+        assert!(registry().unattached.is_empty());
+
+        registry().search_dir = saved;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

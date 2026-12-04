@@ -50,6 +50,7 @@ const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_SPEC_CONSTANT: u16 = 50;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_PARAMETER: u16 = 55;
@@ -240,6 +241,7 @@ const MEM_ALIGNED: u32 = 0x2;
 const IMG_OP_BIAS: u32 = 0x1;
 const IMG_OP_LOD: u32 = 0x2;
 const IMG_OP_GRAD: u32 = 0x4;
+const IMG_OP_CONST_OFFSET: u32 = 0x8;
 
 /// Descriptor set 0 bindings images use (the runner's global layout).
 /// Each image class is its own binding (a SPIR-V image type fixes its
@@ -428,7 +430,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 uses_quad = true;
                 uses_subgroup = true;
             }
-            SsaOp::WaveBallot64(_) | SsaOp::WaveBallot64Paired(_, _)
+            SsaOp::WaveBallot64(_)
+            | SsaOp::WaveBallot64Paired(_, _)
             | SsaOp::WaveReadFirstLane(_)
             | SsaOp::WaveShuffle { .. }
             | SsaOp::WaveAny(_)
@@ -649,13 +652,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             module.spill_backing,
             crate::spill::SpillBacking::BdaScratch { .. }
         );
-    // PairedLane2x keeps both 32-lane halves in host registers (zero LDS/barriers).
-    let paired_lane_2x =
-        module.stage_config.wave_strategy == crate::wave::WaveLoweringStrategy::PairedLane2x;
+    // Only `WaveBallot64Paired` keeps both 32-lane halves in host registers.
+    // A plain `WaveBallot64` still needs the workgroup exchange even when the
+    // strategy is PairedLane2x: lowering does not fold every ballot, and a
+    // subgroup ballot on a Wave32 host sees only lanes 0..31.
+    let has_unpaired_ballot = live().any(|i| matches!(i.op, SsaOp::WaveBallot64(_)));
     // These exchanges include workgroup barriers, so only insert them where
-    // every invocation reaches every ballot and PairedLane2x is not active.
-    let shared_ballots = module.uses_wave64_ballot
-        && !paired_lane_2x
+    // every invocation reaches every ballot.
+    let shared_ballots = has_unpaired_ballot
         && stage == Stage::Compute
         && !use_thread_dims
         && module
@@ -1449,6 +1453,50 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             }
         }
     }
+    // `ConstOffset` vectors (signed int2 / int3) for constant texel offsets.
+    let mut const_offsets: HashMap<(usize, [i8; 3]), u32> = HashMap::new();
+    {
+        let mut t_ivec: [Option<u32>; 2] = [None, None];
+        let mut const_i32: HashMap<i8, u32> = HashMap::new();
+        for inst in module.blocks.iter().flat_map(|b| &b.insts) {
+            if inst.dead {
+                continue;
+            }
+            let (dim, ext) = match &inst.op {
+                SsaOp::ImageSample { dim, ext, .. }
+                | SsaOp::ImageSampleDref { dim, ext, .. }
+                | SsaOp::ImageGather { dim, ext, .. } => (*dim, ext),
+                _ => continue,
+            };
+            let Some(o) = ext.const_offset else {
+                continue;
+            };
+            let n = const_offset_components(dim);
+            if const_offsets.contains_key(&(n, o)) {
+                continue;
+            }
+            let t_vec = *t_ivec[n - 2].get_or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_TYPE_VECTOR, &[id, t_i32, n as u32]);
+                id
+            });
+            let comps: Vec<u32> = o[..n]
+                .iter()
+                .map(|&c| {
+                    *const_i32.entry(c).or_insert_with(|| {
+                        let id = w.id();
+                        w.inst(OP_CONSTANT, &[t_i32, id, i32::from(c) as u32]);
+                        id
+                    })
+                })
+                .collect();
+            let id = w.id();
+            let mut ops = vec![t_vec, id];
+            ops.extend(comps);
+            w.inst(OP_CONSTANT_COMPOSITE, &ops);
+            const_offsets.insert((n, o), id);
+        }
+    }
     // Constants the image coordinate builders use (cube face decoding).
     for val in [4u32, 6, 7, 8, 16] {
         const_u32.entry(val).or_insert_with(|| {
@@ -2120,9 +2168,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     // Saturate to [0, u32::MAX] and map NaN -> 0 before OpConvertFToU.
                     let x = val_map[a];
                     let hi_clamped = w.id();
-                    w.inst(OP_EXT_INST, &[t_f32, hi_clamped, glsl_ext, GLSL_FMIN, x, c_fu32_max]);
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, hi_clamped, glsl_ext, GLSL_FMIN, x, c_fu32_max],
+                    );
                     let clamped = w.id();
-                    w.inst(OP_EXT_INST, &[t_f32, clamped, glsl_ext, GLSL_FMAX, hi_clamped, c_fzero]);
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, clamped, glsl_ext, GLSL_FMAX, hi_clamped, c_fzero],
+                    );
                     let conv = w.id();
                     w.inst(OP_CONVERT_F_TO_U, &[t_u32, conv, clamped]);
                     let is_nan = w.id();
@@ -2148,9 +2202,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     // Saturate to [i32::MIN, i32::MAX] and map NaN -> 0 before OpConvertFToS.
                     let x = val_map[a];
                     let hi_clamped = w.id();
-                    w.inst(OP_EXT_INST, &[t_f32, hi_clamped, glsl_ext, GLSL_FMIN, x, c_fi32_max]);
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, hi_clamped, glsl_ext, GLSL_FMIN, x, c_fi32_max],
+                    );
                     let clamped = w.id();
-                    w.inst(OP_EXT_INST, &[t_f32, clamped, glsl_ext, GLSL_FMAX, hi_clamped, c_fi32_min]);
+                    w.inst(
+                        OP_EXT_INST,
+                        &[t_f32, clamped, glsl_ext, GLSL_FMAX, hi_clamped, c_fi32_min],
+                    );
                     let conv = w.id();
                     w.inst(OP_CONVERT_F_TO_S, &[t_u32, conv, clamped]);
                     let is_nan = w.id();
@@ -2659,6 +2719,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 } => {
                     let di = dim_index(*dim);
                     let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let const_off = ext
+                        .const_offset
+                        .map(|o| const_offsets[&(const_offset_components(*dim), o)]);
                     let (cu, cv, cw) = sample_ext_coords(
                         &mut w,
                         &cube_ids,
@@ -2678,9 +2741,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     if let Some((dx, dy)) = grad {
                         let gx = grad_vec(&mut w, &cube_ids, *dim, dx.map(|x| val_map[&x]));
                         let gy = grad_vec(&mut w, &cube_ids, *dim, dy.map(|x| val_map[&x]));
-                        w.inst(
+                        image_inst(
+                            &mut w,
                             OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                             &[t_v4f, texel, si, coord, IMG_OP_GRAD, gx, gy],
+                            4,
+                            const_off,
                         );
                     } else if let Some(min) = ext.min_lod {
                         let base = if *implicit {
@@ -2701,16 +2767,19 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             OP_EXT_INST,
                             &[t_f32, clamped, glsl_ext, GLSL_FMAX, lod_id, val_map[&min]],
                         );
-                        w.inst(
+                        image_inst(
+                            &mut w,
                             OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                             &[t_v4f, texel, si, coord, IMG_OP_LOD, clamped],
+                            4,
+                            const_off,
                         );
                     } else if *implicit {
                         let mut ops = vec![t_v4f, texel, si, coord];
                         if let Some(b) = bias {
                             ops.extend([IMG_OP_BIAS, val_map[b]]);
                         }
-                        w.inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, &ops);
+                        image_inst(&mut w, OP_IMAGE_SAMPLE_IMPLICIT_LOD, &ops, 4, const_off);
                     } else {
                         // Compute has no derivatives: implicit-LOD samples use level 0.
                         let lod_id = lod.map_or(c_fzero, |l| val_map[&l]);
@@ -2722,9 +2791,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             }
                             None => lod_id,
                         };
-                        w.inst(
+                        image_inst(
+                            &mut w,
                             OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                             &[t_v4f, texel, si, coord, IMG_OP_LOD, lod_id],
+                            4,
+                            const_off,
                         );
                     }
                     let res = w.id();
@@ -2744,6 +2816,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 } => {
                     let di = dim_index(*dim);
                     let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let const_off = ext
+                        .const_offset
+                        .map(|o| const_offsets[&(const_offset_components(*dim), o)]);
                     let (cu, cv, cw) = sample_ext_coords(
                         &mut w,
                         &cube_ids,
@@ -2763,16 +2838,19 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     if let Some((dx, dy)) = grad {
                         let gx = grad_vec(&mut w, &cube_ids, *dim, dx.map(|x| val_map[&x]));
                         let gy = grad_vec(&mut w, &cube_ids, *dim, dy.map(|x| val_map[&x]));
-                        w.inst(
+                        image_inst(
+                            &mut w,
                             OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
                             &[t_f32, res, si, coord, val_map[dref], IMG_OP_GRAD, gx, gy],
+                            5,
+                            const_off,
                         );
                     } else if *implicit && ext.min_lod.is_none() {
                         let mut ops = vec![t_f32, res, si, coord, val_map[dref]];
                         if let Some(b) = ext.bias {
                             ops.extend([IMG_OP_BIAS, val_map[&b]]);
                         }
-                        w.inst(OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, &ops);
+                        image_inst(&mut w, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, &ops, 5, const_off);
                     } else {
                         let base = if *implicit {
                             query_lod(&mut w, &cube_ids, *dim, si, coord, [cu, cv, cw])
@@ -2798,9 +2876,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             }
                             None => biased,
                         };
-                        w.inst(
+                        image_inst(
+                            &mut w,
                             OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
                             &[t_f32, res, si, coord, val_map[dref], IMG_OP_LOD, lod_id],
+                            5,
+                            const_off,
                         );
                     }
                     val_map.insert(inst.id, res);
@@ -2817,6 +2898,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 } => {
                     let di = dim_index(*dim);
                     let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let const_off = ext
+                        .const_offset
+                        .map(|o| const_offsets[&(const_offset_components(*dim), o)]);
                     let (cu, cv, cw) = sample_ext_coords(
                         &mut w,
                         &cube_ids,
@@ -2833,12 +2917,20 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let coord = sample_coord(&mut w, &cube_ids, *dim, cu, cv, cw);
                     let texel = w.id();
                     match dref {
-                        Some(d) => {
-                            w.inst(OP_IMAGE_DREF_GATHER, &[t_v4f, texel, si, coord, val_map[d]])
-                        }
-                        None => {
-                            w.inst(OP_IMAGE_GATHER, &[t_v4f, texel, si, coord, const_u32[comp]])
-                        }
+                        Some(d) => image_inst(
+                            &mut w,
+                            OP_IMAGE_DREF_GATHER,
+                            &[t_v4f, texel, si, coord, val_map[d]],
+                            5,
+                            const_off,
+                        ),
+                        None => image_inst(
+                            &mut w,
+                            OP_IMAGE_GATHER,
+                            &[t_v4f, texel, si, coord, const_u32[comp]],
+                            5,
+                            const_off,
+                        ),
                     }
                     let res = w.id();
                     w.inst(OP_BITCAST, &[t_uvec4, res, texel]);
@@ -3307,7 +3399,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let dw_idx = if let Some(c_max) = c_lds_max_idx {
                         let clamped = w.id();
-                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max],
+                        );
                         clamped
                     } else {
                         raw_idx
@@ -3363,7 +3458,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let dw_idx = if let Some(c_max) = c_lds_max_idx {
                         let clamped = w.id();
-                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max],
+                        );
                         clamped
                     } else {
                         raw_idx
@@ -3431,7 +3529,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let dw_idx = if let Some(c_max) = c_lds_max_idx {
                         let clamped = w.id();
-                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max],
+                        );
                         clamped
                     } else {
                         raw_idx
@@ -3451,7 +3552,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let dw_idx = if let Some(c_max) = c_lds_max_idx {
                         let clamped = w.id();
-                        w.inst(OP_EXT_INST, &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max]);
+                        w.inst(
+                            OP_EXT_INST,
+                            &[t_u32, clamped, glsl_ext, GLSL_UMIN, raw_idx, c_max],
+                        );
                         clamped
                     } else {
                         raw_idx
@@ -3550,10 +3654,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                                 ea
                             } else {
                                 let sum = w.id();
-                                w.inst(
-                                    OP_I_ADD,
-                                    &[t_u64, sum, ea, const_u64[&(lane as u64 * 4)]],
-                                );
+                                w.inst(OP_I_ADD, &[t_u64, sum, ea, const_u64[&(lane as u64 * 4)]]);
                                 sum
                             };
                             let ptr = w.id();
@@ -4438,6 +4539,30 @@ fn sampled_image(
     si
 }
 
+/// Offset components a `ConstOffset` carries for image class `dim` (array
+/// layers and cube faces take none; cube offsets are rejected before here).
+fn const_offset_components(dim: ImageDim) -> usize {
+    if dim == ImageDim::D3 { 3 } else { 2 }
+}
+
+/// Emits image instruction `op` whose image-operand mask (if any) sits at
+/// `ops[mask_at]`, adding `ConstOffset const_off` when present. `ConstOffset`
+/// (0x8) is above Bias/Lod/Grad, so its operand goes last.
+fn image_inst(w: &mut Writer, op: u16, ops: &[u32], mask_at: usize, const_off: Option<u32>) {
+    let Some(off) = const_off else {
+        w.inst(op, ops);
+        return;
+    };
+    let mut ops = ops.to_vec();
+    if ops.len() > mask_at {
+        ops[mask_at] |= IMG_OP_CONST_OFFSET;
+    } else {
+        ops.push(IMG_OP_CONST_OFFSET);
+    }
+    ops.push(off);
+    w.inst(op, &ops);
+}
+
 /// Ids the sample modifiers ([`SampleExt`]) need.
 struct ExtIds {
     t_uv2: u32,
@@ -4451,7 +4576,10 @@ struct ExtIds {
 /// `(u, v, w)` with a packed `_o` texel offset applied: each signed 6-bit
 /// component divided by the image size at the sampled level (`lod`, else
 /// level 0). Vulkan allows non-constant offsets only on gathers, so the
-/// offset is folded into the coordinates instead. Cube offsets are ignored.
+/// offset is folded into the coordinates instead. `resolve_sample_offsets`
+/// only leaves a dynamic offset on accesses that read level 0 alone (where
+/// the fold is exact) and rejects cube offsets; constant offsets use the
+/// `ConstOffset` image operand instead.
 #[allow(clippy::too_many_arguments)]
 fn sample_ext_coords(
     w: &mut Writer,

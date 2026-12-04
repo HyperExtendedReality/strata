@@ -285,19 +285,45 @@ pub fn live_reserved_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool
 pub enum TileMappingSignalState {
     /// Tile mapping submitted and signaled at `fence`.
     MappingSignaled(u64),
-    /// Tile mapping `Signal()` failed; recovered to `MappingUnmarked` so consumers
-    /// do not deadlock waiting on an unsignaled fence.
+    /// Tile mapping `Signal()` failed. Consumers are not left waiting on a
+    /// fence that will never signal, and they are not told the mapping is
+    /// valid either: [`LiveReservedTexturePool::required_consumer_wait`]
+    /// reports [`ConsumerMappingWait::MappingFailed`].
     MappingUnmarked,
+}
+
+/// What a consumer of a reserved texture must do before using its tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerMappingWait {
+    /// No mapping is pending (none recorded, or its fence already completed).
+    Ready,
+    /// Wait for this fence value before reading or writing the tiles.
+    WaitFor(u64),
+    /// The last mapping failed to signal; its tiles are not known to be bound.
+    /// The consumer must fail or remap explicitly instead of proceeding.
+    MappingFailed,
+}
+
+/// A reserved texture returned to the spare pool, reusable once GPU work
+/// through `last_use_fence` completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpareReservedTexture {
+    resource_va: u64,
+    last_use_fence: u64,
 }
 
 /// Manages a spare pool of live-page-table reserved textures, tracks tile-mapping
 /// signal recovery (`MappingUnmarked`), and enforces consumer mapping waits before
 /// texture uploads.
+///
+/// Live-path status: owned by `GpuSubmissionRuntime`, which has no production
+/// driver; the live sparse bind path ([`ComputeRunner::bind_sparse_heap_range`])
+/// instead waits for each bind under the queue lock before returning.
 #[derive(Debug, Default)]
 pub struct LiveReservedTexturePool {
     pub enabled: bool,
-    /// Spare reserved texture IDs available for live page-table reuse.
-    spare_pool: Vec<u64>,
+    /// Spare reserved textures available for live page-table reuse.
+    spare_pool: Vec<SpareReservedTexture>,
     /// Per-resource tile-mapping signal state.
     mapping_states: std::collections::HashMap<u64, TileMappingSignalState>,
     pub failed_signals_recovered: u64,
@@ -319,24 +345,40 @@ impl LiveReservedTexturePool {
         }
     }
 
-    /// Returns a reserved texture to the spare pool when `enabled`.
-    pub fn release_to_spare_pool(&mut self, resource_va: u64) {
+    /// Returns a reserved texture to the spare pool when `enabled`. It is not
+    /// handed out again until GPU work through `last_use_fence` completed. Its
+    /// mapping state is forgotten: a new owner must record its own mapping.
+    pub fn release_to_spare_pool(&mut self, resource_va: u64, last_use_fence: u64) {
         if self.enabled {
-            self.spare_pool.push(resource_va);
+            self.mapping_states.remove(&resource_va);
+            self.spare_pool.push(SpareReservedTexture {
+                resource_va,
+                last_use_fence,
+            });
         }
     }
 
-    /// Acquires a spare live-page-table reserved texture if available.
-    pub fn acquire_spare(&mut self) -> Option<u64> {
+    /// Acquires a spare reserved texture whose previous use completed by
+    /// `completed_fence`. Textures still referenced by in-flight work are skipped.
+    pub fn acquire_spare(&mut self, completed_fence: u64) -> Option<u64> {
         if !self.enabled {
             return None;
         }
-        self.spare_pool.pop()
+        let pos = self
+            .spare_pool
+            .iter()
+            .rposition(|spare| spare.last_use_fence <= completed_fence)?;
+        Some(self.spare_pool.remove(pos).resource_va)
+    }
+
+    /// Spare textures waiting in the pool, including ones still in flight.
+    pub fn spare_count(&self) -> usize {
+        self.spare_pool.len()
     }
 
     /// Records the result of a tile-mapping `Signal(fence)` call.
     /// If `signal_ok` is `false`, transitions the resource to [`TileMappingSignalState::MappingUnmarked`]
-    /// so subsequent consumers can recover instead of hanging.
+    /// so subsequent consumers fail explicitly instead of hanging.
     pub fn record_tile_mapping_signal(
         &mut self,
         resource_va: u64,
@@ -354,20 +396,60 @@ impl LiveReservedTexturePool {
     }
 
     /// Enforces consumer mapping wait before a texture upload/read on `resource_va`.
-    /// Returns `Some(required_fence)` when the consumer must wait for `required_fence > completed_fence`,
-    /// or `None` when already satisfied or `MappingUnmarked`.
-    pub fn required_consumer_wait(&mut self, resource_va: u64, completed_fence: u64) -> Option<u64> {
+    pub fn required_consumer_wait(
+        &mut self,
+        resource_va: u64,
+        completed_fence: u64,
+    ) -> ConsumerMappingWait {
         match self.mapping_states.get(&resource_va).copied() {
             Some(TileMappingSignalState::MappingSignaled(fence)) if fence > completed_fence => {
                 self.consumer_waits_enforced += 1;
-                Some(fence)
+                ConsumerMappingWait::WaitFor(fence)
             }
-            _ => None,
+            Some(TileMappingSignalState::MappingUnmarked) => ConsumerMappingWait::MappingFailed,
+            _ => ConsumerMappingWait::Ready,
         }
     }
 
     pub fn mapping_state(&self, resource_va: u64) -> Option<TileMappingSignalState> {
         self.mapping_states.get(&resource_va).copied()
+    }
+}
+
+#[cfg(test)]
+mod live_reserved_pool_tests {
+    use super::*;
+
+    #[test]
+    fn spare_reuse_waits_for_in_flight_work() {
+        let mut pool = LiveReservedTexturePool::new(true);
+        pool.release_to_spare_pool(0x8000, 10);
+        pool.release_to_spare_pool(0x9000, 4);
+        assert_eq!(pool.acquire_spare(3), None);
+        assert_eq!(pool.acquire_spare(4), Some(0x9000));
+        assert_eq!(pool.acquire_spare(9), None);
+        assert_eq!(pool.spare_count(), 1);
+        assert_eq!(pool.acquire_spare(10), Some(0x8000));
+        assert!(LiveReservedTexturePool::new(false).acquire_spare(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn failed_mapping_signal_is_reported_not_treated_as_ready() {
+        let mut pool = LiveReservedTexturePool::new(true);
+        assert_eq!(pool.required_consumer_wait(0x8000, 0), ConsumerMappingWait::Ready);
+        pool.record_tile_mapping_signal(0x8000, 5, false);
+        assert_eq!(pool.failed_signals_recovered, 1);
+        assert_eq!(
+            pool.required_consumer_wait(0x8000, u64::MAX),
+            ConsumerMappingWait::MappingFailed
+        );
+        // A later successful mapping replaces the failure.
+        pool.record_tile_mapping_signal(0x8000, 9, true);
+        assert_eq!(pool.required_consumer_wait(0x8000, 5), ConsumerMappingWait::WaitFor(9));
+        assert_eq!(pool.required_consumer_wait(0x8000, 9), ConsumerMappingWait::Ready);
+        // Returning the texture forgets its mapping; reuse needs a new mapping.
+        pool.release_to_spare_pool(0x8000, 9);
+        assert_eq!(pool.mapping_state(0x8000), None);
     }
 }
 
@@ -658,6 +740,13 @@ impl ComputeRunner {
                 outcome?
             }
         };
+        // Here the bind was accepted. `waited` is `Ok` once its fence completed
+        // (see `wait_submitted_fence`) and `ERROR_DEVICE_LOST` otherwise. On
+        // device loss the binding state is undefined, but Vulkan permits
+        // freeing memory, so the replaced tiles are released either way and
+        // the error is reported after the bookkeeping matches the request.
+        // A failed submit or bind returned above, after draining the queue,
+        // without touching the live tiles.
         self.sparse_heap_tiles
             .lock()
             .unwrap()

@@ -1101,6 +1101,23 @@ impl D3D12CommandQueueX {
         self.epoch.elapsed().as_nanos() as u64
     }
 
+    /// Reports draw state that is recorded but not executed: stream-output
+    /// targets (no transform feedback path writes SO buffers or their
+    /// filled-size counters) and a shading-rate image (only the constant
+    /// rate from `RSSetShadingRate` reaches the pipeline).
+    fn report_unexecuted_state(&self, st: &DrawState) {
+        if st.stream_output.iter().any(Option::is_some) {
+            self.log_once(
+                "draw with stream-output targets bound: transform feedback is not executed; SO buffers and filled sizes are not written",
+            );
+        }
+        if st.shading_rate_image.is_some() {
+            self.log_once(
+                "draw with a shading-rate image bound: per-region shading rates are not applied (constant rate only)",
+            );
+        }
+    }
+
     /// Logs `what` the first time only.
     fn log_once(&self, what: &'static str) {
         if self.logged.lock().unwrap().insert(what) {
@@ -1854,6 +1871,7 @@ impl D3D12CommandQueueX {
             state.min_depth_bounds = min_d;
             state.max_depth_bounds = max_d;
         }
+        self.report_unexecuted_state(st);
         state.shading_rate = st.shading_rate;
         state.shading_rate_combiners = st.shading_rate_combiners;
         let index = match (indexed, st.index) {
@@ -2026,6 +2044,7 @@ impl D3D12CommandQueueX {
             state.min_depth_bounds = min_d;
             state.max_depth_bounds = max_d;
         }
+        self.report_unexecuted_state(st);
         state.shading_rate = st.shading_rate;
         state.shading_rate_combiners = st.shading_rate_combiners;
         st.query_acc.capture_time = strata_gpu::perf::enabled();
@@ -2323,12 +2342,14 @@ impl D3D12CommandQueueX {
                     }
                 }
                 ThinCommand::CopyTexture(c) => self.copy_texture(runner, &mem, c),
-                ThinCommand::WriteTimestamp { va } => {
-                    let ns = runner
-                        .query_gpu_timestamp_ns()
-                        .unwrap_or_else(|_| self.epoch.elapsed().as_nanos() as u64);
-                    mem.write(*va, &ns.to_le_bytes());
-                }
+                ThinCommand::WriteTimestamp { va } => match runner.query_gpu_timestamp_ns() {
+                    Ok(ns) => {
+                        mem.write(*va, &ns.to_le_bytes());
+                    }
+                    Err(_) => self.log_once(
+                        "WriteTimestamp: GPU timestamp unavailable; query slot left unwritten",
+                    ),
+                },
                 ThinCommand::WriteU64 { va, value } => {
                     mem.write(*va, &value.to_le_bytes());
                 }
@@ -2443,12 +2464,16 @@ impl D3D12CommandQueueX {
                         st.active_occlusion_query = None;
                         st.query_acc.capture_occlusion = false;
                     }
-                    2 => {
-                        let ns = runner
-                            .query_gpu_timestamp_ns()
-                            .unwrap_or_else(|_| self.epoch.elapsed().as_nanos() as u64);
-                        mem.write(*va, &ns.to_le_bytes());
-                    }
+                    2 => match runner.query_gpu_timestamp_ns() {
+                        Ok(ns) => {
+                            mem.write(*va, &ns.to_le_bytes());
+                        }
+                        // A host clock reading is in another time domain:
+                        // deltas against GPU timestamps would be nonsense.
+                        Err(_) => self.log_once(
+                            "EndQuery(TIMESTAMP): GPU timestamp unavailable; query slot left unwritten",
+                        ),
+                    },
                     3 => {
                         let bytes: Vec<u8> = st
                             .query_acc
@@ -2460,9 +2485,12 @@ impl D3D12CommandQueueX {
                         st.active_stats_query = None;
                         st.query_acc.capture_pipeline_stats = false;
                     }
-                    _ => {
-                        mem.write(*va, &0u64.to_le_bytes());
-                    }
+                    // Stream-output statistics: transform feedback is not
+                    // executed, so there are no counts to report. The slot is
+                    // left as it is rather than given a fabricated zero.
+                    _ => self.log_once(
+                        "EndQuery: stream-output statistics unsupported; query slot left unwritten",
+                    ),
                 },
                 ThinCommand::DispatchRays {
                     raygen,
@@ -2501,7 +2529,18 @@ impl D3D12CommandQueueX {
                     if w == 0 || h == 0 || src.bpe == 0 || dst.bpe == 0 {
                         continue;
                     }
-                    let Some(dst_row_bytes) = u64::from(w).checked_mul(u64::from(dst.bpe)) else {
+                    // DECOMPRESS keeps every sample (Strata stores samples
+                    // uncompressed, so it is a copy, or nothing in place);
+                    // MIN / MAX / AVERAGE write one sample per texel.
+                    let decompress = *resolve_mode == 0;
+                    let dst_samples = if decompress { sc } else { 1 };
+                    if decompress && src.va == dst.va && dst_origin[..] == src_rect[..2] {
+                        continue;
+                    }
+                    let Some(dst_row_bytes) = u64::from(w)
+                        .checked_mul(u64::from(dst.bpe))
+                        .and_then(|v| v.checked_mul(u64::from(dst_samples)))
+                    else {
                         self.log_once("ResolveSubresourceRegion: dst row byte overflow");
                         continue;
                     };
@@ -2512,12 +2551,12 @@ impl D3D12CommandQueueX {
                         self.log_once("ResolveSubresourceRegion: src row byte overflow");
                         continue;
                     };
-                    let shader_mode = if sc > 1 {
+                    let shader_mode = if sc > 1 && !decompress {
                         resolve_shader_format_mode(*format, *resolve_mode, src.bpe, dst.bpe)
                     } else {
                         None
                     };
-                    if sc > 1 && shader_mode.is_none() {
+                    if sc > 1 && !decompress && shader_mode.is_none() {
                         self.log_once(
                             "ResolveSubresourceRegion: unsupported MSAA format/resolve_mode",
                         );
@@ -2542,7 +2581,9 @@ impl D3D12CommandQueueX {
                             .checked_add(u64::from(dst_origin[1] + y).saturating_mul(dst.row_pitch))
                             .and_then(|v| {
                                 v.checked_add(
-                                    u64::from(dst_origin[0]).saturating_mul(u64::from(dst.bpe)),
+                                    u64::from(dst_origin[0])
+                                        .saturating_mul(u64::from(dst.bpe))
+                                        .saturating_mul(u64::from(dst_samples)),
                                 )
                             })
                         else {
@@ -2564,12 +2605,27 @@ impl D3D12CommandQueueX {
                                             &b, w, 1, sc, mode,
                                         )
                                     });
-                                if let Ok(out) = resolved {
-                                    mem.write(d_va, &out);
+                                match resolved {
+                                    Ok(out) if mem.write(d_va, &out) => {}
+                                    Ok(_) => self.log_once(
+                                        "ResolveSubresourceRegion: destination row is not title memory",
+                                    ),
+                                    Err(_) => {
+                                        self.log_once("ResolveSubresourceRegion: resolve failed")
+                                    }
                                 }
+                            } else {
+                                self.log_once(
+                                    "ResolveSubresourceRegion: source row is not title memory",
+                                );
                             }
-                        } else if let Some(b) = mem.read(s_va, dst_row_bytes as usize) {
-                            mem.write(d_va, &b);
+                        } else {
+                            match mem.read(s_va, dst_row_bytes as usize) {
+                                Some(b) if mem.write(d_va, &b) => {}
+                                _ => self.log_once(
+                                    "ResolveSubresourceRegion: a copied row is not title memory",
+                                ),
+                            }
                         }
                     }
                 }
@@ -3382,33 +3438,19 @@ pub(crate) fn resolve_shader_format_mode(
     if src_bpe != dst_bpe {
         return None;
     }
-    // D3D12_RESOLVE_MODE: 0=DECOMPRESS, 1=MIN, 2=MAX, 3=AVERAGE
-    match d3d12_resolve_mode {
-        1 => {
-            if src_bpe == 4 && matches!(dxgi_format, 0 | 39 | 40 | 41) {
-                Some(2)
-            } else {
-                None
-            }
-        }
-        2 => {
-            if src_bpe == 4 && matches!(dxgi_format, 0 | 39 | 40 | 41) {
-                Some(3)
-            } else {
-                None
-            }
-        }
-        0 | 3 => match src_bpe {
-            16 => Some(1),
-            4 => {
-                if matches!(dxgi_format, 39 | 40 | 41) {
-                    None
-                } else {
-                    Some(0)
-                }
-            }
-            _ => None,
-        },
+    // D3D12_RESOLVE_MODE: 1=MIN, 2=MAX, 3=AVERAGE (0, DECOMPRESS, is a
+    // sample-preserving copy and never reaches the shader). The guest's
+    // format must be typed: the shader's per-mode arithmetic is only right
+    // for the formats listed. Integer, SNORM, sRGB and packed formats would
+    // need their own conversions and are reported unsupported.
+    match (d3d12_resolve_mode, dxgi_format) {
+        // R32_FLOAT, D32_FLOAT: min / max as f32.
+        (1, 40 | 41) if src_bpe == 4 => Some(2),
+        (2, 40 | 41) if src_bpe == 4 => Some(3),
+        // R8G8B8A8_UNORM, B8G8R8A8_UNORM, B8G8R8X8_UNORM: per-byte average.
+        (3, 28 | 87 | 88) if src_bpe == 4 => Some(0),
+        // R32G32B32A32_FLOAT: per-channel f32 average.
+        (3, 2) if src_bpe == 16 => Some(1),
         _ => None,
     }
 }
@@ -3426,5 +3468,16 @@ mod resolve_mode_tests {
         assert_eq!(resolve_shader_format_mode(40, 3, 4, 4), None);
         assert_eq!(resolve_shader_format_mode(28, 3, 4, 8), None);
         assert_eq!(resolve_shader_format_mode(28, 99, 4, 4), None);
+        // Untyped, integer, sRGB, packed-float and decompress requests are
+        // not averaged byte-wise.
+        assert_eq!(resolve_shader_format_mode(0, 3, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(27, 3, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(29, 3, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(26, 3, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(42, 1, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(3, 3, 16, 16), None);
+        assert_eq!(resolve_shader_format_mode(28, 0, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(39, 1, 4, 4), None);
+        assert_eq!(resolve_shader_format_mode(87, 3, 4, 4), Some(0));
     }
 }

@@ -980,6 +980,14 @@ impl ObservedPresentStats {
         observed_gen
     }
 
+    /// Record a successfully queued present of a host-generated frame: the
+    /// frame itself is the observed generated frame (plus any provider
+    /// frames pending). Returns the generated frames counted.
+    pub fn record_generated_present_ok(&mut self) -> u64 {
+        self.pending_generated_frames = self.pending_generated_frames.saturating_add(1);
+        self.record_present_ok()
+    }
+
     /// Record a skipped/dropped present (clears any unpresented pending generated frames).
     pub fn record_present_dropped(&mut self) {
         self.pending_generated_frames = 0;
@@ -1497,6 +1505,31 @@ impl Display {
         width: u32,
         height: u32,
     ) -> Result<bool, GpuError> {
+        self.present_frame(runner, frame, width, height, false)
+    }
+
+    /// Shows a frame produced by frame generation (for example the portable
+    /// `frame_interpolate.slang` path) rather than by the title. It counts
+    /// in [`ObservedPresentStats::generated_frames`] only when the present
+    /// is actually queued; a dropped or failed present counts as such.
+    pub fn present_generated(
+        &mut self,
+        runner: &ComputeRunner,
+        frame: &GpuImage,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, GpuError> {
+        self.present_frame(runner, frame, width, height, true)
+    }
+
+    fn present_frame(
+        &mut self,
+        runner: &ComputeRunner,
+        frame: &GpuImage,
+        width: u32,
+        height: u32,
+        generated: bool,
+    ) -> Result<bool, GpuError> {
         if runner.is_device_lost() {
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
         }
@@ -1570,7 +1603,11 @@ impl Display {
                         .low_latency
                         .emit_marker(frame_id, crate::streamline::LowLatencyMarker::PresentEnd);
                     let _ = self.fg_snapshot_ring.push_and_reclaim(frame_id, frame_id);
-                    let gen_frames = self.observed_present_stats.record_present_ok();
+                    let gen_frames = if generated {
+                        self.observed_present_stats.record_generated_present_ok()
+                    } else {
+                        self.observed_present_stats.record_present_ok()
+                    };
                     self.present_timing
                         .record_present(duration_us, true, gen_frames, 0);
                     self.suboptimal = suboptimal;
@@ -2135,6 +2172,12 @@ mod post_pass_tests {
         assert_ne!(display.slots[0].acquired, abandoned);
         assert!(display.present(&runner, &frame, width, height).expect("next slot"));
         assert!(display.present(&runner, &frame, width, height).expect("reused slot"));
+        let before = display.observed_present_stats;
+        assert!(display.present_generated(&runner, &frame, width, height).expect("generated"));
+        assert_eq!(display.observed_present_stats.generated_frames, before.generated_frames + 1);
+        // A generated frame that is not queued (minimised) is not counted.
+        assert!(!display.present_generated(&runner, &frame, 0, 0).expect("minimised"));
+        assert_eq!(display.observed_present_stats.generated_frames, before.generated_frames + 1);
         display.destroy(&runner);
         runner.destroy_image(frame);
     }
@@ -2424,5 +2467,13 @@ mod observed_present_stats_tests {
         // Dropped present increments dropped_frames separately.
         stats.record_present_dropped();
         assert_eq!(stats.dropped_frames, 1);
+
+        // A queued generated present counts itself; a dropped one does not.
+        assert_eq!(stats.record_generated_present_ok(), 1);
+        assert_eq!((stats.presented_frames, stats.generated_frames), (3, 3));
+        stats.record_provider_generated(1);
+        stats.record_present_dropped();
+        assert_eq!(stats.generated_frames, 3);
+        assert_eq!(stats.dropped_frames, 2);
     }
 }

@@ -13,8 +13,11 @@
 //!   `s_cbranch_* exit` at the top, `s_branch header` at the bottom). Every
 //!   register the loop carries gets a header `OpPhi`; a lane leaves the loop
 //!   when its own EXEC bit says so, which is what masking it off for the
-//!   remaining iterations amounts to. Breaks out of the middle of a body and
-//!   irreducible flow return `UnsupportedBranch`.
+//!   remaining iterations amounts to. Breaks out of the middle of a body,
+//!   `continue`s and irreducible flow fall back to a per-lane state machine
+//!   (`OpLoopMerge` + `OpSwitch` over basic blocks); that fallback returns
+//!   `Unsupported` when a barrier or cross-lane operation is reachable after a
+//!   per-lane EXEC branch, where lanes may no longer execute it together.
 //! - Any unsupported instruction returns `Err(LowerError::Unsupported)` instead
 //!   of being silently discarded.
 
@@ -159,7 +162,13 @@ pub struct SampleExt {
     /// components are 0.0.
     pub grad: Option<([ValueId; 3], [ValueId; 3])>,
     /// Packed signed 6-bit texel offsets: x `[5:0]`, y `[13:8]`, z `[21:16]`.
+    /// Only level-0 accesses keep a dynamic offset (folded into the
+    /// coordinates); constant offsets move to `const_offset`.
     pub offset: Option<ValueId>,
+    /// Compile-time texel offset `(x, y, z)` emitted as the SPIR-V
+    /// `ConstOffset` image operand, which applies it at every level accessed.
+    /// Each component lies in Vulkan's guaranteed `[-8, 7]` range.
+    pub const_offset: Option<[i8; 3]>,
     /// Minimum LOD (`_cl`).
     pub min_lod: Option<ValueId>,
     /// LOD bias of a comparison sample (`image_sample_c_b`).
@@ -1157,6 +1166,9 @@ struct Builder {
     /// Constant data after the program (dword index -> word).
     const_words: HashMap<u32, u32>,
     float_mode: u32,
+    /// First pc past the entry prefix where constant `MODE` changes apply
+    /// shader-wide ([`alu_lower::mode_prefix_end`]); 0 disables them.
+    mode_prefix_end: usize,
 }
 
 impl Builder {
@@ -2830,6 +2842,7 @@ fn build_ssa_once(
         pc_rel: HashMap::new(),
         const_words: alu_lower::const_words(program),
         float_mode: crate::alu::hwreg::MODE_DEFAULT,
+        mode_prefix_end: alu_lower::mode_prefix_end(program),
     };
     for (r, v) in initial {
         b.vgpr.insert(r, v);
@@ -3112,6 +3125,7 @@ impl Builder {
             pc_rel: HashMap::new(),
             const_words: HashMap::new(),
             float_mode: crate::alu::hwreg::MODE_DEFAULT,
+            mode_prefix_end: 0,
         };
         for (r, v) in initial {
             b.vgpr.insert(r, v);
@@ -4117,7 +4131,17 @@ impl Builder {
                 // coordinates, then LOD or clamp.
                 let mut ext = SampleExt::default();
                 if *offset {
-                    ext.offset = Some(b.read_vgpr(cur));
+                    let packed = b.read_vgpr(cur);
+                    // 1D images have no y offset: keep only x so a stale
+                    // y field cannot reach the 1-texel-high 2D view.
+                    let packed = if (*dim & 7) == 0 || ImageDim::mimg_is_1d_array(*dim) {
+                        let mask = b.konst(0x3f);
+                        let blk = b.cur_block;
+                        b.m.emit(blk, Ty::U32, SsaOp::AndU32(packed, mask))
+                    } else {
+                        packed
+                    };
+                    ext.offset = Some(packed);
                     cur += 1;
                 }
                 let any_bias = mode.has_bias();
@@ -4824,6 +4848,53 @@ impl Builder {
     }
 }
 
+/// Whether `op` reads other lanes or synchronizes the workgroup, so it is only
+/// defined when every lane reaches it together (implicit-LOD samples need
+/// their quad's derivatives).
+fn is_cross_lane_op(op: &SsaOp) -> bool {
+    match op {
+        SsaOp::WaveReadFirstLane(_)
+        | SsaOp::WaveBallot64(_)
+        | SsaOp::WaveBallot64Paired(..)
+        | SsaOp::WaveAny(_)
+        | SsaOp::QuadSwap { .. }
+        | SsaOp::QuadBroadcast { .. }
+        | SsaOp::WorkgroupBarrier
+        | SsaOp::WaveShuffle { .. }
+        | SsaOp::WavePermute { .. }
+        | SsaOp::ImageQueryLod { .. } => true,
+        SsaOp::ImageSample { implicit, .. } | SsaOp::ImageSampleDref { implicit, .. } => *implicit,
+        _ => false,
+    }
+}
+
+/// State indices reachable from the targets of a per-lane EXEC branch.
+fn states_after_exec_branches(
+    bb_insts: &[Vec<&DecodedInst>],
+    cfg: &[crate::structurizer::CfgBlock],
+) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::new();
+    let mut work: Vec<usize> = bb_insts
+        .iter()
+        .enumerate()
+        .filter(|(_, insts)| {
+            insts.last().is_some_and(|d| {
+                matches!(
+                    d.inst,
+                    Inst::SCBranchExecz { .. } | Inst::SCBranchExecnz { .. }
+                )
+            })
+        })
+        .flat_map(|(s, _)| cfg[s].successors.iter().copied())
+        .collect();
+    while let Some(s) = work.pop() {
+        if seen.insert(s) {
+            work.extend(cfg[s].successors.iter().copied());
+        }
+    }
+    seen
+}
+
 /// State-machine CFG fallback wired to [`crate::structurizer`] for irreducible
 /// multi-entry cycles or multi-back-edge loops that cannot be lowered as single-header
 /// natural loops. Emits a SPIR-V 1.6-legal `OpLoopMerge` + `OpSwitch` state dispatcher
@@ -4905,6 +4976,14 @@ fn build_ssa_state_machine(
         });
     }
 
+    // Each lane runs this state machine independently, so after a per-lane
+    // EXEC branch (`s_cbranch_execz/execnz` lower to the lane's own EXEC bit)
+    // lanes can sit in different states or iterations. Barriers and
+    // cross-lane operations there would execute in non-uniform control flow
+    // (undefined in SPIR-V, unlike RDNA's masked lockstep), so states
+    // reachable from such a branch must not contain them.
+    let divergent_states = states_after_exec_branches(&bb_insts, &cfg_blocks);
+
     // Run the structurizer + guard-tail analysis to classify the CFG and
     // preserve post-loop epilogue blocks when exitless loops exist.
     let _tree = structurize(&cfg_blocks, 0);
@@ -4928,6 +5007,7 @@ fn build_ssa_state_machine(
         );
         b.m.require_full_quads = opts.require_full_quads && opts.stage == Stage::Pixel;
         b.const_words = alu_lower::const_words(program);
+        b.mode_prefix_end = alu_lower::mode_prefix_end(program);
 
         let exit_sentinel = leader_pcs.len() as u32;
         let c_init_state = b.m.emit(0, Ty::U32, SsaOp::ConstU32(0));
@@ -5051,6 +5131,18 @@ fn build_ssa_state_machine(
                     b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(fall_s))
                 }
             };
+
+            if divergent_states.contains(&s)
+                && b.m.blocks[sblk..]
+                    .iter()
+                    .flat_map(|blk| &blk.insts)
+                    .any(|i| is_cross_lane_op(&i.op))
+            {
+                return Err(LowerError::Unsupported {
+                    pc: insts.first().map_or(0, |d| d.pc),
+                    desc: "barrier or cross-lane operation reachable after a per-lane EXEC branch                            in unstructured (state-machine) control flow",
+                });
+            }
 
             let final_blk = b.cur_block;
             b.m.blocks[final_blk].term = Terminator::Branch(switch_merge_blk);

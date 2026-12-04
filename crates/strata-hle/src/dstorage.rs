@@ -12,10 +12,20 @@
 //! Decompression: zlib (`0x80`, Strata's custom format, bounded to the
 //! request's uncompressed size), BCPack (`0x81 + BCn`), and GDeflate (`1`)
 //! through Microsoft's DirectStorage redistributable codec (`dstorage.dll`
-//! beside Strata, loaded from the application directory only), with a bounded
-//! pure-Rust fallback for uncompressed/stored and zlib-framed GDeflate tiles.
-//! Unsupported 32-stream bit-interleaved GDeflate tiles without `dstorage.dll`
-//! fail with `E_NOTIMPL` in their status rather than producing wrong bytes.
+//! beside Strata, loaded from the application directory only). Without that
+//! codec, GDeflate containers are validated and then fail with `E_NOTIMPL` in
+//! their status: no portable decoder has been checked against a trusted
+//! reference, so none is used. A compressed request must decode to exactly its
+//! `UncompressedSize`, and its destination must hold all of it; anything else
+//! fails its status instead of landing truncated or partial bytes.
+//!
+//! ABI variants: only the public PC layout above is implemented. The console
+//! (`xcrdapi.dll`) interfaces are not public and are known to differ (extra
+//! factory and queue methods, unpublished interface ids), so they are not
+//! inferred from any sibling implementation. `QueryInterface` accepts only
+//! `IUnknown` and the id an object was created for, and every vtable ends in
+//! guard slots: a call past the slots implemented here logs the interface and
+//! slot and returns `E_NOTIMPL` instead of jumping through a missing entry.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -39,6 +49,8 @@ const E_HANDLE: i32 = 0x8007_0006u32 as i32;
 const E_PENDING: i32 = 0x8000_000Au32 as i32;
 const E_ABORT: i32 = 0x8000_4004u32 as i32;
 const ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 
 /// `DSTORAGE_COMPRESSION_FORMAT`s Strata decodes.
 pub const COMPRESSION_NONE: u8 = 0;
@@ -111,6 +123,9 @@ unsafe impl Sync for Slot {}
 pub struct Com<T> {
     pub vtable: *const Slot,
     pub refs: AtomicU32,
+    /// The interface id the creating call asked for (all zero when unknown);
+    /// `QueryInterface` serves only this id and `IUnknown`.
+    pub iid: [u8; 16],
     pub inner: T,
 }
 
@@ -118,28 +133,89 @@ unsafe fn com<'a, T>(p: *mut c_void) -> &'a Com<T> {
     unsafe { &*(p as *const Com<T>) }
 }
 
+/// `IID_IUnknown` `{00000000-0000-0000-C000-000000000046}` in memory order.
+const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+
+/// Reads a caller's `REFIID` (all zero for null).
+unsafe fn read_iid(riid: *const c_void) -> [u8; 16] {
+    if riid.is_null() {
+        [0; 16]
+    } else {
+        unsafe { *(riid as *const [u8; 16]) }
+    }
+}
+
 fn boxed<T>(vtable: &'static [Slot], inner: T) -> *mut c_void {
+    boxed_as(vtable, [0; 16], inner)
+}
+
+fn boxed_as<T>(vtable: &'static [Slot], iid: [u8; 16], inner: T) -> *mut c_void {
     Box::into_raw(Box::new(Com {
         vtable: vtable.as_ptr(),
         refs: AtomicU32::new(1),
+        iid,
         inner,
     })) as *mut c_void
 }
 
+/// Whether `QueryInterface` on an object created for `own` serves `asked`.
+fn serves_iid(own: &[u8; 16], asked: &[u8; 16]) -> bool {
+    *asked == IID_IUNKNOWN || (*own != [0; 16] && own == asked)
+}
+
+fn format_iid(iid: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([iid[0], iid[1], iid[2], iid[3]]);
+    let d2 = u16::from_le_bytes([iid[4], iid[5]]);
+    let d3 = u16::from_le_bytes([iid[6], iid[7]]);
+    let tail: String = iid[8..].iter().map(|b| format!("{b:02X}")).collect();
+    format!("{{{d1:08X}-{d2:04X}-{d3:04X}-{}-{}}}", &tail[..4], &tail[4..])
+}
+
 unsafe extern "system" fn qi(
     this: *mut c_void,
-    _riid: *const c_void,
+    riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
-    if out.is_null() {
+    if out.is_null() || riid.is_null() {
         return E_INVALIDARG;
     }
     unsafe {
-        let refs = &*(this as *const Com<()>);
-        refs.refs.fetch_add(1, Ordering::Relaxed);
+        let obj = &*(this as *const Com<()>);
+        let asked = read_iid(riid);
+        if !serves_iid(&obj.iid, &asked) {
+            *out = std::ptr::null_mut();
+            crate::crash::log_line(&format!(
+                "DirectStorage: QueryInterface for unsupported interface {} refused",
+                format_iid(&asked)
+            ));
+            return E_NOINTERFACE;
+        }
+        obj.refs.fetch_add(1, Ordering::Relaxed);
         *out = this;
     }
     S_OK
+}
+
+/// A vtable slot past the ones implemented for the public PC layout: an
+/// unknown ABI variant (e.g. a console-only method) lands here.
+unsafe extern "system" fn unknown_slot<const IFACE: u8, const SLOT: usize>(_this: *mut c_void) -> i32 {
+    let iface = match IFACE {
+        0 => "IDStorageFactory",
+        1 => "IDStorageFile",
+        2 => "IDStorageStatusArray",
+        _ => "IDStorageQueue",
+    };
+    crate::crash::log_line(&format!(
+        "DirectStorage: {iface} vtable slot {SLOT} is not part of the implemented PC ABI; returning E_NOTIMPL"
+    ));
+    E_NOTIMPL
+}
+
+/// Builds `N` vtable entries: `impl_slots` followed by guard slots.
+macro_rules! guarded_vtable {
+    ($iface:literal, [$($slot:expr),* $(,)?], guards: [$($g:literal),*]) => {
+        [$($slot,)* $(Slot(unknown_slot::<$iface, $g> as *const ()),)*]
+    };
 }
 
 unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
@@ -218,100 +294,44 @@ fn gdeflate_codec() -> Option<usize> {
     })
 }
 
-/// Pure-Rust clean-room GDeflate tile decoder (public Microsoft GDeflate
-/// container: `[0x04, 0xFB, num_tiles_le16, flags_le32, tile_offsets...]`).
+/// GDeflate without the redistributable codec: validates the public tile
+/// stream header (`[id 0x04, magic 0xFB, num_tiles_le16, flags_le32]` with
+/// the last-tile size in `flags`, then one 32-bit offset per tile)
+/// against the request's output size, then reports `E_NOTIMPL`.
 ///
-/// Handles uncompressed tiles (stored verbatim when compressed size == tile
-/// size), valid RFC 1951 stored blocks, and bounded zlib tiles when
-/// `dstorage.dll` is absent. Rejects truncated, oversized, or unsupported
-/// 32-stream bit-interleaved tiles instead of zero-filling.
+/// GDeflate tiles are 32-stream bit-interleaved deflate; no portable decoder
+/// has been validated against a trusted reference, so none is attempted and
+/// no heuristic (stored-length, zlib framing) is applied to tile bytes.
+/// Malformed or size-mismatched containers are `E_INVALIDARG`.
 fn gdeflate_pure_rust(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
-    if src.len() < 8 {
-        return Err(E_INVALIDARG);
-    }
-    // Check GDeflate magic (id = 0x04, magic = !0x04 = 0xFB)
-    if src[0] != 0x04 || src[1] != 0xFB {
+    if src.len() < 8 || src[0] != 0x04 || src[1] != 0xFB {
         return Err(E_INVALIDARG);
     }
     let num_tiles = u16::from_le_bytes([src[2], src[3]]) as usize;
-    if num_tiles == 0 {
-        return Ok(Vec::new());
-    }
     let flags = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
-    let last_tile_size = ((flags >> 2) & 0x3_FFFF) as usize;
     const TILE_SIZE: usize = 65_536;
+    let last_tile_size = ((flags >> 2) & 0x3_FFFF) as usize;
     if last_tile_size > TILE_SIZE {
         return Err(E_INVALIDARG);
     }
-
-    let total_expected = (num_tiles - 1)
+    if num_tiles == 0 {
+        return if out_len == 0 { Ok(Vec::new()) } else { Err(E_INVALIDARG) };
+    }
+    let total = (num_tiles - 1)
         .checked_mul(TILE_SIZE)
-        .and_then(|n| {
-            n.checked_add(if last_tile_size != 0 {
-                last_tile_size
-            } else {
-                TILE_SIZE
-            })
-        })
+        .and_then(|n| n.checked_add(if last_tile_size != 0 { last_tile_size } else { TILE_SIZE }))
         .ok_or(E_INVALIDARG)?;
-    if out_len > 0 && total_expected > out_len {
+    if total != out_len {
         return Err(E_INVALIDARG);
     }
-
-    let table_end = 8usize
-        .checked_add(num_tiles.checked_mul(4).ok_or(E_INVALIDARG)?)
+    let table_end = num_tiles
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(8))
         .ok_or(E_INVALIDARG)?;
     if table_end > src.len() {
         return Err(E_INVALIDARG);
     }
-    let mut offsets = Vec::with_capacity(num_tiles);
-    for i in 0..num_tiles {
-        let off = u32::from_le_bytes(src[8 + i * 4..12 + i * 4].try_into().unwrap()) as usize;
-        offsets.push(off);
-    }
-
-    let mut out = Vec::with_capacity(total_expected);
-    for i in 0..num_tiles {
-        let expected = if i + 1 == num_tiles && last_tile_size != 0 {
-            last_tile_size
-        } else {
-            TILE_SIZE
-        };
-        let tile_start = if i == 0 {
-            table_end
-        } else {
-            table_end.checked_add(offsets[i]).ok_or(E_FAIL)?
-        };
-        let tile_end = if i + 1 < num_tiles {
-            table_end.checked_add(offsets[i + 1]).ok_or(E_FAIL)?
-        } else {
-            src.len()
-        };
-        if tile_start > tile_end || tile_end > src.len() {
-            return Err(E_FAIL);
-        }
-        let tile = &src[tile_start..tile_end];
-        if tile.len() == expected {
-            // Uncompressed stored tile
-            out.extend_from_slice(tile);
-        } else if let Ok(inflated) = inflate_zlib_bounded(tile, expected) {
-            if inflated.len() != expected {
-                return Err(E_FAIL);
-            }
-            out.extend_from_slice(&inflated);
-        } else if tile.len() >= 5 && (tile[0] & 0x06) == 0 {
-            // Validate RFC 1951 stored block header (LEN == !NLEN) strictly; never zero-fill.
-            let len = u16::from_le_bytes([tile[1], tile[2]]);
-            let nlen = u16::from_le_bytes([tile[3], tile[4]]);
-            if len != !nlen || usize::from(len) != expected || 5 + usize::from(len) > tile.len() {
-                return Err(E_FAIL);
-            }
-            out.extend_from_slice(&tile[5..5 + usize::from(len)]);
-        } else {
-            return Err(E_NOTIMPL);
-        }
-    }
-    Ok(out)
+    Err(E_NOTIMPL)
 }
 
 fn gdeflate(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
@@ -336,11 +356,16 @@ fn gdeflate(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
     if hr != 0 {
         return Err(hr);
     }
-    dst.truncate(written);
+    // The request's uncompressed size is a contract, not an upper bound.
+    if written != out_len {
+        return Err(E_FAIL);
+    }
     Ok(dst)
 }
 
-/// Decompresses `src` in `format` to (at most) `out_len` bytes.
+/// Decompresses `src` in `format` to exactly `out_len` bytes (uncompressed
+/// data passes through unchanged). Output larger than `out_len` is
+/// `E_INVALIDARG`; a stream that ends short of it is `E_FAIL`.
 pub fn decompress(
     format: u8,
     src: &[u8],
@@ -350,10 +375,16 @@ pub fn decompress(
     match format {
         COMPRESSION_NONE => Ok(src.to_vec()),
         COMPRESSION_GDEFLATE => gdeflate(src, out_len),
-        COMPRESSION_ZLIB => inflate_zlib_bounded(src, out_len).map_err(|e| match e {
-            InflateError::OutputLimit => E_INVALIDARG,
-            _ => E_FAIL,
-        }),
+        COMPRESSION_ZLIB => {
+            let out = inflate_zlib_bounded(src, out_len).map_err(|e| match e {
+                InflateError::OutputLimit => E_INVALIDARG,
+                _ => E_FAIL,
+            })?;
+            if out.len() != out_len {
+                return Err(E_FAIL);
+            }
+            Ok(out)
+        }
         f @ COMPRESSION_BCPACK..=0x87 => {
             let mut dst = vec![0u8; out_len];
             bcpack_decode(f - COMPRESSION_BCPACK + 1, src, &mut dst, tables).map_err(|_| E_FAIL)?;
@@ -409,13 +440,13 @@ unsafe extern "system" fn file_get_information(this: *mut c_void, out: *mut [u32
     S_OK
 }
 
-static FILE_VTABLE: [Slot; 5] = [
+static FILE_VTABLE: [Slot; 13] = guarded_vtable!(1, [
     Slot(qi as *const ()),
     Slot(add_ref as *const ()),
     Slot(release::<Arc<FileInner>> as *const ()),
     Slot(file_close as *const ()),
     Slot(file_get_information as *const ()),
-];
+], guards: [5, 6, 7, 8, 9, 10, 11, 12]);
 
 // ============================================================================
 // Status arrays
@@ -447,13 +478,13 @@ unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i
         .unwrap_or(E_INVALIDARG)
 }
 
-static STATUS_VTABLE: [Slot; 5] = [
+static STATUS_VTABLE: [Slot; 13] = guarded_vtable!(2, [
     Slot(qi as *const ()),
     Slot(add_ref as *const ()),
     Slot(release::<Arc<StatusInner>> as *const ()),
     Slot(status_is_complete as *const ()),
     Slot(status_get_hresult as *const ()),
-];
+], guards: [5, 6, 7, 8, 9, 10, 11, 12]);
 
 // ============================================================================
 // Queues
@@ -870,12 +901,16 @@ fn land_request(destination: Destination, out: &[u8]) -> i32 {
     unsafe {
         match destination {
             Destination::Memory(p, n) => {
-                let len = out.len().min(n as usize);
-                copy_with_ro_fallback(out.as_ptr(), p as *mut u8, len);
+                if out.len() > n as usize || (p == 0 && !out.is_empty()) {
+                    return E_INVALIDARG;
+                }
+                copy_with_ro_fallback(out.as_ptr(), p as *mut u8, out.len());
             }
             Destination::Host(p, n) => {
-                let len = out.len().min(n as usize);
-                copy_with_ro_fallback(out.as_ptr(), p as *mut u8, len);
+                if out.len() as u64 > n {
+                    return E_INVALIDARG;
+                }
+                copy_with_ro_fallback(out.as_ptr(), p as *mut u8, out.len());
             }
             Destination::Rows(rows) => {
                 let mut at = 0usize;
@@ -892,16 +927,16 @@ fn land_request(destination: Destination, out: &[u8]) -> i32 {
                 if page_size == 0 {
                     return E_INVALIDARG;
                 }
-                let mut at = 0usize;
-                for dst in pages {
-                    if at >= out.len() {
-                        break;
-                    }
+                // Every byte needs a page: too few or null pages fail the
+                // request before anything lands.
+                let needed = out.len().div_ceil(page_size);
+                if pages.len() < needed || pages[..needed].contains(&0) {
+                    return E_INVALIDARG;
+                }
+                for (i, dst) in pages[..needed].iter().enumerate() {
+                    let at = i * page_size;
                     let chunk = (out.len() - at).min(page_size);
-                    if dst != 0 {
-                        copy_with_ro_fallback(out.as_ptr().add(at), dst as *mut u8, chunk);
-                    }
-                    at += chunk;
+                    copy_with_ro_fallback(out.as_ptr().add(at), *dst as *mut u8, chunk);
                 }
             }
         }
@@ -982,7 +1017,8 @@ fn parallel_requests(
                         Err(error) => return Some(Err(error)),
                     };
                     match inflate_zlib_bounded(&bytes, *uncompressed as usize) {
-                        Ok(bytes) => Some(Ok(bytes)),
+                        Ok(bytes) if bytes.len() == *uncompressed as usize => Some(Ok(bytes)),
+                        Ok(_) => Some(Err(E_FAIL)),
                         Err(InflateError::OutputLimit) => None,
                         Err(_) => Some(Err(E_FAIL)),
                     }
@@ -1134,12 +1170,12 @@ unsafe fn destination(r: &Request) -> Result<Destination, i32> {
             // resource's own layout.
             let rs = res(d[0]).ok_or(E_INVALIDARG)?;
             let t = crate::d3d12_types::TextureLayout::of(&rs.desc);
-            let first = d[1] as u32;
-            let subs = if ty == 2 {
-                1
-            } else {
-                t.mips * if t.is_3d { 1 } else { t.depth_or_layers } - first
-            };
+            let count = t.mips * if t.is_3d { 1 } else { t.depth_or_layers };
+            let first = u32::try_from(d[1]).map_err(|_| E_INVALIDARG)?;
+            if first >= count {
+                return Err(E_INVALIDARG);
+            }
+            let subs = if ty == 2 { 1 } else { count - first };
             let mut rows = Vec::new();
             let mut fps =
                 vec![crate::d3d12_types::PlacedSubresourceFootprint::default(); subs as usize];
@@ -1170,7 +1206,16 @@ unsafe fn destination(r: &Request) -> Result<Destination, i32> {
         4 => {
             // TILES: resource, tiled_region_start_coordinate, tile_region_size.
             let rs = res(d[0]).ok_or(E_INVALIDARG)?;
-            let tiles = (d[3] & 0xffff_ffff).max(1);
+            // Only a region starting at tile (0, 0, 0) of subresource 0 is
+            // mapped; other start coordinates need the resource's tiling and
+            // are reported unsupported instead of landing at tile 0.
+            if d[1] != 0 || d[2] != 0 {
+                return Err(E_NOTIMPL);
+            }
+            let tiles = d[3] & 0xffff_ffff;
+            if tiles == 0 {
+                return Err(E_INVALIDARG);
+            }
             Destination::Host(rs.mem.host as usize, tiles.saturating_mul(65_536))
         }
         _ => return Err(E_NOTIMPL),
@@ -1185,6 +1230,10 @@ unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Reque
     }
     let r = unsafe { *req };
     let format = (r.options & 0xff) as u8;
+    if format != COMPRESSION_NONE && r.uncompressed_size == 0 {
+        q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
+        return;
+    }
     let source = if (r.options >> 8) & 1 == 0 {
         if r.source[0] == 0 {
             q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
@@ -1317,7 +1366,11 @@ unsafe extern "system" fn q_query(this: *mut c_void, out: *mut u8) {
     }
 }
 
-static QUEUE_VTABLE: [Slot; 12] = [
+// The PC `IDStorageQueue` also declares `RetrieveErrorRecord`; its slot
+// position relative to `GetErrorEvent` / `Query` is not established from a
+// public header here, so the existing order is kept and recorded as
+// unverified. Slots past this table are guarded.
+static QUEUE_VTABLE: [Slot; 20] = guarded_vtable!(3, [
     Slot(qi as *const ()),
     Slot(add_ref as *const ()),
     Slot(release::<QueueInner> as *const ()),
@@ -1330,7 +1383,7 @@ static QUEUE_VTABLE: [Slot; 12] = [
     Slot(q_get_error_event as *const ()),
     Slot(q_query as *const ()),
     Slot(q_enqueue_set_event as *const ()),
-];
+], guards: [12, 13, 14, 15, 16, 17, 18, 19]);
 
 impl QueueInner {
     /// Blocks until every submitted batch has completed (tests and shutdown).
@@ -1356,7 +1409,7 @@ pub type DStorageFactory = Com<FactoryInner>;
 unsafe extern "system" fn f_create_queue(
     _this: *mut c_void,
     desc: *const [u64; 4],
-    _riid: *const c_void,
+    riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     if out.is_null() {
@@ -1381,8 +1434,9 @@ unsafe extern "system" fn f_create_queue(
         return E_FAIL;
     };
     unsafe {
-        *out = boxed(
+        *out = boxed_as(
             &QUEUE_VTABLE,
+            read_iid(riid),
             QueueInner {
                 tx: Mutex::new(Some(tx)),
                 batch: Mutex::new(Vec::new()),
@@ -1412,7 +1466,7 @@ fn wide(p: *const u16) -> String {
 unsafe extern "system" fn f_open_file(
     this: *mut c_void,
     path: *const u16,
-    _riid: *const c_void,
+    riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     if out.is_null() || path.is_null() {
@@ -1421,9 +1475,13 @@ unsafe extern "system" fn f_open_file(
     unsafe { *out = std::ptr::null_mut() };
     let console = wide(path);
     let vfs = &unsafe { com::<FactoryInner>(this) }.inner.vfs;
-    let host = vfs
-        .rewrite_for(&console, Intent::Read)
-        .unwrap_or_else(|| PathBuf::from(&console));
+    let host = match vfs.rewrite_for(&console, Intent::Read) {
+        Some(host) => host,
+        // A mounted path that cannot be translated (outside the mount) must
+        // not fall through to the host path of the same name.
+        None if vfs.is_mounted(&console) => return E_ACCESSDENIED,
+        None => PathBuf::from(&console),
+    };
     match File::open(&host) {
         Ok(f) => {
             let inner = Arc::new(FileInner {
@@ -1431,7 +1489,7 @@ unsafe extern "system" fn f_open_file(
                 path: host,
                 file: Mutex::new(Some(f)),
             });
-            unsafe { *out = boxed(&FILE_VTABLE, inner) };
+            unsafe { *out = boxed_as(&FILE_VTABLE, read_iid(riid), inner) };
             S_OK
         }
         Err(_) => ERROR_FILE_NOT_FOUND,
@@ -1442,7 +1500,7 @@ unsafe extern "system" fn f_create_status_array(
     _this: *mut c_void,
     capacity: u32,
     _name: *const u8,
-    _riid: *const c_void,
+    riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     if out.is_null() || capacity == 0 {
@@ -1452,7 +1510,7 @@ unsafe extern "system" fn f_create_status_array(
         // Unused entries read as complete with S_OK.
         entries: Mutex::new(vec![S_OK; capacity as usize]),
     });
-    unsafe { *out = boxed(&STATUS_VTABLE, inner) };
+    unsafe { *out = boxed_as(&STATUS_VTABLE, read_iid(riid), inner) };
     S_OK
 }
 
@@ -1462,7 +1520,7 @@ unsafe extern "system" fn f_ok(_this: *mut c_void, _x: u32) -> i32 {
     S_OK
 }
 
-static FACTORY_VTABLE: [Slot; 8] = [
+static FACTORY_VTABLE: [Slot; 16] = guarded_vtable!(0, [
     Slot(qi as *const ()),
     Slot(add_ref as *const ()),
     Slot(release::<FactoryInner> as *const ()),
@@ -1471,12 +1529,37 @@ static FACTORY_VTABLE: [Slot; 8] = [
     Slot(f_create_status_array as *const ()),
     Slot(f_void as *const ()), // SetDebugFlags
     Slot(f_ok as *const ()),   // SetStagingBufferSize
-];
+], guards: [8, 9, 10, 11, 12, 13, 14, 15]);
 
 impl Com<FactoryInner> {
+    /// A factory with no recorded interface id (`QueryInterface` serves only
+    /// `IUnknown`).
     pub fn new_boxed(vfs: Vfs) -> *mut c_void {
         boxed(&FACTORY_VTABLE, FactoryInner { vfs })
     }
+
+    /// A factory created for `riid`, the id passed to `DStorageGetFactory`.
+    ///
+    /// # Safety
+    /// `riid` is null or points at 16 readable bytes.
+    pub unsafe fn new_boxed_for(vfs: Vfs, riid: *const c_void) -> *mut c_void {
+        boxed_as(&FACTORY_VTABLE, unsafe { read_iid(riid) }, FactoryInner { vfs })
+    }
+}
+
+/// `DStorageGetFactory(REFIID, void**)` with argument checks: a null output
+/// is `E_INVALIDARG` rather than a silent success. The factory records
+/// `riid` for `QueryInterface`.
+///
+/// # Safety
+/// `riid` is null or points at an IID; `out` is null or writable.
+pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let vfs = crate::vfs::global().read().map(|v| v.clone()).unwrap_or_default();
+    unsafe { *out = DStorageFactory::new_boxed_for(vfs, riid) };
+    S_OK
 }
 
 #[cfg(test)]
@@ -1698,23 +1781,145 @@ mod tests {
         // GDeflate rejects non-magic input instead of trying unbounded inflate.
         assert_eq!(gdeflate_pure_rust(&z, text.len()), Err(E_INVALIDARG));
 
-        // GDeflate valid uncompressed 1-tile container succeeds.
-        let mut gd = vec![0x04, 0xFB, 1, 0];
-        let flags: u32 = (4u32) << 2; // last_tile_size = 4
-        gd.extend_from_slice(&flags.to_le_bytes());
-        gd.extend_from_slice(&0u32.to_le_bytes()); // tile 0 offset
-        gd.extend_from_slice(b"ABCD");
-        assert_eq!(gdeflate_pure_rust(&gd, 4).unwrap(), b"ABCD");
-        // Exceeding out_len is rejected.
-        assert_eq!(gdeflate_pure_rust(&gd, 3), Err(E_INVALIDARG));
+        // A longer bound than the stream decodes to is a size-contract failure.
+        assert_eq!(decompress(COMPRESSION_ZLIB, &z, text.len() + 1, &tables), Err(E_FAIL));
 
-        // GDeflate short stored-block-like tile with bad NLEN / truncated payload is rejected (never zero-filled).
-        let mut bad_tile = vec![0x04, 0xFB, 1, 0];
-        let flags8: u32 = (8u32) << 2; // expects 8 bytes
-        bad_tile.extend_from_slice(&flags8.to_le_bytes());
-        bad_tile.extend_from_slice(&0u32.to_le_bytes());
-        // btype=00 stored block claiming len=8, but only 2 bytes of payload follow.
-        bad_tile.extend_from_slice(&[0x01, 0x08, 0x00, 0xF7, 0xFF, b'A', b'B']);
-        assert_eq!(gdeflate_pure_rust(&bad_tile, 8), Err(E_FAIL));
+        // Without the codec, a well-formed container is reported unsupported
+        // rather than guessed at, even if its tile looks stored.
+        let mut gd = vec![0x04, 0xFB, 1, 0];
+        gd.extend_from_slice(&(4u32 << 2).to_le_bytes()); // last_tile_size = 4
+        gd.extend_from_slice(&0u32.to_le_bytes());
+        gd.extend_from_slice(b"ABCD");
+        assert_eq!(gdeflate_pure_rust(&gd, 4), Err(E_NOTIMPL));
+        // Size mismatch, truncated offset table and empty containers.
+        assert_eq!(gdeflate_pure_rust(&gd, 3), Err(E_INVALIDARG));
+        assert_eq!(gdeflate_pure_rust(&gd, 5), Err(E_INVALIDARG));
+        assert_eq!(gdeflate_pure_rust(&gd[..10], 4), Err(E_INVALIDARG));
+        let mut many = vec![0x04, 0xFB, 0xFF, 0xFF];
+        many.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(gdeflate_pure_rust(&many, 0xFFFF * 65_536), Err(E_INVALIDARG));
+        let mut empty = vec![0x04, 0xFB, 0, 0];
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(gdeflate_pure_rust(&empty, 0), Ok(Vec::new()));
+        assert_eq!(gdeflate_pure_rust(&empty, 1), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn destinations_never_truncate_or_scatter_partially() {
+        let mut small = [0u8; 3];
+        assert_eq!(land_request(Destination::Memory(small.as_mut_ptr() as usize, 3), b"ABCD"), E_INVALIDARG);
+        assert_eq!(small, [0; 3]);
+        assert_eq!(land_request(Destination::Memory(0, 4), b"ABCD"), E_INVALIDARG);
+        let mut exact = [0u8; 4];
+        assert_eq!(land_request(Destination::Memory(exact.as_mut_ptr() as usize, 4), b"ABCD"), S_OK);
+        assert_eq!(&exact, b"ABCD");
+
+        let mut p0 = [0u8; 4];
+        let short = PageDestinationList::Snapshot { pages: vec![p0.as_mut_ptr() as usize], page_size: 4 };
+        assert_eq!(land_request(Destination::PageList(short), b"AAAABB"), E_INVALIDARG);
+        assert_eq!(p0, [0; 4]);
+        let holey = PageDestinationList::Snapshot { pages: vec![p0.as_mut_ptr() as usize, 0], page_size: 4 };
+        assert_eq!(land_request(Destination::PageList(holey), b"AAAABB"), E_INVALIDARG);
+        assert_eq!(p0, [0; 4]);
+    }
+
+    #[test]
+    fn query_interface_and_unknown_slots_are_explicit() {
+        type Qi = unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
+        type Guard = unsafe extern "system" fn(*mut c_void) -> i32;
+        type CreateStatus =
+            unsafe extern "system" fn(*mut c_void, u32, *const u8, *const c_void, *mut *mut c_void) -> i32;
+        let some_iid: [u8; 16] = [0x87, 0x75, 0x39, 0x82, 0x87, 0x7c, 0x3b, 0x45, 1, 2, 3, 4, 5, 6, 7, 8];
+        let other_iid: [u8; 16] = [9; 16];
+        unsafe {
+            let factory = DStorageFactory::new_boxed(Vfs::new());
+            let qi_fn: Qi = f(factory, 0);
+            let mut out = std::ptr::null_mut();
+            assert_eq!(qi_fn(factory, IID_IUNKNOWN.as_ptr().cast(), &mut out), S_OK);
+            release_com(out);
+            assert_eq!(qi_fn(factory, other_iid.as_ptr().cast(), &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+            assert_eq!(qi_fn(factory, std::ptr::null(), &mut out), E_INVALIDARG);
+
+            // A created object serves the id it was created for.
+            let create: CreateStatus = f(factory, 5);
+            let mut st = std::ptr::null_mut();
+            assert_eq!(create(factory, 1, std::ptr::null(), some_iid.as_ptr().cast(), &mut st), S_OK);
+            let qi_st: Qi = f(st, 0);
+            assert_eq!(qi_st(st, some_iid.as_ptr().cast(), &mut out), S_OK);
+            assert_eq!(out, st);
+            release_com(out);
+            assert_eq!(qi_st(st, other_iid.as_ptr().cast(), &mut out), E_NOINTERFACE);
+
+            // A console-only slot past the PC layout fails explicitly.
+            let guard: Guard = f(factory, 8);
+            assert_eq!(guard(factory), E_NOTIMPL);
+            let guard: Guard = f(st, 5);
+            assert_eq!(guard(st), E_NOTIMPL);
+
+            assert_eq!(get_factory(some_iid.as_ptr().cast(), std::ptr::null_mut()), E_INVALIDARG);
+            let mut g = std::ptr::null_mut();
+            assert_eq!(get_factory(some_iid.as_ptr().cast(), &mut g), S_OK);
+            let qi_g: Qi = f(g, 0);
+            assert_eq!(qi_g(g, some_iid.as_ptr().cast(), &mut out), S_OK);
+            release_com(out);
+            for o in [st, factory, g] {
+                release_com(o);
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_requests_without_a_size_fail_their_status() {
+        let factory = DStorageFactory::new_boxed(Vfs::new());
+        unsafe {
+            type CreateQ = unsafe extern "system" fn(*mut c_void, *const [u64; 4], *const c_void, *mut *mut c_void) -> i32;
+            type CreateStatus =
+                unsafe extern "system" fn(*mut c_void, u32, *const u8, *const c_void, *mut *mut c_void) -> i32;
+            let create_q: CreateQ = f(factory, 3);
+            let create_st: CreateStatus = f(factory, 5);
+            let (mut q, mut st) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(create_q(factory, std::ptr::null(), std::ptr::null(), &mut q), S_OK);
+            assert_eq!(create_st(factory, 2, std::ptr::null(), std::ptr::null(), &mut st), S_OK);
+            let src = [0u8; 8];
+            let mut dst = [0xAAu8; 8];
+            let r = Request {
+                options: u64::from(COMPRESSION_ZLIB) | (1 << 8),
+                source: [src.as_ptr() as u64, src.len() as u64, 0],
+                destination: [dst.as_mut_ptr() as u64, dst.len() as u64, 0, 0, 0],
+                uncompressed_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            };
+            let enq: unsafe extern "system" fn(*mut c_void, *const Request) = f(q, 3);
+            let enq_status: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = f(q, 4);
+            let submit: unsafe extern "system" fn(*mut c_void) = f(q, 6);
+            let hr: unsafe extern "system" fn(*mut c_void, u32) -> i32 = f(st, 4);
+            enq(q, &r);
+            enq_status(q, st, 0);
+            // A GDeflate request without the codec reports E_NOTIMPL, in order.
+            let mut gd = vec![0x04, 0xFB, 1, 0];
+            gd.extend_from_slice(&(8u32 << 2).to_le_bytes());
+            gd.extend_from_slice(&0u32.to_le_bytes());
+            gd.extend_from_slice(&[0u8; 8]);
+            let g = Request {
+                options: u64::from(COMPRESSION_GDEFLATE) | (1 << 8),
+                source: [gd.as_ptr() as u64, gd.len() as u64, 0],
+                uncompressed_size: 8,
+                ..r
+            };
+            enq(q, &g);
+            enq_status(q, st, 1);
+            submit(q);
+            (*(q as *const Com<QueueInner>)).inner.wait_idle(1);
+            assert_eq!(hr(st, 0), E_INVALIDARG);
+            if gdeflate_codec().is_none() {
+                assert_eq!(hr(st, 1), E_NOTIMPL);
+            }
+            assert_eq!(dst, [0xAA; 8], "failed requests land nothing");
+            for o in [q, st, factory] {
+                release_com(o);
+            }
+        }
     }
 }

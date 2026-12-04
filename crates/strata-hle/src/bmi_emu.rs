@@ -505,6 +505,32 @@ pub fn lookup_patched_cnt(rip: u64) -> Option<BmiInsn> {
     patched_cnt_sites().lock().ok()?.get(&rip).copied()
 }
 
+/// As [`lookup_patched_cnt`], for the faulting bytes `code` at `rip`: a site
+/// counts only while it still holds the `UD2` Strata wrote there. Stale
+/// registrations (an image unloaded and its range reused, or code rewritten
+/// since) must not turn some other `#UD` into a counted bit-scan.
+pub fn lookup_patched_cnt_at(rip: u64, code: &[u8]) -> Option<BmiInsn> {
+    if !code.starts_with(&UD2) {
+        return None;
+    }
+    lookup_patched_cnt(rip)
+}
+
+const UD2: [u8; 2] = [0x0F, 0x0B];
+
+/// Whether the byte before `pos` (within the scanned range) is a legacy
+/// prefix that would belong to the same instruction. Writing `UD2` at `pos`
+/// would then fault at the prefix's address, which no site names, and the
+/// emulation would ignore the prefix (operand/address size, segment, lock).
+/// Such candidates are left unpatched rather than emulated incorrectly.
+fn preceded_by_legacy_prefix(code: &[u8], lo: usize, pos: usize) -> bool {
+    pos > lo
+        && matches!(
+            code[pos - 1],
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2
+        )
+}
+
 /// Scans `code` within section ranges `(raw_start, raw_end, virtual_addr)` for
 /// `LZCNT` (`F3 0F BD`) and `TZCNT` (`F3 0F BC`) instructions, replaces their
 /// first 2 bytes with `UD2` (`0F 0B`), and returns the `(rva, BmiInsn)` sites
@@ -517,6 +543,20 @@ pub fn patch_lzcnt_tzcnt_in_sections(
     patch_lzcnt: bool,
     patch_tzcnt: bool,
 ) -> (LzcntPatchReport, Vec<(u32, BmiInsn)>) {
+    patch_lzcnt_tzcnt_in_sections_filtered(code, sections, patch_lzcnt, patch_tzcnt, |_, _| true)
+}
+
+/// As [`patch_lzcnt_tzcnt_in_sections`], patching a candidate only when
+/// `allow(rva, len)` accepts its `len` bytes at `rva` (e.g. not overlapping
+/// a base-relocation target, which marks pointer data rather than code).
+/// Rejected candidates are left untouched and not counted.
+pub fn patch_lzcnt_tzcnt_in_sections_filtered(
+    code: &mut [u8],
+    sections: &[(usize, usize, u32)],
+    patch_lzcnt: bool,
+    patch_tzcnt: bool,
+    mut allow: impl FnMut(u32, usize) -> bool,
+) -> (LzcntPatchReport, Vec<(u32, BmiInsn)>) {
     let mut report = LzcntPatchReport::default();
     let mut sites = Vec::new();
     if !patch_lzcnt && !patch_tzcnt {
@@ -528,10 +568,15 @@ pub fn patch_lzcnt_tzcnt_in_sections(
         let mut pos = lo;
         while pos + 4 <= hi {
             if code[pos] == 0xF3
+                && !preceded_by_legacy_prefix(code, lo, pos)
                 && let Some(insn) = decode_legacy_movbe_or_cnt(&code[pos..hi])
                 && insn.len >= 2
             {
-                let should_patch = match insn.op {
+                let rva = u32::try_from(pos - lo)
+                    .ok()
+                    .and_then(|offset| virtual_addr.checked_add(offset))
+                    .filter(|&rva| allow(rva, insn.len));
+                let should_patch = rva.is_some() && match insn.op {
                     BmiOp::Lzcnt { .. } if patch_lzcnt => {
                         report.lzcnt_patched += 1;
                         true
@@ -545,8 +590,7 @@ pub fn patch_lzcnt_tzcnt_in_sections(
                 if should_patch {
                     code[pos] = 0x0F;
                     code[pos + 1] = 0x0B; // UD2 -> trapped by VEH
-                    let rva = virtual_addr.wrapping_add((pos - lo) as u32);
-                    sites.push((rva, insn));
+                    sites.push((rva.expect("validated RVA"), insn));
                     pos += insn.len;
                     continue;
                 }
@@ -565,7 +609,26 @@ pub fn register_patched_cnt_sites(base_va: u64, sites: &[(u32, BmiInsn)]) {
     }
     if let Ok(mut table) = patched_cnt_sites().lock() {
         for &(rva, insn) in sites {
-            table.insert(base_va.wrapping_add(u64::from(rva)), insn);
+            if let Some(address) = base_va.checked_add(u64::from(rva)) {
+                table.insert(address, insn);
+            }
+        }
+    }
+}
+
+/// Removes the sites [`register_patched_cnt_sites`] registered for an image at
+/// `base_va`, when that image is unmapped. Entries another registration has
+/// since replaced with a different instruction are left alone.
+pub fn unregister_patched_cnt_sites(base_va: u64, sites: &[(u32, BmiInsn)]) {
+    if sites.is_empty() {
+        return;
+    }
+    let mut table = patched_cnt_sites().lock().unwrap_or_else(|e| e.into_inner());
+    for &(rva, insn) in sites {
+        if let Some(address) = base_va.checked_add(u64::from(rva))
+            && table.get(&address) == Some(&insn)
+        {
+            table.remove(&address);
         }
     }
 }
@@ -592,10 +655,12 @@ pub fn patch_lzcnt_tzcnt_in_code(
         let mut pos = lo;
         while pos + 4 <= hi {
             if code[pos] == 0xF3
+                && !preceded_by_legacy_prefix(code, lo, pos)
                 && let Some(insn) = decode_legacy_movbe_or_cnt(&code[pos..hi])
                 && insn.len >= 2
             {
-                let should_patch = match insn.op {
+                let address = u64::try_from(pos).ok().and_then(|offset| base_va.checked_add(offset));
+                let should_patch = address.is_some() && match insn.op {
                     BmiOp::Lzcnt { .. } if patch_lzcnt => {
                         report.lzcnt_patched += 1;
                         true
@@ -609,7 +674,7 @@ pub fn patch_lzcnt_tzcnt_in_code(
                 if should_patch {
                     code[pos] = 0x0F;
                     code[pos + 1] = 0x0B; // UD2 -> trapped by VEH
-                    table.insert(base_va.wrapping_add(pos as u64), insn);
+                    table.insert(address.expect("validated address"), insn);
                     pos += insn.len;
                     continue;
                 }
@@ -623,6 +688,20 @@ pub fn patch_lzcnt_tzcnt_in_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patchers_reject_overflowing_addresses_without_modifying_code() {
+        let original = [0x90, 0xf3, 0x0f, 0xbd, 0xc0];
+        let mut direct = original;
+        let report = patch_lzcnt_tzcnt_in_code(&mut direct, u64::MAX, &[(0, 5)], true, true);
+        assert_eq!(report, LzcntPatchReport::default());
+        assert_eq!(direct, original);
+        let mut sections = original;
+        let (report, sites) = patch_lzcnt_tzcnt_in_sections(&mut sections, &[(0, 5, u32::MAX)], true, true);
+        assert_eq!(report, LzcntPatchReport::default());
+        assert!(sites.is_empty());
+        assert_eq!(sections, original);
+    }
 
     #[test]
     fn bmi1_andn_bextr_blsr_decode_and_execute() {
@@ -678,6 +757,47 @@ mod tests {
         execute(&tz, &mut gpr, |_| 0, |_, _| {}, |_, _| {});
         assert_eq!(gpr[0], 32);
         assert_eq!(gpr[2], 32);
+    }
+
+    #[test]
+    fn patchers_skip_prefixed_and_filtered_candidates_and_unregister_sites() {
+        // `66 F3 0F BD C1`: the operand-size prefix belongs to the LZCNT, so
+        // patching from F3 would fault at the 66 and lose the 16-bit width.
+        let original = [0x66, 0xF3, 0x0F, 0xBD, 0xC1, 0x90, 0x90, 0x90];
+        let mut code = original;
+        let (report, sites) =
+            patch_lzcnt_tzcnt_in_sections(&mut code, &[(0, 8, 0x1000)], true, true);
+        assert_eq!(report, LzcntPatchReport::default());
+        assert!(sites.is_empty());
+        assert_eq!(code, original);
+
+        // A candidate the filter rejects (e.g. overlapping a relocation) stays.
+        let original = [0x90, 0xF3, 0x0F, 0xBD, 0xC1, 0x90, 0x90, 0x90];
+        let mut code = original;
+        let (report, sites) = patch_lzcnt_tzcnt_in_sections_filtered(
+            &mut code,
+            &[(0, 8, 0x2000)],
+            true,
+            true,
+            |rva, len| !(rva..rva + len as u32).contains(&0x2003),
+        );
+        assert_eq!(report, LzcntPatchReport::default());
+        assert!(sites.is_empty());
+        assert_eq!(code, original);
+
+        // Registered sites answer only while the UD2 is in place, and go
+        // away with their image.
+        let mut code = original;
+        let (_, sites) = patch_lzcnt_tzcnt_in_sections(&mut code, &[(0, 8, 0x3000)], true, true);
+        assert_eq!(sites.len(), 1);
+        let base = 0x7FF6_5678_0000u64;
+        register_patched_cnt_sites(base, &sites);
+        let rip = base + 0x3001;
+        assert!(lookup_patched_cnt_at(rip, &code[1..]).is_some());
+        assert!(lookup_patched_cnt_at(rip, &[0x0F, 0xBD, 0xC1]).is_none());
+        unregister_patched_cnt_sites(base, &sites);
+        assert!(lookup_patched_cnt(rip).is_none());
+        assert!(lookup_patched_cnt_at(rip, &code[1..]).is_none());
     }
 
     #[test]

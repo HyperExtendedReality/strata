@@ -1233,7 +1233,9 @@ impl DeferredDescriptorWriter {
     /// Record a descriptor write. If `active_list_sequence > completed_sequence`,
     /// the write is deferred behind `active_list_sequence` to prevent live-list TOCTOU.
     pub fn write_or_defer(&mut self, slot_index: u32, kind: SlotKind, resource_va: u64) -> bool {
-        if self.active_list_sequence > self.completed_sequence {
+        if self.active_list_sequence > self.completed_sequence
+            || self.pending.iter().any(|write| write.slot_index == slot_index)
+        {
             self.pending.push(DeferredSlotWrite {
                 slot_index,
                 kind,
@@ -1253,12 +1255,14 @@ impl DeferredDescriptorWriter {
         self.completed_sequence = self.completed_sequence.max(completed_sequence);
         let mut flushed = 0usize;
         let mut remaining = Vec::new();
+        let mut blocked_slots = std::collections::HashSet::new();
         for w in self.pending.drain(..) {
-            if w.barrier_sequence <= self.completed_sequence {
+            if w.barrier_sequence <= self.completed_sequence && !blocked_slots.contains(&w.slot_index) {
                 self.live_slots.insert(w.slot_index, (w.kind, w.resource_va));
                 self.applied_count += 1;
                 flushed += 1;
             } else {
+                blocked_slots.insert(w.slot_index);
                 remaining.push(w);
             }
         }
@@ -1373,6 +1377,21 @@ mod deferred_descriptor_tests {
     use super::*;
 
     #[test]
+    fn later_slot_writes_do_not_overtake_pending_writes() {
+        let mut writer = DeferredDescriptorWriter::new();
+        writer.active_list_sequence = 10;
+        assert!(!writer.write_or_defer(1, SlotKind::Sampler, 100));
+        writer.active_list_sequence = 3;
+        assert!(!writer.write_or_defer(1, SlotKind::Sampler, 200));
+        assert!(!writer.write_or_defer(2, SlotKind::Sampler, 300));
+        assert_eq!(writer.flush_deferred_writes(3), 1);
+        assert_eq!(writer.live_slot(1), None);
+        assert_eq!(writer.live_slot(2), Some((SlotKind::Sampler, 300)));
+        assert_eq!(writer.flush_deferred_writes(10), 2);
+        assert_eq!(writer.live_slot(1), Some((SlotKind::Sampler, 200)));
+    }
+
+    #[test]
     fn deferred_writes_respect_active_list_sequence_barrier() {
         let mut writer = DeferredDescriptorWriter::new();
         writer.active_list_sequence = 5;
@@ -1475,14 +1494,41 @@ pub fn port_journal_enabled() -> bool {
 }
 
 /// Retains previous texture view VAs per descriptor slot while async uploads
-/// are in-flight (`STRATA_KEEP_SHOWN` / `STRATA_KEEP_FULL`), preventing black
-/// faces/bodies/walls on low-VRAM GPUs.
+/// are in-flight (`STRATA_KEEP_SHOWN` / `STRATA_KEEP_FULL`).
+///
+/// Lifetime contract:
+/// - A rewrite is identified by its upload ticket. Completing an older ticket
+///   never publishes a newer, still-uploading view.
+/// - A view that stops being bound (replaced, superseded before its upload
+///   finished, or swapped out on completion) is not released immediately: it
+///   is retired behind the submission sequence that may last reference it and
+///   handed back by [`Self::retire_completed`] only after that sequence
+///   completed. The caller then releases the view and its backing resource.
+///
+/// Live-path status: no production descriptor update calls this yet; live
+/// compute dispatches bind views and wait on their fence before returning.
 #[derive(Debug, Default)]
 pub struct RetainedTextureViews {
     pub keep_shown: bool,
     pub keep_full: bool,
-    /// `slot_index -> (previous_view_va, pending_new_view_va)`.
-    in_flight: HashMap<u32, (u64, u64)>,
+    /// `slot_index -> rewrite waiting for its upload`.
+    in_flight: HashMap<u32, PendingViewRewrite>,
+    /// Views no longer bound, waiting for `retire_after` to complete.
+    retiring: Vec<RetiredView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingViewRewrite {
+    shown_va: u64,
+    new_va: u64,
+    upload_ticket: u64,
+}
+
+/// A view released from a slot, safe to destroy once `retire_after` completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredView {
+    pub view_va: u64,
+    pub retire_after: u64,
 }
 
 impl RetainedTextureViews {
@@ -1491,27 +1537,99 @@ impl RetainedTextureViews {
             keep_shown: keep_shown_enabled(),
             keep_full: keep_full_enabled(),
             in_flight: HashMap::new(),
+            retiring: Vec::new(),
         }
     }
 
-    /// Rewrites `slot_index` from `prev_va` to `new_va`. If `keep_shown` is active,
-    /// returns `prev_va` to keep displaying until `complete_upload` is called.
-    pub fn rewrite_slot(&mut self, slot_index: u32, prev_va: u64, new_va: u64) -> u64 {
+    fn retire(&mut self, view_va: u64, retire_after: u64) {
+        if view_va != 0 {
+            self.retiring.push(RetiredView {
+                view_va,
+                retire_after,
+            });
+        }
+    }
+
+    /// Rewrites `slot_index` from `prev_va` to `new_va`, whose contents arrive
+    /// with upload `upload_ticket`. `last_submit` is the latest submission
+    /// sequence that may reference the currently bound view. Returns the view
+    /// to bind now: with `keep_shown`, the view already shown stays bound until
+    /// [`Self::complete_upload`].
+    pub fn rewrite_slot(
+        &mut self,
+        slot_index: u32,
+        prev_va: u64,
+        new_va: u64,
+        upload_ticket: u64,
+        last_submit: u64,
+    ) -> u64 {
         if self.keep_shown && prev_va != 0 {
-            self.in_flight.insert(slot_index, (prev_va, new_va));
-            prev_va
+            let shown_va = match self.in_flight.get(&slot_index).copied() {
+                // A superseded rewrite never became visible, but its view may
+                // be referenced by the pending upload: retire, don't drop.
+                Some(pending) => {
+                    self.retire(pending.new_va, last_submit);
+                    pending.shown_va
+                }
+                None => prev_va,
+            };
+            self.in_flight.insert(
+                slot_index,
+                PendingViewRewrite {
+                    shown_va,
+                    new_va,
+                    upload_ticket,
+                },
+            );
+            shown_va
         } else {
+            if let Some(pending) = self.in_flight.remove(&slot_index) {
+                self.retire(pending.new_va, last_submit);
+                self.retire(pending.shown_va, last_submit);
+            } else if prev_va != new_va {
+                self.retire(prev_va, last_submit);
+            }
             new_va
         }
     }
 
-    /// Completes the async upload for `slot_index` and returns the new view VA to bind.
-    pub fn complete_upload(&mut self, slot_index: u32) -> Option<u64> {
-        self.in_flight.remove(&slot_index).map(|(_, new_va)| new_va)
+    /// Completes upload `upload_ticket` for `slot_index` and returns the new
+    /// view VA to bind, or `None` if the ticket was superseded or unknown. The
+    /// previously shown view retires behind `last_submit`.
+    pub fn complete_upload(
+        &mut self,
+        slot_index: u32,
+        upload_ticket: u64,
+        last_submit: u64,
+    ) -> Option<u64> {
+        let pending = self.in_flight.get(&slot_index).copied()?;
+        if pending.upload_ticket != upload_ticket {
+            return None;
+        }
+        self.in_flight.remove(&slot_index);
+        if pending.shown_va != pending.new_va {
+            self.retire(pending.shown_va, last_submit);
+        }
+        Some(pending.new_va)
+    }
+
+    /// Returns views whose last referencing submission has completed.
+    pub fn retire_completed(&mut self, completed_submit: u64) -> Vec<RetiredView> {
+        let (done, waiting): (Vec<_>, Vec<_>) = self
+            .retiring
+            .drain(..)
+            .partition(|view| view.retire_after <= completed_submit);
+        self.retiring = waiting;
+        done
     }
 
     pub fn pending_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// Views waiting for GPU completion before they may be released.
+    pub fn retiring_count(&self) -> usize {
+        self.retiring.len()
     }
 }
 
@@ -1823,12 +1941,48 @@ mod descriptor_extension_tests {
         let mut r = RetainedTextureViews {
             keep_shown: true,
             keep_full: true,
-            in_flight: HashMap::new(),
+            ..Default::default()
         };
-        assert_eq!(r.rewrite_slot(7, 0x1000, 0x2000), 0x1000);
+        assert_eq!(r.rewrite_slot(7, 0x1000, 0x2000, 1, 10), 0x1000);
         assert_eq!(r.pending_count(), 1);
-        assert_eq!(r.complete_upload(7), Some(0x2000));
+        assert_eq!(r.complete_upload(7, 1, 11), Some(0x2000));
         assert_eq!(r.pending_count(), 0);
+        // The old view stays alive until submission 11 completed.
+        assert!(r.retire_completed(10).is_empty());
+        assert_eq!(
+            r.retire_completed(11),
+            vec![RetiredView { view_va: 0x1000, retire_after: 11 }]
+        );
+    }
+
+    #[test]
+    fn superseded_upload_cannot_publish_newer_view_and_is_retired() {
+        let mut r = RetainedTextureViews {
+            keep_shown: true,
+            ..Default::default()
+        };
+        assert_eq!(r.rewrite_slot(3, 0x1000, 0x2000, 1, 5), 0x1000);
+        // Replaced before upload 1 finished: still showing 0x1000.
+        assert_eq!(r.rewrite_slot(3, 0x2000, 0x3000, 2, 6), 0x1000);
+        assert_eq!(r.complete_upload(3, 1, 7), None);
+        assert_eq!(r.pending_count(), 1);
+        assert_eq!(r.complete_upload(3, 2, 8), Some(0x3000));
+        let mut retired: Vec<u64> = r.retire_completed(u64::MAX).iter().map(|v| v.view_va).collect();
+        retired.sort_unstable();
+        assert_eq!(retired, [0x1000, 0x2000]);
+        assert_eq!(r.retiring_count(), 0);
+    }
+
+    #[test]
+    fn immediate_rewrite_retires_replaced_view_behind_in_flight_work() {
+        let mut r = RetainedTextureViews::default();
+        assert_eq!(r.rewrite_slot(1, 0x1000, 0x2000, 1, 4), 0x2000);
+        assert_eq!(r.pending_count(), 0);
+        assert!(r.retire_completed(3).is_empty());
+        assert_eq!(r.retire_completed(4).len(), 1);
+        // Rebinding the same view retires nothing.
+        assert_eq!(r.rewrite_slot(1, 0x2000, 0x2000, 2, 5), 0x2000);
+        assert_eq!(r.retiring_count(), 0);
     }
 
     #[test]

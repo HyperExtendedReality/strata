@@ -128,6 +128,14 @@ pub struct SdkComponentEntry {
     pub sha256_verified: bool,
     pub authenticode_required: bool,
     pub authenticode_verified: bool,
+    /// Subject of a valid Authenticode signer certificate, if any.
+    pub authenticode_signer: Option<String>,
+    /// The signature is valid and its organization is the component's vendor.
+    /// This is the only field that reflects authenticity; a digest that matches
+    /// `sdk-manifest.json` only shows consistency with that unauthenticated file.
+    pub publisher_trusted: bool,
+    /// Where `version` came from: `local-manifest` (unauthenticated) or `none`.
+    pub version_source: String,
     pub installed: bool,
     pub rollback_versions: Vec<String>,
 }
@@ -146,12 +154,83 @@ struct SdkManifestComponent {
     sha256: String,
 }
 
+/// Rollback manifests sit beside the binary they describe, so they cannot
+/// waive signature checks: a legacy `requireAuthenticode: false` is ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RollbackManifest {
     sha256: String,
-    #[serde(default)]
-    require_authenticode: bool,
+}
+
+/// Result of an Authenticode check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureCheck {
+    /// Valid signature chain; carries the signer certificate subject.
+    Valid { subject: String },
+    /// Unsigned, tampered, untrusted or otherwise not `Valid`.
+    Invalid(String),
+    /// Verification could not run (non-Windows host, PowerShell missing).
+    Unavailable(String),
+}
+
+/// Organization (`O=`) expected in each component's signer certificate.
+fn expected_publisher(component_id: &str) -> Option<&'static str> {
+    Some(match component_id {
+        "agility-sdk" => "Microsoft Corporation",
+        "amd-fsr" => "Advanced Micro Devices, Inc.",
+        "nvidia-dlss" => "NVIDIA Corporation",
+        "intel-xess" => "Intel Corporation",
+        _ => return None,
+    })
+}
+
+/// Extracts the `O=` attribute from an X.500 distinguished name as printed by
+/// .NET (`CN=x, O="Comma, Inc.", C=US`), honouring double-quoted values.
+fn dn_organization(subject: &str) -> Option<String> {
+    let mut rest = subject.trim();
+    while !rest.is_empty() {
+        let (key, after) = rest.split_once('=')?;
+        let after = after.trim_start();
+        let (value, tail) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut value = String::new();
+            let mut chars = quoted.char_indices();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                if c == '"' {
+                    if quoted[i + 1..].starts_with('"') {
+                        value.push('"');
+                        chars.next();
+                    } else {
+                        end = Some(i + 1);
+                        break;
+                    }
+                } else {
+                    value.push(c);
+                }
+            }
+            let tail = &quoted[end?..];
+            (value, tail.trim_start().strip_prefix(',').unwrap_or(tail))
+        } else {
+            match after.split_once(',') {
+                Some((v, t)) => (v.trim().to_string(), t),
+                None => (after.trim().to_string(), ""),
+            }
+        };
+        if key.trim().eq_ignore_ascii_case("O") {
+            return Some(value);
+        }
+        rest = tail.trim_start();
+    }
+    None
+}
+
+fn publisher_matches(check: &SignatureCheck, component_id: &str) -> bool {
+    match (check, expected_publisher(component_id)) {
+        (SignatureCheck::Valid { subject }, Some(expected)) => {
+            dn_organization(subject).is_some_and(|o| o == expected)
+        }
+        _ => false,
+    }
 }
 
 /// Pure-Rust streaming FIPS 180-4 SHA-256 implementation (no external tools or FNV fallback).
@@ -316,31 +395,41 @@ pub fn compute_file_sha256_hex(path: &Path) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn verify_authenticode(path: &Path) -> bool {
+fn check_authenticode(path: &Path) -> SignatureCheck {
     if !path.is_file() {
-        return false;
+        return SignatureCheck::Invalid("not a regular file".into());
     }
-    std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "(Get-AuthenticodeSignature -LiteralPath '{}').Status -eq 'Valid'",
-                path.display().to_string().replace('\'', "''")
-            ),
-        ])
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
+        path.display().to_string().replace('\'', "''")
+    );
+    let output = match std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    {
+        Ok(o) => o,
+        Err(e) => return SignatureCheck::Unavailable(format!("cannot run PowerShell: {e}")),
+    };
+    if !output.status.success() {
+        return SignatureCheck::Unavailable(format!(
+            "Get-AuthenticodeSignature failed with {}",
+            output.status
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (status, subject) = text.trim().split_once('|').unwrap_or((text.trim(), ""));
+    if status.eq_ignore_ascii_case("Valid") && !subject.is_empty() {
+        SignatureCheck::Valid {
+            subject: subject.to_string(),
+        }
+    } else {
+        SignatureCheck::Invalid(format!("signature status {status}"))
+    }
 }
 
 #[cfg(not(windows))]
-fn verify_authenticode(_path: &Path) -> bool {
-    false
+fn check_authenticode(_path: &Path) -> SignatureCheck {
+    SignatureCheck::Unavailable("Authenticode verification is only available on Windows".into())
 }
 
 fn validate_version_token(version: &str) -> Result<(), String> {
@@ -376,21 +465,77 @@ fn discover_rollback_versions(sdk_root: &Path, component_id: &str, dll_name: &st
     versions
 }
 
-/// Rolls back an SDK component DLL from `sdk_root/rollback/<id>/<version>/<dll>`
-/// after verifying its streaming SHA-256 against `manifest.json` (and Authenticode if required).
+/// Rolls back an SDK component DLL from `sdk_root/rollback/<id>/<version>/<dll>`.
+///
+/// The copy must match the SHA-256 in its `manifest.json` *and* carry a valid
+/// Authenticode signature from the component's vendor. The manifest only
+/// detects accidental corruption; it lives beside the binary and cannot
+/// authenticate it, so without signature verification (for example on
+/// non-Windows hosts) rollback is refused.
 pub fn rollback_sdk_component(
     sdk_root: &Path,
     component_id: &str,
     target_version: &str,
 ) -> Result<String, String> {
-    validate_version_token(target_version)?;
-    let dll_name = match component_id {
+    rollback_sdk_component_with(sdk_root, component_id, target_version, check_authenticode)
+}
+
+fn sdk_dll_name(component_id: &str) -> Result<&'static str, String> {
+    Ok(match component_id {
         "agility-sdk" => "D3D12Core.dll",
         "amd-fsr" => "amd_fidelityfx_dx12.dll",
         "nvidia-dlss" => "nvngx_dlss.dll",
         "intel-xess" => "libxess.dll",
         other => return Err(format!("Unknown SDK component '{other}'")),
+    })
+}
+
+/// Repairs the state left by an interrupted rollback: if the active DLL is
+/// missing but the preserved previous copy exists, it is moved back. A stale
+/// staged copy is always removed. Returns whether the previous DLL was restored.
+pub fn recover_interrupted_rollback(sdk_root: &Path, dll_name: &str) -> Result<bool, String> {
+    let dest = sdk_root.join(dll_name);
+    let staged = sdk_root.join(format!(".{dll_name}.rollback-tmp"));
+    let prev = sdk_root.join(format!(".{dll_name}.rollback-prev"));
+    if std::fs::symlink_metadata(&staged).is_ok() {
+        std::fs::remove_file(&staged)
+            .map_err(|e| format!("Failed to remove stale {}: {e}", staged.display()))?;
+    }
+    let prev_meta = match std::fs::symlink_metadata(&prev) {
+        Ok(m) => m,
+        Err(_) => return Ok(false),
     };
+    if prev_meta.file_type().is_symlink() || !prev_meta.is_file() {
+        return Err(format!(
+            "Refusing non-regular rollback leftover {}",
+            prev.display()
+        ));
+    }
+    if std::fs::symlink_metadata(&dest).is_ok() {
+        // Activation completed; only the cleanup was interrupted.
+        std::fs::remove_file(&prev)
+            .map_err(|e| format!("Failed to remove stale {}: {e}", prev.display()))?;
+        return Ok(false);
+    }
+    std::fs::rename(&prev, &dest).map_err(|e| {
+        format!(
+            "Failed to restore {} from {}: {e}",
+            dest.display(),
+            prev.display()
+        )
+    })?;
+    Ok(true)
+}
+
+fn rollback_sdk_component_with(
+    sdk_root: &Path,
+    component_id: &str,
+    target_version: &str,
+    verify_signature: impl Fn(&Path) -> SignatureCheck,
+) -> Result<String, String> {
+    validate_version_token(target_version)?;
+    let dll_name = sdk_dll_name(component_id)?;
+    recover_interrupted_rollback(sdk_root, dll_name)?;
     let version_dir = sdk_root
         .join("rollback")
         .join(component_id)
@@ -427,12 +572,6 @@ pub fn rollback_sdk_component(
             manifest.sha256.to_ascii_lowercase()
         ));
     }
-    if manifest.require_authenticode && !verify_authenticode(&backup) {
-        return Err(format!(
-            "Rollback Authenticode verification failed for {}",
-            backup.display()
-        ));
-    }
 
     let dest = sdk_root.join(dll_name);
     if let Ok(dest_meta) = std::fs::symlink_metadata(&dest) {
@@ -441,7 +580,7 @@ pub fn rollback_sdk_component(
         }
     }
 
-    // Stage copy to a temporary file and atomically replace dest so partial writes cannot corrupt it.
+    // Stage a copy, then verify the bytes that will actually be activated.
     let staged = sdk_root.join(format!(".{dll_name}.rollback-tmp"));
     std::fs::copy(&backup, &staged)
         .map_err(|e| format!("Failed to stage {}: {e}", staged.display()))?;
@@ -450,9 +589,27 @@ pub fn rollback_sdk_component(
         let _ = std::fs::remove_file(&staged);
         return Err("Staged rollback file failed post-copy SHA-256 verification".to_string());
     }
-    if dest.exists() {
-        let prev = sdk_root.join(format!(".{dll_name}.rollback-prev"));
-        let _ = std::fs::remove_file(&prev);
+    let signature = verify_signature(&staged);
+    if !publisher_matches(&signature, component_id) {
+        let _ = std::fs::remove_file(&staged);
+        let expected = expected_publisher(component_id).unwrap_or("unknown");
+        return Err(match signature {
+            SignatureCheck::Valid { subject } => format!(
+                "Rollback refused: signer '{subject}' is not the expected publisher '{expected}'"
+            ),
+            SignatureCheck::Invalid(why) => {
+                format!("Rollback refused: Authenticode verification failed ({why})")
+            }
+            SignatureCheck::Unavailable(why) => format!(
+                "Rollback refused: the SHA-256 manifest alone cannot authenticate the file and \
+                 signature verification is unavailable ({why})"
+            ),
+        });
+    }
+
+    let prev = sdk_root.join(format!(".{dll_name}.rollback-prev"));
+    let had_dest = dest.exists();
+    if had_dest {
         if let Err(e) = std::fs::rename(&dest, &prev) {
             let _ = std::fs::remove_file(&staged);
             return Err(format!(
@@ -460,15 +617,31 @@ pub fn rollback_sdk_component(
                 dest.display()
             ));
         }
-        if let Err(e) = std::fs::rename(&staged, &dest) {
-            let _ = std::fs::rename(&prev, &dest);
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("Failed to activate {}: {e}", dest.display()));
-        }
-        let _ = std::fs::remove_file(&prev);
-    } else if let Err(e) = std::fs::rename(&staged, &dest) {
+    }
+    let activated = std::fs::rename(&staged, &dest)
+        .map_err(|e| format!("Failed to activate {}: {e}", dest.display()))
+        .and_then(|()| match compute_file_sha256_hex(&dest) {
+            Some(sha) if sha == actual_sha256 => Ok(()),
+            _ => Err(format!(
+                "Activated {} failed SHA-256 verification",
+                dest.display()
+            )),
+        });
+    if let Err(err) = activated {
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("Failed to activate {}: {e}", dest.display()));
+        if had_dest {
+            let _ = std::fs::remove_file(&dest);
+            if let Err(e) = std::fs::rename(&prev, &dest) {
+                return Err(format!(
+                    "{err}; restoring the previous DLL also failed ({e}); it remains at {}",
+                    prev.display()
+                ));
+            }
+        }
+        return Err(format!("{err}; the previous DLL was kept"));
+    }
+    if had_dest {
+        let _ = std::fs::remove_file(&prev);
     }
 
     Ok(format!(
@@ -479,6 +652,13 @@ pub fn rollback_sdk_component(
 /// Returns the catalog of SDK components with truthful streaming SHA-256,
 /// manifest-derived provenance, Authenticode state, and discovered rollback versions.
 pub fn list_sdk_components(sdk_root: &Path) -> Vec<SdkComponentEntry> {
+    list_sdk_components_with(sdk_root, check_authenticode)
+}
+
+fn list_sdk_components_with(
+    sdk_root: &Path,
+    verify_signature: impl Fn(&Path) -> SignatureCheck,
+) -> Vec<SdkComponentEntry> {
     let manifest: SdkManifestFile = std::fs::read_to_string(sdk_root.join("sdk-manifest.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -504,45 +684,54 @@ pub fn list_sdk_components(sdk_root: &Path) -> Vec<SdkComponentEntry> {
             let dll_path = sdk_root.join(dll);
             let installed = dll_path.is_file();
             let sha256 = compute_file_sha256_hex(&dll_path);
-            let (version, provenance, sha256_verified) =
-                match (&sha256, manifest.components.get(id)) {
-                    (None, _) => (
-                        "not-installed".to_string(),
-                        "not-installed".to_string(),
-                        false,
-                    ),
-                    (Some(actual), Some(expected))
-                        if is_valid_sha256_hex(&expected.sha256)
-                            && actual.eq_ignore_ascii_case(&expected.sha256) =>
-                    {
-                        (
-                            expected.version.clone(),
-                            "manifest-verified".to_string(),
-                            true,
-                        )
-                    }
-                    (Some(_), Some(_)) => (
-                        "hash-mismatch".to_string(),
-                        "hash-mismatch".to_string(),
-                        false,
-                    ),
-                    (Some(_), None) => (
-                        "unverified".to_string(),
-                        "unverified-local".to_string(),
-                        false,
-                    ),
-                };
-            let authenticode_verified = installed && verify_authenticode(&dll_path);
+            let signature = if installed {
+                verify_signature(&dll_path)
+            } else {
+                SignatureCheck::Invalid("not installed".into())
+            };
+            let publisher_trusted = publisher_matches(&signature, id);
+            let authenticode_signer = match &signature {
+                SignatureCheck::Valid { subject } => Some(subject.clone()),
+                _ => None,
+            };
+            // The manifest lives beside the DLLs and is not authenticated: a
+            // match proves consistency, not provenance.
+            let manifest_match = match (&sha256, manifest.components.get(id)) {
+                (Some(actual), Some(expected)) if is_valid_sha256_hex(&expected.sha256) => {
+                    Some(actual.eq_ignore_ascii_case(&expected.sha256))
+                }
+                (Some(_), Some(_)) => Some(false),
+                _ => None,
+            };
+            let (version, version_source) = match (&sha256, manifest_match) {
+                (None, _) => ("not-installed".to_string(), "none"),
+                (Some(_), Some(true)) => (
+                    manifest.components[id].version.clone(),
+                    "local-manifest",
+                ),
+                (Some(_), Some(false)) => ("hash-mismatch".to_string(), "none"),
+                (Some(_), None) => ("unverified".to_string(), "none"),
+            };
+            let provenance = match (&sha256, manifest_match, publisher_trusted) {
+                (None, _, _) => "not-installed",
+                (Some(_), Some(false), _) => "hash-mismatch",
+                (Some(_), _, true) => "trusted-signature",
+                (Some(_), Some(true), false) => "local-manifest-only",
+                (Some(_), None, false) => "unverified-local",
+            };
             let rollback_versions = discover_rollback_versions(sdk_root, id, dll);
             SdkComponentEntry {
                 id: id.to_string(),
                 name: name.to_string(),
                 version,
                 sha256: sha256.unwrap_or_else(|| "not-installed".to_string()),
-                provenance,
-                sha256_verified,
+                provenance: provenance.to_string(),
+                sha256_verified: manifest_match == Some(true),
                 authenticode_required: true,
-                authenticode_verified,
+                authenticode_verified: authenticode_signer.is_some(),
+                authenticode_signer,
+                publisher_trusted,
+                version_source: version_source.to_string(),
                 installed,
                 rollback_versions,
             }
@@ -764,11 +953,26 @@ mod tests {
         });
         std::fs::write(root.join("sdk-manifest.json"), manifest.to_string()).unwrap();
 
-        let entries = list_sdk_components(&root);
+        // Unsigned files: a matching local manifest is consistency, not provenance.
+        let entries = list_sdk_components_with(&root, |_| SignatureCheck::Invalid("unsigned".into()));
         let agility = entries.iter().find(|e| e.id == "agility-sdk").unwrap();
         assert_eq!(agility.version, "1.614.1");
-        assert_eq!(agility.provenance, "manifest-verified");
+        assert_eq!(agility.version_source, "local-manifest");
+        assert_eq!(agility.provenance, "local-manifest-only");
         assert!(agility.sha256_verified);
+        assert!(!agility.publisher_trusted && !agility.authenticode_verified);
+
+        // Only a valid signature from the vendor makes the component trusted.
+        let entries = list_sdk_components_with(&root, |_| SignatureCheck::Valid {
+            subject: "CN=Microsoft Corporation, O=Microsoft Corporation, C=US".into(),
+        });
+        let agility = entries.iter().find(|e| e.id == "agility-sdk").unwrap();
+        assert_eq!(agility.provenance, "trusted-signature");
+        assert!(agility.publisher_trusted);
+        let xess_wrong_vendor = entries.iter().find(|e| e.id == "intel-xess").unwrap();
+        assert!(xess_wrong_vendor.authenticode_verified && !xess_wrong_vendor.publisher_trusted);
+
+        let entries = list_sdk_components_with(&root, |_| SignatureCheck::Invalid("unsigned".into()));
 
         let xess = entries.iter().find(|e| e.id == "intel-xess").unwrap();
         assert_eq!(xess.version, "hash-mismatch");
@@ -823,13 +1027,80 @@ mod tests {
             serde_json::json!({ "sha256": good_sha, "requireAuthenticode": false }).to_string(),
         )
         .unwrap();
-        let ok_msg = rollback_sdk_component(&root, "agility-sdk", "1.613.0").unwrap();
+        // A matching digest alone is not enough: unsigned, wrong-publisher and
+        // unverifiable copies are refused and the current DLL is kept.
+        for (check, needle) in [
+            (SignatureCheck::Invalid("NotSigned".into()), "Authenticode verification failed"),
+            (
+                SignatureCheck::Valid { subject: "CN=Someone, O=Someone Else".into() },
+                "not the expected publisher",
+            ),
+            (SignatureCheck::Unavailable("no PowerShell".into()), "cannot authenticate"),
+        ] {
+            let err = rollback_sdk_component_with(&root, "agility-sdk", "1.613.0", |_| check.clone())
+                .unwrap_err();
+            assert!(err.contains(needle), "unexpected err: {err}");
+            assert_eq!(std::fs::read(root.join("D3D12Core.dll")).unwrap(), b"current-dll");
+            assert!(!root.join(".D3D12Core.dll.rollback-tmp").exists());
+        }
+        // A legacy manifest flag cannot waive the signature requirement.
+        let err = rollback_sdk_component_with(&root, "agility-sdk", "1.613.0", |_| {
+            SignatureCheck::Invalid("NotSigned".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("Authenticode"));
+
+        let ok_msg = rollback_sdk_component_with(&root, "agility-sdk", "1.613.0", |_| {
+            SignatureCheck::Valid {
+                subject: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, C=US".into(),
+            }
+        })
+        .unwrap();
         assert!(ok_msg.contains(&good_sha));
         assert_eq!(
             std::fs::read(root.join("D3D12Core.dll")).unwrap(),
             b"old-dll"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dn_organization_handles_quoted_and_plain_values() {
+        assert_eq!(
+            dn_organization(r#"CN=AMD, O="Advanced Micro Devices, Inc.", L=Santa Clara, C=US"#)
+                .as_deref(),
+            Some("Advanced Micro Devices, Inc.")
+        );
+        assert_eq!(
+            dn_organization("CN=NVIDIA Corporation, O=NVIDIA Corporation, C=US").as_deref(),
+            Some("NVIDIA Corporation")
+        );
+        assert_eq!(dn_organization(r#"O="A ""quoted"" org""#).as_deref(), Some(r#"A "quoted" org"#));
+        assert_eq!(dn_organization("CN=Only Common Name"), None);
+        // The organization must match exactly, not as a substring of CN or OU.
+        let spoof = SignatureCheck::Valid {
+            subject: "CN=Microsoft Corporation, OU=Microsoft Corporation, O=Evil".into(),
+        };
+        assert!(!publisher_matches(&spoof, "agility-sdk"));
+        assert!(!publisher_matches(&spoof, "unknown"));
+    }
+
+    #[test]
+    fn interrupted_rollback_restores_previous_dll() {
+        let root = temp_sdk_dir("rollback_recover");
+        // Crash after the current DLL was preserved and before activation.
+        std::fs::write(root.join(".libxess.dll.rollback-prev"), b"previous").unwrap();
+        std::fs::write(root.join(".libxess.dll.rollback-tmp"), b"partial").unwrap();
+        assert!(recover_interrupted_rollback(&root, "libxess.dll").unwrap());
+        assert_eq!(std::fs::read(root.join("libxess.dll")).unwrap(), b"previous");
+        assert!(!root.join(".libxess.dll.rollback-tmp").exists());
+
+        // Crash after activation, before cleanup: the active DLL is kept.
+        std::fs::write(root.join(".libxess.dll.rollback-prev"), b"older").unwrap();
+        assert!(!recover_interrupted_rollback(&root, "libxess.dll").unwrap());
+        assert_eq!(std::fs::read(root.join("libxess.dll")).unwrap(), b"previous");
+        assert!(!root.join(".libxess.dll.rollback-prev").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

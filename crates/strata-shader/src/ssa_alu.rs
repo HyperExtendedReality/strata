@@ -10,6 +10,107 @@ use crate::alu::{AluOp, F16Bin, F16Un, I16Op, LaneMod, MaskOp, SaluOp, ValuOp, h
 
 const TWO_PI: f32 = std::f32::consts::TAU;
 
+// SPIR-V float controls apply to an entry point, not individual instructions.
+// Accept writes proven to leave the current mode unchanged anywhere, and
+// constant changes in the entry prefix (`mode_prefix_end`) that an
+// entry-point execution mode can express; reject every other change until
+// the IR can represent instruction-level mode changes and control-flow merges.
+fn unchanged_mode_write(mode: u32, offset: u8, size: u8, value: Option<u32>) -> bool {
+    let (offset, size) = (u32::from(offset), u32::from(size));
+    if size == 0 || offset >= 32 || size > 32 - offset {
+        return false;
+    }
+    let mask = u32::MAX.checked_shr(32 - size).unwrap_or(0) << offset;
+    value.is_some_and(|v| ((v << offset) & mask) == (mode & mask))
+}
+
+/// `mode` with the constant `value` written to bits `[offset, offset+size)`,
+/// or `None` for a dynamic value or an out-of-range field.
+fn apply_mode_write(mode: u32, offset: u8, size: u8, value: Option<u32>) -> Option<u32> {
+    let (offset, size) = (u32::from(offset), u32::from(size));
+    if size == 0 || offset >= 32 || size > 32 - offset {
+        return None;
+    }
+    let mask = u32::MAX.checked_shr(32 - size).unwrap_or(0) << offset;
+    value.map(|v| (mode & !mask) | ((v << offset) & mask))
+}
+
+/// Whether `mode` can be expressed by SPIR-V entry-point float controls
+/// (`spirv::float_control_modes`): round-to-nearest-even or toward-zero and
+/// flush-all or preserve-all denormals for each width, with every bit above
+/// the round/denorm fields (DX10 clamp, IEEE mode, exceptions) unchanged.
+/// Round toward +/-infinity and input-only / output-only flushing have no
+/// SPIR-V equivalent.
+fn entry_mode_representable(mode: u32) -> bool {
+    let fields_ok = [0u32, 2, 4, 6]
+        .iter()
+        .all(|&shift| matches!((mode >> shift) & 3, 0 | 3));
+    fields_ok && (mode & !0xff) == (hwreg::MODE_DEFAULT & !0xff)
+}
+
+/// The pc of the first instruction after the entry prefix in which a
+/// constant `MODE` change applies to the whole shader: the leading run of
+/// mode writes and scalar moves / no-ops (no floating-point work, no
+/// branches) that no branch targets, so it executes exactly once before any
+/// instruction the mode affects.
+pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
+    let targets: BTreeSet<usize> = program.iter().filter_map(|d| is_branch(&d.inst)).collect();
+    program
+        .iter()
+        .find(|d| {
+            targets.contains(&d.pc)
+                || !matches!(
+                    d.inst,
+                    Inst::SSetReg { id: hwreg::MODE, .. }
+                        | Inst::SSetMode { .. }
+                        | Inst::SNop
+                        | Inst::SWaitcnt
+                        | Inst::SHint { .. }
+                        | Inst::SMovB32 { .. }
+                        | Inst::SMovkI32 { .. }
+                )
+        })
+        .map_or(usize::MAX, |d| d.pc)
+}
+
+#[cfg(test)]
+mod mode_write_tests {
+    use super::{apply_mode_write, entry_mode_representable, unchanged_mode_write};
+    use crate::alu::hwreg::MODE_DEFAULT;
+
+    #[test]
+    fn constant_writes_apply_to_their_field_only() {
+        assert_eq!(apply_mode_write(0xab, 0, 4, Some(0x5)), Some(0xa5));
+        assert_eq!(apply_mode_write(0xab, 4, 4, Some(0x1f)), Some(0xfb));
+        assert_eq!(apply_mode_write(0xab, 0, 4, None), None);
+        assert_eq!(apply_mode_write(0, 31, 2, Some(0)), None);
+    }
+
+    #[test]
+    fn only_float_control_expressible_modes_are_representable() {
+        assert!(entry_mode_representable(MODE_DEFAULT));
+        assert!(entry_mode_representable(MODE_DEFAULT | 0x3)); // f32 RTZ
+        assert!(entry_mode_representable(MODE_DEFAULT | 0x30)); // f32 denorm preserve
+        assert!(!entry_mode_representable(MODE_DEFAULT | 0x1)); // toward +inf
+        assert!(!entry_mode_representable(MODE_DEFAULT | 0x2)); // toward -inf
+        assert!(!entry_mode_representable(MODE_DEFAULT | 0x10)); // flush inputs only
+        assert!(!entry_mode_representable(MODE_DEFAULT & !(1 << 9))); // IEEE off
+        assert!(!entry_mode_representable(MODE_DEFAULT | (1 << 12))); // exceptions
+    }
+
+    #[test]
+    fn only_proven_unchanged_writes_are_accepted() {
+        assert!(unchanged_mode_write(0xab, 0, 4, Some(0xb)));
+        assert!(unchanged_mode_write(0xab, 4, 4, Some(0xa)));
+        assert!(unchanged_mode_write(u32::MAX, 0, 32, Some(u32::MAX)));
+        assert!(!unchanged_mode_write(0xab, 0, 4, Some(0xa)));
+        assert!(!unchanged_mode_write(0xab, 0, 4, None));
+        assert!(!unchanged_mode_write(0, 31, 2, Some(0)));
+        assert!(!unchanged_mode_write(0, 32, 1, Some(0)));
+        assert!(!unchanged_mode_write(0, 0, 0, Some(0)));
+    }
+}
+
 /// Whether `inst` takes the generic path in [`Builder::lower_ext`].
 pub(super) fn needs_ext(b: &Builder, inst: &Inst) -> bool {
     match inst {
@@ -1397,25 +1498,29 @@ impl Builder {
                         Operand::Sgpr(s) => self.sgpr.get(&s).and_then(|&v| self.const_of(v)),
                         _ => None,
                     };
-                    if let Some(v) = val {
-                        let mask = if *size >= 32 {
-                            u32::MAX
-                        } else {
-                            (1u32 << size) - 1
-                        } << offset;
-                        self.float_mode = (self.float_mode & !mask) | ((v << offset) & mask);
-                        self.m.float_mode = self.float_mode;
+                    if !unchanged_mode_write(self.float_mode, *offset, *size, val) {
+                        self.set_entry_mode(pc, apply_mode_write(self.float_mode, *offset, *size, val))
+                            .map_err(|()| LowerError::Unsupported {
+                                pc,
+                                desc: "dynamic, mid-shader or SPIR-V-unrepresentable MODE register write",
+                            })?;
                     }
                 }
             }
             Inst::SSetMode { round, denorm } => {
+                let mut mode = Some(self.float_mode);
                 if let Some(r) = round {
-                    self.float_mode = (self.float_mode & !0xf) | u32::from(*r);
+                    mode = mode.and_then(|m| apply_mode_write(m, 0, 4, Some(u32::from(*r))));
                 }
                 if let Some(d) = denorm {
-                    self.float_mode = (self.float_mode & !0xf0) | (u32::from(*d) << 4);
+                    mode = mode.and_then(|m| apply_mode_write(m, 4, 4, Some(u32::from(*d))));
                 }
-                self.m.float_mode = self.float_mode;
+                if mode != Some(self.float_mode) {
+                    self.set_entry_mode(pc, mode).map_err(|()| LowerError::Unsupported {
+                        pc,
+                        desc: "mid-shader or SPIR-V-unrepresentable floating-point mode change",
+                    })?;
+                }
             }
             Inst::SMemTime { dst, real } => {
                 let op = if *real {
@@ -1480,6 +1585,19 @@ impl Builder {
             }
         }
         Ok(())
+    }
+
+    /// Applies a constant `MODE` change shader-wide when it sits in the entry
+    /// prefix and entry-point float controls can express the result.
+    fn set_entry_mode(&mut self, pc: usize, mode: Option<u32>) -> Result<(), ()> {
+        match mode {
+            Some(m) if pc < self.mode_prefix_end && entry_mode_representable(m) => {
+                self.float_mode = m;
+                self.m.float_mode = m;
+                Ok(())
+            }
+            _ => Err(()),
+        }
     }
 
     fn const_of(&self, v: ValueId) -> Option<u32> {
@@ -3246,8 +3364,7 @@ impl Builder {
         // 0.0 when NVIDIA host-float `NMin`/`NMax` lowering is active),
         // lower directly to 2 ops `fmin(fmax(val, lo), hi)` instead of 4.
         let host_float = self.m.stage_config.nvidia_exact_float.is_some()
-            || std::env::var_os("STRATA_HOST_FLOAT")
-                .is_some_and(|v| v != "0" && !v.is_empty());
+            || std::env::var_os("STRATA_HOST_FLOAT").is_some_and(|v| v != "0" && !v.is_empty());
         if std::env::var_os("STRATA_MED3_CLAMP").is_none_or(|v| v != "0") {
             let const_f = |m: &crate::ssa::SsaModule, id: ValueId| -> Option<f32> {
                 let bits = *m.const_f32.get(&id)?;

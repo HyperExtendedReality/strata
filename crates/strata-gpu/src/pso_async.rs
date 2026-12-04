@@ -24,7 +24,7 @@ pub const DEFAULT_SCREEN_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_PIPELINE_MESH_WAIT_MS: u64 = 16;
 /// Default global pipeline gate upper bound in seconds (`STRATA_PIPELINE_GATE_S`, 120 s, Item 1.5).
 pub const DEFAULT_PIPELINE_GATE_S: u64 = 120;
-/// Default first-run cutscene hold timeout (`STRATA_FIRST_HOLD`, 120 s / 2 min).
+/// Default startup presentation hold timeout (`STRATA_FIRST_HOLD`, 120 s / 2 min).
 pub const DEFAULT_FIRST_HOLD_SECS: u64 = 120;
 /// Fast-first SJF shader byte threshold (`<= 8 KiB`).
 pub const FAST_SHADER_THRESHOLD_BYTES: usize = 8 * 1024;
@@ -128,8 +128,9 @@ pub fn screen_wait_budget() -> Duration {
     Duration::from_millis(ms)
 }
 
-/// Returns whether holding the last complete cutscene frame during first-run
-/// pipeline compilation is enabled (`STRATA_FIRST_HOLD`, default on, 120s).
+/// Returns the maximum duration for holding the last complete presented frame
+/// while startup pipelines compile (`STRATA_FIRST_HOLD`, default 120 s; `0`,
+/// `false` or `off` disables the hold).
 pub fn first_hold_duration_from<F>(get: F) -> Option<Duration>
 where
     F: Fn(&str) -> Option<String>,
@@ -149,55 +150,213 @@ where
     }
 }
 
-/// Holds the last complete cutscene frame (up to 2 minutes) during first-run
-/// pipeline compilation to avoid black cutscene screens.
-#[derive(Debug, Clone)]
-pub struct FirstRunCutsceneHold {
-    max_hold: Option<Duration>,
-    hold_started: Option<Instant>,
-    pub held_frames: u64,
-    pub last_complete_frame_id: Option<u64>,
+/// Shape of the swapchain an image would be presented to. A held image is
+/// only re-presentable to a swapchain with the same shape and generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentTargetShape {
+    pub width: u32,
+    pub height: u32,
+    /// Raw `VkFormat` of the swapchain images.
+    pub format: i32,
+    /// Incremented by the presenter on every swapchain (re)creation.
+    pub generation: u64,
 }
 
-impl Default for FirstRunCutsceneHold {
+/// A fully rendered frame retained for re-presentation. The presenter owns
+/// the image and must keep it alive, and synchronized for presentation,
+/// while it is recorded here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldPresentFrame {
+    pub frame_id: u64,
+    pub shape: PresentTargetShape,
+}
+
+/// Pipeline-compilation state the guest's current frame depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupCompileState {
+    /// Every pipeline the frame needs is ready.
+    Ready,
+    /// At least one required pipeline is still compiling.
+    Pending,
+    /// A required pipeline failed to compile.
+    Failed,
+}
+
+/// Decision for one presentation while startup pipelines may be compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupPresentDecision {
+    /// Present the newly rendered frame.
+    PresentNew,
+    /// Re-present the held frame `frame_id`; it matches the current swapchain.
+    HoldPrevious(u64),
+    /// Compilation is pending but no valid held frame exists (none recorded,
+    /// disabled, or invalidated by a resize/recreation); present the new frame.
+    NoValidHeldFrame,
+    /// The bounded hold expired while compilation is still pending.
+    HoldTimedOut,
+    /// A required pipeline failed; the caller must report the failure rather
+    /// than hide it behind an old frame.
+    CompileFailed,
+}
+
+/// Generic startup presentation hold: while pipelines the current frame needs
+/// are still compiling, re-present the last complete frame for a bounded time
+/// instead of an incomplete one. No content or title detection is involved;
+/// the caller reports only compile state and swapchain shape.
+///
+/// This is a policy helper, not a presenter. It does not defer guest work;
+/// correct deferral of dependent work (see `lost::DeferredPersistentWorkQueue`)
+/// is still required, and the hold must never be used to hide dropped draws.
+/// Live-path status: no presenter calls it yet.
+#[derive(Debug, Clone)]
+pub struct StartupPresentHold {
+    max_hold: Option<Duration>,
+    hold_started: Option<Instant>,
+    held: Option<HeldPresentFrame>,
+    pub held_frames: u64,
+    pub timeouts: u64,
+}
+
+impl Default for StartupPresentHold {
     fn default() -> Self {
         Self::new(first_hold_duration_from(|k| std::env::var(k).ok()))
     }
 }
 
-impl FirstRunCutsceneHold {
+impl StartupPresentHold {
     pub fn new(max_hold: Option<Duration>) -> Self {
         Self {
             max_hold,
             hold_started: None,
+            held: None,
             held_frames: 0,
-            last_complete_frame_id: None,
+            timeouts: 0,
         }
     }
 
-    /// Records a fully rendered frame that can be re-presented while PSOs compile.
-    pub fn record_complete_frame(&mut self, frame_id: u64) {
-        self.last_complete_frame_id = Some(frame_id);
+    /// Records a frame rendered with every required pipeline, which may be
+    /// re-presented later. Ends any active hold.
+    pub fn record_complete_frame(&mut self, frame: HeldPresentFrame) {
+        self.held = Some(frame);
         self.hold_started = None;
     }
 
-    /// Returns `true` if the presenter should hold the last complete cutscene frame
-    /// instead of presenting an incomplete/black frame while first-run PSOs compile.
-    pub fn should_hold_frame(&mut self, is_cutscene: bool, pso_compile_pending: bool) -> bool {
+    /// Drops the held frame, e.g. when the presenter destroys its image.
+    pub fn invalidate(&mut self) {
+        self.held = None;
+        self.hold_started = None;
+    }
+
+    pub fn held_frame(&self) -> Option<HeldPresentFrame> {
+        self.held
+    }
+
+    /// Decides what to present at `now` for a frame targeting `target`.
+    pub fn decide(
+        &mut self,
+        compile: StartupCompileState,
+        target: PresentTargetShape,
+        now: Instant,
+    ) -> StartupPresentDecision {
+        match compile {
+            StartupCompileState::Ready => {
+                self.hold_started = None;
+                return StartupPresentDecision::PresentNew;
+            }
+            StartupCompileState::Failed => {
+                self.hold_started = None;
+                return StartupPresentDecision::CompileFailed;
+            }
+            StartupCompileState::Pending => {}
+        }
         let Some(limit) = self.max_hold else {
-            return false;
+            return StartupPresentDecision::NoValidHeldFrame;
         };
-        if !is_cutscene || !pso_compile_pending || self.last_complete_frame_id.is_none() {
+        let Some(held) = self.held.filter(|held| held.shape == target) else {
+            // A resized or recreated swapchain cannot present the old image.
+            self.held = None;
             self.hold_started = None;
-            return false;
-        }
-        let started = *self.hold_started.get_or_insert_with(Instant::now);
-        if started.elapsed() < limit {
+            return StartupPresentDecision::NoValidHeldFrame;
+        };
+        let started = *self.hold_started.get_or_insert(now);
+        if now.saturating_duration_since(started) < limit {
             self.held_frames += 1;
-            true
+            StartupPresentDecision::HoldPrevious(held.frame_id)
         } else {
-            false
+            self.timeouts += 1;
+            StartupPresentDecision::HoldTimedOut
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_present_hold_tests {
+    use super::*;
+
+    const SHAPE: PresentTargetShape = PresentTargetShape {
+        width: 1920,
+        height: 1080,
+        format: 44,
+        generation: 1,
+    };
+
+    #[test]
+    fn holds_only_a_matching_frame_for_a_bounded_time() {
+        let mut hold = StartupPresentHold::new(Some(Duration::from_secs(2)));
+        let t0 = Instant::now();
+        assert_eq!(
+            hold.decide(StartupCompileState::Pending, SHAPE, t0),
+            StartupPresentDecision::NoValidHeldFrame
+        );
+        hold.record_complete_frame(HeldPresentFrame { frame_id: 7, shape: SHAPE });
+        assert_eq!(
+            hold.decide(StartupCompileState::Pending, SHAPE, t0),
+            StartupPresentDecision::HoldPrevious(7)
+        );
+        assert_eq!(
+            hold.decide(StartupCompileState::Pending, SHAPE, t0 + Duration::from_secs(1)),
+            StartupPresentDecision::HoldPrevious(7)
+        );
+        assert_eq!(
+            hold.decide(StartupCompileState::Pending, SHAPE, t0 + Duration::from_secs(2)),
+            StartupPresentDecision::HoldTimedOut
+        );
+        assert_eq!(hold.timeouts, 1);
+        assert_eq!(
+            hold.decide(StartupCompileState::Ready, SHAPE, t0 + Duration::from_secs(3)),
+            StartupPresentDecision::PresentNew
+        );
+    }
+
+    #[test]
+    fn resize_failure_and_disable_do_not_present_stale_frames() {
+        let mut hold = StartupPresentHold::new(Some(Duration::from_secs(10)));
+        let t0 = Instant::now();
+        hold.record_complete_frame(HeldPresentFrame { frame_id: 3, shape: SHAPE });
+        let resized = PresentTargetShape { width: 1280, height: 720, generation: 2, ..SHAPE };
+        assert_eq!(
+            hold.decide(StartupCompileState::Pending, resized, t0),
+            StartupPresentDecision::NoValidHeldFrame
+        );
+        assert_eq!(hold.held_frame(), None);
+        // Recreation with an identical extent is still a different swapchain.
+        hold.record_complete_frame(HeldPresentFrame { frame_id: 4, shape: SHAPE });
+        let recreated = PresentTargetShape { generation: 9, ..SHAPE };
+        assert_eq!(
+            hold.decide(StartupCompileState::Pending, recreated, t0),
+            StartupPresentDecision::NoValidHeldFrame
+        );
+        hold.record_complete_frame(HeldPresentFrame { frame_id: 5, shape: SHAPE });
+        assert_eq!(
+            hold.decide(StartupCompileState::Failed, SHAPE, t0),
+            StartupPresentDecision::CompileFailed
+        );
+        let mut disabled = StartupPresentHold::new(first_hold_duration_from(|_| Some("off".into())));
+        disabled.record_complete_frame(HeldPresentFrame { frame_id: 1, shape: SHAPE });
+        assert_eq!(
+            disabled.decide(StartupCompileState::Pending, SHAPE, t0),
+            StartupPresentDecision::NoValidHeldFrame
+        );
     }
 }
 
@@ -246,7 +405,7 @@ pub struct BindStallBudget {
     stale_frame_resets_ignored: u64,
     graphics_skips: u64,
     compute_waits: u64,
-    pub cutscene_hold: FirstRunCutsceneHold,
+    pub startup_hold: StartupPresentHold,
 }
 
 impl Default for BindStallBudget {
@@ -267,7 +426,7 @@ impl BindStallBudget {
             stale_frame_resets_ignored: 0,
             graphics_skips: 0,
             compute_waits: 0,
-            cutscene_hold: FirstRunCutsceneHold::default(),
+            startup_hold: StartupPresentHold::default(),
         }
     }
 
@@ -287,7 +446,7 @@ impl BindStallBudget {
             stale_frame_resets_ignored: 0,
             graphics_skips: 0,
             compute_waits: 0,
-            cutscene_hold: FirstRunCutsceneHold::default(),
+            startup_hold: StartupPresentHold::default(),
         }
     }
 

@@ -57,28 +57,97 @@ pub enum CompileError {
     Lower(#[from] ssa::LowerError),
     #[error("shader pipeline {0:#018x} skipped by STRATA_SKIP_PIPELINES / RT-off skip list")]
     Skipped(u64),
-    #[error("sampled image offsets are not supported by the SPIR-V translator")]
+    #[error("sampled image offset form (cube, or dynamic/out-of-range offset with a non-level-0 LOD) is not supported by the SPIR-V translator")]
     UnsupportedSampleOffset,
 }
 
-fn validate_sample_offsets(module: &ssa::SsaModule) -> Result<(), CompileError> {
-    use ssa::SsaOp;
+/// Decides how each sampled-image texel offset is lowered, or rejects it.
+///
+/// * Cube images: rejected (Vulkan has no cube offsets; RDNA applies them per
+///   face, which a direction vector cannot express).
+/// * Constant offsets with every used component in `[-8, 7]` (the range all
+///   Vulkan devices support) become the `ConstOffset` image operand, which the
+///   device applies at every mip level it accesses.
+/// * Other offsets are folded into the coordinates using the level-0 size,
+///   which is exact only when level 0 is the only level accessed: gathers
+///   (Strata gathers read the base level) and explicit-level-zero samples.
+/// * Anything else (dynamic or out-of-range offsets with implicit, biased,
+///   gradient, clamped or explicit LOD) is rejected.
+fn resolve_sample_offsets(module: &mut ssa::SsaModule) -> Result<(), CompileError> {
+    use ssa::{ImageDim, SsaOp, ValueId};
+    use std::collections::HashMap;
+
+    let mut consts: HashMap<ValueId, u32> = HashMap::new();
+    // Two passes resolve `AndU32(const, const)` (the 1D offset mask) whose
+    // operands may be defined in a later block.
+    for _ in 0..2 {
+        for inst in module.blocks.iter().flat_map(|b| &b.insts) {
+            let v = match inst.op {
+                SsaOp::ConstU32(c) => Some(c),
+                SsaOp::AndU32(a, b) => consts
+                    .get(&a)
+                    .zip(consts.get(&b))
+                    .map(|(a, b)| a & b),
+                _ => None,
+            };
+            if let Some(v) = v {
+                consts.insert(inst.id, v);
+            }
+        }
+    }
+
     for inst in module
         .blocks
-        .iter()
-        .flat_map(|block| &block.insts)
+        .iter_mut()
+        .flat_map(|block| &mut block.insts)
         .filter(|inst| !inst.dead)
     {
-        let ext = match &inst.op {
-            SsaOp::ImageSample { ext, .. }
-            | SsaOp::ImageSampleDref { ext, .. }
-            | SsaOp::ImageGather { ext, .. } => ext,
+        let (dim, ext, level_zero_only) = match &mut inst.op {
+            SsaOp::ImageSample {
+                dim,
+                lod,
+                bias,
+                implicit,
+                ext,
+                ..
+            } => {
+                let lz = !*implicit && lod.is_none() && bias.is_none();
+                (*dim, ext, lz)
+            }
+            SsaOp::ImageSampleDref {
+                dim,
+                lod,
+                implicit,
+                ext,
+                ..
+            } => (*dim, ext, !*implicit && lod.is_none()),
+            SsaOp::ImageGather { dim, ext, .. } => (*dim, ext, true),
             _ => continue,
         };
-        // Coordinate shifting by one mip's size cannot reproduce a texel
-        // offset across mip filtering, sampler LOD clamps or cube faces.
-        // Reject even explicit LOD: its value and sampler state are dynamic.
-        if ext.offset.is_some() {
+        let Some(off) = ext.offset else {
+            continue;
+        };
+        if dim == ImageDim::Cube {
+            return Err(CompileError::UnsupportedSampleOffset);
+        }
+        let comps = if dim == ImageDim::D3 { 3 } else { 2 };
+        if let Some(&packed) = consts.get(&off) {
+            let mut o = [0i8; 3];
+            for (k, slot) in o.iter_mut().enumerate().take(comps) {
+                // Sign-extend the 6-bit field at bit 8*k.
+                *slot = ((((packed >> (8 * k)) & 0x3f) as i8) << 2) >> 2;
+            }
+            if o.iter().all(|c| (-8..=7).contains(c)) {
+                ext.const_offset = Some(o);
+                ext.offset = None;
+                continue;
+            }
+        }
+        let level_zero_only = level_zero_only
+            && ext.grad.is_none()
+            && ext.bias.is_none()
+            && ext.min_lod.is_none();
+        if !level_zero_only {
             return Err(CompileError::UnsupportedSampleOffset);
         }
     }
@@ -495,7 +564,7 @@ pub fn compile_rdna2_with(
     // Item 3.4: Wire BVH4 zero-load triangle, unified 64B node, box32-or-miss & tri1 leaf.
     let bvh4_lowering_report = passes::run_bvh4_lowering_check(&module);
 
-    validate_sample_offsets(&module)?;
+    resolve_sample_offsets(&mut module)?;
     let spirv = spirv::emit_spirv(&module);
     let mesh_expansion = opts
         .mesh_expand_fallback
@@ -556,52 +625,122 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    #[test]
-    fn sample_offset_validation_rejects_unrepresentable_cases() {
+    fn offset_module(op: ssa::SsaOp, packed: Option<u32>) -> ssa::SsaModule {
         let mut module = ssa::SsaModule::new([1, 1, 1]);
-        let value = ssa::ValueId(0);
-        let ext = ssa::SampleExt {
-            offset: Some(value),
+        let mut insts = Vec::new();
+        if let Some(c) = packed {
+            insts.push(ssa::SsaInst {
+                id: ssa::ValueId(1),
+                ty: ssa::Ty::U32,
+                op: ssa::SsaOp::ConstU32(c),
+                dead: false,
+            });
+        }
+        insts.push(ssa::SsaInst {
+            id: ssa::ValueId(2),
+            ty: ssa::Ty::U32x4,
+            op,
+            dead: false,
+        });
+        module.blocks[0].insts = insts;
+        module
+    }
+
+    fn resolved_ext(module: &ssa::SsaModule) -> ssa::SampleExt {
+        match &module.blocks[0].insts.last().unwrap().op {
+            ssa::SsaOp::ImageSample { ext, .. }
+            | ssa::SsaOp::ImageSampleDref { ext, .. }
+            | ssa::SsaOp::ImageGather { ext, .. } => *ext,
+            other => panic!("unexpected op {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sample_offsets_lower_exactly_or_reject() {
+        let dynamic = ssa::ValueId(0);
+        let konst = ssa::ValueId(1);
+        let v = ssa::ValueId(3);
+        let ext = |offset| ssa::SampleExt {
+            offset: Some(offset),
             ..Default::default()
         };
-        let ops = [
-            ssa::SsaOp::ImageSample {
-                slot: 0, dim: ssa::ImageDim::D2, u: value, v: value, w: value,
-                lod: Some(value), bias: None, implicit: false, ext,
-            },
-            ssa::SsaOp::ImageSample {
-                slot: 0, dim: ssa::ImageDim::D2Array, u: value, v: value, w: value,
-                lod: None, bias: None, implicit: true, ext,
-            },
-            ssa::SsaOp::ImageSampleDref {
-                slot: 0, dim: ssa::ImageDim::D3, u: value, v: value, w: value,
-                dref: value, lod: None, implicit: false,
-                ext: ssa::SampleExt { grad: Some(([value; 3], [value; 3])), ..ext },
-            },
-            ssa::SsaOp::ImageGather {
-                slot: 0, dim: ssa::ImageDim::Cube, u: value, v: value, w: value,
-                comp: 0, dref: None, ext,
-            },
-        ];
-        for op in ops {
-            module.blocks[0].insts = vec![ssa::SsaInst {
-                id: value,
-                ty: ssa::Ty::U32x4,
-                op,
-                dead: false,
-            }];
+        let sample = |dim, lod, bias, implicit, ext| ssa::SsaOp::ImageSample {
+            slot: 0, dim, u: v, v, w: v, lod, bias, implicit, ext,
+        };
+        let reject = |op, packed| {
+            let mut m = offset_module(op, packed);
             assert!(matches!(
-                validate_sample_offsets(&module),
+                resolve_sample_offsets(&mut m),
                 Err(CompileError::UnsupportedSampleOffset)
             ));
-            module.blocks[0].insts[0].dead = true;
-            assert!(validate_sample_offsets(&module).is_ok());
+        };
+
+        // Dynamic offsets with any LOD but level 0 cannot be folded exactly.
+        reject(sample(ssa::ImageDim::D2, Some(v), None, false, ext(dynamic)), None);
+        reject(sample(ssa::ImageDim::D2Array, None, None, true, ext(dynamic)), None);
+        reject(sample(ssa::ImageDim::D2, None, Some(v), false, ext(dynamic)), None);
+        reject(
+            ssa::SsaOp::ImageSampleDref {
+                slot: 0, dim: ssa::ImageDim::D3, u: v, v, w: v, dref: v, lod: None,
+                implicit: false,
+                ext: ssa::SampleExt { grad: Some(([v; 3], [v; 3])), ..ext(dynamic) },
+            },
+            None,
+        );
+        // Out-of-range constant (x = 31) with explicit LOD.
+        reject(sample(ssa::ImageDim::D2, Some(v), None, false, ext(konst)), Some(31));
+        // Cube offsets: never, even constant ones.
+        reject(
+            ssa::SsaOp::ImageGather {
+                slot: 0, dim: ssa::ImageDim::Cube, u: v, v, w: v, comp: 0, dref: None,
+                ext: ext(konst),
+            },
+            Some(1),
+        );
+
+        // In-range constants become ConstOffset at any LOD; x = -1, y = 7,
+        // z = -8 (only kept for 3D).
+        let packed = 0x3f | (7 << 8) | (0x38 << 16);
+        for (dim, want) in [
+            (ssa::ImageDim::D2, [-1, 7, 0]),
+            (ssa::ImageDim::D3, [-1, 7, -8]),
+        ] {
+            let mut m = offset_module(sample(dim, None, None, true, ext(konst)), Some(packed));
+            resolve_sample_offsets(&mut m).unwrap();
+            let e = resolved_ext(&m);
+            assert_eq!(e.offset, None);
+            assert_eq!(e.const_offset, Some(want));
         }
-        if let ssa::SsaOp::ImageGather { ext, .. } = &mut module.blocks[0].insts[0].op {
-            ext.offset = None;
+
+        // Dynamic offsets stay folded where only level 0 is accessed.
+        for op in [
+            sample(ssa::ImageDim::D2, None, None, false, ext(dynamic)),
+            ssa::SsaOp::ImageGather {
+                slot: 0, dim: ssa::ImageDim::D2, u: v, v, w: v, comp: 0, dref: None,
+                ext: ext(dynamic),
+            },
+        ] {
+            let mut m = offset_module(op, None);
+            resolve_sample_offsets(&mut m).unwrap();
+            let e = resolved_ext(&m);
+            assert_eq!((e.offset, e.const_offset), (Some(dynamic), None));
         }
-        module.blocks[0].insts[0].dead = false;
-        assert!(validate_sample_offsets(&module).is_ok());
+        // ...but not with a minimum-LOD clamp, which can move off level 0.
+        reject(
+            sample(
+                ssa::ImageDim::D2, None, None, false,
+                ssa::SampleExt { min_lod: Some(v), ..ext(dynamic) },
+            ),
+            None,
+        );
+
+        // Dead instructions are ignored.
+        let mut m = offset_module(
+            sample(ssa::ImageDim::D2, Some(v), None, false, ext(dynamic)),
+            None,
+        );
+        m.blocks[0].insts[0].dead = true;
+        assert!(resolve_sample_offsets(&mut m).is_ok());
     }
 
     fn assert_spirv_valid(words: &[u32], tag: &str) {
@@ -887,6 +1026,73 @@ mod tests {
             }
         }
         assert!(count >= 250, "{count}");
+    }
+
+    /// `_o` samples and gathers end to end: constant in-range offsets lower
+    /// to `ConstOffset` for every LOD form; cube offsets are always rejected;
+    /// dynamic offsets survive only on level-0 accesses.
+    #[test]
+    fn rdna_sample_offsets_lower_to_const_offset_or_fail_closed() {
+        use rdna2::encode::*;
+        let build = |op: u32, dim: u32, packed: Option<u32>, stage| {
+            let mut prog = Vec::new();
+            if let Some(p) = packed {
+                prog.extend_from_slice(&v_mov_b32_literal(0, p));
+            }
+            prog.extend_from_slice(&image_sample_op(op, dim, 20, 0, 8, 16, 0xf));
+            prog.push(s_waitcnt());
+            prog.extend_from_slice(&global_store_dword(30, 20, 2, 0));
+            prog.push(s_endpgm());
+            let opts = ssa::BuildOptions {
+                stage,
+                ..Default::default()
+            };
+            compile_rdna2_with(&prog, [64, 1, 1], &opts)
+        };
+        // x = 7, y = -1, z = -8: the edges of Vulkan's guaranteed range.
+        let packed = 7 | (0x3f << 8) | (0x38 << 16);
+        let mut checked = 0;
+        for op in (0x30..=0x3fu32).chain(0x50..=0x5f) {
+            if rdna2::sample_variant(op).is_none_or(|v| !v.1) {
+                continue;
+            }
+            let compare = rdna2::sample_variant(op).is_some_and(|v| v.0.is_compare());
+            for dim in [1u32, 2, 3, 5] {
+                if compare && dim == 2 {
+                    continue;
+                }
+                for stage in [ssa::Stage::Compute, ssa::Stage::Pixel] {
+                    let res = build(op, dim, Some(packed), stage);
+                    if dim == 3 {
+                        assert!(
+                            matches!(res, Err(CompileError::UnsupportedSampleOffset)),
+                            "op {op:#x} cube offset must be rejected"
+                        );
+                        continue;
+                    }
+                    let shader =
+                        res.unwrap_or_else(|e| panic!("op {op:#x} dim {dim} {stage:?}: {e}"));
+                    assert_spirv_valid(&shader.spirv, &format!("offset_{op:x}_{dim}_{stage:?}"));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 60, "{checked}");
+
+        // Out of the guaranteed range (x = 31) with an explicit LOD: rejected.
+        assert!(matches!(
+            build(0x34, 1, Some(31), ssa::Stage::Compute),
+            Err(CompileError::UnsupportedSampleOffset)
+        ));
+        // ...but exact on a level-zero sample, where it is folded.
+        let lz = build(0x37, 1, Some(31), ssa::Stage::Compute).unwrap();
+        assert_spirv_valid(&lz.spirv, "offset_lz_out_of_range");
+        // Dynamic offsets (v0 = thread id): level-zero sample and gather fold;
+        // explicit-LOD and gradient samples are rejected.
+        for (op, ok) in [(0x37, true), (0x57, true), (0x34, false), (0x32, false)] {
+            let res = build(op, 1, None, ssa::Stage::Compute);
+            assert_eq!(res.is_ok(), ok, "dynamic offset op {op:#x}: {:?}", res.err());
+        }
     }
 
     #[test]

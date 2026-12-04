@@ -1991,29 +1991,111 @@ unsafe extern "system" fn pls_path(size: usize, out: *mut c_char, used: *mut usi
     S_OK
 }
 
-/// `XPersistentLocalStorageSpaceInfo`: available, total, used, available-for-PLS.
+/// `XPersistentLocalStorageSpaceInfo` (`XPersistentLocalStorage.h`, public GDK
+/// reference): `availableFreeBytes`, `totalFreeBytes`, `usedBytes`,
+/// `totalBytes`, in that order.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SpaceInfo {
-    available: u64,
-    total: u64,
+    available_free: u64,
+    total_free: u64,
     used: u64,
-    available_for_pls: u64,
+    total: u64,
+}
+
+/// Default PLS allocation when neither the package manifest nor
+/// `STRATA_PLS_QUOTA_MB` configures one.
+const DEFAULT_PLS_BYTES: u64 = QUOTA_BYTES as u64 * 4;
+
+/// Configured PLS sizes in bytes: `(SizeMB, GrowableToMB)` from the title's
+/// `MicrosoftGame.config`; 0 means not configured.
+static PLS_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLS_GROWABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records the title's `<PersistentLocalStorage>` sizes (in MiB) from its
+/// package manifest. Values that overflow a byte count are ignored.
+pub fn configure_pls(size_mb: Option<u64>, growable_to_mb: Option<u64>) {
+    use std::sync::atomic::Ordering;
+    let bytes = |mb: Option<u64>| mb.and_then(|mb| mb.checked_mul(1 << 20)).unwrap_or(0);
+    PLS_SIZE.store(bytes(size_mb), Ordering::Relaxed);
+    PLS_GROWABLE.store(bytes(growable_to_mb), Ordering::Relaxed);
+}
+
+/// The PLS allocation the title may use: `STRATA_PLS_QUOTA_MB`, else the
+/// manifest's growable limit, else its fixed size, else the default.
+fn pls_quota_bytes() -> u64 {
+    use std::sync::atomic::Ordering;
+    if let Some(mb) = std::env::var("STRATA_PLS_QUOTA_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .filter(|&b| b > 0)
+    {
+        return mb;
+    }
+    let size = PLS_SIZE.load(Ordering::Relaxed);
+    let growable = PLS_GROWABLE.load(Ordering::Relaxed);
+    match size.max(growable) {
+        0 => DEFAULT_PLS_BYTES,
+        n => n,
+    }
+}
+
+/// Free bytes on the host volume holding `dir`, if the host reports them.
+fn host_free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                avail: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut avail = 0u64;
+        // SAFETY: NUL-terminated path and valid out pointers; the others may be null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(avail)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Space report for a PLS allocation of `quota` bytes with `used` bytes in
+/// use. `host_free` (bytes the host volume can still take) caps what is
+/// actually available; when the host cannot report it, only the quota limits
+/// the report. Usage above the quota reports zero available bytes.
+fn space_info(quota: u64, used: u64, host_free: Option<u64>) -> SpaceInfo {
+    let quota_left = quota.saturating_sub(used);
+    let available_free = host_free.map_or(quota_left, |free| quota_left.min(free));
+    SpaceInfo {
+        available_free,
+        total_free: host_free.unwrap_or(quota_left),
+        used,
+        total: quota,
+    }
 }
 
 unsafe extern "system" fn pls_space(out: *mut SpaceInfo) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let used = dir_size(&pls_dir());
-    let total = QUOTA_BYTES as u64 * 4;
-    unsafe {
-        *out = SpaceInfo {
-            available: total.saturating_sub(used),
-            total,
-            used,
-            available_for_pls: total.saturating_sub(used),
-        }
-    };
+    let dir = pls_dir();
+    let info = space_info(pls_quota_bytes(), dir_size(&dir), host_free_bytes(&dir));
+    unsafe { *out = info };
     S_OK
 }
 
@@ -2475,5 +2557,28 @@ mod tests {
         assert!(is_disk_full_error(&full));
         let other = io::Error::new(io::ErrorKind::NotFound, "missing");
         assert!(!is_disk_full_error(&other));
+    }
+
+    #[test]
+    fn pls_space_info_follows_quota_usage_and_host_capacity() {
+        let gib = 1u64 << 30;
+        // Ample host space: the quota bounds availability.
+        assert_eq!(
+            space_info(gib, gib / 4, Some(100 * gib)),
+            SpaceInfo { available_free: gib * 3 / 4, total_free: 100 * gib, used: gib / 4, total: gib }
+        );
+        // Nearly full disk caps availability below the remaining quota.
+        assert_eq!(space_info(gib, 0, Some(4096)).available_free, 4096);
+        assert_eq!(space_info(gib, 0, Some(0)).available_free, 0);
+        // Exhausted or exceeded quota reports zero without wrapping.
+        assert_eq!(space_info(gib, gib, Some(gib)).available_free, 0);
+        let over = space_info(gib, 2 * gib, Some(gib));
+        assert_eq!((over.available_free, over.used, over.total), (0, 2 * gib, gib));
+        // Unavailable host metrics fall back to the quota alone.
+        assert_eq!(
+            space_info(gib, 10, None),
+            SpaceInfo { available_free: gib - 10, total_free: gib - 10, used: 10, total: gib }
+        );
+        assert_eq!(std::mem::size_of::<SpaceInfo>(), 32);
     }
 }

@@ -112,31 +112,15 @@ impl ThinTranslationPool {
     }
 }
 
-/// D3D12 resource state bits that imply write access (UAV, RTV, DSV write,
-/// copy/resolve dest, stream-out, video writes). Same-state barriers containing
-/// any of these bits represent real memory/execution dependencies and must not
-/// be elided.
-const D3D12_WRITE_STATE_MASK: u32 = 0x0004 // RENDER_TARGET
-    | 0x0008 // UNORDERED_ACCESS
-    | 0x0010 // DEPTH_WRITE
-    | 0x0200 // STREAM_OUT
-    | 0x0400 // COPY_DEST
-    | 0x1000 // RESOLVE_DEST
-    | 0x0002_0000 // VIDEO_DECODE_WRITE
-    | 0x0008_0000 // VIDEO_PROCESS_WRITE
-    | 0x0080_0000; // VIDEO_ENCODE_WRITE
-
-#[inline]
-fn is_pure_read_state(state: u32) -> bool {
-    state != 0 && (state & D3D12_WRITE_STATE_MASK) == 0
-}
-
 fn translate_one(ticket: u64, list: ThinCommandList) -> TranslatedBatch {
     let (raw_ops, hoisted_clamps) = list.into_recording();
     let mut ops = Vec::with_capacity(raw_ops.len());
     let mut draw_count = 0usize;
     let mut dispatch_count = 0usize;
-    let mut coalesced_barriers = 0usize;
+    // State bits alone cannot prove that a transition or dependency is redundant.
+    // Keep every barrier in order until translation carries the resource and
+    // synchronization information needed to establish equivalence.
+    let coalesced_barriers = 0usize;
     for op in raw_ops {
         match &op {
             ThinCommand::DrawInstanced { .. }
@@ -146,34 +130,6 @@ fn translate_one(ticket: u64, list: ThinCommandList) -> TranslatedBatch {
             }
             ThinCommand::Dispatch { .. } | ThinCommand::DispatchIndirect { .. } => {
                 dispatch_count += 1;
-            }
-            ThinCommand::ResourceBarrier {
-                resource_va,
-                state_before,
-                state_after,
-            } => {
-                // Parallel barrier coalescing:
-                // 1. Only drop same-state barriers when the state is strictly read-only.
-                //    Same-state write barriers (e.g. UAV->UAV, RT->RT) carry real
-                //    memory/execution dependencies and must be preserved.
-                if state_before == state_after && is_pure_read_state(*state_before) {
-                    coalesced_barriers += 1;
-                    continue;
-                }
-                // 2. Only fold adjacent barriers on the same resource when their
-                //    intermediate states match (`prev_after == state_before`).
-                if let Some(ThinCommand::ResourceBarrier {
-                    resource_va: prev_va,
-                    state_after: prev_after,
-                    ..
-                }) = ops.last_mut()
-                    && *prev_va == *resource_va
-                    && *prev_after == *state_before
-                {
-                    *prev_after = *state_after;
-                    coalesced_barriers += 1;
-                    continue;
-                }
             }
             _ => {}
         }
@@ -984,53 +940,34 @@ mod barrier_coalescing_safety_tests {
     use super::*;
 
     #[test]
-    fn preserves_same_state_write_barriers_and_mismatched_chains() {
+    fn preserves_transition_chains_and_same_state_dependencies() {
         let mut list = ThinCommandList::new();
-        // 1. Same-state UAV->UAV (0x8 -> 0x8) MUST be preserved.
-        list.resource_barrier(0x1000, 0x8, 0x8);
-        // 2. Same-state SRV->SRV (0x40 -> 0x40, pure read) MAY be elided.
-        list.resource_barrier(0x2000, 0x40, 0x40);
-        // 3. Mismatched adjacent chain (0x1 -> 0x4, then 0x8 -> 0x40) MUST NOT fold.
-        list.resource_barrier(0x3000, 0x1, 0x4);
-        list.resource_barrier(0x3000, 0x8, 0x40);
-        // 4. Valid adjacent chain (0x1 -> 0x4, then 0x4 -> 0x40) MAY fold into 0x1 -> 0x40.
-        list.resource_barrier(0x4000, 0x1, 0x4);
-        list.resource_barrier(0x4000, 0x4, 0x40);
+        let barriers = [
+            (0x1000, 0x8, 0x8), // same-state write dependency
+            (0x2000, 0x40, 0x40), // same-state read dependency
+            (0x3000, 0x1, 0x4),
+            (0x3000, 0x4, 0x1), // round trip must retain both transitions
+            (0x4000, 0x1, 0x4),
+            (0x4000, 0x4, 0x40), // intermediate state must not disappear
+            (0x5000, 0x8000_0000, 0x8000_0000), // unknown state
+        ];
+        for &(va, before, after) in &barriers {
+            list.resource_barrier(va, before, after);
+        }
+        list.dispatch(1, 1, 1, [1, 1, 1], false);
+        list.resource_barrier(0x4000, 0x40, 0x4);
 
         let batch = translate_one(0, list);
-        assert_eq!(batch.coalesced_barriers, 2);
-        assert_eq!(batch.ops.len(), 4);
-        assert!(matches!(
-            batch.ops[0],
-            ThinCommand::ResourceBarrier {
-                resource_va: 0x1000,
-                state_before: 0x8,
-                state_after: 0x8
-            }
-        ));
-        assert!(matches!(
-            batch.ops[1],
-            ThinCommand::ResourceBarrier {
-                resource_va: 0x3000,
-                state_before: 0x1,
-                state_after: 0x4
-            }
-        ));
-        assert!(matches!(
-            batch.ops[2],
-            ThinCommand::ResourceBarrier {
-                resource_va: 0x3000,
-                state_before: 0x8,
-                state_after: 0x40
-            }
-        ));
-        assert!(matches!(
-            batch.ops[3],
-            ThinCommand::ResourceBarrier {
-                resource_va: 0x4000,
-                state_before: 0x1,
-                state_after: 0x40
-            }
-        ));
+        assert_eq!(batch.coalesced_barriers, 0);
+        assert_eq!(batch.ops.len(), barriers.len() + 2);
+        for (op, &(va, before, after)) in batch.ops.iter().zip(&barriers) {
+            assert!(matches!(op, ThinCommand::ResourceBarrier {
+                resource_va, state_before, state_after
+            } if (*resource_va, *state_before, *state_after) == (va, before, after)));
+        }
+        assert!(matches!(batch.ops[barriers.len()], ThinCommand::Dispatch { .. }));
+        assert!(matches!(batch.ops[barriers.len() + 1], ThinCommand::ResourceBarrier {
+            resource_va: 0x4000, state_before: 0x40, state_after: 0x4
+        }));
     }
 }

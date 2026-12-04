@@ -4,6 +4,8 @@
 //! compute, divergent branches, structured loops, mid-loop breaks, nested loops,
 //! irreducible CFGs, LDS/barriers, and explicit error rejection for invalid inputs.
 
+use std::io::Write;
+use std::process::{Command, Stdio};
 use strata_shader::compile_rdna2_to_spirv;
 use strata_shader::dxil;
 use strata_shader::rdna2::encode;
@@ -23,15 +25,70 @@ struct CorpusCase {
     expected: ExpectedOutcome,
 }
 
-fn fnv1a_u64(data: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &w in data {
-        for b in w.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+// Length-prefix every field so names, order, workgroups, inputs and expected
+// outcomes all contribute to the pinned corpus identity.
+fn corpus_digest(corpus: &[CorpusCase]) -> u64 {
+    fn add(h: &mut u64, bytes: &[u8]) {
+        for b in (bytes.len() as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(bytes.iter().copied())
+        {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    for case in corpus {
+        add(&mut h, case.name.as_bytes());
+        add(
+            &mut h,
+            &[match case.expected {
+                ExpectedOutcome::CompileOk => 0,
+                ExpectedOutcome::CompileErr => 1,
+            }],
+        );
+        for value in case.workgroup {
+            add(&mut h, &value.to_le_bytes());
+        }
+        for word in &case.words {
+            add(&mut h, &word.to_le_bytes());
         }
     }
     h
+}
+
+fn validate_spirv(words: &[u32], name: &str) {
+    let mut child = match Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("STRATA_REQUIRE_SPIRV_VAL").is_none() =>
+        {
+            eprintln!("SKIPPED spirv-val for {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("cannot start spirv-val for {name}: {e}"),
+    };
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&bytes)
+        .expect("write SPIR-V to validator");
+    let output = child.wait_with_output().expect("wait for SPIR-V validator");
+    assert!(
+        output.status.success(),
+        "spirv-val rejected {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// `s_add_u32 sdst, ssrc0, ssrc1` (SOP2 op 0x00).
@@ -183,12 +240,15 @@ fn fixed_corpus_shader_translation_regression_gate() {
     let corpus = build_corpus();
     assert!(!corpus.is_empty());
 
-    let mut corpus_digest: u64 = 0;
+    assert_eq!(
+        corpus_digest(&corpus),
+        1_996_382_244_549_676_342,
+        "corpus identity changed; review the cases and update the pinned digest"
+    );
     let mut compiled_ok = 0usize;
     let mut compiled_err = 0usize;
 
     for case in &corpus {
-        corpus_digest ^= fnv1a_u64(&case.words);
         let result = compile_rdna2_to_spirv(&case.words, case.workgroup);
         match (case.expected, result) {
             (ExpectedOutcome::CompileOk, Ok(shader)) => {
@@ -197,10 +257,14 @@ fn fixed_corpus_shader_translation_regression_gate() {
                     "corpus case '{}' produced invalid SPIR-V header",
                     case.name
                 );
+                validate_spirv(&shader.spirv, case.name);
                 compiled_ok += 1;
             }
             (ExpectedOutcome::CompileOk, Err(err)) => {
-                panic!("corpus regression: '{}' failed to compile: {err}", case.name);
+                panic!(
+                    "corpus regression: '{}' failed to compile: {err}",
+                    case.name
+                );
             }
             (ExpectedOutcome::CompileErr, Err(_)) => {
                 compiled_err += 1;
@@ -214,7 +278,6 @@ fn fixed_corpus_shader_translation_regression_gate() {
         }
     }
 
-    assert_ne!(corpus_digest, 0, "corpus identity digest must be non-zero");
     assert_eq!(compiled_ok, 7);
     assert_eq!(compiled_err, 1);
 }

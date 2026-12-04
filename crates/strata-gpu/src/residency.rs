@@ -58,6 +58,7 @@ pub struct ResidentObject {
     pub last_used_frame: u64,
     /// Per-heap-class residency priority (`0..=255`, higher = evict later, M5).
     pub priority: u8,
+    owner: Option<crate::vram_ledger::VramOwner>,
 }
 
 /// Adaptive discretionary page migration budget (`STRATA_PAGE_ADAPTIVE` /
@@ -242,6 +243,33 @@ pub struct ResidencyManager {
     pub shared_mem_guard: SharedMemoryGuard,
     pub orphan_tracker: OrphanedPlacedTextureTracker,
     objects: HashMap<u64, ResidentObject>,
+    /// Outstanding [`ResidencyReservation`]s by id, counted against the budget.
+    reservations: HashMap<u64, u64>,
+    reserved_bytes: u64,
+    next_reservation: u64,
+}
+
+/// Budget held for an allocation that has not been registered yet.
+///
+/// Concurrency contract: the manager is shared behind a lock (for example
+/// `Arc<Mutex<ResidencyManager>>`). Take the lock, [`ResidencyManager::reserve`],
+/// release the lock while allocating, then take it again and either
+/// [`ResidencyManager::commit_reservation`] (success) or
+/// [`ResidencyManager::release_reservation`] (failure, rollback). Concurrent
+/// reservers cannot jointly exceed the budget because reserved bytes count
+/// as used until committed or released. A reservation is not released on
+/// drop; [`ResidencyManager::reserved_bytes`] exposes leaks.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a reservation holds budget until committed or released"]
+pub struct ResidencyReservation {
+    id: u64,
+    bytes: u64,
+}
+
+impl ResidencyReservation {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 impl ResidencyManager {
@@ -259,13 +287,14 @@ impl ResidencyManager {
             shared_mem_guard: SharedMemoryGuard::default(),
             orphan_tracker: OrphanedPlacedTextureTracker::default(),
             objects: HashMap::new(),
+            reservations: HashMap::new(),
+            reserved_bytes: 0,
+            next_reservation: 0,
         }
     }
 
-    /// Registers a resident object under a [`crate::vram_ledger::VramOwner`],
-    /// recording it in `self.ledger`, `self.procmem`, and deriving its priority automatically.
-    /// Duplicate registration of an already-resident `id` only accounts for any positive
-    /// size growth so ledger/procmem totals are never double-counted.
+    /// Registers or replaces an owned resident object. Accounting follows the
+    /// resident lifetime and transfers to the new owner on re-registration.
     pub fn register_owned(
         &mut self,
         id: u64,
@@ -273,18 +302,27 @@ impl ResidencyManager {
         size_bytes: u64,
         frame: u64,
     ) {
-        let prev_resident_size = self
-            .objects
-            .get(&id)
-            .filter(|o| o.residency_count > 0)
-            .map_or(0, |o| o.size_bytes);
         let prio = self.ledger.priority_of(owner);
         self.register_with_priority(id, size_bytes, frame, prio.as_u8_priority());
-        if size_bytes > prev_resident_size {
-            let delta = size_bytes - prev_resident_size;
-            self.ledger.record_alloc(owner, delta, 0);
-            self.procmem
-                .record_alloc(crate::procmem::MemBucket::UploadHeap, delta);
+        let old = self.accounting_snapshot(id);
+        self.objects.get_mut(&id).unwrap().owner = Some(owner);
+        self.reconcile_accounting(old, self.accounting_snapshot(id));
+    }
+
+    fn accounting_snapshot(&self, id: u64) -> Option<(crate::vram_ledger::VramOwner, u64)> {
+        self.objects.get(&id).filter(|o| o.residency_count > 0)
+            .and_then(|o| o.owner.map(|owner| (owner, o.size_bytes)))
+    }
+
+    fn reconcile_accounting(&mut self, old: Option<(crate::vram_ledger::VramOwner, u64)>, new: Option<(crate::vram_ledger::VramOwner, u64)>) {
+        if old == new { return; }
+        if let Some((owner, size)) = old {
+            self.ledger.record_free(owner, size, 0);
+            self.procmem.record_free(crate::procmem::MemBucket::UploadHeap, size);
+        }
+        if let Some((owner, size)) = new {
+            self.ledger.record_alloc(owner, size, 0);
+            self.procmem.record_alloc(crate::procmem::MemBucket::UploadHeap, size);
         }
     }
 
@@ -317,14 +355,127 @@ impl ResidencyManager {
     }
 
     /// Returns whether a speculative allocation of `request_bytes` is allowed by
-    /// both the local VRAM budget (prospectively including `request_bytes`) and
+    /// both the local VRAM budget (prospectively including `request_bytes` and
+    /// outstanding reservations) and
     /// the OS commit-charge headroom valve.
     pub fn can_speculative_allocate(&self, request_bytes: u64) -> bool {
         let within_vram_budget = self
             .resident_bytes
-            .checked_add(request_bytes)
+            .checked_add(self.reserved_bytes)
+            .and_then(|used| used.checked_add(request_bytes))
             .is_some_and(|projected| projected <= self.budget_bytes);
         within_vram_budget && self.commit_valve.allow_speculative_alloc_live(request_bytes)
+    }
+
+    /// Bytes held by outstanding reservations.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// Holds `bytes` of budget for an allocation about to be made, if the
+    /// budget (including resident bytes and other reservations) allows it.
+    /// See [`ResidencyReservation`] for the locking and rollback contract.
+    pub fn reserve(&mut self, bytes: u64) -> Option<ResidencyReservation> {
+        let projected = self
+            .resident_bytes
+            .checked_add(self.reserved_bytes)?
+            .checked_add(bytes)?;
+        if projected > self.budget_bytes {
+            return None;
+        }
+        let id = self.next_reservation;
+        self.next_reservation = self.next_reservation.wrapping_add(1);
+        self.reservations.insert(id, bytes);
+        self.reserved_bytes += bytes;
+        Some(ResidencyReservation { id, bytes })
+    }
+
+    /// Rolls back a reservation whose allocation failed or was abandoned.
+    /// Returns `false` for a reservation this manager does not hold.
+    pub fn release_reservation(&mut self, reservation: ResidencyReservation) -> bool {
+        match self.reservations.remove(&reservation.id) {
+            Some(bytes) => {
+                self.reserved_bytes -= bytes;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Converts a reservation into an owned resident registration of
+    /// `size_bytes` (which may differ from the reserved amount, e.g. after
+    /// driver alignment). Returns `false`, registering nothing, for a
+    /// reservation this manager does not hold.
+    pub fn commit_reservation(
+        &mut self,
+        reservation: ResidencyReservation,
+        id: u64,
+        owner: crate::vram_ledger::VramOwner,
+        size_bytes: u64,
+        frame: u64,
+    ) -> bool {
+        if !self.release_reservation(reservation) {
+            return false;
+        }
+        self.register_owned(id, owner, size_bytes, frame);
+        true
+    }
+
+    /// Forgets `id` entirely, releasing its resident and ledger accounting.
+    pub fn unregister(&mut self, id: u64) -> bool {
+        let old = self.accounting_snapshot(id);
+        let Some(obj) = self.objects.remove(&id) else {
+            return false;
+        };
+        if obj.residency_count > 0 {
+            self.resident_bytes = self.resident_bytes.saturating_sub(obj.size_bytes);
+        }
+        self.reconcile_accounting(old, None);
+        true
+    }
+
+    /// Fully evicts idle objects (lowest priority, then oldest first) until
+    /// resident plus reserved bytes fit the budget. Returns the evicted ids;
+    /// it may stop over budget when nothing else is idle long enough.
+    pub fn evict_to_budget(&mut self, min_idle_frames: u64, current_frame: u64) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        for id in self.eviction_candidates(min_idle_frames, current_frame) {
+            if self.resident_bytes.saturating_add(self.reserved_bytes) <= self.budget_bytes {
+                break;
+            }
+            let old = self.accounting_snapshot(id);
+            let Some(obj) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            obj.residency_count = 0;
+            self.resident_bytes = self.resident_bytes.saturating_sub(obj.size_bytes);
+            self.reconcile_accounting(old, None);
+            evicted.push(id);
+        }
+        evicted
+    }
+
+    /// Checks that `resident_bytes` equals the resident objects' sizes and
+    /// that the ledger holds exactly the owned resident bytes. Intended for
+    /// tests and diagnostics; the ledger may also carry other allocations,
+    /// so only an excess of owned bytes over the ledger is reported there.
+    pub fn accounting_consistent(&self) -> bool {
+        let resident: u64 = self
+            .objects
+            .values()
+            .filter(|o| o.residency_count > 0)
+            .map(|o| o.size_bytes)
+            .sum();
+        let owned: u64 = self
+            .objects
+            .values()
+            .filter(|o| o.residency_count > 0 && o.owner.is_some())
+            .map(|o| o.size_bytes)
+            .sum();
+        let reserved: u64 = self.reservations.values().sum();
+        resident == self.resident_bytes
+            && reserved == self.reserved_bytes
+            && owned <= self.ledger.total_dedicated_bytes()
     }
 
     pub fn register(&mut self, id: u64, size_bytes: u64, frame: u64) {
@@ -337,6 +488,7 @@ impl ResidencyManager {
     /// delta without double-counting `resident_bytes`. Re-registering an evicted `id`
     /// restores its residency count to 1 and adds `size_bytes`.
     pub fn register_with_priority(&mut self, id: u64, size_bytes: u64, frame: u64, priority: u8) {
+        let old = self.accounting_snapshot(id);
         use std::collections::hash_map::Entry;
         match self.objects.entry(id) {
             Entry::Vacant(slot) => {
@@ -346,6 +498,7 @@ impl ResidencyManager {
                     residency_count: 1,
                     last_used_frame: frame,
                     priority,
+                    owner: None,
                 });
                 self.resident_bytes = self.resident_bytes.saturating_add(size_bytes);
             }
@@ -365,6 +518,7 @@ impl ResidencyManager {
                 entry.size_bytes = size_bytes;
             }
         }
+        self.reconcile_accounting(old, self.accounting_snapshot(id));
     }
 
     /// Returns resident object IDs eligible for eviction (`idle >= min_idle_frames`),
@@ -384,18 +538,22 @@ impl ResidencyManager {
     }
 
     pub fn make_resident(&mut self, id: u64, frame: u64) -> bool {
+        let old = self.accounting_snapshot(id);
         let Some(obj) = self.objects.get_mut(&id) else {
             return false;
         };
         if obj.residency_count == 0 {
             self.resident_bytes = self.resident_bytes.saturating_add(obj.size_bytes);
         }
-        obj.residency_count += 1;
+        let Some(count) = obj.residency_count.checked_add(1) else { return false; };
+        obj.residency_count = count;
         obj.last_used_frame = frame;
+        self.reconcile_accounting(old, self.accounting_snapshot(id));
         true
     }
 
     pub fn evict(&mut self, id: u64) -> bool {
+        let old = self.accounting_snapshot(id);
         let Some(obj) = self.objects.get_mut(&id) else {
             return false;
         };
@@ -404,6 +562,7 @@ impl ResidencyManager {
             if obj.residency_count == 0 {
                 self.resident_bytes = self.resident_bytes.saturating_sub(obj.size_bytes);
             }
+            self.reconcile_accounting(old, self.accounting_snapshot(id));
             true
         } else {
             false
@@ -438,6 +597,7 @@ impl ResidencyManager {
     /// Updates the actual mapped sparse tile bytes for a levels-on-demand
     /// resource, adjusting `resident_bytes` and eviction triggers accurately (4.9).
     pub fn update_mapped_tile_bytes(&mut self, id: u64, new_mapped_tile_bytes: u64) -> bool {
+        let old = self.accounting_snapshot(id);
         let Some(obj) = self.objects.get_mut(&id) else {
             return false;
         };
@@ -448,6 +608,7 @@ impl ResidencyManager {
                 .saturating_add(new_mapped_tile_bytes);
         }
         obj.size_bytes = new_mapped_tile_bytes;
+        self.reconcile_accounting(old, self.accounting_snapshot(id));
         true
     }
 
@@ -1530,6 +1691,91 @@ mod target_room_and_pressure_tests {
 #[cfg(test)]
 mod duplicate_residency_and_prospective_budget_tests {
     use super::*;
+
+    #[test]
+    fn owned_accounting_follows_resize_owner_and_residency_transitions() {
+        use crate::vram_ledger::VramOwner::{TextureStream, WindowPool};
+        use crate::procmem::MemBucket;
+        let mut mgr = ResidencyManager::new(1024);
+        mgr.register_owned(1, TextureStream, 500, 1);
+        mgr.register_owned(1, TextureStream, 200, 2);
+        assert_eq!(mgr.ledger.owner_stats(TextureStream).dedicated_vram_bytes, 200);
+        assert_eq!(mgr.ledger.owner_stats(TextureStream).allocation_count, 1);
+        assert_eq!(mgr.procmem.usage(MemBucket::UploadHeap).live_bytes, 200);
+        mgr.register_owned(1, WindowPool, 300, 3);
+        assert_eq!(mgr.ledger.owner_stats(TextureStream).dedicated_vram_bytes, 0);
+        assert_eq!(mgr.ledger.owner_stats(WindowPool).dedicated_vram_bytes, 300);
+        assert!(mgr.update_mapped_tile_bytes(1, 100));
+        assert_eq!(mgr.procmem.usage(MemBucket::UploadHeap).live_bytes, 100);
+        assert!(mgr.make_resident(1, 4));
+        assert!(mgr.evict(1));
+        assert_eq!(mgr.ledger.total_dedicated_bytes(), 100);
+        assert!(mgr.evict(1));
+        assert_eq!(mgr.ledger.total_dedicated_bytes(), 0);
+        assert_eq!(mgr.procmem.usage(MemBucket::UploadHeap).live_bytes, 0);
+        assert!(mgr.make_resident(1, 5));
+        assert_eq!(mgr.ledger.owner_stats(WindowPool).dedicated_vram_bytes, 100);
+        assert_eq!(mgr.resident_bytes, mgr.ledger.total_dedicated_bytes());
+    }
+
+    #[test]
+    fn reservations_count_against_budget_and_roll_back() {
+        use crate::vram_ledger::VramOwner::TextureStream;
+        let mut mgr = ResidencyManager::new(1000);
+        mgr.register_owned(1, TextureStream, 400, 1);
+        let a = mgr.reserve(300).expect("fits");
+        // A concurrent reserver sees the first reservation.
+        assert!(mgr.reserve(301).is_none());
+        assert!(!mgr.can_speculative_allocate(301));
+        let b = mgr.reserve(300).expect("exactly fits");
+        assert_eq!(mgr.reserved_bytes(), 600);
+        assert!(mgr.reserve(u64::MAX).is_none());
+        // Failed allocation rolls back; the budget is available again.
+        assert!(mgr.release_reservation(b));
+        assert_eq!(mgr.reserved_bytes(), 300);
+        // Commit registers the actual (aligned) size and frees the hold.
+        assert!(mgr.commit_reservation(a, 2, TextureStream, 320, 2));
+        assert_eq!(mgr.reserved_bytes(), 0);
+        assert_eq!(mgr.resident_bytes, 720);
+        assert_eq!(mgr.ledger.total_dedicated_bytes(), 720);
+        // Stale or foreign reservations are refused and register nothing.
+        let forged = ResidencyReservation { id: 999, bytes: 10 };
+        assert!(!mgr.commit_reservation(forged, 3, TextureStream, 10, 3));
+        assert!(!mgr.is_known(3));
+        assert!(mgr.accounting_consistent());
+    }
+
+    #[test]
+    fn eviction_to_budget_and_unregister_keep_ledgers_in_step() {
+        use crate::vram_ledger::VramOwner::{TextureStream, WindowPool};
+        let mut mgr = ResidencyManager::new(1000);
+        mgr.register_owned(1, TextureStream, 400, 1);
+        mgr.register_owned(2, WindowPool, 400, 5);
+        mgr.register_owned(3, TextureStream, 400, 9);
+        assert!(mgr.over_budget());
+        // Nothing idle long enough: stays over budget, evicts nothing.
+        assert!(mgr.evict_to_budget(100, 10).is_empty());
+        let evicted = mgr.evict_to_budget(1, 10);
+        assert_eq!(evicted.len(), 1);
+        assert!(!mgr.over_budget());
+        assert!(mgr.accounting_consistent());
+        assert_eq!(mgr.ledger.total_dedicated_bytes(), 800);
+        // A held reservation pushes further eviction.
+        let r = mgr.reserve(0).unwrap();
+        assert!(mgr.release_reservation(r));
+        // Shrinking a resident object reconciles every total.
+        mgr.register_owned(3, TextureStream, 100, 11);
+        assert_eq!(mgr.resident_bytes, 500);
+        assert_eq!(mgr.ledger.total_dedicated_bytes(), 500);
+        for id in [1, 2, 3] {
+            mgr.unregister(id);
+        }
+        assert!(!mgr.unregister(3));
+        assert_eq!(mgr.resident_bytes, 0);
+        assert_eq!(mgr.ledger.total_dedicated_bytes(), 0);
+        assert_eq!(mgr.procmem.usage(crate::procmem::MemBucket::UploadHeap).live_bytes, 0);
+        assert!(mgr.accounting_consistent());
+    }
 
     #[test]
     fn duplicate_registration_does_not_double_count_and_prospective_budget_checks_request() {

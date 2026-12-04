@@ -490,6 +490,45 @@ pub fn should_poll_when_unfocused() -> bool {
     background_behavior_from_env() == BackgroundBehavior::Run
 }
 
+/// Whether host input may reach the title: only while one of this process's
+/// windows has focus, unless background polling was requested.
+pub const fn focus_allows_host_input(focused: bool, run_in_background: bool) -> bool {
+    focused || run_in_background
+}
+
+/// Whether the foreground window belongs to this process. Hosts without a
+/// window system integration (non-Windows) report `true`; they have no OS
+/// input polling to gate.
+pub fn process_has_foreground() -> bool {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetForegroundWindow() -> *mut std::ffi::c_void;
+            fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, pid: *mut u32) -> u32;
+        }
+        // SAFETY: plain Win32 queries; a null window yields no process.
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Whether host keyboard, mouse and controller state should be sampled now
+/// (`STRATA_BACKGROUND=run` keeps sampling while unfocused).
+pub fn host_input_allowed() -> bool {
+    static RUN_IN_BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let background = *RUN_IN_BACKGROUND.get_or_init(should_poll_when_unfocused);
+    focus_allows_host_input(background || process_has_foreground(), background)
+}
+
 /// Loads active key bindings from `bindings.ini` (or `STRATA_BINDINGS_INI`),
 /// falling back to `KeyBindings::action_preset()` when `STRATA_KBM_ACTION=1`.
 pub fn load_active_key_bindings() -> KeyBindings {
@@ -895,6 +934,15 @@ impl MouseCameraHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_input_is_gated_by_focus_unless_background_polling_is_requested() {
+        assert!(focus_allows_host_input(true, false));
+        assert!(!focus_allows_host_input(false, false));
+        assert!(focus_allows_host_input(false, true));
+        #[cfg(not(windows))]
+        assert!(process_has_foreground());
+    }
 
     #[test]
     fn velocity_smoothed_kbm_and_camera_hook() {

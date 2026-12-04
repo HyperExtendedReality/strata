@@ -31,6 +31,17 @@ function Get-Sha256([IO.Stream]$stream) {
 $maxPackageEntries = 4096
 $maxPackageEntryBytes = 2GB
 $maxPackageBytes = 8GB
+$maxEntryNameBytes = 512
+# Free space kept beyond the expanded release so installation cannot fill the volume.
+$minFreeHeadroomBytes = 256MB
+# Tests may lower (never raise) the expanded-size limit to exercise it cheaply.
+if ($env:STRATA_RELEASE_MAX_EXPANDED_BYTES) {
+    $override = [long]$env:STRATA_RELEASE_MAX_EXPANDED_BYTES
+    if ($override -gt 0 -and $override -lt $maxPackageBytes) {
+        $maxPackageBytes = $override
+        $maxPackageEntryBytes = [Math]::Min($maxPackageEntryBytes, $override)
+    }
+}
 
 function Copy-BoundedEntry([IO.Compression.ZipArchiveEntry]$entry, [IO.Stream]$destination) {
     $inputStream = $entry.Open()
@@ -51,10 +62,14 @@ function Copy-BoundedEntry([IO.Compression.ZipArchiveEntry]$entry, [IO.Stream]$d
     } finally { $hash.Dispose(); $inputStream.Dispose() }
 }
 
-function Assert-Package([string]$path, [string]$expectedDigest, [string]$extractTo) {
+function Assert-Package([string]$path, [string]$expectedDigest, [string]$extractTo, [string]$verifyInstalled) {
     $archive = [IO.File]::Open($path, 'Open', 'Read', 'Read')
     $zip = $null
     try {
+        # Stored members are at most their expanded size, plus bounded headers.
+        if ($archive.Length -gt $maxPackageBytes + $maxPackageEntries * 1KB) {
+            throw 'Release archive file exceeds the size limit.'
+        }
         if ($expectedDigest) {
             if ((Get-Sha256 $archive) -cne $expectedDigest) {
                 throw 'Release archive digest does not match the expected SHA-256.'
@@ -70,12 +85,26 @@ function Assert-Package([string]$path, [string]$expectedDigest, [string]$extract
                 throw 'Release archive exceeds the expanded size limit.'
             }
             $expandedBytes += $entry.Length
+            if ([Text.Encoding]::UTF8.GetByteCount($entry.FullName) -gt $maxEntryNameBytes) {
+                throw 'Release archive entry name is too long.'
+            }
             $unixType = ($entry.ExternalAttributes -shr 28) -band 15
             if ($unixType -notin @(0, 8) -or
                 ($entry.FullName -split '/') -match '(^\.|\.$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$))' -or
                 $entry.FullName -cnotmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$' -or
                 -not $files.TryAdd($entry.FullName, $entry)) {
                 throw "Invalid or duplicate package entry '$($entry.FullName)'."
+            }
+        }
+        # Every entry is a regular file. A file cannot also be a parent
+        # directory, regardless of case on the destination filesystem.
+        foreach ($name in $files.Keys) {
+            $parent = $name
+            while (($separator = $parent.LastIndexOf('/')) -ge 0) {
+                $parent = $parent.Substring(0, $separator)
+                if ($files.ContainsKey($parent)) {
+                    throw "Package file conflicts with a parent directory: '$name'."
+                }
             }
         }
         $manifest = $null
@@ -111,8 +140,70 @@ function Assert-Package([string]$path, [string]$expectedDigest, [string]$extract
         if ($verified.Count -ne $files.Count - 1 -or $verified.Count -eq 0) {
             throw 'The release manifest must cover every package member.'
         }
+        if ($verifyInstalled) {
+            # The digest names the archive, not the contents of a directory that
+            # may have been damaged or modified since its first installation.
+            # Never select that directory again without checking its members.
+            if (([IO.File]::GetAttributes($verifyInstalled) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'Installed release root is a reparse point.'
+            }
+            # Only archive members and their parent directories belong to a
+            # release. Extra files can affect executable or library loading.
+            $expectedFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $expectedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($entry in $zip.Entries) {
+                [void]$expectedFiles.Add($entry.FullName)
+                $name = $entry.FullName
+                while (($separator = $name.LastIndexOf('/')) -ge 0) {
+                    $name = $name.Substring(0, $separator)
+                    [void]$expectedDirectories.Add($name)
+                }
+            }
+            $directories = [Collections.Generic.Stack[string]]::new()
+            $directories.Push('')
+            while ($directories.Count -gt 0) {
+                $relative = $directories.Pop()
+                $folder = if ($relative) { Join-Path $verifyInstalled $relative } else { $verifyInstalled }
+                foreach ($item in [IO.Directory]::EnumerateFileSystemEntries($folder)) {
+                    $member = if ($relative) { $relative + '/' + [IO.Path]::GetFileName($item) } else { [IO.Path]::GetFileName($item) }
+                    $attributes = [IO.File]::GetAttributes($item)
+                    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        throw "Installed release contains a reparse point: '$member'."
+                    }
+                    if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+                        if (-not $expectedDirectories.Contains($member)) { throw "Unexpected installed release directory: '$member'." }
+                        $directories.Push($member)
+                    } elseif (-not $expectedFiles.Contains($member)) {
+                        throw "Unexpected installed release file: '$member'."
+                    }
+                }
+            }
+            foreach ($entry in $zip.Entries) {
+                $parts = $entry.FullName.Split('/')
+                $target = $verifyInstalled
+                foreach ($part in $parts) {
+                    $target = Join-Path $target $part
+                    if (([IO.File]::GetAttributes($target) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        throw "Installed release contains a reparse point: '$($entry.FullName)'."
+                    }
+                }
+                $installed = [IO.File]::Open($target, 'Open', 'Read', 'Read')
+                try {
+                    if ($installed.Length -ne $entry.Length -or
+                        (Get-Sha256 $installed) -cne (Copy-BoundedEntry $entry $null)) {
+                        throw "Installed release member does not match package: '$($entry.FullName)'."
+                    }
+                } finally { $installed.Dispose() }
+            }
+        }
         if ($extractTo) {
             [void][IO.Directory]::CreateDirectory($extractTo)
+            # Refuse up front rather than failing midway with a full volume;
+            # a later write failure still removes the staging directory.
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($extractTo)))
+            if ($drive.AvailableFreeSpace -lt $expandedBytes + $minFreeHeadroomBytes) {
+                throw "Not enough free space to install the release ($expandedBytes bytes plus headroom required)."
+            }
             foreach ($entry in $zip.Entries) {
                 $target = Join-Path $extractTo $entry.FullName
                 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
@@ -154,6 +245,7 @@ if ($InstallRoot) {
     $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
     try {
         $selection = if ([IO.File]::Exists($selectionPath)) {
+            if ([IO.FileInfo]::new($selectionPath).Length -gt 64KB) { throw 'The release selection file is invalid.' }
             Get-Content -LiteralPath $selectionPath -Raw | ConvertFrom-Json -AsHashtable
         }
         if ($null -ne $selection -and ($selection.schemaVersion -ne 1 -or
@@ -163,6 +255,18 @@ if ($InstallRoot) {
         }
         $active = if ($selection) { [string]$selection.active } else { '' }
         if ($Install) {
+            # Holding the lock, no other installer is running: staging left by
+            # an interrupted install or selection write is incomplete and unused.
+            foreach ($stale in [IO.Directory]::EnumerateDirectories($versions, '.pending-*')) {
+                if (([IO.File]::GetAttributes($stale) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    [IO.Directory]::Delete($stale)
+                } else {
+                    [IO.Directory]::Delete($stale, $true)
+                }
+            }
+            foreach ($stale in [IO.Directory]::EnumerateFiles($root, 'current.json.*.tmp')) {
+                [IO.File]::Delete($stale)
+            }
             $archive = [IO.Path]::GetFullPath($Install)
             $digest = $ExpectedSha256.ToLowerInvariant()
             $destination = Join-Path $versions $digest
@@ -170,7 +274,8 @@ if ($InstallRoot) {
                 Join-Path $versions ('.pending-' + [Guid]::NewGuid().ToString('N'))
             }
             try {
-                [void](Assert-Package $archive $digest $pending)
+                $installedToCheck = if ($pending) { '' } else { $destination }
+                [void](Assert-Package $archive $digest $pending $installedToCheck)
                 if ($pending) { [IO.Directory]::Move($pending, $destination) }
             } finally {
                 if ($pending -and [IO.Directory]::Exists($pending)) {

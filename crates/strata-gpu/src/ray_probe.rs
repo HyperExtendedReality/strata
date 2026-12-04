@@ -218,6 +218,95 @@ fn ray_push(
     bytes
 }
 
+/// Rejects inputs the hardware query cannot represent faithfully, with an
+/// explicit reason: non-finite geometry, rays or transforms, a zero
+/// direction, or a negative/non-finite `t_max`. Callers fall back to their
+/// software traversal on error instead of trusting an undefined result.
+pub fn validate_opaque_triangle_query(
+    triangles: &[[[f32; 3]; 3]],
+    origin: [f32; 3],
+    direction: [f32; 3],
+    t_max: f32,
+    params: RayProbeInstance,
+) -> Result<(), GpuError> {
+    if !origin.iter().chain(&direction).all(|n| n.is_finite()) {
+        return Err(GpuError::Unsupported("ray probe: non-finite ray origin or direction"));
+    }
+    if direction == [0.0; 3] {
+        return Err(GpuError::Unsupported("ray probe: zero ray direction"));
+    }
+    if !t_max.is_finite() || t_max < 0.0 {
+        return Err(GpuError::Unsupported("ray probe: t_max must be finite and non-negative"));
+    }
+    if !params.translation.iter().all(|n| n.is_finite()) {
+        return Err(GpuError::Unsupported("ray probe: non-finite instance transform"));
+    }
+    if !triangles.iter().flatten().flatten().all(|n| n.is_finite()) {
+        return Err(GpuError::Unsupported("ray probe: non-finite triangle vertex"));
+    }
+    if triangles.len().checked_mul(3).and_then(|v| u32::try_from(v).ok()).is_none() {
+        return Err(GpuError::Unsupported("ray probe: too many triangles"));
+    }
+    Ok(())
+}
+
+/// Independent CPU reference for [`ComputeRunner::query_opaque_instance_timed`]:
+/// closest Möller–Trumbore hit over `[0, t_max]` with back faces kept (the
+/// probe instance disables culling), the instance translation applied, and
+/// the instance/ray mask test. Degenerate triangles never hit.
+pub fn cpu_closest_opaque_triangle(
+    triangles: &[[[f32; 3]; 3]],
+    origin: [f32; 3],
+    direction: [f32; 3],
+    t_max: f32,
+    params: RayProbeInstance,
+) -> Option<TriangleHit> {
+    if params.instance_mask & params.ray_mask == 0 {
+        return None;
+    }
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let widen = |v: [f32; 3]| v.map(f64::from);
+    let t = widen(params.translation);
+    let (o, d) = (widen(origin), widen(direction));
+    let mut best: Option<TriangleHit> = None;
+    for (index, tri) in triangles.iter().enumerate() {
+        let [a, b, c] = tri.map(|v| {
+            let v = widen(v);
+            [v[0] + t[0], v[1] + t[1], v[2] + t[2]]
+        });
+        let (e1, e2) = (sub(b, a), sub(c, a));
+        let p = cross(d, e2);
+        let det = dot(e1, p);
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let s = sub(o, a);
+        let u = dot(s, p) / det;
+        let q = cross(s, e1);
+        let v = dot(d, q) / det;
+        let hit_t = dot(e2, q) / det;
+        if u < 0.0 || v < 0.0 || u + v > 1.0 || hit_t < 0.0 || hit_t > f64::from(t_max) {
+            continue;
+        }
+        if best.is_none_or(|h| (hit_t as f32) < h.t) {
+            best = Some(TriangleHit {
+                primitive: index as u32,
+                t: hit_t as f32,
+                barycentrics: [u as f32, v as f32],
+            });
+        }
+    }
+    best
+}
+
 impl ComputeRunner {
     /// Traces one ray against opaque triangles in an existing Vulkan TLAS.
     ///
@@ -298,17 +387,15 @@ impl ComputeRunner {
                 &mut vk::PhysicalDeviceProperties2::default().push_next(&mut limits),
             );
         }
-        if u64::from(primitive_count) > limits.max_primitive_count
-            || limits.max_instance_count == 0
-            || !origin.iter().chain(&direction).all(|n| n.is_finite())
-            || !params.translation.iter().all(|n| n.is_finite())
-            || direction == [0.0; 3]
-            || !t_max.is_finite()
-            || t_max < 0.0
-            || !triangles.iter().flatten().flatten().all(|n| n.is_finite())
-        {
-            return Err(vk::Result::ERROR_INITIALIZATION_FAILED.into());
+        if u64::from(primitive_count) > limits.max_primitive_count {
+            return Err(GpuError::Unsupported(
+                "ray probe: triangle count exceeds the device's maxPrimitiveCount",
+            ));
         }
+        if limits.max_instance_count == 0 {
+            return Err(GpuError::Unsupported("ray probe: device reports no TLAS instances"));
+        }
+        validate_opaque_triangle_query(triangles, origin, direction, t_max, params)?;
         let build = std::time::Instant::now();
         let mut scene = QueryScene {
             runner: self,
@@ -509,6 +596,117 @@ mod tests {
             slow_cmd,
             std::time::Duration::from_millis(60)
         ));
+    }
+
+    #[test]
+    fn query_validation_reports_explicit_reasons() {
+        let tri = [[[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0]]];
+        let ok = RayProbeInstance::default();
+        let check = |tris: &[[[f32; 3]; 3]], o, d, t, p| {
+            validate_opaque_triangle_query(tris, o, d, t, p)
+        };
+        assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], 10.0, ok).is_ok());
+        assert!(check(&tri, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, ok).is_err());
+        assert!(check(&tri, [0.0; 3], [0.0; 3], 10.0, ok).is_err());
+        assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], -1.0, ok).is_err());
+        assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], f32::INFINITY, ok).is_err());
+        let moved = RayProbeInstance { translation: [f32::INFINITY, 0.0, 0.0], ..ok };
+        assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], 10.0, moved).is_err());
+        let bad = [[[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        assert!(check(&bad, [0.0; 3], [0.0, 0.0, 1.0], 10.0, ok).is_err());
+    }
+
+    /// Synthetic scene: overlapping triangles at distinct depths, one
+    /// degenerate triangle and one back-facing triangle.
+    fn differential_scene() -> Vec<[[f32; 3]; 3]> {
+        vec![
+            [[-2.0, -2.0, 6.0], [2.0, -2.0, 6.0], [0.0, 2.0, 6.0]],
+            [[-1.0, -1.0, 3.0], [1.0, -1.0, 3.0], [0.0, 1.0, 3.0]],
+            [[0.0, 0.0, 4.0], [1.0, 1.0, 4.0], [2.0, 2.0, 4.0]],
+            [[3.0, 3.0, 5.0], [2.0, 4.0, 5.0], [4.0, 4.0, 5.0]],
+        ]
+    }
+
+    fn differential_rays() -> Vec<([f32; 3], [f32; 3], f32)> {
+        let mut rays = Vec::new();
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        for _ in 0..48 {
+            let origin = [next() * 8.0 - 4.0, next() * 8.0 - 4.0, -1.0];
+            rays.push((origin, [0.0, 0.0, 1.0], 20.0));
+        }
+        // Short t_max: misses the far triangle; exact misses outside geometry.
+        rays.push(([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.5));
+        rays.push(([10.0, 10.0, 0.0], [0.0, 0.0, 1.0], 20.0));
+        rays.push(([0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 20.0));
+        rays
+    }
+
+    #[test]
+    fn cpu_reference_handles_hits_misses_masks_and_transforms() {
+        let scene = differential_scene();
+        let ok = RayProbeInstance::default();
+        let hit = cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, ok).unwrap();
+        assert_eq!((hit.primitive, hit.t), (1, 3.0));
+        assert!(cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 2.5, ok).is_none());
+        let back = cpu_closest_opaque_triangle(&scene, [0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 20.0, ok);
+        assert_eq!(back.map(|h| h.primitive), Some(0));
+        let masked = RayProbeInstance { instance_mask: 0x0f, ray_mask: 0xf0, ..ok };
+        assert!(cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, masked).is_none());
+        let moved = RayProbeInstance { translation: [0.0, 0.0, 1.0], ..ok };
+        let hit = cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, moved).unwrap();
+        assert_eq!((hit.primitive, hit.t), (1, 4.0));
+    }
+
+    /// Hardware ray query against the independent CPU reference: hits,
+    /// misses, t_max clipping, back faces, translation and masks.
+    #[test]
+    fn hardware_ray_query_matches_cpu_reference() {
+        let runner = match ComputeRunner::new() {
+            Ok(runner) if runner.ray_query && runner.acceleration_structure.is_some() => runner,
+            Ok(_) => {
+                eprintln!("skipping ray-query differential test: no ray query support");
+                return;
+            }
+            Err(error) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping ray-query differential test: {error}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let scene = differential_scene();
+        let instances = [
+            RayProbeInstance::default(),
+            RayProbeInstance { translation: [0.5, -0.25, 1.0], ..Default::default() },
+            RayProbeInstance { instance_mask: 0x01, ray_mask: 0x02, ..Default::default() },
+        ];
+        for params in instances {
+            for (origin, direction, t_max) in differential_rays() {
+                let expected = cpu_closest_opaque_triangle(&scene, origin, direction, t_max, params);
+                let (actual, _) = runner
+                    .query_opaque_instance_timed(&scene, origin, direction, t_max, params)
+                    .unwrap();
+                match (expected, actual) {
+                    (None, None) => {}
+                    (Some(e), Some(a)) => {
+                        assert_eq!(a.primitive, e.primitive, "{origin:?} {params:?}");
+                        assert!((a.t - e.t).abs() <= 1e-4, "{origin:?}: {} vs {}", a.t, e.t);
+                    }
+                    // Rays grazing an edge may legitimately differ under
+                    // watertight hardware tests; report anything else.
+                    (e, a) => {
+                        let near_edge = e.or(a).is_some_and(|h| {
+                            let [u, v] = h.barycentrics;
+                            u < 1e-3 || v < 1e-3 || (1.0 - u - v) < 1e-3
+                        });
+                        assert!(near_edge, "{origin:?} {params:?}: cpu {e:?} vs device {a:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

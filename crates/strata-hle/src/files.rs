@@ -12,7 +12,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::vfs::{Intent, MergedDirEntry};
+use std::path::PathBuf;
+
+use crate::vfs::{EnumerateError, Intent, MergedDirEntry, OverlayTxn};
 
 /// Materializes any lazily-committed pages overlapping `[buf_addr, buf_addr + len)`
 /// before a file read/write syscall (`lazy_io.rs`).
@@ -62,11 +64,89 @@ fn oflag_intent(oflag: i32) -> Intent {
     }
 }
 
+type Ptr = *mut c_void;
+
+const INVALID_HANDLE_VALUE: Ptr = (-1isize) as Ptr;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_INVALID_NAME: u32 = 123;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+/// `CP_ACP`: narrow (`A`) file APIs use the active code page.
+const CP_ACP: u32 = 0;
+/// `EACCES`, returned by `fopen_s` when the path cannot be translated.
+const EACCES: i32 = 13;
+
+unsafe fn set_last_error(code: u32) {
+    type SetLastErrorFn = unsafe extern "system" fn(u32);
+    let real: SetLastErrorFn = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "SetLastError")) };
+    unsafe { real(code) };
+}
+
+fn last_error() -> u32 {
+    type GetError = unsafe extern "system" fn() -> u32;
+    let get_error: GetError = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetLastError")) };
+    unsafe { get_error() }
+}
+
+/// Active-code-page bytes to text (`MultiByteToWideChar(CP_ACP)`), as the
+/// host's narrow file APIs interpret them.
+fn acp_decode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    type F = unsafe extern "system" fn(u32, u32, *const u8, i32, *mut u16, i32) -> i32;
+    let convert: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "MultiByteToWideChar")) };
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: both buffers are sized by their passed lengths.
+    let n = unsafe { convert(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    if n <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..n as usize])
+}
+
+/// Text to active-code-page bytes (`WideCharToMultiByte(CP_ACP)`); `None`
+/// when a character has no representation (a lossy `?` would name another
+/// file).
+fn acp_encode(text: &std::ffi::OsStr) -> Option<Vec<u8>> {
+    let wide: Vec<u16> = text.encode_wide().collect();
+    if wide.is_empty() {
+        return Some(Vec::new());
+    }
+    if wide.iter().all(|&c| c < 0x80) {
+        return Some(wide.iter().map(|&c| c as u8).collect());
+    }
+    type F = unsafe extern "system" fn(u32, u32, *const u16, i32, *mut u8, i32, *const u8, *mut i32) -> i32;
+    let convert: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "WideCharToMultiByte")) };
+    let len = i32::try_from(wide.len()).ok()?;
+    let cap = len.checked_mul(4)?;
+    let mut out = vec![0u8; cap as usize];
+    let mut defaulted = 0i32;
+    // SAFETY: buffers sized by their passed lengths; `defaulted` is valid.
+    let n = unsafe {
+        convert(CP_ACP, 0, wide.as_ptr(), len, out.as_mut_ptr(), cap, std::ptr::null(), &mut defaulted)
+    };
+    if n <= 0 || defaulted != 0 {
+        return None;
+    }
+    out.truncate(n as usize);
+    Some(out)
+}
+
 unsafe fn narrow_text(p: *const i8) -> String {
     if p.is_null() {
         return String::new();
     }
-    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    acp_decode(unsafe { CStr::from_ptr(p) }.to_bytes())
 }
 
 unsafe fn wide_text(p: *const u16) -> String {
@@ -77,106 +157,154 @@ unsafe fn wide_text(p: *const u16) -> String {
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
 }
 
-/// # Safety
-/// `p` is null or a NUL-terminated UTF-16 string.
-unsafe fn wide_arg(p: *const u16, intent: Intent) -> Option<Vec<u16>> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: forwarded from the caller.
-    let text = unsafe { wide_text(p) };
-    let host = crate::vfs::global()
-        .read()
-        .ok()?
-        .rewrite_for(&text, intent)?;
-    Some(
-        host.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect(),
-    )
+fn encode_w(p: PathBuf) -> Option<Vec<u16>> {
+    Some(p.as_os_str().encode_wide().chain(std::iter::once(0)).collect())
 }
 
-/// # Safety
-/// `p` is null or a NUL-terminated string.
-unsafe fn ansi_arg(p: *const i8, intent: Intent) -> Option<CString> {
-    if p.is_null() {
-        return None;
+fn encode_a(p: PathBuf) -> Option<CString> {
+    CString::new(acp_encode(p.as_os_str())?).ok()
+}
+
+/// How a guest path reaches the host call.
+enum Translated<P> {
+    /// Not on a mounted drive: the guest path is passed unchanged.
+    Passthrough,
+    /// The host path, with the overlay transaction to settle after the call.
+    Host(P, Option<OverlayTxn>),
+    /// A mounted path that cannot be translated: fail with this Win32 error
+    /// rather than touching the host path of the same name.
+    Fail(u32),
+}
+
+fn translate<P>(text: &str, intent: Intent, encode: fn(PathBuf) -> Option<P>) -> Translated<P> {
+    let Ok(vfs) = crate::vfs::global().read() else {
+        return Translated::Fail(ERROR_ACCESS_DENIED);
+    };
+    if intent == Intent::Read {
+        return match vfs.rewrite_for(text, intent) {
+            Some(p) => encode(p).map_or(Translated::Fail(ERROR_INVALID_NAME), |p| Translated::Host(p, None)),
+            None if vfs.is_mounted(text) => Translated::Fail(ERROR_ACCESS_DENIED),
+            None => Translated::Passthrough,
+        };
     }
-    // SAFETY: forwarded from the caller.
-    let text = unsafe { narrow_text(p) };
-    let host = crate::vfs::global()
-        .read()
-        .ok()?
-        .rewrite_for(&text, intent)?;
-    CString::new(host.to_string_lossy().into_owned()).ok()
+    match vfs.prepare_overlay_mutation(text, intent) {
+        Ok(None) => Translated::Passthrough,
+        Ok(Some(txn)) => match encode(txn.target_path().to_path_buf()) {
+            Some(p) => Translated::Host(p, Some(txn)),
+            None => Translated::Fail(ERROR_INVALID_NAME),
+        },
+        Err(e) => Translated::Fail(e.raw_os_error().map_or(ERROR_ACCESS_DENIED, |c| c as u32)),
+    }
+}
+
+/// Settles an overlay transaction after its host call, preserving the call's
+/// last-error value. A whiteout or opaque marker that cannot be updated after
+/// a successful create leaves the lower entry hidden, which matches what the
+/// title just created, so the call still reports success.
+fn settle(txn: Option<OverlayTxn>, succeeded: bool) {
+    let saved = last_error();
+    if let Some(txn) = txn {
+        if succeeded {
+            if let Err(e) = txn.commit() {
+                crate::crash::log_line(&format!("vfs: overlay commit after host call failed: {e}"));
+            }
+        } else {
+            drop(txn);
+        }
+    }
+    unsafe { set_last_error(saved) };
+}
+
+/// Runs a host call on a translated path: passthrough off mounted drives,
+/// fail closed when translation fails, and commit or roll back the overlay
+/// mutation by the call's result.
+fn run_path_call<P, R>(
+    text: Option<String>,
+    intent: Intent,
+    encode: fn(PathBuf) -> Option<P>,
+    call: impl FnOnce(Option<&P>) -> R,
+    failed: R,
+    succeeded: impl FnOnce(&R) -> bool,
+) -> R {
+    let Some(text) = text else { return call(None) };
+    match translate(&text, intent, encode) {
+        Translated::Passthrough => call(None),
+        Translated::Fail(code) => {
+            unsafe { set_last_error(code) };
+            failed
+        }
+        Translated::Host(p, txn) => {
+            let r = call(Some(&p));
+            settle(txn, succeeded(&r));
+            r
+        }
+    }
 }
 
 /// Wrapper whose first argument is a path (`W` = UTF-16, `A` = narrow).
+/// `fail` is returned when a mounted path cannot be translated; `ok` tells
+/// whether the host call succeeded (and the overlay mutation commits).
 macro_rules! wrap1 {
-    ($name:ident, W, $intent:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty) => {
+    ($name:ident, W, $intent:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty, fail = $fail:expr, ok = $ok:expr) => {
         #[allow(unused_variables)]
         unsafe extern "system" fn $name(path: *const u16, $($a: $t),*) -> $r {
             type F = unsafe extern "system" fn(*const u16, $($t),*) -> $r;
             // SAFETY: the host export has exactly this signature.
             let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
-            let w = unsafe { wide_arg(path, $intent) };
-            unsafe { real(w.as_ref().map_or(path, |v| v.as_ptr()), $($a),*) }
+            let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
+            run_path_call(text, $intent, encode_w,
+                |p| unsafe { real(p.map_or(path, |v| v.as_ptr()), $($a),*) }, $fail, $ok)
         }
     };
-    ($name:ident, A, $intent:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty) => {
+    ($name:ident, A, $intent:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty, fail = $fail:expr, ok = $ok:expr) => {
         #[allow(unused_variables)]
         unsafe extern "system" fn $name(path: *const i8, $($a: $t),*) -> $r {
             type F = unsafe extern "system" fn(*const i8, $($t),*) -> $r;
             // SAFETY: the host export has exactly this signature.
             let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
-            let a = unsafe { ansi_arg(path, $intent) };
-            unsafe { real(a.as_ref().map_or(path, |c| c.as_ptr()), $($a),*) }
+            let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
+            run_path_call(text, $intent, encode_a,
+                |p| unsafe { real(p.map_or(path, |c| c.as_ptr()), $($a),*) }, $fail, $ok)
         }
     };
 }
 
-/// Wrapper whose first two arguments are paths.
+/// Wrapper whose first two arguments are paths (returns a Win32 `BOOL`).
+/// Both sides are translated before the call and their overlay mutations are
+/// committed only if the call succeeds; a move whites out its lower source.
 macro_rules! wrap2 {
-    ($name:ident, W, $from:expr, $to:expr, $moves:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty) => {
-        unsafe extern "system" fn $name(from: *const u16, to: *const u16, $($a: $t),*) -> $r {
-            type F = unsafe extern "system" fn(*const u16, *const u16, $($t),*) -> $r;
+    ($name:ident, $char:ty, $text:ident, $encode:ident, $from:expr, $to:expr, $moves:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*)) => {
+        unsafe extern "system" fn $name(from: *const $char, to: *const $char, $($a: $t),*) -> i32 {
+            type F = unsafe extern "system" fn(*const $char, *const $char, $($t),*) -> i32;
             // SAFETY: the host export has exactly this signature.
             let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
-            let (f, t) = unsafe { (wide_arg(from, $from), wide_arg(to, $to)) };
+            let side = |p: *const $char, intent| {
+                if p.is_null() { Translated::Passthrough } else { translate(&unsafe { $text(p) }, intent, $encode) }
+            };
+            let (f, f_txn) = match side(from, $from) {
+                Translated::Passthrough => (None, None),
+                Translated::Host(p, txn) => (Some(p), txn),
+                Translated::Fail(code) => { unsafe { set_last_error(code) }; return 0; }
+            };
+            let (t, t_txn) = match side(to, $to) {
+                Translated::Passthrough => (None, None),
+                Translated::Host(p, txn) => (Some(p), txn),
+                Translated::Fail(code) => { drop(f_txn); unsafe { set_last_error(code) }; return 0; }
+            };
             let r = unsafe {
                 real(f.as_ref().map_or(from, |v| v.as_ptr()), t.as_ref().map_or(to, |v| v.as_ptr()), $($a),*)
             };
+            settle(t_txn, r != 0);
+            settle(f_txn, r != 0);
             if $moves && r != 0 {
-                crate::vfs::moved_away(&unsafe { wide_text(from) });
-            }
-            r
-        }
-    };
-    ($name:ident, A, $from:expr, $to:expr, $moves:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty) => {
-        unsafe extern "system" fn $name(from: *const i8, to: *const i8, $($a: $t),*) -> $r {
-            type F = unsafe extern "system" fn(*const i8, *const i8, $($t),*) -> $r;
-            // SAFETY: the host export has exactly this signature.
-            let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
-            let (f, t) = unsafe { (ansi_arg(from, $from), ansi_arg(to, $to)) };
-            let r = unsafe {
-                real(f.as_ref().map_or(from, |c| c.as_ptr()), t.as_ref().map_or(to, |c| c.as_ptr()), $($a),*)
-            };
-            if $moves && r != 0 {
-                crate::vfs::moved_away(&unsafe { narrow_text(from) });
+                let saved = last_error();
+                crate::vfs::moved_away(&unsafe { $text(from) });
+                unsafe { set_last_error(saved) };
             }
             r
         }
     };
 }
-
-type Ptr = *mut c_void;
-
-const INVALID_HANDLE_VALUE: Ptr = (-1isize) as Ptr;
-const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_NO_MORE_FILES: u32 = 18;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 #[repr(C)]
 struct Win32FindDataW {
@@ -218,15 +346,15 @@ fn merged_finds() -> &'static Mutex<HashMap<usize, MergedFindState>> {
 
 static NEXT_FIND_HANDLE: AtomicUsize = AtomicUsize::new(0x7F00_0001);
 
-unsafe fn set_last_error(code: u32) {
-    type SetLastErrorFn = unsafe extern "system" fn(u32);
-    let real: SetLastErrorFn = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "SetLastError")) };
-    unsafe { real(code) };
-}
-
-unsafe fn write_find_data_w(out: Ptr, entry: &MergedDirEntry) {
+/// Writes `entry` as `WIN32_FIND_DATAW`; `false` (nothing written) when the
+/// name does not fit `MAX_PATH`.
+unsafe fn write_find_data_w(out: Ptr, entry: &MergedDirEntry) -> bool {
+    let name: Vec<u16> = entry.name.encode_utf16().collect();
+    if name.len() >= 260 {
+        return false;
+    }
     if out.is_null() {
-        return;
+        return true;
     }
     let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
     data.file_attributes = if entry.is_dir {
@@ -236,15 +364,22 @@ unsafe fn write_find_data_w(out: Ptr, entry: &MergedDirEntry) {
     };
     data.file_size_high = (entry.len >> 32) as u32;
     data.file_size_low = entry.len as u32;
-    for (i, ch) in entry.name.encode_utf16().take(259).enumerate() {
-        data.file_name[i] = ch;
-    }
+    data.file_name[..name.len()].copy_from_slice(&name);
     unsafe { std::ptr::write(out as *mut Win32FindDataW, data) };
+    true
 }
 
-unsafe fn write_find_data_a(out: Ptr, entry: &MergedDirEntry) {
+/// Writes `entry` as `WIN32_FIND_DATAA` in the active code page; `false`
+/// when the name cannot be represented or does not fit.
+unsafe fn write_find_data_a(out: Ptr, entry: &MergedDirEntry) -> bool {
+    let Some(name) = acp_encode(std::ffi::OsStr::new(&entry.name)) else {
+        return false;
+    };
+    if name.len() >= 260 {
+        return false;
+    }
     if out.is_null() {
-        return;
+        return true;
     }
     let mut data: Win32FindDataA = unsafe { std::mem::zeroed() };
     data.file_attributes = if entry.is_dir {
@@ -254,80 +389,72 @@ unsafe fn write_find_data_a(out: Ptr, entry: &MergedDirEntry) {
     };
     data.file_size_high = (entry.len >> 32) as u32;
     data.file_size_low = entry.len as u32;
-    for (i, &b) in entry.name.as_bytes().iter().take(259).enumerate() {
-        data.file_name[i] = b;
-    }
+    data.file_name[..name.len()].copy_from_slice(&name);
     unsafe { std::ptr::write(out as *mut Win32FindDataA, data) };
+    true
 }
 
-fn try_merged_find(pattern: &str) -> Option<Result<Vec<MergedDirEntry>, u32>> {
+type WriteFindData = unsafe fn(Ptr, &MergedDirEntry) -> bool;
+
+/// The merged overlay listing for `pattern`, or the Win32 error that
+/// `FindFirstFile` reports; `None` off overlaid drives.
+fn try_merged_find(pattern: &str, write: WriteFindData) -> Option<Result<Vec<MergedDirEntry>, u32>> {
     let vfs = crate::vfs::global().read().ok()?;
-    let entries = vfs.enumerate_overlay_dir(pattern)?;
-    if entries.is_empty() {
-        Some(Err(ERROR_FILE_NOT_FOUND))
-    } else {
-        Some(Ok(entries))
-    }
+    Some(match vfs.enumerate_overlay_dir_checked(pattern)? {
+        // Names a narrow caller cannot receive are left out, as entries the
+        // host would only list by a lossy name.
+        Ok(entries) => {
+            let entries: Vec<_> = entries
+                .into_iter()
+                .filter(|e| unsafe { write(std::ptr::null_mut(), e) })
+                .collect();
+            if entries.is_empty() { Err(ERROR_FILE_NOT_FOUND) } else { Ok(entries) }
+        }
+        Err(EnumerateError::PathNotFound) => Err(ERROR_PATH_NOT_FOUND),
+        Err(EnumerateError::Denied) => Err(ERROR_ACCESS_DENIED),
+    })
+}
+
+/// `FindFirstFile*` over a merged overlay listing; `None` off overlaid drives.
+unsafe fn merged_find_first(text: &str, data: Ptr, write: WriteFindData) -> Option<Ptr> {
+    Some(match try_merged_find(text, write)? {
+        Ok(entries) => {
+            unsafe { write(data, &entries[0]) };
+            let h = NEXT_FIND_HANDLE.fetch_add(2, Ordering::Relaxed);
+            merged_finds().lock().unwrap().insert(h, MergedFindState { entries, next_index: 1 });
+            h as Ptr
+        }
+        Err(err) => {
+            unsafe { set_last_error(err) };
+            INVALID_HANDLE_VALUE
+        }
+    })
 }
 
 unsafe extern "system" fn find_first_file_w(path: *const u16, data: Ptr) -> Ptr {
-    if !path.is_null() {
-        let text = unsafe { wide_text(path) };
-        if let Some(res) = try_merged_find(&text) {
-            return match res {
-                Ok(entries) => {
-                    unsafe { write_find_data_w(data, &entries[0]) };
-                    let h = NEXT_FIND_HANDLE.fetch_add(2, Ordering::Relaxed);
-                    merged_finds().lock().unwrap().insert(
-                        h,
-                        MergedFindState {
-                            entries,
-                            next_index: 1,
-                        },
-                    );
-                    h as Ptr
-                }
-                Err(err) => {
-                    unsafe { set_last_error(err) };
-                    INVALID_HANDLE_VALUE
-                }
-            };
-        }
+    let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
+    if let Some(text) = &text
+        && let Some(h) = unsafe { merged_find_first(text, data, write_find_data_w) }
+    {
+        return h;
     }
     type F = unsafe extern "system" fn(*const u16, Ptr) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileW")) };
-    let w = unsafe { wide_arg(path, Intent::Read) };
-    unsafe { real(w.as_ref().map_or(path, |v| v.as_ptr()), data) }
+    run_path_call(text, Intent::Read, encode_w, |p| unsafe { real(p.map_or(path, |v| v.as_ptr()), data) },
+        INVALID_HANDLE_VALUE, |&h| h != INVALID_HANDLE_VALUE)
 }
 
 unsafe extern "system" fn find_first_file_a(path: *const i8, data: Ptr) -> Ptr {
-    if !path.is_null() {
-        let text = unsafe { narrow_text(path) };
-        if let Some(res) = try_merged_find(&text) {
-            return match res {
-                Ok(entries) => {
-                    unsafe { write_find_data_a(data, &entries[0]) };
-                    let h = NEXT_FIND_HANDLE.fetch_add(2, Ordering::Relaxed);
-                    merged_finds().lock().unwrap().insert(
-                        h,
-                        MergedFindState {
-                            entries,
-                            next_index: 1,
-                        },
-                    );
-                    h as Ptr
-                }
-                Err(err) => {
-                    unsafe { set_last_error(err) };
-                    INVALID_HANDLE_VALUE
-                }
-            };
-        }
+    let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
+    if let Some(text) = &text
+        && let Some(h) = unsafe { merged_find_first(text, data, write_find_data_a) }
+    {
+        return h;
     }
     type F = unsafe extern "system" fn(*const i8, Ptr) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileA")) };
-    let a = unsafe { ansi_arg(path, Intent::Read) };
-    unsafe { real(a.as_ref().map_or(path, |c| c.as_ptr()), data) }
+    run_path_call(text, Intent::Read, encode_a, |p| unsafe { real(p.map_or(path, |c| c.as_ptr()), data) },
+        INVALID_HANDLE_VALUE, |&h| h != INVALID_HANDLE_VALUE)
 }
 
 unsafe extern "system" fn find_first_file_ex_w(
@@ -338,33 +465,17 @@ unsafe extern "system" fn find_first_file_ex_w(
     filter: Ptr,
     flags: u32,
 ) -> Ptr {
-    if !path.is_null() {
-        let text = unsafe { wide_text(path) };
-        if let Some(res) = try_merged_find(&text) {
-            return match res {
-                Ok(entries) => {
-                    unsafe { write_find_data_w(data, &entries[0]) };
-                    let h = NEXT_FIND_HANDLE.fetch_add(2, Ordering::Relaxed);
-                    merged_finds().lock().unwrap().insert(
-                        h,
-                        MergedFindState {
-                            entries,
-                            next_index: 1,
-                        },
-                    );
-                    h as Ptr
-                }
-                Err(err) => {
-                    unsafe { set_last_error(err) };
-                    INVALID_HANDLE_VALUE
-                }
-            };
-        }
+    let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
+    if let Some(text) = &text
+        && let Some(h) = unsafe { merged_find_first(text, data, write_find_data_w) }
+    {
+        return h;
     }
     type F = unsafe extern "system" fn(*const u16, u32, Ptr, u32, Ptr, u32) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileExW")) };
-    let w = unsafe { wide_arg(path, Intent::Read) };
-    unsafe { real(w.as_ref().map_or(path, |v| v.as_ptr()), level, data, op, filter, flags) }
+    run_path_call(text, Intent::Read, encode_w,
+        |p| unsafe { real(p.map_or(path, |v| v.as_ptr()), level, data, op, filter, flags) },
+        INVALID_HANDLE_VALUE, |&h| h != INVALID_HANDLE_VALUE)
 }
 
 unsafe extern "system" fn find_first_file_ex_a(
@@ -375,66 +486,46 @@ unsafe extern "system" fn find_first_file_ex_a(
     filter: Ptr,
     flags: u32,
 ) -> Ptr {
-    if !path.is_null() {
-        let text = unsafe { narrow_text(path) };
-        if let Some(res) = try_merged_find(&text) {
-            return match res {
-                Ok(entries) => {
-                    unsafe { write_find_data_a(data, &entries[0]) };
-                    let h = NEXT_FIND_HANDLE.fetch_add(2, Ordering::Relaxed);
-                    merged_finds().lock().unwrap().insert(
-                        h,
-                        MergedFindState {
-                            entries,
-                            next_index: 1,
-                        },
-                    );
-                    h as Ptr
-                }
-                Err(err) => {
-                    unsafe { set_last_error(err) };
-                    INVALID_HANDLE_VALUE
-                }
-            };
-        }
+    let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
+    if let Some(text) = &text
+        && let Some(h) = unsafe { merged_find_first(text, data, write_find_data_a) }
+    {
+        return h;
     }
     type F = unsafe extern "system" fn(*const i8, u32, Ptr, u32, Ptr, u32) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileExA")) };
-    let a = unsafe { ansi_arg(path, Intent::Read) };
-    unsafe { real(a.as_ref().map_or(path, |c| c.as_ptr()), level, data, op, filter, flags) }
+    run_path_call(text, Intent::Read, encode_a,
+        |p| unsafe { real(p.map_or(path, |c| c.as_ptr()), level, data, op, filter, flags) },
+        INVALID_HANDLE_VALUE, |&h| h != INVALID_HANDLE_VALUE)
+}
+
+/// `FindNextFile*` on a merged handle; `None` for a host handle.
+unsafe fn merged_find_next(handle: Ptr, data: Ptr, write: WriteFindData) -> Option<i32> {
+    let mut map = merged_finds().lock().unwrap();
+    let state = map.get_mut(&(handle as usize))?;
+    if let Some(entry) = state.entries.get(state.next_index) {
+        unsafe { write(data, entry) };
+        state.next_index += 1;
+        return Some(1);
+    }
+    drop(map);
+    unsafe { set_last_error(ERROR_NO_MORE_FILES) };
+    Some(0)
 }
 
 unsafe extern "system" fn find_next_file_w(handle: Ptr, data: Ptr) -> i32 {
-    let mut map = merged_finds().lock().unwrap();
-    if let Some(state) = map.get_mut(&(handle as usize)) {
-        if let Some(entry) = state.entries.get(state.next_index) {
-            unsafe { write_find_data_w(data, entry) };
-            state.next_index += 1;
-            return 1;
-        }
-        drop(map);
-        unsafe { set_last_error(ERROR_NO_MORE_FILES) };
-        return 0;
+    if let Some(r) = unsafe { merged_find_next(handle, data, write_find_data_w) } {
+        return r;
     }
-    drop(map);
     type F = unsafe extern "system" fn(Ptr, Ptr) -> i32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindNextFileW")) };
     unsafe { real(handle, data) }
 }
 
 unsafe extern "system" fn find_next_file_a(handle: Ptr, data: Ptr) -> i32 {
-    let mut map = merged_finds().lock().unwrap();
-    if let Some(state) = map.get_mut(&(handle as usize)) {
-        if let Some(entry) = state.entries.get(state.next_index) {
-            unsafe { write_find_data_a(data, entry) };
-            state.next_index += 1;
-            return 1;
-        }
-        drop(map);
-        unsafe { set_last_error(ERROR_NO_MORE_FILES) };
-        return 0;
+    if let Some(r) = unsafe { merged_find_next(handle, data, write_find_data_a) } {
+        return r;
     }
-    drop(map);
     type F = unsafe extern "system" fn(Ptr, Ptr) -> i32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindNextFileA")) };
     unsafe { real(handle, data) }
@@ -449,152 +540,76 @@ unsafe extern "system" fn find_close(handle: Ptr) -> i32 {
     unsafe { real(handle) }
 }
 
-unsafe extern "system" fn delete_file_w(path: *const u16) -> i32 {
-    type F = unsafe extern "system" fn(*const u16) -> i32;
-    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "DeleteFileW")) };
-    let txn = if !path.is_null() {
-        let text = unsafe { wide_text(path) };
-        crate::vfs::global()
-            .read()
-            .ok()
-            .and_then(|v| v.prepare_overlay_mutation(&text, Intent::Delete).ok().flatten())
-    } else {
-        None
+// Fail closed when overlay preparation or whiteout commit fails. Falling back
+// to the untranslated guest path can mutate the wrong host file, and reporting
+// success without the whiteout would make the lower entry visible again.
+macro_rules! wrap_overlay_delete {
+    ($name:ident, $char:ty, $text:ident, $encode:ident, $intent:expr, $sym:literal) => {
+        unsafe extern "system" fn $name(path: *const $char) -> i32 {
+            type F = unsafe extern "system" fn(*const $char) -> i32;
+            let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", $sym)) };
+            if path.is_null() {
+                return unsafe { real(path) };
+            }
+            let (translated, txn) = match translate(&unsafe { $text(path) }, $intent, $encode) {
+                Translated::Passthrough => (None, None),
+                Translated::Host(p, txn) => (Some(p), txn),
+                Translated::Fail(code) => {
+                    unsafe { set_last_error(code) };
+                    return 0;
+                }
+            };
+            let result = unsafe { real(translated.as_ref().map_or(path, |p| p.as_ptr())) };
+            let saved = last_error();
+            if result != 0 {
+                if let Some(t) = txn
+                    && let Err(e) = t.commit()
+                {
+                    unsafe { set_last_error(e.raw_os_error().unwrap_or(5) as u32) };
+                    return 0;
+                }
+            } else {
+                drop(txn);
+            }
+            unsafe { set_last_error(saved) };
+            result
+        }
     };
-    let wide: Option<Vec<u16>> = txn.as_ref().map(|t| {
-        t.target_path()
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    });
-    let r = unsafe { real(wide.as_ref().map_or(path, |v| v.as_ptr())) };
-    if r != 0
-        && let Some(t) = txn
-    {
-        let _ = t.commit();
-    }
-    r
 }
-
-unsafe extern "system" fn delete_file_a(path: *const i8) -> i32 {
-    type F = unsafe extern "system" fn(*const i8) -> i32;
-    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "DeleteFileA")) };
-    let txn = if !path.is_null() {
-        let text = unsafe { narrow_text(path) };
-        crate::vfs::global()
-            .read()
-            .ok()
-            .and_then(|v| v.prepare_overlay_mutation(&text, Intent::Delete).ok().flatten())
-    } else {
-        None
-    };
-    let ansi: Option<CString> = txn
-        .as_ref()
-        .and_then(|t| CString::new(t.target_path().to_string_lossy().into_owned()).ok());
-    let r = unsafe { real(ansi.as_ref().map_or(path, |c| c.as_ptr())) };
-    if r != 0
-        && let Some(t) = txn
-    {
-        let _ = t.commit();
-    }
-    r
-}
-
-unsafe extern "system" fn remove_directory_w(path: *const u16) -> i32 {
-    type F = unsafe extern "system" fn(*const u16) -> i32;
-    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "RemoveDirectoryW")) };
-    let txn = if !path.is_null() {
-        let text = unsafe { wide_text(path) };
-        crate::vfs::global()
-            .read()
-            .ok()
-            .and_then(|v| v.prepare_overlay_mutation(&text, Intent::RemoveDir).ok().flatten())
-    } else {
-        None
-    };
-    let wide: Option<Vec<u16>> = txn.as_ref().map(|t| {
-        t.target_path()
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    });
-    let r = unsafe { real(wide.as_ref().map_or(path, |v| v.as_ptr())) };
-    if r != 0
-        && let Some(t) = txn
-    {
-        let _ = t.commit();
-    }
-    r
-}
-
-unsafe extern "system" fn remove_directory_a(path: *const i8) -> i32 {
-    type F = unsafe extern "system" fn(*const i8) -> i32;
-    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "RemoveDirectoryA")) };
-    let txn = if !path.is_null() {
-        let text = unsafe { narrow_text(path) };
-        crate::vfs::global()
-            .read()
-            .ok()
-            .and_then(|v| v.prepare_overlay_mutation(&text, Intent::RemoveDir).ok().flatten())
-    } else {
-        None
-    };
-    let ansi: Option<CString> = txn
-        .as_ref()
-        .and_then(|t| CString::new(t.target_path().to_string_lossy().into_owned()).ok());
-    let r = unsafe { real(ansi.as_ref().map_or(path, |c| c.as_ptr())) };
-    if r != 0
-        && let Some(t) = txn
-    {
-        let _ = t.commit();
-    }
-    r
-}
+wrap_overlay_delete!(delete_file_w, u16, wide_text, encode_w, Intent::Delete, "DeleteFileW");
+wrap_overlay_delete!(delete_file_a, i8, narrow_text, encode_a, Intent::Delete, "DeleteFileA");
+wrap_overlay_delete!(remove_directory_w, u16, wide_text, encode_w, Intent::RemoveDir, "RemoveDirectoryW");
+wrap_overlay_delete!(remove_directory_a, i8, narrow_text, encode_a, Intent::RemoveDir, "RemoveDirectoryA");
 
 // CreateFile mutations must not clear a deletion marker before the host open
 // succeeds. Capture the host last-error before committing, since CREATE_ALWAYS
 // and OPEN_ALWAYS communicate preexistence through that value on success.
 macro_rules! wrap_create {
-    ($name:ident, $char:ty, $text:ident, $encode:expr, $sym:literal, $access:ident, $disp:ident, ($($a:ident: $t:ty),*)) => {
+    ($name:ident, $char:ty, $text:ident, $encode:ident, $sym:literal, $access:ident, $disp:ident, ($($a:ident: $t:ty),*)) => {
         unsafe extern "system" fn $name(path: *const $char, $($a: $t),*) -> Ptr {
             type F = unsafe extern "system" fn(*const $char, $($t),*) -> Ptr;
             let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", $sym)) };
             let intent = create_intent($access, $disp);
-            if path.is_null() || intent == Intent::Read {
-                let translated = if path.is_null() { None } else {
-                    let text = unsafe { $text(path) };
-                    crate::vfs::global().read().ok().and_then(|v| v.rewrite_for(&text, intent)).and_then($encode)
-                };
-                return unsafe { real(translated.as_ref().map_or(path, |p| p.as_ptr()), $($a),*) };
+            if path.is_null() {
+                return unsafe { real(path, $($a),*) };
             }
             let text = unsafe { $text(path) };
-            let prepared = match crate::vfs::global().read() {
-                Ok(v) => v.prepare_overlay_mutation(&text, intent),
-                Err(_) => Err(std::io::Error::other("VFS lock poisoned")),
+            let (translated, txn) = match translate(&text, intent, $encode) {
+                Translated::Passthrough => (None, None),
+                Translated::Host(p, txn) => (Some(p), txn),
+                Translated::Fail(code) => {
+                    unsafe { set_last_error(code) };
+                    return INVALID_HANDLE_VALUE;
+                }
             };
-            let txn = match prepared {
-                Ok(txn) => txn,
-                Err(e) => { unsafe { set_last_error(e.raw_os_error().unwrap_or(5) as u32) }; return INVALID_HANDLE_VALUE; }
-            };
-            if $disp == 1 && txn.as_ref().is_some_and(|t| t.visible_exists()) {
+            let existed = txn.as_ref().is_some_and(|t| t.visible_exists());
+            if $disp == 1 && existed {
                 drop(txn);
                 unsafe { set_last_error(80) }; // ERROR_FILE_EXISTS
                 return INVALID_HANDLE_VALUE;
             }
-            let existed = txn.as_ref().is_some_and(|t| t.visible_exists());
-            let translated = match txn.as_ref() {
-                Some(t) => match ($encode)(t.target_path().to_path_buf()) {
-                    Some(p) => Some(p),
-                    None => { drop(txn); unsafe { set_last_error(123) }; return INVALID_HANDLE_VALUE; }
-                },
-                None => None,
-            };
             let handle = unsafe { real(translated.as_ref().map_or(path, |p| p.as_ptr()), $($a),*) };
-            type GetError = unsafe extern "system" fn() -> u32;
-            let get_error: GetError = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetLastError")) };
-            let last_error = unsafe { get_error() };
+            let saved = last_error();
             if handle != INVALID_HANDLE_VALUE {
                 if let Some(t) = txn {
                     if let Err(e) = t.commit() {
@@ -604,59 +619,68 @@ macro_rules! wrap_create {
                         return INVALID_HANDLE_VALUE;
                     }
                 }
-                unsafe { set_last_error(if existed && ($disp == 2 || $disp == 4) { 183 } else { last_error }) };
+                // ERROR_ALREADY_EXISTS reflects the merged view, not just the
+                // upper file the host opened.
+                let code = match $disp {
+                    2 | 4 if existed => 183,
+                    2 | 4 if intent != Intent::Read => 0,
+                    _ => saved,
+                };
+                unsafe { set_last_error(code) };
             } else {
                 drop(txn);
-                unsafe { set_last_error(last_error) };
+                unsafe { set_last_error(saved) };
             }
             handle
         }
     }
 }
-wrap_create!(create_file_w, u16, wide_text, |p: std::path::PathBuf| Some(p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>()), "CreateFileW", access, disp, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
-wrap_create!(create_file_a, i8, narrow_text, |p: std::path::PathBuf| CString::new(p.to_string_lossy().into_owned()).ok(), "CreateFileA", access, disp, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
-wrap_create!(create_file_2, u16, wide_text, |p: std::path::PathBuf| Some(p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>()), "CreateFile2", access, disp, (access: u32, share: u32, disp: u32, params: Ptr));
-wrap1!(get_file_attributes_w, W, Intent::Read, "kernel32.dll", "GetFileAttributesW", () -> u32);
-wrap1!(get_file_attributes_a, A, Intent::Read, "kernel32.dll", "GetFileAttributesA", () -> u32);
-wrap1!(get_file_attributes_ex_w, W, Intent::Read, "kernel32.dll", "GetFileAttributesExW", (level: u32, info: Ptr) -> i32);
-wrap1!(get_file_attributes_ex_a, A, Intent::Read, "kernel32.dll", "GetFileAttributesExA", (level: u32, info: Ptr) -> i32);
-wrap1!(create_directory_w, W, Intent::Create, "kernel32.dll", "CreateDirectoryW", (sa: Ptr) -> i32);
-wrap1!(create_directory_a, A, Intent::Create, "kernel32.dll", "CreateDirectoryA", (sa: Ptr) -> i32);
-wrap2!(move_file_ex_w, W, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExW", (flags: u32) -> i32);
-wrap2!(move_file_ex_a, A, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExA", (flags: u32) -> i32);
-wrap2!(copy_file_w, W, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileW", (fail: i32) -> i32);
-wrap2!(copy_file_a, A, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileA", (fail: i32) -> i32);
-wrap2!(move_file_w, W, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileW", () -> i32);
-wrap2!(move_file_a, A, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileA", () -> i32);
-wrap1!(set_file_attributes_w, W, Intent::Modify, "kernel32.dll", "SetFileAttributesW", (attrs: u32) -> i32);
-wrap1!(set_file_attributes_a, A, Intent::Modify, "kernel32.dll", "SetFileAttributesA", (attrs: u32) -> i32);
-wrap1!(get_full_path_name_w, W, Intent::Read, "kernel32.dll", "GetFullPathNameW", (len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32);
-wrap1!(get_full_path_name_a, A, Intent::Read, "kernel32.dll", "GetFullPathNameA", (len: u32, buf: *mut i8, file_part: *mut *mut i8) -> u32);
-wrap1!(get_disk_free_space_ex_w, W, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceExW", (avail: *mut u64, total: *mut u64, free: *mut u64) -> i32);
-wrap2!(create_directory_ex_w, W, Intent::Read, Intent::Create, false, "kernel32.dll", "CreateDirectoryExW", (sa: Ptr) -> i32);
-wrap1!(crt_fopen, A, mode_intent(&narrow_text(mode)), "ucrtbase.dll", "fopen", (mode: *const i8) -> Ptr);
-wrap1!(crt_wfopen, W, mode_intent(&wide_text(mode)), "ucrtbase.dll", "_wfopen", (mode: *const u16) -> Ptr);
-wrap1!(crt_open, A, oflag_intent(oflag), "ucrtbase.dll", "_open", (oflag: i32, pmode: i32) -> i32);
-wrap1!(crt_wopen, W, oflag_intent(oflag), "ucrtbase.dll", "_wopen", (oflag: i32, pmode: i32) -> i32);
-wrap1!(crt_stat64, A, Intent::Read, "ucrtbase.dll", "_stat64", (buf: Ptr) -> i32);
-wrap1!(crt_wstat64, W, Intent::Read, "ucrtbase.dll", "_wstat64", (buf: Ptr) -> i32);
-wrap1!(crt_access, A, Intent::Read, "ucrtbase.dll", "_access", (mode: i32) -> i32);
-wrap1!(crt_waccess, W, Intent::Read, "ucrtbase.dll", "_waccess", (mode: i32) -> i32);
+wrap_create!(create_file_w, u16, wide_text, encode_w, "CreateFileW", access, disp, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
+wrap_create!(create_file_a, i8, narrow_text, encode_a, "CreateFileA", access, disp, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
+wrap_create!(create_file_2, u16, wide_text, encode_w, "CreateFile2", access, disp, (access: u32, share: u32, disp: u32, params: Ptr));
+wrap1!(get_file_attributes_w, W, Intent::Read, "kernel32.dll", "GetFileAttributesW", () -> u32, fail = u32::MAX, ok = |r: &u32| *r != u32::MAX);
+wrap1!(get_file_attributes_a, A, Intent::Read, "kernel32.dll", "GetFileAttributesA", () -> u32, fail = u32::MAX, ok = |r: &u32| *r != u32::MAX);
+wrap1!(get_file_attributes_ex_w, W, Intent::Read, "kernel32.dll", "GetFileAttributesExW", (level: u32, info: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_file_attributes_ex_a, A, Intent::Read, "kernel32.dll", "GetFileAttributesExA", (level: u32, info: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(create_directory_w, W, Intent::Create, "kernel32.dll", "CreateDirectoryW", (sa: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(create_directory_a, A, Intent::Create, "kernel32.dll", "CreateDirectoryA", (sa: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap2!(move_file_ex_w, u16, wide_text, encode_w, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExW", (flags: u32));
+wrap2!(move_file_ex_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileExA", (flags: u32));
+wrap2!(copy_file_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileW", (fail: i32));
+wrap2!(copy_file_a, i8, narrow_text, encode_a, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileA", (fail: i32));
+wrap2!(move_file_w, u16, wide_text, encode_w, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileW", ());
+wrap2!(move_file_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Create, true, "kernel32.dll", "MoveFileA", ());
+wrap1!(set_file_attributes_w, W, Intent::Modify, "kernel32.dll", "SetFileAttributesW", (attrs: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(set_file_attributes_a, A, Intent::Modify, "kernel32.dll", "SetFileAttributesA", (attrs: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_full_path_name_w, W, Intent::Read, "kernel32.dll", "GetFullPathNameW", (len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32, fail = 0, ok = |r: &u32| *r != 0);
+wrap1!(get_full_path_name_a, A, Intent::Read, "kernel32.dll", "GetFullPathNameA", (len: u32, buf: *mut i8, file_part: *mut *mut i8) -> u32, fail = 0, ok = |r: &u32| *r != 0);
+wrap1!(get_disk_free_space_ex_w, W, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceExW", (avail: *mut u64, total: *mut u64, free: *mut u64) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap2!(create_directory_ex_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CreateDirectoryExW", (sa: Ptr));
+wrap1!(crt_fopen, A, mode_intent(&narrow_text(mode)), "ucrtbase.dll", "fopen", (mode: *const i8) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
+wrap1!(crt_wfopen, W, mode_intent(&wide_text(mode)), "ucrtbase.dll", "_wfopen", (mode: *const u16) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
+wrap1!(crt_open, A, oflag_intent(oflag), "ucrtbase.dll", "_open", (oflag: i32, pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r >= 0);
+wrap1!(crt_wopen, W, oflag_intent(oflag), "ucrtbase.dll", "_wopen", (oflag: i32, pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r >= 0);
+wrap1!(crt_stat64, A, Intent::Read, "ucrtbase.dll", "_stat64", (buf: Ptr) -> i32, fail = -1, ok = |r: &i32| *r == 0);
+wrap1!(crt_wstat64, W, Intent::Read, "ucrtbase.dll", "_wstat64", (buf: Ptr) -> i32, fail = -1, ok = |r: &i32| *r == 0);
+wrap1!(crt_access, A, Intent::Read, "ucrtbase.dll", "_access", (mode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
+wrap1!(crt_waccess, W, Intent::Read, "ucrtbase.dll", "_waccess", (mode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 
 unsafe extern "system" fn crt_fopen_s(out: *mut Ptr, path: *const i8, mode: *const i8) -> i32 {
     type F = unsafe extern "system" fn(*mut Ptr, *const i8, *const i8) -> i32;
     // SAFETY: the host export has exactly this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("ucrtbase.dll", "fopen_s")) };
-    let a = unsafe { ansi_arg(path, mode_intent(&narrow_text(mode))) };
-    unsafe { real(out, a.as_ref().map_or(path, |c| c.as_ptr()), mode) }
+    let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
+    run_path_call(text, mode_intent(&unsafe { narrow_text(mode) }), encode_a,
+        |p| unsafe { real(out, p.map_or(path, |c| c.as_ptr()), mode) }, EACCES, |r| *r == 0)
 }
 
 unsafe extern "system" fn crt_wfopen_s(out: *mut Ptr, path: *const u16, mode: *const u16) -> i32 {
     type F = unsafe extern "system" fn(*mut Ptr, *const u16, *const u16) -> i32;
     // SAFETY: the host export has exactly this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("ucrtbase.dll", "_wfopen_s")) };
-    let w = unsafe { wide_arg(path, mode_intent(&wide_text(mode))) };
-    unsafe { real(out, w.as_ref().map_or(path, |v| v.as_ptr()), mode) }
+    let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
+    run_path_call(text, mode_intent(&unsafe { wide_text(mode) }), encode_w,
+        |p| unsafe { real(out, p.map_or(path, |v| v.as_ptr()), mode) }, EACCES, |r| *r == 0)
 }
 
 /// Whether `dll` is one whose path-taking exports we wrap.
@@ -727,6 +751,36 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_reports_whiteout_commit_failure() {
+        let root = std::env::temp_dir().join(format!("strata-files-delete-{}", std::process::id()));
+        let lower = root.join("lower");
+        let upper = root.join("upper");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(lower.join("item.bin"), b"lower").unwrap();
+        std::fs::write(upper.join("item.bin"), b"upper").unwrap();
+        std::fs::create_dir(lower.join("blocked")).unwrap();
+        std::fs::write(lower.join("blocked").join("item.bin"), b"keep").unwrap();
+        std::fs::write(upper.join("blocked"), b"not a directory").unwrap();
+        // A directory at the marker path makes writing the whiteout fail.
+        std::fs::create_dir(upper.join("item.bin.strata-whiteout")).unwrap();
+        {
+            let mut vfs = crate::vfs::global().write().unwrap();
+            vfs.mount('J', &lower);
+            vfs.overlay('J', &upper);
+        }
+        assert_eq!(unsafe { delete_file_a(c"J:\\item.bin".as_ptr()) }, 0);
+        assert_eq!(std::fs::read(lower.join("item.bin")).unwrap(), b"lower");
+        assert_eq!(unsafe { delete_file_a(c"J:\\blocked\\item.bin".as_ptr()) }, 0);
+        type GetError = unsafe extern "system" fn() -> u32;
+        let get_error: GetError = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetLastError")) };
+        assert_eq!(unsafe { get_error() }, 183); // ERROR_ALREADY_EXISTS from create_dir_all
+        assert_eq!(std::fs::read(lower.join("blocked").join("item.bin")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn create_file_overlay_preserves_whiteouts_and_lower_existence() {
@@ -853,5 +907,82 @@ mod tests {
         assert!(!found.iter().any(|(n, _)| n == "gone.bin"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mutating_calls_fail_closed_and_keep_whiteouts_on_host_failure() {
+        let root = std::env::temp_dir().join(format!("strata-files-txn-{}", std::process::id()));
+        let (lower, upper) = (root.join("lower"), root.join("upper"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(lower.join("d")).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(lower.join("d/child.bin"), b"c").unwrap();
+        std::fs::write(lower.join("src.bin"), b"source").unwrap();
+        std::fs::write(lower.join("dst.bin"), b"dest").unwrap();
+        std::fs::write(upper.join("d.strata-whiteout"), b"").unwrap();
+        std::fs::write(upper.join("d"), b"a file blocks the directory").unwrap();
+        {
+            let mut vfs = crate::vfs::global().write().unwrap();
+            vfs.mount('K', &lower);
+            vfs.overlay('K', &upper);
+        }
+        // Host CreateDirectory fails: the whiteout of the lower dir stays.
+        assert_eq!(unsafe { create_directory_a(c"K:\\d".as_ptr(), std::ptr::null_mut()) }, 0);
+        assert_eq!(last_error(), 183);
+        assert!(upper.join("d.strata-whiteout").is_file());
+
+        // An untranslatable mounted path never reaches the host.
+        assert!(unsafe { crt_fopen(c"K:\\NUL".as_ptr(), c"w".as_ptr()) }.is_null());
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+
+        // A failed move rolls back the copied-up source.
+        assert_eq!(unsafe { move_file_a(c"K:\\src.bin".as_ptr(), c"K:\\dst.bin".as_ptr()) }, 0);
+        assert!(!upper.join("src.bin").exists());
+        assert!(!upper.join("src.bin.strata-whiteout").exists());
+        // A successful move lands in the overlay and hides the lower source.
+        assert_ne!(unsafe { move_file_a(c"K:\\src.bin".as_ptr(), c"K:\\moved.bin".as_ptr()) }, 0);
+        assert_eq!(std::fs::read(upper.join("moved.bin")).unwrap(), b"source");
+        assert!(upper.join("src.bin.strata-whiteout").is_file());
+        assert_eq!(std::fs::read(lower.join("src.bin")).unwrap(), b"source");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn find_first_reports_missing_directories_and_dot_entries() {
+        let root = std::env::temp_dir().join(format!("strata-files-find2-{}", std::process::id()));
+        let (lower, upper) = (root.join("lower"), root.join("upper"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(lower.join("sub")).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(lower.join("sub/x.bin"), b"x").unwrap();
+        {
+            let mut vfs = crate::vfs::global().write().unwrap();
+            vfs.mount('L', &lower);
+            vfs.overlay('L', &upper);
+        }
+        let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+        let out = (&mut data as *mut Win32FindDataW).cast();
+        let missing: Vec<u16> = r"L:\nope\*".encode_utf16().chain([0]).collect();
+        assert_eq!(unsafe { find_first_file_w(missing.as_ptr(), out) }, INVALID_HANDLE_VALUE);
+        assert_eq!(last_error(), ERROR_PATH_NOT_FOUND);
+        let none: Vec<u16> = r"L:\sub\*.pak".encode_utf16().chain([0]).collect();
+        assert_eq!(unsafe { find_first_file_w(none.as_ptr(), out) }, INVALID_HANDLE_VALUE);
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND);
+
+        let all: Vec<u16> = r"L:\sub\*.*".encode_utf16().chain([0]).collect();
+        let h = unsafe { find_first_file_w(all.as_ptr(), out) };
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+        let mut names = Vec::new();
+        loop {
+            let len = data.file_name.iter().position(|&c| c == 0).unwrap();
+            names.push(String::from_utf16_lossy(&data.file_name[..len]));
+            if unsafe { find_next_file_w(h, out) } == 0 {
+                assert_eq!(last_error(), ERROR_NO_MORE_FILES);
+                break;
+            }
+        }
+        assert_eq!(unsafe { find_close(h) }, 1);
+        assert_eq!(names, [".", "..", "x.bin"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

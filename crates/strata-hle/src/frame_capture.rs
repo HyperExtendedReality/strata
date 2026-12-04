@@ -164,14 +164,17 @@ pub struct CapturedScreenshot {
     pub rgba8: Vec<u8>,
 }
 
-/// Zero-cost-when-idle GPU readback hook for `XAppCaptureTakeScreenshot`.
+/// Zero-cost-when-idle GPU readback hook for presented frames.
 ///
-/// This hook can receive a real RGBA8 readback, but is not currently connected
-/// to presentation or the guest capture API.
+/// The presenter services a pending request with a readback of the final
+/// composed frame (after post passes, before window upscaling). The guest
+/// `XAppCaptureTakeScreenshot` API is not connected: its result contract is
+/// unverified, so it still reports `E_NOTIMPL`.
 #[derive(Default)]
 pub struct ScreenshotReadbackHook {
     pending: AtomicBool,
     latest: Mutex<Option<CapturedScreenshot>>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl ScreenshotReadbackHook {
@@ -179,7 +182,23 @@ impl ScreenshotReadbackHook {
         Self {
             pending: AtomicBool::new(false),
             latest: Mutex::new(None),
+            last_error: Mutex::new(None),
         }
+    }
+
+    /// Ends a pending request whose readback failed, keeping the reason.
+    /// Returns `false` when no request was pending.
+    pub fn on_present_failed(&self, reason: impl Into<String>) -> bool {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        *self.last_error.lock().unwrap() = Some(reason.into());
+        true
+    }
+
+    /// Takes the reason the most recent request failed, if it did.
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().take()
     }
 
     /// Requests a GPU readback on the next presented frame.
@@ -198,11 +217,14 @@ impl ScreenshotReadbackHook {
             return false;
         }
         let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).filter(|&n| n > 0) else {
+            *self.last_error.lock().unwrap() = Some(format!("invalid screenshot size {width}x{height}"));
             return false;
         };
         if rgba8.len() < expected {
+            *self.last_error.lock().unwrap() = Some("screenshot readback returned a truncated image".into());
             return false;
         }
+        *self.last_error.lock().unwrap() = None;
         *self.latest.lock().unwrap() = Some(CapturedScreenshot {
             width,
             height,
@@ -217,10 +239,47 @@ impl ScreenshotReadbackHook {
     }
 }
 
-/// Process-wide screenshot readback hook, pending presentation integration.
+/// Process-wide screenshot readback hook serviced by the presenter.
 pub fn screenshot_hook() -> &'static ScreenshotReadbackHook {
     static HOOK: ScreenshotReadbackHook = ScreenshotReadbackHook::new();
     &HOOK
+}
+
+/// Converts a tightly packed 8-bit presentation readback to RGBA8. BGRA
+/// formats are swizzled; sRGB variants keep their encoded bytes.
+fn rgba8_from_presented(format: ash::vk::Format, mut pixels: Vec<u8>) -> Result<Vec<u8>, String> {
+    use ash::vk::Format;
+    match format {
+        Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB => {}
+        Format::B8G8R8A8_UNORM | Format::B8G8R8A8_SRGB => {
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        other => return Err(format!("screenshot readback does not support {other:?}")),
+    }
+    Ok(pixels)
+}
+
+/// Services a pending screenshot request from the presented `frame`. Does
+/// nothing (and costs one atomic load) when no request is pending.
+pub(crate) fn service_screenshot(runner: &ComputeRunner, frame: &GpuImage) {
+    let hook = screenshot_hook();
+    if !hook.is_pending() {
+        return;
+    }
+    let shot = SurfaceSnapshot::capture(runner, frame)
+        .map_err(|e| e.to_string())
+        .and_then(|s| Ok((s.width, s.height, rgba8_from_presented(s.format, s.pixels)?)));
+    match shot {
+        Ok((width, height, rgba8)) => {
+            // Records its own error when the image is malformed.
+            let _ = hook.on_present_rgba8(width, height, &rgba8);
+        }
+        Err(e) => {
+            hook.on_present_failed(e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -258,8 +317,44 @@ mod tests {
         hook.request_screenshot();
         assert!(!hook.on_present_rgba8(0, 1, &[]));
         assert!(hook.take_screenshot().is_none());
+        assert!(hook.take_error().is_some());
         hook.request_screenshot();
         assert!(!hook.on_present_rgba8(2, 1, &[0; 4]));
         assert!(hook.take_screenshot().is_none());
+        assert!(hook.take_error().unwrap().contains("truncated"));
+        assert!(!hook.is_pending());
+    }
+
+    #[test]
+    fn failed_readback_clears_the_request_and_reports_why() {
+        let hook = ScreenshotReadbackHook::new();
+        assert!(!hook.on_present_failed("idle"), "nothing pending");
+        assert!(hook.take_error().is_none());
+        hook.request_screenshot();
+        hook.request_screenshot(); // overlapping requests coalesce
+        assert!(hook.on_present_failed("device lost"));
+        assert!(!hook.is_pending());
+        assert_eq!(hook.take_error().as_deref(), Some("device lost"));
+        assert!(hook.take_screenshot().is_none());
+    }
+
+    #[test]
+    fn presented_bgra_is_swizzled_and_nonuniform_pixels_survive() {
+        use ash::vk::Format;
+        // 3x1 image with distinct channels per pixel.
+        let bgra = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let rgba = rgba8_from_presented(Format::B8G8R8A8_UNORM, bgra.clone()).unwrap();
+        assert_eq!(rgba, [3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12]);
+        assert_eq!(rgba8_from_presented(Format::R8G8B8A8_SRGB, bgra.clone()).unwrap(), bgra);
+        assert!(rgba8_from_presented(Format::R16G16B16A16_SFLOAT, bgra).is_err());
+
+        // Successive captures of different sizes (a resize) keep their own dimensions.
+        let hook = ScreenshotReadbackHook::new();
+        hook.request_screenshot();
+        assert!(hook.on_present_rgba8(3, 1, &rgba));
+        hook.request_screenshot();
+        assert!(hook.on_present_rgba8(1, 2, &[9; 8]));
+        let shot = hook.take_screenshot().unwrap();
+        assert_eq!((shot.width, shot.height, shot.rgba8.len()), (1, 2, 8));
     }
 }

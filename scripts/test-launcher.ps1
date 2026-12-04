@@ -86,12 +86,39 @@ try {
         $archiveDigest = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
         $installed = & $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot
         Assert ([IO.File]::Exists((Join-Path $installed.releaseRoot $name))) 'Portable install is missing its runner.'
+        $runnerFile = Join-Path $installed.releaseRoot $name
+        $originalRunner = [IO.File]::ReadAllBytes($runnerFile)
+        $selectionBefore = [IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json'))
+        [IO.File]::WriteAllText($runnerFile, 'Modified portable runner')
+        $invalid = $false
+        try { [void](& $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot) } catch { $invalid = $true }
+        Assert $invalid 'Installer reused a modified release directory.'
+        Assert ([Convert]::ToBase64String($selectionBefore) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json')))) 'A modified release changed the selection.'
+        [IO.File]::WriteAllBytes($runnerFile, $originalRunner)
+        $extraFile = Join-Path $installed.releaseRoot 'docs/unlisted.dll'
+        [IO.File]::WriteAllText($extraFile, 'unexpected library')
+        $invalid = $false
+        try { [void](& $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot) } catch { $invalid = $true }
+        Assert $invalid 'Installer reused a release containing an unlisted file.'
+        Assert ([Convert]::ToBase64String($selectionBefore) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json')))) 'An unlisted file changed the selection.'
+        [IO.File]::Delete($extraFile)
+        $extraDirectory = Join-Path $installed.releaseRoot 'unlisted-directory'
+        [void][IO.Directory]::CreateDirectory($extraDirectory)
+        $invalid = $false
+        try { [void](& $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot) } catch { $invalid = $true }
+        Assert $invalid 'Installer reused a release containing an unlisted directory.'
+        [IO.Directory]::Delete($extraDirectory)
+        $reused = & $packTool -Install $package -ExpectedSha256 $archiveDigest -InstallRoot $installRoot
+        Assert ($reused.active -ceq $installed.active) 'Installer could not reuse an intact release.'
         if ($previous) {
             $versions = Join-Path $installRoot 'releases'
             [void][IO.Directory]::CreateDirectory((Join-Path $versions '.pending-fixture'))
             $current = & $packTool -Current -InstallRoot $installRoot
             Assert ($current.active -ceq $installed.active) 'Interrupted extraction changed the selected runner.'
         }
+        [IO.File]::Copy($package, $package.Replace('.zip', '-clean.zip'), $true)
+        $cleanDigest = $archiveDigest
+        $cleanActive = $installed.active
         $zip = [IO.Compression.ZipFile]::Open($package, 'Update')
         try { [void]$zip.CreateEntry('unlisted.txt') } finally { $zip.Dispose() }
         $invalid = $false
@@ -109,18 +136,21 @@ try {
         $previous = $installed
     }
 
-    # An otherwise valid archive whose entries collide as file/directory names
-    # fails during extraction, after staging has already begun.
+    # A package cannot contain both a file and a child of that file. The
+    # standalone verifier and installer must agree, including case variants.
     $collisionPackage = Join-Path $root 'collision.zip'
     $zip = [IO.Compression.ZipFile]::Open($collisionPackage, 'Create')
     try {
         $emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
         [void]$zip.CreateEntry('a')
-        [void]$zip.CreateEntry('a/b')
+        [void]$zip.CreateEntry('A/b')
         $manifest = $zip.CreateEntry('SHA256SUMS.txt')
         $writer = [IO.StreamWriter]::new($manifest.Open(), [Text.UTF8Encoding]::new($false))
-        try { $writer.Write("$emptyHash  a`n$emptyHash  a/b`n") } finally { $writer.Dispose() }
+        try { $writer.Write("$emptyHash  a`n$emptyHash  A/b`n") } finally { $writer.Dispose() }
     } finally { $zip.Dispose() }
+    $invalid = $false
+    try { [void](& $packTool -Verify $collisionPackage) } catch { $invalid = $true }
+    Assert $invalid 'Verifier accepted colliding file and directory entries.'
     $before = [IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json'))
     $invalid = $false
     try {
@@ -151,6 +181,52 @@ try {
     $invalid = $false
     try { [void](& $packTool -Verify $largeManifestPackage) } catch { $invalid = $true }
     Assert $invalid 'Verifier accepted an oversized checksum manifest.'
+
+    # A highly compressible member whose expanded size exceeds the limit is
+    # rejected before extraction, and the selection is unchanged.
+    $ratioPackage = Join-Path $root 'high-ratio.zip'
+    $zip = [IO.Compression.ZipFile]::Open($ratioPackage, 'Create')
+    try {
+        $entry = $zip.CreateEntry('zeros.bin', [IO.Compression.CompressionLevel]::Optimal)
+        $stream = $entry.Open()
+        try {
+            $bytes = [byte[]]::new(1MB)
+            for ($i = 0; $i -lt 4; $i++) { $stream.Write($bytes, 0, $bytes.Length) }
+        } finally { $stream.Dispose() }
+        $manifest = $zip.CreateEntry('SHA256SUMS.txt')
+        $writer = [IO.StreamWriter]::new($manifest.Open(), [Text.UTF8Encoding]::new($false))
+        try { $writer.Write("$('0' * 64)  zeros.bin`n") } finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+    Assert ([IO.FileInfo]::new($ratioPackage).Length -lt 64KB) 'High-ratio fixture did not compress.'
+    $before = [IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json'))
+    $env:STRATA_RELEASE_MAX_EXPANDED_BYTES = [string]2MB
+    try {
+        $invalid = $false
+        try { [void](& $packTool -Verify $ratioPackage) } catch { $invalid = $_.Exception.Message -match 'expanded size limit' }
+        Assert $invalid 'Verifier accepted a member above the expanded size limit.'
+        $invalid = $false
+        try {
+            [void](& $packTool -Install $ratioPackage -ExpectedSha256 (Get-FileHash $ratioPackage -Algorithm SHA256).Hash -InstallRoot $installRoot)
+        } catch { $invalid = $_.Exception.Message -match 'expanded size limit' }
+        Assert $invalid 'Installer accepted a member above the expanded size limit.'
+    } finally { Remove-Item Env:STRATA_RELEASE_MAX_EXPANDED_BYTES }
+    Assert ([Convert]::ToBase64String($before) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $installRoot 'current.json')))) 'Oversized package changed the selection.'
+
+    # Staging left by an interrupted install (process killed mid-extraction)
+    # and an interrupted selection write are removed by the next install,
+    # which still selects the intact release.
+    $versions = Join-Path $installRoot 'releases'
+    $interrupted = Join-Path $versions '.pending-interrupted'
+    [void][IO.Directory]::CreateDirectory((Join-Path $interrupted 'docs'))
+    [IO.File]::WriteAllText((Join-Path $interrupted 'docs/partial.md'), 'partial')
+    $staleSelection = Join-Path $installRoot 'current.json.0123.tmp'
+    [IO.File]::WriteAllText($staleSelection, '{')
+    $current = & $packTool -Current -InstallRoot $installRoot
+    $reinstalled = & $packTool -Install $package.Replace('.zip', '-clean.zip') -ExpectedSha256 $cleanDigest -InstallRoot $installRoot
+    Assert (-not [IO.Directory]::Exists($interrupted) -and -not [IO.Directory]::Exists((Join-Path $versions '.pending-fixture'))) 'Interrupted staging was not removed.'
+    Assert (-not [IO.File]::Exists($staleSelection)) 'Interrupted selection write was not removed.'
+    Assert ($reinstalled.active -ceq $cleanActive) 'Recovery install selected the wrong release.'
+    Assert ($current.active -cne '') 'Current selection was lost.'
 
     $privateLog = Join-Path $root 'secret-user.log'
     $bundle = Join-Path $root 'support.zip'

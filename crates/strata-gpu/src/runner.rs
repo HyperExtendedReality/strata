@@ -3290,9 +3290,10 @@ impl ComputeRunner {
                     self.log_device_fault();
                 }
                 if matches!(wait, Err(error) if error != vk::Result::ERROR_DEVICE_LOST) {
-                    // Keep the command buffers live until the submission lands.
+                    // Keep the command buffers live until the submission lands;
+                    // once it has, the work completed and the call succeeded.
                     let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = self.wait_submitted_fence(self.queue, fence);
+                    return self.wait_submitted_fence(self.queue, fence);
                 }
                 wait
             });
@@ -3525,6 +3526,10 @@ impl ComputeRunner {
 
     /// A host allocation failure in the wait does not make pending objects safe
     /// to free. Keep waiting for completion or device loss in that case.
+    ///
+    /// Returns `Ok(())` exactly when the fenced work is known to have completed
+    /// (fence signaled, or the queue drained after a non-fatal wait error), and
+    /// `ERROR_DEVICE_LOST` otherwise.
     pub(crate) unsafe fn wait_submitted_fence(
         &self,
         queue: vk::Queue,
@@ -3536,10 +3541,12 @@ impl ComputeRunner {
             if result == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.log_device_fault();
             }
-            if matches!(result, Err(err) if err != vk::Result::ERROR_DEVICE_LOST) {
+            let result = if matches!(result, Err(err) if err != vk::Result::ERROR_DEVICE_LOST) {
                 loop {
                     match self.device.queue_wait_idle(queue) {
-                        Ok(()) => break,
+                        // The queue drained, so the fenced submission completed:
+                        // report success so callers commit state matching the GPU.
+                        Ok(()) => break Ok(()),
                         Err(vk::Result::ERROR_DEVICE_LOST) => {
                             self.log_device_fault();
                             return Err(vk::Result::ERROR_DEVICE_LOST);
@@ -3547,7 +3554,9 @@ impl ComputeRunner {
                         Err(_) => std::thread::yield_now(),
                     }
                 }
-            }
+            } else {
+                result
+            };
             if let Some(start) = start {
                 crate::perf::fence_wait_ns(start.elapsed().as_nanos() as u64);
             }
@@ -3793,6 +3802,19 @@ impl Drop for ComputeRunner {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            // The device is idle or lost, so every deferred release may run now.
+            // Both retire threads must finish before the device is destroyed
+            // below; their jobs may still reference it.
+            self.submission_runtime
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .bury_aside
+                .release_all_after_idle();
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            self.retire_queue.retire(move || {
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv();
             self.gpu_markers.destroy(&self.device);
             self.sparse_images
                 .get_mut()
@@ -4019,9 +4041,23 @@ mod driver_cache_tests {
 // Live GPU Submission Runtime Wiring (Items 1-40 & F4 LiveDebugMenu)
 // ============================================================================
 
-/// Unified runtime coordinator wiring all GPU submission, pipeline, descriptor,
-/// aliasing, upload, and F4 debug overlay subsystems into live `ComputeRunner`
-/// submission paths.
+/// Coordinator owning GPU submission, pipeline, descriptor, aliasing, upload
+/// and F4 debug overlay helpers.
+///
+/// Live-path status (audited 2026-12-04): the runtime is constructed and owned
+/// by every [`ComputeRunner`], but no production code calls
+/// [`ComputeRunner::on_frame_begin`] or [`ComputeRunner::with_submission_runtime`];
+/// only tests drive these helpers. Ownership therefore does not establish that
+/// any helper here affects recording, submission or retirement. The live
+/// submission paths (`submit_buffers_and_wait_checked`, `submit_compute_handoff`,
+/// sparse binds) wait on their fence before returning, so objects they use are
+/// idle when those calls return. The exceptions with GPU work outstanding after
+/// return are pending texture uploads (fence plus `finish_upload`) and display
+/// slots, which retire through their own fences, not through this runtime.
+///
+/// [`Self::bury_aside`] provides fence-gated release ([`crate::submit_prep::BuryAsideThread::bury_after`]);
+/// `on_frame_begin` releases entries whose fence completed, and dropping the
+/// runner drains it after `vkDeviceWaitIdle`.
 pub struct GpuSubmissionRuntime {
     pub scheduler: crate::queues::TimelineScheduler,
     pub async_relay: crate::async_relay::AsyncComputeRelay,
@@ -4141,7 +4177,10 @@ impl GpuSubmissionRuntime {
 
     /// Frame-boundary hook: guards PSO wait-budget reset against stale frame numbers,
     /// resets per-frame dynamic descriptor chunks & smart barriers, checks frame-recorder
-    /// timeout, and recycles completed landed chunks.
+    /// timeout, recycles completed landed chunks and runs fence-gated releases.
+    ///
+    /// `completed_fence` must be a value the caller observed complete on the
+    /// same timeline used for `land_recycler` and `bury_aside.bury_after`.
     pub fn on_frame_begin(&mut self, frame_num: u64, completed_fence: u64) {
         self.pso_budget.reset_frame_checked(frame_num);
         self.shared_wait_budget.reset_frame_monotonic(frame_num);
@@ -4149,6 +4188,7 @@ impl GpuSubmissionRuntime {
         self.smart_barriers.reset();
         self.flash_recorder.check_capture_timeout();
         self.land_recycler.recycle_completed(completed_fence);
+        self.bury_aside.release_completed(completed_fence);
     }
 
     /// Syncs bindless relaxed-cast mirrors after a primary target write (Item 1.2).
@@ -4302,6 +4342,30 @@ mod submission_runtime_tests {
     }
 
     #[test]
+    fn frame_boundary_releases_only_fence_completed_objects() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let mut rt = GpuSubmissionRuntime::new();
+        let released = std::sync::Arc::new(AtomicU32::new(0));
+        for fence in [3u64, 8] {
+            let counter = std::sync::Arc::clone(&released);
+            rt.bury_aside
+                .bury_after(fence, move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })
+                .unwrap();
+        }
+        rt.on_frame_begin(1, 2);
+        rt.bury_aside.wait_for_dispatched();
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        rt.on_frame_begin(2, 3);
+        rt.bury_aside.wait_for_dispatched();
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(rt.bury_aside.pending_count(), 1);
+        rt.bury_aside.release_all_after_idle();
+        assert_eq!(released.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn items_1_2_through_1_16_and_3_1_through_3_8_wired_and_tested() {
         let mut rt = GpuSubmissionRuntime::new();
         rt.on_frame_begin(1, 0);
@@ -4344,7 +4408,7 @@ mod submission_runtime_tests {
         assert!(rt.flush_indirect_coalesced().is_some());
         assert_eq!(rt.normalize_mesh_dispatch_1d(64, 0, 0), (64, 1, 1));
 
-        // 1.5: BackgroundPipelineCacheWriter, CompilerCrashGuard, FirstRunCutsceneHold, GlobalPipelineGate
+        // 1.5: BackgroundPipelineCacheWriter, CompilerCrashGuard, GlobalPipelineGate
         assert!(rt.bg_cache_writer.is_writer_active());
         assert!(rt.global_pipeline_gate.remaining() > std::time::Duration::ZERO);
         let _ = &rt.crash_guard;
@@ -4420,15 +4484,21 @@ mod submission_runtime_tests {
 
         // 1.15: LiveReservedTexturePool + MappingUnmarked + consumer wait
         let mut pool = crate::sparse_alias::LiveReservedTexturePool::new(true);
-        pool.release_to_spare_pool(0x8000);
-        assert_eq!(pool.acquire_spare(), Some(0x8000));
+        pool.release_to_spare_pool(0x8000, 0);
+        assert_eq!(pool.acquire_spare(0), Some(0x8000));
         assert_eq!(
             pool.record_tile_mapping_signal(0x8000, 5, false),
             crate::sparse_alias::TileMappingSignalState::MappingUnmarked
         );
-        assert_eq!(pool.required_consumer_wait(0x8000, 1), None);
+        assert_eq!(
+            pool.required_consumer_wait(0x8000, 1),
+            crate::sparse_alias::ConsumerMappingWait::MappingFailed
+        );
         pool.record_tile_mapping_signal(0x8000, 9, true);
-        assert_eq!(pool.required_consumer_wait(0x8000, 5), Some(9));
+        assert_eq!(
+            pool.required_consumer_wait(0x8000, 5),
+            crate::sparse_alias::ConsumerMappingWait::WaitFor(9)
+        );
 
         // 1.16: SplitDispatchChain
         let chain = crate::indirect_upload::SplitDispatchChain::new(

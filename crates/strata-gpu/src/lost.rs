@@ -323,9 +323,19 @@ pub struct DeferredWorkItem {
 /// Ordered queue of persistent-side-effect dispatches/bakes deferred while
 /// their pipelines compile, preserving submission order and reporting explicit
 /// failures if compilation fails instead of silently dropping work.
+///
+/// Contract: `resource_ids` must name every resource an item reads or writes.
+/// Items replay strictly in `submit_order`; an item never overtakes an earlier
+/// one, even when its own pipeline is ready. When a pipeline fails, its items
+/// and every later item sharing a resource with failed work are reported as
+/// failed, because replaying them would observe state the failed work never
+/// produced.
+///
+/// Live-path status: no production caller defers work through this queue yet.
 #[derive(Debug, Default)]
 pub struct DeferredPersistentWorkQueue {
     items: Vec<DeferredWorkItem>,
+    ready_pipelines: std::collections::HashSet<u64>,
     failed_pipelines: Vec<u64>,
 }
 
@@ -334,34 +344,54 @@ impl DeferredPersistentWorkQueue {
         Self::default()
     }
 
-    pub fn enqueue(&mut self, item: DeferredWorkItem) {
-        self.items.push(item);
-    }
-
-    /// Drain all deferred items for `pipeline_hash` in original `submit_order`
-    /// once the pipeline finishes compiling.
-    pub fn drain_ready(&mut self, pipeline_hash: u64) -> Vec<DeferredWorkItem> {
-        let mut ready = Vec::new();
-        let mut remaining = Vec::with_capacity(self.items.len());
-        for item in self.items.drain(..) {
-            if item.pipeline_hash == pipeline_hash {
-                ready.push(item);
-            } else {
-                remaining.push(item);
-            }
+    /// Queue `item` behind earlier deferred work. Work for a pipeline already
+    /// known to have failed is handed back so the caller reports the failure.
+    pub fn enqueue(&mut self, item: DeferredWorkItem) -> Result<(), DeferredWorkItem> {
+        if self.failed_pipelines.contains(&item.pipeline_hash) {
+            return Err(item);
         }
-        self.items = remaining;
-        ready.sort_by_key(|i| i.submit_order);
-        ready
+        self.items.push(item);
+        Ok(())
     }
 
-    /// Mark `pipeline_hash` as failed to compile and return all affected deferred
-    /// items so the caller can surface an explicit error instead of silent loss.
+    /// Record that `pipeline_hash` finished compiling and drain the longest
+    /// prefix (in submit order) whose pipelines are all ready.
+    pub fn drain_ready(&mut self, pipeline_hash: u64) -> Vec<DeferredWorkItem> {
+        self.ready_pipelines.insert(pipeline_hash);
+        self.items.sort_by_key(|item| item.submit_order);
+        let count = self
+            .items
+            .iter()
+            .take_while(|item| self.ready_pipelines.contains(&item.pipeline_hash))
+            .count();
+        self.items.drain(..count).collect()
+    }
+
+    /// Mark `pipeline_hash` as failed to compile and return, in submit order,
+    /// its deferred items plus later items that depend on them through shared
+    /// resources, so the caller can surface an explicit error instead of
+    /// silent loss or out-of-order replay.
     pub fn fail_pipeline(&mut self, pipeline_hash: u64) -> Vec<DeferredWorkItem> {
         if !self.failed_pipelines.contains(&pipeline_hash) {
             self.failed_pipelines.push(pipeline_hash);
         }
-        self.drain_ready(pipeline_hash)
+        self.ready_pipelines.remove(&pipeline_hash);
+        self.items.sort_by_key(|item| item.submit_order);
+        let mut poisoned = std::collections::HashSet::new();
+        let mut failed = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            let depends_on_failure = item.pipeline_hash == pipeline_hash
+                || item.resource_ids.iter().any(|id| poisoned.contains(id));
+            if depends_on_failure {
+                poisoned.extend(item.resource_ids.iter().copied());
+                failed.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        failed
     }
 
     pub fn pending_len(&self) -> usize {
@@ -372,6 +402,44 @@ impl DeferredPersistentWorkQueue {
 #[cfg(test)]
 mod persistent_work_tests {
     use super::*;
+
+    #[test]
+    fn ready_pipeline_cannot_overtake_earlier_work() {
+        let mut q = DeferredPersistentWorkQueue::new();
+        for (pipeline_hash, submit_order) in [(2, 2), (1, 1), (2, 3), (3, 4), (2, 5)] {
+            q.enqueue(DeferredWorkItem { pipeline_hash, submit_order, kind: WorkKind::Dispatch, resource_ids: vec![] })
+                .unwrap();
+        }
+        assert!(q.drain_ready(2).is_empty());
+        // Pipeline 2 is already ready, so its work behind 1 replays too, but
+        // nothing passes the item still waiting for pipeline 3.
+        let orders: Vec<u64> = q.drain_ready(1).iter().map(|i| i.submit_order).collect();
+        assert_eq!(orders, [1, 2, 3]);
+        let orders: Vec<u64> = q.drain_ready(3).iter().map(|i| i.submit_order).collect();
+        assert_eq!(orders, [4, 5]);
+        assert_eq!(q.pending_len(), 0);
+    }
+
+    #[test]
+    fn failed_compilation_fails_dependents_and_rejects_new_work() {
+        let item = |pipeline_hash, submit_order, resource_ids: &[u64]| DeferredWorkItem {
+            pipeline_hash,
+            submit_order,
+            kind: WorkKind::Dispatch,
+            resource_ids: resource_ids.to_vec(),
+        };
+        let mut q = DeferredPersistentWorkQueue::new();
+        q.enqueue(item(0xA, 1, &[1])).unwrap();
+        q.enqueue(item(0xB, 2, &[1, 2])).unwrap(); // reads what 0xA writes
+        q.enqueue(item(0xC, 3, &[2])).unwrap(); // transitively dependent
+        q.enqueue(item(0xC, 4, &[9])).unwrap(); // independent
+        let failed: Vec<u64> = q.fail_pipeline(0xA).iter().map(|i| i.submit_order).collect();
+        assert_eq!(failed, [1, 2, 3]);
+        assert_eq!(q.pending_len(), 1);
+        assert_eq!(q.enqueue(item(0xA, 5, &[])).unwrap_err().submit_order, 5);
+        let ready: Vec<u64> = q.drain_ready(0xC).iter().map(|i| i.submit_order).collect();
+        assert_eq!(ready, [4]);
+    }
 
     #[test]
     fn persistent_side_effect_work_defers_and_replays_in_order() {
@@ -394,19 +462,22 @@ mod persistent_work_tests {
             submit_order: 2,
             kind: WorkKind::Dispatch,
             resource_ids: vec![1, 2],
-        });
+        })
+        .unwrap();
         q.enqueue(DeferredWorkItem {
             pipeline_hash: 0xAA,
             submit_order: 1,
             kind: WorkKind::CharacterBake,
             resource_ids: vec![3],
-        });
+        })
+        .unwrap();
         q.enqueue(DeferredWorkItem {
             pipeline_hash: 0xBB,
             submit_order: 3,
             kind: WorkKind::Dispatch,
             resource_ids: vec![4],
-        });
+        })
+        .unwrap();
 
         let ready = q.drain_ready(0xAA);
         assert_eq!(ready.len(), 2);

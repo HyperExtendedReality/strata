@@ -92,10 +92,10 @@ impl<'a> Movie<'a> {
             return None;
         }
         let tag_offset = tag_stream_offset(data)?;
-        if (header.file_length as usize) < tag_offset || data.len() < tag_offset {
+        if (header.file_length as usize) < tag_offset || data.len() < header.file_length as usize {
             return None;
         }
-        let end = (header.file_length as usize).min(data.len());
+        let end = header.file_length as usize;
         Some(Self {
             header,
             tag_offset,
@@ -242,5 +242,17 @@ mod tests {
         let movie = Movie::parse(&gfx).expect("valid minimal GFX should parse");
         assert_eq!(movie.header.kind, SwfKind::Gfx);
         assert!(!movie.tags.is_empty());
+    }
+
+    #[test]
+    fn movie_rejects_truncated_declared_body() {
+        let gfx = build_minimal_gfx(&[(TAG_DEFINE_SHAPE, &[1, 0, 2, 3])]);
+        for len in 0..gfx.len() {
+            assert!(Movie::parse(&gfx[..len]).is_none(), "accepted length {len}");
+        }
+        assert!(Movie::parse(&gfx).is_some());
+        let mut oversized = gfx;
+        oversized[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Movie::parse(&oversized).is_none());
     }
 }

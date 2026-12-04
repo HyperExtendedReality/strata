@@ -31,8 +31,25 @@ pub enum MemoryRegisterError {
 
 /// Maps contiguous console memory ranges to real 64-bit Vulkan BDA addresses,
 /// and tracks aliased virtual views sharing the same physical console page.
-/// Hazard tracking is a bookkeeping model: callers must actually wait for the
-/// returned epoch before accessing or reusing the associated physical memory.
+///
+/// Live contracts (used by `uma.rs` and `strata-hle` `xmem_phys.rs`):
+/// - Registered ranges never overlap. [`Self::try_register`] rejects overlap;
+///   [`Self::register`] retires every overlapping range first, together with
+///   the physical views no surviving range covers, so a reused address never
+///   inherits an old range's aliases.
+/// - [`Self::remove_region`] takes the exact registered base. Any other
+///   address is a no-op and returns `false`.
+/// - Physical-view operations take any address inside a [`Self::PAGE_SIZE`]
+///   page and act on the whole page. A virtual page maps at most one physical
+///   page at a time.
+///
+/// Non-production: the write-epoch hazard methods ([`Self::mark_gpu_write`],
+/// [`Self::cpu_read_hazard_epoch`], [`Self::retire_completed_epochs`]) have no
+/// production caller. Live GPU submissions wait on their fence before
+/// returning, so no GPU write is outstanding when control returns to the
+/// guest and there is nothing for these epochs to order. They remain a tested
+/// bookkeeping model for a future pipelined submission path, which must call
+/// them (and wait on the returned epoch) before relying on them.
 #[derive(Debug, Default)]
 pub struct AddressSpace {
     regions: BTreeMap<u64, MemoryRegion>,
@@ -108,12 +125,28 @@ impl AddressSpace {
 
     /// Retire the translation before its Vulkan allocation can be destroyed,
     /// and clean up any physical-view mappings pointing into the retired range.
-    pub fn remove_region(&mut self, console_base: u64) {
-        if let Some(removed) = self.regions.remove(&console_base) {
+    /// Returns whether a range registered exactly at `console_base` existed.
+    /// Pending physical write epochs are kept until retired by completion.
+    pub fn remove_region(&mut self, console_base: u64) -> bool {
+        let Some(removed) = self.regions.remove(&console_base) else {
+            return false;
+        };
+        {
             let end = console_base.saturating_add(removed.size);
+            let regions = &self.regions;
             let mut empty_pages = Vec::new();
             for (&page, views) in &mut self.phys_views {
-                views.retain(|&v| v < console_base || v >= end);
+                views.retain(|&v| {
+                    let page_end = v.saturating_add(Self::PAGE_SIZE);
+                    if v >= end || page_end <= console_base {
+                        return true;
+                    }
+                    // A page can contain more than one registered range. Keep
+                    // its mapping while any surviving range still uses it.
+                    regions.iter().any(|(&base, region)| {
+                        base < page_end && base.saturating_add(region.size) > v
+                    })
+                });
                 if views.is_empty() {
                     empty_pages.push(page);
                 }
@@ -122,11 +155,14 @@ impl AddressSpace {
                 self.phys_views.remove(&page);
             }
         }
+        true
     }
 
     /// Record a virtual page mapping. Rebinding a virtual page replaces its old
     /// physical mapping; unmapping does not by itself complete pending writes.
+    /// Any address within the virtual page identifies the same mapping.
     pub fn map_physical_view(&mut self, phys_page: u64, view_va: u64) {
+        let view_va = view_va & !(Self::PAGE_SIZE - 1);
         self.unmap_physical_view(view_va);
         let views = self.phys_views.entry(phys_page).or_default();
         if !views.contains(&view_va) {
@@ -134,8 +170,9 @@ impl AddressSpace {
         }
     }
 
-    /// Remove virtual address `view_va` from every physical page mapping.
+    /// Remove the virtual page containing `view_va` from its physical mapping.
     pub fn unmap_physical_view(&mut self, view_va: u64) -> bool {
+        let view_va = view_va & !(Self::PAGE_SIZE - 1);
         let mut removed = false;
         self.phys_views.retain(|_, views| {
             let before = views.len();
@@ -380,6 +417,45 @@ mod address_space_alias_hazard_tests {
     use super::*;
 
     #[test]
+    fn unaligned_mapping_rebinds_and_unmaps_the_entire_virtual_page() {
+        let mut space = AddressSpace::new();
+        space.map_physical_view(7, 0x1000_1234);
+        space.mark_gpu_write(0x1000_4321, 42);
+        assert_eq!(space.views_of_physical_page(7), &[0x1000_0000]);
+
+        space.map_physical_view(8, 0x1000_abcd);
+        assert!(space.views_of_physical_page(7).is_empty());
+        assert_eq!(space.cpu_read_hazard_epoch(0x1000_4321, 0), 0);
+        assert!(space.unmap_physical_view(0x1000_ffff));
+        assert!(space.views_of_physical_page(8).is_empty());
+        assert!(!space.unmap_physical_view(0x1000_0001));
+
+        space.map_physical_view(7, 0x2000_5678);
+        assert_eq!(space.cpu_read_hazard_epoch(0x2000_9876, 41), 42);
+        space.retire_completed_epochs(42);
+        assert_eq!(space.cpu_read_hazard_epoch(0x2000_9876, 42), 0);
+    }
+
+    #[test]
+    fn retiring_unaligned_regions_preserves_shared_page_until_last_region() {
+        let mut space = AddressSpace::new();
+        for base in [0x1000_1000, 0x1000_3000] {
+            space.try_register(MemoryRegion {
+                console_base: base,
+                size: 0x1000,
+                host_bda: base,
+                kind: BackingKind::VramMirror,
+                last_gpu_write_epoch: 0,
+            }).unwrap();
+        }
+        space.map_physical_view(7, 0x1000_1234);
+        space.remove_region(0x1000_1000);
+        assert_eq!(space.views_of_physical_page(7), &[0x1000_0000]);
+        space.remove_region(0x1000_3000);
+        assert!(space.views_of_physical_page(7).is_empty());
+    }
+
+    #[test]
     fn remapping_preserves_pending_physical_write_until_completion() {
         let mut space = AddressSpace::new();
         let va = 0x1000_0000;
@@ -397,6 +473,65 @@ mod address_space_alias_hazard_tests {
         assert_eq!(space.cpu_read_hazard_epoch(other_va, 41), 42);
         space.retire_completed_epochs(42);
         assert_eq!(space.cpu_read_hazard_epoch(other_va, 0), 0);
+    }
+
+    fn region(console_base: u64, size: u64) -> MemoryRegion {
+        MemoryRegion {
+            console_base,
+            size,
+            host_bda: console_base.wrapping_add(0xA000_0000),
+            kind: BackingKind::VramMirror,
+            last_gpu_write_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn re_registration_replaces_overlaps_without_inheriting_aliases() {
+        let mut space = AddressSpace::new();
+        space.register(region(0x1000_0000, 0x2_0000));
+        space.register(region(0x1002_0000, 0x1_0000));
+        space.map_physical_view(7, 0x1000_0000);
+        space.map_physical_view(8, 0x1002_0000);
+        // Overlaps both earlier ranges: both retire, with their views.
+        space.register(region(0x1001_0000, 0x2_0000));
+        assert_eq!(space.translate(0x1000_0000), None);
+        assert_eq!(space.translate(0x1001_0000), Some(0xA000_0000 + 0x1001_0000));
+        assert!(space.views_of_physical_page(7).is_empty());
+        assert!(space.views_of_physical_page(8).is_empty());
+        // The replacement range starts with no aliases.
+        assert_eq!(space.cpu_read_hazard_epoch(0x1002_0000, 0), 0);
+    }
+
+    #[test]
+    fn remove_region_requires_exact_base_and_keeps_pending_epochs() {
+        let mut space = AddressSpace::new();
+        space.try_register(region(0x2000_0000, 0x1_0000)).unwrap();
+        space.map_physical_view(9, 0x2000_0000);
+        space.mark_gpu_write(0x2000_0010, 5);
+        assert!(!space.remove_region(0x2000_0010));
+        assert_eq!(space.views_of_physical_page(9), &[0x2000_0000]);
+        assert!(space.remove_region(0x2000_0000));
+        assert!(!space.remove_region(0x2000_0000));
+        assert!(space.views_of_physical_page(9).is_empty());
+        // Reusing the physical page elsewhere still sees the pending write
+        // until its epoch completes.
+        space.try_register(region(0x3000_0000, 0x1_0000)).unwrap();
+        space.map_physical_view(9, 0x3000_0000);
+        assert_eq!(space.cpu_read_hazard_epoch(0x3000_0000, 4), 5);
+        space.retire_completed_epochs(5);
+        assert_eq!(space.cpu_read_hazard_epoch(0x3000_0000, 4), 0);
+    }
+
+    #[test]
+    fn zero_sized_and_overflowing_registrations_are_rejected() {
+        let mut space = AddressSpace::new();
+        assert_eq!(space.try_register(region(0x1000, 0)), Err(MemoryRegisterError::ZeroSize));
+        assert_eq!(
+            space.try_register(region(u64::MAX - 1, 4)),
+            Err(MemoryRegisterError::AddressOverflow)
+        );
+        space.register(region(u64::MAX - 1, 4));
+        assert_eq!(space.translate(u64::MAX - 1), None);
     }
 
     #[test]

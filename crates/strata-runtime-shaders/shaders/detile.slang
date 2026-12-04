@@ -1,10 +1,17 @@
-// Generic Xbox _X tiled texture detiling & retiling compute shader using 64-bit BDA pointers.
-// Supports 1, 2, 4, 8, and 16 BPP (including BC1-BC7 blocks) and multiple GFX10 swizzle modes:
-//   mode & 0xFF == 0: Linear
-//   mode & 0xFF == 1: 64KB_S (8x8 Morton)
-//   mode & 0xFF == 2: 64KB_D (display 2D interleaved)
-//   mode & 0xFF == 3: 64KB_S_X (8x8 Morton + pipe-bank XOR)
+// Generic Xbox tiled texture detiling & retiling compute shader using 64-bit BDA pointers.
+// Supports 1, 2, 4, 8, and 16 byte elements (texels, or BC1-BC7 4x4 blocks).
+//
+// The swizzle families reproduce Strata's CPU texture model
+// (`strata-gpu/src/texture.rs`, the one `strata-hle::xg` reports to titles),
+// not AMD's full address equations:
+//   mode & 0xFF == 0:  Linear, tightly packed rows (width * bpp)
+//   mode & 0xFF == 2:  Linear, rows padded to 256 bytes (SW_MODE 0)
+//   mode & 0xFF == 25: 8x8 Morton + 64KB_S_X bank XOR
+//   mode & 0xFF == 26: 8x8 Morton + 64KB_D_X bank XOR
+//   mode & 0xFF == 27: 8x8 Morton + 64KB_R_X bank XOR
+//   any other value:   8x8 Morton micro-tiles (4KB_S/4KB_D/64KB_S/64KB_D)
 //   mode & 0x100 != 0: Retile (linear -> tiled) instead of Detile (tiled -> linear)
+// The host validates modes before dispatch (`gpu_decode::Gfx10SwizzleMode`).
 
 #include "common.slang"
 
@@ -19,20 +26,28 @@ uint64_t computeTiledOffset(uint32_t x, uint32_t y, uint32_t width, uint32_t bpp
     if (sw == 0u) {
         return (uint64_t(y) * uint64_t(width) + uint64_t(x)) * uint64_t(bpp);
     }
+    if (sw == 2u) {
+        uint64_t pitch = ((uint64_t(width) * uint64_t(bpp) + 255u) / 256u) * 256u;
+        return uint64_t(y) * pitch + uint64_t(x) * uint64_t(bpp);
+    }
     uint32_t tile_x = x >> 3;
     uint32_t tile_y = y >> 3;
     uint32_t tiles_per_row = (width + 7u) >> 3;
     uint32_t lx = x & 7u;
     uint32_t ly = y & 7u;
-    uint32_t intra = morton8x8(lx, ly);
-    if (sw == 2u) {
-        // 64KB_D display micro-tile rotates the upper 2 bits
-        intra = ((intra & 0x0Fu) | (((intra >> 4) ^ (intra & 3u)) << 4));
-    } else if (sw == 3u) {
-        // Pipe-bank XOR across macro-tile coordinates
-        uint32_t xor_bits = ((tile_x ^ tile_y) & 3u) << 4;
-        intra ^= xor_bits;
+    if (sw >= 25u && sw <= 27u) {
+        // Bank XOR on the micro-tile column, as in texture.rs `morton_xor_offset`.
+        uint32_t bank_xor;
+        if (sw == 26u) {
+            bank_xor = (tile_y & 3u) ^ ((tile_x & 3u) << 1);
+        } else if (sw == 27u) {
+            bank_xor = (tile_y & 7u) ^ (tile_x & 3u);
+        } else {
+            bank_xor = tile_y & 3u;
+        }
+        lx ^= bank_xor & 7u;
     }
+    uint32_t intra = morton8x8(lx, ly);
     uint64_t elem = ((uint64_t(tile_y) * uint64_t(tiles_per_row) + uint64_t(tile_x)) << 6) | uint64_t(intra);
     return elem * uint64_t(bpp);
 }

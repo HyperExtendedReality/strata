@@ -93,6 +93,10 @@ pub enum LinuxLoadError {
     SectionOutOfBounds { name: String },
     #[error("section {name} has truncated file data")]
     TruncatedSection { name: String },
+    #[error("image has no base relocations and cannot run at {actual:#x} (preferred {preferred:#x})")]
+    NotRelocatable { preferred: u64, actual: u64 },
+    #[error("{} required import(s) unresolved: {}", .0.len(), .0.join(", "))]
+    UnresolvedRequiredImports(Vec<String>),
 }
 
 /// Read `(rva, size)` of optional-header data directory `dir_index`.
@@ -218,12 +222,79 @@ pub fn apply_dir64_relocations(
     applied
 }
 
+/// Whether execution can continue without an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRequirement {
+    /// An ordinary import: the image's code calls through its IAT slot
+    /// unconditionally once it runs.
+    Required,
+    /// A delay-load import: resolved by the image's delay helper at first
+    /// call, so a missing one fails only if that call happens.
+    Optional,
+}
+
+/// What an import slot was bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportBinding {
+    /// A Strata HLE implementation.
+    Hle,
+    /// The shared logged stub (returns `E_NOTIMPL`, does not perform the call).
+    Stub,
+    /// Left as the image built it (delay-load slots keep their helper thunks).
+    Untouched,
+}
+
+/// One import of the image, with its identity kept for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxImport {
+    pub dll: String,
+    /// The symbol name, `ordinal#N`, or an `<invalid ...>` placeholder.
+    pub symbol: String,
+    pub iat_rva: u32,
+    pub requirement: ImportRequirement,
+    pub binding: ImportBinding,
+}
+
 /// Summary of IAT binding performed by the Linux PE32+ loader.
 #[derive(Debug, Default, Clone)]
 pub struct LinuxBindReport {
     pub resolved_hle: usize,
     pub stubbed: usize,
+    /// `dll!symbol` of every required import bound to the stub.
     pub unresolved: Vec<String>,
+    /// Every import seen, in table order.
+    pub imports: Vec<LinuxImport>,
+}
+
+impl LinuxBindReport {
+    /// Required imports without an implementation: running the image would
+    /// reach the stub in place of each of these.
+    pub fn required_unresolved(&self) -> impl Iterator<Item = &LinuxImport> {
+        self.imports.iter().filter(|i| {
+            i.requirement == ImportRequirement::Required && i.binding == ImportBinding::Stub
+        })
+    }
+
+    /// Delay-load imports Strata has no implementation for.
+    pub fn optional_unresolved(&self) -> impl Iterator<Item = &LinuxImport> {
+        self.imports.iter().filter(|i| {
+            i.requirement == ImportRequirement::Optional
+                && resolve_hle(&i.dll, &i.symbol).is_none()
+        })
+    }
+
+    /// Fails with every unresolved required import named.
+    pub fn ensure_required_resolved(&self) -> Result<(), LinuxLoadError> {
+        let missing: Vec<String> = self
+            .required_unresolved()
+            .map(|i| format!("{}!{}", i.dll, i.symbol))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(LinuxLoadError::UnresolvedRequiredImports(missing))
+        }
+    }
 }
 
 fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
@@ -250,7 +321,9 @@ pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) ->
         if name_rva == 0 && first_thunk == 0 {
             break;
         }
-        let dll_name = read_cstr(image_buf, name_rva).unwrap_or_default();
+        let dll_name = read_cstr(image_buf, name_rva)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("<invalid DLL name at RVA 0x{name_rva:x}>"));
         let lookup_base = if orig_first_thunk != 0 {
             orig_first_thunk
         } else {
@@ -267,8 +340,9 @@ pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) ->
             if entry == 0 {
                 break;
             }
+            // `ordinal#N`, as the PE parser and `resolve_hle` name ordinals.
             let func_name = if (entry & (1u64 << 63)) != 0 {
-                format!("#{}", entry & 0xffff)
+                format!("ordinal#{}", entry & 0xffff)
             } else {
                 let hint_name_rva = (entry & 0x7fff_ffff) as usize;
                 let _hint = if hint_name_rva + 2 <= image_buf.len() {
@@ -276,22 +350,66 @@ pub fn bind_iat_in_buffer(raw: &[u8], _info: &Pe64Info, image_buf: &mut [u8]) ->
                 } else {
                     0
                 };
-                read_cstr(image_buf, hint_name_rva + 2).unwrap_or_default()
+                read_cstr(image_buf, hint_name_rva + 2)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("<invalid import name at RVA 0x{hint_name_rva:x}>"))
             };
-            let addr = if let Some(hle) = resolve_hle(&dll_name, &func_name) {
+            let (addr, binding) = if let Some(hle) = resolve_hle(&dll_name, &func_name) {
                 report.resolved_hle += 1;
-                hle as u64
+                (hle as u64, ImportBinding::Hle)
             } else {
                 report.stubbed += 1;
                 report.unresolved.push(format!("{dll_name}!{func_name}"));
-                logged_unimplemented_stub as *const () as usize as u64
+                (
+                    logged_unimplemented_stub as *const () as usize as u64,
+                    ImportBinding::Stub,
+                )
             };
+            report.imports.push(LinuxImport {
+                dll: dll_name.clone(),
+                symbol: func_name,
+                iat_rva: iat_off as u32,
+                requirement: ImportRequirement::Required,
+                binding,
+            });
             image_buf[iat_off..iat_off + 8].copy_from_slice(&addr.to_le_bytes());
             idx += 1;
         }
         desc_off += 20;
     }
+    record_delay_imports(raw, &mut report);
     report
+}
+
+/// Records the image's delay-load imports as optional. Their IAT slots are
+/// left alone: the image's own delay helper resolves them at first call.
+fn record_delay_imports(raw: &[u8], report: &mut LinuxBindReport) {
+    let Ok(info) = parse_pe64(raw) else {
+        return;
+    };
+    for dll in info.imports.iter().filter(|d| d.delay_module_handle_rva.is_some()) {
+        for (i, symbol) in dll.functions.iter().enumerate() {
+            report.imports.push(LinuxImport {
+                dll: dll.dll_name.clone(),
+                symbol: symbol.clone(),
+                iat_rva: dll.first_thunk_rva.saturating_add((i * 8) as u32),
+                requirement: ImportRequirement::Optional,
+                binding: ImportBinding::Untouched,
+            });
+        }
+    }
+}
+
+/// Rejects running an image away from its preferred base when it carries no
+/// base relocations: its absolute addresses would all be wrong.
+pub fn check_relocatable(info: &Pe64Info, raw: &[u8], actual_base: u64) -> Result<(), LinuxLoadError> {
+    if actual_base != info.image_base && data_directory(raw, DIR_BASERELOC).is_none() {
+        return Err(LinuxLoadError::NotRelocatable {
+            preferred: info.image_base,
+            actual: actual_base,
+        });
+    }
+    Ok(())
 }
 
 /// Convert PE section characteristics (`IMAGE_SCN_MEM_*`) to POSIX `PROT_*` flags.
@@ -344,7 +462,20 @@ unsafe extern "C" {
 impl LinuxMappedImage {
     /// Map a PE32+ executable/DLL into Linux virtual memory, relocate it,
     /// bind its IAT to Strata HLE thunks, and apply per-section page protections.
+    /// Unresolved required imports are bound to the shared stub and listed in
+    /// the report; see [`Self::load_checked`] to reject them instead.
     pub fn load(raw: &[u8], path: PathBuf) -> Result<Self, LinuxLoadError> {
+        Self::load_inner(raw, path, false)
+    }
+
+    /// As [`Self::load`], failing with
+    /// [`LinuxLoadError::UnresolvedRequiredImports`] (naming each `dll!symbol`)
+    /// when an ordinary import has no implementation.
+    pub fn load_checked(raw: &[u8], path: PathBuf) -> Result<Self, LinuxLoadError> {
+        Self::load_inner(raw, path, true)
+    }
+
+    fn load_inner(raw: &[u8], path: PathBuf, require_imports: bool) -> Result<Self, LinuxLoadError> {
         const PROT_READ: i32 = 1;
         const PROT_WRITE: i32 = 2;
         const MAP_PRIVATE: i32 = 0x02;
@@ -370,12 +501,26 @@ impl LinuxMappedImage {
             ));
         }
         let buf = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, size) };
-        if let Err(e) = map_sections_into(raw, &info, buf) {
+        if let Err(e) = check_relocatable(&info, raw, ptr as u64)
+            .and_then(|()| map_sections_into(raw, &info, buf))
+        {
             unsafe { munmap(ptr, size) };
             return Err(e);
         }
         let relocations_applied = apply_dir64_relocations(raw, &info, buf, ptr as u64);
         let bind_report = bind_iat_in_buffer(raw, &info, buf);
+        if require_imports && let Err(e) = bind_report.ensure_required_resolved() {
+            unsafe { munmap(ptr, size) };
+            return Err(e);
+        }
+        // Headers are read-only once mapped, as the Windows loader leaves them.
+        let header_len = (info.size_of_headers as usize).next_multiple_of(4096).min(size);
+        if header_len > 0 && unsafe { mprotect(ptr, header_len, PROT_READ) } != 0 {
+            unsafe { munmap(ptr, size) };
+            return Err(LinuxLoadError::MprotectFailed(
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(-1),
+            ));
+        }
 
         for sec in &info.sections {
             let page_start = (sec.virtual_addr as usize) & !4095;
@@ -401,7 +546,11 @@ impl LinuxMappedImage {
             }
         }
 
-        let entry_point = (ptr as usize).wrapping_add(info.entry_rva as usize);
+        let entry_point = if info.entry_rva == 0 {
+            0
+        } else {
+            (ptr as usize).wrapping_add(info.entry_rva as usize)
+        };
         Ok(Self {
             base: ptr as *mut u8,
             size,
@@ -436,6 +585,7 @@ pub fn dry_run_linux_load(
         return Err(LinuxLoadError::EmptyImage);
     }
     let mut buf = vec![0u8; size];
+    check_relocatable(&info, raw, load_base)?;
     map_sections_into(raw, &info, &mut buf)?;
     let relocs = apply_dir64_relocations(raw, &info, &mut buf, load_base);
     let report = bind_iat_in_buffer(raw, &info, &mut buf);
@@ -467,6 +617,102 @@ mod tests {
         let (relocs, report) = dry_run_linux_load(&raw, 0x0000_7000_0000_0000).unwrap();
         assert_eq!(relocs, 1);
         assert_eq!(report.stubbed, 0);
+    }
+
+    #[test]
+    fn unresolved_import_report_preserves_dll_name_and_ordinal() {
+        let mut raw = crate::testpe::TestPe::default().build();
+        let info = parse_pe64(&raw).unwrap();
+        let pe_off = u32_at(&raw, 0x3c) as usize;
+        let dir = pe_off + 24 + OPT_DIRS + DIR_IMPORT * 8;
+        raw[dir..dir + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        raw[dir + 4..dir + 8].copy_from_slice(&40u32.to_le_bytes());
+
+        let mut image = vec![0u8; 0x400];
+        image[0x100..0x104].copy_from_slice(&0x200u32.to_le_bytes());
+        image[0x10c..0x110].copy_from_slice(&0x180u32.to_le_bytes());
+        image[0x110..0x114].copy_from_slice(&0x240u32.to_le_bytes());
+        image[0x180..0x18c].copy_from_slice(b"unknown.dll\0");
+        image[0x200..0x208].copy_from_slice(&0x280u64.to_le_bytes());
+        image[0x208..0x210].copy_from_slice(&((1u64 << 63) | 42).to_le_bytes());
+        image[0x282..0x28a].copy_from_slice(b"Missing\0");
+
+        let report = bind_iat_in_buffer(&raw, &info, &mut image);
+        assert_eq!(report.resolved_hle, 0);
+        assert_eq!(report.stubbed, 2);
+        assert_eq!(report.unresolved, ["unknown.dll!Missing", "unknown.dll!ordinal#42"]);
+        let required: Vec<_> = report.required_unresolved().map(|i| (i.symbol.as_str(), i.iat_rva)).collect();
+        assert_eq!(required, [("Missing", 0x240), ("ordinal#42", 0x248)]);
+        match report.ensure_required_resolved() {
+            Err(LinuxLoadError::UnresolvedRequiredImports(names)) => {
+                assert_eq!(names, ["unknown.dll!Missing", "unknown.dll!ordinal#42"]);
+            }
+            other => panic!("expected unresolved imports, got {other:?}"),
+        }
+        let stub = logged_unimplemented_stub as *const () as usize as u64;
+        assert_eq!(u64_at(&image, 0x240), stub);
+        assert_eq!(u64_at(&image, 0x248), stub);
+
+        image[0x10c..0x110].copy_from_slice(&0x900u32.to_le_bytes());
+        image[0x200..0x208].copy_from_slice(&0x800u64.to_le_bytes());
+        let malformed = bind_iat_in_buffer(&raw, &info, &mut image);
+        assert_eq!(malformed.stubbed, 2);
+        assert_eq!(
+            malformed.unresolved,
+            [
+                "<invalid DLL name at RVA 0x900>!<invalid import name at RVA 0x800>",
+                "<invalid DLL name at RVA 0x900>!ordinal#42"
+            ]
+        );
+    }
+
+    #[test]
+    fn images_without_relocations_only_load_at_their_preferred_base() {
+        let raw = crate::testpe::TestPe {
+            text: vec![0xC3],
+            ..Default::default()
+        }
+        .build();
+        assert!(dry_run_linux_load(&raw, crate::testpe::BASE).is_ok());
+        assert!(matches!(
+            dry_run_linux_load(&raw, 0x0000_7000_0000_0000),
+            Err(LinuxLoadError::NotRelocatable { .. })
+        ));
+    }
+
+    #[test]
+    fn hle_and_delay_load_imports_are_classified() {
+        use crate::testpe::{RDATA, TestPe, at};
+        let mut pe = TestPe::default();
+        // Ordinary import of xmem.dll!XMemIsToolsMemAvailable (an HLE export).
+        let desc = [RDATA + 0x40, 0, 0, RDATA + 0x80, RDATA + 0x60]
+            .map(u32::to_le_bytes)
+            .concat();
+        at(&mut pe.rdata, 0, &desc);
+        for table in [0x40, 0x60] {
+            at(&mut pe.rdata, table, &[u64::from(RDATA + 0x90), 0].map(u64::to_le_bytes).concat());
+        }
+        at(&mut pe.rdata, 0x80, b"xmem.dll\0");
+        at(&mut pe.rdata, 0x92, b"XMemIsToolsMemAvailable\0");
+        // Delay-load descriptor (version 1) for strata_missing.dll!Later.
+        let delay = [1, RDATA + 0x140, RDATA + 0x150, RDATA + 0x160, RDATA + 0x170, 0, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        at(&mut pe.rdata, 0x100, &delay);
+        at(&mut pe.rdata, 0x140, b"strata_missing.dll\0");
+        at(&mut pe.rdata, 0x170, &[u64::from(RDATA + 0x180), 0].map(u64::to_le_bytes).concat());
+        at(&mut pe.rdata, 0x182, b"Later\0");
+        pe.dirs = vec![(1, RDATA, 40), (13, RDATA + 0x100, 64)];
+        let raw = pe.build();
+        let (_, report) = dry_run_linux_load(&raw, crate::testpe::BASE).unwrap();
+        assert_eq!(report.resolved_hle, 1);
+        assert!(report.ensure_required_resolved().is_ok());
+        let optional: Vec<_> = report
+            .optional_unresolved()
+            .map(|i| format!("{}!{}", i.dll, i.symbol))
+            .collect();
+        assert_eq!(optional, ["strata_missing.dll!Later"]);
+        assert!(report.imports.iter().any(|i| i.binding == ImportBinding::Untouched));
     }
 
     #[test]

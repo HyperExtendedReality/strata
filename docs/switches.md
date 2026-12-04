@@ -29,6 +29,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_GPU_ADAPTER`: Select Vulkan GPU adapter by name/index.
 - `STRATA_LOG_GPUS`: Log enumerated Vulkan GPUs at startup.
 - `STRATA_REQUIRE_GPU`: Fail tests/runs if no Vulkan GPU is available.
+- `STRATA_RUN_GPU_TESTS`: Enable opt-in GPU parity tests; requires a usable Vulkan device.
 
 ## Console Profile, Paths & Launcher
 
@@ -388,6 +389,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_RAM_WATCHDOG`: Enable runtime system-RAM exhaustion watchdog (`1`), exiting cleanly before OS OOM freeze.
 - `STRATA_RAM_MAX_GB`: Maximum used host RAM in GiB before `STRATA_RAM_WATCHDOG` triggers (default `27.0`).
 - `STRATA_RAM_MIN_FREE_GB`: Minimum free host RAM in GiB before `STRATA_RAM_WATCHDOG` triggers (default `1.5`).
+  On Linux, telemetry combines `/proc/meminfo` with cgroup v2 limits at every level (or the cgroup v1 `memory` controller). When a source is unreadable or a limit has no readable usage counter, the watchdog and `strata-cli preflight` report telemetry as unavailable with the reason instead of falling back to host totals.
+- `STRATA_RELEASE_MAX_EXPANDED_BYTES`: Test-only override for `scripts/package-release.ps1`; can only lower the expanded release-size limit (default 8 GiB) so oversized and high-ratio archives can be exercised cheaply.
 - `STRATA_GENERIC_PADS`: Enable (`1`, default) or disable (`0`) generic HID/DirectInput controller support.
 - `STRATA_PAD_BUTTONS`: Custom button remapping for generic HID/DirectInput pads (e.g. `a=0,b=1,x=2,y=3`), probed with `strata-cli pads`.
 - `STRATA_OVERLAY_LANG`: In-game overlay HUD language (`en`, `es`, `fr`, `de`, `ja`, `zh`, `ar`, `tr`, `ru`, `pt`).

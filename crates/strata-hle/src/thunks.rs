@@ -287,6 +287,30 @@ unsafe extern "system" fn xg_get_offset(
 
 const MEM_LARGE_PAGES: u32 = 0x2000_0000;
 const MEM_RELEASE: u32 = 0x8000;
+/// Most 64 KiB physical pages one call can name: the 21-bit PFN space.
+const XMEM_MAX_PHYSICAL_PAGES: usize = crate::xmem_phys::MAX_PFN_21BIT as usize + 1;
+
+/// The byte size `XMemVirtualAlloc` reserves for `size`, or `None` when it
+/// overflows. Large-page requests round up to whole 64 KiB pages.
+fn xmem_alloc_size(size: usize, alloc_type: u32) -> Option<usize> {
+    if (alloc_type & MEM_LARGE_PAGES) != 0 {
+        size.max(XMEM_PAGE_BYTES).checked_next_multiple_of(XMEM_PAGE_BYTES)
+    } else {
+        Some(size.max(64))
+    }
+}
+
+/// Validates a run of `num_pages` 64 KiB pages starting at `base`: the page
+/// count must fit the PFN space and the run must not wrap the address space.
+/// Rejecting these before touching the pool keeps slice construction and
+/// address arithmetic in the page map well-defined.
+fn xmem_page_run_valid(base: u64, num_pages: usize) -> bool {
+    num_pages <= XMEM_MAX_PHYSICAL_PAGES
+        && (num_pages as u64)
+            .checked_mul(XMEM_PAGE_BYTES as u64)
+            .and_then(|len| base.checked_add(len))
+            .is_some()
+}
 
 pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     address: *mut c_void,
@@ -294,10 +318,10 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     alloc_type: u32,
     _protect: u32,
 ) -> *mut c_void {
-    let aligned_size = if (alloc_type & MEM_LARGE_PAGES) != 0 {
-        size.max(XMEM_PAGE_BYTES).next_multiple_of(XMEM_PAGE_BYTES)
-    } else {
-        size.max(64)
+    // An unrepresentable rounded size fails like any other exhausted
+    // allocation instead of panicking across the guest ABI boundary.
+    let Some(aligned_size) = xmem_alloc_size(size, alloc_type) else {
+        return std::ptr::null_mut();
     };
     with_hle(|g| {
         let req_va = address as u64;
@@ -349,7 +373,10 @@ unsafe extern "system" fn xmem_unmap_physical_pages(
     base_address: *mut c_void,
     num_pages: usize,
 ) -> i32 {
-    if base_address.is_null() || num_pages == 0 {
+    if base_address.is_null()
+        || num_pages == 0
+        || !xmem_page_run_valid(base_address as u64, num_pages)
+    {
         return 0;
     }
     crate::d3d12x::invalidate_mapped_ranges();
@@ -432,6 +459,11 @@ unsafe extern "system" fn xmem_allocate_physical_pages(
     if count == 0 {
         return 1;
     }
+    // More pages than the PFN space holds can never be satisfied; fail
+    // before reserving a result vector of that size.
+    if count > XMEM_MAX_PHYSICAL_PAGES {
+        return 0;
+    }
     with_hle(|g| {
         let pfns = g.runtime.phys_pool.alloc_pages(count);
         unsafe {
@@ -449,6 +481,9 @@ unsafe extern "system" fn xmem_free_physical_pages(
 ) -> i32 {
     if page_array.is_null() || num_pages == 0 {
         return 1;
+    }
+    if num_pages > XMEM_MAX_PHYSICAL_PAGES {
+        return 0;
     }
     let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
     with_hle(|g| {
@@ -470,6 +505,9 @@ unsafe extern "system" fn xmem_map_physical_pages(
     }
     if num_pages == 0 {
         return base_address;
+    }
+    if !xmem_page_run_valid(base_address as u64, num_pages) {
+        return std::ptr::null_mut();
     }
     crate::d3d12x::invalidate_mapped_ranges();
     if page_array.is_null() {
@@ -513,11 +551,14 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
     if num_pages == 0 {
         return 1;
     }
+    if num_pages > XMEM_MAX_PHYSICAL_PAGES {
+        return 0;
+    }
     crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
         for i in 0..num_pages {
             let va = unsafe { *addresses.add(i) } as u64;
-            if va == 0 {
+            if va == 0 || !xmem_page_run_valid(va, 1) {
                 return 0;
             }
             let pfn = if page_array.is_null() {
@@ -916,6 +957,9 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
         strata_gpu::display::apply_post_passes(&p.runner, frame, &post)
             .map_err(|e| e.to_string())?;
     }
+    // Pending screenshot requests read back the final frame at its own
+    // size, before it is scaled to the window.
+    crate::frame_capture::service_screenshot(&p.runner, frame);
     // A frame smaller than the window goes through Strata's edge-adaptive
     // upscaler (`upscale.slang`) instead of the blit's bilinear stretch.
     let upscaled = upscale_to_window(&mut source.upscaled, &p.runner, frame, w, h);
@@ -1396,6 +1440,25 @@ unsafe extern "system" fn audio_stub_silent() -> i32 {
     0 // S_OK
 }
 
+/// `CreateAudioReverb(IUnknown**)` / `CreateAudioVolumeMeter(IUnknown**)`:
+/// XAPO effects are not implemented. Clears the out pointer instead of
+/// reporting success with an unwritten object.
+unsafe extern "system" fn xaudio2_unsupported_apo_factory(out: *mut *mut c_void) -> i32 {
+    AUDIO_STUB_CALLS.fetch_add(1, Ordering::Relaxed);
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    0x8000_4001u32 as i32 // E_NOTIMPL
+}
+
+/// `CreateFX(REFCLSID, IUnknown**, const void* pInitData, UINT32 InitDataByteSize)`.
+unsafe extern "system" fn xaudio2_unsupported_create_fx(
+    _clsid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { xaudio2_unsupported_apo_factory(out) }
+}
+
 // ============================================================================
 // IXAudio2 / IXAudio2Voice COM Objects (exact xaudio2.h vtable slot order)
 // ============================================================================
@@ -1433,40 +1496,79 @@ unsafe extern "system" fn xa2_voice_get_details(this: *mut c_void, out: *mut [u3
     }
 }
 
-/// `SetOutputVoices(const XAUDIO2_VOICE_SENDS*)`: `{SendCount, pSends}`,
-/// each send `{Flags, pOutputVoice}`. The first send is the voice's target.
+const XAUDIO2_E_INVALID_CALL: i32 = 0x8896_0001u32 as i32;
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+/// `XAUDIO2_MAX_VOLUME_LEVEL`.
+const XAUDIO2_MAX_VOLUME_LEVEL: f32 = 16_777_216.0;
+/// Most sends one `XAUDIO2_VOICE_SENDS` may list here (bounds the guest read).
+const XAUDIO2_MAX_SENDS: u64 = 256;
+
+fn valid_volume(v: f32) -> bool {
+    v.is_finite() && v.abs() <= XAUDIO2_MAX_VOLUME_LEVEL
+}
+
+/// Reads `XAUDIO2_VOICE_SENDS {SendCount, pSends}` (each send `{Flags,
+/// pOutputVoice}`) into destination voice ids. `Ok(None)`: a null list, the
+/// default route to the mastering voice. `Ok(Some(empty))`: zero sends, no
+/// output. Null destinations are invalid.
+unsafe fn read_voice_sends(sends: *const [u64; 2]) -> Result<Option<Vec<u32>>, i32> {
+    if sends.is_null() {
+        return Ok(None);
+    }
+    let [count, list] = unsafe { sends.read_unaligned() };
+    let count = count & 0xffff_ffff;
+    if count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if list == 0 || count > XAUDIO2_MAX_SENDS {
+        return Err(E_INVALIDARG);
+    }
+    (0..count as usize)
+        .map(|i| {
+            let send = unsafe { (list as *const [u64; 2]).add(i).read_unaligned() };
+            if send[1] == 0 {
+                Err(E_INVALIDARG)
+            } else {
+                Ok(xa2v(send[1] as *mut c_void).voice_id)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// `SetOutputVoices(const XAUDIO2_VOICE_SENDS*)`: routes the voice to every
+/// listed destination (submix chains are mixed deepest first). Send flags
+/// (`XAUDIO2_SEND_USEFILTER`) are not applied: per-send filters are
+/// unsupported, see `SetOutputFilterParameters`.
 unsafe extern "system" fn xa2_voice_set_output_voices(
     this: *mut c_void,
     sends: *const [u64; 2],
 ) -> i32 {
-    let id = xa2v(this).voice_id;
-    let target = if sends.is_null() {
-        None
-    } else {
-        let [count, list] = unsafe { *sends };
-        if count & 0xffff_ffff == 0 || list == 0 {
-            None
-        } else {
-            let first = unsafe { *(list as *const [u64; 2]) };
-            (first[1] != 0).then(|| xa2v(first[1] as *mut c_void).voice_id)
-        }
+    let v = xa2v(this);
+    if v.kind == 2 {
+        return XAUDIO2_E_INVALID_CALL; // The mastering voice has no outputs.
+    }
+    let targets = match unsafe { read_voice_sends(sends) } {
+        Ok(targets) => targets,
+        Err(hr) => return hr,
     };
-    with_audio(|a| {
-        if let Some(v) = a.xaudio2.sources.get_mut(&id) {
-            v.submix_target = target;
-        }
-    });
+    if targets.as_ref().is_some_and(|t| t.contains(&v.voice_id)) {
+        return E_INVALIDARG; // A voice cannot send to itself.
+    }
+    let id = v.voice_id;
+    with_audio(|a| a.xaudio2.set_output_voices(id, targets));
     0
 }
 
-unsafe extern "system" fn xa2_voice_set_volume(this: *mut c_void, volume: f32, _op: u32) -> i32 {
-    let id = xa2v(this).voice_id;
+unsafe extern "system" fn xa2_voice_set_volume(this: *mut c_void, volume: f32, op: u32) -> i32 {
+    if !valid_volume(volume) {
+        return E_INVALIDARG;
+    }
+    let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
-        if let Some(v) = a.xaudio2.sources.get_mut(&id) {
-            v.volume = volume;
-        } else if let Some(s) = a.xaudio2.submixes.get_mut(&id) {
-            s.volume = volume;
-        }
+        a.xaudio2
+            .apply_or_queue_op(op, crate::audio::PendingVoiceOp::SetVolume { voice_id, volume })
     });
     0
 }
@@ -1486,28 +1588,193 @@ unsafe extern "system" fn xa2_voice_get_volume(this: *mut c_void, out: *mut f32)
     }
 }
 
+/// `SetChannelVolumes(Channels, pVolumes, OperationSet)`: one gain per input
+/// channel; `Channels` must match the voice. The mixer carries up to 8
+/// source channels; submix and mastering voices mix on a stereo bus, where
+/// channels 0 and 1 scale left and right.
 unsafe extern "system" fn xa2_voice_set_channel_volumes(
     this: *mut c_void,
     n: u32,
     volumes: *const f32,
     op: u32,
 ) -> i32 {
-    // Strata mixes in stereo: the channels' mean is the voice's volume.
-    if volumes.is_null() || n == 0 {
-        return 0x8007_0057u32 as i32;
+    let v = xa2v(this);
+    if volumes.is_null() || n == 0 || n != v.input_channels {
+        return E_INVALIDARG;
     }
-    let v = unsafe { std::slice::from_raw_parts(volumes, n as usize) };
-    unsafe { xa2_voice_set_volume(this, v.iter().sum::<f32>() / n as f32, op) }
+    let volumes = unsafe { std::slice::from_raw_parts(volumes, n as usize) }.to_vec();
+    if !volumes.iter().all(|&g| valid_volume(g)) {
+        return E_INVALIDARG;
+    }
+    let voice_id = v.voice_id;
+    with_audio(|a| {
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetChannelVolumes { voice_id, volumes },
+        )
+    });
+    0
 }
 
 unsafe extern "system" fn xa2_voice_get_channel_volumes(this: *mut c_void, n: u32, out: *mut f32) {
-    let mut v = 1.0;
-    unsafe { xa2_voice_get_volume(this, &mut v) };
-    if !out.is_null() {
-        for i in 0..n as usize {
-            unsafe { *out.add(i) = v };
-        }
+    if out.is_null() {
+        return;
     }
+    let id = xa2v(this).voice_id;
+    let gains = with_audio(|a| {
+        a.xaudio2
+            .sources
+            .get(&id)
+            .map(|v| v.channel_volumes)
+            .or_else(|| a.xaudio2.submixes.get(&id).map(|s| s.channel_volumes))
+            .unwrap_or([1.0; 8])
+    });
+    for i in 0..n as usize {
+        // Channels past the mixer's eight are fixed at unity.
+        unsafe { *out.add(i) = gains.get(i).copied().unwrap_or(1.0) };
+    }
+}
+
+/// `SetOutputMatrix(pDestinationVoice, SourceChannels, DestinationChannels,
+/// pLevelMatrix, OperationSet)`. The mixer has one matrix per voice, applied
+/// to all of its sends, and stereo buses: destination rows past the first two
+/// are dropped (see `stereo_rows_from_level_matrix`).
+unsafe extern "system" fn xa2_voice_set_output_matrix(
+    this: *mut c_void,
+    _destination: *mut c_void,
+    src_channels: u32,
+    dst_channels: u32,
+    matrix: *const f32,
+    op: u32,
+) -> i32 {
+    let v = xa2v(this);
+    if v.kind == 2 {
+        return XAUDIO2_E_INVALID_CALL;
+    }
+    // XAUDIO2_MAX_AUDIO_CHANNELS is 64.
+    if matrix.is_null()
+        || src_channels != v.input_channels
+        || !(1..=64).contains(&dst_channels)
+    {
+        return E_INVALIDARG;
+    }
+    let level =
+        unsafe { std::slice::from_raw_parts(matrix, (src_channels * dst_channels) as usize) };
+    let Some(rows) = crate::audio::stereo_rows_from_level_matrix(
+        level,
+        src_channels as usize,
+        dst_channels as usize,
+    ) else {
+        return E_INVALIDARG;
+    };
+    let voice_id = v.voice_id;
+    with_audio(|a| {
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetOutputMatrix { voice_id, matrix: rows },
+        )
+    });
+    0
+}
+
+/// `GetOutputMatrix(pDestinationVoice, SourceChannels, DestinationChannels,
+/// pLevelMatrix)`: the gains the mixer applies (rows past the stereo buses
+/// read as zero).
+unsafe extern "system" fn xa2_voice_get_output_matrix(
+    this: *mut c_void,
+    _destination: *mut c_void,
+    src_channels: u32,
+    dst_channels: u32,
+    out: *mut f32,
+) {
+    if out.is_null() || src_channels == 0 || dst_channels == 0 || dst_channels > 64 || src_channels > 64 {
+        return;
+    }
+    let (s, d) = (src_channels as usize, dst_channels as usize);
+    let id = xa2v(this).voice_id;
+    let stored = with_audio(|a| {
+        a.xaudio2
+            .sources
+            .get(&id)
+            .and_then(|v| v.output_matrix.clone())
+            .or_else(|| {
+                a.xaudio2.submixes.get(&id).and_then(|sm| sm.output_matrix).map(|[ll, rl, lr, rr]| {
+                    vec![ll, rl, lr, rr]
+                })
+            })
+    });
+    let out = unsafe { std::slice::from_raw_parts_mut(out, s * d) };
+    for (k, slot) in out.iter_mut().enumerate() {
+        let (row, col) = (k / s, k % s);
+        *slot = if row >= 2 {
+            0.0
+        } else if let Some(m) = &stored {
+            let half = m.len() / 2;
+            if col < half { m[row * half + col] } else { 0.0 }
+        } else if s == 1 {
+            1.0 // mono is carried on both buses
+        } else if row == col {
+            1.0
+        } else {
+            0.0
+        };
+    }
+}
+
+/// `SetEffectChain(const XAUDIO2_EFFECT_CHAIN*)`: XAPO effects are not run,
+/// so only clearing the chain succeeds.
+unsafe extern "system" fn xa2_voice_set_effect_chain(_this: *mut c_void, chain: *const [u64; 2]) -> i32 {
+    if chain.is_null() || unsafe { chain.read_unaligned() }[0] & 0xffff_ffff == 0 {
+        return 0;
+    }
+    crate::crash::log_line("XAudio2: SetEffectChain with effects is unsupported (XAPOs are not run)");
+    E_NOTIMPL
+}
+
+/// `EnableEffect` / `DisableEffect` / `SetEffectParameters` /
+/// `GetEffectParameters`: no voice has effects, so every index is invalid.
+unsafe extern "system" fn xa2_voice_no_such_effect(_this: *mut c_void, _index: u32) -> i32 {
+    E_INVALIDARG
+}
+
+/// `GetEffectState(EffectIndex, BOOL* pEnabled)`: no effect is enabled.
+unsafe extern "system" fn xa2_voice_get_effect_state(_this: *mut c_void, _index: u32, out: *mut i32) {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+}
+
+/// `SetFilterParameters` / `SetOutputFilterParameters`: voice filters are
+/// not implemented.
+unsafe extern "system" fn xa2_voice_set_filter_unsupported(_this: *mut c_void) -> i32 {
+    E_NOTIMPL
+}
+
+/// `XAUDIO2_FILTER_PARAMETERS` for an all-pass filter, which is what the
+/// mixer applies: `LowPassFilter`, frequency 1.0, 1/Q 1.0.
+const XAUDIO2_PASS_THROUGH_FILTER: [u32; 3] = [0, 0x3F80_0000, 0x3F80_0000];
+
+/// `GetFilterParameters(XAUDIO2_FILTER_PARAMETERS*)`.
+unsafe extern "system" fn xa2_voice_get_filter(_this: *mut c_void, out: *mut [u32; 3]) {
+    if !out.is_null() {
+        unsafe { out.write_unaligned(XAUDIO2_PASS_THROUGH_FILTER) };
+    }
+}
+
+/// `GetOutputFilterParameters(pDestinationVoice, XAUDIO2_FILTER_PARAMETERS*)`.
+unsafe extern "system" fn xa2_voice_get_output_filter(
+    _this: *mut c_void,
+    _destination: *mut c_void,
+    out: *mut [u32; 3],
+) {
+    if !out.is_null() {
+        unsafe { out.write_unaligned(XAUDIO2_PASS_THROUGH_FILTER) };
+    }
+}
+
+/// Whether an `XAUDIO2_EFFECT_CHAIN*` lists any effects.
+unsafe fn has_effects(chain: *const c_void) -> bool {
+    !chain.is_null() && unsafe { (chain as *const u32).read_unaligned() } != 0
 }
 
 unsafe extern "system" fn xa2_voice_destroy(this: *mut c_void) {
@@ -1709,17 +1976,25 @@ unsafe extern "system" fn xa2_master_get_channel_mask(_this: *mut c_void, out: *
 
 /// `IXAudio2Voice` slots 0..19, shared by every voice kind.
 const fn voice_base<const N: usize>() -> [ComSlot; N] {
-    let mut vt = [ComSlot(xa2_voice_stub_ok as *const ()); N];
+    let mut vt = [ComSlot(logged_unimplemented_stub as *const ()); N];
     vt[0] = ComSlot(xa2_voice_get_details as *const ());
     vt[1] = ComSlot(xa2_voice_set_output_voices as *const ());
-    vt[5] = ComSlot(xa2_voice_stub_void as *const ()); // GetEffectState
-    vt[9] = ComSlot(xa2_voice_stub_void as *const ()); // GetFilterParameters
-    vt[11] = ComSlot(xa2_voice_stub_void as *const ()); // GetOutputFilterParameters
+    vt[2] = ComSlot(xa2_voice_set_effect_chain as *const ());
+    vt[3] = ComSlot(xa2_voice_no_such_effect as *const ()); // EnableEffect
+    vt[4] = ComSlot(xa2_voice_no_such_effect as *const ()); // DisableEffect
+    vt[5] = ComSlot(xa2_voice_get_effect_state as *const ());
+    vt[6] = ComSlot(xa2_voice_no_such_effect as *const ()); // SetEffectParameters
+    vt[7] = ComSlot(xa2_voice_no_such_effect as *const ()); // GetEffectParameters
+    vt[8] = ComSlot(xa2_voice_set_filter_unsupported as *const ()); // SetFilterParameters
+    vt[9] = ComSlot(xa2_voice_get_filter as *const ());
+    vt[10] = ComSlot(xa2_voice_set_filter_unsupported as *const ()); // SetOutputFilterParameters
+    vt[11] = ComSlot(xa2_voice_get_output_filter as *const ());
     vt[12] = ComSlot(xa2_voice_set_volume as *const ());
     vt[13] = ComSlot(xa2_voice_get_volume as *const ());
     vt[14] = ComSlot(xa2_voice_set_channel_volumes as *const ());
     vt[15] = ComSlot(xa2_voice_get_channel_volumes as *const ());
-    vt[17] = ComSlot(xa2_voice_stub_void as *const ()); // GetOutputMatrix
+    vt[16] = ComSlot(xa2_voice_set_output_matrix as *const ());
+    vt[17] = ComSlot(xa2_voice_get_output_matrix as *const ());
     vt[18] = ComSlot(xa2_voice_destroy as *const ());
     vt
 }
@@ -1822,31 +2097,39 @@ unsafe extern "system" fn xa2_create_source_voice(
     _max_freq_ratio: f32,
     callback: *mut c_void,
     send_list: *const [u64; 2],
-    _effect_chain: *const c_void,
+    effect_chain: *const c_void,
 ) -> i32 {
     if out_voice.is_null() || source_format.is_null() {
-        return 0x8007_0057u32 as i32;
+        return E_INVALIDARG;
+    }
+    unsafe { *out_voice = std::ptr::null_mut() };
+    if unsafe { has_effects(effect_chain) } {
+        crate::crash::log_line("CreateSourceVoice: effect chains are unsupported (XAPOs are not run)");
+        return E_NOTIMPL;
     }
     // WAVEFORMATEX(TENSIBLE): 18 bytes + cbSize.
     let cb_size = unsafe { (source_format.add(16) as *const u16).read_unaligned() } as usize;
     let fmt_bytes = unsafe { std::slice::from_raw_parts(source_format, 18 + cb_size.min(64)) };
     let Some(format) = crate::audio::WaveFormat::from_waveformatex(fmt_bytes) else {
-        crate::crash::log_line(
-            "CreateSourceVoice: unsupported WAVEFORMATEX (not PCM16 / float / XMA2)",
-        );
-        return 0x8896_0001u32 as i32; // XAUDIO2_E_INVALID_CALL
+        crate::crash::log_line(&format!(
+            "CreateSourceVoice: {}",
+            crate::audio::unsupported_format_reason(fmt_bytes)
+        ));
+        return XAUDIO2_E_INVALID_CALL;
+    };
+    let targets = match unsafe { read_voice_sends(send_list) } {
+        Ok(targets) => targets,
+        Err(hr) => return hr,
     };
     let id = with_audio(|a| {
         let id = a.xaudio2.create_source_voice(format);
         if let Some(v) = a.xaudio2.sources.get_mut(&id) {
             v.callback = callback as usize;
         }
+        a.xaudio2.set_output_voices(id, targets);
         id
     });
     let voice = ComXAudio2Voice::new_boxed(id, 0, format.channels() as u32, format.sample_rate());
-    if !send_list.is_null() {
-        unsafe { xa2_voice_set_output_voices(voice.cast(), send_list) };
-    }
     unsafe { *out_voice = voice as *mut c_void };
     0
 }
@@ -1858,13 +2141,27 @@ unsafe extern "system" fn xa2_create_submix_voice(
     input_sample_rate: u32,
     _flags: u32,
     _processing_stage: u32,
-    _send_list: *const c_void,
-    _effect_chain: *const c_void,
+    send_list: *const [u64; 2],
+    effect_chain: *const c_void,
 ) -> i32 {
     if out_voice.is_null() {
-        return 0x8007_0057u32 as i32;
+        return E_INVALIDARG;
     }
-    let id = with_audio(|a| a.xaudio2.create_submix_voice());
+    unsafe { *out_voice = std::ptr::null_mut() };
+    if unsafe { has_effects(effect_chain) } {
+        crate::crash::log_line("CreateSubmixVoice: effect chains are unsupported (XAPOs are not run)");
+        return E_NOTIMPL;
+    }
+    // Mixing order follows the send graph, so the processing stage is not needed.
+    let targets = match unsafe { read_voice_sends(send_list) } {
+        Ok(targets) => targets,
+        Err(hr) => return hr,
+    };
+    let id = with_audio(|a| {
+        let id = a.xaudio2.create_submix_voice();
+        a.xaudio2.set_output_voices(id, targets);
+        id
+    });
     unsafe {
         *out_voice =
             ComXAudio2Voice::new_boxed(id, 1, input_channels, input_sample_rate) as *mut c_void
@@ -1879,11 +2176,16 @@ unsafe extern "system" fn xa2_create_mastering_voice(
     input_sample_rate: u32,
     _flags: u32,
     device_id: *const c_void,
-    _effect_chain: *const c_void,
+    effect_chain: *const c_void,
     stream_category: u32,
 ) -> i32 {
     if out_voice.is_null() {
-        return 0x8007_0057u32 as i32;
+        return E_INVALIDARG;
+    }
+    unsafe { *out_voice = std::ptr::null_mut() };
+    if unsafe { has_effects(effect_chain) } {
+        crate::crash::log_line("CreateMasteringVoice: effect chains are unsupported (XAPOs are not run)");
+        return E_NOTIMPL;
     }
     // Fallback to default device (null) + AudioCategory_GameEffects (6) when
     // an explicit device/category is unsupported on host WASAPI.
@@ -1921,6 +2223,14 @@ unsafe extern "system" fn xa2_stop_engine(_this: *mut c_void) {
     with_audio(|a| a.xaudio2.running = false);
 }
 
+/// `CommitChanges(OperationSet)`: applies the deferred volume, channel
+/// volume and matrix changes queued under that set (`XAUDIO2_COMMIT_ALL`,
+/// 0, applies every set).
+unsafe extern "system" fn xa2_commit_changes(_this: *mut c_void, op_set: u32) -> i32 {
+    with_audio(|a| a.xaudio2.commit_changes(op_set));
+    0
+}
+
 /// `GetPerformanceData(XAUDIO2_PERFORMANCE_DATA*)`: zeroed but for the
 /// active voice count (field 8 of 15 dword/qword fields).
 unsafe extern "system" fn xa2_get_performance_data(_this: *mut c_void, out: *mut [u32; 20]) {
@@ -1944,7 +2254,7 @@ static XA2_VTABLE: [ComSlot; 13] = [
     ComSlot(xa2_create_mastering_voice as *const ()),   // 7 CreateMasteringVoice
     ComSlot(xa2_start_engine as *const ()),             // 8 StartEngine
     ComSlot(xa2_stop_engine as *const ()),              // 9 StopEngine
-    ComSlot(xa2_voice_stub_ok as *const ()),            // 10 CommitChanges
+    ComSlot(xa2_commit_changes as *const ()),           // 10 CommitChanges
     ComSlot(xa2_get_performance_data as *const ()),     // 11 GetPerformanceData
     ComSlot(xa2_voice_stub_void as *const ()),          // 12 SetDebugConfiguration
 ];
@@ -2721,9 +3031,12 @@ unsafe extern "system" fn gir_get_timestamp(this: *mut c_void) -> u64 {
     gir(this).timestamp_us
 }
 
-unsafe extern "system" fn gir_get_device(_this: *mut c_void, out: *mut *mut c_void) {
+/// The device that produced the reading (the gamepad or the host keyboard
+/// and mouse); null for a reading from no device Strata exposes.
+unsafe extern "system" fn gir_get_device(this: *mut c_void, out: *mut *mut c_void) {
     if !out.is_null() {
-        unsafe { *out = game_input_device() };
+        let device = game_input_device_for(gir(this).device_id).unwrap_or(std::ptr::null_mut());
+        unsafe { *out = device };
     }
 }
 
@@ -2753,6 +3066,9 @@ unsafe extern "system" fn gir_get_key_state(
     count: u32,
     out: *mut [u32; 3],
 ) -> u32 {
+    if out.is_null() {
+        return 0;
+    }
     let keys = &gir(this).keys_down;
     let n = keys.len().min(count as usize);
     for (i, &vk) in keys.iter().take(n).enumerate() {
@@ -2786,14 +3102,34 @@ unsafe extern "system" fn gir_get_gamepad_state(
     1
 }
 
-/// `GetUiNavigationState`: the gamepad as UI navigation buttons (same bits
-/// for menu/view/accept(A)/cancel(B)/dpad in GameInput's v0 layout order).
+/// Maps `GameInputGamepadButtons` onto `GameInputUiNavigationButtons`. Only
+/// the unambiguous controls are mapped: menu, view, A (accept), B (cancel)
+/// and the d-pad. The two enums do not share bit positions past B.
+fn ui_navigation_from_gamepad(buttons: u32) -> u32 {
+    use crate::gameinput::*;
+    const MAP: [(u32, u32); 8] = [
+        (BTN_MENU, 0x01),       // Menu
+        (BTN_VIEW, 0x02),       // View
+        (BTN_A, 0x04),          // Accept
+        (BTN_B, 0x08),          // Cancel
+        (BTN_DPAD_UP, 0x10),    // Up
+        (BTN_DPAD_DOWN, 0x20),  // Down
+        (BTN_DPAD_LEFT, 0x40),  // Left
+        (BTN_DPAD_RIGHT, 0x80), // Right
+    ];
+    MAP.iter()
+        .filter(|&&(pad, _)| buttons & pad != 0)
+        .fold(0, |acc, &(_, nav)| acc | nav)
+}
+
+/// `GetUiNavigationState(GameInputUiNavigationState*)`, derived from the
+/// gamepad state of a gamepad reading.
 unsafe extern "system" fn gir_get_ui_navigation_state(this: *mut c_void, out: *mut u32) -> u8 {
     let r = gir(this);
     if out.is_null() || r.kind & crate::gameinput::GAME_INPUT_KIND_GAMEPAD == 0 {
         return 0;
     }
-    unsafe { *out = r.gamepad.buttons };
+    unsafe { *out = ui_navigation_from_gamepad(r.gamepad.buttons) };
     1
 }
 
@@ -2833,12 +3169,15 @@ fn new_reading(r: crate::gameinput::InputReading) -> *mut c_void {
     })) as *mut c_void
 }
 
-/// The one gamepad device Strata exposes (a process-lifetime object).
+/// A device Strata exposes (process-lifetime objects: the gamepad, device
+/// id 1, and the host keyboard and mouse, device id 2).
 #[repr(C)]
 pub struct ComGameInputDevice {
     pub vtable: *const [ComSlot; 22],
     /// `GameInputDeviceInfo` (zero beyond the fields set: no optional tables).
     pub info: [u8; 512],
+    /// The `GameInputManager` device id whose readings this device owns.
+    pub device_id: u32,
 }
 
 // SAFETY: immutable after creation.
@@ -2865,19 +3204,27 @@ unsafe extern "system" fn gid_get_device_info(this: *mut c_void) -> *const u8 {
     unsafe { (*(this as *const ComGameInputDevice)).info.as_ptr() }
 }
 
+/// Strata's devices never disconnect: connected with input enabled.
+const GAME_INPUT_DEVICE_STATUS: u32 =
+    crate::gameinput::DEVICE_STATUS_CONNECTED | crate::gameinput::DEVICE_STATUS_INPUT_ENABLED;
+
 unsafe extern "system" fn gid_get_device_status(_this: *mut c_void) -> u32 {
-    // Connected (0x1) | AnyInput (0x10000000? kept to Connected: what
-    // titles test).
-    1
+    GAME_INPUT_DEVICE_STATUS
 }
 
-unsafe extern "system" fn gid_get_battery_state(_this: *mut c_void, out: *mut [u32; 6]) {
+/// `GetBatteryState(GameInputBatteryState*)`: four floats and a status,
+/// 20 bytes. Status 0 is `GameInputBatteryNotPresent` (wired).
+unsafe extern "system" fn gid_get_battery_state(_this: *mut c_void, out: *mut [u32; 5]) {
     if !out.is_null() {
-        unsafe { *out = [0; 6] }; // unknown battery: wired
+        unsafe { *out = [0; 5] };
     }
 }
 
-unsafe extern "system" fn gid_set_rumble_state(_this: *mut c_void, params: *const [f32; 4]) {
+unsafe extern "system" fn gid_set_rumble_state(this: *mut c_void, params: *const [f32; 4]) {
+    // Only the gamepad has rumble motors.
+    if unsafe { (*(this as *const ComGameInputDevice)).device_id } != GAMEPAD_DEVICE_ID {
+        return;
+    }
     let p = if params.is_null() {
         [0.0; 4]
     } else {
@@ -2917,26 +3264,128 @@ static GAME_INPUT_DEVICE_VTABLE: [ComSlot; 22] = [
     ComSlot(gid_void as *const ()),              // 21 ReleaseExclusiveRawDeviceAccess
 ];
 
-/// The gamepad device object: `GameInputDeviceInfo` with infoSize, the
-/// Xbox controller VID/PID, family (Xbox One = 1 in v0), the gamepad input
-/// kind and all four rumble motors.
-fn game_input_device() -> *mut c_void {
-    static DEV: std::sync::OnceLock<ComGameInputDevice> = std::sync::OnceLock::new();
-    let d = DEV.get_or_init(|| {
-        let mut info = [0u8; 512];
-        info[0..4].copy_from_slice(&512u32.to_le_bytes()); // infoSize
-        info[4..6].copy_from_slice(&0x045Eu16.to_le_bytes()); // vendorId
-        info[6..8].copy_from_slice(&0x0B12u16.to_le_bytes()); // productId
-        info[32] = 0x53; // deviceId: 'S'...
-        info[96..100].copy_from_slice(&1u32.to_le_bytes()); // deviceFamily
-        info[100..104].copy_from_slice(&crate::gameinput::GAME_INPUT_KIND_GAMEPAD.to_le_bytes());
-        info[104..108].copy_from_slice(&0xFu32.to_le_bytes()); // rumble motors
-        ComGameInputDevice {
-            vtable: &GAME_INPUT_DEVICE_VTABLE,
-            info,
-        }
-    });
+const GAMEPAD_DEVICE_ID: u32 = 1;
+const KEYBOARD_MOUSE_DEVICE_ID: u32 = 2;
+/// `sizeof(GameInputDeviceInfo)` in the public v0 header.
+const GAME_INPUT_DEVICE_INFO_SIZE: u32 = 320;
+/// `APP_LOCAL_DEVICE_ID` values (32 bytes) of the exposed devices.
+const GAMEPAD_APP_LOCAL_ID: [u8; 32] = *b"Strata GameInput gamepad 0      ";
+const KEYBOARD_MOUSE_APP_LOCAL_ID: [u8; 32] = *b"Strata GameInput keyboard+mouse ";
+
+/// Field offsets of the v0 `GameInputDeviceInfo` header (agreeing with the
+/// public `GameInput.h` layout: deviceId at 32, deviceFamily at 96).
+mod device_info_offsets {
+    pub const INFO_SIZE: usize = 0;
+    pub const VENDOR_ID: usize = 4;
+    pub const PRODUCT_ID: usize = 6;
+    pub const USAGE_PAGE: usize = 12;
+    pub const USAGE_ID: usize = 14;
+    pub const DEVICE_ID: usize = 32;
+    pub const DEVICE_ROOT_ID: usize = 64;
+    pub const DEVICE_FAMILY: usize = 96;
+    pub const CAPABILITIES: usize = 100;
+    pub const SUPPORTED_INPUT: usize = 104;
+    pub const SUPPORTED_RUMBLE_MOTORS: usize = 108;
+}
+
+fn device_info(
+    vendor: u16,
+    product: u16,
+    usage: (u16, u16),
+    id: &[u8; 32],
+    family: i32,
+    supported_input: u32,
+    rumble_motors: u32,
+) -> [u8; 512] {
+    use device_info_offsets::*;
+    let mut info = [0u8; 512];
+    info[INFO_SIZE..INFO_SIZE + 4].copy_from_slice(&GAME_INPUT_DEVICE_INFO_SIZE.to_le_bytes());
+    info[VENDOR_ID..VENDOR_ID + 2].copy_from_slice(&vendor.to_le_bytes());
+    info[PRODUCT_ID..PRODUCT_ID + 2].copy_from_slice(&product.to_le_bytes());
+    info[USAGE_PAGE..USAGE_PAGE + 2].copy_from_slice(&usage.0.to_le_bytes());
+    info[USAGE_ID..USAGE_ID + 2].copy_from_slice(&usage.1.to_le_bytes());
+    info[DEVICE_ID..DEVICE_ID + 32].copy_from_slice(id);
+    info[DEVICE_ROOT_ID..DEVICE_ROOT_ID + 32].copy_from_slice(id);
+    info[DEVICE_FAMILY..DEVICE_FAMILY + 4].copy_from_slice(&family.to_le_bytes());
+    info[CAPABILITIES..CAPABILITIES + 4].copy_from_slice(&0u32.to_le_bytes());
+    info[SUPPORTED_INPUT..SUPPORTED_INPUT + 4].copy_from_slice(&supported_input.to_le_bytes());
+    info[SUPPORTED_RUMBLE_MOTORS..SUPPORTED_RUMBLE_MOTORS + 4]
+        .copy_from_slice(&rumble_motors.to_le_bytes());
+    info
+}
+
+/// The exposed device objects, indexed by `GameInputManager` device id - 1.
+fn game_input_devices() -> &'static [ComGameInputDevice; 2] {
+    use crate::gameinput::{
+        GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD, GAME_INPUT_KIND_MOUSE,
+        GAME_INPUT_KIND_UI_NAVIGATION,
+    };
+    static DEVS: std::sync::OnceLock<[ComGameInputDevice; 2]> = std::sync::OnceLock::new();
+    DEVS.get_or_init(|| {
+        [
+            // Xbox controller VID/PID, HID gamepad usage, GameInputFamilyXboxOne,
+            // gamepad + UI navigation input, all four rumble motors.
+            ComGameInputDevice {
+                vtable: &GAME_INPUT_DEVICE_VTABLE,
+                info: device_info(
+                    0x045E,
+                    0x0B12,
+                    (0x01, 0x05),
+                    &GAMEPAD_APP_LOCAL_ID,
+                    1,
+                    GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_UI_NAVIGATION,
+                    0xF,
+                ),
+                device_id: GAMEPAD_DEVICE_ID,
+            },
+            // Host keyboard and mouse: GameInputFamilyHid, keyboard usage, no rumble.
+            ComGameInputDevice {
+                vtable: &GAME_INPUT_DEVICE_VTABLE,
+                info: device_info(
+                    0,
+                    0,
+                    (0x01, 0x06),
+                    &KEYBOARD_MOUSE_APP_LOCAL_ID,
+                    3,
+                    GAME_INPUT_KIND_KEYBOARD | GAME_INPUT_KIND_MOUSE,
+                    0,
+                ),
+                device_id: KEYBOARD_MOUSE_DEVICE_ID,
+            },
+        ]
+    })
+}
+
+fn device_ptr(d: &'static ComGameInputDevice) -> *mut c_void {
     d as *const ComGameInputDevice as *mut c_void
+}
+
+/// The gamepad device object.
+fn game_input_device() -> *mut c_void {
+    device_ptr(&game_input_devices()[0])
+}
+
+/// The device object for a `GameInputManager` device id.
+fn game_input_device_for(device_id: u32) -> Option<*mut c_void> {
+    game_input_devices()
+        .iter()
+        .find(|d| d.device_id == device_id)
+        .map(device_ptr)
+}
+
+/// The device id of one of Strata's device objects. Compares addresses only:
+/// a caller-supplied pointer is never dereferenced.
+fn game_input_device_id(device: *mut c_void) -> Option<u32> {
+    game_input_devices()
+        .iter()
+        .find(|d| device_ptr(d) == device)
+        .map(|d| d.device_id)
+}
+
+/// Supported input kinds of a device object (from its info block).
+fn game_input_device_kinds(d: &ComGameInputDevice) -> u32 {
+    use device_info_offsets::SUPPORTED_INPUT;
+    u32::from_le_bytes(d.info[SUPPORTED_INPUT..SUPPORTED_INPUT + 4].try_into().unwrap())
 }
 
 #[repr(C)]
@@ -2997,15 +3446,41 @@ fn hand_out_reading(r: Option<crate::gameinput::InputReading>, out: *mut *mut c_
     }
 }
 
+// Readings can be filtered by one of Strata's device objects (null: any
+// device). Other pointers name no device Strata created; reject them rather
+// than returning readings for an unrelated device. A caller-supplied device
+// pointer is compared, never dereferenced.
+unsafe fn validate_reading_filter(
+    device: *mut c_void,
+    out: *mut *mut c_void,
+) -> Result<Option<u32>, i32> {
+    if out.is_null() {
+        return Err(0x8007_0057u32 as i32);
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    if device.is_null() {
+        return Ok(None);
+    }
+    game_input_device_id(device)
+        .map(Some)
+        .ok_or(0x8000_4001u32 as i32)
+}
+
 unsafe extern "system" fn gi_get_current_reading(
     _this: *mut c_void,
     input_kind: u32,
-    _device: *mut c_void,
+    device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> i32 {
+    let filter = match unsafe { validate_reading_filter(device, out_reading) } {
+        Ok(filter) => filter,
+        Err(hr) => return hr,
+    };
     let reading = with_gdk(|g| {
         g.gameinput.poll_host();
-        g.gameinput.get_current_reading(input_kind).cloned()
+        g.gameinput
+            .get_current_reading_for_device(input_kind, filter)
+            .cloned()
     });
     hand_out_reading(reading, out_reading)
 }
@@ -3014,16 +3489,22 @@ unsafe extern "system" fn gi_get_next_reading(
     _this: *mut c_void,
     reference: *mut c_void,
     input_kind: u32,
-    _device: *mut c_void,
+    device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> i32 {
+    let filter = match unsafe { validate_reading_filter(device, out_reading) } {
+        Ok(filter) => filter,
+        Err(hr) => return hr,
+    };
     if reference.is_null() {
         return 0x8007_0057u32 as i32;
     }
     let after = gir(reference).id;
     let reading = with_gdk(|g| {
         g.gameinput.poll_host();
-        g.gameinput.get_next_reading(after, input_kind).cloned()
+        g.gameinput
+            .get_next_reading_for_device(after, input_kind, filter)
+            .cloned()
     });
     hand_out_reading(reading, out_reading)
 }
@@ -3032,16 +3513,20 @@ unsafe extern "system" fn gi_get_previous_reading(
     _this: *mut c_void,
     reference: *mut c_void,
     input_kind: u32,
-    _device: *mut c_void,
+    device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> i32 {
+    let filter = match unsafe { validate_reading_filter(device, out_reading) } {
+        Ok(filter) => filter,
+        Err(hr) => return hr,
+    };
     if reference.is_null() {
         return 0x8007_0057u32 as i32;
     }
     let before = gir(reference).id;
     let reading = with_gdk(|g| {
         g.gameinput
-            .get_previous_reading(before, input_kind)
+            .get_previous_reading_for_device(before, input_kind, filter)
             .cloned()
     });
     hand_out_reading(reading, out_reading)
@@ -3050,23 +3535,23 @@ unsafe extern "system" fn gi_get_previous_reading(
 unsafe extern "system" fn gi_get_temporal_reading(
     _this: *mut c_void,
     timestamp: u64,
-    _device: *mut c_void,
+    device: *mut c_void,
     out_reading: *mut *mut c_void,
 ) -> i32 {
-    let reading = with_gdk(|g| g.gameinput.get_temporal_reading(timestamp).cloned());
+    let filter = match unsafe { validate_reading_filter(device, out_reading) } {
+        Ok(filter) => filter,
+        Err(hr) => return hr,
+    };
+    let reading = with_gdk(|g| {
+        g.gameinput
+            .get_temporal_reading_for_device(timestamp, filter)
+            .cloned()
+    });
     hand_out_reading(reading, out_reading)
 }
 
-static NEXT_CALLBACK_TOKEN: AtomicU32 = AtomicU32::new(1);
-
-fn new_token(out: *mut u64) {
-    if !out.is_null() {
-        unsafe { *out = u64::from(NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed)) };
-    }
-}
-
-/// `RegisterReadingCallback(device, kind, threshold, context, callback,
-/// token)`: readings are polled, not pushed; the token is valid.
+/// Reading callbacks are not implemented; do not report a registration that
+/// will never deliver events.
 unsafe extern "system" fn gi_register_reading_callback(
     _this: *mut c_void,
     _device: *mut c_void,
@@ -3076,61 +3561,251 @@ unsafe extern "system" fn gi_register_reading_callback(
     _callback: *const c_void,
     token: *mut u64,
 ) -> i32 {
-    new_token(token);
-    0
+    if !token.is_null() {
+        unsafe { *token = 0 };
+    }
+    0x8000_4001u32 as i32 // E_NOTIMPL
 }
 
-type DeviceCallback = unsafe extern "system" fn(u64, *mut c_void, *mut c_void, u64, u32, u32);
+/// `GameInputDeviceCallback(token, context, device, timestamp, currentStatus,
+/// previousStatus)`.
+type GameInputDeviceCallback =
+    unsafe extern "system" fn(u64, *mut c_void, *mut c_void, u64, u32, u32);
+
+/// `GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE`: the callback running on this thread.
+const GAMEINPUT_CURRENT_CALLBACK_TOKEN: u64 = u64::MAX;
+const GAMEINPUT_E_DEVICE_NOT_FOUND: i32 = 0x838A_0002u32 as i32;
+/// `GameInputEnumerationKind`: none, asynchronous, blocking.
+const GAMEINPUT_MAX_ENUMERATION_KIND: u32 = 2;
+
+struct GiCallbackEntry {
+    token: u64,
+    /// `StopCallback` / a pending `UnregisterCallback`: no further invocations.
+    stopped: bool,
+    /// Invocations currently running (on any thread).
+    in_flight: u32,
+}
+
+struct GiCallbackRegistry {
+    entries: Vec<GiCallbackEntry>,
+    next_token: u64,
+}
+
+/// Device callback registrations. Callbacks are only ever invoked by the
+/// registration's enumeration (Strata's devices never connect or
+/// disconnect later), but in-flight tracking keeps `UnregisterCallback`
+/// from returning while another thread is still inside a callback.
+static GI_CALLBACKS: Mutex<GiCallbackRegistry> = Mutex::new(GiCallbackRegistry {
+    entries: Vec::new(),
+    next_token: 1,
+});
+static GI_CALLBACKS_IDLE: std::sync::Condvar = std::sync::Condvar::new();
+
+thread_local! {
+    /// The callback token this thread is currently running (0: none).
+    static GI_CURRENT_CALLBACK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn gi_callbacks() -> std::sync::MutexGuard<'static, GiCallbackRegistry> {
+    GI_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn gi_register_callback_token() -> u64 {
+    let mut reg = gi_callbacks();
+    let token = reg.next_token;
+    // Never hand out 0 (invalid) or the "current callback" sentinel.
+    reg.next_token = match token.wrapping_add(1) {
+        0 | GAMEINPUT_CURRENT_CALLBACK_TOKEN => 1,
+        next => next,
+    };
+    reg.entries.push(GiCallbackEntry {
+        token,
+        stopped: false,
+        in_flight: 0,
+    });
+    token
+}
+
+fn gi_resolve_token(token: u64) -> Option<u64> {
+    match token {
+        0 => None,
+        GAMEINPUT_CURRENT_CALLBACK_TOKEN => {
+            Some(GI_CURRENT_CALLBACK.with(|c| c.get())).filter(|&t| t != 0)
+        }
+        t => Some(t),
+    }
+}
+
+/// Runs `f` as one invocation of callback `token`, unless it was stopped or
+/// unregistered. Returns whether `f` ran.
+fn gi_invoke_callback(token: u64, f: impl FnOnce()) -> bool {
+    {
+        let mut reg = gi_callbacks();
+        let Some(e) = reg.entries.iter_mut().find(|e| e.token == token) else {
+            return false;
+        };
+        if e.stopped {
+            return false;
+        }
+        e.in_flight += 1;
+    }
+    let outer = GI_CURRENT_CALLBACK.with(|c| c.replace(token));
+    f();
+    GI_CURRENT_CALLBACK.with(|c| c.set(outer));
+    let mut reg = gi_callbacks();
+    if let Some(e) = reg.entries.iter_mut().find(|e| e.token == token) {
+        e.in_flight -= 1;
+    }
+    GI_CALLBACKS_IDLE.notify_all();
+    true
+}
+
+/// Reports every device matching the filters as connected, as a
+/// registration's initial enumeration does.
+unsafe fn gi_enumerate_devices(
+    token: u64,
+    device_filter: Option<u32>,
+    kind: u32,
+    status_filter: u32,
+    context: *mut c_void,
+    callback: GameInputDeviceCallback,
+) {
+    let timestamp = with_gdk(|g| g.gameinput.current_timestamp_us());
+    for d in game_input_devices() {
+        if device_filter.is_some_and(|id| id != d.device_id)
+            || kind & game_input_device_kinds(d) == 0
+            || status_filter & GAME_INPUT_DEVICE_STATUS == 0
+        {
+            continue;
+        }
+        let device = device_ptr(d);
+        let ran = gi_invoke_callback(token, || unsafe {
+            callback(token, context, device, timestamp, GAME_INPUT_DEVICE_STATUS, 0)
+        });
+        if !ran {
+            break; // stopped or unregistered from inside the callback
+        }
+    }
+}
 
 /// `RegisterDeviceCallback(device, kind, statusFilter, enumerationKind,
-/// context, callback, token)`: the gamepad is reported connected at once
-/// (blocking and async enumeration alike), so titles that wait for a
-/// controller callback see one.
+/// context, callback, token)`.
+///
+/// Strata's devices (the gamepad and the host keyboard and mouse) are always
+/// connected, so a registration only ever delivers its initial enumeration:
+/// each device matching the device, kind and status filters is reported once
+/// as connected (previous status: none). Both blocking and asynchronous
+/// enumeration deliver on the calling thread before this returns, after the
+/// token has been written; no later connect/disconnect events exist.
 unsafe extern "system" fn gi_register_device_callback(
     _this: *mut c_void,
-    _device: *mut c_void,
+    device: *mut c_void,
     kind: u32,
-    _status_filter: u32,
+    status_filter: u32,
     enumeration: u32,
     context: *mut c_void,
     callback: *const c_void,
     token: *mut u64,
 ) -> i32 {
-    new_token(token);
-    let t = if token.is_null() {
-        0
+    if !token.is_null() {
+        unsafe { *token = 0 };
+    }
+    if callback.is_null() || enumeration > GAMEINPUT_MAX_ENUMERATION_KIND {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let device_filter = if device.is_null() {
+        None
     } else {
-        unsafe { *token }
+        match game_input_device_id(device) {
+            Some(id) => Some(id),
+            // Not a device Strata created (aggregate devices are unsupported).
+            None => return 0x8000_4001u32 as i32,
+        }
     };
-    if !callback.is_null()
-        && enumeration != 0
-        && kind & crate::gameinput::GAME_INPUT_KIND_GAMEPAD != 0
-    {
-        let f: DeviceCallback = unsafe { std::mem::transmute(callback) };
-        let ts = with_gdk(|g| g.gameinput.current_timestamp_us());
-        unsafe { f(t, context, game_input_device(), ts, 1, 0) };
+    // SAFETY: the guest passed a `GameInputDeviceCallback`.
+    let callback: GameInputDeviceCallback = unsafe { std::mem::transmute(callback) };
+    let t = gi_register_callback_token();
+    if !token.is_null() {
+        unsafe { *token = t };
+    }
+    if enumeration != 0 {
+        unsafe { gi_enumerate_devices(t, device_filter, kind, status_filter, context, callback) };
     }
     0
 }
 
-unsafe extern "system" fn gi_register_other_callback(
+/// Slot 10: `RegisterGuideButtonCallback(device, context, callback, token)`
+/// in v0, `RegisterSystemButtonCallback(device, buttons, context, callback,
+/// token)` in later GameInput versions. The token's argument position
+/// depends on the version, so it is not written; unsupported either way.
+unsafe extern "system" fn gi_register_system_button_callback(_this: *mut c_void) -> i32 {
+    0x8000_4001u32 as i32 // E_NOTIMPL
+}
+
+/// `RegisterKeyboardLayoutCallback(device, context, callback, token)`:
+/// keyboard layout changes are not reported.
+unsafe extern "system" fn gi_register_keyboard_layout_callback(
     _this: *mut c_void,
-    _a: *mut c_void,
-    _b: u64,
+    _device: *mut c_void,
     _context: *mut c_void,
     _callback: *const c_void,
     token: *mut u64,
 ) -> i32 {
-    new_token(token);
-    0
+    if !token.is_null() {
+        unsafe { *token = 0 };
+    }
+    0x8000_4001u32 as i32 // E_NOTIMPL
 }
 
+/// `StopCallback(token)`: no further invocations; the registration stays
+/// until `UnregisterCallback`.
+unsafe extern "system" fn gi_stop_callback(_this: *mut c_void, token: u64) {
+    let Some(token) = gi_resolve_token(token) else {
+        return;
+    };
+    if let Some(e) = gi_callbacks().entries.iter_mut().find(|e| e.token == token) {
+        e.stopped = true;
+    }
+}
+
+/// `UnregisterCallback(token, timeoutInMicroseconds)`: stops the callback,
+/// waits up to the timeout for invocations running on other threads, then
+/// removes it. Returns `false` for unknown tokens and when the wait times
+/// out (the callback then stays stopped and registered).
 unsafe extern "system" fn gi_unregister_callback(
     _this: *mut c_void,
-    _token: u64,
-    _timeout: u64,
+    token: u64,
+    timeout_us: u64,
 ) -> u8 {
-    1
+    let Some(token) = gi_resolve_token(token) else {
+        return 0;
+    };
+    // An invocation on this thread (unregistering from inside the callback)
+    // cannot finish while we wait for it.
+    let own = GI_CURRENT_CALLBACK.with(|c| c.get()) == token;
+    let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_micros(timeout_us));
+    let mut reg = gi_callbacks();
+    loop {
+        let Some(i) = reg.entries.iter().position(|e| e.token == token) else {
+            return 0;
+        };
+        reg.entries[i].stopped = true;
+        if reg.entries[i].in_flight <= u32::from(own) {
+            reg.entries.remove(i);
+            return 1;
+        }
+        let remaining = match deadline {
+            None => std::time::Duration::MAX,
+            Some(d) => match d.checked_duration_since(std::time::Instant::now()) {
+                Some(r) if !r.is_zero() => r,
+                _ => return 0,
+            },
+        };
+        reg = GI_CALLBACKS_IDLE
+            .wait_timeout(reg, remaining)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
 }
 
 unsafe extern "system" fn gi_find_device(
@@ -3141,8 +3816,57 @@ unsafe extern "system" fn gi_find_device(
     if out.is_null() {
         return 0x8007_0057u32 as i32;
     }
-    unsafe { *out = game_input_device() };
-    0
+    unsafe { *out = std::ptr::null_mut() };
+    0x8000_4001u32 as i32 // Lookup by object, platform handle or string is not implemented.
+}
+
+/// `FindDeviceFromId(const APP_LOCAL_DEVICE_ID*, IGameInputDevice**)`:
+/// matches the 32-byte ids Strata's devices report in their info blocks.
+unsafe extern "system" fn gi_find_device_from_id(
+    _this: *mut c_void,
+    id: *const [u8; 32],
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    if id.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let id = unsafe { id.read_unaligned() };
+    use device_info_offsets::DEVICE_ID;
+    match game_input_devices()
+        .iter()
+        .find(|d| d.info[DEVICE_ID..DEVICE_ID + 32] == id)
+    {
+        Some(d) => {
+            unsafe { *out = device_ptr(d) };
+            0
+        }
+        None => GAMEINPUT_E_DEVICE_NOT_FOUND,
+    }
+}
+
+/// `CreateDispatcher(IGameInputDispatcher**)` / `CreateAggregateDevice(kind,
+/// IGameInputDevice**)`: unsupported; the out pointer (the last argument) is
+/// cleared so callers do not use stale memory.
+unsafe extern "system" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    0x8000_4001u32 as i32
+}
+
+unsafe extern "system" fn gi_create_aggregate_device(
+    _this: *mut c_void,
+    _kind: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    0x8000_4001u32 as i32
 }
 
 unsafe extern "system" fn gi_set_focus_policy(_this: *mut c_void, _policy: u32) {}
@@ -3158,13 +3882,13 @@ static GAME_INPUT_VTABLE: [ComSlot; 22] = [
     ComSlot(gi_get_temporal_reading as *const ()),      // 7 GetTemporalReading
     ComSlot(gi_register_reading_callback as *const ()), // 8 RegisterReadingCallback
     ComSlot(gi_register_device_callback as *const ()),  // 9 RegisterDeviceCallback
-    ComSlot(gi_register_other_callback as *const ()),   // 10 RegisterSystemButtonCallback
-    ComSlot(gi_register_other_callback as *const ()),   // 11 RegisterKeyboardLayoutCallback
-    ComSlot(xa2_voice_stub_void as *const ()),          // 12 StopCallback
+    ComSlot(gi_register_system_button_callback as *const ()), // 10 RegisterGuideButtonCallback
+    ComSlot(gi_register_keyboard_layout_callback as *const ()), // 11 RegisterKeyboardLayoutCallback
+    ComSlot(gi_stop_callback as *const ()),             // 12 StopCallback
     ComSlot(gi_unregister_callback as *const ()),       // 13 UnregisterCallback
-    ComSlot(gid_unsupported as *const ()),              // 14 CreateDispatcher
-    ComSlot(gid_unsupported as *const ()),              // 15 CreateAggregateDevice
-    ComSlot(gi_find_device as *const ()),               // 16 FindDeviceFromId
+    ComSlot(gi_create_dispatcher as *const ()),         // 14 CreateDispatcher
+    ComSlot(gi_create_aggregate_device as *const ()),   // 15 CreateAggregateDevice
+    ComSlot(gi_find_device_from_id as *const ()),       // 16 FindDeviceFromId
     ComSlot(gi_find_device as *const ()),               // 17 FindDeviceFromObject
     ComSlot(gi_find_device as *const ()),               // 18 FindDeviceFromPlatformHandle
     ComSlot(gi_find_device as *const ()),               // 19 FindDeviceFromPlatformString
@@ -3423,7 +4147,17 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             "XAudio2Create" | "XAudio2CreateWithVersionInfo" => {
                 xaudio2_create as *const () as usize
             }
-            _ => audio_stub_silent as *const () as usize,
+            // Built-in XAPO factories: no effect object is created.
+            "CreateAudioReverb" | "CreateAudioVolumeMeter" => {
+                xaudio2_unsupported_apo_factory as *const () as usize
+            }
+            "CreateFX" => xaudio2_unsupported_create_fx as *const () as usize,
+            // X3DAudio: the handle is not initialized, so callers must not
+            // treat it as usable.
+            "X3DAudioInitialize" => logged_unimplemented_stub as *const () as usize,
+            // void: counted, writes nothing.
+            "X3DAudioCalculate" => audio_stub_silent as *const () as usize,
+            _ => logged_unimplemented_stub as *const () as usize,
         }),
         "xapu.dll" | "acphal.dll" => Some(match func_name {
             "AcpHalCreate" => crate::acp_channel::create as *const () as usize,
@@ -3449,6 +4183,401 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_filters_reject_unknown_devices_without_returning_a_reading() {
+        let unknown = std::ptr::dangling_mut::<c_void>();
+        let mut out = unknown;
+        let result = unsafe { gi_get_current_reading(std::ptr::null_mut(), 0, unknown, &mut out) };
+        assert_eq!(result, 0x8000_4001u32 as i32);
+        assert!(out.is_null());
+        assert!(unsafe { validate_reading_filter(std::ptr::null_mut(), &mut out) }.is_ok());
+        assert!(unsafe { validate_reading_filter(game_input_device(), &mut out) }.is_ok());
+        assert_eq!(unsafe { validate_reading_filter(unknown, std::ptr::null_mut()) }, Err(0x8007_0057u32 as i32));
+    }
+
+    #[test]
+    fn reading_callback_registration_reports_unsupported() {
+        let mut token = 42;
+        let result = unsafe {
+            gi_register_reading_callback(
+                std::ptr::null_mut(), std::ptr::null_mut(), 0, 0.0,
+                std::ptr::null_mut(), std::ptr::null(), &mut token,
+            )
+        };
+        assert_eq!(result, 0x8000_4001u32 as i32);
+        assert_eq!(token, 0);
+    }
+
+    /// Records device callback invocations per test context.
+    #[derive(Default)]
+    struct DeviceSeen {
+        devices: Mutex<Vec<(u64, *mut c_void, u32, u32)>>,
+        unregister_in_callback: bool,
+    }
+
+    unsafe extern "system" fn record_device(
+        token: u64,
+        ctx: *mut c_void,
+        device: *mut c_void,
+        _timestamp: u64,
+        status: u32,
+        previous: u32,
+    ) {
+        let seen = unsafe { &*(ctx as *const DeviceSeen) };
+        seen.devices.lock().unwrap().push((token, device, status, previous));
+        if seen.unregister_in_callback {
+            assert_eq!(
+                unsafe {
+                    gi_unregister_callback(std::ptr::null_mut(), GAMEINPUT_CURRENT_CALLBACK_TOKEN, 0)
+                },
+                1,
+                "unregistering the running callback from inside it does not wait for itself"
+            );
+        }
+    }
+
+    unsafe fn register(
+        device: *mut c_void,
+        kind: u32,
+        status_filter: u32,
+        enumeration: u32,
+        seen: &DeviceSeen,
+        token: &mut u64,
+    ) -> i32 {
+        unsafe {
+            gi_register_device_callback(
+                std::ptr::null_mut(),
+                device,
+                kind,
+                status_filter,
+                enumeration,
+                seen as *const DeviceSeen as *mut c_void,
+                record_device as *const c_void,
+                token,
+            )
+        }
+    }
+
+    #[test]
+    fn device_callbacks_enumerate_filtered_devices_and_unregister() {
+        use crate::gameinput::{GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD, GAME_INPUT_KIND_MOUSE};
+        unsafe {
+            // Blocking enumeration of every kind reports both devices, connected.
+            let seen = DeviceSeen::default();
+            let mut token = 0;
+            assert_eq!(register(std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token), 0);
+            assert_ne!(token, 0);
+            {
+                let got = seen.devices.lock().unwrap();
+                assert_eq!(got.len(), 2);
+                assert!(got.iter().all(|&(t, _, s, p)| t == token && s == GAME_INPUT_DEVICE_STATUS && p == 0));
+                assert_eq!(got[0].1, game_input_device());
+                assert_eq!(Some(got[1].1), game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID));
+            }
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 0, "already gone");
+
+            // Kind filter: only the keyboard/mouse device.
+            let seen = DeviceSeen::default();
+            assert_eq!(register(std::ptr::null_mut(), GAME_INPUT_KIND_KEYBOARD, u32::MAX, 1, &seen, &mut token), 0);
+            assert_eq!(seen.devices.lock().unwrap().len(), 1);
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
+
+            // Device filter: the gamepad only, even for an all-kinds query.
+            let seen = DeviceSeen::default();
+            assert_eq!(register(game_input_device(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token), 0);
+            assert_eq!(seen.devices.lock().unwrap().len(), 1);
+            assert_eq!(seen.devices.lock().unwrap()[0].1, game_input_device());
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
+
+            // Status filter excluding "connected"/"input enabled", and no enumeration: no calls.
+            let seen = DeviceSeen::default();
+            assert_eq!(register(std::ptr::null_mut(), GAME_INPUT_KIND_GAMEPAD, 0x80, 2, &seen, &mut token), 0);
+            let first = token;
+            assert_eq!(register(std::ptr::null_mut(), GAME_INPUT_KIND_MOUSE, u32::MAX, 0, &seen, &mut token), 0);
+            assert_ne!(first, token, "tokens are distinct");
+            assert!(seen.devices.lock().unwrap().is_empty());
+            gi_stop_callback(std::ptr::null_mut(), first);
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), first, 0), 1);
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
+
+            // Unregistering from inside the callback ends the enumeration.
+            let seen = DeviceSeen { unregister_in_callback: true, ..Default::default() };
+            assert_eq!(register(std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token), 0);
+            assert_eq!(seen.devices.lock().unwrap().len(), 1);
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 0);
+
+            // Invalid arguments write no token and register nothing.
+            let seen = DeviceSeen::default();
+            token = 42;
+            assert_eq!(register(std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 3, &seen, &mut token), E_INVALIDARG);
+            assert_eq!(token, 0);
+            token = 42;
+            assert_eq!(
+                register(std::ptr::dangling_mut(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token),
+                E_NOTIMPL
+            );
+            assert_eq!(token, 0);
+            assert_eq!(
+                gi_register_device_callback(
+                    std::ptr::null_mut(), std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 2,
+                    std::ptr::null_mut(), std::ptr::null(), &mut token,
+                ),
+                E_INVALIDARG
+            );
+            assert!(seen.devices.lock().unwrap().is_empty());
+            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), GAMEINPUT_CURRENT_CALLBACK_TOKEN, 0), 0);
+        }
+    }
+
+    #[test]
+    fn unregister_waits_for_a_callback_running_on_another_thread() {
+        let token = gi_register_callback_token();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            gi_invoke_callback(token, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        });
+        entered_rx.recv().unwrap();
+        // Times out while the other thread is inside the callback.
+        assert_eq!(unsafe { gi_unregister_callback(std::ptr::null_mut(), token, 1_000) }, 0);
+        // Stopped: no new invocation starts.
+        assert!(!gi_invoke_callback(token, || panic!("stopped callback ran")));
+        release_tx.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        assert_eq!(unsafe { gi_unregister_callback(std::ptr::null_mut(), token, u64::MAX) }, 1);
+    }
+
+    #[test]
+    fn device_lookup_and_info_follow_the_v0_layout() {
+        use device_info_offsets::*;
+        unsafe {
+            let mut device = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(gi_find_device(std::ptr::null_mut(), std::ptr::null(), &mut device), E_NOTIMPL);
+            assert!(device.is_null());
+            assert_eq!(gi_find_device(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
+
+            assert_eq!(gi_find_device_from_id(std::ptr::null_mut(), &GAMEPAD_APP_LOCAL_ID, &mut device), 0);
+            assert_eq!(device, game_input_device());
+            assert_eq!(gi_find_device_from_id(std::ptr::null_mut(), &KEYBOARD_MOUSE_APP_LOCAL_ID, &mut device), 0);
+            assert_eq!(Some(device), game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID));
+            assert_eq!(
+                gi_find_device_from_id(std::ptr::null_mut(), &[0u8; 32], &mut device),
+                GAMEINPUT_E_DEVICE_NOT_FOUND
+            );
+            assert!(device.is_null());
+
+            let info = gid_get_device_info(game_input_device());
+            let u32_at = |o: usize| u32::from_le_bytes(std::slice::from_raw_parts(info.add(o), 4).try_into().unwrap());
+            assert_eq!(u32_at(INFO_SIZE), 320);
+            assert_eq!(u32_at(DEVICE_FAMILY), 1);
+            assert_eq!(u32_at(CAPABILITIES), 0);
+            assert_eq!(
+                u32_at(SUPPORTED_INPUT),
+                crate::gameinput::GAME_INPUT_KIND_GAMEPAD | crate::gameinput::GAME_INPUT_KIND_UI_NAVIGATION
+            );
+            assert_eq!(u32_at(SUPPORTED_RUMBLE_MOTORS), 0xF);
+            assert_eq!(gid_get_device_status(game_input_device()), 0x3);
+
+            // GameInputBatteryState is 20 bytes: nothing past it is written.
+            let mut battery = [0xAAAA_AAAAu32; 6];
+            gid_get_battery_state(game_input_device(), battery.as_mut_ptr().cast());
+            assert_eq!(&battery[..5], &[0; 5]);
+            assert_eq!(battery[5], 0xAAAA_AAAA);
+
+            // Unsupported factories clear their out pointers.
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(gi_create_dispatcher(std::ptr::null_mut(), &mut out), E_NOTIMPL);
+            assert!(out.is_null());
+            out = std::ptr::dangling_mut();
+            assert_eq!(gi_create_aggregate_device(std::ptr::null_mut(), 0x40000, &mut out), E_NOTIMPL);
+            assert!(out.is_null());
+            let mut token = 42;
+            assert_eq!(
+                gi_register_keyboard_layout_callback(
+                    std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), &mut token
+                ),
+                E_NOTIMPL
+            );
+            assert_eq!(token, 0);
+        }
+    }
+
+    #[test]
+    fn readings_are_filtered_by_device_and_name_their_device() {
+        use crate::gameinput::{GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD};
+        unsafe {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(validate_reading_filter(game_input_device(), &mut out), Ok(Some(GAMEPAD_DEVICE_ID)));
+            // A keyboard query filtered to the gamepad finds nothing.
+            let r = gi_get_current_reading(std::ptr::null_mut(), GAME_INPUT_KIND_KEYBOARD, game_input_device(), &mut out);
+            assert_eq!(r, GAMEINPUT_E_READING_NOT_FOUND);
+            assert!(out.is_null());
+            // A gamepad query on the gamepad returns a reading that names it.
+            let r = gi_get_current_reading(std::ptr::null_mut(), GAME_INPUT_KIND_GAMEPAD, game_input_device(), &mut out);
+            assert_eq!(r, 0);
+            let mut dev = std::ptr::null_mut();
+            gir_get_device(out, &mut dev);
+            assert_eq!(dev, game_input_device());
+            assert_eq!(gir_get_key_state(out, 4, std::ptr::null_mut()), 0);
+            gir_release(out);
+            // Keyboard readings come from the keyboard/mouse device.
+            let kbm = game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID).unwrap();
+            let r = gi_get_current_reading(std::ptr::null_mut(), GAME_INPUT_KIND_KEYBOARD, kbm, &mut out);
+            assert_eq!(r, 0);
+            gir_get_device(out, &mut dev);
+            assert_eq!(dev, kbm);
+            gir_release(out);
+        }
+    }
+
+    #[test]
+    fn ui_navigation_maps_gamepad_buttons_to_navigation_bits() {
+        use crate::gameinput::*;
+        assert_eq!(ui_navigation_from_gamepad(BTN_A | BTN_B), 0x04 | 0x08);
+        assert_eq!(ui_navigation_from_gamepad(BTN_DPAD_UP | BTN_DPAD_RIGHT), 0x10 | 0x80);
+        // X/Y/shoulders have no unambiguous navigation meaning.
+        assert_eq!(ui_navigation_from_gamepad(BTN_X | BTN_Y | BTN_LEFT_SHOULDER), 0);
+    }
+
+    #[test]
+    fn xmem_rejects_overflowing_sizes_and_page_runs_before_touching_the_pool() {
+        assert_eq!(xmem_alloc_size(usize::MAX, MEM_LARGE_PAGES), None);
+        assert_eq!(xmem_alloc_size(1, MEM_LARGE_PAGES), Some(XMEM_PAGE_BYTES));
+        assert_eq!(xmem_alloc_size(1, 0), Some(64));
+        assert!(xmem_page_run_valid(0x1000_0000, 16));
+        assert!(!xmem_page_run_valid(u64::MAX - XMEM_PAGE_BYTES as u64 + 2, 1));
+        assert!(!xmem_page_run_valid(0, XMEM_MAX_PHYSICAL_PAGES + 1));
+        unsafe {
+            // All of these fail before the HLE runtime is needed.
+            assert!(xmem_virtual_alloc(std::ptr::null_mut(), usize::MAX, MEM_LARGE_PAGES, 4).is_null());
+            let mut huge = usize::MAX;
+            let mut pfn = 0u64;
+            assert_eq!(xmem_allocate_physical_pages(0, &mut huge, &mut pfn), 0);
+            assert_eq!(huge, usize::MAX, "count untouched on failure");
+            assert_eq!(xmem_free_physical_pages(usize::MAX, &pfn), 0);
+            let top = (u64::MAX & !0xFFFF) as *mut c_void;
+            assert!(xmem_map_physical_pages(top, 2, &pfn).is_null());
+            assert_eq!(xmem_unmap_physical_pages(top, 2), 0);
+            let addrs = [top];
+            assert_eq!(xmem_map_physical_pages_scatter(addrs.as_ptr(), usize::MAX, std::ptr::null()), 0);
+        }
+    }
+
+    #[test]
+    fn xaudio2_factories_and_voice_parameters_do_not_fabricate_success() {
+        assert!(resolve_hle("xaudio2_9.dll", "CreateAudioReverb").is_some());
+        unsafe {
+            let mut apo = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(xaudio2_unsupported_apo_factory(&mut apo), E_NOTIMPL);
+            assert!(apo.is_null());
+            apo = std::ptr::dangling_mut();
+            assert_eq!(xaudio2_unsupported_create_fx(std::ptr::null(), &mut apo), E_NOTIMPL);
+            assert!(apo.is_null());
+
+            let mut filter = [0u32; 3];
+            xa2_voice_get_filter(std::ptr::null_mut(), &mut filter);
+            assert_eq!(filter, XAUDIO2_PASS_THROUGH_FILTER);
+            assert_eq!(xa2_voice_set_filter_unsupported(std::ptr::null_mut()), E_NOTIMPL);
+            assert_eq!(xa2_voice_no_such_effect(std::ptr::null_mut(), 0), E_INVALIDARG);
+            assert_eq!(xa2_voice_set_effect_chain(std::ptr::null_mut(), std::ptr::null()), 0);
+            assert_eq!(xa2_voice_set_effect_chain(std::ptr::null_mut(), &[0u64, 0]), 0);
+            assert_eq!(xa2_voice_set_effect_chain(std::ptr::null_mut(), &[1u64, 0x1000]), E_NOTIMPL);
+
+            // Send lists: null is the default route, zero sends mute, null destinations are invalid.
+            assert_eq!(read_voice_sends(std::ptr::null()), Ok(None));
+            assert_eq!(read_voice_sends(&[0u64, 0]), Ok(Some(Vec::new())));
+            assert_eq!(read_voice_sends(&[1u64, 0]), Err(E_INVALIDARG));
+            let bad = [[0u64, 0u64]];
+            assert_eq!(read_voice_sends(&[1u64, bad.as_ptr() as u64]), Err(E_INVALIDARG));
+        }
+    }
+
+    #[test]
+    fn xaudio2_voice_thunks_route_volumes_matrices_and_commit() {
+        unsafe {
+            let mut xa2 = std::ptr::null_mut();
+            assert_eq!(xaudio2_create(&mut xa2, 0, 0), 0);
+            let mut sub_a = std::ptr::null_mut();
+            let mut sub_b = std::ptr::null_mut();
+            for sub in [&mut sub_a, &mut sub_b] {
+                assert_eq!(
+                    xa2_create_submix_voice(xa2, sub, 2, 48_000, 0, 0, std::ptr::null(), std::ptr::null()),
+                    0
+                );
+            }
+            // Stereo float source routed to both submixes.
+            let mut wfx = [0u8; 18];
+            wfx[0..2].copy_from_slice(&3u16.to_le_bytes());
+            wfx[2..4].copy_from_slice(&2u16.to_le_bytes());
+            wfx[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+            wfx[14..16].copy_from_slice(&32u16.to_le_bytes());
+            let sends = [[0u64, sub_a as u64], [0u64, sub_b as u64]];
+            let list = [2u64, sends.as_ptr() as u64];
+            let mut src = std::ptr::null_mut();
+            assert_eq!(
+                xa2_create_source_voice(xa2, &mut src, wfx.as_ptr(), 0, 2.0, std::ptr::null_mut(), &list, std::ptr::null()),
+                0
+            );
+            let (src_id, a_id, b_id) = (xa2v(src).voice_id, xa2v(sub_a).voice_id, xa2v(sub_b).voice_id);
+            assert_eq!(with_audio(|a| a.xaudio2.sources[&src_id].send_targets.clone()), vec![a_id, b_id]);
+
+            // Channel volumes must match the voice's channel count and be finite.
+            assert_eq!(xa2_voice_set_channel_volumes(src, 1, [0.5f32].as_ptr(), 0), E_INVALIDARG);
+            assert_eq!(xa2_voice_set_channel_volumes(src, 2, [f32::NAN, 1.0].as_ptr(), 0), E_INVALIDARG);
+            assert_eq!(xa2_voice_set_volume(src, f32::INFINITY, 0), E_INVALIDARG);
+            // Deferred under operation set 9 until committed.
+            assert_eq!(xa2_voice_set_channel_volumes(src, 2, [1.0f32, 0.25].as_ptr(), 9), 0);
+            let matrix = [0.0f32, 1.0, 1.0, 0.0]; // swap L/R (dst-major)
+            assert_eq!(xa2_voice_set_output_matrix(src, sub_a, 2, 2, matrix.as_ptr(), 9), 0);
+            let mut gains = [0f32; 2];
+            xa2_voice_get_channel_volumes(src, 2, gains.as_mut_ptr());
+            assert_eq!(gains, [1.0, 1.0]);
+            assert_eq!(xa2_commit_changes(xa2, 9), 0);
+            xa2_voice_get_channel_volumes(src, 2, gains.as_mut_ptr());
+            assert_eq!(gains, [1.0, 0.25]);
+            let mut readback = [9f32; 4];
+            xa2_voice_get_output_matrix(src, sub_a, 2, 2, readback.as_mut_ptr());
+            assert_eq!(readback, matrix);
+            assert_eq!(xa2_voice_set_output_matrix(src, sub_a, 3, 2, matrix.as_ptr(), 0), E_INVALIDARG);
+
+            // A voice cannot send to itself; zero sends silence it.
+            let self_send = [[0u64, src as u64]];
+            assert_eq!(xa2_voice_set_output_voices(src, &[1u64, self_send.as_ptr() as u64]), E_INVALIDARG);
+            assert_eq!(xa2_voice_set_output_voices(src, &[0u64, 0]), 0);
+            assert!(with_audio(|a| a.xaudio2.sources[&src_id].output_disabled));
+            assert_eq!(xa2_voice_set_output_voices(src, std::ptr::null()), 0);
+            assert!(with_audio(|a| !a.xaudio2.sources[&src_id].output_disabled));
+
+            // Effect chains on creation are rejected and leave no voice.
+            let chain = [1u64, 0x1000];
+            let mut fx_voice = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(
+                xa2_create_submix_voice(xa2, &mut fx_voice, 2, 48_000, 0, 0, std::ptr::null(), chain.as_ptr().cast()),
+                E_NOTIMPL
+            );
+            assert!(fx_voice.is_null());
+
+            // XMA1 is rejected with a specific diagnostic.
+            let mut xma1 = wfx;
+            xma1[0..2].copy_from_slice(&0x165u16.to_le_bytes());
+            let mut none = std::ptr::null_mut();
+            assert_eq!(
+                xa2_create_source_voice(xa2, &mut none, xma1.as_ptr(), 0, 2.0, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()),
+                XAUDIO2_E_INVALID_CALL
+            );
+            assert!(none.is_null());
+
+            for v in [src, sub_a, sub_b] {
+                xa2_voice_destroy(v);
+            }
+            xa2_release(xa2);
+        }
+    }
 
     /// A title's `IXAudio2VoiceCallback`: counts buffer ends and records the
     /// last context.

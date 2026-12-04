@@ -84,6 +84,20 @@ impl WaveFormat {
     }
 }
 
+/// Why [`WaveFormat::from_waveformatex`] rejected `b`, for diagnostics.
+pub fn unsupported_format_reason(b: &[u8]) -> String {
+    let u16_at = |o: usize| b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    match (u16_at(0), u16_at(14)) {
+        (None, _) | (_, None) => "truncated WAVEFORMATEX".into(),
+        // XMA1 uses its own stream layout; only XMA2 packets are decoded.
+        (Some(0x165), _) => "XMA1 (WAVE_FORMAT_XMA 0x0165) is not supported; only XMA2 is decoded".into(),
+        (Some(tag), Some(bits)) => format!(
+            "unsupported WAVEFORMATEX tag {tag:#06x} with {bits} bits per sample \
+             (supported: PCM16, float32, XMA2, Opus)"
+        ),
+    }
+}
+
 /// Pure-Rust `XDsp` partitioned 2048-point radix-2 FFT overlap-save
 /// In-place radix-2 Cooley-Tukey FFT/IFFT over complex `(re, im)` pairs.
 /// `buf.len()` must be a power of two.
@@ -716,6 +730,8 @@ pub struct SourceVoice {
     /// Multi-send routing list (`IXAudio2Voice::SetOutputVoices`). When non-empty,
     /// overrides `submix_target` and fans out to every listed destination voice.
     pub send_targets: Vec<u32>,
+    /// `SetOutputVoices` with zero sends: the voice plays but is not heard.
+    pub output_disabled: bool,
     /// `IXAudio2VoiceCallback*` (0: none).
     pub callback: usize,
     queue: VecDeque<Playing>,
@@ -766,6 +782,7 @@ impl SourceVoice {
             playing: false,
             submix_target: None,
             send_targets: Vec::new(),
+            output_disabled: false,
             callback: 0,
             queue: VecDeque::new(),
             samples_played: 0,
@@ -1121,6 +1138,71 @@ pub struct SubmixVoice {
     pub id: u32,
     pub volume: f32,
     pub effects: Vec<DspEffect>,
+    /// Per-channel gains. The mixer is stereo, so channels 0 and 1 scale the
+    /// left and right buses.
+    pub channel_volumes: [f32; 8],
+    /// Stereo output matrix `[L->L, R->L, L->R, R->R]` (destination-major,
+    /// as XAudio2 lays out level matrices).
+    pub output_matrix: Option<[f32; 4]>,
+    /// Destination voices (`SetOutputVoices`); empty sends to the mastering voice.
+    pub send_targets: Vec<u32>,
+    /// `SetOutputVoices` with zero sends: processed but not heard.
+    pub output_disabled: bool,
+}
+
+impl SubmixVoice {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            volume: 1.0,
+            effects: Vec::new(),
+            channel_volumes: [1.0; 8],
+            output_matrix: None,
+            send_targets: Vec::new(),
+            output_disabled: false,
+        }
+    }
+
+    /// Applies volume, channel volumes and the output matrix to a stereo bus.
+    fn apply_output_gains(&self, buf: &mut [f32]) {
+        let (gl, gr) = (self.channel_volumes[0], self.channel_volumes[1]);
+        for frame in buf.chunks_exact_mut(2) {
+            let l = frame[0] * self.volume * gl;
+            let r = frame[1] * self.volume * gr;
+            let (l, r) = match self.output_matrix {
+                Some([ll, rl, lr, rr]) => (l * ll + r * rl, l * lr + r * rr),
+                None => (l, r),
+            };
+            frame[0] = l;
+            frame[1] = r;
+        }
+    }
+}
+
+/// Converts an XAudio2 level matrix (`dst_channels` rows of `src_channels`
+/// gains, element `[d * src + s]`) to the mixer's stereo form: rows for the
+/// left and right buses. A mono destination feeds both buses; destination
+/// channels past the first two have no bus in the stereo mixer and are
+/// dropped. Returns `None` for a malformed matrix.
+pub fn stereo_rows_from_level_matrix(
+    matrix: &[f32],
+    src_channels: usize,
+    dst_channels: usize,
+) -> Option<Vec<f32>> {
+    if src_channels == 0
+        || dst_channels == 0
+        || matrix.len() != src_channels.checked_mul(dst_channels)?
+        || matrix.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let left = &matrix[..src_channels];
+    let right = if dst_channels >= 2 {
+        &matrix[src_channels..2 * src_channels]
+    } else {
+        left
+    };
+    Some(left.iter().chain(right).copied().collect())
 }
 
 /// A deferred XAudio2 voice parameter change queued under a non-zero `OperationSet`.
@@ -1207,8 +1289,13 @@ impl XAudio2Engine {
                 }
             }
             PendingVoiceOp::SetChannelVolumes { voice_id, volumes } => {
-                if let Some(v) = self.sources.get_mut(&voice_id) {
-                    for (dst, &src) in v.channel_volumes.iter_mut().zip(volumes.iter()) {
+                let target = if let Some(v) = self.sources.get_mut(&voice_id) {
+                    Some(&mut v.channel_volumes)
+                } else {
+                    self.submixes.get_mut(&voice_id).map(|s| &mut s.channel_volumes)
+                };
+                if let Some(channel_volumes) = target {
+                    for (dst, &src) in channel_volumes.iter_mut().zip(volumes.iter()) {
                         *dst = src;
                     }
                 }
@@ -1216,28 +1303,89 @@ impl XAudio2Engine {
             PendingVoiceOp::SetOutputMatrix { voice_id, matrix } => {
                 if let Some(v) = self.sources.get_mut(&voice_id) {
                     v.output_matrix = Some(matrix);
+                } else if let Some(s) = self.submixes.get_mut(&voice_id) {
+                    // `matrix` is in stereo-row form: [L row; R row].
+                    let half = matrix.len() / 2;
+                    let at = |row: usize, col: usize| {
+                        if col < half { matrix[row * half + col] } else { 0.0 }
+                    };
+                    s.output_matrix = Some(if half == 1 {
+                        // Mono submix: its one bus (both stereo lanes carry it).
+                        [at(0, 0), 0.0, at(1, 0), 0.0]
+                    } else {
+                        [at(0, 0), at(0, 1), at(1, 0), at(1, 1)]
+                    });
                 }
             }
             PendingVoiceOp::SetSendTargets { voice_id, targets } => {
                 if let Some(v) = self.sources.get_mut(&voice_id) {
                     v.submix_target = targets.first().copied();
                     v.send_targets = targets;
+                } else if let Some(s) = self.submixes.get_mut(&voice_id) {
+                    s.send_targets = targets;
                 }
             }
         }
     }
 
+    /// `IXAudio2Voice::SetOutputVoices`: `None` restores the default (the
+    /// mastering voice), `Some(empty)` silences the voice's output, and a
+    /// list routes it to each destination.
+    pub fn set_output_voices(&mut self, voice_id: u32, targets: Option<Vec<u32>>) {
+        let disabled = targets.as_ref().is_some_and(Vec::is_empty);
+        let targets = targets.unwrap_or_default();
+        if let Some(v) = self.sources.get_mut(&voice_id) {
+            v.output_disabled = disabled;
+            v.submix_target = targets.first().copied();
+            v.send_targets = targets;
+        } else if let Some(s) = self.submixes.get_mut(&voice_id) {
+            s.output_disabled = disabled;
+            s.send_targets = targets;
+        }
+    }
+
     pub fn create_submix_voice(&mut self) -> u32 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.submixes.insert(
-            id,
-            SubmixVoice {
-                id,
-                volume: 1.0,
-                effects: Vec::new(),
-            },
-        );
+        self.submixes.insert(id, SubmixVoice::new(id));
         id
+    }
+
+    /// Submix ids ordered so every submix is mixed before the submixes it
+    /// sends to (deepest first). Chains longer than 16 or cycles are cut:
+    /// their remaining output goes to the master bus.
+    fn submix_order(&self) -> Vec<u32> {
+        fn depth(
+            eng: &XAudio2Engine,
+            id: u32,
+            memo: &mut HashMap<u32, u32>,
+            guard: u32,
+        ) -> u32 {
+            if let Some(&d) = memo.get(&id) {
+                return d;
+            }
+            let d = if guard >= 16 {
+                0
+            } else {
+                eng.submixes.get(&id).map_or(0, |s| {
+                    s.send_targets
+                        .iter()
+                        .filter(|&&t| t != id && t != eng.mastering && eng.submixes.contains_key(&t))
+                        .map(|&t| 1 + depth(eng, t, memo, guard + 1))
+                        .max()
+                        .unwrap_or(0)
+                })
+            };
+            memo.insert(id, d);
+            d
+        }
+        let mut memo = HashMap::new();
+        let mut ids: Vec<(u32, u32)> = self
+            .submixes
+            .keys()
+            .map(|&id| (depth(self, id, &mut memo, 0), id))
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn create_source_voice(&mut self, format: WaveFormat) -> u32 {
@@ -1253,6 +1401,10 @@ impl XAudio2Engine {
             if v.submix_target == Some(id) {
                 v.submix_target = None;
             }
+            v.send_targets.retain(|&t| t != id);
+        }
+        for s in self.submixes.values_mut() {
+            s.send_targets.retain(|&t| t != id);
         }
     }
 
@@ -1277,28 +1429,34 @@ impl XAudio2Engine {
         let rate = self.master_sample_rate;
         let mut ids: Vec<u32> = self.sources.keys().copied().collect();
         ids.sort_unstable();
+        let mastering = self.mastering;
+        // Adds `src` to `target`'s bus, or the master bus when `target` is
+        // the mastering voice or not a pending submix.
+        let route = |bufs: &mut HashMap<u32, Vec<f32>>, master: &mut [f32], target: u32, src: &[f32]| {
+            let dst = match bufs.get_mut(&target) {
+                Some(buf) if target != mastering => buf.as_mut_slice(),
+                _ => master,
+            };
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d += s;
+            }
+        };
         for id in ids {
             let voice = self.sources.get_mut(&id).expect("listed");
-            if !voice.send_targets.is_empty() {
+            if voice.output_disabled {
+                // Plays (callbacks, positions) but feeds no destination.
+                let mut scratch = vec![0.0f32; frames * 2];
+                voice.mix_into(&mut scratch, frames, rate, &mut events);
+            } else if !voice.send_targets.is_empty() {
                 let mut scratch = vec![0.0f32; frames * 2];
                 voice.mix_into(&mut scratch, frames, rate, &mut events);
                 for &target in &voice.send_targets {
-                    if target != self.mastering
-                        && let Some(buf) = submix_bufs.get_mut(&target)
-                    {
-                        for (d, &s) in buf.iter_mut().zip(scratch.iter()) {
-                            *d += s;
-                        }
-                    } else {
-                        for (d, &s) in master.iter_mut().zip(scratch.iter()) {
-                            *d += s;
-                        }
-                    }
+                    route(&mut submix_bufs, &mut master, target, &scratch);
                 }
             } else {
                 match voice
                     .submix_target
-                    .filter(|t| *t != self.mastering)
+                    .filter(|t| *t != mastering)
                     .and_then(|t| submix_bufs.get_mut(&t))
                 {
                     Some(buf) => voice.mix_into(buf, frames, rate, &mut events),
@@ -1307,21 +1465,40 @@ impl XAudio2Engine {
             }
         }
 
-        for (id, sub) in &mut self.submixes {
-            if *id == self.mastering {
+        // Deepest submixes first, so each bus is complete before it is sent on.
+        for id in self.submix_order() {
+            if id == mastering {
                 continue;
             }
-            if let Some(buf) = submix_bufs.get_mut(id) {
-                for fx in &mut sub.effects {
-                    fx.process_stereo(buf);
-                }
-                for (m, &s) in master.iter_mut().zip(buf.iter()) {
-                    *m += s * sub.volume;
+            let Some(mut buf) = submix_bufs.remove(&id) else {
+                continue;
+            };
+            let sub = self.submixes.get_mut(&id).expect("listed");
+            for fx in &mut sub.effects {
+                fx.process_stereo(&mut buf);
+            }
+            sub.apply_output_gains(&mut buf);
+            if sub.output_disabled {
+                continue;
+            }
+            if sub.send_targets.is_empty() {
+                route(&mut submix_bufs, &mut master, mastering, &buf);
+            } else {
+                for &target in &sub.send_targets {
+                    route(&mut submix_bufs, &mut master, target, &buf);
                 }
             }
         }
 
-        let mv = self.master_volume * self.submixes.get(&self.mastering).map_or(1.0, |m| m.volume);
+        let mv = self.master_volume;
+        if let Some(m) = self.submixes.get(&mastering) {
+            // The mastering voice's own volume and per-channel gains.
+            let (gl, gr) = (m.volume * m.channel_volumes[0], m.volume * m.channel_volumes[1]);
+            for frame in master.chunks_exact_mut(2) {
+                frame[0] *= gl;
+                frame[1] *= gr;
+            }
+        }
         for s in &mut master {
             *s *= mv;
         }

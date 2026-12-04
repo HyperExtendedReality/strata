@@ -11,18 +11,6 @@ pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn write_buf(buf: &mut crate::runner::BdaBuffer, data: &[u8]) {
-    // SAFETY: BDA buffers are persistently mapped host-visible memory of at least uf.size bytes.
-    let n = data.len().min(buf.size as usize);
-    unsafe { buf.as_mut_slice::<u8>(n).copy_from_slice(&data[..n]) };
-}
-
-fn read_buf(buf: &crate::runner::BdaBuffer, out: &mut [u8]) {
-    let n = out.len().min(buf.size as usize);
-    // SAFETY: as in write_buf; the dispatch has completed before readback.
-    out[..n].copy_from_slice(unsafe { buf.as_slice::<u8>(n) });
-}
-
 fn push_u64(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
@@ -54,44 +42,120 @@ pub fn cas_9tap_push(
     p
 }
 
-/// RAII guard for a `BdaBuffer` allocated from `ComputeRunner`.
-/// Ensures multi-allocation paths never leak earlier buffers on early `?` returns.
-struct ScopedBda<'a> {
-    runner: &'a ComputeRunner,
-    buf: Option<crate::runner::BdaBuffer>,
+/// The allocation and dispatch operations the BDA passes below need.
+///
+/// [`ComputeRunner`] implements it; tests substitute a failure-injecting
+/// backend to prove every allocation is released on every error path.
+///
+/// Contract for [`Self::dispatch`]: when it returns, `Ok` or `Err`, the
+/// device no longer accesses any buffer the dispatch used. For
+/// `ComputeRunner` this holds because submission waits on its fence, a
+/// failed fence wait (other than device loss, after which destruction is
+/// permitted) waits again for the submission to land, and a failed
+/// `vkQueueSubmit` submitted nothing.
+pub(crate) trait PassBackend {
+    type Buf;
+    fn alloc(&self, size: u64) -> Result<Self::Buf, GpuError>;
+    fn free(&self, buf: Self::Buf);
+    fn bda(buf: &Self::Buf) -> u64;
+    fn size(buf: &Self::Buf) -> u64;
+    /// Copies `data` to the start of `buf` (`data.len() <= size(buf)`).
+    fn write(buf: &mut Self::Buf, data: &[u8]);
+    /// Copies the start of `buf` into `out` (`out.len() <= size(buf)`).
+    fn read(buf: &Self::Buf, out: &mut [u8]);
+    fn dispatch(&self, words: &[u32], push: &[u8], groups: [u32; 3]) -> Result<(), GpuError>;
 }
 
-impl<'a> ScopedBda<'a> {
-    fn alloc(runner: &'a ComputeRunner, size: u64) -> Result<Self, GpuError> {
-        let buf = runner.alloc_bda_buffer(size)?;
+impl PassBackend for ComputeRunner {
+    type Buf = crate::runner::BdaBuffer;
+
+    fn alloc(&self, size: u64) -> Result<Self::Buf, GpuError> {
+        self.alloc_bda_buffer(size)
+    }
+
+    fn free(&self, buf: Self::Buf) {
+        self.free_bda_buffer(buf);
+    }
+
+    fn bda(buf: &Self::Buf) -> u64 {
+        buf.bda
+    }
+
+    fn size(buf: &Self::Buf) -> u64 {
+        buf.size
+    }
+
+    fn write(buf: &mut Self::Buf, data: &[u8]) {
+        // SAFETY: BDA buffers are persistently mapped host-visible memory of
+        // `buf.size` bytes; ScopedBda::write checked the length.
+        unsafe { buf.as_mut_slice::<u8>(data.len()).copy_from_slice(data) };
+    }
+
+    fn read(buf: &Self::Buf, out: &mut [u8]) {
+        // SAFETY: as in `write`; the dispatch has completed before readback.
+        out.copy_from_slice(unsafe { buf.as_slice::<u8>(out.len()) });
+    }
+
+    fn dispatch(&self, words: &[u32], push: &[u8], groups: [u32; 3]) -> Result<(), GpuError> {
+        self.dispatch_spirv(words, push, groups)
+    }
+}
+
+/// RAII guard for a pass buffer: multi-allocation paths never leak earlier
+/// buffers on early `?` returns, and buffers outlive the (waited) dispatch
+/// because guards drop only after it returns.
+struct ScopedBda<'a, B: PassBackend> {
+    backend: &'a B,
+    buf: Option<B::Buf>,
+}
+
+impl<'a, B: PassBackend> ScopedBda<'a, B> {
+    fn alloc(backend: &'a B, size: u64) -> Result<Self, GpuError> {
+        let buf = backend.alloc(size)?;
         Ok(Self {
-            runner,
+            backend,
             buf: Some(buf),
         })
     }
 
-    fn bda(&self) -> u64 {
-        self.buf.as_ref().expect("ScopedBda already freed").bda
-    }
-
-    fn as_ref(&self) -> &crate::runner::BdaBuffer {
+    fn get(&self) -> &B::Buf {
         self.buf.as_ref().expect("ScopedBda already freed")
     }
 
-    fn as_mut(&mut self) -> &mut crate::runner::BdaBuffer {
-        self.buf.as_mut().expect("ScopedBda already freed")
+    fn bda(&self) -> u64 {
+        B::bda(self.get())
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), GpuError> {
+        let buf = self.buf.as_mut().expect("ScopedBda already freed");
+        if data.len() as u64 > B::size(buf) {
+            return Err(GpuError::Unsupported("pass input larger than its buffer"));
+        }
+        B::write(buf, data);
+        Ok(())
+    }
+
+    fn read(&self, out: &mut [u8]) -> Result<(), GpuError> {
+        if out.len() as u64 > B::size(self.get()) {
+            return Err(GpuError::Unsupported("pass readback larger than its buffer"));
+        }
+        B::read(self.get(), out);
+        Ok(())
     }
 }
 
-impl Drop for ScopedBda<'_> {
+impl<B: PassBackend> Drop for ScopedBda<'_, B> {
     fn drop(&mut self) {
         if let Some(buf) = self.buf.take() {
-            self.runner.free_bda_buffer(buf);
+            self.backend.free(buf);
         }
     }
 }
 
-/// Conservative Vulkan guaranteed `maxComputeWorkGroupCount` per dimension.
+/// Vulkan's guaranteed minimum `maxComputeWorkGroupCount` per dimension.
+/// `ComputeRunner` splits larger dispatches with `vkCmdDispatchBase`, so the
+/// device limit is never exceeded; this bound is a conservative input cap
+/// (8 × 65 535 texels per axis) that holds on every conformant device.
 const MAX_DISPATCH_GROUPS_PER_DIM: u32 = 65_535;
 
 /// Validate inputs for `msaa_resolve.slang` before allocating or dispatching.
@@ -297,13 +361,32 @@ pub fn run_cas_9tap(
     sharpness: f32,
     shadow_lift: f32,
 ) -> Result<Vec<u8>, GpuError> {
+    cas_9tap_with(runner, src_rgba, width, height, sharpness, shadow_lift)
+}
+
+fn cas_9tap_with<B: PassBackend>(
+    backend: &B,
+    src_rgba: &[u8],
+    width: u32,
+    height: u32,
+    sharpness: f32,
+    shadow_lift: f32,
+) -> Result<Vec<u8>, GpuError> {
     let byte_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or(GpuError::Unsupported("cas_9tap buffer size overflow"))?;
-    let mut src_buf = ScopedBda::alloc(runner, byte_len.max(4) as u64)?;
-    let dst_buf = ScopedBda::alloc(runner, byte_len.max(4) as u64)?;
-    write_buf(src_buf.as_mut(), src_rgba);
+    if src_rgba.len() != byte_len {
+        return Err(GpuError::Unsupported(
+            "cas_9tap source length does not match width * height * 4",
+        ));
+    }
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut src_buf = ScopedBda::alloc(backend, byte_len as u64)?;
+    let dst_buf = ScopedBda::alloc(backend, byte_len as u64)?;
+    src_buf.write(src_rgba)?;
     let push = cas_9tap_push(
         src_buf.bda(),
         dst_buf.bda(),
@@ -313,9 +396,9 @@ pub fn run_cas_9tap(
         shadow_lift,
     );
     let words = spirv_words(strata_runtime_shaders::CAS_9TAP_SPV);
-    runner.dispatch_spirv(&words, &push, [width.div_ceil(8), height.div_ceil(8), 1])?;
+    backend.dispatch(&words, &push, [width.div_ceil(8), height.div_ceil(8), 1])?;
     let mut out = vec![0u8; byte_len];
-    read_buf(dst_buf.as_ref(), &mut out);
+    dst_buf.read(&mut out)?;
     Ok(out)
 }
 
@@ -469,6 +552,314 @@ pub fn bcpack_decode_push(
     p
 }
 
+/// A source rectangle and destination origin for a region MSAA resolve
+/// (`ResolveSubresourceRegion`-style), in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsaaResolveRegion {
+    /// Full extent of the packed multisampled source surface.
+    pub src_extent: [u32; 2],
+    /// `[x, y, width, height]` of the source rectangle.
+    pub src_rect: [u32; 4],
+    /// Full extent of the single-sample destination surface.
+    pub dst_extent: [u32; 2],
+    /// Destination `[x, y]` of the rectangle's top-left pixel.
+    pub dst_origin: [u32; 2],
+}
+
+/// Bytes per source sample / destination pixel for `format_mode`.
+const fn msaa_pixel_bytes(format_mode: u32) -> usize {
+    if format_mode == 1 { 16 } else { 4 }
+}
+
+/// Validate a region resolve against both surfaces. Returns the bytes per
+/// pixel. The whole-surface checks of [`validate_msaa_resolve_inputs`]
+/// apply to the source and to the rectangle.
+pub fn validate_msaa_resolve_region(
+    src_len: usize,
+    dst_len: usize,
+    region: &MsaaResolveRegion,
+    sample_count: u32,
+    format_mode: u32,
+) -> Result<usize, GpuError> {
+    let [sw, sh] = region.src_extent;
+    let [rx, ry, rw, rh] = region.src_rect;
+    let [dw, dh] = region.dst_extent;
+    let [dx, dy] = region.dst_origin;
+    validate_msaa_resolve_inputs(src_len, sw, sh, sample_count, format_mode)?;
+    validate_msaa_resolve_inputs(usize::MAX, rw, rh, sample_count, format_mode)?;
+    let inside = |origin: u32, len: u32, extent: u32| {
+        origin.checked_add(len).is_some_and(|end| end <= extent)
+    };
+    if !inside(rx, rw, sw) || !inside(ry, rh, sh) {
+        return Err(GpuError::Unsupported("msaa_resolve source rectangle out of bounds"));
+    }
+    if !inside(dx, rw, dw) || !inside(dy, rh, dh) {
+        return Err(GpuError::Unsupported(
+            "msaa_resolve destination rectangle out of bounds",
+        ));
+    }
+    let pixel_bytes = msaa_pixel_bytes(format_mode);
+    let required_dst = (dw as usize)
+        .checked_mul(dh as usize)
+        .and_then(|px| px.checked_mul(pixel_bytes))
+        .ok_or(GpuError::Unsupported("msaa_resolve destination size overflow"))?;
+    if dst_len < required_dst {
+        return Err(GpuError::Unsupported(
+            "msaa_resolve destination buffer too small for its extent",
+        ));
+    }
+    Ok(pixel_bytes)
+}
+
+/// Packs the rectangle's samples into a tight `rw * rh * samples` surface.
+fn gather_msaa_rect(src: &[u8], region: &MsaaResolveRegion, samples: usize, px: usize) -> Vec<u8> {
+    let [sw, _] = region.src_extent;
+    let [rx, ry, rw, rh] = region.src_rect.map(|v| v as usize);
+    let row = rw * samples * px;
+    let mut out = Vec::with_capacity(row * rh);
+    for y in ry..ry + rh {
+        let start = (y * sw as usize + rx) * samples * px;
+        out.extend_from_slice(&src[start..start + row]);
+    }
+    out
+}
+
+/// Writes a tight `rw * rh` resolved block into `dst` at the region's origin.
+fn scatter_resolved_rect(resolved: &[u8], dst: &mut [u8], region: &MsaaResolveRegion, px: usize) {
+    let [dw, _] = region.dst_extent;
+    let [dx, dy] = region.dst_origin.map(|v| v as usize);
+    let [_, _, rw, rh] = region.src_rect.map(|v| v as usize);
+    for y in 0..rh {
+        let start = ((dy + y) * dw as usize + dx) * px;
+        dst[start..start + rw * px].copy_from_slice(&resolved[y * rw * px..(y + 1) * rw * px]);
+    }
+}
+
+/// CPU reference for a region resolve: pixels outside the destination
+/// rectangle keep their previous contents.
+pub fn msaa_resolve_region_cpu_reference(
+    src: &[u8],
+    dst: &mut [u8],
+    region: &MsaaResolveRegion,
+    sample_count: u32,
+    format_mode: u32,
+) -> Result<(), GpuError> {
+    let px = validate_msaa_resolve_region(src.len(), dst.len(), region, sample_count, format_mode)?;
+    let [_, _, rw, rh] = region.src_rect;
+    let packed = gather_msaa_rect(src, region, sample_count as usize, px);
+    let resolved = msaa_resolve_cpu_reference(&packed, rw, rh, sample_count, format_mode)?;
+    scatter_resolved_rect(&resolved, dst, region, px);
+    Ok(())
+}
+
+fn msaa_resolve_with<B: PassBackend>(
+    backend: &B,
+    src: &[u8],
+    width: u32,
+    height: u32,
+    sample_count: u32,
+    format_mode: u32,
+) -> Result<Vec<u8>, GpuError> {
+    let (required_src_len, dst_len) =
+        validate_msaa_resolve_inputs(src.len(), width, height, sample_count, format_mode)?;
+    if dst_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut src_buf = ScopedBda::alloc(backend, required_src_len as u64)?;
+    let dst_buf = ScopedBda::alloc(backend, dst_len as u64)?;
+    src_buf.write(&src[..required_src_len])?;
+    let pc = msaa_resolve_push(
+        src_buf.bda(),
+        dst_buf.bda(),
+        width,
+        height,
+        sample_count,
+        format_mode,
+    );
+    let words = spirv_words(strata_runtime_shaders::MSAA_RESOLVE_SPV);
+    backend.dispatch(&words, &pc, [width.div_ceil(8), height.div_ceil(8), 1])?;
+    let mut out = vec![0u8; dst_len];
+    dst_buf.read(&mut out)?;
+    Ok(out)
+}
+
+fn chunk_dirty_hash_with<B: PassBackend>(
+    backend: &B,
+    src: &[u8],
+    prev_hashes: &mut [u32],
+) -> Result<Vec<u32>, GpuError> {
+    let chunks = (src.len() / 64).min(prev_hashes.len());
+    if chunks == 0 {
+        return Ok(Vec::new());
+    }
+    let count = u32::try_from(chunks)
+        .map_err(|_| GpuError::Unsupported("chunk_dirty_hash chunk count exceeds u32"))?;
+    let mut src_buf = ScopedBda::alloc(backend, (chunks * 64) as u64)?;
+    let mut hash_buf = ScopedBda::alloc(backend, (chunks * 4) as u64)?;
+    let flag_buf = ScopedBda::alloc(backend, (chunks * 4) as u64)?;
+    src_buf.write(&src[..chunks * 64])?;
+    let prev_bytes: Vec<u8> = prev_hashes[..chunks]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    hash_buf.write(&prev_bytes)?;
+    let pc = chunk_dirty_hash_push(src_buf.bda(), hash_buf.bda(), flag_buf.bda(), count);
+    let words = spirv_words(strata_runtime_shaders::CHUNK_DIRTY_HASH_SPV);
+    backend.dispatch(&words, &pc, [count.div_ceil(64), 1, 1])?;
+    let mut flags_bytes = vec![0u8; chunks * 4];
+    let mut new_hash_bytes = vec![0u8; chunks * 4];
+    flag_buf.read(&mut flags_bytes)?;
+    hash_buf.read(&mut new_hash_bytes)?;
+    // Only commit the new hashes once every step succeeded.
+    for (dst, c) in prev_hashes[..chunks]
+        .iter_mut()
+        .zip(new_hash_bytes.chunks_exact(4))
+    {
+        *dst = u32::from_le_bytes(c.try_into().unwrap());
+    }
+    Ok(flags_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+fn scatter_upload_with<B: PassBackend>(
+    backend: &B,
+    dst_addr: u64,
+    entries: &[(u32, u32)],
+) -> Result<(), GpuError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let count = u32::try_from(entries.len())
+        .map_err(|_| GpuError::Unsupported("scatter_upload entry count exceeds u32"))?;
+    let bytes: Vec<u8> = entries
+        .iter()
+        .flat_map(|&(off, val)| [off.to_le_bytes(), val.to_le_bytes()].concat())
+        .collect();
+    let mut ent_buf = ScopedBda::alloc(backend, bytes.len() as u64)?;
+    ent_buf.write(&bytes)?;
+    let pc = scatter_upload_push(dst_addr, ent_buf.bda(), count, 0, 0);
+    let words = spirv_words(strata_runtime_shaders::SCATTER_UPLOAD_SPV);
+    backend.dispatch(&words, &pc, [count.div_ceil(64), 1, 1])
+}
+
+fn rect_expand_with<B: PassBackend>(
+    backend: &B,
+    src_verts: &[[f32; 4]],
+) -> Result<Vec<[f32; 4]>, GpuError> {
+    let rect_count = src_verts.len() / 3;
+    if rect_count == 0 {
+        return Ok(Vec::new());
+    }
+    let count = u32::try_from(rect_count)
+        .map_err(|_| GpuError::Unsupported("rect_expand rectangle count exceeds u32"))?;
+    let src_bytes: Vec<u8> = src_verts[..rect_count * 3]
+        .iter()
+        .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+        .collect();
+    let dst_len = rect_count
+        .checked_mul(6 * 16)
+        .ok_or(GpuError::Unsupported("rect_expand output size overflow"))?;
+    let mut src_buf = ScopedBda::alloc(backend, src_bytes.len() as u64)?;
+    let dst_buf = ScopedBda::alloc(backend, dst_len as u64)?;
+    src_buf.write(&src_bytes)?;
+    let pc = rect_expand_push(src_buf.bda(), dst_buf.bda(), count);
+    let words = spirv_words(strata_runtime_shaders::RECT_EXPAND_SPV);
+    backend.dispatch(&words, &pc, [count.div_ceil(64), 1, 1])?;
+    let mut out_bytes = vec![0u8; dst_len];
+    dst_buf.read(&mut out_bytes)?;
+    Ok(out_bytes
+        .chunks_exact(16)
+        .map(|c| {
+            [
+                f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                f32::from_le_bytes(c[8..12].try_into().unwrap()),
+                f32::from_le_bytes(c[12..16].try_into().unwrap()),
+            ]
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlay_hud_with<B: PassBackend>(
+    backend: &B,
+    fb_addr: u64,
+    frametimes_ms: &[f32],
+    fb_width: u32,
+    fb_height: u32,
+    box_rect: [u32; 4],
+    vram_ratio: f32,
+    ram_ratio: f32,
+    backdrop_alpha: f32,
+) -> Result<(), GpuError> {
+    if box_rect[2] == 0 || box_rect[3] == 0 {
+        return Ok(());
+    }
+    let mut samples = [0f32; 120];
+    let count = frametimes_ms.len().min(120);
+    samples[..count].copy_from_slice(&frametimes_ms[..count]);
+    let ft_bytes: Vec<u8> = samples.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let mut ft_buf = ScopedBda::alloc(backend, ft_bytes.len() as u64)?;
+    ft_buf.write(&ft_bytes)?;
+    let pc = overlay_hud_push(
+        fb_addr,
+        ft_buf.bda(),
+        fb_width,
+        fb_height,
+        box_rect,
+        vram_ratio,
+        ram_ratio,
+        backdrop_alpha,
+        count as u32,
+    );
+    let words = spirv_words(strata_runtime_shaders::OVERLAY_HUD_SPV);
+    backend.dispatch(
+        &words,
+        &pc,
+        [box_rect[2].div_ceil(8), box_rect[3].div_ceil(8), 1],
+    )
+}
+
+fn bcpack_decode_with<B: PassBackend>(
+    backend: &B,
+    endpoints: &[u8],
+    indices: &[u8],
+    block_count: u32,
+    block_bytes: u32,
+    format_id: u32,
+) -> Result<Vec<u8>, GpuError> {
+    let (required_stream_bytes, out_len) = validate_bcpack_decode_inputs(
+        endpoints.len(),
+        indices.len(),
+        block_count,
+        block_bytes,
+        format_id,
+    )?;
+    if out_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ep_buf = ScopedBda::alloc(backend, required_stream_bytes as u64)?;
+    let mut ix_buf = ScopedBda::alloc(backend, required_stream_bytes as u64)?;
+    let dst_buf = ScopedBda::alloc(backend, out_len as u64)?;
+    ep_buf.write(&endpoints[..required_stream_bytes])?;
+    ix_buf.write(&indices[..required_stream_bytes])?;
+    let pc = bcpack_decode_push(
+        ep_buf.bda(),
+        ix_buf.bda(),
+        dst_buf.bda(),
+        block_count,
+        block_bytes,
+        format_id,
+    );
+    let words = spirv_words(strata_runtime_shaders::BCPACK_DECODE_SPV);
+    backend.dispatch(&words, &pc, [block_count.div_ceil(64), 1, 1])?;
+    let mut out = vec![0u8; out_len];
+    dst_buf.read(&mut out)?;
+    Ok(out)
+}
+
 impl ComputeRunner {
     /// Dispatch `msaa_resolve.slang` on GPU to resolve an RGBA8/RGBA32F/R32F MSAA surface.
     pub fn msaa_resolve_gpu(
@@ -479,66 +870,38 @@ impl ComputeRunner {
         sample_count: u32,
         format_mode: u32,
     ) -> Result<Vec<u8>, GpuError> {
-        let (required_src_len, dst_len) =
-            validate_msaa_resolve_inputs(src.len(), width, height, sample_count, format_mode)?;
-        if dst_len == 0 {
-            return Ok(Vec::new());
-        }
-        let mut src_buf = ScopedBda::alloc(self, required_src_len as u64)?;
-        let dst_buf = ScopedBda::alloc(self, dst_len as u64)?;
-        write_buf(src_buf.as_mut(), &src[..required_src_len]);
-        let pc = msaa_resolve_push(
-            src_buf.bda(),
-            dst_buf.bda(),
-            width,
-            height,
-            sample_count,
-            format_mode,
-        );
-        let words = spirv_words(strata_runtime_shaders::MSAA_RESOLVE_SPV);
-        self.dispatch_spirv(&words, &pc, [width.div_ceil(8), height.div_ceil(8), 1])?;
-        let mut out = vec![0u8; dst_len];
-        read_buf(dst_buf.as_ref(), &mut out);
-        Ok(out)
+        msaa_resolve_with(self, src, width, height, sample_count, format_mode)
+    }
+
+    /// Resolve `region.src_rect` of a packed multisampled surface into `dst`
+    /// at `region.dst_origin` with `msaa_resolve.slang`. Pixels of `dst`
+    /// outside the rectangle are left unchanged; `dst` is untouched on error.
+    pub fn msaa_resolve_region_gpu(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        region: &MsaaResolveRegion,
+        sample_count: u32,
+        format_mode: u32,
+    ) -> Result<(), GpuError> {
+        let px =
+            validate_msaa_resolve_region(src.len(), dst.len(), region, sample_count, format_mode)?;
+        let [_, _, rw, rh] = region.src_rect;
+        let packed = gather_msaa_rect(src, region, sample_count as usize, px);
+        let resolved = msaa_resolve_with(self, &packed, rw, rh, sample_count, format_mode)?;
+        scatter_resolved_rect(&resolved, dst, region, px);
+        Ok(())
     }
 
     /// Dispatch `chunk_dirty_hash.slang` over 64-byte chunks, updating `prev_hashes`
     /// and returning per-chunk dirty flags (`1` = changed, `0` = clean).
+    /// `prev_hashes` is unchanged on error.
     pub fn chunk_dirty_hash_gpu(
         &self,
         src: &[u8],
         prev_hashes: &mut [u32],
     ) -> Result<Vec<u32>, GpuError> {
-        let chunks = (src.len() / 64).min(prev_hashes.len());
-        if chunks == 0 {
-            return Ok(Vec::new());
-        }
-        let mut src_buf = ScopedBda::alloc(self, (chunks * 64) as u64)?;
-        let mut hash_buf = ScopedBda::alloc(self, (chunks * 4) as u64)?;
-        let flag_buf = ScopedBda::alloc(self, (chunks * 4) as u64)?;
-        write_buf(src_buf.as_mut(), &src[..chunks * 64]);
-        let prev_bytes: Vec<u8> = prev_hashes[..chunks]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        write_buf(hash_buf.as_mut(), &prev_bytes);
-        let pc = chunk_dirty_hash_push(src_buf.bda(), hash_buf.bda(), flag_buf.bda(), chunks as u32);
-        let words = spirv_words(strata_runtime_shaders::CHUNK_DIRTY_HASH_SPV);
-        self.dispatch_spirv(&words, &pc, [(chunks as u32).div_ceil(64), 1, 1])?;
-        let mut flags_bytes = vec![0u8; chunks * 4];
-        let mut new_hash_bytes = vec![0u8; chunks * 4];
-        read_buf(flag_buf.as_ref(), &mut flags_bytes);
-        read_buf(hash_buf.as_ref(), &mut new_hash_bytes);
-        for (dst, c) in prev_hashes[..chunks]
-            .iter_mut()
-            .zip(new_hash_bytes.chunks_exact(4))
-        {
-            *dst = u32::from_le_bytes(c.try_into().unwrap());
-        }
-        Ok(flags_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect())
+        chunk_dirty_hash_with(self, src, prev_hashes)
     }
 
     /// Dispatch `scatter_upload.slang` to scatter `(dword_offset, value)` writes
@@ -548,53 +911,13 @@ impl ComputeRunner {
         dst_addr: u64,
         entries: &[(u32, u32)],
     ) -> Result<(), GpuError> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let bytes: Vec<u8> = entries
-            .iter()
-            .flat_map(|&(off, val)| [off.to_le_bytes(), val.to_le_bytes()].concat())
-            .collect();
-        let mut ent_buf = self.alloc_bda_buffer(bytes.len() as u64)?;
-        write_buf(&mut ent_buf, &bytes);
-        let pc = scatter_upload_push(dst_addr, ent_buf.bda, entries.len() as u32, 0, 0);
-        let words = spirv_words(strata_runtime_shaders::SCATTER_UPLOAD_SPV);
-        let res = self.dispatch_spirv(&words, &pc, [(entries.len() as u32).div_ceil(64), 1, 1]);
-        self.free_bda_buffer(ent_buf);
-        res
+        scatter_upload_with(self, dst_addr, entries)
     }
 
     /// Dispatch `rect_expand.slang` to expand N 3-vertex RectList primitives into
     /// 6-vertex triangle-list pairs on GPU.
     pub fn rect_expand_gpu(&self, src_verts: &[[f32; 4]]) -> Result<Vec<[f32; 4]>, GpuError> {
-        let rect_count = src_verts.len() / 3;
-        if rect_count == 0 {
-            return Ok(Vec::new());
-        }
-        let src_bytes: Vec<u8> = src_verts[..rect_count * 3]
-            .iter()
-            .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
-            .collect();
-        let dst_len = rect_count * 6 * 16;
-        let mut src_buf = ScopedBda::alloc(self, src_bytes.len() as u64)?;
-        let dst_buf = ScopedBda::alloc(self, dst_len as u64)?;
-        write_buf(src_buf.as_mut(), &src_bytes);
-        let pc = rect_expand_push(src_buf.bda(), dst_buf.bda(), rect_count as u32);
-        let words = spirv_words(strata_runtime_shaders::RECT_EXPAND_SPV);
-        self.dispatch_spirv(&words, &pc, [(rect_count as u32).div_ceil(64), 1, 1])?;
-        let mut out_bytes = vec![0u8; dst_len];
-        read_buf(dst_buf.as_ref(), &mut out_bytes);
-        Ok(out_bytes
-            .chunks_exact(16)
-            .map(|c| {
-                [
-                    f32::from_le_bytes(c[0..4].try_into().unwrap()),
-                    f32::from_le_bytes(c[4..8].try_into().unwrap()),
-                    f32::from_le_bytes(c[8..12].try_into().unwrap()),
-                    f32::from_le_bytes(c[12..16].try_into().unwrap()),
-                ]
-            })
-            .collect())
+        rect_expand_with(self, src_verts)
     }
 
     /// Dispatch `ambient_clamp.slang` in-place on an RGBA32F BDA surface.
@@ -635,34 +958,17 @@ impl ComputeRunner {
         ram_ratio: f32,
         backdrop_alpha: f32,
     ) -> Result<(), GpuError> {
-        if box_rect[2] == 0 || box_rect[3] == 0 {
-            return Ok(());
-        }
-        let mut samples = [0f32; 120];
-        let count = frametimes_ms.len().min(120);
-        samples[..count].copy_from_slice(&frametimes_ms[..count]);
-        let ft_bytes: Vec<u8> = samples.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let mut ft_buf = self.alloc_bda_buffer(ft_bytes.len() as u64)?;
-        write_buf(&mut ft_buf, &ft_bytes);
-        let pc = overlay_hud_push(
+        overlay_hud_with(
+            self,
             fb_addr,
-            ft_buf.bda,
+            frametimes_ms,
             fb_width,
             fb_height,
             box_rect,
             vram_ratio,
             ram_ratio,
             backdrop_alpha,
-            count as u32,
-        );
-        let words = spirv_words(strata_runtime_shaders::OVERLAY_HUD_SPV);
-        let res = self.dispatch_spirv(
-            &words,
-            &pc,
-            [box_rect[2].div_ceil(8), box_rect[3].div_ceil(8), 1],
-        );
-        self.free_bda_buffer(ft_buf);
-        res
+        )
     }
 
     /// Dispatch `bcpack_decode.slang` to unpack parallel BC1-BC7 blocks on GPU from
@@ -683,34 +989,7 @@ impl ComputeRunner {
         block_bytes: u32,
         format_id: u32,
     ) -> Result<Vec<u8>, GpuError> {
-        let (required_stream_bytes, out_len) = validate_bcpack_decode_inputs(
-            endpoints.len(),
-            indices.len(),
-            block_count,
-            block_bytes,
-            format_id,
-        )?;
-        if out_len == 0 {
-            return Ok(Vec::new());
-        }
-        let mut ep_buf = ScopedBda::alloc(self, required_stream_bytes as u64)?;
-        let mut ix_buf = ScopedBda::alloc(self, required_stream_bytes as u64)?;
-        let dst_buf = ScopedBda::alloc(self, out_len as u64)?;
-        write_buf(ep_buf.as_mut(), &endpoints[..required_stream_bytes]);
-        write_buf(ix_buf.as_mut(), &indices[..required_stream_bytes]);
-        let pc = bcpack_decode_push(
-            ep_buf.bda(),
-            ix_buf.bda(),
-            dst_buf.bda(),
-            block_count,
-            block_bytes,
-            format_id,
-        );
-        let words = spirv_words(strata_runtime_shaders::BCPACK_DECODE_SPV);
-        self.dispatch_spirv(&words, &pc, [block_count.div_ceil(64), 1, 1])?;
-        let mut out = vec![0u8; out_len];
-        read_buf(dst_buf.as_ref(), &mut out);
-        Ok(out)
+        bcpack_decode_with(self, endpoints, indices, block_count, block_bytes, format_id)
     }
 }
 
@@ -936,6 +1215,44 @@ mod tests {
         assert_eq!(bcpack_decode_push(1, 2, 3, 128, 16, 7).len(), 40);
     }
 
+    /// Host push builders against the push-constant blocks reflected from
+    /// the compiled Slang SPIR-V (sizes and that the host covers every byte).
+    #[test]
+    fn host_push_constants_match_reflected_slang_layouts() {
+        use strata_runtime_shaders as rs;
+        let cases: [(&str, &[u8], usize); 9] = [
+            ("msaa_resolve", rs::MSAA_RESOLVE_SPV, msaa_resolve_push(1, 2, 3, 4, 4, 0).len()),
+            ("chunk_dirty_hash", rs::CHUNK_DIRTY_HASH_SPV, chunk_dirty_hash_push(1, 2, 3, 4).len()),
+            ("scatter_upload", rs::SCATTER_UPLOAD_SPV, scatter_upload_push(1, 2, 3, 0, 0).len()),
+            ("rect_expand", rs::RECT_EXPAND_SPV, rect_expand_push(1, 2, 3).len()),
+            ("ambient_clamp", rs::AMBIENT_CLAMP_SPV, ambient_clamp_push(1, 2, 3, 0.1, 1.0, true).len()),
+            ("overlay_hud", rs::OVERLAY_HUD_SPV, overlay_hud_push(1, 2, 3, 4, [0; 4], 0.1, 0.2, 0.3, 4).len()),
+            ("bcpack_decode", rs::BCPACK_DECODE_SPV, bcpack_decode_push(1, 2, 3, 4, 16, 7).len()),
+            ("cas_9tap", rs::CAS_9TAP_SPV, cas_9tap_push(1, 2, 3, 4, 0.5, 0.1).len()),
+            ("upscale_easu", rs::UPSCALE_EASU_SPV, upscale_push(1, 2, [1, 1], [2, 2], 0.3).len()),
+        ];
+        for (name, spv, host_len) in cases {
+            let (size, offsets) = rs::reflect_push_constant_layout(spv)
+                .unwrap_or_else(|| panic!("{name}: no push-constant block"));
+            // Host blocks may carry trailing padding the shader never reads.
+            assert!(host_len >= size as usize, "{name}: host {host_len} < shader {size}");
+            assert!(host_len <= size.next_multiple_of(8) as usize, "{name}: host {host_len} vs shader {size}");
+            assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{name}: offsets {offsets:?}");
+        }
+        let (detile_size, _) = rs::reflect_push_constant_layout(rs::DETILE_SPV).unwrap();
+        let job = crate::gpu_decode::GpuDetileJob {
+            width: 8,
+            height: 8,
+            depth_or_slices: 1,
+            bytes_per_element: 4,
+            swizzle_mode: crate::gpu_decode::Gfx10SwizzleMode::Sw64KbS,
+            src_offset: 0,
+            dst_offset: 0,
+            tile_to_linear: true,
+        };
+        assert_eq!(job.to_push_constants(0, 0).unwrap().len(), detile_size as usize);
+    }
+
     #[test]
     fn msaa_resolve_validation_and_cpu_reference() {
         // Unsupported mode and sample count rejected.
@@ -946,6 +1263,11 @@ mod tests {
         assert!(validate_msaa_resolve_inputs(15, 1, 1, 4, 0).is_err());
         // u32 pixel*sample overflow rejected.
         assert!(validate_msaa_resolve_inputs(usize::MAX, 65_536, 65_536, 2, 0).is_err());
+        // Workgroup count is rounded up and bounded independently per axis.
+        let max_extent = MAX_DISPATCH_GROUPS_PER_DIM * 8;
+        assert!(validate_msaa_resolve_inputs(usize::MAX, max_extent, 1, 1, 0).is_ok());
+        assert!(validate_msaa_resolve_inputs(usize::MAX, max_extent + 1, 1, 1, 0).is_err());
+        assert!(validate_msaa_resolve_inputs(usize::MAX, 1, max_extent + 1, 1, 0).is_err());
         // Zero extent returns empty cleanly.
         assert_eq!(validate_msaa_resolve_inputs(0, 0, 4, 4, 0).unwrap(), (0, 0));
 
@@ -965,6 +1287,44 @@ mod tests {
     }
 
     #[test]
+    fn msaa_resolve_gpu_matches_cpu_on_non_aligned_extent() {
+        // Explicit opt-in ensures an unavailable GPU is distinguishable from a
+        // successful comparison in environments that run hardware validation.
+        if std::env::var_os("STRATA_RUN_GPU_TESTS").is_none() {
+            eprintln!("SKIPPED: GPU parity requires STRATA_RUN_GPU_TESTS");
+            return;
+        }
+        let runner = ComputeRunner::new().expect("GPU parity requested but Vulkan unavailable");
+        let (width, height, samples) = (13u32, 9u32, 4u32);
+        for mode in 0..=3 {
+            let mut src = Vec::new();
+            for pixel in 0..width * height {
+                for sample in 0..samples {
+                    if mode == 0 {
+                        src.extend_from_slice(&[
+                            (pixel % 251) as u8,
+                            (sample * 19) as u8,
+                            ((pixel + sample) % 251) as u8,
+                            255,
+                        ]);
+                    } else {
+                        let channels = if mode == 1 { 4 } else { 1 };
+                        for channel in 0..channels {
+                            // Exactly representable values avoid device-specific rounding.
+                            let value = (pixel % 32 + sample + channel) as f32 * 0.25;
+                            src.extend_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let expected = msaa_resolve_cpu_reference(&src, width, height, samples, mode).unwrap();
+            let actual = runner.msaa_resolve_gpu(&src, width, height, samples, mode)
+                .expect("MSAA GPU resolve failed");
+            assert_eq!(actual, expected, "resolve mode {mode}");
+        }
+    }
+
+    #[test]
     fn bcpack_decode_validation_and_cpu_reference() {
         // Invalid format_id and mismatched block_bytes rejected.
         assert!(validate_bcpack_decode_inputs(8, 8, 1, 8, 0).is_err());
@@ -973,6 +1333,9 @@ mod tests {
         // Nonempty truncated streams rejected.
         assert!(validate_bcpack_decode_inputs(4, 3, 1, 8, 1).is_err());
         assert!(validate_bcpack_decode_inputs(8, 7, 1, 16, 7).is_err());
+        let max_blocks = MAX_DISPATCH_GROUPS_PER_DIM * 64;
+        assert!(validate_bcpack_decode_inputs(usize::MAX, usize::MAX, max_blocks, 16, 7).is_ok());
+        assert!(validate_bcpack_decode_inputs(usize::MAX, usize::MAX, max_blocks + 1, 16, 7).is_err());
         // Zero blocks succeeds with empty output.
         assert_eq!(validate_bcpack_decode_inputs(0, 0, 0, 16, 7).unwrap(), (0, 0));
 
@@ -990,6 +1353,210 @@ mod tests {
         let ix16 = [9u8, 10, 11, 12, 13, 14, 15, 16];
         let out16 = bcpack_decode_cpu_reference(&ep16, &ix16, 1, 16, 7).unwrap();
         assert_eq!(out16, (1u8..=16u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bcpack_decode_gpu_matches_cpu_for_all_formats_and_partial_workgroups() {
+        if std::env::var_os("STRATA_RUN_GPU_TESTS").is_none() {
+            eprintln!("SKIPPED: GPU parity requires STRATA_RUN_GPU_TESTS");
+            return;
+        }
+        let runner = ComputeRunner::new().expect("GPU parity requested but Vulkan unavailable");
+        for format in 1..=7 {
+            let block_bytes = if matches!(format, 1 | 4) { 8 } else { 16 };
+            // Exercises both a full workgroup and trailing inactive lanes.
+            for count in [1, 63, 64, 65, 129] {
+                let len = count as usize * block_bytes as usize / 2;
+                let endpoints: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(17) & 255) as u8).collect();
+                let indices: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(7) & 255) as u8).collect();
+                let expected = bcpack_decode_cpu_reference(&endpoints, &indices, count, block_bytes, format).unwrap();
+                let actual = runner.bcpack_decode_gpu(&endpoints, &indices, count, block_bytes, format)
+                    .expect("BCPack GPU unpack failed");
+                assert_eq!(actual, expected, "format {format}, block count {count}");
+            }
+        }
+    }
+
+    /// A backend whose `n`th allocation or whose dispatch fails, recording
+    /// every allocation so leaks and use-after-free are detectable.
+    #[derive(Default)]
+    struct FaultyBackend {
+        fail_alloc_at: Option<usize>,
+        fail_dispatch: bool,
+        allocs: std::cell::Cell<usize>,
+        live: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+        dispatches: std::cell::Cell<usize>,
+        freed_during_dispatch: std::cell::Cell<bool>,
+    }
+
+    impl PassBackend for FaultyBackend {
+        type Buf = (u64, Vec<u8>);
+
+        fn alloc(&self, size: u64) -> Result<Self::Buf, GpuError> {
+            let n = self.allocs.get();
+            if self.fail_alloc_at == Some(n) {
+                return Err(GpuError::Unsupported("injected allocation failure"));
+            }
+            self.allocs.set(n + 1);
+            let bda = 0x1000 * (n as u64 + 1);
+            self.live.borrow_mut().insert(bda);
+            Ok((bda, vec![0; size as usize]))
+        }
+
+        fn free(&self, buf: Self::Buf) {
+            assert!(self.live.borrow_mut().remove(&buf.0), "double free");
+        }
+
+        fn bda(buf: &Self::Buf) -> u64 {
+            buf.0
+        }
+
+        fn size(buf: &Self::Buf) -> u64 {
+            buf.1.len() as u64
+        }
+
+        fn write(buf: &mut Self::Buf, data: &[u8]) {
+            buf.1[..data.len()].copy_from_slice(data);
+        }
+
+        fn read(buf: &Self::Buf, out: &mut [u8]) {
+            out.copy_from_slice(&buf.1[..out.len()]);
+        }
+
+        fn dispatch(&self, _: &[u32], push: &[u8], _: [u32; 3]) -> Result<(), GpuError> {
+            self.dispatches.set(self.dispatches.get() + 1);
+            // Every BDA in the push block must still be live during dispatch.
+            let live = self.live.borrow();
+            for word in push.chunks_exact(8).take(3) {
+                let addr = u64::from_le_bytes(word.try_into().unwrap());
+                if addr != 0 && addr % 0x1000 == 0 && addr < 0x100_000 && !live.contains(&addr) {
+                    self.freed_during_dispatch.set(true);
+                }
+            }
+            if self.fail_dispatch {
+                Err(GpuError::Unsupported("injected dispatch failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs every multi-buffer pass with each allocation failing in turn and
+    /// with a failing dispatch: all buffers must be released, none early.
+    #[test]
+    fn pass_buffers_are_released_on_every_failure_path() {
+        type Pass = fn(&FaultyBackend) -> Result<(), GpuError>;
+        let passes: [(&str, usize, Pass); 7] = [
+            ("msaa", 2, |b| msaa_resolve_with(b, &[0; 64], 2, 2, 4, 0).map(drop)),
+            ("cas", 2, |b| cas_9tap_with(b, &[0; 16], 2, 2, 0.5, 0.1).map(drop)),
+            ("chunk_hash", 3, |b| {
+                let mut prev = [7u32; 2];
+                let result = chunk_dirty_hash_with(b, &[1; 128], &mut prev).map(drop);
+                if result.is_err() {
+                    assert_eq!(prev, [7; 2], "hashes changed on failure");
+                }
+                result
+            }),
+            ("scatter", 1, |b| scatter_upload_with(b, 0xdead_0000, &[(0, 1), (4, 2)])),
+            ("rect", 2, |b| rect_expand_with(b, &[[0.0; 4]; 3]).map(drop)),
+            ("hud", 1, |b| overlay_hud_with(b, 0xdead_0000, &[16.0], 64, 64, [0, 0, 8, 8], 0.5, 0.5, 0.5)),
+            ("bcpack", 3, |b| bcpack_decode_with(b, &[0; 8], &[0; 8], 1, 16, 7).map(drop)),
+        ];
+        for (name, buffers, pass) in passes {
+            let ok = FaultyBackend::default();
+            pass(&ok).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(ok.allocs.get(), buffers, "{name}");
+            assert!(ok.live.borrow().is_empty(), "{name} leaked on success");
+            assert!(!ok.freed_during_dispatch.get(), "{name}");
+            for fail_at in 0..buffers {
+                let b = FaultyBackend { fail_alloc_at: Some(fail_at), ..Default::default() };
+                assert!(pass(&b).is_err(), "{name} ignored allocation failure {fail_at}");
+                assert_eq!(b.dispatches.get(), 0, "{name} dispatched after failed allocation");
+                assert!(b.live.borrow().is_empty(), "{name} leaked after allocation {fail_at} failed");
+            }
+            let b = FaultyBackend { fail_dispatch: true, ..Default::default() };
+            assert!(pass(&b).is_err(), "{name} ignored dispatch failure");
+            assert!(b.live.borrow().is_empty(), "{name} leaked after dispatch failure");
+            assert!(!b.freed_during_dispatch.get(), "{name} freed a buffer before dispatch");
+        }
+        // Mismatched CAS input is rejected before any allocation.
+        let b = FaultyBackend::default();
+        assert!(cas_9tap_with(&b, &[0; 15], 2, 2, 0.5, 0.1).is_err());
+        assert_eq!(b.allocs.get(), 0);
+    }
+
+    fn region_src(width: u32, height: u32, samples: u32) -> Vec<u8> {
+        (0..width * height * samples)
+            .flat_map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i * 3) as u8, 255])
+            .collect()
+    }
+
+    #[test]
+    fn msaa_region_resolve_validation_and_cpu_reference() {
+        let samples = 4;
+        let src = region_src(9, 7, samples);
+        let region = MsaaResolveRegion {
+            src_extent: [9, 7],
+            src_rect: [2, 1, 5, 4],
+            dst_extent: [8, 6],
+            dst_origin: [3, 2],
+        };
+        let mut dst = vec![0xEE; 8 * 6 * 4];
+        msaa_resolve_region_cpu_reference(&src, &mut dst, &region, samples, 0).unwrap();
+        let full = msaa_resolve_cpu_reference(&src, 9, 7, samples, 0).unwrap();
+        for y in 0..6usize {
+            for x in 0..8usize {
+                let got = &dst[(y * 8 + x) * 4..][..4];
+                let (sx, sy) = (x as i64 - 3 + 2, y as i64 - 2 + 1);
+                if (3..8).contains(&x) && (2..6).contains(&y) {
+                    let want = &full[(sy as usize * 9 + sx as usize) * 4..][..4];
+                    assert_eq!(got, want, "pixel {x},{y}");
+                } else {
+                    assert_eq!(got, &[0xEE; 4], "pixel {x},{y} outside the rectangle");
+                }
+            }
+        }
+        let bad = |r: MsaaResolveRegion| {
+            validate_msaa_resolve_region(src.len(), dst.len(), &r, samples, 0).is_err()
+        };
+        assert!(bad(MsaaResolveRegion { src_rect: [5, 1, 5, 4], ..region }));
+        assert!(bad(MsaaResolveRegion { src_rect: [u32::MAX, 0, 2, 1], ..region }));
+        assert!(bad(MsaaResolveRegion { dst_origin: [4, 2], ..region }));
+        assert!(bad(MsaaResolveRegion { dst_origin: [0, u32::MAX], ..region }));
+        assert!(bad(MsaaResolveRegion { dst_extent: [9, 6], ..region }));
+        assert!(validate_msaa_resolve_region(src.len() - 1, dst.len(), &region, samples, 0).is_err());
+        // An empty rectangle is a no-op.
+        let empty = MsaaResolveRegion { src_rect: [0, 0, 0, 0], ..region };
+        let before = dst.clone();
+        msaa_resolve_region_cpu_reference(&src, &mut dst, &empty, samples, 0).unwrap();
+        assert_eq!(dst, before);
+    }
+
+    #[test]
+    fn msaa_region_resolve_gpu_matches_cpu() {
+        let runner = match ComputeRunner::new() {
+            Ok(runner) => runner,
+            Err(error) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping MSAA region GPU parity: {error}");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let samples = 8;
+        let src = region_src(21, 17, samples);
+        let region = MsaaResolveRegion {
+            src_extent: [21, 17],
+            src_rect: [3, 5, 13, 9],
+            dst_extent: [16, 12],
+            dst_origin: [1, 2],
+        };
+        let mut expected = vec![0x5A; 16 * 12 * 4];
+        let mut actual = expected.clone();
+        msaa_resolve_region_cpu_reference(&src, &mut expected, &region, samples, 0).unwrap();
+        runner
+            .msaa_resolve_region_gpu(&src, &mut actual, &region, samples, 0)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

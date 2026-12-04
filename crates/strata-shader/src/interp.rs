@@ -35,6 +35,12 @@ pub struct CpuShaderOracle {
     pub memory: HashMap<u64, u32>,
     pub lds: HashMap<u32, u32>,
     pub images: HashMap<(u32, u32, u32), u32>,
+    /// Live instructions [`Self::run_cfg`] had no semantics for (their value
+    /// reads as 0). Differential tests must require this to stay 0.
+    pub unsupported_ops: usize,
+    /// Set when a lane of [`Self::run_cfg`] ran out of `max_steps` before
+    /// returning (a hang or a too-small budget, never a pass).
+    pub step_limit_hit: bool,
 }
 
 impl Default for CpuShaderOracle {
@@ -49,12 +55,16 @@ impl CpuShaderOracle {
             memory: HashMap::new(),
             lds: HashMap::new(),
             images: HashMap::new(),
+            unsupported_ops: 0,
+            step_limit_hit: false,
         }
     }
 
     /// Executes a multi-block SSA CFG across `cfg.lanes` (clamped `1..=64`),
-    /// supporting `Branch`, `CondBranch`, `Return`, and `Phi` resolution with a
-    /// cycle-safe `max_steps` limit per lane.
+    /// supporting every structured terminator (`Branch`, `BranchCond`, `Loop`,
+    /// `BackEdge`, `Switch`, `Return`) and parallel `Phi` resolution with a
+    /// cycle-safe `max_steps` limit per lane. Lanes run one after another, so
+    /// `WaveAny` sees only its own lane: exact for wave-uniform inputs only.
     pub fn run_cfg(
         &mut self,
         module: &SsaModule,
@@ -73,11 +83,30 @@ impl CpuShaderOracle {
             let mut cur = 0usize;
             let mut prev = 0usize;
             let mut steps = 0usize;
+            let mut finished = false;
             while steps < max_steps {
                 steps += 1;
                 let Some(blk) = module.blocks.get(cur) else {
                     break;
                 };
+                // Phis read their incoming values in parallel, on block entry
+                // (a header phi may take another header phi's old value).
+                let phi_vals: HashMap<u32, u32> = blk
+                    .insts
+                    .iter()
+                    .filter(|i| !i.dead)
+                    .filter_map(|i| match &i.op {
+                        SsaOp::Phi { incoming } => Some((
+                            i.id.0,
+                            incoming
+                                .iter()
+                                .find(|&&(b, _)| b == prev)
+                                .and_then(|&(_, v)| state[lane].get(&v.0).copied())
+                                .unwrap_or(0),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
                 for inst in &blk.insts {
                     if inst.dead {
                         continue;
@@ -311,12 +340,17 @@ impl CpuShaderOracle {
                                 .copied()
                                 .unwrap_or_else(|| get(*src))
                         }
-                        SsaOp::Phi { incoming } => incoming
-                            .iter()
-                            .find(|&&(b, _)| b == prev)
-                            .map(|&(_, v)| get(v))
-                            .unwrap_or(0),
-                        _ => 0,
+                        SsaOp::Phi { .. } => phi_vals[&inst.id.0],
+                        SsaOp::LogicalNot(a) => u32::from(get(*a) == 0),
+                        SsaOp::LogicalAnd(a, b) => u32::from(get(*a) != 0 && get(*b) != 0),
+                        SsaOp::LogicalOr(a, b) => u32::from(get(*a) != 0 || get(*b) != 0),
+                        SsaOp::LogicalXor(a, b) => u32::from((get(*a) != 0) != (get(*b) != 0)),
+                        SsaOp::WaveAny(a) => u32::from(get(*a) != 0),
+                        SsaOp::WorkgroupBarrier => 0,
+                        _ => {
+                            self.unsupported_ops += 1;
+                            0
+                        }
                     };
                     state[lane].insert(inst.id.0, val);
                 }
@@ -344,8 +378,26 @@ impl CpuShaderOracle {
                             cond.is_none_or(|c| state[lane].get(&c.0).copied().unwrap_or(0) != 0);
                         cur = if keep { header } else { exit };
                     }
-                    _ => break,
+                    crate::ssa::Terminator::Switch {
+                        selector,
+                        default,
+                        ref targets,
+                        ..
+                    } => {
+                        let sel = state[lane].get(&selector.0).copied().unwrap_or(0);
+                        cur = targets
+                            .iter()
+                            .find(|&&(k, _)| k == sel)
+                            .map_or(default, |&(_, b)| b);
+                    }
+                    crate::ssa::Terminator::Return => {
+                        finished = true;
+                        break;
+                    }
                 }
+            }
+            if !finished {
+                self.step_limit_hit = true;
             }
         }
         state

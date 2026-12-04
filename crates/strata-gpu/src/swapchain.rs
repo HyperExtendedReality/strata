@@ -176,11 +176,153 @@ pub fn negotiate_swapchain_capabilities(
     })
 }
 
+/// Choose a surface format the surface actually reports: HDR10 or scRGB when
+/// requested and available, else `B8G8R8A8_UNORM`/sRGB, else the first
+/// reported format in the sRGB-nonlinear color space. A single `UNDEFINED`
+/// entry (legacy "any format") selects `B8G8R8A8_UNORM`. Fails when the
+/// surface reports no usable SDR or HDR format instead of guessing one.
+pub fn negotiate_surface_format(
+    formats: &[vk::SurfaceFormatKHR],
+    want_hdr: bool,
+) -> Result<(vk::Format, vk::ColorSpaceKHR, PresentColorSpace), GpuError> {
+    if let [only] = formats
+        && only.format == vk::Format::UNDEFINED
+    {
+        return Ok((
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            PresentColorSpace::SdrSrgb,
+        ));
+    }
+    let chosen = select_surface_format(formats, want_hdr);
+    if formats
+        .iter()
+        .any(|f| f.format == chosen.0 && f.color_space == chosen.1)
+    {
+        return Ok(chosen);
+    }
+    formats
+        .iter()
+        .find(|f| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR && f.format != vk::Format::UNDEFINED)
+        .map(|f| (f.format, f.color_space, PresentColorSpace::SdrSrgb))
+        .ok_or(GpuError::Unsupported(
+            "surface reports no sRGB-nonlinear or supported HDR format",
+        ))
+}
+
+/// A created swapchain and the image views over its images.
+struct BuiltSwapchain {
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    format: vk::Format,
+    color_space: vk::ColorSpaceKHR,
+    present_color_space: PresentColorSpace,
+    flip_mode: FlipModelPresentMode,
+    extent: vk::Extent2D,
+}
+
+/// Negotiates and creates a swapchain for `surface`, retiring `old` (which
+/// the caller still destroys). Everything created here is destroyed again
+/// if a later step fails. `Ok(None)` means the surface is currently
+/// zero-sized (minimised) and no swapchain can exist.
+unsafe fn build_swapchain(
+    surface_loader: &ash::khr::surface::Instance,
+    swapchain_loader: &ash::khr::swapchain::Device,
+    device: &ash::Device,
+    pdev: vk::PhysicalDevice,
+    surface: vk::SurfaceKHR,
+    width: u32,
+    height: u32,
+    old: vk::SwapchainKHR,
+) -> Result<Option<BuiltSwapchain>, GpuError> {
+    let caps = unsafe { surface_loader.get_physical_device_surface_capabilities(pdev, surface)? };
+    if width == 0 || height == 0 || caps.current_extent.width == 0 || caps.current_extent.height == 0
+    {
+        return Ok(None);
+    }
+    let negotiated = negotiate_swapchain_capabilities(&caps, width, height)?;
+    let present_modes = unsafe {
+        surface_loader
+            .get_physical_device_surface_present_modes(pdev, surface)
+            .unwrap_or_default()
+    };
+    let want_vsync = std::env::var("STRATA_VSYNC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let flip_mode = FlipModelPresentMode::select(&present_modes, want_vsync);
+    let surface_formats =
+        unsafe { surface_loader.get_physical_device_surface_formats(pdev, surface)? };
+    let (format, color_space, present_color_space) =
+        negotiate_surface_format(&surface_formats, PresentColorSpace::hdr_requested_from_env())?;
+    let sc_ci = vk::SwapchainCreateInfoKHR::default()
+        .surface(surface)
+        .min_image_count(negotiated.image_count)
+        .image_format(format)
+        .image_color_space(color_space)
+        .image_extent(negotiated.extent)
+        .image_array_layers(1)
+        .image_usage(negotiated.image_usage)
+        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .pre_transform(caps.current_transform)
+        .composite_alpha(negotiated.composite_alpha)
+        .present_mode(flip_mode.to_vk())
+        .clipped(true)
+        .old_swapchain(old);
+    let swapchain = unsafe { swapchain_loader.create_swapchain(&sc_ci, None)? };
+    let mut views = Vec::new();
+    let result = (|| {
+        let images = unsafe { swapchain_loader.get_swapchain_images(swapchain)? };
+        for &img in &images {
+            let view = unsafe {
+                device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )?
+            };
+            views.push(view);
+        }
+        Ok::<_, GpuError>(images)
+    })();
+    match result {
+        Ok(images) => Ok(Some(BuiltSwapchain {
+            swapchain,
+            images,
+            views,
+            format,
+            color_space,
+            present_color_space,
+            flip_mode,
+            extent: negotiated.extent,
+        })),
+        Err(error) => {
+            unsafe {
+                for view in views {
+                    device.destroy_image_view(view, None);
+                }
+                swapchain_loader.destroy_swapchain(swapchain, None);
+            }
+            Err(error)
+        }
+    }
+}
+
 pub struct SwapchainPresenter {
     surface_loader: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
+    pdev: vk::PhysicalDevice,
     pub format: vk::Format,
     pub color_space: vk::ColorSpaceKHR,
     pub present_color_space: PresentColorSpace,
@@ -269,88 +411,97 @@ impl SwapchainPresenter {
             }
         };
 
-        let caps =
-            unsafe { surface_loader.get_physical_device_surface_capabilities(pdev, surface)? };
-        let negotiated = negotiate_swapchain_capabilities(&caps, width, height)?;
-        let extent = negotiated.extent;
-        let image_count = negotiated.image_count;
-
-        let present_modes = unsafe {
-            surface_loader
-                .get_physical_device_surface_present_modes(pdev, surface)
-                .unwrap_or_default()
+        let built = unsafe {
+            build_swapchain(
+                &surface_loader,
+                &swapchain_loader,
+                device,
+                pdev,
+                surface,
+                width,
+                height,
+                vk::SwapchainKHR::null(),
+            )
         };
-        let want_vsync = std::env::var("STRATA_VSYNC")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let flip_mode = FlipModelPresentMode::select(&present_modes, want_vsync);
-        let present_mode = flip_mode.to_vk();
-
-        let surface_formats = unsafe {
-            surface_loader
-                .get_physical_device_surface_formats(pdev, surface)
-                .unwrap_or_default()
+        let built = match built {
+            Ok(Some(built)) => built,
+            Ok(None) => {
+                unsafe { surface_loader.destroy_surface(surface, None) };
+                return Err(GpuError::Unsupported("swapchain extent must be non-zero"));
+            }
+            Err(error) => {
+                unsafe { surface_loader.destroy_surface(surface, None) };
+                return Err(error);
+            }
         };
-        let (format, color_space, present_color_space) =
-            select_surface_format(&surface_formats, PresentColorSpace::hdr_requested_from_env());
-        let sc_ci = vk::SwapchainCreateInfoKHR::default()
-            .surface(surface)
-            .min_image_count(image_count)
-            .image_format(format)
-            .image_color_space(color_space)
-            .image_extent(extent)
-            .image_array_layers(1)
-            .image_usage(negotiated.image_usage)
-            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(caps.current_transform)
-            .composite_alpha(negotiated.composite_alpha)
-            .present_mode(present_mode)
-            .clipped(true);
-
-        let swapchain = unsafe { swapchain_loader.create_swapchain(&sc_ci, None)? };
-        let images = unsafe { swapchain_loader.get_swapchain_images(swapchain)? };
-        let mut views = Vec::with_capacity(images.len());
-        for &img in &images {
-            let v = unsafe {
-                device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(img)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(format)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        }),
-                    None,
-                )?
-            };
-            views.push(v);
-        }
-
-        let overlapped = OverlappedSubmitConfig::default();
-        let low_latency = LowLatencyController::from_env();
+        let image_count = built.images.len();
 
         Ok(Self {
             surface_loader,
             swapchain_loader,
             surface,
-            swapchain,
-            format,
-            color_space,
-            present_color_space,
-            flip_mode,
-            extent,
-            images,
-            views,
+            swapchain: built.swapchain,
+            pdev,
+            format: built.format,
+            color_space: built.color_space,
+            present_color_space: built.present_color_space,
+            flip_mode: built.flip_mode,
+            extent: built.extent,
+            images: built.images,
+            views: built.views,
             clock: FramePacingClock::new(target_fps),
             screenshot: IdleScreenshotCapture::new(),
-            low_latency,
-            overlapped,
-            fg_snapshots: FgSnapshotRing::new(image_count as usize),
+            low_latency: LowLatencyController::from_env(),
+            overlapped: OverlappedSubmitConfig::default(),
+            fg_snapshots: FgSnapshotRing::new(image_count),
         })
+    }
+
+    /// Recreates the swapchain for a resized or out-of-date surface.
+    ///
+    /// `Ok(false)` leaves the current swapchain in place when the window or
+    /// surface is zero-sized (minimised). On failure the current swapchain
+    /// also stays valid. On success the old swapchain and views are
+    /// destroyed: the caller must ensure no submitted work or pending
+    /// acquire still uses them (for example by waiting for the device).
+    pub unsafe fn recreate(
+        &mut self,
+        device: &ash::Device,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, GpuError> {
+        let built = unsafe {
+            build_swapchain(
+                &self.surface_loader,
+                &self.swapchain_loader,
+                device,
+                self.pdev,
+                self.surface,
+                width,
+                height,
+                self.swapchain,
+            )?
+        };
+        let Some(built) = built else {
+            return Ok(false);
+        };
+        unsafe {
+            for view in self.views.drain(..) {
+                device.destroy_image_view(view, None);
+            }
+            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+        }
+        let _ = self.fg_snapshots.clear_all();
+        self.fg_snapshots = FgSnapshotRing::new(built.images.len());
+        self.swapchain = built.swapchain;
+        self.format = built.format;
+        self.color_space = built.color_space;
+        self.present_color_space = built.present_color_space;
+        self.flip_mode = built.flip_mode;
+        self.extent = built.extent;
+        self.images = built.images;
+        self.views = built.views;
+        Ok(true)
     }
 
     /// Acquire the next presentable swapchain image index.
@@ -574,6 +725,63 @@ mod tests {
 #[cfg(test)]
 mod swapchain_capability_negotiation_tests {
     use super::*;
+
+    #[test]
+    fn surface_format_negotiation_uses_only_reported_formats() {
+        let f = |format, color_space| vk::SurfaceFormatKHR { format, color_space };
+        let srgb = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        assert!(negotiate_surface_format(&[], false).is_err());
+        assert_eq!(
+            negotiate_surface_format(&[f(vk::Format::UNDEFINED, srgb)], true).unwrap().0,
+            vk::Format::B8G8R8A8_UNORM
+        );
+        // The preferred format is absent: fall back to a reported sRGB format.
+        let rgba = [f(vk::Format::R8G8B8A8_SRGB, srgb)];
+        assert_eq!(
+            negotiate_surface_format(&rgba, false).unwrap(),
+            (vk::Format::R8G8B8A8_SRGB, srgb, PresentColorSpace::SdrSrgb)
+        );
+        // HDR is used only when the exact pair is reported.
+        let hdr = [
+            f(vk::Format::B8G8R8A8_UNORM, srgb),
+            f(vk::Format::A2B10G10R10_UNORM_PACK32, vk::ColorSpaceKHR::HDR10_ST2084_EXT),
+        ];
+        assert_eq!(
+            negotiate_surface_format(&hdr, true).unwrap().2,
+            PresentColorSpace::Hdr10St2084
+        );
+        assert_eq!(
+            negotiate_surface_format(&hdr, false).unwrap().0,
+            vk::Format::B8G8R8A8_UNORM
+        );
+        // Only an unsupported color space is reported: refuse.
+        let odd = [f(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT)];
+        assert!(negotiate_surface_format(&odd, false).is_err());
+    }
+
+    #[test]
+    fn negotiation_rejects_zero_sized_variable_extents_and_reports_fixed_extent() {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 0,
+            current_extent: vk::Extent2D { width: 800, height: 600 },
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            supported_composite_alpha: vk::CompositeAlphaFlagsKHR::INHERIT,
+            ..Default::default()
+        };
+        // A fixed current extent wins over the request; unlimited count -> 3.
+        let n = negotiate_swapchain_capabilities(&caps, 1, 1).unwrap();
+        assert_eq!(n.extent, vk::Extent2D { width: 800, height: 600 });
+        assert_eq!(n.image_count, 3);
+        assert_eq!(n.image_usage, vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        assert_eq!(n.composite_alpha, vk::CompositeAlphaFlagsKHR::INHERIT);
+        // Variable extent with a zero request clamps to a zero minimum: refused.
+        let variable = vk::SurfaceCapabilitiesKHR {
+            current_extent: vk::Extent2D { width: u32::MAX, height: u32::MAX },
+            ..caps
+        };
+        assert!(negotiate_swapchain_capabilities(&variable, 0, 600).is_err());
+    }
 
     #[test]
     fn negotiates_clamped_extent_filtered_usage_and_alpha_fallback() {

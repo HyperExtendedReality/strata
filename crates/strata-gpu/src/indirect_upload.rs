@@ -350,22 +350,29 @@ impl PipelineLibrary {
             return None;
         }
         let count = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+        // Every entry contains at least two length fields. Bound allocation by
+        // the input before trusting the guest-controlled count.
+        if count > (bytes.len() - 8) / 8 {
+            return None;
+        }
         let mut cur = 8usize;
         let mut entries = HashMap::with_capacity(count);
         for _ in 0..count {
-            let nlen = u32::from_le_bytes(bytes.get(cur..cur + 4)?.try_into().ok()?) as usize;
+            let nlen = u32::from_le_bytes(bytes.get(cur..cur.checked_add(4)?)?.try_into().ok()?) as usize;
             cur += 4;
-            let name = std::str::from_utf8(bytes.get(cur..cur + nlen)?)
+            let name = std::str::from_utf8(bytes.get(cur..cur.checked_add(nlen)?)?)
                 .ok()?
                 .to_string();
             cur += nlen;
-            let blen = u32::from_le_bytes(bytes.get(cur..cur + 4)?.try_into().ok()?) as usize;
+            let blen = u32::from_le_bytes(bytes.get(cur..cur.checked_add(4)?)?.try_into().ok()?) as usize;
             cur += 4;
-            let blob = bytes.get(cur..cur + blen)?.to_vec();
+            let blob = bytes.get(cur..cur.checked_add(blen)?)?.to_vec();
             cur += blen;
-            entries.insert(name, blob);
+            if entries.insert(name, blob).is_some() {
+                return None;
+            }
         }
-        Some(Self { entries })
+        (cur == bytes.len()).then_some(Self { entries })
     }
 
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
@@ -507,6 +514,28 @@ mod tests {
         let bytes = lib.serialize();
         let loaded = PipelineLibrary::deserialize(&bytes).unwrap();
         assert_eq!(loaded.load("pso_main"), Some(&[1, 2, 3, 4][..]));
+    }
+
+    #[test]
+    fn pipeline_library_rejects_malformed_data_without_large_allocation() {
+        let mut huge_count = b"SPLB".to_vec();
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(PipelineLibrary::deserialize(&huge_count).is_none());
+
+        let mut lib = PipelineLibrary::default();
+        lib.store("test", vec![1, 2, 3]);
+        let bytes = lib.serialize();
+        for len in 0..bytes.len() {
+            assert!(PipelineLibrary::deserialize(&bytes[..len]).is_none());
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(PipelineLibrary::deserialize(&trailing).is_none());
+        let mut duplicate = b"SPLB".to_vec();
+        duplicate.extend_from_slice(&2u32.to_le_bytes());
+        duplicate.extend_from_slice(&bytes[8..]);
+        duplicate.extend_from_slice(&bytes[8..]);
+        assert!(PipelineLibrary::deserialize(&duplicate).is_none());
     }
 
     #[test]

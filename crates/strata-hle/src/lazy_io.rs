@@ -8,6 +8,17 @@
 //! This module tracks guarded title ranges and exposes [`pre_read_file`] and
 //! [`pre_write_file`] hooks that materialize any overlapping deferred GPU
 //! readbacks before the OS file I/O syscall executes.
+//!
+//! Integration status: no production path installs guarded ranges today.
+//! Strata's GPU readback (`strata_gpu::uma::UmaManager::readback` and its
+//! lazy-readback tracker) copies into title memory on demand without arming
+//! `PAGE_GUARD` / `PAGE_NOACCESS` on those pages, so file I/O cannot fault on
+//! them and `files.rs` deliberately does not call these hooks from its
+//! `ReadFile` / `WriteFile` paths. The registry is kept as a tested contract for
+//! when readback starts guarding pages: callers must then register a range
+//! before protecting it, call [`LazyIoRegistry::try_materialize_overlapping`]
+//! before every synchronous and overlapped transfer, and unregister only after
+//! the last I/O that may touch the range has completed.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -49,7 +60,9 @@ pub enum IoDirection {
 /// OS file I/O touches them.
 #[derive(Default)]
 pub struct LazyIoRegistry {
-    ranges: Mutex<Vec<GuardedRange>>,
+    ranges: Mutex<Vec<(u64, GuardedRange)>>,
+    next_generation: std::sync::atomic::AtomicU64,
+    materialization: Mutex<()>,
 }
 
 impl LazyIoRegistry {
@@ -63,59 +76,116 @@ impl LazyIoRegistry {
             return;
         }
         let mut guard = self.ranges.lock().unwrap();
+        let generation = self.next_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(existing) = guard
             .iter_mut()
-            .find(|r| r.base == base && r.len == len && r.tag == tag)
+            .find(|(_, r)| r.base == base && r.len == len && r.tag == tag)
         {
-            existing.materialized = false;
+            *existing = (generation, GuardedRange { base, len, tag, materialized: false });
             return;
         }
-        guard.push(GuardedRange {
+        guard.push((generation, GuardedRange {
             base,
             len,
             tag,
             materialized: false,
-        });
+        }));
     }
 
     /// Unregister a previously registered range (e.g., on resource free).
     pub fn unregister(&self, base: usize, tag: u64) {
         let mut guard = self.ranges.lock().unwrap();
-        guard.retain(|r| !(r.base == base && r.tag == tag));
+        guard.retain(|(_, r)| !(r.base == base && r.tag == tag));
     }
 
     /// Materialize all unmaterialized guarded ranges overlapping `[addr, addr + len)`.
     ///
-    /// Returns the number of ranges materialized. Zero-length buffers return `0`
-    /// immediately without locking.
+    /// Infallible convenience wrapper over [`Self::try_materialize_overlapping`]
+    /// for callbacks that cannot fail.
     pub fn materialize_overlapping<F>(
         &self,
         addr: usize,
         len: usize,
-        _dir: IoDirection,
+        dir: IoDirection,
         mut materialize: F,
     ) -> usize
     where
         F: FnMut(GuardedRange),
     {
+        match self.try_materialize_overlapping::<_, std::convert::Infallible>(
+            addr,
+            len,
+            dir,
+            |r| {
+                materialize(r);
+                Ok(())
+            },
+        ) {
+            Ok(count) => count,
+            Err((_, never)) => match never {},
+        }
+    }
+
+    /// Materialize all unmaterialized guarded ranges overlapping `[addr, addr + len)`,
+    /// propagating the first callback failure.
+    ///
+    /// Returns the number of ranges materialized. Zero-length buffers and null
+    /// addresses return `Ok(0)` immediately. A range is marked complete only
+    /// after its callback returns `Ok`; on the first `Err`, materialization
+    /// stops, the failed range (and any not yet visited) stays pending for a
+    /// later retry, and `Err((completed, error))` is returned so the caller can
+    /// fail the I/O instead of letting the kernel touch unmaterialized memory.
+    ///
+    /// Consumers are serialized until callbacks finish; callbacks must not
+    /// recursively invoke this registry and must return only once the readback
+    /// has landed (asynchronous completion is not supported). A registration
+    /// that replaces a range while its callback runs gets a new generation and
+    /// stays pending.
+    pub fn try_materialize_overlapping<F, E>(
+        &self,
+        addr: usize,
+        len: usize,
+        _dir: IoDirection,
+        mut materialize: F,
+    ) -> Result<usize, (usize, E)>
+    where
+        F: FnMut(GuardedRange) -> Result<(), E>,
+    {
         if len == 0 || addr == 0 {
-            return 0;
+            return Ok(0);
         }
-        let mut to_materialize = Vec::new();
-        {
-            let mut guard = self.ranges.lock().unwrap();
-            for r in guard.iter_mut() {
-                if !r.materialized && r.overlaps(addr, len) {
-                    r.materialized = true;
-                    to_materialize.push(*r);
-                }
+        // Serialize consumers until callbacks finish: a second I/O must not
+        // observe a range as ready while its first readback is still running.
+        // A poisoned lock is safe to recover because a panicking callback is
+        // never marked complete and can be retried by the next consumer.
+        let _serial = self.materialization.lock().unwrap_or_else(|e| e.into_inner());
+        let to_materialize: Vec<_> = self
+            .ranges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, r)| !r.materialized && r.overlaps(addr, len))
+            .copied()
+            .collect();
+        let mut completed = 0;
+        for (generation, r) in to_materialize {
+            if let Err(error) = materialize(r) {
+                return Err((completed, error));
             }
+            // Registration may have changed while the callback was running.
+            // Never mark a newer registration (or replacement) as complete.
+            if let Some((_, current)) = self
+                .ranges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|(id, _)| *id == generation)
+            {
+                current.materialized = true;
+            }
+            completed += 1;
         }
-        let count = to_materialize.len();
-        for r in to_materialize {
-            materialize(r);
-        }
-        count
+        Ok(completed)
     }
 
     /// Returns the number of currently tracked guarded ranges.
@@ -156,6 +226,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_consumer_waits_for_materialization() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let reg = Arc::new(LazyIoRegistry::new());
+        reg.register(0x1000, 0x100, 1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first = Arc::clone(&reg);
+        let t1 = std::thread::spawn(move || first.materialize_overlapping(
+            0x1000, 1, IoDirection::WriteFromTitle, |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+        started_rx.recv().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let second = Arc::clone(&reg);
+        let t2 = std::thread::spawn(move || {
+            let count = second.materialize_overlapping(0x1000, 1, IoDirection::WriteFromTitle, |_| panic!("duplicate callback"));
+            done_tx.send(count).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).unwrap();
+        assert_eq!(t1.join().unwrap(), 1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn panic_or_reregistration_does_not_complete_new_work() {
+        let reg = LazyIoRegistry::new();
+        reg.register(0x1000, 0x100, 1);
+        let result = std::panic::catch_unwind(|| reg.materialize_overlapping(
+            0x1000, 1, IoDirection::ReadIntoTitle, |_| panic!("failed readback")));
+        assert!(result.is_err());
+        assert_eq!(reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {
+            reg.register(0x1000, 0x100, 1);
+        }), 1);
+        assert_eq!(reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {}), 1);
+    }
+
+    #[test]
     fn materializes_overlapping_ranges_once_and_ignores_zero_len() {
         let reg = LazyIoRegistry::new();
         reg.register(0x1000, 0x2000, 1);
@@ -192,5 +303,30 @@ mod tests {
 
         reg.unregister(0x1000, 1);
         assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn failed_materialization_is_reported_and_stays_pending() {
+        let reg = LazyIoRegistry::new();
+        reg.register(0x1000, 0x100, 1);
+        reg.register(0x1100, 0x100, 2);
+        let mut calls = Vec::new();
+        let result = reg.try_materialize_overlapping(0x1000, 0x200, IoDirection::ReadIntoTitle, |r| {
+            calls.push(r.tag);
+            if r.tag == 2 { Err("device lost") } else { Ok(()) }
+        });
+        assert_eq!(result, Err((1, "device lost")));
+        assert_eq!(calls, vec![1, 2]);
+        // Only the failed range is retried; the completed one is not repeated.
+        let mut retried = Vec::new();
+        assert_eq!(
+            reg.try_materialize_overlapping::<_, ()>(0x1000, 0x200, IoDirection::ReadIntoTitle, |r| {
+                retried.push(r.tag);
+                Ok(())
+            }),
+            Ok(1)
+        );
+        assert_eq!(retried, vec![2]);
+        assert_eq!(reg.try_materialize_overlapping::<_, ()>(0, 8, IoDirection::WriteFromTitle, |_| Ok(())), Ok(0));
     }
 }

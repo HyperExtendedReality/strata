@@ -51,6 +51,9 @@ jobs:
         run: cargo xtask asset-check
       - name: Unit & integration tests
         run: pwsh -NoProfile -File scripts/test.ps1
+      - name: Bounded malformed-format smoke (including SGD5)
+        timeout-minutes: 2
+        run: cargo test --locked -p strata-formats --features sgd5 --test malformed_input_fuzz --test malformed_smoke --test bounded_decoder_fuzz
       - name: Headless launcher and package tests
         run: pwsh -NoProfile -File scripts/test-launcher.ps1
       - name: RDNA2 ISA coverage report
@@ -76,6 +79,9 @@ jobs:
           sudo apt-get install -y mesa-vulkan-drivers
       - name: Test the workspace, including the Linux PE mapper
         run: pwsh -NoProfile -File scripts/test.ps1
+      - name: Bounded malformed-format smoke (including SGD5)
+        timeout-minutes: 2
+        run: cargo test --locked -p strata-formats --features sgd5 --test malformed_input_fuzz --test malformed_smoke --test bounded_decoder_fuzz
       - name: Headless launcher and package tests
         run: pwsh -NoProfile -File scripts/test-launcher.ps1
       - name: Require offscreen Vulkan smoke

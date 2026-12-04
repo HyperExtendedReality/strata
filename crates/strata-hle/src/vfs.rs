@@ -58,6 +58,23 @@ pub fn operation_counts() -> [u64; 5] {
 /// Marker beside an upper path: the lower file is deleted.
 const WHITEOUT: &str = ".strata-whiteout";
 
+/// Marker inside an upper directory recreated over a deleted lower one: the
+/// lower directory's entries stay hidden.
+const OPAQUE: &str = ".strata-opaque";
+
+/// Windows error codes the overlay reports through [`std::io::Error`].
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_DIR_NOT_EMPTY: i32 = 145;
+
+/// Why an overlay directory enumeration produced no listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumerateError {
+    /// The directory is not visible in any layer (`ERROR_PATH_NOT_FOUND`).
+    PathNotFound,
+    /// The directory resolves outside its mount (`ERROR_ACCESS_DENIED`).
+    Denied,
+}
+
 /// A merged directory entry returned by [`Vfs::enumerate_overlay_dir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedDirEntry {
@@ -67,10 +84,30 @@ pub struct MergedDirEntry {
     pub len: u64,
 }
 
-/// Case-insensitive Win32-style wildcard matcher (`*` and `?`).
+/// Case-insensitive Win32-style wildcard matcher (`*` and `?`), with the
+/// `FindFirstFile` conventions that `*.*` matches every name and a pattern
+/// ending in `.` also matches names without an extension.
 pub(crate) fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if pattern == "*.*" {
+        return true;
+    }
+    if let Some(stem) = pattern.strip_suffix('.')
+        && !text.contains('.')
+        && wildcard_match_plain(stem, text)
+    {
+        return true;
+    }
+    wildcard_match_plain(pattern, text)
+}
+
+/// Case folding for overlay name comparisons (Unicode simple lowercase).
+fn fold_case(name: &str) -> String {
+    name.to_lowercase()
+}
+
+fn wildcard_match_plain(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = fold_case(pattern).chars().collect();
+    let t: Vec<char> = fold_case(text).chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
     while ti < t.len() {
@@ -106,6 +143,12 @@ pub struct OverlayTxn {
     visible_exists: bool,
     staged_file: Option<PathBuf>,
     staged_dir: Option<PathBuf>,
+    /// Marker files removed from an upper directory before removing it;
+    /// recreated if the host call fails.
+    cleared_markers: Vec<PathBuf>,
+    /// The (hidden) lower entry is a directory: recreating it over a whiteout
+    /// must keep its entries hidden.
+    lower_is_dir: bool,
     committed: bool,
 }
 
@@ -125,6 +168,12 @@ impl OverlayTxn {
         match self.intent {
             Intent::Create | Intent::Modify => {
                 if let Some(wh) = self.whiteout.take() {
+                    // A directory recreated over a deleted lower directory
+                    // becomes opaque before the whiteout goes, so a failure
+                    // leaves the lower entries hidden either way.
+                    if self.lower_is_dir && self.target.is_dir() {
+                        std::fs::write(self.target.join(OPAQUE), b"")?;
+                    }
                     match std::fs::remove_file(&wh) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -161,6 +210,9 @@ impl OverlayTxn {
         if let Some(d) = self.staged_dir.take() {
             let _ = std::fs::remove_dir(d);
         }
+        for marker in self.cleared_markers.drain(..) {
+            let _ = std::fs::write(marker, b"");
+        }
     }
 }
 
@@ -176,6 +228,96 @@ fn whiteout_of(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(WHITEOUT);
     PathBuf::from(s)
+}
+
+fn is_marker(name: &str) -> bool {
+    name.ends_with(WHITEOUT) || name == OPAQUE
+}
+
+/// Whether the lower entries at `rel` are hidden by the overlay: an ancestor
+/// directory (or, with `include_self`, `rel` itself) was deleted (whiteout)
+/// or recreated opaque in the upper layer.
+fn lower_hidden(upper_root: &Path, rel: &Path, include_self: bool) -> bool {
+    let parts: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    if include_self && upper_root.join(OPAQUE).exists() {
+        return true;
+    }
+    let count = if include_self { parts.len() } else { parts.len().saturating_sub(1) };
+    let mut acc = PathBuf::new();
+    for part in &parts[..count] {
+        acc.push(part);
+        if join_guest_path(upper_root, &whiteout_of(&acc)).is_file()
+            || join_guest_path(upper_root, &acc).join(OPAQUE).exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Legacy DOS device names that Win32 maps to devices in any directory.
+fn is_dos_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
+}
+
+/// Mount containment contract: a guest path resolves inside its mount root.
+/// Symbolic links and junctions below the root are followed only while their
+/// target stays inside the (canonical) root; anything else is refused. The
+/// check covers components that exist when the path is translated; a link
+/// swapped in between this check and the host call is not prevented, as the
+/// host call is path-based rather than handle-relative.
+fn contained(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut probe = root.to_path_buf();
+    let mut deepest_existing = None;
+    let mut saw_link = false;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            continue;
+        };
+        probe.push(name);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                saw_link |= meta.file_type().is_symlink();
+                deepest_existing = Some(probe.clone());
+            }
+            Err(_) => break,
+        }
+    }
+    if !saw_link {
+        return true;
+    }
+    let (Some(existing), Ok(canonical_root)) = (deepest_existing, std::fs::canonicalize(root))
+    else {
+        return false;
+    };
+    std::fs::canonicalize(existing).is_ok_and(|target| target.starts_with(&canonical_root))
+}
+
+// Never truncate an upper file created by another operation after our lookup.
+// Remove a partially copied file if reading or writing fails.
+fn copy_up_new(mut source: impl std::io::Read, target: &Path) -> std::io::Result<()> {
+    let mut destination = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+    if let Err(error) = std::io::copy(&mut source, &mut destination) {
+        drop(destination);
+        let _ = std::fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn console_drive(path: &str) -> Option<(char, &str)> {
@@ -295,14 +437,17 @@ impl Vfs {
         let root = self.mounts.get(&drive)?;
         let rel = lower.strip_prefix(root).ok()?.to_path_buf();
         let upper = join_guest_path(upper_root, &rel);
+        if !contained(upper_root, &upper) {
+            return None;
+        }
         let wh = join_guest_path(upper_root, &whiteout_of(&rel));
         let exists_up = upper.exists();
-        if intent == Intent::Read && !exists_up && !wh.exists() && mods_enabled() {
+        let whited = wh.is_file() || lower_hidden(upper_root, &rel, false);
+        if intent == Intent::Read && !exists_up && !whited && mods_enabled() {
             if let Some(mod_path) = self.resolve_mod_read(&rel) {
                 return Some(mod_path);
             }
         }
-        let whited = wh.exists();
         match intent {
             Intent::Read => {
                 // A folder only the overlay has (a search pattern in it,
@@ -338,7 +483,7 @@ impl Vfs {
                         std::fs::create_dir_all(&upper)
                     };
                 }
-                if lower.exists() {
+                if !whited && lower.exists() {
                     let _ = std::fs::write(&wh, b"");
                 }
                 Some(upper)
@@ -366,6 +511,9 @@ impl Vfs {
         let root = self.mounts.get(&drive)?;
         let rel = lower.strip_prefix(root).ok()?.to_path_buf();
         let upper = join_guest_path(upper_root, &rel);
+        if !contained(upper_root, &upper) {
+            return None;
+        }
         let wh = join_guest_path(upper_root, &whiteout_of(&rel));
         if let Some(parent) = upper.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -395,6 +543,9 @@ impl Vfs {
         intent: Intent,
     ) -> std::io::Result<Option<OverlayTxn>> {
         let Some(lower) = self.rewrite(console_path) else {
+            if self.is_mounted(console_path) {
+                return Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED));
+            }
             return Ok(None);
         };
         REWRITES[intent as usize].fetch_add(1, Ordering::Relaxed);
@@ -411,24 +562,34 @@ impl Vfs {
                 visible_exists,
                 staged_file: None,
                 staged_dir: None,
+                cleared_markers: Vec::new(),
+                lower_is_dir: false,
                 committed: false,
             }));
         };
+        let denied = || std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED);
         let Some(root) = self.mounts.get(&drive) else {
-            return Ok(None);
+            return Err(denied());
         };
         let Ok(rel) = lower.strip_prefix(root) else {
-            return Ok(None);
+            return Err(denied());
         };
         let upper = join_guest_path(upper_root, rel);
+        if !contained(upper_root, &upper) {
+            return Err(denied());
+        }
         let wh = join_guest_path(upper_root, &whiteout_of(rel));
         let exists_up = upper.exists();
-        let whited = wh.exists();
-        let lower_exists = lower.exists();
+        // An entry under a deleted (or opaque recreated) directory is hidden
+        // exactly like one with its own whiteout.
+        let whited = wh.is_file() || lower_hidden(upper_root, rel, false);
+        let lower_is_dir = lower.is_dir();
+        // Whether the lower entry is visible through the overlay.
+        let lower_exists = lower.exists() && !whited;
 
         match intent {
             Intent::Read => {
-                let only_upper_dir = !lower_exists
+                let only_upper_dir = !lower.exists()
                     && !lower.parent().is_some_and(|p| p.exists())
                     && upper.parent().is_some_and(|p| p.exists());
                 let target = if exists_up || whited || only_upper_dir {
@@ -441,9 +602,11 @@ impl Vfs {
                     intent,
                     whiteout: None,
                     lower_exists,
-                    visible_exists: exists_up || (lower_exists && !whited),
+                    visible_exists: exists_up || lower_exists,
                     staged_file: None,
                     staged_dir: None,
+                    cleared_markers: Vec::new(),
+                    lower_is_dir,
                     committed: true,
                 }))
             }
@@ -452,25 +615,65 @@ impl Vfs {
                     std::fs::create_dir_all(parent)?;
                 }
                 let mut staged_file = None;
-                if intent == Intent::Modify && !exists_up && !whited && lower.is_file() {
-                    std::fs::copy(&lower, &upper)?;
-                    staged_file = Some(upper.clone());
+                if intent == Intent::Modify && !exists_up && lower_exists && lower.is_file() {
+                    // Serialize copy-ups so a concurrent preparer never opens
+                    // a partially copied upper file; re-check under the lock.
+                    static COPY_UP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                    let _copying = COPY_UP.lock().unwrap_or_else(|e| e.into_inner());
+                    if !upper.exists() {
+                        copy_up_new(std::fs::File::open(&lower)?, &upper)?;
+                        staged_file = Some(upper.clone());
+                    }
                 }
+                let own_whiteout = wh.is_file();
                 Ok(Some(OverlayTxn {
                     target: upper,
                     intent,
-                    whiteout: whited.then_some(wh),
+                    whiteout: own_whiteout.then_some(wh),
                     lower_exists,
-                    visible_exists: exists_up || (lower_exists && !whited),
+                    visible_exists: exists_up || lower_exists,
                     staged_file,
                     staged_dir: None,
+                    cleared_markers: Vec::new(),
+                    lower_is_dir: own_whiteout && lower_is_dir,
                     committed: false,
                 }))
             }
             Intent::Delete | Intent::RemoveDir => {
                 let mut staged_file = None;
                 let mut staged_dir = None;
-                if !exists_up && !whited && lower_exists {
+                let mut cleared_markers = Vec::new();
+                if intent == Intent::RemoveDir && (exists_up || lower_exists) {
+                    // Win32 refuses to remove a directory that still lists
+                    // entries; through the overlay that is the merged view.
+                    let pattern = format!("{}\\*", console_path.trim_end_matches(['\\', '/']));
+                    if self
+                        .enumerate_overlay_dir_checked(&pattern)
+                        .and_then(Result::ok)
+                        .is_some_and(|entries| entries.iter().any(|e| e.name != "." && e.name != ".."))
+                    {
+                        return Err(std::io::Error::from_raw_os_error(ERROR_DIR_NOT_EMPTY));
+                    }
+                    // Markers inside the upper directory would make the host
+                    // removal fail; they are restored if it does.
+                    if exists_up && upper.is_dir() {
+                        let markers: Vec<PathBuf> = std::fs::read_dir(&upper)?
+                            .filter_map(Result::ok)
+                            .filter(|e| is_marker(&e.file_name().to_string_lossy()))
+                            .map(|e| e.path())
+                            .collect();
+                        for marker in markers {
+                            if let Err(e) = std::fs::remove_file(&marker) {
+                                for restored in cleared_markers {
+                                    let _ = std::fs::write(restored, b"");
+                                }
+                                return Err(e);
+                            }
+                            cleared_markers.push(marker);
+                        }
+                    }
+                }
+                if !exists_up && lower_exists {
                     if let Some(parent) = upper.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -487,9 +690,11 @@ impl Vfs {
                     intent,
                     whiteout: lower_exists.then_some(wh),
                     lower_exists,
-                    visible_exists: exists_up || (lower_exists && !whited),
+                    visible_exists: exists_up || lower_exists,
                     staged_file,
                     staged_dir,
+                    cleared_markers,
+                    lower_is_dir,
                     committed: false,
                 }))
             }
@@ -498,11 +703,25 @@ impl Vfs {
 
     /// Enumerates a console directory pattern (e.g. `D:\data\*.pak`) across
     /// upper, mods, and lower layers on an overlaid drive, suppressing
-    /// `.strata-whiteout` markers, whited-out lower entries, and duplicate names
+    /// `.strata-whiteout` / `.strata-opaque` markers, whited-out lower entries,
+    /// lower entries of deleted or opaque directories, and duplicate names
     /// (case-insensitive, upper wins over mods, mods win over lower).
     ///
-    /// Returns `None` if `console_pattern` is not on an overlaid drive.
+    /// Returns `None` if `console_pattern` is not on an overlaid drive, and an
+    /// empty list if the directory is missing (see
+    /// [`Self::enumerate_overlay_dir_checked`] to tell the two apart).
     pub fn enumerate_overlay_dir(&self, console_pattern: &str) -> Option<Vec<MergedDirEntry>> {
+        Some(self.enumerate_overlay_dir_checked(console_pattern)?.unwrap_or_default())
+    }
+
+    /// Like [`Self::enumerate_overlay_dir`], but reports a directory that is
+    /// not visible in any layer, or that resolves outside its mount, as an
+    /// error. Non-root directories list `.` and `..` first when the pattern
+    /// matches them, as `FindFirstFile` does.
+    pub fn enumerate_overlay_dir_checked(
+        &self,
+        console_pattern: &str,
+    ) -> Option<Result<Vec<MergedDirEntry>, EnumerateError>> {
         let (drive, _) = console_drive(console_pattern)?;
         let upper_root = self.overlays.get(&drive)?;
         let lower_root = self.mounts.get(&drive)?;
@@ -512,33 +731,65 @@ impl Vfs {
             Some(pos) => (&normalized[..=pos], &normalized[pos + 1..]),
             None => (normalized.as_str(), "*"),
         };
-        let lower_dir = self.rewrite(dir_part)?;
-        let rel_dir = lower_dir.strip_prefix(lower_root).ok()?.to_path_buf();
+        let pat_part = if pat_part.is_empty() { "*" } else { pat_part };
+        let Some(lower_dir) = self.rewrite(dir_part) else {
+            return Some(Err(EnumerateError::Denied));
+        };
+        let Ok(rel_dir) = lower_dir.strip_prefix(lower_root) else {
+            return Some(Err(EnumerateError::Denied));
+        };
+        let rel_dir = rel_dir.to_path_buf();
         let upper_dir = join_guest_path(upper_root, &rel_dir);
+        if !contained(upper_root, &upper_dir) {
+            return Some(Err(EnumerateError::Denied));
+        }
+        let is_root = rel_dir.as_os_str().is_empty();
+        let lower_visible = !lower_hidden(upper_root, &rel_dir, true)
+            && (is_root || !join_guest_path(upper_root, &whiteout_of(&rel_dir)).is_file());
 
         let mut seen = std::collections::HashSet::<String>::new();
         let mut whited_out = std::collections::HashSet::<String>::new();
         let mut entries = Vec::<MergedDirEntry>::new();
+        let mut dir_found = upper_dir.is_dir();
 
-        // 1. Scan upper directory first: collect whiteouts and upper entries.
-        if let Ok(rd) = std::fs::read_dir(&upper_dir) {
-            let mut upper_items: Vec<_> = rd.filter_map(Result::ok).collect();
-            upper_items.sort_by_key(|e| e.file_name());
-            for entry in &upper_items {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(stem) = name.strip_suffix(WHITEOUT) {
-                    whited_out.insert(stem.to_ascii_lowercase());
+        if !is_root {
+            for dot in [".", ".."] {
+                if wildcard_match_ci(pat_part, dot) {
+                    seen.insert(dot.to_string());
+                    entries.push(MergedDirEntry {
+                        name: dot.to_string(),
+                        host_path: upper_dir.clone(),
+                        is_dir: true,
+                        len: 0,
+                    });
                 }
             }
-            for entry in upper_items {
+        }
+
+        // 1. Upper directory: collect whiteouts, then its own entries.
+        if let Ok(rd) = std::fs::read_dir(&upper_dir) {
+            for entry in rd.filter_map(Result::ok) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(WHITEOUT) {
+                if let Some(stem) = name.strip_suffix(WHITEOUT) {
+                    whited_out.insert(fold_case(stem));
+                }
+            }
+        }
+        let mut push_layer = |dir: &Path, honor_whiteouts: bool, entries: &mut Vec<MergedDirEntry>| {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            let mut items: Vec<_> = rd.filter_map(Result::ok).collect();
+            items.sort_by_key(|e| e.file_name());
+            for entry in items {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_marker(&name) || !wildcard_match_ci(pat_part, &name) {
                     continue;
                 }
-                if !wildcard_match_ci(pat_part, &name) {
+                let key = fold_case(&name);
+                if honor_whiteouts && whited_out.contains(&key) {
                     continue;
                 }
-                let key = name.to_ascii_lowercase();
                 if seen.insert(key)
                     && let Ok(meta) = entry.metadata()
                 {
@@ -550,70 +801,33 @@ impl Vfs {
                     });
                 }
             }
-        }
+            true
+        };
+        push_layer(&upper_dir, false, &mut entries);
 
-        // 2. Scan mods directories (if enabled) in lexicographic order.
-        if mods_enabled()
-            && let Some(mods_root) = &self.mods_root
-            && let Ok(rd) = std::fs::read_dir(mods_root)
-        {
-            let mut subdirs: Vec<PathBuf> = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for mod_root in subdirs {
-                let mod_dir = join_guest_path(&mod_root, &rel_dir);
-                if let Ok(mrd) = std::fs::read_dir(&mod_dir) {
-                    let mut mod_items: Vec<_> = mrd.filter_map(Result::ok).collect();
-                    mod_items.sort_by_key(|e| e.file_name());
-                    for entry in mod_items {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name.ends_with(WHITEOUT) || !wildcard_match_ci(pat_part, &name) {
-                            continue;
-                        }
-                        let key = name.to_ascii_lowercase();
-                        if !whited_out.contains(&key)
-                            && seen.insert(key)
-                            && let Ok(meta) = entry.metadata()
-                        {
-                            entries.push(MergedDirEntry {
-                                name,
-                                host_path: entry.path(),
-                                is_dir: meta.is_dir(),
-                                len: meta.len(),
-                            });
-                        }
-                    }
+        if lower_visible {
+            // 2. Mods directories (if enabled) in lexicographic order.
+            if mods_enabled()
+                && let Some(mods_root) = &self.mods_root
+                && let Ok(rd) = std::fs::read_dir(mods_root)
+            {
+                let mut subdirs: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subdirs.sort();
+                for mod_root in subdirs {
+                    dir_found |= push_layer(&join_guest_path(&mod_root, &rel_dir), true, &mut entries);
                 }
             }
+            // 3. Lower directory, skipping whited-out and shadowed entries.
+            dir_found |= push_layer(&lower_dir, true, &mut entries);
         }
 
-        // 3. Scan lower directory, skipping whited-out and shadowed entries.
-        if let Ok(rd) = std::fs::read_dir(&lower_dir) {
-            let mut lower_items: Vec<_> = rd.filter_map(Result::ok).collect();
-            lower_items.sort_by_key(|e| e.file_name());
-            for entry in lower_items {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(WHITEOUT) || !wildcard_match_ci(pat_part, &name) {
-                    continue;
-                }
-                let key = name.to_ascii_lowercase();
-                if !whited_out.contains(&key)
-                    && seen.insert(key)
-                    && let Ok(meta) = entry.metadata()
-                {
-                    entries.push(MergedDirEntry {
-                        name,
-                        host_path: entry.path(),
-                        is_dir: meta.is_dir(),
-                        len: meta.len(),
-                    });
-                }
-            }
+        if !dir_found {
+            return Some(Err(EnumerateError::PathNotFound));
         }
-
-        Some(entries)
+        Some(Ok(entries))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -635,7 +849,16 @@ impl Vfs {
             .unwrap_or_else(|| Path::new(console_path).to_path_buf())
     }
 
-    /// The host path for a path on a mounted drive; `None` for anything else.
+    /// Whether `console_path` names a drive with a mount. A mutation of such a
+    /// path that cannot be translated must fail instead of reaching the host
+    /// path of the same name.
+    pub fn is_mounted(&self, console_path: &str) -> bool {
+        console_drive(console_path).is_some_and(|(drive, _)| self.mounts.contains_key(&drive))
+    }
+
+    /// The host path for a path on a mounted drive; `None` for anything else,
+    /// including paths that would leave the mount (DOS device names, or a
+    /// link resolving outside the root; see [`Vfs::is_mounted`]).
     /// Accepts the Win32 extended-path and NT DOS-drive prefixes.
     pub fn rewrite(&self, console_path: &str) -> Option<PathBuf> {
         let (drive, tail) = console_drive(console_path)?;
@@ -647,6 +870,7 @@ impl Vfs {
                 ".." => {
                     parts.pop();
                 }
+                _ if is_dos_device_name(part) => return None,
                 _ => parts.push(part),
             }
         }
@@ -656,10 +880,8 @@ impl Vfs {
         // The leading relative component prevents a guest drive prefix in
         // the suffix from becoming a host drive prefix when joined.
         let sep = std::path::MAIN_SEPARATOR_STR;
-        Some(join_guest_path(
-            root,
-            Path::new(&format!(".{sep}{}", parts.join(sep))),
-        ))
+        let path = join_guest_path(root, Path::new(&format!(".{sep}{}", parts.join(sep))));
+        contained(root, &path).then_some(path)
     }
     /// Mount a GDK package root directory (`G:\` and `D:\`), parsing
     /// `MicrosoftGame.config` if present.
@@ -673,7 +895,9 @@ impl Vfs {
         }
         let cfg_path = dir.join("MicrosoftGame.config");
         let xml = std::fs::read_to_string(cfg_path).ok()?;
-        Some(parse_microsoft_game_config(&xml))
+        let cfg = parse_microsoft_game_config(&xml);
+        crate::gdk_save::configure_pls(cfg.pls_size_mb, cfg.pls_growable_to_mb);
+        Some(cfg)
     }
 }
 
@@ -692,6 +916,7 @@ pub fn moved_away(console_path: &str) {
     };
     if let Ok(rel) = lower.strip_prefix(root)
         && lower.exists()
+        && !lower_hidden(upper_root, rel, false)
     {
         let _ = std::fs::write(join_guest_path(upper_root, &whiteout_of(rel)), b"");
     }
@@ -742,6 +967,10 @@ pub struct MicrosoftGameConfig {
     pub display_name: Option<String>,
     /// Package-relative icon path from `<ShellVisuals Square150x150Logo/StoreLogo="...">`.
     pub logo_path: Option<String>,
+    /// `<PersistentLocalStorage><SizeMB>`: the title's PLS allocation.
+    pub pls_size_mb: Option<u64>,
+    /// `<PersistentLocalStorage><GrowableToMB>`: the growable PLS limit.
+    pub pls_growable_to_mb: Option<u64>,
 }
 
 fn extract_xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
@@ -776,7 +1005,16 @@ pub fn parse_microsoft_game_config(xml: &str) -> MicrosoftGameConfig {
         logo_path: extract_xml_attr(xml, "ShellVisuals", "Square150x150Logo")
             .or_else(|| extract_xml_attr(xml, "ShellVisuals", "StoreLogo"))
             .or_else(|| extract_xml_attr(xml, "ShellVisuals", "Square44x44Logo")),
+        pls_size_mb: pls_field(xml, "SizeMB"),
+        pls_growable_to_mb: pls_field(xml, "GrowableToMB"),
     }
+}
+
+/// A numeric child of the `<PersistentLocalStorage>` element.
+fn pls_field(xml: &str, tag: &str) -> Option<u64> {
+    let start = xml.find("<PersistentLocalStorage>")?;
+    let end = start + xml[start..].find("</PersistentLocalStorage>")?;
+    extract_xml_text(&xml[start..end], tag)?.parse().ok()
 }
 
 /// Minimal header metadata parsed from an Xbox `.xvc` package container (`"msft-xvd"` magic).
@@ -982,6 +1220,26 @@ mod tests {
     }
 
     #[test]
+    fn copy_up_does_not_overwrite_existing_upper_file() {
+        let dir = std::env::temp_dir().join(format!("strata-copy-up-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save");
+        std::fs::write(&path, b"upper").unwrap();
+        assert_eq!(copy_up_new(&b"lower"[..], &path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"upper");
+        std::fs::remove_file(&path).unwrap();
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected failure"))
+            }
+        }
+        assert!(copy_up_new(Broken, &path).is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_create_preserves_whiteout_on_overlaid_drive() {
         let root =
             std::env::temp_dir().join(format!("strata-vfs-wh-preserve-{}", std::process::id()));
@@ -1090,5 +1348,212 @@ mod tests {
         assert_eq!(b_entry.host_path, upper.join("b.pak"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("strata-vfs-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(base.join("lower")).unwrap();
+        std::fs::create_dir_all(base.join("upper")).unwrap();
+        base
+    }
+
+    fn overlaid(base: &Path) -> Vfs {
+        let mut v = Vfs::new();
+        v.mount('D', base.join("lower"));
+        v.overlay('D', base.join("upper"));
+        v
+    }
+
+    #[test]
+    fn wildcards_follow_find_first_file_conventions() {
+        assert!(wildcard_match_ci("*.*", "README"));
+        assert!(wildcard_match_ci("*.", "README"));
+        assert!(!wildcard_match_ci("*.", "a.txt"));
+        assert!(wildcard_match_ci("*.PAK", "data.pak"));
+        assert!(wildcard_match_ci("SAVE?.BIN", "save1.bin"));
+        assert!(wildcard_match_ci("ÄB*", "äbc"));
+        assert!(!wildcard_match_ci("a?", "a"));
+    }
+
+    #[test]
+    fn rewrite_refuses_device_names_and_reports_mounted_drives() {
+        let base = scratch("dev");
+        let v = overlaid(&base);
+        assert!(v.rewrite(r"D:\NUL").is_none());
+        assert!(v.rewrite(r"D:\dir\com1.txt").is_none());
+        assert!(v.rewrite(r"D:\dir\console.txt").is_some());
+        assert!(v.rewrite(r"D:\..\..\..\escape").unwrap().starts_with(base.join("lower")));
+        assert!(v.is_mounted(r"d:\anything"));
+        assert!(!v.is_mounted(r"C:\Windows"));
+        // A mutation of an untranslatable mounted path fails closed.
+        let err = v.prepare_overlay_mutation(r"D:\CON", Intent::Create).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_are_followed_only_inside_the_mount() {
+        let base = scratch("link");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.bin"), b"host").unwrap();
+        std::fs::create_dir_all(base.join("lower/real")).unwrap();
+        std::fs::write(base.join("lower/real/ok.bin"), b"ok").unwrap();
+        if !junction(&base.join("lower").join("escape"), &outside)
+            || !junction(&base.join("lower").join("inner"), &base.join("lower").join("real"))
+        {
+            eprintln!("junctions unavailable; skipping");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let v = overlaid(&base);
+        assert!(v.rewrite(r"D:\escape\secret.bin").is_none());
+        assert!(v.rewrite_for(r"D:\escape\secret.bin", Intent::Read).is_none());
+        assert_eq!(
+            v.prepare_overlay_mutation(r"D:\escape\secret.bin", Intent::Delete)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_ACCESS_DENIED)
+        );
+        assert_eq!(
+            v.enumerate_overlay_dir_checked(r"D:\escape\*"),
+            Some(Err(EnumerateError::Denied))
+        );
+        let inner = v.rewrite_for(r"D:\inner\ok.bin", Intent::Read).unwrap();
+        assert_eq!(std::fs::read(inner).unwrap(), b"ok");
+        // An upper-layer junction is refused too.
+        assert!(junction(&base.join("upper").join("up"), &outside));
+        assert!(v.rewrite_for(r"D:\up\secret.bin", Intent::Create).is_none());
+        assert_eq!(std::fs::read(outside.join("secret.bin")).unwrap(), b"host");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn deleted_directories_hide_lower_children_and_recreate_opaque() {
+        let base = scratch("rmdir");
+        let (lower, upper) = (base.join("lower"), base.join("upper"));
+        std::fs::create_dir_all(lower.join("dir")).unwrap();
+        std::fs::write(lower.join("dir/a.bin"), b"a").unwrap();
+        let v = overlaid(&base);
+
+        // Not empty in the merged view: refused before touching anything.
+        let err = v.prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_DIR_NOT_EMPTY));
+
+        // Delete the only child, then the directory (its whiteout marker is
+        // cleared for the host call and the directory whited out).
+        let txn = v.prepare_overlay_mutation(r"D:\dir\a.bin", Intent::Delete).unwrap().unwrap();
+        std::fs::remove_file(txn.target_path()).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(v.enumerate_overlay_dir(r"D:\dir\*").unwrap().len(), 2, ". and ..");
+
+        // A failed removal restores the cleared marker.
+        let txn = v.prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir).unwrap().unwrap();
+        assert!(!upper.join("dir/a.bin.strata-whiteout").exists());
+        drop(txn);
+        assert!(upper.join("dir/a.bin.strata-whiteout").exists());
+
+        let txn = v.prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir).unwrap().unwrap();
+        std::fs::remove_dir(txn.target_path()).unwrap();
+        txn.commit().unwrap();
+        assert!(!v.rewrite_for(r"D:\dir\a.bin", Intent::Read).unwrap().exists());
+        assert_eq!(
+            v.enumerate_overlay_dir_checked(r"D:\dir\*"),
+            Some(Err(EnumerateError::PathNotFound))
+        );
+        assert!(!v.enumerate_overlay_dir(r"D:\*").unwrap().iter().any(|e| e.name == "dir"));
+
+        // Recreating the directory keeps the lower children hidden.
+        let txn = v.prepare_overlay_mutation(r"D:\dir", Intent::Create).unwrap().unwrap();
+        std::fs::create_dir(txn.target_path()).unwrap();
+        txn.commit().unwrap();
+        assert!(upper.join("dir").join(OPAQUE).exists());
+        let names: Vec<String> = v
+            .enumerate_overlay_dir(r"D:\dir\*.*")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, [".", ".."]);
+        assert!(!v.rewrite_for(r"D:\dir\a.bin", Intent::Read).unwrap().exists());
+        assert_eq!(std::fs::read(lower.join("dir/a.bin")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_host_create_keeps_whiteout_and_copy_up_rolls_back() {
+        let base = scratch("create");
+        let (lower, upper) = (base.join("lower"), base.join("upper"));
+        std::fs::write(lower.join("gone.bin"), b"lower").unwrap();
+        std::fs::write(lower.join("edit.bin"), b"lower").unwrap();
+        std::fs::write(upper.join("gone.bin.strata-whiteout"), b"").unwrap();
+        let v = overlaid(&base);
+        for intent in [Intent::Create, Intent::Modify] {
+            let txn = v.prepare_overlay_mutation(r"D:\gone.bin", intent).unwrap().unwrap();
+            assert!(!txn.visible_exists());
+            drop(txn); // host call failed
+            assert!(upper.join("gone.bin.strata-whiteout").exists());
+            assert!(!upper.join("gone.bin").exists());
+        }
+        let txn = v.prepare_overlay_mutation(r"D:\edit.bin", Intent::Modify).unwrap().unwrap();
+        assert_eq!(std::fs::read(txn.target_path()).unwrap(), b"lower");
+        txn.rollback();
+        assert!(!upper.join("edit.bin").exists());
+        assert_eq!(
+            v.rewrite_for(r"D:\edit.bin", Intent::Read).unwrap(),
+            lower.join("edit.bin")
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn concurrent_modify_copy_up_never_clobbers_upper_data() {
+        let base = scratch("race");
+        std::fs::write(base.join("lower/slot.sav"), vec![7u8; 1 << 16]).unwrap();
+        let v = std::sync::Arc::new(overlaid(&base));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let v = std::sync::Arc::clone(&v);
+                std::thread::spawn(move || match v.prepare_overlay_mutation(r"D:\slot.sav", Intent::Modify) {
+                    Ok(Some(txn)) => {
+                        txn.commit().unwrap();
+                        true
+                    }
+                    Ok(None) => unreachable!(),
+                    Err(e) => {
+                        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "thread {i}: {e}");
+                        false
+                    }
+                })
+            })
+            .collect();
+        let winners = threads.into_iter().map(|t| t.join().unwrap()).filter(|&w| w).count();
+        assert!(winners >= 1);
+        assert_eq!(std::fs::read(base.join("upper/slot.sav")).unwrap(), vec![7u8; 1 << 16]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn parses_persistent_local_storage_sizes() {
+        let xml = r#"<Game><PersistentLocalStorage><SizeMB>1024</SizeMB><GrowableToMB>4096</GrowableToMB></PersistentLocalStorage></Game>"#;
+        let cfg = parse_microsoft_game_config(xml);
+        assert_eq!((cfg.pls_size_mb, cfg.pls_growable_to_mb), (Some(1024), Some(4096)));
+        let none = parse_microsoft_game_config("<Game><SizeMB>5</SizeMB></Game>");
+        assert_eq!((none.pls_size_mb, none.pls_growable_to_mb), (None, None));
     }
 }

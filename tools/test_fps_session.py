@@ -83,6 +83,40 @@ class TestFpsSession(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ab_compare.compare_abba(a, b)
 
+    def test_abba_interval_recovers_known_synthetic_effect(self):
+        # Known +5 FPS effect with a slow drift shared by both arms in a block
+        # and small run-level noise: the drift cancels within ABBA blocks.
+        a, b = [], []
+        for block in range(8):
+            drift = block * 0.7
+            noise = [0.3, -0.2, 0.1, -0.4][block % 4]
+            a += [60.0 + drift + noise, 60.0 + drift - noise]
+            b += [65.0 + drift, 65.0 + drift + noise]
+        res = ab_compare.compare_abba(a, b)
+        self.assertEqual(res["schema_version"], 2)
+        ci = res["median_block_delta_ci"]
+        self.assertLessEqual(ci["low"], 5.0 + 0.5)
+        self.assertGreaterEqual(ci["high"], 5.0 - 0.5)
+        self.assertGreater(ci["low"], 0.0)
+        self.assertGreaterEqual(ci["confidence"], 0.95)
+        self.assertTrue(res["significant"])
+
+    def test_abba_interval_handles_zero_variance_ties_and_small_samples(self):
+        same = ab_compare.compare_abba([60.0] * 12, [60.0] * 12)
+        self.assertEqual(same["tied_blocks"], 6)
+        self.assertEqual(same["median_block_delta_ci"]["low"], 0.0)
+        self.assertEqual(same["median_block_delta_ci"]["high"], 0.0)
+        self.assertFalse(same["significant"])
+        # Four blocks cannot reach 95% coverage with an order-statistic interval.
+        small = ab_compare.compare_abba([60.0] * 8, [61.0] * 8, min_pairs=8)
+        self.assertIsNone(small["median_block_delta_ci"])
+        # Opposite-signed effects are neither significant nor a clean interval.
+        mixed = ab_compare.compare_abba([60.0] * 12, [62, 62, 58, 58] * 3)
+        self.assertFalse(mixed["significant"])
+        self.assertLess(mixed["median_block_delta_ci"]["low"], 0.0)
+        self.assertGreater(mixed["median_block_delta_ci"]["high"], 0.0)
+        self.assertIsNone(ab_compare.median_confidence_interval([1.0] * 5))
+
     def test_abba_order_and_input_validation(self):
         with tempfile.TemporaryDirectory() as td:
             paths = [Path(td) / f"run_{i:02d}_{'ABBA'[(i-1)%4]}.csv" for i in range(1, 13)]
@@ -97,6 +131,38 @@ class TestFpsSession(unittest.TestCase):
             paths[0].write_text('frame,frame_ms\n1,nan\n', encoding='utf-8')
             with self.assertRaises(ValueError):
                 ab_compare.load_arm_fps([paths[0]])
+
+    def test_abba_warmup_and_measured_duration(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "run.csv"
+            path.write_text("frame_ms\n1000\n10\n10\n", encoding="utf-8")
+            self.assertAlmostEqual(ab_compare.load_arm_fps(
+                [path], warmup_s=1, min_duration_s=0.02)[0], 100.0)
+            with self.assertRaises(ValueError):
+                ab_compare.load_arm_fps([path], warmup_s=1, min_duration_s=0.021)
+            with self.assertRaises(ValueError):
+                ab_compare.load_arm_fps([path], warmup_s=2)
+            with self.assertRaises(ValueError):
+                ab_compare.load_arm_fps([path], warmup_s=float("nan"))
+
+    def test_abba_rejects_ambiguous_and_malformed_csv(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "run.csv"
+            for contents in ("frame_ms,frame_ms\n16,1\n",
+                             "frame,frame_ms\n1,16,2\n",
+                             "frame,frame_ms\n1\n"):
+                with self.subTest(contents=contents):
+                    path.write_text(contents, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        ab_compare.load_runs([path])
+
+    def test_abba_duration_spread(self):
+        ab_compare.validate_durations([(60, 100), (60, 105)], 0.05)
+        for runs, limit in [([(60, 100), (60, 106)], 0.05),
+                            ([(60, 100)], float('nan')),
+                            ([(60, 0)], 0.05), ([], 0.05)]:
+            with self.subTest(runs=runs, limit=limit), self.assertRaises(ValueError):
+                ab_compare.validate_durations(runs, limit)
 
 
 if __name__ == "__main__":

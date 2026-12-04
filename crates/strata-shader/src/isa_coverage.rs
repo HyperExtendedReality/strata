@@ -227,23 +227,21 @@ mod tests {
         let verbose = std::env::var_os("STRATA_ISA_VERBOSE").is_some();
         let report = report(&cov, verbose);
         eprintln!("{report}");
-        let translated = cov
-            .iter()
-            .filter(|c| c.status == OpStatus::Translated)
-            .count();
-        // All 1,465 RDNA2 opcodes must translate (100% coverage).
+        // Preserve a precise baseline for known unsupported behavior without
+        // treating a refused instruction as translated.
         assert_eq!(
             cov.len(),
             1465,
             "expected 1465 RDNA2 opcodes in OPCODE_TABLE, got {}",
             cov.len()
         );
-        assert_eq!(
-            translated,
-            cov.len(),
-            "only {translated}/{} opcodes translate\n{report}",
-            cov.len()
-        );
+        let failures: Vec<_> = cov
+            .iter()
+            .filter(|c| c.status != OpStatus::Translated)
+            .collect();
+        // Entry-prefix `s_denorm_mode` lowers to entry-point float controls;
+        // mid-shader changes are refused (see the test below).
+        assert!(failures.is_empty(), "unexpected coverage changes\n{report}");
     }
 
     #[test]
@@ -286,27 +284,26 @@ mod tests {
     }
 
     #[test]
-    fn mode_changes_emit_float_controls_that_validate() {
+    fn mode_changes_are_rejected_instead_of_changing_entry_point_semantics() {
         use crate::rdna2::encode;
-        // s_round_mode 3 (f32 round toward zero), s_denorm_mode 0xf (keep denormals)
-        let words = [0xbfa4_0003, 0xbfa5_000f, encode::s_endpgm()];
-        let c = crate::compile_rdna2_to_spirv(&words, [64, 1, 1]).unwrap();
-        let caps: Vec<u32> = c
-            .spirv
-            .windows(2)
-            .filter(|w| w[0] == (2 << 16) | 17)
-            .map(|w| w[1])
-            .collect();
-        assert!(caps.contains(&4468) && caps.contains(&4464), "{caps:?}");
-        let path = std::env::temp_dir().join("strata_float_controls.spv");
-        let bytes: Vec<u8> = c.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-        std::fs::write(&path, bytes).unwrap();
-        if let Ok(r) = std::process::Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3"])
-            .arg(&path)
-            .output()
-        {
-            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        // The default MODE has rounding 0 and denormal field 0xc. Unchanged
+        // writes are representable anywhere; a representable change in the
+        // entry prefix becomes an entry-point float control, and a change
+        // after other work would need per-instruction modes.
+        let unchanged = [0xbfa4_0000, 0xbfa5_000c, encode::s_endpgm()];
+        crate::compile_rdna2_to_spirv(&unchanged, [64, 1, 1]).unwrap();
+        for mode in [0xbfa4_0003, 0xbfa5_000f] {
+            crate::compile_rdna2_to_spirv(&[mode, encode::s_endpgm()], [64, 1, 1]).unwrap();
+            let words = [encode::v_add_nc_u32_imm(1, 5, 0), mode, encode::s_endpgm()];
+            assert!(matches!(
+                crate::compile_rdna2_to_spirv(&words, [64, 1, 1]),
+                Err(crate::CompileError::Lower(
+                    crate::ssa::LowerError::Unsupported {
+                        desc: "mid-shader or SPIR-V-unrepresentable floating-point mode change",
+                        ..
+                    }
+                ))
+            ));
         }
     }
 

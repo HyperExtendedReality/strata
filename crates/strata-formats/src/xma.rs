@@ -767,6 +767,154 @@ impl XmaDecoder {
     }
 }
 
+/// `WAVE_FORMAT_XMA` (XMA1 `XMAWAVEFORMAT`).
+pub const WAVE_FORMAT_XMA1: u16 = 0x0165;
+/// `WAVE_FORMAT_XMA2`.
+pub const WAVE_FORMAT_XMA2: u16 = 0x0166;
+/// Size of the fixed `XMAWAVEFORMAT` prefix before its stream array.
+pub const XMA1_HEADER_BYTES: usize = 12;
+/// Size of one `XMASTREAMFORMAT` entry.
+pub const XMA1_STREAM_BYTES: usize = 20;
+
+/// Errors from container-level XMA format parsing.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum XmaFormatError {
+    #[error("XMA format: {0} bytes is too short")]
+    Truncated(usize),
+    #[error("XMA format: tag {0:#06x} is not XMA1 (0x0165)")]
+    WrongTag(u16),
+    #[error("XMA format: stream count {0} is out of range")]
+    StreamCount(u16),
+    #[error("XMA format: stream {stream} has {channels} channels (XMA1 streams are mono or stereo)")]
+    StreamChannels { stream: usize, channels: u8 },
+    #[error("XMA format: stream {0} has a zero sample rate")]
+    SampleRate(usize),
+    #[error("XMA format: streams with different sample rates are not supported")]
+    MixedSampleRates,
+    #[error("XMA format: {0} total channels exceed the decoder limit")]
+    TotalChannels(usize),
+}
+
+/// One `XMASTREAMFORMAT` entry of an XMA1 header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Xma1Stream {
+    pub pseudo_bytes_per_sec: u32,
+    pub sample_rate: u32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    pub subframe_data: u8,
+    pub channels: u8,
+    pub channel_mask: u16,
+}
+
+/// A parsed XMA1 `XMAWAVEFORMAT`.
+///
+/// Field layout (all little-endian): `FormatTag`, `BitsPerSample`,
+/// `EncodeOptions`, `LargestSkip`, `NumStreams` (u16 each), `LoopCount`,
+/// `Version` (u8 each), then `NumStreams` 20-byte stream entries. This matches
+/// the public `xma2defs.h` declaration and FFmpeg's independent RIFF reader
+/// (stream sample rate at entry offset 4, channels at 17). Unlike XMA2, there
+/// is no total channel count: it is the sum over streams.
+///
+/// Only the container header is established here. FFmpeg decodes XMA1 and
+/// XMA2 packets with the same packet-header layout, but Strata has no
+/// independently validated XMA1 sample output, so callers must not treat a
+/// parsed header as proof that playback is correct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Xma1Format {
+    pub bits_per_sample: u16,
+    pub encode_options: u16,
+    pub largest_skip: u16,
+    pub loop_count: u8,
+    pub version: u8,
+    pub streams: Vec<Xma1Stream>,
+}
+
+impl Xma1Format {
+    /// Sum of channels over all streams.
+    pub fn total_channels(&self) -> usize {
+        self.streams.iter().map(|s| usize::from(s.channels)).sum()
+    }
+
+    /// The common sample rate (validated to be equal across streams).
+    pub fn sample_rate(&self) -> u32 {
+        self.streams[0].sample_rate
+    }
+
+    /// Channel count of each stream, in stream order, for multi-stream decoding.
+    pub fn stream_channels(&self) -> Vec<usize> {
+        self.streams.iter().map(|s| usize::from(s.channels)).collect()
+    }
+}
+
+/// Parses an XMA1 `XMAWAVEFORMAT`. Never reads past `bytes`, rejects
+/// impossible stream counts before allocating, and requires every stream to be
+/// mono or stereo with one shared non-zero sample rate (the multi-stream
+/// decoder interleaves streams frame by frame, so differing rates cannot be
+/// mixed). Trailing bytes after the declared streams are ignored, as RIFF
+/// `fmt ` chunks may be padded.
+pub fn parse_xma1_waveformat(bytes: &[u8]) -> Result<Xma1Format, XmaFormatError> {
+    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    if bytes.len() < XMA1_HEADER_BYTES {
+        return Err(XmaFormatError::Truncated(bytes.len()));
+    }
+    let tag = u16_at(0);
+    if tag != WAVE_FORMAT_XMA1 {
+        return Err(XmaFormatError::WrongTag(tag));
+    }
+    let num_streams = u16_at(8);
+    // Each stream carries at least one channel.
+    if num_streams == 0 || usize::from(num_streams) > MAX_CHANNELS {
+        return Err(XmaFormatError::StreamCount(num_streams));
+    }
+    let needed = XMA1_HEADER_BYTES + usize::from(num_streams) * XMA1_STREAM_BYTES;
+    if bytes.len() < needed {
+        return Err(XmaFormatError::Truncated(bytes.len()));
+    }
+    let mut streams = Vec::with_capacity(usize::from(num_streams));
+    for i in 0..usize::from(num_streams) {
+        let o = XMA1_HEADER_BYTES + i * XMA1_STREAM_BYTES;
+        let stream = Xma1Stream {
+            pseudo_bytes_per_sec: u32_at(o),
+            sample_rate: u32_at(o + 4),
+            loop_start: u32_at(o + 8),
+            loop_end: u32_at(o + 12),
+            subframe_data: bytes[o + 16],
+            channels: bytes[o + 17],
+            channel_mask: u16_at(o + 18),
+        };
+        if !(1..=2).contains(&stream.channels) {
+            return Err(XmaFormatError::StreamChannels {
+                stream: i,
+                channels: stream.channels,
+            });
+        }
+        if stream.sample_rate == 0 {
+            return Err(XmaFormatError::SampleRate(i));
+        }
+        if streams
+            .first()
+            .is_some_and(|first: &Xma1Stream| first.sample_rate != stream.sample_rate)
+        {
+            return Err(XmaFormatError::MixedSampleRates);
+        }
+        streams.push(stream);
+    }
+    let format = Xma1Format {
+        bits_per_sample: u16_at(2),
+        encode_options: u16_at(4),
+        largest_skip: u16_at(6),
+        loop_count: bytes[10],
+        version: bytes[11],
+        streams,
+    };
+    if format.total_channels() > MAX_CHANNELS {
+        return Err(XmaFormatError::TotalChannels(format.total_channels()));
+    }
+    Ok(format)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1024,87 @@ mod tests {
         assert!(dumped.exists());
         assert_eq!(std::fs::metadata(&dumped).unwrap().len() as usize, PACKET_BYTES);
         let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+    fn xma1_header(streams: &[(u32, u8)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&WAVE_FORMAT_XMA1.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample
+        b.extend_from_slice(&0u16.to_le_bytes()); // EncodeOptions
+        b.extend_from_slice(&7u16.to_le_bytes()); // LargestSkip
+        b.extend_from_slice(&(streams.len() as u16).to_le_bytes());
+        b.push(255); // LoopCount
+        b.push(3); // Version
+        for &(rate, channels) in streams {
+            b.extend_from_slice(&1000u32.to_le_bytes());
+            b.extend_from_slice(&rate.to_le_bytes());
+            b.extend_from_slice(&10u32.to_le_bytes());
+            b.extend_from_slice(&20u32.to_le_bytes());
+            b.push(0x12);
+            b.push(channels);
+            b.extend_from_slice(&0x0003u16.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn xma1_waveformat_parses_multi_stream_layout() {
+        let bytes = xma1_header(&[(48_000, 2), (48_000, 1), (48_000, 2)]);
+        let f = parse_xma1_waveformat(&bytes).unwrap();
+        assert_eq!(f.bits_per_sample, 16);
+        assert_eq!(f.largest_skip, 7);
+        assert_eq!((f.loop_count, f.version), (255, 3));
+        assert_eq!(f.total_channels(), 5);
+        assert_eq!(f.stream_channels(), vec![2, 1, 2]);
+        assert_eq!(f.sample_rate(), 48_000);
+        assert_eq!(f.streams[1].loop_start, 10);
+        assert_eq!(f.streams[1].loop_end, 20);
+        assert_eq!(f.streams[1].subframe_data, 0x12);
+        assert_eq!(f.streams[1].channel_mask, 3);
+        // RIFF padding after the declared streams is ignored.
+        let mut padded = bytes.clone();
+        padded.extend_from_slice(&[0; 3]);
+        assert_eq!(parse_xma1_waveformat(&padded).unwrap(), f);
+    }
+
+    #[test]
+    fn xma1_waveformat_rejects_malformed_headers() {
+        let good = xma1_header(&[(44_100, 2)]);
+        for len in 0..good.len() {
+            assert!(
+                matches!(parse_xma1_waveformat(&good[..len]), Err(XmaFormatError::Truncated(_))),
+                "len {len}"
+            );
+        }
+        let mut xma2 = good.clone();
+        xma2[..2].copy_from_slice(&WAVE_FORMAT_XMA2.to_le_bytes());
+        assert_eq!(parse_xma1_waveformat(&xma2), Err(XmaFormatError::WrongTag(0x166)));
+        assert_eq!(
+            parse_xma1_waveformat(&xma1_header(&[])),
+            Err(XmaFormatError::StreamCount(0))
+        );
+        // A huge stream count is rejected before any allocation or read.
+        let mut huge = good.clone();
+        huge[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(parse_xma1_waveformat(&huge), Err(XmaFormatError::StreamCount(u16::MAX)));
+        assert_eq!(
+            parse_xma1_waveformat(&xma1_header(&[(44_100, 0)])),
+            Err(XmaFormatError::StreamChannels { stream: 0, channels: 0 })
+        );
+        assert_eq!(
+            parse_xma1_waveformat(&xma1_header(&[(44_100, 2), (44_100, 6)])),
+            Err(XmaFormatError::StreamChannels { stream: 1, channels: 6 })
+        );
+        assert_eq!(
+            parse_xma1_waveformat(&xma1_header(&[(0, 1)])),
+            Err(XmaFormatError::SampleRate(0))
+        );
+        assert_eq!(
+            parse_xma1_waveformat(&xma1_header(&[(44_100, 1), (48_000, 1)])),
+            Err(XmaFormatError::MixedSampleRates)
+        );
+        assert_eq!(
+            parse_xma1_waveformat(&xma1_header(&[(48_000, 2); 9])),
+            Err(XmaFormatError::TotalChannels(18))
+        );
     }
 }
