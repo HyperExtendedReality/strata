@@ -160,6 +160,26 @@ pub const WIN10_ASSERT_EXIT_RVA: usize = 0x04dc_bc97;
 /// crashes with `0x80000003` on Windows 10 instead of falling through to exit.
 pub const WIN10_ASSERT_INT3_RVA: usize = 0x04dc_bc9d;
 
+/// RVA of a second leftover debug `int3` (`+0x1e1d01b`), followed by
+/// `mov rdx, [rip+disp32]` (`48 8B 15`), that raises `0x80000003` at startup.
+pub const TITLE_STARTUP_INT3_RVA: usize = 0x01e1_d01b;
+
+/// NOPs the `0xCC` at `rva` in `image` only if it is followed by `following`.
+/// Returns `ByteMismatch` when out of bounds or the bytes differ.
+pub fn patch_int3_at_rva_checked(image: &mut [u8], rva: usize, following: &[u8]) -> PatchResult {
+    let Some(end) = rva.checked_add(1 + following.len()) else {
+        return PatchResult::ByteMismatch;
+    };
+    let Some(window) = image.get_mut(rva..end) else {
+        return PatchResult::ByteMismatch;
+    };
+    if window[0] != 0xCC || &window[1..] != following {
+        return PatchResult::ByteMismatch;
+    }
+    window[0] = 0x90;
+    PatchResult::Applied
+}
+
 /// NOPs the leftover Windows 10 title debug assertion `int3` (`0xCC` -> `0x90`)
 /// at `image_base + WIN10_ASSERT_INT3_RVA` so execution falls through to the
 /// function's common exit instead of raising `STATUS_BREAKPOINT` (`0x80000003`).
@@ -244,6 +264,25 @@ pub fn rewrite_console_insns_at_va(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int3_at_rva_checked_requires_following_bytes() {
+        let mut buf = [0xCCu8, 0x48, 0x8B, 0x15, 0x00];
+        assert_eq!(
+            patch_int3_at_rva_checked(&mut buf, 0, &[0x48, 0x8B, 0x15]),
+            PatchResult::Applied
+        );
+        assert_eq!(buf[0], 0x90);
+        let mut other = [0xCCu8, 0x00, 0x00, 0x00];
+        assert_eq!(
+            patch_int3_at_rva_checked(&mut other, 0, &[0x48, 0x8B, 0x15]),
+            PatchResult::ByteMismatch
+        );
+        assert_eq!(
+            patch_int3_at_rva_checked(&mut other, 3, &[0x48]),
+            PatchResult::ByteMismatch
+        );
+    }
 
     #[test]
     fn win10_debug_assert_int3_patch_nops_matching_byte() {

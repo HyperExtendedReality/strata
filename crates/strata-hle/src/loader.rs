@@ -895,6 +895,15 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
                         end - start,
                     )
                 };
+                let va = sec.virtual_addr as usize;
+                let rva = crate::patch::TITLE_STARTUP_INT3_RVA;
+                if rva >= va && rva - va < end - start {
+                    let _ = crate::patch::patch_int3_at_rva_checked(
+                        &mut out[start..end],
+                        rva - va,
+                        &[0x48, 0x8B, 0x15],
+                    );
+                }
                 exec_sections.push((start, end, sec.virtual_addr));
             }
         }
