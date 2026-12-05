@@ -5813,6 +5813,13 @@ unsafe extern "system" fn dev_create_query_heap(
     unsafe { hand_out(Com::boxed(&QUERY_HEAP_VTABLE, this, inner), out) }
 }
 
+/// The console's indirect argument type past the PC's that dispatches: titles
+/// make it with the 12-byte stride of `D3D12_DISPATCH_ARGUMENTS` and execute
+/// it with a compute pipeline bound, so it runs as a plain dispatch (XSEmu's
+/// `CONSOLE_DISPATCH`). The title's graphics init creates one; rejecting it
+/// made init fail and the title stop at an `int3` (+0x19f4f58).
+const CONSOLE_INDIRECT_DISPATCH: u32 = 105;
+
 unsafe extern "system" fn dev_create_command_signature(
     this: *mut c_void,
     desc: *const CommandSignatureDesc,
@@ -5851,7 +5858,12 @@ unsafe extern "system" fn dev_create_command_signature(
             },
             9 => IndirectArg::DispatchRays,
             10 => IndirectArg::DispatchMesh,
-            _ => {
+            CONSOLE_INDIRECT_DISPATCH => IndirectArg::Dispatch,
+            other => {
+                crate::crash::log_line(&format!(
+                    "CreateCommandSignature: argument {i} of {} has unknown type {other} (0x{other:x}), stride {}",
+                    d.num_argument_descs, d.byte_stride
+                ));
                 return E_INVALIDARG;
             }
         });
@@ -7944,5 +7956,48 @@ mod abi_contract_tests {
             }
             release(dev);
         }
+    }
+}
+
+#[cfg(test)]
+mod command_signature_tests {
+    use super::*;
+
+    /// The five signatures the title's graphics init creates (0x142479546..),
+    /// in order. Any failure makes init return false and the title stop at an
+    /// `int3`; the third, console type 105, used to be rejected.
+    #[test]
+    fn title_init_signatures_are_all_created() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let cases: [(u32, u32, IndirectArg); 5] = [
+            (16, 0, IndirectArg::Draw),
+            (20, 1, IndirectArg::DrawIndexed),
+            (12, CONSOLE_INDIRECT_DISPATCH, IndirectArg::Dispatch),
+            (12, 2, IndirectArg::Dispatch),
+            (12, 10, IndirectArg::DispatchMesh),
+        ];
+        for (stride, arg_type, want) in cases {
+            let arg = IndirectArgumentDesc { arg_type, u: [0; 3] };
+            let desc = CommandSignatureDesc {
+                byte_stride: stride,
+                num_argument_descs: 1,
+                argument_descs: &arg,
+                node_mask: 0,
+            };
+            let mut sig = std::ptr::null_mut();
+            let hr = unsafe {
+                dev_create_command_signature(dev, &desc, std::ptr::null_mut(), std::ptr::null(), &mut sig)
+            };
+            assert_eq!(hr, S_OK, "type {arg_type}");
+            let layout = unsafe { &Com::<CommandSignatureInner>::from(sig).inner.layout };
+            assert_eq!((layout.stride, layout.args.as_slice()), (stride, [want].as_slice()));
+            unsafe { com_release(sig) };
+        }
+        let bad = IndirectArgumentDesc { arg_type: 99, u: [0; 3] };
+        let desc = CommandSignatureDesc { byte_stride: 12, num_argument_descs: 1, argument_descs: &bad, node_mask: 0 };
+        let mut sig = std::ptr::null_mut();
+        let hr = unsafe { dev_create_command_signature(dev, &desc, std::ptr::null_mut(), std::ptr::null(), &mut sig) };
+        assert_eq!(hr, E_INVALIDARG);
+        unsafe { com_release(dev) };
     }
 }
