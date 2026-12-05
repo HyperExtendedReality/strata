@@ -2799,7 +2799,7 @@ fn cmd_run(path: &str) {
         title.main.name, opts.unimplemented
     );
     let run_started = std::time::Instant::now();
-    let result = title.run();
+    let result = title.run_to_process_exit();
     let guest_run_ms = run_started.elapsed().as_secs_f64() * 1000.0;
     // Bound reporting and cache flushing even if a guest thread holds a lock.
     let shutdown_deadline = shutdown_watchdog();
@@ -2883,6 +2883,7 @@ fn cmd_run(path: &str) {
                 "unsupported_pm4_effects": strata_hle::console_list::unsupported_packet_effects(),
                 "graphics_pipeline_timings": strata_gpu::perf::graphics_pipeline_timings() },
             "shutdown": { "forced_guest_termination": forced_guest_termination,
+                "guest_process_detach": strata_hle::title::process_detach_status(),
                 "teardown_deadline_ms": shutdown_deadline.as_millis() as u64,
                 "frame_csv_error": csv_failed },
             "missing_title_files": { "paths": missing_files.0, "total": missing_files.1 },

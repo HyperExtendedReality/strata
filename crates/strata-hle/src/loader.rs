@@ -632,6 +632,18 @@ impl MappedImage {
     /// # Safety
     /// The image's imports must still be valid.
     pub unsafe fn detach(&self) {
+        unsafe { self.detach_with_reserved(std::ptr::null_mut()) };
+    }
+
+    /// Sends process-termination notifications while the image remains mapped.
+    ///
+    /// # Safety
+    /// The image's imports must still be valid.
+    pub(crate) unsafe fn detach_at_exit(&self) {
+        unsafe { self.detach_with_reserved(std::ptr::without_provenance_mut(1)) };
+    }
+
+    unsafe fn detach_with_reserved(&self, reserved: *mut c_void) {
         if self
             .attached
             .compare_exchange(
@@ -645,7 +657,7 @@ impl MappedImage {
             return;
         }
         // SAFETY: forwarded from the caller.
-        let _ = unsafe { self.notify(DLL_PROCESS_DETACH) };
+        let _ = unsafe { self.notify_with_reserved(DLL_PROCESS_DETACH, reserved) };
         self.attached
             .store(AttachState::Detached as u8, Ordering::SeqCst);
     }
@@ -657,15 +669,19 @@ impl MappedImage {
     /// # Safety
     /// The image's imports must be bound.
     pub unsafe fn notify(&self, reason: u32) -> bool {
+        unsafe { self.notify_with_reserved(reason, std::ptr::null_mut()) }
+    }
+
+    unsafe fn notify_with_reserved(&self, reason: u32, reserved: *mut c_void) -> bool {
         if let Some(tls) = &self.tls {
             // SAFETY: forwarded from the caller.
-            unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, reason) };
+            unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, reason, reserved) };
         }
         if self.is_dll && self.entry_point != 0 {
             type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
             // SAFETY: a DLL's entry point is its DllMain.
             let main: DllMain = unsafe { std::mem::transmute(self.entry_point) };
-            return unsafe { main(self.module, reason, std::ptr::null_mut()) } != 0;
+            return unsafe { main(self.module, reason, reserved) } != 0;
         }
         true
     }
@@ -701,7 +717,7 @@ impl MappedImage {
         }
         if let Some(tls) = &self.tls {
             // SAFETY: forwarded from the caller.
-            unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, DLL_PROCESS_ATTACH) };
+            unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, DLL_PROCESS_ATTACH, std::ptr::null_mut()) };
         }
         self.attached
             .store(AttachState::Attached as u8, Ordering::SeqCst);
@@ -795,7 +811,7 @@ impl MappedImage {
                 // SAFETY: the PEB of this process is always mapped.
                 let previous_base = unsafe { set_peb_image_base(base) };
                 // SAFETY: forwarded from the caller.
-                unsafe { run_tls_callbacks(module, &callbacks, DLL_PROCESS_ATTACH) };
+                unsafe { run_tls_callbacks(module, &callbacks, DLL_PROCESS_ATTACH, std::ptr::null_mut()) };
                 // An executable's entry point receives the PEB in `rcx`.
                 let entry_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
                     unsafe { std::mem::transmute(ep) };
@@ -851,12 +867,12 @@ impl Drop for MappedImage {
 
 /// # Safety
 /// Each callback is title code taking `(module, reason, reserved)`.
-unsafe fn run_tls_callbacks(module: usize, callbacks: &[usize], reason: u32) {
+unsafe fn run_tls_callbacks(module: usize, callbacks: &[usize], reason: u32, reserved: *mut c_void) {
     type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
     for &cb in callbacks {
         // SAFETY: forwarded from the caller.
         let callback: TlsCallback = unsafe { std::mem::transmute(cb) };
-        unsafe { callback(module as *mut c_void, reason, std::ptr::null_mut()) };
+        unsafe { callback(module as *mut c_void, reason, reserved) };
     }
 }
 
@@ -1110,6 +1126,9 @@ unsafe extern "system" fn entry_notify(
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return 1;
     }
+    if crate::title::process_detach_started() {
+        return 1;
+    }
     let target = notify_targets()
         .read()
         .ok()
@@ -1120,7 +1139,7 @@ unsafe extern "system" fn entry_notify(
         return 1;
     };
     // SAFETY: the image's imports are bound (it is attached).
-    unsafe { run_tls_callbacks(t.module, &t.callbacks, reason) };
+    unsafe { run_tls_callbacks(t.module, &t.callbacks, reason, std::ptr::null_mut()) };
     if let Some(main) = t.dll_main {
         type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
         // SAFETY: the original entry point of a DLL is its DllMain.

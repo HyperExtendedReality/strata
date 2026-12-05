@@ -55,6 +55,7 @@ unsafe extern "system" {
     fn GetExitCodeThread(handle: Handle, code: *mut u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
     fn ExitThread(code: u32) -> !;
+    fn GetCurrentThreadId() -> u32;
     fn TerminateThread(handle: Handle, code: u32) -> i32;
     fn SetLastError(code: u32);
 }
@@ -65,6 +66,7 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_DLL_INIT_FAILED: u32 = 1114;
+const ERROR_SHUTDOWN_IN_PROGRESS: u32 = 1115;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
 const WAIT_OBJECT_0: u32 = 0;
@@ -107,6 +109,8 @@ struct Registry {
     search_dirs: Vec<PathBuf>,
     /// DLLs bound but not yet attached, dependencies first.
     unattached: Vec<&'static TitleModule>,
+    /// DLLs in successful process-attach order.
+    attached: Vec<&'static TitleModule>,
 }
 
 fn registry() -> MutexGuard<'static, Registry> {
@@ -388,6 +392,9 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
     if let Some(m) = find_module(name) {
         return Ok(m);
     }
+    if process_detach_started() {
+        return Err(MapError::ExecFailed("title process detach is in progress".into()));
+    }
     let bytes = std::fs::read(path).map_err(|source| MapError::Read {
         path: path.to_owned(),
         source,
@@ -431,6 +438,10 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
 /// executable is never unloaded. Returns `false` when `m` held no reference.
 fn release_module(m: &'static TitleModule) -> bool {
     let _lock = lock_loader();
+    if process_detach_started() {
+        // The remaining detach callbacks can still call into this image.
+        return true;
+    }
     if registry().main.is_some_and(|main| std::ptr::eq(main, m)) {
         return true;
     }
@@ -458,6 +469,7 @@ fn retire_modules(batch: &[&'static TitleModule]) {
         let mut reg = registry();
         reg.modules.retain(|m| !in_batch(m));
         reg.unattached.retain(|m| !in_batch(m));
+        reg.attached.retain(|m| !in_batch(m));
     }
     for m in batch {
         let deps = std::mem::take(&mut *m.deps.lock().unwrap_or_else(|e| e.into_inner()));
@@ -532,12 +544,16 @@ fn attach_pending_from(start: usize) -> Result<(), String> {
             return Err(next.name.clone());
         }
         attached_this_batch.push(next);
+        registry().attached.push(next);
     }
 }
 
 /// Tells every attached title module the Windows loader does not already
 /// tell (no entry thunk: see `loader::add_notify_thunk`) of a thread event.
 fn notify_all(reason: u32) {
+    if process_detach_started() {
+        return;
+    }
     let modules: Vec<&'static TitleModule> = registry().modules.clone();
     for m in modules
         .into_iter()
@@ -683,6 +699,11 @@ static STARTUP_ATTACH_FAILED: Mutex<Option<String>> = Mutex::new(None);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EXIT_CODE: AtomicU32 = AtomicU32::new(0);
 static EXIT_FORCED: AtomicBool = AtomicBool::new(false);
+// The high bit closes guest thread registration once process detach begins.
+const DETACH_STARTED: u32 = 1 << 31;
+static GUEST_WORKERS: AtomicU32 = AtomicU32::new(0);
+static DETACH_ON_EXIT: AtomicBool = AtomicBool::new(false);
+static DETACH_COMPLETED: AtomicBool = AtomicBool::new(false);
 /// Milliseconds since [`epoch`] at which an exit was first requested, plus one
 /// (0 = never).
 static EXIT_REQUESTED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -739,6 +760,47 @@ pub fn exit_was_forced() -> bool {
     EXIT_FORCED.load(Ordering::SeqCst)
 }
 
+pub(crate) fn process_detach_started() -> bool {
+    GUEST_WORKERS.load(Ordering::Acquire) & DETACH_STARTED != 0
+}
+
+/// Outcome of guest process-detach notifications for the run report.
+pub fn process_detach_status() -> &'static str {
+    if DETACH_COMPLETED.load(Ordering::Acquire) {
+        "completed"
+    } else if process_detach_started() {
+        "interrupted"
+    } else {
+        "not-run"
+    }
+}
+
+/// Finishes the guest on its main thread, keeping its TLS and module mappings
+/// intact for process callbacks. The host can still collect reports afterward.
+fn detach_for_exit(main: &'static TitleModule, code: u32) {
+    if !DETACH_ON_EXIT.load(Ordering::Acquire) || !main.image.is_attached() {
+        return;
+    }
+    match GUEST_WORKERS.compare_exchange(0, DETACH_STARTED, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(state) if state & DETACH_STARTED != 0 => return,
+        Err(_) => {
+            crate::crash::log_line("skipped title process detach because guest worker threads may still be running");
+            return;
+        }
+    }
+    if !EXIT_REQUESTED.load(Ordering::SeqCst) {
+        // The existing exit grace period also bounds a stuck detach callback.
+        request_exit(code);
+    }
+    let attached = registry().attached.clone();
+    for module in attached.into_iter().rev().chain(std::iter::once(main)) {
+        // SAFETY: each image is still mapped with its imports bound.
+        unsafe { module.image.detach_at_exit() };
+    }
+    DETACH_COMPLETED.store(true, Ordering::Release);
+}
+
 unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
     // SAFETY: `param` is the leaked `&'static TitleModule` from `run`.
     let main = unsafe { &*(param as *const TitleModule) };
@@ -757,6 +819,7 @@ unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
     let entry: unsafe extern "system" fn(*mut c_void) -> u32 =
         unsafe { std::mem::transmute(main.image.entry_point) };
     let code = unsafe { entry(crate::loader::current_peb()) };
+    detach_for_exit(main, code);
     unsafe { crate::loader::set_peb_image_base(previous_base) };
     code
 }
@@ -770,12 +833,23 @@ impl Title {
     /// a thread of its own and waits for it. Returns the exit code, whether
     /// the entry point returned or the title called `exit`/`ExitProcess`.
     pub fn run(&self) -> Result<u32, MapError> {
+        self.run_inner(false)
+    }
+
+    /// Runs a title in a dedicated launcher process. On clean guest exit,
+    /// delivers process-detach notifications before the host collects reports.
+    pub fn run_to_process_exit(&self) -> Result<u32, MapError> {
+        self.run_inner(true)
+    }
+
+    fn run_inner(&self, detach_on_exit: bool) -> Result<u32, MapError> {
         if self.main.image.entry_point == 0 {
             return Err(MapError::ExecFailed("image has no entry point".into()));
         }
         EXIT_REQUESTED.store(false, Ordering::SeqCst);
         EXIT_REQUESTED_AT.store(0, Ordering::SeqCst);
         EXIT_FORCED.store(false, Ordering::SeqCst);
+        DETACH_ON_EXIT.store(detach_on_exit, Ordering::Release);
         *STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _veh = crate::veh::VehGuard::install();
         crate::stacks::schedule_from_env();
@@ -916,6 +990,12 @@ fn title_exit(code: u32) -> ! {
     }
     request_exit(code);
     let _ = crate::gdk_save::settle_for_exit(std::time::Duration::from_secs(5));
+    if GUEST_MAIN_TID.load(Ordering::SeqCst) == unsafe { GetCurrentThreadId() } {
+        let main = registry().main;
+        if let Some(main) = main {
+            detach_for_exit(main, code);
+        }
+    }
     // The host thread in `Title::run` owns the bounded wait for the main
     // thread (and its forced termination after the grace period); this thread
     // just ends. No `TerminateProcess`: the report must still be written.
@@ -1001,12 +1081,23 @@ struct Start {
     void_ret: bool,
 }
 
-fn boxed_start(proc_: usize, param: *mut c_void, void_ret: bool) -> *mut c_void {
-    Box::into_raw(Box::new(Start {
+impl Drop for Start {
+    fn drop(&mut self) {
+        GUEST_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn boxed_start(proc_: usize, param: *mut c_void, void_ret: bool) -> Option<*mut c_void> {
+    GUEST_WORKERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state < DETACH_STARTED - 1).then_some(state + 1)
+        })
+        .ok()?;
+    Some(Box::into_raw(Box::new(Start {
         proc_,
         param,
         void_ret,
-    })) as *mut c_void
+    })) as *mut c_void)
 }
 
 unsafe extern "system" fn thread_trampoline(p: *mut c_void) -> u32 {
@@ -1045,7 +1136,10 @@ unsafe extern "system" fn hook_create_thread(
         unsafe { SetLastError(87) };
         return std::ptr::null_mut();
     };
-    let boxed = boxed_start(start as usize, param, false);
+    let Some(boxed) = boxed_start(start as usize, param, false) else {
+        unsafe { SetLastError(ERROR_SHUTDOWN_IN_PROGRESS) };
+        return std::ptr::null_mut();
+    };
     // SAFETY: the trampoline owns `boxed` once the thread starts.
     let h = unsafe { CreateThread(sa, stack, thread_trampoline, boxed, flags, tid) };
     if h.is_null() {
@@ -1067,7 +1161,9 @@ unsafe extern "C" fn hook_begin_thread_ex(
         unsafe extern "C" fn(*mut c_void, u32, ThreadProc, *mut c_void, u32, *mut u32) -> usize;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("ucrtbase.dll", "_beginthreadex")) };
-    let boxed = boxed_start(start, arg, false);
+    let Some(boxed) = boxed_start(start, arg, false) else {
+        return 0;
+    };
     let h = unsafe { real(security, stack, thread_trampoline, boxed, flags, thrdaddr) };
     if h == 0 {
         drop(unsafe { Box::from_raw(boxed as *mut Start) });
@@ -1079,7 +1175,9 @@ unsafe extern "C" fn hook_begin_thread(start: usize, stack: u32, arg: *mut c_voi
     type F = unsafe extern "C" fn(VoidThreadProc, u32, *mut c_void) -> usize;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("ucrtbase.dll", "_beginthread")) };
-    let boxed = boxed_start(start, arg, true);
+    let Some(boxed) = boxed_start(start, arg, true) else {
+        return usize::MAX;
+    };
     let h = unsafe { real(void_trampoline, stack, boxed) };
     if h == usize::MAX {
         drop(unsafe { Box::from_raw(boxed as *mut Start) });

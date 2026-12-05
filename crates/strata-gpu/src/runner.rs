@@ -3665,6 +3665,9 @@ impl ComputeRunner {
     /// Returns `Ok(())` exactly when the fenced work is known to have completed
     /// (fence signaled, or the queue drained after a non-fatal wait error), and
     /// `ERROR_DEVICE_LOST` otherwise.
+    ///
+    /// The caller must hold the lock protecting `queue`: the recovery path
+    /// calls `vkQueueWaitIdle`, which requires external queue synchronization.
     pub(crate) unsafe fn wait_submitted_fence(
         &self,
         queue: vk::Queue,

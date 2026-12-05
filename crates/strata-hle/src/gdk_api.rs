@@ -170,7 +170,7 @@ fn rows_for(class: &Guid, iid: &Guid) -> Vec<(usize, &'static str)> {
     of(class)
 }
 
-/// Offline-safe `XStore` stub: creates a non-null sentinel store context.
+/// Store access is unavailable offline; do not manufacture a context.
 pub unsafe extern "system" fn xstore_create_context(
     _user: *mut c_void,
     context_out: *mut *mut c_void,
@@ -178,14 +178,14 @@ pub unsafe extern "system" fn xstore_create_context(
     if context_out.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { context_out.write(0x5702_E001usize as *mut c_void) };
-    S_OK
+    unsafe { context_out.write(std::ptr::null_mut()) };
+    crate::os_thunks::STORE_OFFLINE
 }
 
 /// Offline-safe `XStore` stub: closes a store context handle.
 pub unsafe extern "system" fn xstore_close_context_handle(_context: *mut c_void) {}
 
-/// Offline-safe `XStore` stub: reports full game license active, not trial.
+/// A license cannot be obtained without the store service.
 pub unsafe extern "system" fn xstore_query_game_license_result(
     _async_block: *mut c_void,
     license_out: *mut c_void,
@@ -193,11 +193,13 @@ pub unsafe extern "system" fn xstore_query_game_license_result(
     if license_out.is_null() {
         return E_INVALIDARG;
     }
-    S_OK
+    crate::os_thunks::STORE_OFFLINE
 }
 
 /// Offline-safe `XStore` stub: availability is not purchasable offline.
-pub unsafe extern "system" fn xstore_is_availability_purchasable(_availability: *const c_void) -> bool {
+pub unsafe extern "system" fn xstore_is_availability_purchasable(
+    _availability: *const c_void,
+) -> bool {
     false
 }
 
@@ -598,6 +600,7 @@ mod tests {
                 query_api_impl(&XSTORE, &XSTORE, &mut out),
                 REGDB_E_CLASSNOTREG
             );
+            assert!(out.is_null());
             // An unused vtable slot on a Strata object answers E_NOTIMPL.
             let unused_slot = (3..SLOTS)
                 .find(|&s| (*obj).names[s].is_none() && (*obj).targets[s] == 0)
@@ -605,6 +608,37 @@ mod tests {
             let stub: unsafe extern "system" fn(*const Obj) -> usize =
                 std::mem::transmute(*(*obj).vtbl.add(unused_slot));
             assert_eq!(stub(obj) as u32 as i32, E_NOTIMPL);
+        }
+    }
+
+    #[test]
+    fn store_handlers_do_not_claim_offline_success() {
+        unsafe {
+            let create: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(strata_impl("XStoreCreateContext").unwrap());
+            let mut context = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(
+                create(std::ptr::null_mut(), &mut context),
+                crate::os_thunks::STORE_OFFLINE
+            );
+            assert!(context.is_null());
+            assert_eq!(
+                create(std::ptr::null_mut(), std::ptr::null_mut()),
+                E_INVALIDARG
+            );
+
+            let result: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                std::mem::transmute(strata_impl("XStoreQueryGameLicenseResult").unwrap());
+            let mut license = [0xabu8; 64];
+            assert_eq!(
+                result(std::ptr::null_mut(), license.as_mut_ptr().cast()),
+                crate::os_thunks::STORE_OFFLINE
+            );
+            assert_eq!(license, [0xab; 64]);
+            assert_eq!(
+                result(std::ptr::null_mut(), std::ptr::null_mut()),
+                E_INVALIDARG
+            );
         }
     }
 

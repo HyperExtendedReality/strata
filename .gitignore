@@ -9,3 +9,4 @@ strata.toml
 launcher/node_modules/
 launcher/dist/
 launcher/src-tauri/target/
+/tools/__pycache__

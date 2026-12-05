@@ -2145,7 +2145,12 @@ impl ComputeRunner {
             UploadEngine::Compute { tight } => {
                 // SAFETY: the fence and command buffer belong to the main
                 // queue and pool; released once the GPU is done with them.
-                let waited = unsafe { self.wait_submitted_fence(self.queue, p.fence) };
+                let waited = {
+                    // The fallback may call vkQueueWaitIdle, which requires
+                    // external synchronization with all use of this queue.
+                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    unsafe { self.wait_submitted_fence(self.queue, p.fence) }
+                };
                 unsafe {
                     self.device.destroy_fence(p.fence, None);
                     let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());

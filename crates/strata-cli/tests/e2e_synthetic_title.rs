@@ -486,14 +486,39 @@ fn exit_process_with_zero_is_a_clean_exit() {
 
 #[test]
 fn rejecting_dll_attach_reports_the_failing_module() {
-    let sandbox = Sandbox::new("attach-failure");
-    let exe = sandbox.write("synthetic_title.exe", &build_title(RETURNS_0));
+    exercise_dependency_detach(false, false);
+}
+
+#[test]
+fn successful_launch_detaches_dependencies_on_shutdown() {
+    exercise_dependency_detach(true, false);
+}
+
+#[test]
+fn exit_process_detaches_dependencies_on_shutdown() {
+    exercise_dependency_detach(true, true);
+}
+
+fn exercise_dependency_detach(accept_attach: bool, via_exit_process: bool) {
+    let name = if !accept_attach {
+        "attach-failure"
+    } else if via_exit_process {
+        "exit-detach"
+    } else {
+        "normal-detach"
+    };
+    let sandbox = Sandbox::new(name);
+    let spec = TitleSpec { via_exit_process, ..RETURNS_0 };
+    let exe = sandbox.write("synthetic_title.exe", &build_title(spec));
     // Supply a title-local DLL for the synthetic fixture's missing import.
-    // Its DllMain returns FALSE, so startup must stop before the EXE entry.
+    // It either accepts attach or rejects it before the EXE entry.
     let dll_name = "strata_e2e_missing.dll";
     let dependency_name = "strata_e2e_dependency.dll";
     let marker = sandbox.dir.join("dependency-detached.marker");
     let mut code = vec![0x83, 0xFA, 0x00, 0x75, 0x00]; // if reason != PROCESS_DETACH, return
+    // A normal process exit supplies non-null reserved; rollback supplies null.
+    // Only create the marker if the reserved argument has the expected value.
+    code.extend_from_slice(&[0x4D, 0x85, 0xC0, if accept_attach { 0x74 } else { 0x75 }, 0]);
     code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x38]); // shadow space and three stack arguments
     rip(&mut code, &[0x48, 0x8D, 0x0D], DATA + 0x20); // path
     code.extend_from_slice(&[0xBA, 0x00, 0x00, 0x00, 0x40]); // GENERIC_WRITE
@@ -506,6 +531,7 @@ fn rejecting_dll_attach_reports_the_failing_module() {
     rip(&mut code, &[0xFF, 0x15], DATA + 8); // CloseHandle
     code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38]);
     code[4] = (code.len() - 5).try_into().unwrap();
+    code[9] = (code.len() - 10).try_into().unwrap();
     code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0xC3]);
     let mut dependency = TestPe {
         dll: true,
@@ -531,7 +557,8 @@ fn rejecting_dll_attach_reports_the_failing_module() {
     let mut dll = TestPe {
         dll: true,
         dll_name: dll_name.into(),
-        text: vec![0x31, 0xC0, 0xC3], // xor eax,eax; ret
+        // Return TRUE or FALSE from DllMain, according to the test case.
+        text: vec![0xB8, u8::from(accept_attach), 0, 0, 0, 0xC3],
         exports: vec![("StrataE2eNotImplemented".into(), TEXT)],
         ..Default::default()
     };
@@ -551,18 +578,25 @@ fn rejecting_dll_attach_reports_the_failing_module() {
     let outcome = run_title(&sandbox, &exe, &[]);
     assert_clean(&outcome);
     skip_if_unrunnable!(outcome);
-    assert_eq!(outcome.code, Some(1), "{}", outcome.all());
-    let report = sandbox.report().expect("attach failure report");
+    assert_eq!(outcome.code, Some(if accept_attach { 0 } else { 1 }), "{}", outcome.all());
+    let report = sandbox.report().expect("run report");
+    let log = sandbox.crash_log();
+    if accept_attach {
+        assert_eq!(report["status"], "finished");
+        assert_eq!(report["exit_code"], 0);
+        assert!(report["startup"]["failed_stage"].is_null());
+        assert!(marker.is_file(), "dependency did not receive process detach with non-null reserved: {log}");
+        return;
+    }
     assert_eq!(report["status"], "failed");
     assert_eq!(report["startup"]["failed_stage"], "attach");
     assert!(report["exit_code"].is_null());
     let error = report["title_error"].as_str().unwrap();
     assert!(error.contains(dll_name) && error.contains("DllMain returned FALSE"), "{error}");
-    let log = sandbox.crash_log();
     assert!(log.contains("aborting title startup"), "{log}");
     assert!(log.contains(&format!("unloaded title module {dependency_name}")), "{log}");
     assert!(log.contains(&format!("unloaded title module {dll_name}")), "{log}");
-    assert!(marker.is_file(), "dependency did not receive process detach: {log}");
+    assert!(marker.is_file(), "dependency did not receive rollback detach with null reserved: {log}");
 }
 
 #[test]
