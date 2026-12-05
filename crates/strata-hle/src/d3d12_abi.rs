@@ -5425,6 +5425,36 @@ pub fn disambiguate_this_and_out(
     }
 }
 
+/// Whether `p` starts with one of `tables`, i.e. is a Strata object of
+/// that kind rather than a caller's result buffer.
+fn starts_with_table(p: *const c_void, tables: &[*const VTableSlot]) -> bool {
+    // SAFETY: callers pass an argument of a struct-returning method: the
+    // object itself or the caller's result buffer, at least 16 bytes for
+    // every method that asks.
+    !p.is_null() && tables.contains(&unsafe { p.cast::<*const VTableSlot>().read_unaligned() })
+}
+
+/// `(this, out)` of a method returning a struct of more than 8 bytes. PC
+/// callers pass `(this, out)`; console titles pass `(out, this)` (the C
+/// rule, as XSEmu, Darner and xcl have it), and a PC method reached from
+/// the console then wrote its result over the object: `GetCustomHeapProperties`
+/// replaced the device's table with `0x1_0000_0004`, and the title's next
+/// call faulted reading `0x1_0000_00d4`. The argument that starts with the
+/// object's table is `this`.
+fn this_and_out<T>(
+    arg0: *mut c_void,
+    arg1: *mut c_void,
+    tables: &[*const VTableSlot],
+) -> (*mut c_void, *mut T) {
+    let (this, out) = disambiguate_this_and_out(arg0, arg1, |p| starts_with_table(p, tables));
+    (this, out.cast())
+}
+
+/// The tables a Strata device can have.
+fn device_tables() -> [*const VTableSlot; 2] {
+    [DEVICE_VTABLE.as_ptr(), CONSOLE_DEVICE_VTABLE.as_ptr()]
+}
+
 /// CPU-side queue for `Write64BitValueBottomOfPipeX` writes targeting host memory
 /// outside GPU-visible UMA; flushed atomically when the command queue finishes.
 #[derive(Debug, Default)]
@@ -5478,12 +5508,7 @@ unsafe extern "system" fn dev_get_resource_allocation_info(
     n: u32,
     descs: *const ResourceDesc,
 ) -> *mut ResourceAllocationInfo {
-    let (_this, out_raw) = disambiguate_this_and_out(arg0, arg1, |p| {
-        // Device objects in Strata are heap-allocated, never on the caller's stack.
-        let stack_anchor = 0usize;
-        (p as usize).abs_diff((&stack_anchor as *const usize) as usize) > 0x10_0000
-    });
-    let out = out_raw as *mut ResourceAllocationInfo;
+    let (_this, out) = this_and_out::<ResourceAllocationInfo>(arg0, arg1, &device_tables());
     let mut size = 0u64;
     if !descs.is_null() {
         for i in 0..n as usize {
@@ -5520,27 +5545,38 @@ unsafe extern "system" fn dev_get_resource_allocation_info1(
     unsafe { dev_get_resource_allocation_info(this, out, mask, n, descs) }
 }
 
+/// `GetCustomHeapProperties(node mask, heap type)`: what a standard heap
+/// type is as a custom heap. Memory is unified and coherent, so default
+/// heaps are not CPU-visible, upload and readback heaps are write-back, and
+/// both are in pool L0; any other type has no answer (unknown page
+/// property and pool), as in Darner, Leila and XSEmu.
 unsafe extern "system" fn dev_get_custom_heap_properties(
-    _this: *mut c_void,
-    out: *mut HeapProperties,
-    _node: u32,
+    arg0: *mut c_void,
+    arg1: *mut c_void,
+    node_mask: u32,
     heap_type: u32,
 ) -> *mut HeapProperties {
+    const CUSTOM: u32 = 4;
+    const NOT_AVAILABLE: u32 = 1;
+    const WRITE_BACK: u32 = 3;
+    const L0: u32 = 1;
+    let (_this, out) = this_and_out::<HeapProperties>(arg0, arg1, &device_tables());
+    let cpu_page_property = match heap_type {
+        1 => NOT_AVAILABLE,
+        2 | 3 => WRITE_BACK,
+        _ => 0,
+    };
+    let nodes = node_mask.max(1);
     if !out.is_null() {
-        // UMA: every heap is write-back CPU memory in the L0 pool.
-        let cpu_page = match heap_type {
-            2 => 3, // UPLOAD: WRITE_COMBINE
-            3 => 3, // READBACK: WRITE_BACK in D3D terms; one pool either way
-            _ => 1, // DEFAULT: NOT_AVAILABLE
-        };
+        // SAFETY: the caller's result buffer.
         unsafe {
-            *out = HeapProperties {
-                heap_type: 4, // CUSTOM
-                cpu_page_property: cpu_page,
-                memory_pool_preference: 1, // L0
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-            }
+            out.write_unaligned(HeapProperties {
+                heap_type: CUSTOM,
+                cpu_page_property,
+                memory_pool_preference: if cpu_page_property == 0 { 0 } else { L0 },
+                creation_node_mask: nodes,
+                visible_node_mask: nodes,
+            })
         };
     }
     out

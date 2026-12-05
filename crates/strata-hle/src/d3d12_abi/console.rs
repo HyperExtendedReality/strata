@@ -289,6 +289,7 @@ pub static CONSOLE_DEVICE_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
         DEVICE_SLOT_GET_ADAPTER_LUID + 1,
         DEVICE_VTABLE_LEN - 1,
     );
+    vt[DEVICE_SLOT_GET_ADAPTER_LUID] = slot!(dev_get_adapter_luid_x);
     vt[48] = slot!(dev_create_command_queue_x);
     vt[49] = slot!(dev_accept_x); // SetDriverHintX
     vt[50] = slot!(dev_accept_x); // SetHangCallbacksX
@@ -464,11 +465,7 @@ unsafe extern "system" fn dev_get_resource_allocation_info2(
     descs: *const u8,
     each: *mut [u64; 3],
 ) -> *mut ResourceAllocationInfo {
-    let (_this, out) = disambiguate_this_and_out(arg0, arg1, |p| {
-        let stack_anchor = 0usize;
-        (p as usize).abs_diff((&stack_anchor as *const usize) as usize) > 0x10_0000
-    });
-    let out = out.cast::<ResourceAllocationInfo>();
+    let (_this, out) = this_and_out::<ResourceAllocationInfo>(arg0, arg1, &device_tables());
     const ALIGNMENT: u64 = 65_536;
     let mut offset = 0u64;
     if !descs.is_null() {
@@ -990,6 +987,15 @@ impl Com<DeviceInner> {
             .store(std::ptr::without_provenance_mut(1), Ordering::Release);
         device
     }
+}
+
+/// `GetAdapterLuid()`: console code passes only `this` and takes the
+/// 8-byte LUID in RAX, as in XSEmu.
+unsafe extern "system" fn dev_get_adapter_luid_x(this: *mut c_void) -> u64 {
+    let mut luid = [0u32; 2];
+    // SAFETY: the PC method, with a result buffer of ours.
+    unsafe { dev_get_adapter_luid(this, &raw mut luid) };
+    u64::from(luid[0]) | (u64::from(luid[1]) << 32)
 }
 
 /// Whether `device` is a console device (its children get console tables).
@@ -1580,7 +1586,10 @@ unsafe extern "system" fn res_set_validation_flags_x(_this: *mut c_void, _flags:
 
 /// `GetDesc1()` (struct-returning, as `GetDesc`): the description, then a
 /// zero sampler feedback mip region.
-unsafe extern "system" fn res_get_desc1(this: *mut c_void, out: *mut u8) -> *mut u8 {
+/// `GetDesc1()`, a struct return (the buffer first on the console, as
+/// XSEmu has it; either order is taken).
+unsafe extern "system" fn res_get_desc1(arg0: *mut c_void, arg1: *mut c_void) -> *mut u8 {
+    let (this, out) = this_and_out::<u8>(arg0, arg1, &[CONSOLE_RESOURCE_VTABLE.as_ptr(), RESOURCE_VTABLE.as_ptr()]);
     if !out.is_null() {
         // SAFETY: a resource of Strata's.
         let desc = unsafe { Com::<ResourceInner>::from(this) }.inner.desc;
@@ -1625,9 +1634,26 @@ unsafe extern "system" fn heap_get_sampler_border_color_table_x(_this: *mut c_vo
     0
 }
 
+/// `GetCPUDescriptorHandleForHeapStart()`: console code passes only `this`
+/// and takes the handle in RAX (an 8-byte struct under the C rule; Darner,
+/// XSEmu and xcl agree). The PC method's hidden result pointer would be
+/// whatever RDX held.
+unsafe extern "system" fn heap_cpu_start_x(this: *mut c_void) -> u64 {
+    // SAFETY: a descriptor heap of Strata's.
+    unsafe { Com::<DescriptorHeapInner>::from(this) }.inner.mem.host
+}
+
+/// `GetGPUDescriptorHandleForHeapStart()`, in RAX like the CPU start.
+unsafe extern "system" fn heap_gpu_start_x(this: *mut c_void) -> u64 {
+    // SAFETY: a descriptor heap of Strata's.
+    unsafe { Com::<DescriptorHeapInner>::from(this) }.inner.mem.gpu_va
+}
+
 /// The console descriptor heap table.
 pub static CONSOLE_DESCRIPTOR_HEAP_VTABLE: [VTableSlot; 12] = {
     let mut vt = child_table::<IFACE_DESCRIPTOR_HEAP, 12>(&DESCRIPTOR_HEAP_TABLE);
+    vt[9] = slot!(heap_cpu_start_x);
+    vt[10] = slot!(heap_gpu_start_x);
     vt[11] = slot!(heap_get_sampler_border_color_table_x);
     vt
 };
@@ -2004,6 +2030,45 @@ mod tests {
             com_release(pc);
             com_release(dev);
         }
+    }
+
+    /// The title calls `GetCustomHeapProperties` as `(out, device, node,
+    /// type)`; writing the result to the second argument replaced the
+    /// device's table with `0x1_0000_0004` and the next call faulted at
+    /// `0x1_0000_00d4`.
+    #[test]
+    fn struct_results_go_to_the_buffer_in_either_argument_order() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let table = unsafe { dev.cast::<*const VTableSlot>().read() };
+        // A 20-byte result 4 past a multiple of 8, as a title's can be.
+        let mut store = [!0u64; 4];
+        let buf = unsafe { store.as_mut_ptr().cast::<u32>().add(1) }.cast::<c_void>();
+        for (a, b) in [(buf, dev), (dev, buf)] {
+            let ret = unsafe { dev_get_custom_heap_properties(a, b, 0, 1) };
+            assert_eq!(ret.cast::<c_void>(), buf);
+            let props = unsafe { ret.read_unaligned() };
+            assert_eq!(props, HeapProperties {
+                heap_type: 4,
+                cpu_page_property: 1,
+                memory_pool_preference: 1,
+                creation_node_mask: 1,
+                visible_node_mask: 1,
+            });
+            assert_eq!(unsafe { dev.cast::<*const VTableSlot>().read() }, table);
+        }
+        let upload = unsafe { dev_get_custom_heap_properties(buf, dev, 0, 2).read_unaligned() };
+        assert_eq!((upload.cpu_page_property, upload.memory_pool_preference), (3, 1));
+        let unknown = unsafe { dev_get_custom_heap_properties(buf, dev, 0, 9).read_unaligned() };
+        assert_eq!((unknown.cpu_page_property, unknown.memory_pool_preference), (0, 0));
+        // 8-byte results come back in RAX with only `this` passed.
+        assert_eq!(unsafe { dev_get_adapter_luid_x(dev) } & 0xffff_ffff, 0x5354_5241);
+        assert_eq!(
+            CONSOLE_DEVICE_VTABLE[DEVICE_SLOT_GET_ADAPTER_LUID].0,
+            dev_get_adapter_luid_x as *const ()
+        );
+        assert_eq!(CONSOLE_DESCRIPTOR_HEAP_VTABLE[9].0, heap_cpu_start_x as *const ());
+        assert_eq!(CONSOLE_DESCRIPTOR_HEAP_VTABLE[10].0, heap_gpu_start_x as *const ());
+        unsafe { com_release(dev) };
     }
 
     /// A pointer that is not a console device.
