@@ -730,14 +730,14 @@ impl D3D12CommandQueueX {
         // mirrors are logged: clean textures there bind without a re-hash.
         // `STRATA_TEXTURE_DIRTY_TRACKING=0` always re-hashes.
         if uma.is_some()
-            && std::env::var("STRATA_TEXTURE_DIRTY_TRACKING").map_or(true, |v| v.trim() != "0")
+            && crate::envx::var("STRATA_TEXTURE_DIRTY_TRACKING").map_or(true, |v| v.trim() != "0")
         {
             let mut t = textures.lock().unwrap();
             t.set_dirty_tracking(true);
             // Read new SRVs' title memory on a worker before draws bind them.
             if let Some(uma) = &uma
                 && !t.prefetch_enabled()
-                && std::env::var("STRATA_TEXTURE_PREFETCH").map_or(true, |v| v.trim() != "0")
+                && crate::envx::var("STRATA_TEXTURE_PREFETCH").map_or(true, |v| v.trim() != "0")
             {
                 let uma = SharedUma(Arc::clone(uma));
                 t.enable_prefetch(Arc::new(move |a: u64, n: usize| {
@@ -748,7 +748,7 @@ impl D3D12CommandQueueX {
                 }));
             }
         }
-        let auto_store = std::env::var("STRATA_TEXTURE_STORE")
+        let auto_store = crate::envx::var("STRATA_TEXTURE_STORE")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .and_then(|dir| {
@@ -977,7 +977,7 @@ impl D3D12CommandQueueX {
         let Some(runner) = &self.gpu_runner else {
             return false;
         };
-        if lists.len() < 2 || std::env::var_os("STRATA_SERIAL_LISTS").is_some() {
+        if lists.len() < 2 || crate::envx::var_os("STRATA_SERIAL_LISTS").is_some() {
             return false;
         }
         let _mapped = MappedScope::enter();

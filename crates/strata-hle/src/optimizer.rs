@@ -203,8 +203,8 @@ impl RuntimeOptimizerConfig {
     /// Reads configuration from `STRATA_*` (or legacy `STRATA_*`) environment variables.
     pub fn from_env() -> Self {
         let read_bool = |primary: &str, legacy: &str| {
-            std::env::var(primary)
-                .or_else(|_| std::env::var(legacy))
+            crate::envx::var(primary)
+                .or_else(|_| crate::envx::var(legacy))
                 .ok()
                 .map(|v| v.trim() == "1")
         };
@@ -212,7 +212,7 @@ impl RuntimeOptimizerConfig {
         let rt_gate_cut = read_bool("STRATA_OPT_RT_GATE", "STRATA_OPT_RT_GATE").unwrap_or(false);
         let code_patches =
             read_bool("STRATA_OPT_PATCHES", "STRATA_OPT_PATCHES").unwrap_or(perf_mode);
-        let target_fps = std::env::var("STRATA_ADAPTIVE_FPS")
+        let target_fps = crate::envx::var("STRATA_ADAPTIVE_FPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&f| (1..=240).contains(&f))

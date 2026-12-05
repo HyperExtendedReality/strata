@@ -184,7 +184,7 @@ impl RawInputKeyboard {
 /// Returns `true` when `STRATA_MNK_PROMPTS=1` is set to display Mouse & Keyboard
 /// button glyphs instead of Xbox controller icons.
 pub fn use_mnk_prompts() -> bool {
-    std::env::var("STRATA_MNK_PROMPTS").is_ok_and(|v| v.trim() == "1")
+    crate::envx::var("STRATA_MNK_PROMPTS").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Maps an Xbox `GameInputGamepadButtons` bit to its PC Mouse & Keyboard glyph label.
@@ -332,9 +332,9 @@ impl LiveInputControls {
 
     pub fn from_env() -> Self {
         Self::parse(
-            std::env::var("STRATA_MOUSE_SENS").ok().as_deref(),
-            std::env::var("STRATA_MOUSE_INVERT_Y").ok().as_deref(),
-            std::env::var("STRATA_TIME_SCALE").ok().as_deref(),
+            crate::envx::var("STRATA_MOUSE_SENS").ok().as_deref(),
+            crate::envx::var("STRATA_MOUSE_INVERT_Y").ok().as_deref(),
+            crate::envx::var("STRATA_TIME_SCALE").ok().as_deref(),
         )
     }
 
@@ -365,9 +365,9 @@ pub fn parse_press_hold_secs(val: Option<&str>) -> f32 {
 
 /// Reads the scripted press hold duration from `STRATA_PRESS_HOLD` (falling back to `PRESS_HOLD`).
 pub fn press_hold_secs_from_env() -> f32 {
-    let raw = std::env::var("STRATA_PRESS_HOLD")
+    let raw = crate::envx::var("STRATA_PRESS_HOLD")
         .ok()
-        .or_else(|| std::env::var("PRESS_HOLD").ok());
+        .or_else(|| crate::envx::var("PRESS_HOLD").ok());
     parse_press_hold_secs(raw.as_deref())
 }
 

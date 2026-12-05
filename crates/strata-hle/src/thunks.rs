@@ -314,30 +314,71 @@ fn xmem_page_run_valid(base: u64, num_pages: usize) -> bool {
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
+const MEM_RESET: u32 = 0x8_0000;
+const MEM_RESET_UNDO: u32 = 0x100_0000;
+/// `XMemVirtualAlloc` attribute bit of 32-bit graphics memory (both
+/// VIctory-xmem and Darner read bit 2 of the attributes for it).
+const XMEM_VA_ATTR_32BIT: u64 = 4;
+/// `XMemAlloc` / `XMemAllocDefault` attribute bit 33: a 32-bit address.
+const XMEM_ALLOC_ATTR_32BIT: u64 = 1 << 33;
+/// Highest address of 32-bit memory.
+const XMEM_LOW_CEILING: u64 = u32::MAX as u64;
+
+/// Whether `base` is a whole number of 64 KiB physical pages' address.
+fn xmem_page_aligned(base: u64) -> bool {
+    base % XMEM_PAGE_BYTES as u64 == 0
+}
 
 /// Makes `[va, va + len)` Tier 1 zero-copy UMA memory when it lies inside a
 /// VA-only `XMemVirtualAlloc` reservation: each untouched chunk is committed
 /// in place and imported into a BDA, so the console address stays the host
 /// pointer. `None` when the range is not inside a reservation.
 fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
-    let chunks = crate::xmem_reserve::with_table(|t| t.pending_chunks(va, len))?;
-    for (chunk_base, chunk_len) in chunks {
-        if !crate::xmem_reserve::commit_chunk(chunk_base, chunk_len) {
+    // Another thread may be materializing an overlapping chunk: wait (bounded)
+    // for it instead of reporting success before the pages are backed.
+    for _ in 0..5000 {
+        let claim = crate::xmem_reserve::with_table(|t| t.claim_chunks(va, len))?;
+        let (base, generation) = (claim.base, claim.generation);
+        let mut failed = false;
+        for &(chunk_base, chunk_len) in &claim.chunks {
+            if failed {
+                crate::xmem_reserve::with_table(|t| t.abort_chunk(base, generation, chunk_base));
+                continue;
+            }
+            let ok = crate::xmem_reserve::commit_chunk(chunk_base, chunk_len) && {
+                // SAFETY: committed read/write just above; it stays committed
+                // until the reservation is released, after this import is freed.
+                unsafe {
+                    g.runtime.uma.xmem_import_committed_identity(
+                        &g.runner,
+                        chunk_base as *mut u8,
+                        chunk_len,
+                    )
+                }
+                .is_ok()
+            };
+            if !ok {
+                failed = true;
+                crate::xmem_reserve::with_table(|t| t.abort_chunk(base, generation, chunk_base));
+                continue;
+            }
+            let live = crate::xmem_reserve::with_table(|t| {
+                t.complete_chunk(base, generation, chunk_base)
+            });
+            if !live {
+                // The reservation vanished mid-import: drop the stale import.
+                g.runtime.xmem_free(&g.runner, chunk_base);
+            }
+        }
+        if failed {
             return Some(false);
         }
-        // SAFETY: committed read/write just above; it stays committed until
-        // the reservation is released, after this import is freed.
-        let imported = unsafe {
-            g.runtime
-                .uma
-                .xmem_import_committed_identity(&g.runner, chunk_base as *mut u8, chunk_len)
-        };
-        if imported.is_err() {
-            return Some(false);
+        if !claim.busy {
+            return Some(true);
         }
-        crate::xmem_reserve::with_table(|t| t.mark_materialized(chunk_base));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    Some(true)
+    Some(false)
 }
 
 /// `PVOID XMemVirtualAlloc(PVOID address, SIZE_T size, ULONG allocation_type,
@@ -346,9 +387,13 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     address: *mut c_void,
     size: usize,
     alloc_type: u32,
-    _attributes: u64,
+    attributes: u64,
     _protect: u32,
 ) -> *mut c_void {
+    // `VirtualAlloc` fails an empty request; so does this.
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
     // An unrepresentable rounded size fails like any other exhausted
     // allocation instead of panicking across the guest ABI boundary.
     let Some(aligned_size) = xmem_alloc_size(size, alloc_type) else {
@@ -356,6 +401,27 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     };
     let req_va = address as u64;
     let commit = alloc_type & MEM_COMMIT != 0;
+    if alloc_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
+        // MEM_RESET / MEM_RESET_UNDO only hint at contents of memory already
+        // there; anything else without a commit or reserve is invalid.
+        return if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0
+            && req_va != 0
+            && xmem_range_owned(req_va, aligned_size as u64)
+        {
+            address
+        } else {
+            std::ptr::null_mut()
+        };
+    }
+    // Committing again inside memory this call already handed out (always
+    // committed here) succeeds at the same address, as `VirtualAlloc` does.
+    if commit && req_va != 0 && crate::xmem_reserve::alloc_contains(req_va, aligned_size as u64) {
+        return address;
+    }
+    // 32-bit graphics memory is placed below 4 GiB (VIctory-xmem and Darner
+    // read bit 2 of the attributes for it). Never return an unrestricted
+    // address when the low address space is exhausted.
+    let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
     // Committing inside an existing VA-only reservation makes it Tier 1 in place.
     if commit
         && req_va != 0
@@ -370,14 +436,28 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     // pages, so they are never backed up front. Other requests try a full
     // Tier 1 allocation first.
     if !(reserve_only && physical) {
-        if let Some(va) = with_hle(|g| {
-            g.runtime
-                .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
-                .ok()
-                .map(|(va, _bda)| va)
-        })
-        .flatten()
-        {
+        let below = if low {
+            with_hle(|g| {
+                g.runtime
+                    .uma
+                    .xmem_alloc_identity_below(&g.runner, XMEM_LOW_CEILING, aligned_size as u64)
+                    .ok()
+                    .map(|a| a.console_va)
+            })
+            .flatten()
+        } else {
+            None
+        };
+        if let Some(va) = below.or_else(|| (!low).then(|| {
+            with_hle(|g| {
+                g.runtime
+                    .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
+                    .ok()
+                    .map(|(va, _bda)| va)
+            })
+            .flatten()
+        }).flatten()) {
+            crate::xmem_reserve::track_alloc(va, aligned_size as u64);
             return va as *mut c_void;
         }
         if !reserve_only {
@@ -389,21 +469,67 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     let Some(len) = aligned_size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
         return std::ptr::null_mut();
     };
-    crate::xmem_reserve::reserve(req_va, len).map_or(std::ptr::null_mut(), |b| b as *mut c_void)
+    let base = if low {
+        crate::xmem_reserve::reserve_below(XMEM_LOW_CEILING, len)
+    } else {
+        crate::xmem_reserve::reserve(req_va, len)
+    };
+    base.map_or(std::ptr::null_mut(), |b| b as *mut c_void)
+}
+
+const MEM_DECOMMIT: u32 = 0x4000;
+
+/// Whether `[address, address + size)` is memory `XMemVirtualAlloc` handed out:
+/// a tracked allocation, a VA-only reservation, or live Tier 1 UMA memory.
+fn xmem_range_owned(address: u64, size: u64) -> bool {
+    if crate::xmem_reserve::range_tracked(address, size) {
+        return true;
+    }
+    let Some(last) = address.checked_add(size.max(1) - 1) else {
+        return false;
+    };
+    with_hle(|g| {
+        g.runtime.uma.host_ptr(address).is_some() && g.runtime.uma.host_ptr(last).is_some()
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) unsafe extern "system" fn xmem_virtual_free(
     address: *mut c_void,
-    _size: usize,
+    size: usize,
     free_type: u32,
 ) -> i32 {
     if address.is_null() {
         return 0;
     }
+    // Exactly one of MEM_RELEASE / MEM_DECOMMIT, as VirtualFree requires.
+    let release = free_type & MEM_RELEASE != 0;
+    let decommit = free_type & MEM_DECOMMIT != 0;
+    if release == decommit {
+        return 0;
+    }
+    if decommit {
+        // MEM_DECOMMIT keeps the virtual reservation alive (and a
+        // reservation's Tier 1 chunks stay committed while their GPU import
+        // exists); only memory this layer handed out can be decommitted.
+        return i32::from(xmem_range_owned(address as u64, size.max(1) as u64));
+    }
     crate::d3d12x::invalidate_mapped_ranges();
-    if (free_type & MEM_RELEASE) != 0
-        && let Some((_len, chunks)) =
-            crate::xmem_reserve::with_table(|t| t.remove(address as u64))
+    let mut outcome = crate::xmem_reserve::RemoveOutcome::Unknown;
+    for _ in 0..2000 {
+        outcome = crate::xmem_reserve::with_table(|t| t.try_remove(address as u64));
+        if !matches!(outcome, crate::xmem_reserve::RemoveOutcome::Busy { .. }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if matches!(outcome, crate::xmem_reserve::RemoveOutcome::Busy { .. }) {
+        return 0;
+    }
+    if let crate::xmem_reserve::RemoveOutcome::Removed {
+        len,
+        materialized: chunks,
+    } = outcome
     {
         // Free the Tier 1 imports before their pages go away.
         let _ = with_hle(|g| {
@@ -412,29 +538,48 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
             }
         });
         crate::xmem_reserve::release_os(address as u64);
+        crate::xmem_reserve::clear_protection(address as u64, len);
         return 1;
     }
-    if (free_type & MEM_RELEASE) != 0 {
-        return with_hle(|g| i32::from(g.runtime.xmem_free(&g.runner, address as u64)))
-            .unwrap_or(0);
+    let freed = with_hle(|g| i32::from(g.runtime.xmem_free(&g.runner, address as u64)))
+        .unwrap_or(0);
+    if freed != 0 {
+        crate::xmem_reserve::untrack_alloc(address as u64);
     }
-    // MEM_DECOMMIT keeps the virtual reservation alive (and a reservation's
-    // Tier 1 chunks stay committed while their GPU import exists).
-    1
+    freed
 }
 
+/// `BOOL XMemVirtualProtect(PVOID address, SIZE_T size, ULONG new_protect,
+/// PULONG old_protect)`. Protections are tracked logically per 4 KiB page
+/// (the host mapping stays read/write: GPU sync and write-watch access it
+/// directly); `old_protect` reports the page's real previous protection.
 unsafe extern "system" fn xmem_virtual_protect(
     address: *mut c_void,
     size: usize,
     new_protect: u32,
     old_protect: *mut u32,
 ) -> i32 {
-    if address.is_null() || size == 0 || new_protect == 0 {
+    if address.is_null() || size == 0 || !crate::xmem_reserve::valid_protection(new_protect) {
+        return 0;
+    }
+    // Whole pages touched by the range, without wrapping the address space.
+    let page = crate::xmem_reserve::PROTECT_PAGE;
+    let start = address as u64 & !(page - 1);
+    let Some(end) = (address as u64)
+        .checked_add(size as u64)
+        .and_then(|e| e.checked_next_multiple_of(page))
+    else {
+        return 0;
+    };
+    if !xmem_range_owned(address as u64, size as u64) {
         return 0;
     }
     crate::d3d12x::invalidate_mapped_ranges();
+    let old = crate::xmem_reserve::protection_at(start);
+    crate::xmem_reserve::set_protection(start, end, new_protect);
     if !old_protect.is_null() {
-        unsafe { *old_protect = 0x04 }; // PAGE_READWRITE
+        // SAFETY: the caller's out-pointer, checked non-null.
+        unsafe { old_protect.write_unaligned(old) };
     }
     1
 }
@@ -445,6 +590,7 @@ unsafe extern "system" fn xmem_unmap_physical_pages(
 ) -> i32 {
     if base_address.is_null()
         || num_pages == 0
+        || !xmem_page_aligned(base_address as u64)
         || !xmem_page_run_valid(base_address as u64, num_pages)
     {
         return 0;
@@ -468,8 +614,13 @@ unsafe extern "system" fn xmem_get_physical_page_count() -> usize {
 static XMEM_ALLOC_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static XMEM_FREE_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-unsafe extern "system" fn xmem_alloc_default(size: usize, _attrs: u64) -> *mut c_void {
-    unsafe { xmem_virtual_alloc(std::ptr::null_mut(), size.max(64), 0x3000, 0, 0x04) }
+unsafe extern "system" fn xmem_alloc_default(size: usize, attrs: u64) -> *mut c_void {
+    // Everything is cacheable host memory the GPU reads in place, so memory
+    // types change nothing; a 32-bit request (attribute bit 33) is the one
+    // thing that constrains the address. Alignments past the host's 64 KiB
+    // allocation granularity are not honoured (open item).
+    let low = if attrs & XMEM_ALLOC_ATTR_32BIT != 0 { XMEM_VA_ATTR_32BIT } else { 0 };
+    unsafe { xmem_virtual_alloc(std::ptr::null_mut(), size.max(64), 0x3000, low, 0x04) }
 }
 
 unsafe extern "system" fn xmem_free_default(ptr: *mut c_void, _attrs: u64) {
@@ -477,13 +628,59 @@ unsafe extern "system" fn xmem_free_default(ptr: *mut c_void, _attrs: u64) {
         return;
     }
     crate::d3d12x::invalidate_mapped_ranges();
-    let _ = with_hle(|g| {
-        g.runtime.xmem_free(&g.runner, ptr as u64);
-    });
+    let freed = with_hle(|g| g.runtime.xmem_free(&g.runner, ptr as u64)).unwrap_or(false);
+    if freed {
+        crate::xmem_reserve::untrack_alloc(ptr as u64);
+    }
+}
+
+/// The title's own allocator from its `__XMemAllocationHooks__` data export
+/// (two routine pointers, alloc then free): what VIctory-xmem, Darner and XCL
+/// all use. `XMemAlloc` / `XMemFree` call them; the `...Default` entries do not.
+static TITLE_ALLOC_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_FREE_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reads `__XMemAllocationHooks__` from the executable `image` and adopts it.
+/// Both pointers must lie inside the image (a stray value is never called,
+/// XCL's check). Call once the title is mapped, before it runs. Returns
+/// whether hooks were adopted.
+///
+/// # Safety
+/// `image` must be a live mapped image.
+pub unsafe fn xmem_adopt_title_hooks(image: &crate::loader::MappedImage) -> bool {
+    let Some(at) = image.export("__XMemAllocationHooks__") else {
+        return false;
+    };
+    // SAFETY: the export is two routine pointers inside the mapped image.
+    let [alloc, free] = unsafe { (at as *const [usize; 2]).read_unaligned() };
+    let (lo, hi) = (image.base as usize, image.base as usize + image.size);
+    let inside = |f: usize| f > lo && f < hi;
+    if !inside(alloc) || !inside(free) {
+        return false;
+    }
+    TITLE_FREE_HOOK.store(free, std::sync::atomic::Ordering::Release);
+    TITLE_ALLOC_HOOK.store(alloc, std::sync::atomic::Ordering::Release);
+    true
+}
+
+/// The routine `XMemAlloc` calls: one set with `XMemSetAllocationHooks`, else
+/// the title's exported one, else none (the default allocator).
+fn xmem_alloc_routine() -> usize {
+    match XMEM_ALLOC_HOOK.load(std::sync::atomic::Ordering::Acquire) {
+        0 => TITLE_ALLOC_HOOK.load(std::sync::atomic::Ordering::Acquire),
+        hook => hook,
+    }
+}
+
+fn xmem_free_routine() -> usize {
+    match XMEM_FREE_HOOK.load(std::sync::atomic::Ordering::Acquire) {
+        0 => TITLE_FREE_HOOK.load(std::sync::atomic::Ordering::Acquire),
+        hook => hook,
+    }
 }
 
 unsafe extern "system" fn xmem_alloc(size: usize, attrs: u64) -> *mut c_void {
-    let hook = XMEM_ALLOC_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    let hook = xmem_alloc_routine();
     if hook != 0 {
         let f: unsafe extern "system" fn(usize, u64) -> *mut c_void =
             unsafe { std::mem::transmute(hook) };
@@ -493,7 +690,7 @@ unsafe extern "system" fn xmem_alloc(size: usize, attrs: u64) -> *mut c_void {
 }
 
 unsafe extern "system" fn xmem_free(ptr: *mut c_void, attrs: u64) {
-    let hook = XMEM_FREE_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    let hook = xmem_free_routine();
     if hook != 0 {
         let f: unsafe extern "system" fn(*mut c_void, u64) = unsafe { std::mem::transmute(hook) };
         unsafe { f(ptr, attrs) };
@@ -502,6 +699,11 @@ unsafe extern "system" fn xmem_free(ptr: *mut c_void, attrs: u64) {
     unsafe { xmem_free_default(ptr, attrs) }
 }
 
+/// `void XMemSetAllocationHooks(alloc, free)`. VIctory-xmem and Darner do not
+/// export this at all (their resolvers leave it unresolved: titles take hooks
+/// from `__XMemAllocationHooks__` instead); XCL exports it and stores both. It
+/// is kept here as XCL has it: harmless for a title that never imports it. A
+/// null `alloc` clears both; a null `free` alone leaves frees to the default.
 unsafe extern "system" fn xmem_set_allocation_hooks(alloc: usize, free: usize) {
     if alloc == 0 {
         XMEM_ALLOC_HOOK.store(0, std::sync::atomic::Ordering::Release);
@@ -536,6 +738,14 @@ unsafe extern "system" fn xmem_allocate_physical_pages(
     }
     with_hle(|g| {
         let pfns = g.runtime.phys_pool.alloc_pages(count);
+        if pfns.len() != count {
+            // PFN space exhausted: hand back the partial grant rather than
+            // leaking it behind a failure the title cannot free.
+            g.runtime.phys_pool.free_pages(&pfns);
+            unsafe { *num_pages_ptr = 0 };
+            eprintln!("[hle] XMemAllocatePhysicalPages: requested {count} pages, only {} available", pfns.len());
+            return 0;
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(pfns.as_ptr(), page_array, pfns.len());
             *num_pages_ptr = pfns.len();
@@ -584,17 +794,22 @@ unsafe extern "system" fn xmem_map_physical_pages(
     num_pages: usize,
     page_array: *const u64,
 ) -> *mut c_void {
-    if base_address.is_null() {
+    // Whole 64 KiB pages only, and at least one: VIctory-xmem and Darner both
+    // fail an unaligned base or an empty run with null.
+    if base_address.is_null()
+        || num_pages == 0
+        || !xmem_page_aligned(base_address as u64)
+        || !xmem_page_run_valid(base_address as u64, num_pages)
+    {
         return std::ptr::null_mut();
     }
-    if num_pages == 0 {
-        return base_address;
-    }
-    if !xmem_page_run_valid(base_address as u64, num_pages) {
-        return std::ptr::null_mut();
-    }
+    // Read the caller's page numbers before any lock is taken: a fault in
+    // title memory may wait for a mapping call that holds it.
+    let pfns: Option<Vec<u64>> = (!page_array.is_null())
+        // SAFETY: the title passes `num_pages` page numbers, or null.
+        .then(|| unsafe { std::slice::from_raw_parts(page_array, num_pages) }.to_vec());
     crate::d3d12x::invalidate_mapped_ranges();
-    if page_array.is_null() {
+    let Some(pfns) = pfns else {
         return with_hle(|g| {
             let _ = g.runtime.phys_pool.unmap_range(
                 &mut g.runtime.uma.address_space,
@@ -604,8 +819,7 @@ unsafe extern "system" fn xmem_map_physical_pages(
             base_address
         })
         .unwrap_or(std::ptr::null_mut());
-    }
-    let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
+    };
     with_hle(|g| {
         let len = (num_pages as u64) * (XMEM_PAGE_BYTES as u64);
         if materialize_reserved(g, base_address as u64, len) == Some(false) {
@@ -614,7 +828,7 @@ unsafe extern "system" fn xmem_map_physical_pages(
         let mapped = g.runtime.phys_pool.map_scatter(
             &mut g.runtime.uma.address_space,
             base_address as u64,
-            pfns,
+            &pfns,
         );
         if mapped == num_pages {
             base_address
@@ -642,18 +856,30 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
     if num_pages > XMEM_MAX_PHYSICAL_PAGES {
         return 0;
     }
+    // The caller's arrays are read before any lock is taken (a fault in title
+    // memory may wait for a mapping call that holds it) and every entry is
+    // checked before any is applied, so a bad entry changes nothing. An
+    // absent `page_array`, or a page number 0, unmaps that address (a retail
+    // title unmaps this way while streaming, and stops on its own `int3`
+    // when the call fails: XCL).
+    let mut wanted: Vec<(u64, u64)> = Vec::with_capacity(num_pages);
+    for i in 0..num_pages {
+        // SAFETY: the title passes `num_pages` addresses and, unless null,
+        // `num_pages` page numbers.
+        let (va, pfn) = unsafe {
+            (
+                *addresses.add(i) as u64,
+                if page_array.is_null() { 0 } else { *page_array.add(i) },
+            )
+        };
+        if va == 0 || !xmem_page_aligned(va) || !xmem_page_run_valid(va, 1) {
+            return 0;
+        }
+        wanted.push((va, pfn));
+    }
     crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
-        for i in 0..num_pages {
-            let va = unsafe { *addresses.add(i) } as u64;
-            if va == 0 || !xmem_page_run_valid(va, 1) {
-                return 0;
-            }
-            let pfn = if page_array.is_null() {
-                0
-            } else {
-                unsafe { *page_array.add(i) }
-            };
+        for &(va, pfn) in &wanted {
             if pfn == 0 {
                 let _ = g
                     .runtime
@@ -688,12 +914,16 @@ unsafe extern "system" fn xmem_get_working_set_statistics(
     if out_stats.is_null() {
         return 0;
     }
-    const TITLE_MEMORY_LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB console title budget
     with_hle(|g| {
-        let active_bytes = ((g.runtime.phys_pool.active_pages() * XMEM_PAGE_BYTES) as u64)
-            .min(TITLE_MEMORY_LIMIT_BYTES);
+        // Memory handed to the system with XMemTransferMemory is no longer the title's.
+        let limit = XMEM_TITLE_MEMORY_LIMIT_BYTES
+            .saturating_sub(XMEM_TRANSFERRED.load(std::sync::atomic::Ordering::Acquire));
+        let active_bytes =
+            (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64).min(limit);
+        // SAFETY: the caller's statistics block, checked non-null; only the
+        // first two fields are written (the structure's size varies by GDK).
         unsafe {
-            (out_stats as *mut u64).write_unaligned(TITLE_MEMORY_LIMIT_BYTES);
+            (out_stats as *mut u64).write_unaligned(limit);
             (out_stats.add(8) as *mut u64).write_unaligned(active_bytes);
         }
         1
@@ -701,10 +931,47 @@ unsafe extern "system" fn xmem_get_working_set_statistics(
     .unwrap_or(0)
 }
 
+/// 10 GiB console title budget.
+const XMEM_TITLE_MEMORY_LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// `XMemTransferMemory` moves whole 2 MiB pages.
+const XMEM_TRANSFER_UNIT: u64 = 2 * 1024 * 1024;
+/// Title memory currently handed to the system by `XMemTransferMemory`.
+static XMEM_TRANSFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The transferred total after moving `size` bytes in `direction` (0 hands
+/// title memory to the system, 1 takes it back), or `None` when refused: the
+/// retail console has no tools memory (other directions), the title cannot
+/// give away more than its budget nor memory it is using, and cannot take
+/// back more than it gave.
+fn xmem_transfer_apply(transferred: u64, active: u64, direction: u32, size: usize) -> Option<u64> {
+    let size = (size as u64).checked_next_multiple_of(XMEM_TRANSFER_UNIT)?;
+    match direction {
+        0 => transferred
+            .checked_add(size)
+            .filter(|&t| XMEM_TITLE_MEMORY_LIMIT_BYTES.saturating_sub(t) >= active),
+        1 => transferred.checked_sub(size),
+        _ => None,
+    }
+}
+
 /// `BOOL XMemTransferMemory(DWORD direction, SIZE_T size_bytes)`
-/// Moves budget between title and tools pools; unified budget always succeeds.
-unsafe extern "system" fn xmem_transfer_memory(_direction: u32, _size_bytes: usize) -> i32 {
-    1
+/// Moves title memory to or from the system pool within the title budget
+/// (Darner semantics, plus take-back and an in-use check); there is no tools
+/// pool on a retail profile, so those transfers fail.
+unsafe extern "system" fn xmem_transfer_memory(direction: u32, size_bytes: usize) -> i32 {
+    if size_bytes == 0 {
+        return i32::from(direction <= 1);
+    }
+    let active = with_hle(|g| (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64))
+        .unwrap_or(0);
+    let ok = XMEM_TRANSFERRED
+        .try_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |t| xmem_transfer_apply(t, active, direction, size_bytes),
+        )
+        .is_ok();
+    i32::from(ok)
 }
 
 // ============================================================================
@@ -806,7 +1073,7 @@ static PRESENT_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 fn hud_enabled() -> bool {
     static HUD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HUD.get_or_init(|| std::env::var("STRATA_HUD").is_ok_and(|v| v.trim() == "1"))
+    *HUD.get_or_init(|| crate::envx::var("STRATA_HUD").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The frame's post passes: the HUD with `STRATA_HUD=1`, the ambient clamp
@@ -1123,10 +1390,10 @@ fn upscale_to_window(
 ) -> bool {
     static MODE: std::sync::OnceLock<(bool, f32)> = std::sync::OnceLock::new();
     let (on, sharp) = *MODE.get_or_init(|| {
-        let mode = std::env::var("STRATA_UPSCALE")
+        let mode = crate::envx::var("STRATA_UPSCALE")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let sharp = std::env::var("STRATA_SHARPEN")
+        let sharp = crate::envx::var("STRATA_SHARPEN")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(0.3)
@@ -1190,7 +1457,7 @@ impl FrameRateUnlock {
     }
 
     pub fn from_env() -> Self {
-        let target = std::env::var("STRATA_FPS_UNLOCK")
+        let target = crate::envx::var("STRATA_FPS_UNLOCK")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(30);
@@ -1252,7 +1519,7 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
             .and_then(|ms| std::time::Duration::try_from_secs_f64(ms / 1000.0).ok())
             .or_else(|| {
                 *FPS_CAP_INTERVAL.get_or_init(|| {
-                    let fps = std::env::var("STRATA_FPS_CAP")
+                    let fps = crate::envx::var("STRATA_FPS_CAP")
                         .ok()?
                         .trim()
                         .parse::<u32>()
@@ -2494,7 +2761,7 @@ fn start_audio_thread() {
 
 /// Returns whether opt-in host `xaudio2_9.dll` passthrough is enabled (`STRATA_XAUDIO2_HOST=1`).
 pub fn host_xaudio2_passthrough_enabled() -> bool {
-    std::env::var("STRATA_XAUDIO2_HOST")
+    crate::envx::var("STRATA_XAUDIO2_HOST")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }
@@ -3472,6 +3739,7 @@ fn device_ptr(d: &'static ComGameInputDevice) -> *mut c_void {
 }
 
 /// The gamepad device object.
+#[cfg(test)]
 fn game_input_device() -> *mut c_void {
     device_ptr(&game_input_devices()[0])
 }
@@ -4039,14 +4307,16 @@ unsafe extern "system" fn acphal_allocate_shape_contexts(count: u32, out_ids: *m
     if count == 0 || out_ids.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
-    with_audio(|a| {
-        for i in 0..count as usize {
-            let Some(id) = a.xapu.create_xma_context(2, 48_000) else {
-                return 0x8007_000Eu32 as i32; // E_OUTOFMEMORY
-            };
-            unsafe { *out_ids.add(i) = id };
+    with_audio(|a| match a.xapu.allocate_xma_contexts(count as usize, 2, 48_000) {
+        Some(ids) => {
+            for (i, id) in ids.into_iter().enumerate() {
+                // SAFETY: the caller's array holds `count` entries.
+                unsafe { out_ids.add(i).write_unaligned(id) };
+            }
+            0 // S_OK
         }
-        0 // S_OK
+        // All-or-nothing: nothing was granted, so no id is handed out.
+        None => 0x8007_000Eu32 as i32, // E_OUTOFMEMORY
     })
 }
 
@@ -4599,6 +4869,76 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn xmem_low_reservation_does_not_fall_back_above_four_gib() {
+        // This reservation cannot fit in a 32-bit address space. Physical
+        // reservations avoid needing an initialized GPU or committing memory.
+        let size = (u32::MAX as usize) + 1 + XMEM_PAGE_BYTES;
+        let p = unsafe {
+            xmem_virtual_alloc(
+                std::ptr::null_mut(), size,
+                MEM_RESERVE | crate::xmem_reserve::MEM_PHYSICAL,
+                XMEM_VA_ATTR_32BIT, 4,
+            )
+        };
+        if !p.is_null() {
+            unsafe { xmem_virtual_free(p, 0, MEM_RELEASE) };
+        }
+        assert!(p.is_null(), "oversized 32-bit reservation must fail");
+    }
+
+    #[test]
+    fn xmem_virtual_protect_tracks_real_protection_and_validates() {
+        const BASE: u64 = 0x7A00_0000_0000;
+        crate::xmem_reserve::track_alloc(BASE, 0x4000);
+        unsafe {
+            let p = BASE as *mut c_void;
+            let mut old = 0xFFFF_FFFFu32;
+            assert_eq!(xmem_virtual_protect(p, 0x2000, 0x02, &mut old), 1);
+            assert_eq!(old, 0x04, "fresh memory is PAGE_READWRITE");
+            assert_eq!(xmem_virtual_protect(p, 0x1000, 0x20, &mut old), 1);
+            assert_eq!(old, 0x02, "reports the previous protection");
+            assert_eq!(xmem_virtual_protect((BASE + 0x1000) as *mut c_void, 1, 0x04, &mut old), 1);
+            assert_eq!(old, 0x02);
+            assert_eq!(crate::xmem_reserve::protection_at(BASE), 0x20);
+            assert_eq!(crate::xmem_reserve::protection_at(BASE + 0x1000), 0x04);
+            // Invalid protection, empty/overflowing/straddling ranges, unknown memory.
+            assert_eq!(xmem_virtual_protect(p, 0x1000, 0x06, &mut old), 0);
+            assert_eq!(xmem_virtual_protect(p, 0, 0x04, &mut old), 0);
+            assert_eq!(xmem_virtual_protect(p, usize::MAX, 0x04, &mut old), 0);
+            assert_eq!(xmem_virtual_protect((BASE + 0x3000) as *mut c_void, 0x2000, 0x04, &mut old), 0);
+            // Decommit needs exactly one of DECOMMIT/RELEASE and owned memory.
+            assert_eq!(xmem_virtual_free(p, 0x1000, 0), 0);
+            assert_eq!(xmem_virtual_free(p, 0x1000, MEM_RELEASE | MEM_DECOMMIT), 0);
+            assert_eq!(xmem_virtual_free(0x1234_0000 as *mut c_void, 0x1000, MEM_DECOMMIT), 0);
+            assert_eq!(xmem_virtual_free(p, 0x1000, MEM_DECOMMIT), 1);
+        }
+        crate::xmem_reserve::untrack_alloc(BASE);
+        assert_eq!(crate::xmem_reserve::protection_at(BASE), 0x04, "free resets protections");
+    }
+
+    #[test]
+    fn xmem_transfer_memory_enforces_budget_direction_and_unit() {
+        const MIB: u64 = 1 << 20;
+        let limit = XMEM_TITLE_MEMORY_LIMIT_BYTES;
+        // Rounds up to 2 MiB pages.
+        assert_eq!(xmem_transfer_apply(0, 0, 0, 1), Some(2 * MIB));
+        // Cannot give away memory the title is using.
+        assert_eq!(xmem_transfer_apply(0, limit - MIB, 0, 2 * MIB as usize), None);
+        assert_eq!(xmem_transfer_apply(0, limit - 2 * MIB, 0, 2 * MIB as usize), Some(2 * MIB));
+        // Take-back is bounded by what was given; tools-memory directions fail.
+        assert_eq!(xmem_transfer_apply(4 * MIB, 0, 1, 2 * MIB as usize), Some(2 * MIB));
+        assert_eq!(xmem_transfer_apply(2 * MIB, 0, 1, 4 * MIB as usize), None);
+        assert_eq!(xmem_transfer_apply(0, 0, 2, MIB as usize), None);
+        assert_eq!(xmem_transfer_apply(0, 0, 0, usize::MAX), None);
+        unsafe {
+            assert_eq!(xmem_transfer_memory(2, 0), 0);
+            assert_eq!(xmem_transfer_memory(2, 4096), 0);
+            assert_eq!(xmem_transfer_memory(0, usize::MAX), 0);
+        }
+    }
+
+    #[test]
     fn xaudio2_factories_and_voice_parameters_do_not_fabricate_success() {
         assert!(resolve_hle("xaudio2_9.dll", "CreateAudioReverb").is_some());
         unsafe {
@@ -5076,11 +5416,11 @@ mod tests {
             assert_eq!(acphal_release_shape_contexts(2, ctx_ids.as_ptr()), 0);
 
             let mut old_prot = 0u32;
+            // Memory this layer never handed out cannot be re-protected.
             assert_eq!(
                 xmem_virtual_protect(0x1000 as *mut c_void, 4096, 0x04, &mut old_prot),
-                1
+                0
             );
-            assert_eq!(old_prot, 0x04);
         }
     }
 
@@ -5118,7 +5458,8 @@ mod tests {
             xmem_set_allocation_hooks(0, 0);
 
             // XMemTransferMemory(direction, size)
-            assert_eq!(xmem_transfer_memory(1, 64 * 1024), 1);
+            // Nothing was handed to the system, so nothing can be taken back.
+            assert_eq!(xmem_transfer_memory(1, 64 * 1024), 0);
 
             // XMemGetWorkingSetStatistics(flags, stats) null check
             assert_eq!(xmem_get_working_set_statistics(0x1000_0001, std::ptr::null_mut()), 0);

@@ -43,7 +43,7 @@ impl GuestInPlaceConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 
     pub const fn enabled(&self) -> bool {

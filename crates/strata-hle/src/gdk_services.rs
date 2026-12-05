@@ -152,7 +152,7 @@ pub fn c_string(p: *const u8) -> String {
 /// A stable per-install console id: 38 hex-ish characters derived from the
 /// machine name (`XSystemConsoleIdBytes` is 39 with the terminator).
 pub fn console_id() -> String {
-    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "strata".into());
+    let name = crate::envx::var("COMPUTERNAME").unwrap_or_else(|_| "strata".into());
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for b in name.bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);

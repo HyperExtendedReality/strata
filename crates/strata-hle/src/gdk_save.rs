@@ -589,13 +589,13 @@ pub fn settle_for_exit(timeout: std::time::Duration) -> bool {
 }
 
 fn base_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("STRATA_SAVE_DIR") {
+    if let Some(d) = crate::envx::var_os("STRATA_SAVE_DIR") {
         return PathBuf::from(d);
     }
     if let Some(root) = crate::title::data_path() {
         return root.join("saves");
     }
-    let local = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+    let local = crate::envx::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
     local.join("Strata").join("Saves")
 }
 
@@ -2025,7 +2025,7 @@ pub fn configure_pls(size_mb: Option<u64>, growable_to_mb: Option<u64>) {
 /// manifest's growable limit, else its fixed size, else the default.
 fn pls_quota_bytes() -> u64 {
     use std::sync::atomic::Ordering;
-    if let Some(mb) = std::env::var("STRATA_PLS_QUOTA_MB")
+    if let Some(mb) = crate::envx::var("STRATA_PLS_QUOTA_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .and_then(|mb| mb.checked_mul(1 << 20))

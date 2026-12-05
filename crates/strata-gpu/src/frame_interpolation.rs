@@ -87,7 +87,7 @@ impl FrameGenController {
     /// `STRATA_FRAMEGEN_FRAMES` (multi-frame-gen
     /// multiplier `1..=4`, Item 1.8).
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
@@ -205,7 +205,7 @@ pub fn fg_real_fps_sufficient(real_fps: f32) -> bool {
 
 /// Optional Reflex/FG FPS pacing cap (`STRATA_FG_LIMIT_FPS`, Item 46).
 pub fn fg_limit_fps() -> Option<f32> {
-    std::env::var("STRATA_FG_LIMIT_FPS")
+    crate::envx::var("STRATA_FG_LIMIT_FPS")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|&f| f > 0.0)

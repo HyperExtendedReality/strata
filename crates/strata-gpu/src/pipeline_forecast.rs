@@ -185,8 +185,11 @@ pub fn preserve_pipeline_book_on_translator_bump(
                 let entry = entry?;
                 let path = entry.path();
                 if path != pipeline_book_path && path.is_file() {
-                    let _ = std::fs::remove_file(&path);
-                    purged += 1;
+                    // Count only caches actually removed; a locked or
+                    // read-only file must not be reported as purged.
+                    if std::fs::remove_file(&path).is_ok() {
+                        purged += 1;
+                    }
                 }
             }
         }
@@ -206,8 +209,8 @@ pub const SLOW_COMPILE_BLOB_THRESHOLD_MS: u64 = 250;
 /// Returns the configured translator-independent PSO manifest path (`STRATA_PSO_MANIFEST`
 /// or `XCL_PSO_MANIFEST`), if enabled.
 pub fn pso_manifest_path() -> Option<PathBuf> {
-    std::env::var("STRATA_PSO_MANIFEST")
-        .or_else(|_| std::env::var("XCL_PSO_MANIFEST"))
+    crate::envx::var("STRATA_PSO_MANIFEST")
+        .or_else(|_| crate::envx::var("XCL_PSO_MANIFEST"))
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty() && v != "0")
@@ -278,12 +281,12 @@ impl PsoManifest {
         }
         let mut cur = 4usize;
         let read_u32 = |c: &mut usize| -> Option<u32> {
-            let v = u32::from_le_bytes(bytes.get(*c..*c + 4)?.try_into().ok()?);
+            let v = u32::from_le_bytes(bytes.get(*c..c.checked_add(4)?)?.try_into().ok()?);
             *c += 4;
             Some(v)
         };
         let read_u64 = |c: &mut usize| -> Option<u64> {
-            let v = u64::from_le_bytes(bytes.get(*c..*c + 8)?.try_into().ok()?);
+            let v = u64::from_le_bytes(bytes.get(*c..c.checked_add(8)?)?.try_into().ok()?);
             *c += 8;
             Some(v)
         };
@@ -292,16 +295,20 @@ impl PsoManifest {
         for _ in 0..count {
             let pso_hash = read_u64(&mut cur)?;
             let blob_count = read_u32(&mut cur)? as usize;
-            let mut raw_shader_blobs = Vec::with_capacity(blob_count);
+            // Each blob needs >= 4 bytes; never trust the count for allocation.
+            let mut raw_shader_blobs =
+                Vec::with_capacity(blob_count.min(bytes.len().saturating_sub(cur) / 4));
             for _ in 0..blob_count {
                 let len = read_u32(&mut cur)? as usize;
-                let slice = bytes.get(cur..cur + len)?;
-                cur += len;
+                let end = cur.checked_add(len)?;
+                let slice = bytes.get(cur..end)?;
+                cur = end;
                 raw_shader_blobs.push(slice.to_vec());
             }
             let desc_len = read_u32(&mut cur)? as usize;
-            let pso_descriptor = bytes.get(cur..cur + desc_len)?.to_vec();
-            cur += desc_len;
+            let end = cur.checked_add(desc_len)?;
+            let pso_descriptor = bytes.get(cur..end)?.to_vec();
+            cur = end;
             manifest.record(PsoManifestEntry {
                 pso_hash,
                 raw_shader_blobs,
@@ -372,6 +379,33 @@ impl SlowCompileBlobCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_decode_rejects_hostile_counts_and_truncation() {
+        let mut huge = b"SPMF".to_vec();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(&1u64.to_le_bytes());
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(PsoManifest::decode(&huge).is_none());
+        let mut good = PsoManifest::default();
+        good.record(PsoManifestEntry {
+            pso_hash: 7,
+            raw_shader_blobs: vec![vec![1, 2, 3]],
+            pso_descriptor: vec![9; 5],
+        });
+        let enc = good.encode();
+        for cut in 0..enc.len() {
+            assert!(PsoManifest::decode(&enc[..cut]).is_none(), "cut {cut}");
+        }
+        let mut seed = 0x1234_5678_u64;
+        for _ in 0..500 {
+            let mut b = enc.clone();
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let i = (seed >> 33) as usize % b.len();
+            b[i] ^= (seed >> 8) as u8 | 1;
+            let _ = PsoManifest::decode(&b);
+        }
+    }
 
     #[test]
     fn forecaster_blacklist_and_giant_deferrer() {

@@ -44,7 +44,7 @@ fn libopus() -> Option<&'static LibOpus> {
     static L: std::sync::OnceLock<Option<LibOpus>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
         let mut candidates = Vec::new();
-        if let Ok(dir) = std::env::var("STRATA_OPUS_DIR") {
+        if let Ok(dir) = crate::envx::var("STRATA_OPUS_DIR") {
             candidates.push(std::path::Path::new(&dir).join("opus.dll"));
         }
         if let Ok(exe) = std::env::current_exe()
@@ -373,7 +373,7 @@ impl MfOpusBackend {
                 &IID_IMF_TRANSFORM,
                 &mut mft,
             );
-            if std::env::var_os("STRATA_OPUS_DEBUG").is_some() {
+            if crate::envx::var_os("STRATA_OPUS_DEBUG").is_some() {
                 eprintln!("MF CoCreateInstance hr={hr:#x}");
             }
             if hr < 0 || mft.is_null() {
@@ -452,7 +452,7 @@ impl MfOpusBackend {
             set_blob(it, &MF_MT_USER_DATA, &head);
             // IMFTransform::SetInputType (15)
             let hr = com!(self.mft, 15, fn(u32, *mut c_void, u32) -> i32, 0, it, 0);
-            if std::env::var_os("STRATA_OPUS_DEBUG").is_some() {
+            if crate::envx::var_os("STRATA_OPUS_DEBUG").is_some() {
                 eprintln!("MF SetInputType hr={hr:#x}");
             }
             release(it);
@@ -461,7 +461,7 @@ impl MfOpusBackend {
             }
             // Output: one of the decoder's own offered types, float
             // preferred, else 16-bit PCM (converted here).
-            let debug = std::env::var_os("STRATA_OPUS_DEBUG").is_some();
+            let debug = crate::envx::var_os("STRATA_OPUS_DEBUG").is_some();
             let mut chosen = None;
             for idx in 0..32u32 {
                 let mut t = std::ptr::null_mut();
@@ -745,7 +745,7 @@ fn mf_factory(channels: usize, out_rate: u32) -> Option<Box<dyn OpusBackend>> {
 /// Registers the optional host Opus factories globally for callers that
 /// want `OpusDecoder::new` to prefer them.
 pub fn register() {
-    match std::env::var("STRATA_OPUS_BACKEND")
+    match crate::envx::var("STRATA_OPUS_BACKEND")
         .ok()
         .as_deref()
         .map(str::trim)
@@ -762,7 +762,7 @@ pub fn register() {
 
 /// Creates a voice decoder, honoring the Windows backend override per voice.
 pub(crate) fn decoder(channels: u16, rate: u32) -> OpusDecoder {
-    let choice = std::env::var("STRATA_OPUS_BACKEND").unwrap_or_default();
+    let choice = crate::envx::var("STRATA_OPUS_BACKEND").unwrap_or_default();
     let name = match choice.trim() {
         "libopus" => "libopus",
         "mf" => "mf",

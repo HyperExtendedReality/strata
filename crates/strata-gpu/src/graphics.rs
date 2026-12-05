@@ -85,7 +85,7 @@ pub const fn rewrite_blend_for_bgrx(factor: vk::BlendFactor) -> vk::BlendFactor 
 
 /// `STRATA_NO_DRAWS=1` CPU ceiling profiler toggle (Item 61).
 pub fn no_draws_enabled() -> bool {
-    std::env::var("STRATA_NO_DRAWS").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_NO_DRAWS").is_ok_and(|v| v == "1")
 }
 
 /// Driver shader-compile commit guard (default 4 GiB commit floor, Item 29).
@@ -97,7 +97,7 @@ pub struct CompileMemGuard {
 
 impl Default for CompileMemGuard {
     fn default() -> Self {
-        let floor_mib = std::env::var("STRATA_COMPILE_COMMIT_FLOOR_MIB")
+        let floor_mib = crate::envx::var("STRATA_COMPILE_COMMIT_FLOOR_MIB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(4096);
@@ -483,7 +483,7 @@ impl ComputeRunner {
         {
             return Ok(p);
         }
-        let _cache = self.pipeline_cache_lock.lock().unwrap();
+        let _cache = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, p)) = self
             .gfx_pipelines
             .lock()
@@ -715,7 +715,7 @@ impl ComputeRunner {
             let elapsed = start.elapsed();
             crate::perf::pipeline_creation_ns(elapsed.as_nanos() as u64);
             if elapsed >= std::time::Duration::from_millis(50)
-                || std::env::var("STRATA_PERSIST_ALL_PSOS").is_ok_and(|v| v == "1")
+                || crate::envx::var("STRATA_PERSIST_ALL_PSOS").is_ok_and(|v| v == "1")
             {
                 self.record_pipeline(
                     format!(
@@ -1175,7 +1175,7 @@ impl ComputeRunner {
     /// Lazily builds and caches a minimal dummy vertex ("rest") pipeline bound
     /// after mesh draws on Intel Arc (`0x8086`) to avoid driver state hangs.
     pub(crate) fn get_or_create_mesh_rest_pipeline(&self) -> Result<vk::Pipeline, GpuError> {
-        let mut slot = self.mesh_rest_pipeline.lock().unwrap();
+        let mut slot = self.mesh_rest_pipeline.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, pipe)) = *slot {
             return Ok(pipe);
         }
@@ -1254,7 +1254,7 @@ impl ComputeRunner {
         let pipe = unsafe {
             let _compile_token = crate::compilemem::CompileMemoryGuard::global()
                 .try_begin(false, false);
-            let _lock = self.pipeline_cache_lock.lock().unwrap();
+            let _lock = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.device
                 .create_graphics_pipelines(self.pipeline_cache(), &[ci], None)
                 .map_err(|(_, e)| GpuError::from(e))?[0]

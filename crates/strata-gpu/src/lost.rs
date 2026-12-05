@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 /// Default non-recovery alert threshold (10 seconds).
 pub const DEFAULT_NON_RECOVERY_SECS: u64 = 10;
 
+/// Upper bound on distinct miss sites tracked at once.
+pub const MAX_TRACKED_SITES: usize = 4096;
+
 /// High-level classification of dropped GPU work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkKind {
@@ -71,7 +74,7 @@ impl Default for LostWorkTracker {
 
 impl LostWorkTracker {
     pub fn env_enabled() -> bool {
-        std::env::var("STRATA_LOST_WORK")
+        crate::envx::var("STRATA_LOST_WORK")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }
@@ -105,11 +108,29 @@ impl LostWorkTracker {
                 self.total_dispatch_misses = self.total_dispatch_misses.saturating_add(1)
             }
         }
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_TRACKED_SITES {
+            // Bounded: evict the least-recently-missed recovered site, else the
+            // least-recently-missed overall, so churn never grows memory.
+            let victim = self
+                .entries
+                .values()
+                .min_by_key(|e| (e.recovered_at.is_none(), e.last_miss))
+                .map(|e| e.key);
+            if let Some(v) = victim {
+                self.entries.remove(&v);
+            }
+        }
         self.entries
             .entry(key)
             .and_modify(|e| {
                 e.miss_count = e.miss_count.saturating_add(1);
-                e.last_miss = now;
+                e.last_miss = now.max(e.last_miss);
+                if e.recovered_at.take().is_some() {
+                    // Missing again after recovery is a regression: re-arm the
+                    // non-recovery clock instead of staying silently "recovered".
+                    e.first_miss = now;
+                    e.non_recovery_logged = false;
+                }
             })
             .or_insert_with(|| LostWorkEntry {
                 key,
@@ -331,12 +352,44 @@ pub struct DeferredWorkItem {
 /// failed, because replaying them would observe state the failed work never
 /// produced.
 ///
-/// Live-path status: no production caller defers work through this queue yet.
-#[derive(Debug, Default)]
+/// Live-path status: no production caller defers work through this queue yet
+/// (verified: nothing outside this file references `lost`).
+/// Why [`DeferredPersistentWorkQueue::enqueue`] refused an item. The item is
+/// handed back so the caller can surface an explicit error for it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnqueueError {
+    /// The item's pipeline already failed to compile.
+    PipelineFailed(DeferredWorkItem),
+    /// The item touches a resource whose producer previously failed.
+    ResourcePoisoned(DeferredWorkItem),
+    /// The queue is at capacity; dropping silently is not allowed.
+    QueueFull(DeferredWorkItem),
+}
+
+impl EnqueueError {
+    pub fn into_item(self) -> DeferredWorkItem {
+        match self {
+            Self::PipelineFailed(i) | Self::ResourcePoisoned(i) | Self::QueueFull(i) => i,
+        }
+    }
+}
+
+/// Default bound on deferred items.
+pub const DEFAULT_DEFERRED_CAPACITY: usize = 1 << 16;
+
+#[derive(Debug)]
 pub struct DeferredPersistentWorkQueue {
     items: Vec<DeferredWorkItem>,
     ready_pipelines: std::collections::HashSet<u64>,
-    failed_pipelines: Vec<u64>,
+    failed_pipelines: std::collections::HashSet<u64>,
+    poisoned_resources: std::collections::HashSet<u64>,
+    capacity: usize,
+}
+
+impl Default for DeferredPersistentWorkQueue {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_DEFERRED_CAPACITY)
+    }
 }
 
 impl DeferredPersistentWorkQueue {
@@ -344,20 +397,43 @@ impl DeferredPersistentWorkQueue {
         Self::default()
     }
 
-    /// Queue `item` behind earlier deferred work. Work for a pipeline already
-    /// known to have failed is handed back so the caller reports the failure.
-    pub fn enqueue(&mut self, item: DeferredWorkItem) -> Result<(), DeferredWorkItem> {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            ready_pipelines: Default::default(),
+            failed_pipelines: Default::default(),
+            poisoned_resources: Default::default(),
+            capacity,
+        }
+    }
+
+    /// Queue `item` behind earlier deferred work. Work for a failed pipeline,
+    /// work reading/writing a resource a failed item was producing, and work
+    /// beyond capacity is handed back so the caller reports it explicitly.
+    pub fn enqueue(&mut self, item: DeferredWorkItem) -> Result<(), EnqueueError> {
         if self.failed_pipelines.contains(&item.pipeline_hash) {
-            return Err(item);
+            return Err(EnqueueError::PipelineFailed(item));
+        }
+        if item.resource_ids.iter().any(|id| self.poisoned_resources.contains(id)) {
+            return Err(EnqueueError::ResourcePoisoned(item));
+        }
+        if self.items.len() >= self.capacity {
+            return Err(EnqueueError::QueueFull(item));
         }
         self.items.push(item);
         Ok(())
     }
 
-    /// Record that `pipeline_hash` finished compiling and drain the longest
-    /// prefix (in submit order) whose pipelines are all ready.
-    pub fn drain_ready(&mut self, pipeline_hash: u64) -> Vec<DeferredWorkItem> {
-        self.ready_pipelines.insert(pipeline_hash);
+    /// Declare that `resource_id` was fully rewritten by healthy work, so
+    /// later items may use it again.
+    pub fn clear_poisoned_resource(&mut self, resource_id: u64) -> bool {
+        self.poisoned_resources.remove(&resource_id)
+    }
+
+    /// Drain the longest prefix (in submit order) whose pipelines are all
+    /// ready. Call after `enqueue` when the pipeline may already be ready:
+    /// otherwise such an item would wait for an unrelated `drain_ready`.
+    pub fn drain_runnable(&mut self) -> Vec<DeferredWorkItem> {
         self.items.sort_by_key(|item| item.submit_order);
         let count = self
             .items
@@ -367,24 +443,31 @@ impl DeferredPersistentWorkQueue {
         self.items.drain(..count).collect()
     }
 
+    /// Record that `pipeline_hash` finished compiling and drain the longest
+    /// prefix (in submit order) whose pipelines are all ready.
+    pub fn drain_ready(&mut self, pipeline_hash: u64) -> Vec<DeferredWorkItem> {
+        if !self.failed_pipelines.contains(&pipeline_hash) {
+            self.ready_pipelines.insert(pipeline_hash);
+        }
+        self.drain_runnable()
+    }
+
     /// Mark `pipeline_hash` as failed to compile and return, in submit order,
     /// its deferred items plus later items that depend on them through shared
     /// resources, so the caller can surface an explicit error instead of
-    /// silent loss or out-of-order replay.
+    /// silent loss or out-of-order replay. Their resources stay poisoned for
+    /// later `enqueue` calls until `clear_poisoned_resource`.
     pub fn fail_pipeline(&mut self, pipeline_hash: u64) -> Vec<DeferredWorkItem> {
-        if !self.failed_pipelines.contains(&pipeline_hash) {
-            self.failed_pipelines.push(pipeline_hash);
-        }
+        self.failed_pipelines.insert(pipeline_hash);
         self.ready_pipelines.remove(&pipeline_hash);
         self.items.sort_by_key(|item| item.submit_order);
-        let mut poisoned = std::collections::HashSet::new();
         let mut failed = Vec::new();
         let mut kept = Vec::with_capacity(self.items.len());
         for item in self.items.drain(..) {
             let depends_on_failure = item.pipeline_hash == pipeline_hash
-                || item.resource_ids.iter().any(|id| poisoned.contains(id));
+                || item.resource_ids.iter().any(|id| self.poisoned_resources.contains(id));
             if depends_on_failure {
-                poisoned.extend(item.resource_ids.iter().copied());
+                self.poisoned_resources.extend(item.resource_ids.iter().copied());
                 failed.push(item);
             } else {
                 kept.push(item);
@@ -436,7 +519,7 @@ mod persistent_work_tests {
         let failed: Vec<u64> = q.fail_pipeline(0xA).iter().map(|i| i.submit_order).collect();
         assert_eq!(failed, [1, 2, 3]);
         assert_eq!(q.pending_len(), 1);
-        assert_eq!(q.enqueue(item(0xA, 5, &[])).unwrap_err().submit_order, 5);
+        assert_eq!(q.enqueue(item(0xA, 5, &[])).unwrap_err().into_item().submit_order, 5);
         let ready: Vec<u64> = q.drain_ready(0xC).iter().map(|i| i.submit_order).collect();
         assert_eq!(ready, [4]);
     }
@@ -489,5 +572,72 @@ mod persistent_work_tests {
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].resource_ids, vec![4]);
         assert_eq!(q.pending_len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn item(p: u64, o: u64, r: &[u64]) -> DeferredWorkItem {
+        DeferredWorkItem { pipeline_hash: p, submit_order: o, kind: WorkKind::Dispatch, resource_ids: r.to_vec() }
+    }
+
+    #[test]
+    fn capacity_overflow_is_explicit_not_silent() {
+        let mut q = DeferredPersistentWorkQueue::with_capacity(2);
+        q.enqueue(item(1, 1, &[])).unwrap();
+        q.enqueue(item(1, 2, &[])).unwrap();
+        assert!(matches!(q.enqueue(item(1, 3, &[])), Err(EnqueueError::QueueFull(i)) if i.submit_order == 3));
+        assert_eq!(q.pending_len(), 2);
+    }
+
+    #[test]
+    fn poisoned_resource_rejects_later_work_until_cleared() {
+        let mut q = DeferredPersistentWorkQueue::new();
+        q.enqueue(item(0xA, 1, &[7])).unwrap();
+        assert_eq!(q.fail_pipeline(0xA).len(), 1);
+        assert!(matches!(q.enqueue(item(0xB, 2, &[7, 8])), Err(EnqueueError::ResourcePoisoned(_))));
+        assert!(q.clear_poisoned_resource(7));
+        q.enqueue(item(0xB, 3, &[7])).unwrap();
+    }
+
+    #[test]
+    fn work_for_already_ready_pipeline_is_drained_by_drain_runnable() {
+        let mut q = DeferredPersistentWorkQueue::new();
+        assert!(q.drain_ready(5).is_empty());
+        q.enqueue(item(5, 1, &[])).unwrap();
+        assert_eq!(q.drain_runnable().len(), 1);
+        // A failed pipeline can never be marked ready afterwards.
+        q.fail_pipeline(6);
+        q.enqueue(item(7, 2, &[])).unwrap();
+        assert!(q.drain_ready(6).is_empty());
+        assert_eq!(q.pending_len(), 1);
+    }
+
+    #[test]
+    fn re_miss_after_recovery_rearms_alert_and_sites_are_bounded() {
+        let mut t = LostWorkTracker::new(true, Duration::from_secs(10));
+        let t0 = Instant::now();
+        let key = LostWorkKey { pipeline_hash: 1, target_va: 0, viewport_w: 1, viewport_h: 1, kind: WorkKind::Draw };
+        t.record_miss(key, t0);
+        t.record_recovery(1, t0 + Duration::from_secs(1));
+        t.record_miss(key, t0 + Duration::from_secs(2));
+        assert_eq!(t.poll_non_recoveries(t0 + Duration::from_secs(13)).len(), 1);
+
+        for i in 0..(MAX_TRACKED_SITES as u64 + 100) {
+            t.record_miss(LostWorkKey { pipeline_hash: 100 + i, ..key }, t0);
+        }
+        assert!(t.entries.len() <= MAX_TRACKED_SITES);
+        assert_eq!(t.totals().0, MAX_TRACKED_SITES as u64 + 102);
+    }
+
+    #[test]
+    fn disabled_tracker_records_nothing() {
+        let mut t = LostWorkTracker::new(false, Duration::from_secs(1));
+        let key = LostWorkKey { pipeline_hash: 1, target_va: 0, viewport_w: 0, viewport_h: 0, kind: WorkKind::Dispatch };
+        t.record_miss(key, Instant::now());
+        assert_eq!(t.totals(), (0, 0, 0));
+        assert!(t.poll_non_recoveries(Instant::now() + Duration::from_secs(5)).is_empty());
     }
 }

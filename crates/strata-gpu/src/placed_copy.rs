@@ -28,7 +28,7 @@ where
 }
 
 pub fn keep_gpu_written_enabled() -> bool {
-    keep_gpu_written_enabled_from(|k| std::env::var(k).ok())
+    keep_gpu_written_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// Identifies a placed texture view aliasing a backing heap range.

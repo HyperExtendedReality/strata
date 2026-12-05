@@ -70,21 +70,21 @@ impl BcMipCapConfig {
     /// `STRATA_TEXTURE_MAX_DIM_AUX`, and `STRATA_TEXTURE_PRESSURE_CAP`.
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(v) = std::env::var("STRATA_TEXTURE_MAX_DIM") {
+        if let Ok(v) = crate::envx::var("STRATA_TEXTURE_MAX_DIM") {
             if let Ok(dim) = v.trim().parse::<u32>() {
                 if dim >= 64 {
                     cfg.world_max_dim = dim;
                 }
             }
         }
-        if let Ok(v) = std::env::var("STRATA_TEXTURE_MAX_DIM_AUX") {
+        if let Ok(v) = crate::envx::var("STRATA_TEXTURE_MAX_DIM_AUX") {
             if let Ok(dim) = v.trim().parse::<u32>() {
                 if dim >= 64 {
                     cfg.aux_max_dim = dim;
                 }
             }
         }
-        if let Ok(v) = std::env::var("STRATA_TEXTURE_PRESSURE_CAP") {
+        if let Ok(v) = crate::envx::var("STRATA_TEXTURE_PRESSURE_CAP") {
             let trimmed = v.trim();
             if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
                 cfg.pressure_step_down = false;
@@ -637,9 +637,9 @@ impl LutBakeWatch {
     }
 
     pub fn from_env() -> Self {
-        let bake_wait = std::env::var_os("STRATA_LUT_BAKE_WAIT").is_some_and(|v| v == "1");
+        let bake_wait = crate::envx::var_os("STRATA_LUT_BAKE_WAIT").is_some_and(|v| v == "1");
         let null_3d_linear =
-            std::env::var_os("STRATA_NULL_SAMPLER_3D_LINEAR").is_some_and(|v| v == "1");
+            crate::envx::var_os("STRATA_NULL_SAMPLER_3D_LINEAR").is_some_and(|v| v == "1");
         Self::new(bake_wait, null_3d_linear)
     }
 
@@ -813,10 +813,10 @@ impl Default for AmbientProbeConfig {
 impl AmbientProbeConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if std::env::var_os("STRATA_AMBIENT_CLEAN").is_some_and(|v| v == "1") {
+        if crate::envx::var_os("STRATA_AMBIENT_CLEAN").is_some_and(|v| v == "1") {
             cfg.clean_near_surface = true;
         }
-        if let Ok(v) = std::env::var("STRATA_AMBIENT_FILTER") {
+        if let Ok(v) = crate::envx::var("STRATA_AMBIENT_FILTER") {
             if let Ok(parsed) = v.trim().parse::<f32>() {
                 if parsed.is_finite() && parsed >= 0.0 {
                     cfg.filter_level = parsed;
@@ -1145,7 +1145,7 @@ impl FrameTargetDumpTrigger {
     }
 
     pub fn from_env(min_work: u64, max_frames: u64, after: Duration) -> Self {
-        let trigger_file = std::env::var("STRATA_DUMP_ON")
+        let trigger_file = crate::envx::var("STRATA_DUMP_ON")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from);
@@ -1320,13 +1320,13 @@ impl Default for AmbientVisualFixesConfig {
 impl AmbientVisualFixesConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if std::env::var_os("STRATA_AMBIENT_GREEN").is_some_and(|v| v == "1") {
+        if crate::envx::var_os("STRATA_AMBIENT_GREEN").is_some_and(|v| v == "1") {
             cfg.filter_radv_green = true;
         }
-        if std::env::var_os("STRATA_AMBIENT_BLUE").is_some_and(|v| v == "1") {
+        if crate::envx::var_os("STRATA_AMBIENT_BLUE").is_some_and(|v| v == "1") {
             cfg.filter_radv_blue = true;
         }
-        if let Ok(v) = std::env::var("STRATA_AMBIENT_ALPHA") {
+        if let Ok(v) = crate::envx::var("STRATA_AMBIENT_ALPHA") {
             if let Ok(a) = v.trim().parse::<f32>() {
                 if a.is_finite() && (0.0..=1.0).contains(&a) {
                     cfg.ambient_alpha_min = a;
@@ -1883,10 +1883,10 @@ impl SafeTextureShowPolicy {
     pub const AUTO_ENABLE_VRAM_MIB: u64 = 4608;
 
     pub fn for_vram_mib(vram_mib: u64) -> Self {
-        let safe_texture_show = std::env::var("STRATA_SAFE_TEXTURE_SHOW")
+        let safe_texture_show = crate::envx::var("STRATA_SAFE_TEXTURE_SHOW")
             .map(|v| v.trim() != "0")
             .unwrap_or(vram_mib <= Self::AUTO_ENABLE_VRAM_MIB);
-        let partial_written_reread = std::env::var("STRATA_PARTIAL_WRITTEN")
+        let partial_written_reread = crate::envx::var("STRATA_PARTIAL_WRITTEN")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {
@@ -1932,12 +1932,12 @@ pub struct VisualCorrectnessConfig {
 
 impl Default for VisualCorrectnessConfig {
     fn default() -> Self {
-        let reflect_most_ratio = std::env::var("STRATA_REFLECT_MOST")
+        let reflect_most_ratio = crate::envx::var("STRATA_REFLECT_MOST")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(0.5)
             .clamp(0.0, 4.0);
-        let ambient_alpha_clamp = std::env::var("STRATA_AMBIENT_ALPHA")
+        let ambient_alpha_clamp = crate::envx::var("STRATA_AMBIENT_ALPHA")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(1.0)

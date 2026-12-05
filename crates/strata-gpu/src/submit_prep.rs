@@ -19,7 +19,7 @@ pub const DEFAULT_IDLE_THIN_BYTES: usize = 16 * 1024 * 1024;
 pub fn submit_prep_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_SUBMIT_PREP")
+        crate::envx::var("STRATA_SUBMIT_PREP")
             .ok()
             .is_none_or(|v| v.trim() != "0")
     })
@@ -29,8 +29,8 @@ pub fn submit_prep_enabled() -> bool {
 pub fn land_aside_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_LAND_ASIDE")
-            .or_else(|_| std::env::var("SCARLETT_LAND_ASIDE"))
+        crate::envx::var("STRATA_LAND_ASIDE")
+            .or_else(|_| crate::envx::var("SCARLETT_LAND_ASIDE"))
             .ok()
             .is_none_or(|v| v.trim() != "0")
     })
@@ -40,8 +40,8 @@ pub fn land_aside_enabled() -> bool {
 pub fn fetch_check_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_FETCH_CHECK")
-            .or_else(|_| std::env::var("SCARLETT_FETCH_CHECK"))
+        crate::envx::var("STRATA_FETCH_CHECK")
+            .or_else(|_| crate::envx::var("SCARLETT_FETCH_CHECK"))
             .ok()
             .is_some_and(|v| v.trim() == "1")
     })
@@ -51,8 +51,8 @@ pub fn fetch_check_enabled() -> bool {
 pub fn fill_title_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_FILL_TITLE")
-            .or_else(|_| std::env::var("SCARLETT_FILL_TITLE"))
+        crate::envx::var("STRATA_FILL_TITLE")
+            .or_else(|_| crate::envx::var("SCARLETT_FILL_TITLE"))
             .ok()
             .is_none_or(|v| v.trim() != "0")
     })
@@ -60,7 +60,7 @@ pub fn fill_title_enabled() -> bool {
 
 /// Returns the byte cap for retained idle thin recording buffers (`STRATA_IDLE_THIN_BYTES`, default 16 MiB).
 pub fn idle_thin_buffer_budget_bytes() -> usize {
-    std::env::var("STRATA_IDLE_THIN_BYTES")
+    crate::envx::var("STRATA_IDLE_THIN_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
@@ -494,7 +494,7 @@ mod tests {
 
 /// Whether async staging/memory-land recycling is enabled (`STRATA_ASYNC_LAND_RECYCLE`, default on).
 pub fn async_land_recycle_enabled() -> bool {
-    std::env::var("STRATA_ASYNC_LAND_RECYCLE")
+    crate::envx::var("STRATA_ASYNC_LAND_RECYCLE")
         .ok()
         .is_none_or(|v| v.trim() != "0")
 }
@@ -502,7 +502,7 @@ pub fn async_land_recycle_enabled() -> bool {
 /// Whether the dedicated retired-object release thread is enabled
 /// (`STRATA_BURY_ASIDE`, default on).
 pub fn bury_aside_enabled() -> bool {
-    std::env::var("STRATA_BURY_ASIDE")
+    crate::envx::var("STRATA_BURY_ASIDE")
         .ok()
         .is_none_or(|v| v.trim() != "0")
 }
@@ -973,7 +973,7 @@ impl<T> NonStickyPrelude<T> {
 /// Returns `true` when lean submit offloading is enabled
 /// (`STRATA_LEAN_SUBMIT`, default `true`).
 pub fn lean_submit_enabled() -> bool {
-    lean_submit_enabled_from(|k| std::env::var(k).ok())
+    lean_submit_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn lean_submit_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {

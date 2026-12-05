@@ -116,6 +116,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_DXC`: Path to `dxc` shader compiler.
 - `STRATA_SLANGC`: Path to `slangc` shader compiler.
 - `STRATA_SLANGC_REQUIRE_VERSION`: Require the build-time `slangc` version output to contain this nonempty string.
+- `STRATA_PRECOMPILED_SPV_DIR`: Build-time fallback directory of prebuilt SPIR-V 1.6 `.spv` runtime shaders, used when `slangc` is unavailable.
+- `STRATA_E2E_DUMP_DIR`: Test-only: directory the synthetic e2e fixture PE is written to for manual runs.
+- `STRATA_PRINT_CORPUS`: Test-only: print the shader decoder corpus gate table in baseline form (`1`).
+- `STRATA_TEST_UNIMPLEMENTED_TRAP_CHILD`: Internal test-only flag that makes the unimplemented-trap test re-run itself as a child process.
 - `STRATA_SLANG_MANIFEST_HASH`: Build-generated shader manifest hash embedded in the runtime shader crate; not a user-configurable switch.
 
 ## GPU Runtime, Queues, Readback & Ambient Fixes
@@ -398,7 +402,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_GENERIC_PADS`: Enable (`1`, default) or disable (`0`) generic HID/DirectInput controller support.
 - `STRATA_PAD_BUTTONS`: Custom button remapping for generic HID/DirectInput pads (e.g. `a=0,b=1,x=2,y=3`), probed with `strata-cli pads`.
 - `STRATA_OVERLAY_LANG`: In-game overlay HUD language (`en`, `es`, `fr`, `de`, `ja`, `zh`, `ar`, `tr`, `ru`, `pt`).
-- `STRATA_WARMUP_RESTART`: Enable version-keyed `warmed` marker + automatic first-run shader warming per build (`1`).
+- `STRATA_WARMUP_RESTART`: Track graphics warmup per build (`1`). A run writes the `warmed` marker after the Vulkan swapchain accepts a frame and the guest exits cleanly, with pipeline caching and prewarming enabled.
+- `STRATA_EXIT_GRACE_MS`: Grace period in milliseconds for the guest main thread to unwind after the title requests exit (default `5000`).
+- `STRATA_RUN_TIMEOUT_MS`: Maximum guest run time in milliseconds (unset or `0` disables the limit).
+- `STRATA_SHUTDOWN_TIMEOUT_MS`: Maximum CLI teardown time after the title returns, including report and pipeline cache writes (default `15000`, `0` disables the limit).
 - `STRATA_FIRST_START_RESTART`: Opt-in first-run auto-restart delay in seconds (default `30`) after world entry to clear the new-build 14 fps lock.
 - `STRATA_SHADER_OPT`: Experimental shader optimization bitmask (e.g. `63` or `191` for cross-branch raw SRV load reuse), keyed into shader cache.
 - `STRATA_LOOPS_WAVE`: Enable wave-loop shader lowering switch, keyed into shader cache (`1`).

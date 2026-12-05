@@ -14,7 +14,7 @@ pub struct ThreadStackSummary {
 
 /// Optional frame-stall hang watchdog timeout in seconds (`STRATA_HANG_WATCH_S`).
 pub fn hang_watch_secs_from_env() -> Option<u64> {
-    std::env::var("STRATA_HANG_WATCH_S")
+    crate::envx::var("STRATA_HANG_WATCH_S")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -22,7 +22,7 @@ pub fn hang_watch_secs_from_env() -> Option<u64> {
 
 /// Optional one-shot thread dump timestamp in seconds (`STRATA_THREAD_DUMP_AT`).
 pub fn thread_dump_at_from_env() -> Option<u64> {
-    std::env::var("STRATA_THREAD_DUMP_AT")
+    crate::envx::var("STRATA_THREAD_DUMP_AT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -123,7 +123,7 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
 /// Parses `STRATA_STACKS=<sec>[,<sec>...]` and spawns a background watchdog
 /// thread that logs all thread locations at each requested offset.
 pub fn schedule_from_env() {
-    let mut secs: Vec<u64> = std::env::var("STRATA_STACKS")
+    let mut secs: Vec<u64> = crate::envx::var("STRATA_STACKS")
         .ok()
         .map(|raw| {
             raw.split(',')

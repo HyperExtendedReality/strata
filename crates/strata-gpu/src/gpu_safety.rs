@@ -108,7 +108,7 @@ pub fn checked_committed_memory_advance(cursor: u64, step: u64, limit: u64) -> O
 /// Returns `true` when live texture index vertex-stream bounding is enabled
 /// (`STRATA_STREAM_BOUND`, default `true`).
 pub fn stream_bound_enabled() -> bool {
-    std::env::var("STRATA_STREAM_BOUND")
+    crate::envx::var("STRATA_STREAM_BOUND")
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)

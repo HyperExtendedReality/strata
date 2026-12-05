@@ -18,7 +18,7 @@ pub enum AsyncQueueMode {
 
 impl AsyncQueueMode {
     pub fn from_env() -> Self {
-        match std::env::var("STRATA_ASYNC_QUEUE")
+        match crate::envx::var("STRATA_ASYNC_QUEUE")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()

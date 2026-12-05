@@ -148,30 +148,6 @@ impl FrameViewport {
     }
 }
 
-/// Action rows at the bottom of the F1 modmenu (Item 7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MenuAction {
-    None,
-    SaveAndRestart,
-    SaveAndQuit,
-}
-
-/// Descriptor for a toggleable switch in the F1 menu with unsupported-switch gating.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MenuSwitchEntry {
-    pub key: String,
-    pub label: String,
-    pub enabled: bool,
-    pub supported: bool,
-    pub unsupported_reason: Option<String>,
-}
-
-impl MenuSwitchEntry {
-    pub fn can_toggle(&self) -> bool {
-        self.supported
-    }
-}
-
 /// Dual-FPS (rendered + frame-generated) window title formatter.
 #[derive(Debug)]
 pub struct DualFpsTitle {
@@ -257,7 +233,6 @@ pub struct OverlayState {
     pub title: DualFpsTitle,
     pub last_title_text: String,
     pub viewport: Option<FrameViewport>,
-    pub pending_action: MenuAction,
 }
 
 impl OverlayState {
@@ -269,50 +244,7 @@ impl OverlayState {
             title,
             last_title_text,
             viewport: None,
-            pending_action: MenuAction::None,
         }
-    }
-
-    pub fn set_viewport(&mut self, viewport: FrameViewport) {
-        self.viewport = Some(viewport);
-    }
-
-    pub fn request_action(&mut self, action: MenuAction) {
-        self.pending_action = action;
-    }
-
-    /// Builds the F1 menu switch list with unsupported-switch gating and save/restart/quit rows.
-    pub fn build_f1_menu_entries(
-        &self,
-        snap: &LiveSwitchSnapshot,
-        fg_supported: bool,
-        cas_supported: bool,
-    ) -> (Vec<MenuSwitchEntry>, Vec<MenuAction>) {
-        let entries = vec![
-            MenuSwitchEntry {
-                key: "STRATA_FPS_ONLY".into(),
-                label: "FPS-Only HUD".into(),
-                enabled: snap.fps_only,
-                supported: true,
-                unsupported_reason: None,
-            },
-            MenuSwitchEntry {
-                key: "STRATA_CAS".into(),
-                label: "CAS Sharpening".into(),
-                enabled: snap.cas_enabled,
-                supported: cas_supported,
-                unsupported_reason: (!cas_supported).then(|| "CAS shader unavailable".into()),
-            },
-            MenuSwitchEntry {
-                key: "STRATA_FG".into(),
-                label: "Frame Generation".into(),
-                enabled: snap.fg_enabled,
-                supported: fg_supported,
-                unsupported_reason: (!fg_supported).then(|| "GPU/SDK lacks Frame Generation".into()),
-            },
-        ];
-        let actions = vec![MenuAction::SaveAndRestart, MenuAction::SaveAndQuit];
-        (entries, actions)
     }
 
     pub fn push_frametime_ms(&mut self, ms: f64) {
@@ -454,10 +386,12 @@ pub fn warmup_restart_needed(cache_dir: &std::path::Path, build_version: &str) -
     }
 }
 
-/// Writes the version-keyed `warmed` marker after first-run shader warming completes.
+/// Writes the version-keyed `warmed` marker after a clean run completes first-run warming.
 pub fn write_warmed_marker(cache_dir: &std::path::Path, build_version: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(cache_dir)?;
-    std::fs::write(cache_dir.join("warmed"), format!("{}\n", build_version.trim()))
+    strata_gpu::present::write_atomic(
+        &cache_dir.join("warmed"),
+        format!("{}\n", build_version.trim()).as_bytes(),
+    )
 }
 
 /// First-start auto-restart workaround (`STRATA_FIRST_START_RESTART`, Item 89).
@@ -576,6 +510,16 @@ impl LoadingScreenState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warmed_marker_round_trips_with_restart_check() {
+        let dir = std::env::temp_dir().join(format!("strata-warmed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_warmed_marker(&dir, "1.2.3").unwrap();
+        let text = std::fs::read_to_string(dir.join("warmed")).unwrap();
+        assert_eq!(text.trim(), "1.2.3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

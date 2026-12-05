@@ -548,7 +548,7 @@ pub fn parse_xma_refill(val: Option<&str>) -> bool {
 
 /// Returns whether XMA ring-buffer whole-block refill is enabled (`STRATA_XMA_REFILL`, default `true`).
 pub fn xma_whole_block_refill_enabled() -> bool {
-    parse_xma_refill(std::env::var("STRATA_XMA_REFILL").ok().as_deref())
+    parse_xma_refill(crate::envx::var("STRATA_XMA_REFILL").ok().as_deref())
 }
 
 /// XMA ring-buffer whole-block refill controller (`STRATA_XMA_REFILL`).
@@ -1549,10 +1549,42 @@ impl XapuHal {
         self.apu_allocations.remove(&ptr).is_some()
     }
 
+    /// Hardware XMA decoder contexts a title may hold at once.
+    pub const MAX_XMA_CONTEXTS: usize = 512;
+
+    /// Creates `count` contexts all-or-nothing: on any failure the contexts
+    /// already created by this call are released and `None` is returned.
+    pub fn allocate_xma_contexts(
+        &mut self,
+        count: usize,
+        channels: u8,
+        sample_rate: u32,
+    ) -> Option<Vec<u32>> {
+        if count > Self::MAX_XMA_CONTEXTS.saturating_sub(self.contexts.len()) {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            match self.create_xma_context(channels, sample_rate) {
+                Some(id) => ids.push(id),
+                None => {
+                    for id in ids {
+                        self.contexts.remove(&id);
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(ids)
+    }
+
     pub fn create_xma_context(&mut self, channels: u8, sample_rate: u32) -> Option<u32> {
+        if self.contexts.len() >= Self::MAX_XMA_CONTEXTS {
+            return None;
+        }
         let dec = XmaDecoder::new(channels, sample_rate).ok()?;
         let id = self.next_ctx;
-        self.next_ctx += 1;
+        self.next_ctx = self.next_ctx.checked_add(1)?;
         self.contexts.insert(
             id,
             XmaHardwareContext {
@@ -2043,6 +2075,29 @@ impl Drop for WasapiSink {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xma_context_allocation_is_all_or_nothing_and_bounded() {
+        let mut hal = XapuHal::new();
+        let first = hal.allocate_xma_contexts(2, 2, 48_000).expect("two contexts");
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0], first[1]);
+        assert_eq!(hal.contexts.len(), 2);
+        // A request past the remaining capacity grants nothing at all.
+        let room = XapuHal::MAX_XMA_CONTEXTS - hal.contexts.len();
+        assert!(hal.allocate_xma_contexts(room + 1, 2, 48_000).is_none());
+        assert!(hal.allocate_xma_contexts(usize::MAX, 2, 48_000).is_none());
+        assert_eq!(hal.contexts.len(), 2, "failed request rolled back");
+        // A decoder the layer cannot build fails mid-way and rolls back.
+        assert!(hal.allocate_xma_contexts(3, 0, 0).is_none());
+        assert_eq!(hal.contexts.len(), 2);
+        // Filling to capacity succeeds, then single creation is refused.
+        assert!(hal.allocate_xma_contexts(room, 2, 48_000).is_some());
+        assert!(hal.create_xma_context(2, 48_000).is_none());
+        // Released contexts free capacity again.
+        hal.contexts.remove(&first[0]);
+        assert!(hal.create_xma_context(2, 48_000).is_some());
+    }
+
     use super::*;
 
     #[test]

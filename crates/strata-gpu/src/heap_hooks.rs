@@ -37,7 +37,7 @@ pub struct HeapWriteHookTable {
 
 impl Default for HeapWriteHookTable {
     fn default() -> Self {
-        Self::new(std::env::var("STRATA_HEAP_HOOKS").is_ok_and(|v| v.trim() != "0"))
+        Self::new(crate::envx::var("STRATA_HEAP_HOOKS").is_ok_and(|v| v.trim() != "0"))
     }
 }
 

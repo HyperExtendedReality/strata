@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// Returns whether `STRATA_SKIP_TO_IIS=1` is enabled to bypass intro movies
 /// and jump straight to the Initial Interactive Screen (IIS).
 pub fn skip_to_iis_enabled() -> bool {
-    std::env::var("STRATA_SKIP_TO_IIS")
+    crate::envx::var("STRATA_SKIP_TO_IIS")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }
@@ -16,7 +16,7 @@ pub fn global_load_hold_gate() -> &'static crate::load_hold::LoadHoldController 
     static GATE: std::sync::OnceLock<crate::load_hold::LoadHoldController> =
         std::sync::OnceLock::new();
     GATE.get_or_init(|| {
-        let enabled = std::env::var("STRATA_LOAD_HOLD")
+        let enabled = crate::envx::var("STRATA_LOAD_HOLD")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(true);
         crate::load_hold::LoadHoldController::new(enabled, std::time::Duration::from_secs(15))
@@ -372,14 +372,14 @@ impl TitleQualityAndCheats {
     /// `STRATA_VEHICLE_LOD_BIAS`, with legacy `STRATA_*` fallbacks).
     pub fn from_env() -> Self {
         let cfg = Self::default();
-        if let Some(v) = std::env::var("STRATA_SMALL_CULL")
+        if let Some(v) = crate::envx::var("STRATA_SMALL_CULL")
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
         {
             cfg.set_small_cull(v);
         }
-        if let Some(v) = std::env::var("STRATA_VEHICLE_LOD_BIAS")
+        if let Some(v) = crate::envx::var("STRATA_VEHICLE_LOD_BIAS")
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
@@ -478,10 +478,10 @@ impl Default for UiPlaneOverride {
 
 impl UiPlaneOverride {
     pub fn from_env() -> Self {
-        let ui_plane_enabled = std::env::var("STRATA_UI_PLANE")
+        let ui_plane_enabled = crate::envx::var("STRATA_UI_PLANE")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
             .unwrap_or(true);
-        let viewbox = std::env::var("STRATA_UI_VIEWBOX").ok().and_then(|v| {
+        let viewbox = crate::envx::var("STRATA_UI_VIEWBOX").ok().and_then(|v| {
             let parts: Vec<f32> = v
                 .split(',')
                 .filter_map(|p| p.trim().parse::<f32>().ok())

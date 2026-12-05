@@ -44,7 +44,7 @@ pub struct TileKindCensus {
 
 impl TileKindCensus {
     pub fn env_enabled() -> bool {
-        std::env::var("STRATA_TILE_KINDS")
+        crate::envx::var("STRATA_TILE_KINDS")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }

@@ -108,7 +108,7 @@ impl PresentColorSpace {
     /// Returns true if HDR10 / scRGB presentation is requested via `STRATA_HDR=1`.
     pub fn hdr_requested_from_env() -> bool {
         matches!(
-            std::env::var("STRATA_HDR")
+            crate::envx::var("STRATA_HDR")
                 .ok()
                 .as_deref()
                 .map(str::trim),

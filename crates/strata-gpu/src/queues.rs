@@ -192,7 +192,7 @@ pub struct AsyncComputeScheduler {
 impl AsyncComputeScheduler {
     pub fn new() -> Self {
         let async_reads_as_is =
-            std::env::var_os("STRATA_ASYNC_READS_AS_IS").is_none_or(|v| v != "0");
+            crate::envx::var_os("STRATA_ASYNC_READS_AS_IS").is_none_or(|v| v != "0");
         Self {
             scheduler: TimelineScheduler::new(),
             async_reads_as_is,
@@ -684,7 +684,7 @@ impl FramesAheadPacer {
     }
 
     pub fn from_env() -> Self {
-        let n = std::env::var("STRATA_FRAMES_AHEAD")
+        let n = crate::envx::var("STRATA_FRAMES_AHEAD")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(2);
@@ -804,12 +804,12 @@ impl FetchGuard {
 
 /// Live A/B toggle for Async Compute queue (`STRATA_ASYNC_COMPUTE`, Item 26).
 pub fn async_compute_enabled() -> bool {
-    !std::env::var("STRATA_ASYNC_COMPUTE").is_ok_and(|v| v == "0")
+    !crate::envx::var("STRATA_ASYNC_COMPUTE").is_ok_and(|v| v == "0")
 }
 
 /// Submission join cap (`STRATA_JOIN_CAP`, default 4 so fences aren't delayed, Item 27).
 pub fn submission_join_cap() -> usize {
-    std::env::var("STRATA_JOIN_CAP")
+    crate::envx::var("STRATA_JOIN_CAP")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
@@ -818,7 +818,7 @@ pub fn submission_join_cap() -> usize {
 
 /// Early guest-fence relay signaling (`STRATA_RELAY_EACH`, Item 27).
 pub fn relay_each_enabled() -> bool {
-    !std::env::var("STRATA_RELAY_EACH").is_ok_and(|v| v == "0")
+    !crate::envx::var("STRATA_RELAY_EACH").is_ok_and(|v| v == "0")
 }
 
 #[cfg(test)]

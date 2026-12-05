@@ -270,7 +270,7 @@ impl Drop for LiveSparseImage {
 /// Returns `true` when live-page-table reserved textures are enabled
 /// (`STRATA_LIVE_RESERVED` or `XCL_LIVE_RESERVED`, default `true`).
 pub fn live_reserved_enabled() -> bool {
-    live_reserved_enabled_from(|k| std::env::var(k).ok())
+    live_reserved_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn live_reserved_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {

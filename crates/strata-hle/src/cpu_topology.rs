@@ -34,7 +34,7 @@ pub fn host_order() -> &'static [HostCpu] {
 pub fn check_linux_rlimit_nice_warning() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var("STRATA_IGNORE_RLIMIT_NICE").is_ok_and(|v| v == "1") {
+        if crate::envx::var("STRATA_IGNORE_RLIMIT_NICE").is_ok_and(|v| v == "1") {
             return None;
         }
         if let Ok(limits) = std::fs::read_to_string("/proc/self/limits") {
@@ -85,7 +85,7 @@ pub fn order(mut cpus: Vec<HostCpu>) -> Vec<HostCpu> {
 /// physical cores first (even across L3/CCD boundaries) instead of packing SMT
 /// siblings on a single 4-core cluster.
 pub fn title_affinity_spread_enabled() -> bool {
-    std::env::var("STRATA_TITLE_AFFINITY")
+    crate::envx::var("STRATA_TITLE_AFFINITY")
         .map(|v| v.trim().eq_ignore_ascii_case("spread"))
         .unwrap_or(false)
 }
@@ -282,7 +282,7 @@ unsafe extern "system" fn x_set_thread_processor(thread: *mut c_void, processor:
 
 /// kernelx exports remapped onto the host layout.
 pub fn resolve(dll: &str, func: &str) -> Option<usize> {
-    if !dll.eq_ignore_ascii_case("kernelx.dll") || std::env::var_os("STRATA_RAW_AFFINITY").is_some()
+    if !dll.eq_ignore_ascii_case("kernelx.dll") || crate::envx::var_os("STRATA_RAW_AFFINITY").is_some()
     {
         return None;
     }
@@ -306,19 +306,19 @@ pub fn resolve(dll: &str, func: &str) -> Option<usize> {
 
 /// `STRATA_UNPIN_AFFINITY=1` unpins guest `SetThreadAffinityMask` so recorders aren't starved (Item 56).
 pub fn unpin_affinity_enabled() -> bool {
-    std::env::var("STRATA_UNPIN_AFFINITY").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_UNPIN_AFFINITY").is_ok_and(|v| v == "1")
 }
 
 /// Optional dual-CCD Ryzen worker placement (`STRATA_CCD`, Item 56).
 pub fn ccd_override() -> Option<usize> {
-    std::env::var("STRATA_CCD")
+    crate::envx::var("STRATA_CCD")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
 }
 
 /// Non-invasive low-FPS simulation max-step delta-time cap (`STRATA_MAX_STEP_MS`, Item 56).
 pub fn clamp_sim_step_ms(dt_ms: f64) -> f64 {
-    let cap = std::env::var("STRATA_MAX_STEP_MS")
+    let cap = crate::envx::var("STRATA_MAX_STEP_MS")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|&v| v > 0.0)
@@ -407,7 +407,7 @@ pub fn build_affinity_plan(
 
 fn parse_env_u64_hex_or_dec(names: &[&str]) -> Option<u64> {
     for name in names {
-        if let Ok(raw) = std::env::var(name) {
+        if let Ok(raw) = crate::envx::var(name) {
             let trimmed = raw.trim();
             if let Some(hex) = trimmed
                 .strip_prefix("0x")

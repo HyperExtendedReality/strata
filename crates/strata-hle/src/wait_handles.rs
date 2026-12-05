@@ -12,8 +12,8 @@ use std::time::Instant;
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_TRACE_HANDLES")
-            .or_else(|_| std::env::var("XCL_TRACE_HANDLES"))
+        crate::envx::var("STRATA_TRACE_HANDLES")
+            .or_else(|_| crate::envx::var("XCL_TRACE_HANDLES"))
             .is_ok_and(|v| v != "0")
     })
 }

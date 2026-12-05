@@ -253,6 +253,13 @@ pub enum MapError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("cannot read title file {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("unsupported machine type 0x{machine:04X} (Strata loads x86-64 images only; expected 0x8664)")]
+    WrongMachine { machine: u16 },
     #[error("{} is already loaded in this process", path.display())]
     AlreadyLoaded { path: PathBuf },
     #[error("Windows loader rejected {} (error {code}){}", path.display(), decode_smart_app_control_error(*code).map(|m| format!(": {m}")).unwrap_or_default())]
@@ -304,6 +311,8 @@ pub struct MappedImage {
     pub base: *mut u8,
     pub size: usize,
     pub entry_point: usize,
+    /// `SizeOfStackReserve` from the PE header.
+    pub stack_reserve: usize,
     /// DIR64 relocations the OS applied (0 when mapped at its preferred base).
     pub relocations_applied: usize,
     pub bind_report: BindReport,
@@ -386,7 +395,11 @@ impl MapError {
     /// The load stage that failed, for per-stage diagnostics.
     pub fn stage(&self) -> LoadStage {
         match self {
-            Self::Pe(_) | Self::InvalidSection { .. } | Self::Pe32Skipped => LoadStage::Parse,
+            Self::Pe(_)
+            | Self::InvalidSection { .. }
+            | Self::Pe32Skipped
+            | Self::WrongMachine { .. }
+            | Self::Read { .. } => LoadStage::Parse,
             Self::Prepare(_) => LoadStage::Prepare,
             Self::Io { .. } | Self::AlreadyLoaded { .. } | Self::LoadFailed { .. } => {
                 LoadStage::Map
@@ -449,9 +462,13 @@ impl MappedImage {
                 if is_pe32_machine(machine) {
                     return Err(MapError::Pe32Skipped);
                 }
+                if machine != 0x8664 {
+                    return Err(MapError::WrongMachine { machine });
+                }
             }
         }
         let pe = parse_pe64(bytes)?;
+        crate::pe::validate_entry_rva(&pe)?;
         for sec in &pe.sections {
             if let Err(reason) = validate_pe_section_bounds(
                 sec.virtual_addr,
@@ -469,7 +486,10 @@ impl MappedImage {
         }
         let prepared = prepare_image(bytes, &pe)?;
         let original_callbacks = prepared.original_callbacks;
-        let path = prepared_image_path(bytes);
+        // Key the mapped image by the bytes actually written. Preparation can
+        // change between versions or with enabled patches, and a raw staged
+        // network copy must never share this path with the prepared DLL.
+        let path = image_cache_path("prepared", &prepared.bytes);
         write_if_changed(&path, &prepared.bytes)?;
 
         let wide: Vec<u16> = path
@@ -506,6 +526,7 @@ impl MappedImage {
             } else {
                 0
             },
+            stack_reserve: usize::try_from(pe.stack_reserve).unwrap_or(0),
             relocations_applied: if relocated {
                 count_dir64_relocs(bytes, &pe)
             } else {
@@ -525,7 +546,12 @@ impl MappedImage {
         // SAFETY: the image is mapped at `base` and nothing runs it yet.
         image.bind_report = unsafe { patch_iat(&pe, base, size, resolver) }?;
         // SAFETY: as above.
-        image.tls = unsafe { TlsSetup::init_for_loaded_image(base, &pe, original_callbacks) }
+        let mut reloc_targets = Vec::new();
+        for_each_dir64_reloc(bytes, &pe, |_, rva| reloc_targets.push(rva));
+        reloc_targets.sort_unstable();
+        image.tls = unsafe {
+            TlsSetup::init_for_loaded_image(base, &pe, original_callbacks, &reloc_targets)
+        }
             .map_err(MapError::Tls)?;
         if let Some(slot) = prepared.notify_slot_rva {
             notify_targets()
@@ -694,6 +720,12 @@ impl MappedImage {
         self.unregister_and_unmap();
     }
 
+    /// Stack for the title's main thread: the header's `SizeOfStackReserve`,
+    /// never below the 8 MiB the console gives it, at most 1 GiB.
+    pub fn guest_stack_size(&self) -> usize {
+        self.stack_reserve.clamp(8 * 1024 * 1024, 1 << 30)
+    }
+
     /// Whether [`Self::release_mapping`] has unmapped the image.
     pub fn is_released(&self) -> bool {
         self.released.load(Ordering::SeqCst)
@@ -727,6 +759,10 @@ impl MappedImage {
         }
         let ep = self.entry_point;
         let module = self.module as usize;
+        let base = self.base as usize;
+        // The header's stack reservation, never below the 8 MiB floor Strata
+        // always gave the guest main thread.
+        let stack = self.guest_stack_size();
         // The guest thread runs the attach callbacks itself; the image counts
         // as attached from here, as `attach_main_thread` would mark it.
         let first = self
@@ -748,20 +784,57 @@ impl MappedImage {
         };
         let handle = std::thread::Builder::new()
             .name("strata-guest-main".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(stack)
             .spawn(move || {
                 let _veh = VehGuard::install();
+                // Windows starts an executable with `PEB.ImageBaseAddress` at
+                // its image (`GetModuleHandle(NULL)`, NULL-module resources).
+                // SAFETY: the PEB of this process is always mapped.
+                let previous_base = unsafe { set_peb_image_base(base) };
                 // SAFETY: forwarded from the caller.
                 unsafe { run_tls_callbacks(module, &callbacks, DLL_PROCESS_ATTACH) };
-                let entry_fn: unsafe extern "system" fn() -> i32 =
+                // An executable's entry point receives the PEB in `rcx`.
+                let entry_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
                     unsafe { std::mem::transmute(ep) };
-                unsafe { entry_fn() }
+                let code = unsafe { entry_fn(current_peb()) };
+                // Only reached when the entry point returns (a title normally
+                // ends in `ExitProcess`): hand the host its own image back.
+                unsafe { set_peb_image_base(previous_base) };
+                code
             })
             .map_err(|e| MapError::ExecFailed(e.to_string()))?;
 
         handle
             .join()
             .map_err(|_| MapError::ExecFailed("guest entry thread panicked".into()))
+    }
+}
+
+/// This thread's PEB (`gs:[0x60]`).
+pub(crate) fn current_peb() -> *mut c_void {
+    let p: *mut c_void;
+    // SAFETY: reads the TEB's PEB pointer.
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) p, options(nostack, readonly, preserves_flags));
+    }
+    p
+}
+
+/// Sets `PEB.ImageBaseAddress` (offset 0x10); returns the previous value.
+///
+/// # Safety
+/// `base` must be the base of the mapped title image.
+pub(crate) unsafe fn set_peb_image_base(base: usize) -> usize {
+    let peb = current_peb() as *mut usize;
+    if peb.is_null() {
+        return 0;
+    }
+    // SAFETY: the PEB is writable process memory; the field is a pointer.
+    unsafe {
+        let field = peb.byte_add(0x10);
+        let previous = field.read();
+        field.write(base);
+        previous
     }
 }
 
@@ -869,9 +942,10 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
         put(&mut out, field, &0u64.to_le_bytes())?;
         neutralize_dir64_reloc(&mut out, pe, field_rva);
     }
-    // Rewrite console-only instructions (`clzero`), pre-Haswell `LZCNT`/`TZCNT`
-    // sites, and Win10 debug-assert `INT3` traps in executable sections using
-    // bounds-checked ranges so malformed section tables cannot panic.
+    // Pre-Haswell `LZCNT`/`TZCNT` sites in executable sections, found with
+    // bounds-checked ranges so malformed section tables cannot panic. Console-only
+    // instructions (`clzero`, ...) are emulated exactly by the VEH, never
+    // byte-rewritten here (see `patch.rs`).
     const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
     let mut exec_sections = Vec::new();
     for sec in &pe.sections {
@@ -887,14 +961,6 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
             if let Some(end) = start.checked_add(mapped as usize)
                 && end <= out.len()
             {
-                let _ = crate::patch::rewrite_console_insns_checked(&mut out, start..end);
-                // SAFETY: `start..end` is bounds-checked against `out.len()`.
-                let _ = unsafe {
-                    crate::patch::patch_win10_debug_assert_int3(
-                        out[start..end].as_mut_ptr(),
-                        end - start,
-                    )
-                };
                 exec_sections.push((start, end, sec.virtual_addr));
             }
         }
@@ -909,13 +975,29 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
         let mut reloc_targets = Vec::new();
         for_each_dir64_reloc(bytes, pe, |_, rva| reloc_targets.push(rva));
         reloc_targets.sort_unstable();
-        let (_report, sites) = crate::bmi_emu::patch_lzcnt_tzcnt_in_sections_filtered(
+        // Exact: each `.pdata` function is walked on real instruction
+        // boundaries; only bytes the walk cannot vouch for fall back to the
+        // bytewise heuristic (reported below).
+        let functions = crate::pe::runtime_function_ranges(bytes, pe);
+        let (report, sites) = crate::bmi_emu::patch_lzcnt_tzcnt_exact(
             &mut out,
             &exec_sections,
+            &functions,
             lack_lzcnt,
             lack_tzcnt,
+            true,
             |rva, len| !overlaps_dir64_target(&reloc_targets, rva, len),
         );
+        if report.uncertain_functions > 0 || report.unpatchable_sites > 0 {
+            crate::crash::log_line(&format!(
+                "lzcnt/tzcnt patching: {} exact functions, {} uncertain (first RVAs {:x?}), {} heuristic sites, {} unpatchable sites",
+                report.exact_functions,
+                report.uncertain_functions,
+                report.uncertain_rvas,
+                report.heuristic_sites,
+                report.unpatchable_sites,
+            ));
+        }
         sites
     } else {
         Vec::new()
@@ -1050,7 +1132,15 @@ unsafe extern "system" fn entry_notify(
 fn find_empty_import_descriptor(bytes: &[u8], pe: &Pe64Info) -> Option<u32> {
     pe.sections.iter().find_map(|s| {
         let start = s.raw_offset as usize;
-        let len = (s.raw_size as usize).min(s.virtual_size.max(s.raw_size) as usize);
+        // Raw padding beyond VirtualSize is not part of the mapped section.
+        // Referencing it can make the loader read the descriptor from a gap
+        // or a different section after mapping the prepared image.
+        let mapped = if s.virtual_size == 0 {
+            s.raw_size
+        } else {
+            s.raw_size.min(s.virtual_size)
+        };
+        let len = mapped as usize;
         let end = start.saturating_add(len).min(bytes.len());
         (start.next_multiple_of(4)..end.saturating_sub(IMPORT_DESCRIPTOR_LEN - 1))
             .step_by(4)
@@ -1153,7 +1243,7 @@ fn for_each_dir64_reloc(bytes: &[u8], pe: &Pe64Info, mut f: impl FnMut(usize, u3
 
 /// Whether `[rva, rva + len)` overlaps any 8-byte DIR64 target in the sorted
 /// `targets`.
-fn overlaps_dir64_target(targets: &[u32], rva: u32, len: usize) -> bool {
+pub(crate) fn overlaps_dir64_target(targets: &[u32], rva: u32, len: usize) -> bool {
     let start = u64::from(rva);
     let end = start + len as u64;
     // First target whose 8 bytes end after `start`.
@@ -1203,14 +1293,14 @@ pub fn ascii_eq_ignore_case_locale_safe(a: &str, b: &str) -> bool {
 }
 
 /// Cache path of the prepared copy, unique per original build.
-fn prepared_image_path(original: &[u8]) -> PathBuf {
+fn image_cache_path(kind: &str, original: &[u8]) -> PathBuf {
     // FNV-1a: a file name, not a security boundary.
     let hash = original.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     });
     std::env::temp_dir()
         .join("strata-images")
-        .join(format!("strata-image-{hash:016x}-{:x}.dll", original.len()))
+        .join(format!("strata-{kind}-{hash:016x}-{:x}.dll", original.len()))
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), MapError> {
@@ -1225,10 +1315,9 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), MapError> {
         std::fs::create_dir_all(dir).map_err(io)?;
     }
     let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let tmp = path.with_extension(format!("strata.{pid}.{nanos}.tmp"));
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("strata.{pid}.{sequence}.tmp"));
     std::fs::write(&tmp, bytes).map_err(io)?;
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
@@ -1254,11 +1343,11 @@ pub fn is_network_share_path(path: &Path) -> bool {
 /// Stages a network-share binary into `%TEMP%\strata-images` so `LoadLibraryExW`
 /// works reliably even when SMB/UNC image mapping fails.
 pub fn stage_network_share_copy(path: &Path) -> Result<PathBuf, MapError> {
-    let bytes = std::fs::read(path).map_err(|source| MapError::Io {
+    let bytes = std::fs::read(path).map_err(|source| MapError::Read {
         path: path.to_owned(),
         source,
     })?;
-    let local = prepared_image_path(&bytes);
+    let local = image_cache_path("staged", &bytes);
     write_if_changed(&local, &bytes)?;
     Ok(local)
 }
@@ -1266,7 +1355,7 @@ pub fn stage_network_share_copy(path: &Path) -> Result<PathBuf, MapError> {
 /// Returns `true` unless the user opts out via `STRATA_KEEP_TITLE_WATCHDOG=1`,
 /// neutralizing title-internal hang watchdogs that trip during shader compile.
 pub fn should_neutralize_title_hang_watchdog() -> bool {
-    !std::env::var("STRATA_KEEP_TITLE_WATCHDOG").is_ok_and(|v| v == "1")
+    !crate::envx::var("STRATA_KEEP_TITLE_WATCHDOG").is_ok_and(|v| v == "1")
 }
 
 /// Atomic pipeline-cache write that tolerates concurrent rename races.
@@ -1580,7 +1669,9 @@ pub fn check_import_binding(pe: &Pe64Info) -> BindReport {
             DllClass::HostPassthrough => {
                 let hmod = load_host_dll(&dll.dll_name);
                 for func in &dll.functions {
-                    if host_proc(hmod, func).is_null() {
+                    if crate::title::import_override(&dll.dll_name, func).is_some() {
+                        report.resolved_hle += 1;
+                    } else if host_proc(hmod, func).is_null() {
                         report.unresolved.push(format!("{}!{}", dll.dll_name, func));
                     } else {
                         report.resolved_host += 1;
@@ -1606,6 +1697,15 @@ pub fn check_import_binding(pe: &Pe64Info) -> BindReport {
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
+    #[test]
+    fn image_cache_separates_raw_and_prepared_content() {
+        let raw = b"title image";
+        let prepared = b"prepared title image";
+        assert_ne!(super::image_cache_path("staged", raw), super::image_cache_path("prepared", raw));
+        assert_ne!(super::image_cache_path("prepared", raw), super::image_cache_path("prepared", prepared));
+        assert_eq!(super::image_cache_path("prepared", prepared), super::image_cache_path("prepared", prepared));
+    }
+
     #[test]
     fn media_foundation_imports_return_real_com_objects() {
         use super::*;
@@ -1659,6 +1759,25 @@ mod tests {
     use super::*;
 
     use crate::testpe::*;
+
+    #[test]
+    fn empty_import_descriptor_must_fit_in_mapped_section() {
+        let bytes = TestPe::default().build();
+        let mut info = parse_pe64(&bytes).unwrap();
+        let section = &mut info.sections[0];
+        section.virtual_size = 16;
+        section.raw_size = 64;
+        let start = section.raw_offset as usize;
+        let mut data = vec![0xff; bytes.len().max(start + 64)];
+        data[start..start + 64].fill(0);
+        info.sections.truncate(1);
+        assert_eq!(find_empty_import_descriptor(&data, &info), None);
+
+        info.sections[0].virtual_size = 20;
+        assert_eq!(find_empty_import_descriptor(&data, &info), Some(info.sections[0].virtual_addr));
+        info.sections[0].virtual_size = 0;
+        assert_eq!(find_empty_import_descriptor(&data, &info), Some(info.sections[0].virtual_addr));
+    }
 
     #[test]
     fn maps_and_executes_real_pe64_entry_point() {
@@ -1991,6 +2110,18 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_entry_outside_image() {
+        let mut bytes = TestPe::default().build();
+        let pe_off = u32_at(&bytes, 0x3c) as usize;
+        let entry_offset = pe_off + 24 + 16;
+        let size = parse_pe64(&bytes).unwrap().size_of_image;
+        for entry in [size, u32::MAX] {
+            bytes[entry_offset..entry_offset + 4].copy_from_slice(&entry.to_le_bytes());
+            assert!(matches!(MappedImage::load_from_bytes(&bytes), Err(MapError::Pe(PeError::InvalidOptionalHeader))));
+        }
+    }
+
+    #[test]
     fn dll_attach_failure_clears_attached_flag_and_blocks_thread_notices() {
         // Synthetic DLL whose DllMain always returns FALSE (xor eax, eax; ret).
         let pe = TestPe {
@@ -2079,5 +2210,19 @@ mod tests {
         assert!(!overlaps_dir64_target(&targets, 0x1008, 4));
         assert!(overlaps_dir64_target(&targets, 0x100C, 5));
         assert!(!overlaps_dir64_target(&[], 0x1000, 4));
+    }
+
+    /// Console-only instructions are the VEH's to emulate exactly: preparing
+    /// the image must neither NOP a `clzero` (which would skip its zeroing) nor
+    /// touch `0xCC` bytes (title-specific int3 patching is gone).
+    #[test]
+    fn prepare_image_leaves_console_instructions_and_int3_alone() {
+        use crate::testpe::{TEXT, TestPe, HEADERS};
+        let text = vec![0x90, 0x0F, 0x01, 0xFC, 0xCC, 0xB8, 0xFC, 0x01, 0x0F, 0x00, 0xC3];
+        let raw = TestPe { text: text.clone(), ..Default::default() }.build();
+        let pe = parse_pe64(&raw).unwrap();
+        let prepared = prepare_image(&raw, &pe).unwrap();
+        assert_eq!(&prepared.bytes[HEADERS..HEADERS + text.len()], &text[..]);
+        let _ = TEXT;
     }
 }

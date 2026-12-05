@@ -88,7 +88,7 @@ impl GranularTrimConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 

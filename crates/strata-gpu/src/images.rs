@@ -330,19 +330,7 @@ impl ComputeRunner {
     }
 
     pub(crate) fn device_local_type(&self, bits: u32) -> Result<u32, GpuError> {
-        // SAFETY: a property query.
-        let mem = unsafe {
-            self.instance
-                .get_physical_device_memory_properties(self.pdev)
-        };
-        (0..mem.memory_type_count)
-            .find(|&i| {
-                bits & (1 << i) != 0
-                    && mem.memory_types[i as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .ok_or(GpuError::NoDevice)
+        self.tier_memory_type(crate::memory::MemoryTier::VramMirror, bits, "create_image")
     }
 
     /// Creates a `width`×`height` image of `format`, seen through `components`
@@ -880,7 +868,7 @@ impl ComputeRunner {
         crate::perf::upload_bytes(src.len() as u64);
         let bytes = staging.size + tight.size;
         Ok(PendingUpload {
-            ticket: self.upload_retirement.lock().unwrap().submitted(),
+            ticket: self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).submitted(),
             fence,
             cmd,
             staging,
@@ -2115,7 +2103,7 @@ impl ComputeRunner {
             crate::perf::upload_bytes(tight.len() as u64);
             let bytes = staging.size;
             Ok(Some(PendingUpload {
-                ticket: self.upload_retirement.lock().unwrap().submitted(),
+                ticket: self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).submitted(),
                 fence,
                 cmd,
                 staging,
@@ -2143,13 +2131,13 @@ impl ComputeRunner {
         let result = self.finish_upload_inner(p);
         // Both success and error paths drain or lose the device before
         // destroying the ticket resources. Successful publication remains per image.
-        self.upload_retirement.lock().unwrap().finish(ticket);
+        self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).finish(ticket);
         result
     }
 
     /// Last contiguous upload ticket whose resources have been retired.
     pub fn retired_upload_prefix(&self) -> u64 {
-        self.upload_retirement.lock().unwrap().retired()
+        self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).retired()
     }
 
     fn finish_upload_inner(&self, p: PendingUpload) -> Result<(), GpuError> {

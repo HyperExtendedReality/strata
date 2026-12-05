@@ -43,7 +43,7 @@ pub struct StreamTelemetry {
 
 impl StreamTelemetry {
     pub fn from_env() -> Self {
-        let enabled = std::env::var("STRATA_STREAM_LOG")
+        let enabled = crate::envx::var("STRATA_STREAM_LOG")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self::new(enabled)

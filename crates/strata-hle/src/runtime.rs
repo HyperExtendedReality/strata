@@ -102,7 +102,7 @@ pub struct HleRuntime {
 
 impl HleRuntime {
     pub fn new() -> Self {
-        let spare_va = if std::env::var("STRATA_DISABLE_SPARE_VA").is_ok_and(|v| v == "1") {
+        let spare_va = if crate::envx::var("STRATA_DISABLE_SPARE_VA").is_ok_and(|v| v == "1") {
             strata_gpu::uma::SpareVaWindow::reserve(0)
         } else if cfg!(test) {
             strata_gpu::uma::SpareVaWindow::reserve(64 * 1024 * 1024)

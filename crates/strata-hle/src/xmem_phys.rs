@@ -435,7 +435,7 @@ pub fn reserve_low_4gib_before_icd() -> Option<(u64, usize)> {
     if let Some(existing) = guard.as_ref() {
         return Some((existing.base(), existing.size()));
     }
-    let size = std::env::var("STRATA_LOW_4GIB_RESERVE_MB")
+    let size = crate::envx::var("STRATA_LOW_4GIB_RESERVE_MB")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&mb| mb > 0 && mb <= 3072)
@@ -607,8 +607,8 @@ pub fn with_page_map_lock<R>(f: impl FnOnce() -> R) -> R {
 /// are enabled. Acquiring the page-mapping lock once per call instead of per-page
 /// speeds up title-thread streaming by 20-24%.
 pub fn map_held_enabled() -> bool {
-    std::env::var("STRATA_MAP_HELD")
-        .or_else(|_| std::env::var("MAP_HELD"))
+    crate::envx::var("STRATA_MAP_HELD")
+        .or_else(|_| crate::envx::var("MAP_HELD"))
         .ok()
         .map(|v| {
             let s = v.trim();
@@ -668,8 +668,8 @@ pub const DEFAULT_SECTION_MB: usize = 64;
 /// [`DEFAULT_SECTION_MB`] (64 MiB), and returns the bounded section size in bytes
 /// aligned to [`XMEM_PAGE_BYTES`].
 pub fn section_split_bytes_from_env() -> usize {
-    let mb = std::env::var("STRATA_SECTION_MB")
-        .or_else(|_| std::env::var("VESPER_SECTION_MB"))
+    let mb = crate::envx::var("STRATA_SECTION_MB")
+        .or_else(|_| crate::envx::var("VESPER_SECTION_MB"))
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&m| m >= 1)
@@ -737,8 +737,8 @@ pub struct RemapStats {
 /// Reads `STRATA_MAP_THREADS` (or legacy `MAP_THREADS`), defaulting to `1`
 /// (single-threaded coalesced mapping).
 pub fn map_threads_from_env() -> usize {
-    std::env::var("STRATA_MAP_THREADS")
-        .or_else(|_| std::env::var("MAP_THREADS"))
+    crate::envx::var("STRATA_MAP_THREADS")
+        .or_else(|_| crate::envx::var("MAP_THREADS"))
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)

@@ -438,7 +438,7 @@ struct Pc {
 fn pc() -> Option<&'static Pc> {
     static PC: OnceLock<Option<Pc>> = OnceLock::new();
     PC.get_or_init(|| {
-        if std::env::var_os("STRATA_NO_PC_GDK").is_some() {
+        if crate::envx::var_os("STRATA_NO_PC_GDK").is_some() {
             return None;
         }
         let h = crate::loader::load_system32_dll("xgameruntime.dll")?;

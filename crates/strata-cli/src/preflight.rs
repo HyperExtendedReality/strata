@@ -53,20 +53,12 @@ pub struct DepthUavProbe {
     pub requires_color_twin_fallback: bool,
 }
 
-/// Probes whether the active Vulkan adapter supports native depth-UAV storage
-/// writes or requires the `f118` colour-twin + `PlanePass` writeback fallback.
-pub fn probe_depth_uav_capability() -> DepthUavProbe {
-    match strata_gpu::context::probe_capabilities() {
-        Ok(_caps) => DepthUavProbe {
-            adapter_available: true,
-            d24_s8_storage_uav_supported: false,
-            requires_color_twin_fallback: true,
-        },
-        Err(_) => DepthUavProbe {
-            adapter_available: false,
-            d24_s8_storage_uav_supported: false,
-            requires_color_twin_fallback: true,
-        },
+fn depth_uav_capability(adapter_available: bool) -> DepthUavProbe {
+    // The runtime currently routes depth UAV writes through the color twin.
+    DepthUavProbe {
+        adapter_available,
+        d24_s8_storage_uav_supported: false,
+        requires_color_twin_fallback: true,
     }
 }
 
@@ -151,9 +143,8 @@ pub fn select_auto_defaults(
     }
 }
 
-/// Pure-Rust SHA-256 (FIPS 180-4) for executable startup banner & content audit.
-pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
+/// SHA-256 round constants (FIPS 180-4).
+const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
         0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
@@ -165,21 +156,38 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+/// Incremental pure-Rust SHA-256 so large executables hash without being
+/// held in memory.
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes(word.try_into().unwrap());
         }
         for i in 16..64 {
@@ -190,7 +198,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -216,11 +224,64 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *dst = dst.wrapping_add(add);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{word:08x}"));
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        let mut blocks = data.chunks_exact(64);
+        for block in &mut blocks {
+            Self::compress(&mut self.h, block);
+        }
+        let rest = blocks.remainder();
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.buf_len += rest.len();
     }
-    out
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let end = if self.buf_len < 56 { 64 } else { 128 };
+        tail[end - 8..end].copy_from_slice(&bit_len.to_be_bytes());
+        for block in tail[..end].chunks_exact(64) {
+            Self::compress(&mut self.h, block);
+        }
+        self.h.iter().map(|word| format!("{word:08x}")).collect()
+    }
+}
+
+/// SHA-256 of an in-memory buffer, hex encoded.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// SHA-256 of a file, streamed in 1 MiB reads.
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 /// Host memory and commit status. On Linux the pagefile fields represent the
@@ -358,7 +419,13 @@ pub fn read_commit_stamp() -> Option<String> {
 pub struct PreflightReport {
     pub logical_cores: usize,
     pub adapter_name: Option<String>,
-    pub vram_mib: u64,
+    pub adapter_probe_error: Option<String>,
+    /// Vulkan device-local heaps, which can be shared system memory on UMA.
+    pub device_local_mib: Option<u64>,
+    /// Dedicated VRAM in MiB; null when it could not be queried (see `vram_known`).
+    pub vram_mib: Option<u64>,
+    /// False when no adapter reported dedicated VRAM; tier defaults then assume a mid-range GPU.
+    pub vram_known: bool,
     pub host_memory: HostMemoryStatus,
     /// Available physical memory estimate; null when host telemetry is unavailable.
     pub ram_sample: Option<crate::ram_watchdog::RamSample>,
@@ -371,15 +438,25 @@ pub struct PreflightReport {
     pub target_sha256: Option<String>,
 }
 
+/// VRAM tier assumed for default selection when the adapter reports none.
+const UNKNOWN_VRAM_TIER_BYTES: u64 = 8 * GIB;
+
 pub fn run_preflight(target: Option<&Path>, json: bool) -> Result<(), String> {
+    let target_sha256 = target
+        .map(|path| {
+            crate::startup::validate_target(path)?;
+            sha256_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+        })
+        .transpose()?;
     let logical_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
     let physical_cores = (logical_cores / 2).max(1);
-    let (adapter_name, vram_bytes) = match strata_gpu::context::probe_capabilities() {
-        Ok(caps) => (Some(caps.device_name), 8 * GIB),
-        Err(_) => (None, 8 * GIB),
-    };
+    let adapter = strata_gpu::context::probe_capabilities();
+    let detected_vram = adapter.as_ref().ok().and_then(|caps| caps.dedicated_vram_bytes);
+    // Tier selection needs a number; when VRAM is unknown fall back to the
+    // middle tier for defaults only and report the VRAM itself as unknown.
+    let vram_bytes = detected_vram.unwrap_or(UNKNOWN_VRAM_TIER_BYTES);
     let host_memory = query_host_memory_status();
     let defaults = select_auto_defaults(
         vram_bytes,
@@ -402,24 +479,21 @@ pub fn run_preflight(target: Option<&Path>, json: bool) -> Result<(), String> {
     };
     let commit_stamp = read_commit_stamp();
 
-    let mut target_sha256 = None;
-    if let Some(path) = target
-        && path.is_file()
-    {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        target_sha256 = Some(sha256_hex(&bytes));
-    }
-
-    let depth_uav = probe_depth_uav_capability();
+    let depth_uav = depth_uav_capability(adapter.is_ok());
     let (ram_sample, ram_telemetry_error) = match crate::ram_watchdog::try_sample_system_ram() {
         Ok(sample) => (Some(sample), None),
         Err(reason) => (None, Some(reason.to_string())),
     };
     let report = PreflightReport {
         logical_cores,
-        adapter_name,
-        vram_mib: vram_bytes / (1024 * 1024),
+        adapter_name: adapter.as_ref().ok().map(|caps| caps.device_name.clone()),
+        adapter_probe_error: adapter.as_ref().err().map(ToString::to_string),
+        device_local_mib: adapter
+            .as_ref()
+            .ok()
+            .map(|caps| caps.device_local_bytes / (1024 * 1024)),
+        vram_mib: detected_vram.map(|b| b / (1024 * 1024)),
+        vram_known: detected_vram.is_some(),
         host_memory,
         ram_sample,
         ram_telemetry_error,
@@ -437,13 +511,19 @@ pub fn run_preflight(target: Option<&Path>, json: bool) -> Result<(), String> {
         );
     } else {
         println!(
-            "[OK] preflight: adapter={}, vram={} MiB, preset={} (console={}), workers={}",
+            "[OK] preflight: adapter={}, vram={}, preset={} (console={}), workers={}",
             report.adapter_name.as_deref().unwrap_or("none"),
-            report.vram_mib,
+            report
+                .vram_mib
+                .map(|m| format!("{m} MiB"))
+                .unwrap_or_else(|| "unknown (assuming 8 GiB tier)".to_string()),
             report.defaults.preset_name,
             report.defaults.console_profile,
             report.defaults.max_worker_threads,
         );
+        if let Some(error) = &report.adapter_probe_error {
+            eprintln!("[WARN] Vulkan adapter probe failed: {error}");
+        }
         if let Some(warn) = &report.pagefile_warning {
             eprintln!("[WARN] {warn}");
         }
@@ -527,9 +607,7 @@ fn measure_gpu_bus_bench() -> Option<GpuBusBench> {
     const ITERS: u64 = 4;
 
     let runner = strata_gpu::runner::ComputeRunner::new().ok()?;
-    let adapter_name = strata_gpu::context::probe_capabilities()
-        .map(|c| c.device_name)
-        .unwrap_or_else(|_| "Vulkan GPU".to_string());
+    let adapter_name = runner.device_name.clone();
     let rebar_supported = runner.supports_direct_rebar();
     let rebar_heap_mib = runner.rebar_heap_bytes().map(|b| b / (1024 * 1024));
 
@@ -709,9 +787,13 @@ mod tests {
     }
 
     #[test]
-    fn depth_uav_probe_returns_structured_result() {
-        let probe = probe_depth_uav_capability();
-        assert!(probe.requires_color_twin_fallback || probe.d24_s8_storage_uav_supported);
+    fn depth_uav_reports_runtime_fallback_with_or_without_an_adapter() {
+        for available in [false, true] {
+            let probe = depth_uav_capability(available);
+            assert_eq!(probe.adapter_available, available);
+            assert!(probe.requires_color_twin_fallback);
+            assert!(!probe.d24_s8_storage_uav_supported);
+        }
     }
 
     #[test]
@@ -724,5 +806,34 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn sha256_streaming_matches_one_shot_at_block_boundaries() {
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&million_a),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        for len in [0usize, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 129, 1000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let whole = sha256_hex(&data);
+            for step in [1usize, 7, 64, 100] {
+                let mut h = Sha256::new();
+                for part in data.chunks(step) {
+                    h.update(part);
+                }
+                assert_eq!(h.finalize_hex(), whole, "len {len} step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn sha256_file_streams_and_reports_missing() {
+        let path = std::env::temp_dir().join(format!("strata-sha-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(sha256_file(&path).unwrap(), sha256_hex(b"abc"));
+        let _ = std::fs::remove_file(&path);
+        assert!(sha256_file(&path).is_err());
     }
 }

@@ -267,6 +267,9 @@ pub unsafe extern "system" fn ffx_destroy_context(
     ctx: *mut *mut c_void,
     mem_cb: *const c_void,
 ) -> u32 {
+    if ctx.is_null() {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
     match active_bridge() {
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.destroy_context(ctx, mem_cb) },
         // No FFX context is ever created over Streamline, and destroying a
@@ -276,6 +279,9 @@ pub unsafe extern "system" fn ffx_destroy_context(
 }
 
 pub unsafe extern "system" fn ffx_configure(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
+    if ctx.is_null() || desc.is_null() {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
     match active_bridge() {
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.configure(ctx, desc) },
         _ => FFX_API_RETURN_NO_PROVIDER,
@@ -283,6 +289,10 @@ pub unsafe extern "system" fn ffx_configure(ctx: *mut *mut c_void, desc: *const 
 }
 
 pub unsafe extern "system" fn ffx_query(ctx: *mut *mut c_void, desc: *mut c_void) -> u32 {
+    // A null context is legal for context-less queries, but the descriptor is required.
+    if desc.is_null() {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
     match active_bridge() {
         // Over Streamline a query would "succeed" without writing its
         // outputs (render size, jitter, ...), so it fails instead.
@@ -301,7 +311,7 @@ pub struct UpscalerContract {
 
 impl UpscalerContract {
     pub fn probe_default() -> Self {
-        let provider = match std::env::var("STRATA_UPSCALER")
+        let provider = match crate::envx::var("STRATA_UPSCALER")
             .unwrap_or_default()
             .to_ascii_lowercase()
             .as_str()
@@ -538,7 +548,7 @@ impl StreamlineAsked {
     }
 
     pub fn from_env() -> Result<Self, String> {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 
     pub const fn any(&self) -> bool {
@@ -879,6 +889,9 @@ impl NativeUpscalerBridge {
 /// An FFX dispatch descriptor is not a Streamline input structure, so it is
 /// never handed to `slEvaluateFeature`.
 pub unsafe extern "system" fn ffx_dispatch(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
+    if ctx.is_null() || desc.is_null() {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
     match active_bridge() {
         Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe { ffi.dispatch(ctx, desc) },
         Some(NativeUpscalerBridge::Streamline(_)) => ffx_without_provider(

@@ -669,7 +669,7 @@ impl CoherentPoolConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -815,5 +815,401 @@ mod coherent_pool_tests {
         assert_eq!(stats.bytes_pushed, 4);
         assert_eq!(&mirror[off..off + 4], &0xDEADBEEFu32.to_le_bytes());
         assert_eq!(mirror[3 * COHERENT_NARROW_BLOCK_BYTES], 0);
+    }
+}
+
+// ============================================================================
+// Tier -> Vulkan memory-type selection (pure; testable with fake heap tables)
+// ============================================================================
+
+use ash::vk;
+
+/// Memory tiers of the 3-Tier Hybrid UMA, as seen by memory-type selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryTier {
+    /// Tier 0: `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (ReBAR / SAM / UMA)
+    /// write-combined direct mapping.
+    RebarDirect,
+    /// Tier 2: GPU-resident mirror in the fastest device-local memory.
+    VramMirror,
+    /// CPU-written upload/staging memory (write-combined, never CACHED if avoidable).
+    HostUpload,
+    /// CPU-read readback memory (`HOST_CACHED` preferred).
+    HostReadback,
+}
+
+/// Physical memory topology class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryClass {
+    /// Dedicated VRAM behind PCIe (NVIDIA/AMD/Intel Arc), with or without ReBAR.
+    Discrete,
+    /// iGPU/APU/SoC: the GPU shares system RAM; device-local is not a separate pool.
+    Integrated,
+}
+
+/// Result of selecting a memory type for a tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierChoice {
+    pub type_index: u32,
+    pub heap_index: u32,
+    /// `true` when the tier's preferred pool was unavailable for this request
+    /// and a lower tier's memory was chosen instead.
+    pub demoted: bool,
+}
+
+/// Legacy Resizable-BAR window: heaps at or below this are not real ReBAR.
+pub const LEGACY_BAR_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Flags whose types must never serve ordinary buffer/image placement.
+fn excluded_flags() -> vk::MemoryPropertyFlags {
+    vk::MemoryPropertyFlags::LAZILY_ALLOCATED
+        | vk::MemoryPropertyFlags::PROTECTED
+        | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD
+        | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD
+        | vk::MemoryPropertyFlags::RDMA_CAPABLE_NV
+}
+
+/// Heap/type table with tier-aware selection. Built from real
+/// `VkPhysicalDeviceMemoryProperties` or a synthetic one in tests.
+#[derive(Clone, Copy)]
+pub struct HeapTopology {
+    mp: vk::PhysicalDeviceMemoryProperties,
+    class: MemoryClass,
+}
+
+impl std::fmt::Debug for HeapTopology {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeapTopology")
+            .field("class", &self.class)
+            .field("types", &self.mp.memory_type_count)
+            .field("heaps", &self.mp.memory_heap_count)
+            .finish()
+    }
+}
+
+impl HeapTopology {
+    /// `integrated_hint` is `device_type == INTEGRATED_GPU`; a table whose every
+    /// heap is device-local is also treated as integrated.
+    pub fn new(mp: vk::PhysicalDeviceMemoryProperties, integrated_hint: bool) -> Self {
+        let heaps = &mp.memory_heaps[..(mp.memory_heap_count as usize).min(16)];
+        let all_local = !heaps.is_empty()
+            && heaps
+                .iter()
+                .all(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+        let class = if integrated_hint || all_local {
+            MemoryClass::Integrated
+        } else {
+            MemoryClass::Discrete
+        };
+        Self { mp, class }
+    }
+
+    pub fn class(&self) -> MemoryClass {
+        self.class
+    }
+
+    fn type_count(&self) -> usize {
+        (self.mp.memory_type_count as usize).min(32)
+    }
+
+    fn heap_size(&self, heap_index: u32) -> u64 {
+        if heap_index < self.mp.memory_heap_count.min(16) {
+            self.mp.memory_heaps[heap_index as usize].size
+        } else {
+            0
+        }
+    }
+
+    fn types(&self) -> impl Iterator<Item = (u32, vk::MemoryPropertyFlags, u32)> + '_ {
+        (0..self.type_count()).filter_map(move |i| {
+            let t = self.mp.memory_types[i];
+            // A type referencing a nonexistent heap is a corrupt table: skip it.
+            (t.heap_index < self.mp.memory_heap_count.min(16)
+                && !t.property_flags.intersects(excluded_flags()))
+            .then_some((i as u32, t.property_flags, t.heap_index))
+        })
+    }
+
+    /// Size of the largest `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` heap.
+    pub fn bar_heap_bytes(&self) -> u64 {
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        self.types()
+            .filter(|(_, f, _)| f.contains(want))
+            .map(|(_, _, h)| self.heap_size(h))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Largest device-local heap (the VRAM pool on a discrete GPU).
+    pub fn vram_heap_bytes(&self) -> u64 {
+        (0..self.mp.memory_heap_count.min(16) as usize)
+            .filter(|&i| self.mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|i| self.mp.memory_heaps[i].size)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Tier 0 is available: a coherent device-local host-visible heap larger
+    /// than the legacy 256 MiB BAR window (Arc, ReBAR/SAM, or any UMA).
+    pub fn rebar_available(&self) -> bool {
+        match self.class {
+            MemoryClass::Integrated => self.bar_heap_bytes() > 0,
+            MemoryClass::Discrete => self.bar_heap_bytes() > LEGACY_BAR_BYTES,
+        }
+    }
+
+    /// Budget for the Tier-0 direct-mapped pool: half of a partial BAR (so staging
+    /// keeps working), a quarter of a full-VRAM BAR (capped 4 GiB) so the BAR
+    /// never starves device-local mirrors. Zero when Tier 0 is unavailable.
+    pub fn rebar_direct_budget_bytes(&self) -> u64 {
+        if !self.rebar_available() {
+            return 0;
+        }
+        let bar = self.bar_heap_bytes();
+        let vram = self.vram_heap_bytes().max(1);
+        if bar >= vram - vram / 4 {
+            (bar / 4).min(4 << 30)
+        } else {
+            bar / 2
+        }
+    }
+
+    /// Selects the best memory type for `tier` among `type_bits`
+    /// (from `VkMemoryRequirements::memoryTypeBits`). `None` only when no
+    /// acceptable type exists at all, so callers return an error, never panic.
+    pub fn select(&self, tier: MemoryTier, type_bits: u32) -> Option<TierChoice> {
+        use vk::MemoryPropertyFlags as F;
+        let discrete = self.class == MemoryClass::Discrete;
+        let best = |req: F, score: &dyn Fn(F, u32) -> u32| -> Option<(u32, u32)> {
+            self.types()
+                .filter(|&(i, f, _)| type_bits & (1u32 << i) != 0 && f.contains(req))
+                .map(|(i, f, h)| (score(f, h), self.heap_size(h), std::cmp::Reverse(i), h))
+                .max()
+                .map(|(_, _, std::cmp::Reverse(i), h)| (i, h))
+        };
+        let pick = |c: Option<(u32, u32)>, demoted: bool| {
+            c.map(|(type_index, heap_index)| TierChoice { type_index, heap_index, demoted })
+        };
+        let b = |c: bool, n: u32| if c { n } else { 0 };
+        match tier {
+            MemoryTier::RebarDirect => {
+                let req = F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT;
+                let bar_ok = |h: u32| !discrete || self.heap_size(h) > LEGACY_BAR_BYTES;
+                let c = best(req, &|f, h| b(bar_ok(h), 8) + b(!f.contains(F::HOST_CACHED), 1));
+                pick(c.filter(|&(_, h)| bar_ok(h)), false)
+            }
+            MemoryTier::VramMirror => {
+                if discrete {
+                    // Keep the (possibly tiny) BAR heap for Tier 0/staging: pure VRAM first.
+                    let c = best(F::DEVICE_LOCAL, &|f, _| b(!f.contains(F::HOST_VISIBLE), 4));
+                    if c.is_some() {
+                        return pick(c, false);
+                    }
+                    let c = best(F::HOST_VISIBLE | F::HOST_COHERENT, &|f, _| b(!f.contains(F::HOST_CACHED), 1));
+                    pick(c, true)
+                } else {
+                    // APU carve-out: a device-local heap far smaller than the shared pool is
+                    // not where a zero-copy mirror belongs; use the big coherent pool instead.
+                    let local = best(F::DEVICE_LOCAL, &|_, _| 0);
+                    let shared = best(F::HOST_VISIBLE | F::HOST_COHERENT, &|f, _| b(f.contains(F::DEVICE_LOCAL), 1));
+                    match (local, shared) {
+                        (Some((_, lh)), Some((_, sh))) if self.heap_size(lh) < self.heap_size(sh) / 4 => pick(shared, false),
+                        (Some(_), _) => pick(local, false),
+                        (None, s) => pick(s, true),
+                    }
+                }
+            }
+            MemoryTier::HostUpload => {
+                let req = F::HOST_VISIBLE | F::HOST_COHERENT;
+                let c = best(req, &|f, _| {
+                    b(!discrete || !f.contains(F::DEVICE_LOCAL), 4) + b(!f.contains(F::HOST_CACHED), 2)
+                });
+                let demoted = discrete && c.is_some_and(|(i, _)| self.mp.memory_types[i as usize].property_flags.contains(F::DEVICE_LOCAL));
+                pick(c, demoted)
+            }
+            MemoryTier::HostReadback => {
+                let c = best(F::HOST_VISIBLE, &|f, _| {
+                    b(f.contains(F::HOST_CACHED), 8)
+                        + b(!discrete || !f.contains(F::DEVICE_LOCAL), 4)
+                        + b(f.contains(F::HOST_COHERENT), 1)
+                });
+                let demoted = c.is_some_and(|(i, _)| !self.mp.memory_types[i as usize].property_flags.contains(F::HOST_CACHED));
+                pick(c, demoted)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake_heaps {
+    use ash::vk;
+    use vk::MemoryPropertyFlags as F;
+
+    pub const MIB: u64 = 1 << 20;
+    pub const GIB: u64 = 1 << 30;
+
+    pub fn table(heaps: &[(u64, bool)], types: &[(F, u32)]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut mp = vk::PhysicalDeviceMemoryProperties::default();
+        mp.memory_heap_count = heaps.len() as u32;
+        for (i, &(size, local)) in heaps.iter().enumerate() {
+            mp.memory_heaps[i] = vk::MemoryHeap {
+                size,
+                flags: if local { vk::MemoryHeapFlags::DEVICE_LOCAL } else { vk::MemoryHeapFlags::empty() },
+            };
+        }
+        mp.memory_type_count = types.len() as u32;
+        for (i, &(flags, heap_index)) in types.iter().enumerate() {
+            mp.memory_types[i] = vk::MemoryType { property_flags: flags, heap_index };
+        }
+        mp
+    }
+
+    const DL: F = F::DEVICE_LOCAL;
+    const HV: F = F::HOST_VISIBLE;
+    const HC: F = F::HOST_COHERENT;
+    const CA: F = F::HOST_CACHED;
+
+    /// NVIDIA discrete, no ReBAR: 8 GiB VRAM, 246 MiB BAR heap, 16 GiB host.
+    pub fn nvidia_no_rebar() -> vk::PhysicalDeviceMemoryProperties {
+        table(
+            &[(8 * GIB, true), (16 * GIB, false), (246 * MIB, true)],
+            &[(DL, 0), (HV | HC, 1), (HV | HC | CA, 1), (DL | HV | HC, 2)],
+        )
+    }
+
+    /// AMD discrete with SAM: BAR heap == VRAM size, plus AMD special types.
+    pub fn amd_sam() -> vk::PhysicalDeviceMemoryProperties {
+        table(
+            &[(16 * GIB, true), (32 * GIB, false), (16 * GIB, true)],
+            &[
+                (DL, 0),
+                (HV | HC, 1),
+                (HV | HC | CA, 1),
+                (DL | HV | HC | F::DEVICE_COHERENT_AMD, 2),
+                (DL | HV | HC, 2),
+            ],
+        )
+    }
+
+    /// Intel Arc with ReBAR: single VRAM heap holding a host-visible type.
+    pub fn arc_rebar() -> vk::PhysicalDeviceMemoryProperties {
+        table(
+            &[(16 * GIB, true), (24 * GIB, false)],
+            &[(DL, 0), (DL | HV | HC, 0), (HV | HC, 1), (HV | HC | CA, 1)],
+        )
+    }
+
+    /// Intel Arc without ReBAR: 256 MiB host-visible window only.
+    pub fn arc_no_rebar() -> vk::PhysicalDeviceMemoryProperties {
+        table(
+            &[(16 * GIB, true), (24 * GIB, false), (256 * MIB, true)],
+            &[(DL, 0), (HV | HC, 1), (HV | HC | CA, 1), (DL | HV | HC, 2)],
+        )
+    }
+
+    /// iGPU: one device-local, host-visible heap.
+    pub fn igpu() -> vk::PhysicalDeviceMemoryProperties {
+        table(&[(12 * GIB, true)], &[(DL, 0), (DL | HV | HC, 0), (DL | HV | HC | CA, 0)])
+    }
+
+    /// APU with a 512 MiB carve-out and a large GTT pool.
+    pub fn apu_carveout() -> vk::PhysicalDeviceMemoryProperties {
+        table(
+            &[(512 * MIB, true), (16 * GIB, false)],
+            &[(DL, 0), (HV | HC, 1), (HV | HC | CA, 1)],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tier_select_tests {
+    use super::fake_heaps::*;
+    use super::*;
+
+    fn all_bits() -> u32 {
+        u32::MAX
+    }
+
+    #[test]
+    fn nvidia_without_rebar_has_no_tier0_and_keeps_bar_free() {
+        let t = HeapTopology::new(nvidia_no_rebar(), false);
+        assert_eq!(t.class(), MemoryClass::Discrete);
+        assert!(!t.rebar_available());
+        assert_eq!(t.rebar_direct_budget_bytes(), 0);
+        assert!(t.select(MemoryTier::RebarDirect, all_bits()).is_none());
+        // Mirror goes to pure VRAM (type 0), never the 246 MiB BAR heap.
+        let m = t.select(MemoryTier::VramMirror, all_bits()).unwrap();
+        assert_eq!((m.type_index, m.demoted), (0, false));
+        // Upload prefers uncached host memory.
+        let u = t.select(MemoryTier::HostUpload, all_bits()).unwrap();
+        assert_eq!((u.type_index, u.demoted), (1, false));
+        // Readback prefers cached host memory.
+        let r = t.select(MemoryTier::HostReadback, all_bits()).unwrap();
+        assert_eq!((r.type_index, r.demoted), (2, false));
+    }
+
+    #[test]
+    fn amd_sam_skips_device_coherent_types_and_budgets_quarter() {
+        let t = HeapTopology::new(amd_sam(), false);
+        assert!(t.rebar_available());
+        let c = t.select(MemoryTier::RebarDirect, all_bits()).unwrap();
+        assert_eq!(c.type_index, 4, "DEVICE_COHERENT_AMD type 3 must be skipped");
+        assert_eq!(t.rebar_direct_budget_bytes(), 4 * GIB);
+    }
+
+    #[test]
+    fn arc_rebar_uses_same_heap_and_arc_without_rebar_does_not() {
+        let t = HeapTopology::new(arc_rebar(), false);
+        assert!(t.rebar_available());
+        assert_eq!(t.select(MemoryTier::RebarDirect, all_bits()).unwrap().type_index, 1);
+        // Mirrors still prefer the non-host-visible type in the same heap.
+        assert_eq!(t.select(MemoryTier::VramMirror, all_bits()).unwrap().type_index, 0);
+        let n = HeapTopology::new(arc_no_rebar(), false);
+        assert!(!n.rebar_available());
+        assert!(n.select(MemoryTier::RebarDirect, all_bits()).is_none());
+    }
+
+    #[test]
+    fn type_bits_restrict_and_demote() {
+        let t = HeapTopology::new(nvidia_no_rebar(), false);
+        // Only the BAR type allowed for a mirror: the BAR heap is still device-local.
+        let m = t.select(MemoryTier::VramMirror, 1 << 3).unwrap();
+        assert_eq!((m.type_index, m.demoted), (3, false));
+        // Only a host type allowed: mirror demotes to host memory.
+        let m = t.select(MemoryTier::VramMirror, 1 << 1).unwrap();
+        assert_eq!((m.type_index, m.demoted), (1, true));
+        // Readback with only uncached memory is flagged demoted.
+        let r = t.select(MemoryTier::HostReadback, 1 << 1).unwrap();
+        assert!(r.demoted);
+        // No type bits -> error path (None), never a panic.
+        assert!(t.select(MemoryTier::VramMirror, 0).is_none());
+    }
+
+    #[test]
+    fn integrated_topologies() {
+        let g = HeapTopology::new(igpu(), false);
+        assert_eq!(g.class(), MemoryClass::Integrated);
+        assert!(g.rebar_available());
+        assert_eq!(g.select(MemoryTier::VramMirror, all_bits()).unwrap().type_index, 0);
+        let a = HeapTopology::new(apu_carveout(), true);
+        assert_eq!(a.class(), MemoryClass::Integrated);
+        // Tiny carve-out loses to the shared pool for the zero-copy mirror.
+        let m = a.select(MemoryTier::VramMirror, all_bits()).unwrap();
+        assert_eq!((m.heap_index, m.demoted), (1, false));
+        assert!(!a.rebar_available());
+    }
+
+    #[test]
+    fn corrupt_tables_are_tolerated() {
+        let mut mp = nvidia_no_rebar();
+        mp.memory_types[0].heap_index = 9; // nonexistent heap
+        mp.memory_type_count = 40; // beyond array
+        let t = HeapTopology::new(mp, false);
+        assert!(t.select(MemoryTier::HostUpload, all_bits()).is_some());
+        assert!(HeapTopology::new(vk::PhysicalDeviceMemoryProperties::default(), false)
+            .select(MemoryTier::VramMirror, all_bits())
+            .is_none());
     }
 }

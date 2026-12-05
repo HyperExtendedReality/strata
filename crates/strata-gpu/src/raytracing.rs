@@ -36,7 +36,7 @@ pub const BVH_RECLAIM_BACKOFF_FRAMES: u64 = 8;
 pub fn max_bvh_pages() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        let mb = std::env::var("STRATA_BVH_MAX_MB")
+        let mb = crate::envx::var("STRATA_BVH_MAX_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(1536)
@@ -49,7 +49,7 @@ pub fn max_bvh_pages() -> usize {
 pub fn bvh_size_copies_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_BVH_SIZE_COPY")
+        crate::envx::var("STRATA_BVH_SIZE_COPY")
             .ok()
             .is_none_or(|v| v.trim() != "0")
     })
@@ -60,7 +60,7 @@ pub fn bvh_size_copies_enabled() -> bool {
 pub fn bvh_one_arena_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_BVH_ONE_ARENA")
+        crate::envx::var("STRATA_BVH_ONE_ARENA")
             .ok()
             .is_some_and(|v| v.trim() == "1")
     })
@@ -1203,7 +1203,7 @@ impl Default for RtDiffConfig {
 impl RtDiffConfig {
     /// Reads `STRATA_RT_DIFF=1` from the environment to enable in-frame dual-dispatch validation.
     pub fn from_env() -> Self {
-        let enabled = std::env::var("STRATA_RT_DIFF")
+        let enabled = crate::envx::var("STRATA_RT_DIFF")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
@@ -2104,10 +2104,10 @@ pub struct BvhLoopProbe {
 
 impl BvhLoopProbe {
     pub fn from_env() -> Self {
-        let page_sample_enabled = std::env::var("STRATA_PAGE_SAMPLE")
+        let page_sample_enabled = crate::envx::var("STRATA_PAGE_SAMPLE")
             .ok()
             .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty());
-        let target_shader_hash = std::env::var("STRATA_LOOP_PROBE")
+        let target_shader_hash = crate::envx::var("STRATA_LOOP_PROBE")
             .ok()
             .and_then(|v| {
                 let s = v.trim();
@@ -2181,7 +2181,7 @@ pub struct RtDeadPassSkipPolicy {
 
 impl Default for RtDeadPassSkipPolicy {
     fn default() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -2310,7 +2310,7 @@ impl Default for RtShaderToggles {
 
 impl RtShaderToggles {
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
@@ -2340,7 +2340,7 @@ impl RtShaderToggles {
 
 /// Returns `true` when BVH quarantine is enabled (`STRATA_BVH_QUARANTINE`).
 pub fn bvh_quarantine_enabled() -> bool {
-    bvh_quarantine_enabled_from(|k| std::env::var(k).ok())
+    bvh_quarantine_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn bvh_quarantine_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
@@ -2353,7 +2353,7 @@ pub fn bvh_quarantine_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> boo
 /// Returns `true` when ray intersection telemetry capture is enabled
 /// (`STRATA_CAPTURE_RAY_INTERSECTIONS`).
 pub fn capture_ray_intersections_enabled() -> bool {
-    capture_ray_intersections_enabled_from(|k| std::env::var(k).ok())
+    capture_ray_intersections_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn capture_ray_intersections_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {

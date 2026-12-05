@@ -122,19 +122,19 @@ pub fn cpu_insn_stats() -> CpuInsnStats {
 /// `STRATA_CLZERO_BULK` (default `true`): enables counted-loop `CLZERO` bulk
 /// clearing to eliminate per-cache-line VEH exceptions on non-CLZERO hosts.
 pub fn clzero_bulk_enabled() -> bool {
-    std::env::var("STRATA_CLZERO_BULK")
+    crate::envx::var("STRATA_CLZERO_BULK")
         .map(|v| v != "0")
         .unwrap_or(true)
 }
 
 /// `STRATA_CLZERO_ASK=1`: logs each fused counted `CLZERO` bulk-clear site.
 pub fn clzero_ask_enabled() -> bool {
-    std::env::var("STRATA_CLZERO_ASK").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_CLZERO_ASK").is_ok_and(|v| v == "1")
 }
 
 /// `STRATA_CPU_INSN_STATS=1`: enables periodic CPU instruction emulation stats logging.
 pub fn cpu_insn_stats_enabled() -> bool {
-    std::env::var("STRATA_CPU_INSN_STATS").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_CPU_INSN_STATS").is_ok_and(|v| v == "1")
 }
 
 /// Read a monotonic high-resolution counter at TSC rate for `rdpru` emulation.
@@ -218,7 +218,7 @@ impl VehGuard {
 
 /// Whether opt-in local VEH fault tracing (`STRATA_TRACE_FAULTS=1`) is enabled.
 pub fn trace_faults_enabled() -> bool {
-    std::env::var("STRATA_TRACE_FAULTS").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_TRACE_FAULTS").is_ok_and(|v| v == "1")
 }
 
 static PATCHED_INSN_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -648,7 +648,7 @@ fn modrm_disp_sib_len(slice: &[u8]) -> usize {
 
 /// `STRATA_TRACE_CLZERO=1` enables counted `CLZERO` loop fusion diagnostics (Item 49).
 pub fn clzero_loop_fusion_enabled() -> bool {
-    std::env::var("STRATA_TRACE_CLZERO").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_TRACE_CLZERO").is_ok_and(|v| v == "1")
 }
 
 /// First-fault `MONITORX` (3-byte `0F 01 FA`) -> 3x `NOP` (`90 90 90`) patch bytes (Item 49).

@@ -62,25 +62,25 @@ impl ForecastConfig {
     /// Reads configuration from `STRATA_*` environment variables with defaults.
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(v) = std::env::var("STRATA_DRAW_RECORD") {
+        if let Ok(v) = crate::envx::var("STRATA_DRAW_RECORD") {
             cfg.record_enabled = v.trim() != "0";
         }
-        if let Ok(v) = std::env::var("STRATA_PIPELINE_FORECAST") {
+        if let Ok(v) = crate::envx::var("STRATA_PIPELINE_FORECAST") {
             cfg.forecast_enabled = v.trim() != "0";
         }
-        if let Some(n) = std::env::var("STRATA_FORECAST_WINDOW")
+        if let Some(n) = crate::envx::var("STRATA_FORECAST_WINDOW")
             .ok()
             .and_then(|v| v.trim().parse().ok())
         {
             cfg.window_size = n;
         }
-        if let Some(n) = std::env::var("STRATA_FORECAST_SIBLINGS")
+        if let Some(n) = crate::envx::var("STRATA_FORECAST_SIBLINGS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
         {
             cfg.max_siblings = n;
         }
-        if let Some(n) = std::env::var("STRATA_FORECAST_SEGMENT")
+        if let Some(n) = crate::envx::var("STRATA_FORECAST_SEGMENT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
         {
@@ -410,7 +410,7 @@ impl Default for FaceMeshRelocationConfig {
 
 impl FaceMeshRelocationConfig {
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
@@ -543,14 +543,14 @@ impl MissingPsoWaiter {
 
 /// Returns whether `STRATA_BURY_ASYNC` is enabled (default: `true`).
 pub fn bury_async_enabled() -> bool {
-    std::env::var("STRATA_BURY_ASYNC")
+    crate::envx::var("STRATA_BURY_ASYNC")
         .map(|v| v.trim() != "0")
         .unwrap_or(true)
 }
 
 /// Returns whether `STRATA_ASYNC_LAND` is enabled (default: `true`).
 pub fn async_land_enabled() -> bool {
-    std::env::var("STRATA_ASYNC_LAND")
+    crate::envx::var("STRATA_ASYNC_LAND")
         .map(|v| v.trim() != "0")
         .unwrap_or(true)
 }
@@ -727,7 +727,7 @@ impl<L: Send + 'static> Drop for AsyncLandedListRecycler<L> {
 
 /// Returns whether `STRATA_CARD_BATCH` is enabled (default: `true`).
 pub fn card_batch_enabled() -> bool {
-    std::env::var("STRATA_CARD_BATCH")
+    crate::envx::var("STRATA_CARD_BATCH")
         .map(|v| v.trim() != "0")
         .unwrap_or(true)
 }
@@ -989,7 +989,7 @@ pub enum CardStepsStage {
 
 impl CardStepsStage {
     pub fn from_env() -> Self {
-        match std::env::var("STRATA_CARD_STEPS").ok().as_deref() {
+        match crate::envx::var("STRATA_CARD_STEPS").ok().as_deref() {
             Some("1") => Self::ConstantBufferFills,
             Some("2") => Self::FillsAndCopies,
             _ => Self::Off,
@@ -1880,7 +1880,7 @@ impl SubmissionSchedulingSwitches {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 

@@ -108,7 +108,7 @@ fn log_path() -> &'static Mutex<PathBuf> {
 fn ipc_pipe_path() -> &'static Mutex<Option<PathBuf>> {
     static PIPE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
     PIPE.get_or_init(|| {
-        let initial = std::env::var("STRATA_CRASH_PIPE")
+        let initial = crate::envx::var("STRATA_CRASH_PIPE")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -206,7 +206,9 @@ pub fn emit_ipc_crash_report(report: &CrashReport) -> bool {
 pub fn install_panic_hook() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
-        let prev = std::panic::take_hook();
+        // The default hook is intentionally dropped: it would print the raw,
+        // unscrubbed panic message; `log_line` below prints the scrubbed form.
+        let _default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 (*s).to_string()
@@ -241,7 +243,6 @@ pub fn install_panic_hook() {
                     .unwrap_or_default()
             ));
             let _ = emit_ipc_crash_report(&report);
-            prev(info);
         }));
     });
 }
@@ -675,5 +676,23 @@ mod tests {
         assert!(written.contains("test panic \\\"quoted\\\""));
         set_ipc_pipe(None);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn crash_report_json_redacts_user_names() {
+        let report = CrashReport {
+            kind: "panic",
+            code: Some(0xC0000005),
+            message: r"cannot open C:\Users\alice\saves\x.dat".to_string(),
+            location: Some("C:/Users/bob/src/main.rs:1:1".to_string()),
+            backtrace: vec![r"at C:\Users\carol\.cargo\lib.rs".to_string()],
+            timestamp_secs: 1,
+        };
+        let json = report.to_json_line();
+        for name in ["alice", "bob", "carol"] {
+            assert!(!json.contains(name), "{name} leaked: {json}");
+        }
+        assert!(json.contains("<USER>"));
+        assert!(json.contains("\"code\":\"0xC0000005\""));
     }
 }

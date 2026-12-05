@@ -34,7 +34,7 @@ impl SpinConfig {
     /// - `"<frames>"` -> spin for `<frames>` at 0.5 stick_x
     /// - `"<frames>:<stick_x>"` -> custom frame count and stick deflection
     pub fn from_env() -> Self {
-        let Ok(raw) = std::env::var("STRATA_SPIN") else {
+        let Ok(raw) = crate::envx::var("STRATA_SPIN") else {
             return Self::default();
         };
         Self::parse(&raw)

@@ -23,6 +23,9 @@ pub enum PatchResult {
     Applied,
     ByteMismatch,
     ProtectFailed,
+    /// The bytes were written but the original page protection could not be
+    /// restored: the page stays writable. Callers treat this as not applied.
+    RestoreFailed,
 }
 
 /// Validates that `[address, address + length)` does not overflow the 64-bit
@@ -66,11 +69,15 @@ pub unsafe fn write_code(addr: *mut u8, expected: &[u8], replacement: &[u8]) -> 
         if ok == 0 {
             return PatchResult::ProtectFailed;
         }
-        unsafe {
+        let restored = unsafe {
             std::ptr::copy_nonoverlapping(replacement.as_ptr(), addr, replacement.len());
             let mut dummy = 0u32;
-            VirtualProtect(addr.cast(), replacement.len(), old, &mut dummy);
+            let restored = VirtualProtect(addr.cast(), replacement.len(), old, &mut dummy);
             FlushInstructionCache(GetCurrentProcess(), addr.cast(), replacement.len());
+            restored
+        };
+        if restored == 0 {
+            return PatchResult::RestoreFailed;
         }
     }
     #[cfg(unix)]
@@ -136,151 +143,59 @@ impl SiteTable {
     }
 
     /// Parses `<module> <hex-rva>` lines from a write-sites file.
+    /// Malformed lines are dropped; see [`Self::parse_lines_checked`] to learn which.
     pub fn parse_lines(text: &str) -> Self {
+        Self::parse_lines_checked(text).0
+    }
+
+    /// As [`Self::parse_lines`], also returning the 1-based numbers of the
+    /// lines that were neither blank, comments nor `<module> <hex-rva>`.
+    pub fn parse_lines_checked(text: &str) -> (Self, Vec<usize>) {
         let mut t = Self::default();
-        for line in text.lines() {
+        let mut rejected = Vec::new();
+        for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let mut parts = line.split_whitespace();
-            if let (Some(m), Some(hex)) = (parts.next(), parts.next())
-                && let Ok(rva) = usize::from_str_radix(hex.trim_start_matches("0x"), 16)
-            {
-                t.record(m, rva);
+            let parsed = match (parts.next(), parts.next(), parts.next()) {
+                (Some(m), Some(hex), None) => {
+                    let digits = hex
+                        .strip_prefix("0x")
+                        .or_else(|| hex.strip_prefix("0X"))
+                        .unwrap_or(hex);
+                    usize::from_str_radix(digits, 16).ok().map(|rva| (m, rva))
+                }
+                _ => None,
+            };
+            match parsed {
+                Some((m, rva)) => {
+                    t.record(m, rva);
+                }
+                None => rejected.push(n + 1),
             }
         }
-        t
+        (t, rejected)
     }
 }
 
-/// RVA of the `ASSERT_EXIT` block in the title image (`+0x4dcbc97`).
-pub const WIN10_ASSERT_EXIT_RVA: usize = 0x04dc_bc97;
-/// RVA of the leftover debug `int3` (`0xCC`) instruction (`+0x4dcbc9d`) that
-/// crashes with `0x80000003` on Windows 10 instead of falling through to exit.
-pub const WIN10_ASSERT_INT3_RVA: usize = 0x04dc_bc9d;
-
-/// NOPs the leftover Windows 10 title debug assertion `int3` (`0xCC` -> `0x90`)
-/// at `image_base + WIN10_ASSERT_INT3_RVA` so execution falls through to the
-/// function's common exit instead of raising `STATUS_BREAKPOINT` (`0x80000003`).
-///
-/// # Safety
-/// `image_base` must point to a mapped title image of at least `image_size` bytes.
-pub unsafe fn patch_win10_debug_assert_int3(
-    image_base: *mut u8,
-    image_size: usize,
-) -> PatchResult {
-    if image_base.is_null() || WIN10_ASSERT_INT3_RVA >= image_size {
-        return PatchResult::ByteMismatch;
-    }
-    let target = unsafe { image_base.add(WIN10_ASSERT_INT3_RVA) };
-    let res = unsafe { write_code(target, &[0xCC], &[0x90]) };
-    if res == PatchResult::Applied {
-        eprintln!(
-            "[strata-hle][patch] NOPed Win10 debug assert int3 at +{:#x}",
-            WIN10_ASSERT_INT3_RVA
-        );
-    }
-    res
-}
-
-/// Pure-slice variant of [`patch_win10_debug_assert_int3`] for offline/unit testing.
-pub fn patch_win10_debug_assert_int3_slice(image: &mut [u8], rva: usize) -> PatchResult {
-    let Some(byte) = image.get_mut(rva) else {
-        return PatchResult::ByteMismatch;
-    };
-    if *byte != 0xCC {
-        return PatchResult::ByteMismatch;
-    }
-    *byte = 0x90;
-    PatchResult::Applied
-}
-
-/// Rewrites console-only instructions (`clzero`: `0F 01 FC`) to 3-byte NOPs
-/// (`0F 1F 00`) within a bounds-checked `range` of `code`.
-///
-/// Returns `None` if `range` is invalid or out of bounds for `code`, preventing
-/// slice panics on malformed PE code sections.
-pub fn rewrite_console_insns_checked(
-    code: &mut [u8],
-    range: std::ops::Range<usize>,
-) -> Option<usize> {
-    let slice = code.get_mut(range)?;
-    let mut rewritten = 0usize;
-    let mut i = 0usize;
-    while i + 3 <= slice.len() {
-        if slice[i] == 0x0F && slice[i + 1] == 0x01 && slice[i + 2] == 0xFC {
-            slice[i] = 0x0F;
-            slice[i + 1] = 0x1F;
-            slice[i + 2] = 0x00;
-            rewritten += 1;
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    Some(rewritten)
-}
-
-/// Rewrites console-only instructions within `[target_va, target_va + length)`
-/// inside a code image mapped at `base_va`, guarding against 64-bit VA
-/// wrap-around with `checked_add`.
-pub fn rewrite_console_insns_at_va(
-    code: &mut [u8],
-    base_va: usize,
-    target_va: usize,
-    length: usize,
-) -> Option<usize> {
-    let target_end = checked_va_range(target_va, length)?;
-    let image_end = checked_va_range(base_va, code.len())?;
-    if target_va < base_va || target_end > image_end {
-        return None;
-    }
-    let start = target_va - base_va;
-    let end = target_end - base_va;
-    rewrite_console_insns_checked(code, start..end)
-}
+// Console-only instructions (`clzero`, `monitorx`, `mwaitx`, SSE4A) are NOT
+// rewritten statically: a byte scan cannot know instruction boundaries (the
+// pattern also occurs inside immediates, displacements and jump tables) and a
+// NOP in place of `clzero` silently skips the zeroing the title relies on.
+// They fault on the host and are emulated exactly, at their real boundaries,
+// by `crate::veh`. Title-specific one-off byte patches do not belong here.
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn win10_debug_assert_int3_patch_nops_matching_byte() {
-        let mut buf = [0x90u8, 0xCC, 0xC3];
-        assert_eq!(patch_win10_debug_assert_int3_slice(&mut buf, 1), PatchResult::Applied);
-        assert_eq!(buf, [0x90, 0x90, 0xC3]);
-        // Second call sees 0x90 instead of 0xCC and returns ByteMismatch.
-        assert_eq!(
-            patch_win10_debug_assert_int3_slice(&mut buf, 1),
-            PatchResult::ByteMismatch
-        );
-        // Out of bounds returns ByteMismatch.
-        assert_eq!(
-            patch_win10_debug_assert_int3_slice(&mut buf, 10),
-            PatchResult::ByteMismatch
-        );
-        assert_eq!(WIN10_ASSERT_INT3_RVA - WIN10_ASSERT_EXIT_RVA, 6);
-    }
-
-    #[test]
     fn checked_va_range_guards_against_overflow() {
         assert_eq!(checked_va_range(usize::MAX - 4, 8), None);
         assert_eq!(checked_va_range(usize::MAX, 1), None);
         assert_eq!(checked_va_range(0x1000, 0x200), Some(0x1200));
-
-        let mut code = [0x90, 0x0F, 0x01, 0xFC, 0xC3];
-        // Overflowing target VA range returns None instead of wrapping.
-        assert_eq!(
-            rewrite_console_insns_at_va(&mut code, 0x1000, usize::MAX - 2, 16),
-            None
-        );
-        // Valid VA range rewrites clzero cleanly.
-        assert_eq!(
-            rewrite_console_insns_at_va(&mut code, 0x1000, 0x1000, 5),
-            Some(1)
-        );
-        assert_eq!(code, [0x90, 0x0F, 0x1F, 0x00, 0xC3]);
     }
 
     #[test]
@@ -300,15 +215,18 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert!(t.contains("title.exe", 0x1234));
         assert!(t.contains("title.exe", 0x5678));
-    }
 
-    #[test]
-    fn console_insn_rewriter_checks_ranges_and_rewrites_clzero() {
-        let mut code = [0x90, 0x0F, 0x01, 0xFC, 0xC3];
-        // Out-of-bounds range safely returns None.
-        assert_eq!(rewrite_console_insns_checked(&mut code, 0..10), None);
-        // Valid range rewrites clzero to 3-byte NOP.
-        assert_eq!(rewrite_console_insns_checked(&mut code, 0..5), Some(1));
-        assert_eq!(code, [0x90, 0x0F, 0x1F, 0x00, 0xC3]);
+        let (t, rejected) =
+            SiteTable::parse_lines_checked("a.dll 0x10
+bad
+b.dll zz
+c.dll 0X20 extra
+
+# c
+d.dll 30
+");
+        assert_eq!(t.len(), 2);
+        assert!(t.contains("a.dll", 0x10) && t.contains("d.dll", 0x30));
+        assert_eq!(rejected, [2, 3, 4]);
     }
 }

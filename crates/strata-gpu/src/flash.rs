@@ -24,7 +24,7 @@ pub struct FlashDetector {
 
 impl Default for FlashDetector {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_FLASH_DIAG")
+        let enabled = crate::envx::var("STRATA_FLASH_DIAG")
             .map(|v| v.trim() != "0")
             .unwrap_or(false);
         Self::new(enabled, 2.5, 0.25)

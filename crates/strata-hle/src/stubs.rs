@@ -1,25 +1,27 @@
 //! Named stubs for imports nothing implements yet.
 //!
-//! Every unresolved import gets its own 22 bytes of generated code:
+//! Every unresolved import gets its own 26 bytes of generated code:
 //!
 //! ```text
 //! mov rcx, <&'static ImportSite>   ; 48 B9 imm64
+//! mov rdx, [rsp]                   ; 48 8B 14 24   (the caller's return address)
 //! mov rax, <on_unimplemented>      ; 48 B8 imm64
 //! jmp rax                          ; FF E0
 //! ```
 //!
 //! The jump leaves the title's return address on the stack, so the handler
 //! returns straight to the caller, and a call names the exact `dll!function`
-//! that bring-up has to implement next.
+//! that bring-up has to implement next. The first call of each stub also
+//! records its return address (see [`first_callers`]), so a run report can say
+//! which title module called the unimplemented import, not only which import.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
 unsafe extern "system" {
     fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
-    fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old: *mut u32) -> i32;
     fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn IsDebuggerPresent() -> i32;
@@ -31,8 +33,7 @@ unsafe extern "system" {
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
-const PAGE_READWRITE: u32 = 0x04;
-const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const ARENA_BYTES: usize = 0x1_0000;
 const STUB_SLOT: usize = 32;
 const E_NOTIMPL: u64 = 0x8000_4001;
@@ -92,6 +93,68 @@ pub struct ImportSite {
     pub dll: String,
     pub symbol: String,
     pub calls: AtomicU64,
+    /// Return address of the first call (0 until called): where in the title
+    /// the unimplemented import was reached from.
+    first_caller: AtomicUsize,
+}
+
+impl ImportSite {
+    /// Return address of the first call to this stub, if it was ever called.
+    pub fn first_caller_address(&self) -> Option<usize> {
+        match self.first_caller.load(Ordering::Relaxed) {
+            0 => None,
+            addr => Some(addr),
+        }
+    }
+}
+
+/// First call of one unresolved-import stub, for the run report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstCaller {
+    pub dll: String,
+    pub symbol: String,
+    pub calls: u64,
+    /// Return address into the calling code.
+    pub return_address: usize,
+    /// `module+0xrva` of `return_address` (the bare address if no module
+    /// owns it), resolved when this report is built.
+    pub location: String,
+}
+
+/// Every stub called at least once with the place it was first called from,
+/// in stub creation order.
+pub fn first_callers() -> Vec<FirstCaller> {
+    // Collect under the lock, resolve outside it: resolving takes other locks.
+    let called: Vec<(String, String, u64, usize)> = {
+        let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.stubs
+            .iter()
+            .filter_map(|(_, s)| {
+                let ret = s.first_caller_address()?;
+                Some((s.dll.clone(), s.symbol.clone(), s.calls.load(Ordering::Relaxed), ret))
+            })
+            .collect()
+    };
+    called
+        .into_iter()
+        .map(|(dll, symbol, calls, return_address)| FirstCaller {
+            dll,
+            symbol,
+            calls,
+            return_address,
+            location: describe_return_address(return_address),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn describe_return_address(addr: usize) -> String {
+    crate::crash::describe_address(addr)
+}
+
+#[cfg(not(windows))]
+fn describe_return_address(addr: usize) -> String {
+    format!("0x{addr:x}")
 }
 
 struct Arena {
@@ -115,8 +178,15 @@ fn registry() -> &'static Mutex<Registry> {
     })
 }
 
-extern "system" fn on_unimplemented(site: &'static ImportSite) -> u64 {
+extern "system" fn on_unimplemented(site: &'static ImportSite, return_address: usize) -> u64 {
     crate::thunks::note_unimplemented_call();
+    // First caller wins; recorded before any policy can exit the process.
+    let _ = site.first_caller.compare_exchange(
+        0,
+        return_address,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     let (dll, symbol) = (&site.dll, &site.symbol);
     match policy() {
@@ -153,13 +223,14 @@ extern "system" fn on_unimplemented(site: &'static ImportSite) -> u64 {
     }
 }
 
-fn encode_stub(site: usize, handler: usize) -> [u8; 22] {
-    let mut code = [0u8; 22];
+fn encode_stub(site: usize, handler: usize) -> [u8; 26] {
+    let mut code = [0u8; 26];
     code[0..2].copy_from_slice(&[0x48, 0xB9]);
     code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
-    code[10..12].copy_from_slice(&[0x48, 0xB8]);
-    code[12..20].copy_from_slice(&(handler as u64).to_le_bytes());
-    code[20..22].copy_from_slice(&[0xFF, 0xE0]);
+    code[10..14].copy_from_slice(&[0x48, 0x8B, 0x14, 0x24]);
+    code[14..16].copy_from_slice(&[0x48, 0xB8]);
+    code[16..24].copy_from_slice(&(handler as u64).to_le_bytes());
+    code[24..26].copy_from_slice(&[0xFF, 0xE0]);
     code
 }
 
@@ -179,13 +250,17 @@ pub fn stub_for(dll: &str, symbol: &str) -> Option<usize> {
         .as_ref()
         .is_none_or(|a| a.used + STUB_SLOT > ARENA_BYTES)
     {
-        // SAFETY: a fresh allocation; protections are managed below.
+        // Executable *and* writable for the arena's life: stubs are appended
+        // while other threads may be calling stubs on the same page, so the page
+        // must never lose execute permission (toggling it per stub made a
+        // concurrent call fault). Only unwritten slots are ever written.
+        // SAFETY: a fresh allocation.
         let page = unsafe {
             VirtualAlloc(
                 std::ptr::null_mut(),
                 ARENA_BYTES,
                 MEM_COMMIT_RESERVE,
-                PAGE_EXECUTE_READ,
+                PAGE_EXECUTE_READWRITE,
             )
         };
         if page.is_null() {
@@ -204,17 +279,16 @@ pub fn stub_for(dll: &str, symbol: &str) -> Option<usize> {
         dll: dll.to_owned(),
         symbol: symbol.to_owned(),
         calls: AtomicU64::new(0),
+        first_caller: AtomicUsize::new(0),
     }));
     let code = encode_stub(
         site as *const ImportSite as usize,
         on_unimplemented as *const () as usize,
     );
-    let mut old = 0;
-    // SAFETY: `addr..addr+32` lies inside our arena page; no code runs there yet.
+    // SAFETY: `addr..addr+32` lies inside our RWX arena page and is an unused
+    // slot: nothing can call it before it is returned below.
     unsafe {
-        VirtualProtect(addr as *mut c_void, STUB_SLOT, PAGE_READWRITE, &mut old);
         std::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len());
-        VirtualProtect(addr as *mut c_void, STUB_SLOT, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, STUB_SLOT);
     }
     reg.stubs.push((addr, site));
@@ -297,7 +371,7 @@ mod tests {
     #[test]
     fn trap_reports_import_and_exits_without_breakpoint() {
         const CHILD: &str = "STRATA_TEST_UNIMPLEMENTED_TRAP_CHILD";
-        if std::env::var_os(CHILD).is_some() {
+        if crate::envx::var_os(CHILD).is_some() {
             set_policy(UnimplementedPolicy::Trap);
             let addr = stub_for("example.dll", "MissingExample").unwrap();
             let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr) };
@@ -321,8 +395,64 @@ mod tests {
     }
 
     #[test]
+    fn stub_encoding_passes_site_and_return_address() {
+        let code = encode_stub(0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00u64 as usize);
+        assert_eq!(&code[0..2], &[0x48, 0xB9]);
+        assert_eq!(&code[2..10], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&code[10..14], &[0x48, 0x8B, 0x14, 0x24]); // mov rdx, [rsp]
+        assert_eq!(&code[24..], &[0xFF, 0xE0]);
+        assert!(code.len() <= STUB_SLOT);
+    }
+
+    #[test]
+    fn first_caller_is_recorded_once_with_its_module() {
+        let _policy = policy_lock(UnimplementedPolicy::ReturnZero);
+        let addr = stub_for("firstcall.dll", "StrataFirstCaller").unwrap();
+        let site = site_of(addr).unwrap();
+        assert_eq!(site.first_caller_address(), None);
+        assert!(!first_callers().iter().any(|c| c.symbol == "StrataFirstCaller"));
+        let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr) };
+        f();
+        let first = site.first_caller_address().expect("recorded");
+        f();
+        f();
+        assert_eq!(site.first_caller_address(), Some(first));
+        let report = first_callers()
+            .into_iter()
+            .find(|c| c.symbol == "StrataFirstCaller")
+            .expect("in the report");
+        assert_eq!((report.calls, report.return_address), (3, first));
+        // The return address is inside this test binary, so it resolves to a module.
+        assert!(report.location.contains("+0x"), "{}", report.location);
+    }
+
+    #[test]
     fn policy_parses_from_cli_words() {
         assert_eq!("zero".parse(), Ok(UnimplementedPolicy::ReturnZero));
         assert!("loud".parse::<UnimplementedPolicy>().is_err());
+    }
+
+    #[test]
+    fn creating_stubs_never_makes_an_existing_stub_unexecutable() {
+        let _policy = policy_lock(UnimplementedPolicy::ReturnZero);
+        let first = stub_for("race.dll", "StrataRaceFirst").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let caller = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(first) };
+                let mut calls = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    assert_eq!(f(), 0);
+                    calls += 1;
+                }
+                calls
+            })
+        };
+        for i in 0..400 {
+            assert!(stub_for("race.dll", &format!("StrataRace{i}")).is_some());
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(caller.join().unwrap() > 0);
     }
 }

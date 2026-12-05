@@ -1290,7 +1290,7 @@ mod tests {
     fn msaa_resolve_gpu_matches_cpu_on_non_aligned_extent() {
         // Explicit opt-in ensures an unavailable GPU is distinguishable from a
         // successful comparison in environments that run hardware validation.
-        if std::env::var_os("STRATA_RUN_GPU_TESTS").is_none() {
+        if crate::envx::var_os("STRATA_RUN_GPU_TESTS").is_none() {
             eprintln!("SKIPPED: GPU parity requires STRATA_RUN_GPU_TESTS");
             return;
         }
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[test]
     fn bcpack_decode_gpu_matches_cpu_for_all_formats_and_partial_workgroups() {
-        if std::env::var_os("STRATA_RUN_GPU_TESTS").is_none() {
+        if crate::envx::var_os("STRATA_RUN_GPU_TESTS").is_none() {
             eprintln!("SKIPPED: GPU parity requires STRATA_RUN_GPU_TESTS");
             return;
         }
@@ -1655,7 +1655,7 @@ impl LeaveOutFilter {
     }
 
     pub fn from_env() -> Self {
-        let spec = std::env::var("STRATA_LEAVE_OUT")
+        let spec = crate::envx::var("STRATA_LEAVE_OUT")
             .ok();
         Self::from_spec(spec.as_deref())
     }

@@ -29,6 +29,8 @@ pub enum PeError {
     TruncatedSectionTable,
     #[error("PE section {name} extends outside the image or file")]
     BadSectionRange { name: String },
+    #[error("import table is implausibly large (more than {limit} thunks)")]
+    ImportTableTooLarge { limit: usize },
     #[error("refusing {target:?} write at RVA 0x{rva:x} (len {len}) inside PE headers (size_of_headers=0x{size_of_headers:x})")]
     WriteInsidePeHeaders {
         target: HeaderWriteTarget,
@@ -101,10 +103,15 @@ pub struct Pe64Info {
     pub entry_rva: u32,
     pub size_of_image: u32,
     pub size_of_headers: u32,
+    /// `SizeOfStackReserve`: the stack the entry thread asks for.
+    pub stack_reserve: u64,
     pub reloc_dir_rva: u32,
     pub reloc_dir_size: u32,
     pub tls_dir_rva: u32,
     pub tls_dir_size: u32,
+    /// `IMAGE_DIRECTORY_ENTRY_EXCEPTION` (`.pdata`, an array of `RUNTIME_FUNCTION`).
+    pub exception_dir_rva: u32,
+    pub exception_dir_size: u32,
     pub sections: Vec<Section>,
     pub imports: Vec<ImportDll>,
     pub exports: Vec<ExportFunc>,
@@ -201,6 +208,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
     let image_base = u64_at(bytes, opt_off + 24);
     let size_of_image = u32_at(bytes, opt_off + 56);
     let size_of_headers = u32_at(bytes, opt_off + 60);
+    let stack_reserve = u64_at(bytes, opt_off + 72);
     let num_rva_and_sizes = u32_at(bytes, opt_off + 108) as usize;
     if num_rva_and_sizes > (opt_size - 112) / 8 {
         return Err(PeError::InvalidOptionalHeader);
@@ -223,6 +231,14 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
         (
             u32_at(bytes, opt_off + 112 + 5 * 8),
             u32_at(bytes, opt_off + 112 + 5 * 8 + 4),
+        )
+    } else {
+        (0, 0)
+    };
+    let (exception_dir_rva, exception_dir_size) = if num_rva_and_sizes >= 4 {
+        (
+            u32_at(bytes, opt_off + 112 + 3 * 8),
+            u32_at(bytes, opt_off + 112 + 3 * 8 + 4),
         )
     } else {
         (0, 0)
@@ -272,9 +288,25 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
     }
 
     let mut imports = Vec::new();
+    // Shared across all descriptors so overlapping descriptors pointing at one
+    // large thunk table cannot multiply into gigabytes of names.
+    let mut thunk_budget = MAX_IMPORT_THUNKS;
     if import_dir_rva != 0 {
-        if let Some(mut desc_off) = rva_to_offset(&sections, import_dir_rva) {
-            while desc_off + 20 <= bytes.len() {
+        if let (Some(mut desc_off), Some(limit)) = (
+            rva_to_offset(&sections, import_dir_rva),
+            section_file_end(bytes, &sections, import_dir_rva),
+        ) {
+            let mut descriptors = 0usize;
+            // The descriptor array must end inside the file-backed section
+            // that holds it; a missing null terminator must not walk into
+            // the next section's bytes.
+            while desc_off.checked_add(20).is_some_and(|end| end <= limit) {
+                descriptors += 1;
+                if descriptors > MAX_IMPORT_DESCRIPTORS {
+                    return Err(PeError::ImportTableTooLarge {
+                        limit: MAX_IMPORT_DESCRIPTORS,
+                    });
+                }
                 let orig_first_thunk = u32_at(bytes, desc_off);
                 let name_rva = u32_at(bytes, desc_off + 12);
                 let first_thunk = u32_at(bytes, desc_off + 16);
@@ -294,7 +326,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                 imports.push(ImportDll {
                     dll_name,
                     first_thunk_rva: first_thunk,
-                    functions: read_thunk_names(bytes, &sections, thunk_rva),
+                    functions: read_thunk_names(bytes, &sections, thunk_rva, &mut thunk_budget)?,
                     delay_module_handle_rva: None,
                 });
                 desc_off += 20;
@@ -305,8 +337,18 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
     // Delay-load imports (#13): IMAGE_DELAYLOAD_DESCRIPTOR, 32 bytes each.
     // Only the RVA-based form (Attributes bit 0) that every modern linker emits.
     if delay_dir_rva != 0 {
-        if let Some(mut d_off) = rva_to_offset(&sections, delay_dir_rva) {
-            while d_off + 32 <= bytes.len() {
+        if let (Some(mut d_off), Some(limit)) = (
+            rva_to_offset(&sections, delay_dir_rva),
+            section_file_end(bytes, &sections, delay_dir_rva),
+        ) {
+            let mut descriptors = 0usize;
+            while d_off.checked_add(32).is_some_and(|end| end <= limit) {
+                descriptors += 1;
+                if descriptors > MAX_IMPORT_DESCRIPTORS {
+                    return Err(PeError::ImportTableTooLarge {
+                        limit: MAX_IMPORT_DESCRIPTORS,
+                    });
+                }
                 let attributes = u32_at(bytes, d_off);
                 let field = |at: usize| delay_field_rva(attributes, u32_at(bytes, d_off + at), image_base);
                 if u32_at(bytes, d_off + 4) == 0 {
@@ -324,7 +366,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                     imports.push(ImportDll {
                         dll_name,
                         first_thunk_rva: iat_rva,
-                        functions: read_thunk_names(bytes, &sections, int_rva),
+                        functions: read_thunk_names(bytes, &sections, int_rva, &mut thunk_budget)?,
                         delay_module_handle_rva: Some(handle_rva),
                     });
                 }
@@ -353,6 +395,11 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                 let ords_rva = u32_at(bytes, exp_off + 36);
                 let exp_end_rva = export_dir_rva.checked_add(export_dir_size);
 
+                // Each table must stay inside the file-backed section that
+                // holds it, not merely inside the file.
+                let funcs_limit = section_file_end(bytes, &sections, funcs_rva).unwrap_or(0);
+                let names_limit = section_file_end(bytes, &sections, names_rva).unwrap_or(0);
+                let ords_limit = section_file_end(bytes, &sections, ords_rva).unwrap_or(0);
                 if let Some(f_off) = rva_to_offset(&sections, funcs_rva) {
                     let mut names_by_idx: std::collections::HashMap<usize, Vec<String>> =
                         std::collections::HashMap::new();
@@ -361,7 +408,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                         rva_to_offset(&sections, ords_rva),
                     ) {
                         for i in 0..num_names {
-                            if n_off + i * 4 + 4 > bytes.len() || o_off + i * 2 + 2 > bytes.len() {
+                            if n_off + i * 4 + 4 > names_limit || o_off + i * 2 + 2 > ords_limit {
                                 break;
                             }
                             let name_rva = u32_at(bytes, n_off + i * 4);
@@ -376,7 +423,7 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                     }
 
                     for ord_idx in 0..num_funcs {
-                        if f_off + ord_idx * 4 + 4 > bytes.len() {
+                        if f_off + ord_idx * 4 + 4 > funcs_limit {
                             break;
                         }
                         let fn_rva = u32_at(bytes, f_off + ord_idx * 4);
@@ -429,10 +476,13 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
         entry_rva,
         size_of_image,
         size_of_headers,
+        stack_reserve,
         reloc_dir_rva,
         reloc_dir_size,
         tls_dir_rva,
         tls_dir_size,
+        exception_dir_rva,
+        exception_dir_size,
         sections,
         imports,
         exports,
@@ -464,16 +514,29 @@ pub const INVALID_IMPORT_NAME_PREFIX: &str = "<invalid import name at RVA ";
 /// sections, unterminated, empty, or with the reserved bits 31..62 set)
 /// becomes a placeholder rather than being skipped, which would shift every
 /// later import into the wrong slot.
-fn read_thunk_names(bytes: &[u8], sections: &[Section], thunk_rva: u32) -> Vec<String> {
+fn read_thunk_names(
+    bytes: &[u8],
+    sections: &[Section],
+    thunk_rva: u32,
+    budget: &mut usize,
+) -> Result<Vec<String>, PeError> {
     let mut functions = Vec::new();
     let Some(mut t_off) = rva_to_offset(sections, thunk_rva) else {
-        return functions;
+        return Ok(functions);
     };
-    while t_off + 8 <= bytes.len() {
+    // The table must end inside the file-backed section that holds it.
+    let limit = section_file_end(bytes, sections, thunk_rva).unwrap_or(bytes.len());
+    while t_off.checked_add(8).is_some_and(|end| end <= limit) {
         let entry = u64_at(bytes, t_off);
         if entry == 0 {
             break;
         }
+        if *budget == 0 {
+            return Err(PeError::ImportTableTooLarge {
+                limit: MAX_IMPORT_THUNKS,
+            });
+        }
+        *budget -= 1;
         if (entry >> 63) != 0 {
             functions.push(format!("ordinal#{}", entry & 0xffff));
         } else {
@@ -487,7 +550,52 @@ fn read_thunk_names(bytes: &[u8], sections: &[Section], thunk_rva: u32) -> Vec<S
         }
         t_off += 8;
     }
-    functions
+    Ok(functions)
+}
+
+/// Upper bound on import thunks across all descriptors of one image.
+pub const MAX_IMPORT_THUNKS: usize = 1 << 18;
+
+/// Upper bound on import (and, separately, delay-load) descriptors per image.
+pub const MAX_IMPORT_DESCRIPTORS: usize = 4096;
+
+/// File offset one past the last file-backed byte of the section containing
+/// `rva`, clamped to the file length. `None` when `rva` is not file-backed.
+pub(crate) fn section_file_end(bytes: &[u8], sections: &[Section], rva: u32) -> Option<usize> {
+    let s = sections
+        .iter()
+        .find(|s| rva.checked_sub(s.virtual_addr).is_some_and(|r| r < s.raw_size))?;
+    let end = usize::try_from(u64::from(s.raw_offset) + u64::from(s.raw_size)).ok()?;
+    Some(end.min(bytes.len()))
+}
+
+/// Function ranges `(begin_rva, end_rva)` from the image's `.pdata`
+/// (`RUNTIME_FUNCTION` array of 12-byte entries) in file `bytes`. Entries that
+/// are empty, inverted, or lie outside `size_of_image` are dropped; a table
+/// that does not fit its file-backed section yields only the entries that do.
+pub fn runtime_function_ranges(bytes: &[u8], pe: &Pe64Info) -> Vec<(u32, u32)> {
+    if pe.exception_dir_rva == 0 || pe.exception_dir_size < 12 {
+        return Vec::new();
+    }
+    let Some(start) = rva_to_offset(&pe.sections, pe.exception_dir_rva) else {
+        return Vec::new();
+    };
+    let Some(section_end) = section_file_end(bytes, &pe.sections, pe.exception_dir_rva) else {
+        return Vec::new();
+    };
+    let end = start
+        .saturating_add(pe.exception_dir_size as usize)
+        .min(section_end);
+    let mut out = Vec::new();
+    let mut off = start;
+    while off + 12 <= end {
+        let (begin, finish) = (u32_at(bytes, off), u32_at(bytes, off + 4));
+        if begin < finish && finish <= pe.size_of_image {
+            out.push((begin, finish));
+        }
+        off += 12;
+    }
+    out
 }
 
 pub(crate) fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
@@ -553,6 +661,15 @@ pub(crate) fn u32_at(b: &[u8], o: usize) -> u32 {
 
 pub(crate) fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Reject an entry point outside the image before mapping or invoking it.
+/// A zero entry point is valid for images without initialization code.
+pub fn validate_entry_rva(info: &Pe64Info) -> Result<(), PeError> {
+    if info.entry_rva != 0 && info.entry_rva >= info.size_of_image {
+        return Err(PeError::InvalidOptionalHeader);
+    }
+    Ok(())
 }
 
 /// Pre-allocation strict PE32+ layout validator: checks headers, entry point,
@@ -806,10 +923,13 @@ mod tests {
             entry_rva: 0x1000,
             size_of_image: 0x4000,
             size_of_headers: 0x400,
+            stack_reserve: 0x10_0000,
             reloc_dir_rva: 0x3000,
             reloc_dir_size: 0x20,
             tls_dir_rva: 0,
             tls_dir_size: 0,
+            exception_dir_rva: 0,
+            exception_dir_size: 0,
             sections: vec![
                 Section {
                     name: ".text".into(),
@@ -831,6 +951,20 @@ mod tests {
             imports: Vec::new(),
             exports: Vec::new(),
         }
+    }
+
+    #[test]
+    fn runtime_function_ranges_stop_at_section_end() {
+        let mut pe = sample_pe();
+        pe.exception_dir_rva = 0x31f4;
+        pe.exception_dir_size = 24;
+        let mut bytes = vec![0; 0x160c];
+        bytes[0x15f4..0x15f8].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[0x15f8..0x15fc].copy_from_slice(&0x1010u32.to_le_bytes());
+        // Plausible bytes after the section must not become another function.
+        bytes[0x1600..0x1604].copy_from_slice(&0x1020u32.to_le_bytes());
+        bytes[0x1604..0x1608].copy_from_slice(&0x1030u32.to_le_bytes());
+        assert_eq!(runtime_function_ranges(&bytes, &pe), vec![(0x1000, 0x1010)]);
     }
 
     #[test]
@@ -875,10 +1009,13 @@ mod tests {
             entry_rva: 0x1000,
             size_of_image: 0x4000,
             size_of_headers: 0x400,
+            stack_reserve: 0x10_0000,
             reloc_dir_rva: 0,
             reloc_dir_size: 0,
             tls_dir_rva: 0,
             tls_dir_size: 0,
+            exception_dir_rva: 0,
+            exception_dir_size: 0,
             sections: Vec::new(),
             imports: Vec::new(),
             exports: Vec::new(),
@@ -1063,5 +1200,114 @@ mod tests {
         assert_eq!(delay_field_rva(0, 0x0040_2000, 0x0040_0000), 0x2000);
         assert_eq!(delay_field_rva(0, 0x2000, 0x0040_0000), 0);
         assert_eq!(delay_field_rva(0, 0x2000, base), 0);
+    }
+
+    #[test]
+    fn thunk_walk_stops_at_section_end_and_budget_is_enforced() {
+        // One section holding a thunk table with no terminator: the walk must
+        // stop at the section's raw end, not run into trailing file bytes.
+        let sections = vec![Section {
+            name: ".idata".into(),
+            virtual_addr: 0x1000,
+            virtual_size: 0x10,
+            raw_offset: 0x10,
+            raw_size: 0x10,
+            characteristics: 0,
+        }];
+        let mut bytes = vec![0u8; 0x100];
+        for i in 0..2 {
+            bytes[0x10 + i * 8..0x18 + i * 8].copy_from_slice(&(1u64 << 63 | 5).to_le_bytes());
+        }
+        // Non-zero bytes after the section must not be consumed.
+        for i in 0..4 {
+            bytes[0x20 + i * 8..0x28 + i * 8].copy_from_slice(&(1u64 << 63 | 7).to_le_bytes());
+        }
+        let mut budget = 100;
+        let names = read_thunk_names(&bytes, &sections, 0x1000, &mut budget).unwrap();
+        assert_eq!(names, vec!["ordinal#5", "ordinal#5"]);
+        assert_eq!(budget, 98);
+        let mut budget = 1;
+        assert!(matches!(
+            read_thunk_names(&bytes, &sections, 0x1000, &mut budget),
+            Err(PeError::ImportTableTooLarge { .. })
+        ));
+    }
+
+    /// Descriptors fill `.rdata` to its last whole slot and the section ends
+    /// without a terminator, while `.data` (next in the file) opens with one
+    /// more plausible descriptor: the walk must stop at the section end.
+    #[test]
+    fn import_descriptor_walk_stops_at_the_end_of_its_section() {
+        use crate::testpe::{DATA, RDATA, TestPe, at};
+        let mut pe = TestPe::default();
+        at(&mut pe.rdata, 0x10, b"a.dll ");
+        let desc = [0u32, 0, 0, RDATA + 0x10, RDATA + 0x20].map(u32::to_le_bytes).concat();
+        for i in 0..12 {
+            at(&mut pe.rdata, 0x100 + i * 20, &desc);
+        }
+        // 16 non-zero spare bytes: a 13th descriptor would straddle into `.data`.
+        at(&mut pe.rdata, 0x1F0, &[0xFF; 16]);
+        at(&mut pe.data, 0, &desc);
+        at(&mut pe.data, 0x10, b"leak ");
+        pe.dirs = vec![(1, RDATA + 0x100, 260)];
+        let info = parse_pe64(&pe.build()).unwrap();
+        assert_eq!(info.imports.len(), 12);
+        assert!(info.imports.iter().all(|d| d.dll_name == "a.dll"));
+        let _ = DATA;
+    }
+
+    #[test]
+    fn delay_descriptor_walk_stops_at_the_end_of_its_section() {
+        use crate::testpe::{RDATA, TestPe, at};
+        let mut pe = TestPe::default();
+        at(&mut pe.rdata, 0x10, b"d.dll ");
+        let desc = [1u32, RDATA + 0x10, RDATA + 0x18, RDATA + 0x20, RDATA + 0x30, 0, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        // Last 32-byte slot of `.rdata`; `.data` begins with an identical one.
+        at(&mut pe.rdata, 0x1E0, &desc);
+        at(&mut pe.data, 0, &desc);
+        pe.dirs = vec![(13, RDATA + 0x1E0, 64)];
+        let info = parse_pe64(&pe.build()).unwrap();
+        let delay: Vec<_> = info
+            .imports
+            .iter()
+            .filter(|d| d.delay_module_handle_rva.is_some())
+            .collect();
+        assert_eq!(delay.len(), 1);
+        assert_eq!(delay[0].dll_name, "d.dll");
+    }
+
+    #[test]
+    fn unterminated_descriptor_at_the_section_end_is_not_read_past_it() {
+        use crate::testpe::{RDATA, TestPe, at};
+        // Directory starts 8 bytes before the end of `.rdata`: no whole
+        // descriptor fits in the section, however the next bytes look.
+        let mut pe = TestPe::default();
+        at(&mut pe.data, 0, &[0xFF; 40]);
+        pe.dirs = vec![(1, RDATA + 0x1F8, 40)];
+        let info = parse_pe64(&pe.build()).unwrap();
+        assert!(info.imports.is_empty());
+    }
+
+    #[test]
+    fn export_tables_cannot_extend_past_their_section() {
+        use crate::testpe::{RDATA, TestPe, at};
+        let mut pe = TestPe::default();
+        pe.dll = true;
+        // Export directory at the very end of `.rdata`: functions table
+        // claims 3 entries but only one fits before the section ends.
+        let dir = 0x1D0usize;
+        let hdr = [0u32, 0, 0, 0, 1, 3, 0, RDATA + 0x1FC, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        at(&mut pe.rdata, dir, &hdr);
+        at(&mut pe.rdata, 0x1FC, &0x1000u32.to_le_bytes());
+        // The words after the section end (in `.data`) look like valid RVAs.
+        at(&mut pe.data, 0, &[0x00, 0x10, 0, 0, 0x04, 0x10, 0, 0]);
+        pe.dirs = vec![(0, RDATA + dir as u32, 0x30)];
+        let info = parse_pe64(&pe.build()).unwrap();
+        assert_eq!(info.exports.len(), 1);
+        assert_eq!(info.exports[0].ordinal, 1);
     }
 }

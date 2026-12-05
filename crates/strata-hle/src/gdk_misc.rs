@@ -27,7 +27,7 @@ fn token(out: *mut u64) -> i32 {
 /// Local users: `STRATA_USERS` of them (1..=4, default 1), handle `n`,
 /// local id `n`, xuid `0x0009_0000_0000_000n`.
 pub fn user_count() -> u64 {
-    std::env::var("STRATA_USERS")
+    crate::envx::var("STRATA_USERS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(1)
@@ -331,7 +331,7 @@ unsafe extern "system" fn user_find_controller_result(
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn pkg_user_locale(size: usize, out: *mut c_char) -> i32 {
-    let locale = std::env::var("STRATA_LOCALE").unwrap_or_else(|_| "en-US".into());
+    let locale = crate::envx::var("STRATA_LOCALE").unwrap_or_else(|_| "en-US".into());
     if out.is_null() || size < locale.len() + 1 {
         return 0x8007_007A_u32 as i32;
     }
@@ -712,7 +712,7 @@ unsafe extern "system" fn caption_properties(out: *mut CaptionProperties) -> i32
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let enabled = std::env::var_os("STRATA_CLOSED_CAPTIONS").is_some();
+    let enabled = crate::envx::var_os("STRATA_CLOSED_CAPTIONS").is_some();
     unsafe {
         *out = CaptionProperties {
             background: 0xff00_0000, // opaque black (A, B, G, R from the top)

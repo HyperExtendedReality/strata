@@ -251,7 +251,7 @@ pub fn process_private_bytes() -> Option<u64> {
 pub fn compile_memory_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("STRATA_COMPILE_MEMORY").is_none_or(|v| v != "0")
+        crate::envx::var_os("STRATA_COMPILE_MEMORY").is_none_or(|v| v != "0")
     })
 }
 
@@ -260,8 +260,8 @@ pub fn configured_floors() -> MemoryFloors {
     static FLOORS: OnceLock<MemoryFloors> = OnceLock::new();
     *FLOORS.get_or_init(|| {
         floors_of(
-            std::env::var("STRATA_MEMORY_FLOOR_MB").ok().as_deref(),
-            std::env::var("STRATA_COMMIT_FLOOR_MB").ok().as_deref(),
+            crate::envx::var("STRATA_MEMORY_FLOOR_MB").ok().as_deref(),
+            crate::envx::var("STRATA_COMMIT_FLOOR_MB").ok().as_deref(),
         )
     })
 }

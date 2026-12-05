@@ -92,7 +92,7 @@ impl BindlessFeedbackEvictor {
         if let Some(existing) = self.slots.get_mut(&slot) {
             if existing.state == SlotState::Evicted && existing.view_hash == view_hash {
                 existing.state = SlotState::Parked;
-                self.parked_hits += 1;
+                self.parked_hits = self.parked_hits.saturating_add(1);
                 return SlotState::Parked;
             }
             if existing.state == SlotState::Resident {
@@ -109,7 +109,7 @@ impl BindlessFeedbackEvictor {
                 state: SlotState::Resident,
             },
         );
-        self.resident_bytes += bytes;
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
         SlotState::Resident
     }
 
@@ -119,7 +119,7 @@ impl BindlessFeedbackEvictor {
             entry.last_read_sec = now_sec;
             if entry.state != SlotState::Resident {
                 entry.state = SlotState::Resident;
-                self.resident_bytes += entry.bytes;
+                self.resident_bytes = self.resident_bytes.saturating_add(entry.bytes);
             }
         }
     }
@@ -160,7 +160,7 @@ impl BindlessFeedbackEvictor {
             if let Some(entry) = self.slots.get_mut(&slot) {
                 entry.state = SlotState::Evicted;
                 self.resident_bytes = self.resident_bytes.saturating_sub(entry.bytes);
-                self.evictions += 1;
+                self.evictions = self.evictions.saturating_add(1);
                 evicted.push(slot);
             }
         }
@@ -201,7 +201,7 @@ impl BindlessFeedbackEvictor {
         if let Some(entry) = self.slots.get_mut(&slot) {
             entry.state = SlotState::Evicted;
             self.resident_bytes = self.resident_bytes.saturating_sub(entry.bytes);
-            self.evictions += 1;
+            self.evictions = self.evictions.saturating_add(1);
             return Ok(true);
         }
         Ok(false)
@@ -236,7 +236,8 @@ impl TransientRingTrimmer {
             self.peak_recent_bytes = used_bytes;
         }
         if used_bytes > self.current_bytes {
-            self.current_bytes = used_bytes.next_power_of_two();
+            // `next_power_of_two` overflows (panic/0) above 2^63: keep the exact size.
+            self.current_bytes = used_bytes.checked_next_power_of_two().unwrap_or(used_bytes);
             self.idle_windows = 0;
         }
     }
@@ -245,7 +246,7 @@ impl TransientRingTrimmer {
     pub fn tick_trim(&mut self) -> Option<u64> {
         let peak = std::mem::take(&mut self.peak_recent_bytes);
         if self.current_bytes > self.baseline_bytes && peak <= self.baseline_bytes {
-            self.idle_windows += 1;
+            self.idle_windows = self.idle_windows.saturating_add(1);
             if self.idle_windows >= self.shrink_after_windows {
                 self.current_bytes = self.baseline_bytes;
                 self.idle_windows = 0;
@@ -284,7 +285,10 @@ impl BudgetSlabPacker {
         let max_slots = (PACKED_SLAB_BYTES / BUDGET_SLOT_BYTES) as u32;
         for (base, used, last_epoch) in &mut self.slabs {
             if *used < max_slots {
-                let addr = *base + u64::from(*used) * BUDGET_SLOT_BYTES;
+                // A slab whose span would wrap the address space is unusable.
+                let Some(addr) = base.checked_add(u64::from(*used) * BUDGET_SLOT_BYTES) else {
+                    continue;
+                };
                 *used += 1;
                 *last_epoch = (*last_epoch).max(epoch);
                 return Some(addr);
@@ -357,7 +361,7 @@ pub struct LatencyHistogram {
 impl LatencyHistogram {
     /// Record a sample in microseconds (`<100us`, `<200us`, ..., `>=819.2ms`).
     pub fn record_us(&mut self, us: u64) {
-        self.total_samples += 1;
+        self.total_samples = self.total_samples.saturating_add(1);
         if us > self.max_us {
             self.max_us = us;
         }
@@ -367,7 +371,7 @@ impl LatencyHistogram {
             threshold *= 2;
             idx += 1;
         }
-        self.buckets[idx] += 1;
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
     }
 }
 
@@ -386,9 +390,9 @@ pub struct MemoryTelemetry {
 impl MemoryTelemetry {
     pub fn total_vram_bytes(&self) -> u64 {
         self.vram_textures_bytes
-            + self.vram_buffers_bytes
-            + self.vram_rt_as_bytes
-            + self.vram_staging_bytes
+            .saturating_add(self.vram_buffers_bytes)
+            .saturating_add(self.vram_rt_as_bytes)
+            .saturating_add(self.vram_staging_bytes)
     }
 
     pub fn to_csv_line(&self, elapsed_s: u64) -> String {
@@ -413,17 +417,26 @@ pub fn mapping_gen() -> u64 {
 }
 
 pub fn bump_mapping_gen() -> u64 {
-    MAPPING_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    MAPPING_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1)
 }
 
+/// Upper bound on distinct hot cards (64 KiB each, 64 GiB of address space) before
+/// the tracker degrades to treating every card as hot.
+pub const MAX_HOT_CARDS: usize = 1 << 20;
+/// Upper bound on queued touched spans before in-place coalescing.
+pub const MAX_TOUCHED_SPANS: usize = 1 << 16;
+
+#[derive(Debug, Clone)]
 /// Hot/lean GPU memory compare tracker (`CARD_COMPARE_EVERY = 30`): sweeps all
 /// GPU-writable ranges every `N` submissions and only hot 64 KiB cards in
 /// between, with overlapping-span coalescing and dirty-only `CARD_TOUCHED`.
-#[derive(Debug, Clone)]
 pub struct CardHeatTracker {
     pub compare_every: u64,
     submission: u64,
     hot_cards: std::collections::BTreeSet<u64>,
+    all_hot: bool,
     touched: Vec<(u64, u64)>,
 }
 
@@ -441,6 +454,7 @@ impl CardHeatTracker {
             compare_every: compare_every.max(1),
             submission: 0,
             hot_cards: std::collections::BTreeSet::new(),
+            all_hot: false,
             touched: Vec::new(),
         }
     }
@@ -449,23 +463,41 @@ impl CardHeatTracker {
         if len == 0 {
             return;
         }
+        if self.touched.len() >= MAX_TOUCHED_SPANS {
+            crate::dirty_log::compact_ranges(&mut self.touched);
+        }
         self.touched.push((addr, len));
+        if self.all_hot {
+            return;
+        }
         let first = addr / Self::CARD_BYTES;
         let last = addr.saturating_add(len - 1) / Self::CARD_BYTES;
+        // Bounded: a huge span (or too many distinct cards) degrades to
+        // "everything hot" (more compares, never a missed one) instead of
+        // looping ~2^48 times or growing without limit.
+        if last - first >= MAX_HOT_CARDS as u64 {
+            self.all_hot = true;
+            self.hot_cards.clear();
+            return;
+        }
         for c in first..=last {
             self.hot_cards.insert(c);
+        }
+        if self.hot_cards.len() > MAX_HOT_CARDS {
+            self.all_hot = true;
+            self.hot_cards.clear();
         }
     }
 
     /// Advances submission counter and returns `true` if this submission should
     /// run a full sweep across all GPU-writable ranges.
     pub fn next_submission_is_full_sweep(&mut self) -> bool {
-        self.submission += 1;
+        self.submission = self.submission.wrapping_add(1);
         self.submission % self.compare_every == 0
     }
 
     pub fn is_card_hot(&self, addr: u64) -> bool {
-        self.hot_cards.contains(&(addr / Self::CARD_BYTES))
+        self.all_hot || self.hot_cards.contains(&(addr / Self::CARD_BYTES))
     }
 
     /// Filters GPU-mirror compares by `is_card_hot` between `N`-submission full sweeps.
@@ -573,7 +605,7 @@ impl SharedPreludePool {
             id
         } else {
             let id = self.next_id;
-            self.next_id += 1;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
             id
         }
     }
@@ -621,7 +653,8 @@ pub fn quarter_octave_class(size: u64) -> u64 {
     let base = 1u64 << log2;
     let step = (base >> 2).max(16 * 1024);
     let rem = clamped.saturating_sub(base);
-    base + rem.div_ceil(step) * step
+    // Saturate instead of overflowing for sizes near 2^64.
+    base.saturating_add(rem.div_ceil(step).saturating_mul(step))
 }
 
 /// 8-byte XOR `first_difference` / `last_difference` byte-range diffing (Item 36).
@@ -665,7 +698,7 @@ pub const fn sampled_feedback_memory_valid(is_device_local: bool) -> bool {
 
 /// Returns whether placed descriptor normalization is enabled (`STRATA_PLACED_NORMAL`, default on).
 pub fn placed_normal_enabled() -> bool {
-    std::env::var("STRATA_PLACED_NORMAL")
+    crate::envx::var("STRATA_PLACED_NORMAL")
         .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
 }
@@ -753,15 +786,15 @@ impl MemoryPoolTuningConfig {
     pub fn from_env() -> Self {
         let def = Self::default();
         let read_bool = |key: &str, default: bool| -> bool {
-            std::env::var(key)
+            crate::envx::var(key)
                 .ok()
                 .map(|v| v.trim() != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(default)
         };
         let read_u64 = |primary: &str, fallback: Option<&str>, default: u64| -> u64 {
-            std::env::var(primary)
+            crate::envx::var(primary)
                 .ok()
-                .or_else(|| fallback.and_then(|k| std::env::var(k).ok()))
+                .or_else(|| fallback.and_then(|k| crate::envx::var(k).ok()))
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(default)
         };
@@ -1124,5 +1157,75 @@ mod tests {
 
         let custom = StaticTextureLayoutPattern::for_bpp_log2(7);
         assert!(!custom.is_borrowed());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn huge_touch_span_degrades_to_all_hot_without_looping() {
+        let mut t = CardHeatTracker::new(30);
+        t.mark_touched(0, u64::MAX);
+        assert!(t.is_card_hot(0xDEAD_0000_0000));
+        t.mark_touched(u64::MAX - 10, 100); // saturating end
+        assert_eq!(t.take_touched_spans().len(), 1);
+    }
+
+    #[test]
+    fn hot_card_set_is_bounded() {
+        let mut t = CardHeatTracker::new(1);
+        for i in 0..(MAX_HOT_CARDS as u64 + 8) {
+            t.mark_touched(i * CardHeatTracker::CARD_BYTES * 2, 1);
+        }
+        assert!(t.hot_cards.len() <= MAX_HOT_CARDS);
+        assert!(t.is_card_hot(0x7777_0000_0000));
+    }
+
+    #[test]
+    fn quarter_octave_class_never_overflows() {
+        for size in [0, 1, 65_536, 65_537, 1 << 40, (1 << 63) + 1, u64::MAX] {
+            let c = quarter_octave_class(size);
+            assert!(c >= size.min(c) && c >= 64 * 1024);
+        }
+        assert_eq!(quarter_octave_class(100_000), 114_688);
+    }
+
+    #[test]
+    fn trimmer_survives_absurd_usage() {
+        let mut t = TransientRingTrimmer::new(1 << 20, 2);
+        t.record_usage(u64::MAX);
+        assert_eq!(t.current_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn evictor_accounting_saturates_and_survives_panicking_callback() {
+        let mut e = BindlessFeedbackEvictor::new(0, 10, 0);
+        e.on_write(1, 1, u64::MAX, 0);
+        e.on_write(2, 2, u64::MAX, 0);
+        assert_eq!(e.resident_bytes(), u64::MAX);
+        let r = e.evict_slot_panic_safe(1, |_| panic!("boom"));
+        assert!(r.is_err());
+        assert_eq!(e.resident_bytes(), u64::MAX, "panic must not corrupt accounting");
+        assert_eq!(e.evict_slot_panic_safe(1, |_| {}), Ok(true));
+        assert_eq!(e.evict_slot_panic_safe(1, |_| {}), Ok(false));
+    }
+
+    #[test]
+    fn slab_with_wrapping_base_is_skipped() {
+        let mut p = BudgetSlabPacker::new();
+        p.add_slab(u64::MAX - 100);
+        p.add_slab(0x1000);
+        for _ in 0..300 {
+            let a = p.alloc_slot();
+            assert!(a.is_none_or(|a| a >= 0x1000 || a > u64::MAX - 100));
+        }
+    }
+
+    #[test]
+    fn telemetry_total_saturates() {
+        let t = MemoryTelemetry { vram_textures_bytes: u64::MAX, vram_buffers_bytes: 5, ..Default::default() };
+        assert_eq!(t.total_vram_bytes(), u64::MAX);
     }
 }

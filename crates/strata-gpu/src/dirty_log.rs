@@ -450,8 +450,8 @@ impl WaitResidentPolicy {
     }
 
     pub fn from_env() -> Self {
-        std::env::var("STRATA_WAIT_RESIDENT")
-            .or_else(|_| std::env::var("WAIT_RESIDENT"))
+        crate::envx::var("STRATA_WAIT_RESIDENT")
+            .or_else(|_| crate::envx::var("WAIT_RESIDENT"))
             .ok()
             .map(|v| Self::parse(&v))
             .unwrap_or_default()

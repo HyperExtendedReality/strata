@@ -347,7 +347,7 @@ impl Default for BarrierJoinConfig {
 
 impl BarrierJoinConfig {
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
@@ -475,7 +475,7 @@ impl ConsecutiveBarrierBatcher {
 /// Returns `true` when smart resource barrier elision is enabled
 /// (`STRATA_SMART_BARRIERS` or `VESPER_SMART_BARRIERS`, default `true`).
 pub fn smart_barriers_enabled() -> bool {
-    smart_barriers_enabled_from(|k| std::env::var(k).ok())
+    smart_barriers_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn smart_barriers_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {

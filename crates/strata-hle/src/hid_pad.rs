@@ -18,8 +18,8 @@ const DUALSENSE: [u16; 2] = [0x0CE6, 0x0DF2];
 /// Returns whether generic HID / DirectInput gamepads are enabled (`STRATA_GENERIC_PADS`,
 /// default `true`; set to `0`/`false`/`off` to disable).
 pub fn generic_pads_enabled() -> bool {
-    std::env::var("STRATA_GENERIC_PADS")
-        .or_else(|_| std::env::var("GENERIC_PADS"))
+    crate::envx::var("STRATA_GENERIC_PADS")
+        .or_else(|_| crate::envx::var("GENERIC_PADS"))
         .ok()
         .map(|v| {
             let s = v.trim();
@@ -92,8 +92,8 @@ impl PadButtonMap {
 
     /// Loads `STRATA_PAD_BUTTONS` (or `PAD_BUTTONS`) from the environment.
     pub fn from_env() -> Self {
-        std::env::var("STRATA_PAD_BUTTONS")
-            .or_else(|_| std::env::var("PAD_BUTTONS"))
+        crate::envx::var("STRATA_PAD_BUTTONS")
+            .or_else(|_| crate::envx::var("PAD_BUTTONS"))
             .ok()
             .map(|s| Self::parse(&s))
             .unwrap_or_default()
@@ -258,7 +258,7 @@ impl HidRetryBackoff {
 
 /// The first PlayStation pad with a reading.
 pub fn first_pad() -> Option<(PadKind, GamepadState)> {
-    if std::env::var_os("STRATA_NO_HID_PADS").is_some() {
+    if crate::envx::var_os("STRATA_NO_HID_PADS").is_some() {
         return None;
     }
     pads()

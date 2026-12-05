@@ -86,7 +86,7 @@ pub enum BvhBuilderMode {
 }
 
 pub fn builder_mode() -> BvhBuilderMode {
-    match std::env::var("STRATA_RT_MODE").ok().as_deref() {
+    match crate::envx::var("STRATA_RT_MODE").ok().as_deref() {
         Some("off") | Some("0") => BvhBuilderMode::RtOffSkip,
         Some("dual") => BvhBuilderMode::DualRun,
         _ => BvhBuilderMode::NativePlusStaticRehydrate,
@@ -420,7 +420,7 @@ pub enum RehydratePrepMode {
 
 impl RehydratePrepMode {
     pub fn from_env() -> Self {
-        let raw = std::env::var("STRATA_REHYDRATE_PREP");
+        let raw = crate::envx::var("STRATA_REHYDRATE_PREP");
         match raw.as_deref().map(str::trim) {
             Ok("1") => Self::On,
             Ok("log") => Self::Log,
@@ -593,7 +593,7 @@ impl RtQualityPreset {
 
     /// Reads `STRATA_RT_PRESET` (falling back to `STRATA_RT_PRESET`), defaulting to [`Self::Stock`].
     pub fn from_env() -> Self {
-        std::env::var("STRATA_RT_PRESET")
+        crate::envx::var("STRATA_RT_PRESET")
             .ok()
             .map(|v| Self::parse(&v))
             .unwrap_or(Self::Stock)

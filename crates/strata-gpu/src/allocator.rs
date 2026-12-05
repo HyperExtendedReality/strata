@@ -53,7 +53,7 @@ pub fn resolve_host_allocator(
 
 /// Resolves the configured host allocator mode from `STRATA_ALLOC`.
 pub fn selected_host_allocator() -> HostAllocatorKind {
-    let env_val = std::env::var("STRATA_ALLOC").ok();
+    let env_val = crate::envx::var("STRATA_ALLOC").ok();
     #[cfg(windows)]
     let available = has_mimalloc_dll();
     #[cfg(not(windows))]
@@ -138,7 +138,16 @@ impl StrataAllocator {
             )
             .is_err()
         {
-            // Reentrant call during init (e.g., from OS loader): use System safely.
+            // Another thread is probing. Falling back to System here would hand out
+            // a System pointer that a later `mi_free` (state flips to mimalloc)
+            // would receive, so wait for the probe (allocation-free, short).
+            for _ in 0..1_000_000u32 {
+                let s = self.state.load(Ordering::Acquire);
+                if s >= STATE_SYSTEM {
+                    return s;
+                }
+                std::hint::spin_loop();
+            }
             return STATE_SYSTEM;
         }
         let resolved = self.probe_backend();

@@ -289,7 +289,7 @@ pub fn parse_pipeline_hash_list(raw: &str) -> HashSet<u64> {
 
 /// Reads `STRATA_SKIP_PIPELINES` (or `STRATA_SKIP_PIPELINES`) into a pre-build skip set (Item 1.2).
 pub fn skip_pipelines_from_env() -> HashSet<u64> {
-    let raw = std::env::var("STRATA_SKIP_PIPELINES")
+    let raw = crate::envx::var("STRATA_SKIP_PIPELINES")
         .unwrap_or_default();
     parse_pipeline_hash_list(&raw)
 }
@@ -326,7 +326,7 @@ pub struct LeaveOutPolicy {
 
 impl Default for LeaveOutPolicy {
     fn default() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -387,8 +387,8 @@ pub const FIRST_64K_GUARD_BYTES: usize = 64 * 1024;
 /// Returns whether the VEH compiler-crash survival guard is enabled
 /// (`STRATA_COMPILER_GUARD` / `SCARLETT_COMPILER_GUARD`, default on).
 pub fn compiler_guard_enabled() -> bool {
-    std::env::var("STRATA_COMPILER_GUARD")
-        .or_else(|_| std::env::var("SCARLETT_COMPILER_GUARD"))
+    crate::envx::var("STRATA_COMPILER_GUARD")
+        .or_else(|_| crate::envx::var("SCARLETT_COMPILER_GUARD"))
         .ok()
         .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
 }
@@ -396,8 +396,8 @@ pub fn compiler_guard_enabled() -> bool {
 /// Returns whether `warm-bad.txt` exception persistence is enabled
 /// (`STRATA_WARM_BAD` / `SCARLETT_WARM_BAD`, default on).
 pub fn warm_bad_enabled() -> bool {
-    std::env::var("STRATA_WARM_BAD")
-        .or_else(|_| std::env::var("SCARLETT_WARM_BAD"))
+    crate::envx::var("STRATA_WARM_BAD")
+        .or_else(|_| crate::envx::var("SCARLETT_WARM_BAD"))
         .ok()
         .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
 }
@@ -469,16 +469,22 @@ impl CompilerCrashGuard {
         if !self.guard_enabled || !is_first_64k_access_violation(fault_addr) {
             return false;
         }
-        let permit_id = match self.state.try_lock() {
-            Ok(mut g) => {
-                let id = g.in_flight.remove(&pipeline_hash);
-                g.crashed_hashes.insert(pipeline_hash);
-                g.respawn_count += 1;
-                self.cv.notify_all();
-                id
-            }
-            Err(_) => return false,
+        // A poisoned lock still guards consistent bookkeeping (every writer
+        // is a single map operation); recover it so a prior panic cannot make
+        // this driver-crash record, and the waiters' wake-up, get lost.
+        let mut g = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
         };
+        let permit_id = {
+            let id = g.in_flight.remove(&pipeline_hash);
+            g.crashed_hashes.insert(pipeline_hash);
+            g.respawn_count += 1;
+            self.cv.notify_all();
+            id
+        };
+        drop(g);
         if let (Some(id), Some(cm)) = (permit_id, compile_mem) {
             cm.abandon(id);
         }
@@ -720,6 +726,27 @@ mod missing_improvements_pipeline_tests {
         assert_eq!(guard.respawn_count(), 1);
         assert_eq!(writer.warm_bad_hashes(), &[0xabc]);
         assert!(guard.wait_for_compile(0xabc, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn compiler_crash_guard_survives_a_poisoned_state_lock() {
+        let guard = std::sync::Arc::new(CompilerCrashGuard::new(true, false));
+        guard.begin_compile(0xdef, 9);
+        let g2 = std::sync::Arc::clone(&guard);
+        let _ = std::thread::spawn(move || {
+            let _held = g2.state.lock().unwrap();
+            panic!("poison the guard state on purpose");
+        })
+        .join();
+        assert!(guard.state.is_poisoned());
+        // The crash is still recorded and waiters are released, not lost.
+        assert!(guard.handle_worker_av(0xdef, 0x8, None, None));
+        assert_eq!(guard.respawn_count(), 1);
+        assert!(guard.wait_for_compile(0xdef, Duration::from_millis(10)));
+        // A WouldBlock (lock held elsewhere) reports "not handled", never hangs.
+        let held = guard.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.handle_worker_av(0xdef, 0x8, None, None));
+        drop(held);
     }
 
     #[test]

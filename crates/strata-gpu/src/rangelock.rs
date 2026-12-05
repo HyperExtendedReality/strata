@@ -18,7 +18,7 @@ pub struct RangeLockTable {
 
 impl Default for RangeLockTable {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_RANGE_LOCK")
+        let enabled = crate::envx::var("STRATA_RANGE_LOCK")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(enabled)
@@ -51,6 +51,43 @@ impl RangeLockTable {
         let idx = self.stripe_for(va);
         self.stripes[idx].write().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Distinct stripe indices covering `[va, va + len)` in ascending order
+    /// (the lock order, so overlapping range locks cannot deadlock). Ranges
+    /// that wrap the address space are clamped to `u64::MAX`; a range spanning
+    /// every stripe returns all of them.
+    pub fn stripes_for_range(&self, va: u64, len: u64) -> Vec<usize> {
+        if !self.enabled {
+            return vec![0];
+        }
+        let last = va.saturating_add(len.max(1) - 1);
+        let (first_g, last_g) = (va >> RANGE_LOCK_GRANULE_SHIFT, last >> RANGE_LOCK_GRANULE_SHIFT);
+        let mut v: Vec<usize> = if last_g - first_g >= RANGE_LOCK_STRIPES as u64 {
+            (0..RANGE_LOCK_STRIPES).collect()
+        } else {
+            (first_g..=last_g).map(|g| (g as usize) & (RANGE_LOCK_STRIPES - 1)).collect()
+        };
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Exclusive guards over every stripe a range touches (a copy that straddles
+    /// a 2 MiB granule must not race a writer in the next one).
+    pub fn write_range(&self, va: u64, len: u64) -> Vec<RwLockWriteGuard<'_, ()>> {
+        self.stripes_for_range(va, len)
+            .into_iter()
+            .map(|i| self.stripes[i].write().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    }
+
+    /// Shared guards over every stripe a range touches.
+    pub fn read_range(&self, va: u64, len: u64) -> Vec<RwLockReadGuard<'_, ()>> {
+        self.stripes_for_range(va, len)
+            .into_iter()
+            .map(|i| self.stripes[i].read().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -66,5 +103,21 @@ mod tests {
 
         let _r0 = tbl.read_va(0x0000_0000);
         let _w1 = tbl.write_va(0x0020_0000);
+    }
+
+    #[test]
+    fn range_locks_cover_straddling_and_wrapping_ranges() {
+        let tbl = RangeLockTable::new(true);
+        let g = 1u64 << RANGE_LOCK_GRANULE_SHIFT;
+        assert_eq!(tbl.stripes_for_range(g - 1, 2), vec![0, 1]);
+        assert_eq!(tbl.stripes_for_range(0, 0), vec![0]);
+        assert_eq!(tbl.stripes_for_range(0, u64::MAX).len(), RANGE_LOCK_STRIPES);
+        assert!(tbl.stripes_for_range(u64::MAX - 1, 100).len() <= 2);
+        // Stripe wraparound stays sorted and unique.
+        let s = tbl.stripes_for_range(63 * g + g - 1, 2);
+        assert_eq!(s, vec![0, 63]);
+        let _a = tbl.write_range(g - 1, 2);
+        let _b = tbl.read_range(5 * g, 10);
+        assert_eq!(RangeLockTable::new(false).stripes_for_range(g, g * 9), vec![0]);
     }
 }

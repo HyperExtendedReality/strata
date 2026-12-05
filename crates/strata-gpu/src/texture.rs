@@ -862,7 +862,7 @@ pub struct StreamingStats {
 /// 4 GiB (fits 8–16 GB cards next to render targets and buffers), with the
 /// 512 MiB `mem_defense::effective_texture_budget` headroom reserve applied.
 fn texture_budget_bytes() -> u64 {
-    let raw = std::env::var("STRATA_TEXTURE_BUDGET_MB")
+    let raw = crate::envx::var("STRATA_TEXTURE_BUDGET_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| mb >= 64)
@@ -872,7 +872,7 @@ fn texture_budget_bytes() -> u64 {
 
 /// `STRATA_GPU_DETILE=0` keeps detiling on the CPU.
 fn gpu_detile_min_bytes() -> usize {
-    match std::env::var("STRATA_GPU_DETILE")
+    match crate::envx::var("STRATA_GPU_DETILE")
         .ok()
         .as_deref()
         .map(str::trim)
@@ -884,7 +884,7 @@ fn gpu_detile_min_bytes() -> usize {
 
 /// `STRATA_GPU_HASH=0` keeps change detection on the CPU.
 fn gpu_hash_min_bytes() -> usize {
-    match std::env::var("STRATA_GPU_HASH")
+    match crate::envx::var("STRATA_GPU_HASH")
         .ok()
         .as_deref()
         .map(str::trim)
@@ -2699,16 +2699,16 @@ impl Default for TextureUploadBudgetConfig {
 
 impl TextureUploadBudgetConfig {
     fn env_bool(primary: &str, legacy: &str, default: bool) -> bool {
-        std::env::var(primary)
-            .or_else(|_| std::env::var(legacy))
+        crate::envx::var(primary)
+            .or_else(|_| crate::envx::var(legacy))
             .ok()
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(default)
     }
 
     fn env_u64(primary: &str, legacy: &str, default: u64) -> u64 {
-        std::env::var(primary)
-            .or_else(|_| std::env::var(legacy))
+        crate::envx::var(primary)
+            .or_else(|_| crate::envx::var(legacy))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(default)
@@ -2811,8 +2811,8 @@ impl TextureUploadPassBudget {
 /// Returns `true` when partial hash-checked texture detiling is enabled
 /// (`STRATA_PARTIAL_DETILE` / `VESPER_PARTIAL_DETILE`, default `true`).
 pub fn partial_detile_enabled() -> bool {
-    std::env::var("STRATA_PARTIAL_DETILE")
-        .or_else(|_| std::env::var("VESPER_PARTIAL_DETILE"))
+    crate::envx::var("STRATA_PARTIAL_DETILE")
+        .or_else(|_| crate::envx::var("VESPER_PARTIAL_DETILE"))
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)
@@ -2963,8 +2963,8 @@ impl RemappedTextureRangeRegistry {
 /// Returns `true` when sampled texture eviction under VRAM pressure is enabled
 /// (`STRATA_SAMPLED_EVICT` / `SCARLETT_SAMPLED_EVICT`, default `true`).
 pub fn sampled_evict_enabled() -> bool {
-    std::env::var("STRATA_SAMPLED_EVICT")
-        .or_else(|_| std::env::var("SCARLETT_SAMPLED_EVICT"))
+    crate::envx::var("STRATA_SAMPLED_EVICT")
+        .or_else(|_| crate::envx::var("SCARLETT_SAMPLED_EVICT"))
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)
@@ -3075,7 +3075,7 @@ pub fn clamp_texture_dimensions(width: u32, height: u32, max_dim: Option<u32>) -
 /// Whether system-RAM texture fallback (`STRATA_TEXTURES_IN_PC`)
 /// is enabled when local VRAM is full.
 pub fn textures_in_pc_enabled() -> bool {
-    std::env::var("STRATA_TEXTURES_IN_PC")
+    crate::envx::var("STRATA_TEXTURES_IN_PC")
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)
@@ -3084,7 +3084,7 @@ pub fn textures_in_pc_enabled() -> bool {
 /// Whether migrating host-RAM fallback textures back to VRAM (`STRATA_TEXTURES_BACK` /
 /// `STRATA_TEXTURES_BACK`) is enabled once VRAM headroom returns.
 pub fn textures_back_enabled() -> bool {
-    std::env::var("STRATA_TEXTURES_BACK")
+    crate::envx::var("STRATA_TEXTURES_BACK")
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true)

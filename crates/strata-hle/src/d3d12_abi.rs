@@ -273,7 +273,7 @@ unsafe extern "system" fn stub_notimpl(_this: *mut c_void) -> i32 {
 /// Logs `what` once per process (unsupported paths a title reaches).
 fn log_once(what: &'static str) {
     static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&what) {
         seen.push(what);
         crate::crash::log_line(what);
@@ -420,8 +420,7 @@ unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
     let device = b.device;
     let interfaces: Vec<usize> = b
         .meta
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .interfaces
         .values()
         .copied()
@@ -474,7 +473,7 @@ unsafe extern "system" fn com_get_private_data(
     }
     let b = unsafe { &*(this as *const ComBase) };
     let key = unsafe { *guid };
-    let guard = b.meta.lock().unwrap();
+    let guard = b.meta.lock().unwrap_or_else(|e| e.into_inner());
     let bytes: Vec<u8> = if let Some(bytes) = guard.private_data.get(&key) {
         bytes.clone()
     } else if let Some(&iface) = guard.interfaces.get(&key) {
@@ -510,7 +509,7 @@ unsafe extern "system" fn com_set_private_data(
     }
     let b = unsafe { &*(this as *const ComBase) };
     let key = unsafe { *guid };
-    let mut guard = b.meta.lock().unwrap();
+    let mut guard = b.meta.lock().unwrap_or_else(|e| e.into_inner());
     if data.is_null() || data_size == 0 {
         guard.private_data.remove(&key);
     } else {
@@ -531,7 +530,7 @@ unsafe extern "system" fn com_set_private_data_interface(
     let b = unsafe { &*(this as *const ComBase) };
     let key = unsafe { *guid };
     let old = {
-        let mut guard = b.meta.lock().unwrap();
+        let mut guard = b.meta.lock().unwrap_or_else(|e| e.into_inner());
         if iface.is_null() {
             guard.interfaces.remove(&key)
         } else {
@@ -555,7 +554,7 @@ unsafe extern "system" fn com_set_name(this: *mut c_void, name: *const u16) -> i
         while *name.add(len) != 0 && len < 4096 {
             len += 1;
         }
-        b.meta.lock().unwrap().name =
+        b.meta.lock().unwrap_or_else(|e| e.into_inner()).name =
             String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
     }
     S_OK
@@ -629,7 +628,7 @@ pub fn shader_translation_counts() -> (u64, u64) {
 }
 
 fn record_shader_translation(backend: &Backend, key: PipelineKey) {
-    let translated = backend.pipelines.lock().unwrap().contains_key(&key);
+    let translated = backend.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key);
     SHADER_TRANSLATIONS[usize::from(translated)].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -654,7 +653,7 @@ pub struct Block {
 impl Backend {
     /// GPU-visible memory of `size` bytes, zeroed.
     fn alloc(&self, size: u64) -> Option<Block> {
-        let mut u = self.uma.lock().unwrap();
+        let mut u = self.uma.lock().unwrap_or_else(|e| e.into_inner());
         let a = u.allocate_resource(&self.runner, size.max(256)).ok()?;
         let host = a.cpu_ptr()? as u64;
         Some(Block {
@@ -670,8 +669,7 @@ impl Backend {
     fn free(&self, b: &Block) {
         if b.owned && b.uma {
             self.uma
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .free_allocation(&self.runner, b.console_va);
         }
     }
@@ -866,7 +864,7 @@ impl FenceInner {
     /// blocked waiters.
     pub fn signal(&self, v: u64) {
         let ready = {
-            let mut waiters = self.waiters.lock().unwrap();
+            let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
             self.progress.value.store(v, Ordering::Release);
             let (ready, pending): (Vec<_>, Vec<_>) =
                 waiters.drain(..).partition(|(target, _)| *target <= v);
@@ -876,7 +874,7 @@ impl FenceInner {
         for (_, event) in ready {
             event.signal();
         }
-        let _g = self.cv_lock.lock().unwrap();
+        let _g = self.cv_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
@@ -891,7 +889,7 @@ impl FenceInner {
             queue: None,
         });
         let deadline = std::time::Instant::now() + timeout;
-        let mut g = self.cv_lock.lock().unwrap();
+        let mut g = self.cv_lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if device_removed(device) {
                 return DXGI_ERROR_DEVICE_REMOVED;
@@ -904,7 +902,7 @@ impl FenceInner {
                 return HRESULT_WAIT_TIMEOUT;
             }
             let interval = (deadline - now).min(std::time::Duration::from_millis(50));
-            g = self.cv.wait_timeout(g, interval).unwrap().0;
+            g = self.cv.wait_timeout(g, interval).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
@@ -936,7 +934,7 @@ unsafe extern "system" fn fence_set_event_on_completion(
         Ok(event) => event,
         Err(error) => return error,
     };
-    let mut waiters = f.waiters.lock().unwrap();
+    let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if f.progress.value.load(Ordering::Acquire) < value {
         waiters.push((value, event));
     } else {
@@ -1013,7 +1011,7 @@ impl Drop for ResourceInner {
             if let Err(error) = backend.runner.release_sparse_resource(self.mem.gpu_va) {
                 crate::crash::log_line(&format!("Sparse resource release: {error}"));
             }
-            backend.uma.lock().unwrap().sparse_pool.release_range(self.mem.gpu_va, self.mem.size);
+            backend.uma.lock().unwrap_or_else(|e| e.into_inner()).sparse_pool.release_range(self.mem.gpu_va, self.mem.size);
         }
 
         if !self.heap.is_null() {
@@ -1078,7 +1076,7 @@ unsafe extern "system" fn res_map(
             let device = unsafe { Com::<DeviceInner>::from(resource.base.device) };
             if end > begin as u64
                 && let Some(backend) = &device.inner.backend
-                && let Err(error) = backend.uma.lock().unwrap().readback(
+                && let Err(error) = backend.uma.lock().unwrap_or_else(|e| e.into_inner()).readback(
                     &backend.runner,
                     r.mem.console_va + start + begin as u64,
                     end - begin as u64,
@@ -1516,7 +1514,7 @@ impl Drop for HeapInner {
             && let Some(backend) = &device_inner(self._owned.dev).backend
         {
             backend.runner.release_sparse_heap(self.mem.gpu_va);
-            backend.uma.lock().unwrap().sparse_pool.release_heap(self.mem.gpu_va);
+            backend.uma.lock().unwrap_or_else(|e| e.into_inner()).sparse_pool.release_heap(self.mem.gpu_va);
         }
     }
 }
@@ -1786,7 +1784,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             .collect()
     };
     let (compute_params, graphics_params, graphics_active) = {
-        let st = l.state.lock().unwrap();
+        let st = l.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             st.compute.layout.as_ref().map(map_params),
             st.graphics.layout.as_ref().map(map_params),
@@ -1807,8 +1805,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             } => {
                 flush_root(this, true);
                 l.thin
-                    .lock()
-                    .unwrap()
+                    .lock().unwrap_or_else(|e| e.into_inner())
                     .draw_instanced(vertex_count, instance_count, 0, 0);
             }
             Op::DrawIndexed {
@@ -1820,7 +1817,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 instance_count,
             } => {
                 flush_root(this, true);
-                let mut thin = l.thin.lock().unwrap();
+                let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
                 thin.push(inline_index_buffer(index_va, max_indices, index_type));
                 thin.draw_indexed_instanced(index_count, instance_count, first_index, 0, 0);
             }
@@ -1832,7 +1829,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 index_type,
             } => {
                 flush_root(this, true);
-                let mut thin = l.thin.lock().unwrap();
+                let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
                 if indexed {
                     thin.push(inline_index_buffer(index_va, max_indices, index_type));
                     thin.push(ThinCommand::ExecuteIndirect {
@@ -1856,7 +1853,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 index_type,
             } => {
                 flush_root(this, true);
-                let mut thin = l.thin.lock().unwrap();
+                let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
                 let arg = if indexed {
                     thin.push(inline_index_buffer(index_va, max_indices, index_type));
                     IndirectArg::DrawIndexed
@@ -1882,19 +1879,17 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             } => {
                 flush_root(this, false);
                 l.thin
-                    .lock()
-                    .unwrap()
+                    .lock().unwrap_or_else(|e| e.into_inner())
                     .dispatch(x, y, z, [1, 1, 1], is_thread_count);
             }
             Op::DispatchIndirect { args_va } => {
                 flush_root(this, false);
-                l.thin.lock().unwrap().dispatch_indirect(args_va);
+                l.thin.lock().unwrap_or_else(|e| e.into_inner()).dispatch_indirect(args_va);
             }
             Op::DispatchMesh { x, y, z } => {
                 flush_root(this, true);
                 l.thin
-                    .lock()
-                    .unwrap()
+                    .lock().unwrap_or_else(|e| e.into_inner())
                     .push(ThinCommand::DispatchMesh { x, y, z });
             }
             Op::DispatchMeshIndirectMulti {
@@ -1909,7 +1904,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 } else {
                     IndirectArg::DispatchMesh.bytes()
                 };
-                l.thin.lock().unwrap().push(ThinCommand::ExecuteIndirect {
+                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::ExecuteIndirect {
                     layout: Arc::new(IndirectLayout {
                         stride,
                         args: vec![IndirectArg::DispatchMesh],
@@ -1921,10 +1916,10 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             }
             Op::UserData {
                 offset_dw, values, ..
-            } => l.thin.lock().unwrap().push_sgprs(offset_dw, &values),
-            Op::Topology(t) => l.thin.lock().unwrap().push(ThinCommand::SetTopology(t)),
+            } => l.thin.lock().unwrap_or_else(|e| e.into_inner()).push_sgprs(offset_dw, &values),
+            Op::Topology(t) => l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::SetTopology(t)),
             Op::WriteMemory { va, values } => {
-                let mut thin = l.thin.lock().unwrap();
+                let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
                 for (k, v) in values.into_iter().enumerate() {
                     thin.push(ThinCommand::FillMemory {
                         va: va + 4 * k as u64,
@@ -1935,14 +1930,14 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 }
             }
             Op::CopyMemory { dst, src, bytes } => {
-                l.thin.lock().unwrap().push(ThinCommand::CopyMemory {
+                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::CopyMemory {
                     dst,
                     src,
                     len: bytes,
                 })
             }
             Op::FillMemory { va, bytes, value } => {
-                l.thin.lock().unwrap().push(ThinCommand::FillMemory {
+                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::FillMemory {
                     va,
                     len: bytes,
                     pattern: [value; 4],
@@ -1951,8 +1946,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             }
             Op::Timestamp { va } => l
                 .thin
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .push(ThinCommand::WriteTimestamp { va }),
             Op::RootArg {
                 graphics,
@@ -1973,8 +1967,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             Op::SetPipeline { pso } => unsafe { cl_set_pso(this, pso as usize as *mut c_void) },
             Op::Predication { va, skip_if_zero } => l
                 .thin
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .push(ThinCommand::SetPredication { va, skip_if_zero }),
         }
     }
@@ -1988,14 +1981,14 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
 }
 
 fn record(this: *mut c_void, cmd: ThinCommand) {
-    cl(this).thin.lock().unwrap().push(cmd);
+    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
 }
 
 /// Before a draw (`graphics`) or dispatch: the engine gets that root's
 /// SGPRs and layout if they changed or the other root was pushed last.
 fn flush_root(this: *mut c_void, graphics: bool) {
     let l = cl(this);
-    let mut st = l.state.lock().unwrap();
+    let mut st = l.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.pushed == Some(graphics) && !st.dirty {
         return;
     }
@@ -2004,7 +1997,7 @@ fn flush_root(this: *mut c_void, graphics: bool) {
         (r.dwords.max(32), r.spilled, r.vertex_table_sgpr)
     });
     let values = root.shadow[..dwords.min(256) as usize].to_vec();
-    let mut thin = l.thin.lock().unwrap();
+    let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
     thin.push(ThinCommand::SetRootLayout {
         dwords,
         spilled,
@@ -2017,7 +2010,7 @@ fn flush_root(this: *mut c_void, graphics: bool) {
 
 /// Writes root values: `sgpr` onward of the chosen root.
 fn set_root(this: *mut c_void, graphics: bool, sgpr: usize, values: &[u32]) {
-    let mut st = cl(this).state.lock().unwrap();
+    let mut st = cl(this).state.lock().unwrap_or_else(|e| e.into_inner());
     let root = if graphics {
         &mut st.graphics
     } else {
@@ -2033,7 +2026,7 @@ fn set_root(this: *mut c_void, graphics: bool, sgpr: usize, values: &[u32]) {
 
 /// The user SGPR of root parameter `idx` of the chosen root.
 fn param_sgpr(this: *mut c_void, graphics: bool, idx: u32) -> Option<(usize, RootParam)> {
-    let st = cl(this).state.lock().unwrap();
+    let st = cl(this).state.lock().unwrap_or_else(|e| e.into_inner());
     let root = if graphics { &st.graphics } else { &st.compute };
     let p = root.layout.as_ref()?.params.get(idx as usize)?.clone();
     Some((p.sgpr() as usize, p))
@@ -2055,14 +2048,14 @@ unsafe extern "system" fn cl_reset(
 ) -> i32 {
     let l = cl(this);
     l.closed.store(false, Ordering::Release);
-    l.thin.lock().unwrap().reset();
+    l.thin.lock().unwrap_or_else(|e| e.into_inner()).reset();
     l.upload
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .next_recording();
     l.inline_buf
         .reset(unsafe { &Com::<CommandListInner>::from(this).base.inline });
-    *l.state.lock().unwrap() = ListState::default();
+    *l.state.lock().unwrap_or_else(|e| e.into_inner()) = ListState::default();
     if !pso.is_null() {
         unsafe { cl_set_pso(this, pso) };
     }
@@ -2070,7 +2063,7 @@ unsafe extern "system" fn cl_reset(
 }
 
 unsafe extern "system" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
-    *cl(this).state.lock().unwrap() = ListState::default();
+    *cl(this).state.lock().unwrap_or_else(|e| e.into_inner()) = ListState::default();
     if !pso.is_null() {
         unsafe { cl_set_pso(this, pso) };
     }
@@ -2078,7 +2071,7 @@ unsafe extern "system" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
 
 unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vc: u32, ic: u32, sv: u32, si: u32) {
     flush_root(this, true);
-    cl(this).thin.lock().unwrap().draw_instanced(vc, ic, sv, si);
+    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).draw_instanced(vc, ic, sv, si);
 }
 
 unsafe extern "system" fn cl_draw_indexed_instanced(
@@ -2090,7 +2083,7 @@ unsafe extern "system" fn cl_draw_indexed_instanced(
     si: u32,
 ) {
     flush_root(this, true);
-    cl(this).thin.lock().unwrap().draw_indexed_instanced(
+    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).draw_indexed_instanced(
         index_count,
         ic,
         start_index,
@@ -2103,8 +2096,7 @@ unsafe extern "system" fn cl_dispatch(this: *mut c_void, x: u32, y: u32, z: u32)
     flush_root(this, false);
     cl(this)
         .thin
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .dispatch(x, y, z, [1, 1, 1], false);
 }
 
@@ -2449,7 +2441,7 @@ unsafe extern "system" fn cl_set_pso(this: *mut c_void, pso: *mut c_void) {
         return;
     };
     let key = p.key;
-    cl(this).thin.lock().unwrap().bind_pipeline(key);
+    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).bind_pipeline(key);
     let com = unsafe { Com::<CommandListInner>::from(this) };
     com.base.console.set_current_pipeline(pso as u64);
 }
@@ -2463,7 +2455,7 @@ unsafe extern "system" fn cl_resource_barrier(
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(barriers, n as usize) };
-    let mut thin = cl(this).thin.lock().unwrap();
+    let mut thin = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
     for b in slice {
         let va = unsafe { resource(b.resource) }.map_or(0, |r| r.mem.gpu_va);
         thin.resource_barrier(va, b.u[1], b.u[2]);
@@ -2474,13 +2466,13 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
     let Some(b) = (unsafe { inner::<CommandListInner>(bundle) }) else {
         return;
     };
-    let cmds: Vec<ThinCommand> = b.thin.lock().unwrap().commands().to_vec();
-    let mut t = cl(this).thin.lock().unwrap();
+    let cmds: Vec<ThinCommand> = b.thin.lock().unwrap_or_else(|e| e.into_inner()).commands().to_vec();
+    let mut t = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
     for c in cmds {
         t.push(c);
     }
     // The bundle's binds may have changed the engine's root.
-    cl(this).state.lock().unwrap().dirty = true;
+    cl(this).state.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
 }
 
 unsafe extern "system" fn cl_set_descriptor_heaps(
@@ -2495,7 +2487,7 @@ fn set_root_signature(this: *mut c_void, rs: *mut c_void, graphics: bool) {
     let Some(r) = (unsafe { inner::<RootSignatureInner>(rs) }) else {
         return;
     };
-    let mut st = cl(this).state.lock().unwrap();
+    let mut st = cl(this).state.lock().unwrap_or_else(|e| e.into_inner());
     st.active_root_graphics = graphics;
     let root = if graphics {
         &mut st.graphics
@@ -3354,7 +3346,7 @@ unsafe extern "system" fn cl_end_render_pass(this: *mut c_void) {
         let Some(cl) = (unsafe { inner::<CommandListInner>(this) }) else {
             return;
         };
-        let mut s = cl.state.lock().unwrap();
+        let mut s = cl.state.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut s.render_pass_resolves)
     };
     for cmd in resolves {
@@ -3821,7 +3813,7 @@ unsafe extern "system" fn q_execute_command_lists(
     if slice.len() == 1 {
         if let Some(l) = unsafe { inner::<CommandListInner>(slice[0]) } {
             unsafe { (*e.0).prepare_submission() };
-            let thin = l.thin.lock().unwrap();
+            let thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { (*e.0).execute_thin(&thin) };
         }
         return;
@@ -3830,7 +3822,7 @@ unsafe extern "system" fn q_execute_command_lists(
     let mut batch = Vec::with_capacity(slice.len());
     for &p in slice {
         if let Some(l) = unsafe { inner::<CommandListInner>(p) } {
-            let thin = l.thin.lock().unwrap();
+            let thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
             let mut copy = ThinCommandList::new();
             for cmd in thin.commands() {
                 copy.push(cmd.clone());
@@ -4050,7 +4042,7 @@ unsafe extern "system" fn q_update_tile_mappings(
     }
     for (start, count, heap_offset, unbind, reuse_single) in validated {
         if let Some(uma) = &engine.uma {
-            let mut uma = uma.lock().unwrap();
+            let mut uma = uma.lock().unwrap_or_else(|e| e.into_inner());
             if reuse_single && !unbind {
                 if let Some(base) = r.mem.gpu_va.checked_add(u64::from(start) * 65_536) {
                     uma.sparse_pool.map_heap_range_with_reuse(base, count, heap_va, heap_offset, true);
@@ -4114,7 +4106,7 @@ unsafe extern "system" fn q_copy_tile_mappings(
             src.mem.gpu_va.checked_add(u64::from(src_start) * 65_536),
         )
     {
-        uma.lock().unwrap().copy_tile_mappings(dst, src, tiles);
+        uma.lock().unwrap_or_else(|e| e.into_inner()).copy_tile_mappings(dst, src, tiles);
     }
     if straight_sparse_rgba8(&dst.desc) && straight_sparse_rgba8(&src.desc)
         && let Some(runner) = runner
@@ -4392,7 +4384,7 @@ fn make_graphics_pso(
                     flags,
                 ) {
                     Ok(e) => {
-                        b.pipelines.lock().unwrap().insert(key, e);
+                        b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
                     }
                     Err(e) => crate::crash::log_line(&format!("mesh PSO not translated: {e}")),
                 }
@@ -4426,7 +4418,7 @@ fn make_graphics_pso(
                     flags,
                 ) {
                     Ok(e) => {
-                        b.pipelines.lock().unwrap().insert(key, e);
+                        b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
                     }
                     Err(e) => crate::crash::log_line(&format!("graphics PSO not translated: {e}")),
                 },
@@ -4438,7 +4430,7 @@ fn make_graphics_pso(
                 {
                     match translate_dxil_graphics_pso(vs_raw, ps_raw, state) {
                         Ok(entry) => {
-                            b.pipelines.lock().unwrap().insert(key, entry);
+                            b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
                         }
                         Err(e) => crate::crash::log_line(&format!("DXIL graphics PSO not translated: {e}")),
                     }
@@ -4465,7 +4457,7 @@ fn make_graphics_pso(
                 ))
             })
             .collect::<Option<Vec<_>>>()
-        && let Some(pipeline) = b.pipelines.lock().unwrap().get(&key)
+        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
     {
         worker.enqueue(Some(key.0), pipeline, formats);
     }
@@ -4523,13 +4515,13 @@ fn make_compute_pso(
         match program_of(cs) {
             Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
                 Ok(e) => {
-                    b.pipelines.lock().unwrap().insert(key, e);
+                    b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
                 }
                 Err(e) => crate::crash::log_line(&format!("compute PSO not translated: {e}")),
             },
             None if cs.starts_with(b"DXBC") => match translate_dx_compute(cs, root.as_deref()) {
                 Ok(entry) => {
-                    b.pipelines.lock().unwrap().insert(key, entry);
+                    b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
                 }
                 Err(error) => {
                     crate::crash::log_line(&format!("DX compute PSO not translated: {error}"));
@@ -4543,7 +4535,7 @@ fn make_compute_pso(
     }
     if let Some(b) = &device_inner(dev).backend
         && let Some(worker) = &b.precompiler
-        && let Some(pipeline) = b.pipelines.lock().unwrap().get(&key)
+        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
     {
         worker.enqueue(None, pipeline, Vec::new());
     }
@@ -5949,7 +5941,7 @@ unsafe extern "system" fn plib_store_pipeline(
     }
     let p = unsafe { &Com::<PipelineStateInner>::from(pso).inner };
     let kind = if p.compute { PLIB_KIND_COMPUTE } else { PLIB_KIND_GRAPHICS };
-    let mut lib = plib_of(this).lock().unwrap();
+    let mut lib = plib_of(this).lock().unwrap_or_else(|e| e.into_inner());
     if lib.load(&key).is_some() {
         return E_INVALIDARG;
     }
@@ -5963,7 +5955,7 @@ unsafe fn plib_check(this: *mut c_void, name: *const u16, kind: u8, identity: u6
     let Some(key) = (unsafe { plib_name(name) }) else {
         return E_INVALIDARG;
     };
-    let lib = plib_of(this).lock().unwrap();
+    let lib = plib_of(this).lock().unwrap_or_else(|e| e.into_inner());
     match lib.load(&key).and_then(plib_parse_entry) {
         Some((k, id)) if k == kind && id == identity => S_OK,
         _ => E_INVALIDARG,
@@ -6055,7 +6047,7 @@ unsafe extern "system" fn plib_load_stream(
 }
 
 unsafe extern "system" fn plib_get_serialized_size(this: *mut c_void) -> usize {
-    plib_of(this).lock().unwrap().serialize().len()
+    plib_of(this).lock().unwrap_or_else(|e| e.into_inner()).serialize().len()
 }
 
 unsafe extern "system" fn plib_serialize(
@@ -6066,7 +6058,7 @@ unsafe extern "system" fn plib_serialize(
     if data.is_null() {
         return E_INVALIDARG;
     }
-    let bytes = plib_of(this).lock().unwrap().serialize();
+    let bytes = plib_of(this).lock().unwrap_or_else(|e| e.into_inner()).serialize();
     if size_in_bytes < bytes.len() {
         return E_INVALIDARG;
     }
@@ -6457,7 +6449,7 @@ unsafe fn residency_change(
     let objs = unsafe { std::slice::from_raw_parts(objs, n as usize) };
     let mut evicted = Vec::new();
     {
-        let mut r = b.residency.lock().unwrap();
+        let mut r = b.residency.lock().unwrap_or_else(|e| e.into_inner());
         for &o in objs {
             let Some(block) = (unsafe { pageable_block(o) }) else {
                 continue;
@@ -6474,7 +6466,7 @@ unsafe fn residency_change(
         }
     }
     if !evicted.is_empty() {
-        let mut t = b.textures.lock().unwrap();
+        let mut t = b.textures.lock().unwrap_or_else(|e| e.into_inner());
         for block in evicted {
             t.evict_range(&b.runner, block.gpu_va, block.size);
             if block.console_va != block.gpu_va {
@@ -6553,7 +6545,7 @@ unsafe extern "system" fn so_get_shader_identifier(
             String::from_utf16_lossy(std::slice::from_raw_parts(export_name, len))
         }
     };
-    let mut map = so.shader_ids.lock().unwrap();
+    let mut map = so.shader_ids.lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(name.clone()).or_insert_with(|| {
         let mut id = [0u8; 32];
         id[0..8].copy_from_slice(&so.key.0.to_le_bytes());
@@ -6626,7 +6618,7 @@ unsafe extern "system" fn dev_create_state_object(
                     let bytes = unsafe { bc.bytes() };
                     if let Some(words) = program_of(bytes) {
                         if let Ok(entry) = crate::d3d12x::translate_compute(&words, [8, 8, 1]) {
-                            b.pipelines.lock().unwrap().insert(key, entry);
+                            b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
                             compiled = true;
                             break;
                         }
@@ -6692,7 +6684,7 @@ unsafe extern "system" fn dev_create_shared_handle(
         add_ref(object);
     }
     let h = NEXT_SHARED_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let mut g = SHARED_HANDLES.lock().unwrap();
+    let mut g = SHARED_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(std::collections::HashMap::new)
         .insert(h, (object as usize, name_str));
     unsafe { *out_handle = h as *mut c_void };
@@ -6708,7 +6700,7 @@ unsafe extern "system" fn dev_open_shared_handle(
     if out_obj.is_null() {
         return E_INVALIDARG;
     }
-    let g = SHARED_HANDLES.lock().unwrap();
+    let g = SHARED_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&(obj_addr, _)) = g.as_ref().and_then(|m| m.get(&(handle as usize))) else {
         return E_INVALIDARG;
     };
@@ -6739,7 +6731,7 @@ unsafe extern "system" fn dev_open_shared_handle_by_name(
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
     };
-    let g = SHARED_HANDLES.lock().unwrap();
+    let g = SHARED_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((&h, _)) = g.as_ref().and_then(|m| {
         m.iter()
             .find(|(_, (_, n))| n.as_deref() == Some(needle.as_str()))
@@ -7213,8 +7205,7 @@ mod tests {
             let cmds = (*(list as *const StandardCommandList))
                 .inner
                 .thin
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .commands()
                 .to_vec();
             assert!(matches!(cmds[0], ThinCommand::SetViewport(_)));
@@ -7320,8 +7311,7 @@ mod tests {
             let cmds = (*(list as *const StandardCommandList))
                 .inner
                 .thin
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .commands()
                 .to_vec();
             let pushed = cmds
@@ -7438,8 +7428,7 @@ mod tests {
             assert!(l.closed.load(Ordering::Acquire));
             let shape: Vec<_> = l
                 .thin
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(|e| e.into_inner())
                 .commands()
                 .iter()
                 .filter_map(|c| match c {
@@ -7481,7 +7470,7 @@ mod tests {
                 S_OK
             );
             assert_eq!(*slot(0x18), start, "Reset rewinds the inline cursor");
-            assert!(l.thin.lock().unwrap().commands().is_empty());
+            assert!(l.thin.lock().unwrap_or_else(|e| e.into_inner()).commands().is_empty());
             com_release(list);
         }
     }
@@ -7631,7 +7620,7 @@ mod abi_contract_tests {
     }
 
     unsafe fn commands(l: *mut c_void) -> Vec<ThinCommand> {
-        unsafe { &*(l as *const StandardCommandList) }.inner.thin.lock().unwrap().commands().to_vec()
+        unsafe { &*(l as *const StandardCommandList) }.inner.thin.lock().unwrap_or_else(|e| e.into_inner()).commands().to_vec()
     }
 
     #[test]

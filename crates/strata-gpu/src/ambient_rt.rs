@@ -117,9 +117,9 @@ impl Default for AmbientConfig {
 }
 
 fn env_first(primary: &str, fallback: &str) -> Option<String> {
-    std::env::var(primary)
+    crate::envx::var(primary)
         .ok()
-        .or_else(|| std::env::var(fallback).ok())
+        .or_else(|| crate::envx::var(fallback).ok())
 }
 
 impl AmbientConfig {

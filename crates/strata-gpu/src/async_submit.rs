@@ -152,7 +152,7 @@ pub const MAX_COALESCED_SUBMITS: usize = 4;
 /// Returns the configured maximum joined submissions cap (`STRATA_MAX_JOINED_SUBMISSIONS`,
 /// default and upper bound 4).
 pub fn max_joined_submissions() -> usize {
-    std::env::var("STRATA_MAX_JOINED_SUBMISSIONS")
+    crate::envx::var("STRATA_MAX_JOINED_SUBMISSIONS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|v| v.clamp(1, MAX_COALESCED_SUBMITS))
@@ -165,7 +165,7 @@ pub const PIPELINE_WAIT_CAP: std::time::Duration = std::time::Duration::from_mil
 
 /// Returns the configured pipeline-wait cap (`STRATA_PIPELINE_WAIT_CAP_MS`, default 80 ms).
 pub fn pipeline_wait_cap() -> std::time::Duration {
-    let ms = std::env::var("STRATA_PIPELINE_WAIT_CAP_MS")
+    let ms = crate::envx::var("STRATA_PIPELINE_WAIT_CAP_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -196,7 +196,7 @@ pub fn wait_for_pipeline_bounded<F: FnMut() -> bool>(
 pub fn relay_each_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_RELAY_EACH")
+        crate::envx::var("STRATA_RELAY_EACH")
             .ok()
             .is_none_or(|v| v.trim() != "0")
     })
@@ -760,7 +760,7 @@ impl SubmitSplitPipeline {
     }
 
     pub fn from_env() -> Self {
-        let split = std::env::var("STRATA_SUBMIT_SPLIT").is_ok_and(|v| v.trim() == "1");
+        let split = crate::envx::var("STRATA_SUBMIT_SPLIT").is_ok_and(|v| v.trim() == "1");
         Self::new(split)
     }
 
@@ -805,11 +805,11 @@ pub struct OverlappedSubmitConfig {
 impl Default for OverlappedSubmitConfig {
     fn default() -> Self {
         let env_bool = |k: &str, default: bool| {
-            std::env::var(k)
+            crate::envx::var(k)
                 .map(|v| v.trim() != "0")
                 .unwrap_or(default)
         };
-        let submit_frames = std::env::var("STRATA_SUBMIT_FRAMES")
+        let submit_frames = crate::envx::var("STRATA_SUBMIT_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(3)

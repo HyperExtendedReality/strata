@@ -130,7 +130,7 @@ unsafe extern "system" fn xs_qi<const KIND: u8>(
 /// `HANDLE GetHandle()`: the open file's OS handle (null once closed).
 unsafe extern "system" fn xfile_get_handle(this: *mut c_void) -> *mut c_void {
     let f = &unsafe { com::<Arc<FileInner>>(this) }.inner;
-    let guard = f.file.lock().unwrap();
+    let guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -228,10 +228,26 @@ fn log_once(flag: &AtomicBool, msg: &str) {
 /// # Safety
 /// With `DestinationIsPhysicalPages`, `r.destination` must point at the
 /// request's page numbers.
+#[cfg(test)]
 unsafe fn decode(
     r: &RequestX,
     file: impl Fn(u64) -> Option<Arc<FileInner>>,
     pfn_view: impl Fn(u64) -> Option<u64>,
+) -> Result<Decoded, i32> {
+    unsafe { decode_mode(r, file, pfn_view, PageListReadMode::AtEnqueue) }
+}
+
+/// [`decode`] with the page-list read mode: `AtSubmit` keeps the PFN array
+/// pointer and translates at landing, so a title that rewrites its page table
+/// between enqueue and submit lands on the final pages.
+///
+/// # Safety
+/// As [`decode`]; with `AtSubmit` the array must also stay valid until landing.
+unsafe fn decode_mode(
+    r: &RequestX,
+    file: impl Fn(u64) -> Option<Arc<FileInner>>,
+    pfn_view: impl Fn(u64) -> Option<u64>,
+    mode: PageListReadMode,
 ) -> Result<Decoded, i32> {
     static SWIZZLE_NOTED: AtomicBool = AtomicBool::new(false);
     let o = r.options;
@@ -290,6 +306,22 @@ unsafe fn decode(
             return Err(E_INVALIDARG);
         }
         let count = (first + u64::from(size)).div_ceil(PAGE_BYTES) as usize;
+        if mode == PageListReadMode::AtSubmit {
+            let list = PageDestinationList::Pfns {
+                list_ptr: r.destination as usize,
+                count,
+                first,
+                size,
+                view: crate::thunks::xmem_pfn_view,
+            };
+            return Ok(Decoded {
+                source,
+                format,
+                uncompressed: size,
+                intermediate,
+                destination: Destination::PageList(list),
+            });
+        }
         // SAFETY: the caller's page array names every page the bytes reach.
         let pfns = unsafe { std::slice::from_raw_parts(r.destination as *const u64, count) };
         let mut rows = Vec::with_capacity(count);
@@ -373,7 +405,7 @@ fn xqueue<'a>(this: *mut c_void) -> &'a XsQueue {
 unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const RequestX) {
     let q = &xqueue(this).base;
     if req.is_null() {
-        q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
+        q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
         return;
     }
     let r = unsafe { *req };
@@ -381,7 +413,7 @@ unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const Requ
         // SAFETY: a non-null source word of a file request is an `IDStorageFileX`.
         (p != 0).then(|| Arc::clone(&unsafe { com::<Arc<FileInner>>(p as *mut c_void) }.inner))
     };
-    match unsafe { decode(&r, file, crate::thunks::xmem_pfn_view) } {
+    match unsafe { decode_mode(&r, file, crate::thunks::xmem_pfn_view, page_list_read_mode()) } {
         Ok(d) => push_request(
             q,
             d.source,
@@ -398,7 +430,7 @@ unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const Requ
                     r.options, hr as u32
                 );
             }
-            q.batch.lock().unwrap().push(Op::Error(hr));
+            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(hr));
         }
     }
 }
@@ -706,6 +738,21 @@ mod tests {
             unsafe { decode(&r, no_file, |_| None) }.err(),
             Some(error::ACCESS_VIOLATION)
         );
+    }
+
+    #[test]
+    fn page_destinations_defer_the_pfn_array_at_submit_mode() {
+        let pfns = [7u64, 9];
+        let mut r = req(opt::SOURCE_MEMORY | opt::DESTINATION_PAGES);
+        r.destination = pfns.as_ptr() as u64;
+        r.destination_page_offset = 0xF000;
+        r.destination_size = 0x2000;
+        // No view is consulted at decode time, so unmapped pages still decode.
+        let d = unsafe { decode_mode(&r, no_file, |_| None, PageListReadMode::AtSubmit) }.unwrap();
+        let Destination::PageList(PageDestinationList::Pfns { count, first, size, .. }) = d.destination else {
+            panic!("expected a deferred pfn list");
+        };
+        assert_eq!((count, first, size), (2, 0xF000, 0x2000));
     }
 
     #[test]

@@ -261,7 +261,7 @@ pub fn parse_ime_english(val: Option<&str>) -> bool {
 /// Returns whether automatic English keyboard layout / IME lock is enabled
 /// (`STRATA_IME_ENGLISH`, default `true`).
 pub fn ime_english_enabled() -> bool {
-    parse_ime_english(std::env::var("STRATA_IME_ENGLISH").ok().as_deref())
+    parse_ime_english(crate::envx::var("STRATA_IME_ENGLISH").ok().as_deref())
 }
 
 /// Switches the process keyboard layout / IME to US English (`00000409`) when
@@ -307,7 +307,7 @@ impl FileTriggerAPulse {
     }
 
     pub fn from_env() -> Option<Self> {
-        let path = std::env::var("STRATA_A_PULSE_FILE")
+        let path = crate::envx::var("STRATA_A_PULSE_FILE")
             .ok()?;
         let trimmed = path.trim();
         if trimmed.is_empty() {

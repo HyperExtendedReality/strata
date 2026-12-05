@@ -100,8 +100,8 @@ fn now_ms() -> u64 {
 pub fn tripwire_window_ms() -> u64 {
     static WIN: OnceLock<u64> = OnceLock::new();
     *WIN.get_or_init(|| {
-        std::env::var("STRATA_DS_TRIPWIRE")
-            .or_else(|_| std::env::var("XCL_DS_TRIPWIRE"))
+        crate::envx::var("STRATA_DS_TRIPWIRE")
+            .or_else(|_| crate::envx::var("XCL_DS_TRIPWIRE"))
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|&s| s > 0.0)

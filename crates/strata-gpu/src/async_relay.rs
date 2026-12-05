@@ -20,7 +20,7 @@ where
 }
 
 pub fn async_compute_relay_enabled() -> bool {
-    async_compute_relay_enabled_from(|k| std::env::var(k).ok())
+    async_compute_relay_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// A compute dispatch queued for execution on the async compute relay.

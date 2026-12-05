@@ -315,7 +315,7 @@ impl SpeechService {
 
 /// Optional NVAPI DRS Smooth Motion toggle (`STRATA_SMOOTH_MOTION=1`, Item 64).
 pub fn smooth_motion_enabled() -> bool {
-    std::env::var("STRATA_SMOOTH_MOTION").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_SMOOTH_MOTION").is_ok_and(|v| v == "1")
 }
 
 // ============================================================================
@@ -610,7 +610,7 @@ pub struct KeepAwakeGuard {
 
 impl KeepAwakeGuard {
     pub fn acquire() -> Self {
-        let enabled = std::env::var("STRATA_KEEP_AWAKE").map_or(true, |v| v != "0");
+        let enabled = crate::envx::var("STRATA_KEEP_AWAKE").map_or(true, |v| v != "0");
         if !enabled {
             return Self { active: false };
         }
@@ -695,7 +695,7 @@ pub struct SimulationTimestepCap {
 
 impl SimulationTimestepCap {
     pub fn from_env() -> Option<Self> {
-        let raw = std::env::var("STRATA_MAX_STEP_MS").ok()?;
+        let raw = crate::envx::var("STRATA_MAX_STEP_MS").ok()?;
         let ms: f32 = raw.trim().parse().ok()?;
         (ms.is_finite() && ms >= 8.0 && ms <= 250.0).then_some(Self { max_step_ms: ms })
     }

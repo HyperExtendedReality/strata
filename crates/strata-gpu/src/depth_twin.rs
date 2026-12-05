@@ -151,7 +151,7 @@ mod tests {
 /// Returns `true` when `STRATA_DEPTH_TWINS` (or `STRATA_DEPTH_TWINS`) is enabled.
 /// Defaults to `true` so depth-UAV colour twins are active unless explicitly disabled (`0`).
 pub fn depth_twins_enabled() -> bool {
-    depth_twins_enabled_from(|k| std::env::var(k).ok())
+    depth_twins_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn depth_twins_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {

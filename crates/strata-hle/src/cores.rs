@@ -63,7 +63,7 @@ pub fn helper_priority_from_env() -> HelperPriority {
     let mut distinct_cores: Vec<u8> = host_order().iter().map(|c| c.core).collect();
     distinct_cores.sort_unstable();
     distinct_cores.dedup();
-    let env = std::env::var("STRATA_HELPER_PRIORITY").ok();
+    let env = crate::envx::var("STRATA_HELPER_PRIORITY").ok();
     parse_helper_priority(env.as_deref(), distinct_cores.len())
 }
 
@@ -97,7 +97,7 @@ pub fn parse_wide_threads(raw: &str) -> Option<usize> {
 
 /// Returns the `STRATA_WIDE_THREADS` worker override if set to a positive integer.
 pub fn wide_threads_override() -> Option<usize> {
-    std::env::var("STRATA_WIDE_THREADS")
+    crate::envx::var("STRATA_WIDE_THREADS")
         .ok()
         .as_deref()
         .and_then(parse_wide_threads)
@@ -174,7 +174,7 @@ pub fn select_lane_core(override_val: Option<&str>, cpus: &[HostCpu]) -> Option<
 
 /// Returns the selected lane core for the host CPU topology, honoring `STRATA_LANE_CORE`.
 pub fn lane_core() -> Option<u8> {
-    let env = std::env::var("STRATA_LANE_CORE").ok();
+    let env = crate::envx::var("STRATA_LANE_CORE").ok();
     select_lane_core(env.as_deref(), host_order())
 }
 

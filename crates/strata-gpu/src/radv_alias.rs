@@ -61,7 +61,7 @@ impl RadvBvh64Capability {
 
     /// Evaluates `RADV.bvh64` capability reading `RADV_PERFTEST` from the process environment.
     pub fn detect_from_env(driver_name: &str, probe_passed: bool) -> Self {
-        let env_val = std::env::var(RADV_PERFTEST_ENV).ok();
+        let env_val = crate::envx::var(RADV_PERFTEST_ENV).ok();
         Self::detect(driver_name, env_val.as_deref(), probe_passed)
     }
 }

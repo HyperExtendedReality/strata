@@ -4,7 +4,6 @@ mod defaults;
 mod frame_diag;
 mod hot_ab;
 mod inspect;
-mod menu;
 mod overlay;
 mod preflight;
 mod ram_watchdog;
@@ -15,8 +14,8 @@ mod runtime_env;
 #[cfg(windows)]
 mod saves;
 mod smoke;
-mod spin;
 mod stacksample;
+mod startup;
 mod stats_ring;
 mod telemetry;
 mod warm;
@@ -2217,7 +2216,7 @@ fn cmd_uma_test() {
         console_out_va, out_alloc.host_bda, out_cpu_ptr
     );
 
-    // Tier 2: Static/read-heavy data -> DEVICE_LOCAL GDDR6 VRAM BDA mirror
+    // Tier 2: Static/read-heavy data -> DEVICE_LOCAL BDA mirror
     let console_in_va = 0x0000_0400_2000_0000u64;
     let lanes = 64usize;
     let mut init_bytes = Vec::with_capacity(lanes * 16);
@@ -2231,11 +2230,11 @@ fn cmd_uma_test() {
         .alloc_vram_mirror(&runner, console_in_va, &init_bytes)
         .expect("Tier 2 VRAM mirror failed");
     println!(
-        "[TIER 2] DEVICE_LOCAL VRAM Mirror:   console_va=0x{:x} -> host_bda=0x{:016x} ({} B)",
+        "[TIER 2] DEVICE_LOCAL Mirror:        console_va=0x{:x} -> host_bda=0x{:016x} ({} B)",
         console_in_va, in_alloc.host_bda, in_alloc.size
     );
 
-    // Cross-tier execution: RDNA2 -> SPIR-V shader reads from Tier 2 GDDR6 VRAM
+    // Cross-tier execution: RDNA2 -> SPIR-V shader reads from Tier 2 device-local memory
     // and writes directly into Tier 1 Zero-Copy CPU VirtualAlloc memory!
     let src_bda = uma.translate_va(console_in_va).unwrap();
     let dst_bda = uma.translate_va(console_out_va).unwrap();
@@ -2263,7 +2262,7 @@ fn cmd_uma_test() {
         }
     }
     println!(
-        "[PASS] Cross-Tier GPU Execution: Tier 2 GDDR6 -> RDNA2 SPIR-V -> Tier 1 Zero-Copy CPU RAM (64/64 lanes)"
+        "[PASS] Cross-Tier GPU Execution: Tier 2 DEVICE_LOCAL -> RDNA2 SPIR-V -> Tier 1 Zero-Copy CPU RAM (64/64 lanes)"
     );
 
     // Tier 3: Live vkQueueBindSparse 64 KiB aliased 2D render targets
@@ -2562,15 +2561,14 @@ fn cmd_run(path: &str) {
             "--data-root" => config.title_data_root = Some(value.into()),
             "--unimplemented" => config.unimplemented = value,
             "--mount" => {
-                let Some((drive, root)) = value.split_once('=').filter(|(d, _)| d.len() == 1)
-                else {
-                    eprintln!("--mount takes D=C:/folder");
-                    std::process::exit(1);
-                };
-                opts.mounts
-                    .push((drive.chars().next().unwrap(), root.into()));
+                let mount = startup::parse_mount_spec(&value).unwrap_or_else(|e| invalid(&e));
+                opts.mounts.push(mount);
             }
-            "--search-dir" => opts.search_dir = Some(value.into()),
+            "--search-dir" => {
+                startup::validate_dir("--search-dir", std::path::Path::new(&value))
+                    .unwrap_or_else(|e| invalid(&e));
+                opts.search_dir = Some(value.into())
+            }
             "--crash-log" => opts.crash_reporter = Some(Some(value.into())),
             "--report" => report = Some(std::path::PathBuf::from(value)),
             "--monitor-log" => {
@@ -2578,7 +2576,11 @@ fn cmd_run(path: &str) {
                 monitor_log = Some(std::path::PathBuf::from(value));
             }
             "--frame-times" => frame_times = Some(std::path::PathBuf::from(value)),
-            "--keys-file" => keys_file = Some(std::path::PathBuf::from(value)),
+            "--keys-file" => {
+                startup::validate_file("--keys-file", std::path::Path::new(&value))
+                    .unwrap_or_else(|e| invalid(&e));
+                keys_file = Some(std::path::PathBuf::from(value))
+            }
             "--pipeline-cache" => cache_seed = Some(std::path::PathBuf::from(value)),
             "--capture" => capture = Some(std::path::PathBuf::from(value)),
             "--capture-count" => {
@@ -2602,6 +2604,8 @@ fn cmd_run(path: &str) {
         }
         i += 2;
     }
+    startup::check_duplicate_mounts(&opts.mounts).unwrap_or_else(|e| invalid(&e));
+    startup::validate_target(std::path::Path::new(path)).unwrap_or_else(|e| invalid(&e));
     let capture_requested = capture.is_some();
     if let Some(path) = capture {
         enable_window = true;
@@ -2641,25 +2645,15 @@ fn cmd_run(path: &str) {
         );
     }
     let build_ver = env!("CARGO_PKG_VERSION");
-    if overlay::warmup_restart_needed(&home_layout.cache_dir, build_ver) {
-        eprintln!("[strata] STRATA_WARMUP_RESTART: first-run build {build_ver} detected; warming marker will be written after run");
+    let warmup_marker_pending =
+        use_cache && prewarm && overlay::warmup_restart_needed(&home_layout.cache_dir, build_ver);
+    if warmup_marker_pending {
+        eprintln!("[strata] STRATA_WARMUP_RESTART: first-run build {build_ver} detected; waiting for successful presentation and exit");
     }
     if let Some(delay_s) = overlay::first_start_restart_delay_secs(&home_layout.cache_dir, build_ver) {
         eprintln!("[strata] STRATA_FIRST_START_RESTART armed ({delay_s}s post-entry workaround for new-build 14 fps lock)");
     }
     let _ram_watchdog_guard = ram_watchdog::RamWatchdogGuard::start_if_enabled();
-    let async_ab_session = std::sync::Arc::new(std::sync::Mutex::new(
-        hot_ab::AsyncComputeAbSession::from_env(),
-    ));
-    let spin_bench = std::sync::Arc::new(std::sync::Mutex::new(
-        spin::SpinBenchController::from_env(),
-    ));
-    if spin_bench.lock().unwrap().is_enabled() {
-        eprintln!("[strata] STRATA_SPIN / STRATA_SPIN_CYCLE camera-spin benchmark active");
-    }
-    let menu_lang = menu::MenuLanguage::from_env();
-    let _menu_strings = menu::MenuStrings::for_lang(menu_lang);
-    let _ = &async_ab_session;
     strata_hle::pipeline_cache::configure(cache_dir, prewarm, cache_seed);
     let metrics = run_metrics::RunMetrics::new(frame_times.as_deref()).unwrap_or_else(|error| {
         eprintln!("[FAIL] Frame timing CSV: {error}");
@@ -2683,7 +2677,7 @@ fn cmd_run(path: &str) {
     if report.is_some()
         || frame_times.is_some()
         || monitor_enabled
-        || hot_ab_state.lock().unwrap().is_some()
+        || hot_ab_state.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || live_switches.overlay_visible.load(std::sync::atomic::Ordering::Relaxed)
     {
         strata_gpu::perf::enable();
@@ -2700,7 +2694,7 @@ fn cmd_run(path: &str) {
             let (_, shown) = strata_hle::thunks::frame_counts();
             let events = strata_hle::thunks::present_event_counts();
             {
-                let mut m = data.lock().unwrap();
+                let mut m = data.lock().unwrap_or_else(|e| e.into_inner());
                 m.present(frame, shown, events);
             }
             if let Ok(mut guard) = hab.lock() {
@@ -2733,7 +2727,7 @@ fn cmd_run(path: &str) {
             }
             // Record frame present upload traffic into the copy census.
             census.record_rpm((events.native_queued.max(1)) * 4096);
-            let model = ov.lock().unwrap().on_present(
+            let model = ov.lock().unwrap_or_else(|e| e.into_inner()).on_present(
                 last_ms,
                 events.native_queued,
                 events.generated_queued,
@@ -2763,12 +2757,16 @@ fn cmd_run(path: &str) {
         strata_hle::thunks::enable_window(true);
         println!("[INFO] Presenting to a desktop window (opens on the first PresentX)");
     }
-    let title = match strata_hle::title::load_title(std::path::Path::new(path), &opts) {
+    let load_started = std::time::Instant::now();
+    let loaded = strata_hle::title::load_title(std::path::Path::new(path), &opts);
+    let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
+    let title = match loaded {
         Ok(title) => title,
         Err(error) => {
             if let Some(report_path) = &report {
                 let data = serde_json::json!({"schema_version": 1, "title": path,
-                    "status": "load-failed", "title_error": error.to_string()});
+                    "status": "load-failed", "title_error": error.to_string(),
+                    "startup": { "load_ms": load_ms, "failed_stage": error.stage().to_string() }});
                 if let Err(report_error) = smoke::write_report(Some(report_path), &data) {
                     eprintln!("[FAIL] Run report: {report_error}");
                 }
@@ -2800,7 +2798,13 @@ fn cmd_run(path: &str) {
         "[INFO] Running {} (unimplemented imports: {:?})...",
         title.main.name, opts.unimplemented
     );
+    let run_started = std::time::Instant::now();
     let result = title.run();
+    let guest_run_ms = run_started.elapsed().as_secs_f64() * 1000.0;
+    // From here on nothing may hang the process: a stuck flush or a guest
+    // thread that wedges teardown ends the run after a bounded wait, with the
+    // report already on disk (it is written first, below).
+    let shutdown_deadline = shutdown_watchdog(result.as_ref().ok().copied().unwrap_or(1));
     let sample_hotspots = sampler_guard.map(|g| {
         let s = g.finish();
         s.top_hotspots(10)
@@ -2816,14 +2820,19 @@ fn cmd_run(path: &str) {
     } else {
         None
     };
-    strata_hle::pipeline_cache::flush();
-    let metrics = metrics.lock().unwrap();
-    if let Some(error) = &metrics.csv_error {
-        eprintln!("[FAIL] Frame timing CSV: {error}");
-        std::process::exit(1);
-    }
+    let metrics = metrics.lock().unwrap_or_else(|e| e.into_inner());
+    let csv_failed = metrics.csv_error.as_ref().map(ToString::to_string);
     if let Some(report_path) = report {
         let (present_calls, frames_shown) = strata_hle::thunks::frame_counts();
+        let presentation = match (enable_window, present_calls, frames_shown) {
+            (_, _, 1..) => "frame-queued",
+            (false, _, _) => "headless",
+            (true, 0, _) => "no-present-call",
+            (true, _, _) => "no-frame-queued",
+        };
+        let import_stub_calls = strata_hle::thunks::unimplemented_stub_call_count();
+        let called_gdk_stubs = strata_hle::gdk_api::unimplemented_calls();
+        let failed_stage = result.as_ref().err().map(|error| error.stage().to_string());
         let events = strata_hle::thunks::present_event_counts();
         let intervals = metrics.native_intervals();
         let devices: Vec<_> = strata_hle::pipeline_cache::stats().into_iter().map(|device| {
@@ -2846,20 +2855,28 @@ fn cmd_run(path: &str) {
                 "deferred": bind.deferred_title_local, "unresolved": bind.unresolved})
             })
             .collect();
+        let missing_files = strata_hle::files::missing_title_files();
         let [read, modify, create, delete, remove_dir] = strata_hle::vfs::operation_counts();
         let (translated, translation_failed) = strata_hle::d3d12_abi::shader_translation_counts();
         let data = serde_json::json!({"schema_version": 1, "title": path, "status": if matches!(result, Ok(0)) && capture_error.is_none() { "finished" } else { "failed" },
             "capture_error": capture_error,
             "exit_code": result.as_ref().ok(), "title_error": result.as_ref().err().map(ToString::to_string),
-            "unimplemented_stub_calls": strata_hle::thunks::unimplemented_stub_call_count(),
+            "startup": { "load_ms": load_ms, "guest_run_ms": guest_run_ms,
+                "failed_stage": failed_stage, "presentation": presentation,
+                "used_unimplemented_calls": import_stub_calls > 0 || !called_gdk_stubs.is_empty() },
+            "unimplemented_stub_calls": import_stub_calls,
             "called_import_stubs": strata_hle::stubs::called_stubs(),
-            "called_gdk_stubs": strata_hle::gdk_api::unimplemented_calls(),
+            "called_gdk_stubs": called_gdk_stubs,
             "modules": modules,
             "d3d12": { "translated_psos": translated, "failed_pso_translations": translation_failed,
                 "undecoded_pm4": strata_hle::console_list::unknown_packets(),
                 "unsupported_pm4_effects": strata_hle::console_list::unsupported_packet_effects(),
                 "graphics_pipeline_timings": strata_gpu::perf::graphics_pipeline_timings() },
-            "vfs": { "mounted_drives": strata_hle::vfs::global().read().unwrap().mounted_drives(),
+            "shutdown": { "forced_guest_termination": strata_hle::title::exit_was_forced(),
+                "teardown_deadline_ms": shutdown_deadline.as_millis() as u64,
+                "frame_csv_error": csv_failed },
+            "missing_title_files": { "paths": missing_files.0, "total": missing_files.1 },
+            "vfs": { "mounted_drives": strata_hle::vfs::global().read().unwrap_or_else(|e| e.into_inner()).mounted_drives(),
                 "reads": read, "modifications": modify, "creates": create, "deletes": delete, "remove_dirs": remove_dir },
             "present_calls": present_calls, "frames_shown": frames_shown, "first_visible_frame_ms": metrics.first_visible_ms(),
             "present_events": {
@@ -2892,7 +2909,7 @@ fn cmd_run(path: &str) {
             "telemetry": {
                 "copy_census": copy_census.snapshot(),
                 "signal_stats": signal_stats.snapshot(signal_stats_enabled),
-                "frame_diagnostics": frame_diag.lock().unwrap().report,
+                "frame_diagnostics": frame_diag.lock().unwrap_or_else(|e| e.into_inner()).report,
                 "stack_hotspots": sample_hotspots,
                 "live_switches": live_switches.snapshot(),
             },
@@ -2902,12 +2919,25 @@ fn cmd_run(path: &str) {
             std::process::exit(1);
         }
     }
+    strata_hle::pipeline_cache::flush();
+    if let Some(error) = &csv_failed {
+        eprintln!("[FAIL] Frame timing CSV: {error}");
+        std::process::exit(1);
+    }
     if let Some(error) = capture_error {
         eprintln!("[FAIL] Frame capture: {error}");
         std::process::exit(1);
     }
     match result {
         Ok(exit_code) => {
+            if exit_code == 0
+                && warmup_marker_pending
+                && !strata_hle::title::exit_was_forced()
+                && strata_hle::thunks::frame_counts().1 > 0
+                && let Err(e) = overlay::write_warmed_marker(&home_layout.cache_dir, build_ver)
+            {
+                eprintln!("[WARN] cannot write warmed marker: {e}");
+            }
             let label = if exit_code == 0 { "PASS" } else { "FAIL" };
             println!(
                 "[{label}] Title exited with code {exit_code} (0x{exit_code:08X}; unimplemented_stubs={}, audio_stubs={})",
@@ -2926,6 +2956,38 @@ fn cmd_run(path: &str) {
             std::process::exit(1);
         }
     }
+}
+
+/// Teardown time budget in milliseconds: `STRATA_SHUTDOWN_TIMEOUT_MS`
+/// (default 15 s, 0 = unbounded).
+fn parse_shutdown_timeout(value: Option<&str>) -> std::time::Duration {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None => std::time::Duration::from_secs(15),
+    }
+}
+
+/// Starts a detached watchdog that ends the process with `code` if teardown
+/// (report, caches, process exit) takes longer than the budget, e.g. because a
+/// guest thread holds a lock the flush needs. Returns the budget.
+#[cfg(windows)]
+fn shutdown_watchdog(code: u32) -> std::time::Duration {
+    unsafe extern "system" {
+        fn TerminateProcess(process: isize, code: u32) -> i32;
+    }
+    let budget = parse_shutdown_timeout(std::env::var("STRATA_SHUTDOWN_TIMEOUT_MS").ok().as_deref());
+    if !budget.is_zero() {
+        let _ = std::thread::Builder::new().name("shutdown-watchdog".into()).spawn(move || {
+            std::thread::sleep(budget);
+            eprintln!(
+                "[FAIL] Teardown exceeded {} ms; terminating the process with code {code}",
+                budget.as_millis()
+            );
+            // SAFETY: the pseudo-handle -1 is this process.
+            unsafe { TerminateProcess(-1, code) };
+        });
+    }
+    budget
 }
 
 #[cfg(windows)]
@@ -3217,6 +3279,15 @@ fn build_benchmark_json(
 #[cfg(test)]
 mod cli_unit_tests {
     use super::*;
+
+    #[test]
+    fn shutdown_timeout_parses_with_default() {
+        use std::time::Duration;
+        assert_eq!(parse_shutdown_timeout(None), Duration::from_secs(15));
+        assert_eq!(parse_shutdown_timeout(Some("junk")), Duration::from_secs(15));
+        assert_eq!(parse_shutdown_timeout(Some("250")), Duration::from_millis(250));
+        assert!(parse_shutdown_timeout(Some("0")).is_zero());
+    }
 
     #[test]
     fn upscaler_check_validate_probe_passes() {

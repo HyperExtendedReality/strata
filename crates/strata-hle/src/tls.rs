@@ -39,6 +39,23 @@ const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const GS_LOAD_LEN: usize = 9;
 const THUNK_SLOT: usize = 32;
 const THUNK_PAGE: usize = 16 * THUNK_SLOT;
+/// Largest static TLS block (`raw template + SizeOfZeroFill`) accepted. Every
+/// thread gets its own copy, so a corrupt or hostile `SizeOfZeroFill` (up to
+/// 4 GiB) would otherwise be allocated and zeroed per thread. Real titles use
+/// kilobytes; 64 MiB leaves ample headroom.
+pub const MAX_TLS_BLOCK_BYTES: usize = 64 << 20;
+
+/// Validates a static TLS block of `raw_template` + `zero_fill` bytes against
+/// [`MAX_TLS_BLOCK_BYTES`], returning its total size.
+pub fn check_tls_block_size(raw_template: usize, zero_fill: usize) -> Result<usize, String> {
+    match raw_template.checked_add(zero_fill) {
+        Some(total) if total <= MAX_TLS_BLOCK_BYTES => Ok(total),
+        _ => Err(format!(
+            "static TLS block too large: {raw_template} template bytes + {zero_fill} zero-fill bytes exceeds the {MAX_TLS_BLOCK_BYTES}-byte limit"
+        )),
+    }
+}
+
 /// Allocation granularity: thunk pages are searched for in steps of this.
 const GRANULARITY: usize = 0x1_0000;
 
@@ -62,6 +79,9 @@ pub struct TlsSetup {
     pub os_index: u32,
     /// `mov r64, gs:[0x58]` loads redirected to `&array[os_index]`.
     pub patched_loads: usize,
+    /// RVAs of `gs:[0x58]` byte patterns left alone because they overlap a
+    /// base-relocation target (pointer data, not code). Reported, not errors.
+    pub skipped_gs_loads: Vec<u32>,
     pub raw_template_bytes: usize,
     pub zero_fill_bytes: usize,
     /// Absolute addresses of the image's TLS callbacks, in order.
@@ -78,7 +98,9 @@ impl TlsSetup {
     /// `base`, redirects its index-0 TLS loads, and collects its callbacks.
     ///
     /// `original_callbacks` is `AddressOfCallBacks` as the unpatched image
-    /// had it (a VA relative to `pe.image_base`).
+    /// had it (a VA relative to `pe.image_base`). `reloc_targets` are the
+    /// sorted RVAs of the image's DIR64 relocation targets: a `gs:[0x58]`
+    /// byte pattern overlapping one is pointer data and is not patched.
     ///
     /// # Safety
     /// `base` is the image `pe` describes, mapped by the OS loader, with no
@@ -88,11 +110,17 @@ impl TlsSetup {
         base: *mut u8,
         pe: &Pe64Info,
         original_callbacks: u64,
+        reloc_targets: &[u32],
     ) -> Result<Option<Self>, &'static str> {
         let size = pe.size_of_image as usize;
         let rva = pe.tls_dir_rva as usize;
-        if rva == 0 || rva + std::mem::size_of::<ImageTlsDirectory64>() > size {
+        if rva == 0 {
             return Ok(None);
+        }
+        // A directory the header announces but the image cannot hold is a
+        // malformed image, not "no TLS": running it would read unset TLS data.
+        if rva.saturating_add(std::mem::size_of::<ImageTlsDirectory64>()) > size {
+            return Err("TLS directory lies outside the image");
         }
         let base_addr = base as u64;
         let end_addr = base_addr + size as u64;
@@ -105,52 +133,60 @@ impl TlsSetup {
         let os_index = if in_image(dir.address_of_index, 4) {
             // SAFETY: `_tls_index` is inside the image; the loader wrote it.
             unsafe { (dir.address_of_index as *const u32).read_unaligned() }
-        } else {
+        } else if dir.address_of_index == 0 {
             0
+        } else {
+            return Err("TLS AddressOfIndex lies outside the image");
         };
 
-        let mut thunks = std::ptr::null_mut();
-        let mut patched_loads = 0;
-        if os_index != 0 {
-            // SAFETY: forwarded from the caller.
-            match unsafe { redirect_gs_loads(base, pe, os_index) } {
-                Some((page, count)) => {
-                    thunks = page;
-                    patched_loads = count;
-                }
-                None => return Err("no free memory within 2 GiB of the image for TLS thunks"),
-            }
-            // CRT code reads `_tls_index` and indexes the (now redirected)
-            // array pointer with it; 0 keeps it on the image's own entry.
-            // SAFETY: checked inside the image above; `.data` is writable.
-            unsafe { (dir.address_of_index as *mut u32).write_unaligned(0) };
-        }
-
+        // The callback list is read before anything is patched, so a malformed
+        // one fails the load with the image untouched.
         let mut callbacks = Vec::new();
         if original_callbacks != 0 {
-            let array = original_callbacks
-                .wrapping_sub(pe.image_base)
-                .wrapping_add(base_addr);
-            let mut at = array;
-            while in_image(at, 8) {
-                // SAFETY: inside the image; entries were relocated by the OS.
-                let cb = unsafe { (at as *const u64).read_unaligned() };
-                if cb == 0 {
-                    break;
-                }
-                callbacks.push(cb as usize);
-                at += 8;
-            }
+            let array = original_callbacks.wrapping_sub(pe.image_base);
+            let offset = usize::try_from(array)
+                .ok()
+                .filter(|&o| o < size)
+                .ok_or("TLS callback array lies outside the image")?;
+            // SAFETY: `0..size` is the mapped image.
+            let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
+            callbacks = collect_tls_callbacks(image, offset, base_addr)?;
         }
 
         let raw_template_bytes = dir
             .end_address_of_raw_data
             .saturating_sub(dir.start_address_of_raw_data) as usize;
         let zero_fill_bytes = dir.size_of_zero_fill as usize;
+        if check_tls_block_size(raw_template_bytes, zero_fill_bytes).is_err() {
+            return Err("static TLS block (template + SizeOfZeroFill) exceeds the 64 MiB limit");
+        }
+
+        let mut thunks = std::ptr::null_mut();
+        let mut patched_loads = 0;
+        let mut skipped_gs_loads = Vec::new();
+        if os_index != 0 {
+            // SAFETY: forwarded from the caller.
+            let (page, count, skipped) =
+                unsafe { redirect_gs_loads(base, pe, os_index, reloc_targets) }?;
+            thunks = page;
+            patched_loads = count;
+            skipped_gs_loads = skipped;
+            // CRT code reads `_tls_index` and indexes the (now redirected)
+            // array pointer with it; 0 keeps it on the image's own entry.
+            // SAFETY: checked inside the image above.
+            if !unsafe { write_u32_protected(dir.address_of_index as *mut u8, 0) } {
+                if !thunks.is_null() {
+                    // SAFETY: allocated by `alloc_near`, never published.
+                    unsafe { VirtualFree(thunks as *mut c_void, 0, MEM_RELEASE) };
+                }
+                return Err("cannot write the image's TLS index");
+            }
+        }
 
         Ok(Some(Self {
             os_index,
             patched_loads,
+            skipped_gs_loads,
             raw_template_bytes,
             zero_fill_bytes,
             callbacks,
@@ -174,11 +210,17 @@ impl TlsSetup {
 /// Builds a fully backed static TLS block from `raw_template` + `zero_fill_bytes`
 /// for the Win11 dynamic-DLL `SizeOfZeroFill` quirk, guaranteeing the zero-fill
 /// tail is allocated and zeroed.
-pub fn build_backed_tls_block(raw_template: &[u8], zero_fill_bytes: usize) -> Vec<u8> {
-    let total = raw_template.len().saturating_add(zero_fill_bytes);
+///
+/// Errors (instead of allocating) when the block would exceed
+/// [`MAX_TLS_BLOCK_BYTES`].
+pub fn build_backed_tls_block(
+    raw_template: &[u8],
+    zero_fill_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let total = check_tls_block_size(raw_template.len(), zero_fill_bytes)?;
     let mut block = vec![0u8; total];
     block[..raw_template.len()].copy_from_slice(raw_template);
-    block
+    Ok(block)
 }
 
 /// Explicitly zeroes the `SizeOfZeroFill` tail of an already-allocated thread
@@ -265,7 +307,12 @@ fn encode_thunk(reg: u8, index: u32) -> Vec<u8> {
 /// # Safety
 /// `base` is the mapped image `pe` describes, with no thread running it.
 #[cfg(windows)]
-unsafe fn redirect_gs_loads(base: *mut u8, pe: &Pe64Info, index: u32) -> Option<(*mut u8, usize)> {
+unsafe fn redirect_gs_loads(
+    base: *mut u8,
+    pe: &Pe64Info,
+    index: u32,
+    reloc_targets: &[u32],
+) -> Result<(*mut u8, usize, Vec<u32>), &'static str> {
     let size = pe.size_of_image as usize;
     let code_sections: Vec<(usize, usize)> = pe
         .sections
@@ -279,19 +326,33 @@ unsafe fn redirect_gs_loads(base: *mut u8, pe: &Pe64Info, index: u32) -> Option<
         .collect();
 
     // SAFETY: each span lies inside the mapped image and is readable.
+    let mut skipped = Vec::new();
     let sites: Vec<Vec<(usize, u8)>> = code_sections
         .iter()
         .map(|&(va, len)| {
-            find_gs_tls_loads(unsafe { std::slice::from_raw_parts(base.add(va), len) })
+            let mut found =
+                find_gs_tls_loads(unsafe { std::slice::from_raw_parts(base.add(va), len) });
+            // A pattern overlapping a rebased pointer is data: rewriting it
+            // would corrupt the pointer.
+            found.retain(|&(off, _)| {
+                let rva = (va + off) as u32;
+                let overlaps = crate::loader::overlaps_dir64_target(reloc_targets, rva, GS_LOAD_LEN);
+                if overlaps {
+                    skipped.push(rva);
+                }
+                !overlaps
+            });
+            found
         })
         .collect();
     let total: usize = sites.iter().map(Vec::len).sum();
     if total == 0 {
-        return Some((std::ptr::null_mut(), 0));
+        return Ok((std::ptr::null_mut(), 0, skipped));
     }
 
     // SAFETY: plain allocation near the image.
-    let page = unsafe { alloc_near(base as usize, size, THUNK_PAGE) }?;
+    let page = unsafe { alloc_near(base as usize, size, THUNK_PAGE) }
+        .ok_or("no free memory within 2 GiB of the image for TLS thunks")?;
     for reg in 0..16u8 {
         let thunk = encode_thunk(reg, index);
         // SAFETY: the page is THUNK_PAGE bytes of fresh RW memory.
@@ -305,10 +366,16 @@ unsafe fn redirect_gs_loads(base: *mut u8, pe: &Pe64Info, index: u32) -> Option<
     }
     let mut old = 0;
     // SAFETY: the page is ours.
-    unsafe {
-        VirtualProtect(page as *mut c_void, THUNK_PAGE, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), page as *const c_void, THUNK_PAGE);
+    let sealed = unsafe {
+        VirtualProtect(page as *mut c_void, THUNK_PAGE, PAGE_EXECUTE_READ, &mut old)
+    };
+    if sealed == 0 {
+        // SAFETY: allocated above and not yet referenced by any code.
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+        return Err("cannot make the TLS thunk page executable");
     }
+    // SAFETY: as above.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), page as *const c_void, THUNK_PAGE) };
 
     let mut patched = 0;
     for (&(va, len), sites) in code_sections.iter().zip(&sites) {
@@ -327,13 +394,19 @@ unsafe fn redirect_gs_loads(base: *mut u8, pe: &Pe64Info, index: u32) -> Option<
             )
         } == 0
         {
-            continue;
+            // Sites left on the raw `gs:[0x58]` load would read another
+            // module's TLS entry: a half-redirected image must not run.
+            // (Sites already redirected call thunks that are never freed on
+            // this path, so the page stays; the image is dropped by the caller.)
+            return Err("cannot make a code section writable to redirect TLS loads");
         }
         for &(off, reg) in sites {
             let site = section as usize + off;
             let target = page as usize + reg as usize * THUNK_SLOT;
             let Ok(rel) = i32::try_from(target as i64 - (site as i64 + 5)) else {
-                continue;
+                // SAFETY: restoring what VirtualProtect reported.
+                unsafe { VirtualProtect(section as *mut c_void, len, prev, &mut prev) };
+                return Err("TLS thunk page is out of rel32 range of a load site");
             };
             // `call rel32` then a 4-byte nop, the same 9 bytes as the load.
             let mut call = [0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00];
@@ -348,7 +421,68 @@ unsafe fn redirect_gs_loads(base: *mut u8, pe: &Pe64Info, index: u32) -> Option<
             FlushInstructionCache(GetCurrentProcess(), section as *const c_void, len);
         }
     }
-    Some((page, patched))
+    if patched != total {
+        return Err("not every TLS-array load of the image was redirected");
+    }
+    Ok((page, patched, skipped))
+}
+
+/// Writes a `u32` at `at`, lifting page protection for the write (the TLS
+/// index normally sits in writable `.data`, but linkers may place it in
+/// read-only data). Returns `false` if the protection cannot be changed.
+///
+/// # Safety
+/// `at` points into a mapped image, 4 bytes in range.
+#[cfg(windows)]
+unsafe fn write_u32_protected(at: *mut u8, value: u32) -> bool {
+    let mut old = 0u32;
+    // SAFETY: forwarded from the caller.
+    if unsafe { VirtualProtect(at as *mut c_void, 4, PAGE_READWRITE, &mut old) } == 0 {
+        return false;
+    }
+    // SAFETY: just made writable.
+    unsafe { (at as *mut u32).write_unaligned(value) };
+    // SAFETY: restoring what VirtualProtect reported.
+    unsafe { VirtualProtect(at as *mut c_void, 4, old, &mut old) };
+    true
+}
+
+/// Upper bound on TLS callbacks accepted from one image (garbage defence).
+pub const MAX_TLS_CALLBACKS: usize = 256;
+
+/// Reads the NULL-terminated TLS callback array at `offset` of the mapped
+/// `image` (whose load address is `base_addr`). Every callback must point
+/// into the image; a missing terminator, an out-of-image callback or more than
+/// [`MAX_TLS_CALLBACKS`] entries is an error rather than a silently shortened
+/// list.
+pub(crate) fn collect_tls_callbacks(
+    image: &[u8],
+    offset: usize,
+    base_addr: u64,
+) -> Result<Vec<usize>, &'static str> {
+    let end_addr = base_addr.saturating_add(image.len() as u64);
+    let mut callbacks = Vec::new();
+    let mut at = offset;
+    loop {
+        let Some(slot) = at
+            .checked_add(8)
+            .and_then(|end| image.get(at..end))
+        else {
+            return Err("TLS callback array is not terminated inside the image");
+        };
+        let cb = u64::from_le_bytes(slot.try_into().expect("8 bytes"));
+        if cb == 0 {
+            return Ok(callbacks);
+        }
+        if cb < base_addr || cb >= end_addr {
+            return Err("TLS callback points outside the image");
+        }
+        if callbacks.len() >= MAX_TLS_CALLBACKS {
+            return Err("too many TLS callbacks");
+        }
+        callbacks.push(cb as usize);
+        at += 8;
+    }
 }
 
 /// Allocates `len` bytes of RW memory within ±2 GiB of the image, so a
@@ -416,7 +550,7 @@ mod tests {
     #[test]
     fn backs_and_zeroes_static_tls_zero_fill_tail() {
         let raw = [0xAAu8, 0xBB, 0xCC, 0xDD];
-        let mut block = build_backed_tls_block(&raw, 12);
+        let mut block = build_backed_tls_block(&raw, 12).unwrap();
         assert_eq!(block.len(), 16);
         assert_eq!(&block[..4], &raw);
         assert!(block[4..].iter().all(|&b| b == 0));
@@ -426,5 +560,69 @@ mod tests {
         assert!(unsafe { zero_fill_tls_slot_tail(block.as_mut_ptr(), 4, 12) });
         assert_eq!(&block[..4], &raw);
         assert!(block[4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn oversized_tls_blocks_are_refused_not_allocated() {
+        assert_eq!(check_tls_block_size(16, 48), Ok(64));
+        assert_eq!(check_tls_block_size(MAX_TLS_BLOCK_BYTES, 0), Ok(MAX_TLS_BLOCK_BYTES));
+        assert!(check_tls_block_size(1, MAX_TLS_BLOCK_BYTES).is_err());
+        assert!(check_tls_block_size(usize::MAX, 1).is_err());
+        let err = build_backed_tls_block(&[0; 4], u32::MAX as usize).unwrap_err();
+        assert!(err.contains("static TLS block too large"), "{err}");
+    }
+
+    #[test]
+    fn gs_load_overlapping_a_relocation_target_is_detected() {
+        // A `mov rax, gs:[58h]` whose bytes sit inside an 8-byte rebased
+        // pointer at RVA 0x1004: the load at 0x1000 spans 0x1000..0x1009.
+        let targets = [0x1004u32];
+        assert!(crate::loader::overlaps_dir64_target(&targets, 0x1000, GS_LOAD_LEN));
+        assert!(crate::loader::overlaps_dir64_target(&targets, 0x100B, GS_LOAD_LEN));
+        assert!(!crate::loader::overlaps_dir64_target(&targets, 0x100C, GS_LOAD_LEN));
+        assert!(!crate::loader::overlaps_dir64_target(&targets, 0xFFB, GS_LOAD_LEN));
+        assert!(crate::loader::overlaps_dir64_target(&targets, 0xFFC, GS_LOAD_LEN));
+    }
+
+    fn image_with(words: &[u64]) -> Vec<u8> {
+        let mut image = vec![0u8; 0x40];
+        for (i, w) in words.iter().enumerate() {
+            image[0x10 + i * 8..0x18 + i * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        image
+    }
+
+    #[test]
+    fn tls_callback_array_is_collected_until_its_terminator() {
+        let base = 0x1_4000_0000u64;
+        let image = image_with(&[base + 0x20, base + 0x30, 0]);
+        assert_eq!(
+            collect_tls_callbacks(&image, 0x10, base),
+            Ok(vec![base as usize + 0x20, base as usize + 0x30])
+        );
+        assert_eq!(collect_tls_callbacks(&image_with(&[0]), 0x10, base), Ok(vec![]));
+    }
+
+    #[test]
+    fn malformed_tls_callback_arrays_fail_instead_of_truncating() {
+        let base = 0x1_4000_0000u64;
+        // No terminator before the end of the image.
+        let mut image = vec![0u8; 0x20];
+        image[0x10..0x18].copy_from_slice(&(base + 0x4).to_le_bytes());
+        image[0x18..0x20].copy_from_slice(&(base + 0x8).to_le_bytes());
+        assert!(collect_tls_callbacks(&image, 0x10, base).is_err());
+        // Array start inside the final 8 bytes.
+        assert!(collect_tls_callbacks(&image, 0x1c, base).is_err());
+        assert!(collect_tls_callbacks(&image, usize::MAX - 3, base).is_err());
+        // A callback outside the image (below, at the end, wild).
+        for bad in [base - 1, base + 0x40, 0xdead_beef_0000u64] {
+            assert!(collect_tls_callbacks(&image_with(&[bad, 0]), 0x10, base).is_err());
+        }
+        // More callbacks than any real image has.
+        let mut big = vec![0u8; (MAX_TLS_CALLBACKS + 2) * 8 + 8];
+        for i in 0..=MAX_TLS_CALLBACKS {
+            big[i * 8..i * 8 + 8].copy_from_slice(&(base + 8).to_le_bytes());
+        }
+        assert!(collect_tls_callbacks(&big, 0, base).is_err());
     }
 }

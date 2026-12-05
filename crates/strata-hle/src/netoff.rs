@@ -30,9 +30,9 @@ pub fn enabled() -> bool {
         return v;
     }
     crate::config::runtime().offline_network
-        || std::env::var("STRATA_NETWORK")
+        || crate::envx::var("STRATA_NETWORK")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "offline"))
-        || std::env::var("XCL_NETWORK").is_ok_and(|v| v.trim() == "0")
+        || crate::envx::var("XCL_NETWORK").is_ok_and(|v| v.trim() == "0")
 }
 
 /// Returns `true` if `name` is a local/loopback hostname that resolves without a network.

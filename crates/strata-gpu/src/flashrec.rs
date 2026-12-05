@@ -22,7 +22,7 @@ where
 }
 
 pub fn record_limit() -> Duration {
-    record_limit_from(|k| std::env::var(k).ok())
+    record_limit_from(|k| crate::envx::var(k).ok())
 }
 
 /// Exact reason why a descriptor slot showed the gray stand-in texture (`7.3`).

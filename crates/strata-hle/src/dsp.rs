@@ -21,7 +21,7 @@ pub fn parse_dsp_convolve(val: Option<&str>) -> bool {
 
 /// Returns whether runtime audio DSP convolution is enabled (`STRATA_DSP_CONVOLVE`, default `true`).
 pub fn dsp_convolve_enabled() -> bool {
-    parse_dsp_convolve(std::env::var("STRATA_DSP_CONVOLVE").ok().as_deref())
+    parse_dsp_convolve(crate::envx::var("STRATA_DSP_CONVOLVE").ok().as_deref())
 }
 
 /// Parses `STRATA_DSP_GAIN` (default [`DEFAULT_DSP_GAIN`] = `2.0`).
@@ -33,7 +33,7 @@ pub fn parse_dsp_gain(val: Option<&str>) -> f32 {
 
 /// Returns the configured runtime audio DSP output gain (`STRATA_DSP_GAIN`, default `2.0`).
 pub fn dsp_output_gain() -> f32 {
-    parse_dsp_gain(std::env::var("STRATA_DSP_GAIN").ok().as_deref())
+    parse_dsp_gain(crate::envx::var("STRATA_DSP_GAIN").ok().as_deref())
 }
 
 /// In-place radix-2 Cooley-Tukey FFT (`inverse == false`) or IFFT (`inverse == true`).

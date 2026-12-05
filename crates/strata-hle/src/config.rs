@@ -45,7 +45,7 @@ static ACTIVE_LOG_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
 
 /// Initialize log verbosity from `STRATA_LOG` (defaults to `info`).
 pub fn init_logging() -> LogLevel {
-    let level = std::env::var("STRATA_LOG")
+    let level = crate::envx::var("STRATA_LOG")
         .map(|s| LogLevel::from_str_lossy(&s))
         .unwrap_or(LogLevel::Info);
     set_log_level(level);
@@ -199,7 +199,7 @@ pub fn parse_vram_budget(value: &str) -> Option<u32> {
 }
 
 fn default_app_data_root() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    if let Ok(local) = crate::envx::var("LOCALAPPDATA") {
         PathBuf::from(local).join("strata")
     } else {
         std::env::temp_dir().join("strata")
@@ -366,7 +366,7 @@ impl StrataConfig {
     /// Load [gpu] and [runtime] overrides from the title's own strata.toml
     /// before applying environment and CLI settings.
     pub fn load_for_title(title: Option<&Path>, title_data_override: Option<&Path>) -> Self {
-        let path = std::env::var("STRATA_CONFIG")
+        let path = crate::envx::var("STRATA_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("strata.toml"));
         let mut values = if path.exists() {
@@ -383,7 +383,7 @@ impl StrataConfig {
         let data_root = title_data_override
             .map(Path::to_owned)
             .or_else(|| {
-                std::env::var_os("STRATA_DATA_ROOT")
+                crate::envx::var_os("STRATA_DATA_ROOT")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             })
@@ -446,74 +446,74 @@ impl StrataConfig {
     }
 
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(v) = std::env::var("STRATA_GAME_DIR")
+        if let Ok(v) = crate::envx::var("STRATA_GAME_DIR")
             && !v.trim().is_empty()
         {
             self.game_dir = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("STRATA_FIDELITYFX_DIR")
+        if let Ok(v) = crate::envx::var("STRATA_FIDELITYFX_DIR")
             && !v.trim().is_empty()
         {
             self.fidelityfx_dir = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("STRATA_CACHE_DIR")
+        if let Ok(v) = crate::envx::var("STRATA_CACHE_DIR")
             && !v.trim().is_empty()
         {
             self.cache_dir = PathBuf::from(v);
         }
-        if let Ok(v) = std::env::var("STRATA_DATA_DIR")
+        if let Ok(v) = crate::envx::var("STRATA_DATA_DIR")
             && !v.trim().is_empty()
         {
             self.data_dir = PathBuf::from(v);
         }
-        if let Some(v) = std::env::var_os("STRATA_DATA_ROOT").filter(|v| !v.is_empty()) {
+        if let Some(v) = crate::envx::var_os("STRATA_DATA_ROOT").filter(|v| !v.is_empty()) {
             self.title_data_root = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("STRATA_GPU_ADAPTER")
+        if let Ok(v) = crate::envx::var("STRATA_GPU_ADAPTER")
             && !v.trim().is_empty()
         {
             self.gpu_adapter = Some(v);
         }
-        if let Ok(v) = std::env::var("STRATA_OUTPUT")
+        if let Ok(v) = crate::envx::var("STRATA_OUTPUT")
             && let Some(res) = parse_resolution(&v)
         {
             self.output_override = Some(res);
         }
-        if let Ok(v) = std::env::var("STRATA_FSR_4K")
+        if let Ok(v) = crate::envx::var("STRATA_FSR_4K")
             && !v.trim().is_empty()
         {
             self.fsr_4k_preset = Some(v.to_ascii_lowercase());
         }
-        if let Ok(v) = std::env::var("STRATA_CONSOLE")
+        if let Ok(v) = crate::envx::var("STRATA_CONSOLE")
             && let Some(profile) = ConsoleProfile::from_name(&v)
         {
             self.console = profile;
         }
-        if let Ok(v) = std::env::var("STRATA_FRAME_INTERVAL_MS")
+        if let Ok(v) = crate::envx::var("STRATA_FRAME_INTERVAL_MS")
             && let Some(ms) = parse_frame_interval(&v)
         {
             self.frame_interval_ms = Some(ms);
         }
-        if let Ok(v) = std::env::var("STRATA_UNCAPPED_PRESENT") {
+        if let Ok(v) = crate::envx::var("STRATA_UNCAPPED_PRESENT") {
             self.uncapped_present = matches!(v.trim(), "1" | "true" | "yes");
         }
-        if let Ok(v) = std::env::var("STRATA_NETWORK") {
+        if let Ok(v) = crate::envx::var("STRATA_NETWORK") {
             self.offline_network = matches!(v.trim(), "0" | "off" | "offline");
         }
-        if let Ok(v) = std::env::var("STRATA_VRAM_BUDGET_GIB")
+        if let Ok(v) = crate::envx::var("STRATA_VRAM_BUDGET_GIB")
             && let Some(gib) = parse_vram_budget(&v)
         {
             self.vram_budget_gib = Some(gib);
         }
-        if let Ok(v) = std::env::var("STRATA_SAFE") {
+        if let Ok(v) = crate::envx::var("STRATA_SAFE") {
             self.safe_mode = matches!(v.trim(), "1" | "true" | "TRUE" | "yes");
         }
-        if let Ok(v) = std::env::var("STRATA_CAPTURE_FRAME")
+        if let Ok(v) = crate::envx::var("STRATA_CAPTURE_FRAME")
             && let Ok(f) = v.parse::<u64>()
         {
             self.capture_frame = Some(f);
         }
-        if let Ok(v) = std::env::var("STRATA_MEMORY_PROFILE") {
+        if let Ok(v) = crate::envx::var("STRATA_MEMORY_PROFILE") {
             self.memory_profile = MemoryProfile::parse(&v);
         }
     }

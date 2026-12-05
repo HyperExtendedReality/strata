@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn emitted_ray_query_uses_tlas_address_and_returns_t_max_on_miss() {
         let shader = strata_shader::rayquery::compile_closest_hit_distance();
-        if std::env::var_os("STRATA_REQUIRE_SPIRV_VAL").is_some() {
+        if crate::envx::var_os("STRATA_REQUIRE_SPIRV_VAL").is_some() {
             let path =
                 std::env::temp_dir().join(format!("strata-ray-emitter-{}.spv", std::process::id()));
             let bytes = shader

@@ -115,7 +115,7 @@ impl Default for LazyReadbackTracker {
     fn default() -> Self {
         Self {
             max_pending_bytes: 64 * 1024 * 1024,
-            gpu_only_skip: std::env::var("STRATA_GPU_ONLY_COPYBACK").is_ok_and(|v| v == "2"),
+            gpu_only_skip: crate::envx::var("STRATA_GPU_ONLY_COPYBACK").is_ok_and(|v| v == "2"),
             pending: Vec::new(),
             pending_bytes: 0,
         }
@@ -920,7 +920,7 @@ pub enum RelayCopyMode {
 
 impl RelayCopyMode {
     pub fn from_env() -> Self {
-        match std::env::var("STRATA_RELAY_COPY")
+        match crate::envx::var("STRATA_RELAY_COPY")
             .ok()
             .and_then(|v| v.trim().parse::<u8>().ok())
             .unwrap_or(2)
@@ -969,7 +969,7 @@ pub struct ParallelTexbackPool {
 
 impl Default for ParallelTexbackPool {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_TEXBACK_PARALLEL")
+        let enabled = crate::envx::var("STRATA_TEXBACK_PARALLEL")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(enabled, RelayCopyMode::from_env(), 3)
@@ -1118,7 +1118,7 @@ pub struct CardCompareHotConfig {
 
 impl Default for CardCompareHotConfig {
     fn default() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -1273,7 +1273,7 @@ impl ParallelReadbackConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -1396,7 +1396,7 @@ impl ShadowUnderDiffConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 

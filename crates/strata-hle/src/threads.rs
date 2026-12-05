@@ -46,7 +46,7 @@ impl TitlePriorityMode {
 
     /// Resolve from `STRATA_TITLE_PRIORITIES` (or legacy `STRATA_TITLE_PRIORITIES`).
     pub fn from_env() -> Self {
-        let val = std::env::var("STRATA_TITLE_PRIORITIES")
+        let val = crate::envx::var("STRATA_TITLE_PRIORITIES")
             .ok();
         Self::from_env_str(val.as_deref())
     }

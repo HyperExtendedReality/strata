@@ -59,7 +59,7 @@ pub struct SoftPageTable {
 
 impl Default for SoftPageTable {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_SOFT_PAGES")
+        let enabled = crate::envx::var("STRATA_SOFT_PAGES")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(enabled)

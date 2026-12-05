@@ -247,7 +247,7 @@ pub fn memory_census_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool
 }
 
 pub fn memory_census_enabled() -> bool {
-    memory_census_enabled_from(|k| std::env::var(k).ok())
+    memory_census_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// Detailed memory census attributing live/peak bytes by owner, named object,

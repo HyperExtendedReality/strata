@@ -332,7 +332,7 @@ impl FrameRateUnlockController {
     /// Reads `STRATA_FPS_LIMIT` (`0` / `unlocked` unlocks framerate).
     pub fn from_env() -> Self {
         let mut ctrl = Self::default();
-        if let Ok(v) = std::env::var("STRATA_FPS_LIMIT") {
+        if let Ok(v) = crate::envx::var("STRATA_FPS_LIMIT") {
             let trimmed = v.trim();
             if trimmed.eq_ignore_ascii_case("unlocked") || trimmed == "0" {
                 ctrl.unlocked = true;
@@ -531,7 +531,7 @@ pub struct AmbientClamp {
 impl AmbientClamp {
     /// `STRATA_AMBIENT_CLAMP=<floor>,<max luminance>` (NaNs scrubbed).
     pub fn from_env() -> Option<Self> {
-        let v = std::env::var("STRATA_AMBIENT_CLAMP").ok()?;
+        let v = crate::envx::var("STRATA_AMBIENT_CLAMP").ok()?;
         let (floor, max) = v.split_once(',')?;
         Some(Self {
             floor: floor.trim().parse().ok()?,
@@ -930,6 +930,8 @@ pub struct Display {
     pub mode: DisplayMode,
     requested: (u32, u32, DisplayMode),
     suboptimal: bool,
+    /// Frame count of the last swapchain rebuild forced only by `SUBOPTIMAL`.
+    last_suboptimal_rebuild: Option<u64>,
     sdr_fallback: Option<SdrFallback>,
     checked_blit_formats: Option<(vk::Format, vk::Format)>,
     vsync: bool,
@@ -1198,7 +1200,24 @@ impl PresentSlot {
         if self.unsubmitted_acquire {
             // The presentation engine can still be signaling the acquire
             // semaphore even though all Vulkan queue submissions are idle.
-            runner.device.wait_for_fences(&[self.acquire_fence], true, u64::MAX)?;
+            // Bounded: an occluded or lost surface may never complete the
+            // acquire, and recreation must not hang the presenting thread.
+            match runner
+                .device
+                .wait_for_fences(&[self.acquire_fence], true, 5_000_000_000)
+            {
+                Ok(()) => {}
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    runner.log_device_fault();
+                    return Err(vk::Result::ERROR_DEVICE_LOST.into());
+                }
+                Err(vk::Result::TIMEOUT) => {
+                    return Err(GpuError::Unsupported(
+                        "swapchain image acquire did not complete",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            }
             let replacement = runner
                 .device
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
@@ -1213,7 +1232,11 @@ impl PresentSlot {
         if self.pending || self.unsubmitted_acquire {
             loop {
                 match runner.device.wait_for_fences(&[self.acquire_fence], true, u64::MAX) {
-                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
+                    Ok(()) => break,
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        runner.log_device_fault();
+                        break;
+                    }
                     Err(_) => std::thread::yield_now(),
                 }
             }
@@ -1237,6 +1260,44 @@ impl PresentSlot {
                 .free_command_buffers(runner.cmd_pool, &[self.cmd]);
         }
     }
+}
+
+/// Minimum frames between rebuilds triggered only by `SUBOPTIMAL_KHR`, so a
+/// driver that reports it permanently cannot force a rebuild every frame.
+const SUBOPTIMAL_REBUILD_INTERVAL: u64 = 30;
+
+/// Swapchain extent from the surface capabilities and the requested size.
+/// A fixed `current_extent` wins; otherwise the request is clamped to the
+/// supported range (tolerating a malformed min > max).
+fn choose_swapchain_extent(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    width: u32,
+    height: u32,
+) -> vk::Extent2D {
+    if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX {
+        return caps.current_extent;
+    }
+    let clamp = |value: u32, min: u32, max: u32| value.max(min).min(max.max(min));
+    vk::Extent2D {
+        width: clamp(width, caps.min_image_extent.width, caps.max_image_extent.width),
+        height: clamp(height, caps.min_image_extent.height, caps.max_image_extent.height),
+    }
+}
+
+/// Whether the swapchain must be rebuilt before presenting.
+fn needs_swapchain_rebuild(
+    no_images: bool,
+    request_changed: bool,
+    suboptimal: bool,
+    frames: u64,
+    last_suboptimal_rebuild: Option<u64>,
+) -> bool {
+    if no_images || request_changed {
+        return true;
+    }
+    suboptimal
+        && last_suboptimal_rebuild
+            .is_none_or(|last| frames.saturating_sub(last) >= SUBOPTIMAL_REBUILD_INTERVAL)
 }
 
 impl Display {
@@ -1265,32 +1326,7 @@ impl Display {
         let swapchain_loader = ash::khr::swapchain::Device::new(&runner.instance, &runner.device);
         // SAFETY: plain object creation on our instance/device.
         unsafe {
-            let surface = match handle {
-                #[cfg(windows)]
-                SurfaceHandle::Win32 { hinstance, hwnd } => {
-                    let w =
-                        ash::khr::win32_surface::Instance::new(&runner._entry, &runner.instance);
-                    w.create_win32_surface(
-                        &vk::Win32SurfaceCreateInfoKHR::default()
-                            .hinstance(hinstance as vk::HINSTANCE)
-                            .hwnd(hwnd as vk::HWND),
-                        None,
-                    )?
-                }
-                _ => return Err(GpuError::NoDevice),
-            };
-            let supported = surface_loader.get_physical_device_surface_support(
-                runner.pdev,
-                runner.queue_family,
-                surface,
-            );
-            match supported {
-                Ok(true) => {}
-                other => {
-                    surface_loader.destroy_surface(surface, None);
-                    return Err(other.err().map_or(GpuError::NoDevice, GpuError::from));
-                }
-            }
+            let surface = Self::create_checked_surface(runner, &surface_loader, handle)?;
             let mut d = Self {
                 handle,
                 surface_loader,
@@ -1304,6 +1340,7 @@ impl Display {
                 mode: DisplayMode::Sdr,
                 requested: (width, height, DisplayMode::Sdr),
                 suboptimal: false,
+                last_suboptimal_rebuild: None,
                 sdr_fallback: None,
                 checked_blit_formats: None,
                 vsync,
@@ -1340,6 +1377,87 @@ impl Display {
         }
     }
 
+    /// Creates a surface for `handle` and verifies the present queue family can
+    /// present to it; the surface is destroyed again when it cannot.
+    unsafe fn create_checked_surface(
+        runner: &ComputeRunner,
+        surface_loader: &ash::khr::surface::Instance,
+        handle: SurfaceHandle,
+    ) -> Result<vk::SurfaceKHR, GpuError> {
+        unsafe {
+            let surface = match handle {
+                #[cfg(windows)]
+                SurfaceHandle::Win32 { hinstance, hwnd } => {
+                    let w =
+                        ash::khr::win32_surface::Instance::new(&runner._entry, &runner.instance);
+                    w.create_win32_surface(
+                        &vk::Win32SurfaceCreateInfoKHR::default()
+                            .hinstance(hinstance as vk::HINSTANCE)
+                            .hwnd(hwnd as vk::HWND),
+                        None,
+                    )?
+                }
+                #[allow(unreachable_patterns)]
+                _ => return Err(GpuError::NoDevice),
+            };
+            match surface_loader.get_physical_device_surface_support(
+                runner.pdev,
+                runner.queue_family,
+                surface,
+            ) {
+                Ok(true) => Ok(surface),
+                other => {
+                    surface_loader.destroy_surface(surface, None);
+                    Err(other.err().map_or(GpuError::NoDevice, GpuError::from))
+                }
+            }
+        }
+    }
+
+    /// Recovers from `VK_ERROR_SURFACE_LOST_KHR`: retires the swapchain and
+    /// surface and creates a fresh surface for the same window. The next
+    /// present recreates the swapchain.
+    unsafe fn rebuild_surface(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
+        unsafe {
+            runner.wait_idle()?;
+            for slot in &mut self.slots {
+                slot.replace_abandoned_acquire(runner)?;
+            }
+            for semaphore in self.blitted.drain(..) {
+                runner.device.destroy_semaphore(semaphore, None);
+            }
+            self.images.clear();
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
+            self.surface_loader.destroy_surface(self.surface, None);
+            self.surface = vk::SurfaceKHR::null();
+            self.surface =
+                Self::create_checked_surface(runner, &self.surface_loader, self.handle)?;
+            self.suboptimal = false;
+            Ok(())
+        }
+    }
+
+    /// `recreate`, rebuilding the surface once when the driver reports it lost.
+    fn recreate_resilient(
+        &mut self,
+        runner: &ComputeRunner,
+        width: u32,
+        height: u32,
+        mode: DisplayMode,
+    ) -> Result<bool, GpuError> {
+        match self.recreate(runner, width, height, mode) {
+            Err(GpuError::Vk(vk::Result::ERROR_SURFACE_LOST_KHR)) => {
+                eprintln!("[strata-gpu] surface lost; recreating the window surface");
+                unsafe { self.rebuild_surface(runner)? };
+                self.recreate(runner, width, height, mode)
+            }
+            other => other,
+        }
+    }
+
     /// The surface format for `mode`, falling back to SDR.
     fn pick_format(
         &self,
@@ -1369,20 +1487,7 @@ impl Display {
             let caps = self
                 .surface_loader
                 .get_physical_device_surface_capabilities(runner.pdev, self.surface)?;
-            let extent = if caps.current_extent.width != u32::MAX {
-                caps.current_extent
-            } else {
-                vk::Extent2D {
-                    width: width.clamp(
-                        caps.min_image_extent.width,
-                        caps.max_image_extent.width.max(1),
-                    ),
-                    height: height.clamp(
-                        caps.min_image_extent.height,
-                        caps.max_image_extent.height.max(1),
-                    ),
-                }
-            };
+            let extent = choose_swapchain_extent(&caps, width, height);
             if extent.width == 0 || extent.height == 0 {
                 // Minimised: keep the old swapchain until there is an area.
                 return Ok(false);
@@ -1542,10 +1647,21 @@ impl Display {
         {
             return Err(GpuError::Unsupported("presentation requires a 2D color image"));
         }
-        if (self.images.is_empty() || self.requested != (width, height, mode) || self.suboptimal)
-            && !self.recreate(runner, width, height, mode)?
-        {
-            return Ok(false);
+        let request_changed = self.requested != (width, height, mode);
+        if needs_swapchain_rebuild(
+            self.images.is_empty(),
+            request_changed,
+            self.suboptimal,
+            self.frames,
+            self.last_suboptimal_rebuild,
+        ) {
+            let suboptimal_only = !self.images.is_empty() && !request_changed;
+            if !self.recreate_resilient(runner, width, height, mode)? {
+                return Ok(false);
+            }
+            if suboptimal_only {
+                self.last_suboptimal_rebuild = Some(self.frames);
+            }
         }
         if self.images.is_empty() {
             return Ok(false);
@@ -1623,7 +1739,7 @@ impl Display {
                 }
                 Err(GpuError::Vk(vk::Result::ERROR_OUT_OF_DATE_KHR)) if attempt == 0 => {
                     self.suboptimal = true;
-                    if !self.recreate(runner, width, height, mode)? {
+                    if !self.recreate_resilient(runner, width, height, mode)? {
                         self.observed_present_stats.record_present_dropped();
                         return Ok(false);
                     }
@@ -1632,6 +1748,18 @@ impl Display {
                     self.observed_present_stats.record_present_dropped();
                     self.suboptimal = true;
                     return Ok(false);
+                }
+                Err(GpuError::Vk(vk::Result::ERROR_SURFACE_LOST_KHR)) => {
+                    self.observed_present_stats.record_present_dropped();
+                    if attempt == 0 {
+                        eprintln!("[strata-gpu] present: surface lost; rebuilding");
+                        unsafe { self.rebuild_surface(runner)? };
+                        if !self.recreate(runner, width, height, mode)? {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
                 }
                 Err(e) => {
                     let duration_us = present_start.elapsed().as_micros() as u64;
@@ -2136,6 +2264,44 @@ impl VkUpscalerDispatchDesc {
 #[cfg(test)]
 mod post_pass_tests {
     use super::*;
+
+    #[test]
+    fn swapchain_extent_prefers_fixed_current_extent_and_clamps_otherwise() {
+        let mut caps = vk::SurfaceCapabilitiesKHR {
+            current_extent: vk::Extent2D { width: 800, height: 600 },
+            min_image_extent: vk::Extent2D { width: 1, height: 1 },
+            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            ..Default::default()
+        };
+        assert_eq!(choose_swapchain_extent(&caps, 1920, 1080).width, 800);
+        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        let e = choose_swapchain_extent(&caps, 99_999, 0);
+        assert_eq!((e.width, e.height), (4096, 1));
+        // Malformed min > max must not panic.
+        caps.min_image_extent = vk::Extent2D { width: 64, height: 64 };
+        caps.max_image_extent = vk::Extent2D { width: 32, height: 0 };
+        let e = choose_swapchain_extent(&caps, 10, 10);
+        assert_eq!((e.width, e.height), (64, 64));
+        // Minimised (0x0 current extent) stays zero for the caller to skip.
+        caps.current_extent = vk::Extent2D { width: 0, height: 0 };
+        assert_eq!(choose_swapchain_extent(&caps, 640, 480).width, 0);
+    }
+
+    #[test]
+    fn suboptimal_rebuilds_are_throttled() {
+        assert!(needs_swapchain_rebuild(true, false, false, 0, None));
+        assert!(needs_swapchain_rebuild(false, true, false, 5, Some(5)));
+        assert!(!needs_swapchain_rebuild(false, false, false, 100, None));
+        assert!(needs_swapchain_rebuild(false, false, true, 0, None));
+        assert!(!needs_swapchain_rebuild(false, false, true, 10, Some(0)));
+        assert!(needs_swapchain_rebuild(
+            false,
+            false,
+            true,
+            SUBOPTIMAL_REBUILD_INTERVAL,
+            Some(0)
+        ));
+    }
 
     #[cfg(windows)]
     #[test]

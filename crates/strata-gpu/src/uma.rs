@@ -148,6 +148,10 @@ impl MirrorAdmissionPolicy {
     }
 
     pub fn release(&mut self, logical_size: u64, padded_size: u64) {
+        // Sub-floor allocations were never admitted, so they were never charged.
+        if logical_size < self.min_logical_bytes {
+            return;
+        }
         self.used_bytes = self.used_bytes.saturating_sub(padded_size);
         if logical_size >= self.large_threshold {
             self.large_used_bytes = self.large_used_bytes.saturating_sub(padded_size);
@@ -182,7 +186,10 @@ pub struct RebarWcTier {
     pub rebar_available: bool,
     pub budget_bytes: u64,
     used_bytes: u64,
+    /// High-water mark of the BAR offset space (4 KiB aligned).
     next_bar_offset: u64,
+    /// Freed, coalesced `start -> len` BAR ranges below the high-water mark.
+    free_ranges: std::collections::BTreeMap<u64, u64>,
     pub direct_allocs: u64,
     direct_mappings: HashMap<u64, RebarDirectMapping>,
 }
@@ -194,6 +201,7 @@ impl RebarWcTier {
             budget_bytes,
             used_bytes: 0,
             next_bar_offset: 0,
+            free_ranges: std::collections::BTreeMap::new(),
             direct_allocs: 0,
             direct_mappings: HashMap::new(),
         }
@@ -202,8 +210,8 @@ impl RebarWcTier {
     /// Constructs a `RebarWcTier` honoring `STRATA_WC_BAR`, `STRATA_WC_BAR`,
     /// or `KLBF_REBAR_DIRECT` environment opt-in/out flags (M6).
     pub fn from_env(rebar_available: bool, budget_bytes: u64) -> Self {
-        let env_enabled = std::env::var("STRATA_WC_BAR")
-            .or_else(|_| std::env::var("KLBF_REBAR_DIRECT"))
+        let env_enabled = crate::envx::var("STRATA_WC_BAR")
+            .or_else(|_| crate::envx::var("KLBF_REBAR_DIRECT"))
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
         let active = match env_enabled {
@@ -232,32 +240,90 @@ impl RebarWcTier {
     }
 
     /// Maps a write-combined title buffer directly into ReBAR `DEVICE_LOCAL | HOST_VISIBLE`
-    /// memory, eliminating dual-sided copies (M6).
+    /// memory, eliminating dual-sided copies (M6). BAR offsets are recycled on
+    /// unmap and never exceed `budget_bytes`; re-mapping a live `console_va`
+    /// replaces (and releases) its previous mapping.
     pub fn map_direct_buffer(
         &mut self,
         console_va: u64,
         logical_bytes: u64,
         cpu_reads_expected: bool,
     ) -> Option<RebarDirectMapping> {
-        if !self.try_admit(logical_bytes, cpu_reads_expected) {
+        if !self.rebar_available || cpu_reads_expected || logical_bytes < WC_NO_BACK_MIN_BYTES {
             return None;
         }
-        let aligned = (logical_bytes + 4095) & !4095;
+        let aligned = logical_bytes.checked_add(4095)? & !4095;
+        // A replaced mapping's budget and offsets are free to reuse for this one.
+        let replaced = self.direct_mappings.get(&console_va).copied();
+        let used_after = self
+            .used_bytes
+            .saturating_sub(replaced.map_or(0, |m| m.size))
+            .checked_add(logical_bytes)?;
+        if used_after > self.budget_bytes {
+            return None;
+        }
+        if let Some(old) = replaced {
+            self.unmap_direct_buffer(old.console_va);
+        }
+        let Some(bar_offset) = self.alloc_bar_range(aligned) else {
+            return None;
+        };
+        self.used_bytes = self.used_bytes.saturating_add(logical_bytes);
+        self.direct_allocs += 1;
         let mapping = RebarDirectMapping {
             console_va,
             size: logical_bytes,
-            bar_offset: self.next_bar_offset,
+            bar_offset,
             wc_mapped: true,
         };
-        self.next_bar_offset = self.next_bar_offset.saturating_add(aligned);
         self.direct_mappings.insert(console_va, mapping);
         Some(mapping)
     }
 
-    /// Unmaps a direct-mapped ReBAR buffer and releases its budget.
+    /// First-fit allocation from freed ranges, else bump within `budget_bytes`.
+    fn alloc_bar_range(&mut self, aligned: u64) -> Option<u64> {
+        if let Some((&start, &len)) = self.free_ranges.iter().find(|&(_, &l)| l >= aligned) {
+            self.free_ranges.remove(&start);
+            if len > aligned {
+                self.free_ranges.insert(start + aligned, len - aligned);
+            }
+            return Some(start);
+        }
+        let end = self.next_bar_offset.checked_add(aligned)?;
+        if end > self.budget_bytes.saturating_add(4095) & !4095 {
+            return None;
+        }
+        let start = self.next_bar_offset;
+        self.next_bar_offset = end;
+        Some(start)
+    }
+
+    fn free_bar_range(&mut self, start: u64, aligned: u64) {
+        let mut start = start;
+        let mut len = aligned;
+        if let Some((&ps, &pl)) = self.free_ranges.range(..start).next_back()
+            && ps + pl == start
+        {
+            self.free_ranges.remove(&ps);
+            start = ps;
+            len += pl;
+        }
+        if let Some(&nl) = self.free_ranges.get(&(start + len)) {
+            self.free_ranges.remove(&(start + len));
+            len += nl;
+        }
+        if start + len == self.next_bar_offset {
+            self.next_bar_offset = start; // retract the high-water mark
+        } else {
+            self.free_ranges.insert(start, len);
+        }
+    }
+
+    /// Unmaps a direct-mapped ReBAR buffer and releases its budget and BAR range.
     pub fn unmap_direct_buffer(&mut self, console_va: u64) -> bool {
         if let Some(m) = self.direct_mappings.remove(&console_va) {
             self.release(m.size);
+            self.free_bar_range(m.bar_offset, (m.size + 4095) & !4095);
             true
         } else {
             false
@@ -287,8 +353,8 @@ impl RebarWcTier {
         if !mapping.wc_mapped {
             return None;
         }
-        let start = mapping.bar_offset as usize;
-        let len = src.len().min(mapping.size as usize);
+        let start = usize::try_from(mapping.bar_offset).ok()?;
+        let len = src.len().min(usize::try_from(mapping.size).ok()?);
         if start.checked_add(len)? > bar_dst.len() {
             return None;
         }
@@ -350,6 +416,61 @@ mod rebar_and_piecewise_tests {
     }
 
     #[test]
+    fn rebar_bar_offsets_are_recycled_and_bounded() {
+        let mut tier = RebarWcTier::new(true, 16 * 1024);
+        let a = tier.map_direct_buffer(0x1000, 8192, false).unwrap();
+        let b = tier.map_direct_buffer(0x2000, 8192, false).unwrap();
+        assert_eq!((a.bar_offset, b.bar_offset), (0, 8192));
+        // Budget exhausted.
+        assert!(tier.map_direct_buffer(0x3000, 4096, false).is_none());
+        // Freeing the first range lets a same-size mapping reuse offset 0
+        // instead of marching past the BAR size (old bump-only behavior).
+        assert!(tier.unmap_direct_buffer(0x1000));
+        let c = tier.map_direct_buffer(0x3000, 4096, false).unwrap();
+        assert_eq!(c.bar_offset, 0);
+        let d = tier.map_direct_buffer(0x4000, 4096, false).unwrap();
+        assert_eq!(d.bar_offset, 4096);
+        // Churn never leaks budget or offsets.
+        for _ in 0..1000 {
+            assert!(tier.unmap_direct_buffer(0x4000));
+            assert_eq!(tier.map_direct_buffer(0x4000, 4096, false).unwrap().bar_offset, 4096);
+        }
+        assert_eq!(tier.used_bytes(), 16 * 1024);
+        // Everything freed returns to an empty tier.
+        for va in [0x2000, 0x3000, 0x4000] {
+            assert!(tier.unmap_direct_buffer(va));
+        }
+        assert_eq!(tier.used_bytes(), 0);
+        assert_eq!(tier.map_direct_buffer(0x5000, 16 * 1024, false).unwrap().bar_offset, 0);
+    }
+
+    #[test]
+    fn rebar_remap_replaces_and_huge_sizes_do_not_overflow() {
+        let mut tier = RebarWcTier::new(true, u64::MAX);
+        tier.map_direct_buffer(0x1000, 8192, false).unwrap();
+        // Re-mapping the same VA must not leak the first charge.
+        tier.map_direct_buffer(0x1000, 4096, false).unwrap();
+        assert_eq!(tier.used_bytes(), 4096);
+        assert!(tier.map_direct_buffer(0x9000, u64::MAX, false).is_none());
+        assert!(tier.map_direct_buffer(0x9000, u64::MAX - 4094, false).is_none());
+        assert_eq!(tier.used_bytes(), 4096);
+        let mut off = RebarWcTier::new(false, 1 << 20);
+        assert!(off.map_direct_buffer(0x1000, 8192, false).is_none());
+        assert_eq!(off.direct_allocs, 0);
+    }
+
+    #[test]
+    fn mirror_admission_ignores_release_of_unadmitted_small_buffers() {
+        let mut p = MirrorAdmissionPolicy::new(1 << 30);
+        assert!(p.try_admit(1 << 20, 1 << 20));
+        assert!(!p.try_admit(4096, 4096));
+        p.release(4096, 4096);
+        assert_eq!(p.used_bytes(), 1 << 20);
+        p.release(1 << 20, 1 << 20);
+        assert_eq!(p.used_bytes(), 0);
+    }
+
+    #[test]
     fn piecewise_dirty_uploads_coalesce_adjacent_64b_chunks() {
         let last = vec![0u8; 4096];
         let mut cur = last.clone();
@@ -376,10 +497,10 @@ pub struct WriteFaultFastPath {
 
 impl Default for WriteFaultFastPath {
     fn default() -> Self {
-        let fault_ask_enabled = std::env::var("STRATA_FAULT_ASK")
+        let fault_ask_enabled = crate::envx::var("STRATA_FAULT_ASK")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let fault_unlocked_enabled = std::env::var("STRATA_FAULT_UNLOCKED")
+        let fault_unlocked_enabled = crate::envx::var("STRATA_FAULT_UNLOCKED")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {
@@ -429,10 +550,10 @@ pub struct GuardedStoreTracker {
 
 impl GuardedStoreTracker {
     pub fn from_env() -> Self {
-        let store_beside_enabled = std::env::var("STRATA_STORE_BESIDE")
+        let store_beside_enabled = crate::envx::var("STRATA_STORE_BESIDE")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let guard_hot_threshold = std::env::var("STRATA_GUARD_HOT")
+        let guard_hot_threshold = crate::envx::var("STRATA_GUARD_HOT")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(8)
@@ -469,8 +590,8 @@ pub struct FilePhysicalSafeMode {
 
 impl Default for FilePhysicalSafeMode {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_FILE_PHYSICAL")
-            .or_else(|_| std::env::var("FILE_PHYSICAL"))
+        let enabled = crate::envx::var("STRATA_FILE_PHYSICAL")
+            .or_else(|_| crate::envx::var("FILE_PHYSICAL"))
             .ok()
             .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
         let backing_dir = std::env::temp_dir().join("strata_file_physical");
@@ -522,6 +643,13 @@ pub struct TransferStats {
     pub mirror_missed_bytes: u64,
 }
 
+fn checked_host_allocation_size(size: u64, alignment: u64) -> Result<u64, GpuError> {
+    let size = size.max(4096).checked_next_multiple_of(alignment.max(4096))
+        .ok_or(GpuError::HostMemory)?;
+    usize::try_from(size).map_err(|_| GpuError::HostMemory)?;
+    Ok(size)
+}
+
 impl UmaManager {
     pub fn new() -> Self {
         let bar_config = BarWindowConfig::default();
@@ -547,9 +675,9 @@ impl UmaManager {
             file_physical: FilePhysicalSafeMode::default(),
             procmem: std::sync::Mutex::new(crate::procmem::ProcMemCensus::default()),
             allocations: HashMap::new(),
-            mirror_diff: std::env::var("STRATA_GPU_MIRROR_DIFF").is_ok_and(|v| v == "1")
-                || std::env::var("STRATA_VERIFY_MIRROR_DIFF").is_ok_and(|v| v == "1"),
-            verify_mirror_diff: std::env::var("STRATA_VERIFY_MIRROR_DIFF").is_ok_and(|v| v == "1"),
+            mirror_diff: crate::envx::var("STRATA_GPU_MIRROR_DIFF").is_ok_and(|v| v == "1")
+                || crate::envx::var("STRATA_VERIFY_MIRROR_DIFF").is_ok_and(|v| v == "1"),
+            verify_mirror_diff: crate::envx::var("STRATA_VERIFY_MIRROR_DIFF").is_ok_and(|v| v == "1"),
             mirror_unmodified_bytes: AtomicU64::new(0),
             mirror_missed_bytes: AtomicU64::new(0),
             upload_bytes: AtomicU64::new(0),
@@ -717,7 +845,7 @@ impl UmaManager {
         runner: &ComputeRunner,
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
-        let padded = (size + 4095) & !4095;
+        let padded = checked_host_allocation_size(size, 4096)?;
         if self.mirror_diff && self.mirror_policy.try_admit(size, padded) {
             let mirrored = self
                 .alloc_shadowed_mirror(runner, 0, size)
@@ -739,15 +867,19 @@ impl UmaManager {
         console_va: u64,
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
-        let aligned_size = size
-            .max(4096)
-            .next_multiple_of(runner.min_host_pointer_alignment.max(4096));
+        let aligned_size = checked_host_allocation_size(size, runner.min_host_pointer_alignment)?;
         unsafe {
             let raw = os_alloc_host_pages(aligned_size as usize);
             if raw.is_null() {
                 return Err(GpuError::NoDevice);
             }
-            let buf = runner.import_host_bda_buffer(raw, aligned_size)?;
+            let buf = match runner.import_host_bda_buffer(raw, aligned_size) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    os_free_host_pages(raw, aligned_size as usize);
+                    return Err(e);
+                }
+            };
             let host_bda = buf.bda;
 
             self.address_space.register(MemoryRegion {
@@ -823,7 +955,7 @@ impl UmaManager {
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
         let align = runner.min_host_pointer_alignment.max(4096);
-        let size = size.max(4096).next_multiple_of(align);
+        let size = checked_host_allocation_size(size, align)?;
         let pages = WatchedPages::new(size as usize).ok_or(GpuError::HostMemory)?;
         let console_va = if console_va == 0 {
             pages.as_ptr() as u64
@@ -1153,10 +1285,33 @@ impl UmaManager {
         requested_va: u64,
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
-        let aligned_size = size
-            .max(4096)
-            .next_multiple_of(runner.min_host_pointer_alignment.max(4096));
+        let aligned_size = checked_host_allocation_size(size, runner.min_host_pointer_alignment)?;
         let raw = os_alloc_host_pages_at(requested_va, aligned_size as usize);
+        self.adopt_fresh_pages(runner, raw, aligned_size)
+    }
+
+    /// As [`Self::xmem_alloc_identity`] at an address the host picks, but one
+    /// whose whole range lies at or below `highest` (`XMemVirtualAlloc`'s
+    /// 32-bit memory: below 4 GiB). `Err` when no such range is free.
+    pub fn xmem_alloc_identity_below(
+        &mut self,
+        runner: &ComputeRunner,
+        highest: u64,
+        size: u64,
+    ) -> Result<&UmaAllocation, GpuError> {
+        let aligned_size = checked_host_allocation_size(size, runner.min_host_pointer_alignment)?;
+        let raw = os_alloc_host_pages_below(highest, aligned_size as usize, true);
+        self.adopt_fresh_pages(runner, raw, aligned_size)
+    }
+
+    /// Imports and registers `raw` (committed here, `aligned_size` bytes, null
+    /// when the host refused) as a Tier 1 allocation that owns its pages.
+    fn adopt_fresh_pages(
+        &mut self,
+        runner: &ComputeRunner,
+        raw: *mut u8,
+        aligned_size: u64,
+    ) -> Result<&UmaAllocation, GpuError> {
         if raw.is_null() {
             return Err(GpuError::HostMemory);
         }
@@ -1468,6 +1623,108 @@ fn os_alloc_host_pages(size: usize) -> *mut u8 {
     }
 }
 
+/// Host pages (`MEM_COMMIT` when `commit`, else reserve-only `PAGE_NOACCESS`)
+/// whose whole range ends at or below `highest`: `XMemVirtualAlloc`'s
+/// 32-bit memory. Null when none is free (or off Windows). Reference: the
+/// console's 32-bit graphics memory is placed with `VirtualAlloc2` address
+/// requirements (VIctory-xmem `address_range`).
+pub fn os_alloc_host_pages_below(highest: u64, size: usize, commit: bool) -> *mut u8 {
+    #[cfg(windows)]
+    {
+        low_va::alloc(highest, size, commit)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (highest, size, commit);
+        std::ptr::null_mut()
+    }
+}
+
+#[cfg(windows)]
+mod low_va {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Requirements {
+        lowest: *mut c_void,
+        highest: *mut c_void,
+        alignment: usize,
+    }
+
+    #[repr(C)]
+    struct ExtendedParameter {
+        type_and_reserved: u64,
+        pointer: *mut c_void,
+    }
+
+    type VirtualAlloc2Fn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        u32,
+        u32,
+        *mut ExtendedParameter,
+        u32,
+    ) -> *mut c_void;
+
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const i8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
+    }
+
+    pub fn alloc(highest: u64, size: usize, commit: bool) -> *mut u8 {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+        const ADDRESS_REQUIREMENTS: u64 = 1;
+        if size == 0 || highest == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: plain lookups of a documented export; the transmute matches
+        // its documented signature.
+        let va2: VirtualAlloc2Fn = unsafe {
+            let kb = GetModuleHandleA(c"kernelbase.dll".as_ptr());
+            if kb.is_null() {
+                return std::ptr::null_mut();
+            }
+            let sym = GetProcAddress(kb, c"VirtualAlloc2".as_ptr());
+            if sym.is_null() {
+                return std::ptr::null_mut();
+            }
+            std::mem::transmute(sym)
+        };
+        let mut req = Requirements {
+            lowest: std::ptr::null_mut(),
+            highest: highest as *mut c_void,
+            alignment: 0,
+        };
+        let mut param = ExtendedParameter {
+            type_and_reserved: ADDRESS_REQUIREMENTS,
+            pointer: (&raw mut req).cast(),
+        };
+        let (kind, protect) = if commit {
+            (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } else {
+            (MEM_RESERVE, PAGE_NOACCESS)
+        };
+        // SAFETY: `param` points at `req`, both alive for the call; the
+        // current-process pseudo handle is -1.
+        unsafe {
+            va2(
+                -1isize as *mut c_void,
+                std::ptr::null_mut(),
+                size,
+                kind,
+                protect,
+                &mut param,
+                1,
+            )
+            .cast()
+        }
+    }
+}
+
 /// Host pages at `addr` (any address when 0).
 fn os_alloc_host_pages_at(addr: u64, size: usize) -> *mut u8 {
     if addr == 0 {
@@ -1504,9 +1761,40 @@ fn os_free_host_pages(ptr: *mut u8, _size: usize) {
     }
 }
 
+#[cfg(test)]
+mod allocation_size_tests {
+    use super::checked_host_allocation_size;
+
+    #[test]
+    fn host_allocation_sizes_are_checked_before_rounding() {
+        assert_eq!(checked_host_allocation_size(0, 0).unwrap(), 4096);
+        assert_eq!(checked_host_allocation_size(4097, 65536).unwrap(), 65536);
+        assert!(checked_host_allocation_size(u64::MAX, 4096).is_err());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_host_pages_lie_below_the_requested_ceiling() {
+        let p = os_alloc_host_pages_below(u32::MAX as u64, 1 << 20, true);
+        if p.is_null() {
+            eprintln!("SKIPPED: no low address range free in this process");
+            return;
+        }
+        assert!((p as u64) + (1 << 20) - 1 <= u32::MAX as u64, "{p:p}");
+        // SAFETY: committed read/write just above.
+        unsafe {
+            p.write(0xAB);
+            p.add((1 << 20) - 1).write(0xCD);
+            assert_eq!(p.read(), 0xAB);
+        }
+        os_free_host_pages(p, 1 << 20);
+        assert!(os_alloc_host_pages_below(0, 4096, true).is_null());
+        assert!(os_alloc_host_pages_below(u32::MAX as u64, 0, true).is_null());
+    }
 
     #[test]
     fn freeing_a_mirror_clears_translation_and_pending_readbacks_before_va_reuse() {
@@ -2237,14 +2525,14 @@ pub struct BarWindowConfig {
 
 impl Default for BarWindowConfig {
     fn default() -> Self {
-        let windows_bar_mb = std::env::var("STRATA_WINDOWS_BAR_MB")
+        let windows_bar_mb = crate::envx::var("STRATA_WINDOWS_BAR_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(12_288);
-        let rebar_direct = std::env::var("STRATA_REBAR_DIRECT")
+        let rebar_direct = crate::envx::var("STRATA_REBAR_DIRECT")
             .map(|v| v.trim() != "0")
             .unwrap_or(false);
-        let upload_resident = std::env::var("STRATA_UPLOAD_RESIDENT")
+        let upload_resident = crate::envx::var("STRATA_UPLOAD_RESIDENT")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {
@@ -2312,10 +2600,10 @@ pub struct CardPullPlanner {
 
 impl Default for CardPullPlanner {
     fn default() -> Self {
-        let card_pull = std::env::var("STRATA_CARD_PULL")
+        let card_pull = crate::envx::var("STRATA_CARD_PULL")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let pages_seen = std::env::var("STRATA_PAGES_SEEN")
+        let pages_seen = crate::envx::var("STRATA_PAGES_SEEN")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {
@@ -2432,13 +2720,13 @@ impl Default for HotInPlacePoolConfig {
 impl HotInPlacePoolConfig {
     pub fn from_env() -> Self {
         let def = Self::default();
-        let enabled = std::env::var("STRATA_INPLACE_HOT")
-            .or_else(|_| std::env::var("VESPER_INPLACE_HOT"))
+        let enabled = crate::envx::var("STRATA_INPLACE_HOT")
+            .or_else(|_| crate::envx::var("VESPER_INPLACE_HOT"))
             .ok()
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
             .unwrap_or(def.enabled);
-        let budget_mb = std::env::var("STRATA_INPLACE_HOT_MB")
-            .or_else(|_| std::env::var("VESPER_INPLACE_HOT_MB"))
+        let budget_mb = crate::envx::var("STRATA_INPLACE_HOT_MB")
+            .or_else(|_| crate::envx::var("VESPER_INPLACE_HOT_MB"))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(def.budget_bytes >> 20);

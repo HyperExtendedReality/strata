@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub fn translucent_backlight_clear_enabled() -> bool {
     static CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CLEAR.get_or_init(|| {
-        std::env::var("STRATA_TRANSLUCENT_BACKLIGHT")
-            .or_else(|_| std::env::var("SCARLETT_TRANSLUCENT_BACKLIGHT"))
+        crate::envx::var("STRATA_TRANSLUCENT_BACKLIGHT")
+            .or_else(|_| crate::envx::var("SCARLETT_TRANSLUCENT_BACKLIGHT"))
             .ok()
             .is_none_or(|v| v.trim() != "1")
     })
@@ -32,8 +32,8 @@ pub fn should_clear_translucent_backlight(rt_active: bool) -> bool {
 pub fn raw_view_clamp_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("STRATA_RAW_VIEW_CLAMP")
-            .or_else(|_| std::env::var("SCARLETT_RAW_VIEW_CLAMP"))
+        crate::envx::var("STRATA_RAW_VIEW_CLAMP")
+            .or_else(|_| crate::envx::var("SCARLETT_RAW_VIEW_CLAMP"))
             .ok()
             .is_none_or(|v| v.trim() != "0")
     })
@@ -451,7 +451,7 @@ pub fn windows_bar_line_from<F: Fn(&str) -> Option<String>>(get: F) -> usize {
 }
 
 pub fn windows_bar_line() -> usize {
-    windows_bar_line_from(|k| std::env::var(k).ok())
+    windows_bar_line_from(|k| crate::envx::var(k).ok())
 }
 
 // ============================================================================
@@ -565,7 +565,7 @@ impl ShadowUnderDiffConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 

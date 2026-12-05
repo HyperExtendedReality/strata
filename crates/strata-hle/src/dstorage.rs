@@ -51,6 +51,7 @@ const E_ABORT: i32 = 0x8000_4004u32 as i32;
 const ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
 
 /// `DSTORAGE_COMPRESSION_FORMAT`s Strata decodes.
 pub const COMPRESSION_NONE: u8 = 0;
@@ -87,15 +88,15 @@ impl Default for DirectStorageTuning {
 
 impl DirectStorageTuning {
     pub fn from_env() -> Self {
-        let half_concurrency = std::env::var("STRATA_DSTORAGE_HALF")
+        let half_concurrency = crate::envx::var("STRATA_DSTORAGE_HALF")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
-        let retries = std::env::var("STRATA_DSTORAGE_RETRIES")
+        let retries = crate::envx::var("STRATA_DSTORAGE_RETRIES")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(2)
             .min(16);
-        let staging_mb = std::env::var("STRATA_DSTORAGE_STAGING_MB")
+        let staging_mb = crate::envx::var("STRATA_DSTORAGE_STAGING_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(64)
@@ -411,7 +412,7 @@ pub struct FileInner {
 }
 
 fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
-    let mut guard = f.file.lock().unwrap();
+    let mut guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
     let file = guard.as_mut().ok_or(E_HANDLE)?;
     file.seek(SeekFrom::Start(offset)).map_err(|_| E_FAIL)?;
     let mut buf = vec![0u8; size as usize];
@@ -423,8 +424,7 @@ unsafe extern "system" fn file_close(this: *mut c_void) {
     *unsafe { com::<Arc<FileInner>>(this) }
         .inner
         .file
-        .lock()
-        .unwrap() = None;
+        .lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// `GetFileInformation(BY_HANDLE_FILE_INFORMATION*)`: attributes, times,
@@ -437,7 +437,7 @@ unsafe extern "system" fn file_get_information(this: *mut c_void, out: *mut [u32
     // Query the open file, not its original path: it may have been renamed
     // or replaced since OpenFile. A closed or invalid handle must not look
     // like a successfully queried empty file.
-    let guard = f.file.lock().unwrap();
+    let guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
     let Some(file) = guard.as_ref() else {
         return E_HANDLE;
     };
@@ -475,8 +475,7 @@ unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     u8::from(
         s.entries
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
             .is_some_and(|&h| h != E_PENDING),
     )
@@ -485,8 +484,7 @@ unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u
 unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     s.entries
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .get(index as usize)
         .copied()
         .unwrap_or(E_INVALIDARG)
@@ -548,7 +546,7 @@ pub fn parse_page_list_read_mode(val: Option<&str>) -> PageListReadMode {
 
 /// Returns the active [`PageListReadMode`] from `STRATA_PAGE_LIST`.
 pub fn page_list_read_mode() -> PageListReadMode {
-    parse_page_list_read_mode(std::env::var("STRATA_PAGE_LIST").ok().as_deref())
+    parse_page_list_read_mode(crate::envx::var("STRATA_PAGE_LIST").ok().as_deref())
 }
 
 /// A DirectStorage page-destination list, either snapshotted at enqueue or
@@ -564,9 +562,48 @@ pub enum PageDestinationList {
         count: usize,
         page_size: usize,
     },
+    /// Console physical-page-number list read at landing time: `count` PFNs
+    /// at `list_ptr`, the destination starting `first` bytes into the first
+    /// 64 KiB page and `size` bytes long; `view` maps a PFN to its address.
+    Pfns {
+        list_ptr: usize,
+        count: usize,
+        first: u64,
+        size: u32,
+        view: fn(u64) -> Option<u64>,
+    },
 }
 
 impl PageDestinationList {
+    /// Resolves a [`Self::Pfns`] list into `(address, len)` rows now.
+    ///
+    /// # Safety
+    /// `list_ptr` must still point to `count` readable PFNs.
+    pub unsafe fn resolve_rows(&self) -> Result<Vec<(usize, usize)>, i32> {
+        const PAGE: u64 = 64 * 1024;
+        let Self::Pfns { list_ptr, count, first, size, view } = self else {
+            return Err(E_INVALIDARG);
+        };
+        if *list_ptr == 0 || *first >= PAGE {
+            return Err(E_INVALIDARG);
+        }
+        let need = (*first + u64::from(*size)).div_ceil(PAGE) as usize;
+        if *count < need {
+            return Err(E_INVALIDARG);
+        }
+        let pfns = unsafe { std::slice::from_raw_parts(*list_ptr as *const u64, need) };
+        let mut rows = Vec::with_capacity(need);
+        let mut left = u64::from(*size);
+        for (i, &pfn) in pfns.iter().enumerate() {
+            let offset = if i == 0 { *first } else { 0 };
+            let base = view(pfn).ok_or(E_INVALIDARG)?;
+            let len = (PAGE - offset).min(left);
+            rows.push(((base + offset) as usize, len as usize));
+            left -= len;
+        }
+        Ok(rows)
+    }
+
     /// Captures a page list from `(list_ptr, count)` according to `mode`.
     ///
     /// # Safety
@@ -604,6 +641,7 @@ impl PageDestinationList {
     pub unsafe fn resolve_pages(&self) -> (Vec<usize>, usize) {
         match self {
             Self::Snapshot { pages, page_size } => (pages.clone(), *page_size),
+            Self::Pfns { .. } => (Vec::new(), 0),
             Self::Deferred {
                 list_ptr,
                 count,
@@ -685,18 +723,18 @@ pub struct QueueInner {
 
 impl Drop for QueueInner {
     fn drop(&mut self) {
-        self.tx.lock().unwrap().take();
-        if let Some(w) = self.worker.lock().unwrap().take() {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = w.join();
         }
-        abort_batch(std::mem::take(self.batch.get_mut().unwrap()));
+        abort_batch(std::mem::take(self.batch.get_mut().unwrap_or_else(|e| e.into_inner())));
     }
 }
 
 fn abort_batch(batch: Vec<Op>) {
     for op in batch {
         if let Op::Status(status, index) = op
-            && let Some(entry) = status.entries.lock().unwrap().get_mut(index as usize)
+            && let Some(entry) = status.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(index as usize)
         {
             *entry = E_ABORT;
         }
@@ -720,7 +758,7 @@ fn run_request(op: Op, tables: &BcPackTables, cache: Option<&mut DecodedBlockCac
     }
     let cache_key = match &source {
         Source::File(f, off, size) if format != COMPRESSION_NONE => {
-            if f.file.lock().unwrap().is_none() {
+            if f.file.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                 return E_HANDLE;
             }
             Some((f.id, *off, *size, format, uncompressed))
@@ -872,7 +910,7 @@ impl DecodedBlockCache {
     }
 
     pub fn from_env() -> Self {
-        let mb = std::env::var("STRATA_DSTORAGE_CACHE_MB")
+        let mb = crate::envx::var("STRATA_DSTORAGE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| {
@@ -919,7 +957,7 @@ impl DecodedBlockCache {
 /// Whether bounded DirectStorage failure diagnostics (`STRATA_DSTORAGE_FAILURE_DETAILS`)
 /// are enabled for local debugging.
 pub fn failure_details_enabled() -> bool {
-    std::env::var("STRATA_DSTORAGE_FAILURE_DETAILS").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_DSTORAGE_FAILURE_DETAILS").is_ok_and(|v| v == "1")
 }
 
 fn land_request(destination: Destination, out: &[u8]) -> i32 {
@@ -948,6 +986,13 @@ fn land_request(destination: Destination, out: &[u8]) -> i32 {
                 }
             }
             Destination::PageList(list) => {
+                if matches!(list, PageDestinationList::Pfns { .. }) {
+                    let rows = match list.resolve_rows() {
+                        Ok(r) => r,
+                        Err(hr) => return hr,
+                    };
+                    return land_request(Destination::Rows(rows), out);
+                }
                 let (pages, page_size) = list.resolve_pages();
                 if page_size == 0 {
                     return E_INVALIDARG;
@@ -1129,7 +1174,7 @@ fn worker(rx: mpsc::Receiver<Vec<Op>>, idle: Arc<(Mutex<u64>, Condvar)>) {
                 }
                 // A status reports the first failure since the previous one.
                 Op::Status(s, i) => {
-                    if let Some(e) = s.entries.lock().unwrap().get_mut(i as usize) {
+                    if let Some(e) = s.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i as usize) {
                         *e = failed;
                     }
                     failed = S_OK;
@@ -1147,7 +1192,7 @@ fn worker(rx: mpsc::Receiver<Vec<Op>>, idle: Arc<(Mutex<u64>, Condvar)>) {
             }
         }
         let (m, cv) = &*idle;
-        *m.lock().unwrap() += 1;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         cv.notify_all();
     }
 }
@@ -1250,25 +1295,25 @@ unsafe fn destination(r: &Request) -> Result<Destination, i32> {
 unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Request) {
     let q = queue(this);
     if req.is_null() {
-        q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
+        q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
         return;
     }
     let r = unsafe { *req };
     let format = (r.options & 0xff) as u8;
     if format != COMPRESSION_NONE && r.uncompressed_size == 0 {
-        q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
+        q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
         return;
     }
     let source = if (r.options >> 8) & 1 == 0 {
         if r.source[0] == 0 {
-            q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
+            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
             return;
         }
         let f = unsafe { com::<Arc<FileInner>>(r.source[0] as *mut c_void) };
         Source::File(Arc::clone(&f.inner), r.source[1], r.source[2] as u32)
     } else {
         if r.source[0] == 0 && r.source[1] != 0 {
-            q.batch.lock().unwrap().push(Op::Error(E_INVALIDARG));
+            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
             return;
         }
         Source::Memory(r.source[0] as usize, r.source[1] as u32)
@@ -1277,7 +1322,7 @@ unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Reque
         Ok(d) => d,
         Err(hr) => {
             crate::crash::log_line("DirectStorage: unsupported destination type");
-            q.batch.lock().unwrap().push(Op::Error(hr));
+            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(hr));
             return;
         }
     };
@@ -1298,8 +1343,8 @@ fn push_request(
         tag,
         cancelled: AtomicBool::new(false),
     });
-    let mut batch = q.batch.lock().unwrap();
-    let mut requests = q.requests.lock().unwrap();
+    let mut batch = q.batch.lock().unwrap_or_else(|e| e.into_inner());
+    let mut requests = q.requests.lock().unwrap_or_else(|e| e.into_inner());
     requests.retain(|request| request.strong_count() != 0);
     requests.push(Arc::downgrade(&cancellation));
     batch.push(Op::Request {
@@ -1325,13 +1370,12 @@ unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_voi
         return;
     }
     let s = unsafe { com::<Arc<StatusInner>>(status) };
-    if let Some(e) = s.inner.entries.lock().unwrap().get_mut(index as usize) {
+    if let Some(e) = s.inner.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(index as usize) {
         *e = E_PENDING;
     }
     queue(this)
         .batch
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .push(Op::Status(Arc::clone(&s.inner), index));
 }
 
@@ -1342,26 +1386,24 @@ unsafe extern "system" fn q_enqueue_signal(this: *mut c_void, fence: *mut c_void
     unsafe { add_ref_com(fence) };
     queue(this)
         .batch
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .push(Op::Signal(FenceRef(fence as usize), value));
 }
 
 unsafe extern "system" fn q_enqueue_set_event(this: *mut c_void, event: *mut c_void) {
     queue(this)
         .batch
-        .lock()
-        .unwrap()
+        .lock().unwrap_or_else(|e| e.into_inner())
         .push(Op::Event(event as usize));
 }
 
 unsafe extern "system" fn q_submit(this: *mut c_void) {
     let q = queue(this);
-    let mut batch = q.batch.lock().unwrap();
+    let mut batch = q.batch.lock().unwrap_or_else(|e| e.into_inner());
     if batch.is_empty() {
         return;
     }
-    send_batch(&q.tx.lock().unwrap(), std::mem::take(&mut *batch));
+    send_batch(&q.tx.lock().unwrap_or_else(|e| e.into_inner()), std::mem::take(&mut *batch));
 }
 
 fn send_batch(tx: &Option<mpsc::Sender<Vec<Op>>>, batch: Vec<Op>) {
@@ -1376,7 +1418,7 @@ fn send_batch(tx: &Option<mpsc::Sender<Vec<Op>>>, batch: Vec<Op>) {
 }
 
 unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
-    queue(this).requests.lock().unwrap().retain(|request| {
+    queue(this).requests.lock().unwrap_or_else(|e| e.into_inner()).retain(|request| {
         let Some(request) = request.upgrade() else {
             return false;
         };
@@ -1389,8 +1431,8 @@ unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
 
 unsafe extern "system" fn q_close(this: *mut c_void) {
     let q = queue(this);
-    let mut batch = q.batch.lock().unwrap();
-    let tx = q.tx.lock().unwrap().take();
+    let mut batch = q.batch.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = q.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
     if !batch.is_empty() {
         send_batch(&tx, std::mem::take(&mut *batch));
     }
@@ -1437,9 +1479,9 @@ impl QueueInner {
     /// Blocks until every submitted batch has completed (tests and shutdown).
     pub fn wait_idle(&self, submitted: u64) {
         let (m, cv) = &*self.idle;
-        let mut done = m.lock().unwrap();
+        let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
         while *done < submitted {
-            done = cv.wait(done).unwrap();
+            done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1463,17 +1505,27 @@ unsafe extern "system" fn f_create_queue(
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let d = if desc.is_null() {
-        [0; 4]
-    } else {
-        unsafe { *desc }
-    };
+    unsafe { *out = std::ptr::null_mut() };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = unsafe { *desc };
+    if !queue_desc_valid(&d) {
+        return E_INVALIDARG;
+    }
     let Some(inner) = new_queue_inner(d) else {
-        unsafe { *out = std::ptr::null_mut() };
         return E_FAIL;
     };
     unsafe { *out = boxed_as(&QUEUE_VTABLE, read_iid(riid), inner) };
     S_OK
+}
+
+/// `DSTORAGE_QUEUE_DESC` (`SourceType` @0, `Capacity` @4): the source type is
+/// file (0) or memory (1) and the capacity at most `DSTORAGE_MAX_QUEUE_CAPACITY`.
+fn queue_desc_valid(d: &[u64; 4]) -> bool {
+    let source_type = d[0] as u32;
+    let capacity = (d[0] >> 32) as u16;
+    source_type <= 1 && capacity <= 0x2000
 }
 
 /// A queue with its worker thread running; `None` if the thread can't start.
@@ -1582,9 +1634,17 @@ unsafe fn create_status_array_as(
     if out.is_null() || capacity == 0 {
         return E_INVALIDARG;
     }
+    // The capacity is title-supplied: an unsatisfiable size fails cleanly
+    // instead of aborting the process on allocation.
+    let mut entries = Vec::new();
+    if entries.try_reserve_exact(capacity as usize).is_err() {
+        unsafe { *out = std::ptr::null_mut() };
+        return E_OUTOFMEMORY;
+    }
+    // Unused entries read as complete with S_OK.
+    entries.resize(capacity as usize, S_OK);
     let inner = Arc::new(StatusInner {
-        // Unused entries read as complete with S_OK.
-        entries: Mutex::new(vec![S_OK; capacity as usize]),
+        entries: Mutex::new(entries),
     });
     unsafe { *out = boxed_as(vtable, read_iid(riid), inner) };
     S_OK
@@ -1705,7 +1765,7 @@ mod tests {
                 std::ptr::null_mut(),
             );
             assert_eq!(
-                create_q(factory, std::ptr::null(), std::ptr::null(), &mut q),
+                create_q(factory, &[0u64; 4], std::ptr::null(), &mut q),
                 S_OK
             );
             let path: Vec<u16> = "G:\\chunk.bin".encode_utf16().chain([0]).collect();
@@ -1791,6 +1851,34 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pfn_list_lands_through_view_read_at_land_time() {
+        fn view(pfn: u64) -> Option<u64> {
+            (pfn != 0).then_some(pfn)
+        }
+        let mut a = vec![0u8; 65_536];
+        let mut b = vec![0u8; 65_536];
+        let mut pfns = [a.as_mut_ptr() as u64, 0];
+        let list = PageDestinationList::Pfns {
+            list_ptr: pfns.as_ptr() as usize,
+            count: 2,
+            first: 65_534,
+            size: 4,
+            view,
+        };
+        // Second page unmapped at land time: fails.
+        assert_eq!(land_request(Destination::PageList(list.clone()), b"WXYZ"), E_INVALIDARG);
+        // The title fills the list in after enqueue; landing sees it.
+        pfns[1] = b.as_mut_ptr() as u64;
+        assert_eq!(land_request(Destination::PageList(list), b"WXYZ"), S_OK);
+        assert_eq!(&a[65_534..], b"WX");
+        assert_eq!(&b[..2], b"YZ");
+        let few = PageDestinationList::Pfns { list_ptr: pfns.as_ptr() as usize, count: 1, first: 65_534, size: 4, view };
+        assert_eq!(land_request(Destination::PageList(few), b"WXYZ"), E_INVALIDARG);
+        let past = PageDestinationList::Pfns { list_ptr: pfns.as_ptr() as usize, count: 2, first: 65_536, size: 4, view };
+        assert_eq!(land_request(Destination::PageList(past), b"WXYZ"), E_INVALIDARG);
     }
 
     #[test]
@@ -1986,7 +2074,10 @@ mod tests {
             let create_q: CreateQ = f(factory, 3);
             let create_st: CreateStatus = f(factory, 5);
             let (mut q, mut st) = (std::ptr::null_mut(), std::ptr::null_mut());
-            assert_eq!(create_q(factory, std::ptr::null(), std::ptr::null(), &mut q), S_OK);
+            assert_eq!(create_q(factory, &[0u64; 4], std::ptr::null(), &mut q), S_OK);
+            assert_eq!(create_q(factory, std::ptr::null(), std::ptr::null(), &mut std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(create_q(factory, &[0x3000u64 << 32, 0, 0, 0], std::ptr::null(), &mut std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(create_q(factory, &[2u64, 0, 0, 0], std::ptr::null(), &mut std::ptr::null_mut()), E_INVALIDARG);
             assert_eq!(create_st(factory, 2, std::ptr::null(), std::ptr::null(), &mut st), S_OK);
             let src = [0u8; 8];
             let mut dst = [0xAAu8; 8];

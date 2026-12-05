@@ -55,10 +55,10 @@ unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn ExitThread(code: u32) -> !;
     fn TerminateThread(handle: Handle, code: u32) -> i32;
-    fn GetCurrentThreadId() -> u32;
     fn SetLastError(code: u32);
 }
 
+#[cfg(test)]
 const INFINITE: u32 = u32::MAX;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
@@ -99,7 +99,7 @@ struct Registry {
     /// back from one being bound still finds its exports.
     pending: Vec<(String, usize, Vec<ExportFunc>)>,
     main: Option<&'static TitleModule>,
-    search_dir: Option<PathBuf>,
+    search_dirs: Vec<PathBuf>,
     /// DLLs bound but not yet attached, dependencies first.
     unattached: Vec<&'static TitleModule>,
 }
@@ -188,12 +188,19 @@ pub fn title_module_at(addr: usize) -> Option<(String, usize)> {
 
 /// The file of a DLL the title ships, if `name` is one.
 fn title_dll_file(name: &str) -> Option<PathBuf> {
-    let dir = registry().search_dir.clone()?;
-    std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .map(|e| e.path())
+    find_title_dll(&registry().search_dirs.clone(), name)
+}
+
+fn find_title_dll(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .find(|e| {
+                e.file_name().to_string_lossy().eq_ignore_ascii_case(name) && e.path().is_file()
+            })
+            .map(|e| e.path())
+    })
 }
 
 /// Whether imports of `dll` may come from the title's folder: only DLLs
@@ -283,7 +290,9 @@ fn resolve_export_from_list(
         let ord: u16 = ord.parse().ok()?;
         exports.iter().find(|e| e.ordinal == u32::from(ord))?
     } else {
-        exports.iter().find(|e| !e.name.is_empty() && e.name == func)?
+        exports
+            .iter()
+            .find(|e| !e.name.is_empty() && e.name == func)?
     };
     if let Some(ref fwd) = entry.forwarder {
         return Some(Err(fwd.clone()));
@@ -295,14 +304,12 @@ fn resolve_export_from_list(
     }
 }
 
-fn title_export_inner(
-    dll: &str,
-    func: &str,
-    visited: &mut Vec<(String, String)>,
-) -> Option<usize> {
+fn title_export_inner(dll: &str, func: &str, visited: &mut Vec<(String, String)>) -> Option<usize> {
     const MAX_FORWARD_DEPTH: usize = 8;
     if visited.len() >= MAX_FORWARD_DEPTH {
-        crate::crash::log_line(&format!("export forwarder chain exceeded depth limit at {dll}!{func}"));
+        crate::crash::log_line(&format!(
+            "export forwarder chain exceeded depth limit at {dll}!{func}"
+        ));
         return None;
     }
     if !crate::loader::is_simple_dll_filename(dll) {
@@ -357,7 +364,10 @@ fn title_export_inner(
             None
         }
         Err(MapError::Pe32Skipped) => {
-            crate::crash::log_line(&format!("skipped 32-bit side-by-side DLL {}", path.display()));
+            crate::crash::log_line(&format!(
+                "skipped 32-bit side-by-side DLL {}",
+                path.display()
+            ));
             None
         }
         Err(e) => {
@@ -373,7 +383,7 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
     if let Some(m) = find_module(name) {
         return Ok(m);
     }
-    let bytes = std::fs::read(path).map_err(|source| MapError::Io {
+    let bytes = std::fs::read(path).map_err(|source| MapError::Read {
         path: path.to_owned(),
         source,
     })?;
@@ -608,19 +618,22 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
         for (drive, root) in &opts.mounts {
             vfs.mount(*drive, root);
         }
-        if std::env::var("STRATA_MODS").is_ok_and(|v| v == "1") {
-            let mods_dir = std::env::var_os("STRATA_MODS_DIR")
+        if crate::envx::var("STRATA_MODS").is_ok_and(|v| v == "1") {
+            let mods_dir = crate::envx::var_os("STRATA_MODS_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| package_dir.join("mods"));
             vfs.set_mods_root(mods_dir);
         }
     }
-    let dir = opts
-        .search_dir
-        .clone()
-        .or_else(|| path.parent().map(Path::to_path_buf));
-    registry().search_dir = dir;
+    let mut dirs = Vec::new();
+    if let Some(dir) = &opts.search_dir {
+        dirs.push(dir.clone());
+    }
+    if !dirs.iter().any(|dir| dir == package_dir) {
+        dirs.push(package_dir.to_path_buf());
+    }
+    registry().search_dirs = dirs;
     let name = module_file_name(&path.to_string_lossy());
     let main = match load_module(&name, path) {
         Ok(main) => main,
@@ -664,6 +677,62 @@ static GUEST_MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static GUEST_MAIN_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EXIT_CODE: AtomicU32 = AtomicU32::new(0);
+static EXIT_FORCED: AtomicBool = AtomicBool::new(false);
+/// Milliseconds since [`epoch`] at which an exit was first requested, plus one
+/// (0 = never).
+static EXIT_REQUESTED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn request_exit(code: u32) {
+    EXIT_CODE.store(code, Ordering::SeqCst);
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+    let now = epoch().elapsed().as_millis() as u64 + 1;
+    let _ = EXIT_REQUESTED_AT.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// How long ago the first exit request was made.
+fn exit_requested_for() -> Option<std::time::Duration> {
+    match EXIT_REQUESTED_AT.load(Ordering::SeqCst) {
+        0 => None,
+        at => Some(
+            epoch()
+                .elapsed()
+                .saturating_sub(std::time::Duration::from_millis(at - 1)),
+        ),
+    }
+}
+
+fn grace_expired(since: std::time::Duration, grace: std::time::Duration) -> bool {
+    since >= grace
+}
+
+fn parse_ms(value: Option<&str>) -> Option<std::time::Duration> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+}
+
+/// Time the guest main thread gets to unwind after an exit request
+/// (`STRATA_EXIT_GRACE_MS`, default 5 s).
+fn exit_grace() -> std::time::Duration {
+    parse_ms(crate::envx::var("STRATA_EXIT_GRACE_MS").ok().as_deref())
+        .unwrap_or(std::time::Duration::from_secs(5))
+}
+
+/// Optional wall-clock limit for a run (`STRATA_RUN_TIMEOUT_MS`; 0/unset = none).
+fn run_timeout() -> Option<std::time::Duration> {
+    parse_ms(crate::envx::var("STRATA_RUN_TIMEOUT_MS").ok().as_deref()).filter(|d| !d.is_zero())
+}
+
+/// True when the last run had to terminate a guest main thread that did not
+/// stop within the grace period.
+pub fn exit_was_forced() -> bool {
+    EXIT_FORCED.load(Ordering::SeqCst)
+}
 
 unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
     // SAFETY: `param` is the leaked `&'static TitleModule` from `run`.
@@ -676,9 +745,14 @@ unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
     }
     // SAFETY: imports bound; this is the title's main thread.
     unsafe { main.image.attach_main_thread() };
-    let entry: unsafe extern "system" fn() -> u32 =
+    // `PEB.ImageBaseAddress` names the title for `GetModuleHandle(NULL)`, and
+    // an executable's entry point receives the PEB in `rcx`.
+    let previous_base = unsafe { crate::loader::set_peb_image_base(main.image.base as usize) };
+    let entry: unsafe extern "system" fn(*mut c_void) -> u32 =
         unsafe { std::mem::transmute(main.image.entry_point) };
-    unsafe { entry() }
+    let code = unsafe { entry(crate::loader::current_peb()) };
+    unsafe { crate::loader::set_peb_image_base(previous_base) };
+    code
 }
 
 impl Title {
@@ -693,14 +767,17 @@ impl Title {
         if self.main.image.entry_point == 0 {
             return Err(MapError::ExecFailed("image has no entry point".into()));
         }
+        EXIT_REQUESTED_AT.store(0, Ordering::SeqCst);
+        EXIT_FORCED.store(false, Ordering::SeqCst);
         let _veh = crate::veh::VehGuard::install();
         crate::stacks::schedule_from_env();
         let mut tid = 0u32;
-        // SAFETY: `guest_main` takes the leaked module; 8 MiB like the console.
+        // SAFETY: `guest_main` takes the leaked module; the stack is the
+        // header's reservation (8 MiB at least, like the console).
         let handle = unsafe {
             CreateThread(
                 std::ptr::null_mut(),
-                8 * 1024 * 1024,
+                self.main.image.guest_stack_size(),
                 guest_main,
                 self.main as *const TitleModule as *mut c_void,
                 0,
@@ -715,10 +792,49 @@ impl Title {
         GUEST_MAIN_TID.store(tid, Ordering::SeqCst);
         GUEST_MAIN_HANDLE.store(handle as usize, Ordering::SeqCst);
         let mut code = 0u32;
+        let grace = exit_grace();
+        let run_limit = run_timeout();
+        let started = std::time::Instant::now();
+        let mut limit_hit = false;
+        const WAIT_OBJECT_0: u32 = 0;
+        // Bounded wait: a title that asked to exit but whose main thread is
+        // wedged (or any run past `STRATA_RUN_TIMEOUT_MS`) is stopped here, so
+        // the caller can still flush its report instead of hanging forever or
+        // being killed from another thread.
+        loop {
+            // SAFETY: our own thread handle.
+            if unsafe { WaitForSingleObject(handle, 100) } == WAIT_OBJECT_0 {
+                break;
+            }
+            if !limit_hit && run_limit.is_some_and(|l| started.elapsed() >= l) {
+                limit_hit = true;
+                crate::crash::log_line(&format!(
+                    "run time limit of {} ms reached; asking the title to stop",
+                    run_limit.map_or(0, |l| l.as_millis())
+                ));
+                request_exit(124);
+            }
+            if let Some(since) = exit_requested_for()
+                && grace_expired(since, grace)
+            {
+                crate::crash::log_line(&format!(
+                    "guest main thread did not stop within {} ms of the exit request (code {}); terminating it",
+                    grace.as_millis(),
+                    EXIT_CODE.load(Ordering::SeqCst)
+                ));
+                EXIT_FORCED.store(true, Ordering::SeqCst);
+                code = EXIT_CODE.load(Ordering::SeqCst);
+                // SAFETY: our own thread handle; the guest holds no host
+                // locks this thread needs after the report is written.
+                unsafe { TerminateThread(handle, code) };
+                break;
+            }
+        }
         // SAFETY: our own thread handle.
         unsafe {
-            WaitForSingleObject(handle, INFINITE);
-            GetExitCodeThread(handle, &mut code);
+            if !EXIT_FORCED.load(Ordering::SeqCst) {
+                GetExitCodeThread(handle, &mut code);
+            }
             CloseHandle(handle);
         }
         GUEST_MAIN_TID.store(0, Ordering::SeqCst);
@@ -753,33 +869,13 @@ fn title_exit(code: u32) -> ! {
             unsafe { std::mem::transmute(host_fn!("kernel32.dll", "ExitProcess")) };
         unsafe { real(code) }
     }
-    EXIT_CODE.store(code, Ordering::SeqCst);
-    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+    request_exit(code);
     let _ = crate::gdk_save::settle_for_exit(std::time::Duration::from_secs(5));
-    // SAFETY: plain thread calls; no Rust locals with destructors are live.
-    unsafe {
-        if GetCurrentThreadId() != GUEST_MAIN_TID.load(Ordering::SeqCst) {
-            let main_handle = GUEST_MAIN_HANDLE.load(Ordering::SeqCst) as Handle;
-            if !main_handle.is_null() {
-                // Wait up to 5s for the guest main thread to observe EXIT_REQUESTED
-                // and unwind cleanly before terminating directly.
-                const WAIT_OBJECT_0: u32 = 0;
-                if WaitForSingleObject(main_handle, 5_000) != WAIT_OBJECT_0 {
-                    if std::env::var("STRATA_EXIT_THREAD_ONLY").is_ok_and(|v| v == "1") {
-                        TerminateThread(main_handle, code);
-                    } else {
-                        type TerminateProcessFn = unsafe extern "system" fn(Handle, u32) -> i32;
-                        let term: TerminateProcessFn = std::mem::transmute(host_fn!(
-                            "kernel32.dll",
-                            "TerminateProcess"
-                        ));
-                        let _ = term(-1isize as Handle, code);
-                    }
-                }
-            }
-        }
-        ExitThread(code)
-    }
+    // The host thread in `Title::run` owns the bounded wait for the main
+    // thread (and its forced termination after the grace period); this thread
+    // just ends. No `TerminateProcess`: the report must still be written.
+    // SAFETY: plain thread call; no Rust locals with destructors are live.
+    unsafe { ExitThread(code) }
 }
 
 unsafe extern "system" fn hook_exit_process(code: u32) -> ! {
@@ -1097,7 +1193,10 @@ unsafe extern "system" fn hook_get_proc_address(module: Handle, name: *const i8)
     // policy as static imports and never fall back to an unguarded export.
     if let Some(dll) = host_module_name(module) {
         if crate::netoff::enabled()
-            && matches!(dll.as_str(), "ws2_32.dll" | "winhttp.dll" | "wininet.dll" | "iphlpapi.dll")
+            && matches!(
+                dll.as_str(),
+                "ws2_32.dll" | "winhttp.dll" | "wininet.dll" | "iphlpapi.dll"
+            )
         {
             return crate::thunks::resolve_hle(&dll, &func).unwrap_or_else(|| {
                 unsafe { SetLastError(ERROR_PROC_NOT_FOUND) };
@@ -1354,8 +1453,12 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
             "OutputDebugStringW" => crate::crash::hook_output_debug_string_w as *const () as usize,
             _ => return None,
         }
-    } else if dll.to_ascii_lowercase().starts_with("api-ms-win-core-errorhandling-")
-        || dll.to_ascii_lowercase().starts_with("api-ms-win-core-debug-")
+    } else if dll
+        .to_ascii_lowercase()
+        .starts_with("api-ms-win-core-errorhandling-")
+        || dll
+            .to_ascii_lowercase()
+            .starts_with("api-ms-win-core-debug-")
     {
         // Strata's crash reporter must stay the top-level filter, and the
         // title's debug output is where its assertion text goes.
@@ -1392,23 +1495,36 @@ mod tests {
     #[test]
     fn pending_exports_resolve_forwarders_and_reject_cycles() {
         fn export(name: &str, ordinal: u32, rva: u32, forwarder: Option<&str>) -> ExportFunc {
-            ExportFunc { name: name.into(), ordinal, rva, forwarder: forwarder.map(str::to_owned) }
+            ExportFunc {
+                name: name.into(),
+                ordinal,
+                rva,
+                forwarder: forwarder.map(str::to_owned),
+            }
         }
         let a = "strata_forward_test_a.dll";
         let b = "strata_forward_test_b.dll";
         {
             let mut reg = registry();
-            reg.pending.push((a.into(), 0x10000, vec![
-                export("Entry", 1, 0, Some("strata_forward_test_b.#7")),
-                export("Cycle", 2, 0, Some("strata_forward_test_b.Cycle")),
-                export("MultiHop", 3, 0, Some("strata_forward_test_b.Next")),
-                export("Invalid", 4, 0, Some("not-a-forwarder")),
-            ]));
-            reg.pending.push((b.into(), 0x20000, vec![
-                export("", 7, 0x123, None),
-                export("Cycle", 8, 0, Some("strata_forward_test_a.Cycle")),
-                export("Next", 9, 0, Some("strata_forward_test_b.#7")),
-            ]));
+            reg.pending.push((
+                a.into(),
+                0x10000,
+                vec![
+                    export("Entry", 1, 0, Some("strata_forward_test_b.#7")),
+                    export("Cycle", 2, 0, Some("strata_forward_test_b.Cycle")),
+                    export("MultiHop", 3, 0, Some("strata_forward_test_b.Next")),
+                    export("Invalid", 4, 0, Some("not-a-forwarder")),
+                ],
+            ));
+            reg.pending.push((
+                b.into(),
+                0x20000,
+                vec![
+                    export("", 7, 0x123, None),
+                    export("Cycle", 8, 0, Some("strata_forward_test_a.Cycle")),
+                    export("Next", 9, 0, Some("strata_forward_test_b.#7")),
+                ],
+            ));
         }
         let resolved = title_export(a, "Entry");
         let cycle = title_export(a, "Cycle");
@@ -1416,14 +1532,19 @@ mod tests {
         let multihop = title_export(a, "MultiHop");
         let invalid = title_export(a, "Invalid");
         let ordinal = title_export(b, "ordinal#7");
-        registry().pending.retain(|(name, ..)| name != a && name != b);
+        registry()
+            .pending
+            .retain(|(name, ..)| name != a && name != b);
         assert_eq!(resolved, Some(0x20123));
         assert_eq!(cycle, None);
         assert_eq!(missing, None);
         assert_eq!(multihop, Some(0x20123));
         assert_eq!(ordinal, Some(0x20123));
         assert_eq!(invalid, None);
-        assert_eq!(resolve_export_from_list(usize::MAX, &[export("Bad", 1, 1, None)], "Bad"), None);
+        assert_eq!(
+            resolve_export_from_list(usize::MAX, &[export("Bad", 1, 1, None)], "Bad"),
+            None
+        );
     }
 
     #[test]
@@ -1471,18 +1592,34 @@ mod tests {
         crate::netoff::OFFLINE_HERE.with(|v| v.set(Some(true)));
         // Obtain a real handle directly, as may happen through another host API.
         type Load = unsafe extern "system" fn(*const i8) -> Handle;
-        let load: Load = unsafe { std::mem::transmute(crate::loader::host_export("kernel32.dll", "LoadLibraryA")) };
+        let load: Load = unsafe {
+            std::mem::transmute(crate::loader::host_export("kernel32.dll", "LoadLibraryA"))
+        };
         let host = unsafe { load(c"ws2_32.dll".as_ptr()) };
         assert!(!host.is_null());
         let guarded = unsafe { hook_get_proc_address(host, c"connect".as_ptr()) };
-        assert_eq!(Some(guarded), crate::thunks::resolve_hle("ws2_32.dll", "connect"));
+        assert_eq!(
+            Some(guarded),
+            crate::thunks::resolve_hle("ws2_32.dll", "connect")
+        );
         assert_ne!(guarded, crate::loader::host_export("ws2_32.dll", "connect"));
-        assert_eq!(unsafe { hook_get_proc_address(host, c"WSAEventSelect".as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { hook_get_proc_address(host, c"WSAEventSelect".as_ptr()) },
+            0
+        );
         let ordinal = unsafe { hook_get_proc_address(host, 4usize as *const i8) };
         assert_eq!(ordinal, guarded);
-        let pseudo = crate::loader::HostResolver.module_handle("ws2_32.dll").unwrap();
-        assert_eq!(crate::hooks::pseudo_dll(pseudo).as_deref(), Some("ws2_32.dll"));
-        assert_eq!(unsafe { hook_get_proc_address(pseudo as Handle, c"connect".as_ptr()) }, guarded);
+        let pseudo = crate::loader::HostResolver
+            .module_handle("ws2_32.dll")
+            .unwrap();
+        assert_eq!(
+            crate::hooks::pseudo_dll(pseudo).as_deref(),
+            Some("ws2_32.dll")
+        );
+        assert_eq!(
+            unsafe { hook_get_proc_address(pseudo as Handle, c"connect".as_ptr()) },
+            guarded
+        );
         crate::netoff::OFFLINE_HERE.with(|v| v.set(None));
     }
 
@@ -1537,7 +1674,11 @@ mod tests {
         };
         at(&mut pe.text, 0x00, &[0x89, 0xD2, 0x48, 0x8D, 0x05]);
         at(&mut pe.text, 0x05, &rel(TEXT + 2, 7, DATA));
-        at(&mut pe.text, 0x09, &[0xFF, 0x04, 0x90, 0xB8, ret, 0x00, 0x00, 0x00, 0xC3]);
+        at(
+            &mut pe.text,
+            0x09,
+            &[0xFF, 0x04, 0x90, 0xB8, ret, 0x00, 0x00, 0x00, 0xC3],
+        );
         at(&mut pe.text, 0x20, &[0x8B, 0x05]);
         at(&mut pe.text, 0x22, &rel(TEXT + 0x20, 6, DATA + 4));
         at(&mut pe.text, 0x26, &[0xC3]);
@@ -1564,6 +1705,27 @@ mod tests {
     }
 
     #[test]
+    fn title_dll_search_uses_ordered_directories_and_skips_missing_ones() {
+        let root = std::env::temp_dir().join(format!("strata-title-search-{}", std::process::id()));
+        let extra = root.join("extra");
+        let game = root.join("game");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("Example.DLL"), b"game").unwrap();
+        let dirs = vec![root.join("missing"), extra.clone(), game.clone()];
+        assert_eq!(
+            find_title_dll(&dirs, "example.dll"),
+            Some(game.join("Example.DLL"))
+        );
+        std::fs::write(extra.join("example.dll"), b"override").unwrap();
+        assert_eq!(
+            find_title_dll(&dirs, "example.dll"),
+            Some(extra.join("example.dll"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn title_dll_references_unload_and_failed_attach_rolls_back() {
         static SERIAL: Mutex<()> = Mutex::new(());
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1576,7 +1738,7 @@ mod tests {
         std::fs::write(dir.join(a), lifecycle_dll(a, 1, None)).unwrap();
         std::fs::write(dir.join(b), lifecycle_dll(b, 1, Some((c, "Probe")))).unwrap();
         std::fs::write(dir.join(c), lifecycle_dll(c, 0, None)).unwrap();
-        let saved = registry().search_dir.replace(dir.clone());
+        let saved = std::mem::replace(&mut registry().search_dirs, vec![dir.clone()]);
 
         let probe = |h: Handle| {
             let p = unsafe { hook_get_proc_address(h, c"Probe".as_ptr()) };
@@ -1586,7 +1748,9 @@ mod tests {
         };
 
         // Two loads, one attach; the module stays until the last free.
-        let h1 = load_library_for_title(a, 0).expect("title dll").cast::<c_void>();
+        let h1 = load_library_for_title(a, 0)
+            .expect("title dll")
+            .cast::<c_void>();
         assert!(!h1.is_null());
         let h2 = load_library_for_title(a, 0).unwrap();
         assert_eq!(h1, h2);
@@ -1614,7 +1778,37 @@ mod tests {
         assert!(find_module(c).is_none());
         assert!(registry().unattached.is_empty());
 
-        registry().search_dir = saved;
+        registry().search_dirs = saved;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_grace_and_timeout_parse() {
+        use std::time::Duration;
+        assert_eq!(parse_ms(Some("250")), Some(Duration::from_millis(250)));
+        assert_eq!(parse_ms(Some(" 7 ")), Some(Duration::from_millis(7)));
+        assert_eq!(parse_ms(Some("abc")), None);
+        assert_eq!(parse_ms(Some("-1")), None);
+        assert_eq!(parse_ms(None), None);
+    }
+
+    #[test]
+    fn grace_expiry_is_inclusive_and_exit_request_is_sticky() {
+        use std::time::Duration;
+        let g = Duration::from_millis(100);
+        assert!(!grace_expired(Duration::from_millis(99), g));
+        assert!(grace_expired(Duration::from_millis(100), g));
+        assert!(grace_expired(Duration::from_secs(9), g));
+        // The first request fixes the timestamp; later ones do not move it.
+        EXIT_REQUESTED_AT.store(0, Ordering::SeqCst);
+        assert!(exit_requested_for().is_none());
+        request_exit(3);
+        let first = EXIT_REQUESTED_AT.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        request_exit(4);
+        assert_eq!(EXIT_REQUESTED_AT.load(Ordering::SeqCst), first);
+        assert!(exit_requested_for().is_some());
+        EXIT_REQUESTED_AT.store(0, Ordering::SeqCst);
+        EXIT_REQUESTED.store(false, Ordering::SeqCst);
     }
 }

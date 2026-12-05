@@ -939,7 +939,7 @@ impl Vfs {
     pub fn mount_package_dir(&mut self, dir: &Path) -> Option<MicrosoftGameConfig> {
         self.mount('G', dir);
         self.mount('D', dir);
-        if std::env::var_os("STRATA_NO_OVERLAY").is_none() {
+        if crate::envx::var_os("STRATA_NO_OVERLAY").is_none() {
             let upper = overlay_root_for(dir);
             self.overlay('G', &upper);
             self.overlay('D', &upper);
@@ -987,9 +987,9 @@ pub fn moved_away(console_path: &str) {
 /// The upper folder of a package's overlay: `STRATA_OVERLAY_DIR` or
 /// `%LOCALAPPDATA%\Strata\Overlay\<folder name>-<hash of the path>`.
 pub fn overlay_root_for(dir: &Path) -> PathBuf {
-    let base = std::env::var_os("STRATA_OVERLAY_DIR").map_or_else(
+    let base = crate::envx::var_os("STRATA_OVERLAY_DIR").map_or_else(
         || {
-            std::env::var_os("LOCALAPPDATA")
+            crate::envx::var_os("LOCALAPPDATA")
                 .map_or_else(std::env::temp_dir, PathBuf::from)
                 .join("Strata")
                 .join("Overlay")
@@ -1002,7 +1002,7 @@ pub fn overlay_root_for(dir: &Path) -> PathBuf {
 /// The writable per-title folder for `S:` and `T:` without a title data
 /// root: `%LOCALAPPDATA%\Strata\Data\<folder name>-<hash of the path>`.
 pub fn scratch_root_for(dir: &Path) -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    crate::envx::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("Strata")
         .join("Data")
@@ -1759,5 +1759,24 @@ mod tests {
         assert_eq!((cfg.pls_size_mb, cfg.pls_growable_to_mb), (Some(1024), Some(4096)));
         let none = parse_microsoft_game_config("<Game><SizeMB>5</SizeMB></Game>");
         assert_eq!((none.pls_size_mb, none.pls_growable_to_mb), (None, None));
+    }
+
+    #[test]
+    fn rewrite_never_escapes_mount_root_via_dotdot() {
+        let root = std::env::temp_dir().join(format!("strata-vfs-trav-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut vfs = Vfs::default();
+        vfs.mount('G', &root);
+        for guest in [
+            r"G:\..\..\Windows\system32",
+            r"G:/../outside.txt",
+            r"G:\a\..\..\..\b",
+        ] {
+            let host = vfs.rewrite(guest).expect("clamped inside mount");
+            assert!(host.starts_with(&root), "{guest} -> {}", host.display());
+        }
+        assert!(vfs.rewrite(r"G:\CON").is_none());
+        assert!(vfs.rewrite(r"Z:\unmounted").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

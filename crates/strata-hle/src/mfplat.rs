@@ -313,9 +313,11 @@ pub fn resolve_media_path(vfs: &crate::vfs::Vfs, url_or_path: &str) -> Option<st
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let local = if let Some(rest) = lower.strip_prefix("file:///") {
-        let _ = rest;
-        &trimmed[8..]
+    let decoded;
+    let local = if lower.starts_with("file:///") {
+        // file URLs percent-encode spaces and non-ASCII path bytes.
+        decoded = percent_decode(&trimmed[8..]);
+        decoded.as_str()
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     } else {
@@ -325,6 +327,27 @@ pub fn resolve_media_path(vfs: &crate::vfs::Vfs, url_or_path: &str) -> Option<st
         vfs.rewrite_for(local, crate::vfs::Intent::Read)
             .unwrap_or_else(|| std::path::PathBuf::from(local)),
     )
+}
+
+/// Decodes `%XX` escapes of a file URL path; malformed escapes stay literal and
+/// non-UTF-8 results are replaced lossily.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Opt-in local 16-bit PCM WAV capture writer (`STRATA_AUDIO_CAPTURE_WAV=<path>`).
@@ -337,7 +360,7 @@ pub struct LocalWavCapture {
 impl LocalWavCapture {
     /// Opens a local WAV capture file if `STRATA_AUDIO_CAPTURE_WAV` is set and non-empty.
     pub fn from_env(sample_rate: u32, channels: u16) -> std::io::Result<Option<Self>> {
-        let Some(path) = std::env::var_os("STRATA_AUDIO_CAPTURE_WAV") else {
+        let Some(path) = crate::envx::var_os("STRATA_AUDIO_CAPTURE_WAV") else {
             return Ok(None);
         };
         if path.is_empty() {
@@ -423,6 +446,14 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn percent_decode_handles_escapes_and_malformed() {
+        assert_eq!(percent_decode("G:/a%20b/c.mp4"), "G:/a b/c.mp4");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+    }
 
     #[test]
     fn null_pointers_return_e_pointer() {

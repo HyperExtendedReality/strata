@@ -225,7 +225,7 @@ impl HangWatchConfig {
     }
 
     pub fn from_env() -> Option<Self> {
-        let secs = std::env::var("STRATA_HANG_WATCH_S")
+        let secs = crate::envx::var("STRATA_HANG_WATCH_S")
             .ok()?
             .trim()
             .parse::<u64>()

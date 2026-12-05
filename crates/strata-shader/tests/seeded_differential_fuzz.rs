@@ -107,6 +107,9 @@ fn seeded_rdna2_alu_and_store_differential_suite() {
         let compiled = compile_rdna2_to_spirv(&words, [64, 1, 1])
             .unwrap_or_else(|e| panic!("seed {seed}: SPIR-V compile failed: {e}"));
         assert_eq!(compiled.spirv[0], 0x0723_0203, "seed {seed}: invalid SPIR-V magic");
+        strata_shader::spirv_check::check(&compiled.spirv)
+            .unwrap_or_else(|e| panic!("seed {seed}: structural SPIR-V validation failed:
+{e}"));
 
         let mut cfg = OracleConfig::default();
         cfg.user_sgprs[0] = BASE_ADDR as u32;

@@ -28,10 +28,10 @@ pub struct HeapSpanIndex {
 
 impl Default for HeapSpanIndex {
     fn default() -> Self {
-        let index_spans = std::env::var("STRATA_INDEX_HEAP_SPANS")
+        let index_spans = crate::envx::var("STRATA_INDEX_HEAP_SPANS")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let sync_at_submit = std::env::var("STRATA_HEAP_SYNC_AT_SUBMIT")
+        let sync_at_submit = crate::envx::var("STRATA_HEAP_SYNC_AT_SUBMIT")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(index_spans, sync_at_submit)

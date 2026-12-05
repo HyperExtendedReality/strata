@@ -77,7 +77,7 @@ pub struct VramLedger {
 
 impl Default for VramLedger {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_VRAM_LEDGER")
+        let enabled = crate::envx::var("STRATA_VRAM_LEDGER")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(enabled, 8 * 1024 * 1024 * 1024)

@@ -247,7 +247,7 @@ unsafe fn build_swapchain(
             .get_physical_device_surface_present_modes(pdev, surface)
             .unwrap_or_default()
     };
-    let want_vsync = std::env::var("STRATA_VSYNC")
+    let want_vsync = crate::envx::var("STRATA_VSYNC")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let flip_mode = FlipModelPresentMode::select(&present_modes, want_vsync);

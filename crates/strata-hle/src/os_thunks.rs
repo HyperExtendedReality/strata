@@ -737,7 +737,7 @@ pub fn parse_report_cores(raw: &str) -> Option<u32> {
 
 /// Returns the spoofed CPU core count when `STRATA_REPORT_CORES=<n>` is set.
 pub fn reported_core_count() -> Option<u32> {
-    std::env::var("STRATA_REPORT_CORES")
+    crate::envx::var("STRATA_REPORT_CORES")
         .ok()
         .and_then(|v| parse_report_cores(&v))
 }
@@ -805,7 +805,7 @@ unsafe extern "C" fn xcurl_multi_info_read(
 /// Whether `STRATA_UNPIN_AFFINITY=1` is enabled to allow guest threads to run
 /// across all host cores instead of pinning to 5 console cores (Item #56).
 pub fn unpin_affinity_enabled() -> bool {
-    std::env::var("STRATA_UNPIN_AFFINITY").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_UNPIN_AFFINITY").is_ok_and(|v| v == "1")
 }
 
 #[cfg(test)]

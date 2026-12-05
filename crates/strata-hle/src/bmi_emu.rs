@@ -237,7 +237,8 @@ fn decode_legacy_movbe_or_cnt(b: &[u8]) -> Option<BmiInsn> {
     }
 
     // MOVBE: 0F 38 F0 (load) / 0F 38 F1 (store)
-    if opc1 == 0x38 {
+    // `F3 0F 38 F0/F1` is not MOVBE (and F3 is mandatory-prefix territory).
+    if opc1 == 0x38 && !has_f3 {
         let opc2 = *b.get(i)?;
         if opc2 == 0xF0 || opc2 == 0xF1 {
             i += 1;
@@ -298,8 +299,26 @@ fn write_gpr_sized(gpr: &mut [u64; 16], dst: u8, val: u64, bytes: u8) {
     }
 }
 
-/// Executes an instruction and returns the mask and values of updated flags.
-/// Currently the returned flags cover the defined CF and ZF results of LZCNT/TZCNT.
+/// Flag bits an instruction reports: CF, ZF, SF, OF.
+const BMI_FLAG_MASK: u32 = 0x1 | 0x40 | 0x80 | 0x800;
+
+/// `(mask, values)` of the flags BMI1/BZHI define from `result` of `bytes`
+/// width: ZF and SF follow the result, OF is cleared, CF is `cf`. Code
+/// branches on these (`blsr` / `jnz` is the idiomatic bit-iteration loop), so
+/// leaving the caller's stale flags in place would change control flow.
+fn bmi_flags(result: u64, bytes: u8, cf: bool) -> (u32, u32) {
+    let bits = u32::from(bytes) * 8;
+    let masked = if bits >= 64 { result } else { result & ((1u64 << bits) - 1) };
+    let sf = (masked >> (bits - 1)) & 1 != 0;
+    (
+        BMI_FLAG_MASK,
+        u32::from(cf) | (u32::from(masked == 0) << 6) | (u32::from(sf) << 7),
+    )
+}
+
+/// Executes an instruction and returns the mask and values of updated flags:
+/// CF/ZF for LZCNT/TZCNT and CF/ZF/SF/OF for ANDN, BEXTR, BLSI, BLSMSK, BLSR and
+/// BZHI (the BMI instructions that define flags). Others leave flags alone.
 pub fn execute<E, R, W>(
     insn: &BmiInsn,
     gpr: &mut [u64; 16],
@@ -316,7 +335,9 @@ pub fn execute<E, R, W>(
         BmiOp::Andn { dst, vsrc, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
-            write_gpr_sized(gpr, dst, (!gpr[vsrc as usize]) & s, bytes);
+            let out = (!gpr[vsrc as usize]) & s;
+            write_gpr_sized(gpr, dst, out, bytes);
+            flags = bmi_flags(out, bytes, false);
         }
         BmiOp::Bextr { dst, src, ctrl, wide } => {
             let bytes = if wide { 8 } else { 4 };
@@ -335,21 +356,28 @@ pub fn execute<E, R, W>(
                 }
             };
             write_gpr_sized(gpr, dst, out, bytes);
+            flags = bmi_flags(out, bytes, false);
         }
         BmiOp::Blsi { dst, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
-            write_gpr_sized(gpr, dst, s & s.wrapping_neg(), bytes);
+            let out = s & s.wrapping_neg();
+            write_gpr_sized(gpr, dst, out, bytes);
+            flags = bmi_flags(out, bytes, s != 0);
         }
         BmiOp::Blsmsk { dst, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
-            write_gpr_sized(gpr, dst, s ^ s.wrapping_sub(1), bytes);
+            let out = s ^ s.wrapping_sub(1);
+            write_gpr_sized(gpr, dst, out, bytes);
+            flags = bmi_flags(out, bytes, s == 0);
         }
         BmiOp::Blsr { dst, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
-            write_gpr_sized(gpr, dst, s & s.wrapping_sub(1), bytes);
+            let out = s & s.wrapping_sub(1);
+            write_gpr_sized(gpr, dst, out, bytes);
+            flags = bmi_flags(out, bytes, s == 0);
         }
         BmiOp::Bzhi { dst, src, idx, wide } => {
             let bytes = if wide { 8 } else { 4 };
@@ -362,6 +390,7 @@ pub fn execute<E, R, W>(
                 s & ((1u64 << n) - 1)
             };
             write_gpr_sized(gpr, dst, out, bytes);
+            flags = bmi_flags(out, bytes, n >= bits);
         }
         BmiOp::Mulx { dst_hi, dst_lo, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
@@ -507,7 +536,11 @@ fn patched_cnt_sites() -> &'static Mutex<HashMap<u64, BmiInsn>> {
 
 /// Looks up a `UD2`-trapped `LZCNT`/`TZCNT` site registered by [`patch_lzcnt_tzcnt_in_code`].
 pub fn lookup_patched_cnt(rip: u64) -> Option<BmiInsn> {
-    patched_cnt_sites().lock().ok()?.get(&rip).copied()
+    patched_cnt_sites()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&rip)
+        .copied()
 }
 
 /// As [`lookup_patched_cnt`], for the faulting bytes `code` at `rip`: a site
@@ -612,11 +645,12 @@ pub fn register_patched_cnt_sites(base_va: u64, sites: &[(u32, BmiInsn)]) {
     if sites.is_empty() {
         return;
     }
-    if let Ok(mut table) = patched_cnt_sites().lock() {
-        for &(rva, insn) in sites {
-            if let Some(address) = base_va.checked_add(u64::from(rva)) {
-                table.insert(address, insn);
-            }
+    // A poisoned lock still holds a consistent map (inserts cannot panic):
+    // silently dropping the registration would leave `UD2` traps nothing emulates.
+    let mut table = patched_cnt_sites().lock().unwrap_or_else(|e| e.into_inner());
+    for &(rva, insn) in sites {
+        if let Some(address) = base_va.checked_add(u64::from(rva)) {
+            table.insert(address, insn);
         }
     }
 }
@@ -638,10 +672,12 @@ pub fn unregister_patched_cnt_sites(base_va: u64, sites: &[(u32, BmiInsn)]) {
     }
 }
 
-/// Scans `code` within `.pdata` `(start_off, end_off)` ranges for `LZCNT` (`F3 0F BD`)
-/// and `TZCNT` (`F3 0F BC`) instructions, replaces their first 2 bytes with `UD2`
-/// (`0F 0B`), and records the original decoded [`BmiInsn`] keyed by `base_va + offset`
-/// so the VEH emulates exact `LZCNT`/`TZCNT` semantics on pre-Haswell CPUs.
+/// Patches `LZCNT` (`F3 0F BD`) and `TZCNT` (`F3 0F BC`) in the given function
+/// ranges `(start_off, end_off)` of `code`, replacing each with `UD2` (`0F 0B`)
+/// at its real instruction start and recording the decoded [`BmiInsn`] keyed by
+/// `base_va + offset` so the VEH emulates exact `LZCNT`/`TZCNT` semantics on
+/// pre-Haswell CPUs. See [`patch_lzcnt_tzcnt_exact`]; bytes outside the ranges
+/// are never touched.
 pub fn patch_lzcnt_tzcnt_in_code(
     code: &mut [u8],
     base_va: u64,
@@ -649,14 +685,310 @@ pub fn patch_lzcnt_tzcnt_in_code(
     patch_lzcnt: bool,
     patch_tzcnt: bool,
 ) -> LzcntPatchReport {
-    let mut report = LzcntPatchReport::default();
     if !patch_lzcnt && !patch_tzcnt {
-        return report;
+        return LzcntPatchReport::default();
     }
-    let mut table = patched_cnt_sites().lock().unwrap();
-    for &(start, end) in pdata_ranges {
-        let lo = start.min(code.len());
-        let hi = end.min(code.len());
+    let len = code.len();
+    let functions: Vec<(u32, u32)> = pdata_ranges
+        .iter()
+        .filter_map(|&(s, e)| Some((u32::try_from(s).ok()?, u32::try_from(e.min(len)).ok()?)))
+        .collect();
+    let (report, sites) = patch_lzcnt_tzcnt_exact(
+        code,
+        &[(0, len, 0)],
+        &functions,
+        patch_lzcnt,
+        patch_tzcnt,
+        false,
+        |rva, _| base_va.checked_add(u64::from(rva)).is_some(),
+    );
+    register_patched_cnt_sites(base_va, &sites);
+    LzcntPatchReport {
+        lzcnt_patched: report.lzcnt_patched,
+        tzcnt_patched: report.tzcnt_patched,
+    }
+}
+
+/// Minimal x86-64 instruction-length decoder.
+///
+/// Neither `xcl` (`insn.rs` decodes only the console-only opcodes it
+/// emulates), `Darner` nor `VIctory-xmem` has a general one to port, so this
+/// is written from the Intel SDM opcode maps. It is deliberately strict:
+/// anything it cannot size with certainty (undefined opcodes, truncated
+/// bytes, over-long encodings) yields `None`, and callers must treat that as
+/// "boundaries unknown" rather than guess.
+pub mod x86len {
+    /// Architectural maximum instruction length.
+    pub const MAX_INSN_LEN: usize = 15;
+
+    /// Bytes taken by a ModRM byte plus its SIB and displacement.
+    fn modrm_len(b: &[u8], at: usize) -> Option<usize> {
+        let m = *b.get(at)?;
+        let (md, rm) = (m >> 6, m & 7);
+        let mut n = 1;
+        if md != 3 {
+            if rm == 4 {
+                let sib = *b.get(at + 1)?;
+                n += 1;
+                if md == 0 && sib & 7 == 5 {
+                    n += 4;
+                }
+            } else if md == 0 && rm == 5 {
+                n += 4;
+            }
+            n += match md {
+                1 => 1,
+                2 => 4,
+                _ => 0,
+            };
+        }
+        Some(n)
+    }
+
+    /// Immediate size shared by VEX/EVEX map 1 and the legacy `0F` map.
+    fn map1_imm(op: u8) -> usize {
+        usize::from(matches!(op, 0x70..=0x73 | 0xA4 | 0xAC | 0xBA | 0xC2 | 0xC4..=0xC6))
+    }
+
+    /// Length in bytes of the instruction at the start of `b` (64-bit mode).
+    pub fn insn_len(b: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        let (mut opsz16, mut addr32) = (false, false);
+        loop {
+            match *b.get(i)? {
+                0x66 => opsz16 = true,
+                0x67 => addr32 = true,
+                0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {}
+                _ => break,
+            }
+            i += 1;
+            if i >= MAX_INSN_LEN - 1 {
+                return None;
+            }
+        }
+        let mut rex_w = false;
+        let mut op = *b.get(i)?;
+        if op & 0xF0 == 0x40 {
+            rex_w = op & 8 != 0;
+            i += 1;
+            op = *b.get(i)?;
+            // A REX must be the last prefix; otherwise it is ignored and the
+            // encoding is not one we vouch for.
+            if matches!(
+                op,
+                0x40..=0x4F | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65
+            ) {
+                return None;
+            }
+        }
+        i += 1;
+        let immz = if opsz16 && !rex_w { 2 } else { 4 };
+        let total = |i: usize, modrm: bool, imm: usize| -> Option<usize> {
+            let m = if modrm { modrm_len(b, i)? } else { 0 };
+            let len = i + m + imm;
+            (len <= MAX_INSN_LEN && len <= b.len()).then_some(len)
+        };
+
+        // VEX / EVEX / XOP: vector and BMI encodings.
+        match op {
+            0xC4 | 0xC5 | 0x62 | 0x8F => {
+                let (map, skip) = match op {
+                    0xC5 => (1, 1),
+                    0xC4 => (*b.get(i)? & 0x1F, 2),
+                    0x62 => (*b.get(i)? & 0x07, 3),
+                    _ => {
+                        let m = *b.get(i)? & 0x1F;
+                        if m < 8 {
+                            // `8F /0` is `POP r/m`.
+                            let n = modrm_len(b, i)?;
+                            let len = i + n;
+                            return (len <= b.len()).then_some(len);
+                        }
+                        (m, 2)
+                    }
+                };
+                i += skip;
+                let opc = *b.get(i)?;
+                i += 1;
+                let imm = if op == 0x8F {
+                    match map {
+                        8 => 1,
+                        9 => 0,
+                        0xA => 4,
+                        _ => return None,
+                    }
+                } else {
+                    match map {
+                        1 | 5 | 6 => map1_imm(opc) * usize::from(map == 1),
+                        2 => 0,
+                        3 => 1,
+                        _ => return None,
+                    }
+                };
+                let modrm = !(op != 0x8F && map == 1 && opc == 0x77);
+                return total(i, modrm, imm);
+            }
+            0x0F => {
+                let op2 = *b.get(i)?;
+                i += 1;
+                return match op2 {
+                    0x38 => {
+                        i += 1;
+                        b.get(i - 1)?;
+                        total(i, true, 0)
+                    }
+                    0x3A => {
+                        i += 1;
+                        b.get(i - 1)?;
+                        total(i, true, 1)
+                    }
+                    0x0F => total(i, true, 1), // 3DNow!: opcode suffix after ModRM
+                    0x04 | 0x0A | 0x0C | 0x24..=0x27 | 0x36 | 0x39 | 0x3B..=0x3F | 0x7A | 0x7B
+                    | 0xA6 | 0xA7 => None,
+                    0x05..=0x09 | 0x0B | 0x0E | 0x30..=0x35 | 0x37 | 0x77 | 0xA0 | 0xA1 | 0xA2
+                    | 0xA8 | 0xA9 | 0xAA | 0xC8..=0xCF => total(i, false, 0),
+                    0x80..=0x8F => total(i, false, 4),
+                    _ => total(i, true, map1_imm(op2)),
+                };
+            }
+            _ => {}
+        }
+
+        let (modrm, imm) = match op {
+            0x00..=0x3F => match op & 7 {
+                0..=3 => (true, 0),
+                4 => (false, 1),
+                5 => (false, immz),
+                _ => return None, // invalid in 64-bit mode (06/07/0E/16/...)
+            },
+            0x50..=0x5F => (false, 0),
+            0x63 => (true, 0),
+            0x68 => (false, immz),
+            0x69 => (true, immz),
+            0x6A => (false, 1),
+            0x6B => (true, 1),
+            0x6C..=0x6F => (false, 0),
+            0x70..=0x7F => (false, 1),
+            0x80 | 0x83 => (true, 1),
+            0x81 => (true, immz),
+            0x84..=0x8F => (true, 0),
+            0x90..=0x99 | 0x9B..=0x9F => (false, 0),
+            0xA0..=0xA3 => (false, if addr32 { 4 } else { 8 }),
+            0xA4..=0xA7 | 0xAA..=0xAF => (false, 0),
+            0xA8 => (false, 1),
+            0xA9 => (false, immz),
+            0xB0..=0xB7 => (false, 1),
+            0xB8..=0xBF => (false, if rex_w { 8 } else { immz }),
+            0xC0 | 0xC1 | 0xC6 => (true, 1),
+            0xC2 | 0xCA => (false, 2),
+            0xC3 | 0xC9 | 0xCB | 0xCC | 0xCF => (false, 0),
+            0xC7 => (true, immz),
+            0xC8 => (false, 3),
+            0xCD => (false, 1),
+            0xD0..=0xD3 | 0xD8..=0xDF => (true, 0),
+            0xD7 => (false, 0),
+            0xE0..=0xE7 | 0xEB => (false, 1),
+            0xE8 | 0xE9 => (false, 4),
+            0xEC..=0xEF | 0xF1 | 0xF4 | 0xF5 | 0xF8..=0xFD => (false, 0),
+            0xF6 | 0xF7 => {
+                let reg = (*b.get(i)? >> 3) & 7;
+                (true, if reg < 2 { if op == 0xF6 { 1 } else { immz } } else { 0 })
+            }
+            0xFE | 0xFF => (true, 0),
+            _ => return None,
+        };
+        total(i, modrm, imm)
+    }
+}
+
+/// Outcome of exact (instruction-boundary) `LZCNT`/`TZCNT` patching.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExactPatchReport {
+    pub lzcnt_patched: usize,
+    pub tzcnt_patched: usize,
+    /// Functions walked to their end on real instruction boundaries.
+    pub exact_functions: usize,
+    /// Functions whose bytes could not be sized exactly (undefined opcode,
+    /// jump table or data inside, walk missing the function end): patched
+    /// with the bytewise heuristic instead. RVAs of the first few.
+    pub uncertain_functions: usize,
+    pub uncertain_rvas: Vec<u32>,
+    /// Sites patched by the heuristic in bytes no `.pdata` entry covers
+    /// (leaf functions need none) or in uncertain functions.
+    pub heuristic_sites: usize,
+    /// `LZCNT`/`TZCNT` found at an exact boundary but not patchable: rejected
+    /// by the filter (relocation overlap) or in a shape the emulator cannot
+    /// reproduce (segment/address-size/lock prefix). They will misexecute as
+    /// `BSR`/`BSF` on a CPU without the instruction.
+    pub unpatchable_sites: usize,
+}
+
+impl ExactPatchReport {
+    pub fn total_patched(&self) -> usize {
+        self.lzcnt_patched + self.tzcnt_patched
+    }
+}
+
+const MAX_REPORTED_UNCERTAIN: usize = 32;
+
+/// Whether the instruction at `b` is an `F3 0F BC/BD` in any prefix shape
+/// (used to count sites the emulator cannot take, not to patch).
+fn has_cnt_shape(b: &[u8]) -> bool {
+    let mut i = 0;
+    let mut f3 = false;
+    while let Some(&p) = b.get(i) {
+        match p {
+            0xF3 => f3 = true,
+            0x66 | 0x67 | 0xF0 | 0xF2 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65 => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if matches!(b.get(i), Some(0x40..=0x4F)) {
+        i += 1;
+    }
+    f3 && b.get(i) == Some(&0x0F) && matches!(b.get(i + 1), Some(0xBC | 0xBD))
+}
+
+struct CntPatcher<'a> {
+    patch_lzcnt: bool,
+    patch_tzcnt: bool,
+    allow: &'a mut dyn FnMut(u32, usize) -> bool,
+    report: ExactPatchReport,
+    sites: Vec<(u32, BmiInsn)>,
+}
+
+impl CntPatcher<'_> {
+    /// Patches the decoded `insn` at `pos` (RVA `rva`). Returns whether it
+    /// was a count instruction at all.
+    fn apply(&mut self, code: &mut [u8], pos: usize, rva: u32, insn: BmiInsn, heuristic: bool) {
+        let wanted = match insn.op {
+            BmiOp::Lzcnt { .. } => self.patch_lzcnt,
+            BmiOp::Tzcnt { .. } => self.patch_tzcnt,
+            _ => false,
+        };
+        if !wanted {
+            return;
+        }
+        if !(self.allow)(rva, insn.len) {
+            self.report.unpatchable_sites += 1;
+            return;
+        }
+        match insn.op {
+            BmiOp::Lzcnt { .. } => self.report.lzcnt_patched += 1,
+            _ => self.report.tzcnt_patched += 1,
+        }
+        if heuristic {
+            self.report.heuristic_sites += 1;
+        }
+        code[pos] = 0x0F;
+        code[pos + 1] = 0x0B; // UD2 -> trapped by VEH
+        self.sites.push((rva, insn));
+    }
+
+    /// The bytewise scan: only a fallback for bytes without a trustworthy
+    /// instruction walk.
+    fn heuristic(&mut self, code: &mut [u8], lo: usize, hi: usize, rva_lo: u32) {
         let mut pos = lo;
         while pos + 4 <= hi {
             if code[pos] == 0xF3
@@ -664,22 +996,9 @@ pub fn patch_lzcnt_tzcnt_in_code(
                 && let Some(insn) = decode_legacy_movbe_or_cnt(&code[pos..hi])
                 && insn.len >= 2
             {
-                let address = u64::try_from(pos).ok().and_then(|offset| base_va.checked_add(offset));
-                let should_patch = address.is_some() && match insn.op {
-                    BmiOp::Lzcnt { .. } if patch_lzcnt => {
-                        report.lzcnt_patched += 1;
-                        true
-                    }
-                    BmiOp::Tzcnt { .. } if patch_tzcnt => {
-                        report.tzcnt_patched += 1;
-                        true
-                    }
-                    _ => false,
-                };
-                if should_patch {
-                    code[pos] = 0x0F;
-                    code[pos + 1] = 0x0B; // UD2 -> trapped by VEH
-                    table.insert(address.expect("validated address"), insn);
+                let rva = u32::try_from(pos - lo).ok().and_then(|o| rva_lo.checked_add(o));
+                if let Some(rva) = rva {
+                    self.apply(code, pos, rva, insn, true);
                     pos += insn.len;
                     continue;
                 }
@@ -687,7 +1006,107 @@ pub fn patch_lzcnt_tzcnt_in_code(
             pos += 1;
         }
     }
-    report
+
+    /// Walks `[lo, hi)` instruction by instruction. `Some(sites)` only if the
+    /// walk lands exactly on `hi`; nothing is modified.
+    fn walk(code: &[u8], lo: usize, hi: usize) -> Option<(Vec<(usize, BmiInsn)>, usize)> {
+        let mut pos = lo;
+        let mut found = Vec::new();
+        let mut shaped = 0;
+        while pos < hi {
+            let len = x86len::insn_len(&code[pos..hi])?;
+            match decode_legacy_movbe_or_cnt(&code[pos..hi]) {
+                Some(insn) if matches!(insn.op, BmiOp::Lzcnt { .. } | BmiOp::Tzcnt { .. }) => {
+                    if insn.len != len {
+                        return None; // the two decoders disagree: not exact
+                    }
+                    found.push((pos, insn));
+                }
+                _ if has_cnt_shape(&code[pos..pos + len]) => shaped += 1,
+                _ => {}
+            }
+            pos += len;
+        }
+        (pos == hi).then_some((found, shaped))
+    }
+}
+
+/// Patches `LZCNT`/`TZCNT` only at real instruction boundaries.
+///
+/// `sections` are `(raw_start, raw_end, virtual_addr)` ranges of `code`;
+/// `functions` are `(begin_rva, end_rva)` pairs from the `.pdata`
+/// `RUNTIME_FUNCTION` table. Each function is walked with [`x86len::insn_len`]
+/// and patched only if the walk ends exactly at the function end; otherwise
+/// (and for bytes no function covers, when `scan_gaps`) the bytewise
+/// heuristic is used and reported in [`ExactPatchReport`]. A candidate is
+/// patched only when `allow(rva, len)` accepts it. Unlike the heuristic this
+/// also covers prefixed forms such as `66 F3 0F BD` (16-bit `LZCNT`).
+pub fn patch_lzcnt_tzcnt_exact(
+    code: &mut [u8],
+    sections: &[(usize, usize, u32)],
+    functions: &[(u32, u32)],
+    patch_lzcnt: bool,
+    patch_tzcnt: bool,
+    scan_gaps: bool,
+    mut allow: impl FnMut(u32, usize) -> bool,
+) -> (ExactPatchReport, Vec<(u32, BmiInsn)>) {
+    let mut p = CntPatcher {
+        patch_lzcnt,
+        patch_tzcnt,
+        allow: &mut allow,
+        report: ExactPatchReport::default(),
+        sites: Vec::new(),
+    };
+    if !patch_lzcnt && !patch_tzcnt {
+        return (p.report, p.sites);
+    }
+    let mut funcs: Vec<(u32, u32)> = functions.iter().copied().filter(|&(b, e)| b < e).collect();
+    funcs.sort_unstable();
+    for &(start, end, va) in sections {
+        let lo = start.min(code.len());
+        let hi = end.min(code.len());
+        let Some(sec_end) = u32::try_from(hi - lo).ok().and_then(|n| va.checked_add(n)) else {
+            continue;
+        };
+        let mut cursor = lo; // everything before this offset is handled
+        for &(fb, fe) in &funcs {
+            if fe <= va || fb >= sec_end {
+                continue;
+            }
+            let (fb, fe) = (fb.max(va), fe.min(sec_end));
+            let f_lo = lo + (fb - va) as usize;
+            let f_hi = lo + (fe - va) as usize;
+            let f_lo = f_lo.max(cursor); // overlapping entries: never re-walk
+            if f_lo >= f_hi {
+                continue;
+            }
+            if scan_gaps && cursor < f_lo {
+                p.heuristic(code, cursor, f_lo, va + (cursor - lo) as u32);
+            }
+            let rva_lo = va + (f_lo - lo) as u32;
+            match CntPatcher::walk(code, f_lo, f_hi) {
+                Some((found, shaped)) => {
+                    p.report.exact_functions += 1;
+                    p.report.unpatchable_sites += shaped;
+                    for (pos, insn) in found {
+                        p.apply(code, pos, rva_lo + (pos - f_lo) as u32, insn, false);
+                    }
+                }
+                None => {
+                    p.report.uncertain_functions += 1;
+                    if p.report.uncertain_rvas.len() < MAX_REPORTED_UNCERTAIN {
+                        p.report.uncertain_rvas.push(rva_lo);
+                    }
+                    p.heuristic(code, f_lo, f_hi, rva_lo);
+                }
+            }
+            cursor = f_hi;
+        }
+        if scan_gaps && cursor < hi {
+            p.heuristic(code, cursor, hi, va + (cursor - lo) as u32);
+        }
+    }
+    (p.report, p.sites)
 }
 
 #[cfg(test)]
@@ -844,5 +1263,71 @@ mod tests {
         gpr[1] = 0;
         execute(&insn, &mut gpr, |_| 0, |_, _| {}, |_, _| {});
         assert_eq!(gpr[0], 32);
+    }
+
+    fn run(op: BmiOp, regs: &mut [u64; 16]) -> (u32, u32) {
+        execute(&BmiInsn { op, len: 5 }, regs, |_| 0, |_, _| {}, |_, _| {})
+    }
+
+    #[test]
+    fn bmi1_and_bzhi_report_the_flags_code_branches_on() {
+        let (cf, zf, sf) = (0x1, 0x40, 0x80);
+        let mut r = [0u64; 16];
+        // BLSR: clearing the last set bit of 0b100 gives 0 -> ZF; CF = src == 0.
+        r[2] = 0b100;
+        let (mask, f) = run(BmiOp::Blsr { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        assert_eq!((r[1], mask & f), (0, zf));
+        assert_eq!(mask & (cf | zf | sf | 0x800), mask);
+        r[2] = 0;
+        let (mask, f) = run(BmiOp::Blsr { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        assert_eq!(mask & f, cf | zf);
+        // BLSI: CF = src != 0, ZF on zero result.
+        r[2] = 0x8000_0000;
+        let (mask, f) = run(BmiOp::Blsi { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        assert_eq!((r[1], mask & f), (0x8000_0000, cf | sf));
+        // BLSMSK of 0: result all ones, CF set, ZF clear.
+        r[2] = 0;
+        let (mask, f) = run(BmiOp::Blsmsk { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        assert_eq!((r[1], mask & f), (0xFFFF_FFFF, cf | sf));
+        // ANDN: ZF when nothing survives, CF cleared.
+        r[3] = 0xFF;
+        r[2] = 0xFF;
+        let (mask, f) = run(BmiOp::Andn { dst: 1, vsrc: 3, src: GprSrc::Reg(2), wide: true }, &mut r);
+        assert_eq!((r[1], mask & f), (0, zf));
+        // BZHI: index past the operand width sets CF and keeps the value.
+        r[2] = 0xABCD;
+        r[3] = 40;
+        let (mask, f) = run(BmiOp::Bzhi { dst: 1, src: GprSrc::Reg(2), idx: 3, wide: false }, &mut r);
+        assert_eq!((r[1], mask & f), (0xABCD, cf));
+        r[3] = 4;
+        let (mask, f) = run(BmiOp::Bzhi { dst: 1, src: GprSrc::Reg(2), idx: 3, wide: false }, &mut r);
+        assert_eq!((r[1], mask & f), (0xD, 0));
+        // MULX, SHLX etc. leave the flags alone.
+        assert_eq!(run(BmiOp::Shlx { dst: 1, src: GprSrc::Reg(2), cnt: 3, wide: true }, &mut r), (0, 0));
+    }
+
+    #[test]
+    fn f3_prefixed_0f38_f0_is_not_decoded_as_movbe() {
+        // `0F 38 F0 /m` is MOVBE; with a mandatory F3 prefix it is something else.
+        assert!(decode(&[0x0F, 0x38, 0xF0, 0x00]).is_some());
+        assert!(decode(&[0xF3, 0x0F, 0x38, 0xF0, 0x00]).is_none());
+    }
+
+    #[test]
+    fn site_scanner_never_reads_or_patches_outside_its_range() {
+        // Candidate truncated by the range end: modrm byte lies outside.
+        let original = [0x90, 0xF3, 0x0F, 0xBD, 0xC1, 0x90];
+        let mut code = original;
+        let (report, sites) = patch_lzcnt_tzcnt_in_sections(&mut code, &[(0, 4, 0x1000)], true, true);
+        assert_eq!((report, sites.len()), (LzcntPatchReport::default(), 0));
+        assert_eq!(code, original);
+        // Inverted and out-of-file ranges are inert.
+        let (report, sites) =
+            patch_lzcnt_tzcnt_in_sections(&mut code, &[(5, 2, 0), (100, 200, 0)], true, true);
+        assert_eq!((report, sites.len()), (LzcntPatchReport::default(), 0));
+        // A site just before the range end that fits entirely is patched.
+        let (report, _) = patch_lzcnt_tzcnt_in_sections(&mut code, &[(0, 5, 0x1000)], true, false);
+        assert_eq!(report.lzcnt_patched, 1);
+        assert_eq!(&code[1..3], &[0x0F, 0x0B]);
     }
 }

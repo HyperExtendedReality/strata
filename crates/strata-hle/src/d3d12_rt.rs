@@ -531,7 +531,7 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
 /// (`STRATA_BVH_INPUT_SKIP=1` or `STRATA_RT_MODE=off|0` unless
 /// `STRATA_BVH_INPUT_SKIP=0`).
 pub fn bvh_input_skip_enabled() -> bool {
-    if let Ok(v) = std::env::var("STRATA_BVH_INPUT_SKIP") {
+    if let Ok(v) = crate::envx::var("STRATA_BVH_INPUT_SKIP") {
         let t = v.trim();
         if t == "1" || t.eq_ignore_ascii_case("true") {
             return true;
@@ -541,7 +541,7 @@ pub fn bvh_input_skip_enabled() -> bool {
         }
     }
     matches!(
-        std::env::var("STRATA_RT_MODE").ok().as_deref(),
+        crate::envx::var("STRATA_RT_MODE").ok().as_deref(),
         Some("off") | Some("0")
     )
 }

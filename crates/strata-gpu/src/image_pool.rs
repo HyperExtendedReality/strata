@@ -45,7 +45,7 @@ impl PoolSmallConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 
     /// Returns the effective alignment for a texture of `size` bytes:
@@ -121,7 +121,7 @@ impl Default for PoolDefragConfig {
 impl PoolDefragConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(v) = std::env::var("STRATA_POOL_MOVE")
+        if let Ok(v) = crate::envx::var("STRATA_POOL_MOVE")
         {
             cfg.enabled = v != "0" && !v.eq_ignore_ascii_case("false");
         }
@@ -684,7 +684,7 @@ mod tests {
 impl BestFitTexturePool {
     /// Constructs a `BestFitTexturePool` reading `STRATA_POOL_TIGHTEST`.
     pub fn from_env() -> Self {
-        Self::new(pool_tightest_enabled_from(|k| std::env::var(k).ok()))
+        Self::new(pool_tightest_enabled_from(|k| crate::envx::var(k).ok()))
     }
 
     /// Total bytes available in reusable pooled texture holes across all heaps.

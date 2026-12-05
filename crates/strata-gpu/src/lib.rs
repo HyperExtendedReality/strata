@@ -1,5 +1,6 @@
 //! Strata No-API Vulkan 1.3+ GPU backend.
 
+pub mod envx;
 pub mod allocator;
 pub mod ambient_rt;
 pub mod async_relay;

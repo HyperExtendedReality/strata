@@ -48,7 +48,7 @@ pub fn skip_draws_enabled() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SKIP.get_or_init(|| {
         matches!(
-            std::env::var("STRATA_SKIP_DRAWS")
+            crate::envx::var("STRATA_SKIP_DRAWS")
                 .ok()
                 .as_deref()
                 .map(str::trim),
@@ -347,12 +347,65 @@ pub fn spirv_hash(words: &[u32]) -> u64 {
         })
 }
 
+/// Objects created during device bring-up, torn down in reverse on failure.
+enum OwnedInit {
+    CommandPool(vk::CommandPool),
+    SetLayout(vk::DescriptorSetLayout),
+    PipelineLayout(vk::PipelineLayout),
+    DescriptorPool(vk::DescriptorPool),
+}
+
+fn destroy_owned_init(device: &ash::Device, owned: &mut Vec<OwnedInit>) {
+    while let Some(item) = owned.pop() {
+        unsafe {
+            match item {
+                OwnedInit::CommandPool(h) => device.destroy_command_pool(h, None),
+                OwnedInit::SetLayout(h) => device.destroy_descriptor_set_layout(h, None),
+                OwnedInit::PipelineLayout(h) => device.destroy_pipeline_layout(h, None),
+                OwnedInit::DescriptorPool(h) => device.destroy_descriptor_pool(h, None),
+            }
+        }
+    }
+}
+
+/// Pure tier selection with demotion logging (no GPU needed; tests feed synthetic tables).
+/// Returns `NoDevice` when no acceptable type exists, never panics.
+pub(crate) fn pick_tier_memory_type(
+    topo: &crate::memory::HeapTopology,
+    tier: crate::memory::MemoryTier,
+    type_bits: u32,
+    site: &'static str,
+) -> Result<u32, GpuError> {
+    match topo.select(tier, type_bits) {
+        Some(c) => {
+            if c.demoted {
+                static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.contains(&site) {
+                    seen.push(site);
+                    eprintln!(
+                        "[strata-gpu] {site}: {tier:?} demoted to memory type {} (heap {})",
+                        c.type_index, c.heap_index
+                    );
+                }
+            }
+            Ok(c.type_index)
+        }
+        None => {
+            eprintln!("[strata-gpu] {site}: no memory type for {tier:?} (bits {type_bits:#x})");
+            Err(GpuError::NoDevice)
+        }
+    }
+}
+
 impl ComputeRunner {
     pub fn new() -> Result<Self, GpuError> {
         Self::new_on(None)
     }
 
     pub fn new_on(selector: Option<&str>) -> Result<Self, GpuError> {
+        // Per-device rejection reasons, reported if every adapter fails.
+        let mut rejected_devices: Vec<String> = Vec::new();
         let (entry, instance, candidates, wsi_inst, hdr_colorspaces, surface_maintenance1_inst) = unsafe {
             let entry = ash::Entry::load()?;
             let app_name = CString::new("StrataRunner").unwrap();
@@ -390,12 +443,32 @@ impl ComputeRunner {
                 inst_exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
                 inst_exts.push(ash::ext::surface_maintenance1::NAME.as_ptr());
             }
-            let inst_ci = vk::InstanceCreateInfo::default()
-                .application_info(&app_info)
-                .enabled_extension_names(&inst_exts);
-            let instance = entry.create_instance(&inst_ci, None)?;
+            // Retry without optional extensions (HDR colour spaces, surface
+            // maintenance), then without WSI at all, before giving up.
+            let wsi_only: Vec<*const i8> = if wsi_inst {
+                inst_exts.iter().copied().take(2).collect()
+            } else {
+                Vec::new()
+            };
+            let mut tiers = vec![inst_exts.clone()];
+            if wsi_only.len() != inst_exts.len() {
+                tiers.push(wsi_only.clone());
+            }
+            if !wsi_only.is_empty() {
+                tiers.push(Vec::new());
+            }
+            let (instance, tier) =
+                crate::context::create_instance_with_fallback(&entry, &app_info, &tiers)?;
+            let used = tiers[tier].len();
+            let wsi_inst = wsi_inst && used >= wsi_only.len() && used > 0;
+            let hdr_colorspaces = hdr_colorspaces && used == inst_exts.len();
+            let surface_maintenance1_inst = surface_maintenance1_inst && used == inst_exts.len();
 
-            let candidates = match crate::context::physical_device_candidates(&instance, selector) {
+            let candidates = match crate::context::physical_device_candidates(
+                &instance,
+                selector,
+                &mut rejected_devices,
+            ) {
                 Ok(candidates) => candidates,
                 Err(error) => {
                     instance.destroy_instance(None);
@@ -411,7 +484,7 @@ impl ComputeRunner {
                 surface_maintenance1_inst,
             )
         };
-        if std::env::var("STRATA_LOG_GPUS").map_or(true, |v| v != "0") {
+        if crate::envx::var("STRATA_LOG_GPUS").map_or(true, |v| v != "0") {
             for (idx, &pdev) in candidates.iter().enumerate() {
                 unsafe {
                     let props = instance.get_physical_device_properties(pdev);
@@ -470,6 +543,7 @@ impl ComputeRunner {
                             .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
                     })
                 else {
+                    rejected_devices.push(format!("{device_name}: no graphics/compute queue family"));
                     continue;
                 };
                 let qfamily = qfamily as u32;
@@ -479,7 +553,7 @@ impl ComputeRunner {
                 // texture uploads, when its copy granularity is one texel.
                 // `STRATA_ASYNC_TEXTURE_UPLOAD=0` keeps everything on one queue.
                 let async_off =
-                    std::env::var("STRATA_ASYNC_TEXTURE_UPLOAD").is_ok_and(|v| v.trim() == "0");
+                    crate::envx::var("STRATA_ASYNC_TEXTURE_UPLOAD").is_ok_and(|v| v.trim() == "0");
                 let tfamily = (!async_off)
                     .then(|| {
                         qprops.iter().position(|q| {
@@ -526,6 +600,8 @@ impl ComputeRunner {
                 let exts = match instance.enumerate_device_extension_properties(pdev) {
                     Ok(extensions) => extensions,
                     Err(error) => {
+                        rejected_devices
+                            .push(format!("{device_name}: extension enumeration failed ({error})"));
                         last_error = error.into();
                         continue;
                     }
@@ -992,6 +1068,8 @@ impl ComputeRunner {
                         eprintln!(
                             "[strata] Vulkan device creation failed on {device_name}: {error}"
                         );
+                        rejected_devices
+                            .push(format!("{device_name}: vkCreateDevice failed ({error})"));
                         last_error = error.into();
                         continue;
                     }
@@ -1014,15 +1092,38 @@ impl ComputeRunner {
                 let pool_ci = vk::CommandPoolCreateInfo::default()
                     .queue_family_index(qfamily)
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-                let cmd_pool = device.create_command_pool(&pool_ci, None)?;
+                let mut owned: Vec<OwnedInit> = Vec::new();
+                // Any failure from here until the runner exists tears down what was
+                // built (reverse order), destroys the device, and tries the next adapter.
+                macro_rules! step {
+                    ($e:expr) => {
+                        match $e {
+                            Ok(v) => v,
+                            Err(error) => {
+                                eprintln!(
+                                    "[strata] device bring-up failed on {device_name}: {error}"
+                                );
+                                destroy_owned_init(&device, &mut owned);
+                                device.destroy_device(None);
+                                rejected_devices
+                                    .push(format!("{device_name}: bring-up failed ({error})"));
+                                last_error = GpuError::from(error);
+                                continue;
+                            }
+                        }
+                    };
+                }
+                let cmd_pool = step!(device.create_command_pool(&pool_ci, None));
+                owned.push(OwnedInit::CommandPool(cmd_pool));
                 let transfer = match tfamily {
                     Some(tf) => {
-                        let pool = device.create_command_pool(
+                        let pool = step!(device.create_command_pool(
                             &vk::CommandPoolCreateInfo::default()
                                 .queue_family_index(tf)
                                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                             None,
-                        )?;
+                        ));
+                        owned.push(OwnedInit::CommandPool(pool));
                         Some(crate::images::TransferQueue {
                             family: tf,
                             queue: Mutex::new(device.get_device_queue(tf, 0)),
@@ -1034,27 +1135,33 @@ impl ComputeRunner {
 
                 let n = crate::layout::image_capacity(&props.limits);
                 if n == 0 {
-                    return Err(GpuError::ImageSlots {
+                    destroy_owned_init(&device, &mut owned);
+                    device.destroy_device(None);
+                    last_error = GpuError::ImageSlots {
                         required: 1,
                         available: 0,
-                    });
+                    };
+                    continue;
                 }
                 let crate::layout::GlobalLayout {
                     set_layout,
                     pipeline_layout: pipe_layout,
-                } = crate::layout::GlobalLayout::create(&device, n)?;
+                } = step!(crate::layout::GlobalLayout::create(&device, n));
+                owned.push(OwnedInit::SetLayout(set_layout));
+                owned.push(OwnedInit::PipelineLayout(pipe_layout));
                 let pool_sizes =
                     crate::layout::SET0_BINDINGS.map(|(_, ty)| vk::DescriptorPoolSize {
                         ty,
                         descriptor_count: n * 8,
                     });
-                let desc_pool = device.create_descriptor_pool(
+                let desc_pool = step!(device.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                         .max_sets(8)
                         .pool_sizes(&pool_sizes),
                     None,
-                )?;
+                ));
+                owned.push(OwnedInit::DescriptorPool(desc_pool));
 
                 let subgroup_size = subgroup_props.subgroup_size;
                 let min_subgroup_size = subgroup_size_props.min_subgroup_size;
@@ -1077,8 +1184,9 @@ impl ComputeRunner {
                     vk::ShaderStageFlags::empty()
                 };
                 let max_workgroup_count = props.limits.max_compute_work_group_count;
-                let pipeline_cache =
-                    device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
+                let pipeline_cache = step!(
+                    device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                );
 
                 let hdr_metadata = hdr_metadata
                     .then(|| ash::ext::hdr_metadata::Device::new(&instance, &device));
@@ -1227,6 +1335,12 @@ impl ComputeRunner {
             }
         }
         unsafe { instance.destroy_instance(None) };
+        if matches!(last_error, GpuError::NoDevice) {
+            return Err(crate::context::no_device_error(&rejected_devices));
+        }
+        if !rejected_devices.is_empty() {
+            eprintln!("[strata] rejected adapters: {}", rejected_devices.join("; "));
+        }
         Err(last_error)
     }
 
@@ -1494,22 +1608,12 @@ impl ComputeRunner {
                 .get_physical_device_memory_properties2(self.pdev, &mut properties)
         };
         let memory = properties.memory_properties;
-        let mut snap = crate::residency::HeapBudgetSnapshot::default();
-        for i in 0..memory.memory_heap_count as usize {
-            let flags = memory.memory_heaps[i].flags;
-            if flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                snap.device_local_used =
-                    snap.device_local_used.saturating_add(budget.heap_usage[i]);
-                snap.device_local_budget = snap
-                    .device_local_budget
-                    .saturating_add(budget.heap_budget[i]);
-            } else {
-                snap.shared_used = snap.shared_used.saturating_add(budget.heap_usage[i]);
-                snap.shared_budget = snap.shared_budget.saturating_add(budget.heap_budget[i]);
-            }
-        }
-        snap.device_local_budget =
-            crate::residency::apply_linux_vram_headroom(snap.device_local_budget);
+        let mut snap = crate::residency::HeapBudgetSnapshot::from_vk(
+            &memory,
+            Some((&budget.heap_budget, &budget.heap_usage)),
+            0,
+            0,
+        );
         if let Some((phys, commit)) = crate::residency::os_memory_status() {
             snap.os_phys_avail = Some(phys);
             snap.os_commit_avail = Some(commit);
@@ -1523,7 +1627,7 @@ impl ComputeRunner {
     /// hysteresis [`crate::residency::PressureGuard`] (72%/65%/82% and `< 2.5 GiB` commit).
     pub fn poll_pressure(&self) -> crate::residency::PressureTier {
         if let Some(snap) = self.memory_budget_snapshot() {
-            self.pressure_guard.lock().unwrap().update(&snap)
+            self.pressure_guard.lock().unwrap_or_else(|e| e.into_inner()).update(&snap)
         } else {
             crate::residency::PressureTier::Normal
         }
@@ -1624,6 +1728,28 @@ impl ComputeRunner {
         Err(last_err)
     }
 
+    /// Tier-aware memory-type pick for `type_bits` via [`HeapTopology::select`];
+    /// logs (once per site) when the tier was demoted. `site` names the caller.
+    pub(crate) fn tier_memory_type(
+        &self,
+        tier: crate::memory::MemoryTier,
+        type_bits: u32,
+        site: &'static str,
+    ) -> Result<u32, GpuError> {
+        // SAFETY: property queries.
+        let (mp, integrated) = unsafe {
+            (
+                self.instance
+                    .get_physical_device_memory_properties(self.pdev),
+                self.instance
+                    .get_physical_device_properties(self.pdev)
+                    .device_type
+                    == vk::PhysicalDeviceType::INTEGRATED_GPU,
+            )
+        };
+        pick_tier_memory_type(&crate::memory::HeapTopology::new(mp, integrated), tier, type_bits, site)
+    }
+
     /// Allocates device memory with emergency-reclaim + 25 ms backoff retry
     /// (up to 4 s) on `ERROR_OUT_OF_DEVICE_MEMORY` / `ERROR_OUT_OF_HOST_MEMORY`,
     /// gated by the 32-OOM [`crate::residency::OomCircuitBreaker`].
@@ -1632,7 +1758,7 @@ impl ComputeRunner {
         info: &vk::MemoryAllocateInfo,
         reclaim: &mut dyn FnMut(),
     ) -> Result<vk::DeviceMemory, GpuError> {
-        if self.oom_breaker.lock().unwrap().is_tripped() {
+        if self.oom_breaker.lock().unwrap_or_else(|e| e.into_inner()).is_tripped() {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.into());
         }
         let start = std::time::Instant::now();
@@ -1640,16 +1766,16 @@ impl ComputeRunner {
         loop {
             match unsafe { self.device.allocate_memory(info, None) } {
                 Ok(mem) => {
-                    self.oom_breaker.lock().unwrap().record_success();
+                    self.oom_breaker.lock().unwrap_or_else(|e| e.into_inner()).record_success();
                     return Ok(mem);
                 }
                 Err(
                     vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
                 ) => {
-                    let tripped = self.oom_breaker.lock().unwrap().record_oom();
+                    let tripped = self.oom_breaker.lock().unwrap_or_else(|e| e.into_inner()).record_oom();
                     reclaim();
                     if tripped {
-                        if std::env::var("STRATA_OOM_ABORT").is_ok_and(|v| v == "1") {
+                        if crate::envx::var("STRATA_OOM_ABORT").is_ok_and(|v| v == "1") {
                             eprintln!(
                                 "[strata-gpu] OOM circuit breaker tripped after 32 consecutive failures (STRATA_OOM_ABORT=1); aborting cleanly."
                             );
@@ -1882,19 +2008,16 @@ impl ComputeRunner {
             let buffer = self.device.create_buffer(&buf_ci, None)?;
             let req = self.device.get_buffer_memory_requirements(buffer);
 
-            let mem_props = self
-                .instance
-                .get_physical_device_memory_properties(self.pdev);
-            let want =
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let Some(mem_type) = (0..mem_props.memory_type_count).find(|&i| {
-                (req.memory_type_bits & (1 << i)) != 0
-                    && mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(want)
-            }) else {
-                self.device.destroy_buffer(buffer, None);
-                return Err(GpuError::NoDevice);
+            let mem_type = match self.tier_memory_type(
+                crate::memory::MemoryTier::HostUpload,
+                req.memory_type_bits,
+                "alloc_bda_buffer",
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
             };
 
             let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
@@ -1997,19 +2120,16 @@ impl ComputeRunner {
             }
 
             let valid_bits = req.memory_type_bits & ptr_props.memory_type_bits;
-            let memory_props = self
-                .instance
-                .get_physical_device_memory_properties(self.pdev);
-            let coherent =
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let Some(mem_type) = (0..memory_props.memory_type_count).find(|&i| {
-                valid_bits & (1 << i) != 0
-                    && memory_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(coherent)
-            }) else {
-                self.device.destroy_buffer(buffer, None);
-                return Err(GpuError::NoDevice);
+            let mem_type = match self.tier_memory_type(
+                crate::memory::MemoryTier::HostUpload,
+                valid_bits,
+                "import_host_pointer",
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
             };
 
             let align = self.min_host_pointer_alignment.max(1);
@@ -2103,17 +2223,17 @@ impl ComputeRunner {
             let buffer = self.device.create_buffer(&buf_ci, None)?;
             let req = self.device.get_buffer_memory_requirements(buffer);
 
-            let mem_props = self
-                .instance
-                .get_physical_device_memory_properties(self.pdev);
-            let mem_type = (0..mem_props.memory_type_count)
-                .find(|&i| {
-                    (req.memory_type_bits & (1 << i)) != 0
-                        && mem_props.memory_types[i as usize]
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .ok_or(GpuError::NoDevice)?;
+            let mem_type = match self.tier_memory_type(
+                crate::memory::MemoryTier::VramMirror,
+                req.memory_type_bits,
+                "alloc_vram_bda_buffer",
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
 
             let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -2141,16 +2261,11 @@ impl ComputeRunner {
                     .sharing_mode(vk::SharingMode::EXCLUSIVE);
                 let stage_buf = self.device.create_buffer(&stage_ci, None)?;
                 let stage_req = self.device.get_buffer_memory_requirements(stage_buf);
-                let want =
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-                let stage_mem_type = (0..mem_props.memory_type_count)
-                    .find(|&i| {
-                        (stage_req.memory_type_bits & (1 << i)) != 0
-                            && mem_props.memory_types[i as usize]
-                                .property_flags
-                                .contains(want)
-                    })
-                    .ok_or(GpuError::NoDevice)?;
+                let stage_mem_type = self.tier_memory_type(
+                    crate::memory::MemoryTier::HostUpload,
+                    stage_req.memory_type_bits,
+                    "vram_bda_stage",
+                )?;
                 let stage_mem = self.device.allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(stage_req.size)
@@ -2237,17 +2352,11 @@ impl ComputeRunner {
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             let img = self.device.create_image(&img_ci, None)?;
             let req = self.device.get_image_memory_requirements(img);
-            let mem_props = self
-                .instance
-                .get_physical_device_memory_properties(self.pdev);
-            let mem_type = (0..mem_props.memory_type_count)
-                .find(|&i| {
-                    (req.memory_type_bits & (1 << i)) != 0
-                        && mem_props.memory_types[i as usize]
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .ok_or(GpuError::NoDevice)?;
+            let mem_type = self.tier_memory_type(
+                crate::memory::MemoryTier::VramMirror,
+                req.memory_type_bits,
+                "present_blit_target",
+            )?;
             let img_mem = self.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -2509,7 +2618,7 @@ impl ComputeRunner {
         self.async_compute_queue
             .filter(|_| {
                 *ENABLED.get_or_init(|| {
-                    std::env::var("STRATA_ASYNC_MIRROR_DIFF").is_ok_and(|v| v == "1")
+                    crate::envx::var("STRATA_ASYNC_MIRROR_DIFF").is_ok_and(|v| v == "1")
                 })
             })
             .map(|(family, _)| [self.queue_family, family])
@@ -2923,7 +3032,7 @@ impl ComputeRunner {
         } else {
             None
         };
-        let _cache = self.pipeline_cache_lock.lock().unwrap();
+        let _cache = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, p)) = self
             .pipelines
             .lock()
@@ -3107,7 +3216,7 @@ impl ComputeRunner {
         if !compatible_pipeline_cache_header(&data, &props) {
             return Ok(false);
         }
-        let _cache = self.pipeline_cache_lock.lock().unwrap();
+        let _cache = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let ci = vk::PipelineCacheCreateInfo::default().initial_data(&data);
             let Ok(loaded) = self.device.create_pipeline_cache(&ci, None) else {
@@ -3125,7 +3234,7 @@ impl ComputeRunner {
     /// Writes the driver's pipeline cache atomically (`.tmp`, then rename).
     pub fn save_pipeline_cache(&self, path: &Path) -> Result<usize, GpuError> {
         let data = {
-            let _cache = self.pipeline_cache_lock.lock().unwrap();
+            let _cache = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache)? }
         };
         let io = |e: std::io::Error| GpuError::Io(e.to_string());
@@ -3259,7 +3368,7 @@ impl ComputeRunner {
             .wait_semaphores(waits)
             .wait_dst_stage_mask(&stages[..waits.len()])];
         unsafe {
-            let cached = self.idle_fences.lock().unwrap().pop();
+            let cached = self.idle_fences.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let fence = match cached {
                 Some(fence) => fence,
                 None => self
@@ -3297,7 +3406,7 @@ impl ComputeRunner {
                 }
                 wait
             });
-            let mut idle = self.idle_fences.lock().unwrap();
+            let mut idle = self.idle_fences.lock().unwrap_or_else(|e| e.into_inner());
             if result.is_ok() && idle.len() < 8 && self.device.reset_fences(&[fence]).is_ok() {
                 idle.push(fence);
             } else {
@@ -3477,7 +3586,7 @@ impl ComputeRunner {
             .cmd_pool_trim
             .lock()
             .is_ok_and(|mut t| t.should_recreate_pool());
-        let mut idle = self.idle_recording.lock().unwrap();
+        let mut idle = self.idle_recording.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if should_trim {
                 while let Some((old_pool, _)) = idle.pop() {
@@ -3498,7 +3607,7 @@ impl ComputeRunner {
     }
 
     fn take_recording_buffer(&self) -> Result<(vk::CommandPool, vk::CommandBuffer), vk::Result> {
-        if let Some(recording) = self.idle_recording.lock().unwrap().pop() {
+        if let Some(recording) = self.idle_recording.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Ok(recording);
         }
         unsafe {
@@ -3712,7 +3821,7 @@ impl ComputeRunner {
 
     /// Record a deferred Synchronization2 UAV memory barrier in the coalescer.
     pub fn push_uav_barrier(&self) {
-        self.barriers.lock().unwrap().push_uav();
+        self.barriers.lock().unwrap_or_else(|e| e.into_inner()).push_uav();
     }
 
     /// Record a deferred Synchronization2 memory barrier derived from D3D12 resource states.
@@ -3720,7 +3829,7 @@ impl ComputeRunner {
         if state_before == state_after && state_before != 0 {
             return;
         }
-        self.barriers.lock().unwrap().push_memory(
+        self.barriers.lock().unwrap_or_else(|e| e.into_inner()).push_memory(
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_WRITE,
             vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -3730,13 +3839,13 @@ impl ComputeRunner {
 
     /// Snapshot Synchronization2 barrier coalescing telemetry.
     pub fn barrier_stats(&self) -> crate::barriers::BarrierStats {
-        self.barriers.lock().unwrap().stats()
+        self.barriers.lock().unwrap_or_else(|e| e.into_inner()).stats()
     }
 
     /// Flush all pending coalesced barriers via a single `vkCmdPipelineBarrier2`
     /// and advance the `Graphics` queue timeline in [`TimelineScheduler`].
     pub fn flush_barriers(&self) -> Result<bool, GpuError> {
-        let mut coalescer = self.barriers.lock().unwrap();
+        let mut coalescer = self.barriers.lock().unwrap_or_else(|e| e.into_inner());
         if coalescer.is_empty() {
             return Ok(false);
         }
@@ -3758,7 +3867,7 @@ impl ComputeRunner {
         };
         self.recycle_recording_buffer(pool, cmd);
         result?;
-        let mut sched = self.scheduler.lock().unwrap();
+        let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
         let plan = sched.plan_submit(
             crate::queues::QueueKind::Graphics,
             vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -3769,7 +3878,7 @@ impl ComputeRunner {
 
     /// Advance and observe a submission on `queue` in [`TimelineScheduler`].
     pub fn timeline_advance(&self, queue: crate::queues::QueueKind) -> u64 {
-        let mut sched = self.scheduler.lock().unwrap();
+        let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
         let plan = sched.plan_submit(queue, vk::PipelineStageFlags2::ALL_COMMANDS);
         sched.observe_completed(queue, plan.signal.value);
         plan.signal.value
@@ -3777,7 +3886,7 @@ impl ComputeRunner {
 
     /// Current completed timeline value for `queue`.
     pub fn timeline_completed(&self, queue: crate::queues::QueueKind) -> u64 {
-        self.scheduler.lock().unwrap().completed(queue)
+        self.scheduler.lock().unwrap_or_else(|e| e.into_inner()).completed(queue)
     }
 
     /// Evaluate [`TransientRingTrimmer`] at frame end and return the target
@@ -3786,7 +3895,7 @@ impl ComputeRunner {
     /// Usage is recorded every frame; the shrink decision is evaluated once per
     /// [`TRIM_WINDOW_FRAMES`] window (~30 s at 60 Hz).
     pub fn trim_transient_rings(&self, current_bytes: u64, frame: u64) -> Option<u64> {
-        let mut trimmer = self.ring_trimmer.lock().unwrap();
+        let mut trimmer = self.ring_trimmer.lock().unwrap_or_else(|e| e.into_inner());
         trimmer.record_usage(current_bytes);
         if frame == 0 || !frame.is_multiple_of(TRIM_WINDOW_FRAMES) {
             return None;
@@ -4130,7 +4239,7 @@ impl GpuSubmissionRuntime {
             leave_out: crate::passes::LeaveOutFilter::from_env(),
             flash_recorder: crate::flashrec::FlashRingRecorder::default(),
             placed_copy: crate::placed_copy::PlacedCopyTracker::new(
-                crate::placed_copy::placed_copied_enabled_from(|k| std::env::var(k).ok()),
+                crate::placed_copy::placed_copied_enabled_from(|k| crate::envx::var(k).ok()),
             ),
             texture_pool: crate::image_pool::BestFitTexturePool::from_env(),
             transient_aliaser: crate::alias_rt::TransientTargetAliaser::default(),
@@ -4554,5 +4663,45 @@ mod submission_runtime_tests {
             hits: 12,
         });
         assert_eq!(tel.samples().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tier_pick_tests {
+    use super::*;
+    use crate::memory::{HeapTopology, MemoryTier, fake_heaps::*};
+
+    #[test]
+    fn mirror_avoids_bar_heap_on_discrete() {
+        let t = HeapTopology::new(nvidia_no_rebar(), false);
+        // type 0 = pure VRAM, type 3 = 246 MiB BAR.
+        assert_eq!(pick_tier_memory_type(&t, MemoryTier::VramMirror, 0b1111, "t").unwrap(), 0);
+    }
+
+    #[test]
+    fn upload_avoids_device_local_and_respects_type_bits() {
+        let t = HeapTopology::new(nvidia_no_rebar(), false);
+        let i = pick_tier_memory_type(&t, MemoryTier::HostUpload, 0b1111, "t").unwrap();
+        assert_eq!(i, 1); // HV|HC, uncached
+        // Only the BAR type allowed: demoted but still served.
+        assert_eq!(pick_tier_memory_type(&t, MemoryTier::HostUpload, 0b1000, "t").unwrap(), 3);
+    }
+
+    #[test]
+    fn no_acceptable_type_is_error_not_panic() {
+        let t = HeapTopology::new(nvidia_no_rebar(), false);
+        assert!(matches!(
+            pick_tier_memory_type(&t, MemoryTier::HostUpload, 0b0001, "t"),
+            Err(GpuError::NoDevice)
+        ));
+        assert!(pick_tier_memory_type(&t, MemoryTier::VramMirror, 0, "t").is_err());
+        let empty = HeapTopology::new(vk::PhysicalDeviceMemoryProperties::default(), false);
+        assert!(pick_tier_memory_type(&empty, MemoryTier::VramMirror, u32::MAX, "t").is_err());
+    }
+
+    #[test]
+    fn apu_carveout_mirror_uses_shared_pool() {
+        let t = HeapTopology::new(apu_carveout(), true);
+        assert_eq!(pick_tier_memory_type(&t, MemoryTier::VramMirror, 0b111, "t").unwrap(), 1);
     }
 }

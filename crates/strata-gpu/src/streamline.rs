@@ -53,7 +53,7 @@ impl LowLatencyController {
     }
 
     pub fn from_env() -> Self {
-        let provider = match std::env::var("STRATA_LOW_LATENCY")
+        let provider = match crate::envx::var("STRATA_LOW_LATENCY")
             .ok()
             .as_deref()
             .map(str::trim)
@@ -63,7 +63,7 @@ impl LowLatencyController {
             Some("xell" | "intel") => LowLatencyProvider::IntelXeLl,
             _ => LowLatencyProvider::None,
         };
-        let boost = std::env::var("STRATA_LOW_LATENCY_BOOST")
+        let boost = crate::envx::var("STRATA_LOW_LATENCY_BOOST")
             .map(|v| v.trim() != "0")
             .unwrap_or(false);
         Self::new(provider, boost)
@@ -193,7 +193,7 @@ impl DlssQualityMode {
 /// Whether `STRATA_OWN_UPSCALER` is enabled to force
 /// the title's own upscaler at 0.5x on low-VRAM (4-6 GB) non-DLSS cards.
 pub fn own_upscaler_enabled() -> bool {
-    std::env::var("STRATA_OWN_UPSCALER")
+    crate::envx::var("STRATA_OWN_UPSCALER")
         .ok()
         .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
 }
@@ -237,7 +237,7 @@ impl OwnUpscalerPolicy {
 /// Whether RTX 20/30 DLSS MFG Unlocker (`STRATA_MFG_UNLOCKER`)
 /// is enabled.
 pub fn mfg_unlocker_enabled() -> bool {
-    std::env::var("STRATA_MFG_UNLOCKER")
+    crate::envx::var("STRATA_MFG_UNLOCKER")
         .ok()
         .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
 }
@@ -304,13 +304,13 @@ pub struct StreamlineContext {
 
 impl Default for StreamlineContext {
     fn default() -> Self {
-        let hudless_fg = std::env::var("STRATA_FG_HUDLESS")
+        let hudless_fg = crate::envx::var("STRATA_FG_HUDLESS")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let fg_rect_enabled = std::env::var("STRATA_FG_RECT")
+        let fg_rect_enabled = crate::envx::var("STRATA_FG_RECT")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let fg_bars_clear = std::env::var("STRATA_FG_BARS_CLEAR")
+        let fg_bars_clear = crate::envx::var("STRATA_FG_BARS_CLEAR")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {

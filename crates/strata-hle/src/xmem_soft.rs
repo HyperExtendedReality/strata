@@ -236,7 +236,7 @@ impl IdleCpuSnapshotPolicy {
 
 /// Returns whether `STRATA_SOFT_PAGES` GPU software page-table backing is enabled.
 pub fn soft_pages_enabled() -> bool {
-    std::env::var("STRATA_SOFT_PAGES")
+    crate::envx::var("STRATA_SOFT_PAGES")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }

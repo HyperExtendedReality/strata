@@ -1248,7 +1248,7 @@ impl SkipDrawsConfig {
 
 /// Returns `true` when `STRATA_SKIP_DRAWS=1` (or `true`) is set in the environment.
 pub fn skip_draws_enabled() -> bool {
-    std::env::var("STRATA_SKIP_DRAWS")
+    crate::envx::var("STRATA_SKIP_DRAWS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }

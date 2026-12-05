@@ -331,6 +331,10 @@ fn corpus_case_subprocess() {
                 "corpus case '{}' produced invalid SPIR-V header",
                 case.name
             );
+            strata_shader::spirv_check::check(&shader.spirv).unwrap_or_else(|e| {
+                panic!("corpus case '{}' fails structural SPIR-V validation:
+{e}", case.name)
+            });
             let path = std::env::var_os("STRATA_CORPUS_OUTPUT").expect("missing corpus output");
             let mut file = std::fs::File::create(path).expect("open corpus output");
             for word in shader.spirv {

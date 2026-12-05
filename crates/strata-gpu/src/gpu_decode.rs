@@ -104,7 +104,7 @@ pub struct GpuBcpackDecoder {
 
 impl Default for GpuBcpackDecoder {
     fn default() -> Self {
-        Self::new(std::env::var("STRATA_GPU_BCPACK").is_ok_and(|v| v.trim() != "0"))
+        Self::new(crate::envx::var("STRATA_GPU_BCPACK").is_ok_and(|v| v.trim() != "0"))
     }
 }
 
@@ -531,7 +531,7 @@ pub struct GpuDetileRing {
 impl Default for GpuDetileRing {
     fn default() -> Self {
         Self::new(
-            std::env::var("STRATA_GPU_DETILE").is_ok_and(|v| v.trim() != "0"),
+            crate::envx::var("STRATA_GPU_DETILE").is_ok_and(|v| v.trim() != "0"),
             64 * 1024 * 1024,
             512 * 1024 * 1024,
             60,
@@ -898,7 +898,7 @@ pub struct GpuDetileAndCopybackCaps {
 
 impl Default for GpuDetileAndCopybackCaps {
     fn default() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 }
 

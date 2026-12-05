@@ -44,8 +44,8 @@ static VEHICLE_AUTO_CENTER_INIT: std::sync::Once = std::sync::Once::new();
 
 fn init_vehicle_auto_center() {
     VEHICLE_AUTO_CENTER_INIT.call_once(|| {
-        let bypass = std::env::var("STRATA_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("VEHICLE_AUTO_CENTER"))
+        let bypass = crate::envx::var("STRATA_VEHICLE_AUTO_CENTER")
+            .or_else(|_| crate::envx::var("VEHICLE_AUTO_CENTER"))
             .ok()
             .map(|v| {
                 let s = v.trim();
@@ -302,7 +302,7 @@ pub enum BackgroundBehavior {
 }
 
 pub fn background_behavior_from_env() -> BackgroundBehavior {
-    match std::env::var("STRATA_BACKGROUND")
+    match crate::envx::var("STRATA_BACKGROUND")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
@@ -532,7 +532,7 @@ pub fn host_input_allowed() -> bool {
 /// Loads active key bindings from `bindings.ini` (or `STRATA_BINDINGS_INI`),
 /// falling back to `KeyBindings::action_preset()` when `STRATA_KBM_ACTION=1`.
 pub fn load_active_key_bindings() -> KeyBindings {
-    if let Ok(path) = std::env::var("STRATA_BINDINGS_INI")
+    if let Ok(path) = crate::envx::var("STRATA_BINDINGS_INI")
         && let Ok(text) = std::fs::read_to_string(path)
     {
         return KeyBindings::parse_ini(&text);
@@ -540,7 +540,7 @@ pub fn load_active_key_bindings() -> KeyBindings {
     if let Ok(text) = std::fs::read_to_string("bindings.ini") {
         return KeyBindings::parse_ini(&text);
     }
-    if std::env::var("STRATA_KBM_ACTION").ok().as_deref() == Some("1") {
+    if crate::envx::var("STRATA_KBM_ACTION").ok().as_deref() == Some("1") {
         return KeyBindings::action_preset();
     }
     KeyBindings::default()
@@ -557,12 +557,12 @@ pub struct PadSession {
 
 impl PadSession {
     pub fn from_env() -> Self {
-        let record_path = std::env::var_os("INPUT_RECORD").map(std::path::PathBuf::from);
-        let replay_frames = std::env::var_os("INPUT_REPLAY")
+        let record_path = crate::envx::var_os("INPUT_RECORD").map(std::path::PathBuf::from);
+        let replay_frames = crate::envx::var_os("INPUT_REPLAY")
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|text| text.lines().filter_map(PadFrame::parse_line).collect())
             .unwrap_or_default();
-        let go_gate = std::env::var_os("INPUT_GO_GATE").map(std::path::PathBuf::from);
+        let go_gate = crate::envx::var_os("INPUT_GO_GATE").map(std::path::PathBuf::from);
         Self {
             record_path,
             replay_frames,
@@ -598,12 +598,12 @@ impl PadSession {
 
 /// `STRATA_KEEP_AWAKE=1` requests Windows `SetThreadExecutionState` keep-awake (Item 53).
 pub fn keep_awake_enabled() -> bool {
-    !std::env::var("STRATA_KEEP_AWAKE").is_ok_and(|v| v == "0")
+    !crate::envx::var("STRATA_KEEP_AWAKE").is_ok_and(|v| v == "0")
 }
 
 /// `STRATA_GFX_KEYCAPS=1` enables optional Scaleform GFX gamepad-to-PC-keycap rewriting (Item 53).
 pub fn gfx_keycaps_enabled() -> bool {
-    std::env::var("STRATA_GFX_KEYCAPS").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_GFX_KEYCAPS").is_ok_and(|v| v == "1")
 }
 
 /// Button prompt icon style controlled by `STRATA_PROMPTS=keyboard|playstation|xbox`.
@@ -625,14 +625,14 @@ pub fn prompt_style_from_str(s: &str) -> PromptStyle {
 
 /// Active button prompt style from `STRATA_PROMPTS`.
 pub fn prompt_style_from_env() -> PromptStyle {
-    std::env::var("STRATA_PROMPTS")
+    crate::envx::var("STRATA_PROMPTS")
         .map(|v| prompt_style_from_str(&v))
         .unwrap_or(PromptStyle::Xbox)
 }
 
 /// `STRATA_MOUSE_CLIP=1` confines the OS cursor to the game window while focused.
 pub fn mouse_clip_enabled() -> bool {
-    std::env::var("STRATA_MOUSE_CLIP")
+    crate::envx::var("STRATA_MOUSE_CLIP")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }
@@ -740,7 +740,7 @@ impl Default for CarKbmBindings {
 impl CarKbmBindings {
     pub fn from_env() -> Self {
         let parse_vk = |name: &str, default: u16| -> u16 {
-            let Ok(raw) = std::env::var(name) else {
+            let Ok(raw) = crate::envx::var(name) else {
                 return default;
             };
             let s = raw.trim();

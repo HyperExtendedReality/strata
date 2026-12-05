@@ -176,7 +176,7 @@ impl BinkSkipMode {
     }
 
     pub fn from_env() -> Self {
-        std::env::var("STRATA_SKIP_BINK")
+        crate::envx::var("STRATA_SKIP_BINK")
             .ok()
             .map(|v| Self::parse(&v))
             .unwrap_or(Self::Off)
@@ -207,7 +207,7 @@ pub fn should_skip_bink_with_flags(flags: u32) -> bool {
 /// started yet.
 pub fn should_skip_intro() -> bool {
     !GAMEPLAY_3D_STARTED.load(Ordering::Acquire)
-        && std::env::var("STRATA_SKIP_INTRO").is_ok_and(|v| v == "1")
+        && crate::envx::var("STRATA_SKIP_INTRO").is_ok_and(|v| v == "1")
 }
 
 /// Resolves one of the `Bink*` interposer exports by name.

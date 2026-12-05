@@ -33,7 +33,7 @@ impl Default for NativeMouseConfig {
 impl NativeMouseConfig {
     /// Parses `STRATA_NATIVE_MOUSE` from the environment.
     pub fn from_env() -> Self {
-        let Ok(raw) = std::env::var("STRATA_NATIVE_MOUSE") else {
+        let Ok(raw) = crate::envx::var("STRATA_NATIVE_MOUSE") else {
             return Self::default();
         };
         Self::parse(&raw)

@@ -131,7 +131,7 @@ pub fn scrub_sensitive_paths(input: &str) -> String {
 /// Optional interval (seconds) for aggregating dropped GPU work in local debug
 /// reports (`STRATA_DROP_REPORT_SECONDS`).
 pub fn drop_report_interval_secs() -> Option<u64> {
-    std::env::var("STRATA_DROP_REPORT_SECONDS")
+    crate::envx::var("STRATA_DROP_REPORT_SECONDS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&v| v > 0)

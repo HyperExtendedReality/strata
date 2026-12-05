@@ -35,6 +35,7 @@ pub mod resource;
 pub mod sampler;
 pub mod spill;
 pub mod spirv;
+pub mod spirv_check;
 pub mod ssa;
 mod static_stage;
 pub mod store;

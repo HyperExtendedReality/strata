@@ -714,7 +714,7 @@ where
 }
 
 pub fn list_create_pool_enabled() -> bool {
-    list_create_pool_enabled_from(|k| std::env::var(k).ok())
+    list_create_pool_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// Idle pool of host command lists reused during thin-replay materialization
@@ -780,7 +780,7 @@ where
 }
 
 pub fn thin_bake_enabled() -> bool {
-    thin_bake_enabled_from(|k| std::env::var(k).ok())
+    thin_bake_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// Classifies whether a draw targets a character/clothing texture bake render
@@ -833,7 +833,7 @@ pub fn fresh_open_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
 }
 
 pub fn fresh_open_enabled() -> bool {
-    fresh_open_enabled_from(|k| std::env::var(k).ok())
+    fresh_open_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// Tracks host command-list `leave_open` / `still_left_open` reuse across compatible

@@ -20,7 +20,7 @@ pub enum FrameGenBackend {
 impl FrameGenBackend {
     /// Parses `STRATA_FRAMEGEN` (`off|dlss|fsr3|fsr4|xess3`).
     pub fn from_env() -> Self {
-        let raw = std::env::var("STRATA_FRAMEGEN").unwrap_or_default();
+        let raw = crate::envx::var("STRATA_FRAMEGEN").unwrap_or_default();
         Self::parse(&raw)
     }
 
@@ -48,7 +48,7 @@ impl FrameGenBackend {
 /// Whether the AMD FidelityFX Frame-Generation debug view overlay is enabled
 /// (`STRATA_FRAMEGEN_DEBUG=1` or `STRATA_FRAMEGEN_DEBUG=1`, `7.2`).
 pub fn framegen_debug_overlay_enabled() -> bool {
-    std::env::var("STRATA_FRAMEGEN_DEBUG")
+    crate::envx::var("STRATA_FRAMEGEN_DEBUG")
         .ok()
         .is_some_and(|v| v.trim() == "1")
 }
@@ -67,7 +67,7 @@ pub enum FsrApiVersion {
 /// `STRATA_FRAMEGEN_FRAMES`), clamped to `1..=4` (2x / 3x / 4x multi-frame gen).
 /// Returns `None` when unset so the backend default multiplier is used.
 pub fn framegen_frames_override() -> Option<u32> {
-    framegen_frames_override_from(|k| std::env::var(k).ok())
+    framegen_frames_override_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn framegen_frames_override_from<F: Fn(&str) -> Option<String>>(get: F) -> Option<u32> {
@@ -94,17 +94,17 @@ pub struct FsrFrameGenConfig {
 impl Default for FsrFrameGenConfig {
     fn default() -> Self {
         let backend = FrameGenBackend::from_env();
-        let fsr_pc_enabled = std::env::var("STRATA_FSR_PC")
+        let fsr_pc_enabled = crate::envx::var("STRATA_FSR_PC")
             .map(|v| v.trim() != "0")
             .unwrap_or(false);
-        let requested_version = std::env::var("STRATA_FRAMEGEN_VERSION")
+        let requested_version = crate::envx::var("STRATA_FRAMEGEN_VERSION")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(4);
-        let allow_tearing = std::env::var("STRATA_ALLOW_TEARING")
+        let allow_tearing = crate::envx::var("STRATA_ALLOW_TEARING")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let ffx_scale = std::env::var("STRATA_FFX_SCALE")
+        let ffx_scale = crate::envx::var("STRATA_FFX_SCALE")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .unwrap_or(1.0)
@@ -157,7 +157,7 @@ impl FsrFrameGenConfig {
 /// Whether Host FSR 4 substitution for the title's own upscaler is enabled
 /// (`STRATA_FSR_HOST=1` or `STRATA_FSR_HOST=1`).
 pub fn fsr_host_enabled() -> bool {
-    std::env::var("STRATA_FSR_HOST")
+    crate::envx::var("STRATA_FSR_HOST")
         .ok()
         .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
 }
@@ -198,7 +198,7 @@ impl FsrHostUpscalerConfig {
 /// Whether Present timing & display timestamp telemetry is enabled
 /// (`STRATA_PRESENT_TIMING=1` or `STRATA_PRESENT_TIMING=1`).
 pub fn present_timing_enabled() -> bool {
-    std::env::var("STRATA_PRESENT_TIMING")
+    crate::envx::var("STRATA_PRESENT_TIMING")
         .ok()
         .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
 }
@@ -337,7 +337,7 @@ pub struct LiveFrameGenControls {
 impl Default for LiveFrameGenControls {
     fn default() -> Self {
         let cfg = FsrFrameGenConfig::default();
-        let cap = std::env::var("STRATA_FRAME_CAP")
+        let cap = crate::envx::var("STRATA_FRAME_CAP")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0);
@@ -430,7 +430,7 @@ pub fn ultrawide_dll_path_from<F: Fn(&str) -> Option<String>>(get: F) -> Option<
 }
 
 pub fn ultrawide_dll_path() -> Option<String> {
-    ultrawide_dll_path_from(|k| std::env::var(k).ok())
+    ultrawide_dll_path_from(|k| crate::envx::var(k).ok())
 }
 
 /// Preserves stock bytes around FSR 4K / ultrawide title patches so FSR + Frame Generation

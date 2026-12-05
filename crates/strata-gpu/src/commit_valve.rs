@@ -102,7 +102,7 @@ pub struct CommitChargeValve {
 
 impl Default for CommitChargeValve {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_COMMIT_VALVE")
+        let enabled = crate::envx::var("STRATA_COMMIT_VALVE")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(enabled, 3 * 1024 * 1024 * 1024, 1536 * 1024 * 1024)

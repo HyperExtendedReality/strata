@@ -687,14 +687,14 @@ impl IndirectCountGuard {
     /// only dispatches) and `STRATA_INDIRECT_MAX_GROUPS`.
     pub fn from_env() -> Self {
         let mut g = Self::default();
-        if let Ok(val) = std::env::var("STRATA_INDIRECT_GUARD") {
+        if let Ok(val) = crate::envx::var("STRATA_INDIRECT_GUARD") {
             match val.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" | "off" => g.enabled = false,
                 "dispatch" => g.dispatch_only = true,
                 _ => {}
             }
         }
-        if let Ok(max) = std::env::var("STRATA_INDIRECT_MAX_GROUPS")
+        if let Ok(max) = crate::envx::var("STRATA_INDIRECT_MAX_GROUPS")
             && let Ok(parsed) = max.trim().parse::<u64>()
             && parsed > 0
         {
@@ -1125,7 +1125,7 @@ pub fn mesh_one_dim_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool 
 }
 
 pub fn mesh_one_dim_enabled() -> bool {
-    mesh_one_dim_enabled_from(|k| std::env::var(k).ok())
+    mesh_one_dim_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 /// Normalizes terrain tessellation `DISPATCH_MESH_X` indirect records `(n, 0, 0)`

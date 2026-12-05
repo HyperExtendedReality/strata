@@ -15,7 +15,7 @@ pub struct SampledMarksTracker {
 
 impl Default for SampledMarksTracker {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_SAMPLED_MARKS")
+        let enabled = crate::envx::var("STRATA_SAMPLED_MARKS")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(enabled)

@@ -32,7 +32,7 @@ pub const FAST_SHADER_THRESHOLD_BYTES: usize = 8 * 1024;
 /// Returns the dedicated mesh-shader PSO bind wait budget
 /// (`STRATA_PIPELINE_MESH_WAIT_MS` / `VESPER_PIPELINE_MESH_WAIT_MS`, default 16 ms, Item 1.5).
 pub fn pipeline_mesh_wait_budget() -> Duration {
-    pipeline_mesh_wait_budget_from(|k| std::env::var(k).ok())
+    pipeline_mesh_wait_budget_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn pipeline_mesh_wait_budget_from<F: Fn(&str) -> Option<String>>(get: F) -> Duration {
@@ -47,7 +47,7 @@ pub fn pipeline_mesh_wait_budget_from<F: Fn(&str) -> Option<String>>(get: F) -> 
 /// Returns the global pipeline gate upper bound across all pipeline gates
 /// (`STRATA_PIPELINE_GATE_S`, default 120 s, Item 1.5).
 pub fn global_pipeline_gate_budget() -> Duration {
-    global_pipeline_gate_budget_from(|k| std::env::var(k).ok())
+    global_pipeline_gate_budget_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn global_pipeline_gate_budget_from<F: Fn(&str) -> Option<String>>(get: F) -> Duration {
@@ -110,7 +110,7 @@ impl GlobalPipelineGate {
 
 /// Returns the non-screen pass PSO wait budget (`STRATA_PIPELINE_WAIT_MS`, default 80 ms).
 pub fn pipeline_wait_budget() -> Duration {
-    let ms = std::env::var("STRATA_PIPELINE_WAIT_MS")
+    let ms = crate::envx::var("STRATA_PIPELINE_WAIT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -120,7 +120,7 @@ pub fn pipeline_wait_budget() -> Duration {
 
 /// Returns the screen-pass PSO wait budget (`STRATA_SCREEN_WAIT_MS`, default 10,000 ms).
 pub fn screen_wait_budget() -> Duration {
-    let ms = std::env::var("STRATA_SCREEN_WAIT_MS")
+    let ms = crate::envx::var("STRATA_SCREEN_WAIT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -219,7 +219,7 @@ pub struct StartupPresentHold {
 
 impl Default for StartupPresentHold {
     fn default() -> Self {
-        Self::new(first_hold_duration_from(|k| std::env::var(k).ok()))
+        Self::new(first_hold_duration_from(|k| crate::envx::var(k).ok()))
     }
 }
 
@@ -362,8 +362,8 @@ mod startup_present_hold_tests {
 
 /// Returns the configured PSO bind backstop timeout (`STRATA_BIND_BACKSTOP_MS`, default 3000 ms).
 pub fn bind_backstop() -> Duration {
-    let ms = std::env::var("STRATA_BIND_BACKSTOP_MS")
-        .or_else(|_| std::env::var("XCL_BIND_BACKSTOP_MS"))
+    let ms = crate::envx::var("STRATA_BIND_BACKSTOP_MS")
+        .or_else(|_| crate::envx::var("XCL_BIND_BACKSTOP_MS"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -373,8 +373,8 @@ pub fn bind_backstop() -> Duration {
 
 /// Returns the configured cumulative per-frame stall budget (`STRATA_FRAME_STALL_BUDGET_MS`, default 1000 ms).
 pub fn frame_stall_budget() -> Duration {
-    let ms = std::env::var("STRATA_FRAME_STALL_BUDGET_MS")
-        .or_else(|_| std::env::var("XCL_FRAME_STALL_BUDGET_MS"))
+    let ms = crate::envx::var("STRATA_FRAME_STALL_BUDGET_MS")
+        .or_else(|_| crate::envx::var("XCL_FRAME_STALL_BUDGET_MS"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -714,9 +714,9 @@ impl WorkerPriority {
 pub fn is_running_under_wine() -> bool {
     static UNDER_WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *UNDER_WINE.get_or_init(|| {
-        std::env::var_os("WINEPREFIX").is_some()
-            || std::env::var_os("WINELOADER").is_some()
-            || std::env::var_os("WINEFSYNC").is_some()
+        crate::envx::var_os("WINEPREFIX").is_some()
+            || crate::envx::var_os("WINELOADER").is_some()
+            || crate::envx::var_os("WINEFSYNC").is_some()
     })
 }
 

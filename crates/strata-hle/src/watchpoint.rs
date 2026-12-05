@@ -49,12 +49,12 @@ impl WatchSize {
 
 /// Returns whether `STRATA_WATCH_DEVICE` is enabled.
 pub fn watch_device_enabled() -> bool {
-    parse_watch_env(std::env::var("STRATA_WATCH_DEVICE").ok().as_deref())
+    parse_watch_env(crate::envx::var("STRATA_WATCH_DEVICE").ok().as_deref())
 }
 
 /// Returns whether `STRATA_WATCH_DMA` is enabled.
 pub fn watch_dma_enabled() -> bool {
-    parse_watch_env(std::env::var("STRATA_WATCH_DMA").ok().as_deref())
+    parse_watch_env(crate::envx::var("STRATA_WATCH_DMA").ok().as_deref())
 }
 
 /// Parses a watchpoint env var (`"1"` / `"true"` / `"on"`).

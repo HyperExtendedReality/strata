@@ -21,6 +21,9 @@ const STALLED_EXIT_CODE: i32 = 124;
 const INFLIGHT_MARKER_FILE: &str = "prebuild-inflight.txt";
 const COMPILER_VERSION_FILE: &str = "translator-version.txt";
 /// File recording the build version that last warmed a cache directory (`warm --check`, Item 7.3).
+/// Set by `supervise` when every job compiled within budget.
+static WARM_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub const LAST_BUILD_FILE: &str = "last-build.txt";
 
 /// Cache freshness status returned by `warm --check` (Item 7.3).
@@ -227,6 +230,13 @@ pub fn command() -> Result<(), String> {
     );
     let _ = fs::remove_file(sidecar(&cache, "request.json"));
     let _ = fs::remove_file(sidecar(&cache, "active.json"));
+    // A completed (non-budget-limited) warm run stamps the build so `--check` reports Warm.
+    if result.is_ok()
+        && WARM_COMPLETE.load(std::sync::atomic::Ordering::Relaxed)
+        && let Err(e) = write_last_build(&dir, env!("CARGO_PKG_VERSION"))
+    {
+        eprintln!("[WARN] cannot record last-build marker: {e}");
+    }
     result
 }
 
@@ -432,6 +442,9 @@ fn supervise(mut work: Work, budget: Duration) -> Result<(), String> {
                 "Time budget reached. Rerun the same command to resume from the last checkpoint."
             );
         }
+    }
+    if !timed_out && remaining == 0 && failed == 0 {
+        WARM_COMPLETE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if !timed_out && failed > 0 {
         return Err("some pipelines failed to warm. Use --retry-failed to try them again".into());
@@ -897,6 +910,17 @@ fn save_json(path: &Path, data: &impl Serialize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_build_marker_makes_cache_warm() {
+        let dir = std::env::temp_dir().join(format!("strata-lastbuild-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!check_cache_freshness(&dir, "9.9.9").is_warm());
+        write_last_build(&dir, "9.9.9").unwrap();
+        assert!(check_cache_freshness(&dir, "9.9.9").is_warm());
+        assert!(!check_cache_freshness(&dir, "9.9.8").is_warm());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

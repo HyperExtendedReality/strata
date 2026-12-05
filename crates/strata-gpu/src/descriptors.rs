@@ -136,7 +136,7 @@ impl SamplerDesc {
 
 /// Dynamic anisotropic filtering cap (`STRATA_MAX_ANISO`, clamped `1..=16`).
 pub fn max_anisotropy_cap() -> u32 {
-    std::env::var("STRATA_MAX_ANISO")
+    crate::envx::var("STRATA_MAX_ANISO")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .map_or(16, |v| v.clamp(1, 16))
@@ -145,7 +145,7 @@ pub fn max_anisotropy_cap() -> u32 {
 /// Opt-in minimum anisotropy floor (`STRATA_MIN_ANISO`, clamped `2..=16`)
 /// applied strictly to plain multi-mip material samplers.
 pub fn min_anisotropy_floor() -> Option<f32> {
-    std::env::var("STRATA_MIN_ANISO")
+    crate::envx::var("STRATA_MIN_ANISO")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .map(|v| v.clamp(2, 16) as f32)
@@ -154,7 +154,7 @@ pub fn min_anisotropy_floor() -> Option<f32> {
 /// Opt-in mip LOD bias (`STRATA_MIP_LOD_BIAS`, clamped `-3.0..=3.0`)
 /// applied strictly to plain multi-mip material samplers.
 pub fn material_mip_lod_bias() -> Option<f32> {
-    std::env::var("STRATA_MIP_LOD_BIAS")
+    crate::envx::var("STRATA_MIP_LOD_BIAS")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|v| v.is_finite())
@@ -1298,10 +1298,10 @@ pub struct BatchDescriptorReleaser {
 
 impl Default for BatchDescriptorReleaser {
     fn default() -> Self {
-        let batch_free = std::env::var("STRATA_BATCH_FREE")
+        let batch_free = crate::envx::var("STRATA_BATCH_FREE")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let tabled_bits = std::env::var("STRATA_TABLED_BITS")
+        let tabled_bits = crate::envx::var("STRATA_TABLED_BITS")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self::new(batch_free, tabled_bits, 4096)
@@ -1438,7 +1438,7 @@ mod deferred_descriptor_tests {
 /// Whether rewritten texture descriptor slots retain the previous view while
 /// an async upload is in-flight (`STRATA_KEEP_SHOWN`, default on).
 pub fn keep_shown_enabled() -> bool {
-    std::env::var("STRATA_KEEP_SHOWN")
+    crate::envx::var("STRATA_KEEP_SHOWN")
         .ok()
         .is_none_or(|v| v.trim() != "0")
 }
@@ -1446,49 +1446,49 @@ pub fn keep_shown_enabled() -> bool {
 /// Whether full-mip previous texture views are retained until async upload finishes
 /// (`STRATA_KEEP_FULL`, default on).
 pub fn keep_full_enabled() -> bool {
-    std::env::var("STRATA_KEEP_FULL")
+    crate::envx::var("STRATA_KEEP_FULL")
         .ok()
         .is_none_or(|v| v.trim() != "0")
 }
 
 /// Fine-grained parallel descriptor heap sync switch (`STRATA_BEFORE_FINE`).
 pub fn before_fine_enabled() -> bool {
-    std::env::var("STRATA_BEFORE_FINE")
+    crate::envx::var("STRATA_BEFORE_FINE")
         .ok()
         .is_none_or(|v| v.trim() != "0")
 }
 
 /// Fine-grained parallel descriptor page sync switch (`STRATA_PAGES_FINE`).
 pub fn pages_fine_enabled() -> bool {
-    std::env::var("STRATA_PAGES_FINE")
+    crate::envx::var("STRATA_PAGES_FINE")
         .ok()
         .is_none_or(|v| v.trim() != "0")
 }
 
 /// Renderer Port Patch 1 (`STRATA_PORT_CONSTANTS`).
 pub fn port_constants_enabled() -> bool {
-    std::env::var("STRATA_PORT_CONSTANTS")
+    crate::envx::var("STRATA_PORT_CONSTANTS")
         .ok()
         .is_some_and(|v| v.trim() == "1")
 }
 
 /// Renderer Port Patch 3 (`STRATA_PORT_CBV`).
 pub fn port_cbv_enabled() -> bool {
-    std::env::var("STRATA_PORT_CBV")
+    crate::envx::var("STRATA_PORT_CBV")
         .ok()
         .is_some_and(|v| v.trim() == "1")
 }
 
 /// Renderer Port Patch 4 (`STRATA_PORT_GUARD`).
 pub fn port_guard_enabled() -> bool {
-    std::env::var("STRATA_PORT_GUARD")
+    crate::envx::var("STRATA_PORT_GUARD")
         .ok()
         .is_some_and(|v| v.trim() == "1")
 }
 
 /// Renderer Port Patch 5 (`STRATA_PORT_JOURNAL`).
 pub fn port_journal_enabled() -> bool {
-    std::env::var("STRATA_PORT_JOURNAL")
+    crate::envx::var("STRATA_PORT_JOURNAL")
         .ok()
         .is_some_and(|v| v.trim() == "1")
 }
@@ -1781,7 +1781,7 @@ pub const DEFAULT_DYNAMIC_CHUNK_SLOTS: u32 = 256;
 /// Returns the per-thread dynamic descriptor chunk size (`STRATA_DYNAMIC_CHUNK`
 /// or `STRATA_DYNAMIC_CHUNK`, default 256; `0` disables chunking).
 pub fn dynamic_chunk_slots() -> u32 {
-    dynamic_chunk_slots_from(|k| std::env::var(k).ok())
+    dynamic_chunk_slots_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn dynamic_chunk_slots_from<F: Fn(&str) -> Option<String>>(get: F) -> u32 {
@@ -2085,7 +2085,7 @@ pub enum TextureSweepMode {
 
 impl TextureSweepMode {
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {

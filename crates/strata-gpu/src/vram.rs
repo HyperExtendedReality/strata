@@ -565,8 +565,8 @@ impl LowVramAutoProfile {
     /// Reads optional `STRATA_CARD_WINDOW_IDLE_MS`
     /// override for card window idle eviction timeout.
     pub fn card_window_idle_ms_override() -> Option<u64> {
-        std::env::var("STRATA_CARD_WINDOW_IDLE_MS")
-            .or_else(|_| std::env::var("CARD_WINDOW_IDLE_MS"))
+        crate::envx::var("STRATA_CARD_WINDOW_IDLE_MS")
+            .or_else(|_| crate::envx::var("CARD_WINDOW_IDLE_MS"))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
     }
@@ -587,8 +587,8 @@ impl LowVramAutoProfile {
 
 /// Optional `STRATA_TEXTURE_MAX` / `TEXTURE_MAX` texture dimension cap (e.g. 512 or 1024).
 pub fn texture_max_dim_override() -> Option<u32> {
-    std::env::var("STRATA_TEXTURE_MAX")
-        .or_else(|_| std::env::var("TEXTURE_MAX"))
+    crate::envx::var("STRATA_TEXTURE_MAX")
+        .or_else(|_| crate::envx::var("TEXTURE_MAX"))
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
@@ -596,8 +596,8 @@ pub fn texture_max_dim_override() -> Option<u32> {
 
 /// Optional `STRATA_TEXTURE_KEEP_PERCENT` / `TEXTURE_KEEP_PERCENT` (clamped to `40..=95`).
 pub fn texture_keep_percent_from_env() -> u32 {
-    std::env::var("STRATA_TEXTURE_KEEP_PERCENT")
-        .or_else(|_| std::env::var("TEXTURE_KEEP_PERCENT"))
+    crate::envx::var("STRATA_TEXTURE_KEEP_PERCENT")
+        .or_else(|_| crate::envx::var("TEXTURE_KEEP_PERCENT"))
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(80)
@@ -607,8 +607,8 @@ pub fn texture_keep_percent_from_env() -> u32 {
 /// Whether OS local VRAM reservation (`SetVideoMemoryReservation` /
 /// `STRATA_ASK_RESERVATION` / `SCARLETT_ASK_RESERVATION`) is enabled.
 pub fn ask_vram_reservation_enabled() -> bool {
-    std::env::var("STRATA_ASK_RESERVATION")
-        .or_else(|_| std::env::var("SCARLETT_ASK_RESERVATION"))
+    crate::envx::var("STRATA_ASK_RESERVATION")
+        .or_else(|_| crate::envx::var("SCARLETT_ASK_RESERVATION"))
         .ok()
         .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty())
 }
@@ -946,17 +946,17 @@ pub struct RoomWeightedEvictionPolicy {
 
 impl Default for RoomWeightedEvictionPolicy {
     fn default() -> Self {
-        let evict_as_room = std::env::var("STRATA_EVICT_AS_ROOM")
+        let evict_as_room = crate::envx::var("STRATA_EVICT_AS_ROOM")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let ram_ladder_enabled = std::env::var("STRATA_RAM_LADDER")
+        let ram_ladder_enabled = crate::envx::var("STRATA_RAM_LADDER")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
-        let vram_margin_mib = std::env::var("STRATA_VRAM_MARGIN_MB")
+        let vram_margin_mib = crate::envx::var("STRATA_VRAM_MARGIN_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(512);
-        let room_real_guard = std::env::var("STRATA_ROOM_REAL")
+        let room_real_guard = crate::envx::var("STRATA_ROOM_REAL")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {
@@ -1132,7 +1132,7 @@ mod room_eviction_tests {
 /// Returns `true` when pool-mirror tile-kind census is enabled
 /// (`STRATA_POOL_TILE_KINDS`).
 pub fn pool_tile_kinds_enabled() -> bool {
-    std::env::var("STRATA_POOL_TILE_KINDS")
+    crate::envx::var("STRATA_POOL_TILE_KINDS")
         .ok()
         .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
 }
@@ -1140,7 +1140,7 @@ pub fn pool_tile_kinds_enabled() -> bool {
 /// Optional arena tile layout dump file path (`STRATA_TILE_KINDS_FILE` /
 /// `STRATA_TILE_KINDS_FILE`).
 pub fn tile_kinds_file_from_env() -> Option<std::path::PathBuf> {
-    std::env::var("STRATA_TILE_KINDS_FILE")
+    crate::envx::var("STRATA_TILE_KINDS_FILE")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -1448,7 +1448,7 @@ impl RebarUploadConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -1514,7 +1514,7 @@ impl RebarUploadPlanner {
 
 /// Whether clean-page upload skipping is enabled (`STRATA_UPLOAD_SKIP_CLEAN` / `VESPER_UPLOAD_SKIP_CLEAN`, default `true`, `4.9`).
 pub fn upload_skip_clean_enabled() -> bool {
-    upload_skip_clean_enabled_from(|k| std::env::var(k).ok())
+    upload_skip_clean_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn upload_skip_clean_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {

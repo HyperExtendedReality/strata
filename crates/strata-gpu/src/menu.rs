@@ -182,7 +182,7 @@ impl F1MenuSettings {
 
 /// Returns true when the launcher owns settings (`STRATA_LAUNCHER_SETTINGS=1`).
 pub fn launcher_owns_settings() -> bool {
-    std::env::var(LAUNCHER_SETTINGS_ENV)
+    crate::envx::var(LAUNCHER_SETTINGS_ENV)
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false)
 }

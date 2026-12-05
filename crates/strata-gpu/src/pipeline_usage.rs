@@ -335,7 +335,7 @@ impl ComputeRunner {
                 }
             }
         }
-        let mut usage = self.pipeline_usage.lock().unwrap();
+        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.directory = Some(directory);
         usage.first_created_before_present = priorities;
         usage.stats = PipelineStats {
@@ -348,11 +348,11 @@ impl ComputeRunner {
     }
 
     pub fn pipeline_stats(&self) -> PipelineStats {
-        self.pipeline_usage.lock().unwrap().stats
+        self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats
     }
 
     pub fn pipeline_end_present_interval(&self) {
-        let mut usage = self.pipeline_usage.lock().unwrap();
+        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.present_interval = usage.present_interval.saturating_add(1);
     }
 
@@ -363,7 +363,7 @@ impl ComputeRunner {
         elapsed: Duration,
         recipe: impl FnOnce() -> Recipe,
     ) {
-        let mut usage = self.pipeline_usage.lock().unwrap();
+        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let stats = &mut usage.stats;
         if graphics {
             stats.created_graphics += 1;
@@ -382,7 +382,7 @@ impl ComputeRunner {
 
     pub fn flush_pipeline_cache(&self) -> Result<(), crate::context::GpuError> {
         let (directory, pending, mut priorities) = {
-            let mut usage = self.pipeline_usage.lock().unwrap();
+            let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(directory) = usage.directory.clone() else {
                 return Ok(());
             };
@@ -463,7 +463,7 @@ impl ComputeRunner {
             }
             Ok(())
         })();
-        let mut usage = self.pipeline_usage.lock().unwrap();
+        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if result.is_err() {
             for (key, recipe) in pending {
                 usage.pending.entry(key).or_insert(recipe);
@@ -501,7 +501,7 @@ pub const DEFAULT_PIPELINE_EAGER: usize = 256;
 pub fn pipeline_eager_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        std::env::var("STRATA_PIPELINE_EAGER")
+        crate::envx::var("STRATA_PIPELINE_EAGER")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_PIPELINE_EAGER)

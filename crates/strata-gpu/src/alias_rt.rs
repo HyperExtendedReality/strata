@@ -32,7 +32,7 @@ pub struct TransientTargetAliaser {
 
 impl Default for TransientTargetAliaser {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_ALIAS_TARGETS")
+        let enabled = crate::envx::var("STRATA_ALIAS_TARGETS")
             .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         Self::new(enabled)

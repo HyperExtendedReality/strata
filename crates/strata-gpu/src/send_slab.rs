@@ -26,7 +26,7 @@ pub struct SendOwnSlab {
 
 impl SendOwnSlab {
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 
     pub fn parse_from<F>(get: F) -> Self
@@ -336,7 +336,7 @@ pub struct FillForwardPolicy {
 
 impl Default for FillForwardPolicy {
     fn default() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -421,7 +421,7 @@ impl RebarUploadConfig {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 
     /// Returns `true` if a direct upload of `bytes` fits within the ReBAR window.
@@ -464,7 +464,7 @@ impl CleanPageUploadSkipPolicy {
     }
 
     pub fn from_env() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 
     /// Filters `[0..src.len())` into coalesced dirty page runs `(offset, len)`

@@ -51,7 +51,7 @@ pub struct PortDescriptorRouter {
 
 impl Default for PortDescriptorRouter {
     fn default() -> Self {
-        Self::new(std::env::var("STRATA_PORT_DESCRIPTORS").is_ok_and(|v| v.trim() != "0"))
+        Self::new(crate::envx::var("STRATA_PORT_DESCRIPTORS").is_ok_and(|v| v.trim() != "0"))
     }
 }
 

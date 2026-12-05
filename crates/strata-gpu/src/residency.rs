@@ -80,7 +80,7 @@ pub struct AdaptivePageMigrationBudget {
 
 impl Default for AdaptivePageMigrationBudget {
     fn default() -> Self {
-        let enabled = std::env::var("STRATA_PAGE_ADAPTIVE")
+        let enabled = crate::envx::var("STRATA_PAGE_ADAPTIVE")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         Self {
@@ -386,9 +386,9 @@ impl ResidencyManager {
         if projected > self.budget_bytes {
             return None;
         }
-        let id = NEXT_RESERVATION_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
+        let id = NEXT_RESERVATION_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
         self.reservations.insert(id, bytes);
-        self.reserved_bytes += bytes;
+        self.reserved_bytes = self.reserved_bytes.checked_add(bytes)?;
         Some(ResidencyReservation { id, bytes })
     }
 
@@ -452,6 +452,56 @@ impl ResidencyManager {
         let mut evicted = Vec::new();
         for id in self.eviction_candidates(min_idle_frames, current_frame) {
             if self.resident_bytes.saturating_add(self.reserved_bytes) <= self.budget_bytes {
+                break;
+            }
+            let old = self.accounting_snapshot(id);
+            let Some(obj) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            obj.residency_count = 0;
+            self.resident_bytes = self.resident_bytes.saturating_sub(obj.size_bytes);
+            self.reconcile_accounting(old, None);
+            evicted.push(id);
+        }
+        evicted
+    }
+
+    /// Applies a new (e.g. `VK_EXT_memory_budget`-derived) budget. Shrinking
+    /// never drops reservations or resident objects by itself; follow with
+    /// [`Self::evict_under_pressure`] to demote. A zero budget is ignored so a
+    /// driver that reports nothing cannot evict everything.
+    pub fn set_budget(&mut self, new_budget: u64) -> bool {
+        if new_budget == 0 {
+            return false;
+        }
+        self.budget_bytes = new_budget;
+        true
+    }
+
+    /// Pressure-driven demotion with correct ordering: lowest priority first,
+    /// then least recently used. Mild pressure evicts only objects idle for
+    /// `min_idle_frames` down to 90% of budget; Critical evicts any idle object
+    /// (even used this frame is spared) down to 80%, so the next allocation does
+    /// not immediately re-trigger eviction. Normal pressure evicts only if over
+    /// budget. Returns the evicted ids in eviction order.
+    pub fn evict_under_pressure(
+        &mut self,
+        tier: PressureTier,
+        min_idle_frames: u64,
+        current_frame: u64,
+    ) -> Vec<u64> {
+        let (idle, target_pct) = match tier {
+            PressureTier::Normal => (min_idle_frames, 100u128),
+            PressureTier::Mild => (min_idle_frames, 90),
+            PressureTier::Critical => (1, 80),
+        };
+        let target = (self.budget_bytes as u128 * target_pct / 100) as u64;
+        if tier == PressureTier::Normal && self.resident_bytes.saturating_add(self.reserved_bytes) <= self.budget_bytes {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        for id in self.eviction_candidates(idle, current_frame) {
+            if self.resident_bytes.saturating_add(self.reserved_bytes) <= target {
                 break;
             }
             let old = self.accounting_snapshot(id);
@@ -845,8 +895,8 @@ impl PressureTier {
 /// Default deferred resource-free delay in frames (`STRATA_DEFER_FREE_FRAMES` /
 /// `VESPER_DEFER_FREE_FRAMES`, default `2`, 4.6).
 pub fn defer_free_frames_from_env() -> u64 {
-    std::env::var("STRATA_DEFER_FREE_FRAMES")
-        .or_else(|_| std::env::var("VESPER_DEFER_FREE_FRAMES"))
+    crate::envx::var("STRATA_DEFER_FREE_FRAMES")
+        .or_else(|_| crate::envx::var("VESPER_DEFER_FREE_FRAMES"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(2)
@@ -947,6 +997,90 @@ pub struct HeapBudgetSnapshot {
     pub os_phys_avail: Option<u64>,
 }
 
+/// Share of a heap's size treated as the budget when `VK_EXT_memory_budget` is
+/// missing or reports `0` for it (leaves room for the compositor/driver).
+pub const UNREPORTED_BUDGET_PERCENT: u64 = 90;
+
+/// Largest legacy BAR window (bytes) that is treated as an alias of VRAM, not extra memory.
+const BAR_WINDOW_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A small `DEVICE_LOCAL` heap holding only host-visible types next to a much
+/// larger device-local heap is the PCIe BAR window onto the same VRAM (NVIDIA /
+/// AMD without ReBAR). Summing it would double count that memory.
+fn is_bar_window_heap(mp: &ash::vk::PhysicalDeviceMemoryProperties, heap: usize) -> bool {
+    use ash::vk;
+    let n = (mp.memory_heap_count as usize).min(16);
+    let h = mp.memory_heaps[heap];
+    if heap >= n || !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) || h.size > BAR_WINDOW_MAX_BYTES {
+        return false;
+    }
+    let larger_local = (0..n).any(|o| {
+        o != heap
+            && mp.memory_heaps[o].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            && mp.memory_heaps[o].size / 4 > h.size
+    });
+    let mut types = 0;
+    let all_host_visible = (0..(mp.memory_type_count as usize).min(32))
+        .filter(|&t| mp.memory_types[t].heap_index as usize == heap)
+        .all(|t| {
+            types += 1;
+            mp.memory_types[t].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        });
+    larger_local && types > 0 && all_host_visible
+}
+
+impl HeapBudgetSnapshot {
+    /// Builds a snapshot from a (possibly synthetic) heap table.
+    ///
+    /// `budget` is `(heap_budget, heap_usage)` from `VK_EXT_memory_budget`, or
+    /// `None` when the extension is unavailable. Safe fallbacks: a heap without a
+    /// reported budget gets [`UNREPORTED_BUDGET_PERCENT`] of its size, and usage
+    /// falls back to the caller's own tracked bytes. Budgets are clamped to the
+    /// heap size, BAR-window heaps are not double counted, and the Linux desktop
+    /// headroom is applied exactly once here. OS headroom fields are left `None`.
+    pub fn from_vk(
+        mp: &ash::vk::PhysicalDeviceMemoryProperties,
+        budget: Option<(&[u64; 16], &[u64; 16])>,
+        own_device_local_used: u64,
+        own_shared_used: u64,
+    ) -> Self {
+        use ash::vk;
+        let mut snap = Self::default();
+        let (mut dl_reported, mut sh_reported) = (false, false);
+        for i in 0..(mp.memory_heap_count as usize).min(16) {
+            let heap = mp.memory_heaps[i];
+            let local = heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            if local && is_bar_window_heap(mp, i) {
+                continue;
+            }
+            let reported = budget.filter(|(b, _)| b[i] != 0);
+            let hb = reported.map_or(heap.size - heap.size / 100 * (100 - UNREPORTED_BUDGET_PERCENT), |(b, _)| b[i].min(heap.size));
+            let hu = budget.map_or(0, |(_, u)| u[i]);
+            let (used, bud, rep) = if local {
+                (&mut snap.device_local_used, &mut snap.device_local_budget, &mut dl_reported)
+            } else {
+                (&mut snap.shared_used, &mut snap.shared_budget, &mut sh_reported)
+            };
+            *used = used.saturating_add(hu);
+            *bud = bud.saturating_add(hb);
+            *rep |= reported.is_some() || hu != 0;
+        }
+        if !dl_reported {
+            snap.device_local_used = snap.device_local_used.max(own_device_local_used);
+        }
+        if !sh_reported {
+            snap.shared_used = snap.shared_used.max(own_shared_used);
+        }
+        snap.device_local_budget = apply_linux_vram_headroom(snap.device_local_budget);
+        snap
+    }
+
+    /// Bytes this process may still place in device-local memory.
+    pub fn device_local_headroom(&self) -> u64 {
+        self.device_local_budget.saturating_sub(self.device_local_used)
+    }
+}
+
 /// Reserves 1 GiB of desktop VRAM headroom on Linux so compositor/desktop
 /// allocations are not starved.
 pub fn apply_linux_vram_headroom(budget_bytes: u64) -> u64 {
@@ -1030,11 +1164,11 @@ impl PressureGuard {
                 used as f64 / budget as f64
             }
         };
-        let peak_ratio = ratio(
-            snap.device_local_used,
-            apply_linux_vram_headroom(snap.device_local_budget),
-        )
-        .max(ratio(snap.shared_used, snap.shared_budget));
+        // `device_local_budget` already has the Linux headroom applied by whoever
+        // built the snapshot ([`HeapBudgetSnapshot::from_vk`]); applying it here as
+        // well would subtract it twice.
+        let peak_ratio = ratio(snap.device_local_used, snap.device_local_budget)
+            .max(ratio(snap.shared_used, snap.shared_budget));
         let commit_critical = snap
             .os_commit_avail
             .is_some_and(|c| c < Self::EMERGENCY_COMMIT_BYTES);
@@ -1094,7 +1228,7 @@ impl OomCircuitBreaker {
 
 /// Whether on-demand mip residency (`STRATA_LEVELS_ON_DEMAND=1`) is enabled.
 pub fn levels_on_demand_enabled() -> bool {
-    std::env::var("STRATA_LEVELS_ON_DEMAND").is_ok_and(|v| v == "1")
+    crate::envx::var("STRATA_LEVELS_ON_DEMAND").is_ok_and(|v| v == "1")
 }
 
 /// Dynamic render-target VRAM reserve: after 300 warmup frames, reserves
@@ -1354,6 +1488,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reserve_refuses_overflowing_and_over_budget_requests_without_panicking() {
+        let mut mgr = ResidencyManager::new(1000);
+        assert!(mgr.reserve(u64::MAX).is_none());
+        assert!(mgr.reserve(1001).is_none());
+        let r = mgr.reserve(600).expect("fits");
+        assert!(mgr.reserve(500).is_none());
+        assert!(mgr.release_reservation(r));
+        assert!(mgr.reserve(1000).is_some());
+    }
+
+    #[test]
     fn sparse_tiles_residency_and_queries_work() {
         let mut tiles = SparseTileTable::default();
         let coord = TileCoord {
@@ -1557,7 +1702,7 @@ pub struct TargetVramRoomReservation {
 
 impl Default for TargetVramRoomReservation {
     fn default() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -1626,7 +1771,7 @@ pub struct PhysicalRamPressurePolicy {
 
 impl Default for PhysicalRamPressurePolicy {
     fn default() -> Self {
-        Self::parse_from(|k| std::env::var(k).ok())
+        Self::parse_from(|k| crate::envx::var(k).ok())
     }
 }
 
@@ -1832,5 +1977,99 @@ mod duplicate_residency_and_prospective_budget_tests {
         // Eviction returns resident_bytes to 0.
         assert!(mgr.evict(1));
         assert_eq!(mgr.resident_bytes, 0);
+    }
+
+    fn budget_arrays(entries: &[(usize, u64, u64)]) -> ([u64; 16], [u64; 16]) {
+        let (mut b, mut u) = ([0u64; 16], [0u64; 16]);
+        for &(i, bud, used) in entries {
+            b[i] = bud;
+            u[i] = used;
+        }
+        (b, u)
+    }
+
+    #[test]
+    fn heap_snapshot_dedups_bar_window_and_clamps_budget() {
+        use crate::memory::fake_heaps::*;
+        let mp = nvidia_no_rebar();
+        // Heap 2 is the 246 MiB BAR window onto VRAM and must not be summed.
+        let (b, u) = budget_arrays(&[(0, 20 * GIB, 3 * GIB), (1, 12 * GIB, GIB), (2, 200 * MIB, 0)]);
+        let snap = HeapBudgetSnapshot::from_vk(&mp, Some((&b, &u)), 0, 0);
+        assert_eq!(snap.device_local_budget, apply_linux_vram_headroom(8 * GIB), "clamped to heap size");
+        assert_eq!(snap.device_local_used, 3 * GIB);
+        assert_eq!(snap.shared_budget, 12 * GIB);
+        assert_eq!(snap.shared_used, GIB);
+        assert_eq!(snap.device_local_headroom(), snap.device_local_budget - 3 * GIB);
+    }
+
+    #[test]
+    fn heap_snapshot_falls_back_without_budget_extension_or_zero_budget() {
+        use crate::memory::fake_heaps::*;
+        let mp = arc_rebar();
+        let snap = HeapBudgetSnapshot::from_vk(&mp, None, 5 * GIB, 7 * GIB);
+        assert_eq!(snap.device_local_budget, apply_linux_vram_headroom(16 * GIB - 16 * GIB / 100 * (100 - UNREPORTED_BUDGET_PERCENT)));
+        assert_eq!(snap.device_local_used, 5 * GIB, "own tracking stands in for usage");
+        assert_eq!(snap.shared_used, 7 * GIB);
+        // Zero budget for the device-local heap only: that heap falls back, shared is honored.
+        let (b, u) = budget_arrays(&[(1, 10 * GIB, 0)]);
+        let snap = HeapBudgetSnapshot::from_vk(&mp, Some((&b, &u)), GIB, 0);
+        assert!(snap.device_local_budget > 0);
+        assert_eq!(snap.device_local_used, GIB);
+        assert_eq!(snap.shared_budget, 10 * GIB);
+        // Fallback budgets keep PressureGuard live (no divide-by-zero "never pressured").
+        let mut guard = PressureGuard::default();
+        let busy = HeapBudgetSnapshot::from_vk(&mp, None, 15 * GIB, 0);
+        assert_eq!(guard.update(&busy), PressureTier::Critical);
+    }
+
+    #[test]
+    fn unified_memory_snapshot_has_no_shared_pool() {
+        use crate::memory::fake_heaps::*;
+        let snap = HeapBudgetSnapshot::from_vk(&igpu(), None, GIB, 0);
+        assert_eq!(snap.shared_budget, 0);
+        assert!(snap.device_local_budget > 0);
+        assert_eq!(snap.device_local_used, GIB);
+        // Corrupt heap counts cannot index out of range.
+        let mut mp = igpu();
+        mp.memory_heap_count = 99;
+        let _ = HeapBudgetSnapshot::from_vk(&mp, None, 0, 0);
+    }
+
+    #[test]
+    fn pressure_eviction_orders_by_priority_then_lru_and_stops_at_target() {
+        let mut mgr = ResidencyManager::new(1000);
+        mgr.register_with_priority(1, 300, 10, 200); // high priority, old
+        mgr.register_with_priority(2, 300, 50, 64); // low priority, newer
+        mgr.register_with_priority(3, 300, 20, 64); // low priority, older
+        mgr.register_with_priority(4, 100, 99, 64); // used this frame
+        assert_eq!(mgr.resident_bytes, 1000);
+        // Normal pressure at exactly budget: nothing to do.
+        assert!(mgr.evict_under_pressure(PressureTier::Normal, 5, 100).is_empty());
+        // Mild: target 900 -> evict one object; low priority + oldest (3) first.
+        assert_eq!(mgr.evict_under_pressure(PressureTier::Mild, 5, 100), vec![3]);
+        assert_eq!(mgr.resident_bytes, 700);
+        // Critical: target 800 already met -> nothing evicted.
+        assert!(mgr.evict_under_pressure(PressureTier::Critical, 5, 100).is_empty());
+        // Shrink budget; critical evicts further, sparing the object used this frame.
+        assert!(mgr.set_budget(300));
+        let ev = mgr.evict_under_pressure(PressureTier::Critical, 5, 99);
+        assert_eq!(ev, vec![2, 1]);
+        assert!(mgr.is_resident(4) && mgr.accounting_consistent());
+        assert!(!mgr.set_budget(0), "zero budget is rejected");
+        assert_eq!(mgr.budget_bytes, 300);
+    }
+
+    #[test]
+    fn pressure_eviction_respects_reservations_and_huge_budgets() {
+        let mut mgr = ResidencyManager::new(u64::MAX);
+        mgr.register(1, 10, 0);
+        assert!(mgr.evict_under_pressure(PressureTier::Critical, 0, 5).is_empty());
+        let mut mgr = ResidencyManager::new(100);
+        mgr.register(1, 60, 0);
+        let r = mgr.reserve(40).unwrap();
+        // 60 resident + 40 reserved = 100; Mild target 90 requires evicting 1.
+        assert_eq!(mgr.evict_under_pressure(PressureTier::Mild, 0, 10), vec![1]);
+        assert!(mgr.release_reservation(r));
+        assert!(mgr.accounting_consistent());
     }
 }
