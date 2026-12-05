@@ -581,6 +581,9 @@ impl MappedImage {
                     &[entry_notify as *const () as usize],
                 )
             };
+            if !image.thread_notices {
+                return Err(MapError::Tls("cannot install thread notification callback"));
+            }
         }
         Ok(image)
     }
@@ -1624,8 +1627,8 @@ unsafe fn patch_iat(
 /// Writes consecutive 8-byte IAT slots, lifting the OS-applied protection
 /// (the IAT usually sits in read-only `.rdata`) for the span and restoring it.
 ///
-/// Returns `false` (writing nothing) when the span is outside the image or
-/// its protection cannot be changed.
+/// Returns `false` when the span is outside the image or its protection
+/// cannot be changed or restored. A restore failure occurs after the write.
 ///
 /// # Safety
 /// `base` is a mapped image of `size` bytes.
@@ -1647,8 +1650,7 @@ unsafe fn write_iat_slots(base: *mut u8, size: usize, offset: usize, values: &[u
         unsafe { (at.add(i * 8) as *mut u64).write_unaligned(value as u64) };
     }
     // SAFETY: restoring what VirtualProtect reported.
-    unsafe { VirtualProtect(at as *mut c_void, len, old, &mut old) };
-    true
+    unsafe { VirtualProtect(at as *mut c_void, len, old, &mut old) != 0 }
 }
 
 /// Dry-run import check without mapping the executable into memory.
@@ -2164,11 +2166,21 @@ mod tests {
         // Distinct bytes from other tests' images (the prepared copy is cached by hash).
         at(&mut pe.data, 0, b"strata-bind-stage-test");
         pe.dirs = vec![(1, RDATA, 40)];
-        let err = MappedImage::load_from_bytes(&pe.build())
-            .err()
-            .expect("an IAT inside the headers must fail");
-        assert!(matches!(err, MapError::Bind(_)), "{err}");
-        assert_eq!(err.stage(), LoadStage::Bind);
+        let bytes = pe.build();
+        for _ in 0..2 {
+            let err = MappedImage::load_from_bytes(&bytes)
+                .err()
+                .expect("an IAT inside the headers must fail");
+            assert!(matches!(err, MapError::Bind(_)), "{err}");
+            assert_eq!(err.stage(), LoadStage::Bind);
+        }
+    }
+
+    #[test]
+    fn thread_notification_slot_rejects_out_of_image_write() {
+        let mut bytes = [0u8; 16];
+        assert!(!unsafe { write_iat_slots(bytes.as_mut_ptr(), bytes.len(), 9, &[1]) });
+        assert_eq!(bytes, [0; 16]);
     }
 
     #[test]

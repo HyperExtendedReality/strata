@@ -1,8 +1,7 @@
 #![cfg(windows)]
 
 //! Indirect dispatch through the D3D12.X command list and queue: the group
-//! counts are read from title memory at execution, and counts past the
-//! device limit are split, not clamped.
+//! counts are read from title memory at execution.
 
 // The D3D12.X queue API takes `Arc<ComputeRunner>` (one thread uses it here).
 #![allow(clippy::arc_with_non_send_sync)]
@@ -17,25 +16,26 @@ use strata_shader::compile_rdna2_to_spirv;
 use strata_shader::rdna2::encode::*;
 
 #[test]
-fn indirect_dispatch_reads_args_from_title_memory_and_runs_every_group() {
+fn indirect_dispatch_reads_args_and_validates_the_adapter_limits() {
     let Ok(mut runner) = ComputeRunner::new() else {
         eprintln!("no Vulkan device: skipped");
         return;
     };
-    runner.max_workgroup_count = [1_000, 1_000, 1_000]; // force a split
+    let group_limit = 3_000;
+    runner.max_workgroup_count[0] = group_limit;
     let runner = Arc::new(runner);
     let uma = Arc::new(Mutex::new(UmaManager::new()));
 
     // Title memory holding the arguments: x = 3,000 groups.
-    let args_va = {
+    let (args_va, args) = {
         let mut u = uma.lock().unwrap();
         let Ok(a) = u.xmem_alloc_identity(&runner, 0, 4096) else {
             eprintln!("no VK_EXT_external_memory_host: skipped");
             return;
         };
         let p = a.cpu_ptr().unwrap() as *mut u32;
-        unsafe { p.copy_from_nonoverlapping([3_000u32, 1, 1].as_ptr(), 3) };
-        a.console_va
+        unsafe { p.copy_from_nonoverlapping([group_limit, 1, 1].as_ptr(), 3) };
+        (a.console_va, p)
     };
 
     // One thread per group writes 1 at its global id.
@@ -43,8 +43,9 @@ fn indirect_dispatch_reads_args_from_title_memory_and_runs_every_group() {
     prog.extend_from_slice(&global_store_dword(2, 1, 0, 0));
     prog.push(s_endpgm());
     let spirv = compile_rdna2_to_spirv(&prog, [1, 1, 1]).unwrap().spirv;
-    let mut out = runner.alloc_bda_buffer(3_000 * 4).unwrap();
-    unsafe { out.as_mut_slice::<u32>(3_000).fill(0) };
+    let output_words = group_limit as usize + 1;
+    let mut out = runner.alloc_bda_buffer((output_words * 4) as u64).unwrap();
+    unsafe { out.as_mut_slice::<u32>(output_words).fill(0) };
 
     unsafe {
         let queue = D3D12CommandQueueX::new_boxed_with_memory(runner.clone(), uma.clone());
@@ -59,23 +60,23 @@ fn indirect_dispatch_reads_args_from_title_memory_and_runs_every_group() {
         (vt.close)(this);
         let lists = [this];
         ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
-        assert_eq!(
-            (*queue)
-                .executed_gpu_dispatches
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
+        let executed = &(*queue).executed_gpu_dispatches;
+        let order = std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(executed.load(order), 1);
+        assert!(out.as_slice::<u32>(group_limit as usize).iter().all(|&v| v == 1));
+
+        // Replay the same list after the guest edits the indirect argument.
+        // The allocation guard space also covers the first out-of-range group.
+        out.as_mut_slice::<u32>(output_words).fill(0);
+        args.write(group_limit + 1);
+        ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
+        assert_eq!(executed.load(order), 1);
+        assert!(out.as_slice::<u32>(output_words).iter().all(|&v| v == 0));
         (vt.release)(this);
         ((*queue).header.vtable.release)(queue as *mut _);
     }
-    let got = unsafe { out.as_slice::<u32>(3_000).to_vec() };
     runner.free_bda_buffer(out);
     uma.lock().unwrap().destroy_all(&runner);
-    assert_eq!(
-        got.iter().filter(|&&v| v == 1).count(),
-        3_000,
-        "groups that ran"
-    );
 }
 
 #[test]

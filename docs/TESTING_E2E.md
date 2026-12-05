@@ -15,11 +15,12 @@ cargo test -p strata-cli --test e2e_synthetic_title -- --nocapture   # see SKIPP
 
 Windows x86-64 only (the file is compiled out elsewhere). No GPU is needed:
 `strata-cli run` only touches Vulkan when the title calls the graphics API,
-and the fixture does not. All tests run in about two seconds.
+and the fixture does not. The forced-exit case waits through the guest's
+default five-second grace period.
 
 A test prints `SKIPPED <name>: <reason>` and returns when the host refuses to
-map unsigned images (Smart App Control / AppLocker) or when `run` reports
-that no Vulkan device is usable. Count SKIPPED lines as missing coverage.
+map unsigned images (Smart App Control / AppLocker). Count SKIPPED lines as
+missing coverage.
 
 To try the fixture by hand:
 
@@ -57,9 +58,19 @@ reason. The entry point checks everything itself and exits with
 - TLS callback runs with `DLL_PROCESS_ATTACH` before the entry point.
 - Entry call; exit code propagation for return and for `ExitProcess`
   (0, 7, 42); process shuts down within the timeout (90 s, then killed).
+- A title-local DLL rejects `DLL_PROCESS_ATTACH`. The run report names the
+  DLL and identifies the `attach` stage before the executable entry runs.
+  Its already attached dependency runs `DLL_PROCESS_DETACH`, which the
+  test observes through a marker written by the callback. Both modules
+  are retired.
+- A worker requests exit code zero while the guest main thread keeps
+  running. Forced termination produces a failed CLI exit and a failed
+  report that preserves the guest's original code.
 - Unresolved import called: `--unimplemented zero` returns 0 and the call is
   listed under `called_import_stubs`, with `startup.used_unimplemented_calls`
-  set even if the guest exits with code 0. `trap` interrupts execution.
+  set even if the guest exits with code 0. `called_import_sites` records each
+  called import's first caller as a module-relative address where available.
+  `trap` interrupts execution.
 - The run report records load and guest execution duration, the stage for a
   loader or execution error, and whether a frame was queued. A windowed
   guest that exits without calling PresentX reports `no-present-call`.
@@ -67,7 +78,8 @@ reason. The entry point checks everything itself and exits with
   crash log (`cannot load ... at the <stage> stage`): empty file, truncated
   headers, truncated section, not an MZ file, bad PE signature, 32-bit
   machine, PE32 optional header, foreign machine (OS loader rejection), and a
-  missing path or directory (refused before loading).
+  missing path or directory (refused before loading). A TLS directory in
+  the PE headers is rejected at the `prepare` stage.
 
 ## Not covered (needs a GPU or a window)
 

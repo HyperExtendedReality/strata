@@ -107,24 +107,44 @@ fn null_global_atomics_return_zero() {
 }
 
 #[test]
-fn dispatches_beyond_the_group_limit_run_every_group() {
-    let Ok(mut runner) = ComputeRunner::new() else {
-        eprintln!("no Vulkan device: skipped");
-        return;
+fn dispatch_limits_reject_oversized_work_without_submitting_partial_batches() {
+    use strata_gpu::context::GpuError;
+    use strata_gpu::runner::{ListDispatch, ParallelDispatchError};
+    let mut runner = match ComputeRunner::new() {
+        Ok(runner) => runner,
+        Err(error) if strata_gpu::context::require_gpu_from_env() => panic!("{error}"),
+        Err(error) => {
+            eprintln!("no Vulkan device: skipped ({error})");
+            return;
+        }
     };
-    // Pretend the device allows 1,000 groups per dimension, then dispatch
-    // 2,500: every group must still run, each with its own id.
-    runner.max_workgroup_count = [1_000, 1_000, 1_000];
+    // Keep the test small while exercising each selected-adapter limit.
+    let limits = [1_000, 16, 4];
+    runner.max_workgroup_count = limits;
     use strata_shader::rdna2::encode::*;
     let mut prog = vec![v_mov_b32_sgpr(1, 129), v_lshlrev_b32_imm(2, 2, 0)]; // v1 = 1
     prog.extend_from_slice(&global_store_dword(2, 1, 0, 0));
     prog.push(s_endpgm());
     let compiled = compile_rdna2_to_spirv(&prog, [1, 1, 1]).expect("compile");
-    let total = 2_500u32;
+    let total = limits[0];
     let mut out = runner.alloc_bda_buffer(u64::from(total) * 4).unwrap();
     unsafe { out.as_mut_slice::<u32>(total as usize).fill(0) };
     let mut push = [0u8; 128];
     push[0..8].copy_from_slice(&out.bda.to_le_bytes());
+    for groups in [[1_001, 1, 1], [1, 17, 1], [1, 1, 5]] {
+        assert!(matches!(
+            runner.dispatch_spirv(&compiled.spirv, &push, groups),
+            Err(GpuError::DispatchGroups { groups: requested, limits: adapter })
+                if requested == groups && adapter == limits
+        ));
+    }
+    let valid = ListDispatch { spirv: &compiled.spirv, push: &push, groups: [total, 1, 1] };
+    let invalid = ListDispatch { groups: [total + 1, 1, 1], ..valid };
+    assert!(matches!(
+        runner.try_dispatch_lists_parallel(&[vec![valid], vec![invalid]]),
+        Err(ParallelDispatchError::Recording(GpuError::DispatchGroups { .. }))
+    ));
+    assert!(unsafe { out.as_slice::<u32>(total as usize) }.iter().all(|&value| value == 0));
     runner
         .dispatch_spirv(&compiled.spirv, &push, [total, 1, 1])
         .expect("dispatch");

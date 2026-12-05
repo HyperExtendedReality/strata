@@ -31,6 +31,8 @@ pub enum GpuError {
     HostMemory,
     #[error("shader needs {required} image slots but this adapter's layout provides {available}")]
     ImageSlots { required: u32, available: u32 },
+    #[error("compute dispatch requests {groups:?} workgroups, exceeding adapter limits {limits:?}")]
+    DispatchGroups { groups: [u32; 3], limits: [u32; 3] },
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
 }

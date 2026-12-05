@@ -1124,6 +1124,16 @@ impl D3D12CommandQueueX {
             crate::crash::log_line(what);
         }
     }
+
+    fn log_dispatch_failure(&self, error: strata_gpu::context::GpuError) {
+        let kind = match error {
+            strata_gpu::context::GpuError::DispatchGroups { .. } => "dispatch group limit",
+            _ => "dispatch execution failure",
+        };
+        if self.logged.lock().unwrap().insert(kind) {
+            crate::crash::log_line(&format!("dispatch failed: {error}"));
+        }
+    }
 }
 
 /// A compute pipeline from console RDNA2 code, with its image trace.
@@ -1733,7 +1743,13 @@ impl D3D12CommandQueueX {
     ) -> bool {
         let push: Vec<u8> = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
         if entry.images.is_empty() {
-            return runner.dispatch_spirv(&entry.spirv, &push, groups).is_ok();
+            return match runner.dispatch_spirv(&entry.spirv, &push, groups) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.log_dispatch_failure(error);
+                    false
+                }
+            };
         }
         let mem = TitleMemory {
             uma: self.uma.as_deref(),
@@ -1746,10 +1762,10 @@ impl D3D12CommandQueueX {
                 return false;
             }
         };
-        if runner
-            .dispatch_spirv_bound(&entry.spirv, &push, groups, None, &bindings)
-            .is_err()
+        if let Err(error) =
+            runner.dispatch_spirv_bound(&entry.spirv, &push, groups, None, &bindings)
         {
+            self.log_dispatch_failure(error);
             return false;
         }
         let read = |a: u64, n: usize| mem.read(a, n);
@@ -2255,7 +2271,6 @@ impl D3D12CommandQueueX {
                     let pipes = self.pipelines.lock().unwrap();
                     if let (Some(g), Some(entry)) = (groups, active_pso.and_then(|k| pipes.get(&k)))
                     {
-                        // Never clamped: dispatches split past the device limit.
                         if self.run_dispatch(runner, entry, &sgprs, g) {
                             self.executed_gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                         }

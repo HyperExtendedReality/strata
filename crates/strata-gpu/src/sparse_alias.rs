@@ -39,6 +39,17 @@ pub struct SparseAliasSpec {
 }
 
 impl SparseAliasSpec {
+    // The mapping code below binds array layer zero only. Reject unsupported
+    // shapes before passing them to Vulkan rather than creating an image whose
+    // remaining layers can never be mapped.
+    fn supported_shape(&self) -> bool {
+        self.width != 0
+            && self.height != 0
+            && self.array_layers == 1
+            && self.mip_levels != 0
+            && self.mip_levels <= u32::BITS - self.width.max(self.height).leading_zeros()
+    }
+
     pub fn rgba8_256() -> Self {
         Self {
             format: vk::Format::R8G8B8A8_UNORM,
@@ -561,18 +572,17 @@ impl ComputeRunner {
             return Ok(false);
         };
         self.update_sparse_tiles(dst_va, dst_tile, tile_count, |map, tiles_per_image| {
-            if src_end as usize > tiles_per_image {
-                return None;
+            if let Some(source) = map.get(&src_va) {
+                Some(source.tiles.get(src_tile as usize..src_end as usize)?
+                    .iter()
+                    .map(|tile| tile.as_ref().map(|tile| (tile.key, Some(Arc::clone(tile)))))
+                    .collect())
+            } else if src_end as usize <= tiles_per_image {
+                // Unmapped images may have been retired after their last unbind.
+                Some(vec![None; tile_count as usize])
+            } else {
+                None
             }
-            let source = map.get(&src_va);
-            Some((src_tile as usize..src_end as usize)
-                .map(|tile| {
-                    source
-                        .and_then(|image| image.tiles.get(tile))
-                        .and_then(Option::as_ref)
-                        .map(|tile| (tile.key, Some(Arc::clone(tile))))
-                })
-                .collect())
         })
     }
 
@@ -829,7 +839,7 @@ impl ComputeRunner {
         resource_va: u64,
         spec: SparseAliasSpec,
     ) -> Result<bool, GpuError> {
-        if !self.sparse_aliased_images {
+        if !self.sparse_aliased_images || !spec.supported_shape() {
             return Ok(false);
         }
         let mut map = self.sparse_images.lock().unwrap_or_else(|e| e.into_inner());
@@ -862,7 +872,10 @@ impl ComputeRunner {
         &self,
         spec: &SparseAliasSpec,
     ) -> Result<Option<LiveSparseImage>, GpuError> {
-        let mip_levels = spec.mip_levels.max(1);
+        if !spec.supported_shape() {
+            return Ok(None);
+        }
+        let mip_levels = spec.mip_levels;
         let ci = vk::ImageCreateInfo::default()
             .flags(
                 vk::ImageCreateFlags::SPARSE_BINDING
@@ -877,7 +890,7 @@ impl ComputeRunner {
                 depth: 1,
             })
             .mip_levels(mip_levels)
-            .array_layers(spec.array_layers.max(1))
+            .array_layers(spec.array_layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(spec.usage);
@@ -1238,6 +1251,23 @@ impl ComputeRunner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_shape_rejects_unmappable_layers_and_invalid_mips() {
+        let mut spec = super::SparseAliasSpec::rgba8_256();
+        assert!(spec.supported_shape());
+        spec.mip_levels = 9;
+        assert!(spec.supported_shape());
+        spec.mip_levels = 10;
+        assert!(!spec.supported_shape());
+        spec.mip_levels = 1;
+        spec.array_layers = 2;
+        assert!(!spec.supported_shape());
+        spec.array_layers = 0;
+        assert!(!spec.supported_shape());
+        spec.array_layers = 1;
+        spec.width = 0;
+        assert!(!spec.supported_shape());
+    }
     use super::*;
 
     #[test]
@@ -1294,6 +1324,58 @@ mod tests {
         assert!(runner.sparse_heap_tiles.lock().unwrap().is_empty());
         assert!(runner.sparse_images.lock().unwrap()[&a].tiles[0].is_some());
         runner.release_sparse_resource(a).unwrap();
+    }
+
+    #[test]
+    fn sparse_copy_checks_the_source_layout_not_the_destination_layout() {
+        let unavailable = |reason: &str| {
+            assert!(!crate::context::require_gpu_from_env(), "sparse test unavailable: {reason}");
+            eprintln!("SKIPPED sparse copy test: {reason}");
+        };
+        let runner = match ComputeRunner::new() {
+            Ok(runner) => runner,
+            Err(error) => {
+                unavailable(&format!("no Vulkan device: {error}"));
+                return;
+            }
+        };
+        let props = unsafe { runner.instance.get_physical_device_properties(runner.pdev) };
+        let name = unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) };
+        eprintln!("sparse copy test adapter: {}", name.to_string_lossy());
+        let (src, dst) = (0x51000, 0x52000);
+        let mut spec = SparseAliasSpec::rgba8_256();
+        spec.width = 1024;
+        spec.height = 1024;
+        if !runner.register_sparse_render_target(src, spec).unwrap() {
+            unavailable("large sparse image unsupported");
+            return;
+        }
+        if !runner.bind_sparse_tiles(dst, 0, 1, false).unwrap() {
+            unavailable("default sparse image unsupported");
+            return;
+        }
+        let (source_count, dest_count) = {
+            let map = runner.sparse_images.lock().unwrap();
+            (map[&src].tiles.len(), map[&dst].tiles.len())
+        };
+        if source_count <= dest_count {
+            unavailable("adapter did not expose different tile counts");
+            return;
+        }
+        let source_tile = dest_count as u32;
+        assert!(runner.bind_sparse_tiles(src, source_tile, 1, false).unwrap());
+        assert!(runner.copy_sparse_tile_range(dst, 0, src, source_tile, 1).unwrap());
+        let original = {
+            let map = runner.sparse_images.lock().unwrap();
+            let original = Arc::clone(map[&src].tiles[source_tile as usize].as_ref().unwrap());
+            assert!(Arc::ptr_eq(&original, map[&dst].tiles[0].as_ref().unwrap()));
+            original
+        };
+        // The same offset is outside the smaller source, even though it is
+        // valid in the larger destination. Rejection must preserve its tile.
+        assert!(!runner.copy_sparse_tile_range(src, source_tile, dst, source_tile, 1).unwrap());
+        let map = runner.sparse_images.lock().unwrap();
+        assert!(Arc::ptr_eq(&original, map[&src].tiles[source_tile as usize].as_ref().unwrap()));
     }
 
     #[test]

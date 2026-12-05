@@ -153,9 +153,8 @@ impl<B: PassBackend> Drop for ScopedBda<'_, B> {
 }
 
 /// Vulkan's guaranteed minimum `maxComputeWorkGroupCount` per dimension.
-/// `ComputeRunner` splits larger dispatches with `vkCmdDispatchBase`, so the
-/// device limit is never exceeded; this bound is a conservative input cap
-/// (8 × 65 535 texels per axis) that holds on every conformant device.
+/// A portable cap for single-dispatch passes. The runner also validates
+/// workgroup counts against the selected adapter.
 const MAX_DISPATCH_GROUPS_PER_DIM: u32 = 65_535;
 
 /// Validate inputs for `msaa_resolve.slang` before allocating or dispatching.
@@ -646,6 +645,9 @@ pub fn msaa_resolve_region_cpu_reference(
 ) -> Result<(), GpuError> {
     let px = validate_msaa_resolve_region(src.len(), dst.len(), region, sample_count, format_mode)?;
     let [_, _, rw, rh] = region.src_rect;
+    if rw == 0 || rh == 0 {
+        return Ok(());
+    }
     let packed = gather_msaa_rect(src, region, sample_count as usize, px);
     let resolved = msaa_resolve_cpu_reference(&packed, rw, rh, sample_count, format_mode)?;
     scatter_resolved_rect(&resolved, dst, region, px);
@@ -887,6 +889,9 @@ impl ComputeRunner {
         let px =
             validate_msaa_resolve_region(src.len(), dst.len(), region, sample_count, format_mode)?;
         let [_, _, rw, rh] = region.src_rect;
+        if rw == 0 || rh == 0 {
+            return Ok(());
+        }
         let packed = gather_msaa_rect(src, region, sample_count as usize, px);
         let resolved = msaa_resolve_with(self, &packed, rw, rh, sample_count, format_mode)?;
         scatter_resolved_rect(&resolved, dst, region, px);
@@ -1215,31 +1220,74 @@ mod tests {
         assert_eq!(bcpack_decode_push(1, 2, 3, 128, 16, 7).len(), 40);
     }
 
-    /// Host push builders against the push-constant blocks reflected from
-    /// the compiled Slang SPIR-V (sizes and that the host covers every byte).
+    /// Match each reflected member to the offset expected by the host packing.
     #[test]
     fn host_push_constants_match_reflected_slang_layouts() {
         use strata_runtime_shaders as rs;
-        let cases: [(&str, &[u8], usize); 9] = [
-            ("msaa_resolve", rs::MSAA_RESOLVE_SPV, msaa_resolve_push(1, 2, 3, 4, 4, 0).len()),
-            ("chunk_dirty_hash", rs::CHUNK_DIRTY_HASH_SPV, chunk_dirty_hash_push(1, 2, 3, 4).len()),
-            ("scatter_upload", rs::SCATTER_UPLOAD_SPV, scatter_upload_push(1, 2, 3, 0, 0).len()),
-            ("rect_expand", rs::RECT_EXPAND_SPV, rect_expand_push(1, 2, 3).len()),
-            ("ambient_clamp", rs::AMBIENT_CLAMP_SPV, ambient_clamp_push(1, 2, 3, 0.1, 1.0, true).len()),
-            ("overlay_hud", rs::OVERLAY_HUD_SPV, overlay_hud_push(1, 2, 3, 4, [0; 4], 0.1, 0.2, 0.3, 4).len()),
-            ("bcpack_decode", rs::BCPACK_DECODE_SPV, bcpack_decode_push(1, 2, 3, 4, 16, 7).len()),
-            ("cas_9tap", rs::CAS_9TAP_SPV, cas_9tap_push(1, 2, 3, 4, 0.5, 0.1).len()),
-            ("upscale_easu", rs::UPSCALE_EASU_SPV, upscale_push(1, 2, [1, 1], [2, 2], 0.3).len()),
+        let upscale_len = upscale_push(1, 2, [1, 1], [2, 2], 0.3).len();
+        let upscale_offsets = &[0, 8, 16, 20, 24, 28, 32, 36];
+        let cases: [(&str, &[u8], usize, &[u32]); 10] = [
+            (
+                "msaa_resolve",
+                rs::MSAA_RESOLVE_SPV,
+                msaa_resolve_push(1, 2, 3, 4, 4, 0).len(),
+                &[0, 8, 16, 20, 24, 28],
+            ),
+            (
+                "chunk_dirty_hash",
+                rs::CHUNK_DIRTY_HASH_SPV,
+                chunk_dirty_hash_push(1, 2, 3, 4).len(),
+                &[0, 8, 16, 24],
+            ),
+            (
+                "scatter_upload",
+                rs::SCATTER_UPLOAD_SPV,
+                scatter_upload_push(1, 2, 3, 0, 0).len(),
+                &[0, 8, 16, 20, 24, 28],
+            ),
+            (
+                "rect_expand",
+                rs::RECT_EXPAND_SPV,
+                rect_expand_push(1, 2, 3).len(),
+                &[0, 8, 16, 20],
+            ),
+            (
+                "ambient_clamp",
+                rs::AMBIENT_CLAMP_SPV,
+                ambient_clamp_push(1, 2, 3, 0.1, 1.0, true).len(),
+                &[0, 8, 12, 16, 20, 24, 28],
+            ),
+            (
+                "overlay_hud",
+                rs::OVERLAY_HUD_SPV,
+                overlay_hud_push(1, 2, 3, 4, [0; 4], 0.1, 0.2, 0.3, 4).len(),
+                &[0, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52],
+            ),
+            (
+                "bcpack_decode",
+                rs::BCPACK_DECODE_SPV,
+                bcpack_decode_push(1, 2, 3, 4, 16, 7).len(),
+                &[0, 8, 16, 24, 28, 32, 36],
+            ),
+            (
+                "cas_9tap",
+                rs::CAS_9TAP_SPV,
+                cas_9tap_push(1, 2, 3, 4, 0.5, 0.1).len(),
+                &[0, 8, 16, 20, 24, 28],
+            ),
+            ("upscale_easu", rs::UPSCALE_EASU_SPV, upscale_len, upscale_offsets),
+            ("upscale_rcas", rs::UPSCALE_RCAS_SPV, upscale_len, upscale_offsets),
         ];
-        for (name, spv, host_len) in cases {
+        for (name, spv, host_len, host_offsets) in cases {
             let (size, offsets) = rs::reflect_push_constant_layout(spv)
                 .unwrap_or_else(|| panic!("{name}: no push-constant block"));
             // Host blocks may carry trailing padding the shader never reads.
             assert!(host_len >= size as usize, "{name}: host {host_len} < shader {size}");
             assert!(host_len <= size.next_multiple_of(8) as usize, "{name}: host {host_len} vs shader {size}");
-            assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{name}: offsets {offsets:?}");
+            assert_eq!(offsets, host_offsets, "{name}: push-constant member offsets");
         }
-        let (detile_size, _) = rs::reflect_push_constant_layout(rs::DETILE_SPV).unwrap();
+        let (detile_size, detile_offsets) = rs::reflect_push_constant_layout(rs::DETILE_SPV).unwrap();
+        assert_eq!(detile_offsets, [0, 8, 16, 20, 24, 28]);
         let job = crate::gpu_decode::GpuDetileJob {
             width: 8,
             height: 8,
@@ -1542,9 +1590,11 @@ mod tests {
         assert!(bad(MsaaResolveRegion { dst_extent: [9, 6], ..region }));
         assert!(validate_msaa_resolve_region(src.len() - 1, dst.len(), &region, samples, 0).is_err());
         // An empty rectangle is a no-op.
-        let empty = MsaaResolveRegion { src_rect: [0, 0, 0, 0], ..region };
         let before = dst.clone();
-        msaa_resolve_region_cpu_reference(&src, &mut dst, &empty, samples, 0).unwrap();
+        for (src_rect, dst_origin) in [([9, 0, 0, 4], [8, 2]), ([0, 7, 2, 0], [1, 6])] {
+            let empty = MsaaResolveRegion { src_rect, dst_origin, ..region };
+            msaa_resolve_region_cpu_reference(&src, &mut dst, &empty, samples, 0).unwrap();
+        }
         assert_eq!(dst, before);
     }
 

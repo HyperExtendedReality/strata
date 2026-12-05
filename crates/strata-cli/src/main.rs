@@ -2801,10 +2801,9 @@ fn cmd_run(path: &str) {
     let run_started = std::time::Instant::now();
     let result = title.run();
     let guest_run_ms = run_started.elapsed().as_secs_f64() * 1000.0;
-    // From here on nothing may hang the process: a stuck flush or a guest
-    // thread that wedges teardown ends the run after a bounded wait, with the
-    // report already on disk (it is written first, below).
-    let shutdown_deadline = shutdown_watchdog(result.as_ref().ok().copied().unwrap_or(1));
+    // Bound reporting and cache flushing even if a guest thread holds a lock.
+    let shutdown_deadline = shutdown_watchdog();
+    let forced_guest_termination = strata_hle::title::exit_was_forced();
     let sample_hotspots = sampler_guard.map(|g| {
         let s = g.finish();
         s.top_hotspots(10)
@@ -2832,6 +2831,13 @@ fn cmd_run(path: &str) {
         };
         let import_stub_calls = strata_hle::thunks::unimplemented_stub_call_count();
         let called_gdk_stubs = strata_hle::gdk_api::unimplemented_calls();
+        let called_import_sites: Vec<_> = strata_hle::stubs::first_callers()
+            .into_iter()
+            .map(|caller| serde_json::json!({
+                "dll": caller.dll, "symbol": caller.symbol,
+                "calls": caller.calls, "first_caller": caller.location,
+            }))
+            .collect();
         let failed_stage = result.as_ref().err().map(|error| error.stage().to_string());
         let events = strata_hle::thunks::present_event_counts();
         let intervals = metrics.native_intervals();
@@ -2852,13 +2858,16 @@ fn cmd_run(path: &str) {
                 let bind = &module.image.bind_report;
                 serde_json::json!({"module": module.name, "hle": bind.resolved_hle,
                 "host": bind.resolved_host, "title": bind.resolved_title,
-                "deferred": bind.deferred_title_local, "unresolved": bind.unresolved})
+                "deferred": bind.deferred_title_local, "deferred_symbols": bind.deferred,
+                "unresolved": bind.unresolved})
             })
             .collect();
         let missing_files = strata_hle::files::missing_title_files();
         let [read, modify, create, delete, remove_dir] = strata_hle::vfs::operation_counts();
         let (translated, translation_failed) = strata_hle::d3d12_abi::shader_translation_counts();
-        let data = serde_json::json!({"schema_version": 1, "title": path, "status": if matches!(result, Ok(0)) && capture_error.is_none() { "finished" } else { "failed" },
+        let completed = matches!(result, Ok(0)) && !forced_guest_termination
+            && capture_error.is_none() && csv_failed.is_none();
+        let data = serde_json::json!({"schema_version": 1, "title": path, "status": if completed { "finished" } else { "failed" },
             "capture_error": capture_error,
             "exit_code": result.as_ref().ok(), "title_error": result.as_ref().err().map(ToString::to_string),
             "startup": { "load_ms": load_ms, "guest_run_ms": guest_run_ms,
@@ -2866,13 +2875,14 @@ fn cmd_run(path: &str) {
                 "used_unimplemented_calls": import_stub_calls > 0 || !called_gdk_stubs.is_empty() },
             "unimplemented_stub_calls": import_stub_calls,
             "called_import_stubs": strata_hle::stubs::called_stubs(),
+            "called_import_sites": called_import_sites,
             "called_gdk_stubs": called_gdk_stubs,
             "modules": modules,
             "d3d12": { "translated_psos": translated, "failed_pso_translations": translation_failed,
                 "undecoded_pm4": strata_hle::console_list::unknown_packets(),
                 "unsupported_pm4_effects": strata_hle::console_list::unsupported_packet_effects(),
                 "graphics_pipeline_timings": strata_gpu::perf::graphics_pipeline_timings() },
-            "shutdown": { "forced_guest_termination": strata_hle::title::exit_was_forced(),
+            "shutdown": { "forced_guest_termination": forced_guest_termination,
                 "teardown_deadline_ms": shutdown_deadline.as_millis() as u64,
                 "frame_csv_error": csv_failed },
             "missing_title_files": { "paths": missing_files.0, "total": missing_files.1 },
@@ -2930,9 +2940,12 @@ fn cmd_run(path: &str) {
     }
     match result {
         Ok(exit_code) => {
+            if forced_guest_termination {
+                eprintln!("[FAIL] Guest main thread required forced termination (guest exit code {exit_code})");
+                std::process::exit(if exit_code == 0 { 1 } else { exit_code as i32 });
+            }
             if exit_code == 0
                 && warmup_marker_pending
-                && !strata_hle::title::exit_was_forced()
                 && strata_hle::thunks::frame_counts().1 > 0
                 && let Err(e) = overlay::write_warmed_marker(&home_layout.cache_dir, build_ver)
             {
@@ -2967,25 +2980,27 @@ fn parse_shutdown_timeout(value: Option<&str>) -> std::time::Duration {
     }
 }
 
-/// Starts a detached watchdog that ends the process with `code` if teardown
+/// Starts a detached watchdog that ends the process with ERROR_TIMEOUT if teardown
 /// (report, caches, process exit) takes longer than the budget, e.g. because a
 /// guest thread holds a lock the flush needs. Returns the budget.
 #[cfg(windows)]
-fn shutdown_watchdog(code: u32) -> std::time::Duration {
+fn shutdown_watchdog() -> std::time::Duration {
     unsafe extern "system" {
         fn TerminateProcess(process: isize, code: u32) -> i32;
     }
+    const ERROR_TIMEOUT: u32 = 1460;
     let budget = parse_shutdown_timeout(std::env::var("STRATA_SHUTDOWN_TIMEOUT_MS").ok().as_deref());
     if !budget.is_zero() {
-        let _ = std::thread::Builder::new().name("shutdown-watchdog".into()).spawn(move || {
+        let watchdog = std::thread::Builder::new().name("shutdown-watchdog".into()).spawn(move || {
             std::thread::sleep(budget);
-            eprintln!(
-                "[FAIL] Teardown exceeded {} ms; terminating the process with code {code}",
-                budget.as_millis()
-            );
+            // Terminate without acquiring stderr or other process locks.
             // SAFETY: the pseudo-handle -1 is this process.
-            unsafe { TerminateProcess(-1, code) };
+            unsafe { TerminateProcess(-1, ERROR_TIMEOUT) };
         });
+        if let Err(error) = watchdog {
+            eprintln!("[FAIL] Cannot start the teardown watchdog: {error}");
+            std::process::exit(1);
+        }
     }
     budget
 }
@@ -3287,6 +3302,39 @@ mod cli_unit_tests {
         assert_eq!(parse_shutdown_timeout(Some("junk")), Duration::from_secs(15));
         assert_eq!(parse_shutdown_timeout(Some("250")), Duration::from_millis(250));
         assert!(parse_shutdown_timeout(Some("0")).is_zero());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_watchdog_exits_nonzero() {
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "STRATA_TEST_SHUTDOWN_WATCHDOG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(shutdown_watchdog(), Duration::from_millis(25));
+            std::thread::sleep(Duration::from_secs(10));
+            panic!("shutdown watchdog did not terminate the child");
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli_unit_tests::shutdown_watchdog_exits_nonzero"])
+            .env(CHILD, "1")
+            .env("STRATA_SHUTDOWN_TIMEOUT_MS", "25")
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(1460));
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("watchdog child timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

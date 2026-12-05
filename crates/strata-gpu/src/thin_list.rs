@@ -6,37 +6,11 @@
 //! - `STRATA_BIND_CACHE`: skips redundant render-target & pipeline rebinds.
 //! - Integer render-target blend sanitization (console ignores blend on integer RTs,
 //!   Vulkan/D3D12 reject the pipeline).
-//! - Dispatches over the device's group-count limit split, not clamped (a clamp
-//!   drops the groups past 65,535: blocky patches).
+//! - Dispatch recording preserves the original group counts for replay validation.
 //! - Compute-written texture readback scheduling (fixes water/boat CPU physics).
 
 /// The smallest `maxComputeWorkGroupCount` Vulkan guarantees per dimension.
 pub const MAX_INDIRECT_DISPATCH_GROUPS: u32 = 65_535;
-
-/// Splits a dispatch of `groups` into `(base, count)` pieces no larger than
-/// `limit` in any dimension, covering every group exactly once (for
-/// `vkCmdDispatchBase`, which keeps each group's `WorkgroupId`).
-pub fn split_dispatch(groups: [u32; 3], limit: [u32; 3]) -> Vec<([u32; 3], [u32; 3])> {
-    let limit = limit.map(|l| l.max(1));
-    let mut out = Vec::new();
-    let mut bz = 0;
-    while bz < groups[2] {
-        let cz = limit[2].min(groups[2] - bz);
-        let mut by = 0;
-        while by < groups[1] {
-            let cy = limit[1].min(groups[1] - by);
-            let mut bx = 0;
-            while bx < groups[0] {
-                let cx = limit[0].min(groups[0] - bx);
-                out.push(([bx, by, bz], [cx, cy, cz]));
-                bx += cx;
-            }
-            by += cy;
-        }
-        bz += cz;
-    }
-    out
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PipelineKey(pub u64);
@@ -667,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn large_dispatches_are_split_not_clamped() {
+    fn recording_preserves_large_dispatch_counts_for_replay() {
         let mut list = ThinCommandList::new();
         list.dispatch(100_000, 1, 1, [1, 1, 1], false);
         assert_eq!(
@@ -680,20 +654,6 @@ mod tests {
             }
         );
 
-        let pieces = split_dispatch([100_000, 70_000, 1], [65_535; 3]);
-        assert_eq!(pieces.len(), 4);
-        assert_eq!(pieces[1], ([65_535, 0, 0], [34_465, 65_535, 1]));
-        assert_eq!(pieces[3], ([65_535, 65_535, 0], [34_465, 4_465, 1]));
-        let covered: u64 = pieces
-            .iter()
-            .map(|(_, c)| c.iter().map(|&n| u64::from(n)).product::<u64>())
-            .sum();
-        assert_eq!(covered, 100_000 * 70_000);
-        assert_eq!(
-            split_dispatch([4, 4, 4], [65_535; 3]),
-            [([0, 0, 0], [4, 4, 4])]
-        );
-        assert!(split_dispatch([0, 1, 1], [65_535; 3]).is_empty());
     }
 }
 

@@ -589,7 +589,7 @@ fn linux_loader_tls_directory_parity_conformance() {
         }
     );
 
-    let block = materialize_tls_block(&parsed, &image_buf);
+    let block = materialize_tls_block(&parsed, &image_buf).expect("TLS block should materialize");
     assert_eq!(block.len(), 24);
     assert_eq!(&block[..16], &tls_init_bytes);
     assert_eq!(&block[16..], &[0u8; 8]);

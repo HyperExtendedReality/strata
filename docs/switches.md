@@ -405,7 +405,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_WARMUP_RESTART`: Track graphics warmup per build (`1`). A run writes the `warmed` marker after the Vulkan swapchain accepts a frame and the guest exits cleanly, with pipeline caching and prewarming enabled.
 - `STRATA_EXIT_GRACE_MS`: Grace period in milliseconds for the guest main thread to unwind after the title requests exit (default `5000`).
 - `STRATA_RUN_TIMEOUT_MS`: Maximum guest run time in milliseconds (unset or `0` disables the limit).
-- `STRATA_SHUTDOWN_TIMEOUT_MS`: Maximum CLI teardown time after the title returns, including report and pipeline cache writes (default `15000`, `0` disables the limit).
+- `STRATA_SHUTDOWN_TIMEOUT_MS` sets the CLI teardown limit after the title returns. It includes report and pipeline-cache writes and defaults to `15000` milliseconds. Use `0` to disable the limit. If teardown times out, the Windows CLI exits with code `1460`. Report and cache writes may still be pending at that point.
 - `STRATA_FIRST_START_RESTART`: Opt-in first-run auto-restart delay in seconds (default `30`) after world entry to clear the new-build 14 fps lock.
 - `STRATA_SHADER_OPT`: Experimental shader optimization bitmask (e.g. `63` or `191` for cross-branch raw SRV load reuse), keyed into shader cache.
 - `STRATA_LOOPS_WAVE`: Enable wave-loop shader lowering switch, keyed into shader cache (`1`).

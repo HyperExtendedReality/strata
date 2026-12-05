@@ -25,7 +25,7 @@
 use std::ffi::{CStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
@@ -50,6 +50,7 @@ unsafe extern "system" {
         flags: u32,
         tid: *mut u32,
     ) -> Handle;
+    fn ResumeThread(handle: Handle) -> u32;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     fn GetExitCodeThread(handle: Handle, code: *mut u32) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
@@ -64,6 +65,10 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_DLL_INIT_FAILED: u32 = 1114;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
 const LOAD_AS_DATA: u32 = 0x2 | 0x20 | 0x40;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
 
@@ -674,7 +679,7 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
 }
 
 static GUEST_MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static GUEST_MAIN_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static STARTUP_ATTACH_FAILED: Mutex<Option<String>> = Mutex::new(None);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EXIT_CODE: AtomicU32 = AtomicU32::new(0);
 static EXIT_FORCED: AtomicBool = AtomicBool::new(false);
@@ -741,6 +746,7 @@ unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
         crate::crash::log_line(&format!(
             "aborting title startup: DllMain of {failed} returned FALSE"
         ));
+        *STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(failed);
         return ERROR_DLL_INIT_FAILED;
     }
     // SAFETY: imports bound; this is the title's main thread.
@@ -767,44 +773,67 @@ impl Title {
         if self.main.image.entry_point == 0 {
             return Err(MapError::ExecFailed("image has no entry point".into()));
         }
+        EXIT_REQUESTED.store(false, Ordering::SeqCst);
         EXIT_REQUESTED_AT.store(0, Ordering::SeqCst);
         EXIT_FORCED.store(false, Ordering::SeqCst);
+        *STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _veh = crate::veh::VehGuard::install();
         crate::stacks::schedule_from_env();
         let mut tid = 0u32;
         // SAFETY: `guest_main` takes the leaked module; the stack is the
-        // header's reservation (8 MiB at least, like the console).
+        // header's reservation (8 MiB at least, like the console). Keep it
+        // suspended until even an immediate ExitProcess will see its guest ID.
         let handle = unsafe {
             CreateThread(
                 std::ptr::null_mut(),
                 self.main.image.guest_stack_size(),
                 guest_main,
                 self.main as *const TitleModule as *mut c_void,
-                0,
+                CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION,
                 &mut tid,
             )
         };
         if handle.is_null() {
             return Err(MapError::ExecFailed(
-                std::io::Error::last_os_error().to_string(),
+                format!("CreateThread: {}", std::io::Error::last_os_error()),
             ));
         }
         GUEST_MAIN_TID.store(tid, Ordering::SeqCst);
-        GUEST_MAIN_HANDLE.store(handle as usize, Ordering::SeqCst);
-        let mut code = 0u32;
+        // SAFETY: this is the handle to the suspended guest main thread.
+        if unsafe { ResumeThread(handle) } == u32::MAX {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                TerminateThread(handle, 1);
+                CloseHandle(handle);
+            }
+            GUEST_MAIN_TID.store(0, Ordering::SeqCst);
+            return Err(MapError::ExecFailed(format!("ResumeThread: {error}")));
+        }
+
         let grace = exit_grace();
         let run_limit = run_timeout();
         let started = std::time::Instant::now();
         let mut limit_hit = false;
-        const WAIT_OBJECT_0: u32 = 0;
         // Bounded wait: a title that asked to exit but whose main thread is
         // wedged (or any run past `STRATA_RUN_TIMEOUT_MS`) is stopped here, so
         // the caller can still flush its report instead of hanging forever or
         // being killed from another thread.
-        loop {
+        let result = loop {
             // SAFETY: our own thread handle.
-            if unsafe { WaitForSingleObject(handle, 100) } == WAIT_OBJECT_0 {
-                break;
+            match unsafe { WaitForSingleObject(handle, 100) } {
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    if unsafe { GetExitCodeThread(handle, &mut code) } == 0 {
+                        let error = std::io::Error::last_os_error();
+                        break Err(MapError::ExecFailed(format!("GetExitCodeThread: {error}")));
+                    }
+                    break Ok(code);
+                }
+                WAIT_TIMEOUT => {}
+                _ => {
+                    let error = std::io::Error::last_os_error();
+                    break Err(MapError::ExecFailed(format!("WaitForSingleObject: {error}")));
+                }
             }
             if !limit_hit && run_limit.is_some_and(|l| started.elapsed() >= l) {
                 limit_hit = true;
@@ -822,28 +851,44 @@ impl Title {
                     grace.as_millis(),
                     EXIT_CODE.load(Ordering::SeqCst)
                 ));
+                let code = EXIT_CODE.load(Ordering::SeqCst);
+                // SAFETY: our own thread handle. The guest may be holding host
+                // locks, so the caller bounds reporting and teardown.
+                if unsafe { TerminateThread(handle, code) } == 0 {
+                    let error = std::io::Error::last_os_error();
+                    break Err(MapError::ExecFailed(format!("TerminateThread: {error}")));
+                }
                 EXIT_FORCED.store(true, Ordering::SeqCst);
-                code = EXIT_CODE.load(Ordering::SeqCst);
-                // SAFETY: our own thread handle; the guest holds no host
-                // locks this thread needs after the report is written.
-                unsafe { TerminateThread(handle, code) };
-                break;
+                // TerminateThread requests termination asynchronously. Confirm
+                // it before starting teardown, with a bound on kernel waits.
+                break match unsafe { WaitForSingleObject(handle, 1_000) } {
+                    WAIT_OBJECT_0 => Ok(code),
+                    WAIT_TIMEOUT => Err(MapError::ExecFailed(
+                        "guest main thread did not stop after TerminateThread".into(),
+                    )),
+                    _ => Err(MapError::ExecFailed(format!(
+                        "waiting for forced guest termination: {}",
+                        std::io::Error::last_os_error()
+                    ))),
+                };
             }
-        }
+        };
         // SAFETY: our own thread handle.
-        unsafe {
-            if !EXIT_FORCED.load(Ordering::SeqCst) {
-                GetExitCodeThread(handle, &mut code);
-            }
-            CloseHandle(handle);
-        }
+        unsafe { CloseHandle(handle) };
         GUEST_MAIN_TID.store(0, Ordering::SeqCst);
-        GUEST_MAIN_HANDLE.store(0, Ordering::SeqCst);
-        if EXIT_REQUESTED.swap(false, Ordering::SeqCst) {
-            code = EXIT_CODE.load(Ordering::SeqCst);
+        let requested = EXIT_REQUESTED.swap(false, Ordering::SeqCst);
+        let code = result?;
+        if exit_was_forced() {
+            return Ok(code);
         }
         crate::input::stop_all_rumble();
-        Ok(code)
+        if let Some(module) = STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(MapError::AttachFailed {
+                module,
+                reason: "DllMain returned FALSE".into(),
+            });
+        }
+        Ok(if requested { EXIT_CODE.load(Ordering::SeqCst) } else { code })
     }
 }
 

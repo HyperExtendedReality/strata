@@ -264,7 +264,7 @@ pub struct ComputeRunner {
     pub native_wave64: bool,
     pub native_wave64_stages: vk::ShaderStageFlags,
     pub subgroup_size_control: bool,
-    /// `maxComputeWorkGroupCount`: dispatches beyond it are split.
+    /// Per-axis `maxComputeWorkGroupCount` of the selected adapter.
     pub max_workgroup_count: [u32; 3],
     pipeline_cache: vk::PipelineCache,
     pub(crate) pipeline_cache_lock: Mutex<()>,
@@ -1531,6 +1531,7 @@ impl ComputeRunner {
         accesses: &[(u64, bool)],
         wait_upload: bool,
     ) -> Result<crate::queues::QueueSubmitPlan, GpuError> {
+        self.validate_dispatch_groups(groups)?;
         let plan = self.plan_async_compute_submit(accesses, wait_upload);
         if self.async_compute_queue.is_some() {
             self.dispatch_dedicated_bda_batch(spirv_words, [(push_bytes, groups)])?;
@@ -2078,6 +2079,10 @@ impl ComputeRunner {
         size: u64,
     ) -> Result<BdaBuffer, GpuError> {
         let ext = self.ext_host_mem.as_ref().ok_or(GpuError::NoDevice)?;
+        let align = self.min_host_pointer_alignment.max(1);
+        if !valid_host_import_range(host_ptr as usize, size, align, 0) {
+            return Err(GpuError::HostMemory);
+        }
         unsafe {
             let mut ext_buf_ci = vk::ExternalMemoryBufferCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
@@ -2132,8 +2137,13 @@ impl ComputeRunner {
                 }
             };
 
-            let align = self.min_host_pointer_alignment.max(1);
-            let alloc_size = req.size.max(size).next_multiple_of(align);
+            // Vulkan may require more backing memory than the buffer size.
+            // The caller only guarantees `size` bytes, so do not import beyond it.
+            if !valid_host_import_range(host_ptr as usize, size, align, req.size) {
+                self.device.destroy_buffer(buffer, None);
+                return Err(GpuError::HostMemory);
+            }
+            let alloc_size = size;
 
             let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -2643,6 +2653,7 @@ impl ComputeRunner {
         spirv_words: &[u32],
         dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
     ) -> Result<(), GpuError> {
+        let dispatches = self.validate_dispatch_batch(dispatches)?;
         let (family, queue) = self.async_compute_queue.expect("dedicated queue checked");
         let pipeline = self.pipeline_for(spirv_words, None)?;
         let pool = unsafe {
@@ -2691,12 +2702,8 @@ impl ComputeRunner {
                             push_bytes,
                         );
                     }
-                    for (base, count) in
-                        crate::thin_list::split_dispatch(groups, self.max_workgroup_count)
-                    {
-                        self.device.cmd_dispatch_base(
-                            cmd, base[0], base[1], base[2], count[0], count[1], count[2],
-                        );
+                    if !groups.contains(&0) {
+                        self.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
                     }
                     let next_dispatch = [vk::MemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -2797,9 +2804,8 @@ impl ComputeRunner {
     /// Dispatch a SPIR-V 1.6 compute shader, optionally requesting a specific hardware
     /// subgroup size (e.g. 32 or 64) when `subgroupSizeControl` is supported.
     ///
-    /// Group counts beyond `maxComputeWorkGroupCount` are split into several
-    /// `vkCmdDispatchBase` calls in one submission, so every group runs with
-    /// its own `WorkgroupId` (a clamp would silently drop the rest).
+    /// Group counts beyond the adapter limits require shader-aware tiling
+    /// that preserves logical workgroup IDs.
     pub fn dispatch_spirv_with_subgroup_size(
         &self,
         spirv_words: &[u32],
@@ -2825,6 +2831,7 @@ impl ComputeRunner {
         required_subgroup_size: Option<u32>,
         images: &crate::images::ImageBindings,
     ) -> Result<(), GpuError> {
+        self.validate_dispatch_groups(groups)?;
         let pipeline = self.pipeline_for(spirv_words, required_subgroup_size)?;
         // SAFETY: freed below, after the submission is waited on.
         let set = unsafe { self.image_set(images)? };
@@ -2839,11 +2846,34 @@ impl ComputeRunner {
         spirv_words: &[u32],
         dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
     ) -> Result<(), GpuError> {
+        let dispatches = self.validate_dispatch_batch(dispatches)?;
         let pipeline = self.pipeline_for(spirv_words, None)?;
         let set = unsafe { self.image_set(&Default::default())? };
         let result = unsafe { self.dispatch_recorded(pipeline, set, dispatches) };
         unsafe { self.free_image_set(set) };
         result
+    }
+
+    fn validate_dispatch_groups(&self, groups: [u32; 3]) -> Result<(), GpuError> {
+        let limits = self.max_workgroup_count;
+        // Zero-sized dispatches record no Vulkan command.
+        if !groups.contains(&0) && groups.iter().zip(limits).any(|(&count, limit)| count > limit) {
+            return Err(GpuError::DispatchGroups { groups, limits });
+        }
+        Ok(())
+    }
+
+    fn validate_dispatch_batch<'a>(
+        &self,
+        dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
+    ) -> Result<Vec<(&'a [u8], [u32; 3])>, GpuError> {
+        dispatches
+            .into_iter()
+            .map(|(push, groups)| {
+                self.validate_dispatch_groups(groups)?;
+                Ok((push, groups))
+            })
+            .collect()
     }
 
     /// Records several command lists of image-free compute dispatches into
@@ -2865,6 +2895,9 @@ impl ComputeRunner {
         &self,
         lists: &[Vec<ListDispatch<'_>>],
     ) -> Result<(), ParallelDispatchError> {
+        for d in lists.iter().flatten() {
+            self.validate_dispatch_groups(d.groups)?;
+        }
         let mut resolved = Vec::with_capacity(lists.len());
         for list in lists {
             let mut out = Vec::with_capacity(list.len());
@@ -2879,7 +2912,6 @@ impl ComputeRunner {
         // SAFETY: freed below, after the submission is waited on.
         let set = unsafe { self.image_set(&Default::default())? };
         let layout = self.pipe_layout;
-        let max = self.max_workgroup_count;
         let result = self.record_and_submit_independent(&resolved, |dev, cmd, list| unsafe {
             let full = [vk::MemoryBarrier2::default()
                 .src_stage_mask(
@@ -2909,10 +2941,8 @@ impl ComputeRunner {
                 if !push.is_empty() {
                     dev.cmd_push_constants(cmd, layout, PUSH_STAGES, 0, push);
                 }
-                for (base, count) in crate::thin_list::split_dispatch(groups, max) {
-                    dev.cmd_dispatch_base(
-                        cmd, base[0], base[1], base[2], count[0], count[1], count[2],
-                    );
+                if !groups.contains(&0) {
+                    dev.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
                 }
             }
             let host_read = [vk::MemoryBarrier2::default()
@@ -2933,6 +2963,7 @@ impl ComputeRunner {
 
     /// # Safety
     /// `set` stays valid until this returns.
+    /// Every group count must pass `validate_dispatch_groups`.
     unsafe fn dispatch_recorded<'a>(
         &self,
         pipeline: vk::Pipeline,
@@ -2983,12 +3014,8 @@ impl ComputeRunner {
                         push_bytes,
                     );
                 }
-                for (base, count) in
-                    crate::thin_list::split_dispatch(groups, self.max_workgroup_count)
-                {
-                    self.device.cmd_dispatch_base(
-                        cmd, base[0], base[1], base[2], count[0], count[1], count[2],
-                    );
+                if !groups.contains(&0) {
+                    self.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
                 }
             }
             let host_read = [vk::MemoryBarrier2::default()
@@ -3075,7 +3102,6 @@ impl ComputeRunner {
                 stage = stage.specialization_info(&spec_info);
             }
             let pipe_ci = [vk::ComputePipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::DISPATCH_BASE)
                 .stage(stage)
                 .layout(self.pipe_layout)];
             let _compile_token = crate::compilemem::CompileMemoryGuard::global()
@@ -4096,6 +4122,40 @@ fn compatible_pipeline_cache_header(data: &[u8], props: &vk::PhysicalDevicePrope
         && word(8) == props.vendor_id
         && word(12) == props.device_id
         && header[16..32] == props.pipeline_cache_uuid
+}
+
+// The allocation passed to Vulkan must fit within the caller-owned host range.
+fn valid_host_import_range(ptr: usize, size: u64, align: u64, required: u64) -> bool {
+    ptr != 0
+        && size != 0
+        && align != 0
+        && (ptr as u64) % align == 0
+        && size % align == 0
+        && required <= size
+        && usize::try_from(size)
+            .ok()
+            .and_then(|len| ptr.checked_add(len))
+            .is_some()
+}
+
+#[cfg(test)]
+mod host_import_range_tests {
+    use super::valid_host_import_range;
+
+    #[test]
+    fn import_never_extends_past_owned_host_pages() {
+        assert!(valid_host_import_range(0x1000, 0x2000, 0x1000, 0x2000));
+        assert!(!valid_host_import_range(0x1000, 0x2000, 0x1000, 0x3000));
+        assert!(!valid_host_import_range(0, 0x2000, 0x1000, 0));
+        assert!(!valid_host_import_range(0x1001, 0x2000, 0x1000, 0));
+        assert!(!valid_host_import_range(0x1000, 0x2001, 0x1000, 0));
+        assert!(!valid_host_import_range(
+            usize::MAX - 0xfff,
+            0x1000,
+            0x1000,
+            0
+        ));
+    }
 }
 
 #[cfg(test)]

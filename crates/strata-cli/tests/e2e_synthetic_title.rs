@@ -15,8 +15,8 @@
 //!     code (`0x80 + failed-check mask`), or exits with the requested code.
 //!
 //! Tests skip (print `SKIPPED ...`) when preconditions are missing: not
-//! Windows x86-64 (compiled out), the host refuses to map the unsigned test
-//! image (Smart App Control), or `run` cannot start without a GPU.
+//! Windows x86-64 (compiled out), or the host refuses to map the unsigned test
+//! image (Smart App Control).
 //! See `docs/TESTING_E2E.md`.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
@@ -45,6 +45,7 @@ const DLL_K32: u32 = RDATA + 0x104;
 const DLL_MISSING: u32 = RDATA + 0x114;
 const TLS_DIR: u32 = RDATA + 0x130;
 const TLS_CALLBACKS: u32 = RDATA + 0x160;
+const NAME_CREATE_THREAD: u32 = RDATA + 0x178;
 
 // .data layout
 const TLS_MASK: u32 = DATA;
@@ -56,6 +57,7 @@ const IAT_K32: u32 = DATA + 0x50; // ExitProcess, GetCurrentProcessId
 const IAT_MISSING: u32 = DATA + 0x70;
 
 const TLS_CALLBACK: u32 = TEXT + 0x100;
+const EXIT_THREAD: u32 = TEXT + 0x140;
 
 /// Exit codes the title never produces itself on success.
 const FAILURE_BASE: i32 = 0x80;
@@ -67,9 +69,16 @@ struct TitleSpec {
     via_exit_process: bool,
     /// Call the unresolved import (and expect 0 back).
     call_missing: bool,
+    /// Ask to exit from a worker while the guest main thread stays busy.
+    force_exit: bool,
 }
 
-const RETURNS_0: TitleSpec = TitleSpec { exit_code: 0, via_exit_process: false, call_missing: false };
+const RETURNS_0: TitleSpec = TitleSpec {
+    exit_code: 0,
+    via_exit_process: false,
+    call_missing: false,
+    force_exit: false,
+};
 
 fn rip(code: &mut Vec<u8>, opcode: &[u8], target: u32) {
     let at_rva = TEXT + code.len() as u32;
@@ -121,6 +130,20 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
 
     let mut pe = TestPe::default();
     pe.text = code;
+    if spec.force_exit {
+        // CreateThread(NULL, 0, exit_thread, NULL, 0, NULL).
+        pe.text = vec![0x48, 0x83, 0xEC, 0x38, 0x31, 0xC0, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC9];
+        rip(&mut pe.text, &[0x4C, 0x8D, 0x05], EXIT_THREAD); // lea r8,[exit_thread]
+        pe.text.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x28]);
+        rip(&mut pe.text, &[0xFF, 0x15], IAT_K32 + 16);
+        // A null handle returns 255. On success, spin until the loader stops us.
+        pe.text.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x04, 0xF3, 0x90, 0xEB, 0xFC]);
+        pe.text.extend_from_slice(&[0xB8, 0xFF, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3]);
+        let mut worker = vec![0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9]; // ExitProcess(0)
+        rip_at(&mut worker, EXIT_THREAD, &[0xFF, 0x15], IAT_K32);
+        worker.push(0xCC); // ExitProcess does not return.
+        at(&mut pe.text, (EXIT_THREAD - TEXT) as usize, &worker);
+    }
     // TLS callback(hModule, reason, reserved): mask |= 1 << (reason & 31)
     let mut cb = vec![0x89, 0xD1, 0x83, 0xE1, 0x1F, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xD3, 0xE0];
     rip_at(&mut cb, TLS_CALLBACK, &[0x48, 0x8D, 0x15], TLS_MASK); // lea rdx,[mask]
@@ -142,7 +165,11 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
     at(&mut pe.rdata, 0x60, &[0; 4]); // keep rdata long enough before the tables below
     let thunks = |rvas: &[u32]| rvas.iter().flat_map(|r| u64::from(*r).to_le_bytes()).collect::<Vec<u8>>();
     let int_xgr = thunks(&[NAME_DEVTYPE, 0]);
-    let int_k32 = thunks(&[NAME_EXIT, NAME_GPID, 0]);
+    let int_k32 = if spec.force_exit {
+        thunks(&[NAME_EXIT, NAME_GPID, NAME_CREATE_THREAD, 0])
+    } else {
+        thunks(&[NAME_EXIT, NAME_GPID, 0])
+    };
     let int_missing = thunks(&[NAME_MISSING, 0]);
     at(&mut pe.rdata, (INT_XGR - RDATA) as usize, &int_xgr);
     at(&mut pe.rdata, (INT_K32 - RDATA) as usize, &int_k32);
@@ -157,6 +184,9 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
         entry.extend_from_slice(name.as_bytes());
         entry.push(0);
         at(&mut pe.rdata, (rva - RDATA) as usize, &entry);
+    }
+    if spec.force_exit {
+        at(&mut pe.rdata, (NAME_CREATE_THREAD - RDATA) as usize, b"\0\0CreateThread\0");
     }
     for (rva, name) in [
         (DLL_XGR, "xgameruntime.dll"),
@@ -352,8 +382,6 @@ fn skip_reason(o: &Outcome) -> Option<&'static str> {
     let all = o.all().to_ascii_lowercase();
     if all.contains("smart app control") || all.contains("error 225") || all.contains("error 1260") {
         Some("host policy refuses to map unsigned test images (Smart App Control / AppLocker)")
-    } else if all.contains("vulkan") && (all.contains("no ") || all.contains("fail")) && o.code != Some(0) && !all.contains("title exited") {
-        Some("no usable Vulkan 1.3 GPU")
     } else {
         None
     }
@@ -457,6 +485,107 @@ fn exit_process_with_zero_is_a_clean_exit() {
 }
 
 #[test]
+fn rejecting_dll_attach_reports_the_failing_module() {
+    let sandbox = Sandbox::new("attach-failure");
+    let exe = sandbox.write("synthetic_title.exe", &build_title(RETURNS_0));
+    // Supply a title-local DLL for the synthetic fixture's missing import.
+    // Its DllMain returns FALSE, so startup must stop before the EXE entry.
+    let dll_name = "strata_e2e_missing.dll";
+    let dependency_name = "strata_e2e_dependency.dll";
+    let marker = sandbox.dir.join("dependency-detached.marker");
+    let mut code = vec![0x83, 0xFA, 0x00, 0x75, 0x00]; // if reason != PROCESS_DETACH, return
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x38]); // shadow space and three stack arguments
+    rip(&mut code, &[0x48, 0x8D, 0x0D], DATA + 0x20); // path
+    code.extend_from_slice(&[0xBA, 0x00, 0x00, 0x00, 0x40]); // GENERIC_WRITE
+    code.extend_from_slice(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]); // no sharing or security
+    code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x20, 2, 0, 0, 0]); // CREATE_ALWAYS
+    code.extend_from_slice(&[0xC7, 0x44, 0x24, 0x28, 0x80, 0, 0, 0]); // normal file
+    code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x30, 0, 0, 0, 0]);
+    rip(&mut code, &[0xFF, 0x15], DATA); // CreateFileW
+    code.extend_from_slice(&[0x48, 0x89, 0xC1]);
+    rip(&mut code, &[0xFF, 0x15], DATA + 8); // CloseHandle
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38]);
+    code[4] = (code.len() - 5).try_into().unwrap();
+    code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0xC3]);
+    let mut dependency = TestPe {
+        dll: true,
+        dll_name: dependency_name.into(),
+        text: code,
+        exports: vec![("Dependency".into(), TEXT)],
+        ..Default::default()
+    };
+    for (offset, value) in [(0, RDATA + 0x40), (12, RDATA + 0x90), (16, DATA)] {
+        at(&mut dependency.rdata, offset, &value.to_le_bytes());
+    }
+    for (offset, value) in [(0x40, RDATA + 0x60), (0x48, RDATA + 0x70)] {
+        at(&mut dependency.rdata, offset, &u64::from(value).to_le_bytes());
+        at(&mut dependency.data, offset - 0x40, &u64::from(value).to_le_bytes());
+    }
+    at(&mut dependency.rdata, 0x60, b"\0\0CreateFileW\0");
+    at(&mut dependency.rdata, 0x70, b"\0\0CloseHandle\0");
+    at(&mut dependency.rdata, 0x90, b"kernel32.dll\0");
+    let path: Vec<u8> = marker.to_string_lossy().encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    at(&mut dependency.data, 0x20, &path);
+    dependency.dirs.push((1, RDATA, 40));
+    sandbox.write(dependency_name, &dependency.build());
+    let mut dll = TestPe {
+        dll: true,
+        dll_name: dll_name.into(),
+        text: vec![0x31, 0xC0, 0xC3], // xor eax,eax; ret
+        exports: vec![("StrataE2eNotImplemented".into(), TEXT)],
+        ..Default::default()
+    };
+    // Import the dependency so it is mapped and attached before this DLL.
+    for (offset, value) in [(0, RDATA + 0x40), (12, RDATA + 0x70), (16, DATA)] {
+        at(&mut dll.rdata, offset, &value.to_le_bytes());
+    }
+    at(&mut dll.rdata, 0x40, &u64::from(RDATA + 0x60).to_le_bytes());
+    at(&mut dll.rdata, 0x48, &[0; 8]);
+    at(&mut dll.rdata, 0x60, b"\0\0Dependency\0");
+    at(&mut dll.rdata, 0x70, b"strata_e2e_dependency.dll\0");
+    at(&mut dll.data, 0, &u64::from(RDATA + 0x60).to_le_bytes());
+    at(&mut dll.data, 8, &[0; 8]);
+    dll.dirs.push((1, RDATA, 40));
+    sandbox.write(dll_name, &dll.build());
+
+    let outcome = run_title(&sandbox, &exe, &[]);
+    assert_clean(&outcome);
+    skip_if_unrunnable!(outcome);
+    assert_eq!(outcome.code, Some(1), "{}", outcome.all());
+    let report = sandbox.report().expect("attach failure report");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["startup"]["failed_stage"], "attach");
+    assert!(report["exit_code"].is_null());
+    let error = report["title_error"].as_str().unwrap();
+    assert!(error.contains(dll_name) && error.contains("DllMain returned FALSE"), "{error}");
+    let log = sandbox.crash_log();
+    assert!(log.contains("aborting title startup"), "{log}");
+    assert!(log.contains(&format!("unloaded title module {dependency_name}")), "{log}");
+    assert!(log.contains(&format!("unloaded title module {dll_name}")), "{log}");
+    assert!(marker.is_file(), "dependency did not receive process detach: {log}");
+}
+
+#[test]
+fn forced_shutdown_fails_even_when_guest_requests_zero() {
+    let sb = Sandbox::new("forced-exit");
+    let spec = TitleSpec { force_exit: true, ..RETURNS_0 };
+    let exe = sb.write("synthetic_title.exe", &build_title(spec));
+    let outcome = run_title(&sb, &exe, &[]);
+    assert_clean(&outcome);
+    skip_if_unrunnable!(outcome);
+    assert_eq!(outcome.code, Some(1), "{}", outcome.all());
+    assert!(
+        outcome.stderr.contains("forced termination (guest exit code 0)"),
+        "{}",
+        outcome.all(),
+    );
+    let report = sb.report().expect("forced shutdown report");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["shutdown"]["forced_guest_termination"], true);
+}
+
+#[test]
 fn calling_unresolved_import_with_zero_policy_is_reported_by_name() {
     let spec = TitleSpec { call_missing: true, ..RETURNS_0 };
     let Some((sb, out)) = run_ok("callzero", spec, &["--unimplemented", "zero"]) else { return };
@@ -466,6 +595,16 @@ fn calling_unresolved_import_with_zero_policy_is_reported_by_name() {
     assert_eq!(report["startup"]["used_unimplemented_calls"], true);
     let called = report["called_import_stubs"].to_string();
     assert!(called.contains("StrataE2eNotImplemented"), "called stubs: {called}");
+    let sites = report["called_import_sites"].as_array().unwrap();
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    let site = &sites[0];
+    assert_eq!(site["dll"], "strata_e2e_missing.dll");
+    assert_eq!(site["symbol"], "StrataE2eNotImplemented");
+    assert_eq!(site["calls"], 1);
+    assert!(
+        site["first_caller"].as_str().unwrap().starts_with("synthetic_title.exe+0x"),
+        "{site}"
+    );
 }
 
 #[test]
@@ -591,6 +730,21 @@ fn foreign_machine_is_rejected_actionably() {
     let mut image = build_title(RETURNS_0);
     at(&mut image, 0x44, &0xAA64u16.to_le_bytes());
     expect_load_failure("arm64", Some(image), "parse", &["unsupported machine type", "0xAA64"]);
+}
+
+#[test]
+fn tls_directory_in_headers_reports_prepare_failure() {
+    let mut image = build_title(RETURNS_0);
+    // The loader must not clear the TLS callback field inside PE headers.
+    // Keep the rest of the image valid to exercise preparation, not parsing.
+    const TLS_DIRECTORY_ENTRY: usize = 0x40 + 24 + 112 + 9 * 8;
+    at(&mut image, TLS_DIRECTORY_ENTRY, &0x100u32.to_le_bytes());
+    expect_load_failure(
+        "tls-in-headers",
+        Some(image),
+        "prepare",
+        &["TLS directory write targets PE headers"],
+    );
 }
 
 #[test]

@@ -56,7 +56,9 @@ pub const UPSCALE_BILINEAR_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/upscale_bilinear.spv"));
 
 /// Minimal SPIR-V push-constant block reflector: returns `(total_bytes, member_offsets)`
-/// for the `PushConstant` `OpVariable` in a compiled SPIR-V module.
+/// for the `PushConstant` `OpVariable` in a compiled SPIR-V module. Returns
+/// `None` for unsupported member types (including arrays and nested structs)
+/// or malformed input; this is not a general SPIR-V validator.
 pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
     use std::collections::HashMap;
     if spv_bytes.len() < 20 || !spv_bytes.len().is_multiple_of(4) {
@@ -66,15 +68,16 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
 
     // SPIR-V opcodes
     const OP_TYPE_INT: u16 = 21;
     const OP_TYPE_FLOAT: u16 = 22;
     const OP_TYPE_VECTOR: u16 = 23;
-    const OP_TYPE_ARRAY: u16 = 28;
     const OP_TYPE_STRUCT: u16 = 30;
     const OP_TYPE_POINTER: u16 = 32;
-    const OP_CONSTANT: u16 = 43;
     const OP_VARIABLE: u16 = 59;
     const OP_MEMBER_DECORATE: u16 = 72;
     const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
@@ -84,8 +87,6 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
     let mut struct_members: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
     let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
-    let mut const_u32: HashMap<u32, u32> = HashMap::new();
-    let mut array_types: Vec<(u32, u32, u32)> = Vec::new();
     let mut push_const_ptr_ty: Option<u32> = None;
 
     let mut i = 5usize;
@@ -94,7 +95,7 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
         let wc = (word >> 16) as usize;
         let op = (word & 0xFFFF) as u16;
         if wc == 0 || i + wc > words.len() {
-            break;
+            return None;
         }
         let inst = &words[i..i + wc];
         match op {
@@ -103,14 +104,8 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
             }
             OP_TYPE_VECTOR if wc >= 4 => {
                 if let Some(&elem) = type_sizes.get(&inst[2]) {
-                    type_sizes.insert(inst[1], elem * inst[3]);
+                    type_sizes.insert(inst[1], elem.checked_mul(inst[3])?);
                 }
-            }
-            OP_CONSTANT if wc >= 4 => {
-                const_u32.insert(inst[2], inst[3]);
-            }
-            OP_TYPE_ARRAY if wc >= 4 => {
-                array_types.push((inst[1], inst[2], inst[3]));
             }
             OP_TYPE_STRUCT if wc >= 2 => {
                 struct_members.insert(inst[1], inst[2..].to_vec());
@@ -133,12 +128,6 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
         i += wc;
     }
 
-    for (arr_ty, elem_ty, len_id) in array_types {
-        if let (Some(&elem), Some(&len)) = (type_sizes.get(&elem_ty), const_u32.get(&len_id)) {
-            type_sizes.insert(arr_ty, elem * len);
-        }
-    }
-
     let struct_ty = *ptr_pointee.get(&push_const_ptr_ty?)?;
     let members = struct_members.get(&struct_ty)?;
     let mut offsets = Vec::with_capacity(members.len());
@@ -146,8 +135,8 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
     for (idx, &mty) in members.iter().enumerate() {
         let off = *member_offsets.get(&(struct_ty, idx as u32))?;
         offsets.push(off);
-        let sz = type_sizes.get(&mty).copied().unwrap_or(4);
-        max_end = max_end.max(off + sz);
+        let sz = *type_sizes.get(&mty)?;
+        max_end = max_end.max(off.checked_add(sz)?);
     }
     Some((max_end, offsets))
 }
@@ -165,6 +154,9 @@ pub fn reflect_descriptor_bindings(spv_bytes: &[u8]) -> Option<Vec<(u32, u32)>> 
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
+    if words[0] != 0x0723_0203 {
+        return None;
+    }
     const OP_DECORATE: u16 = 71;
     const DECORATION_BINDING: u32 = 33;
     const DECORATION_DESCRIPTOR_SET: u32 = 34;
@@ -191,10 +183,15 @@ pub fn reflect_descriptor_bindings(spv_bytes: &[u8]) -> Option<Vec<(u32, u32)>> 
         }
         i += wc;
     }
+    // A set without a binding is just as incomplete as a binding without a
+    // set. Ignoring it could falsely certify a BDA-only shader as descriptor-free.
+    if sets.len() != bindings.len() || sets.keys().any(|id| !bindings.contains_key(id)) {
+        return None;
+    }
     let mut out: Vec<(u32, u32)> = bindings
         .iter()
-        .map(|(id, &binding)| (sets.get(id).copied().unwrap_or(0), binding))
-        .collect();
+        .map(|(id, &binding)| Some((*sets.get(id)?, binding)))
+        .collect::<Option<_>>()?;
     out.sort_unstable();
     Some(out)
 }
@@ -202,6 +199,46 @@ pub fn reflect_descriptor_bindings(spv_bytes: &[u8]) -> Option<Vec<(u32, u32)>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_rejects_invalid_and_unsupported_layouts() {
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        }
+        let header = [0x0723_0203, 0x0001_0600, 0, 20, 0];
+        let mut invalid = header.to_vec();
+        invalid[0] = 0;
+        assert_eq!(reflect_descriptor_bindings(&bytes(&invalid)), None);
+        assert_eq!(reflect_push_constant_layout(&bytes(&invalid)), None);
+
+        let mut truncated = header.to_vec();
+        truncated.push((4 << 16) | 71);
+        assert_eq!(reflect_descriptor_bindings(&bytes(&truncated)), None);
+        assert_eq!(reflect_push_constant_layout(&bytes(&truncated)), None);
+
+        // An array needs ArrayStride-aware sizing; do not guess its size.
+        let mut array = header.to_vec();
+        array.extend([0x0004_0015, 1, 32, 0]); // OpTypeInt
+        array.extend([0x0004_001c, 2, 1, 3]); // OpTypeArray
+        array.extend([0x0003_001e, 4, 2]); // OpTypeStruct
+        array.extend([0x0004_0020, 5, 9, 4]); // OpTypePointer
+        array.extend([0x0004_003b, 5, 6, 9]); // OpVariable
+        array.extend([0x0005_0048, 4, 0, 35, 0]); // Offset
+        assert_eq!(reflect_push_constant_layout(&bytes(&array)), None);
+
+        let mut missing_set = header.to_vec();
+        missing_set.extend([0x0004_0047, 1, 33, 0]); // Binding without DescriptorSet
+        assert_eq!(reflect_descriptor_bindings(&bytes(&missing_set)), None);
+
+        let mut missing_binding = header.to_vec();
+        missing_binding.extend([0x0004_0047, 1, 34, 0]); // DescriptorSet without Binding
+        assert_eq!(reflect_descriptor_bindings(&bytes(&missing_binding)), None);
+
+        let mut mismatched_ids = header.to_vec();
+        mismatched_ids.extend([0x0004_0047, 1, 34, 0]);
+        mismatched_ids.extend([0x0004_0047, 2, 33, 0]);
+        assert_eq!(reflect_descriptor_bindings(&bytes(&mismatched_ids)), None);
+    }
 
     fn assert_valid_spv_header(name: &str, bytes: &[u8]) {
         assert!(

@@ -246,6 +246,39 @@ fn relative_display(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Record the complete local Slang source inventory. Slang `import` resolves
+/// modules independently of textual `#include`, so an include graph alone
+/// cannot describe every source that could affect compilation. This inventory
+/// deliberately includes unused modules as well; it makes no claim that each
+/// file is a dependency of every entry point.
+fn append_source_inventory(manifest: &mut String, shader_dir: &Path) -> std::io::Result<()> {
+    fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                visit(&entry.path(), files)?;
+            } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "slang") {
+                files.push(entry.path());
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    visit(shader_dir, &mut files)?;
+    files.sort();
+    for file in files {
+        let bytes = fs::read(&file)?;
+        let canonical = fs::canonicalize(&file)?;
+        manifest.push_str(&format!(
+            "inventory {} {:016x}\n",
+            relative_display(shader_dir, &canonical),
+            fnv64(&bytes)
+        ));
+    }
+    Ok(())
+}
+
 /// Provenance of one build: compiler identity, options, and for each output
 /// the entry, stage and every transitively included source with its hash.
 /// Contains no absolute paths or timestamps.
@@ -338,6 +371,8 @@ fn main() {
         .file_name()
         .map_or_else(|| "slangc".into(), |n| n.to_string_lossy().into_owned());
     let mut manifest = build_manifest(&shader_dir, &compiler_name, &slangc_version, &flags, &per_shader);
+    append_source_inventory(&mut manifest, &shader_dir)
+        .unwrap_or_else(|e| panic!("cannot inventory Slang sources in {}: {e}", shader_dir.display()));
 
     println!("cargo:rerun-if-env-changed=STRATA_PRECOMPILED_SPV_DIR");
     let precompiled = env::var_os("STRATA_PRECOMPILED_SPV_DIR").map(PathBuf::from);
@@ -541,6 +576,29 @@ mod tests {
         fs::write(root.join("inc/b.slang"), "// v2
 ").unwrap();
         assert_ne!(collect(), first, "nested include change must change provenance");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn source_inventory_tracks_imported_and_new_modules() {
+        let root = env::temp_dir().join(format!("strata-slang-modules-{}", std::process::id()));
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("main.slang"), "import helper;\n").unwrap();
+        fs::write(root.join("nested/helper.slang"), "// first\n").unwrap();
+        let inventory = || {
+            let mut manifest = String::new();
+            append_source_inventory(&mut manifest, &root).unwrap();
+            manifest
+        };
+        let first = inventory();
+        assert!(first.contains("inventory nested/helper.slang "));
+        assert!(!first.contains(&*root.to_string_lossy()));
+        assert_eq!(first, inventory());
+        fs::write(root.join("nested/helper.slang"), "// changed\n").unwrap();
+        let changed = inventory();
+        assert_ne!(first, changed);
+        fs::write(root.join("new.slang"), "// new module\n").unwrap();
+        assert_ne!(changed, inventory());
         fs::remove_dir_all(root).unwrap();
     }
 

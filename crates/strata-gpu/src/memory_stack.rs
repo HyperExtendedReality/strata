@@ -425,7 +425,7 @@ pub fn bump_mapping_gen() -> u64 {
 /// Upper bound on distinct hot cards (64 KiB each, 64 GiB of address space) before
 /// the tracker degrades to treating every card as hot.
 pub const MAX_HOT_CARDS: usize = 1 << 20;
-/// Upper bound on queued touched spans before in-place coalescing.
+/// Upper bound on queued touched spans.
 pub const MAX_TOUCHED_SPANS: usize = 1 << 16;
 
 #[derive(Debug, Clone)]
@@ -465,6 +465,14 @@ impl CardHeatTracker {
         }
         if self.touched.len() >= MAX_TOUCHED_SPANS {
             crate::dirty_log::compact_ranges(&mut self.touched);
+            if self.touched.len() >= MAX_TOUCHED_SPANS {
+                // Fragmented writes still need to stay bounded. Keep a
+                // conservative span covering every queued touch.
+                let first = self.touched[0].0;
+                let (last, len) = self.touched[self.touched.len() - 1];
+                self.touched[0] = (first, last.saturating_add(len) - first);
+                self.touched.truncate(1);
+            }
         }
         self.touched.push((addr, len));
         if self.all_hot {
@@ -1180,7 +1188,13 @@ mod hardening_tests {
             t.mark_touched(i * CardHeatTracker::CARD_BYTES * 2, 1);
         }
         assert!(t.hot_cards.len() <= MAX_HOT_CARDS);
+        assert!(t.touched.len() <= MAX_TOUCHED_SPANS);
         assert!(t.is_card_hot(0x7777_0000_0000));
+        let spans = t.take_touched_spans();
+        for i in [0, MAX_TOUCHED_SPANS as u64 - 1, MAX_HOT_CARDS as u64 + 7] {
+            let addr = i * CardHeatTracker::CARD_BYTES * 2;
+            assert!(crate::dirty_log::run_index_overlaps_sorted(&spans, addr, 1));
+        }
     }
 
     #[test]
