@@ -261,6 +261,7 @@ macro_rules! slot {
 }
 
 mod console;
+mod dxgi;
 pub use console::{
     CONSOLE_DEVICE_VTABLE, CONSOLE_LIST_VTABLE, CONSOLE_QUEUE_VTABLE, Edition,
     gxdk_edition_in_image, gxdk_edition_of_xbld, is_console_device, set_title_gxdk_edition,
@@ -413,11 +414,22 @@ unsafe fn inner<'a, T>(p: *mut c_void) -> Option<&'a T> {
 
 unsafe extern "system" fn com_qi(
     this: *mut c_void,
-    _riid: *const c_void,
+    riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
+    }
+    // A device asked for `IDXGIDevice` hands out its DXGI view: answering
+    // with the device itself sent the title's `GetAdapter` (slot 7) to
+    // `GetNodeCount`, which left the adapter null.
+    if !riid.is_null() && starts_with_table(this, &device_tables()) {
+        // SAFETY: the title's IID.
+        let iid = unsafe { riid.cast::<[u8; 16]>().read_unaligned() };
+        if dxgi::is_dxgi_device_iid(&iid) {
+            // SAFETY: `this` is one of our devices; `out` checked above.
+            return unsafe { dxgi::hand_out_dxgi_device(this, out) };
+        }
     }
     unsafe {
         com_add_ref(this);

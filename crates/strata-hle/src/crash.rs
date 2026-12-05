@@ -325,8 +325,18 @@ pub fn describe_address(addr: usize) -> String {
     if let Some(site) = crate::stubs::site_of(addr) {
         return format!("<stub {}!{}>", site.dll, site.symbol);
     }
-    if let Some((name, base)) = crate::title::title_module_at(addr) {
-        return format!("{name}+0x{:x}", addr - base);
+    match module_at(addr) {
+        Some((name, base)) => format!("{name}+0x{:x}", addr - base),
+        None => format!("0x{addr:x}"),
+    }
+}
+
+/// The module holding `addr` (title images by their original name) and its
+/// base address.
+#[cfg(windows)]
+pub fn module_at(addr: usize) -> Option<(String, usize)> {
+    if let Some(found) = crate::title::title_module_at(addr) {
+        return Some(found);
     }
     let mut module = std::ptr::null_mut();
     // SAFETY: FROM_ADDRESS takes an address in place of a name.
@@ -338,14 +348,14 @@ pub fn describe_address(addr: usize) -> String {
         )
     };
     if ok == 0 || module.is_null() {
-        return format!("0x{addr:x}");
+        return None;
     }
     let mut buf = [0u16; 260];
     // SAFETY: `buf` holds 260 UTF-16 units.
     let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
     let path = String::from_utf16_lossy(&buf[..n]);
     let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
-    format!("{name}+0x{:x}", addr - module as usize)
+    Some((name, module as usize))
 }
 
 /// Reads process memory without dereferencing an address supplied by a faulting
@@ -491,6 +501,24 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         rec.code
     );
     log_line(&headline);
+    // The raw addresses, so a report can be matched against a disassembly
+    // without knowing where the image was loaded.
+    let module = module_at(rec.address as usize)
+        .map(|(name, base)| format!(", module {name} base 0x{base:016X}"))
+        .unwrap_or_default();
+    let data = if rec.code == 0xC000_0005 && rec.parameter_count >= 2 {
+        format!(", data address 0x{:016X}", rec.information[1])
+    } else {
+        String::new()
+    };
+    log_line(&format!("fault address 0x{:016X}{module}{data}", rec.address as usize));
+    if rec.code != 0x8000_0003 {
+        log_line(&format!(
+            "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RBX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} RSI=0x{:016X} RDI=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
+            ctx.reg(0xf8), ctx.reg(0x98), ctx.reg(0xa0), ctx.reg(0x78), ctx.reg(0x90),
+            ctx.reg(0x80), ctx.reg(0x88), ctx.reg(0xa8), ctx.reg(0xb0), ctx.reg(0xb8), ctx.reg(0xc0),
+        ));
+    }
     if rec.code == 0x8000_0003 {
         log_line(&format!(
             "breakpoint context: thread GetLastError={last_error} (0x{last_error:08X}), flags=0x{:08X}",
