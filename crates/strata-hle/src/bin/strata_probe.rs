@@ -75,13 +75,19 @@ unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
         return false;
     }
     let present: Present = unsafe { std::mem::transmute(show) };
+    // D3D12XboxCreateDevice(adapter, params, riid, device)
     let create_device: unsafe extern "system" fn(
+        *const c_void,
         *const c_void,
         *const c_void,
         *mut *mut c_void,
     ) -> i32 = unsafe { std::mem::transmute(create) };
+    let params = [0u64; 16];
+    let riid = [0u8; 16];
     let mut device = null_mut();
-    if create_device(null(), null(), &mut device) != S_OK || device.is_null() {
+    if create_device(null(), params.as_ptr().cast(), riid.as_ptr().cast(), &mut device) != S_OK
+        || device.is_null()
+    {
         return false;
     }
 

@@ -670,6 +670,17 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
     };
     // The executable holds itself; it is never unloaded.
     main.ref_count.fetch_add(1, Ordering::AcqRel);
+    // The GXDK edition picks the console queue and list layouts.
+    // SAFETY: the mapped main image, `size` bytes.
+    if let Some(edition) =
+        unsafe { crate::d3d12_abi::gxdk_edition_in_image(main.image.base, main.image.size) }
+    {
+        crate::d3d12_abi::set_title_gxdk_edition(edition);
+        crate::crash::log_line(&format!(
+            "{name}: built with GXDK {edition} ({:?} D3D12.X tables)",
+            crate::d3d12_abi::title_edition()
+        ));
+    }
     let report = &main.image.bind_report;
     if report.stubbed() > 0 {
         crate::crash::log_line(&format!(

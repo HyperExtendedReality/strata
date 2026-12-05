@@ -119,6 +119,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_PRECOMPILED_SPV_DIR`: Build-time fallback directory of prebuilt SPIR-V 1.6 `.spv` runtime shaders, used when `slangc` is unavailable.
 - `STRATA_E2E_DUMP_DIR`: Test-only: directory the synthetic e2e fixture PE is written to for manual runs.
 - `STRATA_PRINT_CORPUS`: Test-only: print the shader decoder corpus gate table in baseline form (`1`).
+- `STRATA_TEST_SHUTDOWN_WATCHDOG_CHILD`: Internal test-only flag that makes the shutdown-watchdog test re-run itself as a child process.
 - `STRATA_TEST_UNIMPLEMENTED_TRAP_CHILD`: Internal test-only flag that makes the unimplemented-trap test re-run itself as a child process.
 - `STRATA_SLANG_MANIFEST_HASH`: Build-generated shader manifest hash embedded in the runtime shader crate; not a user-configurable switch.
 

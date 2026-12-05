@@ -432,6 +432,45 @@ pub(crate) fn readable(addr: u64, len: usize) -> bool {
         .is_some_and(|end| end <= info.base.saturating_add(info.region_size))
 }
 
+/// Whether `[addr, addr + len)` is committed, writable memory within one
+/// region (a fresh query; no submission cache).
+pub(crate) fn writable(addr: u64, len: usize) -> bool {
+    #[repr(C)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    unsafe extern "system" {
+        fn VirtualQuery(addr: *const c_void, info: *mut Mbi, len: usize) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    const NO_ACCESS: u32 = 0x01 | 0x100;
+    if addr == 0 {
+        return false;
+    }
+    let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+    // SAFETY: a query only.
+    let n = unsafe { VirtualQuery(addr as *const c_void, info.as_mut_ptr(), std::mem::size_of::<Mbi>()) };
+    if n == 0 {
+        return false;
+    }
+    // SAFETY: filled by VirtualQuery.
+    let info = unsafe { info.assume_init() };
+    info.state == MEM_COMMIT
+        && info.protect & WRITABLE != 0
+        && info.protect & NO_ACCESS == 0
+        && (addr as usize)
+            .checked_add(len)
+            .is_some_and(|end| end <= info.base.saturating_add(info.region_size))
+}
+
 /// The three group counts of an indirect dispatch, from console memory.
 fn indirect_args(
     uma: Option<&Mutex<UmaManager>>,

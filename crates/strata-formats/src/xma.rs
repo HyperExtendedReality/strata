@@ -517,6 +517,9 @@ pub struct XmaDecoder {
     frames: Box<dyn XmaFrameDecoder>,
     /// More than 2 channels: one 1/2-channel decoder per interleaved stream.
     multi: Option<MultiStream>,
+    /// Channels per stream of a multi-stream source (empty otherwise), kept so
+    /// a clone rebuilds the same layout (XMA1 layouts are arbitrary).
+    layout: Vec<usize>,
     diag: XmaDiagConfig,
 }
 
@@ -582,8 +585,12 @@ struct MultiStream {
 impl Clone for XmaDecoder {
     fn clone(&self) -> Self {
         // A fresh decoder state of the same configuration.
-        Self::new_with_diag(self.channels as u8, self.sample_rate, self.diag.clone())
-            .expect("valid configuration")
+        if self.layout.is_empty() {
+            Self::new_with_diag(self.channels as u8, self.sample_rate, self.diag.clone())
+        } else {
+            Self::with_streams(&self.layout, self.sample_rate, self.diag.clone())
+        }
+        .expect("valid configuration")
     }
 }
 
@@ -601,24 +608,7 @@ impl XmaDecoder {
         diag: XmaDiagConfig,
     ) -> Result<Self, XmaError> {
         if (3..=MAX_CHANNELS as u8).contains(&channels) {
-            let mut child_diag = diag.clone();
-            child_diag.dump_dir = None;
-            let streams = stream_layout(channels as usize)
-                .into_iter()
-                .map(|c| Self::new_with_diag(c as u8, sample_rate, child_diag.clone()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let n = streams.len();
-            return Ok(Self {
-                channels: channels as usize,
-                sample_rate,
-                frames: Box::<SilentFrames>::default(),
-                multi: Some(MultiStream {
-                    streams,
-                    scheduler: PacketScheduler::new(n),
-                    pending: vec![std::collections::VecDeque::new(); n],
-                }),
-                diag,
-            });
+            return Self::with_streams(&stream_layout(channels as usize), sample_rate, diag);
         }
         let frame_decoder: Box<dyn XmaFrameDecoder> = if diag.use_reference_decoder {
             Box::new(Xma2FrameDecoder::default())
@@ -628,6 +618,48 @@ impl XmaDecoder {
         let mut dec = Self::with_frame_decoder(channels, sample_rate, frame_decoder)?;
         dec.diag = diag;
         Ok(dec)
+    }
+
+    /// A decoder for an explicit stream layout: one entry per stream, each 1 or
+    /// 2 channels, interleaved in stream order. XMA2 sources use
+    /// [`stream_layout`]; XMA1 headers list their streams, so any mix of mono
+    /// and stereo streams is valid.
+    pub fn with_streams(
+        layout: &[usize],
+        sample_rate: u32,
+        diag: XmaDiagConfig,
+    ) -> Result<Self, XmaError> {
+        let total: usize = layout.iter().sum();
+        if layout.is_empty() || total > MAX_CHANNELS {
+            return Err(XmaError::UnsupportedChannels(total.min(255) as u8));
+        }
+        if let [only] = layout {
+            return Self::new_with_diag(*only as u8, sample_rate, diag);
+        }
+        let mut child_diag = diag.clone();
+        child_diag.dump_dir = None;
+        let streams = layout
+            .iter()
+            .map(|&c| {
+                if !(1..=2).contains(&c) {
+                    return Err(XmaError::UnsupportedChannels(c.min(255) as u8));
+                }
+                Self::new_with_diag(c as u8, sample_rate, child_diag.clone())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let n = streams.len();
+        Ok(Self {
+            channels: total,
+            sample_rate,
+            frames: Box::<SilentFrames>::default(),
+            multi: Some(MultiStream {
+                streams,
+                scheduler: PacketScheduler::new(n),
+                pending: vec![std::collections::VecDeque::new(); n],
+            }),
+            layout: layout.to_vec(),
+            diag,
+        })
     }
 
     /// A decoder whose frames `frames` decodes.
@@ -644,6 +676,7 @@ impl XmaDecoder {
             sample_rate,
             frames,
             multi: None,
+            layout: Vec::new(),
             diag: XmaDiagConfig::default(),
         })
     }
@@ -816,10 +849,11 @@ pub struct Xma1Stream {
 /// (stream sample rate at entry offset 4, channels at 17). Unlike XMA2, there
 /// is no total channel count: it is the sum over streams.
 ///
-/// Only the container header is established here. FFmpeg decodes XMA1 and
-/// XMA2 packets with the same packet-header layout, but Strata has no
-/// independently validated XMA1 sample output, so callers must not treat a
-/// parsed header as proof that playback is correct.
+/// XMA1 and XMA2 packets share one packet and frame layout (FFmpeg decodes
+/// both with the same code), so [`Self::decoder`] reuses the XMA2 frame
+/// decoder with the header's stream layout. Strata has no independently
+/// validated XMA1 sample corpus: tests cover layout, packet ownership and
+/// decoder plumbing, not bit-exact output against console hardware.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Xma1Format {
     pub bits_per_sample: u16,
@@ -839,6 +873,15 @@ impl Xma1Format {
     /// The common sample rate (validated to be equal across streams).
     pub fn sample_rate(&self) -> u32 {
         self.streams[0].sample_rate
+    }
+
+    /// A decoder for this header's stream layout.
+    pub fn decoder(&self) -> Result<XmaDecoder, XmaError> {
+        XmaDecoder::with_streams(
+            &self.stream_channels(),
+            self.sample_rate(),
+            XmaDiagConfig::from_env(),
+        )
     }
 
     /// Channel count of each stream, in stream order, for multi-stream decoding.
@@ -918,6 +961,35 @@ pub fn parse_xma1_waveformat(bytes: &[u8]) -> Result<Xma1Format, XmaFormatError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xma1_header_builds_a_decoder_with_its_own_stream_layout() {
+        let mut h = vec![0u8; XMA1_HEADER_BYTES + 2 * XMA1_STREAM_BYTES];
+        h[0..2].copy_from_slice(&WAVE_FORMAT_XMA1.to_le_bytes());
+        h[8..10].copy_from_slice(&2u16.to_le_bytes());
+        // Stereo then mono: not a layout `stream_layout(3)` would produce.
+        for (i, ch) in [2u8, 1].into_iter().enumerate() {
+            let o = XMA1_HEADER_BYTES + i * XMA1_STREAM_BYTES;
+            h[o + 4..o + 8].copy_from_slice(&32_000u32.to_le_bytes());
+            h[o + 17] = ch;
+        }
+        let fmt = parse_xma1_waveformat(&h).unwrap();
+        let mut d = fmt.decoder().unwrap();
+        assert_eq!((d.channels(), d.sample_rate()), (3, 32_000));
+        assert_eq!(d.clone().channels(), 3);
+        // Two single-frame packets, each skipping the other: one per stream.
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        for p in 0..2 {
+            let hdr: u32 = (1 << 26) | 1;
+            data[p * PACKET_BYTES..p * PACKET_BYTES + 4].copy_from_slice(&hdr.to_be_bytes());
+            data[p * PACKET_BYTES + 4..p * PACKET_BYTES + 6]
+                .copy_from_slice(&(256u16 << 1).to_be_bytes());
+        }
+        let pcm = d.decode_packets(&data).unwrap();
+        assert_eq!(pcm.len(), FRAME_SAMPLES * 3);
+        assert!(XmaDecoder::with_streams(&[2, 3], 48_000, XmaDiagConfig::default()).is_err());
+        assert!(XmaDecoder::with_streams(&[], 48_000, XmaDiagConfig::default()).is_err());
+    }
 
     #[test]
     fn multi_stream_layout_and_packet_ownership() {

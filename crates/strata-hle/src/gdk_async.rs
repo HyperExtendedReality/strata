@@ -716,6 +716,18 @@ unsafe extern "system" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
     }
 }
 
+/// `bool XTaskQueueIsEmpty(XTaskQueueHandle, XTaskQueuePort)` (XCL's semantics):
+/// nothing queued on the port, and nothing admitted but unfinished on the
+/// queue (delayed callbacks count as admitted). An invalid port or handle
+/// reports empty.
+unsafe extern "system" fn xtq_is_empty(handle: *mut Queue, port: u32) -> bool {
+    let Some(q) = queue(handle) else { return true };
+    let Some(p) = q.port(port) else { return true };
+    let queued = !p.items.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let in_flight = q.lifecycle.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight;
+    !queued && in_flight == 0
+}
+
 unsafe extern "system" fn xtq_terminate(
     h: *mut Queue,
     wait: bool,
@@ -1130,6 +1142,7 @@ pub fn resolve(func: &str) -> Option<usize> {
         "XTaskQueueRegisterMonitor" => p(xtq_register_monitor as *const ()),
         "XTaskQueueUnregisterMonitor" => p(xtq_unregister_monitor as *const ()),
         "XTaskQueueTerminate" => p(xtq_terminate as *const ()),
+        "XTaskQueueIsEmpty" => p(xtq_is_empty as *const ()),
         "XTaskQueueGetCurrentProcessTaskQueue" => p(xtq_get_process_queue as *const ()),
         "XTaskQueueSetCurrentProcessTaskQueue" => p(xtq_set_process_queue as *const ()),
         "XAsyncBegin" => p(xasync_begin as *const ()),
@@ -1157,6 +1170,26 @@ mod tests {
             CANCELED.fetch_add(1, Ordering::SeqCst);
         } else {
             HITS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn is_empty_tracks_queued_and_delayed_work() {
+        unsafe {
+            let mut q = std::ptr::null_mut();
+            assert_eq!(xtq_create(2, 2, &mut q), S_OK);
+            assert!(xtq_is_empty(q, 0));
+            xtq_submit(q, 0, std::ptr::null_mut(), Some(count));
+            assert!(!xtq_is_empty(q, 0));
+            assert!(xtq_dispatch(q, 0, 0));
+            assert!(xtq_is_empty(q, 0));
+            xtq_submit_delayed(q, 1, 20, std::ptr::null_mut(), Some(count));
+            assert!(!xtq_is_empty(q, 1), "a delayed callback is still pending");
+            assert!(xtq_dispatch(q, 1, 2000));
+            assert!(xtq_is_empty(q, 1));
+            assert!(xtq_is_empty(q, 7), "an invalid port is empty");
+            assert!(xtq_is_empty(std::ptr::null_mut(), 0));
+            xtq_close(q);
         }
     }
 

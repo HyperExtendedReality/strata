@@ -196,6 +196,14 @@ impl AddressSpace {
         self.phys_views.get(&phys_page).map_or(&[], Vec::as_slice)
     }
 
+    /// The physical page the virtual page containing `view_va` shows, if any.
+    pub fn physical_page_at(&self, view_va: u64) -> Option<u64> {
+        let view_va = view_va & !(Self::PAGE_SIZE - 1);
+        self.phys_views
+            .iter()
+            .find_map(|(&page, views)| views.contains(&view_va).then_some(page))
+    }
+
     /// Translate a console GPU/UMA address to its host 64-bit `VkDeviceAddress`.
     pub fn translate(&self, console_va: u64) -> Option<u64> {
         let (&base, reg) = self.regions.range(..=console_va).next_back()?;

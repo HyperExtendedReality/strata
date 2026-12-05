@@ -1,0 +1,341 @@
+//! Console `kernelx` exports that PC kernels do not have, ported from XCL's
+//! `hle/kernelx.rs` and mapped onto Strata's own state:
+//!
+//! * `AllocateTitlePhysicalPages` / `FreeTitlePhysicalPages` /
+//!   `MapTitlePhysicalPages` share the physical-page pool and mapping logic of
+//!   `XMemAllocatePhysicalPages` and friends (a page-frame number is a
+//!   pointer-sized value on x64, the same bits as the pool's `u64`).
+//! * `GetConsoleType`, `GetSystemOSVersion`, `GetThreadName`,
+//!   `TitleMemoryStatus`, `JobTitleMemoryStatus`, `ToolingMemoryStatus`.
+//!
+//! Signatures follow XCL; they are not an authoritative declaration, so the
+//! structures are validated before use and failures set a Win32 last error.
+
+use std::ffi::c_void;
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+#[cfg(windows)]
+mod host {
+    use std::ffi::c_void;
+    #[repr(C)]
+    pub struct OsVersionInfoW {
+        pub size: u32,
+        pub major: u32,
+        pub minor: u32,
+        pub build: u32,
+        pub platform: u32,
+        pub csd: [u16; 128],
+    }
+    #[repr(C)]
+    pub struct ProcessMemoryCountersEx {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set: usize,
+        pub working_set: usize,
+        pub quota_peak_paged: usize,
+        pub quota_paged: usize,
+        pub quota_peak_nonpaged: usize,
+        pub quota_nonpaged: usize,
+        pub pagefile: usize,
+        pub peak_pagefile: usize,
+        pub private_usage: usize,
+    }
+    unsafe extern "system" {
+        pub fn SetLastError(code: u32);
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn GetThreadDescription(thread: *mut c_void, out: *mut *mut u16) -> i32;
+        pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        pub fn K32GetProcessMemoryInfo(p: *mut c_void, c: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        pub fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+}
+
+fn set_last_error(code: u32) {
+    #[cfg(windows)]
+    unsafe {
+        host::SetLastError(code)
+    };
+    #[cfg(not(windows))]
+    let _ = code;
+}
+
+/// `BOOL AllocateTitlePhysicalPages(HANDLE process, ULONG type, SIZE_T* count, ULONG_PTR* pages)`.
+pub unsafe extern "system" fn allocate_title_physical_pages(
+    _process: *mut c_void,
+    _page_type: u32,
+    count: *mut usize,
+    pages: *mut usize,
+) -> i32 {
+    if count.is_null() || pages.is_null() || unsafe { *count } == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // The pool hands out 64 KiB page-frame numbers as u64: identical to the
+    // guest's pointer-sized array entries on x64.
+    let ok = unsafe { crate::thunks::xmem_allocate_physical_pages_abi(0, count, pages.cast()) };
+    if ok == 0 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    ok
+}
+
+/// `BOOL FreeTitlePhysicalPages(HANDLE process, SIZE_T count, ULONG_PTR* pages)`.
+pub unsafe extern "system" fn free_title_physical_pages(
+    _process: *mut c_void,
+    count: usize,
+    pages: *mut usize,
+) -> i32 {
+    if pages.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { crate::thunks::xmem_free_physical_pages_abi(count, pages.cast()) }
+}
+
+/// `PVOID MapTitlePhysicalPages(PVOID address, SIZE_T count, ULONG type, ULONG protect, ULONG_PTR* pages)`.
+pub unsafe extern "system" fn map_title_physical_pages(
+    address: *mut c_void,
+    count: usize,
+    _page_type: u32,
+    _protect: u32,
+    pages: *mut usize,
+) -> *mut c_void {
+    if pages.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    unsafe { crate::thunks::xmem_map_physical_pages_abi(address, count, pages.cast()) }
+}
+
+/// `UINT GetConsoleType()`: the same device-type value `XSystemGetDeviceType` reports.
+pub unsafe extern "system" fn get_console_type() -> u32 {
+    crate::config::runtime().console.model.xsystem_device_type()
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SystemOsVersionInfo {
+    pub major: u8,
+    pub minor: u8,
+    pub build: u16,
+    pub revision: u16,
+}
+
+/// Packs a host version into the console's compact record.
+pub fn pack_os_version(major: u32, minor: u32, build: u32) -> SystemOsVersionInfo {
+    SystemOsVersionInfo {
+        major: major.min(255) as u8,
+        minor: minor.min(255) as u8,
+        build: build.min(u16::MAX as u32) as u16,
+        revision: 0,
+    }
+}
+
+fn host_os_version() -> (u32, u32, u32) {
+    #[cfg(windows)]
+    unsafe {
+        let mut v: host::OsVersionInfoW = std::mem::zeroed();
+        v.size = std::mem::size_of::<host::OsVersionInfoW>() as u32;
+        host::RtlGetVersion(&mut v);
+        (v.major, v.minor, v.build)
+    }
+    #[cfg(not(windows))]
+    (10, 0, 0)
+}
+
+/// `void GetSystemOSVersion(SYSTEM_OS_VERSION_INFO* out)`.
+pub unsafe extern "system" fn get_system_os_version(out: *mut SystemOsVersionInfo) {
+    if out.is_null() {
+        return;
+    }
+    let (major, minor, build) = host_os_version();
+    unsafe { out.write_unaligned(pack_os_version(major, minor, build)) };
+}
+
+/// `BOOL GetThreadName(HANDLE thread, PWSTR buffer, SIZE_T length, SIZE_T* required)`:
+/// the thread description in UTF-16 code units (no terminator counted in
+/// `required`; the buffer must have room for it).
+pub unsafe extern "system" fn get_thread_name(
+    thread: *mut c_void,
+    buffer: *mut u16,
+    length: usize,
+    required: *mut usize,
+) -> i32 {
+    if buffer.is_null() && length > 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let mut desc: *mut u16 = std::ptr::null_mut();
+        if host::GetThreadDescription(thread, &mut desc) < 0 || desc.is_null() {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let mut n = 0usize;
+        while *desc.add(n) != 0 {
+            n += 1;
+        }
+        if !required.is_null() {
+            required.write_unaligned(n);
+        }
+        let fits = !buffer.is_null() && length > n;
+        if fits {
+            std::ptr::copy_nonoverlapping(desc, buffer, n);
+            *buffer.add(n) = 0;
+        } else {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        }
+        host::LocalFree(desc.cast());
+        i32::from(fits)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, required);
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        0
+    }
+}
+
+/// `TITLEMEMORYSTATUS`: eleven pointer-aligned fields as XCL lays them out.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TitleMemoryStatus {
+    pub length: u32,
+    pub reserved: u32,
+    pub total: u64,
+    pub avail: u64,
+    pub legacy_used: u64,
+    pub legacy_peak: u64,
+    pub legacy_avail: u64,
+    pub title_used: u64,
+    pub title_avail: u64,
+    pub legacy_page_table_used: u64,
+    pub title_page_table_used: u64,
+}
+
+/// Fills a status record from a total budget and bytes in use.
+pub fn fill_memory_status(total: u64, used: u64) -> TitleMemoryStatus {
+    let used = used.min(total);
+    TitleMemoryStatus {
+        length: std::mem::size_of::<TitleMemoryStatus>() as u32,
+        total,
+        avail: total - used,
+        title_used: used,
+        title_avail: total - used,
+        ..Default::default()
+    }
+}
+
+fn private_bytes() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        let mut c: host::ProcessMemoryCountersEx = std::mem::zeroed();
+        c.cb = std::mem::size_of::<host::ProcessMemoryCountersEx>() as u32;
+        if host::K32GetProcessMemoryInfo(host::GetCurrentProcess(), &mut c, c.cb) != 0 {
+            return if c.private_usage != 0 { c.private_usage as u64 } else { c.pagefile as u64 };
+        }
+    }
+    0
+}
+
+/// `BOOL TitleMemoryStatus(TITLEMEMORYSTATUS*)` (and the job-object variant).
+pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -> i32 {
+    if out.is_null()
+        || unsafe { (out as *const u32).read_unaligned() } < std::mem::size_of::<TitleMemoryStatus>() as u32
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let total = crate::config::runtime().console.title_memory_bytes;
+    unsafe { out.write_unaligned(fill_memory_status(total, private_bytes())) };
+    1
+}
+
+/// `BOOL ToolingMemoryStatus(UINT32* status)`: no tooling memory in retail.
+pub unsafe extern "system" fn tooling_memory_status(out: *mut u32) -> i32 {
+    if out.is_null() || unsafe { out.read_unaligned() } < 40 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { std::ptr::write_bytes(out.cast::<u8>().add(8), 0, 32) };
+    1
+}
+
+/// Console-only names, resolved for the DLLs a title links them from.
+pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
+    let kernel_like = matches!(dll_lower, "kernelx.dll" | "kernel32.dll" | "kernelbase.dll")
+        || dll_lower.starts_with("api-ms-win-core-");
+    if !kernel_like {
+        return None;
+    }
+    Some(match func_name {
+        "AllocateTitlePhysicalPages" => allocate_title_physical_pages as *const () as usize,
+        "FreeTitlePhysicalPages" => free_title_physical_pages as *const () as usize,
+        "MapTitlePhysicalPages" => map_title_physical_pages as *const () as usize,
+        "GetConsoleType" => get_console_type as *const () as usize,
+        "GetSystemOSVersion" => get_system_os_version as *const () as usize,
+        "GetThreadName" => get_thread_name as *const () as usize,
+        "TitleMemoryStatus" | "JobTitleMemoryStatus" => title_memory_status as *const () as usize,
+        "ToolingMemoryStatus" => tooling_memory_status as *const () as usize,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_version_packs_and_saturates() {
+        assert_eq!(pack_os_version(10, 0, 26100), SystemOsVersionInfo { major: 10, minor: 0, build: 26100, revision: 0 });
+        assert_eq!(pack_os_version(999, 1, 70000).major, 255);
+        assert_eq!(pack_os_version(10, 0, 70000).build, u16::MAX);
+        let mut out = SystemOsVersionInfo::default();
+        unsafe { get_system_os_version(&mut out) };
+        assert!(out.major >= 10 || cfg!(not(windows)));
+    }
+
+    #[test]
+    fn memory_status_accounts_total_used_and_available() {
+        let s = fill_memory_status(1000, 400);
+        assert_eq!((s.total, s.avail, s.title_used, s.title_avail), (1000, 600, 400, 600));
+        assert_eq!(fill_memory_status(100, 500).avail, 0, "usage is clamped to the budget");
+        let mut small = TitleMemoryStatus { length: 8, ..Default::default() };
+        assert_eq!(unsafe { title_memory_status(&mut small) }, 0, "short length is rejected");
+        let mut ok = TitleMemoryStatus { length: std::mem::size_of::<TitleMemoryStatus>() as u32, ..Default::default() };
+        assert_eq!(unsafe { title_memory_status(&mut ok) }, 1);
+        assert!(ok.total > 0 && ok.avail <= ok.total);
+        let mut tool = [40u32, 0, 9, 9, 9, 9, 9, 9, 9, 9];
+        assert_eq!(unsafe { tooling_memory_status(tool.as_mut_ptr()) }, 1);
+        assert!(tool[2..].iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn physical_pages_round_trip_through_the_shared_pool() {
+        unsafe {
+            let mut count = 3usize;
+            let mut pages = [0usize; 3];
+            assert_eq!(allocate_title_physical_pages(std::ptr::null_mut(), 0, &mut count, pages.as_mut_ptr()), 1);
+            assert_eq!(count, 3);
+            assert!(pages.iter().all(|&p| p != 0));
+            assert_eq!(free_title_physical_pages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
+            let mut zero = 0usize;
+            assert_eq!(allocate_title_physical_pages(std::ptr::null_mut(), 0, &mut zero, pages.as_mut_ptr()), 0);
+        }
+    }
+
+    #[test]
+    fn console_names_resolve_only_for_kernel_dlls() {
+        assert!(resolve("kernelx.dll", "GetConsoleType").is_some());
+        assert!(resolve("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemOSVersion").is_some());
+        assert!(resolve("user32.dll", "GetConsoleType").is_none());
+        assert!(resolve("kernel32.dll", "CreateFileW").is_none());
+    }
+}

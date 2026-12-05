@@ -91,6 +91,9 @@ pub struct RawInputKeyboard {
     keys_down: [bool; 256],
     registered: bool,
     last_resync_ms: u64,
+    /// Unix hosts read keyboards through evdev instead of Raw Input.
+    #[cfg(not(windows))]
+    evdev: crate::linux_input::EvdevKeyboards,
 }
 
 impl Default for RawInputKeyboard {
@@ -105,6 +108,8 @@ impl RawInputKeyboard {
             keys_down: [false; 256],
             registered: false,
             last_resync_ms: 0,
+            #[cfg(not(windows))]
+            evdev: crate::linux_input::EvdevKeyboards::new(),
         }
     }
 
@@ -138,9 +143,10 @@ impl RawInputKeyboard {
         }
         #[cfg(not(windows))]
         {
+            // No window handle on a Unix host: read the keyboards directly.
             let _ = hwnd;
-            self.registered = false;
-            false
+            self.registered = self.evdev.scan() > 0;
+            self.registered
         }
     }
 
@@ -170,6 +176,7 @@ impl RawInputKeyboard {
         }
         #[cfg(not(windows))]
         {
+            self.evdev.poll(&mut self.keys_down, now_ms);
             if self.needs_resync(now_ms) {
                 self.last_resync_ms = now_ms;
             }

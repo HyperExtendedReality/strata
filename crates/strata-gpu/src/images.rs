@@ -670,8 +670,19 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<(), GpuError> {
-        let _ = ring.alloc(src.len() as u64);
-        self.upload_image_detiled_gpu(img, src, jobs, tight_len, block)
+        if !ring.enabled {
+            return Err(GpuError::Unsupported("STRATA_GPU_DETILE is disabled"));
+        }
+        // Over-budget staging is refused so the caller takes the CPU path
+        // instead of exceeding the configured burst ceiling.
+        if ring.alloc(src.len() as u64).is_none() {
+            return Err(GpuError::Unsupported("GPU detile staging budget exhausted"));
+        }
+        let result = self.upload_image_detiled_gpu(img, src, jobs, tight_len, block);
+        if result.is_ok() {
+            ring.jobs_dispatched += 1;
+        }
+        result
     }
 
     /// 3-stage GPU compute BCPack decoder wired through

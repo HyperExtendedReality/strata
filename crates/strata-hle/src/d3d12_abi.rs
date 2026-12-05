@@ -260,6 +260,13 @@ macro_rules! slot {
     };
 }
 
+mod console;
+pub use console::{
+    CONSOLE_DEVICE_VTABLE, CONSOLE_LIST_VTABLE, CONSOLE_QUEUE_VTABLE, Edition,
+    gxdk_edition_in_image, gxdk_edition_of_xbld, is_console_device, set_title_gxdk_edition,
+    title_edition, xbox_create_device,
+};
+
 unsafe extern "system" fn stub_ok(_this: *mut c_void) -> i32 {
     S_OK
 }
@@ -297,6 +304,10 @@ pub struct ObjectMeta {
 #[repr(C)]
 pub struct ComBase {
     pub vtable: *const VTableSlot,
+    /// `+0x8`: zero. Console titles' inlined code reads a device index
+    /// (bits 0-2) and flag bits here, so the count is not kept here.
+    pub flags: AtomicU32,
+    /// `+0xC`: the reference count.
     pub refs: AtomicU32,
     /// `+0x10`: a pipeline state's packet head (`+0x10..+0x2C`, the 28
     /// bytes a title's inlined `SetPipelineState` copies into the stream:
@@ -318,6 +329,8 @@ pub struct ComBase {
 }
 
 const _: () = {
+    assert!(std::mem::offset_of!(ComBase, flags) == 0x8);
+    assert!(std::mem::offset_of!(ComBase, refs) == 0xC);
     assert!(std::mem::offset_of!(ComBase, packet_head) == 0x10);
     assert!(std::mem::offset_of!(ComBase, inline) == 0x18);
     assert!(std::mem::offset_of!(ComBase, console) == crate::console_list::CONSOLE_FIELDS_START);
@@ -355,9 +368,17 @@ impl<T> Com<T> {
             // Children keep their device alive (GetDevice hands it out).
             unsafe { com_add_ref(device) };
         }
+        // A console device's children get the console's form of their
+        // interface (more methods after PC's).
+        let vtable = if console::is_console_device(device) {
+            console::child_vtable(vtable)
+        } else {
+            vtable
+        };
         Box::into_raw(Box::new(Self {
             base: ComBase {
                 vtable: vtable.as_ptr(),
+                flags: AtomicU32::new(0),
                 refs: AtomicU32::new(1),
                 packet_head: Default::default(),
                 inline: Default::default(),
@@ -953,13 +974,14 @@ unsafe extern "system" fn fence_signal(this: *mut c_void, val: u64) -> i32 {
     S_OK
 }
 
-static FENCE_VTABLE: [VTableSlot; FENCE_VTABLE_LEN] = {
+const FENCE_TABLE: [VTableSlot; FENCE_VTABLE_LEN] = {
     let mut vt = base_slots::<FENCE_VTABLE_LEN>();
     vt[FENCE_SLOT_GET_COMPLETED_VALUE] = slot!(fence_get_completed);
     vt[FENCE_SLOT_SET_EVENT_ON_COMPLETION] = slot!(fence_set_event_on_completion);
     vt[FENCE_SLOT_SIGNAL] = slot!(fence_signal);
     vt
 };
+static FENCE_VTABLE: [VTableSlot; FENCE_VTABLE_LEN] = FENCE_TABLE;
 
 impl Com<FenceInner> {
     pub fn new_boxed(initial: u64) -> *mut Self {
@@ -1025,7 +1047,7 @@ pub type StandardResource = Com<ResourceInner>;
 /// Recognises a resource produced by our device before interpreting its COM body.
 pub(crate) unsafe fn is_present_resource(p: *mut c_void) -> bool {
     crate::d3d12x::readable(p as u64, size_of::<StandardResource>())
-        && unsafe { p.cast::<*const VTableSlot>().read_unaligned() } == RESOURCE_VTABLE.as_ptr()
+        && console::is_resource_vtable(unsafe { p.cast::<*const VTableSlot>().read_unaligned() })
 }
 
 impl ResourceInner {
@@ -1242,7 +1264,7 @@ unsafe extern "system" fn res_get_heap_props(
     S_OK
 }
 
-static RESOURCE_VTABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = {
+const RESOURCE_TABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = {
     let mut vt = base_slots::<RESOURCE_VTABLE_LEN>();
     vt[RESOURCE_SLOT_MAP] = slot!(res_map);
     vt[RESOURCE_SLOT_UNMAP] = slot!(res_unmap);
@@ -1253,6 +1275,7 @@ static RESOURCE_VTABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = {
     vt[RESOURCE_SLOT_GET_HEAP_PROPERTIES] = slot!(res_get_heap_props);
     vt
 };
+static RESOURCE_VTABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = RESOURCE_TABLE;
 
 impl Com<ResourceInner> {
     /// A committed resource: its own memory, sized by Strata's layout.
@@ -1323,13 +1346,14 @@ unsafe extern "system" fn heap_gpu_start(this: *mut c_void, out: *mut u64) -> *m
     out
 }
 
-static DESCRIPTOR_HEAP_VTABLE: [VTableSlot; 11] = {
+const DESCRIPTOR_HEAP_TABLE: [VTableSlot; 11] = {
     let mut vt = base_slots::<11>();
     vt[8] = slot!(heap_get_desc);
     vt[9] = slot!(heap_cpu_start);
     vt[10] = slot!(heap_gpu_start);
     vt
 };
+static DESCRIPTOR_HEAP_VTABLE: [VTableSlot; 11] = DESCRIPTOR_HEAP_TABLE;
 
 pub struct RootSignatureInner {
     pub layout: Arc<RootLayout>,
@@ -1338,7 +1362,8 @@ pub struct RootSignatureInner {
     _owned: Option<Owned>,
 }
 
-static ROOT_SIGNATURE_VTABLE: [VTableSlot; 8] = base_slots::<8>();
+const ROOT_SIGNATURE_TABLE: [VTableSlot; 8] = base_slots::<8>();
+static ROOT_SIGNATURE_VTABLE: [VTableSlot; 8] = ROOT_SIGNATURE_TABLE;
 
 pub struct PipelineStateInner {
     pub key: PipelineKey,
@@ -1486,21 +1511,23 @@ unsafe extern "system" fn pso_get_cached_blob(_this: *mut c_void, out: *mut *mut
     S_OK
 }
 
-static PIPELINE_STATE_VTABLE: [VTableSlot; 9] = {
+const PIPELINE_STATE_TABLE: [VTableSlot; 9] = {
     let mut vt = base_slots::<9>();
     vt[8] = slot!(pso_get_cached_blob);
     vt
 };
+static PIPELINE_STATE_VTABLE: [VTableSlot; 9] = PIPELINE_STATE_TABLE;
 
 pub struct AllocatorInner {
     pub list_type: u32,
 }
 
-static ALLOCATOR_VTABLE: [VTableSlot; 9] = {
+const ALLOCATOR_TABLE: [VTableSlot; 9] = {
     let mut vt = base_slots::<9>();
     vt[8] = slot!(stub_ok); // Reset
     vt
 };
+static ALLOCATOR_VTABLE: [VTableSlot; 9] = ALLOCATOR_TABLE;
 
 pub struct HeapInner {
     pub desc: HeapDesc,
@@ -1529,11 +1556,12 @@ unsafe extern "system" fn d3d_heap_get_desc(
     out
 }
 
-static HEAP_VTABLE: [VTableSlot; 9] = {
+const HEAP_TABLE: [VTableSlot; 9] = {
     let mut vt = base_slots::<9>();
     vt[8] = slot!(d3d_heap_get_desc);
     vt
 };
+static HEAP_VTABLE: [VTableSlot; 9] = HEAP_TABLE;
 
 pub struct QueryHeapInner {
     pub desc: QueryHeapDesc,
@@ -3662,7 +3690,8 @@ unsafe extern "system" fn cl_unimplemented(_this: *mut c_void) {
     log_once("ID3D12GraphicsCommandList: an unimplemented method was called and dropped");
 }
 
-static CMDLIST_VTABLE: [VTableSlot; CMDLIST_VTABLE_LEN] = {
+/// The PC command list table (also the source of the console ones).
+const CMDLIST_TABLE: [VTableSlot; CMDLIST_VTABLE_LEN] = {
     let mut vt = base_slots::<CMDLIST_VTABLE_LEN>();
     let mut i = 8;
     while i < CMDLIST_VTABLE_LEN {
@@ -3739,11 +3768,12 @@ static CMDLIST_VTABLE: [VTableSlot; CMDLIST_VTABLE_LEN] = {
     vt[CMDLIST_SLOT_DISPATCH_MESH] = slot!(cl_dispatch_mesh);
     vt
 };
+static CMDLIST_VTABLE: [VTableSlot; CMDLIST_VTABLE_LEN] = CMDLIST_TABLE;
 
 impl Com<CommandListInner> {
     pub fn new_boxed(list_type: u32, device: *mut c_void) -> *mut Self {
         let l = Com::boxed(
-            &CMDLIST_VTABLE,
+            console::list_vtable(device, list_type),
             device,
             CommandListInner {
                 list_type,
@@ -4131,7 +4161,8 @@ unsafe extern "system" fn q_resume_x(this: *mut c_void) -> i32 {
     S_OK
 }
 
-static QUEUE_VTABLE: [VTableSlot; QUEUE_VTABLE_LEN] = {
+/// The PC queue table (also the source of the console ones).
+const QUEUE_TABLE: [VTableSlot; QUEUE_VTABLE_LEN] = {
     let mut vt = base_slots::<QUEUE_VTABLE_LEN>();
     vt[QUEUE_SLOT_UPDATE_TILE_MAPPINGS] = slot!(q_update_tile_mappings);
     vt[QUEUE_SLOT_COPY_TILE_MAPPINGS] = slot!(q_copy_tile_mappings);
@@ -4154,6 +4185,7 @@ static QUEUE_VTABLE: [VTableSlot; QUEUE_VTABLE_LEN] = {
     vt[QUEUE_SLOT_PRESENT_X] = slot!(q_present_x);
     vt
 };
+static QUEUE_VTABLE: [VTableSlot; QUEUE_VTABLE_LEN] = QUEUE_TABLE;
 
 impl Com<QueueInner> {
     pub fn new_boxed(desc: D3D12CommandQueueDesc, device: *mut c_void) -> *mut Self {
@@ -4172,7 +4204,7 @@ impl Com<QueueInner> {
                 EnginePtr(engine)
             });
         Com::boxed(
-            &QUEUE_VTABLE,
+            console::queue_vtable(device),
             device,
             QueueInner {
                 desc,
@@ -5016,11 +5048,22 @@ fn buffer_view(base: u64, stride: u32, records: u32, format: u16, bytes: u64) ->
 }
 
 unsafe extern "system" fn dev_create_cbv(
-    _this: *mut c_void,
+    this: *mut c_void,
     desc: *const ConstantBufferViewDesc,
     handle: u64,
 ) {
     if desc.is_null() {
+        // A null view reads zeros: a console device keeps a zeroed buffer
+        // for it at `+0x10`, where titles' inlined writes find it too.
+        let null_cb = if console::is_console_device(this) {
+            unsafe { Com::<DeviceInner>::from(this) }.base.packet_head.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        if null_cb != 0 && handle != 0 {
+            let size = console::NULL_CONSTANT_BUFFER_BYTES;
+            write_descriptor(handle, buffer_view(null_cb, 0, size as u32, 0, size));
+        }
         return;
     }
     let d = unsafe { *desc };
@@ -5935,7 +5978,7 @@ unsafe extern "system" fn plib_store_pipeline(
         return E_INVALIDARG;
     };
     if pso.is_null()
-        || unsafe { *(pso as *const *const VTableSlot) } != PIPELINE_STATE_VTABLE.as_ptr()
+        || !console::is_pipeline_state_vtable(unsafe { *(pso as *const *const VTableSlot) })
     {
         return E_INVALIDARG;
     }
@@ -6418,10 +6461,10 @@ unsafe fn pageable_block(p: *mut c_void) -> Option<Block> {
         return None;
     }
     let vt = unsafe { p.cast::<*const VTableSlot>().read_unaligned() };
-    if vt == RESOURCE_VTABLE.as_ptr() {
+    if console::is_resource_vtable(vt) {
         return unsafe { resource(p) }.map(|r| r.mem);
     }
-    if vt == HEAP_VTABLE.as_ptr() {
+    if console::is_heap_vtable(vt) {
         return unsafe { inner::<HeapInner>(p) }.map(|h| h.mem);
     }
     None
@@ -6795,7 +6838,8 @@ unsafe extern "system" fn dev_check_driver_matching_identifier(
     0 // D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE
 }
 
-static DEVICE_VTABLE: [VTableSlot; DEVICE_VTABLE_LEN] = {
+/// The PC device table (also the source of the console one).
+const DEVICE_TABLE: [VTableSlot; DEVICE_VTABLE_LEN] = {
     let mut vt = base_slots::<DEVICE_VTABLE_LEN>();
     vt[DEVICE_SLOT_GET_NODE_COUNT] = slot!(dev_get_node_count);
     vt[DEVICE_SLOT_CREATE_COMMAND_QUEUE] = slot!(dev_create_command_queue);
@@ -6858,15 +6902,27 @@ static DEVICE_VTABLE: [VTableSlot; DEVICE_VTABLE_LEN] = {
     vt[DEVICE_SLOT_CHECK_DRIVER_MATCHING_IDENTIFIER] = slot!(dev_check_driver_matching_identifier);
     vt
 };
+static DEVICE_VTABLE: [VTableSlot; DEVICE_VTABLE_LEN] = DEVICE_TABLE;
 
 impl Com<DeviceInner> {
     /// A device on the first Vulkan 1.3 GPU (or GPU-less, when none).
     // UMA allocations are host pages any thread may use; the manager is only
     // reached through its mutex (Backend is Send + Sync for that reason).
-    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new_boxed() -> *mut Self {
+        Self::with_backend(Self::default_backend())
+    }
+
+    /// The process's console device: the console table, on the first
+    /// Vulkan 1.3 GPU (or GPU-less, when none).
+    pub fn new_console() -> *mut Self {
+        Self::console_with_backend(Self::default_backend())
+    }
+
+    /// The GPU backend a new device runs on (`None`: no usable GPU).
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn default_backend() -> Option<Arc<Backend>> {
         let config = crate::config::runtime();
-        let backend = ComputeRunner::new_on(config.gpu_adapter.as_deref())
+        ComputeRunner::new_on(config.gpu_adapter.as_deref())
             .ok()
             .map(|runner| {
                 let runner = Arc::new(runner);
@@ -6895,8 +6951,7 @@ impl Com<DeviceInner> {
                 });
                 crate::pipeline_cache::register(&backend);
                 backend
-            });
-        Self::with_backend(backend)
+            })
     }
 
     /// A device without a GPU: objects work, lists record, nothing executes.

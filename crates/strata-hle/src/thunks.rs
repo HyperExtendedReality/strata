@@ -549,6 +549,163 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
     freed
 }
 
+/// Shared entry points for the `*TitlePhysicalPages` aliases.
+pub(crate) unsafe fn xmem_allocate_physical_pages_abi(attrs: u64, count: *mut usize, pages: *mut u64) -> i32 {
+    unsafe { xmem_allocate_physical_pages(attrs, count, pages) }
+}
+pub(crate) unsafe fn xmem_free_physical_pages_abi(count: usize, pages: *const u64) -> i32 {
+    unsafe { xmem_free_physical_pages(count, pages) }
+}
+/// One range of a GPU page-mapping copy (`CopyPageMappings*X`), in 64 KiB
+/// pages, laid out one after another from the batch's destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageRemap {
+    /// The pool's pages `start..start + count`.
+    Pool { start: u32, count: u32 },
+    /// The pool's page `page`, `count` times.
+    Repeat { page: u32, count: u32 },
+    /// No page (reads zero).
+    Unmap { count: u32 },
+    /// Left as it is.
+    Keep { count: u32 },
+}
+
+impl PageRemap {
+    fn count(self) -> u32 {
+        match self {
+            Self::Pool { count, .. }
+            | Self::Repeat { count, .. }
+            | Self::Unmap { count }
+            | Self::Keep { count } => count,
+        }
+    }
+}
+
+/// What a page-mapping copy does to one destination page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageAction {
+    /// Show the pool page at this address.
+    Show(u64),
+    Unmap,
+}
+
+/// The page-by-page plan of `batches`: (destination page, action). A range
+/// past the pool's end is skipped (and reported by the `bool`).
+fn plan_remap(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pages: u32) -> (Vec<(u64, PageAction)>, bool) {
+    let page = XMEM_PAGE_BYTES as u64;
+    let mut plan = Vec::new();
+    let mut ok = true;
+    for (destination, ranges) in batches {
+        let mut at = *destination;
+        for &r in ranges {
+            let inside = |start: u32, n: u32| start.checked_add(n).is_some_and(|e| e <= pool_pages);
+            match r {
+                PageRemap::Pool { start, count } if inside(start, count) => {
+                    for k in 0..u64::from(count) {
+                        plan.push((at + k * page, PageAction::Show(pool + (u64::from(start) + k) * page)));
+                    }
+                }
+                PageRemap::Repeat { page: p, count } if inside(p, 1) => {
+                    for k in 0..u64::from(count) {
+                        plan.push((at + k * page, PageAction::Show(pool + u64::from(p) * page)));
+                    }
+                }
+                PageRemap::Unmap { count } => {
+                    for k in 0..u64::from(count) {
+                        plan.push((at + k * page, PageAction::Unmap));
+                    }
+                }
+                PageRemap::Keep { .. } => {}
+                _ => ok = false,
+            }
+            at = at.saturating_add(u64::from(r.count()) * page);
+        }
+    }
+    (plan, ok)
+}
+
+/// A GPU page-mapping copy (`CopyPageMappingsX`, `ClearPageMappingsX`,
+/// `CopyPageMappingsBatchX`): maps pages of a pool (memory the title mapped
+/// physical pages into) at each batch's destination.
+///
+/// Strata keeps physical mappings in its books only (one host page per
+/// virtual page, no aliasing), so the views are recorded and each pool
+/// page's contents are copied to its destination; an unmapped page reads
+/// zero. Writes through one view after the copy do not reach the other.
+/// Always `S_OK`, as on the console (Darner does the same): a page that
+/// cannot be mapped is logged once.
+pub(crate) fn remap_pages(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pages: u32) -> i32 {
+    let page = XMEM_PAGE_BYTES;
+    let (plan, mut ok) = plan_remap(batches, pool, pool_pages);
+    if plan.is_empty() {
+        return crate::d3d12_abi::S_OK;
+    }
+    crate::d3d12x::invalidate_mapped_ranges();
+    // Read the sources first: a fault in title memory may wait for a
+    // mapping call that holds the runtime's lock.
+    let sources: Vec<Option<Vec<u8>>> = plan
+        .iter()
+        .map(|&(_, action)| match action {
+            PageAction::Show(src) if crate::d3d12x::readable(src, page) => {
+                // SAFETY: checked readable.
+                Some(unsafe { std::slice::from_raw_parts(src as *const u8, page) }.to_vec())
+            }
+            _ => None,
+        })
+        .collect();
+    let books = with_hle(|g| {
+        let mut all = true;
+        for &(to, action) in &plan {
+            if materialize_reserved(g, to, page as u64) == Some(false) {
+                all = false;
+                continue;
+            }
+            let space = &mut g.runtime.uma.address_space;
+            match action {
+                PageAction::Show(src) => match space.physical_page_at(src) {
+                    Some(pfn) => {
+                        g.runtime.phys_pool.map_scatter(space, to, &[pfn]);
+                    }
+                    None => {
+                        space.unmap_physical_view(to);
+                    }
+                },
+                PageAction::Unmap => {
+                    g.runtime.phys_pool.unmap_range(space, to, 1);
+                }
+            }
+        }
+        all
+    });
+    ok &= books != Some(false);
+    for (&(to, action), bytes) in plan.iter().zip(&sources) {
+        if !crate::d3d12x::writable(to, page) {
+            ok = false;
+            continue;
+        }
+        // SAFETY: checked writable; `page` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, page) };
+        match (action, bytes) {
+            (PageAction::Show(_), Some(b)) => dst.copy_from_slice(b),
+            (PageAction::Show(_), None) => ok = false,
+            (PageAction::Unmap, _) => dst.fill(0),
+        }
+    }
+    if !ok {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::crash::log_line(&format!(
+                "CopyPageMappings*X: some pages were not mapped (pool {pool:#x}, {pool_pages} pages)"
+            ));
+        });
+    }
+    crate::d3d12_abi::S_OK
+}
+
+pub(crate) unsafe fn xmem_map_physical_pages_abi(base: *mut c_void, count: usize, pages: *const u64) -> *mut c_void {
+    unsafe { xmem_map_physical_pages(base, count, pages) }
+}
+
 /// `BOOL XMemVirtualProtect(PVOID address, SIZE_T size, ULONG new_protect,
 /// PULONG old_protect)`. Protections are tracked logically per 4 KiB page
 /// (the host mapping stays read/write: GPU sync and write-watch access it
@@ -978,8 +1135,36 @@ unsafe extern "system" fn xmem_transfer_memory(direction: u32, size_bytes: usize
 // d3d12_xs.dll
 // ============================================================================
 
-unsafe extern "system" fn d3d12_configure_virtual_memory_x(_cfg: *const c_void) -> i32 {
+/// `D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION`: sizes of console structures
+/// Strata does not have, then the range graphics addresses fall in (out).
+#[repr(C)]
+struct VirtualMemoryConfig {
+    flags: u32,
+    page_table_pages: u32,
+    preserved_bytes: u32,
+    lowest: u64,
+    highest: u64,
+}
+const _: () = assert!(std::mem::size_of::<VirtualMemoryConfig>() == 0x20);
+
+/// `D3D12ConfigureVirtualMemoryX(config)`, called before any graphics
+/// allocation: GPU addresses are CPU addresses, so the range is all of user
+/// space.
+unsafe extern "system" fn d3d12_configure_virtual_memory_x(cfg: *mut VirtualMemoryConfig) -> i32 {
+    // SAFETY: the title's configuration (null tolerated).
+    let Some(cfg) = (unsafe { cfg.as_mut() }) else {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    };
+    let (lowest, highest) = user_address_range();
+    cfg.lowest = lowest;
+    cfg.highest = highest;
     0 // S_OK
+}
+
+/// The lowest and highest addresses of user space on x64 Windows (what
+/// `GetSystemInfo` reports for a 64-bit process).
+fn user_address_range() -> (u64, u64) {
+    (0x1_0000, 0x7fff_fffe_ffff)
 }
 
 static PRESENT_HOOK: OnceLock<Mutex<Option<Box<dyn FnMut(u64) + Send + 'static>>>> =
@@ -1001,15 +1186,23 @@ fn with_frame_clock<R>(f: impl FnOnce(&mut strata_gpu::present::FramePacingClock
     f(&mut lock.lock().unwrap())
 }
 
+/// `HRESULT D3D12XboxCreateDevice(IGraphicsUnknown* adapter,
+/// const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params, REFIID riid, void** device)`
+///
+/// The device pointer goes to the fourth argument: `riid` usually points at a
+/// constant in the title's read-only data, so writing there faults. The
+/// device is the process's one console device (console table layouts, see
+/// [`crate::d3d12_abi::CONSOLE_DEVICE_VTABLE`]); a null `device` only
+/// validates the call (`S_FALSE`).
 unsafe extern "system" fn d3d12_xbox_create_device(
-    _params: *const c_void,
-    _riid: *const c_void,
+    _adapter: *mut c_void,
+    params: *const c_void,
+    riid: *const c_void,
     out_device: *mut *mut c_void,
 ) -> i32 {
-    if !out_device.is_null() {
-        unsafe { *out_device = crate::d3d12_abi::StandardDevice::new_boxed() as *mut c_void };
-    }
-    0 // S_OK
+    crate::d3d12_abi::xbox_create_device(params.cast(), riid.cast(), out_device, || {
+        crate::d3d12_abi::StandardDevice::new_console().cast()
+    })
 }
 
 /// Whether `PresentX` shows frames in a desktop window (`strata-cli run --window`).
@@ -2079,33 +2272,210 @@ unsafe extern "system" fn xa2_voice_get_output_matrix(
     }
 }
 
-/// `SetEffectChain(const XAUDIO2_EFFECT_CHAIN*)`: XAPO effects are not run,
-/// so only clearing the chain succeeds.
-unsafe extern "system" fn xa2_voice_set_effect_chain(_this: *mut c_void, chain: *const [u64; 2]) -> i32 {
-    if chain.is_null() || unsafe { chain.read_unaligned() }[0] & 0xffff_ffff == 0 {
-        return 0;
+/// Most effects XAudio2 chains on one voice.
+const MAX_EFFECTS: usize = 16;
+
+/// Builds a title's `XAUDIO2_EFFECT_CHAIN` (`{ u32 count; descriptors* }`, each
+/// descriptor `{ IUnknown*, BOOL initial_state, u32 out_channels }`) into a
+/// locked [`crate::xapo::XapoChain`]. Buses (submix, mastering) mix in stereo,
+/// so their chains must start and end in two channels.
+unsafe fn build_effect_chain(
+    chain: *const c_void,
+    in_channels: usize,
+    rate: u32,
+    bus: bool,
+) -> Result<crate::xapo::XapoChain, i32> {
+    if chain.is_null() {
+        return Ok(crate::xapo::XapoChain::default());
     }
-    crate::crash::log_line("XAudio2: SetEffectChain with effects is unsupported (XAPOs are not run)");
-    E_NOTIMPL
+    let count = unsafe { (chain as *const u32).read_unaligned() } as usize;
+    if count == 0 {
+        return Ok(crate::xapo::XapoChain::default());
+    }
+    let descs = unsafe { (chain as *const *const [u64; 2]).byte_add(8).read_unaligned() };
+    if count > MAX_EFFECTS || descs.is_null() {
+        return Err(XAUDIO2_E_INVALID_CALL);
+    }
+    let list: Vec<(*mut c_void, bool, usize)> = (0..count)
+        .map(|i| {
+            let [ptr, rest] = unsafe { descs.add(i).read_unaligned() };
+            (ptr as *mut c_void, rest as u32 != 0, (rest >> 32) as usize)
+        })
+        .collect();
+    let in_ch = if bus { 2 } else { in_channels };
+    let built = unsafe { crate::xapo::XapoChain::build(&list, in_ch, rate) }.map_err(|hr| {
+        crate::crash::log_line(&format!("XAudio2: effect chain rejected (HRESULT {hr:#010x})"));
+        hr
+    })?;
+    if bus && built.out_channels(2) != 2 {
+        return Err(XAUDIO2_E_INVALID_CALL);
+    }
+    Ok(built)
 }
 
-/// `EnableEffect` / `DisableEffect` / `SetEffectParameters` /
-/// `GetEffectParameters`: no voice has effects, so every index is invalid.
-unsafe extern "system" fn xa2_voice_no_such_effect(_this: *mut c_void, _index: u32) -> i32 {
-    E_INVALIDARG
-}
-
-/// `GetEffectState(EffectIndex, BOOL* pEnabled)`: no effect is enabled.
-unsafe extern "system" fn xa2_voice_get_effect_state(_this: *mut c_void, _index: u32, out: *mut i32) {
-    if !out.is_null() {
-        unsafe { *out = 0 };
+/// The channel count and rate a voice's effect chain is locked for.
+fn voice_fx_format(v: &ComXAudio2Voice) -> (usize, u32, bool) {
+    if v.kind == 0 {
+        (v.input_channels as usize, v.input_rate, false)
+    } else {
+        (2, with_audio(|a| a.xaudio2.master_sample_rate), true)
     }
 }
 
-/// `SetFilterParameters` / `SetOutputFilterParameters`: voice filters are
-/// not implemented.
-unsafe extern "system" fn xa2_voice_set_filter_unsupported(_this: *mut c_void) -> i32 {
-    E_NOTIMPL
+/// `SetEffectChain(const XAUDIO2_EFFECT_CHAIN*)`: hosts the title's XAPOs
+/// (a null or empty chain removes them). On failure the old chain stays.
+unsafe extern "system" fn xa2_voice_set_effect_chain(this: *mut c_void, chain: *const c_void) -> i32 {
+    let v = xa2v(this);
+    let (channels, rate, bus) = voice_fx_format(v);
+    let built = match unsafe { build_effect_chain(chain, channels, rate, bus) } {
+        Ok(c) => c,
+        Err(hr) => return hr,
+    };
+    let id = v.voice_id;
+    if with_audio(|a| a.xaudio2.set_effects(id, built)) { 0 } else { XAUDIO2_E_INVALID_CALL }
+}
+
+/// `EnableEffect(EffectIndex, OperationSet)` / `DisableEffect`.
+unsafe fn set_effect_enabled(this: *mut c_void, index: u32, op: u32, enabled: bool) -> i32 {
+    let id = xa2v(this).voice_id;
+    with_audio(|a| {
+        if a.xaudio2.effect_mut(id, index as usize).is_none() {
+            return E_INVALIDARG;
+        }
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetEffectEnabled { voice_id: id, index: index as usize, enabled },
+        );
+        0
+    })
+}
+
+unsafe extern "system" fn xa2_voice_enable_effect(this: *mut c_void, index: u32, op: u32) -> i32 {
+    unsafe { set_effect_enabled(this, index, op, true) }
+}
+
+unsafe extern "system" fn xa2_voice_disable_effect(this: *mut c_void, index: u32, op: u32) -> i32 {
+    unsafe { set_effect_enabled(this, index, op, false) }
+}
+
+/// `GetEffectState(EffectIndex, BOOL* pEnabled)`.
+unsafe extern "system" fn xa2_voice_get_effect_state(this: *mut c_void, index: u32, out: *mut i32) {
+    if out.is_null() {
+        return;
+    }
+    let id = xa2v(this).voice_id;
+    let enabled = with_audio(|a| a.xaudio2.effect_mut(id, index as usize).is_some_and(|fx| fx.enabled));
+    unsafe { *out = i32::from(enabled) };
+}
+
+/// `SetEffectParameters(EffectIndex, const void*, UINT32 size, OperationSet)`:
+/// forwarded to the effect's `IXAPOParameters::SetParameters`.
+unsafe extern "system" fn xa2_voice_set_effect_parameters(
+    this: *mut c_void,
+    index: u32,
+    data: *const u8,
+    size: u32,
+    op: u32,
+) -> i32 {
+    if data.is_null() || size == 0 {
+        return E_INVALIDARG;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, size as usize) }.to_vec();
+    let id = xa2v(this).voice_id;
+    with_audio(|a| {
+        if a.xaudio2.effect_mut(id, index as usize).is_none() {
+            return E_INVALIDARG;
+        }
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetEffectParameters { voice_id: id, index: index as usize, data: bytes },
+        );
+        0
+    })
+}
+
+/// `GetEffectParameters(EffectIndex, void*, UINT32 size)`.
+unsafe extern "system" fn xa2_voice_get_effect_parameters(
+    this: *mut c_void,
+    index: u32,
+    data: *mut u8,
+    size: u32,
+) -> i32 {
+    if data.is_null() || size == 0 {
+        return E_INVALIDARG;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(data, size as usize) };
+    let id = xa2v(this).voice_id;
+    with_audio(|a| match a.xaudio2.effect_mut(id, index as usize) {
+        Some(fx) => if fx.get_parameters(out) { 0 } else { E_INVALIDARG },
+        None => E_INVALIDARG,
+    })
+}
+
+/// Reads and validates an `XAUDIO2_FILTER_PARAMETERS*`.
+unsafe fn read_filter(params: *const [u32; 3]) -> Option<crate::audio::VoiceFilter> {
+    if params.is_null() {
+        return None;
+    }
+    let [kind, freq, inv_q] = unsafe { params.read_unaligned() };
+    crate::audio::VoiceFilter::new(kind, f32::from_bits(freq), f32::from_bits(inv_q))
+}
+
+/// `SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS*, OperationSet)`:
+/// a state-variable or one-pole filter on a source voice (at the source
+/// rate) or a submix voice (on its bus). The mastering voice has none.
+unsafe extern "system" fn xa2_voice_set_filter(
+    this: *mut c_void,
+    params: *const [u32; 3],
+    op: u32,
+) -> i32 {
+    let Some(filter) = (unsafe { read_filter(params) }) else {
+        return E_INVALIDARG;
+    };
+    let voice_id = xa2v(this).voice_id;
+    with_audio(|a| {
+        let known = a.xaudio2.sources.contains_key(&voice_id)
+            || (a.xaudio2.submixes.contains_key(&voice_id) && a.xaudio2.mastering != voice_id);
+        if known {
+            a.xaudio2
+                .apply_or_queue_op(op, crate::audio::PendingVoiceOp::SetFilter { voice_id, filter });
+            0
+        } else {
+            E_NOTIMPL
+        }
+    })
+}
+
+/// `SetOutputFilterParameters(pDestinationVoice, const XAUDIO2_FILTER_PARAMETERS*,
+/// OperationSet)`: a filter on the send from this voice to `pDestinationVoice`.
+unsafe extern "system" fn xa2_voice_set_output_filter(
+    this: *mut c_void,
+    destination: *mut c_void,
+    params: *const [u32; 3],
+    op: u32,
+) -> i32 {
+    let Some(filter) = (unsafe { read_filter(params) }) else {
+        return E_INVALIDARG;
+    };
+    if destination.is_null() {
+        return E_INVALIDARG;
+    }
+    let voice_id = xa2v(this).voice_id;
+    let destination = xa2v(destination).voice_id;
+    with_audio(|a| {
+        if !a.xaudio2.sources.contains_key(&voice_id) && !a.xaudio2.submixes.contains_key(&voice_id) {
+            return E_INVALIDARG;
+        }
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetOutputFilter { voice_id, destination, filter },
+        );
+        0
+    })
+}
+
+fn filter_words(f: crate::audio::VoiceFilter) -> [u32; 3] {
+    [f.kind, f.frequency.to_bits(), f.one_over_q.to_bits()]
 }
 
 /// `XAUDIO2_FILTER_PARAMETERS` for an all-pass filter, which is what the
@@ -2113,26 +2483,51 @@ unsafe extern "system" fn xa2_voice_set_filter_unsupported(_this: *mut c_void) -
 const XAUDIO2_PASS_THROUGH_FILTER: [u32; 3] = [0, 0x3F80_0000, 0x3F80_0000];
 
 /// `GetFilterParameters(XAUDIO2_FILTER_PARAMETERS*)`.
-unsafe extern "system" fn xa2_voice_get_filter(_this: *mut c_void, out: *mut [u32; 3]) {
-    if !out.is_null() {
-        unsafe { out.write_unaligned(XAUDIO2_PASS_THROUGH_FILTER) };
+unsafe extern "system" fn xa2_voice_get_filter(this: *mut c_void, out: *mut [u32; 3]) {
+    if out.is_null() {
+        return;
     }
+    let reported = if this.is_null() {
+        XAUDIO2_PASS_THROUGH_FILTER
+    } else {
+        let id = xa2v(this).voice_id;
+        with_audio(|a| {
+            a.xaudio2
+                .sources
+                .get(&id)
+                .map(|v| v.filter)
+                .or_else(|| a.xaudio2.submixes.get(&id).map(|s| s.filter.params))
+        })
+        .map_or(XAUDIO2_PASS_THROUGH_FILTER, filter_words)
+    };
+    unsafe { out.write_unaligned(reported) };
 }
 
 /// `GetOutputFilterParameters(pDestinationVoice, XAUDIO2_FILTER_PARAMETERS*)`.
 unsafe extern "system" fn xa2_voice_get_output_filter(
-    _this: *mut c_void,
-    _destination: *mut c_void,
+    this: *mut c_void,
+    destination: *mut c_void,
     out: *mut [u32; 3],
 ) {
-    if !out.is_null() {
-        unsafe { out.write_unaligned(XAUDIO2_PASS_THROUGH_FILTER) };
+    if out.is_null() {
+        return;
     }
-}
-
-/// Whether an `XAUDIO2_EFFECT_CHAIN*` lists any effects.
-unsafe fn has_effects(chain: *const c_void) -> bool {
-    !chain.is_null() && unsafe { (chain as *const u32).read_unaligned() } != 0
+    let reported = if this.is_null() || destination.is_null() {
+        XAUDIO2_PASS_THROUGH_FILTER
+    } else {
+        let (id, dest) = (xa2v(this).voice_id, xa2v(destination).voice_id);
+        with_audio(|a| {
+            let sends = a
+                .xaudio2
+                .sources
+                .get(&id)
+                .map(|v| &v.send_filters)
+                .or_else(|| a.xaudio2.submixes.get(&id).map(|s| &s.send_filters))?;
+            sends.get(&dest).map(|f| f.params)
+        })
+        .map_or(XAUDIO2_PASS_THROUGH_FILTER, filter_words)
+    };
+    unsafe { out.write_unaligned(reported) };
 }
 
 unsafe extern "system" fn xa2_voice_destroy(this: *mut c_void) {
@@ -2315,6 +2710,17 @@ unsafe extern "system" fn xa2_voice_set_source_sample_rate(this: *mut c_void, ra
                     channels,
                     sample_rate: rate,
                 },
+                crate::audio::WaveFormat::Xma1 {
+                    channels,
+                    streams,
+                    stereo_mask,
+                    ..
+                } => crate::audio::WaveFormat::Xma1 {
+                    channels,
+                    sample_rate: rate,
+                    streams,
+                    stereo_mask,
+                },
                 crate::audio::WaveFormat::Opus { channels, .. } => crate::audio::WaveFormat::Opus {
                     channels,
                     sample_rate: rate,
@@ -2338,14 +2744,14 @@ const fn voice_base<const N: usize>() -> [ComSlot; N] {
     vt[0] = ComSlot(xa2_voice_get_details as *const ());
     vt[1] = ComSlot(xa2_voice_set_output_voices as *const ());
     vt[2] = ComSlot(xa2_voice_set_effect_chain as *const ());
-    vt[3] = ComSlot(xa2_voice_no_such_effect as *const ()); // EnableEffect
-    vt[4] = ComSlot(xa2_voice_no_such_effect as *const ()); // DisableEffect
+    vt[3] = ComSlot(xa2_voice_enable_effect as *const ());
+    vt[4] = ComSlot(xa2_voice_disable_effect as *const ());
     vt[5] = ComSlot(xa2_voice_get_effect_state as *const ());
-    vt[6] = ComSlot(xa2_voice_no_such_effect as *const ()); // SetEffectParameters
-    vt[7] = ComSlot(xa2_voice_no_such_effect as *const ()); // GetEffectParameters
-    vt[8] = ComSlot(xa2_voice_set_filter_unsupported as *const ()); // SetFilterParameters
+    vt[6] = ComSlot(xa2_voice_set_effect_parameters as *const ());
+    vt[7] = ComSlot(xa2_voice_get_effect_parameters as *const ());
+    vt[8] = ComSlot(xa2_voice_set_filter as *const ()); // SetFilterParameters
     vt[9] = ComSlot(xa2_voice_get_filter as *const ());
-    vt[10] = ComSlot(xa2_voice_set_filter_unsupported as *const ()); // SetOutputFilterParameters
+    vt[10] = ComSlot(xa2_voice_set_output_filter as *const ()); // SetOutputFilterParameters
     vt[11] = ComSlot(xa2_voice_get_output_filter as *const ());
     vt[12] = ComSlot(xa2_voice_set_volume as *const ());
     vt[13] = ComSlot(xa2_voice_get_volume as *const ());
@@ -2461,13 +2867,19 @@ unsafe extern "system" fn xa2_create_source_voice(
         return E_INVALIDARG;
     }
     unsafe { *out_voice = std::ptr::null_mut() };
-    if unsafe { has_effects(effect_chain) } {
-        crate::crash::log_line("CreateSourceVoice: effect chains are unsupported (XAPOs are not run)");
-        return E_NOTIMPL;
-    }
-    // WAVEFORMATEX(TENSIBLE): 18 bytes + cbSize.
-    let cb_size = unsafe { (source_format.add(16) as *const u16).read_unaligned() } as usize;
-    let fmt_bytes = unsafe { std::slice::from_raw_parts(source_format, 18 + cb_size.min(64)) };
+    // WAVEFORMATEX(TENSIBLE): 18 bytes + cbSize. XMA1's `XMAWAVEFORMAT` has no
+    // cbSize: its length follows from `NumStreams` (12 + 20 per stream, at most
+    // 8 streams are playable).
+    let tag = unsafe { (source_format as *const u16).read_unaligned() };
+    let fmt_len = if tag == strata_formats::xma::WAVE_FORMAT_XMA1 {
+        let streams = unsafe { (source_format.add(8) as *const u16).read_unaligned() } as usize;
+        strata_formats::xma::XMA1_HEADER_BYTES
+            + streams.min(8) * strata_formats::xma::XMA1_STREAM_BYTES
+    } else {
+        let cb_size = unsafe { (source_format.add(16) as *const u16).read_unaligned() } as usize;
+        18 + cb_size.min(64)
+    };
+    let fmt_bytes = unsafe { std::slice::from_raw_parts(source_format, fmt_len) };
     let Some(format) = crate::audio::WaveFormat::from_waveformatex(fmt_bytes) else {
         crate::crash::log_line(&format!(
             "CreateSourceVoice: {}",
@@ -2479,10 +2891,17 @@ unsafe extern "system" fn xa2_create_source_voice(
         Ok(targets) => targets,
         Err(hr) => return hr,
     };
+    let effects = match unsafe {
+        build_effect_chain(effect_chain, format.channels(), format.sample_rate(), false)
+    } {
+        Ok(c) => c,
+        Err(hr) => return hr,
+    };
     let id = with_audio(|a| {
         let id = a.xaudio2.create_source_voice(format);
         if let Some(v) = a.xaudio2.sources.get_mut(&id) {
             v.callback = callback as usize;
+            v.set_effects(effects);
         }
         a.xaudio2.set_output_voices(id, targets);
         id
@@ -2506,10 +2925,11 @@ unsafe extern "system" fn xa2_create_submix_voice(
         return E_INVALIDARG;
     }
     unsafe { *out_voice = std::ptr::null_mut() };
-    if unsafe { has_effects(effect_chain) } {
-        crate::crash::log_line("CreateSubmixVoice: effect chains are unsupported (XAPOs are not run)");
-        return E_NOTIMPL;
-    }
+    let rate = with_audio(|a| a.xaudio2.master_sample_rate);
+    let effects = match unsafe { build_effect_chain(effect_chain, 2, rate, true) } {
+        Ok(c) => c,
+        Err(hr) => return hr,
+    };
     // Mixing order follows the send graph, so the processing stage is not needed.
     let targets = match unsafe { read_voice_sends(send_list) } {
         Ok(targets) => targets,
@@ -2517,6 +2937,7 @@ unsafe extern "system" fn xa2_create_submix_voice(
     };
     let id = with_audio(|a| {
         let id = a.xaudio2.create_submix_voice();
+        a.xaudio2.set_effects(id, effects);
         a.xaudio2.set_output_voices(id, targets);
         id
     });
@@ -2541,10 +2962,11 @@ unsafe extern "system" fn xa2_create_mastering_voice(
         return E_INVALIDARG;
     }
     unsafe { *out_voice = std::ptr::null_mut() };
-    if unsafe { has_effects(effect_chain) } {
-        crate::crash::log_line("CreateMasteringVoice: effect chains are unsupported (XAPOs are not run)");
-        return E_NOTIMPL;
-    }
+    let rate_for_fx = with_audio(|a| a.xaudio2.master_sample_rate);
+    let effects = match unsafe { build_effect_chain(effect_chain, 2, rate_for_fx, true) } {
+        Ok(c) => c,
+        Err(hr) => return hr,
+    };
     // Fallback to default device (null) + AudioCategory_GameEffects (6) when
     // an explicit device/category is unsupported on host WASAPI.
     let _effective_category = if !device_id.is_null() || stream_category == 0 {
@@ -2554,6 +2976,7 @@ unsafe extern "system" fn xa2_create_mastering_voice(
     };
     let id = with_audio(|a| {
         let id = a.xaudio2.create_submix_voice();
+        a.xaudio2.set_effects(id, effects);
         a.xaudio2.mastering = id;
         id
     });
@@ -3012,6 +3435,12 @@ unsafe extern "system" fn legacy_xapu_create(out_hal: *mut *mut c_void) -> i32 {
 
 unsafe extern "system" fn xgame_runtime_initialize() -> i32 {
     with_gdk(|_| 0)
+}
+
+/// `XGameRuntimeInitializeWithOptions(const void* options)`: Strata has no
+/// runtime options to apply, so it initialises as the plain entry does.
+unsafe extern "system" fn xgame_runtime_initialize_with_options(_options: *const c_void) -> i32 {
+    unsafe { xgame_runtime_initialize() }
 }
 
 unsafe extern "system" fn xgame_runtime_uninitialize() {}
@@ -4354,6 +4783,9 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
     if let Some(addr) = crate::cpu_topology::resolve(&dll, func_name) {
         return Some(addr);
     }
+    if let Some(addr) = crate::kernelx_compat::resolve(&dll, func_name) {
+        return Some(addr);
+    }
     if dll == "xgameruntime.dll"
         && let Some(addr) = crate::gdk_async::resolve(func_name)
             .or_else(|| crate::gdk_save::resolve(func_name))
@@ -4408,7 +4840,7 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             "XMemMapPhysicalPagesScatter" => xmem_map_physical_pages_scatter as *const () as usize,
             "XMemUnmapPhysicalPages" => xmem_unmap_physical_pages as *const () as usize,
             "XMemTransferMemory" => xmem_transfer_memory as *const () as usize,
-            _ => return None,
+            _ => return crate::xmem_query::resolve(func_name),
         }),
         "d3d12_xs.dll" | "d3d12_x.dll" => Some(match func_name {
             "D3D12ConfigureVirtualMemoryX" => {
@@ -4447,6 +4879,7 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
         }),
         "xgameruntime.dll" => Some(match func_name {
             "XGameRuntimeInitialize" => xgame_runtime_initialize as *const () as usize,
+            "XGameRuntimeInitializeWithOptions" => xgame_runtime_initialize_with_options as *const () as usize,
             "InitializeApiImpl" => gdk_initialize_impl as *const () as usize,
             "InitializeApiImplEx" => gdk_initialize_impl_ex as *const () as usize,
             "InitializeApiImplEx2" => gdk_initialize_impl_ex2 as *const () as usize,
@@ -4583,6 +5016,83 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title passes its IID from read-only data as the third argument;
+    /// the device must land in the fourth and the IID must stay untouched.
+    #[test]
+    fn xbox_create_device_writes_the_fourth_argument_not_riid() {
+        let params = [0x0002_0004u32, 0, 0, 0];
+        // IID_ID3D12Device11, as the title passes it.
+        let riid: [u8; 16] = [
+            0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39,
+        ];
+        let before = riid;
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { d3d12_xbox_create_device(null, params.as_ptr().cast(), riid.as_ptr().cast(), null.cast()) },
+            1,
+            "a null device pointer only validates",
+        );
+        assert_eq!(
+            unsafe { d3d12_xbox_create_device(null, std::ptr::null(), riid.as_ptr().cast(), null.cast()) },
+            0x8007_0057u32 as i32,
+        );
+        assert_eq!(riid, before);
+    }
+
+    #[test]
+    fn page_mapping_copies_plan_each_destination_page() {
+        let page = XMEM_PAGE_BYTES as u64;
+        let batches = vec![(
+            0x10_0000,
+            vec![
+                PageRemap::Pool { start: 1, count: 2 },
+                PageRemap::Keep { count: 1 },
+                PageRemap::Repeat { page: 0, count: 2 },
+                PageRemap::Unmap { count: 1 },
+                PageRemap::Pool { start: 3, count: 1 }, // past the pool
+            ],
+        )];
+        let (plan, ok) = plan_remap(&batches, 0x80_0000, 3);
+        assert!(!ok);
+        assert_eq!(
+            plan,
+            vec![
+                (0x10_0000, PageAction::Show(0x80_0000 + page)),
+                (0x10_0000 + page, PageAction::Show(0x80_0000 + 2 * page)),
+                (0x10_0000 + 3 * page, PageAction::Show(0x80_0000)),
+                (0x10_0000 + 4 * page, PageAction::Show(0x80_0000)),
+                (0x10_0000 + 5 * page, PageAction::Unmap),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_mapping_copies_show_the_pool_pages_contents() {
+        let page = XMEM_PAGE_BYTES;
+        let pool: Vec<u8> = (0..2 * page).map(|i| (i / page) as u8 + 1).collect();
+        let mut heap = vec![0xeeu8; 3 * page];
+        let hr = remap_pages(
+            &[(
+                heap.as_mut_ptr() as u64,
+                vec![PageRemap::Pool { start: 1, count: 1 }, PageRemap::Repeat { page: 0, count: 1 }, PageRemap::Unmap { count: 1 }],
+            )],
+            pool.as_ptr() as u64,
+            2,
+        );
+        assert_eq!(hr, crate::d3d12_abi::S_OK);
+        assert!(heap[..page].iter().all(|&b| b == 2));
+        assert!(heap[page..2 * page].iter().all(|&b| b == 1));
+        assert!(heap[2 * page..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn configure_virtual_memory_reports_the_user_address_range() {
+        let mut cfg = VirtualMemoryConfig { flags: 0, page_table_pages: 0, preserved_bytes: 0, lowest: 0, highest: 0 };
+        assert_eq!(unsafe { d3d12_configure_virtual_memory_x(&mut cfg) }, 0);
+        assert!(cfg.lowest > 0 && cfg.highest > cfg.lowest);
+        assert_eq!(unsafe { d3d12_configure_virtual_memory_x(std::ptr::null_mut()) }, 0x8007_0057u32 as i32);
+    }
 
     #[test]
     fn reading_filters_reject_unknown_devices_without_returning_a_reading() {
@@ -4952,11 +5462,6 @@ mod tests {
             let mut filter = [0u32; 3];
             xa2_voice_get_filter(std::ptr::null_mut(), &mut filter);
             assert_eq!(filter, XAUDIO2_PASS_THROUGH_FILTER);
-            assert_eq!(xa2_voice_set_filter_unsupported(std::ptr::null_mut()), E_NOTIMPL);
-            assert_eq!(xa2_voice_no_such_effect(std::ptr::null_mut(), 0), E_INVALIDARG);
-            assert_eq!(xa2_voice_set_effect_chain(std::ptr::null_mut(), std::ptr::null()), 0);
-            assert_eq!(xa2_voice_set_effect_chain(std::ptr::null_mut(), &[0u64, 0]), 0);
-            assert_eq!(xa2_voice_set_effect_chain(std::ptr::null_mut(), &[1u64, 0x1000]), E_NOTIMPL);
 
             // Send lists: null is the default route, zero sends mute, null destinations are invalid.
             assert_eq!(read_voice_sends(std::ptr::null()), Ok(None));
@@ -5023,14 +5528,20 @@ mod tests {
             assert_eq!(xa2_voice_set_output_voices(src, std::ptr::null()), 0);
             assert!(with_audio(|a| !a.xaudio2.sources[&src_id].output_disabled));
 
-            // Effect chains on creation are rejected and leave no voice.
-            let chain = [1u64, 0x1000];
+            // An effect chain whose effect is null is invalid and leaves no voice.
+            let descriptor = [[0u64, (2u64 << 32) | 1]];
+            let chain = [1u64, descriptor.as_ptr() as u64];
             let mut fx_voice = std::ptr::dangling_mut::<c_void>();
             assert_eq!(
                 xa2_create_submix_voice(xa2, &mut fx_voice, 2, 48_000, 0, 0, std::ptr::null(), chain.as_ptr().cast()),
-                E_NOTIMPL
+                E_INVALIDARG
             );
             assert!(fx_voice.is_null());
+            // An empty chain is the same as none; clearing a chain succeeds.
+            let empty = [0u64, 0];
+            assert_eq!(xa2_voice_set_effect_chain(src, empty.as_ptr().cast()), 0);
+            assert_eq!(xa2_voice_set_effect_chain(src, chain.as_ptr().cast()), E_INVALIDARG);
+            assert_eq!(xa2_voice_enable_effect(src, 0, 0), E_INVALIDARG, "no such effect");
 
             // XMA1 is rejected with a specific diagnostic.
             let mut xma1 = wfx;

@@ -504,3 +504,145 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
         assert_eq!(rel(dev), 0);
     }
 }
+
+/// The result of a translated guest draw reaches the display: a graphics PSO
+/// from RDNA2 vertex/pixel code draws a fullscreen triangle into a render
+/// target through the D3D12 vtables, the target is presented through the
+/// `PresentX` export a title links, and the captured plane and composited
+/// output carry the shader's colour. Opens a window for a moment.
+#[test]
+#[ignore = "opens a desktop window and requires a Vulkan GPU"]
+fn translated_draw_result_is_presented_and_composited() {
+    let (vs, ps) = (bytes(&fullscreen_triangle_vs()), bytes(&interpolated_color_ps()));
+    let expected = [64u8, 128, 191, 255];
+    let dev = StandardDevice::new_boxed() as *mut c_void;
+    if unsafe { (*(dev as *const StandardDevice)).inner.backend.is_none() } {
+        eprintln!("no Vulkan 1.3 GPU: skipped");
+        return;
+    }
+    unsafe {
+        let desc: [u64; 5] = [0; 5];
+        let blob = serialize_root_signature(desc.as_ptr() as *const u8, 1);
+        let create_rs: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const c_void, *mut *mut c_void) -> i32 =
+            f(dev, DEVICE_SLOT_CREATE_ROOT_SIGNATURE);
+        let mut rs = std::ptr::null_mut();
+        assert_eq!(create_rs(dev, 0, blob.as_ptr(), blob.len(), std::ptr::null(), &mut rs), S_OK);
+
+        let mut pd: GraphicsPipelineStateDesc = std::mem::zeroed();
+        pd.root_signature = rs;
+        pd.vs = ShaderBytecode { ptr: vs.as_ptr(), len: vs.len() };
+        pd.ps = ShaderBytecode { ptr: ps.as_ptr(), len: ps.len() };
+        pd.blend.render_target[0].write_mask = 0xf;
+        pd.rtv_formats[0] = 28;
+        pd.sample_mask = u32::MAX;
+        pd.rasterizer.fill_mode = 3;
+        pd.rasterizer.cull_mode = 1;
+        pd.rasterizer.depth_clip_enable = 1;
+        pd.primitive_topology_type = 3;
+        pd.num_render_targets = 1;
+        pd.sample_count = 1;
+        let create_pso: unsafe extern "system" fn(*mut c_void, *const GraphicsPipelineStateDesc, *const c_void, *mut *mut c_void) -> i32 =
+            f(dev, DEVICE_SLOT_CREATE_GRAPHICS_PSO);
+        let mut pso = std::ptr::null_mut();
+        assert_eq!(create_pso(dev, &pd, std::ptr::null(), &mut pso), S_OK);
+
+        let rd = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            flags: 1,
+            ..Default::default()
+        };
+        let create_res: unsafe extern "system" fn(*mut c_void, *const HeapProperties, u32, *const ResourceDesc, u32, *const c_void, *const c_void, *mut *mut c_void) -> i32 =
+            f(dev, DEVICE_SLOT_CREATE_COMMITTED_RESOURCE);
+        let mut rt = std::ptr::null_mut();
+        assert_eq!(
+            create_res(dev, &HeapProperties::default(), 0, &rd, 0, std::ptr::null(), std::ptr::null(), &mut rt),
+            S_OK
+        );
+        let create_heap: unsafe extern "system" fn(*mut c_void, *const DescriptorHeapDesc, *const c_void, *mut *mut c_void) -> i32 =
+            f(dev, DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP);
+        let mut heap = std::ptr::null_mut();
+        let hd = DescriptorHeapDesc { heap_type: HEAP_TYPE_RTV, num_descriptors: 1, ..Default::default() };
+        assert_eq!(create_heap(dev, &hd, std::ptr::null(), &mut heap), S_OK);
+        let cpu_start: unsafe extern "system" fn(*mut c_void, *mut u64) -> *mut u64 = f(heap, 9);
+        let mut rtv = 0u64;
+        cpu_start(heap, &mut rtv);
+        let create_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const RenderTargetViewDesc, u64) =
+            f(dev, DEVICE_SLOT_CREATE_RTV);
+        create_rtv(dev, rt, std::ptr::null(), rtv);
+
+        let create_q: unsafe extern "system" fn(*mut c_void, *const D3D12CommandQueueDesc, *const c_void, *mut *mut c_void) -> i32 =
+            f(dev, DEVICE_SLOT_CREATE_COMMAND_QUEUE);
+        let mut q = std::ptr::null_mut();
+        assert_eq!(create_q(dev, &D3D12CommandQueueDesc::default(), std::ptr::null(), &mut q), S_OK);
+        let create_cl: unsafe extern "system" fn(*mut c_void, u32, u32, *mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> i32 =
+            f(dev, DEVICE_SLOT_CREATE_COMMAND_LIST);
+        let mut list = std::ptr::null_mut();
+        assert_eq!(create_cl(dev, 0, 0, std::ptr::null_mut(), pso, std::ptr::null(), &mut list), S_OK);
+
+        let set_rs: unsafe extern "system" fn(*mut c_void, *mut c_void) = f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_SIGNATURE);
+        let set_vp: unsafe extern "system" fn(*mut c_void, u32, *const Viewport) = f(list, CMDLIST_SLOT_RS_SET_VIEWPORTS);
+        let set_sc: unsafe extern "system" fn(*mut c_void, u32, *const Rect) = f(list, CMDLIST_SLOT_RS_SET_SCISSOR_RECTS);
+        let set_rt: unsafe extern "system" fn(*mut c_void, u32, *const u64, i32, *const u64) = f(list, CMDLIST_SLOT_OM_SET_RENDER_TARGETS);
+        let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = f(list, CMDLIST_SLOT_DRAW_INSTANCED);
+        let close: unsafe extern "system" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
+        let exec: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) = f(q, QUEUE_SLOT_EXECUTE_COMMAND_LISTS);
+        set_rs(list, rs);
+        set_vp(list, 1, &Viewport { width: 8.0, height: 8.0, max_depth: 1.0, ..Default::default() });
+        set_sc(list, 1, &Rect { left: 0, top: 0, right: 8, bottom: 8 });
+        set_rt(list, 1, &rtv, 1, std::ptr::null());
+        draw(list, 3, 1, 0, 0);
+        assert_eq!(close(list), S_OK);
+        exec(q, 1, &list);
+
+        // Present the drawn target through the export a title links.
+        let present: unsafe extern "system" fn(u32, *const c_void, *const c_void, *const c_void) -> i32 =
+            std::mem::transmute(
+                strata_hle::thunks::resolve_hle("d3d12_xs.dll", "PresentX").expect("PresentX"),
+            );
+        let resources = [rt];
+        let mut plane = [0u8; 72];
+        plane[8..12].copy_from_slice(&1u32.to_le_bytes());
+        plane[16..24].copy_from_slice(&(resources.as_ptr() as u64).to_le_bytes());
+
+        let dir = std::env::temp_dir().join(format!("strata-translated-present-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = strata_hle::thunks::frame_counts();
+        strata_hle::frame_capture::arm_range(dir.join("frame.scap"), before.0 + 1, 1).unwrap();
+        strata_hle::thunks::enable_window(true);
+        assert_eq!(present(1, plane.as_ptr().cast(), std::ptr::null(), std::ptr::null()), 0);
+        strata_hle::thunks::enable_window(false);
+
+        let counts = strata_hle::thunks::frame_counts();
+        assert_eq!(counts.0 - before.0, 1, "one PresentX call");
+        let events = strata_hle::thunks::present_event_counts();
+        assert_eq!((events.errors, events.windowed_skips), (0, 0), "{events:?}");
+        assert!(events.native_queued >= 1, "the swapchain accepted the frame");
+        assert_eq!(
+            strata_hle::frame_capture::take_result().unwrap().unwrap(),
+            dir.join("frame.scap")
+        );
+        let frame = strata_gpu::replay::ExecutableFrame::decode(
+            &std::fs::read(dir.join("frame.scap")).expect("capture written"),
+        )
+        .unwrap();
+        assert_eq!(frame.planes.len(), 1);
+        let plane = &frame.planes[0];
+        assert_eq!((plane.width, plane.height), (8, 8));
+        for (i, px) in plane.pixels.chunks_exact(4).enumerate() {
+            assert!(near(px.try_into().unwrap(), expected), "plane pixel {i}: {px:?}");
+        }
+        // The composited output is the plane scaled to the window: its center
+        // is the shader's colour too.
+        let out = &frame.output;
+        let (cx, cy) = (out.width as usize / 2, out.height as usize / 2);
+        let center = &out.pixels[(cy * out.width as usize + cx) * 4..][..4];
+        assert!(near(center.try_into().unwrap(), expected), "output center {center:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
