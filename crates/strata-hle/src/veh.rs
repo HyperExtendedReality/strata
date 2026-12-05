@@ -13,6 +13,7 @@ use strata_gpu::write_watch::PageGuardTracker;
 
 #[cfg(windows)]
 const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
+const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 #[cfg(windows)]
 const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
 
@@ -195,6 +196,7 @@ impl VehGuard {
         if handle.is_null() {
             None
         } else {
+            strata_gpu::guard_blocks::handler_installed(true);
             Some(Self { handle })
         }
     }
@@ -228,6 +230,7 @@ impl Drop for VehGuard {
         crate::input::stop_all_rumble();
         #[cfg(windows)]
         if !self.handle.is_null() {
+            strata_gpu::guard_blocks::handler_installed(false);
             unsafe { RemoveVectoredExceptionHandler(self.handle) };
         }
     }
@@ -239,6 +242,14 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let rec = unsafe { &*(*info).exception_record };
+    // A write to an armed block of a guarded mirror: reopened, run again.
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] == 1
+        && strata_gpu::guard_blocks::on_write_fault(rec.exception_information[1])
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if trace_faults_enabled() {
         crate::crash::log_line(&format!(
             "veh: code=0x{:08x} addr=0x{:016x}",

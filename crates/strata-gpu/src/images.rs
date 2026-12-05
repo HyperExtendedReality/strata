@@ -790,6 +790,8 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<PendingUpload, GpuError> {
+        // Work batched on this thread goes to the queue first.
+        let _ = self.flush_batch();
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         let pipeline = self.pipeline_for(&detile_words(), None)?;
@@ -992,6 +994,17 @@ impl ComputeRunner {
     }
 
     pub fn destroy_image(&self, img: GpuImage) {
+        // A batched submission may still use it: destroyed when that is done.
+        let Some(img) = self.keep_image_while_pending(img) else {
+            return;
+        };
+        let views = [Some(img.view), img.depth_stencil_attachment_view]
+            .into_iter()
+            .chain(img.alt_views.iter().copied())
+            .flatten()
+            .map(|v| ash::vk::Handle::as_raw(v))
+            .collect::<Vec<_>>();
+        self.forget_descriptors(&views);
         // SAFETY: no submission uses it (all submissions are waited on).
         unsafe {
             if let Some(view) = img.depth_stencil_attachment_view {
@@ -1271,6 +1284,10 @@ impl ComputeRunner {
 
 impl ComputeRunner {
     pub fn destroy_sampler(&self, s: vk::Sampler) {
+        let Some(s) = self.keep_sampler_while_pending(s) else {
+            return;
+        };
+        self.forget_descriptors(&[ash::vk::Handle::as_raw(s)]);
         // SAFETY: no submission uses it.
         unsafe { self.device.destroy_sampler(s, None) };
     }
@@ -1291,12 +1308,7 @@ impl ComputeRunner {
         // SAFETY: a command buffer from our pool, submitted and waited on.
         let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let cmd = self.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.cmd_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0];
+            let cmd = self.take_main_cmd()?;
             let record = self
                 .device
                 .begin_command_buffer(
@@ -2003,6 +2015,8 @@ impl ComputeRunner {
         tight: &[u8],
         block: u32,
     ) -> Result<Option<PendingUpload>, GpuError> {
+        // Work batched on this thread goes to the queue first.
+        let _ = self.flush_batch();
         let Some(t) = &self.transfer else {
             return Ok(None);
         };

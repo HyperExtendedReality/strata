@@ -119,8 +119,19 @@ pub fn set_title_gxdk_edition(edition: u32) {
     let _ = TITLE_GXDK_EDITION.compare_exchange(0, edition, Ordering::AcqRel, Ordering::Acquire);
 }
 
+/// Set when the title made its device as `ID3D12Device11`, which only titles
+/// built with the marked layouts ask for (XSEmu's `edition_for`, Darner's
+/// `layout_is_newer`).
+static ASKED_FOR_DEVICE11: AtomicBool = AtomicBool::new(false);
+
+/// `ID3D12Device11`, the newest device interface.
+const IID_DEVICE11: [u8; 16] = DEVICE_IIDS[11];
+
 /// The table generation for the title's queues and lists.
 pub fn title_edition() -> Edition {
+    if ASKED_FOR_DEVICE11.load(Ordering::Acquire) {
+        return Edition::Marked;
+    }
     match TITLE_GXDK_EDITION.load(Ordering::Acquire) {
         0 => Edition::Marked,
         e => Edition::of_gxdk(e),
@@ -319,8 +330,137 @@ pub static CONSOLE_DEVICE_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[108] = slot!(dev_get_resource_allocation_info2);
     vt[127] = slot!(dev_create_committed_resource3);
     vt[133] = slot!(dev_create_placed_resource_x1);
+    // Filled to match XSEmu's device (GDK 261000 names, same marked slots).
+    // CreatePlacedResourceX(address, desc, state, clear, riid, out): X1's
+    // arguments, a state where X1 has a layout; neither is used.
+    vt[44] = slot!(dev_create_placed_resource_x1);
+    vt[60] = slot!(dev_create_graphics_pipeline_state_x);
+    vt[82] = slot!(dev_create_counter_set_x);
+    vt[105] = slot!(dev_accept_x); // SetBackgroundProcessingMode
+    // CreateCommittedResource2: CreateCommittedResource1's arguments, with
+    // the description's longer form (it starts as PC's).
+    vt[109] = slot!(dev_create_committed_resource1);
+    // CreatePlacedResource1 and GetCopyableFootprints1: PC's arguments, the
+    // longer description.
+    vt[110] = slot!(dev_create_placed_resource);
+    vt[112] = slot!(dev_get_copyable_footprints);
+    vt[119] = slot!(dev_accept_x); // AddBlobToGpuHangDumpX
+    vt[120] = slot!(dev_register_page_pool2_x);
+    vt[121] = slot!(dev_accept_x); // SetShaderRecompileCallbackX
+    vt[122] = slot!(dev_accept_x); // SetCompileTimeShaderPdbPathX
+    vt[124] = slot!(dev_create_command_queue1);
+    vt[128] = slot!(dev_create_placed_resource2);
+    vt[130] = slot!(dev_create_sampler2);
+    vt[131] = slot!(dev_accept_x); // EnableLiveDebuggingX
+    vt[135] = slot!(dev_accept_x); // IsLiveDebugServerActiveX: FALSE
     vt
 };
+
+/// `CreateGraphicsPipelineStateX(desc, extension count, extensions, riid,
+/// out)`: PC's description; the extensions tune the console's compiler and
+/// scheduler, which the host does its own way (as XSEmu).
+unsafe extern "system" fn dev_create_graphics_pipeline_state_x(
+    this: *mut c_void,
+    desc: *const GraphicsPipelineStateDesc,
+    _extensions: u32,
+    _extended: *const u8,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: the title's arguments, passed on.
+    unsafe { dev_create_graphics_pso(this, desc, riid, out) }
+}
+
+/// `CreateCounterSetX(desc, riid, out)`: the console GPU's performance
+/// counters, which the host does not have. Titles go on without them.
+unsafe extern "system" fn dev_create_counter_set_x(
+    _this: *mut c_void,
+    _desc: *const c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { out.write_unaligned(std::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+/// `RegisterPagePool2X(address, pages, flags, out)`: the flags change
+/// nothing a remap here does.
+unsafe extern "system" fn dev_register_page_pool2_x(
+    this: *mut c_void,
+    address: u64,
+    pages: u32,
+    _flags: u32,
+    out: *mut usize,
+) -> i32 {
+    // SAFETY: RegisterPagePoolX's arguments, passed on.
+    unsafe { dev_register_page_pool_x(this, address, pages, out) }
+}
+
+/// `CreateCommandQueue1(desc, creator id, riid, out)`: the creator only
+/// groups work in PC scheduling.
+unsafe extern "system" fn dev_create_command_queue1(
+    this: *mut c_void,
+    desc: *const D3D12CommandQueueDesc,
+    _creator: *const c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: the title's arguments, passed on.
+    unsafe { dev_create_command_queue(this, desc, riid, out) }
+}
+
+/// `CreatePlacedResource2(heap, offset, desc1, layout, clear, castable
+/// count, castable formats, riid, out)`.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn dev_create_placed_resource2(
+    this: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const ResourceDesc,
+    _layout: u32,
+    clear: *const c_void,
+    _castable_count: u32,
+    _castable: *const u32,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: the description starts as PC's; the rest passed on.
+    unsafe { dev_create_placed_resource(this, heap, offset, desc, 0, clear, riid, out) }
+}
+
+/// `D3D12_SAMPLER_DESC2` as the console has it: PC's description, then
+/// flags.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SamplerDesc2 {
+    desc: SamplerDesc,
+    flags: u32,
+}
+
+/// `D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES`.
+const SAMPLER_FLAG_NON_NORMALIZED: u32 = 2;
+/// `FORCE_UNNORMALIZED`, bit 15 of the sampler's first dword (XSEmu).
+const SAMPLER_FORCE_UNNORMALIZED: u32 = 1 << 15;
+
+/// `CreateSampler2(desc2, handle)`: `CreateSampler`, with unnormalized
+/// coordinates when asked. A UINT border colour is not encoded here (nor is
+/// any border colour by `CreateSampler`).
+unsafe extern "system" fn dev_create_sampler2(_this: *mut c_void, desc: *const SamplerDesc2, handle: u64) {
+    if desc.is_null() || handle == 0 {
+        return;
+    }
+    // SAFETY: checked non-null.
+    let d = unsafe { desc.read_unaligned() };
+    let mut s = sampler_descriptor(&d.desc);
+    if d.flags & SAMPLER_FLAG_NON_NORMALIZED != 0 {
+        s[0] |= SAMPLER_FORCE_UNNORMALIZED;
+    }
+    // SAFETY: the title's descriptor handle.
+    unsafe { (handle as *mut [u32; 4]).write_unaligned(s) };
+}
 
 /// `D3D12XBOX_COMMAND_QUEUE_DESC`: engine and queue in place of PC's
 /// priority and node mask.
@@ -998,6 +1138,11 @@ unsafe extern "system" fn dev_get_adapter_luid_x(this: *mut c_void) -> u64 {
     u64::from(luid[0]) | (u64::from(luid[1]) << 32)
 }
 
+/// Whether the title's device exists yet.
+pub fn console_device_made() -> bool {
+    CONSOLE_DEVICE.get().is_some_and(|&d| d != 0)
+}
+
 /// Whether `device` is a console device (its children get console tables).
 pub fn is_console_device(device: *mut c_void) -> bool {
     // SAFETY: Strata objects start with their table.
@@ -1068,8 +1213,12 @@ pub fn xbox_create_device(
     if out.is_null() {
         return S_FALSE;
     }
+    if iid == IID_DEVICE11 && CONSOLE_DEVICE.get().is_none() {
+        ASKED_FOR_DEVICE11.store(true, Ordering::Release);
+    }
     let device = *CONSOLE_DEVICE.get_or_init(|| make() as usize) as *mut c_void;
     if device.is_null() {
+        crate::crash::log_line("D3D12XboxCreateDevice: the device could not be made");
         return E_FAIL;
     }
     // SAFETY: the live process device; the caller gets its own reference.
@@ -1324,6 +1473,34 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe_x(
     record(this, ThinCommand::WriteU64 { va, value });
 }
 
+/// `Write32BitValueBottomOfPipe2X(address, value, sync, control, flags)`:
+/// the first form, with the caches to flush named by `sync` (in-order
+/// replay leaves memory coherent), as XSEmu.
+unsafe extern "system" fn cl_write32_bottom_of_pipe2_x(
+    this: *mut c_void,
+    va: u64,
+    value: u32,
+    _sync: u32,
+    _control: u32,
+    flags: u32,
+) {
+    // SAFETY: the first form's arguments.
+    unsafe { cl_write32_bottom_of_pipe_x(this, va, value, 0, flags) }
+}
+
+/// `Write64BitValueBottomOfPipe2X(address, value, sync, control, flags)`.
+unsafe extern "system" fn cl_write64_bottom_of_pipe2_x(
+    this: *mut c_void,
+    va: u64,
+    value: u64,
+    _sync: u32,
+    _control: u32,
+    flags: u32,
+) {
+    // SAFETY: the first form's arguments.
+    unsafe { cl_write64_bottom_of_pipe_x(this, va, value, 0, flags) }
+}
+
 /// `Wait32BitValueX` / `Wait64BitValueX(address, comparison, reference)`:
 /// the replay is in order, so values written earlier in the stream are
 /// already there; waits on other writers are not modelled.
@@ -1458,6 +1635,8 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[128] = slot!(list_noop); // RSSetShadingRateX: every pixel shaded
     vt[131] = slot!(list_noop); // SyncTopOfPipeX
     vt[132] = slot!(list_noop); // SyncBottomOfPipeX
+    vt[137] = slot!(cl_write32_bottom_of_pipe2_x);
+    vt[138] = slot!(cl_write64_bottom_of_pipe2_x);
     vt[139] = slot!(cl_reset_x);
     vt[141] = slot!(list_noop); // SetShaderScratchSpaceX
     vt[142] = slot!(list_noop); // OMSetSampleMaskX
@@ -2169,5 +2348,66 @@ mod tests {
         assert_eq!(s.depth_compare_func, 3);
         let point = SamplerDescriptor::decode(sampler_descriptor_x(&SamplerDescX::default()));
         assert_eq!((point.mag, point.mip, point.max_aniso), (Filter::Point, None, 1));
+    }
+}
+
+#[cfg(test)]
+mod xsemu_parity_tests {
+    use super::*;
+
+    /// The slots of `vt` that still trap.
+    fn traps<const IFACE: usize>(vt: &[VTableSlot], names: &[&'static str]) -> Vec<&'static str> {
+        let t = missing_table::<IFACE>();
+        (0..names.len()).filter(|&i| vt[i].0 == t[i].0).map(|i| names[i]).collect()
+    }
+
+    /// Every method XSEmu implements (GDK 261000, marked layouts) has an
+    /// implementation here too, except the derived pipelines: XSEmu refuses
+    /// the compute one, and the graphics one needs pipelines to keep their
+    /// shaders and state (not done yet).
+    #[test]
+    fn console_tables_implement_what_xsemu_implements() {
+        let xsemu_device = [
+            "CreatePlacedResourceX", "CreateGraphicsPipelineStateX", "CreateCounterSetX",
+            "SetBackgroundProcessingMode", "CreateCommittedResource2", "CreatePlacedResource1",
+            "GetCopyableFootprints1", "AddBlobToGpuHangDumpX", "RegisterPagePool2X",
+            "SetShaderRecompileCallbackX", "SetCompileTimeShaderPdbPathX", "CreateCommandQueue1",
+            "CreatePlacedResource2", "CreateSampler2", "EnableLiveDebuggingX", "IsLiveDebugServerActiveX",
+            "CreateComputePipelineStateX", "CreateCommittedResourceX", "CreatePlacedResourceX1",
+            "CreateCommittedResource3", "SetFrameIntervalX", "WaitFrameEventX",
+        ];
+        let device = traps::<IFACE_DEVICE>(&CONSOLE_DEVICE_VTABLE, &DEVICE_METHODS);
+        for m in xsemu_device {
+            assert!(!device.contains(&m), "device {m} traps");
+        }
+        assert!(device.contains(&"CreateDerivedGraphicsPipelineStateX"));
+        let list = traps::<IFACE_LIST>(&CONSOLE_LIST_VTABLE, &LIST_METHODS);
+        for m in ["Write32BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipeX"] {
+            assert!(!list.contains(&m), "list {m} traps");
+        }
+        for (name, t) in [
+            ("queue", traps::<IFACE_QUEUE>(&CONSOLE_QUEUE_VTABLE, &QUEUE_METHODS)),
+            ("fence", traps::<IFACE_FENCE>(&CONSOLE_FENCE_VTABLE, &FENCE_METHODS)),
+            ("heap", traps::<IFACE_HEAP>(&CONSOLE_HEAP_VTABLE, &HEAP_METHODS)),
+            ("descriptor heap", traps::<IFACE_DESCRIPTOR_HEAP>(&CONSOLE_DESCRIPTOR_HEAP_VTABLE, &DESCRIPTOR_HEAP_METHODS)),
+            ("allocator", traps::<IFACE_ALLOCATOR>(&CONSOLE_ALLOCATOR_VTABLE, &ALLOCATOR_METHODS)),
+        ] {
+            assert!(
+                t.iter().all(|m| m.ends_with('X') || *m == "EnableLiveDebuggingX"),
+                "{name}: {t:?}"
+            );
+        }
+    }
+
+    /// `CreateSampler2` sets the unnormalized bit only when asked.
+    #[test]
+    fn sampler2_forces_unnormalized_coordinates_when_asked() {
+        let mut d = SamplerDesc2 { desc: SamplerDesc::default(), flags: 0 };
+        let mut out = [0u32; 4];
+        unsafe { dev_create_sampler2(std::ptr::null_mut(), &d, out.as_mut_ptr() as u64) };
+        assert_eq!(out, sampler_descriptor(&d.desc));
+        d.flags = SAMPLER_FLAG_NON_NORMALIZED;
+        unsafe { dev_create_sampler2(std::ptr::null_mut(), &d, out.as_mut_ptr() as u64) };
+        assert_eq!(out[0], sampler_descriptor(&d.desc)[0] | SAMPLER_FORCE_UNNORMALIZED);
     }
 }

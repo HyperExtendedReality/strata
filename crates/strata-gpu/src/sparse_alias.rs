@@ -596,6 +596,8 @@ impl ComputeRunner {
             usize,
         ) -> Option<Vec<Option<(TileKey, Option<Arc<SparseTile>>)>>>,
     ) -> Result<bool, GpuError> {
+        // Work batched on this thread goes to the queue first.
+        let _ = self.flush_batch();
         if !self.sparse_aliased_images || tile_count == 0 {
             return Ok(false);
         }
@@ -1020,6 +1022,7 @@ struct AliasResources<'a> {
 
 impl Drop for AliasResources<'_> {
     fn drop(&mut self) {
+        self.runner.forget_descriptors(&[ash::vk::Handle::as_raw(self.target)]);
         unsafe {
             self.runner.device.destroy_image_view(self.target, None);
             for image in self.images {

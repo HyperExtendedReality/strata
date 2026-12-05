@@ -268,6 +268,56 @@ pub unsafe extern "system" fn tooling_memory_status(out: *mut u32) -> i32 {
     1
 }
 
+/// The host's export `name` of kernel32, as a function of type `F`.
+///
+/// # Safety
+/// `F` is the export's real signature.
+unsafe fn host_kernel32<F: Copy>(name: &str) -> Option<F> {
+    let addr = crate::loader::host_export("kernel32.dll", name);
+    // SAFETY: a nonzero export address, of the caller's stated type.
+    (addr != 0).then(|| unsafe { std::mem::transmute_copy::<usize, F>(&addr) })
+}
+
+type ReadFileFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+type ReadFileExFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
+
+/// `ReadFile` with guarded mirrors on: the kernel does not fault on a
+/// read-only block, so the blocks it writes are opened first (and held while
+/// an overlapped read may still be writing).
+unsafe extern "system" fn read_file_guarded(
+    file: *mut c_void,
+    buf: *mut c_void,
+    len: u32,
+    read: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    strata_gpu::guard_blocks::open_for_kernel(buf as usize, len as usize, !overlapped.is_null());
+    if !read.is_null() {
+        strata_gpu::guard_blocks::open_for_kernel(read as usize, 4, false);
+    }
+    // SAFETY: kernel32's `ReadFile`, with the title's arguments.
+    match unsafe { host_kernel32::<ReadFileFn>("ReadFile") } {
+        Some(real) => unsafe { real(file, buf, len, read, overlapped) },
+        None => 0,
+    }
+}
+
+/// `ReadFileEx` with guarded mirrors on: always asynchronous.
+unsafe extern "system" fn read_file_ex_guarded(
+    file: *mut c_void,
+    buf: *mut c_void,
+    len: u32,
+    overlapped: *mut c_void,
+    completion: *mut c_void,
+) -> i32 {
+    strata_gpu::guard_blocks::open_for_kernel(buf as usize, len as usize, true);
+    // SAFETY: kernel32's `ReadFileEx`, with the title's arguments.
+    match unsafe { host_kernel32::<ReadFileExFn>("ReadFileEx") } {
+        Some(real) => unsafe { real(file, buf, len, overlapped, completion) },
+        None => 0,
+    }
+}
+
 /// Console-only names, resolved for the DLLs a title links them from.
 pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
     let kernel_like = matches!(dll_lower, "kernelx.dll" | "kernel32.dll" | "kernelbase.dll")
@@ -275,10 +325,18 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
     if !kernel_like {
         return None;
     }
+    if strata_gpu::guard_blocks::enabled() {
+        match func_name {
+            "ReadFile" => return Some(read_file_guarded as *const () as usize),
+            "ReadFileEx" => return Some(read_file_ex_guarded as *const () as usize),
+            _ => {}
+        }
+    }
     Some(match func_name {
         "AllocateTitlePhysicalPages" => allocate_title_physical_pages as *const () as usize,
         "FreeTitlePhysicalPages" => free_title_physical_pages as *const () as usize,
         "MapTitlePhysicalPages" => map_title_physical_pages as *const () as usize,
+        "VirtualFree" => crate::thunks::kernel_virtual_free as *const () as usize,
         "GetConsoleType" => get_console_type as *const () as usize,
         "GetSystemOSVersion" => get_system_os_version as *const () as usize,
         "GetThreadName" => get_thread_name as *const () as usize,

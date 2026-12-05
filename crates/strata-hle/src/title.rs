@@ -1581,6 +1581,9 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
     if let Some(f) = crate::files::file_override(dll, func) {
         return Some(f);
     }
+    if let Some(f) = crate::title_window::resolve(dll, func) {
+        return Some(f);
+    }
     let f: usize = if is_kernel_family(dll) {
         match func {
             "LoadLibraryA" => hook_load_library_a as *const () as usize,

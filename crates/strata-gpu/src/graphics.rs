@@ -946,6 +946,9 @@ impl ComputeRunner {
                 None
             };
 
+        // Query results are read right after: this submission waits.
+        let _no_defer = (time_pool.is_some() || occ_pool.is_some() || stats_pool.is_some())
+            .then(|| self.hold_off_deferral());
         let result = self.one_shot(|dev, cmd| unsafe {
             if let Some(p) = time_pool {
                 dev.cmd_reset_query_pool(cmd, p, 0, 2);

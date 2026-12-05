@@ -83,7 +83,11 @@ unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
         *mut *mut c_void,
     ) -> i32 = unsafe { std::mem::transmute(create) };
     let params = [0u64; 16];
-    let riid = [0u8; 16];
+    // IID_ID3D12Device, in the in-memory GUID byte order expected by COM.
+    let riid: [u8; 16] = [
+        0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b,
+        0x85, 0xf7,
+    ];
     let mut device = null_mut();
     if create_device(null(), params.as_ptr().cast(), riid.as_ptr().cast(), &mut device) != S_OK
         || device.is_null()

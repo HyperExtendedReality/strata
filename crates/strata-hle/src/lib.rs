@@ -77,6 +77,7 @@ pub mod testpe;
 pub mod threads;
 pub mod thunks;
 pub mod title;
+pub mod title_window;
 pub mod title_hooks;
 pub mod tls;
 pub mod upscaler;

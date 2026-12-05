@@ -348,14 +348,24 @@ fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
             let ok = crate::xmem_reserve::commit_chunk(chunk_base, chunk_len) && {
                 // SAFETY: committed read/write just above; it stays committed
                 // until the reservation is released, after this import is freed.
-                unsafe {
-                    g.runtime.uma.xmem_import_committed_identity(
-                        &g.runner,
-                        chunk_base as *mut u8,
-                        chunk_len,
-                    )
-                }
-                .is_ok()
+                let guarded = strata_gpu::guard_blocks::enabled()
+                    && unsafe {
+                        g.runtime.uma.xmem_import_committed_guarded(
+                            &g.runner,
+                            chunk_base as *mut u8,
+                            chunk_len,
+                        )
+                    }
+                    .is_ok();
+                guarded
+                    || unsafe {
+                        g.runtime.uma.xmem_import_committed_identity(
+                            &g.runner,
+                            chunk_base as *mut u8,
+                            chunk_len,
+                        )
+                    }
+                    .is_ok()
             };
             if !ok {
                 failed = true;
@@ -388,11 +398,17 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     size: usize,
     alloc_type: u32,
     attributes: u64,
-    _protect: u32,
+    protect: u32,
 ) -> *mut c_void {
     // `VirtualAlloc` fails an empty request; so does this.
     if size == 0 {
         return std::ptr::null_mut();
+    }
+    if alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0 {
+        return xmem_reserve_placeholder(address as u64, size, alloc_type, attributes, protect);
+    }
+    if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
+        return xmem_replace_placeholder(address, size, alloc_type);
     }
     // An unrepresentable rounded size fails like any other exhausted
     // allocation instead of panicking across the guest ABI boundary.
@@ -478,6 +494,154 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
 }
 
 const MEM_DECOMMIT: u32 = 0x4000;
+
+/// Placeholder reservations `XMemVirtualAlloc` handed out
+/// (`MEM_RESERVE_PLACEHOLDER`), as the title splits (`VirtualFree` with
+/// `MEM_PRESERVE_PLACEHOLDER`) and replaces (`MEM_REPLACE_PLACEHOLDER`)
+/// them. The address space under them is one VA-only reservation; pieces
+/// are backed when physical pages are mapped into them, as any reservation's.
+///
+/// The title's graphics memory setup (0x141e86440) reserves one placeholder,
+/// splits it in five, replaces each piece with `MEM_PHYSICAL` and maps
+/// physical pages into it. Without this the placeholder was ordinary memory,
+/// Windows refused the split, and graphics init failed (int3 at +0x19f4f58).
+fn placeholders() -> std::sync::MutexGuard<'static, crate::xmem_phys::PlaceholderTable> {
+    static TABLE: OnceLock<Mutex<crate::xmem_phys::PlaceholderTable>> = OnceLock::new();
+    TABLE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+fn set_last_error(code: u32) {
+    let f = crate::loader::host_export("kernel32.dll", "SetLastError");
+    if f != 0 {
+        // SAFETY: kernel32's `SetLastError(DWORD)`.
+        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32)>(f)(code) };
+    }
+}
+
+/// `XMemVirtualAlloc(address, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+/// attributes, PAGE_NOACCESS)`: address space only, tracked as a
+/// placeholder.
+fn xmem_reserve_placeholder(
+    req_va: u64,
+    size: usize,
+    alloc_type: u32,
+    attributes: u64,
+    protect: u32,
+) -> *mut c_void {
+    const PAGE_NOACCESS: u32 = 1;
+    if alloc_type & MEM_RESERVE == 0
+        || alloc_type & (MEM_COMMIT | crate::xmem_phys::MEM_REPLACE_PLACEHOLDER) != 0
+        || protect != PAGE_NOACCESS
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let Some(len) = size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
+        return std::ptr::null_mut();
+    };
+    let base = if req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0 {
+        crate::xmem_reserve::reserve_below(XMEM_LOW_CEILING, len)
+    } else {
+        crate::xmem_reserve::reserve(req_va, len)
+    };
+    let Some(base) = base else {
+        return std::ptr::null_mut();
+    };
+    match placeholders().reserve_placeholder(base as usize, len, alloc_type, protect) {
+        Ok(_) => base as *mut c_void,
+        Err(why) => {
+            crate::crash::log_line(&format!("XMemVirtualAlloc placeholder at {base:#x}: {why}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// `XMemVirtualAlloc(piece, size, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER ..)`:
+/// the piece must be a whole placeholder (XSEmu checks the same); it then
+/// takes mapped physical pages like any reservation. With `MEM_COMMIT` the
+/// piece is committed now, as the host's replace commits it in XSEmu, Darner
+/// and Leila.
+fn xmem_replace_placeholder(address: *mut c_void, size: usize, alloc_type: u32) -> *mut c_void {
+    let replaced = placeholders().replace_placeholder(address as usize, size, alloc_type);
+    match replaced {
+        Ok(_) if alloc_type & MEM_COMMIT != 0 => {
+            let len = size.next_multiple_of(XMEM_PAGE_BYTES) as u64;
+            let ok = with_hle(|g| materialize_reserved(g, address as u64, len)).flatten();
+            if ok == Some(true) {
+                address
+            } else {
+                crate::crash::log_line(&format!(
+                    "XMemVirtualAlloc committing replaced placeholder {address:p} + {size:#x} failed"
+                ));
+                // The piece stays a placeholder, as a failed replace leaves it.
+                let _ = placeholders().free_placeholder(
+                    address as usize,
+                    0,
+                    MEM_RELEASE | crate::xmem_phys::MEM_PRESERVE_PLACEHOLDER,
+                );
+                std::ptr::null_mut()
+            }
+        }
+        Ok(_) => address,
+        Err(why) => {
+            crate::crash::log_line(&format!(
+                "XMemVirtualAlloc replacing placeholder {address:p} + {size:#x} (type {alloc_type:#x}): {why}"
+            ));
+            set_last_error(ERROR_INVALID_PARAMETER);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The title's `VirtualFree` (kernel32 and `api-ms-win-core-memory`):
+/// placeholder splits, coalescing and releases of placeholders
+/// `XMemVirtualAlloc` handed out are done here; anything else goes to
+/// Windows.
+pub(crate) unsafe extern "system" fn kernel_virtual_free(
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> i32 {
+    let (outcome, released) = {
+        let mut table = placeholders();
+        let outcome = table.free_placeholder(address as usize, size, free_type);
+        (outcome, table.take_released())
+    };
+    // The last piece of a reservation went: its address space goes back.
+    for base in released {
+        // SAFETY: a reservation `xmem_reserve_placeholder` made.
+        unsafe { xmem_virtual_free(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+    match outcome {
+        Ok(true) => return 1,
+        // Decommitting a piece backed by mapped physical pages leaves it as
+        // it was (pages are unmapped by XMemMapPhysicalPages(.., null)).
+        Err(_) if free_type == MEM_DECOMMIT => return 1,
+        Err(why) => {
+            crate::crash::log_line(&format!(
+                "VirtualFree({address:p}, {size:#x}, {free_type:#x}) on a placeholder: {why}"
+            ));
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        Ok(false) => {}
+    }
+    let real = crate::loader::host_export("kernel32.dll", "VirtualFree");
+    if real == 0 {
+        return 0;
+    }
+    // SAFETY: kernel32's `VirtualFree`, with the title's arguments.
+    unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, usize, u32) -> i32>(real)(
+            address, size, free_type,
+        )
+    }
+}
 
 /// Whether `[address, address + size)` is memory `XMemVirtualAlloc` handed out:
 /// a tracked allocation, a VA-only reservation, or live Tier 1 UMA memory.
@@ -1140,6 +1304,7 @@ unsafe extern "system" fn xmem_transfer_memory(direction: u32, size_bytes: usize
 #[repr(C)]
 struct VirtualMemoryConfig {
     flags: u32,
+    /// 4 MiB page-table pages.
     page_table_pages: u32,
     preserved_bytes: u32,
     lowest: u64,
@@ -1158,8 +1323,73 @@ unsafe extern "system" fn d3d12_configure_virtual_memory_x(cfg: *mut VirtualMemo
     let (lowest, highest) = user_address_range();
     cfg.lowest = lowest;
     cfg.highest = highest;
+    // The console takes the configuration only before the device exists,
+    // and has at most 33 4 MiB page-table pages (XSEmu's `configure_virtual_memory`).
+    if crate::d3d12_abi::console_device_made() {
+        crate::crash::log_line("D3D12ConfigureVirtualMemoryX after the device was made: refused");
+        return 0x8000_4005u32 as i32; // E_FAIL
+    }
+    if cfg.page_table_pages > MAX_PAGE_TABLE_4MB_PAGES {
+        crate::crash::log_line(&format!(
+            "D3D12ConfigureVirtualMemoryX: {} page-table pages, the console has {MAX_PAGE_TABLE_4MB_PAGES}",
+            cfg.page_table_pages
+        ));
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
     0 // S_OK
 }
+
+/// The console's most 4 MiB page-table pages.
+const MAX_PAGE_TABLE_4MB_PAGES: u32 = 33;
+
+/// `D3D12CreateDevice(adapter, minimum feature level, riid, device)` of
+/// `d3d12_xs`: the console device, without creation parameters (Darner's
+/// `create_with_level`). A level above the console's 12_2 fails as on PC.
+unsafe extern "system" fn d3d12_create_device(
+    adapter: *mut c_void,
+    minimum_level: u32,
+    riid: *const c_void,
+    out_device: *mut *mut c_void,
+) -> i32 {
+    const HIGHEST_FEATURE_LEVEL: u32 = 0xc200;
+    const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004u32 as i32;
+    if minimum_level > HIGHEST_FEATURE_LEVEL {
+        crate::crash::log_line(&format!(
+            "D3D12CreateDevice: feature level {minimum_level:#x} is above the console's"
+        ));
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    let version = crate::d3d12_abi::CHECKED_VERSION;
+    // SAFETY: the title's arguments, with parameters naming only the version.
+    unsafe { d3d12_xbox_create_device(adapter, (&raw const version).cast(), riid, out_device) }
+}
+
+/// What `D3D12XboxSetProcessDebugFlags` was last given.
+static D3D12_DEBUG_FLAGS: AtomicU32 = AtomicU32::new(0);
+
+/// `D3D12XboxSetProcessDebugFlags(flags)`: kept for the getter; there is no
+/// debug layer to act on them (as in Darner).
+unsafe extern "system" fn d3d12_set_process_debug_flags(flags: u32) -> i32 {
+    D3D12_DEBUG_FLAGS.store(flags, Ordering::Relaxed);
+    0
+}
+
+/// `D3D12XboxGetProcessDebugFlags()`.
+unsafe extern "system" fn d3d12_get_process_debug_flags() -> u32 {
+    D3D12_DEBUG_FLAGS.load(Ordering::Relaxed)
+}
+
+/// `D3D12GetDebugInterface(riid, out)`: there is no debug layer.
+unsafe extern "system" fn d3d12_get_debug_interface(_riid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    0x8000_4002u32 as i32 // E_NOINTERFACE
+}
+
+/// `D3D12XboxUnloadDriverModule()`: there is no driver module to unload.
+unsafe extern "system" fn d3d12_unload_driver_module() {}
 
 /// The lowest and highest addresses of user space on x64 Windows (what
 /// `GetSystemInfo` reports for a 64-bit process).
@@ -1212,6 +1442,11 @@ static WINDOW_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// on the presenting thread, sized to the first back buffer).
 pub fn enable_window(on: bool) {
     WINDOW_ENABLED.store(on, Ordering::Release);
+}
+
+/// Whether `PresentX` shows frames in Strata's own window.
+pub fn window_enabled() -> bool {
+    WINDOW_ENABLED.load(Ordering::Acquire)
 }
 
 /// The window, its swapchain and the GPU they belong to.
@@ -4847,6 +5082,11 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
                 d3d12_configure_virtual_memory_x as *const () as usize
             }
             "D3D12XboxCreateDevice" => d3d12_xbox_create_device as *const () as usize,
+            "D3D12CreateDevice" => d3d12_create_device as *const () as usize,
+            "D3D12XboxSetProcessDebugFlags" => d3d12_set_process_debug_flags as *const () as usize,
+            "D3D12XboxGetProcessDebugFlags" => d3d12_get_process_debug_flags as *const () as usize,
+            "D3D12GetDebugInterface" => d3d12_get_debug_interface as *const () as usize,
+            "D3D12XboxUnloadDriverModule" => d3d12_unload_driver_module as *const () as usize,
             "D3D12SerializeVersionedRootSignature" => {
                 d3d12_serialize_versioned_root_signature as *const () as usize
             }
@@ -6008,5 +6248,49 @@ mod tests {
                 1
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod placeholder_tests {
+    use super::*;
+
+    /// The title's graphics memory setup (0x141e86440): one placeholder,
+    /// split into five pieces with `VirtualFree(MEM_RELEASE |
+    /// MEM_PRESERVE_PLACEHOLDER)`, each replaced with `MEM_PHYSICAL`.
+    #[test]
+    fn title_reserves_splits_and_replaces_a_placeholder() {
+        const PAGE: usize = XMEM_PAGE_BYTES;
+        let pieces = [2 * PAGE, 3 * PAGE, PAGE, 4 * PAGE, 2 * PAGE];
+        let total: usize = pieces.iter().sum();
+        let base = unsafe { xmem_virtual_alloc(std::ptr::null_mut(), total, 0x42000, 3, 1) };
+        assert!(!base.is_null());
+        // A placeholder must be PAGE_NOACCESS.
+        assert!(unsafe { xmem_virtual_alloc(std::ptr::null_mut(), PAGE, 0x42000, 3, 4) }.is_null());
+        let mut at = base as usize;
+        for &len in &pieces[..4] {
+            assert_eq!(unsafe { kernel_virtual_free(at as *mut c_void, len, 0x8002) }, 1);
+            at += len;
+        }
+        let mut at = base as usize;
+        for &len in &pieces {
+            let got = unsafe { xmem_virtual_alloc(at as *mut c_void, len, 0x2040_6000, 0x27, 4) };
+            assert_eq!(got as usize, at);
+            at += len;
+        }
+        // A piece is replaced once, and only at its exact bounds.
+        assert!(unsafe { xmem_virtual_alloc(base, pieces[0], 0x2040_6000, 0x27, 4) }.is_null());
+        // Given back keeping the placeholder, it can be replaced again.
+        assert_eq!(unsafe { kernel_virtual_free(base, 0, 0x8002) }, 1);
+        let again = unsafe { xmem_virtual_alloc(base, pieces[0], 0x2040_6000, 0x27, 4) };
+        assert_eq!(again, base);
+        // Releasing every piece gives the reservation's address space back.
+        let mut at = base as usize;
+        for &len in &pieces {
+            assert!(crate::xmem_reserve::with_table(|t| t.is_base(base as u64)));
+            assert_eq!(unsafe { kernel_virtual_free(at as *mut c_void, 0, MEM_RELEASE) }, 1);
+            at += len;
+        }
+        assert!(!crate::xmem_reserve::with_table(|t| t.is_base(base as u64)));
     }
 }

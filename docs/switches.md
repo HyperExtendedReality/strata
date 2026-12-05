@@ -93,6 +93,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_CACHE_ONLY`: Use cached shaders only.
 - `STRATA_PERSIST_ALL_PSOS`: Persist all compiled PSOs to disk.
 - `STRATA_PIPELINE_EAGER`: Bounded eager pipeline compilation count.
+- `STRATA_EAGER_PSO`: Translate each D3D12 pipeline state when the title creates it, instead of at the first submission that binds it (default off; identical creations share one translation either way).
 - `STRATA_PIPELINE_FORECAST`: Enable predictive scene-order pipeline forecasting.
 - `STRATA_FORECAST_SEGMENT`: Pipeline forecast segment size.
 - `STRATA_FORECAST_SIBLINGS`: Pipeline forecast sibling lookahead count.
@@ -141,6 +142,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_INDIRECT_MAX_GROUPS`: Maximum dispatch groups allowed by indirect guard.
 - `STRATA_SUBMIT_SPLIT`: Enable submission pipelining split.
 - `STRATA_SERIAL_LISTS`: Force serial command list execution.
+- `STRATA_BATCH_SUBMIT`: Batch eligible draws and dispatches during command-list replay (default off). Direct compute-only lists with at least two image-free dispatches can use one command buffer and one descriptor set. Mixed lists can submit multiple command buffers together. Replay waits before CPU reads of indirect arguments, predicates and descriptor tables, before reusing scratch for root spills or vertex tables, and at list completion.
+- `STRATA_PERSISTENT_SETS`: Keep each written image/sampler descriptor set (set 0) and hand it back to every later draw or dispatch that binds the same views, samplers and image classes, instead of allocating and writing about 200 descriptors per draw (default on, `0` writes one per use; up to 192 sets are kept, least recently used unused sets are evicted, and destroying a view or sampler drops the sets naming it).
+- `STRATA_DEFER_WRITE_BACK`: Defer render-target and storage-image copies to title memory (default off). Replay settles overlapping image writes before a different texture view, a known vertex or index range, or CPU reads of descriptor tables, indirect arguments and predicates. Remaining copies settle at list boundaries and other host-visible commands. Arbitrary shader buffer aliases and visibility through VRAM mirrors still have gaps.
+- `STRATA_GUARDED_MIRRORS`: Give committed XMem reservation chunks a VRAM copy whose title writes are found by 64 KiB blocks left read-only after each upload (a write fault reopens a block), instead of shaders reading them over the bus (default off; needs the console exception handler, falls back to Tier 1 past the mirror quota; `ReadFile`/`ReadFileEx` open their target blocks first, other system calls writing into armed blocks fail, and CPU reads of shader-written bytes need a readback).
 - `STRATA_RELAY_EACH`: Relay each command list individually.
 - `STRATA_JOIN_CAP`: Maximum joined copy-back piece runs.
 - `STRATA_FBT_TWO_PASS`: Enable two-pass FBT handling.

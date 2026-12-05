@@ -548,6 +548,28 @@ struct Prepared {
 
 /// Reads title memory from any thread (prefetch worker).
 pub type SharedReadFn = std::sync::Arc<dyn Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync>;
+/// Writes bytes to title memory (for write-backs the cache makes itself).
+pub type SharedWriteFn = std::sync::Arc<dyn Fn(u64, &[u8]) -> bool + Send + Sync>;
+
+/// An image a draw or shader wrote whose bytes title memory does not hold
+/// yet ([`TextureCache::write_back_later`]).
+#[derive(Clone, Copy)]
+struct LateWriteBack {
+    key: TextureKey,
+    words: [u32; 8],
+    depth: Option<vk::Format>,
+    base: u64,
+    len: u64,
+}
+
+impl LateWriteBack {
+    fn overlaps(&self, base: u64, len: u64) -> bool {
+        len != 0
+            && self.len != 0
+            && self.base < base.saturating_add(len)
+            && base < self.base.saturating_add(self.len)
+    }
+}
 
 #[derive(Default)]
 struct PrefetchState {
@@ -607,9 +629,6 @@ struct Entry {
     footprint: usize,
     /// A logged write overlapped the texture since it was last verified.
     dirty: bool,
-    /// Its memory is write-watched ([`crate::dirty_log::is_watched`]), so
-    /// "not dirty" means unchanged and the bind can skip re-reading.
-    watched: bool,
     /// Eviction slot (`0`: never evicted — storage images and depth
     /// targets hold GPU-written contents).
     slot: u32,
@@ -795,6 +814,10 @@ pub struct TextureCache {
     samplers: HashMap<([u32; 4], Option<u8>), vk::Sampler>,
     key_by_slot: HashMap<u32, TextureKey>,
     next_slot: u32,
+    /// Write-backs put off until something reads the bytes outside the image.
+    late_write_backs: Vec<LateWriteBack>,
+    /// Title-memory access for those write-backs; `None`: none is put off.
+    late_write_io: Option<(SharedReadFn, SharedWriteFn)>,
     /// Title-memory writes since the last bind ([`crate::dirty_log`]).
     dirty: Option<std::sync::Arc<crate::dirty_log::DirtyQueue>>,
     epoch: std::time::Instant,
@@ -902,6 +925,8 @@ impl Default for TextureCache {
             samplers: HashMap::new(),
             key_by_slot: HashMap::new(),
             next_slot: 1,
+            late_write_backs: Vec::new(),
+            late_write_io: None,
             dirty: None,
             epoch: std::time::Instant::now(),
             clock_sec: 0,
@@ -1271,6 +1296,7 @@ impl TextureCache {
     /// targets and uploads in flight keep their GPU contents. Returns the
     /// images freed.
     pub fn evict_range(&mut self, runner: &ComputeRunner, addr: u64, len: u64) -> usize {
+        self.forget_write_backs_over(addr, len);
         let end = addr.saturating_add(len);
         let keys: Vec<TextureKey> = self
             .textures
@@ -1410,11 +1436,13 @@ impl TextureCache {
     /// own whenever an upload takes the cache over budget.
     pub fn evict_idle(&mut self, runner: &ComputeRunner, now_sec: u64) -> usize {
         self.clock_sec = now_sec;
+        let owed = &self.late_write_backs;
         let slots = self.evictor.sweep_at_most(now_sec, 8, |slot| {
-            self.key_by_slot
-                .get(&slot)
-                .and_then(|key| self.textures.get(key))
-                .is_some_and(|entry| entry.pending.is_none())
+            self.key_by_slot.get(&slot).is_some_and(|key| {
+                // An image title memory is still owed stays until it is paid.
+                !owed.iter().any(|w| w.key == *key)
+                    && self.textures.get(key).is_some_and(|entry| entry.pending.is_none())
+            })
         });
         let mut count = 0usize;
         for slot in slots {
@@ -1599,6 +1627,23 @@ impl TextureCache {
         allow_async: bool,
     ) -> Result<&GpuImage, TextureError> {
         let k = key(&words, depth);
+        if !self.late_write_backs.is_empty() {
+            // Title memory this read covers may be owed an image's bytes.
+            // The image under this same T# is current itself, unless it is
+            // made again (needed as storage now).
+            let model = Self::model(&words, depth)?;
+            let keep = self
+                .textures
+                .get(&k)
+                .is_some_and(|e| e.image.storage || !storage)
+                .then_some(k);
+            self.flush_write_backs_over(
+                runner,
+                model.desc.base_address,
+                model.footprint()? as u64,
+                keep,
+            )?;
+        }
         self.clock_sec = self.epoch.elapsed().as_secs();
         self.apply_dirty_log();
         // Whoever reaches the image now needs the upload done.
@@ -1608,7 +1653,7 @@ impl TextureCache {
         // write touched is unchanged: skip reading and hashing title memory.
         if self.dirty.is_some()
             && let Some(e) = self.textures.get(&k)
-            && e.watched
+            && crate::dirty_log::is_watched(e.base_address, e.footprint as u64)
             && !e.dirty
             && (e.image.storage || !storage)
         {
@@ -1798,7 +1843,6 @@ impl TextureCache {
                 base_address: d.base_address,
                 footprint,
                 dirty: false,
-                watched: crate::dirty_log::is_watched(d.base_address, footprint as u64),
                 slot,
                 pending,
             },
@@ -2116,6 +2160,115 @@ impl TextureCache {
             .map(|e| &e.image)
     }
 
+    /// Lets [`Self::write_back_later`] put write-backs off, reading and
+    /// writing title memory through `read` and `write` when it makes them.
+    pub fn defer_write_backs(&mut self, read: SharedReadFn, write: SharedWriteFn) {
+        self.late_write_io = Some((read, write));
+    }
+
+    /// Write-backs still owed to title memory.
+    pub fn late_write_back_count(&self) -> usize {
+        self.late_write_backs.len()
+    }
+
+    /// [`Self::write_back`] (`depth`: of a depth target), put off when
+    /// enabled ([`Self::defer_write_backs`]): on a console the image *is*
+    /// title memory, so its bytes are owed there, but nothing needs them
+    /// while only the GPU reads the image under the same T#. The cache pays
+    /// the debt before it reads title memory the image overlaps (another
+    /// T# over the same bytes, a depth buffer sampled as a texture), and the
+    /// caller pays the rest ([`Self::flush_write_backs`]) before the CPU or
+    /// anything else may read it (at the end of a command list, and before
+    /// a command that is not a draw or dispatch).
+    pub fn write_back_later(
+        &mut self,
+        runner: &ComputeRunner,
+        words: [u32; 8],
+        depth: Option<vk::Format>,
+        write: WriteFn<'_>,
+        read: ReadFn<'_>,
+    ) -> Result<(), TextureError> {
+        if self.late_write_io.is_none() {
+            return self.write_back_as(runner, words, depth, write, read);
+        }
+        let k = key(&words, depth);
+        if self.late_write_backs.iter().any(|w| w.key == k) {
+            return Ok(());
+        }
+        let model = Self::model(&words, depth)?;
+        let len = model.footprint()? as u64;
+        self.late_write_backs.push(LateWriteBack {
+            key: k,
+            words,
+            depth,
+            base: model.desc.base_address,
+            len,
+        });
+        Ok(())
+    }
+
+    /// Makes every write-back put off so far.
+    pub fn flush_write_backs(&mut self, runner: &ComputeRunner) -> Result<(), TextureError> {
+        let owed = std::mem::take(&mut self.late_write_backs);
+        self.pay_write_backs(runner, owed)
+    }
+
+    /// Makes deferred image writes visible to a buffer accessing this title-memory range.
+    pub fn flush_write_backs_range(
+        &mut self,
+        runner: &ComputeRunner,
+        base: u64,
+        len: u64,
+    ) -> Result<(), TextureError> {
+        self.flush_write_backs_over(runner, base, len, None)
+    }
+
+    /// Makes the write-backs put off that overlap `base..base + len`, but
+    /// not `keep`'s (an image read under its own T# is current itself).
+    fn flush_write_backs_over(
+        &mut self,
+        runner: &ComputeRunner,
+        base: u64,
+        len: u64,
+        keep: Option<TextureKey>,
+    ) -> Result<(), TextureError> {
+        let conflicts = |w: &LateWriteBack| w.overlaps(base, len) && Some(w.key) != keep;
+        if !self.late_write_backs.iter().any(conflicts) {
+            return Ok(());
+        }
+        let (owed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_write_backs)
+            .into_iter()
+            .partition(conflicts);
+        self.late_write_backs = rest;
+        self.pay_write_backs(runner, owed)
+    }
+
+    fn pay_write_backs(
+        &mut self,
+        runner: &ComputeRunner,
+        owed: Vec<LateWriteBack>,
+    ) -> Result<(), TextureError> {
+        if owed.is_empty() {
+            return Ok(());
+        }
+        let Some((read, write)) = self.late_write_io.clone() else {
+            return Ok(());
+        };
+        let mut first_error = None;
+        for w in owed {
+            if let Err(error) = self.write_back_as(runner, w.words, w.depth, &*write, &*read) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Forgets write-backs owed to `base..base + len` (memory the title
+    /// gave up, whose images are evicted).
+    fn forget_write_backs_over(&mut self, base: u64, len: u64) {
+        self.late_write_backs.retain(|w| !w.overlaps(base, len));
+    }
+
     /// Copies an image a shader or draw wrote back to the title memory its
     /// T# names (every level and slice it holds).
     pub fn write_back(
@@ -2235,6 +2388,7 @@ impl TextureCache {
     }
 
     pub fn destroy(&mut self, runner: &ComputeRunner) {
+        self.late_write_backs.clear();
         for (_, mut e) in self.textures.drain() {
             let _ = settle(runner, &mut e);
             if let Some(m) = e.raw_mirror.take() {
@@ -2254,6 +2408,22 @@ impl TextureCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_write_back_overlap_uses_nonempty_half_open_ranges() {
+        let write = LateWriteBack {
+            key: key(&[0; 8], None),
+            words: [0; 8],
+            depth: None,
+            base: 100,
+            len: 20,
+        };
+        assert!(write.overlaps(99, 2));
+        assert!(write.overlaps(119, 2));
+        assert!(!write.overlaps(80, 20));
+        assert!(!write.overlaps(120, 1));
+        assert!(!write.overlaps(110, 0));
+    }
 
     #[test]
     fn texture_identity_ignores_reserved_bits_but_preserves_view_semantics() {

@@ -85,6 +85,7 @@ pub unsafe fn xmem_hook_free(ptr: *mut c_void, attributes: u64) -> bool {
 struct PlaceholderRegion {
     end: usize,
     placeholder: bool,
+    /// The base of the reservation the region was cut from; shared by its pieces.
     backing_id: Arc<u64>,
 }
 
@@ -93,8 +94,10 @@ struct PlaceholderRegion {
 /// and replacement (`MEM_REPLACE_PLACEHOLDER`) at 64 KiB granularity.
 #[derive(Debug, Default)]
 pub struct PlaceholderTable {
-    next_backing_id: u64,
     regions: BTreeMap<usize, PlaceholderRegion>,
+    /// Bases of reservations whose last piece was released, for the caller to
+    /// give their address space back (`take_released`).
+    released: Vec<usize>,
 }
 
 impl PlaceholderTable {
@@ -130,13 +133,12 @@ impl PlaceholderTable {
         {
             return Err("placeholder overlaps existing region");
         }
-        self.next_backing_id += 1;
         self.regions.insert(
             base,
             PlaceholderRegion {
                 end,
                 placeholder: true,
-                backing_id: Arc::new(self.next_backing_id),
+                backing_id: Arc::new(base as u64),
             },
         );
         Ok(base)
@@ -149,7 +151,8 @@ impl PlaceholderTable {
         size: usize,
         flags: u32,
     ) -> Result<usize, &'static str> {
-        if flags & MEM_REPLACE_PLACEHOLDER == 0 || flags & MEM_RESERVE == 0 || size == 0 {
+        // `MEM_COMMIT | MEM_REPLACE_PLACEHOLDER` replaces too, as Windows takes it.
+        if flags & MEM_REPLACE_PLACEHOLDER == 0 || flags & (MEM_RESERVE | MEM_COMMIT) == 0 || size == 0 {
             return Err("invalid replace_placeholder flags");
         }
         let aligned = round_up_aligned(size, XMEM_PAGE_BYTES).ok_or("size overflow")?;
@@ -222,6 +225,18 @@ impl PlaceholderTable {
             return Ok(true);
         }
 
+        // A replaced piece given back whole, keeping the placeholder: it is one
+        // again (XSEmu's `follow_free`, Leila's `UnmapViewOfFile2(.., PRESERVE)`).
+        if flags == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) && !region.placeholder {
+            if base != start || (size != 0 && base.checked_add(size) != Some(region.end)) {
+                return Err("a replaced piece is given back whole");
+            }
+            if let Some(r) = self.regions.get_mut(&start) {
+                r.placeholder = true;
+            }
+            return Ok(true);
+        }
+
         // Coalesce contiguous placeholders belonging to the same backing reservation.
         if flags == (MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) {
             if size == 0 || base != start || size % XMEM_PAGE_BYTES != 0 {
@@ -260,10 +275,19 @@ impl PlaceholderTable {
         // Full release of a region.
         if flags == MEM_RELEASE && base == start && (size == 0 || base + size == region.end) {
             self.regions.remove(&start);
+            // The region map held the other reference: none of its pieces is left.
+            if Arc::strong_count(&region.backing_id) == 1 {
+                self.released.push(*region.backing_id as usize);
+            }
             return Ok(true);
         }
 
         Err("unsupported placeholder free operation")
+    }
+
+    /// Bases of reservations all of whose pieces were released since the last call.
+    pub fn take_released(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.released)
     }
 
     pub fn region_count(&self) -> usize {

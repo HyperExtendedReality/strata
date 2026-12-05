@@ -264,8 +264,8 @@ mod console;
 mod dxgi;
 pub use console::{
     CONSOLE_DEVICE_VTABLE, CONSOLE_LIST_VTABLE, CONSOLE_QUEUE_VTABLE, Edition,
-    gxdk_edition_in_image, gxdk_edition_of_xbld, is_console_device, set_title_gxdk_edition,
-    title_edition, xbox_create_device,
+    CHECKED_VERSION, console_device_made, gxdk_edition_in_image, gxdk_edition_of_xbld,
+    is_console_device, set_title_gxdk_edition, title_edition, xbox_create_device,
 };
 
 unsafe extern "system" fn stub_ok(_this: *mut c_void) -> i32 {
@@ -649,6 +649,27 @@ pub struct Backend {
     pub textures: SharedTextures,
     pub residency: crate::d3d12x::SharedResidency,
     precompiler: Option<crate::pipeline_warm::Precompiler>,
+    /// The key of each pipeline content made so far (`PsoDigest::wide`):
+    /// a creation identical to an earlier one shares its key and entry.
+    pipeline_keys: Mutex<HashMap<u128, PipelineKey>>,
+    /// Shader bytecode kept for deferred translation, one copy per content.
+    shader_bytes: Mutex<HashMap<u128, Arc<[u8]>>>,
+}
+
+static SHARED_PIPELINES: AtomicU64 = AtomicU64::new(0);
+
+/// Pipeline creations that matched an earlier one and shared its entry.
+pub fn shared_pipeline_count() -> u64 {
+    SHARED_PIPELINES.load(Ordering::Relaxed)
+}
+
+/// `STRATA_EAGER_PSO=1`: translate every pipeline when the title creates
+/// it, as before deferral, instead of at the first submission binding it.
+fn eager_pipelines() -> bool {
+    static EAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EAGER.get_or_init(|| {
+        crate::envx::var("STRATA_EAGER_PSO").is_ok_and(|v| v != "0" && !v.is_empty())
+    })
 }
 
 static SHADER_TRANSLATIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -684,6 +705,47 @@ pub struct Block {
 }
 
 impl Backend {
+    /// The key for a pipeline whose content digest is `wide`. A content
+    /// seen before gets the earlier key: its translation is shared. A new
+    /// one gets a new key, whose translation `job` makes and which runs at
+    /// the first submission that binds it (`d3d12x::defer_pipeline`), or
+    /// now under `STRATA_EAGER_PSO`.
+    fn pipeline_key(
+        &self,
+        wide: u128,
+        job: impl FnOnce(PipelineKey) -> crate::d3d12x::PipelineJob,
+    ) -> PipelineKey {
+        let key = {
+            let mut keys = self.pipeline_keys.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&key) = keys.get(&wide) {
+                SHARED_PIPELINES.fetch_add(1, Ordering::Relaxed);
+                return key;
+            }
+            let key = next_pso_key();
+            // Deferred before the key is published, so a creation that
+            // shares it always finds either the job or the entry.
+            crate::d3d12x::defer_pipeline(key, job(key));
+            keys.insert(wide, key);
+            key
+        };
+        if eager_pipelines() {
+            crate::d3d12x::resolve_pipeline(key);
+        }
+        key
+    }
+
+    /// One shared copy of a shader's bytecode.
+    fn keep_shader(&self, bytes: &[u8]) -> Arc<[u8]> {
+        let mut d = PsoDigest::new(b"shader");
+        d.field(bytes);
+        self.shader_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(d.wide())
+            .or_insert_with(|| Arc::from(bytes))
+            .clone()
+    }
+
     /// GPU-visible memory of `size` bytes, zeroed.
     fn alloc(&self, size: u64) -> Option<Block> {
         let mut u = self.uma.lock().unwrap_or_else(|e| e.into_inner());
@@ -1387,12 +1449,15 @@ pub struct PipelineStateInner {
     pub identity: u64,
 }
 
-/// FNV-1a over length-prefixed fields of a pipeline descriptor.
-struct PsoDigest(u64);
+/// FNV-1a over length-prefixed fields of a pipeline descriptor (`.0`, the
+/// identity a pipeline library stores), beside SipHash over the same bytes
+/// (`.1`): together the 128-bit [`Self::wide`] that tells identical
+/// creations apart within a run.
+struct PsoDigest(u64, std::hash::DefaultHasher);
 
 impl PsoDigest {
     fn new(kind: &[u8]) -> Self {
-        let mut d = Self(0xcbf2_9ce4_8422_2325);
+        let mut d = Self(0xcbf2_9ce4_8422_2325, std::hash::DefaultHasher::new());
         d.field(kind);
         d
     }
@@ -1401,6 +1466,13 @@ impl PsoDigest {
         for &b in bytes {
             self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
         }
+        std::hash::Hasher::write(&mut self.1, bytes);
+    }
+
+    /// Both digests: equal for equal descriptors, and for different ones
+    /// only by a collision of two unrelated 64-bit hashes at once.
+    fn wide(&self) -> u128 {
+        (u128::from(std::hash::Hasher::finish(&self.1)) << 64) | u128::from(self.0)
     }
 
     fn field(&mut self, bytes: &[u8]) {
@@ -1439,10 +1511,14 @@ const MAX_INPUT_ELEMENTS: u32 = 32;
 const MAX_SO_ENTRIES: u32 = 512;
 
 fn compute_pso_identity(cs: &[u8], root: Option<&RootLayout>) -> u64 {
+    compute_pso_digest(cs, root).0
+}
+
+fn compute_pso_digest(cs: &[u8], root: Option<&RootLayout>) -> PsoDigest {
     let mut d = PsoDigest::new(b"compute");
     d.field(cs);
     d.root(root);
-    d.0
+    d
 }
 
 /// The identity of a graphics descriptor: every field that defines the
@@ -1456,6 +1532,18 @@ unsafe fn graphics_pso_identity(
     as_bytes: Option<&[u8]>,
     ms: Option<&[u8]>,
 ) -> u64 {
+    unsafe { graphics_pso_digest(g, as_bytes, ms) }.0
+}
+
+/// [`graphics_pso_identity`] with its wide digest.
+///
+/// # Safety
+/// As [`graphics_pso_identity`].
+unsafe fn graphics_pso_digest(
+    g: &GraphicsPipelineStateDesc,
+    as_bytes: Option<&[u8]>,
+    ms: Option<&[u8]>,
+) -> PsoDigest {
     let mut d = PsoDigest::new(b"graphics");
     for stage in [g.vs, g.ps, g.ds, g.hs, g.gs] {
         d.field(unsafe { stage.bytes() });
@@ -1512,7 +1600,7 @@ unsafe fn graphics_pso_identity(
         }
     }
     d.u32(so.rasterized_stream);
-    d.0
+    d
 }
 
 unsafe extern "system" fn pso_get_cached_blob(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
@@ -4397,123 +4485,148 @@ fn translate_dxil_graphics_pso(
     })
 }
 
-/// Translates and registers a graphics PSO; the PSO object exists even when
-/// translation fails (its draws are then skipped and logged), since titles
-/// treat creation failure as fatal.
+/// A graphics PSO's inputs to translation, kept until it is first bound.
+struct GraphicsSource {
+    vs: Arc<[u8]>,
+    ps: Arc<[u8]>,
+    hs: Arc<[u8]>,
+    ds: Arc<[u8]>,
+    gs: Arc<[u8]>,
+    task: Option<Arc<[u8]>>,
+    mesh: Option<Arc<[u8]>>,
+    state: GraphicsPsoState,
+    /// Render-target formats for the background precompiler, when known.
+    formats: Option<Vec<ash::vk::Format>>,
+}
+
+/// Registers a graphics PSO; its translation runs when a submission first
+/// binds it (or at once under `STRATA_EAGER_PSO`), and a PSO identical to
+/// an earlier one shares that one's translation. The PSO object exists even
+/// when translation fails (its draws are then skipped and logged), since
+/// titles treat creation failure as fatal.
 fn make_graphics_pso(
     dev: *mut c_void,
     d: &GraphicsPipelineStateDesc,
     as_bytes: Option<&[u8]>,
     ms: Option<&[u8]>,
 ) -> *mut Com<PipelineStateInner> {
-    let key = next_pso_key();
-    if let Some(b) = &device_inner(dev).backend {
-        let state = pso_state(d);
-        if let Some(ms_raw) = ms {
-            let ms_prog = program_of(ms_raw);
-            let as_prog = as_bytes.and_then(program_of);
-            let ps_raw = unsafe { d.ps.bytes() };
-            let ps_prog = program_of(ps_raw);
-            let flags = crate::d3d12x::TranslateFlags {
-                early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(ps_raw),
-                amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
+    let digest = unsafe { graphics_pso_digest(d, as_bytes, ms) };
+    let key = match &device_inner(dev).backend {
+        Some(b) => b.pipeline_key(digest.wide(), |key| {
+            let source = GraphicsSource {
+                vs: b.keep_shader(unsafe { d.vs.bytes() }),
+                ps: b.keep_shader(unsafe { d.ps.bytes() }),
+                hs: b.keep_shader(unsafe { d.hs.bytes() }),
+                ds: b.keep_shader(unsafe { d.ds.bytes() }),
+                gs: b.keep_shader(unsafe { d.gs.bytes() }),
+                task: as_bytes.map(|s| b.keep_shader(s)),
+                mesh: ms.map(|s| b.keep_shader(s)),
+                state: pso_state(d),
+                formats: precompile_formats(d),
             };
-            if let Some(ms_w) = ms_prog {
-                match crate::d3d12x::translate_mesh_with_flags(
-                    as_prog.as_deref(),
-                    &ms_w,
-                    ps_prog.as_deref(),
-                    b.runner.quad_control,
-                    Some(state),
-                    flags,
-                ) {
-                    Ok(e) => {
-                        b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
-                    }
-                    Err(e) => crate::crash::log_line(&format!("mesh PSO not translated: {e}")),
+            let backend = Arc::downgrade(b);
+            Box::new(move || {
+                if let Some(b) = backend.upgrade() {
+                    translate_graphics_pso(&b, key, source);
                 }
-            } else {
-                log_once("mesh PSO has no RDNA2 program");
-            }
-        } else {
-            let vs_raw = unsafe { d.vs.bytes() };
-            let ps_raw = unsafe { d.ps.bytes() };
-            let hs_raw = unsafe { d.hs.bytes() };
-            let ds_raw = unsafe { d.ds.bytes() };
-            let gs_raw = unsafe { d.gs.bytes() };
-            let vs = program_of(vs_raw);
-            let ps = program_of(ps_raw);
-            let hs = program_of(hs_raw);
-            let ds = program_of(ds_raw);
-            let gs = program_of(gs_raw);
-            let flags = crate::d3d12x::TranslateFlags {
-                early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(ps_raw),
-                amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
-            };
-            match (vs, ps) {
-                (Some(vs), Some(ps)) => match crate::d3d12x::translate_graphics_full_with_flags(
-                    &vs,
-                    &ps,
-                    hs.as_deref(),
-                    ds.as_deref(),
-                    gs.as_deref(),
-                    b.runner.quad_control,
-                    Some(state),
-                    flags,
-                ) {
-                    Ok(e) => {
-                        b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
-                    }
-                    Err(e) => crate::crash::log_line(&format!("graphics PSO not translated: {e}")),
-                },
-                _ if vs_raw.starts_with(b"DXBC")
-                    && ps_raw.starts_with(b"DXBC")
-                    && hs_raw.is_empty()
-                    && ds_raw.is_empty()
-                    && gs_raw.is_empty() =>
-                {
-                    match translate_dxil_graphics_pso(vs_raw, ps_raw, state) {
-                        Ok(entry) => {
-                            b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
-                        }
-                        Err(e) => crate::crash::log_line(&format!("DXIL graphics PSO not translated: {e}")),
-                    }
-                }
-                _ => log_once("graphics PSO has no usable vertex/pixel programs"),
-            }
-        }
-        record_shader_translation(b, key);
-    }
-    if let Some(b) = &device_inner(dev).backend
-        && let Some(worker) = &b.precompiler
-        && let Some(formats) = d.rtv_formats[..d.num_render_targets.min(8) as usize]
-            .iter()
-            .map(|&format| {
-                if format == 0 {
-                    return Some(ash::vk::Format::UNDEFINED);
-                }
-                let format = dxgi_format(format)?;
-                let (vk, _, _) = strata_gpu::texture::texel_format(format.gfx10).ok()?;
-                Some(strata_gpu::texture::rgba8_order(
-                    vk,
-                    format.bgra,
-                    format.srgb,
-                ))
             })
-            .collect::<Option<Vec<_>>>()
-        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
-    {
-        worker.enqueue(Some(key.0), pipeline, formats);
-    }
+        }),
+        None => next_pso_key(),
+    };
     pso_boxed(
         dev,
         PipelineStateInner {
             key,
             compute: false,
             root: root_of(d.root_signature),
-            identity: unsafe { graphics_pso_identity(d, as_bytes, ms) },
+            identity: digest.0,
         },
     )
+}
+
+/// The Vulkan formats of a graphics PSO's render targets; `None` when one
+/// has no Vulkan equivalent.
+fn precompile_formats(d: &GraphicsPipelineStateDesc) -> Option<Vec<ash::vk::Format>> {
+    d.rtv_formats[..d.num_render_targets.min(8) as usize]
+        .iter()
+        .map(|&format| {
+            if format == 0 {
+                return Some(ash::vk::Format::UNDEFINED);
+            }
+            let format = dxgi_format(format)?;
+            let (vk, _, _) = strata_gpu::texture::texel_format(format.gfx10).ok()?;
+            Some(strata_gpu::texture::rgba8_order(vk, format.bgra, format.srgb))
+        })
+        .collect()
+}
+
+/// Translates a graphics PSO into `b`'s pipeline table under `key`.
+fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
+    let insert = |e| {
+        b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
+    };
+    let flags = crate::d3d12x::TranslateFlags {
+        early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(&s.ps),
+        amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
+    };
+    if let Some(ms_raw) = &s.mesh {
+        let ms_prog = program_of(ms_raw);
+        let as_prog = s.task.as_deref().and_then(program_of);
+        let ps_prog = program_of(&s.ps);
+        if let Some(ms_w) = ms_prog {
+            match crate::d3d12x::translate_mesh_with_flags(
+                as_prog.as_deref(),
+                &ms_w,
+                ps_prog.as_deref(),
+                b.runner.quad_control,
+                Some(s.state),
+                flags,
+            ) {
+                Ok(e) => insert(e),
+                Err(e) => crate::crash::log_line(&format!("mesh PSO not translated: {e}")),
+            }
+        } else {
+            log_once("mesh PSO has no RDNA2 program");
+        }
+    } else {
+        let hs = program_of(&s.hs);
+        let ds = program_of(&s.ds);
+        let gs = program_of(&s.gs);
+        match (program_of(&s.vs), program_of(&s.ps)) {
+            (Some(vs), Some(ps)) => match crate::d3d12x::translate_graphics_full_with_flags(
+                &vs,
+                &ps,
+                hs.as_deref(),
+                ds.as_deref(),
+                gs.as_deref(),
+                b.runner.quad_control,
+                Some(s.state),
+                flags,
+            ) {
+                Ok(e) => insert(e),
+                Err(e) => crate::crash::log_line(&format!("graphics PSO not translated: {e}")),
+            },
+            _ if s.vs.starts_with(b"DXBC")
+                && s.ps.starts_with(b"DXBC")
+                && s.hs.is_empty()
+                && s.ds.is_empty()
+                && s.gs.is_empty() =>
+            {
+                match translate_dxil_graphics_pso(&s.vs, &s.ps, s.state) {
+                    Ok(entry) => insert(entry),
+                    Err(e) => crate::crash::log_line(&format!("DXIL graphics PSO not translated: {e}")),
+                }
+            }
+            _ => log_once("graphics PSO has no usable vertex/pixel programs"),
+        }
+    }
+    record_shader_translation(b, key);
+    if let Some(worker) = &b.precompiler
+        && let Some(formats) = s.formats
+        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+    {
+        worker.enqueue(Some(key.0), pipeline, formats);
+    }
 }
 
 fn workgroup_size_of(bytes: &[u8]) -> [u32; 3] {
@@ -4552,46 +4665,67 @@ fn make_compute_pso(
     cs: &[u8],
     rs: *mut c_void,
 ) -> Result<*mut Com<PipelineStateInner>, i32> {
-    let key = next_pso_key();
     let root = root_of(rs);
-    if let Some(b) = &device_inner(dev).backend {
-        let wg = workgroup_size_of(cs);
-        match program_of(cs) {
-            Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
-                Ok(e) => {
-                    b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
-                }
-                Err(e) => crate::crash::log_line(&format!("compute PSO not translated: {e}")),
-            },
-            None if cs.starts_with(b"DXBC") => match translate_dx_compute(cs, root.as_deref()) {
-                Ok(entry) => {
-                    b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
-                }
-                Err(error) => {
-                    crate::crash::log_line(&format!("DX compute PSO not translated: {error}"));
-                    record_shader_translation(b, key);
+    let digest = compute_pso_digest(cs, root.as_deref());
+    let key = match &device_inner(dev).backend {
+        Some(b) => {
+            let key = b.pipeline_key(digest.wide(), |key| {
+                let cs = b.keep_shader(cs);
+                let root = root.clone();
+                let backend = Arc::downgrade(b);
+                Box::new(move || {
+                    if let Some(b) = backend.upgrade() {
+                        translate_compute_pso(&b, key, &cs, root.as_deref());
+                    }
+                })
+            });
+            // A DX compute shader Strata cannot translate fails creation, so
+            // it is translated now rather than at its first use.
+            if program_of(cs).is_none() && cs.starts_with(b"DXBC") {
+                crate::d3d12x::resolve_pipeline(key);
+                if !b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
                     return Err(E_NOTIMPL);
                 }
-            },
-            None => log_once("compute PSO has no supported program"),
+            }
+            key
         }
-        record_shader_translation(b, key);
-    }
-    if let Some(b) = &device_inner(dev).backend
-        && let Some(worker) = &b.precompiler
-        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
-    {
-        worker.enqueue(None, pipeline, Vec::new());
-    }
+        None => next_pso_key(),
+    };
     Ok(pso_boxed(
         dev,
         PipelineStateInner {
             key,
             compute: true,
-            identity: compute_pso_identity(cs, root.as_deref()),
+            identity: digest.0,
             root,
         },
     ))
+}
+
+/// Translates a compute PSO into `b`'s pipeline table under `key`.
+fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<&RootLayout>) {
+    let wg = workgroup_size_of(cs);
+    match program_of(cs) {
+        Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
+            Ok(e) => {
+                b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
+            }
+            Err(e) => crate::crash::log_line(&format!("compute PSO not translated: {e}")),
+        },
+        None if cs.starts_with(b"DXBC") => match translate_dx_compute(cs, root) {
+            Ok(entry) => {
+                b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+            }
+            Err(error) => crate::crash::log_line(&format!("DX compute PSO not translated: {error}")),
+        },
+        None => log_once("compute PSO has no supported program"),
+    }
+    record_shader_translation(b, key);
+    if let Some(worker) = &b.precompiler
+        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+    {
+        worker.enqueue(None, pipeline, Vec::new());
+    }
 }
 
 fn translate_dx_compute(
@@ -7008,6 +7142,8 @@ impl Com<DeviceInner> {
                         residency_budget,
                     ))),
                     precompiler,
+                    pipeline_keys: Mutex::new(HashMap::new()),
+                    shader_bytes: Mutex::new(HashMap::new()),
                 });
                 crate::pipeline_cache::register(&backend);
                 backend

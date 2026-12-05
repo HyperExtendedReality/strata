@@ -2879,6 +2879,8 @@ fn cmd_run(path: &str) {
             "called_gdk_stubs": called_gdk_stubs,
             "modules": modules,
             "d3d12": { "translated_psos": translated, "failed_pso_translations": translation_failed,
+                "shared_psos": strata_hle::d3d12_abi::shared_pipeline_count(),
+                "never_bound_psos": strata_hle::d3d12x::deferred_pipeline_count(),
                 "undecoded_pm4": strata_hle::console_list::unknown_packets(),
                 "unsupported_pm4_effects": strata_hle::console_list::unsupported_packet_effects(),
                 "graphics_pipeline_timings": strata_gpu::perf::graphics_pipeline_timings() },

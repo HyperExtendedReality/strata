@@ -50,8 +50,51 @@ pub struct UmaAllocation {
     shadow: Option<Shadow>,
 }
 
+/// Where a mirror's host copy is and how the title's writes to it are found.
+enum HostPages {
+    /// Pages of Strata's own, reserved with `MEM_WRITE_WATCH`.
+    Watched(WatchedPages),
+    /// Title memory at a fixed address (an XMem reservation's chunk), found
+    /// by 64 KiB blocks left read-only (`guard_blocks`). Its owner releases it.
+    Guarded(std::sync::Arc<crate::guard_blocks::GuardedRange>),
+}
+
+impl HostPages {
+    fn as_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Watched(p) => p.as_ptr(),
+            Self::Guarded(r) => r.base() as *mut u8,
+        }
+    }
+
+    /// The byte ranges the title wrote since the last pass; `reset` starts
+    /// the next record (a guarded range always does: reading re-arms it).
+    fn dirty_ranges(&self, reset: bool) -> Vec<(usize, usize)> {
+        match self {
+            Self::Watched(p) => p.dirty_ranges(reset),
+            Self::Guarded(r) => r.take_written(),
+        }
+    }
+
+    /// Forgets writes Strata itself made (bytes brought back from VRAM).
+    fn reset_range(&self, offset: usize, len: usize) {
+        match self {
+            Self::Watched(p) => p.reset_range(offset, len),
+            Self::Guarded(r) => r.forget(offset, len),
+        }
+    }
+}
+
+impl Drop for HostPages {
+    fn drop(&mut self) {
+        if let Self::Guarded(r) = self {
+            crate::guard_blocks::untrack(r);
+        }
+    }
+}
+
 struct Shadow {
-    pages: WatchedPages,
+    pages: HostPages,
     host: BdaBuffer,
     baseline: Option<BdaBuffer>,
     retry_upload: AtomicBool,
@@ -980,24 +1023,21 @@ impl UmaManager {
         pages.dirty_ranges(true);
         // CPU writes to these pages are seen by the write-watch scan.
         crate::dirty_log::watch(console_va, size);
-        let baseline = if self.mirror_diff && size >= 1024 * 1024 {
-            runner
-                .alloc_vram_bda_buffer(size, &[])
-                .ok()
-                .and_then(|baseline| {
-                    if runner
-                        .copy_buffer_regions(host.buffer, baseline.buffer, &[(0, 0, size)])
-                        .is_ok()
-                    {
-                        Some(baseline)
-                    } else {
-                        runner.free_bda_buffer(baseline);
-                        None
-                    }
-                })
-        } else {
-            None
+        // A baseline is required for byte-granular merging of CPU and GPU writes.
+        let baseline = match runner.alloc_vram_bda_buffer(size, &[]) {
+            Ok(b) => b,
+            Err(e) => {
+                runner.free_bda_buffer(host);
+                runner.free_bda_buffer(vram);
+                return Err(e);
+            }
         };
+        if let Err(e) = runner.copy_buffer_regions(host.buffer, baseline.buffer, &[(0, 0, size)]) {
+            runner.free_bda_buffer(baseline);
+            runner.free_bda_buffer(host);
+            runner.free_bda_buffer(vram);
+            return Err(e);
+        }
         self.address_space.register(MemoryRegion {
             console_base: console_va,
             size,
@@ -1016,9 +1056,9 @@ impl UmaManager {
                 owns_host_pages: false,
                 buffer: vram,
                 shadow: Some(Shadow {
-                    pages,
+                    pages: HostPages::Watched(pages),
                     host,
-                    baseline,
+                    baseline: Some(baseline),
                     retry_upload: AtomicBool::new(false),
                 }),
             },
@@ -1118,6 +1158,37 @@ impl UmaManager {
             stats.bytes += moved;
         }
         Ok(stats)
+    }
+
+    /// Immediately publishes host bytes to every overlapping mirrored allocation.
+    /// Dirty tracking remains armed so other writes in the same page are merged later.
+    pub fn publish_host_range(
+        &self,
+        runner: &ComputeRunner,
+        console_va: u64,
+        len: u64,
+    ) -> Result<u64, GpuError> {
+        let end = console_va.saturating_add(len);
+        let mut moved = 0;
+        for alloc in self.allocations.values() {
+            let Some(shadow) = &alloc.shadow else { continue };
+            let start = console_va.max(alloc.console_va);
+            let stop = end.min(alloc.console_va.saturating_add(alloc.size));
+            if start >= stop { continue; }
+            let offset = start - alloc.console_va;
+            let bytes = stop - start;
+            let region = [(offset, offset, bytes)];
+            runner.copy_buffer_regions(shadow.host.buffer, alloc.buffer.buffer, &region)?;
+            if let Some(baseline) = &shadow.baseline {
+                if let Err(e) = runner.copy_buffer_regions(shadow.host.buffer, baseline.buffer, &region) {
+                    shadow.retry_upload.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+            crate::dirty_log::note(start, bytes);
+            moved += bytes;
+        }
+        Ok(moved)
     }
 
     /// Records a GPU-side write for demand-driven lazy readback tracking.
@@ -1388,6 +1459,113 @@ impl UmaManager {
                 owns_host_pages: false,
                 buffer: buf,
                 shadow: None,
+            },
+        );
+        crate::memory_stack::bump_mapping_gen();
+        Ok(&self.allocations[&console_va])
+    }
+
+    /// Tier 2 for committed title memory at a fixed address (a chunk of an
+    /// XMem reservation), which cannot be write-watched: shaders use a VRAM
+    /// copy, and the title's writes are found by 64 KiB blocks left
+    /// read-only (`guard_blocks`) and uploaded before GPU work. The title
+    /// keeps its own pages (`cpu_ptr` is `host_ptr`); its owner releases them.
+    /// Fails, leaving nothing behind, when no fault handler is installed,
+    /// the mirror quota is spent or VRAM is short: use Tier 1 then.
+    ///
+    /// # Safety
+    /// `host_ptr..+size` is committed read/write memory, aligned to 64 KiB
+    /// and the host-import alignment, that stays committed until this
+    /// allocation is freed.
+    pub unsafe fn xmem_import_committed_guarded(
+        &mut self,
+        runner: &ComputeRunner,
+        host_ptr: *mut u8,
+        size: u64,
+    ) -> Result<&UmaAllocation, GpuError> {
+        let align = runner.min_host_pointer_alignment.max(crate::guard_blocks::BLOCK as u64);
+        if host_ptr.is_null() || (host_ptr as u64) % align != 0 || size == 0 || size % 4096 != 0 {
+            return Err(GpuError::HostMemory);
+        }
+        if !crate::guard_blocks::handler_ready() || !self.mirror_policy.try_admit(size, size) {
+            return Err(GpuError::HostMemory);
+        }
+        let release = |uma: &mut Self| uma.mirror_policy.release(size, size);
+        // SAFETY: committed and aligned per the caller's contract.
+        let host = match unsafe { runner.import_host_bda_buffer(host_ptr, size) } {
+            Ok(h) => h,
+            Err(e) => {
+                release(self);
+                return Err(e);
+            }
+        };
+        let vram = match runner.alloc_vram_bda_buffer(size, &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                runner.free_bda_buffer(host);
+                release(self);
+                return Err(e);
+            }
+        };
+        let Some(range) = crate::guard_blocks::track(host_ptr as usize, size as usize) else {
+            runner.free_bda_buffer(host);
+            runner.free_bda_buffer(vram);
+            release(self);
+            return Err(GpuError::HostMemory);
+        };
+        let pages = HostPages::Guarded(range);
+        // Arm every block before the first copy: a write during it counts.
+        pages.dirty_ranges(true);
+        if let Err(e) = runner.copy_buffer_regions(host.buffer, vram.buffer, &[(0, 0, size)]) {
+            drop(pages);
+            runner.free_bda_buffer(host);
+            runner.free_bda_buffer(vram);
+            release(self);
+            return Err(e);
+        }
+        let baseline = match runner.alloc_vram_bda_buffer(size, &[]) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(pages);
+                runner.free_bda_buffer(host);
+                runner.free_bda_buffer(vram);
+                release(self);
+                return Err(e);
+            }
+        };
+        if let Err(e) = runner.copy_buffer_regions(host.buffer, baseline.buffer, &[(0, 0, size)]) {
+            runner.free_bda_buffer(baseline);
+            drop(pages);
+            runner.free_bda_buffer(host);
+            runner.free_bda_buffer(vram);
+            release(self);
+            return Err(e);
+        }
+        let console_va = host_ptr as u64;
+        crate::dirty_log::watch(console_va, size);
+        self.address_space.register(MemoryRegion {
+            console_base: console_va,
+            size,
+            host_bda: vram.bda,
+            kind: BackingKind::VramMirror,
+            last_gpu_write_epoch: 0,
+        });
+        self.allocations.insert(
+            console_va,
+            UmaAllocation {
+                console_va,
+                size,
+                host_bda: vram.bda,
+                kind: BackingKind::VramMirror,
+                raw_host_ptr: Some(host_ptr),
+                owns_host_pages: false,
+                buffer: vram,
+                shadow: Some(Shadow {
+                    pages,
+                    host,
+                    baseline: Some(baseline),
+                    retry_upload: AtomicBool::new(false),
+                }),
             },
         );
         crate::memory_stack::bump_mapping_gen();
@@ -1889,6 +2067,56 @@ mod tests {
         assert_eq!(uma.transfer_stats().readback_bytes, 2);
         runner.free_bda_buffer(upload);
         uma.destroy_all(&runner);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_mirror_uploads_written_blocks_and_forgets_its_readback() {
+        use crate::guard_blocks::BLOCK;
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut std::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut std::ffi::c_void;
+            fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, kind: u32) -> i32;
+        }
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("no VK_EXT_external_memory_host: skipped");
+            return;
+        }
+        let _handler = crate::guard_blocks::test_support::install();
+        let size = 4 * BLOCK;
+        let cpu = unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x3000, 0x04) } as *mut u8;
+        assert!(!cpu.is_null());
+        let mut uma = UmaManager::new();
+        let alloc = unsafe { uma.xmem_import_committed_guarded(&runner, cpu, size as u64) }.unwrap();
+        assert_eq!(alloc.kind, BackingKind::VramMirror);
+        assert_eq!(alloc.cpu_ptr(), Some(cpu));
+        let vram = alloc.buffer.buffer;
+        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, 0, "armed at import");
+
+        unsafe { cpu.add(BLOCK + 5).write_volatile(0x5a) };
+        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, BLOCK as u64);
+        let mut staging = runner.alloc_bda_buffer(8).unwrap();
+        runner
+            .copy_buffer_regions(vram, staging.buffer, &[(BLOCK as u64, 0, 8)])
+            .unwrap();
+        assert_eq!(unsafe { staging.as_slice::<u8>(8) }[5], 0x5a);
+        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, 0);
+
+        // A shader's write comes back and is not taken for the title's.
+        unsafe { staging.as_mut_slice::<u8>(8).fill(0x77) };
+        runner
+            .copy_buffer_regions(staging.buffer, vram, &[(0, 2 * BLOCK as u64, 8)])
+            .unwrap();
+        uma.readback(&runner, cpu as u64, size as u64).unwrap();
+        assert_eq!(unsafe { cpu.add(2 * BLOCK).read_volatile() }, 0x77);
+        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, 0);
+
+        runner.free_bda_buffer(staging);
+        uma.destroy_all(&runner);
+        unsafe { VirtualFree(cpu.cast(), 0, 0x8000) };
     }
 
     #[test]

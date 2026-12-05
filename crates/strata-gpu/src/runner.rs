@@ -15,6 +15,10 @@ use ash::vk;
 
 use crate::context::GpuError;
 
+/// Image descriptor sets the pool holds at once: every draw or dispatch
+/// still pending in a batch keeps one.
+const IMAGE_SETS: u32 = 256;
+
 pub struct BdaBuffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -191,11 +195,15 @@ pub struct ComputeRunner {
     pub(crate) cmd_pool: vk::CommandPool,
     pub(crate) cmd_pool_lock: Mutex<()>,
     idle_fences: Mutex<Vec<vk::Fence>>,
+    /// Command buffers of completed batches, freed under `cmd_pool_lock`.
+    pub(crate) retired_cmds: Mutex<Vec<vk::CommandBuffer>>,
     idle_recording: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
     /// Push constants + set 0 (images); shared by every translated pipeline.
     pub(crate) pipe_layout: vk::PipelineLayout,
     pub(crate) set_layout: vk::DescriptorSetLayout,
     desc_pool: Mutex<vk::DescriptorPool>,
+    /// Written set-0 sets kept across draws, by contents.
+    set_cache: Mutex<crate::desc_cache::SetCache>,
     /// 1x1 image and sampler bound to every slot a dispatch leaves empty.
     pub(crate) default_image: Option<crate::images::GpuImage>,
     /// 1-texel 3D and 1-cube (storage-capable) defaults for empty slots of
@@ -1152,12 +1160,12 @@ impl ComputeRunner {
                 let pool_sizes =
                     crate::layout::SET0_BINDINGS.map(|(_, ty)| vk::DescriptorPoolSize {
                         ty,
-                        descriptor_count: n * 8,
+                        descriptor_count: n * IMAGE_SETS,
                     });
                 let desc_pool = step!(device.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                        .max_sets(8)
+                        .max_sets(IMAGE_SETS)
                         .pool_sizes(&pool_sizes),
                     None,
                 ));
@@ -1209,6 +1217,7 @@ impl ComputeRunner {
                     cmd_pool,
                     cmd_pool_lock: Mutex::new(()),
                     idle_fences: Mutex::default(),
+                    retired_cmds: Mutex::default(),
                     idle_recording: Mutex::default(),
                     queue_lock: Mutex::new(()),
                     device_lost: AtomicBool::new(false),
@@ -1233,6 +1242,7 @@ impl ComputeRunner {
                     pipe_layout,
                     set_layout,
                     desc_pool: Mutex::new(desc_pool),
+                    set_cache: Mutex::new(Default::default()),
                     default_image: None,
                     default_3d: None,
                     default_cube: None,
@@ -1873,6 +1883,16 @@ impl ComputeRunner {
             ImageDim::Cube | ImageDim::D2Array => cube_array,
         };
         let n = self.image_slots as usize;
+        let key = crate::desc_cache::enabled().then(|| crate::desc_cache::key_of(b, n));
+        let cache_epoch = if let Some(key) = &key {
+            let mut cache = self.set_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = cache.acquire(key) {
+                return Ok(set);
+            }
+            Some(cache.invalidation_epoch())
+        } else {
+            None
+        };
         let info = |view: vk::ImageView| {
             vk::DescriptorImageInfo::default()
                 .image_view(view)
@@ -1927,15 +1947,36 @@ impl ComputeRunner {
                     (storage_binding(dim), infos)
                 })
                 .collect();
-        let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
         let layouts = [self.set_layout];
+        let allocate = || {
+            let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the pool lock serialises its use.
+            unsafe {
+                self.device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(*pool)
+                        .set_layouts(&layouts),
+                )
+            }
+        };
+        let exhausted = |r: &Result<Vec<vk::DescriptorSet>, vk::Result>| {
+            matches!(r, Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL))
+        };
+        let mut got = allocate();
+        // Cached sets nothing uses make room first, then sets batched work
+        // still holds come back once it is done.
+        if exhausted(&got) && self.evict_unused_sets() {
+            got = allocate();
+        }
+        if exhausted(&got) && self.batch_pending() {
+            self.flush_batch()?;
+            self.evict_unused_sets();
+            got = allocate();
+        }
+        let set = got?[0];
+        let _pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: forwarded from the caller; the pool lock serialises its use.
         unsafe {
-            let set = self.device.allocate_descriptor_sets(
-                &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(*pool)
-                    .set_layouts(&layouts),
-            )?[0];
             let mut writes = vec![
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
@@ -1962,18 +2003,81 @@ impl ComputeRunner {
                 );
             }
             self.device.update_descriptor_sets(&writes, &[]);
-            Ok(set)
+        }
+        drop(_pool);
+        if let (Some(key), Some(epoch)) = (key, cache_epoch) {
+            let mut evicted = Vec::new();
+            self.set_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_if_current(epoch, key, set, &mut evicted);
+            // SAFETY: evicted sets are unused.
+            unsafe { self.free_sets_now(&evicted) };
+        }
+        Ok(set)
+    }
+
+    /// Frees cached sets no submission uses; whether there were any.
+    fn evict_unused_sets(&self) -> bool {
+        let mut idle = Vec::new();
+        self.set_cache.lock().unwrap_or_else(|e| e.into_inner()).evict_unused(&mut idle);
+        // SAFETY: unused sets.
+        unsafe { self.free_sets_now(&idle) };
+        !idle.is_empty()
+    }
+
+    /// Drops cached sets naming any of these view or sampler handles, about
+    /// to be destroyed; sets still in use are freed after their last use.
+    pub(crate) fn forget_descriptors(&self, handles: &[u64]) {
+        let mut free = Vec::new();
+        self.set_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate(handles, &mut free);
+        // SAFETY: the cache gives back only unused sets.
+        unsafe { self.free_sets_now(&free) };
+    }
+
+    /// Cached set-0 sets.
+    pub fn persistent_set_count(&self) -> usize {
+        self.set_cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// # Safety
+    /// Distinct sets of this pool, unused.
+    unsafe fn free_sets_now(&self, sets: &[vk::DescriptorSet]) {
+        if sets.is_empty() {
+            return;
+        }
+        let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: forwarded from the caller; the pool lock serialises access.
+        unsafe {
+            let _ = self.device.free_descriptor_sets(*pool, sets);
         }
     }
 
     /// # Safety
     /// No submission still uses `set`.
     pub(crate) unsafe fn free_image_set(&self, set: vk::DescriptorSet) {
-        let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
+        // A batched submission may still use it: freed when that is done.
+        let Some(set) = self.keep_set_while_pending(set) else {
+            return;
+        };
         // SAFETY: forwarded from the caller.
-        unsafe {
-            let _ = self.device.free_descriptor_sets(*pool, &[set]);
+        unsafe { self.free_completed_image_sets(&[set]) };
+    }
+
+    /// Releases descriptor-set acquisitions after their submissions complete.
+    ///
+    /// # Safety
+    /// Each entry is one acquisition from this pool that completed or was
+    /// never submitted. Cached sets can appear once per acquisition.
+    pub(crate) unsafe fn free_completed_image_sets(&self, sets: &[vk::DescriptorSet]) {
+        if sets.is_empty() {
+            return;
         }
+        // Cached sets only end a use (and may repeat); the rest are freed.
+        let mut free = Vec::with_capacity(sets.len());
+        self.set_cache.lock().unwrap_or_else(|e| e.into_inner()).release(sets, &mut free);
+        // SAFETY: forwarded from the caller.
+        unsafe { self.free_sets_now(&free) };
     }
 
     pub fn alloc_bda_buffer(&self, size: u64) -> Result<BdaBuffer, GpuError> {
@@ -2584,6 +2688,10 @@ impl ComputeRunner {
     }
 
     pub fn free_bda_buffer(&self, buf: BdaBuffer) {
+        // A batched submission may still use it: freed when that is done.
+        let Some(buf) = self.keep_buffer_while_pending(buf) else {
+            return;
+        };
         unsafe {
             if !buf.imported_host {
                 self.device.unmap_memory(buf.memory);
@@ -2739,6 +2847,8 @@ impl ComputeRunner {
         compute: vk::Queue,
         cmd: vk::CommandBuffer,
     ) -> Result<(), GpuError> {
+        // Work batched on this thread goes to the queue first.
+        let _ = self.flush_batch();
         let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_device_lost() {
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
@@ -2972,11 +3082,7 @@ impl ComputeRunner {
     ) -> Result<(), GpuError> {
         let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let cmd_ai = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.cmd_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let cmd = self.device.allocate_command_buffers(&cmd_ai)?[0];
+            let cmd = self.take_main_cmd()?;
 
             self.device.begin_command_buffer(
                 cmd,
@@ -3362,10 +3468,18 @@ impl ComputeRunner {
         cmd: vk::CommandBuffer,
         wait: Option<vk::Semaphore>,
     ) -> Result<(), GpuError> {
+        if wait.is_none() && self.defer_submission(cmd) {
+            return Ok(());
+        }
         unsafe {
             let cmds = [cmd];
             let result = self.submit_buffers_and_wait(&cmds, wait);
-            self.device.free_command_buffers(self.cmd_pool, &cmds);
+            if result.is_ok() {
+                self.retired_cmds.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+            } else {
+                self.device.free_command_buffers(self.cmd_pool, &cmds);
+            }
+            self.trim_retired_cmds();
             result
         }
     }
@@ -3379,11 +3493,39 @@ impl ComputeRunner {
         unsafe { self.submit_buffers_and_wait_checked(cmds, wait) }.map_err(Into::into)
     }
 
+    /// Submits `cmds` after this thread's batched command buffers (in one
+    /// submission) and waits; then frees what the batch held.
     unsafe fn submit_buffers_and_wait_checked(
         &self,
         cmds: &[vk::CommandBuffer],
         wait: Option<vk::Semaphore>,
     ) -> Result<(), ParallelDispatchError> {
+        let pending = self.take_pending();
+        let joined: Vec<vk::CommandBuffer>;
+        let all = match &pending {
+            Some(p) => {
+                joined = p.cmds.iter().chain(cmds).copied().collect();
+                &joined[..]
+            }
+            None => cmds,
+        };
+        let result = if all.is_empty() {
+            Ok(())
+        } else {
+            unsafe { self.submit_now_and_wait(all, wait) }
+        };
+        if let Some(p) = pending {
+            self.release_pending(p);
+        }
+        result
+    }
+
+    unsafe fn submit_now_and_wait(
+        &self,
+        cmds: &[vk::CommandBuffer],
+        wait: Option<vk::Semaphore>,
+    ) -> Result<(), ParallelDispatchError> {
+        crate::batch::note_submission();
         if self.is_device_lost() {
             return Err(ParallelDispatchError::Submission(vk::Result::ERROR_DEVICE_LOST.into()));
         }
@@ -3474,29 +3616,32 @@ impl ComputeRunner {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let per_worker = jobs.len().div_ceil(threads.min(4));
         let mut buffers = Vec::new();
+        let record_group = |group: &[T], cmd| unsafe {
+            self.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            for job in group {
+                record(&self.device, cmd, job);
+            }
+            self.device.end_command_buffer(cmd)?;
+            Ok::<_, vk::Result>(cmd)
+        };
         let result = (|| {
             for _ in jobs.chunks(per_worker) {
                 buffers.push(self.take_recording_buffer().map_err(GpuError::from)?);
             }
+            if let [(_, cmd)] = buffers.as_slice() {
+                let recorded = record_group(jobs, *cmd).map_err(GpuError::from)?;
+                return unsafe { self.submit_buffers_and_wait_checked(&[recorded], None) };
+            }
             let recorded = std::thread::scope(|scope| {
-                let record = &record;
+                let record_group = &record_group;
                 let handles: Vec<_> = jobs
                     .chunks(per_worker)
                     .zip(&buffers)
-                    .map(|(group, &(_, cmd))| {
-                        scope.spawn(move || unsafe {
-                            self.device.begin_command_buffer(
-                                cmd,
-                                &vk::CommandBufferBeginInfo::default()
-                                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                            )?;
-                            for job in group {
-                                record(&self.device, cmd, job);
-                            }
-                            self.device.end_command_buffer(cmd)?;
-                            Ok::<_, vk::Result>(cmd)
-                        })
-                    })
+                    .map(|(group, &(_, cmd))| scope.spawn(move || record_group(group, cmd)))
                     .collect();
                 let mut buffers = Vec::with_capacity(handles.len());
                 let mut error = None;
@@ -4015,6 +4160,7 @@ impl Drop for ComputeRunner {
                 self.device.free_memory(img.memory, None);
             }
             self.device.destroy_sampler(self.default_sampler, None);
+            self.set_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
             let pool = *self.desc_pool.get_mut().unwrap_or_else(|e| e.into_inner());
             self.device.destroy_descriptor_pool(pool, None);
             self.device

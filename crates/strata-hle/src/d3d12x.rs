@@ -471,28 +471,6 @@ pub(crate) fn writable(addr: u64, len: usize) -> bool {
             .is_some_and(|end| end <= info.base.saturating_add(info.region_size))
 }
 
-/// The three group counts of an indirect dispatch, from console memory.
-fn indirect_args(
-    uma: Option<&Mutex<UmaManager>>,
-    runner: &ComputeRunner,
-    args_va: u64,
-) -> Option<[u32; 3]> {
-    let host = match uma {
-        Some(uma) => {
-            let uma = uma.lock().unwrap();
-            // A mirror's VRAM copy may hold what a shader wrote: bring it back first.
-            let _ = uma.readback(runner, args_va, 12);
-            uma.host_ptr(args_va).map(|p| p as u64).unwrap_or(args_va)
-        }
-        None => args_va,
-    };
-    if !readable(host, 12) {
-        return None;
-    }
-    // SAFETY: checked readable above.
-    Some(unsafe { std::ptr::read_unaligned(host as *const [u32; 3]) })
-}
-
 unsafe extern "system" fn list_draw_instanced(
     this: *mut c_void,
     vertex_count: u32,
@@ -597,6 +575,70 @@ pub struct CommandQueueVTable {
 
 /// Graphics pipelines and textures, shared by every queue of a device.
 pub type PipelineTable = Arc<Mutex<HashMap<PipelineKey, PipelineEntry>>>;
+
+/// Work that fills a pipeline's entry in its device's [`PipelineTable`].
+pub type PipelineJob = Box<dyn FnOnce() + Send>;
+
+/// One deferred pipeline: its job until someone runs it. Whoever runs it
+/// holds this lock meanwhile, so a second submission that binds the same
+/// pipeline waits for the entry instead of skipping its draws.
+type DeferredSlot = Arc<Mutex<Option<PipelineJob>>>;
+
+/// Pipelines created but not yet translated, by key (keys are unique per
+/// process). A console title creates every permutation it ships while it
+/// loads (tens of thousands) and binds a small share of them, so its
+/// pipelines are translated when a submitted list first binds them.
+static DEFERRED: std::sync::LazyLock<Mutex<HashMap<PipelineKey, DeferredSlot>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// `DEFERRED`'s length, read without its lock on every submission.
+static DEFERRED_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Puts off filling `key`'s entry until a submitted list binds it.
+pub fn defer_pipeline(key: PipelineKey, job: PipelineJob) {
+    let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    if deferred.insert(key, Arc::new(Mutex::new(Some(job)))).is_none() {
+        DEFERRED_LEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Runs `key`'s deferred job, if it has one, and returns once its entry is
+/// filled (also when another thread is running the job).
+pub fn resolve_pipeline(key: PipelineKey) {
+    let slot = {
+        let deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        match deferred.get(&key) {
+            Some(slot) => Arc::clone(slot),
+            None => return,
+        }
+    };
+    let mut job = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(run) = job.take() {
+        run();
+        let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        if deferred.remove(&key).is_some() {
+            DEFERRED_LEN.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Fills the entry of every pipeline `lists` bind that is still deferred.
+pub fn resolve_bound_pipelines<'a>(lists: impl IntoIterator<Item = &'a ThinCommandList>) {
+    if DEFERRED_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for list in lists {
+        for cmd in list.commands() {
+            if let ThinCommand::BindPipeline(key) = cmd {
+                resolve_pipeline(*key);
+            }
+        }
+    }
+}
+
+/// Pipelines still waiting for their first use.
+pub fn deferred_pipeline_count() -> usize {
+    DEFERRED_LEN.load(Ordering::Acquire)
+}
 pub type SharedTextures = Arc<Mutex<TextureCache>>;
 /// A device's residency bookkeeping (shared by its queues).
 pub type SharedResidency = Arc<Mutex<strata_gpu::residency::ResidencyManager>>;
@@ -695,9 +737,9 @@ pub struct D3D12CommandQueueX {
     pub synced_bytes: std::sync::atomic::AtomicU64,
     pub readback_bytes: std::sync::atomic::AtomicU64,
     /// GPU-visible scratch memory (spilled root arguments, vertex-buffer
-    /// tables): `(console VA, BDA, size)`. Draws are synchronous, so one
-    /// block is reused by every draw.
-    scratch: Mutex<Option<(u64, u64, u64)>>,
+    /// tables): `(console VA, BDA, size, next offset)`. Allocations remain
+    /// immutable until the arena fills and pending work has finished.
+    scratch: Mutex<Option<(u64, u64, u64, u64)>>,
     /// The origin of `WriteTimestamp` values (1 GHz, like
     /// `GetTimestampFrequency` reports).
     epoch: std::time::Instant,
@@ -786,6 +828,25 @@ impl D3D12CommandQueueX {
                         .then(|| unsafe { std::slice::from_raw_parts(host, n) }.to_vec())
                 }));
             }
+        }
+        // `STRATA_DEFER_WRITE_BACK=1`: render targets and storage images go
+        // back to title memory when something outside the image may read
+        // them, not after every draw.
+        if let Some(uma) = &uma
+            && crate::envx::var("STRATA_DEFER_WRITE_BACK").is_ok_and(|v| v.trim() == "1")
+        {
+            let (r, w) = (SharedUma(Arc::clone(uma)), SharedUma(Arc::clone(uma)));
+            textures.lock().unwrap().defer_write_backs(
+                Arc::new(move |a: u64, n: usize| {
+                    let host = r.get().lock().ok()?.host_ptr_any(a)?;
+                    // SAFETY: checked readable for `n` bytes just before.
+                    readable(host as u64, n)
+                        .then(|| unsafe { std::slice::from_raw_parts(host, n) }.to_vec())
+                }),
+                Arc::new(move |a: u64, bytes: &[u8]| {
+                    TitleMemory { uma: Some(w.get()) }.write(a, bytes)
+                }),
+            );
         }
         let auto_store = crate::envx::var("STRATA_TEXTURE_STORE")
             .ok()
@@ -900,6 +961,7 @@ impl D3D12CommandQueueX {
         if lists.is_empty() {
             return;
         }
+        resolve_bound_pipelines(&lists);
         self.prepare_submission();
         if lists.len() == 1 {
             self.execute_thin(&lists[0]);
@@ -946,19 +1008,12 @@ impl D3D12CommandQueueX {
     /// predication, root/vertex tables, image bindings, indirect clamps).
     fn plan_compute_list(
         &self,
-        runner: &ComputeRunner,
         pipes: &HashMap<PipelineKey, PipelineEntry>,
         list: &ThinCommandList,
     ) -> Option<Vec<(PipelineKey, Vec<u8>, [u32; 3])>> {
         if !list.hoisted_clamps.is_empty() {
             return None;
         }
-        let mem = TitleMemory {
-            uma: self.uma.as_deref(),
-        };
-        // A fresh list state: no root spill and no vertex table, so the
-        // push constants are exactly the first 32 shadowed SGPRs.
-        let st = DrawState::default();
         let mut active: Option<PipelineKey> = None;
         let mut shadow = [0u32; 256];
         let mut out = Vec::new();
@@ -989,15 +1044,12 @@ impl D3D12CommandQueueX {
                     else {
                         continue;
                     };
-                    // Image bindings write back to title memory after each
-                    // dispatch, and a pipeline that fails to build is
-                    // skipped serially: both stay on the serial path.
-                    if !entry.images.is_empty() || runner.pipeline_for(&entry.spirv, None).is_err()
-                    {
+                    // Image binding and write-back need the serial replay.
+                    if !entry.images.is_empty() {
                         return None;
                     }
-                    let sgprs = self.push_sgprs(runner, &mem, &shadow, &st);
-                    let push = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    // This planner accepts only direct root values.
+                    let push = shadow[..32].iter().flat_map(|w| w.to_le_bytes()).collect();
                     out.push((k, push, groups));
                 }
                 _ => return None,
@@ -1006,8 +1058,8 @@ impl D3D12CommandQueueX {
         Some(out)
     }
 
-    /// Runs a batch of compute-only lists by recording one Vulkan command
-    /// buffer per worker in parallel and submitting them in list order.
+    /// Records each eligible compute-only list in one Vulkan command buffer
+    /// and submits the buffers in list order.
     /// Returns `false` (having run nothing) when any list needs the serial
     /// replay; `STRATA_SERIAL_LISTS=1` forces that.
     fn execute_parallel(&self, lists: &[ThinCommandList]) -> bool {
@@ -1016,17 +1068,20 @@ impl D3D12CommandQueueX {
         let Some(runner) = &self.gpu_runner else {
             return false;
         };
-        if lists.len() < 2 || crate::envx::var_os("STRATA_SERIAL_LISTS").is_some() {
+        if lists.is_empty() || crate::envx::var_os("STRATA_SERIAL_LISTS").is_some() {
             return false;
         }
         let _mapped = MappedScope::enter();
         let pipes = self.pipelines.lock().unwrap();
         let mut plans = Vec::with_capacity(lists.len());
         for list in lists {
-            match self.plan_compute_list(runner, &pipes, list) {
+            match self.plan_compute_list(&pipes, list) {
                 Some(plan) => plans.push(plan),
                 None => return false,
             }
+        }
+        if plans.len() == 1 && plans[0].len() < 2 {
+            return false;
         }
         // Serially every list syncs the title's CPU writes first; nothing
         // the title does lands between lists of one call, so once suffices.
@@ -1529,12 +1584,42 @@ impl TitleMemory<'_> {
     /// Brings `len` bytes at `addr` that shaders may have written in a
     /// VRAM mirror back to the memory the host reads.
     fn sync_for_read(&self, runner: &ComputeRunner, addr: u64, len: u64) {
+        if let Err(error) = self.sync_for_read_checked(runner, addr, len) {
+            crate::crash::log_line(&format!("title memory readback: {error}"));
+        }
+    }
+
+    fn sync_for_read_checked(
+        &self,
+        runner: &ComputeRunner,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), strata_gpu::context::GpuError> {
+        // Batched GPU work may write these bytes: done before they are read.
+        runner.flush_batch()?;
         if let Some(u) = self.uma {
             let u = u.lock().unwrap();
             if let Some(va) = u.console_va_of(addr) {
-                let _ = u.readback(runner, va, len);
+                u.readback(runner, va, len)?;
             }
         }
+        Ok(())
+    }
+
+    fn flush_image_alias(
+        &self,
+        runner: &ComputeRunner,
+        textures: &mut TextureCache,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), strata_gpu::texture::TextureError> {
+        if textures.late_write_back_count() == 0 {
+            return Ok(());
+        }
+        let base = self.uma
+            .and_then(|u| u.lock().unwrap().console_va_of(addr))
+            .unwrap_or(addr);
+        textures.flush_write_backs_range(runner, base, len)
     }
 
     fn dwords(&self, addr: u64, n: usize) -> Option<Vec<u32>> {
@@ -1554,34 +1639,40 @@ impl TitleMemory<'_> {
     }
 
     /// The 64-bit address an SGPR pair holds, as the trace names it.
-    fn pair_address(&self, o: &Origin, sgprs: &[u32; 32]) -> Option<u64> {
+    fn pair_address(
+        o: &Origin,
+        sgprs: &[u32; 32],
+        read: &mut impl FnMut(u64, usize) -> Option<Vec<u32>>,
+    ) -> Option<u64> {
         match o {
             Origin::User(n) => {
                 let n = *n as usize;
                 (n + 1 < 32).then(|| u64::from(sgprs[n]) | (u64::from(sgprs[n + 1]) << 32))
             }
             Origin::Load { base, offset } => {
-                let at = self
-                    .pair_address(base, sgprs)?
-                    .wrapping_add(*offset as i64 as u64);
-                self.u64_at(at)
+                let at = Self::pair_address(base, sgprs, read)?.wrapping_add(*offset as i64 as u64);
+                let d = read(at, 2)?;
+                Some(u64::from(d[0]) | (u64::from(d[1]) << 32))
             }
             _ => None,
         }
     }
 
     /// The `n` dwords of a descriptor whose first dword the trace names.
-    fn descriptor(&self, o: &Origin, n: usize, sgprs: &[u32; 32]) -> Option<Vec<u32>> {
+    fn descriptor(
+        o: &Origin,
+        n: usize,
+        sgprs: &[u32; 32],
+        mut read: impl FnMut(u64, usize) -> Option<Vec<u32>>,
+    ) -> Option<Vec<u32>> {
         match o {
             Origin::User(k) => {
                 let k = *k as usize;
                 (k + n <= 32).then(|| sgprs[k..k + n].to_vec())
             }
             Origin::Load { base, offset } => {
-                let at = self
-                    .pair_address(base, sgprs)?
-                    .wrapping_add(*offset as i64 as u64);
-                self.dwords(at, n)
+                let at = Self::pair_address(base, sgprs, &mut read)?.wrapping_add(*offset as i64 as u64);
+                read(at, n)
             }
             _ => None,
         }
@@ -1601,6 +1692,7 @@ fn bind_images(
     let mut b = ImageBindings::default();
     let mut writes = Vec::new();
     let read = |a: u64, n: usize| mem.read(a, n);
+    let sync_tables = runner.batch_pending();
     for (u, binding) in &entry.images {
         if !u.contiguous {
             return Err(format!(
@@ -1608,19 +1700,22 @@ fn bind_images(
                 u.pc, u.resource
             ));
         }
-        let t = mem
-            .descriptor(&u.resource, 8, sgprs)
+        let mut read_table = |addr, n| {
+            let len = n as u64 * 4;
+            if sync_tables {
+                mem.sync_for_read_checked(runner, addr, len).ok()?;
+            }
+            mem.flush_image_alias(runner, textures, addr, len).ok()?;
+            mem.dwords(addr, n)
+        };
+        let t = TitleMemory::descriptor(&u.resource, 8, sgprs, &mut read_table)
             .ok_or_else(|| format!("pc {}: cannot read T# at {}", u.pc, u.resource))?;
         let t: [u32; 8] = t.try_into().unwrap();
         match *binding {
             ImageBinding::Sampled(slot) | ImageBinding::Fetched(slot) => {
-                let view = textures
-                    .texture_dim(runner, t, false, u.dim, &read)
-                    .map_err(|e| format!("pc {}: {e}", u.pc))?;
                 let sampler = match (&u.sampler, u.kind) {
                     (Some(o), ResourceKind::SampledImage) => {
-                        let sw = mem
-                            .descriptor(o, 4, sgprs)
+                        let sw = TitleMemory::descriptor(o, 4, sgprs, &mut read_table)
                             .ok_or_else(|| format!("pc {}: cannot read S# at {o}", u.pc))?;
                         Some(
                             textures
@@ -1630,6 +1725,9 @@ fn bind_images(
                     }
                     _ => None,
                 };
+                let view = textures
+                    .texture_dim(runner, t, false, u.dim, &read)
+                    .map_err(|e| format!("pc {}: {e}", u.pc))?;
                 b.set_texture_dim(slot, view, sampler, u.dim);
             }
             ImageBinding::Storage(slot) => {
@@ -1675,22 +1773,39 @@ struct DrawState {
 }
 
 impl D3D12CommandQueueX {
-    /// GPU-visible scratch memory of at least `len` bytes: `(console VA, BDA)`.
+    /// Allocate an immutable slice of GPU-visible scratch: `(console VA, BDA)`.
     fn scratch(&self, runner: &ComputeRunner, len: u64) -> Option<(u64, u64)> {
         let uma = self.uma.as_ref()?;
+        let len = len.checked_add(15)? & !15;
         let mut s = self.scratch.lock().unwrap();
-        if let Some((va, bda, size)) = *s
-            && size >= len
+        if let Some((va, bda, size, offset)) = s.as_mut()
+            && let Some(end) = offset.checked_add(len)
+            && end <= *size
         {
-            return Some((va, bda));
+            let result = (va.checked_add(*offset)?, bda.checked_add(*offset)?);
+            *offset = end;
+            return Some(result);
+        }
+        // Commands in the current batch may still reference every earlier slice.
+        if s.is_some() {
+            if let Err(error) = runner.flush_batch() {
+                crate::crash::log_line(&format!("scratch reuse: {error}"));
+                return None;
+            }
+        }
+        if let Some((va, bda, size, offset)) = s.as_mut()
+            && *size >= len
+        {
+            *offset = len;
+            return Some((*va, *bda));
         }
         let mut u = uma.lock().unwrap();
-        if let Some((va, _, _)) = s.take() {
+        if let Some((va, _, _, _)) = s.take() {
             u.free_allocation(runner, va);
         }
-        let size = len.max(64 * 1024).next_power_of_two();
+        let size = len.max(64 * 1024).checked_next_power_of_two()?;
         let a = u.xmem_alloc_identity(runner, 0, size).ok()?;
-        let r = (a.console_va, a.host_bda, a.size);
+        let r = (a.console_va, a.host_bda, a.size, len);
         *s = Some(r);
         Some((r.0, r.1))
     }
@@ -1704,7 +1819,7 @@ impl D3D12CommandQueueX {
         mem: &TitleMemory<'_>,
         shadow: &[u32; 256],
         st: &DrawState,
-    ) -> [u32; 32] {
+    ) -> Option<[u32; 32]> {
         let mut shadow = *shadow;
         let vb_bytes = st.vertex_buffers.len() * 16;
         let root_bytes = if st.root_spilled {
@@ -1714,7 +1829,7 @@ impl D3D12CommandQueueX {
         };
         let need = (vb_bytes + root_bytes) as u64;
         let scratch = if need > 0 {
-            self.scratch(runner, need)
+            Some(self.scratch(runner, need)?)
         } else {
             None
         };
@@ -1753,7 +1868,7 @@ impl D3D12CommandQueueX {
         } else {
             push.copy_from_slice(&shadow[..32]);
         }
-        push
+        Some(push)
     }
 
     /// Whether `SetPredication` skips the next draw or dispatch.
@@ -1761,7 +1876,9 @@ impl D3D12CommandQueueX {
         let Some((va, skip_if_zero)) = st.predicate else {
             return false;
         };
-        mem.sync_for_read(runner, va, 8);
+        if !self.prepare_cpu_read(mem, runner, va, 8) {
+            return true;
+        }
         let v = mem.u64_at(va).unwrap_or(0);
         let skip = (v == 0) == skip_if_zero;
         if skip {
@@ -1769,6 +1886,19 @@ impl D3D12CommandQueueX {
             strata_gpu::perf::predicated_commands(1);
         }
         skip
+    }
+
+    fn prepare_cpu_read(&self, mem: &TitleMemory<'_>, runner: &ComputeRunner, addr: u64, len: u64) -> bool {
+        if let Err(error) = mem.sync_for_read_checked(runner, addr, len) {
+            crate::crash::log_line(&format!("title memory readback: {error}"));
+            return false;
+        }
+        let mut textures = self.textures.lock().unwrap();
+        if let Err(error) = mem.flush_image_alias(runner, &mut textures, addr, len) {
+            crate::crash::log_line(&format!("image alias readback: {error}"));
+            return false;
+        }
+        true
     }
 
     /// Runs one recorded dispatch of `entry` with its images bound, then
@@ -1782,7 +1912,7 @@ impl D3D12CommandQueueX {
     ) -> bool {
         let push: Vec<u8> = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
         if entry.images.is_empty() {
-            return match runner.dispatch_spirv(&entry.spirv, &push, groups) {
+            return match runner.deferrable(|| runner.dispatch_spirv(&entry.spirv, &push, groups)) {
                 Ok(()) => true,
                 Err(error) => {
                     self.log_dispatch_failure(error);
@@ -1801,16 +1931,16 @@ impl D3D12CommandQueueX {
                 return false;
             }
         };
-        if let Err(error) =
+        if let Err(error) = runner.deferrable(|| {
             runner.dispatch_spirv_bound(&entry.spirv, &push, groups, None, &bindings)
-        {
+        }) {
             self.log_dispatch_failure(error);
             return false;
         }
         let read = |a: u64, n: usize| mem.read(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
         for t in writes {
-            if let Err(e) = textures.write_back(runner, t, &write, &read) {
+            if let Err(e) = textures.write_back_later(runner, t, None, &write, &read) {
                 crate::crash::log_line(&format!("storage image write-back: {e}"));
             }
         }
@@ -1864,6 +1994,20 @@ impl D3D12CommandQueueX {
             }
         });
         let mut textures = self.textures.lock().unwrap();
+        if st.vertex_table_sgpr.is_some() {
+            for &(va, size, _) in st.vertex_buffers.iter().flatten() {
+                if let Err(error) = mem.flush_image_alias(runner, &mut textures, va, u64::from(size)) {
+                    crate::crash::log_line(&format!("vertex buffer alias readback: {error}"));
+                    return false;
+                }
+            }
+        }
+        if let (Some(_), Some((va, size, _))) = (indexed, st.index)
+            && let Err(error) = mem.flush_image_alias(runner, &mut textures, va, u64::from(size))
+        {
+            crate::crash::log_line(&format!("index buffer alias readback: {error}"));
+            return false;
+        }
         let (bindings, writes) = match bind_images(entry, sgprs, &mut textures, runner, &mem) {
             Ok(x) => x,
             Err(why) => {
@@ -1988,7 +2132,7 @@ impl D3D12CommandQueueX {
                 (Some(d), Some(f)) => textures.depth_image(&d, f),
                 _ => None,
             };
-            runner
+            runner.deferrable(|| runner
                 .draw_attachment_slots(
                     strata_gpu::graphics::GraphicsStages::Classic {
                         vs,
@@ -2010,19 +2154,19 @@ impl D3D12CommandQueueX {
                     &state,
                     want_query.then_some(&mut st.query_acc),
                 )
-                .is_ok()
+                ).is_ok()
         };
         if let Some(ms) = st.query_acc.gpu_ms {
             strata_gpu::perf::graphics_gpu_ns((ms * 1_000_000.0) as u64);
         }
         for t in colors.iter().flatten().chain(&writes) {
-            if let Err(e) = textures.write_back(runner, *t, &write, &read) {
+            if let Err(e) = textures.write_back_later(runner, *t, None, &write, &read) {
                 crate::crash::log_line(&format!("render target write-back: {e}"));
             }
         }
         if let (Some(d), Some(f)) = (st.depth, depth_fmt)
             && state.depth_write_enable
-            && let Err(e) = textures.write_back_depth(runner, d, f, &write, &read)
+            && let Err(e) = textures.write_back_later(runner, d, Some(f), &write, &read)
         {
             crate::crash::log_line(&format!("depth target write-back: {e}"));
         }
@@ -2118,7 +2262,7 @@ impl D3D12CommandQueueX {
                 (Some(d), Some(f)) => textures.depth_image(&d, f),
                 _ => None,
             };
-            runner
+            runner.deferrable(|| runner
                 .draw_attachment_slots(
                     strata_gpu::graphics::GraphicsStages::Mesh {
                         task: entry.task.as_deref(), mesh, ps: &entry.spirv,
@@ -2133,19 +2277,19 @@ impl D3D12CommandQueueX {
                     &state,
                     want_query.then_some(&mut st.query_acc),
                 )
-                .is_ok()
+                ).is_ok()
         };
         if let Some(ms) = st.query_acc.gpu_ms {
             strata_gpu::perf::graphics_gpu_ns((ms * 1_000_000.0) as u64);
         }
         for t in colors.iter().flatten().chain(&writes) {
-            if let Err(e) = textures.write_back(runner, *t, &write, &read) {
+            if let Err(e) = textures.write_back_later(runner, *t, None, &write, &read) {
                 crate::crash::log_line(&format!("mesh render target write-back: {e}"));
             }
         }
         if let (Some(d), Some(f)) = (st.depth, depth_fmt)
             && state.depth_write_enable
-            && let Err(e) = textures.write_back_depth(runner, d, f, &write, &read)
+            && let Err(e) = textures.write_back_later(runner, d, Some(f), &write, &read)
         {
             crate::crash::log_line(&format!("mesh depth target write-back: {e}"));
         }
@@ -2154,6 +2298,10 @@ impl D3D12CommandQueueX {
 
     /// Executes one closed command list's thin commands, in order.
     pub fn execute_thin(&self, list: &ThinCommandList) {
+        resolve_bound_pipelines([list]);
+        if strata_gpu::batch::enabled() && self.execute_parallel(std::slice::from_ref(list)) {
+            return;
+        }
         let _mapped = MappedScope::enter();
         crate::frame_capture::record(list);
         self.submitted_lists.fetch_add(1, Ordering::Relaxed);
@@ -2205,7 +2353,12 @@ impl D3D12CommandQueueX {
         let mut active_pso: Option<PipelineKey> = None;
         let mut shadow = [0u32; 256];
         let mut st = DrawState::default();
+        // Draws and dispatches go to the GPU together (`STRATA_BATCH_SUBMIT`).
+        let batch = runner.open_batch();
         for cmd in list.commands() {
+            if !stays_on_gpu(cmd) {
+                self.settle_list_work(runner);
+            }
             match cmd {
                 ThinCommand::BindPipeline(k) => active_pso = Some(*k),
                 ThinCommand::PushUserSgprs { offset_dw, values } => {
@@ -2232,7 +2385,9 @@ impl D3D12CommandQueueX {
                     } else {
                         [*x, *y, *z]
                     };
-                    let sgprs = self.push_sgprs(runner, &mem, &shadow, &st);
+                    let Some(sgprs) = self.push_sgprs(runner, &mem, &shadow, &st) else {
+                        continue;
+                    };
                     let pipes = self.pipelines.lock().unwrap();
                     if let Some(entry) = active_pso.and_then(|k| pipes.get(&k))
                         && self.run_dispatch(runner, entry, &sgprs, groups)
@@ -2290,8 +2445,9 @@ impl D3D12CommandQueueX {
                 ThinCommand::DrawIndirect { args_bda, .. } => {
                     // Clamped in the pre-pass; the arguments are read back
                     // and the draw issued directly.
-                    mem.sync_for_read(runner, *args_bda, 16);
-                    if let Some(a) = mem.dwords(*args_bda, 4) {
+                    if self.prepare_cpu_read(&mem, runner, *args_bda, 16)
+                        && let Some(a) = mem.dwords(*args_bda, 4)
+                    {
                         let args = DrawArgs {
                             vertex_count: a[0],
                             instance_count: a[1],
@@ -2305,8 +2461,13 @@ impl D3D12CommandQueueX {
                     if self.predicated(&mem, runner, &st) {
                         continue;
                     }
-                    let groups = indirect_args(self.uma.as_deref(), runner, *args_va);
-                    let sgprs = self.push_sgprs(runner, &mem, &shadow, &st);
+                    if !self.prepare_cpu_read(&mem, runner, *args_va, 12) {
+                        continue;
+                    }
+                    let groups = mem.dwords(*args_va, 3).and_then(|words| words.try_into().ok());
+                    let Some(sgprs) = self.push_sgprs(runner, &mem, &shadow, &st) else {
+                        continue;
+                    };
                     let pipes = self.pipelines.lock().unwrap();
                     if let (Some(g), Some(entry)) = (groups, active_pso.and_then(|k| pipes.get(&k)))
                     {
@@ -2848,7 +3009,25 @@ impl D3D12CommandQueueX {
                 }
             }
         }
+        self.settle_list_work(runner);
+        drop(batch);
         let _ = runner.flush_barriers();
+    }
+
+    /// Brings title memory up to date with the GPU work replayed so far:
+    /// owed render-target write-backs, then batched submissions.
+    fn settle_list_work(&self, runner: &ComputeRunner) {
+        {
+            let mut textures = self.textures.lock().unwrap();
+            if textures.late_write_back_count() > 0
+                && let Err(e) = textures.flush_write_backs(runner)
+            {
+                crate::crash::log_line(&format!("late write-back: {e}"));
+            }
+        }
+        if let Err(e) = runner.flush_batch() {
+            crate::crash::log_line(&format!("batched submission: {e}"));
+        }
     }
 
     /// One draw, honouring predication and the root/vertex tables.
@@ -2866,7 +3045,9 @@ impl D3D12CommandQueueX {
         if self.predicated(mem, runner, st) {
             return;
         }
-        let sgprs = self.push_sgprs(runner, mem, shadow, st);
+        let Some(sgprs) = self.push_sgprs(runner, mem, shadow, st) else {
+            return;
+        };
         let pipes = self.pipelines.lock().unwrap();
         if let Some(key) = active_pso
             && let Some(entry) = pipes.get(&key)
@@ -2889,7 +3070,9 @@ impl D3D12CommandQueueX {
         if self.predicated(mem, runner, st) {
             return;
         }
-        let sgprs = self.push_sgprs(runner, mem, shadow, st);
+        let Some(sgprs) = self.push_sgprs(runner, mem, shadow, st) else {
+            return;
+        };
         let pipes = self.pipelines.lock().unwrap();
         if let Some(key) = active_pso
             && let Some(entry) = pipes.get(&key)
@@ -2922,7 +3105,9 @@ impl D3D12CommandQueueX {
         if self.predicated(mem, runner, st) || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
             return;
         }
-        let mut sgprs = self.push_sgprs(runner, mem, shadow, st);
+        let Some(mut sgprs) = self.push_sgprs(runner, mem, shadow, st) else {
+            return;
+        };
         // Pack SBT descriptor pointers + dispatch dimensions in the high user SGPRs
         // (s16..s31) so No-API raygen shaders can fetch SBT records directly via BDA.
         sgprs[16] = dims[0];
@@ -3106,9 +3291,9 @@ impl D3D12CommandQueueX {
                     }
                     IndirectArg::Dispatch => {
                         if !self.predicated(mem, runner, st) {
-                            let sgprs = self.push_sgprs(runner, mem, shadow, st);
                             let pipes = self.pipelines.lock().unwrap();
-                            if let Some(entry) = active_pso.and_then(|k| pipes.get(&k))
+                            if let Some(sgprs) = self.push_sgprs(runner, mem, shadow, st)
+                                && let Some(entry) = active_pso.and_then(|k| pipes.get(&k))
                                 && self.run_dispatch(runner, entry, &sgprs, [d[0], d[1], d[2]])
                             {
                                 self.executed_gpu_dispatches.fetch_add(1, Ordering::Relaxed);
@@ -3211,7 +3396,7 @@ unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
             if Arc::strong_count(&q.textures) == 1 {
                 q.textures.lock().unwrap().destroy(runner);
             }
-            if let (Some(uma), Some((va, _, _))) = (&q.uma, *q.scratch.lock().unwrap()) {
+            if let (Some(uma), Some((va, _, _, _))) = (&q.uma, *q.scratch.lock().unwrap()) {
                 uma.lock().unwrap().free_allocation(runner, va);
             }
         }
@@ -3423,6 +3608,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_compute_list_records_dependent_dispatches_together() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let runner = Arc::new(runner);
+        let queue = D3D12CommandQueueX::new_boxed_with_runner(Some(Arc::clone(&runner)));
+        // SAFETY: the new queue's only reference is owned by the test.
+        let queue = unsafe { Box::from_raw(queue) };
+        let shader = strata_runtime_shaders::SCATTER_UPLOAD_SPV
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let key = PipelineKey(1);
+        queue.register_pipeline(key, shader);
+        let out = runner.alloc_bda_buffer(16).unwrap();
+        let mut list = ThinCommandList::new();
+        list.push(ThinCommand::BindPipeline(key));
+        for (count, value) in [(4, 7), (1, 9)] {
+            list.push_sgprs(0, &[
+                out.bda as u32, (out.bda >> 32) as u32, 0, 0, count, 1, value, 0,
+            ]);
+            list.push(ThinCommand::Dispatch { x: 1, y: 1, z: 1, is_thread_count: false });
+        }
+        let optimized = queue.execute_parallel(&[list]);
+        let result = unsafe { out.as_slice::<u32>(4) }.to_vec();
+        runner.free_bda_buffer(out);
+        assert!(optimized);
+        assert_eq!(result, [9, 7, 7, 7]);
+        assert_eq!(queue.executed_gpu_dispatches.load(Ordering::Relaxed), 2);
+        assert_eq!(queue.submitted_lists.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn com_vtable_roundtrip_records_thin_commands_and_executes() {
         unsafe {
             let dev = D3D12DeviceX::new_boxed();
@@ -3534,4 +3755,79 @@ mod resolve_mode_tests {
         assert_eq!(resolve_shader_format_mode(39, 1, 4, 4), None);
         assert_eq!(resolve_shader_format_mode(87, 3, 4, 4), Some(0));
     }
+}
+
+#[cfg(test)]
+mod deferred_pipeline_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_deferred_pipeline_runs_once_when_a_list_first_binds_it() {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let key = PipelineKey(0xdef0_0000_0000_0001);
+        let unbound = PipelineKey(0xdef0_0000_0000_0002);
+        defer_pipeline(key, Box::new(|| {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+        }));
+        defer_pipeline(unbound, Box::new(|| panic!("never bound")));
+        let mut list = ThinCommandList::new();
+        list.push(ThinCommand::BindPipeline(key));
+        resolve_bound_pipelines([&list]);
+        resolve_bound_pipelines([&list]);
+        resolve_pipeline(key);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+        assert!(!DEFERRED.lock().unwrap().contains_key(&key));
+        assert!(DEFERRED.lock().unwrap().contains_key(&unbound));
+        DEFERRED.lock().unwrap().remove(&unbound);
+        DEFERRED_LEN.fetch_sub(1, Ordering::Release);
+    }
+
+    #[test]
+    fn a_second_resolver_waits_for_the_running_job() {
+        let key = PipelineKey(0xdef0_0000_0000_0003);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        defer_pipeline(key, Box::new(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            flag.store(true, Ordering::SeqCst);
+        }));
+        let first = std::thread::spawn(move || resolve_pipeline(key));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        resolve_pipeline(key);
+        assert!(done.load(Ordering::SeqCst));
+        first.join().unwrap();
+    }
+}
+
+/// Whether `cmd` leaves batched GPU work and owed write-backs pending: it
+/// only sets state, or draws and dispatches on the GPU (reading indirect
+/// arguments and predicates settles first, in `sync_for_read`). Anything
+/// else may read or write on the CPU what that work touches.
+fn stays_on_gpu(cmd: &ThinCommand) -> bool {
+    matches!(
+        cmd,
+        ThinCommand::BindPipeline(_)
+            | ThinCommand::PushUserSgprs { .. }
+            | ThinCommand::Dispatch { .. }
+            | ThinCommand::DispatchIndirect { .. }
+            | ThinCommand::DispatchMesh { .. }
+            | ThinCommand::DrawInstanced { .. }
+            | ThinCommand::DrawIndexedInstanced { .. }
+            | ThinCommand::DrawIndirect { .. }
+            | ThinCommand::SetRenderTargets(_)
+            | ThinCommand::BindTargets { .. }
+            | ThinCommand::SetViewport(_)
+            | ThinCommand::SetScissor(_)
+            | ThinCommand::SetStencilRef(_)
+            | ThinCommand::SetBlendFactor(_)
+            | ThinCommand::SetTopology(_)
+            | ThinCommand::SetIndexBuffer { .. }
+            | ThinCommand::SetVertexBuffers { .. }
+            | ThinCommand::SetRootLayout { .. }
+            | ThinCommand::SetDepthBounds { .. }
+            | ThinCommand::SetShadingRate { .. }
+            | ThinCommand::SetPredication { .. }
+            | ThinCommand::ResourceBarrier { .. }
+    )
 }
