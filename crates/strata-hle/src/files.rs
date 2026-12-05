@@ -197,6 +197,83 @@ fn translate<P>(text: &str, intent: Intent, encode: fn(PathBuf) -> Option<P>) ->
     }
 }
 
+/// The title's paths on console drives that the host reported missing
+/// (`ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND`), first seen first, and
+/// the count of every miss.
+static MISSING: Mutex<Missing> = Mutex::new(Missing { logged: Vec::new(), total: 0 });
+/// Distinct missing paths written to the log as they happen (and tracked
+/// for de-duplication); the crash report repeats the first `MISSING_REPORT`.
+const MISSING_LOG: usize = 256;
+const MISSING_REPORT: usize = 64;
+
+struct Missing {
+    /// Distinct paths, in the order they were first missed.
+    logged: Vec<String>,
+    /// Every miss, repeats included.
+    total: usize,
+}
+
+/// What `note_missing` should write for one miss.
+#[derive(Debug, PartialEq, Eq)]
+enum MissLog {
+    Line,
+    Cap,
+    Quiet,
+}
+
+impl Missing {
+    fn record(&mut self, text: &str) -> MissLog {
+        self.total += 1;
+        if self.logged.iter().any(|p| p.eq_ignore_ascii_case(text)) {
+            return MissLog::Quiet;
+        }
+        if self.logged.len() < MISSING_LOG {
+            self.logged.push(text.to_owned());
+            return MissLog::Line;
+        }
+        if self.logged.len() == MISSING_LOG {
+            // One past the cap marks that the log stopped listing misses.
+            self.logged.push(String::new());
+            return MissLog::Cap;
+        }
+        MissLog::Quiet
+    }
+}
+
+/// Records a failed host call on a translated console path when it failed
+/// because the file or folder does not exist. Preserves the last error.
+fn note_missing(text: &str) {
+    note_missing_path(text, last_error());
+}
+
+/// Records `text` as missing when `code` is `ERROR_FILE_NOT_FOUND` or
+/// `ERROR_PATH_NOT_FOUND`; the thread's last error is left as `code`.
+pub(crate) fn note_missing_path(text: &str, code: u32) {
+    if code != 2 && code != 3 {
+        return;
+    }
+    let log = MISSING.lock().map_or(MissLog::Quiet, |mut m| m.record(text));
+    match log {
+        MissLog::Line => crate::crash::log_line(&format!("title file not found: {text}")),
+        MissLog::Cap => crate::crash::log_line(
+            "title file not found: further missing paths are counted, not logged",
+        ),
+        MissLog::Quiet => {}
+    }
+    unsafe { set_last_error(code) };
+}
+
+/// The first missing console paths (at most 64) and how many misses there were.
+pub fn missing_title_files() -> (Vec<String>, usize) {
+    MISSING.lock().map_or_else(
+        |_| (Vec::new(), 0),
+        |m| {
+            let paths = m.logged.iter().filter(|p| !p.is_empty()).take(MISSING_REPORT);
+            (paths.cloned().collect(), m.total)
+        },
+    )
+}
+
 /// Settles an overlay transaction after its host call, preserving the call's
 /// last-error value. A whiteout or opaque marker that cannot be updated after
 /// a successful create leaves the lower entry hidden, which matches what the
@@ -235,7 +312,11 @@ fn run_path_call<P, R>(
         }
         Translated::Host(p, txn) => {
             let r = call(Some(&p));
-            settle(txn, succeeded(&r));
+            let ok = succeeded(&r);
+            settle(txn, ok);
+            if !ok {
+                note_missing(&text);
+            }
             r
         }
     }
@@ -636,6 +717,9 @@ macro_rules! wrap_create {
             } else {
                 drop(txn);
                 unsafe { set_last_error(saved) };
+                if translated.is_some() {
+                    note_missing(&text);
+                }
             }
             handle
         }
@@ -757,6 +841,19 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_paths_are_logged_once_and_capped() {
+        let mut m = Missing { logged: Vec::new(), total: 0 };
+        assert_eq!(m.record(r"G:\a.rpf"), MissLog::Line);
+        assert_eq!(m.record(r"g:\A.RPF"), MissLog::Quiet, "case-insensitive repeat");
+        for i in 1..MISSING_LOG {
+            assert_eq!(m.record(&format!(r"G:\f{i}")), MissLog::Line);
+        }
+        assert_eq!(m.record(r"G:\over"), MissLog::Cap);
+        assert_eq!(m.record(r"G:\over2"), MissLog::Quiet);
+        assert_eq!(m.total, MISSING_LOG + 3);
+    }
 
     #[test]
     fn delete_reports_whiteout_commit_failure() {

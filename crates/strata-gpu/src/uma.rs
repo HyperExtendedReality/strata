@@ -41,6 +41,9 @@ pub struct UmaAllocation {
     pub host_bda: u64,
     pub kind: BackingKind,
     raw_host_ptr: Option<*mut u8>,
+    /// Whether freeing this allocation releases `raw_host_ptr`'s pages. False
+    /// for Tier 1 chunks of a VA reservation, whose owner releases them.
+    owns_host_pages: bool,
     buffer: BdaBuffer,
     /// Tier 2 with a title-visible copy: the host pages the title writes and
     /// reads, imported as a transfer buffer.
@@ -63,7 +66,9 @@ impl UmaAllocation {
 
     fn free(self, runner: &ComputeRunner) {
         runner.free_bda_buffer(self.buffer);
-        if let Some(raw) = self.raw_host_ptr {
+        if self.owns_host_pages
+            && let Some(raw) = self.raw_host_ptr
+        {
             os_free_host_pages(raw, self.size as usize);
         }
         if let Some(shadow) = self.shadow {
@@ -761,6 +766,7 @@ impl UmaManager {
                     host_bda,
                     kind: BackingKind::ZeroCopyHost,
                     raw_host_ptr: Some(raw),
+                    owns_host_pages: true,
                     buffer: buf,
                     shadow: None,
                 },
@@ -798,6 +804,7 @@ impl UmaManager {
                 host_bda,
                 kind: BackingKind::VramMirror,
                 raw_host_ptr: None,
+                owns_host_pages: false,
                 buffer: buf,
                 shadow: None,
             },
@@ -874,6 +881,7 @@ impl UmaManager {
                 host_bda: vram.bda,
                 kind: BackingKind::VramMirror,
                 raw_host_ptr: None,
+                owns_host_pages: false,
                 buffer: vram,
                 shadow: Some(Shadow {
                     pages,
@@ -1176,10 +1184,58 @@ impl UmaManager {
                 host_bda: buf.bda,
                 kind: BackingKind::ZeroCopyHost,
                 raw_host_ptr: Some(raw),
+                owns_host_pages: true,
                 buffer: buf,
                 shadow: None,
             },
         );
+        Ok(&self.allocations[&console_va])
+    }
+
+    /// Tier 1 for one chunk of an `XMemVirtualAlloc` VA-only reservation: the
+    /// caller has already committed `[host_ptr, host_ptr + size)` in place, so
+    /// the console address stays the host pointer and is imported zero-copy.
+    /// The reservation keeps owning the pages; freeing this releases only the
+    /// Vulkan buffer.
+    ///
+    /// # Safety
+    /// The range must be committed, readable and writable, and stay committed
+    /// until this allocation is freed.
+    pub unsafe fn xmem_import_committed_identity(
+        &mut self,
+        runner: &ComputeRunner,
+        host_ptr: *mut u8,
+        size: u64,
+    ) -> Result<&UmaAllocation, GpuError> {
+        let align = runner.min_host_pointer_alignment.max(4096);
+        if host_ptr.is_null() || (host_ptr as u64) % align != 0 || size == 0 || size % align != 0
+        {
+            return Err(GpuError::HostMemory);
+        }
+        // SAFETY: committed and aligned per the caller's contract.
+        let buf = unsafe { runner.import_host_bda_buffer(host_ptr, size)? };
+        let console_va = host_ptr as u64;
+        self.address_space.register(MemoryRegion {
+            console_base: console_va,
+            size,
+            host_bda: buf.bda,
+            kind: BackingKind::ZeroCopyHost,
+            last_gpu_write_epoch: 0,
+        });
+        self.allocations.insert(
+            console_va,
+            UmaAllocation {
+                console_va,
+                size,
+                host_bda: buf.bda,
+                kind: BackingKind::ZeroCopyHost,
+                raw_host_ptr: Some(host_ptr),
+                owns_host_pages: false,
+                buffer: buf,
+                shadow: None,
+            },
+        );
+        crate::memory_stack::bump_mapping_gen();
         Ok(&self.allocations[&console_va])
     }
 

@@ -91,4 +91,5 @@ pub mod xg;
 pub mod xgameruntime;
 pub mod xmem_breakdown;
 pub mod xmem_phys;
+pub mod xmem_reserve;
 pub mod xmem_soft;

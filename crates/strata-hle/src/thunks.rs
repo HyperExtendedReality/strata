@@ -312,10 +312,41 @@ fn xmem_page_run_valid(base: u64, num_pages: usize) -> bool {
             .is_some()
 }
 
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+
+/// Makes `[va, va + len)` Tier 1 zero-copy UMA memory when it lies inside a
+/// VA-only `XMemVirtualAlloc` reservation: each untouched chunk is committed
+/// in place and imported into a BDA, so the console address stays the host
+/// pointer. `None` when the range is not inside a reservation.
+fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
+    let chunks = crate::xmem_reserve::with_table(|t| t.pending_chunks(va, len))?;
+    for (chunk_base, chunk_len) in chunks {
+        if !crate::xmem_reserve::commit_chunk(chunk_base, chunk_len) {
+            return Some(false);
+        }
+        // SAFETY: committed read/write just above; it stays committed until
+        // the reservation is released, after this import is freed.
+        let imported = unsafe {
+            g.runtime
+                .uma
+                .xmem_import_committed_identity(&g.runner, chunk_base as *mut u8, chunk_len)
+        };
+        if imported.is_err() {
+            return Some(false);
+        }
+        crate::xmem_reserve::with_table(|t| t.mark_materialized(chunk_base));
+    }
+    Some(true)
+}
+
+/// `PVOID XMemVirtualAlloc(PVOID address, SIZE_T size, ULONG allocation_type,
+/// XALLOC_ATTRIBUTES attributes, ULONG protect)`
 pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     address: *mut c_void,
     size: usize,
     alloc_type: u32,
+    _attributes: u64,
     _protect: u32,
 ) -> *mut c_void {
     // An unrepresentable rounded size fails like any other exhausted
@@ -323,17 +354,42 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     let Some(aligned_size) = xmem_alloc_size(size, alloc_type) else {
         return std::ptr::null_mut();
     };
-    with_hle(|g| {
-        let req_va = address as u64;
-        if let Ok((va, _bda)) = g
-            .runtime
-            .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
+    let req_va = address as u64;
+    let commit = alloc_type & MEM_COMMIT != 0;
+    // Committing inside an existing VA-only reservation makes it Tier 1 in place.
+    if commit
+        && req_va != 0
+        && let Some(ok) =
+            with_hle(|g| materialize_reserved(g, req_va, aligned_size as u64)).flatten()
+    {
+        return if ok { address } else { std::ptr::null_mut() };
+    }
+    let reserve_only = !commit && alloc_type & MEM_RESERVE != 0;
+    let physical = alloc_type & crate::xmem_reserve::MEM_PHYSICAL != 0;
+    // `MEM_RESERVE | MEM_PHYSICAL` ranges only ever receive mapped physical
+    // pages, so they are never backed up front. Other requests try a full
+    // Tier 1 allocation first.
+    if !(reserve_only && physical) {
+        if let Some(va) = with_hle(|g| {
+            g.runtime
+                .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
+                .ok()
+                .map(|(va, _bda)| va)
+        })
+        .flatten()
         {
             return va as *mut c_void;
         }
-        std::ptr::null_mut()
-    })
-    .unwrap_or(std::ptr::null_mut())
+        if !reserve_only {
+            return std::ptr::null_mut();
+        }
+    }
+    // A reservation too large to back up front (or meant for physical pages):
+    // reserve address space only and materialize Tier 1 chunks on map/commit.
+    let Some(len) = aligned_size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
+        return std::ptr::null_mut();
+    };
+    crate::xmem_reserve::reserve(req_va, len).map_or(std::ptr::null_mut(), |b| b as *mut c_void)
 }
 
 pub(crate) unsafe extern "system" fn xmem_virtual_free(
@@ -345,11 +401,25 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
         return 0;
     }
     crate::d3d12x::invalidate_mapped_ranges();
+    if (free_type & MEM_RELEASE) != 0
+        && let Some((_len, chunks)) =
+            crate::xmem_reserve::with_table(|t| t.remove(address as u64))
+    {
+        // Free the Tier 1 imports before their pages go away.
+        let _ = with_hle(|g| {
+            for chunk in chunks {
+                g.runtime.xmem_free(&g.runner, chunk);
+            }
+        });
+        crate::xmem_reserve::release_os(address as u64);
+        return 1;
+    }
     if (free_type & MEM_RELEASE) != 0 {
         return with_hle(|g| i32::from(g.runtime.xmem_free(&g.runner, address as u64)))
             .unwrap_or(0);
     }
-    // MEM_DECOMMIT keeps the virtual reservation alive.
+    // MEM_DECOMMIT keeps the virtual reservation alive (and a reservation's
+    // Tier 1 chunks stay committed while their GPU import exists).
     1
 }
 
@@ -399,7 +469,7 @@ static XMEM_ALLOC_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 static XMEM_FREE_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 unsafe extern "system" fn xmem_alloc_default(size: usize, _attrs: u64) -> *mut c_void {
-    unsafe { xmem_virtual_alloc(std::ptr::null_mut(), size.max(64), 0x3000, 0x04) }
+    unsafe { xmem_virtual_alloc(std::ptr::null_mut(), size.max(64), 0x3000, 0, 0x04) }
 }
 
 unsafe extern "system" fn xmem_free_default(ptr: *mut c_void, _attrs: u64) {
@@ -493,6 +563,20 @@ unsafe extern "system" fn xmem_free_physical_pages(
     .unwrap_or(0)
 }
 
+/// The address one virtual view of 64 KiB physical page `pfn` is mapped at
+/// (`XMemMapPhysicalPages`), for writes that name physical pages.
+pub(crate) fn xmem_pfn_view(pfn: u64) -> Option<u64> {
+    with_hle(|g| {
+        g.runtime
+            .uma
+            .address_space
+            .views_of_physical_page(pfn)
+            .first()
+            .copied()
+    })
+    .flatten()
+}
+
 /// `PVOID XMemMapPhysicalPages(PVOID base_address, SIZE_T num_pages, const ULONG64* page_array)`
 /// Passing a null `page_array` unmaps `num_pages` at `base_address`.
 unsafe extern "system" fn xmem_map_physical_pages(
@@ -523,6 +607,10 @@ unsafe extern "system" fn xmem_map_physical_pages(
     }
     let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
     with_hle(|g| {
+        let len = (num_pages as u64) * (XMEM_PAGE_BYTES as u64);
+        if materialize_reserved(g, base_address as u64, len) == Some(false) {
+            return std::ptr::null_mut();
+        }
         let mapped = g.runtime.phys_pool.map_scatter(
             &mut g.runtime.uma.address_space,
             base_address as u64,
@@ -572,6 +660,9 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
                     .phys_pool
                     .unmap_range(&mut g.runtime.uma.address_space, va, 1);
             } else {
+                if materialize_reserved(g, va, XMEM_PAGE_BYTES as u64) == Some(false) {
+                    return 0;
+                }
                 let mapped = g.runtime.phys_pool.map_scatter(
                     &mut g.runtime.uma.address_space,
                     va,
@@ -4074,7 +4165,13 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             "XGCreateTextureComputer" => xg_create_texture_computer as *const () as usize,
             _ => return None,
         }),
-        "xcrdapi.dll" | "dstorage.dll" => Some(match func_name {
+        // The console API (`IDStorageFactoryX2` and friends) has its own slot
+        // order and request layout; the PC redistributable keeps the PC ABI.
+        "xcrdapi.dll" => Some(match func_name {
+            "DStorageGetFactory" => crate::dstorage::xs::get_factory as *const () as usize,
+            _ => logged_unimplemented_stub as *const () as usize,
+        }),
+        "dstorage.dll" => Some(match func_name {
             "DStorageGetFactory" => dstorage_get_factory as *const () as usize,
             _ => logged_unimplemented_stub as *const () as usize,
         }),
@@ -4487,7 +4584,7 @@ mod tests {
         assert!(!xmem_page_run_valid(0, XMEM_MAX_PHYSICAL_PAGES + 1));
         unsafe {
             // All of these fail before the HLE runtime is needed.
-            assert!(xmem_virtual_alloc(std::ptr::null_mut(), usize::MAX, MEM_LARGE_PAGES, 4).is_null());
+            assert!(xmem_virtual_alloc(std::ptr::null_mut(), usize::MAX, MEM_LARGE_PAGES, 0, 4).is_null());
             let mut huge = usize::MAX;
             let mut pfn = 0u64;
             assert_eq!(xmem_allocate_physical_pages(0, &mut huge, &mut pfn), 0);

@@ -931,8 +931,11 @@ impl Vfs {
         let path = join_guest_path(root, Path::new(&format!(".{sep}{}", parts.join(sep))));
         contained(root, &path).then_some(path)
     }
-    /// Mount a GDK package root directory (`G:\` and `D:\`), parsing
-    /// `MicrosoftGame.config` if present.
+    /// Mount a GDK package root directory (`G:\` and `D:\`) and the
+    /// console's writable drives (`S:\` saves, `T:\` temporary files),
+    /// parsing `MicrosoftGame.config` if present. The drives are mounted
+    /// with or without a manifest: a title opens `T:\` and `D:\` during
+    /// startup and asserts when they are missing.
     pub fn mount_package_dir(&mut self, dir: &Path) -> Option<MicrosoftGameConfig> {
         self.mount('G', dir);
         self.mount('D', dir);
@@ -940,6 +943,17 @@ impl Vfs {
             let upper = overlay_root_for(dir);
             self.overlay('G', &upper);
             self.overlay('D', &upper);
+        }
+        let scratch = scratch_root_for(dir);
+        for (drive, name) in [('S', "saves"), ('T', "temp")] {
+            let root = scratch.join(name);
+            match std::fs::create_dir_all(&root) {
+                Ok(()) => self.mount(drive, &root),
+                Err(e) => crate::crash::log_line(&format!(
+                    "cannot create {drive}: at {}: {e}",
+                    root.display()
+                )),
+            }
         }
         let cfg_path = dir.join("MicrosoftGame.config");
         let xml = std::fs::read_to_string(cfg_path).ok()?;
@@ -983,6 +997,16 @@ pub fn overlay_root_for(dir: &Path) -> PathBuf {
         PathBuf::from,
     );
     base.join(title_data_key(dir))
+}
+
+/// The writable per-title folder for `S:` and `T:` without a title data
+/// root: `%LOCALAPPDATA%\Strata\Data\<folder name>-<hash of the path>`.
+pub fn scratch_root_for(dir: &Path) -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Strata")
+        .join("Data")
+        .join(title_data_key(dir))
 }
 
 pub(crate) fn title_data_key(dir: &Path) -> String {

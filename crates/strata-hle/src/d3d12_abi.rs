@@ -1668,7 +1668,7 @@ impl UploadArena {
             None => {
                 // SAFETY: XMem allocation, GPU-visible through the UMA.
                 let p = unsafe {
-                    crate::thunks::xmem_virtual_alloc(std::ptr::null_mut(), need, 0x3000, 4)
+                    crate::thunks::xmem_virtual_alloc(std::ptr::null_mut(), need, 0x3000, 0, 4)
                 };
                 if p.is_null() {
                     return None;

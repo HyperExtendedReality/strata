@@ -602,7 +602,7 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
             }
             vfs.mount('S', data.join("saves"));
             vfs.mount('T', data.join("temp"));
-        } else if package_dir.join("MicrosoftGame.config").is_file() {
+        } else {
             let _ = vfs.mount_package_dir(package_dir);
         }
         for (drive, root) in &opts.mounts {
@@ -740,6 +740,12 @@ impl Title {
 /// `ExitProcess`.
 fn title_exit(code: u32) -> ! {
     crate::input::stop_all_rumble();
+    if code != 0 {
+        // A failing exit is otherwise silent: say who asked for it.
+        crate::crash::log_current_stack(&format!(
+            "title requested exit with code {code} (0x{code:08X}); caller stack:"
+        ));
+    }
     if GUEST_MAIN_TID.load(Ordering::SeqCst) == 0 {
         type ExitProcess = unsafe extern "system" fn(u32) -> !;
         // SAFETY: the host export has this signature.
@@ -784,10 +790,59 @@ unsafe extern "C" fn hook_crt_exit(code: i32) -> ! {
     title_exit(code as u32)
 }
 
+/// `abort` / `terminate` / `_invalid_parameter_noinfo_noreturn`: the CRT
+/// ends the process (exit code 3 or a fail-fast) without a message, so the
+/// crash log records who gave up. The real function then runs unchanged, so
+/// the title's own `SIGABRT` / `set_terminate` handlers still see the call.
+fn title_abort(what: &str, real: &'static str) -> ! {
+    crate::crash::log_current_stack(&format!("title called {what}; caller stack:"));
+    let addr = crate::loader::host_export("ucrtbase.dll", real);
+    if addr == 0 {
+        // The CRT's own exit code for `abort`.
+        title_exit(3)
+    }
+    type NoReturn = unsafe extern "C" fn() -> !;
+    // SAFETY: these ucrtbase exports take no arguments and do not return.
+    let f: NoReturn = unsafe { std::mem::transmute(addr) };
+    unsafe { f() }
+}
+
+unsafe extern "C" fn hook_crt_abort() -> ! {
+    title_abort("abort()", "abort")
+}
+
+unsafe extern "C" fn hook_crt_terminate() -> ! {
+    title_abort("std::terminate()", "terminate")
+}
+
+unsafe extern "C" fn hook_invalid_parameter_noreturn() -> ! {
+    title_abort(
+        "_invalid_parameter_noinfo_noreturn()",
+        "_invalid_parameter_noinfo_noreturn",
+    )
+}
+
 unsafe extern "system" fn hook_terminate_process(process: Handle, code: u32) -> i32 {
-    // `GetCurrentProcess()` is the pseudo handle -1.
-    if process as isize == -1 && GUEST_MAIN_TID.load(Ordering::SeqCst) != 0 {
-        title_exit(code)
+    // `GetCurrentProcess()` is the pseudo handle -1; a real handle can name
+    // this process too.
+    let own = process as isize == -1 || {
+        type GetProcessId = unsafe extern "system" fn(Handle) -> u32;
+        type GetCurrentProcessId = unsafe extern "system" fn() -> u32;
+        // SAFETY: host exports with these signatures; `process` is only queried.
+        unsafe {
+            let pid: GetProcessId = std::mem::transmute(host_fn!("kernel32.dll", "GetProcessId"));
+            let me: GetCurrentProcessId =
+                std::mem::transmute(host_fn!("kernel32.dll", "GetCurrentProcessId"));
+            pid(process) == me()
+        }
+    };
+    if own {
+        if GUEST_MAIN_TID.load(Ordering::SeqCst) != 0 {
+            title_exit(code)
+        }
+        crate::crash::log_current_stack(&format!(
+            "title terminated its own process with code {code} (0x{code:08X}); caller stack:"
+        ));
     }
     type F = unsafe extern "system" fn(Handle, u32) -> i32;
     // SAFETY: the host export has this signature.
@@ -1292,11 +1347,34 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
             "TerminateProcess" => hook_terminate_process as *const () as usize,
             "CreateThread" => hook_create_thread as *const () as usize,
             "SetThreadPriority" => crate::threads::hook_set_thread_priority as *const () as usize,
+            "SetUnhandledExceptionFilter" => {
+                crate::crash::hook_set_unhandled_exception_filter as *const () as usize
+            }
+            "OutputDebugStringA" => crate::crash::hook_output_debug_string_a as *const () as usize,
+            "OutputDebugStringW" => crate::crash::hook_output_debug_string_w as *const () as usize,
+            _ => return None,
+        }
+    } else if dll.to_ascii_lowercase().starts_with("api-ms-win-core-errorhandling-")
+        || dll.to_ascii_lowercase().starts_with("api-ms-win-core-debug-")
+    {
+        // Strata's crash reporter must stay the top-level filter, and the
+        // title's debug output is where its assertion text goes.
+        match func {
+            "SetUnhandledExceptionFilter" => {
+                crate::crash::hook_set_unhandled_exception_filter as *const () as usize
+            }
+            "OutputDebugStringA" => crate::crash::hook_output_debug_string_a as *const () as usize,
+            "OutputDebugStringW" => crate::crash::hook_output_debug_string_w as *const () as usize,
             _ => return None,
         }
     } else if is_crt_family(dll) {
         match func {
             "exit" | "_exit" | "_Exit" | "quick_exit" => hook_crt_exit as *const () as usize,
+            "abort" => hook_crt_abort as *const () as usize,
+            "terminate" => hook_crt_terminate as *const () as usize,
+            "_invalid_parameter_noinfo_noreturn" => {
+                hook_invalid_parameter_noreturn as *const () as usize
+            }
             "_beginthreadex" => hook_begin_thread_ex as *const () as usize,
             "_beginthread" => hook_begin_thread as *const () as usize,
             _ => return None,

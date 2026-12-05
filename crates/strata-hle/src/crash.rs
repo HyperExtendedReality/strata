@@ -283,6 +283,28 @@ pub fn install(log: Option<PathBuf>) {
     install_panic_hook();
     // SAFETY: installs a process-wide filter; the previous one is dropped.
     unsafe { SetUnhandledExceptionFilter(Some(unhandled)) };
+    install_abort_reporter();
+}
+
+/// UCRT's `abort()` raises `SIGABRT`, then ends the process with code 3 and
+/// no message. It is reached from inside host DLLs too (`vcruntime`'s
+/// `terminate` for an exception leaving a `noexcept` function, a pure
+/// virtual call), past any import hook, so the shared UCRT signal table is
+/// where the stack can still be recorded. A title that installs its own
+/// `SIGABRT` handler replaces this one.
+#[cfg(windows)]
+fn install_abort_reporter() {
+    const SIGABRT: i32 = 22;
+    extern "C" fn on_sigabrt(_sig: i32) {
+        log_current_stack("abort() raised SIGABRT (the process ends with code 3); stack:");
+    }
+    let signal = crate::loader::host_export("ucrtbase.dll", "signal");
+    if signal == 0 {
+        return;
+    }
+    type Signal = unsafe extern "C" fn(i32, extern "C" fn(i32)) -> usize;
+    // SAFETY: ucrtbase's `signal` has this signature.
+    unsafe { std::mem::transmute::<usize, Signal>(signal)(SIGABRT, on_sigabrt) };
 }
 
 /// Installs the Rust panic hook on non-Windows hosts.
@@ -359,6 +381,21 @@ fn breakpoint_instruction_bytes(address: usize) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" "),
     )
+}
+
+/// Logs `headline` and the calling thread's stack to the crash log, for a
+/// title that ends itself without an exception (`abort`, `terminate`).
+#[cfg(windows)]
+pub fn log_current_stack(headline: &str) {
+    log_line(headline);
+    for (i, pc) in walk_stack(&Context::capture()).into_iter().enumerate() {
+        log_line(&format!("  #{i:<2} {}", describe_address(pc)));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn log_current_stack(headline: &str) {
+    log_line(headline);
 }
 
 /// Return addresses of the stack `ctx` describes, innermost first.
@@ -476,6 +513,18 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         log_line(&format!("  #{i:<2} {frame}"));
         backtrace.push(frame);
     }
+    // A title asserts or faults soon after the files it needs are missing;
+    // name them so the report points at the install, not at the code.
+    let (missing, total) = crate::files::missing_title_files();
+    if total > 0 {
+        log_line(&format!(
+            "{total} of the title's file calls on console drives failed with not-found before this; first missing paths ({}):",
+            missing.len()
+        ));
+        for path in &missing {
+            log_line(&format!("  missing {path}"));
+        }
+    }
     let report = CrashReport {
         kind: "exception",
         code: Some(rec.code),
@@ -485,7 +534,79 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         timestamp_secs: unix_timestamp_secs(),
     };
     let _ = emit_ipc_crash_report(&report);
+    // The title's own filter (kept aside by `hook_set_unhandled_exception_filter`)
+    // still decides what happens next, as it would without Strata.
+    let title_filter = TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire);
+    if title_filter != 0 {
+        type Filter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+        // SAFETY: the title registered this as its top-level filter.
+        return unsafe { std::mem::transmute::<usize, Filter>(title_filter)(info) };
+    }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// The top-level filter the title asked for; Strata's own stays installed
+/// and calls it after recording the crash.
+static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `SetUnhandledExceptionFilter` for the title: without this, the title's
+/// filter would replace Strata's and its crashes would go unreported.
+/// Returns the title's previous filter, as the real call would.
+pub unsafe extern "system" fn hook_set_unhandled_exception_filter(filter: usize) -> usize {
+    TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Lines of title debug output copied to the crash log before it stops
+/// (the output still reaches a debugger).
+const DEBUG_OUTPUT_LOG_LINES: u32 = 256;
+static DEBUG_OUTPUT_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn note_debug_output(text: &str) {
+    let text = text.trim_end();
+    if text.is_empty() {
+        return;
+    }
+    let n = DEBUG_OUTPUT_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < DEBUG_OUTPUT_LOG_LINES {
+        log_line(&format!("title debug output: {text}"));
+    } else if n == DEBUG_OUTPUT_LOG_LINES {
+        log_line("title debug output: further lines are not logged");
+    }
+}
+
+/// `OutputDebugStringA` for the title: assertion text usually goes here just
+/// before an `int3`, so it is kept in the crash log, then passed on.
+///
+/// # Safety
+/// `text` is null or a NUL-terminated string.
+pub unsafe extern "system" fn hook_output_debug_string_a(text: *const i8) {
+    if !text.is_null() {
+        note_debug_output(&unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy());
+    }
+    let real = crate::loader::host_export("kernel32.dll", "OutputDebugStringA");
+    if real != 0 {
+        type F = unsafe extern "system" fn(*const i8);
+        unsafe { std::mem::transmute::<usize, F>(real)(text) };
+    }
+}
+
+/// `OutputDebugStringW`; see [`hook_output_debug_string_a`].
+///
+/// # Safety
+/// `text` is null or a NUL-terminated UTF-16 string.
+pub unsafe extern "system" fn hook_output_debug_string_w(text: *const u16) {
+    if !text.is_null() {
+        let mut n = 0usize;
+        while n < 4096 && unsafe { *text.add(n) } != 0 {
+            n += 1;
+        }
+        note_debug_output(&String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, n) }));
+    }
+    let real = crate::loader::host_export("kernel32.dll", "OutputDebugStringW");
+    if real != 0 {
+        type F = unsafe extern "system" fn(*const u16);
+        unsafe { std::mem::transmute::<usize, F>(real)(text) };
+    }
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]

@@ -59,6 +59,10 @@ pub const COMPRESSION_GDEFLATE: u8 = 1;
 /// for BC1..BC7 (`0x81..=0x87`).
 pub const COMPRESSION_ZLIB: u8 = 0x80;
 pub const COMPRESSION_BCPACK: u8 = 0x81;
+/// Strata-internal chained formats (`0x91..=0x97`): zlib to the request's
+/// intermediate size, then BCPack BC1..BC7. The console API asks for both in
+/// one request (`ZlibDecompress` plus a `BcpackMode`).
+pub const COMPRESSION_ZLIB_BCPACK: u8 = 0x91;
 
 /// Fine-grained DirectStorage tuning switches:
 /// - `STRATA_DSTORAGE_HALF`: halve worker concurrency for low-core / HDD systems
@@ -652,6 +656,9 @@ enum Op {
         source: Source,
         format: u8,
         uncompressed: u32,
+        /// Size between the two stages of a chained format
+        /// ([`COMPRESSION_ZLIB_BCPACK`]); 0 otherwise.
+        intermediate: u32,
         destination: Destination,
         cancellation: Arc<RequestCancellation>,
     },
@@ -701,6 +708,7 @@ fn run_request(op: Op, tables: &BcPackTables, cache: Option<&mut DecodedBlockCac
         source,
         format,
         uncompressed,
+        intermediate,
         destination,
         cancellation,
     } = op
@@ -738,7 +746,14 @@ fn run_request(op: Op, tables: &BcPackTables, cache: Option<&mut DecodedBlockCac
     } else {
         uncompressed as usize
     };
-    let out = match decompress(format, &raw, out_bound, tables) {
+    let decoded = if (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&format) {
+        let bc = format - COMPRESSION_ZLIB_BCPACK + COMPRESSION_BCPACK;
+        decompress(COMPRESSION_ZLIB, &raw, intermediate as usize, tables)
+            .and_then(|mid| decompress(bc, &mid, out_bound, tables))
+    } else {
+        decompress(format, &raw, out_bound, tables)
+    };
+    let out = match decoded {
         Ok(o) => o,
         Err(e) => {
             if failure_details_enabled() {
@@ -1266,8 +1281,21 @@ unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Reque
             return;
         }
     };
+    push_request(q, source, format, r.uncompressed_size, 0, destination, r.cancellation_tag);
+}
+
+/// Queues a validated request, registering it for `CancelRequestsWithTag`.
+fn push_request(
+    q: &QueueInner,
+    source: Source,
+    format: u8,
+    uncompressed: u32,
+    intermediate: u32,
+    destination: Destination,
+    tag: u64,
+) {
     let cancellation = Arc::new(RequestCancellation {
-        tag: r.cancellation_tag,
+        tag,
         cancelled: AtomicBool::new(false),
     });
     let mut batch = q.batch.lock().unwrap();
@@ -1277,10 +1305,19 @@ unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Reque
     batch.push(Op::Request {
         source,
         format,
-        uncompressed: r.uncompressed_size,
+        uncompressed,
+        intermediate,
         destination,
         cancellation,
     });
+}
+
+/// `RetrieveErrorRecord(DSTORAGE_ERROR_RECORD*)`: failures are reported per
+/// request through status arrays, so the record says none were kept.
+unsafe extern "system" fn q_retrieve_error_record(_this: *mut c_void, out: *mut u32) {
+    if !out.is_null() {
+        unsafe { out.write_unaligned(0) };
+    }
 }
 
 unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_void, index: u32) {
@@ -1376,10 +1413,10 @@ unsafe extern "system" fn q_query(this: *mut c_void, out: *mut u8) {
     }
 }
 
-// The PC `IDStorageQueue` also declares `RetrieveErrorRecord`; its slot
-// position relative to `GetErrorEvent` / `Query` is not established from a
-// public header here, so the existing order is kept and recorded as
-// unverified. Slots past this table are guarded.
+// `IDStorageQueue` (dstorage.h): ... GetErrorEvent, RetrieveErrorRecord,
+// Query; `IDStorageQueue1` adds EnqueueSetEvent. The console
+// `IDStorageQueueX`/`X1` use the same order (see `xs`). Slots past this table
+// are guarded.
 static QUEUE_VTABLE: [Slot; 20] = guarded_vtable!(3, [
     Slot(qi as *const ()),
     Slot(add_ref as *const ()),
@@ -1391,9 +1428,10 @@ static QUEUE_VTABLE: [Slot; 20] = guarded_vtable!(3, [
     Slot(q_cancel as *const ()),
     Slot(q_close as *const ()),
     Slot(q_get_error_event as *const ()),
+    Slot(q_retrieve_error_record as *const ()),
     Slot(q_query as *const ()),
     Slot(q_enqueue_set_event as *const ()),
-], guards: [12, 13, 14, 15, 16, 17, 18, 19]);
+], guards: [13, 14, 15, 16, 17, 18, 19]);
 
 impl QueueInner {
     /// Blocks until every submitted batch has completed (tests and shutdown).
@@ -1430,34 +1468,34 @@ unsafe extern "system" fn f_create_queue(
     } else {
         unsafe { *desc }
     };
+    let Some(inner) = new_queue_inner(d) else {
+        unsafe { *out = std::ptr::null_mut() };
+        return E_FAIL;
+    };
+    unsafe { *out = boxed_as(&QUEUE_VTABLE, read_iid(riid), inner) };
+    S_OK
+}
+
+/// A queue with its worker thread running; `None` if the thread can't start.
+fn new_queue_inner(desc: [u64; 4]) -> Option<QueueInner> {
     let (tx, rx) = mpsc::channel();
     let idle = Arc::new((Mutex::new(0u64), Condvar::new()));
     let i2 = Arc::clone(&idle);
-    let Ok(handle) = std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("strata-dstorage".into())
         .spawn(move || {
             crate::cpu_topology::apply_primary_ccd_affinity();
             worker(rx, i2)
         })
-    else {
-        unsafe { *out = std::ptr::null_mut() };
-        return E_FAIL;
-    };
-    unsafe {
-        *out = boxed_as(
-            &QUEUE_VTABLE,
-            read_iid(riid),
-            QueueInner {
-                tx: Mutex::new(Some(tx)),
-                batch: Mutex::new(Vec::new()),
-                requests: Mutex::new(Vec::new()),
-                idle,
-                worker: Mutex::new(Some(handle)),
-                desc: d,
-            },
-        )
-    };
-    S_OK
+        .ok()?;
+    Some(QueueInner {
+        tx: Mutex::new(Some(tx)),
+        batch: Mutex::new(Vec::new()),
+        requests: Mutex::new(Vec::new()),
+        idle,
+        worker: Mutex::new(Some(handle)),
+        desc,
+    })
 }
 
 fn wide(p: *const u16) -> String {
@@ -1479,6 +1517,17 @@ unsafe extern "system" fn f_open_file(
     riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
+    unsafe { open_file_as(this, path, riid, out, &FILE_VTABLE) }
+}
+
+/// `OpenFile` through the factory's VFS, returning an object with `vtable`.
+unsafe fn open_file_as(
+    this: *mut c_void,
+    path: *const u16,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+    vtable: &'static [Slot],
+) -> i32 {
     if out.is_null() || path.is_null() {
         return E_INVALIDARG;
     }
@@ -1499,10 +1548,18 @@ unsafe extern "system" fn f_open_file(
                 path: host,
                 file: Mutex::new(Some(f)),
             });
-            unsafe { *out = boxed_as(&FILE_VTABLE, read_iid(riid), inner) };
+            unsafe { *out = boxed_as(vtable, read_iid(riid), inner) };
             S_OK
         }
-        Err(_) => ERROR_FILE_NOT_FOUND,
+        Err(e) => match e.raw_os_error() {
+            Some(code @ (2 | 3)) => {
+                crate::files::note_missing_path(&console, code as u32);
+                ERROR_FILE_NOT_FOUND
+            }
+            // HRESULT_FROM_WIN32 of the host's error, not a blanket not-found.
+            Some(code) if code > 0 => (0x8007_0000u32 | (code as u32 & 0xFFFF)) as i32,
+            _ => ERROR_FILE_NOT_FOUND,
+        },
     }
 }
 
@@ -1513,6 +1570,15 @@ unsafe extern "system" fn f_create_status_array(
     riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
+    unsafe { create_status_array_as(capacity, riid, out, &STATUS_VTABLE) }
+}
+
+unsafe fn create_status_array_as(
+    capacity: u32,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+    vtable: &'static [Slot],
+) -> i32 {
     if out.is_null() || capacity == 0 {
         return E_INVALIDARG;
     }
@@ -1520,7 +1586,7 @@ unsafe extern "system" fn f_create_status_array(
         // Unused entries read as complete with S_OK.
         entries: Mutex::new(vec![S_OK; capacity as usize]),
     });
-    unsafe { *out = boxed_as(&STATUS_VTABLE, read_iid(riid), inner) };
+    unsafe { *out = boxed_as(vtable, read_iid(riid), inner) };
     S_OK
 }
 
@@ -1571,6 +1637,8 @@ pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_
     unsafe { *out = DStorageFactory::new_boxed_for(vfs, riid) };
     S_OK
 }
+
+pub mod xs;
 
 #[cfg(test)]
 mod tests {
