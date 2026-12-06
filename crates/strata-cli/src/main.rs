@@ -85,10 +85,16 @@ fn main() {
         }
         #[cfg(windows)]
         "run" => {
+            let usage = "Usage: strata-cli run <path-to-exe> [--window] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
             let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli run <path-to-exe> [--window] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]");
+                eprintln!("{usage}");
                 std::process::exit(1);
             });
+            if path == "--help" || path == "-h" {
+                println!("{usage}");
+                return;
+            }
+            strata_gpu::uma::reserve_low_va_spare();
             cmd_run(&path);
         }
         #[cfg(not(windows))]

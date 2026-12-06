@@ -724,6 +724,9 @@ pub struct D3D12CommandQueueX {
     pub pipelines: PipelineTable,
     /// Vulkan images for the T#s / S#s translated shaders use.
     pub textures: SharedTextures,
+    /// Serializes replay across queues sharing a device.
+    pub(crate) replay_guard: Arc<Mutex<()>>,
+    defer_image_write_back: bool,
     /// Render targets by console address, described like textures.
     pub render_targets: Mutex<HashMap<u64, [u32; 8]>>,
     /// `RECTLIST` geometry shaders by the vertex shader's parameter locations.
@@ -832,19 +835,18 @@ impl D3D12CommandQueueX {
         // `STRATA_DEFER_WRITE_BACK=1`: render targets and storage images go
         // back to title memory when something outside the image may read
         // them, not after every draw.
+        let defer_image_write_back = uma.is_some()
+            && crate::envx::var("STRATA_DEFER_WRITE_BACK").is_ok_and(|v| v.trim() == "1");
         if let Some(uma) = &uma
-            && crate::envx::var("STRATA_DEFER_WRITE_BACK").is_ok_and(|v| v.trim() == "1")
+            && defer_image_write_back
         {
             let (r, w) = (SharedUma(Arc::clone(uma)), SharedUma(Arc::clone(uma)));
             textures.lock().unwrap().defer_write_backs(
-                Arc::new(move |a: u64, n: usize| {
-                    let host = r.get().lock().ok()?.host_ptr_any(a)?;
-                    // SAFETY: checked readable for `n` bytes just before.
-                    readable(host as u64, n)
-                        .then(|| unsafe { std::slice::from_raw_parts(host, n) }.to_vec())
+                Arc::new(move |runner, a, n| {
+                    TitleMemory { uma: Some(r.get()), runner: Some(runner) }.read_for_write_back(a, n)
                 }),
-                Arc::new(move |a: u64, bytes: &[u8]| {
-                    TitleMemory { uma: Some(w.get()) }.write(a, bytes)
+                Arc::new(move |runner, a, bytes| {
+                    TitleMemory { uma: Some(w.get()), runner: Some(runner) }.write(a, bytes)
                 }),
             );
         }
@@ -873,6 +875,8 @@ impl D3D12CommandQueueX {
             gpu_runner,
             pipelines,
             textures,
+            replay_guard: Arc::new(Mutex::new(())),
+            defer_image_write_back,
             render_targets: Mutex::new(HashMap::new()),
             rect_gs: Mutex::new(HashMap::new()),
             executed_draws: AtomicU32::new(0),
@@ -932,6 +936,7 @@ impl D3D12CommandQueueX {
         {
             let mem = TitleMemory {
                 uma: self.uma.as_deref(),
+                runner: self.gpu_runner.as_deref(),
             };
             let t0 = self.timeline.lock().unwrap().now_us();
             let mut uq = self.upload_queue.lock().unwrap();
@@ -961,10 +966,11 @@ impl D3D12CommandQueueX {
         if lists.is_empty() {
             return;
         }
+        let _replay = self.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
         resolve_bound_pipelines(&lists);
         self.prepare_submission();
         if lists.len() == 1 {
-            self.execute_thin(&lists[0]);
+            self.execute_thin_locked(&lists[0]);
             return;
         }
         let prepare = strata_gpu::perf::start();
@@ -998,7 +1004,7 @@ impl D3D12CommandQueueX {
             return;
         }
         for list in &flattened {
-            self.execute_thin(list);
+            self.execute_thin_locked(list);
         }
     }
 
@@ -1148,6 +1154,7 @@ impl D3D12CommandQueueX {
                 images: Vec::new(),
                 gfx: None,
                 half_views: Vec::new(),
+                raw_memory_access: Default::default(),
             },
         );
     }
@@ -1254,6 +1261,7 @@ pub fn translate_compute(
         images,
         gfx: None,
         half_views: compiled.half_views,
+        raw_memory_access: Default::default(),
     })
 }
 
@@ -1340,6 +1348,7 @@ pub fn translate_graphics_with_flags(
         images,
         gfx: state,
         half_views: ps.half_views,
+        raw_memory_access: Default::default(),
     })
 }
 
@@ -1517,6 +1526,7 @@ pub fn translate_mesh_with_flags(
         images,
         gfx: state,
         half_views,
+        raw_memory_access: Default::default(),
     })
 }
 
@@ -1543,6 +1553,59 @@ pub struct PipelineEntry {
     pub gfx: Option<GraphicsPsoState>,
     /// Descriptor slots inferred as 16-bit half-only consumers (eligible for `R16_UINT` views).
     pub half_views: Vec<u32>,
+    pub(crate) raw_memory_access: std::sync::OnceLock<bool>,
+}
+
+impl PipelineEntry {
+    fn may_access_raw_memory(&self) -> bool {
+        *self.raw_memory_access.get_or_init(|| {
+            [
+                Some(&self.spirv),
+                self.vertex.as_ref(),
+                self.hull.as_ref(),
+                self.domain.as_ref(),
+                self.geometry.as_ref(),
+                self.task.as_ref(),
+                self.mesh.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|stage| spirv_may_access_raw_memory(stage))
+        })
+    }
+}
+
+/// Translated raw memory accesses obtain PhysicalStorageBuffer pointers. The
+/// emitter can declare those pointer types even in an image-only shader, so
+/// test for pointer creation instead of the declaration or capability alone.
+fn spirv_may_access_raw_memory(words: &[u32]) -> bool {
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_FUNCTION_PARAMETER: u16 = 55;
+    const OP_LOAD: u16 = 61;
+    const OP_CONVERT_U_TO_PTR: u16 = 120;
+    const OP_BITCAST: u16 = 124;
+    const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+
+    let Some(mut instructions) = words.get(5..) else {
+        return true;
+    };
+    let mut physical_types = Vec::new();
+    while let Some(&header) = instructions.first() {
+        let count = (header >> 16) as usize;
+        let Some((&_, operands)) = instructions.get(..count).and_then(|op| op.split_first()) else {
+            return true;
+        };
+        match (header as u16, operands) {
+            (OP_TYPE_POINTER, [id, PHYSICAL_STORAGE_BUFFER, _]) => physical_types.push(*id),
+            (OP_CONVERT_U_TO_PTR, _) => return true,
+            (OP_FUNCTION_PARAMETER | OP_LOAD | OP_BITCAST, [ty, ..]) if physical_types.contains(ty) => {
+                return true;
+            }
+            _ => {}
+        }
+        instructions = &instructions[count..];
+    }
+    false
 }
 
 /// Reads and writes title memory by console address or GPU address (BDA):
@@ -1550,6 +1613,7 @@ pub struct PipelineEntry {
 /// else directly when readable.
 struct TitleMemory<'a> {
     uma: Option<&'a Mutex<UmaManager>>,
+    runner: Option<&'a ComputeRunner>,
 }
 
 impl TitleMemory<'_> {
@@ -1569,7 +1633,8 @@ impl TitleMemory<'_> {
     }
 
     fn write(&self, addr: u64, bytes: &[u8]) -> bool {
-        let host = self.host(addr);
+        let uma = self.uma.map(|uma| uma.lock().unwrap());
+        let host = uma.as_ref().and_then(|uma| uma.host_ptr_any(addr)).map_or(addr, |p| p as u64);
         if !readable(host, bytes.len()) {
             return false;
         }
@@ -1577,8 +1642,25 @@ impl TitleMemory<'_> {
         let dst = unsafe { std::slice::from_raw_parts_mut(host as *mut u8, bytes.len()) };
         let _ = strata_gpu::readback::land_changed_dwords(bytes, dst);
         // Caches of title memory (textures) must see host-side writes.
-        strata_gpu::dirty_log::note(addr, bytes.len() as u64);
+        let base = uma.as_ref().and_then(|uma| uma.console_va_of(addr)).unwrap_or(addr);
+        let len = bytes.len() as u64;
+        strata_gpu::dirty_log::note(base, len);
+        if let (Some(uma), Some(runner)) = (&uma, self.runner)
+            && let Err(error) = uma.publish_host_range(runner, base, len)
+        {
+            crate::crash::log_line(&format!("title memory mirror update: {error}"));
+            return false;
+        }
         true
+    }
+
+    /// Image retile preserves the bytes it does not cover, including any
+    /// padding modified by an earlier raw buffer command.
+    fn read_for_write_back(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        if let Some(runner) = self.runner {
+            self.sync_for_read_checked(runner, addr, len as u64).ok()?;
+        }
+        self.read(addr, len)
     }
 
     /// Brings `len` bytes at `addr` that shaders may have written in a
@@ -1816,14 +1898,13 @@ impl D3D12CommandQueueX {
     fn push_sgprs(
         &self,
         runner: &ComputeRunner,
-        mem: &TitleMemory<'_>,
         shadow: &[u32; 256],
         st: &DrawState,
     ) -> Option<[u32; 32]> {
         let mut shadow = *shadow;
-        let vb_bytes = st.vertex_buffers.len() * 16;
+        let vb_bytes = if st.vertex_table_sgpr.is_some() { st.vertex_buffers.len() * 16 } else { 0 };
         let root_bytes = if st.root_spilled {
-            st.root_dwords as usize * 4
+            shadow.get(..st.root_dwords as usize)?.len() * 4
         } else {
             0
         };
@@ -1846,7 +1927,11 @@ impl D3D12CommandQueueX {
                     table.extend_from_slice(&w.to_le_bytes());
                 }
             }
-            mem.write(va + root_bytes as u64, &table);
+            // SAFETY: the scratch allocation is host-visible, and this slice
+            // belongs to this command until replay submits and waits for it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(table.as_ptr(), (va + root_bytes as u64) as *mut u8, table.len());
+            }
             let at = bda + root_bytes as u64;
             let s = sgpr as usize;
             if s + 1 < shadow.len() {
@@ -1861,7 +1946,8 @@ impl D3D12CommandQueueX {
                     .iter()
                     .flat_map(|w| w.to_le_bytes())
                     .collect();
-                mem.write(va, &bytes);
+                // SAFETY: the root data fits in this command's scratch slice.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len()) };
                 push[0] = bda as u32;
                 push[1] = (bda >> 32) as u32;
             }
@@ -1901,6 +1987,21 @@ impl D3D12CommandQueueX {
         true
     }
 
+    fn prepare_shader_memory(
+        runner: &ComputeRunner,
+        textures: &mut TextureCache,
+        entry: &PipelineEntry,
+    ) -> bool {
+        if textures.late_write_back_count() > 0
+            && entry.may_access_raw_memory()
+            && let Err(error) = textures.flush_write_backs(runner)
+        {
+            crate::crash::log_line(&format!("shader buffer alias write-back: {error}"));
+            return false;
+        }
+        true
+    }
+
     /// Runs one recorded dispatch of `entry` with its images bound, then
     /// writes the storage images it used back to title memory.
     fn run_dispatch(
@@ -1912,6 +2013,11 @@ impl D3D12CommandQueueX {
     ) -> bool {
         let push: Vec<u8> = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
         if entry.images.is_empty() {
+            if self.defer_image_write_back
+                && !Self::prepare_shader_memory(runner, &mut self.textures.lock().unwrap(), entry)
+            {
+                return false;
+            }
             return match runner.deferrable(|| runner.dispatch_spirv(&entry.spirv, &push, groups)) {
                 Ok(()) => true,
                 Err(error) => {
@@ -1922,8 +2028,12 @@ impl D3D12CommandQueueX {
         }
         let mem = TitleMemory {
             uma: self.uma.as_deref(),
+            runner: Some(runner),
         };
         let mut textures = self.textures.lock().unwrap();
+        if !Self::prepare_shader_memory(runner, &mut textures, entry) {
+            return false;
+        }
         let (bindings, writes) = match bind_images(entry, sgprs, &mut textures, runner, &mem) {
             Ok(x) => x,
             Err(why) => {
@@ -1937,7 +2047,7 @@ impl D3D12CommandQueueX {
             self.log_dispatch_failure(error);
             return false;
         }
-        let read = |a: u64, n: usize| mem.read(a, n);
+        let read = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
         for t in writes {
             if let Err(e) = textures.write_back_later(runner, t, None, &write, &read) {
@@ -1965,8 +2075,10 @@ impl D3D12CommandQueueX {
         let push: Vec<u8> = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mem = TitleMemory {
             uma: self.uma.as_deref(),
+            runner: Some(runner),
         };
         let read = |a: u64, n: usize| mem.read(a, n);
+        let read_for_write_back = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
         let colors = if !st.colors.is_empty() || st.depth.is_some() {
             st.colors.clone()
@@ -1994,6 +2106,9 @@ impl D3D12CommandQueueX {
             }
         });
         let mut textures = self.textures.lock().unwrap();
+        if !Self::prepare_shader_memory(runner, &mut textures, entry) {
+            return false;
+        }
         if st.vertex_table_sgpr.is_some() {
             for &(va, size, _) in st.vertex_buffers.iter().flatten() {
                 if let Err(error) = mem.flush_image_alias(runner, &mut textures, va, u64::from(size)) {
@@ -2160,13 +2275,13 @@ impl D3D12CommandQueueX {
             strata_gpu::perf::graphics_gpu_ns((ms * 1_000_000.0) as u64);
         }
         for t in colors.iter().flatten().chain(&writes) {
-            if let Err(e) = textures.write_back_later(runner, *t, None, &write, &read) {
+            if let Err(e) = textures.write_back_later(runner, *t, None, &write, &read_for_write_back) {
                 crate::crash::log_line(&format!("render target write-back: {e}"));
             }
         }
         if let (Some(d), Some(f)) = (st.depth, depth_fmt)
             && state.depth_write_enable
-            && let Err(e) = textures.write_back_later(runner, d, Some(f), &write, &read)
+            && let Err(e) = textures.write_back_later(runner, d, Some(f), &write, &read_for_write_back)
         {
             crate::crash::log_line(&format!("depth target write-back: {e}"));
         }
@@ -2192,8 +2307,10 @@ impl D3D12CommandQueueX {
         let push: Vec<u8> = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mem = TitleMemory {
             uma: self.uma.as_deref(),
+            runner: Some(runner),
         };
         let read = |a: u64, n: usize| mem.read(a, n);
+        let read_for_write_back = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
         let colors = st.colors.clone();
         let depth_fmt = st.depth.map(|d| {
@@ -2205,6 +2322,9 @@ impl D3D12CommandQueueX {
             }
         });
         let mut textures = self.textures.lock().unwrap();
+        if !Self::prepare_shader_memory(runner, &mut textures, entry) {
+            return false;
+        }
         let (bindings, writes) = match bind_images(entry, sgprs, &mut textures, runner, &mem) {
             Ok(x) => x,
             Err(why) => {
@@ -2283,13 +2403,13 @@ impl D3D12CommandQueueX {
             strata_gpu::perf::graphics_gpu_ns((ms * 1_000_000.0) as u64);
         }
         for t in colors.iter().flatten().chain(&writes) {
-            if let Err(e) = textures.write_back_later(runner, *t, None, &write, &read) {
+            if let Err(e) = textures.write_back_later(runner, *t, None, &write, &read_for_write_back) {
                 crate::crash::log_line(&format!("mesh render target write-back: {e}"));
             }
         }
         if let (Some(d), Some(f)) = (st.depth, depth_fmt)
             && state.depth_write_enable
-            && let Err(e) = textures.write_back_later(runner, d, Some(f), &write, &read)
+            && let Err(e) = textures.write_back_later(runner, d, Some(f), &write, &read_for_write_back)
         {
             crate::crash::log_line(&format!("mesh depth target write-back: {e}"));
         }
@@ -2298,6 +2418,18 @@ impl D3D12CommandQueueX {
 
     /// Executes one closed command list's thin commands, in order.
     pub fn execute_thin(&self, list: &ThinCommandList) {
+        let _replay = self.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
+        self.execute_thin_locked(list);
+    }
+
+    /// Replay one list with queued uploads under the same device-wide guard.
+    pub(crate) fn execute_prepared_thin(&self, list: &ThinCommandList) {
+        let _replay = self.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
+        self.prepare_submission();
+        self.execute_thin_locked(list);
+    }
+
+    fn execute_thin_locked(&self, list: &ThinCommandList) {
         resolve_bound_pipelines([list]);
         if strata_gpu::batch::enabled() && self.execute_parallel(std::slice::from_ref(list)) {
             return;
@@ -2349,6 +2481,7 @@ impl D3D12CommandQueueX {
         // 2. Replay the list.
         let mem = TitleMemory {
             uma: self.uma.as_deref(),
+            runner: Some(runner),
         };
         let mut active_pso: Option<PipelineKey> = None;
         let mut shadow = [0u32; 256];
@@ -2356,8 +2489,8 @@ impl D3D12CommandQueueX {
         // Draws and dispatches go to the GPU together (`STRATA_BATCH_SUBMIT`).
         let batch = runner.open_batch();
         for cmd in list.commands() {
-            if !stays_on_gpu(cmd) {
-                self.settle_list_work(runner);
+            if !stays_on_gpu(cmd) && !self.settle_list_work(runner) {
+                break;
             }
             match cmd {
                 ThinCommand::BindPipeline(k) => active_pso = Some(*k),
@@ -2385,7 +2518,7 @@ impl D3D12CommandQueueX {
                     } else {
                         [*x, *y, *z]
                     };
-                    let Some(sgprs) = self.push_sgprs(runner, &mem, &shadow, &st) else {
+                    let Some(sgprs) = self.push_sgprs(runner, &shadow, &st) else {
                         continue;
                     };
                     let pipes = self.pipelines.lock().unwrap();
@@ -2465,7 +2598,7 @@ impl D3D12CommandQueueX {
                         continue;
                     }
                     let groups = mem.dwords(*args_va, 3).and_then(|words| words.try_into().ok());
-                    let Some(sgprs) = self.push_sgprs(runner, &mem, &shadow, &st) else {
+                    let Some(sgprs) = self.push_sgprs(runner, &shadow, &st) else {
                         continue;
                     };
                     let pipes = self.pipelines.lock().unwrap();
@@ -2968,6 +3101,16 @@ impl D3D12CommandQueueX {
                     heap_start_tile,
                     unbind,
                 } => {
+                    if runner.sparse_aliased_images
+                        && !self.sparse_mapping_succeeded(
+                            "UpdateTileMappings",
+                            runner.bind_sparse_heap_tiles(
+                                *resource_va, *start_tile, *tile_count, *heap_va, *heap_start_tile, *unbind,
+                            ),
+                        )
+                    {
+                        continue;
+                    }
                     if let Some(uma) = &self.uma {
                         uma.lock().unwrap().update_heap_tile_mappings(
                             *resource_va,
@@ -2978,26 +3121,24 @@ impl D3D12CommandQueueX {
                             *unbind,
                         );
                     }
-                    if let Err(error) =
-                        runner.bind_sparse_heap_tiles(
-                            *resource_va, *start_tile, *tile_count, *heap_va, *heap_start_tile, *unbind,
-                        )
-                    {
-                        crate::crash::log_line(&format!("UpdateTileMappings: Vulkan sparse bind failed: {error}"));
-                    }
                 }
                 ThinCommand::CopyTileMappings {
                     dst_va,
                     src_va,
                     tile_count,
                 } => {
+                    if runner.sparse_aliased_images
+                        && !self.sparse_mapping_succeeded(
+                            "CopyTileMappings",
+                            runner.copy_sparse_tiles(*dst_va, *src_va, *tile_count),
+                        )
+                    {
+                        continue;
+                    }
                     if let Some(uma) = &self.uma {
                         uma.lock()
                             .unwrap()
                             .copy_tile_mappings(*dst_va, *src_va, *tile_count);
-                    }
-                    if let Err(error) = runner.copy_sparse_tiles(*dst_va, *src_va, *tile_count) {
-                        crate::crash::log_line(&format!("CopyTileMappings: Vulkan sparse bind failed: {error}"));
                     }
                 }
                 ThinCommand::ResourceBarrier {
@@ -3016,17 +3157,38 @@ impl D3D12CommandQueueX {
 
     /// Brings title memory up to date with the GPU work replayed so far:
     /// owed render-target write-backs, then batched submissions.
-    fn settle_list_work(&self, runner: &ComputeRunner) {
-        {
+    fn settle_list_work(&self, runner: &ComputeRunner) -> bool {
+        let write_backs_ok = {
             let mut textures = self.textures.lock().unwrap();
-            if textures.late_write_back_count() > 0
-                && let Err(e) = textures.flush_write_backs(runner)
-            {
+            if let Err(e) = textures.flush_write_backs(runner) {
                 crate::crash::log_line(&format!("late write-back: {e}"));
+                false
+            } else {
+                true
             }
-        }
+        };
         if let Err(e) = runner.flush_batch() {
             crate::crash::log_line(&format!("batched submission: {e}"));
+            return false;
+        }
+        write_backs_ok
+    }
+
+    pub(crate) fn sparse_mapping_succeeded(
+        &self,
+        operation: &'static str,
+        result: Result<bool, strata_gpu::context::GpuError>,
+    ) -> bool {
+        match result {
+            Ok(true) => true,
+            Ok(false) => {
+                self.log_once("Vulkan rejected a sparse mapping request; existing mappings retained");
+                false
+            }
+            Err(error) => {
+                crate::crash::log_line(&format!("{operation}: Vulkan sparse bind failed: {error}"));
+                false
+            }
         }
     }
 
@@ -3045,7 +3207,7 @@ impl D3D12CommandQueueX {
         if self.predicated(mem, runner, st) {
             return;
         }
-        let Some(sgprs) = self.push_sgprs(runner, mem, shadow, st) else {
+        let Some(sgprs) = self.push_sgprs(runner, shadow, st) else {
             return;
         };
         let pipes = self.pipelines.lock().unwrap();
@@ -3070,7 +3232,7 @@ impl D3D12CommandQueueX {
         if self.predicated(mem, runner, st) {
             return;
         }
-        let Some(sgprs) = self.push_sgprs(runner, mem, shadow, st) else {
+        let Some(sgprs) = self.push_sgprs(runner, shadow, st) else {
             return;
         };
         let pipes = self.pipelines.lock().unwrap();
@@ -3105,7 +3267,7 @@ impl D3D12CommandQueueX {
         if self.predicated(mem, runner, st) || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
             return;
         }
-        let Some(mut sgprs) = self.push_sgprs(runner, mem, shadow, st) else {
+        let Some(mut sgprs) = self.push_sgprs(runner, shadow, st) else {
             return;
         };
         // Pack SBT descriptor pointers + dispatch dimensions in the high user SGPRs
@@ -3141,7 +3303,7 @@ impl D3D12CommandQueueX {
         depth: u32,
         stencil: u32,
     ) {
-        let read = |a: u64, n: usize| mem.read(a, n);
+        let read = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
         let depth_fmt = (aspects.depth || aspects.stencil).then(|| {
             let raw = crate::d3d12_types::trailer(words).map_or(0, |t| t.1);
@@ -3292,7 +3454,7 @@ impl D3D12CommandQueueX {
                     IndirectArg::Dispatch => {
                         if !self.predicated(mem, runner, st) {
                             let pipes = self.pipelines.lock().unwrap();
-                            if let Some(sgprs) = self.push_sgprs(runner, mem, shadow, st)
+                            if let Some(sgprs) = self.push_sgprs(runner, shadow, st)
                                 && let Some(entry) = active_pso.and_then(|k| pipes.get(&k))
                                 && self.run_dispatch(runner, entry, &sgprs, [d[0], d[1], d[2]])
                             {
@@ -3392,6 +3554,7 @@ unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
         std::sync::atomic::fence(Ordering::Acquire);
         let q = unsafe { Box::from_raw(this as *mut D3D12CommandQueueX) };
         if let Some(runner) = &q.gpu_runner {
+            let _replay = q.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
             // Images are shared by a device's queues: the last owner frees them.
             if Arc::strong_count(&q.textures) == 1 {
                 q.textures.lock().unwrap().destroy(runner);
@@ -3440,10 +3603,9 @@ unsafe extern "system" fn queue_execute_command_lists(
         queue.execute_command_lists(batch);
         return;
     }
-    queue.prepare_submission();
     for cl in live {
         let guard = cl.list.lock().unwrap();
-        queue.execute_thin(&guard);
+        queue.execute_prepared_thin(&guard);
     }
 }
 
@@ -3492,6 +3654,7 @@ pub struct DeviceVTable {
 #[repr(C)]
 pub struct D3D12DeviceX {
     pub header: ComHeader<DeviceVTable>,
+    replay_guard: Arc<Mutex<()>>,
 }
 
 static DEVICE_VTABLE: DeviceVTable = DeviceVTable {
@@ -3511,6 +3674,7 @@ impl D3D12DeviceX {
                 vtable: &DEVICE_VTABLE,
                 ref_count: AtomicU32::new(1),
             },
+            replay_guard: Arc::new(Mutex::new(())),
         }))
     }
 }
@@ -3548,7 +3712,7 @@ unsafe extern "system" fn dev_release(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn dev_create_command_queue(
-    _this: *mut c_void,
+    this: *mut c_void,
     _desc: *const c_void,
     _riid: *const c_void,
     out_queue: *mut *mut c_void,
@@ -3556,7 +3720,11 @@ unsafe extern "system" fn dev_create_command_queue(
     if out_queue.is_null() {
         return E_NOINTERFACE;
     }
-    unsafe { *out_queue = D3D12CommandQueueX::new_boxed() as *mut c_void };
+    let queue = D3D12CommandQueueX::new_boxed();
+    unsafe {
+        (*queue).replay_guard = Arc::clone(&(*(this as *const D3D12DeviceX)).replay_guard);
+        *out_queue = queue as *mut c_void;
+    }
     S_OK
 }
 
@@ -3606,6 +3774,119 @@ unsafe extern "system" fn dev_create_fence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_vulkan_sparse_ranges_do_not_change_uma_mappings() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let Some((_, tiles, _)) = runner.sparse_rgba8_tiling().unwrap() else {
+            eprintln!("no Vulkan RGBA8 sparse tiling: skipped");
+            return;
+        };
+        let runner = Arc::new(runner);
+        let uma = Arc::new(Mutex::new(UmaManager::new()));
+        let queue = D3D12CommandQueueX::new_boxed_with_memory(Arc::clone(&runner), Arc::clone(&uma));
+        // SAFETY: the test owns the only reference to the new queue.
+        let queue = unsafe { Box::from_raw(queue) };
+        let src = 0x9800_0000;
+        let dst = 0x9900_0000;
+        let bind = |start_tile| ThinCommand::UpdateTileMappings {
+            resource_va: src,
+            start_tile,
+            tile_count: 1,
+            heap_va: 0,
+            heap_start_tile: 0,
+            unbind: false,
+        };
+        let mut list = ThinCommandList::new();
+        list.push(bind(0));
+        list.push(bind(tiles));
+        list.push(ThinCommand::CopyTileMappings {
+            dst_va: dst,
+            src_va: src,
+            tile_count: tiles + 1,
+        });
+        queue.execute_thin(&list);
+        assert!(runner.sparse_image_info(src).is_some());
+        assert!(runner.sparse_image_info(dst).is_none());
+        assert_eq!(uma.lock().unwrap().sparse_pool.active_tile_count(), 1);
+        runner.release_sparse_image(src).unwrap();
+    }
+
+    #[test]
+    fn raw_memory_barrier_ignores_unused_physical_pointer_types() {
+        let mut words = vec![0x0723_0203, 0x0001_0600, 0, 8, 0];
+        words.extend([(4 << 16) | 32, 1, 5349, 2]); // OpTypePointer
+        words.extend([(4 << 16) | 124, 2, 3, 4]); // Scalar OpBitcast
+        assert!(!spirv_may_access_raw_memory(&words));
+        words.extend([(4 << 16) | 124, 1, 6, 7]); // Physical pointer OpBitcast
+        assert!(spirv_may_access_raw_memory(&words));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_written_bytes_reach_a_raw_shader_through_the_uma_mirror() {
+        use crate::d3d12_types::{DIMENSION_TEXTURE2D, ResourceDesc, ViewResource, image_descriptor};
+        use strata_shader::descriptor::ImageKind;
+
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("no Vulkan host-memory import: skipped");
+            return;
+        }
+        let runner = Arc::new(runner);
+        let uma = Arc::new(Mutex::new(UmaManager::new()));
+        let va = 0x9000_0000;
+        let bda = uma.lock().unwrap().alloc_shadowed_mirror(&runner, va, 65_536).unwrap().host_bda;
+        let queue = D3D12CommandQueueX::new_boxed_with_memory(Arc::clone(&runner), Arc::clone(&uma));
+        // SAFETY: the new queue's only reference is owned by the test.
+        let queue = unsafe { Box::from_raw(queue) };
+        let mem = TitleMemory { uma: Some(&uma), runner: Some(&runner) };
+        let res = ViewResource {
+            gpu_va: va,
+            desc: ResourceDesc {
+                dimension: DIMENSION_TEXTURE2D,
+                width: 2,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28, // R8G8B8A8_UNORM
+                sample_count: 1,
+                ..Default::default()
+            },
+        };
+        let image = image_descriptor(&res, 0, ImageKind::Tex2D, 0, 1, 0, 1, 0x1688).unwrap();
+        let read = |addr, len| mem.read_for_write_back(addr, len);
+        let write = |addr, bytes: &[u8]| mem.write(addr, bytes);
+        {
+            let mut textures = queue.textures.lock().unwrap();
+            let target = textures.color_target(&runner, image, &read).unwrap();
+            // scatter_upload interprets the first two pixels as (offset, value).
+            let data = [0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44];
+            runner.upload_image_levels(target, &data, 1).unwrap();
+            textures.write_back_later(&runner, image, None, &write, &read).unwrap();
+            assert_eq!(textures.late_write_back_count(), usize::from(queue.defer_image_write_back));
+        }
+        let shader: Vec<_> = strata_runtime_shaders::SCATTER_UPLOAD_SPV
+            .as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        assert!(spirv_may_access_raw_memory(&shader));
+        let key = PipelineKey(0xA11A5);
+        queue.register_pipeline(key, shader);
+        let out = runner.alloc_bda_buffer(4).unwrap();
+        let mut push = [0; 32];
+        push[..5].copy_from_slice(&[out.bda as u32, (out.bda >> 32) as u32, bda as u32, (bda >> 32) as u32, 1]);
+        assert!(queue.run_dispatch(&runner, &queue.pipelines.lock().unwrap()[&key], &push, [1, 1, 1]));
+        let result = unsafe { out.as_slice::<u32>(1)[0] };
+        runner.free_bda_buffer(out);
+        queue.textures.lock().unwrap().destroy(&runner);
+        uma.lock().unwrap().destroy_all(&runner);
+        assert_eq!(result, 0x4433_2211);
+    }
 
     #[test]
     fn single_compute_list_records_dependent_dispatches_together() {

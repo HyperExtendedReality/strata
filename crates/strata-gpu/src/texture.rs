@@ -549,7 +549,9 @@ struct Prepared {
 /// Reads title memory from any thread (prefetch worker).
 pub type SharedReadFn = std::sync::Arc<dyn Fn(u64, usize) -> Option<Vec<u8>> + Send + Sync>;
 /// Writes bytes to title memory (for write-backs the cache makes itself).
-pub type SharedWriteFn = std::sync::Arc<dyn Fn(u64, &[u8]) -> bool + Send + Sync>;
+pub type SharedWriteBackReadFn =
+    std::sync::Arc<dyn Fn(&ComputeRunner, u64, usize) -> Option<Vec<u8>> + Send + Sync>;
+pub type SharedWriteFn = std::sync::Arc<dyn Fn(&ComputeRunner, u64, &[u8]) -> bool + Send + Sync>;
 
 /// An image a draw or shader wrote whose bytes title memory does not hold
 /// yet ([`TextureCache::write_back_later`]).
@@ -817,7 +819,7 @@ pub struct TextureCache {
     /// Write-backs put off until something reads the bytes outside the image.
     late_write_backs: Vec<LateWriteBack>,
     /// Title-memory access for those write-backs; `None`: none is put off.
-    late_write_io: Option<(SharedReadFn, SharedWriteFn)>,
+    late_write_io: Option<(SharedWriteBackReadFn, SharedWriteFn)>,
     /// Title-memory writes since the last bind ([`crate::dirty_log`]).
     dirty: Option<std::sync::Arc<crate::dirty_log::DirtyQueue>>,
     epoch: std::time::Instant,
@@ -2162,7 +2164,7 @@ impl TextureCache {
 
     /// Lets [`Self::write_back_later`] put write-backs off, reading and
     /// writing title memory through `read` and `write` when it makes them.
-    pub fn defer_write_backs(&mut self, read: SharedReadFn, write: SharedWriteFn) {
+    pub fn defer_write_backs(&mut self, read: SharedWriteBackReadFn, write: SharedWriteFn) {
         self.late_write_io = Some((read, write));
     }
 
@@ -2254,11 +2256,19 @@ impl TextureCache {
         let Some((read, write)) = self.late_write_io.clone() else {
             return Ok(());
         };
+        let read_bytes = |addr, len| read(runner, addr, len);
+        let write_bytes = |addr, bytes: &[u8]| write(runner, addr, bytes);
         let mut first_error = None;
+        let mut retry = Vec::new();
         for w in owed {
-            if let Err(error) = self.write_back_as(runner, w.words, w.depth, &*write, &*read) {
+            if let Err(error) = self.write_back_as(runner, w.words, w.depth, &write_bytes, &read_bytes) {
                 first_error.get_or_insert(error);
+                retry.push(w);
             }
+        }
+        if !retry.is_empty() {
+            retry.append(&mut self.late_write_backs);
+            self.late_write_backs = retry;
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -2319,7 +2329,10 @@ impl TextureCache {
             runner.upload_image_levels(&e.image, &rgb9e5_to_rgba16(&tight), model.block)?;
         }
         // Keep the bytes between rows (linear padding) as they were.
-        let mut dst = read(d.base_address, footprint).unwrap_or_else(|| vec![0; footprint]);
+        let mut dst = read(d.base_address, footprint).ok_or(TextureError::Read {
+            addr: d.base_address,
+            len: footprint,
+        })?;
         if model.format == vk::Format::D32_SFLOAT_S8_UINT {
             let before = model.detile_levels(&dst)?;
             for (pixel, old) in tight.chunks_exact_mut(8).zip(before.chunks_exact(8)) {

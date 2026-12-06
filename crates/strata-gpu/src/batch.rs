@@ -78,6 +78,7 @@ pub(crate) fn note_submission() {
 /// An open batch; dropping it submits what is pending and waits.
 pub struct BatchScope<'a> {
     runner: Option<&'a ComputeRunner>,
+    thread_bound: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for BatchScope<'_> {
@@ -108,7 +109,7 @@ impl ComputeRunner {
     /// Opens a batch on this thread (when enabled and none is open).
     pub fn open_batch(&self) -> BatchScope<'_> {
         if !enabled() {
-            return BatchScope { runner: None };
+            return BatchScope { runner: None, thread_bound: std::marker::PhantomData };
         }
         self.open_batch_always()
     }
@@ -123,7 +124,7 @@ impl ComputeRunner {
             *b = Some(Pending::new(self.id()));
             true
         });
-        BatchScope { runner: opened.then_some(self) }
+        BatchScope { runner: opened.then_some(self), thread_bound: std::marker::PhantomData }
     }
 
     /// Runs `f` with its submissions allowed to stay pending in this
@@ -227,6 +228,9 @@ impl ComputeRunner {
     /// # Safety
     /// The caller holds `cmd_pool_lock`.
     pub(crate) unsafe fn take_main_cmd(&self) -> Result<vk::CommandBuffer, vk::Result> {
+        // A batch flushed without holding the pool lock can retire more than
+        // the cache limit; trim it once the next recorder owns the lock.
+        unsafe { self.trim_retired_cmds() };
         if let Some(cmd) = self.retired_cmds.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Ok(cmd);
         }
@@ -254,7 +258,7 @@ impl ComputeRunner {
 
     /// Submits what this thread's batch holds and waits for it.
     pub fn flush_batch(&self) -> Result<(), GpuError> {
-        if BATCH.with(|b| b.borrow().as_ref().is_none_or(|p| p.cmds.is_empty())) {
+        if !self.batch_pending() {
             return Ok(());
         }
         // SAFETY: an empty list of the caller's own; the pending ones go first.

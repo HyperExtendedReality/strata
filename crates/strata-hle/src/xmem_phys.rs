@@ -744,8 +744,6 @@ pub struct PhysicalPagePool {
     free_pfns: Vec<u64>,
     /// Physical Frame Number (PFN) -> allocated backing size in pages (always 1 per 64 KiB frame).
     allocated: HashMap<u64, bool>,
-    /// Current VA -> PFN mapping for unchanged-page skip on single-threaded `xmem` remaps.
-    va_to_pfn: HashMap<u64, u64>,
     /// Per-page lazy commit state tracker (wired to `release_local_page`).
     lazy_commit: LazyCommitPageTable,
 }
@@ -857,7 +855,6 @@ impl PhysicalPagePool {
             next_pfn: 1,
             free_pfns: Vec::new(),
             allocated: HashMap::new(),
-            va_to_pfn: HashMap::new(),
             lazy_commit: LazyCommitPageTable::new(),
         }
     }
@@ -903,6 +900,24 @@ impl PhysicalPagePool {
                 self.free_pfns.push(pfn);
             }
         }
+    }
+
+    pub fn is_allocated(&self, pfn: u64) -> bool {
+        self.allocated.contains_key(&pfn)
+    }
+
+    /// Commit a validated guest scatter in order under one mapping lock. Zero
+    /// removes a view, and repeated virtual slots take the last requested PFN.
+    pub fn apply_guest_scatter(&self, space: &mut AddressSpace, mappings: &[(u64, u64)]) {
+        with_page_map_lock(|| {
+            for &(va, pfn) in mappings {
+                if pfn == 0 {
+                    space.unmap_physical_view(va);
+                } else {
+                    space.map_physical_view(pfn, va);
+                }
+            }
+        });
     }
 
     /// Advises the OS that freed physical-page host backing `[ptr, ptr + len)`
@@ -1026,7 +1041,6 @@ impl PhysicalPagePool {
             let mut run_len = 0usize;
 
             let flush_run = |address_space: &mut AddressSpace,
-                             va_to_pfn: &mut HashMap<u64, u64>,
                              stats: &mut RemapStats,
                              start_va: u64,
                              start_pfn: u64,
@@ -1039,7 +1053,6 @@ impl PhysicalPagePool {
                     let va = start_va + (offset as u64) * (XMEM_PAGE_BYTES as u64);
                     let pfn = start_pfn + offset as u64;
                     address_space.map_physical_view(pfn, va);
-                    va_to_pfn.insert(va, pfn);
                     stats.mapped_pages += 1;
                 }
             };
@@ -1048,7 +1061,6 @@ impl PhysicalPagePool {
                 if !pfn_within_21bit_ceiling(pfn) || !self.allocated.contains_key(&pfn) {
                     flush_run(
                         address_space,
-                        &mut self.va_to_pfn,
                         &mut stats,
                         run_start_va,
                         run_start_pfn,
@@ -1058,10 +1070,9 @@ impl PhysicalPagePool {
                     continue;
                 }
                 let va = base_va + (i as u64) * (XMEM_PAGE_BYTES as u64);
-                if self.va_to_pfn.get(&va) == Some(&pfn) {
+                if address_space.physical_page_at(va) == Some(pfn) {
                     flush_run(
                         address_space,
-                        &mut self.va_to_pfn,
                         &mut stats,
                         run_start_va,
                         run_start_pfn,
@@ -1079,7 +1090,6 @@ impl PhysicalPagePool {
                 } else {
                     flush_run(
                         address_space,
-                        &mut self.va_to_pfn,
                         &mut stats,
                         run_start_va,
                         run_start_pfn,
@@ -1092,7 +1102,6 @@ impl PhysicalPagePool {
             }
             flush_run(
                 address_space,
-                &mut self.va_to_pfn,
                 &mut stats,
                 run_start_va,
                 run_start_pfn,
@@ -1114,11 +1123,7 @@ impl PhysicalPagePool {
             let mut released = 0usize;
             for &pfn in pfns {
                 if self.allocated.remove(&pfn).is_some() {
-                    let views: Vec<u64> = address_space.views_of_physical_page(pfn).to_vec();
-                    for va in views {
-                        address_space.unmap_physical_view(va);
-                        self.va_to_pfn.remove(&va);
-                    }
+                    address_space.unmap_physical_page(pfn);
                     self.lazy_commit.release_local_page(pfn);
                     self.free_pfns.push(pfn);
                     released += 1;
@@ -1147,7 +1152,6 @@ impl PhysicalPagePool {
             for &(va, pfn) in mappings {
                 if self.allocated.contains_key(&pfn) {
                     address_space.map_physical_view(pfn, va);
-                    self.va_to_pfn.insert(va, pfn);
                     mapped += 1;
                 }
             }

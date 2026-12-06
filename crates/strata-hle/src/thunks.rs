@@ -490,6 +490,12 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
+    if base.is_none() {
+        crate::crash::log_line(&format!(
+            "XMemVirtualAlloc reserve ({len:#x} bytes, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
     base.map_or(std::ptr::null_mut(), |b| b as *mut c_void)
 }
 
@@ -534,9 +540,11 @@ fn xmem_reserve_placeholder(
     protect: u32,
 ) -> *mut c_void {
     const PAGE_NOACCESS: u32 = 1;
+    const HOST_PROTECTION: u32 = 0x1ff;
+    let host_protect = protect & HOST_PROTECTION;
     if alloc_type & MEM_RESERVE == 0
         || alloc_type & (MEM_COMMIT | crate::xmem_phys::MEM_REPLACE_PLACEHOLDER) != 0
-        || protect != PAGE_NOACCESS
+        || (host_protect != 0 && host_protect != PAGE_NOACCESS)
     {
         set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -544,15 +552,20 @@ fn xmem_reserve_placeholder(
     let Some(len) = size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
         return std::ptr::null_mut();
     };
-    let base = if req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0 {
+    let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
+    let base = if low {
         crate::xmem_reserve::reserve_below(XMEM_LOW_CEILING, len)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
     let Some(base) = base else {
+        crate::crash::log_line(&format!(
+            "XMemVirtualAlloc placeholder ({len:#x} bytes, attr {attributes:#x}, low={low}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
         return std::ptr::null_mut();
     };
-    match placeholders().reserve_placeholder(base as usize, len, alloc_type, protect) {
+    match placeholders().reserve_placeholder(base as usize, len, alloc_type, PAGE_NOACCESS) {
         Ok(_) => base as *mut c_void,
         Err(why) => {
             crate::crash::log_line(&format!("XMemVirtualAlloc placeholder at {base:#x}: {why}"));
@@ -1087,8 +1100,9 @@ unsafe extern "system" fn xmem_free_physical_pages(
         return 0;
     }
     let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
+    crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
-        g.runtime.phys_pool.free_pages(pfns);
+        g.runtime.phys_pool.release_local_physical_pages(&mut g.runtime.uma.address_space, pfns);
         1
     })
     .unwrap_or(0)
@@ -1142,6 +1156,9 @@ unsafe extern "system" fn xmem_map_physical_pages(
         .unwrap_or(std::ptr::null_mut());
     };
     with_hle(|g| {
+        if pfns.iter().any(|&pfn| !g.runtime.phys_pool.is_allocated(pfn)) {
+            return std::ptr::null_mut();
+        }
         let len = (num_pages as u64) * (XMEM_PAGE_BYTES as u64);
         if materialize_reserved(g, base_address as u64, len) == Some(false) {
             return std::ptr::null_mut();
@@ -1200,26 +1217,28 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
     }
     crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
-        for &(va, pfn) in &wanted {
+        if wanted.iter().any(|&(_, pfn)| pfn != 0 && !g.runtime.phys_pool.is_allocated(pfn)) {
+            return 0;
+        }
+        let page_bytes = XMEM_PAGE_BYTES as u64;
+        for run in wanted.chunk_by(|a, b| a.1 != 0 && b.1 != 0 && a.0 + page_bytes == b.0) {
+            let (base, pfn) = run[0];
             if pfn == 0 {
-                let _ = g
-                    .runtime
-                    .phys_pool
-                    .unmap_range(&mut g.runtime.uma.address_space, va, 1);
-            } else {
-                if materialize_reserved(g, va, XMEM_PAGE_BYTES as u64) == Some(false) {
-                    return 0;
+                continue;
+            }
+            match materialize_reserved(g, base, run.len() as u64 * page_bytes) {
+                Some(false) => return 0,
+                // A run can cross between reservations. Resolve those pages
+                // individually while leaving the existing views intact.
+                None if run.len() > 1 => {
+                    if run.iter().any(|&(va, _)| materialize_reserved(g, va, page_bytes) == Some(false)) {
+                        return 0;
+                    }
                 }
-                let mapped = g.runtime.phys_pool.map_scatter(
-                    &mut g.runtime.uma.address_space,
-                    va,
-                    &[pfn],
-                );
-                if mapped != 1 {
-                    return 0;
-                }
+                _ => {}
             }
         }
+        g.runtime.phys_pool.apply_guest_scatter(&mut g.runtime.uma.address_space, &wanted);
         1
     })
     .unwrap_or(0)
@@ -6247,6 +6266,30 @@ mod tests {
                 xmem_map_physical_pages_scatter(addrs.as_ptr(), 0, std::ptr::null()),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn xmem_scatter_rejects_invalid_pfns_before_rebinding_and_releases_aliases() {
+        let base = 0x2100_8000_0000usize as *mut c_void;
+        let other = base.wrapping_byte_add(XMEM_PAGE_BYTES);
+        let slots = [base, other];
+        let mut count = 2;
+        let mut pages = [0; 2];
+        unsafe {
+            assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+            assert_eq!(xmem_map_physical_pages_scatter(slots.as_ptr(), 2, [pages[0]; 2].as_ptr()), 1);
+            let invalid = [pages[1], u64::MAX];
+            assert_eq!(xmem_map_physical_pages_scatter(slots.as_ptr(), 2, invalid.as_ptr()), 0);
+            assert!(xmem_map_physical_pages(base, 2, invalid.as_ptr()).is_null());
+            assert_eq!(xmem_pfn_view(pages[0]), Some(base as u64));
+            assert_eq!(xmem_pfn_view(pages[1]), None);
+
+            assert_eq!(xmem_map_physical_pages_scatter(slots.as_ptr(), 1, std::ptr::null()), 1);
+            assert_eq!(xmem_pfn_view(pages[0]), Some(other as u64));
+            assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);
+            assert_eq!(xmem_pfn_view(pages[0]), None);
+            assert_eq!(xmem_pfn_view(pages[1]), None);
         }
     }
 }

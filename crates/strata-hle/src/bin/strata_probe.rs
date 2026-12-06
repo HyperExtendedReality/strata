@@ -45,17 +45,127 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+unsafe fn slot<T: Copy>(object: *mut c_void, index: usize) -> T {
+    use strata_hle::d3d12_abi::VTableSlot;
+    let vtable = *object.cast::<*const VTableSlot>();
+    std::mem::transmute_copy(&(*vtable.add(index)).0)
+}
+
+struct ProbeObject(*mut c_void);
+
+impl ProbeObject {
+    fn create(call: impl FnOnce(*mut *mut c_void) -> i32, stage: &'static str) -> Result<Self, &'static str> {
+        let mut result = Self(std::ptr::null_mut());
+        if call(&mut result.0) != strata_hle::d3d12_abi::S_OK || result.0.is_null() {
+            return Err(stage);
+        }
+        Ok(result)
+    }
+}
+
+impl Drop for ProbeObject {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    slot(self.0, strata_hle::d3d12_abi::SLOT_RELEASE);
+                release(self.0);
+            }
+        }
+    }
+}
+
+/// Exercise the guest PSO and queue ABI with a synthetic RDNA2 program.
+/// Each translated invocation writes its lane number to a root UAV.
+unsafe fn compute_workload(device: *mut c_void, queue: *mut c_void) -> Result<(), &'static str> {
+    use std::ptr::{null, null_mut};
+    use strata_hle::d3d12_abi::*;
+    use strata_hle::d3d12_types::*;
+    use strata_shader::rdna2::encode;
+
+    let create_resource: unsafe extern "system" fn(
+        *mut c_void, *const HeapProperties, u32, *const ResourceDesc, u32,
+        *const c_void, *const c_void, *mut *mut c_void,
+    ) -> i32 = slot(device, DEVICE_SLOT_CREATE_COMMITTED_RESOURCE);
+    let buffer = ResourceDesc {
+        dimension: DIMENSION_BUFFER, width: 256, height: 1, depth_or_array_size: 1,
+        mip_levels: 1, sample_count: 1, flags: 4, ..Default::default()
+    };
+    let out = ProbeObject::create(|p| {
+        create_resource(device, &HeapProperties::default(), 0, &buffer, 0, null(), null(), p)
+    }, "create UAV buffer")?;
+    let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32 =
+        slot(out.0, RESOURCE_SLOT_MAP);
+    let mut mapped = null_mut();
+    if map(out.0, 0, null(), &mut mapped) != S_OK || mapped.is_null() {
+        return Err("map UAV buffer");
+    }
+    mapped.cast::<u8>().write_bytes(0xff, 256);
+    let gpu_address: unsafe extern "system" fn(*mut c_void) -> u64 = slot(out.0, RESOURCE_SLOT_GET_GPU_VA);
+    let address = gpu_address(out.0);
+    if address == 0 {
+        return Err("get UAV GPU address");
+    }
+
+    // Serialized root signature 1.0: one UAV at u0, visible to all stages.
+    let root_blob = [1u32, 1, 24, 0, 0, 0, 4, 0, 36, 0, 0];
+    let create_root: unsafe extern "system" fn(
+        *mut c_void, u32, *const u8, usize, *const c_void, *mut *mut c_void,
+    ) -> i32 = slot(device, DEVICE_SLOT_CREATE_ROOT_SIGNATURE);
+    let root = ProbeObject::create(|p| {
+        create_root(device, 0, root_blob.as_ptr().cast(), size_of_val(&root_blob), null(), p)
+    }, "create root signature")?;
+    let mut isa = vec![encode::v_lshlrev_b32_imm(1, 2, 0)];
+    isa.extend(encode::global_store_dword(1, 0, 0, 0));
+    isa.push(encode::s_endpgm());
+    let pso_desc = ComputePipelineStateDesc {
+        root_signature: root.0,
+        cs: ShaderBytecode { ptr: isa.as_ptr().cast(), len: size_of_val(isa.as_slice()) },
+        node_mask: 0,
+        cached_pso: CachedPipelineState { blob: null(), size: 0 },
+        flags: 0,
+    };
+    let create_pso: unsafe extern "system" fn(
+        *mut c_void, *const ComputePipelineStateDesc, *const c_void, *mut *mut c_void,
+    ) -> i32 = slot(device, DEVICE_SLOT_CREATE_COMPUTE_PSO);
+    let pso = ProbeObject::create(|p| create_pso(device, &pso_desc, null(), p), "create compute PSO")?;
+    let create_list: unsafe extern "system" fn(
+        *mut c_void, u32, u32, *mut c_void, *mut c_void, *const c_void, *mut *mut c_void,
+    ) -> i32 = slot(device, DEVICE_SLOT_CREATE_COMMAND_LIST);
+    let list = ProbeObject::create(|p| {
+        create_list(device, 0, 0, null_mut(), pso.0, null(), p)
+    }, "create command list")?;
+    // The console table places the query and predication quartet before
+    // the root methods. The shared early list and queue slots match PC.
+    const CONSOLE_SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
+    const CONSOLE_SET_COMPUTE_ROOT_UAV: usize = 45;
+    let set_root: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+        slot(list.0, CONSOLE_SET_COMPUTE_ROOT_SIGNATURE);
+    let set_uav: unsafe extern "system" fn(*mut c_void, u32, u64) = slot(list.0, CONSOLE_SET_COMPUTE_ROOT_UAV);
+    let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = slot(list.0, CMDLIST_SLOT_DISPATCH);
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 = slot(list.0, CMDLIST_SLOT_CLOSE);
+    set_root(list.0, root.0);
+    set_uav(list.0, 0, address);
+    dispatch(list.0, 1, 1, 1);
+    if close(list.0) != S_OK {
+        return Err("close command list");
+    }
+    let execute: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+        slot(queue, QUEUE_SLOT_EXECUTE_COMMAND_LISTS);
+    execute(queue, 1, &list.0);
+    let output = std::slice::from_raw_parts(mapped.cast::<u32>(), 64);
+    if !output.iter().copied().eq(0..64) {
+        return Err("translated dispatch readback");
+    }
+    Ok(())
+}
+
 /// Create two title resources using the console ABI, then exercise both
 /// PresentX entry points. The host test checks which frames reached Vulkan.
 unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
     use std::ptr::{null, null_mut};
     use strata_hle::d3d12_abi::*;
     use strata_hle::d3d12_types::*;
-
-    unsafe fn slot<T: Copy>(object: *mut c_void, index: usize) -> T {
-        let vtable = *object.cast::<*const VTableSlot>();
-        std::mem::transmute_copy(&(*vtable.add(index)).0)
-    }
 
     #[repr(C)]
     struct Plane {
@@ -176,6 +286,16 @@ unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
         return false;
     }
     let queue_present: QueuePresent = slot(queue, QUEUE_SLOT_PRESENT_X);
+    let dispatch_ok = match compute_workload(device, queue) {
+        Ok(()) => {
+            println!("[probe] ok   translated RDNA2 dispatch and UAV readback");
+            true
+        }
+        Err(stage) => {
+            eprintln!("[probe] FAIL compute workload: {stage}");
+            false
+        }
+    };
     let planes = textures.each_ref().map(|resource| Plane {
         token: 0,
         resource_count: 1,
@@ -189,7 +309,7 @@ unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
         let release: unsafe extern "system" fn(*mut c_void) -> u32 = slot(object, SLOT_RELEASE);
         release(object);
     }
-    passes
+    passes && dispatch_ok
 }
 
 thread_local! {

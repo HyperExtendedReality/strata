@@ -346,6 +346,25 @@ mod tests {
     }
 
     #[test]
+    fn set_lifetime_follows_the_selected_mode() {
+        let Some(runner) = gpu() else { return };
+        let bindings = ImageBindings::default();
+        let first = unsafe { runner.image_set(&bindings).unwrap() };
+        let second = unsafe { runner.image_set(&bindings).unwrap() };
+        if enabled() {
+            assert_eq!(first, second);
+            assert_eq!(runner.persistent_set_count(), 1);
+        } else {
+            assert_ne!(first, second);
+            assert_eq!(runner.persistent_set_count(), 0);
+        }
+        unsafe {
+            runner.free_image_set(first);
+            runner.free_image_set(second);
+        }
+    }
+
+    #[test]
     fn draws_with_the_same_bindings_share_one_set_until_an_image_dies() {
         if !enabled() {
             return;

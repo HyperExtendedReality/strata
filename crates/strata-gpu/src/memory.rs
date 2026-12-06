@@ -55,6 +55,8 @@ pub struct AddressSpace {
     regions: BTreeMap<u64, MemoryRegion>,
     /// Physical console page number -> all mapped virtual addresses aliasing that page.
     phys_views: BTreeMap<u64, Vec<u64>>,
+    /// Virtual page address -> physical page, for rebinding and range retirement.
+    virtual_pages: BTreeMap<u64, u64>,
     /// Per-physical-page GPU write epoch for alias-aware hazard tracking.
     phys_page_epochs: BTreeMap<u64, u64>,
 }
@@ -131,29 +133,18 @@ impl AddressSpace {
         let Some(removed) = self.regions.remove(&console_base) else {
             return false;
         };
-        {
-            let end = console_base.saturating_add(removed.size);
-            let regions = &self.regions;
-            let mut empty_pages = Vec::new();
-            for (&page, views) in &mut self.phys_views {
-                views.retain(|&v| {
-                    let page_end = v.saturating_add(Self::PAGE_SIZE);
-                    if v >= end || page_end <= console_base {
-                        return true;
-                    }
-                    // A page can contain more than one registered range. Keep
-                    // its mapping while any surviving range still uses it.
-                    regions.iter().any(|(&base, region)| {
-                        base < page_end && base.saturating_add(region.size) > v
-                    })
-                });
-                if views.is_empty() {
-                    empty_pages.push(page);
-                }
-            }
-            for page in empty_pages {
-                self.phys_views.remove(&page);
-            }
+        let end = console_base.saturating_add(removed.size);
+        let first_page = console_base & !(Self::PAGE_SIZE - 1);
+        let retired: Vec<_> = self.virtual_pages.range(first_page..end).filter_map(|(&view, _)| {
+            let page_end = view.saturating_add(Self::PAGE_SIZE);
+            // A page can contain multiple disjoint regions. Retain the view
+            // while any surviving region still intersects it.
+            let used = self.regions.range(..page_end).next_back()
+                .is_some_and(|(&base, region)| base.saturating_add(region.size) > view);
+            (!used).then_some(view)
+        }).collect();
+        for view in retired {
+            self.unmap_physical_view(view);
         }
         true
     }
@@ -163,26 +154,36 @@ impl AddressSpace {
     /// Any address within the virtual page identifies the same mapping.
     pub fn map_physical_view(&mut self, phys_page: u64, view_va: u64) {
         let view_va = view_va & !(Self::PAGE_SIZE - 1);
-        self.unmap_physical_view(view_va);
-        let views = self.phys_views.entry(phys_page).or_default();
-        if !views.contains(&view_va) {
-            views.push(view_va);
+        if self.virtual_pages.get(&view_va) == Some(&phys_page) {
+            return;
         }
+        self.unmap_physical_view(view_va);
+        self.virtual_pages.insert(view_va, phys_page);
+        self.phys_views.entry(phys_page).or_default().push(view_va);
     }
 
     /// Remove the virtual page containing `view_va` from its physical mapping.
     pub fn unmap_physical_view(&mut self, view_va: u64) -> bool {
         let view_va = view_va & !(Self::PAGE_SIZE - 1);
-        let mut removed = false;
-        self.phys_views.retain(|_, views| {
-            let before = views.len();
-            views.retain(|&v| v != view_va);
-            if views.len() != before {
-                removed = true;
+        let Some(phys_page) = self.virtual_pages.remove(&view_va) else {
+            return false;
+        };
+        let views = self.phys_views.get_mut(&phys_page).expect("indexed physical views");
+        views.retain(|&v| v != view_va);
+        if views.is_empty() {
+            self.phys_views.remove(&phys_page);
+        }
+        true
+    }
+
+    /// Remove the views of a released PFN. Outstanding write epochs still
+    /// belong to GPU completion and are retained until explicitly retired.
+    pub fn unmap_physical_page(&mut self, phys_page: u64) {
+        if let Some(views) = self.phys_views.remove(&phys_page) {
+            for view in views {
+                self.virtual_pages.remove(&view);
             }
-            !views.is_empty()
-        });
-        removed
+        }
     }
 
     /// Forget physical write epochs only after the corresponding GPU work has
@@ -199,9 +200,7 @@ impl AddressSpace {
     /// The physical page the virtual page containing `view_va` shows, if any.
     pub fn physical_page_at(&self, view_va: u64) -> Option<u64> {
         let view_va = view_va & !(Self::PAGE_SIZE - 1);
-        self.phys_views
-            .iter()
-            .find_map(|(&page, views)| views.contains(&view_va).then_some(page))
+        self.virtual_pages.get(&view_va).copied()
     }
 
     /// Translate a console GPU/UMA address to its host 64-bit `VkDeviceAddress`.

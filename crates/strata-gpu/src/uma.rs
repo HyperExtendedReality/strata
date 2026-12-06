@@ -98,6 +98,7 @@ struct Shadow {
     host: BdaBuffer,
     baseline: Option<BdaBuffer>,
     retry_upload: AtomicBool,
+    admission: Option<(u64, u64)>,
 }
 
 impl UmaAllocation {
@@ -888,15 +889,17 @@ impl UmaManager {
         runner: &ComputeRunner,
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
-        let padded = checked_host_allocation_size(size, 4096)?;
-        if self.mirror_diff && self.mirror_policy.try_admit(size, padded) {
+        let padded = checked_host_allocation_size(size, runner.min_host_pointer_alignment.max(4096))?;
+        let charge = padded.saturating_mul(2);
+        if self.mirror_diff && self.mirror_policy.try_admit(size, charge) {
             let mirrored = self
                 .alloc_shadowed_mirror(runner, 0, size)
                 .map(|a| a.console_va);
             if let Ok(address) = mirrored {
+                self.allocations.get_mut(&address).unwrap().shadow.as_mut().unwrap().admission = Some((size, charge));
                 return Ok(&self.allocations[&address]);
             }
-            self.mirror_policy.release(size, padded);
+            self.mirror_policy.release(size, charge);
         }
         self.xmem_alloc_identity(runner, 0, size)
     }
@@ -1021,8 +1024,6 @@ impl UmaManager {
             return Err(e);
         }
         pages.dirty_ranges(true);
-        // CPU writes to these pages are seen by the write-watch scan.
-        crate::dirty_log::watch(console_va, size);
         // A baseline is required for byte-granular merging of CPU and GPU writes.
         let baseline = match runner.alloc_vram_bda_buffer(size, &[]) {
             Ok(b) => b,
@@ -1038,6 +1039,7 @@ impl UmaManager {
             runner.free_bda_buffer(vram);
             return Err(e);
         }
+        crate::dirty_log::watch(console_va, size);
         self.address_space.register(MemoryRegion {
             console_base: console_va,
             size,
@@ -1060,6 +1062,7 @@ impl UmaManager {
                     host,
                     baseline: Some(baseline),
                     retry_upload: AtomicBool::new(false),
+                    admission: None,
                 }),
             },
         );
@@ -1186,6 +1189,8 @@ impl UmaManager {
                 }
             }
             crate::dirty_log::note(start, bytes);
+            self.lazy_readback.lock().unwrap_or_else(|e| e.into_inner())
+                .mark_materialized(start, bytes);
             moved += bytes;
         }
         Ok(moved)
@@ -1487,10 +1492,10 @@ impl UmaManager {
         if host_ptr.is_null() || (host_ptr as u64) % align != 0 || size == 0 || size % 4096 != 0 {
             return Err(GpuError::HostMemory);
         }
-        if !crate::guard_blocks::handler_ready() || !self.mirror_policy.try_admit(size, size) {
+        if !crate::guard_blocks::handler_ready() || !self.mirror_policy.try_admit(size, size.saturating_mul(2)) {
             return Err(GpuError::HostMemory);
         }
-        let release = |uma: &mut Self| uma.mirror_policy.release(size, size);
+        let release = |uma: &mut Self| uma.mirror_policy.release(size, size.saturating_mul(2));
         // SAFETY: committed and aligned per the caller's contract.
         let host = match unsafe { runner.import_host_bda_buffer(host_ptr, size) } {
             Ok(h) => h,
@@ -1565,6 +1570,7 @@ impl UmaManager {
                     host,
                     baseline: Some(baseline),
                     retry_upload: AtomicBool::new(false),
+                    admission: Some((size, size.saturating_mul(2))),
                 }),
             },
         );
@@ -1647,8 +1653,8 @@ impl UmaManager {
         if let Some(k) = key
             && let Some(alloc) = self.allocations.remove(&k)
         {
-            if alloc.kind == BackingKind::VramMirror {
-                self.mirror_policy.release(alloc.size, alloc.size);
+            if let Some((logical, charge)) = alloc.shadow.as_ref().and_then(|s| s.admission) {
+                self.mirror_policy.release(logical, charge);
             }
             if alloc.shadow.is_some() {
                 crate::dirty_log::unwatch(alloc.console_va);
@@ -1666,6 +1672,9 @@ impl UmaManager {
     /// Free all tracked Vulkan buffers and host virtual memory blocks cleanly.
     pub fn destroy_all(&mut self, runner: &ComputeRunner) {
         for (_, alloc) in self.allocations.drain() {
+            if let Some((logical, charge)) = alloc.shadow.as_ref().and_then(|s| s.admission) {
+                self.mirror_policy.release(logical, charge);
+            }
             if alloc.shadow.is_some() {
                 crate::dirty_log::unwatch(alloc.console_va);
             }
@@ -1673,7 +1682,6 @@ impl UmaManager {
         }
         self.address_space = AddressSpace::new();
         *self.lazy_readback.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
-        self.mirror_policy = MirrorAdmissionPolicy::default();
         crate::memory_stack::bump_mapping_gen();
     }
 }
@@ -1804,6 +1812,28 @@ fn os_alloc_host_pages(size: usize) -> *mut u8 {
 /// Host pages (`MEM_COMMIT` when `commit`, else reserve-only `PAGE_NOACCESS`)
 /// whose whole range ends at or below `highest`: `XMemVirtualAlloc`'s
 /// 32-bit memory. Null when none is free (or off Windows). Reference: the
+/// Reserves a contiguous spare region below 4 GiB (`STRATA_LOW_SPARE_MB`,
+/// default 512 MiB, 0 disables) before GPU/driver initialization can fragment
+/// the 32-bit address space. Released on demand when a below-4-GiB allocation
+/// fails so the title's 32-bit graphics heap reservations succeed.
+pub fn reserve_low_va_spare() {
+    #[cfg(windows)]
+    low_va::reserve_spare();
+}
+
+/// Releases any reserved below-4-GiB spare region, returning `true` if one was
+/// held and freed.
+pub fn release_low_va_spare() -> bool {
+    #[cfg(windows)]
+    {
+        low_va::release_spare()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// console's 32-bit graphics memory is placed with `VirtualAlloc2` address
 /// requirements (VIctory-xmem `address_range`).
 pub fn os_alloc_host_pages_below(highest: u64, size: usize, commit: bool) -> *mut u8 {
@@ -1821,6 +1851,9 @@ pub fn os_alloc_host_pages_below(highest: u64, size: usize, commit: bool) -> *mu
 #[cfg(windows)]
 mod low_va {
     use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    static LOW_SPARE: Mutex<usize> = Mutex::new(0);
 
     #[repr(C)]
     struct Requirements {
@@ -1848,6 +1881,81 @@ mod low_va {
     unsafe extern "system" {
         fn GetModuleHandleA(name: *const i8) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
+        fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    fn resolve_va2() -> Option<VirtualAlloc2Fn> {
+        // SAFETY: plain lookups of a documented export; the transmute matches
+        // its documented signature.
+        unsafe {
+            let kb = GetModuleHandleA(c"kernelbase.dll".as_ptr());
+            if kb.is_null() {
+                return None;
+            }
+            let sym = GetProcAddress(kb, c"VirtualAlloc2".as_ptr());
+            if sym.is_null() {
+                return None;
+            }
+            Some(std::mem::transmute(sym))
+        }
+    }
+
+    pub fn reserve_spare() {
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_TOP_DOWN: u32 = 0x10_0000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const ADDRESS_REQUIREMENTS: u64 = 1;
+        let mb = std::env::var("STRATA_LOW_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(512);
+        if mb == 0 {
+            return;
+        }
+        let mut slot = LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot != 0 {
+            return;
+        }
+        let Some(va2) = resolve_va2() else {
+            return;
+        };
+        let mut req = Requirements {
+            lowest: 0x1_0000 as *mut c_void,
+            highest: u32::MAX as usize as *mut c_void,
+            alignment: 0,
+        };
+        let mut param = ExtendedParameter {
+            type_and_reserved: ADDRESS_REQUIREMENTS,
+            pointer: (&raw mut req).cast(),
+        };
+        // SAFETY: `param` points at `req`, both alive for the call; -1 is the
+        // current-process pseudo handle.
+        let at = unsafe {
+            va2(
+                -1isize as *mut c_void,
+                std::ptr::null_mut(),
+                mb << 20,
+                MEM_RESERVE | MEM_TOP_DOWN,
+                PAGE_NOACCESS,
+                &mut param,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = at as usize;
+        }
+    }
+
+    pub fn release_spare() -> bool {
+        const MEM_RELEASE: u32 = 0x8000;
+        let mut slot = LOW_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot == 0 {
+            return false;
+        }
+        let base = *slot as *mut c_void;
+        *slot = 0;
+        // SAFETY: our own reservation from `reserve_spare`, nothing in it.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) != 0 }
     }
 
     pub fn alloc(highest: u64, size: usize, commit: bool) -> *mut u8 {
@@ -1859,18 +1967,8 @@ mod low_va {
         if size == 0 || highest == 0 {
             return std::ptr::null_mut();
         }
-        // SAFETY: plain lookups of a documented export; the transmute matches
-        // its documented signature.
-        let va2: VirtualAlloc2Fn = unsafe {
-            let kb = GetModuleHandleA(c"kernelbase.dll".as_ptr());
-            if kb.is_null() {
-                return std::ptr::null_mut();
-            }
-            let sym = GetProcAddress(kb, c"VirtualAlloc2".as_ptr());
-            if sym.is_null() {
-                return std::ptr::null_mut();
-            }
-            std::mem::transmute(sym)
+        let Some(va2) = resolve_va2() else {
+            return std::ptr::null_mut();
         };
         let mut req = Requirements {
             lowest: std::ptr::null_mut(),
@@ -1888,7 +1986,7 @@ mod low_va {
         };
         // SAFETY: `param` points at `req`, both alive for the call; the
         // current-process pseudo handle is -1.
-        unsafe {
+        let p = unsafe {
             va2(
                 -1isize as *mut c_void,
                 std::ptr::null_mut(),
@@ -1898,8 +1996,26 @@ mod low_va {
                 &mut param,
                 1,
             )
-            .cast()
+        };
+        if !p.is_null() {
+            return p.cast();
         }
+        if release_spare() {
+            // SAFETY: retry once after releasing the below-4-GiB spare.
+            return unsafe {
+                va2(
+                    -1isize as *mut c_void,
+                    std::ptr::null_mut(),
+                    size,
+                    kind,
+                    protect,
+                    &mut param,
+                    1,
+                )
+                .cast()
+            };
+        }
+        std::ptr::null_mut()
     }
 }
 
@@ -2069,6 +2185,45 @@ mod tests {
         uma.destroy_all(&runner);
     }
 
+    #[test]
+    fn direct_mirror_free_does_not_release_another_mirrors_quota() {
+        let Ok(runner) = ComputeRunner::new() else { return };
+        if runner.min_host_pointer_alignment == 0 { return; }
+        let mut uma = UmaManager::new();
+        uma.mirror_diff = true;
+        let logical = 64 * 1024 + 1;
+        let expected = checked_host_allocation_size(logical, runner.min_host_pointer_alignment.max(4096))
+            .unwrap() * 2;
+        let booked = uma.allocate_resource(&runner, logical).unwrap().console_va;
+        assert_eq!(uma.mirror_policy.used_bytes(), expected);
+        let direct = uma.alloc_shadowed_mirror(&runner, 0x9000_0000, 64 * 1024).unwrap().console_va;
+        assert!(uma.free_allocation(&runner, direct));
+        assert_eq!(uma.mirror_policy.used_bytes(), expected);
+        assert!(uma.free_allocation(&runner, booked));
+        assert_eq!(uma.mirror_policy.used_bytes(), 0);
+        uma.destroy_all(&runner);
+    }
+
+    #[test]
+    fn explicit_host_publish_preserves_adjacent_gpu_bytes_on_dirty_resync() {
+        let Ok(runner) = ComputeRunner::new() else { return };
+        let mut uma = UmaManager::new();
+        let addr = 0x9000_0000;
+        let Ok(allocation) = uma.alloc_shadowed_mirror(&runner, addr, 4096) else { return };
+        let cpu = allocation.cpu_ptr().unwrap();
+        let vram = allocation.buffer.buffer;
+        let mut staging = runner.alloc_bda_buffer(4).unwrap();
+        unsafe { staging.as_mut_slice::<u8>(4).copy_from_slice(&[10, 20, 30, 40]); }
+        runner.copy_buffer_regions(staging.buffer, vram, &[(0, 0, 4)]).unwrap();
+        unsafe { *cpu.add(1) = 77; }
+        assert_eq!(uma.publish_host_range(&runner, addr + 1, 1).unwrap(), 1);
+        uma.sync_mirrors(&runner).unwrap();
+        runner.copy_buffer_regions(vram, staging.buffer, &[(0, 0, 4)]).unwrap();
+        assert_eq!(unsafe { staging.as_slice::<u8>(4) }, [10, 77, 30, 40]);
+        runner.free_bda_buffer(staging);
+        uma.destroy_all(&runner);
+    }
+
     #[cfg(windows)]
     #[test]
     fn guarded_mirror_uploads_written_blocks_and_forgets_its_readback() {
@@ -2097,7 +2252,7 @@ mod tests {
         assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, 0, "armed at import");
 
         unsafe { cpu.add(BLOCK + 5).write_volatile(0x5a) };
-        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, BLOCK as u64);
+        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, 1);
         let mut staging = runner.alloc_bda_buffer(8).unwrap();
         runner
             .copy_buffer_regions(vram, staging.buffer, &[(BLOCK as u64, 0, 8)])
@@ -2146,22 +2301,18 @@ mod tests {
             stats,
             SyncStats {
                 ranges: 2,
-                bytes: 2 * 4096
+                bytes: 2
             }
         );
 
-        // Scribble on the host copy without syncing; a readback restores
-        // what VRAM holds (the synced bytes) and is not itself a title write.
+        // Pending CPU writes survive readback and are uploaded on the next pass.
         unsafe {
             *cpu = 0x11;
             *cpu.add(2 * 4096 + 7) = 0x22;
         }
-        assert_eq!(
-            uma.readback(&runner, 0x9000_0000, 4 * 4096).unwrap(),
-            4 * 4096
-        );
-        assert_eq!(unsafe { (*cpu, *cpu.add(2 * 4096 + 7)) }, (0xAB, 0xCD));
-        assert_eq!(uma.sync_mirrors(&runner).unwrap().ranges, 0);
+        assert_eq!(uma.readback(&runner, 0x9000_0000, 4 * 4096).unwrap(), 0);
+        assert_eq!(unsafe { (*cpu, *cpu.add(2 * 4096 + 7)) }, (0x11, 0x22));
+        assert_eq!(uma.sync_mirrors(&runner).unwrap().bytes, 2);
         assert_eq!(
             uma.readback(&runner, 0x1234, 16).unwrap(),
             0,

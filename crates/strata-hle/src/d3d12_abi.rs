@@ -647,6 +647,7 @@ pub struct Backend {
     pub uma: Arc<Mutex<UmaManager>>,
     pub pipelines: PipelineTable,
     pub textures: SharedTextures,
+    replay_guard: Arc<Mutex<()>>,
     pub residency: crate::d3d12x::SharedResidency,
     precompiler: Option<crate::pipeline_warm::Precompiler>,
     /// The key of each pipeline content made so far (`PsoDigest::wide`):
@@ -3942,9 +3943,8 @@ unsafe extern "system" fn q_execute_command_lists(
     let slice = unsafe { std::slice::from_raw_parts(lists, n as usize) };
     if slice.len() == 1 {
         if let Some(l) = unsafe { inner::<CommandListInner>(slice[0]) } {
-            unsafe { (*e.0).prepare_submission() };
             let thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe { (*e.0).execute_thin(&thin) };
+            unsafe { (*e.0).execute_prepared_thin(&thin) };
         }
         return;
     }
@@ -4122,6 +4122,7 @@ unsafe extern "system" fn q_update_tile_mappings(
     if num_regions != 1 || (!region_sizes.is_null() && unsafe { *region_sizes.cast::<u32>().add(1) != 0 }) {
         return;
     }
+    let _replay = engine.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
     let coords = if region_coords.is_null() { [0; 4] } else { unsafe { region_coords.cast::<[u32; 4]>().read() } };
     let Some(first_tile) = tile_range_origin(engine.gpu_runner.as_deref(), &r.desc, coords) else {
         return;
@@ -4171,6 +4172,16 @@ unsafe extern "system" fn q_update_tile_mappings(
         validated.push((start, count, heap_offset, unbind, reuse_single));
     }
     for (start, count, heap_offset, unbind, reuse_single) in validated {
+        if compat
+            && let Some(runner) = &engine.gpu_runner
+            && runner.sparse_aliased_images
+            && !engine.sparse_mapping_succeeded(
+                "UpdateTileMappings",
+                runner.bind_sparse_heap_range(r.mem.gpu_va, start, count, heap_va, heap_offset, unbind, reuse_single),
+            )
+        {
+            return;
+        }
         if let Some(uma) = &engine.uma {
             let mut uma = uma.lock().unwrap_or_else(|e| e.into_inner());
             if reuse_single && !unbind {
@@ -4180,14 +4191,6 @@ unsafe extern "system" fn q_update_tile_mappings(
             } else {
                 uma.update_heap_tile_mappings(r.mem.gpu_va, start, count, heap_va, heap_offset, unbind);
             }
-        }
-        if compat
-            && let Some(runner) = &engine.gpu_runner
-            && let Err(error) = runner.bind_sparse_heap_range(
-                r.mem.gpu_va, start, count, heap_va, heap_offset, unbind, reuse_single,
-            )
-        {
-            crate::crash::log_line(&format!("UpdateTileMappings: Vulkan sparse bind failed: {error}"));
         }
     }
 }
@@ -4212,6 +4215,7 @@ unsafe extern "system" fn q_copy_tile_mappings(
     if !region_size.is_null() && unsafe { *region_size.cast::<u32>().add(1) != 0 } {
         return;
     }
+    let _replay = engine.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
     let coord = |p: *const c_void| if p.is_null() { [0; 4] } else { unsafe { p.cast::<[u32; 4]>().read() } };
     let runner = engine.gpu_runner.as_deref();
     let (Some(dst_start), Some(src_start)) = (
@@ -4230,6 +4234,16 @@ unsafe extern "system" fn q_copy_tile_mappings(
     if tiles == 0 || u64::from(tiles) > remaining {
         return;
     }
+    if straight_sparse_rgba8(&dst.desc) && straight_sparse_rgba8(&src.desc)
+        && let Some(runner) = runner
+        && runner.sparse_aliased_images
+        && !engine.sparse_mapping_succeeded(
+            "CopyTileMappings",
+            runner.copy_sparse_tile_range(dst.mem.gpu_va, dst_start, src.mem.gpu_va, src_start, tiles),
+        )
+    {
+        return;
+    }
     if let Some(uma) = &engine.uma
         && let (Some(dst), Some(src)) = (
             dst.mem.gpu_va.checked_add(u64::from(dst_start) * 65_536),
@@ -4237,12 +4251,6 @@ unsafe extern "system" fn q_copy_tile_mappings(
         )
     {
         uma.lock().unwrap_or_else(|e| e.into_inner()).copy_tile_mappings(dst, src, tiles);
-    }
-    if straight_sparse_rgba8(&dst.desc) && straight_sparse_rgba8(&src.desc)
-        && let Some(runner) = runner
-        && let Err(error) = runner.copy_sparse_tile_range(dst.mem.gpu_va, dst_start, src.mem.gpu_va, src_start, tiles)
-    {
-        crate::crash::log_line(&format!("CopyTileMappings: Vulkan sparse bind failed: {error}"));
     }
 }
 unsafe extern "system" fn q_suspend_x(this: *mut c_void, _flags: u32) -> i32 {
@@ -4300,7 +4308,10 @@ impl Com<QueueInner> {
                     Arc::clone(&b.textures),
                 );
                 // SAFETY: just created; nothing else references it yet.
-                unsafe { (*engine).residency = Arc::clone(&b.residency) };
+                unsafe {
+                    (*engine).residency = Arc::clone(&b.residency);
+                    (*engine).replay_guard = Arc::clone(&b.replay_guard);
+                }
                 EnginePtr(engine)
             });
         Com::boxed(
@@ -4482,6 +4493,7 @@ fn translate_dxil_graphics_pso(
         images: Vec::new(),
         gfx: Some(state),
         half_views: Vec::new(),
+        raw_memory_access: Default::default(),
     })
 }
 
@@ -4771,6 +4783,7 @@ fn translate_dx_compute(
         images: Vec::new(),
         gfx: None,
         half_views: Vec::new(),
+        raw_memory_access: Default::default(),
     })
 }
 
@@ -7138,6 +7151,7 @@ impl Com<DeviceInner> {
                     uma: Arc::new(Mutex::new(UmaManager::new())),
                     pipelines: Arc::new(Mutex::new(HashMap::new())),
                     textures: Arc::new(Mutex::new(textures)),
+                    replay_guard: Arc::new(Mutex::new(())),
                     residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(
                         residency_budget,
                     ))),

@@ -94,6 +94,9 @@ impl ComputeRunner {
         if let Some(t) = g.as_ref() {
             return Ok(t.address());
         }
+        // Pipeline creation can run inside a deferrable draw. The header
+        // upload and reset use temporary resources and must finish here.
+        let _synchronous = self.hold_off_deferral();
         let cfg = BmaConfig::from_env();
         let (tiles_x, tiles_y, size, header) = match cfg {
             Some(c) => {
