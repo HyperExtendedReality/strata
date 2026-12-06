@@ -236,7 +236,9 @@ impl ReservationTable {
             st.reserved_bytes = st.reserved_bytes.saturating_add(r.len);
             st.in_flight_chunks += r.in_flight.len();
             for &c in &r.materialized {
-                st.materialized_bytes = st.materialized_bytes.saturating_add((base + r.len - c).min(r.chunk));
+                st.materialized_bytes = st
+                    .materialized_bytes
+                    .saturating_add((base + r.len - c).min(r.chunk));
             }
         }
         st
@@ -340,7 +342,9 @@ impl AllocTable {
 
     /// Bytes held by all tracked allocations.
     pub fn total(&self) -> u64 {
-        self.by_base.values().fold(0u64, |a, &l| a.saturating_add(l))
+        self.by_base
+            .values()
+            .fold(0u64, |a, &l| a.saturating_add(l))
     }
 
     /// Whether all of `[va, va + len)` lies inside one tracked allocation.
@@ -432,9 +436,7 @@ mod os {
 
     pub fn commit(addr: u64, size: usize) -> bool {
         // SAFETY: `addr..addr + size` lies inside a reservation this module owns.
-        unsafe {
-            !VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null()
-        }
+        unsafe { !VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null() }
     }
 
     pub fn release(base: u64) {
@@ -465,7 +467,14 @@ pub fn reserve(addr: u64, size: usize) -> Option<u64> {
 /// As [`reserve`] at an address of the host's choosing whose whole range ends
 /// at or below `highest` (32-bit graphics memory: `u32::MAX`).
 pub fn reserve_below(highest: u64, size: usize) -> Option<u64> {
-    let base = strata_gpu::uma::os_alloc_host_pages_below(highest, size, false) as u64;
+    reserve_below_aligned(highest, size, 0)
+}
+
+/// Like [`reserve_below`], honoring a base `alignment` (e.g. 2 MiB for
+/// `XMEM_2MB_ALIGN` / 2 MiB pages).
+pub fn reserve_below_aligned(highest: u64, size: usize, alignment: usize) -> Option<u64> {
+    let base =
+        strata_gpu::uma::os_alloc_host_pages_below_aligned(highest, size, alignment, false) as u64;
     track_reserved(base, size)
 }
 
@@ -540,7 +549,9 @@ mod tests {
 
     #[test]
     fn protection_validation_accepts_one_base_and_known_modifiers() {
-        for ok in [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x104, 0x204, 0x404] {
+        for ok in [
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x104, 0x204, 0x404,
+        ] {
             assert!(valid_protection(ok), "{ok:#x}");
         }
         for bad in [0, 0x06, 0x0C, 0x800, 0x1_0004, 0x100] {
@@ -559,7 +570,10 @@ mod tests {
         assert_eq!(m.get(0x5000), PAGE_READWRITE);
         // A hole in the middle splits the run in two.
         m.set(0x2000, 0x3000, 0x20);
-        assert_eq!((m.get(0x1000), m.get(0x2000), m.get(0x3000)), (0x02, 0x20, 0x02));
+        assert_eq!(
+            (m.get(0x1000), m.get(0x2000), m.get(0x3000)),
+            (0x02, 0x20, 0x02)
+        );
         // Setting READWRITE is the default: it erases the overlap.
         m.set(0x1000, 0x2000, PAGE_READWRITE);
         assert_eq!((m.get(0x1800), m.get(0x2800)), (PAGE_READWRITE, 0x20));
@@ -599,15 +613,24 @@ mod tests {
         let c = t.claim_chunks(base, MIB).unwrap();
         assert_eq!(c.chunks.len(), 1);
         assert!(t.complete_chunk(base, c.generation, base));
-        assert!(!t.complete_chunk(base, c.generation, base), "double complete");
+        assert!(
+            !t.complete_chunk(base, c.generation, base),
+            "double complete"
+        );
         let s = t.stats();
-        assert_eq!((s.reservations, s.materialized_bytes, s.in_flight_chunks), (1, 64 * MIB, 0));
+        assert_eq!(
+            (s.reservations, s.materialized_bytes, s.in_flight_chunks),
+            (1, 64 * MIB, 0)
+        );
         // Free, then a new reservation at the same base: stale completions fail.
         let d = t.claim_chunks(base + 64 * MIB, MIB).unwrap();
         t.abort_chunk(base, d.generation, base + 64 * MIB);
         assert_eq!(
             t.try_remove(base),
-            RemoveOutcome::Removed { len: 128 * MIB, materialized: vec![base] }
+            RemoveOutcome::Removed {
+                len: 128 * MIB,
+                materialized: vec![base]
+            }
         );
         assert_eq!(t.try_remove(base), RemoveOutcome::Unknown);
         assert!(t.insert(base, 128 * MIB, 64 * MIB));

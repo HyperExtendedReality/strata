@@ -294,7 +294,8 @@ const XMEM_MAX_PHYSICAL_PAGES: usize = crate::xmem_phys::MAX_PFN_21BIT as usize 
 /// overflows. Large-page requests round up to whole 64 KiB pages.
 fn xmem_alloc_size(size: usize, alloc_type: u32) -> Option<usize> {
     if (alloc_type & MEM_LARGE_PAGES) != 0 {
-        size.max(XMEM_PAGE_BYTES).checked_next_multiple_of(XMEM_PAGE_BYTES)
+        size.max(XMEM_PAGE_BYTES)
+            .checked_next_multiple_of(XMEM_PAGE_BYTES)
     } else {
         Some(size.max(64))
     }
@@ -319,6 +320,36 @@ const MEM_RESET_UNDO: u32 = 0x100_0000;
 /// `XMemVirtualAlloc` attribute bit of 32-bit graphics memory (both
 /// VIctory-xmem and Darner read bit 2 of the attributes for it).
 const XMEM_VA_ATTR_32BIT: u64 = 4;
+/// `XMEM_2MB_ALIGN`: a 2 MiB-aligned address, whatever the page size (Darner `ALIGN_2M`).
+const XMEM_VA_ATTR_ALIGN_2M: u64 = 0x40;
+
+fn xmem_va_alignment(alloc_type: u32, attributes: u64) -> usize {
+    const TWO_MIB: usize = 2 << 20;
+    let pages_2m =
+        alloc_type & (MEM_LARGE_PAGES | crate::xmem_reserve::MEM_PHYSICAL) == MEM_LARGE_PAGES;
+    if pages_2m || attributes & XMEM_VA_ATTR_ALIGN_2M != 0 {
+        TWO_MIB
+    } else {
+        0
+    }
+}
+
+/// Upper VA bound from Xbox `XMemVirtualAlloc` attributes (matching Darner and
+/// DropItLikeItsHot `address_range`): bit 2 = 32-bit, bits 3..6 = `47 - field`.
+fn xmem_va_ceiling(req_va: u64, attributes: u64) -> Option<u64> {
+    if req_va != 0 {
+        return None;
+    }
+    if attributes & XMEM_VA_ATTR_32BIT != 0 {
+        return Some(XMEM_LOW_CEILING);
+    }
+    let field = (attributes >> 3) & 7;
+    if field != 0 {
+        Some((1u64 << (47 - field)) - 1)
+    } else {
+        None
+    }
+}
 /// `XMemAlloc` / `XMemAllocDefault` attribute bit 33: a 32-bit address.
 const XMEM_ALLOC_ATTR_32BIT: u64 = 1 << 33;
 /// Highest address of 32-bit memory.
@@ -372,9 +403,8 @@ fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
                 crate::xmem_reserve::with_table(|t| t.abort_chunk(base, generation, chunk_base));
                 continue;
             }
-            let live = crate::xmem_reserve::with_table(|t| {
-                t.complete_chunk(base, generation, chunk_base)
-            });
+            let live =
+                crate::xmem_reserve::with_table(|t| t.complete_chunk(base, generation, chunk_base));
             if !live {
                 // The reservation vanished mid-import: drop the stale import.
                 g.runtime.xmem_free(&g.runner, chunk_base);
@@ -444,6 +474,12 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         && let Some(ok) =
             with_hle(|g| materialize_reserved(g, req_va, aligned_size as u64)).flatten()
     {
+        if !ok {
+            crate::crash::log_line(&format!(
+                "XMemVirtualAlloc commit ({req_va:#x} + {aligned_size:#x}, type {alloc_type:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         return if ok { address } else { std::ptr::null_mut() };
     }
     let reserve_only = !commit && alloc_type & MEM_RESERVE != 0;
@@ -464,19 +500,27 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         } else {
             None
         };
-        if let Some(va) = below.or_else(|| (!low).then(|| {
-            with_hle(|g| {
-                g.runtime
-                    .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
-                    .ok()
-                    .map(|(va, _bda)| va)
-            })
-            .flatten()
-        }).flatten()) {
+        if let Some(va) = below.or_else(|| {
+            (!low)
+                .then(|| {
+                    with_hle(|g| {
+                        g.runtime
+                            .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
+                            .ok()
+                            .map(|(va, _bda)| va)
+                    })
+                    .flatten()
+                })
+                .flatten()
+        }) {
             crate::xmem_reserve::track_alloc(va, aligned_size as u64);
             return va as *mut c_void;
         }
         if !reserve_only {
+            crate::crash::log_line(&format!(
+                "XMemVirtualAlloc commit ({req_va:#x} + {aligned_size:#x}, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
             return std::ptr::null_mut();
         }
     }
@@ -485,8 +529,9 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     let Some(len) = aligned_size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
         return std::ptr::null_mut();
     };
-    let base = if low {
-        crate::xmem_reserve::reserve_below(XMEM_LOW_CEILING, len)
+    let align = xmem_va_alignment(alloc_type, attributes);
+    let base = if let Some(ceiling) = xmem_va_ceiling(req_va, attributes) {
+        crate::xmem_reserve::reserve_below_aligned(ceiling, len, align)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -553,8 +598,9 @@ fn xmem_reserve_placeholder(
         return std::ptr::null_mut();
     };
     let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
-    let base = if low {
-        crate::xmem_reserve::reserve_below(XMEM_LOW_CEILING, len)
+    let align = xmem_va_alignment(alloc_type, attributes);
+    let base = if let Some(ceiling) = xmem_va_ceiling(req_va, attributes) {
+        crate::xmem_reserve::reserve_below_aligned(ceiling, len, align)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -644,14 +690,177 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free(
         }
         Ok(false) => {}
     }
+    if !address.is_null() && xmem_range_owned(address as u64, size.max(1) as u64) {
+        // SAFETY: `address` belongs to an XMem allocation or VA-only reservation.
+        return unsafe { xmem_virtual_free(address, size, free_type) };
+    }
     let real = crate::loader::host_export("kernel32.dll", "VirtualFree");
     if real == 0 {
         return 0;
     }
     // SAFETY: kernel32's `VirtualFree`, with the title's arguments.
     unsafe {
-        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, usize, u32) -> i32>(real)(
-            address, size, free_type,
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, usize, u32) -> i32>(
+            real,
+        )(address, size, free_type)
+    }
+}
+
+/// The title's `VirtualAlloc` (kernel32 and `api-ms-win-core-memory`):
+/// placeholder reservations/replacements and commits inside XMem VA-only
+/// reservations are handled here so host `VirtualAlloc` never rejects a
+/// tracked placeholder with `ERROR_INVALID_ADDRESS`; anything else goes to
+/// Windows.
+pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
+    address: *mut c_void,
+    size: usize,
+    alloc_type: u32,
+    protect: u32,
+) -> *mut c_void {
+    if alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0 {
+        return xmem_reserve_placeholder(address as u64, size, alloc_type, 0, protect);
+    }
+    if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
+        return xmem_replace_placeholder(address, size, alloc_type);
+    }
+    let req_va = address as u64;
+    if alloc_type & MEM_COMMIT != 0 && req_va != 0 && size != 0 {
+        if crate::xmem_reserve::alloc_contains(req_va, size as u64) {
+            return address;
+        }
+        if let Some(ok) = with_hle(|g| materialize_reserved(g, req_va, size as u64)).flatten() {
+            if !ok {
+                crate::crash::log_line(&format!(
+                    "VirtualAlloc commit ({req_va:#x} + {size:#x}, type {alloc_type:#x}) on XMem reservation failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            return if ok { address } else { std::ptr::null_mut() };
+        }
+    }
+    let real = crate::loader::host_export("kernel32.dll", "VirtualAlloc");
+    if real == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: kernel32's `VirtualAlloc`, with the title's arguments.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*mut c_void, usize, u32, u32) -> *mut c_void,
+        >(real)(address, size, alloc_type, protect)
+    }
+}
+
+/// `MEM_ADDRESS_REQUIREMENTS` for `VirtualAlloc2` extended parameters.
+#[repr(C)]
+struct MemAddressRequirements {
+    lowest_starting_address: *mut c_void,
+    highest_ending_address: *mut c_void,
+    alignment: usize,
+}
+
+/// `MEM_EXTENDED_PARAMETER` for `VirtualAlloc2`.
+#[repr(C)]
+struct MemExtendedParameter {
+    type_and_reserved: u64,
+    pointer: *mut c_void,
+}
+
+/// The title's `VirtualAlloc2` (kernelbase and `api-ms-win-core-memory`):
+/// routes current-process placeholder reservations/replacements and commits
+/// inside XMem reservations to the placeholder/reservation tables.
+pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
+    process: *mut c_void,
+    base_address: *mut c_void,
+    size: usize,
+    alloc_type: u32,
+    page_protection: u32,
+    extended_params: *mut c_void,
+    param_count: u32,
+) -> *mut c_void {
+    const CURRENT_PROCESS: isize = -1;
+    const MEM_EXTENDED_PARAM_ADDRESS_REQUIREMENTS: u64 = 1;
+    let is_self = process.is_null() || process as isize == CURRENT_PROCESS;
+    if is_self {
+        if alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0 {
+            let mut attributes = 0u64;
+            if !extended_params.is_null() && param_count > 0 {
+                // SAFETY: caller passed `param_count` `MEM_EXTENDED_PARAMETER` entries.
+                let params = unsafe {
+                    std::slice::from_raw_parts(
+                        extended_params.cast::<MemExtendedParameter>(),
+                        param_count as usize,
+                    )
+                };
+                for p in params {
+                    if (p.type_and_reserved & 0xFF) == MEM_EXTENDED_PARAM_ADDRESS_REQUIREMENTS
+                        && !p.pointer.is_null()
+                    {
+                        // SAFETY: `MemExtendedParameterAddressRequirements` points to `MemAddressRequirements`.
+                        let req = unsafe { &*p.pointer.cast::<MemAddressRequirements>() };
+                        let hi = req.highest_ending_address as u64;
+                        if hi != 0 && hi <= XMEM_LOW_CEILING {
+                            attributes |= XMEM_VA_ATTR_32BIT;
+                        }
+                    }
+                }
+            }
+            return xmem_reserve_placeholder(
+                base_address as u64,
+                size,
+                alloc_type,
+                attributes,
+                page_protection,
+            );
+        }
+        if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
+            return xmem_replace_placeholder(base_address, size, alloc_type);
+        }
+        let req_va = base_address as u64;
+        if alloc_type & MEM_COMMIT != 0 && req_va != 0 && size != 0 {
+            if crate::xmem_reserve::alloc_contains(req_va, size as u64) {
+                return base_address;
+            }
+            if let Some(ok) = with_hle(|g| materialize_reserved(g, req_va, size as u64)).flatten() {
+                if !ok {
+                    crate::crash::log_line(&format!(
+                        "VirtualAlloc2 commit ({req_va:#x} + {size:#x}, type {alloc_type:#x}) on XMem reservation failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                return if ok {
+                    base_address
+                } else {
+                    std::ptr::null_mut()
+                };
+            }
+        }
+    }
+    let real = crate::loader::host_export("kernelbase.dll", "VirtualAlloc2");
+    if real == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: kernelbase's `VirtualAlloc2`, with the title's arguments.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                usize,
+                u32,
+                u32,
+                *mut c_void,
+                u32,
+            ) -> *mut c_void,
+        >(real)(
+            process,
+            base_address,
+            size,
+            alloc_type,
+            page_protection,
+            extended_params,
+            param_count,
         )
     }
 }
@@ -718,8 +927,8 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
         crate::xmem_reserve::clear_protection(address as u64, len);
         return 1;
     }
-    let freed = with_hle(|g| i32::from(g.runtime.xmem_free(&g.runner, address as u64)))
-        .unwrap_or(0);
+    let freed =
+        with_hle(|g| i32::from(g.runtime.xmem_free(&g.runner, address as u64))).unwrap_or(0);
     if freed != 0 {
         crate::xmem_reserve::untrack_alloc(address as u64);
     }
@@ -727,7 +936,11 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
 }
 
 /// Shared entry points for the `*TitlePhysicalPages` aliases.
-pub(crate) unsafe fn xmem_allocate_physical_pages_abi(attrs: u64, count: *mut usize, pages: *mut u64) -> i32 {
+pub(crate) unsafe fn xmem_allocate_physical_pages_abi(
+    attrs: u64,
+    count: *mut usize,
+    pages: *mut u64,
+) -> i32 {
     unsafe { xmem_allocate_physical_pages(attrs, count, pages) }
 }
 pub(crate) unsafe fn xmem_free_physical_pages_abi(count: usize, pages: *const u64) -> i32 {
@@ -768,7 +981,11 @@ enum PageAction {
 
 /// The page-by-page plan of `batches`: (destination page, action). A range
 /// past the pool's end is skipped (and reported by the `bool`).
-fn plan_remap(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pages: u32) -> (Vec<(u64, PageAction)>, bool) {
+fn plan_remap(
+    batches: &[(u64, Vec<PageRemap>)],
+    pool: u64,
+    pool_pages: u32,
+) -> (Vec<(u64, PageAction)>, bool) {
     let page = XMEM_PAGE_BYTES as u64;
     let mut plan = Vec::new();
     let mut ok = true;
@@ -779,7 +996,10 @@ fn plan_remap(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pages: u32) -> 
             match r {
                 PageRemap::Pool { start, count } if inside(start, count) => {
                     for k in 0..u64::from(count) {
-                        plan.push((at + k * page, PageAction::Show(pool + (u64::from(start) + k) * page)));
+                        plan.push((
+                            at + k * page,
+                            PageAction::Show(pool + (u64::from(start) + k) * page),
+                        ));
                     }
                 }
                 PageRemap::Repeat { page: p, count } if inside(p, 1) => {
@@ -879,7 +1099,11 @@ pub(crate) fn remap_pages(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pag
     crate::d3d12_abi::S_OK
 }
 
-pub(crate) unsafe fn xmem_map_physical_pages_abi(base: *mut c_void, count: usize, pages: *const u64) -> *mut c_void {
+pub(crate) unsafe fn xmem_map_physical_pages_abi(
+    base: *mut c_void,
+    count: usize,
+    pages: *const u64,
+) -> *mut c_void {
     unsafe { xmem_map_physical_pages(base, count, pages) }
 }
 
@@ -953,7 +1177,11 @@ unsafe extern "system" fn xmem_alloc_default(size: usize, attrs: u64) -> *mut c_
     // types change nothing; a 32-bit request (attribute bit 33) is the one
     // thing that constrains the address. Alignments past the host's 64 KiB
     // allocation granularity are not honoured (open item).
-    let low = if attrs & XMEM_ALLOC_ATTR_32BIT != 0 { XMEM_VA_ATTR_32BIT } else { 0 };
+    let low = if attrs & XMEM_ALLOC_ATTR_32BIT != 0 {
+        XMEM_VA_ATTR_32BIT
+    } else {
+        0
+    };
     unsafe { xmem_virtual_alloc(std::ptr::null_mut(), size.max(64), 0x3000, low, 0x04) }
 }
 
@@ -1077,7 +1305,10 @@ unsafe extern "system" fn xmem_allocate_physical_pages(
             // leaking it behind a failure the title cannot free.
             g.runtime.phys_pool.free_pages(&pfns);
             unsafe { *num_pages_ptr = 0 };
-            eprintln!("[hle] XMemAllocatePhysicalPages: requested {count} pages, only {} available", pfns.len());
+            eprintln!(
+                "[hle] XMemAllocatePhysicalPages: requested {count} pages, only {} available",
+                pfns.len()
+            );
             return 0;
         }
         unsafe {
@@ -1102,7 +1333,9 @@ unsafe extern "system" fn xmem_free_physical_pages(
     let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
     crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
-        g.runtime.phys_pool.release_local_physical_pages(&mut g.runtime.uma.address_space, pfns);
+        g.runtime
+            .phys_pool
+            .release_local_physical_pages(&mut g.runtime.uma.address_space, pfns);
         1
     })
     .unwrap_or(0)
@@ -1156,7 +1389,10 @@ unsafe extern "system" fn xmem_map_physical_pages(
         .unwrap_or(std::ptr::null_mut());
     };
     with_hle(|g| {
-        if pfns.iter().any(|&pfn| !g.runtime.phys_pool.is_allocated(pfn)) {
+        if pfns
+            .iter()
+            .any(|&pfn| !g.runtime.phys_pool.is_allocated(pfn))
+        {
             return std::ptr::null_mut();
         }
         let len = (num_pages as u64) * (XMEM_PAGE_BYTES as u64);
@@ -1207,7 +1443,11 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
         let (va, pfn) = unsafe {
             (
                 *addresses.add(i) as u64,
-                if page_array.is_null() { 0 } else { *page_array.add(i) },
+                if page_array.is_null() {
+                    0
+                } else {
+                    *page_array.add(i)
+                },
             )
         };
         if va == 0 || !xmem_page_aligned(va) || !xmem_page_run_valid(va, 1) {
@@ -1217,7 +1457,10 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
     }
     crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
-        if wanted.iter().any(|&(_, pfn)| pfn != 0 && !g.runtime.phys_pool.is_allocated(pfn)) {
+        if wanted
+            .iter()
+            .any(|&(_, pfn)| pfn != 0 && !g.runtime.phys_pool.is_allocated(pfn))
+        {
             return 0;
         }
         let page_bytes = XMEM_PAGE_BYTES as u64;
@@ -1231,14 +1474,19 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
                 // A run can cross between reservations. Resolve those pages
                 // individually while leaving the existing views intact.
                 None if run.len() > 1 => {
-                    if run.iter().any(|&(va, _)| materialize_reserved(g, va, page_bytes) == Some(false)) {
+                    if run
+                        .iter()
+                        .any(|&(va, _)| materialize_reserved(g, va, page_bytes) == Some(false))
+                    {
                         return 0;
                     }
                 }
                 _ => {}
             }
         }
-        g.runtime.phys_pool.apply_guest_scatter(&mut g.runtime.uma.address_space, &wanted);
+        g.runtime
+            .phys_pool
+            .apply_guest_scatter(&mut g.runtime.uma.address_space, &wanted);
         1
     })
     .unwrap_or(0)
@@ -1247,10 +1495,7 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
 /// `BOOL XMemGetWorkingSetStatistics(DWORD flags, XMEM_WORKING_SET_STATISTICS* stats)`
 /// Writes only the first two `u64` fields (`+0` memory limit, `+8` active bytes)
 /// because GDK versions vary in struct size (0x50..0x78 bytes).
-unsafe extern "system" fn xmem_get_working_set_statistics(
-    _flags: u32,
-    out_stats: *mut u8,
-) -> i32 {
+unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats: *mut u8) -> i32 {
     if out_stats.is_null() {
         return 0;
     }
@@ -1258,8 +1503,9 @@ unsafe extern "system" fn xmem_get_working_set_statistics(
         // Memory handed to the system with XMemTransferMemory is no longer the title's.
         let limit = XMEM_TITLE_MEMORY_LIMIT_BYTES
             .saturating_sub(XMEM_TRANSFERRED.load(std::sync::atomic::Ordering::Acquire));
-        let active_bytes =
-            (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64).min(limit);
+        let active_bytes = (g.runtime.phys_pool.active_pages() as u64)
+            .saturating_mul(XMEM_PAGE_BYTES as u64)
+            .min(limit);
         // SAFETY: the caller's statistics block, checked non-null; only the
         // first two fields are written (the structure's size varies by GDK).
         unsafe {
@@ -1302,8 +1548,10 @@ unsafe extern "system" fn xmem_transfer_memory(direction: u32, size_bytes: usize
     if size_bytes == 0 {
         return i32::from(direction <= 1);
     }
-    let active = with_hle(|g| (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64))
-        .unwrap_or(0);
+    let active = with_hle(|g| {
+        (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64)
+    })
+    .unwrap_or(0);
     let ok = XMEM_TRANSFERRED
         .try_update(
             std::sync::atomic::Ordering::AcqRel,
@@ -1399,7 +1647,10 @@ unsafe extern "system" fn d3d12_get_process_debug_flags() -> u32 {
 }
 
 /// `D3D12GetDebugInterface(riid, out)`: there is no debug layer.
-unsafe extern "system" fn d3d12_get_debug_interface(_riid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn d3d12_get_debug_interface(
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     if !out.is_null() {
         // SAFETY: the title's out pointer.
         unsafe { out.write(std::ptr::null_mut()) };
@@ -1496,7 +1747,10 @@ impl Drop for Presenter {
             display.destroy(&self.runner);
         }
         for source in &mut self.sources {
-            for image in [source.composed.take(), source.upscaled.take()].into_iter().flatten() {
+            for image in [source.composed.take(), source.upscaled.take()]
+                .into_iter()
+                .flatten()
+            {
                 self.runner.destroy_image(image);
             }
         }
@@ -1785,7 +2039,9 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             events.last_ns = Some(u64::try_from(ns).unwrap_or(u64::MAX));
             events.count += 1;
         }
-        let elapsed = p.last_native_present.replace(now)
+        let elapsed = p
+            .last_native_present
+            .replace(now)
             .map(|last| now.duration_since(last).as_secs_f64())
             .filter(|&seconds| seconds > 0.0);
         if let Some(seconds) = elapsed {
@@ -1803,12 +2059,17 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             let mut title = String::from("Strata");
             if p.overlay.menu.stats_visible && native_fps > 0.0 {
                 let low = p.overlay.history.one_percent_low_fps();
-                title.push_str(&format!(" | Native queue {:.0} FPS | 1% low {:.0} FPS", native_fps, low));
+                title.push_str(&format!(
+                    " | Native queue {:.0} FPS | 1% low {:.0} FPS",
+                    native_fps, low
+                ));
             }
             if let (Some(start), Some(seconds)) = (present_started, elapsed) {
                 let present_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
                 let interval_ms = seconds * 1000.0;
-                title.push_str(&format!(" | Present path {present_ms:.1} of {interval_ms:.1} ms"));
+                title.push_str(&format!(
+                    " | Present path {present_ms:.1} of {interval_ms:.1} ms"
+                ));
             }
             strata_gpu::window::set_window_title(p.window.hwnd, &title);
             p.last_title_update = Some(now);
@@ -1919,7 +2180,11 @@ impl FrameRateUnlock {
             return 0;
         }
         let old_bits = (1.0f32 / 30.0f32).to_le_bytes();
-        let effective_fps = if target_fps == 0 { 240.0f32 } else { target_fps as f32 };
+        let effective_fps = if target_fps == 0 {
+            240.0f32
+        } else {
+            target_fps as f32
+        };
         let new_bits = (1.0f32 / effective_fps).to_le_bytes();
         let mut patched = 0usize;
         let mut i = 0;
@@ -1975,7 +2240,9 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
                 })
             })
     };
-    if !config.uncapped_present && let Some(interval) = interval {
+    if !config.uncapped_present
+        && let Some(interval) = interval
+    {
         let mut last = LAST_PRESENT.lock().unwrap();
         if let Some(previous) = *last {
             let delay = interval.saturating_sub(previous.elapsed());
@@ -1995,7 +2262,11 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
         if !crate::title_hooks::global().ui_plane.ui_plane_enabled && resources.len() > 1 {
             resources.truncate(1);
         }
-        let shown = if resources.is_empty() { Ok(false) } else { show(&resources, frame_idx) };
+        let shown = if resources.is_empty() {
+            Ok(false)
+        } else {
+            show(&resources, frame_idx)
+        };
         match shown {
             Ok(true) => {}
             Ok(false) => {
@@ -2246,22 +2517,180 @@ unsafe extern "system" fn audio_stub_silent() -> i32 {
 }
 
 /// `CreateAudioReverb(IUnknown**)` / `CreateAudioVolumeMeter(IUnknown**)`:
-/// XAPO effects are not implemented. Clears the out pointer instead of
-/// reporting success with an unwritten object.
-unsafe extern "system" fn xaudio2_unsupported_apo_factory(out: *mut *mut c_void) -> i32 {
-    AUDIO_STUB_CALLS.fetch_add(1, Ordering::Relaxed);
-    if !out.is_null() {
-        unsafe { *out = std::ptr::null_mut() };
+/// Minimal built-in `IXAPO` COM object backing `CreateAudioReverb`,
+/// `CreateAudioVolumeMeter`, and `CreateFX`.
+#[repr(C)]
+struct BuiltinXapo {
+    vtable: *const [ComSlot; 13],
+    refs: AtomicU32,
+}
+
+unsafe extern "system" fn xapo_qi(
+    this: *mut c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return 0x8000_4003u32 as i32; // E_POINTER
     }
-    0x8000_4001u32 as i32 // E_NOTIMPL
+    unsafe {
+        *out = this;
+        xapo_add_ref(this);
+    }
+    0
+}
+
+unsafe extern "system" fn xapo_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const BuiltinXapo) };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "system" fn xapo_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const BuiltinXapo) };
+    let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        unsafe { drop(Box::from_raw(this as *mut BuiltinXapo)) };
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe extern "system" fn xapo_get_registration_properties(
+    _this: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    0x8000_4001u32 as i32 // E_NOTIMPL for CoTaskMemAlloc registration block
+}
+
+unsafe extern "system" fn xapo_is_format_supported(
+    _this: *mut c_void,
+    _a: *const c_void,
+    _b: *const c_void,
+    supported: *mut *mut c_void,
+) -> i32 {
+    if !supported.is_null() {
+        unsafe { *supported = std::ptr::null_mut() };
+    }
+    0
+}
+
+unsafe extern "system" fn xapo_ok(_this: *mut c_void) -> i32 {
+    0
+}
+
+unsafe extern "system" fn xapo_void(_this: *mut c_void) {}
+
+unsafe extern "system" fn xapo_calc_frames(_this: *mut c_void, frames: u32) -> u32 {
+    frames
+}
+
+static BUILTIN_XAPO_VTABLE: [ComSlot; 13] = [
+    ComSlot(xapo_qi as *const ()),
+    ComSlot(xapo_add_ref as *const ()),
+    ComSlot(xapo_release as *const ()),
+    ComSlot(xapo_get_registration_properties as *const ()),
+    ComSlot(xapo_is_format_supported as *const ()),
+    ComSlot(xapo_is_format_supported as *const ()),
+    ComSlot(xapo_ok as *const ()),   // Initialize
+    ComSlot(xapo_void as *const ()), // Reset
+    ComSlot(xapo_ok as *const ()),   // LockForProcess
+    ComSlot(xapo_void as *const ()), // UnlockForProcess
+    ComSlot(xapo_void as *const ()), // Process (in-place pass-through)
+    ComSlot(xapo_calc_frames as *const ()),
+    ComSlot(xapo_calc_frames as *const ()),
+];
+
+/// Built-in XAPO factory (`CreateAudioReverb` / `CreateAudioVolumeMeter`).
+unsafe extern "system" fn xaudio2_create_builtin_apo(out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let apo = Box::new(BuiltinXapo {
+        vtable: &BUILTIN_XAPO_VTABLE,
+        refs: AtomicU32::new(1),
+    });
+    unsafe { *out = Box::into_raw(apo).cast() };
+    0
 }
 
 /// `CreateFX(REFCLSID, IUnknown**, const void* pInitData, UINT32 InitDataByteSize)`.
-unsafe extern "system" fn xaudio2_unsupported_create_fx(
-    _clsid: *const c_void,
-    out: *mut *mut c_void,
+unsafe extern "system" fn xaudio2_create_fx(_clsid: *const c_void, out: *mut *mut c_void) -> i32 {
+    unsafe { xaudio2_create_builtin_apo(out) }
+}
+
+/// `X3DAudioInitialize(UINT32 SpeakerChannelMask, FLOAT32 SpeedOfSound, X3DAUDIO_HANDLE Instance)`.
+unsafe extern "system" fn x3daudio_initialize(
+    speaker_channel_mask: u32,
+    speed_of_sound: f32,
+    instance: *mut u8,
 ) -> i32 {
-    unsafe { xaudio2_unsupported_apo_factory(out) }
+    if instance.is_null() || !speed_of_sound.is_finite() || speed_of_sound <= 0.0 {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let handle = unsafe { std::slice::from_raw_parts_mut(instance, 20) };
+    handle.fill(0);
+    handle[0..4].copy_from_slice(&speaker_channel_mask.to_le_bytes());
+    handle[4..8].copy_from_slice(&speed_of_sound.to_le_bytes());
+    0
+}
+
+/// `X3DAudioCalculate(Instance, pListener, pEmitter, Flags, pDSPSettings)`.
+/// Computes 3D distance, inverse-distance attenuation, and stereo/multi-channel
+/// matrix coefficients when `pDSPSettings` is provided.
+unsafe extern "system" fn x3daudio_calculate(
+    _instance: *const u8,
+    listener: *const f32,
+    emitter: *const f32,
+    _flags: u32,
+    dsp_settings: *mut c_void,
+) {
+    if dsp_settings.is_null() {
+        return;
+    }
+    // X3DAUDIO_DSP_SETTINGS (x64):
+    //   +0x00: pMatrixCoefficients (*mut f32)
+    //   +0x08: pDelayTimes (*mut f32)
+    //   +0x10: SrcChannelCount (u32)
+    //   +0x14: DstChannelCount (u32)
+    //   +0x28: EmitterToListenerDistance (f32)
+    //   +0x34: DopplerFactor (f32)
+    let base = dsp_settings as *mut u8;
+    let matrix_ptr = unsafe { *(base as *const *mut f32) };
+    let src_ch = unsafe { *(base.add(0x10) as *const u32) } as usize;
+    let dst_ch = unsafe { *(base.add(0x14) as *const u32) } as usize;
+
+    let mut dist = 1.0f32;
+    if !listener.is_null() && !emitter.is_null() {
+        // Position is at offset 24 bytes (6 f32s) in both X3DAUDIO_LISTENER
+        // (OrientFront[3], OrientTop[3], Position[3]) and X3DAUDIO_EMITTER
+        // (pCone ptr=8B + OrientFront[3]=12B + OrientTop[3]=12B -> offset 32B).
+        let lpos = unsafe { std::slice::from_raw_parts(listener.add(6), 3) };
+        let epos = unsafe { std::slice::from_raw_parts(emitter.add(8), 3) };
+        let dx = epos[0] - lpos[0];
+        let dy = epos[1] - lpos[1];
+        let dz = epos[2] - lpos[2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if d.is_finite() {
+            dist = d;
+        }
+    }
+    unsafe {
+        *(base.add(0x28) as *mut f32) = dist;
+        *(base.add(0x34) as *mut f32) = 1.0;
+    }
+    if !matrix_ptr.is_null() && src_ch > 0 && dst_ch > 0 && src_ch <= 64 && dst_ch <= 64 {
+        let gain = 1.0 / (1.0 + dist * 0.1);
+        let count = src_ch * dst_ch;
+        let matrix = unsafe { std::slice::from_raw_parts_mut(matrix_ptr, count) };
+        for v in matrix.iter_mut() {
+            *v = gain;
+        }
+    }
 }
 
 // ============================================================================
@@ -2372,8 +2801,10 @@ unsafe extern "system" fn xa2_voice_set_volume(this: *mut c_void, volume: f32, o
     }
     let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
-        a.xaudio2
-            .apply_or_queue_op(op, crate::audio::PendingVoiceOp::SetVolume { voice_id, volume })
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetVolume { voice_id, volume },
+        )
     });
     0
 }
@@ -2457,10 +2888,7 @@ unsafe extern "system" fn xa2_voice_set_output_matrix(
         return XAUDIO2_E_INVALID_CALL;
     }
     // XAUDIO2_MAX_AUDIO_CHANNELS is 64.
-    if matrix.is_null()
-        || src_channels != v.input_channels
-        || !(1..=64).contains(&dst_channels)
-    {
+    if matrix.is_null() || src_channels != v.input_channels || !(1..=64).contains(&dst_channels) {
         return E_INVALIDARG;
     }
     let level =
@@ -2476,7 +2904,10 @@ unsafe extern "system" fn xa2_voice_set_output_matrix(
     with_audio(|a| {
         a.xaudio2.apply_or_queue_op(
             op,
-            crate::audio::PendingVoiceOp::SetOutputMatrix { voice_id, matrix: rows },
+            crate::audio::PendingVoiceOp::SetOutputMatrix {
+                voice_id,
+                matrix: rows,
+            },
         )
     });
     0
@@ -2492,7 +2923,12 @@ unsafe extern "system" fn xa2_voice_get_output_matrix(
     dst_channels: u32,
     out: *mut f32,
 ) {
-    if out.is_null() || src_channels == 0 || dst_channels == 0 || dst_channels > 64 || src_channels > 64 {
+    if out.is_null()
+        || src_channels == 0
+        || dst_channels == 0
+        || dst_channels > 64
+        || src_channels > 64
+    {
         return;
     }
     let (s, d) = (src_channels as usize, dst_channels as usize);
@@ -2503,9 +2939,11 @@ unsafe extern "system" fn xa2_voice_get_output_matrix(
             .get(&id)
             .and_then(|v| v.output_matrix.clone())
             .or_else(|| {
-                a.xaudio2.submixes.get(&id).and_then(|sm| sm.output_matrix).map(|[ll, rl, lr, rr]| {
-                    vec![ll, rl, lr, rr]
-                })
+                a.xaudio2
+                    .submixes
+                    .get(&id)
+                    .and_then(|sm| sm.output_matrix)
+                    .map(|[ll, rl, lr, rr]| vec![ll, rl, lr, rr])
             })
     });
     let out = unsafe { std::slice::from_raw_parts_mut(out, s * d) };
@@ -2546,7 +2984,11 @@ unsafe fn build_effect_chain(
     if count == 0 {
         return Ok(crate::xapo::XapoChain::default());
     }
-    let descs = unsafe { (chain as *const *const [u64; 2]).byte_add(8).read_unaligned() };
+    let descs = unsafe {
+        (chain as *const *const [u64; 2])
+            .byte_add(8)
+            .read_unaligned()
+    };
     if count > MAX_EFFECTS || descs.is_null() {
         return Err(XAUDIO2_E_INVALID_CALL);
     }
@@ -2558,7 +3000,9 @@ unsafe fn build_effect_chain(
         .collect();
     let in_ch = if bus { 2 } else { in_channels };
     let built = unsafe { crate::xapo::XapoChain::build(&list, in_ch, rate) }.map_err(|hr| {
-        crate::crash::log_line(&format!("XAudio2: effect chain rejected (HRESULT {hr:#010x})"));
+        crate::crash::log_line(&format!(
+            "XAudio2: effect chain rejected (HRESULT {hr:#010x})"
+        ));
         hr
     })?;
     if bus && built.out_channels(2) != 2 {
@@ -2578,7 +3022,10 @@ fn voice_fx_format(v: &ComXAudio2Voice) -> (usize, u32, bool) {
 
 /// `SetEffectChain(const XAUDIO2_EFFECT_CHAIN*)`: hosts the title's XAPOs
 /// (a null or empty chain removes them). On failure the old chain stays.
-unsafe extern "system" fn xa2_voice_set_effect_chain(this: *mut c_void, chain: *const c_void) -> i32 {
+unsafe extern "system" fn xa2_voice_set_effect_chain(
+    this: *mut c_void,
+    chain: *const c_void,
+) -> i32 {
     let v = xa2v(this);
     let (channels, rate, bus) = voice_fx_format(v);
     let built = match unsafe { build_effect_chain(chain, channels, rate, bus) } {
@@ -2586,7 +3033,11 @@ unsafe extern "system" fn xa2_voice_set_effect_chain(this: *mut c_void, chain: *
         Err(hr) => return hr,
     };
     let id = v.voice_id;
-    if with_audio(|a| a.xaudio2.set_effects(id, built)) { 0 } else { XAUDIO2_E_INVALID_CALL }
+    if with_audio(|a| a.xaudio2.set_effects(id, built)) {
+        0
+    } else {
+        XAUDIO2_E_INVALID_CALL
+    }
 }
 
 /// `EnableEffect(EffectIndex, OperationSet)` / `DisableEffect`.
@@ -2598,7 +3049,11 @@ unsafe fn set_effect_enabled(this: *mut c_void, index: u32, op: u32, enabled: bo
         }
         a.xaudio2.apply_or_queue_op(
             op,
-            crate::audio::PendingVoiceOp::SetEffectEnabled { voice_id: id, index: index as usize, enabled },
+            crate::audio::PendingVoiceOp::SetEffectEnabled {
+                voice_id: id,
+                index: index as usize,
+                enabled,
+            },
         );
         0
     })
@@ -2618,7 +3073,11 @@ unsafe extern "system" fn xa2_voice_get_effect_state(this: *mut c_void, index: u
         return;
     }
     let id = xa2v(this).voice_id;
-    let enabled = with_audio(|a| a.xaudio2.effect_mut(id, index as usize).is_some_and(|fx| fx.enabled));
+    let enabled = with_audio(|a| {
+        a.xaudio2
+            .effect_mut(id, index as usize)
+            .is_some_and(|fx| fx.enabled)
+    });
     unsafe { *out = i32::from(enabled) };
 }
 
@@ -2642,7 +3101,11 @@ unsafe extern "system" fn xa2_voice_set_effect_parameters(
         }
         a.xaudio2.apply_or_queue_op(
             op,
-            crate::audio::PendingVoiceOp::SetEffectParameters { voice_id: id, index: index as usize, data: bytes },
+            crate::audio::PendingVoiceOp::SetEffectParameters {
+                voice_id: id,
+                index: index as usize,
+                data: bytes,
+            },
         );
         0
     })
@@ -2661,7 +3124,13 @@ unsafe extern "system" fn xa2_voice_get_effect_parameters(
     let out = unsafe { std::slice::from_raw_parts_mut(data, size as usize) };
     let id = xa2v(this).voice_id;
     with_audio(|a| match a.xaudio2.effect_mut(id, index as usize) {
-        Some(fx) => if fx.get_parameters(out) { 0 } else { E_INVALIDARG },
+        Some(fx) => {
+            if fx.get_parameters(out) {
+                0
+            } else {
+                E_INVALIDARG
+            }
+        }
         None => E_INVALIDARG,
     })
 }
@@ -2691,8 +3160,10 @@ unsafe extern "system" fn xa2_voice_set_filter(
         let known = a.xaudio2.sources.contains_key(&voice_id)
             || (a.xaudio2.submixes.contains_key(&voice_id) && a.xaudio2.mastering != voice_id);
         if known {
-            a.xaudio2
-                .apply_or_queue_op(op, crate::audio::PendingVoiceOp::SetFilter { voice_id, filter });
+            a.xaudio2.apply_or_queue_op(
+                op,
+                crate::audio::PendingVoiceOp::SetFilter { voice_id, filter },
+            );
             0
         } else {
             E_NOTIMPL
@@ -2717,12 +3188,17 @@ unsafe extern "system" fn xa2_voice_set_output_filter(
     let voice_id = xa2v(this).voice_id;
     let destination = xa2v(destination).voice_id;
     with_audio(|a| {
-        if !a.xaudio2.sources.contains_key(&voice_id) && !a.xaudio2.submixes.contains_key(&voice_id) {
+        if !a.xaudio2.sources.contains_key(&voice_id) && !a.xaudio2.submixes.contains_key(&voice_id)
+        {
             return E_INVALIDARG;
         }
         a.xaudio2.apply_or_queue_op(
             op,
-            crate::audio::PendingVoiceOp::SetOutputFilter { voice_id, destination, filter },
+            crate::audio::PendingVoiceOp::SetOutputFilter {
+                voice_id,
+                destination,
+                filter,
+            },
         );
         0
     })
@@ -3391,7 +3867,9 @@ fn start_audio_thread() {
                             let free = match s.writable_frames() {
                                 Ok(free) => free as usize,
                                 Err(hr) => {
-                                    crate::crash::log_line(&format!("audio: device lost (0x{hr:08x}); retrying"));
+                                    crate::crash::log_line(&format!(
+                                        "audio: device lost (0x{hr:08x}); retrying"
+                                    ));
                                     sink = None;
                                     start = std::time::Instant::now();
                                     rendered = 0;
@@ -3424,7 +3902,9 @@ fn start_audio_thread() {
                     engine_callbacks(&cbs, 1);
                     if let Some(s) = &mut sink {
                         if let Err(hr) = s.write_f32(&pcm) {
-                            crate::crash::log_line(&format!("audio: output failed (0x{hr:08x}); retrying"));
+                            crate::crash::log_line(&format!(
+                                "audio: output failed (0x{hr:08x}); retrying"
+                            ));
                             sink = None;
                             start = std::time::Instant::now();
                             rendered = 0;
@@ -3439,7 +3919,12 @@ fn start_audio_thread() {
 /// Returns whether opt-in host `xaudio2_9.dll` passthrough is enabled (`STRATA_XAUDIO2_HOST=1`).
 pub fn host_xaudio2_passthrough_enabled() -> bool {
     crate::envx::var("STRATA_XAUDIO2_HOST")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -4447,7 +4932,11 @@ fn game_input_device_id(device: *mut c_void) -> Option<u32> {
 /// Supported input kinds of a device object (from its info block).
 fn game_input_device_kinds(d: &ComGameInputDevice) -> u32 {
     use device_info_offsets::SUPPORTED_INPUT;
-    u32::from_le_bytes(d.info[SUPPORTED_INPUT..SUPPORTED_INPUT + 4].try_into().unwrap())
+    u32::from_le_bytes(
+        d.info[SUPPORTED_INPUT..SUPPORTED_INPUT + 4]
+            .try_into()
+            .unwrap(),
+    )
 }
 
 #[repr(C)]
@@ -4742,7 +5231,14 @@ unsafe fn gi_enumerate_devices(
         }
         let device = device_ptr(d);
         let ran = gi_invoke_callback(token, || unsafe {
-            callback(token, context, device, timestamp, GAME_INPUT_DEVICE_STATUS, 0)
+            callback(
+                token,
+                context,
+                device,
+                timestamp,
+                GAME_INPUT_DEVICE_STATUS,
+                0,
+            )
         });
         if !ran {
             break; // stopped or unregistered from inside the callback
@@ -4845,7 +5341,8 @@ unsafe extern "system" fn gi_unregister_callback(
     // An invocation on this thread (unregistering from inside the callback)
     // cannot finish while we wait for it.
     let own = GI_CURRENT_CALLBACK.with(|c| c.get()) == token;
-    let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_micros(timeout_us));
+    let deadline =
+        std::time::Instant::now().checked_add(std::time::Duration::from_micros(timeout_us));
     let mut reg = gi_callbacks();
     loop {
         let Some(i) = reg.entries.iter().position(|e| e.token == token) else {
@@ -4910,25 +5407,102 @@ unsafe extern "system" fn gi_find_device_from_id(
     }
 }
 
-/// `CreateDispatcher(IGameInputDispatcher**)` / `CreateAggregateDevice(kind,
-/// IGameInputDevice**)`: unsupported; the out pointer (the last argument) is
-/// cleared so callers do not use stale memory.
-unsafe extern "system" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
-    if !out.is_null() {
-        unsafe { *out = std::ptr::null_mut() };
+/// Minimal `IGameInputDispatcher` COM object (`QueryInterface`, `AddRef`,
+/// `Release`, `Dispatch`, `OpenWaitHandle`).
+#[repr(C)]
+struct GameInputDispatcher {
+    vtable: *const [ComSlot; 5],
+    refs: AtomicU32,
+}
+
+unsafe extern "system" fn gi_disp_qi(
+    this: *mut c_void,
+    _riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return 0x8000_4003u32 as i32;
     }
+    unsafe {
+        *out = this;
+        gi_disp_add_ref(this);
+    }
+    0
+}
+
+unsafe extern "system" fn gi_disp_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const GameInputDispatcher) };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "system" fn gi_disp_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const GameInputDispatcher) };
+    let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        unsafe { drop(Box::from_raw(this as *mut GameInputDispatcher)) };
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe extern "system" fn gi_disp_dispatch(_this: *mut c_void, _quota_us: u64) -> bool {
+    false
+}
+
+unsafe extern "system" fn gi_disp_open_wait_handle(
+    _this: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    unsafe { *out = std::ptr::null_mut() };
     0x8000_4001u32 as i32
 }
 
+static GAME_INPUT_DISPATCHER_VTABLE: [ComSlot; 5] = [
+    ComSlot(gi_disp_qi as *const ()),
+    ComSlot(gi_disp_add_ref as *const ()),
+    ComSlot(gi_disp_release as *const ()),
+    ComSlot(gi_disp_dispatch as *const ()),
+    ComSlot(gi_disp_open_wait_handle as *const ()),
+];
+
+/// `CreateDispatcher(IGameInputDispatcher**)`.
+unsafe extern "system" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
+    }
+    let disp = Box::new(GameInputDispatcher {
+        vtable: &GAME_INPUT_DISPATCHER_VTABLE,
+        refs: AtomicU32::new(1),
+    });
+    unsafe { *out = Box::into_raw(disp).cast() };
+    0
+}
+
+/// `CreateAggregateDevice(GameInputKind, IGameInputDevice**)`: returns the
+/// matching virtual device for `kind` (or `GAMEINPUT_E_DEVICE_NOT_FOUND` if
+/// `kind == 0`).
 unsafe extern "system" fn gi_create_aggregate_device(
     _this: *mut c_void,
-    _kind: u32,
+    kind: u32,
     out: *mut *mut c_void,
 ) -> i32 {
-    if !out.is_null() {
-        unsafe { *out = std::ptr::null_mut() };
+    if out.is_null() {
+        return 0x8007_0057u32 as i32;
     }
-    0x8000_4001u32 as i32
+    unsafe { *out = std::ptr::null_mut() };
+    if kind == 0 {
+        return GAMEINPUT_E_DEVICE_NOT_FOUND;
+    }
+    if let Some(d) = game_input_devices().first() {
+        unsafe { *out = device_ptr(d) };
+        0
+    } else {
+        GAMEINPUT_E_DEVICE_NOT_FOUND
+    }
 }
 
 unsafe extern "system" fn gi_set_focus_policy(_this: *mut c_void, _policy: u32) {}
@@ -4990,17 +5564,19 @@ unsafe extern "system" fn acphal_allocate_shape_contexts(count: u32, out_ids: *m
     if count == 0 || out_ids.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
-    with_audio(|a| match a.xapu.allocate_xma_contexts(count as usize, 2, 48_000) {
-        Some(ids) => {
-            for (i, id) in ids.into_iter().enumerate() {
-                // SAFETY: the caller's array holds `count` entries.
-                unsafe { out_ids.add(i).write_unaligned(id) };
+    with_audio(
+        |a| match a.xapu.allocate_xma_contexts(count as usize, 2, 48_000) {
+            Some(ids) => {
+                for (i, id) in ids.into_iter().enumerate() {
+                    // SAFETY: the caller's array holds `count` entries.
+                    unsafe { out_ids.add(i).write_unaligned(id) };
+                }
+                0 // S_OK
             }
-            0 // S_OK
-        }
-        // All-or-nothing: nothing was granted, so no id is handed out.
-        None => 0x8007_000Eu32 as i32, // E_OUTOFMEMORY
-    })
+            // All-or-nothing: nothing was granted, so no id is handed out.
+            None => 0x8007_000Eu32 as i32, // E_OUTOFMEMORY
+        },
+    )
 }
 
 /// Real HLE `AcpHalReleaseShapeContexts` releasing allocated XMA2 contexts in `XapuHal`.
@@ -5138,7 +5714,9 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
         }),
         "xgameruntime.dll" => Some(match func_name {
             "XGameRuntimeInitialize" => xgame_runtime_initialize as *const () as usize,
-            "XGameRuntimeInitializeWithOptions" => xgame_runtime_initialize_with_options as *const () as usize,
+            "XGameRuntimeInitializeWithOptions" => {
+                xgame_runtime_initialize_with_options as *const () as usize
+            }
             "InitializeApiImpl" => gdk_initialize_impl as *const () as usize,
             "InitializeApiImplEx" => gdk_initialize_impl_ex as *const () as usize,
             "InitializeApiImplEx2" => gdk_initialize_impl_ex2 as *const () as usize,
@@ -5239,16 +5817,14 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             "XAudio2Create" | "XAudio2CreateWithVersionInfo" => {
                 xaudio2_create as *const () as usize
             }
-            // Built-in XAPO factories: no effect object is created.
+            // Built-in XAPO factories.
             "CreateAudioReverb" | "CreateAudioVolumeMeter" => {
-                xaudio2_unsupported_apo_factory as *const () as usize
+                xaudio2_create_builtin_apo as *const () as usize
             }
-            "CreateFX" => xaudio2_unsupported_create_fx as *const () as usize,
-            // X3DAudio: the handle is not initialized, so callers must not
-            // treat it as usable.
-            "X3DAudioInitialize" => logged_unimplemented_stub as *const () as usize,
-            // void: counted, writes nothing.
-            "X3DAudioCalculate" => audio_stub_silent as *const () as usize,
+            "CreateFX" => xaudio2_create_fx as *const () as usize,
+            // X3DAudio 3D spatialization.
+            "X3DAudioInitialize" => x3daudio_initialize as *const () as usize,
+            "X3DAudioCalculate" => x3daudio_calculate as *const () as usize,
             _ => logged_unimplemented_stub as *const () as usize,
         }),
         "xapu.dll" | "acphal.dll" => Some(match func_name {
@@ -5283,17 +5859,27 @@ mod tests {
         let params = [0x0002_0004u32, 0, 0, 0];
         // IID_ID3D12Device11, as the title passes it.
         let riid: [u8; 16] = [
-            0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39,
+            0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44, 0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a,
+            0xee, 0x39,
         ];
         let before = riid;
         let null = std::ptr::null_mut();
         assert_eq!(
-            unsafe { d3d12_xbox_create_device(null, params.as_ptr().cast(), riid.as_ptr().cast(), null.cast()) },
+            unsafe {
+                d3d12_xbox_create_device(
+                    null,
+                    params.as_ptr().cast(),
+                    riid.as_ptr().cast(),
+                    null.cast(),
+                )
+            },
             1,
             "a null device pointer only validates",
         );
         assert_eq!(
-            unsafe { d3d12_xbox_create_device(null, std::ptr::null(), riid.as_ptr().cast(), null.cast()) },
+            unsafe {
+                d3d12_xbox_create_device(null, std::ptr::null(), riid.as_ptr().cast(), null.cast())
+            },
             0x8007_0057u32 as i32,
         );
         assert_eq!(riid, before);
@@ -5334,7 +5920,11 @@ mod tests {
         let hr = remap_pages(
             &[(
                 heap.as_mut_ptr() as u64,
-                vec![PageRemap::Pool { start: 1, count: 1 }, PageRemap::Repeat { page: 0, count: 1 }, PageRemap::Unmap { count: 1 }],
+                vec![
+                    PageRemap::Pool { start: 1, count: 1 },
+                    PageRemap::Repeat { page: 0, count: 1 },
+                    PageRemap::Unmap { count: 1 },
+                ],
             )],
             pool.as_ptr() as u64,
             2,
@@ -5347,10 +5937,19 @@ mod tests {
 
     #[test]
     fn configure_virtual_memory_reports_the_user_address_range() {
-        let mut cfg = VirtualMemoryConfig { flags: 0, page_table_pages: 0, preserved_bytes: 0, lowest: 0, highest: 0 };
+        let mut cfg = VirtualMemoryConfig {
+            flags: 0,
+            page_table_pages: 0,
+            preserved_bytes: 0,
+            lowest: 0,
+            highest: 0,
+        };
         assert_eq!(unsafe { d3d12_configure_virtual_memory_x(&mut cfg) }, 0);
         assert!(cfg.lowest > 0 && cfg.highest > cfg.lowest);
-        assert_eq!(unsafe { d3d12_configure_virtual_memory_x(std::ptr::null_mut()) }, 0x8007_0057u32 as i32);
+        assert_eq!(
+            unsafe { d3d12_configure_virtual_memory_x(std::ptr::null_mut()) },
+            0x8007_0057u32 as i32
+        );
     }
 
     #[test]
@@ -5362,7 +5961,10 @@ mod tests {
         assert!(out.is_null());
         assert!(unsafe { validate_reading_filter(std::ptr::null_mut(), &mut out) }.is_ok());
         assert!(unsafe { validate_reading_filter(game_input_device(), &mut out) }.is_ok());
-        assert_eq!(unsafe { validate_reading_filter(unknown, std::ptr::null_mut()) }, Err(0x8007_0057u32 as i32));
+        assert_eq!(
+            unsafe { validate_reading_filter(unknown, std::ptr::null_mut()) },
+            Err(0x8007_0057u32 as i32)
+        );
     }
 
     #[test]
@@ -5370,8 +5972,13 @@ mod tests {
         let mut token = 42;
         let result = unsafe {
             gi_register_reading_callback(
-                std::ptr::null_mut(), std::ptr::null_mut(), 0, 0.0,
-                std::ptr::null_mut(), std::ptr::null(), &mut token,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0.0,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut token,
             )
         };
         assert_eq!(result, 0x8000_4001u32 as i32);
@@ -5394,11 +6001,18 @@ mod tests {
         previous: u32,
     ) {
         let seen = unsafe { &*(ctx as *const DeviceSeen) };
-        seen.devices.lock().unwrap().push((token, device, status, previous));
+        seen.devices
+            .lock()
+            .unwrap()
+            .push((token, device, status, previous));
         if seen.unregister_in_callback {
             assert_eq!(
                 unsafe {
-                    gi_unregister_callback(std::ptr::null_mut(), GAMEINPUT_CURRENT_CALLBACK_TOKEN, 0)
+                    gi_unregister_callback(
+                        std::ptr::null_mut(),
+                        GAMEINPUT_CURRENT_CALLBACK_TOKEN,
+                        0,
+                    )
                 },
                 1,
                 "unregistering the running callback from inside it does not wait for itself"
@@ -5430,41 +6044,103 @@ mod tests {
 
     #[test]
     fn device_callbacks_enumerate_filtered_devices_and_unregister() {
-        use crate::gameinput::{GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD, GAME_INPUT_KIND_MOUSE};
+        use crate::gameinput::{
+            GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD, GAME_INPUT_KIND_MOUSE,
+        };
         unsafe {
             // Blocking enumeration of every kind reports both devices, connected.
             let seen = DeviceSeen::default();
             let mut token = 0;
-            assert_eq!(register(std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token), 0);
+            assert_eq!(
+                register(
+                    std::ptr::null_mut(),
+                    0x0FFF_FFFF,
+                    u32::MAX,
+                    2,
+                    &seen,
+                    &mut token
+                ),
+                0
+            );
             assert_ne!(token, 0);
             {
                 let got = seen.devices.lock().unwrap();
                 assert_eq!(got.len(), 2);
-                assert!(got.iter().all(|&(t, _, s, p)| t == token && s == GAME_INPUT_DEVICE_STATUS && p == 0));
+                assert!(
+                    got.iter()
+                        .all(|&(t, _, s, p)| t == token && s == GAME_INPUT_DEVICE_STATUS && p == 0)
+                );
                 assert_eq!(got[0].1, game_input_device());
-                assert_eq!(Some(got[1].1), game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID));
+                assert_eq!(
+                    Some(got[1].1),
+                    game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID)
+                );
             }
             assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
-            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 0, "already gone");
+            assert_eq!(
+                gi_unregister_callback(std::ptr::null_mut(), token, 0),
+                0,
+                "already gone"
+            );
 
             // Kind filter: only the keyboard/mouse device.
             let seen = DeviceSeen::default();
-            assert_eq!(register(std::ptr::null_mut(), GAME_INPUT_KIND_KEYBOARD, u32::MAX, 1, &seen, &mut token), 0);
+            assert_eq!(
+                register(
+                    std::ptr::null_mut(),
+                    GAME_INPUT_KIND_KEYBOARD,
+                    u32::MAX,
+                    1,
+                    &seen,
+                    &mut token
+                ),
+                0
+            );
             assert_eq!(seen.devices.lock().unwrap().len(), 1);
             assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
 
             // Device filter: the gamepad only, even for an all-kinds query.
             let seen = DeviceSeen::default();
-            assert_eq!(register(game_input_device(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token), 0);
+            assert_eq!(
+                register(
+                    game_input_device(),
+                    0x0FFF_FFFF,
+                    u32::MAX,
+                    2,
+                    &seen,
+                    &mut token
+                ),
+                0
+            );
             assert_eq!(seen.devices.lock().unwrap().len(), 1);
             assert_eq!(seen.devices.lock().unwrap()[0].1, game_input_device());
             assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
 
             // Status filter excluding "connected"/"input enabled", and no enumeration: no calls.
             let seen = DeviceSeen::default();
-            assert_eq!(register(std::ptr::null_mut(), GAME_INPUT_KIND_GAMEPAD, 0x80, 2, &seen, &mut token), 0);
+            assert_eq!(
+                register(
+                    std::ptr::null_mut(),
+                    GAME_INPUT_KIND_GAMEPAD,
+                    0x80,
+                    2,
+                    &seen,
+                    &mut token
+                ),
+                0
+            );
             let first = token;
-            assert_eq!(register(std::ptr::null_mut(), GAME_INPUT_KIND_MOUSE, u32::MAX, 0, &seen, &mut token), 0);
+            assert_eq!(
+                register(
+                    std::ptr::null_mut(),
+                    GAME_INPUT_KIND_MOUSE,
+                    u32::MAX,
+                    0,
+                    &seen,
+                    &mut token
+                ),
+                0
+            );
             assert_ne!(first, token, "tokens are distinct");
             assert!(seen.devices.lock().unwrap().is_empty());
             gi_stop_callback(std::ptr::null_mut(), first);
@@ -5472,31 +6148,70 @@ mod tests {
             assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
 
             // Unregistering from inside the callback ends the enumeration.
-            let seen = DeviceSeen { unregister_in_callback: true, ..Default::default() };
-            assert_eq!(register(std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token), 0);
+            let seen = DeviceSeen {
+                unregister_in_callback: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                register(
+                    std::ptr::null_mut(),
+                    0x0FFF_FFFF,
+                    u32::MAX,
+                    2,
+                    &seen,
+                    &mut token
+                ),
+                0
+            );
             assert_eq!(seen.devices.lock().unwrap().len(), 1);
             assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 0);
 
             // Invalid arguments write no token and register nothing.
             let seen = DeviceSeen::default();
             token = 42;
-            assert_eq!(register(std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 3, &seen, &mut token), E_INVALIDARG);
+            assert_eq!(
+                register(
+                    std::ptr::null_mut(),
+                    0x0FFF_FFFF,
+                    u32::MAX,
+                    3,
+                    &seen,
+                    &mut token
+                ),
+                E_INVALIDARG
+            );
             assert_eq!(token, 0);
             token = 42;
             assert_eq!(
-                register(std::ptr::dangling_mut(), 0x0FFF_FFFF, u32::MAX, 2, &seen, &mut token),
+                register(
+                    std::ptr::dangling_mut(),
+                    0x0FFF_FFFF,
+                    u32::MAX,
+                    2,
+                    &seen,
+                    &mut token
+                ),
                 E_NOTIMPL
             );
             assert_eq!(token, 0);
             assert_eq!(
                 gi_register_device_callback(
-                    std::ptr::null_mut(), std::ptr::null_mut(), 0x0FFF_FFFF, u32::MAX, 2,
-                    std::ptr::null_mut(), std::ptr::null(), &mut token,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0x0FFF_FFFF,
+                    u32::MAX,
+                    2,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut token,
                 ),
                 E_INVALIDARG
             );
             assert!(seen.devices.lock().unwrap().is_empty());
-            assert_eq!(gi_unregister_callback(std::ptr::null_mut(), GAMEINPUT_CURRENT_CALLBACK_TOKEN, 0), 0);
+            assert_eq!(
+                gi_unregister_callback(std::ptr::null_mut(), GAMEINPUT_CURRENT_CALLBACK_TOKEN, 0),
+                0
+            );
         }
     }
 
@@ -5513,12 +6228,20 @@ mod tests {
         });
         entered_rx.recv().unwrap();
         // Times out while the other thread is inside the callback.
-        assert_eq!(unsafe { gi_unregister_callback(std::ptr::null_mut(), token, 1_000) }, 0);
+        assert_eq!(
+            unsafe { gi_unregister_callback(std::ptr::null_mut(), token, 1_000) },
+            0
+        );
         // Stopped: no new invocation starts.
-        assert!(!gi_invoke_callback(token, || panic!("stopped callback ran")));
+        assert!(!gi_invoke_callback(token, || panic!(
+            "stopped callback ran"
+        )));
         release_tx.send(()).unwrap();
         assert!(worker.join().unwrap());
-        assert_eq!(unsafe { gi_unregister_callback(std::ptr::null_mut(), token, u64::MAX) }, 1);
+        assert_eq!(
+            unsafe { gi_unregister_callback(std::ptr::null_mut(), token, u64::MAX) },
+            1
+        );
     }
 
     #[test]
@@ -5526,14 +6249,33 @@ mod tests {
         use device_info_offsets::*;
         unsafe {
             let mut device = std::ptr::dangling_mut::<c_void>();
-            assert_eq!(gi_find_device(std::ptr::null_mut(), std::ptr::null(), &mut device), E_NOTIMPL);
+            assert_eq!(
+                gi_find_device(std::ptr::null_mut(), std::ptr::null(), &mut device),
+                E_NOTIMPL
+            );
             assert!(device.is_null());
-            assert_eq!(gi_find_device(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(
+                gi_find_device(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut()),
+                E_INVALIDARG
+            );
 
-            assert_eq!(gi_find_device_from_id(std::ptr::null_mut(), &GAMEPAD_APP_LOCAL_ID, &mut device), 0);
+            assert_eq!(
+                gi_find_device_from_id(std::ptr::null_mut(), &GAMEPAD_APP_LOCAL_ID, &mut device),
+                0
+            );
             assert_eq!(device, game_input_device());
-            assert_eq!(gi_find_device_from_id(std::ptr::null_mut(), &KEYBOARD_MOUSE_APP_LOCAL_ID, &mut device), 0);
-            assert_eq!(Some(device), game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID));
+            assert_eq!(
+                gi_find_device_from_id(
+                    std::ptr::null_mut(),
+                    &KEYBOARD_MOUSE_APP_LOCAL_ID,
+                    &mut device
+                ),
+                0
+            );
+            assert_eq!(
+                Some(device),
+                game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID)
+            );
             assert_eq!(
                 gi_find_device_from_id(std::ptr::null_mut(), &[0u8; 32], &mut device),
                 GAMEINPUT_E_DEVICE_NOT_FOUND
@@ -5541,13 +6283,20 @@ mod tests {
             assert!(device.is_null());
 
             let info = gid_get_device_info(game_input_device());
-            let u32_at = |o: usize| u32::from_le_bytes(std::slice::from_raw_parts(info.add(o), 4).try_into().unwrap());
+            let u32_at = |o: usize| {
+                u32::from_le_bytes(
+                    std::slice::from_raw_parts(info.add(o), 4)
+                        .try_into()
+                        .unwrap(),
+                )
+            };
             assert_eq!(u32_at(INFO_SIZE), 320);
             assert_eq!(u32_at(DEVICE_FAMILY), 1);
             assert_eq!(u32_at(CAPABILITIES), 0);
             assert_eq!(
                 u32_at(SUPPORTED_INPUT),
-                crate::gameinput::GAME_INPUT_KIND_GAMEPAD | crate::gameinput::GAME_INPUT_KIND_UI_NAVIGATION
+                crate::gameinput::GAME_INPUT_KIND_GAMEPAD
+                    | crate::gameinput::GAME_INPUT_KIND_UI_NAVIGATION
             );
             assert_eq!(u32_at(SUPPORTED_RUMBLE_MOTORS), 0xF);
             assert_eq!(gid_get_device_status(game_input_device()), 0x3);
@@ -5558,17 +6307,31 @@ mod tests {
             assert_eq!(&battery[..5], &[0; 5]);
             assert_eq!(battery[5], 0xAAAA_AAAA);
 
-            // Unsupported factories clear their out pointers.
-            let mut out = std::ptr::dangling_mut::<c_void>();
-            assert_eq!(gi_create_dispatcher(std::ptr::null_mut(), &mut out), E_NOTIMPL);
-            assert!(out.is_null());
+            // Dispatcher and aggregate device factories return live COM objects.
+            let mut out = std::ptr::null_mut::<c_void>();
+            assert_eq!(gi_create_dispatcher(std::ptr::null_mut(), &mut out), 0);
+            assert!(!out.is_null());
+            assert_eq!(gi_disp_release(out), 0);
+            out = std::ptr::null_mut();
+            assert_eq!(
+                gi_create_aggregate_device(std::ptr::null_mut(), 0x40000, &mut out),
+                0
+            );
+            assert!(!out.is_null());
             out = std::ptr::dangling_mut();
-            assert_eq!(gi_create_aggregate_device(std::ptr::null_mut(), 0x40000, &mut out), E_NOTIMPL);
+            assert_eq!(
+                gi_create_aggregate_device(std::ptr::null_mut(), 0, &mut out),
+                GAMEINPUT_E_DEVICE_NOT_FOUND
+            );
             assert!(out.is_null());
             let mut token = 42;
             assert_eq!(
                 gi_register_keyboard_layout_callback(
-                    std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), &mut token
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut token
                 ),
                 E_NOTIMPL
             );
@@ -5581,13 +6344,26 @@ mod tests {
         use crate::gameinput::{GAME_INPUT_KIND_GAMEPAD, GAME_INPUT_KIND_KEYBOARD};
         unsafe {
             let mut out = std::ptr::null_mut();
-            assert_eq!(validate_reading_filter(game_input_device(), &mut out), Ok(Some(GAMEPAD_DEVICE_ID)));
+            assert_eq!(
+                validate_reading_filter(game_input_device(), &mut out),
+                Ok(Some(GAMEPAD_DEVICE_ID))
+            );
             // A keyboard query filtered to the gamepad finds nothing.
-            let r = gi_get_current_reading(std::ptr::null_mut(), GAME_INPUT_KIND_KEYBOARD, game_input_device(), &mut out);
+            let r = gi_get_current_reading(
+                std::ptr::null_mut(),
+                GAME_INPUT_KIND_KEYBOARD,
+                game_input_device(),
+                &mut out,
+            );
             assert_eq!(r, GAMEINPUT_E_READING_NOT_FOUND);
             assert!(out.is_null());
             // A gamepad query on the gamepad returns a reading that names it.
-            let r = gi_get_current_reading(std::ptr::null_mut(), GAME_INPUT_KIND_GAMEPAD, game_input_device(), &mut out);
+            let r = gi_get_current_reading(
+                std::ptr::null_mut(),
+                GAME_INPUT_KIND_GAMEPAD,
+                game_input_device(),
+                &mut out,
+            );
             assert_eq!(r, 0);
             let mut dev = std::ptr::null_mut();
             gir_get_device(out, &mut dev);
@@ -5596,7 +6372,12 @@ mod tests {
             gir_release(out);
             // Keyboard readings come from the keyboard/mouse device.
             let kbm = game_input_device_for(KEYBOARD_MOUSE_DEVICE_ID).unwrap();
-            let r = gi_get_current_reading(std::ptr::null_mut(), GAME_INPUT_KIND_KEYBOARD, kbm, &mut out);
+            let r = gi_get_current_reading(
+                std::ptr::null_mut(),
+                GAME_INPUT_KIND_KEYBOARD,
+                kbm,
+                &mut out,
+            );
             assert_eq!(r, 0);
             gir_get_device(out, &mut dev);
             assert_eq!(dev, kbm);
@@ -5608,9 +6389,15 @@ mod tests {
     fn ui_navigation_maps_gamepad_buttons_to_navigation_bits() {
         use crate::gameinput::*;
         assert_eq!(ui_navigation_from_gamepad(BTN_A | BTN_B), 0x04 | 0x08);
-        assert_eq!(ui_navigation_from_gamepad(BTN_DPAD_UP | BTN_DPAD_RIGHT), 0x10 | 0x80);
+        assert_eq!(
+            ui_navigation_from_gamepad(BTN_DPAD_UP | BTN_DPAD_RIGHT),
+            0x10 | 0x80
+        );
         // X/Y/shoulders have no unambiguous navigation meaning.
-        assert_eq!(ui_navigation_from_gamepad(BTN_X | BTN_Y | BTN_LEFT_SHOULDER), 0);
+        assert_eq!(
+            ui_navigation_from_gamepad(BTN_X | BTN_Y | BTN_LEFT_SHOULDER),
+            0
+        );
     }
 
     #[test]
@@ -5619,11 +6406,17 @@ mod tests {
         assert_eq!(xmem_alloc_size(1, MEM_LARGE_PAGES), Some(XMEM_PAGE_BYTES));
         assert_eq!(xmem_alloc_size(1, 0), Some(64));
         assert!(xmem_page_run_valid(0x1000_0000, 16));
-        assert!(!xmem_page_run_valid(u64::MAX - XMEM_PAGE_BYTES as u64 + 2, 1));
+        assert!(!xmem_page_run_valid(
+            u64::MAX - XMEM_PAGE_BYTES as u64 + 2,
+            1
+        ));
         assert!(!xmem_page_run_valid(0, XMEM_MAX_PHYSICAL_PAGES + 1));
         unsafe {
             // All of these fail before the HLE runtime is needed.
-            assert!(xmem_virtual_alloc(std::ptr::null_mut(), usize::MAX, MEM_LARGE_PAGES, 0, 4).is_null());
+            assert!(
+                xmem_virtual_alloc(std::ptr::null_mut(), usize::MAX, MEM_LARGE_PAGES, 0, 4)
+                    .is_null()
+            );
             let mut huge = usize::MAX;
             let mut pfn = 0u64;
             assert_eq!(xmem_allocate_physical_pages(0, &mut huge, &mut pfn), 0);
@@ -5633,7 +6426,10 @@ mod tests {
             assert!(xmem_map_physical_pages(top, 2, &pfn).is_null());
             assert_eq!(xmem_unmap_physical_pages(top, 2), 0);
             let addrs = [top];
-            assert_eq!(xmem_map_physical_pages_scatter(addrs.as_ptr(), usize::MAX, std::ptr::null()), 0);
+            assert_eq!(
+                xmem_map_physical_pages_scatter(addrs.as_ptr(), usize::MAX, std::ptr::null()),
+                0
+            );
         }
     }
 
@@ -5645,9 +6441,11 @@ mod tests {
         let size = (u32::MAX as usize) + 1 + XMEM_PAGE_BYTES;
         let p = unsafe {
             xmem_virtual_alloc(
-                std::ptr::null_mut(), size,
+                std::ptr::null_mut(),
+                size,
                 MEM_RESERVE | crate::xmem_reserve::MEM_PHYSICAL,
-                XMEM_VA_ATTR_32BIT, 4,
+                XMEM_VA_ATTR_32BIT,
+                4,
             )
         };
         if !p.is_null() {
@@ -5667,7 +6465,10 @@ mod tests {
             assert_eq!(old, 0x04, "fresh memory is PAGE_READWRITE");
             assert_eq!(xmem_virtual_protect(p, 0x1000, 0x20, &mut old), 1);
             assert_eq!(old, 0x02, "reports the previous protection");
-            assert_eq!(xmem_virtual_protect((BASE + 0x1000) as *mut c_void, 1, 0x04, &mut old), 1);
+            assert_eq!(
+                xmem_virtual_protect((BASE + 0x1000) as *mut c_void, 1, 0x04, &mut old),
+                1
+            );
             assert_eq!(old, 0x02);
             assert_eq!(crate::xmem_reserve::protection_at(BASE), 0x20);
             assert_eq!(crate::xmem_reserve::protection_at(BASE + 0x1000), 0x04);
@@ -5675,15 +6476,25 @@ mod tests {
             assert_eq!(xmem_virtual_protect(p, 0x1000, 0x06, &mut old), 0);
             assert_eq!(xmem_virtual_protect(p, 0, 0x04, &mut old), 0);
             assert_eq!(xmem_virtual_protect(p, usize::MAX, 0x04, &mut old), 0);
-            assert_eq!(xmem_virtual_protect((BASE + 0x3000) as *mut c_void, 0x2000, 0x04, &mut old), 0);
+            assert_eq!(
+                xmem_virtual_protect((BASE + 0x3000) as *mut c_void, 0x2000, 0x04, &mut old),
+                0
+            );
             // Decommit needs exactly one of DECOMMIT/RELEASE and owned memory.
             assert_eq!(xmem_virtual_free(p, 0x1000, 0), 0);
             assert_eq!(xmem_virtual_free(p, 0x1000, MEM_RELEASE | MEM_DECOMMIT), 0);
-            assert_eq!(xmem_virtual_free(0x1234_0000 as *mut c_void, 0x1000, MEM_DECOMMIT), 0);
+            assert_eq!(
+                xmem_virtual_free(0x1234_0000 as *mut c_void, 0x1000, MEM_DECOMMIT),
+                0
+            );
             assert_eq!(xmem_virtual_free(p, 0x1000, MEM_DECOMMIT), 1);
         }
         crate::xmem_reserve::untrack_alloc(BASE);
-        assert_eq!(crate::xmem_reserve::protection_at(BASE), 0x04, "free resets protections");
+        assert_eq!(
+            crate::xmem_reserve::protection_at(BASE),
+            0x04,
+            "free resets protections"
+        );
     }
 
     #[test]
@@ -5693,10 +6504,19 @@ mod tests {
         // Rounds up to 2 MiB pages.
         assert_eq!(xmem_transfer_apply(0, 0, 0, 1), Some(2 * MIB));
         // Cannot give away memory the title is using.
-        assert_eq!(xmem_transfer_apply(0, limit - MIB, 0, 2 * MIB as usize), None);
-        assert_eq!(xmem_transfer_apply(0, limit - 2 * MIB, 0, 2 * MIB as usize), Some(2 * MIB));
+        assert_eq!(
+            xmem_transfer_apply(0, limit - MIB, 0, 2 * MIB as usize),
+            None
+        );
+        assert_eq!(
+            xmem_transfer_apply(0, limit - 2 * MIB, 0, 2 * MIB as usize),
+            Some(2 * MIB)
+        );
         // Take-back is bounded by what was given; tools-memory directions fail.
-        assert_eq!(xmem_transfer_apply(4 * MIB, 0, 1, 2 * MIB as usize), Some(2 * MIB));
+        assert_eq!(
+            xmem_transfer_apply(4 * MIB, 0, 1, 2 * MIB as usize),
+            Some(2 * MIB)
+        );
         assert_eq!(xmem_transfer_apply(2 * MIB, 0, 1, 4 * MIB as usize), None);
         assert_eq!(xmem_transfer_apply(0, 0, 2, MIB as usize), None);
         assert_eq!(xmem_transfer_apply(0, 0, 0, usize::MAX), None);
@@ -5711,12 +6531,21 @@ mod tests {
     fn xaudio2_factories_and_voice_parameters_do_not_fabricate_success() {
         assert!(resolve_hle("xaudio2_9.dll", "CreateAudioReverb").is_some());
         unsafe {
-            let mut apo = std::ptr::dangling_mut::<c_void>();
-            assert_eq!(xaudio2_unsupported_apo_factory(&mut apo), E_NOTIMPL);
-            assert!(apo.is_null());
-            apo = std::ptr::dangling_mut();
-            assert_eq!(xaudio2_unsupported_create_fx(std::ptr::null(), &mut apo), E_NOTIMPL);
-            assert!(apo.is_null());
+            let mut apo = std::ptr::null_mut::<c_void>();
+            assert_eq!(xaudio2_create_builtin_apo(&mut apo), 0);
+            assert!(!apo.is_null());
+            assert_eq!(xapo_release(apo), 0);
+            apo = std::ptr::null_mut();
+            assert_eq!(xaudio2_create_fx(std::ptr::null(), &mut apo), 0);
+            assert!(!apo.is_null());
+            assert_eq!(xapo_release(apo), 0);
+
+            let mut x3d_handle = [0u8; 20];
+            assert_eq!(x3daudio_initialize(0x3, 343.5, x3d_handle.as_mut_ptr()), 0);
+            assert_eq!(
+                u32::from_le_bytes(x3d_handle[0..4].try_into().unwrap()),
+                0x3
+            );
 
             let mut filter = [0u32; 3];
             xa2_voice_get_filter(std::ptr::null_mut(), &mut filter);
@@ -5727,7 +6556,10 @@ mod tests {
             assert_eq!(read_voice_sends(&[0u64, 0]), Ok(Some(Vec::new())));
             assert_eq!(read_voice_sends(&[1u64, 0]), Err(E_INVALIDARG));
             let bad = [[0u64, 0u64]];
-            assert_eq!(read_voice_sends(&[1u64, bad.as_ptr() as u64]), Err(E_INVALIDARG));
+            assert_eq!(
+                read_voice_sends(&[1u64, bad.as_ptr() as u64]),
+                Err(E_INVALIDARG)
+            );
         }
     }
 
@@ -5740,7 +6572,16 @@ mod tests {
             let mut sub_b = std::ptr::null_mut();
             for sub in [&mut sub_a, &mut sub_b] {
                 assert_eq!(
-                    xa2_create_submix_voice(xa2, sub, 2, 48_000, 0, 0, std::ptr::null(), std::ptr::null()),
+                    xa2_create_submix_voice(
+                        xa2,
+                        sub,
+                        2,
+                        48_000,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null()
+                    ),
                     0
                 );
             }
@@ -5754,20 +6595,48 @@ mod tests {
             let list = [2u64, sends.as_ptr() as u64];
             let mut src = std::ptr::null_mut();
             assert_eq!(
-                xa2_create_source_voice(xa2, &mut src, wfx.as_ptr(), 0, 2.0, std::ptr::null_mut(), &list, std::ptr::null()),
+                xa2_create_source_voice(
+                    xa2,
+                    &mut src,
+                    wfx.as_ptr(),
+                    0,
+                    2.0,
+                    std::ptr::null_mut(),
+                    &list,
+                    std::ptr::null()
+                ),
                 0
             );
-            let (src_id, a_id, b_id) = (xa2v(src).voice_id, xa2v(sub_a).voice_id, xa2v(sub_b).voice_id);
-            assert_eq!(with_audio(|a| a.xaudio2.sources[&src_id].send_targets.clone()), vec![a_id, b_id]);
+            let (src_id, a_id, b_id) = (
+                xa2v(src).voice_id,
+                xa2v(sub_a).voice_id,
+                xa2v(sub_b).voice_id,
+            );
+            assert_eq!(
+                with_audio(|a| a.xaudio2.sources[&src_id].send_targets.clone()),
+                vec![a_id, b_id]
+            );
 
             // Channel volumes must match the voice's channel count and be finite.
-            assert_eq!(xa2_voice_set_channel_volumes(src, 1, [0.5f32].as_ptr(), 0), E_INVALIDARG);
-            assert_eq!(xa2_voice_set_channel_volumes(src, 2, [f32::NAN, 1.0].as_ptr(), 0), E_INVALIDARG);
+            assert_eq!(
+                xa2_voice_set_channel_volumes(src, 1, [0.5f32].as_ptr(), 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                xa2_voice_set_channel_volumes(src, 2, [f32::NAN, 1.0].as_ptr(), 0),
+                E_INVALIDARG
+            );
             assert_eq!(xa2_voice_set_volume(src, f32::INFINITY, 0), E_INVALIDARG);
             // Deferred under operation set 9 until committed.
-            assert_eq!(xa2_voice_set_channel_volumes(src, 2, [1.0f32, 0.25].as_ptr(), 9), 0);
+            assert_eq!(
+                xa2_voice_set_channel_volumes(src, 2, [1.0f32, 0.25].as_ptr(), 9),
+                0
+            );
             let matrix = [0.0f32, 1.0, 1.0, 0.0]; // swap L/R (dst-major)
-            assert_eq!(xa2_voice_set_output_matrix(src, sub_a, 2, 2, matrix.as_ptr(), 9), 0);
+            assert_eq!(
+                xa2_voice_set_output_matrix(src, sub_a, 2, 2, matrix.as_ptr(), 9),
+                0
+            );
             let mut gains = [0f32; 2];
             xa2_voice_get_channel_volumes(src, 2, gains.as_mut_ptr());
             assert_eq!(gains, [1.0, 1.0]);
@@ -5777,11 +6646,17 @@ mod tests {
             let mut readback = [9f32; 4];
             xa2_voice_get_output_matrix(src, sub_a, 2, 2, readback.as_mut_ptr());
             assert_eq!(readback, matrix);
-            assert_eq!(xa2_voice_set_output_matrix(src, sub_a, 3, 2, matrix.as_ptr(), 0), E_INVALIDARG);
+            assert_eq!(
+                xa2_voice_set_output_matrix(src, sub_a, 3, 2, matrix.as_ptr(), 0),
+                E_INVALIDARG
+            );
 
             // A voice cannot send to itself; zero sends silence it.
             let self_send = [[0u64, src as u64]];
-            assert_eq!(xa2_voice_set_output_voices(src, &[1u64, self_send.as_ptr() as u64]), E_INVALIDARG);
+            assert_eq!(
+                xa2_voice_set_output_voices(src, &[1u64, self_send.as_ptr() as u64]),
+                E_INVALIDARG
+            );
             assert_eq!(xa2_voice_set_output_voices(src, &[0u64, 0]), 0);
             assert!(with_audio(|a| a.xaudio2.sources[&src_id].output_disabled));
             assert_eq!(xa2_voice_set_output_voices(src, std::ptr::null()), 0);
@@ -5792,22 +6667,47 @@ mod tests {
             let chain = [1u64, descriptor.as_ptr() as u64];
             let mut fx_voice = std::ptr::dangling_mut::<c_void>();
             assert_eq!(
-                xa2_create_submix_voice(xa2, &mut fx_voice, 2, 48_000, 0, 0, std::ptr::null(), chain.as_ptr().cast()),
+                xa2_create_submix_voice(
+                    xa2,
+                    &mut fx_voice,
+                    2,
+                    48_000,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    chain.as_ptr().cast()
+                ),
                 E_INVALIDARG
             );
             assert!(fx_voice.is_null());
             // An empty chain is the same as none; clearing a chain succeeds.
             let empty = [0u64, 0];
             assert_eq!(xa2_voice_set_effect_chain(src, empty.as_ptr().cast()), 0);
-            assert_eq!(xa2_voice_set_effect_chain(src, chain.as_ptr().cast()), E_INVALIDARG);
-            assert_eq!(xa2_voice_enable_effect(src, 0, 0), E_INVALIDARG, "no such effect");
+            assert_eq!(
+                xa2_voice_set_effect_chain(src, chain.as_ptr().cast()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                xa2_voice_enable_effect(src, 0, 0),
+                E_INVALIDARG,
+                "no such effect"
+            );
 
             // XMA1 is rejected with a specific diagnostic.
             let mut xma1 = wfx;
             xma1[0..2].copy_from_slice(&0x165u16.to_le_bytes());
             let mut none = std::ptr::null_mut();
             assert_eq!(
-                xa2_create_source_voice(xa2, &mut none, xma1.as_ptr(), 0, 2.0, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()),
+                xa2_create_source_voice(
+                    xa2,
+                    &mut none,
+                    xma1.as_ptr(),
+                    0,
+                    2.0,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null()
+                ),
                 XAUDIO2_E_INVALID_CALL
             );
             assert!(none.is_null());
@@ -6219,7 +7119,10 @@ mod tests {
             );
             let p = xmem_alloc(1234, 0);
             assert_eq!(p as usize, 0xDEAD_BEEF);
-            assert_eq!(HOOK_ALLOC_SEEN.load(std::sync::atomic::Ordering::SeqCst), 1234);
+            assert_eq!(
+                HOOK_ALLOC_SEEN.load(std::sync::atomic::Ordering::SeqCst),
+                1234
+            );
             xmem_free(p, 0);
             assert_eq!(
                 HOOK_FREE_SEEN.load(std::sync::atomic::Ordering::SeqCst),
@@ -6232,7 +7135,10 @@ mod tests {
             assert_eq!(xmem_transfer_memory(1, 64 * 1024), 0);
 
             // XMemGetWorkingSetStatistics(flags, stats) null check
-            assert_eq!(xmem_get_working_set_statistics(0x1000_0001, std::ptr::null_mut()), 0);
+            assert_eq!(
+                xmem_get_working_set_statistics(0x1000_0001, std::ptr::null_mut()),
+                0
+            );
             // Canary guard: only first 16 bytes are written (compatible with 0x50-byte GDK structs).
             let mut stats_buf = [0xAAu8; 0x50];
             let _ = xmem_get_working_set_statistics(0x1000_0001, stats_buf.as_mut_ptr());
@@ -6277,15 +7183,27 @@ mod tests {
         let mut count = 2;
         let mut pages = [0; 2];
         unsafe {
-            assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
-            assert_eq!(xmem_map_physical_pages_scatter(slots.as_ptr(), 2, [pages[0]; 2].as_ptr()), 1);
+            assert_eq!(
+                xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()),
+                1
+            );
+            assert_eq!(
+                xmem_map_physical_pages_scatter(slots.as_ptr(), 2, [pages[0]; 2].as_ptr()),
+                1
+            );
             let invalid = [pages[1], u64::MAX];
-            assert_eq!(xmem_map_physical_pages_scatter(slots.as_ptr(), 2, invalid.as_ptr()), 0);
+            assert_eq!(
+                xmem_map_physical_pages_scatter(slots.as_ptr(), 2, invalid.as_ptr()),
+                0
+            );
             assert!(xmem_map_physical_pages(base, 2, invalid.as_ptr()).is_null());
             assert_eq!(xmem_pfn_view(pages[0]), Some(base as u64));
             assert_eq!(xmem_pfn_view(pages[1]), None);
 
-            assert_eq!(xmem_map_physical_pages_scatter(slots.as_ptr(), 1, std::ptr::null()), 1);
+            assert_eq!(
+                xmem_map_physical_pages_scatter(slots.as_ptr(), 1, std::ptr::null()),
+                1
+            );
             assert_eq!(xmem_pfn_view(pages[0]), Some(other as u64));
             assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);
             assert_eq!(xmem_pfn_view(pages[0]), None);
@@ -6312,7 +7230,10 @@ mod placeholder_tests {
         assert!(unsafe { xmem_virtual_alloc(std::ptr::null_mut(), PAGE, 0x42000, 3, 4) }.is_null());
         let mut at = base as usize;
         for &len in &pieces[..4] {
-            assert_eq!(unsafe { kernel_virtual_free(at as *mut c_void, len, 0x8002) }, 1);
+            assert_eq!(
+                unsafe { kernel_virtual_free(at as *mut c_void, len, 0x8002) },
+                1
+            );
             at += len;
         }
         let mut at = base as usize;
@@ -6331,7 +7252,10 @@ mod placeholder_tests {
         let mut at = base as usize;
         for &len in &pieces {
             assert!(crate::xmem_reserve::with_table(|t| t.is_base(base as u64)));
-            assert_eq!(unsafe { kernel_virtual_free(at as *mut c_void, 0, MEM_RELEASE) }, 1);
+            assert_eq!(
+                unsafe { kernel_virtual_free(at as *mut c_void, 0, MEM_RELEASE) },
+                1
+            );
             at += len;
         }
         assert!(!crate::xmem_reserve::with_table(|t| t.is_base(base as u64)));

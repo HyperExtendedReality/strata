@@ -48,7 +48,11 @@ mod host {
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn GetThreadDescription(thread: *mut c_void, out: *mut *mut u16) -> i32;
         pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
-        pub fn K32GetProcessMemoryInfo(p: *mut c_void, c: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
+        pub fn K32GetProcessMemoryInfo(
+            p: *mut c_void,
+            c: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
     }
     #[link(name = "ntdll")]
     unsafe extern "system" {
@@ -239,7 +243,11 @@ fn private_bytes() -> u64 {
         let mut c: host::ProcessMemoryCountersEx = std::mem::zeroed();
         c.cb = std::mem::size_of::<host::ProcessMemoryCountersEx>() as u32;
         if host::K32GetProcessMemoryInfo(host::GetCurrentProcess(), &mut c, c.cb) != 0 {
-            return if c.private_usage != 0 { c.private_usage as u64 } else { c.pagefile as u64 };
+            return if c.private_usage != 0 {
+                c.private_usage as u64
+            } else {
+                c.pagefile as u64
+            };
         }
     }
     0
@@ -248,7 +256,8 @@ fn private_bytes() -> u64 {
 /// `BOOL TitleMemoryStatus(TITLEMEMORYSTATUS*)` (and the job-object variant).
 pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -> i32 {
     if out.is_null()
-        || unsafe { (out as *const u32).read_unaligned() } < std::mem::size_of::<TitleMemoryStatus>() as u32
+        || unsafe { (out as *const u32).read_unaligned() }
+            < std::mem::size_of::<TitleMemoryStatus>() as u32
     {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -278,8 +287,10 @@ unsafe fn host_kernel32<F: Copy>(name: &str) -> Option<F> {
     (addr != 0).then(|| unsafe { std::mem::transmute_copy::<usize, F>(&addr) })
 }
 
-type ReadFileFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
-type ReadFileExFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
+type ReadFileFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+type ReadFileExFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
 
 /// `ReadFile` with guarded mirrors on: the kernel does not fault on a
 /// read-only block, so the blocks it writes are opened first (and held while
@@ -336,6 +347,10 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
         "AllocateTitlePhysicalPages" => allocate_title_physical_pages as *const () as usize,
         "FreeTitlePhysicalPages" => free_title_physical_pages as *const () as usize,
         "MapTitlePhysicalPages" => map_title_physical_pages as *const () as usize,
+        "VirtualAlloc" => crate::thunks::kernel_virtual_alloc as *const () as usize,
+        "VirtualAlloc2" | "VirtualAlloc2FromApp" => {
+            crate::thunks::kernel_virtual_alloc2 as *const () as usize
+        }
         "VirtualFree" => crate::thunks::kernel_virtual_free as *const () as usize,
         "GetConsoleType" => get_console_type as *const () as usize,
         "GetSystemOSVersion" => get_system_os_version as *const () as usize,
@@ -352,7 +367,15 @@ mod tests {
 
     #[test]
     fn os_version_packs_and_saturates() {
-        assert_eq!(pack_os_version(10, 0, 26100), SystemOsVersionInfo { major: 10, minor: 0, build: 26100, revision: 0 });
+        assert_eq!(
+            pack_os_version(10, 0, 26100),
+            SystemOsVersionInfo {
+                major: 10,
+                minor: 0,
+                build: 26100,
+                revision: 0
+            }
+        );
         assert_eq!(pack_os_version(999, 1, 70000).major, 255);
         assert_eq!(pack_os_version(10, 0, 70000).build, u16::MAX);
         let mut out = SystemOsVersionInfo::default();
@@ -363,11 +386,28 @@ mod tests {
     #[test]
     fn memory_status_accounts_total_used_and_available() {
         let s = fill_memory_status(1000, 400);
-        assert_eq!((s.total, s.avail, s.title_used, s.title_avail), (1000, 600, 400, 600));
-        assert_eq!(fill_memory_status(100, 500).avail, 0, "usage is clamped to the budget");
-        let mut small = TitleMemoryStatus { length: 8, ..Default::default() };
-        assert_eq!(unsafe { title_memory_status(&mut small) }, 0, "short length is rejected");
-        let mut ok = TitleMemoryStatus { length: std::mem::size_of::<TitleMemoryStatus>() as u32, ..Default::default() };
+        assert_eq!(
+            (s.total, s.avail, s.title_used, s.title_avail),
+            (1000, 600, 400, 600)
+        );
+        assert_eq!(
+            fill_memory_status(100, 500).avail,
+            0,
+            "usage is clamped to the budget"
+        );
+        let mut small = TitleMemoryStatus {
+            length: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { title_memory_status(&mut small) },
+            0,
+            "short length is rejected"
+        );
+        let mut ok = TitleMemoryStatus {
+            length: std::mem::size_of::<TitleMemoryStatus>() as u32,
+            ..Default::default()
+        };
         assert_eq!(unsafe { title_memory_status(&mut ok) }, 1);
         assert!(ok.total > 0 && ok.avail <= ok.total);
         let mut tool = [40u32, 0, 9, 9, 9, 9, 9, 9, 9, 9];
@@ -380,12 +420,31 @@ mod tests {
         unsafe {
             let mut count = 3usize;
             let mut pages = [0usize; 3];
-            assert_eq!(allocate_title_physical_pages(std::ptr::null_mut(), 0, &mut count, pages.as_mut_ptr()), 1);
+            assert_eq!(
+                allocate_title_physical_pages(
+                    std::ptr::null_mut(),
+                    0,
+                    &mut count,
+                    pages.as_mut_ptr()
+                ),
+                1
+            );
             assert_eq!(count, 3);
             assert!(pages.iter().all(|&p| p != 0));
-            assert_eq!(free_title_physical_pages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
+            assert_eq!(
+                free_title_physical_pages(std::ptr::null_mut(), 3, pages.as_mut_ptr()),
+                1
+            );
             let mut zero = 0usize;
-            assert_eq!(allocate_title_physical_pages(std::ptr::null_mut(), 0, &mut zero, pages.as_mut_ptr()), 0);
+            assert_eq!(
+                allocate_title_physical_pages(
+                    std::ptr::null_mut(),
+                    0,
+                    &mut zero,
+                    pages.as_mut_ptr()
+                ),
+                0
+            );
         }
     }
 

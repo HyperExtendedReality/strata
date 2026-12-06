@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackingKind {
-    /// Zero-copy host memory (`VK_EXT_external_memory_host`).
+    /// Tier 0: Direct-mapped ReBAR VRAM (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`).
+    RebarDirect,
+    /// Tier 1: Zero-copy host memory (`VK_EXT_external_memory_host`).
     ZeroCopyHost,
-    /// GPU-resident VRAM mirror (updated via async copy queue / dirty hash).
+    /// Tier 2: GPU-resident VRAM mirror (updated via async copy queue / dirty hash).
     VramMirror,
 }
 
@@ -26,7 +28,10 @@ pub struct MemoryRegion {
 pub enum MemoryRegisterError {
     ZeroSize,
     AddressOverflow,
-    OverlapsExisting { existing_base: u64, existing_size: u64 },
+    OverlapsExisting {
+        existing_base: u64,
+        existing_size: u64,
+    },
 }
 
 /// Maps contiguous console memory ranges to real 64-bit Vulkan BDA addresses,
@@ -135,14 +140,21 @@ impl AddressSpace {
         };
         let end = console_base.saturating_add(removed.size);
         let first_page = console_base & !(Self::PAGE_SIZE - 1);
-        let retired: Vec<_> = self.virtual_pages.range(first_page..end).filter_map(|(&view, _)| {
-            let page_end = view.saturating_add(Self::PAGE_SIZE);
-            // A page can contain multiple disjoint regions. Retain the view
-            // while any surviving region still intersects it.
-            let used = self.regions.range(..page_end).next_back()
-                .is_some_and(|(&base, region)| base.saturating_add(region.size) > view);
-            (!used).then_some(view)
-        }).collect();
+        let retired: Vec<_> = self
+            .virtual_pages
+            .range(first_page..end)
+            .filter_map(|(&view, _)| {
+                let page_end = view.saturating_add(Self::PAGE_SIZE);
+                // A page can contain multiple disjoint regions. Retain the view
+                // while any surviving region still intersects it.
+                let used = self
+                    .regions
+                    .range(..page_end)
+                    .next_back()
+                    .is_some_and(|(&base, region)| base.saturating_add(region.size) > view);
+                (!used).then_some(view)
+            })
+            .collect();
         for view in retired {
             self.unmap_physical_view(view);
         }
@@ -168,7 +180,10 @@ impl AddressSpace {
         let Some(phys_page) = self.virtual_pages.remove(&view_va) else {
             return false;
         };
-        let views = self.phys_views.get_mut(&phys_page).expect("indexed physical views");
+        let views = self
+            .phys_views
+            .get_mut(&phys_page)
+            .expect("indexed physical views");
         views.retain(|&v| v != view_va);
         if views.is_empty() {
             self.phys_views.remove(&phys_page);
@@ -189,7 +204,8 @@ impl AddressSpace {
     /// Forget physical write epochs only after the corresponding GPU work has
     /// completed. In particular, unmapping the last view is not a completion.
     pub fn retire_completed_epochs(&mut self, completed_epoch: u64) {
-        self.phys_page_epochs.retain(|_, epoch| *epoch > completed_epoch);
+        self.phys_page_epochs
+            .retain(|_, epoch| *epoch > completed_epoch);
     }
 
     /// Return every virtual address aliasing `phys_page` so guards apply to all views atomically.
@@ -325,8 +341,7 @@ impl MemorySubsystemRuntime {
         len: u64,
         submission_seq: u64,
     ) -> bool {
-        self.hot_piece_compare
-            .record_touch(va, len, submission_seq)
+        self.hot_piece_compare.record_touch(va, len, submission_seq)
     }
 
     pub fn step_frame_residency(
@@ -380,7 +395,9 @@ mod memory_subsystem_wiring_tests {
         assert!(rt.should_defer_hot_card_compare(0x1000, 4096, 3));
 
         rt.residency.register(7, 4 * 1024 * 1024, 1);
-        rt.residency.orphan_tracker.mark_orphaned(7, 4 * 1024 * 1024, 10);
+        rt.residency
+            .orphan_tracker
+            .mark_orphaned(7, 4 * 1024 * 1024, 10);
         let (budget, evicted) = rt.step_frame_residency(20, 500, 16_000);
         assert!(budget >= rt.page_migration_budget.min_budget_bytes);
         assert_eq!(evicted, vec![7]);
@@ -451,13 +468,15 @@ mod address_space_alias_hazard_tests {
     fn retiring_unaligned_regions_preserves_shared_page_until_last_region() {
         let mut space = AddressSpace::new();
         for base in [0x1000_1000, 0x1000_3000] {
-            space.try_register(MemoryRegion {
-                console_base: base,
-                size: 0x1000,
-                host_bda: base,
-                kind: BackingKind::VramMirror,
-                last_gpu_write_epoch: 0,
-            }).unwrap();
+            space
+                .try_register(MemoryRegion {
+                    console_base: base,
+                    size: 0x1000,
+                    host_bda: base,
+                    kind: BackingKind::VramMirror,
+                    last_gpu_write_epoch: 0,
+                })
+                .unwrap();
         }
         space.map_physical_view(7, 0x1000_1234);
         space.remove_region(0x1000_1000);
@@ -523,7 +542,10 @@ mod address_space_alias_hazard_tests {
         // Overlaps both earlier ranges: both retire, with their views.
         space.register(region(0x1001_0000, 0x2_0000));
         assert_eq!(space.translate(0x1000_0000), None);
-        assert_eq!(space.translate(0x1001_0000), Some(0xA000_0000 + 0x1001_0000));
+        assert_eq!(
+            space.translate(0x1001_0000),
+            Some(0xA000_0000 + 0x1001_0000)
+        );
         assert!(space.views_of_physical_page(7).is_empty());
         assert!(space.views_of_physical_page(8).is_empty());
         // The replacement range starts with no aliases.
@@ -553,7 +575,10 @@ mod address_space_alias_hazard_tests {
     #[test]
     fn zero_sized_and_overflowing_registrations_are_rejected() {
         let mut space = AddressSpace::new();
-        assert_eq!(space.try_register(region(0x1000, 0)), Err(MemoryRegisterError::ZeroSize));
+        assert_eq!(
+            space.try_register(region(0x1000, 0)),
+            Err(MemoryRegisterError::ZeroSize)
+        );
         assert_eq!(
             space.try_register(region(u64::MAX - 1, 4)),
             Err(MemoryRegisterError::AddressOverflow)
@@ -565,9 +590,13 @@ mod address_space_alias_hazard_tests {
     #[test]
     fn translation_handles_host_address_overflow() {
         let mut space = AddressSpace::new();
-        space.register(MemoryRegion { console_base: 0x10000, size: 0x10000,
-            host_bda: u64::MAX - 4, kind: BackingKind::VramMirror,
-            last_gpu_write_epoch: 0 });
+        space.register(MemoryRegion {
+            console_base: 0x10000,
+            size: 0x10000,
+            host_bda: u64::MAX - 4,
+            kind: BackingKind::VramMirror,
+            last_gpu_write_epoch: 0,
+        });
         assert_eq!(space.translate(0x10004), Some(u64::MAX));
         assert_eq!(space.translate(0x10005), None);
     }
@@ -665,7 +694,11 @@ impl CoherentPoolConfig {
         };
         Self {
             coherent: flag("STRATA_POOL_COHERENT", "STRATA_POOL_COHERENT", true),
-            diff_only: flag("STRATA_POOL_COHERENT_DIFF", "STRATA_POOL_COHERENT_DIFF", true),
+            diff_only: flag(
+                "STRATA_POOL_COHERENT_DIFF",
+                "STRATA_POOL_COHERENT_DIFF",
+                true,
+            ),
             narrow_blocks: flag(
                 "STRATA_POOL_COHERENT_NARROW",
                 "STRATA_POOL_COHERENT_NARROW",
@@ -952,7 +985,11 @@ impl HeapTopology {
     /// Largest device-local heap (the VRAM pool on a discrete GPU).
     pub fn vram_heap_bytes(&self) -> u64 {
         (0..self.mp.memory_heap_count.min(16) as usize)
-            .filter(|&i| self.mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .filter(|&i| {
+                self.mp.memory_heaps[i]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            })
             .map(|i| self.mp.memory_heaps[i].size)
             .max()
             .unwrap_or(0)
@@ -997,14 +1034,20 @@ impl HeapTopology {
                 .map(|(_, _, std::cmp::Reverse(i), h)| (i, h))
         };
         let pick = |c: Option<(u32, u32)>, demoted: bool| {
-            c.map(|(type_index, heap_index)| TierChoice { type_index, heap_index, demoted })
+            c.map(|(type_index, heap_index)| TierChoice {
+                type_index,
+                heap_index,
+                demoted,
+            })
         };
         let b = |c: bool, n: u32| if c { n } else { 0 };
         match tier {
             MemoryTier::RebarDirect => {
                 let req = F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT;
                 let bar_ok = |h: u32| !discrete || self.heap_size(h) > LEGACY_BAR_BYTES;
-                let c = best(req, &|f, h| b(bar_ok(h), 8) + b(!f.contains(F::HOST_CACHED), 1));
+                let c = best(req, &|f, h| {
+                    b(bar_ok(h), 8) + b(!f.contains(F::HOST_CACHED), 1)
+                });
                 pick(c.filter(|&(_, h)| bar_ok(h)), false)
             }
             MemoryTier::VramMirror => {
@@ -1014,15 +1057,23 @@ impl HeapTopology {
                     if c.is_some() {
                         return pick(c, false);
                     }
-                    let c = best(F::HOST_VISIBLE | F::HOST_COHERENT, &|f, _| b(!f.contains(F::HOST_CACHED), 1));
+                    let c = best(F::HOST_VISIBLE | F::HOST_COHERENT, &|f, _| {
+                        b(!f.contains(F::HOST_CACHED), 1)
+                    });
                     pick(c, true)
                 } else {
                     // APU carve-out: a device-local heap far smaller than the shared pool is
                     // not where a zero-copy mirror belongs; use the big coherent pool instead.
                     let local = best(F::DEVICE_LOCAL, &|_, _| 0);
-                    let shared = best(F::HOST_VISIBLE | F::HOST_COHERENT, &|f, _| b(f.contains(F::DEVICE_LOCAL), 1));
+                    let shared = best(F::HOST_VISIBLE | F::HOST_COHERENT, &|f, _| {
+                        b(f.contains(F::DEVICE_LOCAL), 1)
+                    });
                     match (local, shared) {
-                        (Some((_, lh)), Some((_, sh))) if self.heap_size(lh) < self.heap_size(sh) / 4 => pick(shared, false),
+                        (Some((_, lh)), Some((_, sh)))
+                            if self.heap_size(lh) < self.heap_size(sh) / 4 =>
+                        {
+                            pick(shared, false)
+                        }
                         (Some(_), _) => pick(local, false),
                         (None, s) => pick(s, true),
                     }
@@ -1031,9 +1082,15 @@ impl HeapTopology {
             MemoryTier::HostUpload => {
                 let req = F::HOST_VISIBLE | F::HOST_COHERENT;
                 let c = best(req, &|f, _| {
-                    b(!discrete || !f.contains(F::DEVICE_LOCAL), 4) + b(!f.contains(F::HOST_CACHED), 2)
+                    b(!discrete || !f.contains(F::DEVICE_LOCAL), 4)
+                        + b(!f.contains(F::HOST_CACHED), 2)
                 });
-                let demoted = discrete && c.is_some_and(|(i, _)| self.mp.memory_types[i as usize].property_flags.contains(F::DEVICE_LOCAL));
+                let demoted = discrete
+                    && c.is_some_and(|(i, _)| {
+                        self.mp.memory_types[i as usize]
+                            .property_flags
+                            .contains(F::DEVICE_LOCAL)
+                    });
                 pick(c, demoted)
             }
             MemoryTier::HostReadback => {
@@ -1042,7 +1099,11 @@ impl HeapTopology {
                         + b(!discrete || !f.contains(F::DEVICE_LOCAL), 4)
                         + b(f.contains(F::HOST_COHERENT), 1)
                 });
-                let demoted = c.is_some_and(|(i, _)| !self.mp.memory_types[i as usize].property_flags.contains(F::HOST_CACHED));
+                let demoted = c.is_some_and(|(i, _)| {
+                    !self.mp.memory_types[i as usize]
+                        .property_flags
+                        .contains(F::HOST_CACHED)
+                });
                 pick(c, demoted)
             }
         }
@@ -1063,12 +1124,19 @@ pub(crate) mod fake_heaps {
         for (i, &(size, local)) in heaps.iter().enumerate() {
             mp.memory_heaps[i] = vk::MemoryHeap {
                 size,
-                flags: if local { vk::MemoryHeapFlags::DEVICE_LOCAL } else { vk::MemoryHeapFlags::empty() },
+                flags: if local {
+                    vk::MemoryHeapFlags::DEVICE_LOCAL
+                } else {
+                    vk::MemoryHeapFlags::empty()
+                },
             };
         }
         mp.memory_type_count = types.len() as u32;
         for (i, &(flags, heap_index)) in types.iter().enumerate() {
-            mp.memory_types[i] = vk::MemoryType { property_flags: flags, heap_index };
+            mp.memory_types[i] = vk::MemoryType {
+                property_flags: flags,
+                heap_index,
+            };
         }
         mp
     }
@@ -1118,7 +1186,10 @@ pub(crate) mod fake_heaps {
 
     /// iGPU: one device-local, host-visible heap.
     pub fn igpu() -> vk::PhysicalDeviceMemoryProperties {
-        table(&[(12 * GIB, true)], &[(DL, 0), (DL | HV | HC, 0), (DL | HV | HC | CA, 0)])
+        table(
+            &[(12 * GIB, true)],
+            &[(DL, 0), (DL | HV | HC, 0), (DL | HV | HC | CA, 0)],
+        )
     }
 
     /// APU with a 512 MiB carve-out and a large GTT pool.
@@ -1162,7 +1233,10 @@ mod tier_select_tests {
         let t = HeapTopology::new(amd_sam(), false);
         assert!(t.rebar_available());
         let c = t.select(MemoryTier::RebarDirect, all_bits()).unwrap();
-        assert_eq!(c.type_index, 4, "DEVICE_COHERENT_AMD type 3 must be skipped");
+        assert_eq!(
+            c.type_index, 4,
+            "DEVICE_COHERENT_AMD type 3 must be skipped"
+        );
         assert_eq!(t.rebar_direct_budget_bytes(), 4 * GIB);
     }
 
@@ -1170,9 +1244,19 @@ mod tier_select_tests {
     fn arc_rebar_uses_same_heap_and_arc_without_rebar_does_not() {
         let t = HeapTopology::new(arc_rebar(), false);
         assert!(t.rebar_available());
-        assert_eq!(t.select(MemoryTier::RebarDirect, all_bits()).unwrap().type_index, 1);
+        assert_eq!(
+            t.select(MemoryTier::RebarDirect, all_bits())
+                .unwrap()
+                .type_index,
+            1
+        );
         // Mirrors still prefer the non-host-visible type in the same heap.
-        assert_eq!(t.select(MemoryTier::VramMirror, all_bits()).unwrap().type_index, 0);
+        assert_eq!(
+            t.select(MemoryTier::VramMirror, all_bits())
+                .unwrap()
+                .type_index,
+            0
+        );
         let n = HeapTopology::new(arc_no_rebar(), false);
         assert!(!n.rebar_available());
         assert!(n.select(MemoryTier::RebarDirect, all_bits()).is_none());
@@ -1199,7 +1283,12 @@ mod tier_select_tests {
         let g = HeapTopology::new(igpu(), false);
         assert_eq!(g.class(), MemoryClass::Integrated);
         assert!(g.rebar_available());
-        assert_eq!(g.select(MemoryTier::VramMirror, all_bits()).unwrap().type_index, 0);
+        assert_eq!(
+            g.select(MemoryTier::VramMirror, all_bits())
+                .unwrap()
+                .type_index,
+            0
+        );
         let a = HeapTopology::new(apu_carveout(), true);
         assert_eq!(a.class(), MemoryClass::Integrated);
         // Tiny carve-out loses to the shared pool for the zero-copy mirror.
@@ -1215,8 +1304,10 @@ mod tier_select_tests {
         mp.memory_type_count = 40; // beyond array
         let t = HeapTopology::new(mp, false);
         assert!(t.select(MemoryTier::HostUpload, all_bits()).is_some());
-        assert!(HeapTopology::new(vk::PhysicalDeviceMemoryProperties::default(), false)
-            .select(MemoryTier::VramMirror, all_bits())
-            .is_none());
+        assert!(
+            HeapTopology::new(vk::PhysicalDeviceMemoryProperties::default(), false)
+                .select(MemoryTier::VramMirror, all_bits())
+                .is_none()
+        );
     }
 }
