@@ -47,10 +47,10 @@ pub fn classify_dll(dll_name: &str) -> DllClass {
         | "xboxbvhbuilder.dll"
         | "pixevt.dll" => DllClass::StrataHle,
 
-        "kernel32.dll" | "ntdll.dll" | "user32.dll" | "advapi32.dll" | "bcrypt.dll"
-        | "crypt32.dll" | "ole32.dll" | "rpcrt4.dll" | "shell32.dll" | "shlwapi.dll"
-        | "winhttp.dll" | "ws2_32.dll" | "iphlpapi.dll" | "xaudio2_9.dll" | "mfplat.dll"
-        | "mfreadwrite.dll" | "gameinput.dll" => DllClass::HostPassthrough,
+        "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" | "user32.dll" | "advapi32.dll"
+        | "bcrypt.dll" | "crypt32.dll" | "ole32.dll" | "rpcrt4.dll" | "shell32.dll"
+        | "shlwapi.dll" | "winhttp.dll" | "ws2_32.dll" | "iphlpapi.dll" | "xaudio2_9.dll"
+        | "mfplat.dll" | "mfreadwrite.dll" | "gameinput.dll" => DllClass::HostPassthrough,
 
         s if s.starts_with("api-ms-win-")
             || s.starts_with("ext-ms-win-")
@@ -243,6 +243,7 @@ mod tests {
     fn classifies_console_vs_host_dlls() {
         assert_eq!(classify_dll("d3d12_xs.dll"), DllClass::StrataHle);
         assert_eq!(classify_dll("KERNELX.DLL"), DllClass::StrataHle);
+        assert_eq!(classify_dll("kernelbase.dll"), DllClass::HostPassthrough);
         assert_eq!(
             classify_dll("api-ms-win-core-synch-l1-2-0.dll"),
             DllClass::HostPassthrough

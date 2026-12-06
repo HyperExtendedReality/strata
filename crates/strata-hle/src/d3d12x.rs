@@ -3812,7 +3812,7 @@ mod tests {
         assert!(runner.sparse_image_info(src).is_some());
         assert!(runner.sparse_image_info(dst).is_none());
         assert_eq!(uma.lock().unwrap().sparse_pool.active_tile_count(), 1);
-        runner.release_sparse_image(src).unwrap();
+        runner.release_sparse_resource(src).unwrap();
     }
 
     #[test]

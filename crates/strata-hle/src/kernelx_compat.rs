@@ -347,11 +347,18 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
         "AllocateTitlePhysicalPages" => allocate_title_physical_pages as *const () as usize,
         "FreeTitlePhysicalPages" => free_title_physical_pages as *const () as usize,
         "MapTitlePhysicalPages" => map_title_physical_pages as *const () as usize,
-        "VirtualAlloc" => crate::thunks::kernel_virtual_alloc as *const () as usize,
+        "VirtualAlloc" | "VirtualAllocFromApp" => {
+            crate::thunks::kernel_virtual_alloc as *const () as usize
+        }
+        "VirtualAllocEx" => crate::thunks::kernel_virtual_alloc_ex as *const () as usize,
         "VirtualAlloc2" | "VirtualAlloc2FromApp" => {
             crate::thunks::kernel_virtual_alloc2 as *const () as usize
         }
         "VirtualFree" => crate::thunks::kernel_virtual_free as *const () as usize,
+        "VirtualFreeEx" => crate::thunks::kernel_virtual_free_ex as *const () as usize,
+        "VirtualProtect" | "VirtualProtectFromApp" => {
+            crate::thunks::kernel_virtual_protect as *const () as usize
+        }
         "GetConsoleType" => get_console_type as *const () as usize,
         "GetSystemOSVersion" => get_system_os_version as *const () as usize,
         "GetThreadName" => get_thread_name as *const () as usize,

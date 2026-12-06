@@ -1584,6 +1584,13 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
     if let Some(f) = crate::title_window::resolve(dll, func) {
         return Some(f);
     }
+    let dll_lower = dll.to_ascii_lowercase();
+    if let Some(f) = crate::kernelx_compat::resolve(&dll_lower, func) {
+        return Some(f);
+    }
+    if let Some(f) = crate::mfplat::resolve(&dll_lower, func) {
+        return Some(f);
+    }
     let f: usize = if is_kernel_family(dll) {
         match func {
             "LoadLibraryA" => hook_load_library_a as *const () as usize,
@@ -1725,6 +1732,41 @@ mod tests {
             assert!(import_override(dll, func).is_some(), "{dll}!{func}");
         }
         assert_eq!(import_override("user32.dll", "LoadLibraryW"), None);
+        assert_eq!(import_override("kernel32.dll", "Sleep"), None);
+    }
+
+    #[test]
+    fn overrides_route_virtual_memory_hooks_across_kernel_dlls() {
+        let dlls = [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "kernelx.dll",
+            "api-ms-win-core-memory-l1-1-0.dll",
+            "api-ms-win-core-memory-l1-1-6.dll",
+        ];
+        let funcs = [
+            "VirtualAlloc",
+            "VirtualAllocFromApp",
+            "VirtualAllocEx",
+            "VirtualAlloc2",
+            "VirtualAlloc2FromApp",
+            "VirtualFree",
+            "VirtualFreeEx",
+            "VirtualProtect",
+            "VirtualProtectFromApp",
+        ];
+        for dll in dlls {
+            for func in funcs {
+                assert!(import_override(dll, func).is_some(), "{dll}!{func}");
+                assert!(
+                    matches!(
+                        crate::loader::resolve_without_title(dll, func),
+                        crate::loader::Resolution::Hle(_)
+                    ),
+                    "{dll}!{func} should resolve to HLE"
+                );
+            }
+        }
         assert_eq!(import_override("kernel32.dll", "Sleep"), None);
     }
 

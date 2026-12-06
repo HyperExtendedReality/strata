@@ -724,6 +724,12 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
         return xmem_replace_placeholder(address, size, alloc_type);
     }
     let req_va = address as u64;
+    if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0
+        && req_va != 0
+        && xmem_range_owned(req_va, size.max(1) as u64)
+    {
+        return address;
+    }
     if alloc_type & MEM_COMMIT != 0 && req_va != 0 && size != 0 {
         if crate::xmem_reserve::alloc_contains(req_va, size as u64) {
             return address;
@@ -802,6 +808,9 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
                         if hi != 0 && hi <= XMEM_LOW_CEILING {
                             attributes |= XMEM_VA_ATTR_32BIT;
                         }
+                        if req.alignment >= (2 << 20) {
+                            attributes |= XMEM_VA_ATTR_ALIGN_2M;
+                        }
                     }
                 }
             }
@@ -817,6 +826,12 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
             return xmem_replace_placeholder(base_address, size, alloc_type);
         }
         let req_va = base_address as u64;
+        if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0
+            && req_va != 0
+            && xmem_range_owned(req_va, size.max(1) as u64)
+        {
+            return base_address;
+        }
         if alloc_type & MEM_COMMIT != 0 && req_va != 0 && size != 0 {
             if crate::xmem_reserve::alloc_contains(req_va, size as u64) {
                 return base_address;
@@ -862,6 +877,85 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
             extended_params,
             param_count,
         )
+    }
+}
+
+/// The title's `VirtualAllocEx`: delegates current-process calls to
+/// [`kernel_virtual_alloc`] and forwards other process handles to kernel32.
+pub(crate) unsafe extern "system" fn kernel_virtual_alloc_ex(
+    process: *mut c_void,
+    address: *mut c_void,
+    size: usize,
+    alloc_type: u32,
+    protect: u32,
+) -> *mut c_void {
+    const CURRENT_PROCESS: isize = -1;
+    if process.is_null() || process as isize == CURRENT_PROCESS {
+        // SAFETY: current-process allocation, handled by `kernel_virtual_alloc`.
+        return unsafe { kernel_virtual_alloc(address, size, alloc_type, protect) };
+    }
+    let real = crate::loader::host_export("kernel32.dll", "VirtualAllocEx");
+    if real == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: kernel32's `VirtualAllocEx`, with the title's arguments.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*mut c_void, *mut c_void, usize, u32, u32) -> *mut c_void,
+        >(real)(process, address, size, alloc_type, protect)
+    }
+}
+
+/// The title's `VirtualFreeEx`: delegates current-process calls to
+/// [`kernel_virtual_free`] and forwards other process handles to kernel32.
+pub(crate) unsafe extern "system" fn kernel_virtual_free_ex(
+    process: *mut c_void,
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> i32 {
+    const CURRENT_PROCESS: isize = -1;
+    if process.is_null() || process as isize == CURRENT_PROCESS {
+        // SAFETY: current-process free, handled by `kernel_virtual_free`.
+        return unsafe { kernel_virtual_free(address, size, free_type) };
+    }
+    let real = crate::loader::host_export("kernel32.dll", "VirtualFreeEx");
+    if real == 0 {
+        return 0;
+    }
+    // SAFETY: kernel32's `VirtualFreeEx`, with the title's arguments.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*mut c_void, *mut c_void, usize, u32) -> i32,
+        >(real)(process, address, size, free_type)
+    }
+}
+
+/// The title's `VirtualProtect` / `VirtualProtectFromApp`: delegates ranges
+/// owned by XMem to [`xmem_virtual_protect`] and forwards everything else to
+/// kernel32.
+pub(crate) unsafe extern "system" fn kernel_virtual_protect(
+    address: *mut c_void,
+    size: usize,
+    new_protect: u32,
+    old_protect: *mut u32,
+) -> i32 {
+    if !address.is_null() && size != 0 && xmem_range_owned(address as u64, size as u64) {
+        // SAFETY: range is owned by XMem, handled by `xmem_virtual_protect`.
+        return unsafe { xmem_virtual_protect(address, size, new_protect, old_protect) };
+    }
+    let real = crate::loader::host_export("kernel32.dll", "VirtualProtect");
+    if real == 0 {
+        return 0;
+    }
+    // SAFETY: kernel32's `VirtualProtect`, with the title's arguments.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32,
+        >(real)(address, size, new_protect, old_protect)
     }
 }
 
