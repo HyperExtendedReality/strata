@@ -317,6 +317,8 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_RESET: u32 = 0x8_0000;
 const MEM_RESET_UNDO: u32 = 0x100_0000;
+/// `XMemVirtualAlloc` 64 KiB physical-page reservation flags (`MEM_LARGE_PAGES | MEM_PHYSICAL`).
+const XMEM_PAGES_64K: u32 = MEM_LARGE_PAGES | crate::xmem_reserve::MEM_PHYSICAL;
 /// `XMemVirtualAlloc` attribute bit of 32-bit graphics memory (both
 /// VIctory-xmem and Darner read bit 2 of the attributes for it).
 const XMEM_VA_ATTR_32BIT: u64 = 4;
@@ -420,6 +422,18 @@ fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
     Some(false)
 }
 
+/// Reserves VA-only address space in `[lowest, highest]` with `align`,
+/// releasing `HleRuntime::spare_va` and retrying once if a >= 4 GiB request fails.
+fn reserve_in_range_with_spare(lowest: u64, highest: u64, len: usize, align: usize) -> Option<u64> {
+    if let Some(base) = crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align) {
+        return Some(base);
+    }
+    if lowest >= (1u64 << 32) && with_hle(|g| g.runtime.spare_va.release()).unwrap_or(false) {
+        return crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align);
+    }
+    None
+}
+
 /// `PVOID XMemVirtualAlloc(PVOID address, SIZE_T size, ULONG allocation_type,
 /// XALLOC_ATTRIBUTES attributes, ULONG protect)`
 pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
@@ -433,11 +447,16 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     if size == 0 {
         return std::ptr::null_mut();
     }
-    if alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0 {
-        return xmem_reserve_placeholder(address as u64, size, alloc_type, attributes, protect);
-    }
     if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
         return xmem_replace_placeholder(address, size, alloc_type);
+    }
+    let commit = alloc_type & MEM_COMMIT != 0;
+    let is_placeholder = (alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0)
+        || (alloc_type & XMEM_PAGES_64K == XMEM_PAGES_64K
+            && alloc_type & MEM_RESERVE != 0
+            && !commit);
+    if is_placeholder {
+        return xmem_reserve_placeholder(address as u64, size, alloc_type, attributes, protect);
     }
     // An unrepresentable rounded size fails like any other exhausted
     // allocation instead of panicking across the guest ABI boundary.
@@ -445,7 +464,6 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         return std::ptr::null_mut();
     };
     let req_va = address as u64;
-    let commit = alloc_type & MEM_COMMIT != 0;
     if alloc_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
         // MEM_RESET / MEM_RESET_UNDO only hint at contents of memory already
         // there; anything else without a commit or reserve is invalid.
@@ -482,55 +500,80 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         return if ok { address } else { std::ptr::null_mut() };
     }
     let reserve_only = !commit && alloc_type & MEM_RESERVE != 0;
-    let physical = alloc_type & crate::xmem_reserve::MEM_PHYSICAL != 0;
-    // `MEM_RESERVE | MEM_PHYSICAL` ranges only ever receive mapped physical
-    // pages, so they are never backed up front. Other requests try a full
-    // Tier 1 allocation first.
-    if !(reserve_only && physical) {
-        let below = if low {
-            with_hle(|g| {
+    if !reserve_only {
+        if req_va == 0 {
+            let (lowest, highest) =
+                xmem_va_range(0, attributes).unwrap_or((1u64 << 32, (1u64 << 40) - 1));
+            let align = xmem_va_alignment(alloc_type, attributes);
+            let chunk_bytes = crate::xmem_phys::section_split_bytes_from_env();
+            if aligned_size > chunk_bytes {
+                // Large committed heaps (e.g. 2.2 GiB WC heap, 6.2 GiB streaming heap)
+                // are reserved in the console VA window and materialized in 64 MiB chunks
+                // so Vulkan host-pointer imports stay well under maxMemoryAllocationSize.
+                let Some(len) = aligned_size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
+                    return std::ptr::null_mut();
+                };
+                let Some(base) = reserve_in_range_with_spare(lowest, highest, len, align) else {
+                    crate::crash::log_line(&format!(
+                        "XMemVirtualAlloc commit-reserve ({len:#x} bytes, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                    return std::ptr::null_mut();
+                };
+                let ok = with_hle(|g| materialize_reserved(g, base, len as u64)).flatten();
+                if ok == Some(true) {
+                    return base as *mut c_void;
+                }
+                // SAFETY: `base` was just reserved above.
+                unsafe { xmem_virtual_free(base as *mut c_void, 0, MEM_RELEASE) };
+                crate::crash::log_line(&format!(
+                    "XMemVirtualAlloc commit-materialize ({base:#x} + {len:#x}, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+                return std::ptr::null_mut();
+            }
+            if let Some(va) = with_hle(|g| {
                 g.runtime
-                    .uma
-                    .xmem_alloc_identity_below(&g.runner, XMEM_LOW_CEILING, aligned_size as u64)
+                    .xmem_virtual_alloc_in_range(
+                        &g.runner,
+                        lowest,
+                        highest,
+                        aligned_size as u64,
+                        align,
+                    )
                     .ok()
-                    .map(|a| a.console_va)
+                    .map(|(va, _bda)| va)
             })
             .flatten()
-        } else {
-            None
-        };
-        if let Some(va) = below.or_else(|| {
-            (!low)
-                .then(|| {
-                    with_hle(|g| {
-                        g.runtime
-                            .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
-                            .ok()
-                            .map(|(va, _bda)| va)
-                    })
-                    .flatten()
-                })
-                .flatten()
-        }) {
+            {
+                crate::xmem_reserve::track_alloc(va, aligned_size as u64);
+                return va as *mut c_void;
+            }
+        } else if let Some(va) = with_hle(|g| {
+            g.runtime
+                .xmem_virtual_alloc(&g.runner, req_va, aligned_size as u64)
+                .ok()
+                .map(|(va, _bda)| va)
+        })
+        .flatten()
+        {
             crate::xmem_reserve::track_alloc(va, aligned_size as u64);
             return va as *mut c_void;
         }
-        if !reserve_only {
-            crate::crash::log_line(&format!(
-                "XMemVirtualAlloc commit ({req_va:#x} + {aligned_size:#x}, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-            return std::ptr::null_mut();
-        }
+        crate::crash::log_line(&format!(
+            "XMemVirtualAlloc commit ({req_va:#x} + {aligned_size:#x}, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+        return std::ptr::null_mut();
     }
-    // A reservation too large to back up front (or meant for physical pages):
-    // reserve address space only and materialize Tier 1 chunks on map/commit.
+    // VA-only reservation: reserve address space only and materialize Tier 1
+    // chunks on map/commit.
     let Some(len) = aligned_size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
         return std::ptr::null_mut();
     };
     let align = xmem_va_alignment(alloc_type, attributes);
     let base = if let Some((lowest, highest)) = xmem_va_range(req_va, attributes) {
-        crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align)
+        reserve_in_range_with_spare(lowest, highest, len, align)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -586,9 +629,10 @@ fn xmem_reserve_placeholder(
     const PAGE_NOACCESS: u32 = 1;
     const HOST_PROTECTION: u32 = 0x1ff;
     let host_protect = protect & HOST_PROTECTION;
+    let explicit_placeholder = alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0;
     if alloc_type & MEM_RESERVE == 0
         || alloc_type & (MEM_COMMIT | crate::xmem_phys::MEM_REPLACE_PLACEHOLDER) != 0
-        || (host_protect != 0 && host_protect != PAGE_NOACCESS)
+        || (explicit_placeholder && host_protect != 0 && host_protect != PAGE_NOACCESS)
     {
         set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -599,7 +643,7 @@ fn xmem_reserve_placeholder(
     let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
     let align = xmem_va_alignment(alloc_type, attributes);
     let base = if let Some((lowest, highest)) = xmem_va_range(req_va, attributes) {
-        crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align)
+        reserve_in_range_with_spare(lowest, highest, len, align)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -610,9 +654,12 @@ fn xmem_reserve_placeholder(
         ));
         return std::ptr::null_mut();
     };
-    match placeholders().reserve_placeholder(base as usize, len, alloc_type, PAGE_NOACCESS) {
+    let placeholder_flags = alloc_type | crate::xmem_phys::MEM_RESERVE_PLACEHOLDER;
+    match placeholders().reserve_placeholder(base as usize, len, placeholder_flags, PAGE_NOACCESS) {
         Ok(_) => base as *mut c_void,
         Err(why) => {
+            // SAFETY: `base` was just reserved above.
+            unsafe { xmem_virtual_free(base as *mut c_void, 0, MEM_RELEASE) };
             crate::crash::log_line(&format!("XMemVirtualAlloc placeholder at {base:#x}: {why}"));
             std::ptr::null_mut()
         }
@@ -690,6 +737,16 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free(
         Ok(false) => {}
     }
     if !address.is_null() && xmem_range_owned(address as u64, size.max(1) as u64) {
+        // Placeholder split/coalesce flags on a non-placeholder XMem range must
+        // never fall through to `xmem_virtual_free` (which would MEM_RELEASE it).
+        if free_type
+            & (crate::xmem_phys::MEM_PRESERVE_PLACEHOLDER
+                | crate::xmem_phys::MEM_COALESCE_PLACEHOLDERS)
+            != 0
+        {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
         // SAFETY: `address` belongs to an XMem allocation or VA-only reservation.
         return unsafe { xmem_virtual_free(address, size, free_type) };
     }
@@ -1333,11 +1390,8 @@ unsafe extern "system" fn xmem_free_default(ptr: *mut c_void, _attrs: u64) {
     if ptr.is_null() {
         return;
     }
-    crate::d3d12x::invalidate_mapped_ranges();
-    let freed = with_hle(|g| g.runtime.xmem_free(&g.runner, ptr as u64)).unwrap_or(false);
-    if freed {
-        crate::xmem_reserve::untrack_alloc(ptr as u64);
-    }
+    // SAFETY: `ptr` came from `xmem_alloc_default` -> `xmem_virtual_alloc`.
+    unsafe { xmem_virtual_free(ptr, 0, MEM_RELEASE) };
 }
 
 /// The title's own allocator from its `__XMemAllocationHooks__` data export
@@ -1645,11 +1699,12 @@ unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats
     }
     with_hle(|g| {
         // Memory handed to the system with XMemTransferMemory is no longer the title's.
-        let limit = XMEM_TITLE_MEMORY_LIMIT_BYTES
+        let limit = xmem_title_memory_limit_bytes()
             .saturating_sub(XMEM_TRANSFERRED.load(std::sync::atomic::Ordering::Acquire));
+        let cap = limit.saturating_mul(85) / 100;
         let active_bytes = (g.runtime.phys_pool.active_pages() as u64)
             .saturating_mul(XMEM_PAGE_BYTES as u64)
-            .min(limit);
+            .min(cap);
         // SAFETY: the caller's statistics block, checked non-null; only the
         // first two fields are written (the structure's size varies by GDK).
         unsafe {
@@ -1661,8 +1716,10 @@ unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats
     .unwrap_or(0)
 }
 
-/// 10 GiB console title budget.
-const XMEM_TITLE_MEMORY_LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Active console profile's title memory budget (13.5 GiB Series X / 8 GiB Series S).
+fn xmem_title_memory_limit_bytes() -> u64 {
+    crate::config::runtime().console.title_memory_bytes
+}
 /// `XMemTransferMemory` moves whole 2 MiB pages.
 const XMEM_TRANSFER_UNIT: u64 = 2 * 1024 * 1024;
 /// Title memory currently handed to the system by `XMemTransferMemory`.
@@ -1675,10 +1732,11 @@ static XMEM_TRANSFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// back more than it gave.
 fn xmem_transfer_apply(transferred: u64, active: u64, direction: u32, size: usize) -> Option<u64> {
     let size = (size as u64).checked_next_multiple_of(XMEM_TRANSFER_UNIT)?;
+    let budget = xmem_title_memory_limit_bytes();
     match direction {
         0 => transferred
             .checked_add(size)
-            .filter(|&t| XMEM_TITLE_MEMORY_LIMIT_BYTES.saturating_sub(t) >= active),
+            .filter(|&t| budget.saturating_sub(t) >= active),
         1 => transferred.checked_sub(size),
         _ => None,
     }
@@ -6644,7 +6702,7 @@ mod tests {
     #[test]
     fn xmem_transfer_memory_enforces_budget_direction_and_unit() {
         const MIB: u64 = 1 << 20;
-        let limit = XMEM_TITLE_MEMORY_LIMIT_BYTES;
+        let limit = xmem_title_memory_limit_bytes();
         // Rounds up to 2 MiB pages.
         assert_eq!(xmem_transfer_apply(0, 0, 0, 1), Some(2 * MIB));
         // Cannot give away memory the title is using.
@@ -7423,5 +7481,57 @@ mod placeholder_tests {
         assert_eq!(xmem_va_range(0, 0x27), Some((0, XMEM_LOW_CEILING)));
         // 0x23 has bit 2 clear and bits 3..6 = 4, bits 12..15 = 0 => default 40-bit.
         assert_eq!(xmem_va_range(0, 0x23), Some((1u64 << 32, (1u64 << 40) - 1)));
+    }
+
+    #[test]
+    fn pages_64k_reservation_acts_as_splittable_placeholder() {
+        const PAGE: usize = XMEM_PAGE_BYTES;
+        let total = 4 * PAGE;
+        // 0x2040_2000 = MEM_RESERVE | PAGES_64K, attributes = 0x23 (64-bit), protect = 0x2404.
+        let base =
+            unsafe { xmem_virtual_alloc(std::ptr::null_mut(), total, 0x2040_2000, 0x23, 0x2404) };
+        assert!(!base.is_null());
+        let base_u64 = base as u64;
+        assert!(base_u64 >= (1u64 << 32) && base_u64 + (total as u64) <= (1u64 << 40));
+        // Split first 2 pages with MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER (0x8002).
+        assert_eq!(unsafe { kernel_virtual_free(base, 2 * PAGE, 0x8002) }, 1);
+        assert!(crate::xmem_reserve::with_table(|t| t.is_base(base_u64)));
+        // Replace both halves with 0x2040_6000 (MEM_RESERVE | PAGES_64K | MEM_REPLACE_PLACEHOLDER).
+        let second = (base as usize + 2 * PAGE) as *mut c_void;
+        assert_eq!(
+            unsafe { xmem_virtual_alloc(base, 2 * PAGE, 0x2040_6000, 0x23, 0x2404) },
+            base
+        );
+        assert_eq!(
+            unsafe { xmem_virtual_alloc(second, 2 * PAGE, 0x2040_6000, 0x23, 0x2404) },
+            second
+        );
+        // Release both halves; backing VA reservation is freed only after the last piece.
+        assert_eq!(unsafe { kernel_virtual_free(base, 0, MEM_RELEASE) }, 1);
+        assert!(crate::xmem_reserve::with_table(|t| t.is_base(base_u64)));
+        assert_eq!(unsafe { kernel_virtual_free(second, 0, MEM_RELEASE) }, 1);
+        assert!(!crate::xmem_reserve::with_table(|t| t.is_base(base_u64)));
+    }
+
+    #[test]
+    fn preserve_placeholder_free_on_non_placeholder_reservation_does_not_release_it() {
+        const PAGE: usize = XMEM_PAGE_BYTES;
+        let base =
+            unsafe { xmem_virtual_alloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE, 0x23, 0x04) };
+        assert!(!base.is_null());
+        let base_u64 = base as u64;
+        assert!(crate::xmem_reserve::with_table(|t| t.is_base(base_u64)));
+        // MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER on a plain reservation must fail without freeing it.
+        assert_eq!(unsafe { kernel_virtual_free(base, PAGE, 0x8002) }, 0);
+        assert!(crate::xmem_reserve::with_table(|t| t.is_base(base_u64)));
+        assert_eq!(unsafe { kernel_virtual_free(base, 0, MEM_RELEASE) }, 1);
+        assert!(!crate::xmem_reserve::with_table(|t| t.is_base(base_u64)));
+    }
+
+    #[test]
+    fn working_set_limit_uses_console_profile_budget() {
+        let expected = crate::config::runtime().console.title_memory_bytes;
+        assert_eq!(xmem_title_memory_limit_bytes(), expected);
+        assert_ne!(expected, 10 * 1024 * 1024 * 1024);
     }
 }

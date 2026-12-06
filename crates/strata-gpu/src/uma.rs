@@ -1561,8 +1561,22 @@ impl UmaManager {
         highest: u64,
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
+        self.xmem_alloc_identity_in_range(runner, 0, highest, size, 0)
+    }
+
+    /// As [`Self::xmem_alloc_identity`] at an address the host picks within
+    /// `[lowest, highest]` with optional power-of-two base `alignment`.
+    pub fn xmem_alloc_identity_in_range(
+        &mut self,
+        runner: &ComputeRunner,
+        lowest: u64,
+        highest: u64,
+        size: u64,
+        alignment: usize,
+    ) -> Result<&UmaAllocation, GpuError> {
         let aligned_size = checked_host_allocation_size(size, runner.min_host_pointer_alignment)?;
-        let raw = os_alloc_host_pages_below(highest, aligned_size as usize, true);
+        let raw =
+            os_alloc_host_pages_in_range(lowest, highest, aligned_size as usize, alignment, true);
         self.adopt_fresh_pages(runner, raw, aligned_size)
     }
 
@@ -2177,7 +2191,13 @@ mod low_va {
         unsafe { VirtualFree(base, 0, MEM_RELEASE) != 0 }
     }
 
-    pub fn alloc(lowest: u64, highest: u64, size: usize, alignment: usize, commit: bool) -> *mut u8 {
+    pub fn alloc(
+        lowest: u64,
+        highest: u64,
+        size: usize,
+        alignment: usize,
+        commit: bool,
+    ) -> *mut u8 {
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESERVE: u32 = 0x2000;
         const PAGE_NOACCESS: u32 = 0x01;

@@ -146,7 +146,10 @@ impl HleRuntime {
     }
 
     /// Discovers enabled Lua mod manifests (`mod.json`) under `mods_dir`.
-    pub fn discover_lua_mods(&self, mods_dir: &std::path::Path) -> Vec<crate::lua_mods::ModManifest> {
+    pub fn discover_lua_mods(
+        &self,
+        mods_dir: &std::path::Path,
+    ) -> Vec<crate::lua_mods::ModManifest> {
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(mods_dir) else {
             return out;
@@ -200,6 +203,31 @@ impl HleRuntime {
         Ok((alloc.console_va, alloc.host_bda))
     }
 
+    /// Like [`Self::xmem_virtual_alloc`], constrained to `[lowest, highest]` with
+    /// optional power-of-two base `alignment`. Releases `spare_va` and retries once
+    /// if a reservation at or above 4 GiB fails.
+    pub fn xmem_virtual_alloc_in_range(
+        &mut self,
+        runner: &ComputeRunner,
+        lowest: u64,
+        highest: u64,
+        size: u64,
+        alignment: usize,
+    ) -> Result<(u64, u64), GpuError> {
+        let alloc_res = self
+            .uma
+            .xmem_alloc_identity_in_range(runner, lowest, highest, size, alignment);
+        let alloc = match alloc_res {
+            Ok(a) => a,
+            Err(_) if lowest >= (1u64 << 32) && self.spare_va.release() => self
+                .uma
+                .xmem_alloc_identity_in_range(runner, lowest, highest, size, alignment)?,
+            Err(e) => return Err(e),
+        };
+        self.next_console_va = self.next_console_va.max(alloc.console_va + alloc.size);
+        Ok((alloc.console_va, alloc.host_bda))
+    }
+
     /// Promotes a private CPU constant-buffer 64 KiB page written after submission
     /// into host-mapped unified memory (capped at 64 pages / 4 MiB).
     pub fn promote_late_cbv(&mut self, runner: &ComputeRunner, addr: u64) -> Option<u64> {
@@ -208,7 +236,11 @@ impl HleRuntime {
         }
         let page_va = addr & !(strata_gpu::uma::LateCbvPromoter::PAGE_BYTES - 1);
         self.uma
-            .xmem_alloc_identity(runner, page_va, strata_gpu::uma::LateCbvPromoter::PAGE_BYTES)
+            .xmem_alloc_identity(
+                runner,
+                page_va,
+                strata_gpu::uma::LateCbvPromoter::PAGE_BYTES,
+            )
             .ok()
             .map(|a| a.host_bda)
     }

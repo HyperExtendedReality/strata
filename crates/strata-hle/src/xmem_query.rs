@@ -31,12 +31,16 @@ pub struct XmemBasicInformation {
 }
 
 const MEM_COMMIT: u32 = 0x1000;
-/// Memory attribute reported for committed pages (GPU-reachable).
-pub const FLAG_GRAPHICS: u64 = 1;
+/// Memory attribute reported for committed pages (bit 0 = CPU, bit 1 = GPU).
+pub const FLAG_GRAPHICS: u64 = 3;
 
 /// Fills the XMem fields from a host query result.
 pub fn finish_query(info: &mut XmemBasicInformation) {
-    info.flags = if info.state == MEM_COMMIT { FLAG_GRAPHICS } else { 0 };
+    info.flags = if info.state == MEM_COMMIT {
+        FLAG_GRAPHICS
+    } else {
+        0
+    };
     info.tag_code = 0;
     info.tag = [0; 4];
 }
@@ -45,7 +49,12 @@ pub fn finish_query(info: &mut XmemBasicInformation) {
 mod host {
     use std::ffi::c_void;
     unsafe extern "system" {
-        pub fn VirtualQueryEx(process: *mut c_void, addr: *const c_void, info: *mut u8, len: usize) -> usize;
+        pub fn VirtualQueryEx(
+            process: *mut c_void,
+            addr: *const c_void,
+            info: *mut u8,
+            len: usize,
+        ) -> usize;
         pub fn GetProcessHeap() -> *mut c_void;
     }
 }
@@ -88,7 +97,11 @@ pub unsafe extern "system" fn xmem_get_allocation_hysteresis(kind: u32, large: i
 }
 
 /// `BOOL XMemSetAllocationHysteresis(UINT type, BOOL large, SIZE_T size)`.
-pub unsafe extern "system" fn xmem_set_allocation_hysteresis(kind: u32, large: i32, size: usize) -> i32 {
+pub unsafe extern "system" fn xmem_set_allocation_hysteresis(
+    kind: u32,
+    large: i32,
+    size: usize,
+) -> i32 {
     HYSTERESIS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -155,8 +168,12 @@ mod tests {
         unsafe {
             assert_eq!(xmem_virtual_query(cur, buf.as_ptr().cast(), &mut info), 1);
             assert_eq!(info.state, MEM_COMMIT);
+            assert_eq!(info.flags, 3);
             assert_eq!(info.flags, FLAG_GRAPHICS);
-            assert_eq!(xmem_virtual_query(cur, buf.as_ptr().cast(), std::ptr::null_mut()), 0);
+            assert_eq!(
+                xmem_virtual_query(cur, buf.as_ptr().cast(), std::ptr::null_mut()),
+                0
+            );
             assert!(!xmem_get_title_heap().is_null());
         }
     }

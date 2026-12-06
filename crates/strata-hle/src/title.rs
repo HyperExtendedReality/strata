@@ -393,7 +393,9 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
         return Ok(m);
     }
     if process_detach_started() {
-        return Err(MapError::ExecFailed("title process detach is in progress".into()));
+        return Err(MapError::ExecFailed(
+            "title process detach is in progress".into(),
+        ));
     }
     let bytes = std::fs::read(path).map_err(|source| MapError::Read {
         path: path.to_owned(),
@@ -681,6 +683,10 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
             crate::d3d12_abi::title_edition()
         ));
     }
+    // SAFETY: `main.image` is a live mapped executable image.
+    if unsafe { crate::thunks::xmem_adopt_title_hooks(&main.image) } {
+        crate::crash::log_line(&format!("{name}: adopted __XMemAllocationHooks__"));
+    }
     let report = &main.image.bind_report;
     if report.stubbed() > 0 {
         crate::crash::log_line(&format!(
@@ -796,7 +802,9 @@ fn detach_for_exit(main: &'static TitleModule, code: u32) {
         Ok(_) => {}
         Err(state) if state & DETACH_STARTED != 0 => return,
         Err(_) => {
-            crate::crash::log_line("skipped title process detach because guest worker threads may still be running");
+            crate::crash::log_line(
+                "skipped title process detach because guest worker threads may still be running",
+            );
             return;
         }
     }
@@ -819,7 +827,9 @@ unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
         crate::crash::log_line(&format!(
             "aborting title startup: DllMain of {failed} returned FALSE"
         ));
-        *STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(failed);
+        *STARTUP_ATTACH_FAILED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(failed);
         return ERROR_DLL_INIT_FAILED;
     }
     // SAFETY: imports bound; this is the title's main thread.
@@ -861,7 +871,9 @@ impl Title {
         EXIT_REQUESTED_AT.store(0, Ordering::SeqCst);
         EXIT_FORCED.store(false, Ordering::SeqCst);
         DETACH_ON_EXIT.store(detach_on_exit, Ordering::Release);
-        *STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *STARTUP_ATTACH_FAILED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let _veh = crate::veh::VehGuard::install();
         crate::stacks::schedule_from_env();
         let mut tid = 0u32;
@@ -879,9 +891,10 @@ impl Title {
             )
         };
         if handle.is_null() {
-            return Err(MapError::ExecFailed(
-                format!("CreateThread: {}", std::io::Error::last_os_error()),
-            ));
+            return Err(MapError::ExecFailed(format!(
+                "CreateThread: {}",
+                std::io::Error::last_os_error()
+            )));
         }
         GUEST_MAIN_TID.store(tid, Ordering::SeqCst);
         // SAFETY: this is the handle to the suspended guest main thread.
@@ -917,7 +930,9 @@ impl Title {
                 WAIT_TIMEOUT => {}
                 _ => {
                     let error = std::io::Error::last_os_error();
-                    break Err(MapError::ExecFailed(format!("WaitForSingleObject: {error}")));
+                    break Err(MapError::ExecFailed(format!(
+                        "WaitForSingleObject: {error}"
+                    )));
                 }
             }
             if !limit_hit && run_limit.is_some_and(|l| started.elapsed() >= l) {
@@ -967,13 +982,21 @@ impl Title {
             return Ok(code);
         }
         crate::input::stop_all_rumble();
-        if let Some(module) = STARTUP_ATTACH_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(module) = STARTUP_ATTACH_FAILED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             return Err(MapError::AttachFailed {
                 module,
                 reason: "DllMain returned FALSE".into(),
             });
         }
-        Ok(if requested { EXIT_CODE.load(Ordering::SeqCst) } else { code })
+        Ok(if requested {
+            EXIT_CODE.load(Ordering::SeqCst)
+        } else {
+            code
+        })
     }
 }
 
@@ -1742,9 +1765,7 @@ mod tests {
         assert_eq!(import_override("user32.dll", "LoadLibraryW"), None);
         assert_eq!(import_override("kernel32.dll", "Sleep"), None);
         assert!(import_override("advapi32.dll", "RegQueryValueExW").is_some());
-        assert!(
-            import_override("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some()
-        );
+        assert!(import_override("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some());
         assert!(
             import_override("ucrtbase.dll", "_register_thread_local_exe_atexit_callback").is_some()
         );
@@ -1784,9 +1805,7 @@ mod tests {
         }
         assert_eq!(import_override("kernel32.dll", "Sleep"), None);
         assert!(import_override("advapi32.dll", "RegQueryValueExW").is_some());
-        assert!(
-            import_override("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some()
-        );
+        assert!(import_override("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some());
         assert!(
             import_override("ucrtbase.dll", "_register_thread_local_exe_atexit_callback").is_some()
         );
