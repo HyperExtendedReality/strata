@@ -213,11 +213,11 @@ fn generate_status() -> Result<(), String> {
             summary: "Direct RDNA2 -> SPIR-V 1.6, FSSM v5/v6 linkage & EarlyFragmentTests, DispatchX USE_THREAD_DIMENSIONS, SampleId ANCILLARY, PairedLane2x/Wave64, DXIL multi-stage SSA, Meshlet/Barycentric GS fallback, CacheReceiptV2",
         },
         Subsystem {
-            name: "Vulkan 1.3+ GPU & 3-Tier UMA",
+            name: "Vulkan 1.3+ GPU & 4-Tier UMA",
             crate_name: "strata-gpu",
             pct: 100,
             status: "Verified (11/11 Complete)",
-            summary: "No-API dynamic rendering, 3-tier UMA, Depth/Stencil shadow UAV sync, 393K dynamic descriptors + Raw Twins, 64-way sharded dirty journal, CardHeatTracker, 50ms/32 MiB PSO cache, 16 MiB/12ms HeapTextureWorker, AsyncComputeScheduler, RetireQueue",
+            summary: "No-API dynamic rendering, 4-tier UMA (Tier 0 ReBAR direct BDA, BufferOwnership fast paths, 64 KiB guarded mirrors), batched replay, persistent set-0 descriptor cache, Depth/Stencil shadow UAV sync, 393K dynamic descriptors, 64-way sharded dirty journal, AsyncComputeScheduler, RetireQueue",
         },
         Subsystem {
             name: "Memory, Residency & OOM Defense",
