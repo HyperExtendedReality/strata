@@ -1588,6 +1588,9 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
     if let Some(f) = crate::kernelx_compat::resolve(&dll_lower, func) {
         return Some(f);
     }
+    if let Some(f) = crate::kernelx_compat::resolve_registry(&dll_lower, func) {
+        return Some(f);
+    }
     if let Some(f) = crate::mfplat::resolve(&dll_lower, func) {
         return Some(f);
     }
@@ -1644,6 +1647,9 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
             }
             "_beginthreadex" => hook_begin_thread_ex as *const () as usize,
             "_beginthread" => hook_begin_thread as *const () as usize,
+            "_register_thread_local_exe_atexit_callback" => {
+                hook_register_tl_atexit_noop as *const () as usize
+            }
             _ => return None,
         }
     } else {
@@ -1651,6 +1657,8 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
     };
     Some(f)
 }
+
+unsafe extern "C" fn hook_register_tl_atexit_noop(_cb: *const c_void) {}
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
@@ -1733,6 +1741,13 @@ mod tests {
         }
         assert_eq!(import_override("user32.dll", "LoadLibraryW"), None);
         assert_eq!(import_override("kernel32.dll", "Sleep"), None);
+        assert!(import_override("advapi32.dll", "RegQueryValueExW").is_some());
+        assert!(
+            import_override("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some()
+        );
+        assert!(
+            import_override("ucrtbase.dll", "_register_thread_local_exe_atexit_callback").is_some()
+        );
     }
 
     #[test]
@@ -1768,6 +1783,13 @@ mod tests {
             }
         }
         assert_eq!(import_override("kernel32.dll", "Sleep"), None);
+        assert!(import_override("advapi32.dll", "RegQueryValueExW").is_some());
+        assert!(
+            import_override("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some()
+        );
+        assert!(
+            import_override("ucrtbase.dll", "_register_thread_local_exe_atexit_callback").is_some()
+        );
     }
 
     #[test]

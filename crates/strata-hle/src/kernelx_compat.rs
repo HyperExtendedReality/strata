@@ -263,7 +263,9 @@ pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -
         return 0;
     }
     let total = crate::config::runtime().console.title_memory_bytes;
-    unsafe { out.write_unaligned(fill_memory_status(total, private_bytes())) };
+    let cap = total.saturating_mul(85) / 100;
+    let used = private_bytes().min(cap);
+    unsafe { out.write_unaligned(fill_memory_status(total, used)) };
     1
 }
 
@@ -368,6 +370,184 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
     })
 }
 
+const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+/// Sentinel HKEY returned when a title opens `HKLM\...\OEM` to query `ConsoleMode`.
+const OEM_KEY_HANDLE: usize = 0x5354_4F45;
+const ERROR_SUCCESS: i32 = 0;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_MORE_DATA: i32 = 234;
+const REG_DWORD: u32 = 4;
+
+fn wide_to_ascii_lower(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = String::new();
+    for i in 0..512 {
+        // SAFETY: NUL-terminated UTF-16 string from caller, bounded at 512 units.
+        let ch = unsafe { *ptr.add(i) };
+        if ch == 0 {
+            return Some(out);
+        }
+        out.push(char::from_u32(u32::from(ch)).unwrap_or('?').to_ascii_lowercase());
+    }
+    Some(out)
+}
+
+fn is_oem_subkey(subkey: *const u16) -> bool {
+    wide_to_ascii_lower(subkey).is_some_and(|s| {
+        s.trim_matches('\\') == r"software\microsoft\windows nt\currentversion\oem"
+    })
+}
+
+fn console_mode_dword() -> u32 {
+    match crate::config::runtime().console.model {
+        crate::profile::ConsoleModel::SeriesS => 0x60,
+        crate::profile::ConsoleModel::SeriesX => 0x64,
+    }
+}
+
+unsafe extern "system" fn reg_open_key_w(
+    hkey: *mut c_void,
+    subkey: *const u16,
+    out: *mut *mut c_void,
+) -> i32 {
+    if hkey as usize == HKEY_LOCAL_MACHINE && is_oem_subkey(subkey) {
+        if out.is_null() {
+            return ERROR_INVALID_PARAMETER as i32;
+        }
+        // SAFETY: caller's out-pointer, checked non-null.
+        unsafe { out.write_unaligned(OEM_KEY_HANDLE as *mut c_void) };
+        return ERROR_SUCCESS;
+    }
+    let real = crate::loader::host_export("advapi32.dll", "RegOpenKeyW");
+    if real == 0 {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    // SAFETY: advapi32's `RegOpenKeyW`.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+        >(real)(hkey, subkey, out)
+    }
+}
+
+unsafe extern "system" fn reg_open_key_ex_w(
+    hkey: *mut c_void,
+    subkey: *const u16,
+    options: u32,
+    sam: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if hkey as usize == HKEY_LOCAL_MACHINE && is_oem_subkey(subkey) {
+        if out.is_null() {
+            return ERROR_INVALID_PARAMETER as i32;
+        }
+        // SAFETY: caller's out-pointer, checked non-null.
+        unsafe { out.write_unaligned(OEM_KEY_HANDLE as *mut c_void) };
+        return ERROR_SUCCESS;
+    }
+    let real = crate::loader::host_export("advapi32.dll", "RegOpenKeyExW");
+    if real == 0 {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    // SAFETY: advapi32's `RegOpenKeyExW`.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*mut c_void, *const u16, u32, u32, *mut *mut c_void) -> i32,
+        >(real)(hkey, subkey, options, sam, out)
+    }
+}
+
+unsafe extern "system" fn reg_query_value_ex_w(
+    hkey: *mut c_void,
+    value_name: *const u16,
+    reserved: *mut u32,
+    ty: *mut u32,
+    data: *mut u8,
+    cb_data: *mut u32,
+) -> i32 {
+    if hkey as usize == OEM_KEY_HANDLE {
+        let is_console_mode =
+            wide_to_ascii_lower(value_name).is_some_and(|n| n == "consolemode");
+        if !is_console_mode {
+            return ERROR_FILE_NOT_FOUND;
+        }
+        if !ty.is_null() {
+            // SAFETY: caller's optional out-pointer.
+            unsafe { ty.write_unaligned(REG_DWORD) };
+        }
+        if data.is_null() {
+            if !cb_data.is_null() {
+                // SAFETY: caller's size out-pointer.
+                unsafe { cb_data.write_unaligned(4) };
+            }
+            return ERROR_SUCCESS;
+        }
+        if cb_data.is_null() {
+            return ERROR_INVALID_PARAMETER as i32;
+        }
+        // SAFETY: caller's in/out size pointer, checked non-null.
+        let cap = unsafe { cb_data.read_unaligned() };
+        // SAFETY: caller's in/out size pointer.
+        unsafe { cb_data.write_unaligned(4) };
+        if cap < 4 {
+            return ERROR_MORE_DATA;
+        }
+        // SAFETY: caller's buffer is at least 4 bytes.
+        unsafe { data.cast::<u32>().write_unaligned(console_mode_dword()) };
+        return ERROR_SUCCESS;
+    }
+    let real = crate::loader::host_export("advapi32.dll", "RegQueryValueExW");
+    if real == 0 {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    // SAFETY: advapi32's `RegQueryValueExW`.
+    unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *mut u32,
+                *mut u32,
+                *mut u8,
+                *mut u32,
+            ) -> i32,
+        >(real)(hkey, value_name, reserved, ty, data, cb_data)
+    }
+}
+
+unsafe extern "system" fn reg_close_key(hkey: *mut c_void) -> i32 {
+    if hkey as usize == OEM_KEY_HANDLE {
+        return ERROR_SUCCESS;
+    }
+    let real = crate::loader::host_export("advapi32.dll", "RegCloseKey");
+    if real == 0 {
+        return ERROR_SUCCESS;
+    }
+    // SAFETY: advapi32's `RegCloseKey`.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void) -> i32>(real)(hkey) }
+}
+
+/// Registry overrides for GDK console detection (`HKLM\...\OEM\ConsoleMode`).
+pub fn resolve_registry(dll_lower: &str, func_name: &str) -> Option<usize> {
+    let reg_like = matches!(dll_lower, "advapi32.dll" | "kernelbase.dll" | "kernel32.dll")
+        || dll_lower.starts_with("api-ms-win-core-registry-");
+    if !reg_like {
+        return None;
+    }
+    Some(match func_name {
+        "RegOpenKeyW" => reg_open_key_w as *const () as usize,
+        "RegOpenKeyExW" => reg_open_key_ex_w as *const () as usize,
+        "RegQueryValueExW" => reg_query_value_ex_w as *const () as usize,
+        "RegCloseKey" => reg_close_key as *const () as usize,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +641,73 @@ mod tests {
         assert!(resolve("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemOSVersion").is_some());
         assert!(resolve("user32.dll", "GetConsoleType").is_none());
         assert!(resolve("kernel32.dll", "CreateFileW").is_none());
+    }
+
+    #[test]
+    fn oem_console_mode_registry_hook_returns_console_dword() {
+        assert!(resolve_registry("advapi32.dll", "RegOpenKeyExW").is_some());
+        assert!(
+            resolve_registry("api-ms-win-core-registry-l1-1-0.dll", "RegQueryValueExW").is_some()
+        );
+        assert_eq!(resolve_registry("user32.dll", "RegOpenKeyExW"), None);
+
+        let subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OEM"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value: Vec<u16> = "ConsoleMode"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                reg_open_key_ex_w(
+                    HKEY_LOCAL_MACHINE as *mut c_void,
+                    subkey.as_ptr(),
+                    0,
+                    0x20019,
+                    &mut hkey,
+                )
+            },
+            ERROR_SUCCESS
+        );
+        assert_eq!(hkey as usize, OEM_KEY_HANDLE);
+
+        let mut ty = 0u32;
+        let mut small = 2u32;
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            unsafe {
+                reg_query_value_ex_w(
+                    hkey,
+                    value.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr(),
+                    &mut small,
+                )
+            },
+            ERROR_MORE_DATA
+        );
+        assert_eq!(small, 4);
+
+        let mut size = 4u32;
+        assert_eq!(
+            unsafe {
+                reg_query_value_ex_w(
+                    hkey,
+                    value.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr(),
+                    &mut size,
+                )
+            },
+            ERROR_SUCCESS
+        );
+        assert_eq!(ty, REG_DWORD);
+        assert_eq!(u32::from_le_bytes(buf), 0x64);
+        assert_eq!(unsafe { reg_close_key(hkey) }, ERROR_SUCCESS);
     }
 }

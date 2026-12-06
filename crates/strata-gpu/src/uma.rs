@@ -2044,13 +2044,25 @@ pub fn os_alloc_host_pages_below_aligned(
     alignment: usize,
     commit: bool,
 ) -> *mut u8 {
+    os_alloc_host_pages_in_range(0, highest, size, alignment, commit)
+}
+
+/// Like [`os_alloc_host_pages_below_aligned`], with an explicit `lowest` VA
+/// bound (e.g. `1 << 32` to keep 64-bit pools out of the low 4 GiB).
+pub fn os_alloc_host_pages_in_range(
+    lowest: u64,
+    highest: u64,
+    size: usize,
+    alignment: usize,
+    commit: bool,
+) -> *mut u8 {
     #[cfg(windows)]
     {
-        low_va::alloc(highest, size, alignment, commit)
+        low_va::alloc(lowest, highest, size, alignment, commit)
     }
     #[cfg(not(windows))]
     {
-        let _ = (highest, size, alignment, commit);
+        let _ = (lowest, highest, size, alignment, commit);
         std::ptr::null_mut()
     }
 }
@@ -2165,7 +2177,7 @@ mod low_va {
         unsafe { VirtualFree(base, 0, MEM_RELEASE) != 0 }
     }
 
-    pub fn alloc(highest: u64, size: usize, alignment: usize, commit: bool) -> *mut u8 {
+    pub fn alloc(lowest: u64, highest: u64, size: usize, alignment: usize, commit: bool) -> *mut u8 {
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESERVE: u32 = 0x2000;
         const PAGE_NOACCESS: u32 = 0x01;
@@ -2178,7 +2190,7 @@ mod low_va {
             return std::ptr::null_mut();
         };
         let mut req = Requirements {
-            lowest: std::ptr::null_mut(),
+            lowest: lowest as *mut c_void,
             highest: highest as *mut c_void,
             alignment,
         };
@@ -2207,7 +2219,7 @@ mod low_va {
         if !p.is_null() {
             return p.cast();
         }
-        if release_spare() {
+        if lowest < (1u64 << 32) && release_spare() {
             // SAFETY: retry once after releasing the below-4-GiB spare.
             return unsafe {
                 va2(

@@ -473,8 +473,19 @@ pub fn reserve_below(highest: u64, size: usize) -> Option<u64> {
 /// Like [`reserve_below`], honoring a base `alignment` (e.g. 2 MiB for
 /// `XMEM_2MB_ALIGN` / 2 MiB pages).
 pub fn reserve_below_aligned(highest: u64, size: usize, alignment: usize) -> Option<u64> {
-    let base =
-        strata_gpu::uma::os_alloc_host_pages_below_aligned(highest, size, alignment, false) as u64;
+    reserve_in_range_aligned(0, highest, size, alignment)
+}
+
+/// Like [`reserve_below_aligned`], with an explicit `lowest` VA bound.
+pub fn reserve_in_range_aligned(
+    lowest: u64,
+    highest: u64,
+    size: usize,
+    alignment: usize,
+) -> Option<u64> {
+    let base = strata_gpu::uma::os_alloc_host_pages_in_range(
+        lowest, highest, size, alignment, false,
+    ) as u64;
     track_reserved(base, size)
 }
 

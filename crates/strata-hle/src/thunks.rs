@@ -334,21 +334,20 @@ fn xmem_va_alignment(alloc_type: u32, attributes: u64) -> usize {
     }
 }
 
-/// Upper VA bound from Xbox `XMemVirtualAlloc` attributes (matching Darner and
-/// DropItLikeItsHot `address_range`): bit 2 = 32-bit, bits 3..6 = `47 - field`.
-fn xmem_va_ceiling(req_va: u64, attributes: u64) -> Option<u64> {
+/// VA range `(lowest, highest)` from Xbox `XMemVirtualAlloc` attributes
+/// (matching Darner and larp `address_range`): bit 2 = 32-bit (`[0, 4 GiB)`),
+/// otherwise `[4 GiB, 2^bits)` where `bits = 40` when bits 12..15 are 0, or
+/// `47 - field` otherwise.
+fn xmem_va_range(req_va: u64, attributes: u64) -> Option<(u64, u64)> {
     if req_va != 0 {
         return None;
     }
     if attributes & XMEM_VA_ATTR_32BIT != 0 {
-        return Some(XMEM_LOW_CEILING);
+        return Some((0, XMEM_LOW_CEILING));
     }
-    let field = (attributes >> 3) & 7;
-    if field != 0 {
-        Some((1u64 << (47 - field)) - 1)
-    } else {
-        None
-    }
+    let field = (attributes >> 12) & 7;
+    let bits = if field == 0 { 40 } else { 47 - field };
+    Some((1u64 << 32, (1u64 << bits) - 1))
 }
 /// `XMemAlloc` / `XMemAllocDefault` attribute bit 33: a 32-bit address.
 const XMEM_ALLOC_ATTR_32BIT: u64 = 1 << 33;
@@ -530,8 +529,8 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         return std::ptr::null_mut();
     };
     let align = xmem_va_alignment(alloc_type, attributes);
-    let base = if let Some(ceiling) = xmem_va_ceiling(req_va, attributes) {
-        crate::xmem_reserve::reserve_below_aligned(ceiling, len, align)
+    let base = if let Some((lowest, highest)) = xmem_va_range(req_va, attributes) {
+        crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -599,8 +598,8 @@ fn xmem_reserve_placeholder(
     };
     let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
     let align = xmem_va_alignment(alloc_type, attributes);
-    let base = if let Some(ceiling) = xmem_va_ceiling(req_va, attributes) {
-        crate::xmem_reserve::reserve_below_aligned(ceiling, len, align)
+    let base = if let Some((lowest, highest)) = xmem_va_range(req_va, attributes) {
+        crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -946,16 +945,61 @@ pub(crate) unsafe extern "system" fn kernel_virtual_protect(
         // SAFETY: range is owned by XMem, handled by `xmem_virtual_protect`.
         return unsafe { xmem_virtual_protect(address, size, new_protect, old_protect) };
     }
+    const HOST_PROTECTION: u32 = 0x1ff;
+    let cpu = new_protect & HOST_PROTECTION;
+    if cpu == 0 && new_protect != 0 {
+        // GPU-only protection change on a non-XMem range: query current CPU
+        // protection into `old_protect` and succeed (matching Darner).
+        if !old_protect.is_null() {
+            #[repr(C)]
+            struct MemoryBasicInformation {
+                base_address: *mut c_void,
+                allocation_base: *mut c_void,
+                allocation_protect: u32,
+                partition_id: u16,
+                _pad: u16,
+                region_size: usize,
+                state: u32,
+                protect: u32,
+                ty: u32,
+                _pad2: u32,
+            }
+            let vq = crate::loader::host_export("kernel32.dll", "VirtualQuery");
+            if vq != 0 {
+                let mut mbi = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
+                // SAFETY: kernel32's `VirtualQuery`.
+                let n = unsafe {
+                    std::mem::transmute::<
+                        usize,
+                        unsafe extern "system" fn(
+                            *const c_void,
+                            *mut MemoryBasicInformation,
+                            usize,
+                        ) -> usize,
+                    >(vq)(
+                        address,
+                        mbi.as_mut_ptr(),
+                        std::mem::size_of::<MemoryBasicInformation>(),
+                    )
+                };
+                if n != 0 {
+                    // SAFETY: `VirtualQuery` initialized `mbi`; `old_protect` is non-null.
+                    unsafe { old_protect.write_unaligned(mbi.assume_init().protect) };
+                }
+            }
+        }
+        return 1;
+    }
     let real = crate::loader::host_export("kernel32.dll", "VirtualProtect");
     if real == 0 {
         return 0;
     }
-    // SAFETY: kernel32's `VirtualProtect`, with the title's arguments.
+    // SAFETY: kernel32's `VirtualProtect`, with console GPU bits masked off.
     unsafe {
         std::mem::transmute::<
             usize,
             unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32,
-        >(real)(address, size, new_protect, old_protect)
+        >(real)(address, size, cpu, old_protect)
     }
 }
 
@@ -1211,7 +1255,13 @@ unsafe extern "system" fn xmem_virtual_protect(
     new_protect: u32,
     old_protect: *mut u32,
 ) -> i32 {
-    if address.is_null() || size == 0 || !crate::xmem_reserve::valid_protection(new_protect) {
+    const HOST_PROTECTION: u32 = 0x1ff;
+    const CONSOLE_GPU_PROTECTION: u32 = 0x0007_F800;
+    let host_bits = new_protect & HOST_PROTECTION;
+    let protect_ok = crate::xmem_reserve::valid_protection(new_protect)
+        || (new_protect & CONSOLE_GPU_PROTECTION != 0
+            && (host_bits == 0 || crate::xmem_reserve::valid_protection(host_bits)));
+    if address.is_null() || size == 0 || !protect_ok {
         return 0;
     }
     // Whole pages touched by the range, without wrapping the address space.
@@ -7353,5 +7403,25 @@ mod placeholder_tests {
             at += len;
         }
         assert!(!crate::xmem_reserve::with_table(|t| t.is_base(base as u64)));
+    }
+
+    #[test]
+    fn xmem_va_range_matches_xbox_attribute_bits() {
+        assert_eq!(xmem_va_range(0x1_0000, 0), None);
+        assert_eq!(
+            xmem_va_range(0, XMEM_VA_ATTR_32BIT),
+            Some((0, XMEM_LOW_CEILING))
+        );
+        // Default 64-bit: [4 GiB, 2^40 - 1].
+        assert_eq!(xmem_va_range(0, 0), Some((1u64 << 32, (1u64 << 40) - 1)));
+        // Bits 12..15 = 3 => 47 - 3 = 44 bits.
+        assert_eq!(
+            xmem_va_range(0, 3 << 12),
+            Some((1u64 << 32, (1u64 << 44) - 1))
+        );
+        // 0x27 has bit 2 set (32-bit); bits 3..6 must not alter the ceiling.
+        assert_eq!(xmem_va_range(0, 0x27), Some((0, XMEM_LOW_CEILING)));
+        // 0x23 has bit 2 clear and bits 3..6 = 4, bits 12..15 = 0 => default 40-bit.
+        assert_eq!(xmem_va_range(0, 0x23), Some((1u64 << 32, (1u64 << 40) - 1)));
     }
 }
