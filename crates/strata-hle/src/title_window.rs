@@ -21,8 +21,18 @@
 
 use std::sync::Mutex;
 
-/// The console's output, the size a title's window has.
+/// Default console output size; prefer [`active_output`] at runtime.
 pub const OUTPUT: (i32, i32) = (1920, 1080);
+
+/// Active virtual screen dimensions from the configured console profile
+/// (honoring `output_override` when set), matching `d3d12_abi::dxgi`.
+pub fn active_output() -> (i32, i32) {
+    let cfg = crate::config::runtime();
+    let (w, h) = cfg
+        .output_override
+        .unwrap_or((cfg.console.output_width, cfg.console.output_height));
+    (w.max(1) as i32, h.max(1) as i32)
+}
 
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
@@ -325,16 +335,16 @@ mod host {
         // Made hidden, so a show from `WM_CREATE` (before the handle is
         // known here) reaches the host and is undone by the style only
         // until the visibility below is recorded.
+        let (out_w, out_h) = active_output();
         let h = make(
             hidden_ex_style(ex_style),
             hidden_style(style),
-            (0, 0, OUTPUT.0, OUTPUT.1),
+            (0, 0, out_w, out_h),
         );
         if h != 0 {
             windows().add(h);
             crate::crash::log_line(&format!(
-                "title window {h:#x} is the console's screen ({}x{}, hidden; frames show in Strata's window)",
-                OUTPUT.0, OUTPUT.1
+                "title window {h:#x} is the console's screen ({out_w}x{out_h}, hidden; frames show in Strata's window)"
             ));
             if style & WS_VISIBLE != 0 {
                 show(h, true, true);
@@ -471,13 +481,14 @@ mod host {
         if rect.is_null() {
             return 0;
         }
+        let (out_w, out_h) = active_output();
         // SAFETY: the title's out pointer.
         unsafe {
             rect.write(Rect {
                 left: 0,
                 top: 0,
-                right: OUTPUT.0,
-                bottom: OUTPUT.1,
+                right: out_w,
+                bottom: out_h,
             })
         };
         1
@@ -590,5 +601,14 @@ mod tests {
             assert!(resolve("USER32.dll", "GetClientRect").is_some());
             assert!(resolve("user32.dll", "DefWindowProcA").is_none());
         }
+    }
+
+    #[test]
+    fn active_output_matches_runtime_console_profile() {
+        let cfg = crate::config::runtime();
+        let (exp_w, exp_h) = cfg
+            .output_override
+            .unwrap_or((cfg.console.output_width, cfg.console.output_height));
+        assert_eq!(active_output(), (exp_w.max(1) as i32, exp_h.max(1) as i32));
     }
 }

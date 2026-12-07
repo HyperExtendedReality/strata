@@ -11,7 +11,6 @@ use crate::audio::{XAudio2Engine, XapuHal};
 use crate::gameinput::GameInputManager;
 use crate::runtime::HleRuntime;
 use crate::xasync::{TaskQueueDispatchMode, TaskQueuePort, XAsyncRuntime};
-use crate::xg::{SwizzleMode, TextureLayout};
 use crate::xgameruntime::{XGameSaveService, XUserService};
 use crate::xmem_phys::XMEM_PAGE_BYTES;
 
@@ -178,112 +177,43 @@ unsafe extern "system" fn blob_get_size(this: *mut c_void) -> usize {
 }
 
 // ============================================================================
-// XGTextureAddressComputer COM Object (for XGCreateTextureComputer)
-// ============================================================================
-
-#[repr(C)]
-pub struct XgComputerVTable {
-    pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub get_resource_size_bytes: unsafe extern "system" fn(*mut c_void) -> u64,
-    pub get_resource_base_alignment_bytes: unsafe extern "system" fn(*mut c_void) -> u64,
-    pub get_texel_element_offset_bytes:
-        unsafe extern "system" fn(*mut c_void, u32, u64, u32, u32, u32, u32) -> u64,
-}
-
-#[repr(C)]
-pub struct XgTextureComputerCom {
-    pub vtable: &'static XgComputerVTable,
-    pub ref_count: AtomicU32,
-    pub layout: TextureLayout,
-}
-
-static XG_COMP_VTABLE: XgComputerVTable = XgComputerVTable {
-    query_interface: xg_qi,
-    add_ref: xg_add_ref,
-    release: xg_release,
-    get_resource_size_bytes: xg_get_size,
-    get_resource_base_alignment_bytes: xg_get_align,
-    get_texel_element_offset_bytes: xg_get_offset,
-};
-
-impl XgTextureComputerCom {
-    pub fn new_boxed(layout: TextureLayout) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            vtable: &XG_COMP_VTABLE,
-            ref_count: AtomicU32::new(1),
-            layout,
-        }))
-    }
-}
-
-unsafe extern "system" fn xg_qi(
-    this: *mut c_void,
-    _riid: *const c_void,
-    out: *mut *mut c_void,
-) -> i32 {
-    if out.is_null() {
-        return 0x8000_4002u32 as i32;
-    }
-    unsafe {
-        xg_add_ref(this);
-        *out = this;
-    }
-    0
-}
-
-unsafe extern "system" fn xg_add_ref(this: *mut c_void) -> u32 {
-    let obj = unsafe { &*(this as *const XgTextureComputerCom) };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
-}
-
-unsafe extern "system" fn xg_release(this: *mut c_void) -> u32 {
-    let obj = unsafe { &*(this as *const XgTextureComputerCom) };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        unsafe { drop(Box::from_raw(this as *mut XgTextureComputerCom)) };
-        0
-    } else {
-        prev - 1
-    }
-}
-
-unsafe extern "system" fn xg_get_size(this: *mut c_void) -> u64 {
-    let obj = unsafe { &*(this as *const XgTextureComputerCom) };
-    obj.layout.total_size_bytes
-}
-
-unsafe extern "system" fn xg_get_align(this: *mut c_void) -> u64 {
-    let obj = unsafe { &*(this as *const XgTextureComputerCom) };
-    obj.layout.alignment_bytes
-}
-
-unsafe extern "system" fn xg_get_offset(
-    this: *mut c_void,
-    _plane: u32,
-    x: u64,
-    y: u32,
-    _z: u32,
-    _mip: u32,
-    _sample: u32,
-) -> u64 {
-    let obj = unsafe { &*(this as *const XgTextureComputerCom) };
-    match obj.layout.swizzle {
-        SwizzleMode::Linear => {
-            (y as u64) * (obj.layout.row_pitch_bytes as u64) + x * (obj.layout.bpp as u64)
-        }
-        SwizzleMode::Swizzle64KS | SwizzleMode::Swizzle64KD => {
-            TextureLayout::swizzle_64ks_offset(x as u32, y, obj.layout.width, obj.layout.bpp) as u64
-        }
-    }
-}
-
-// ============================================================================
 // xmem.dll
 // ============================================================================
+
+/// Whether a Win32/XMem page protection includes any execute permission
+/// (`PAGE_EXECUTE`, `PAGE_EXECUTE_READ`, `PAGE_EXECUTE_READWRITE`, `PAGE_EXECUTE_WRITECOPY`).
+fn has_execute_protect(protect: u32) -> bool {
+    (protect & 0xF0) != 0
+}
+
+/// Promotes committed host pages to `PAGE_EXECUTE_READWRITE` so CPU execution
+/// succeeds (avoiding DEP `0xC0000005` faults) while keeping host pages
+/// read/write for GPU sync and write-watch.
+unsafe fn promote_host_execute_readwrite(addr: u64, len: usize) {
+    #[cfg(windows)]
+    {
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+        if addr == 0 || len == 0 {
+            return;
+        }
+        let real = crate::loader::host_export("kernel32.dll", "VirtualProtect");
+        if real == 0 {
+            return;
+        }
+        let mut old = 0u32;
+        // SAFETY: kernel32's `VirtualProtect` on committed host pages.
+        let _ = unsafe {
+            std::mem::transmute::<
+                usize,
+                unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32,
+            >(real)(addr as *mut c_void, len, PAGE_EXECUTE_READWRITE, &mut old)
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (addr, len);
+    }
+}
 
 const MEM_LARGE_PAGES: u32 = 0x2000_0000;
 const MEM_RELEASE: u32 = 0x8000;
@@ -490,6 +420,14 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     // Committing again inside memory this call already handed out (always
     // committed here) succeeds at the same address, as `VirtualAlloc` does.
     if commit && req_va != 0 && crate::xmem_reserve::alloc_contains(req_va, aligned_size as u64) {
+        if has_execute_protect(protect) {
+            unsafe { promote_host_execute_readwrite(req_va, aligned_size) };
+            crate::xmem_reserve::set_protection(
+                req_va,
+                req_va.saturating_add(aligned_size as u64),
+                protect,
+            );
+        }
         return address;
     }
     // 32-bit graphics memory is placed below 4 GiB (VIctory-xmem and Darner
@@ -507,6 +445,13 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
                 "XMemVirtualAlloc commit ({req_va:#x} + {aligned_size:#x}, type {alloc_type:#x}) failed: {}",
                 std::io::Error::last_os_error()
             ));
+        } else if has_execute_protect(protect) {
+            unsafe { promote_host_execute_readwrite(req_va, aligned_size) };
+            crate::xmem_reserve::set_protection(
+                req_va,
+                req_va.saturating_add(aligned_size as u64),
+                protect,
+            );
         }
         return if ok { address } else { std::ptr::null_mut() };
     }
@@ -533,6 +478,14 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
                 };
                 let ok = with_hle(|g| materialize_reserved(g, base, len as u64)).flatten();
                 if ok == Some(true) {
+                    if has_execute_protect(protect) {
+                        unsafe { promote_host_execute_readwrite(base, len) };
+                        crate::xmem_reserve::set_protection(
+                            base,
+                            base.saturating_add(len as u64),
+                            protect,
+                        );
+                    }
                     return base as *mut c_void;
                 }
                 // SAFETY: `base` was just reserved above.
@@ -558,6 +511,14 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
             .flatten()
             {
                 crate::xmem_reserve::track_alloc(va, aligned_size as u64);
+                if has_execute_protect(protect) {
+                    unsafe { promote_host_execute_readwrite(va, aligned_size) };
+                    crate::xmem_reserve::set_protection(
+                        va,
+                        va.saturating_add(aligned_size as u64),
+                        protect,
+                    );
+                }
                 return va as *mut c_void;
             }
         } else if let Some(va) = with_hle(|g| {
@@ -569,6 +530,14 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         .flatten()
         {
             crate::xmem_reserve::track_alloc(va, aligned_size as u64);
+            if has_execute_protect(protect) {
+                unsafe { promote_host_execute_readwrite(va, aligned_size) };
+                crate::xmem_reserve::set_protection(
+                    va,
+                    va.saturating_add(aligned_size as u64),
+                    protect,
+                );
+            }
             return va as *mut c_void;
         }
         crate::crash::log_line(&format!(
@@ -1391,6 +1360,14 @@ unsafe extern "system" fn xmem_virtual_protect(
     };
     if !xmem_range_owned(address as u64, size as u64) {
         return 0;
+    }
+    let span = end.saturating_sub(start);
+    if crate::xmem_reserve::range_tracked(start, span) {
+        let _ = ensure_xmem_reserved_committed(start, span);
+    }
+    if has_execute_protect(new_protect) {
+        // SAFETY: `start..end` is committed XMem-owned memory.
+        unsafe { promote_host_execute_readwrite(start, span as usize) };
     }
     crate::d3d12x::invalidate_mapped_ranges();
     let old = crate::xmem_reserve::protection_at(start);
@@ -2881,48 +2858,6 @@ unsafe extern "system" fn d3d12_serialize_root_signature(
         unsafe { crate::d3d12_types::serialize_root_signature(desc as *const u8, version.max(1)) };
     unsafe {
         *out_blob = ComBlob::new_boxed(payload) as *mut c_void;
-    }
-    0 // S_OK
-}
-
-// ============================================================================
-// xg_xs.dll
-// ============================================================================
-
-/// `XGSuggestSwizzleMode` -> returns `XG_SWIZZLE_MODE_64KB_S` (9) as safe default.
-unsafe extern "system" fn xg_suggest_swizzle_mode() -> u32 {
-    SwizzleMode::Swizzle64KS as u32
-}
-
-#[repr(C)]
-pub struct XgTexture2DDesc {
-    pub width: u32,
-    pub height: u32,
-    pub bpp: u32,
-    pub swizzle_mode: u32,
-}
-
-unsafe extern "system" fn xg_create_texture_computer(
-    desc: *const XgTexture2DDesc,
-    out_computer: *mut *mut c_void,
-) -> i32 {
-    if out_computer.is_null() {
-        return 0x8007_0057u32 as i32; // E_INVALIDARG
-    }
-    let (w, h, bpp, mode) = if !desc.is_null() {
-        let d = unsafe { &*desc };
-        let sw = match d.swizzle_mode {
-            0 => SwizzleMode::Linear,
-            10 => SwizzleMode::Swizzle64KD,
-            _ => SwizzleMode::Swizzle64KS,
-        };
-        (d.width.max(1), d.height.max(1), d.bpp.max(1), sw)
-    } else {
-        (256, 256, 4, SwizzleMode::Swizzle64KS)
-    };
-    let layout = TextureLayout::compute_2d(w, h, bpp, mode);
-    unsafe {
-        *out_computer = XgTextureComputerCom::new_boxed(layout) as *mut c_void;
     }
     0 // S_OK
 }
@@ -6062,8 +5997,10 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             _ => return None,
         }),
         "xg_xs.dll" | "xg.dll" => Some(match func_name {
-            "XGSuggestSwizzleMode" => xg_suggest_swizzle_mode as *const () as usize,
-            "XGCreateTextureComputer" => xg_create_texture_computer as *const () as usize,
+            "XGSuggestSwizzleMode" => crate::xg::xg_suggest_swizzle_mode as *const () as usize,
+            "XGCreateTextureComputer" => {
+                crate::xg::xg_create_texture_computer as *const () as usize
+            }
             _ => return None,
         }),
         // The console API (`IDStorageFactoryX2` and friends) has its own slot
@@ -7410,23 +7347,60 @@ mod tests {
             assert_eq!(parsed.map(|l| l.params.len()), Some(0));
             assert_eq!(((*blob).vtable.release)(blob_ptr), 0);
 
-            // Verify XGCreateTextureComputer actually fills out a valid XGTextureAddressComputer
-            let desc = XgTexture2DDesc {
+            // Verify XGSuggestSwizzleMode and XGCreateTextureComputer follow the real
+            // 56-byte D3D12_RESOURCE_DESC + 13-slot XGTextureAddressComputer vtable ABI.
+            let mut desc = crate::xg::XgResourceDesc {
+                dimension: 3, // TEXTURE2D
+                alignment: 0,
                 width: 256,
                 height: 256,
-                bpp: 4,
-                swizzle_mode: 9,
+                depth_or_array: 1,
+                mips: 1,
+                format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 1, // ALLOW_RENDER_TARGET
             };
-            let mut xg_ptr: *mut c_void = std::ptr::null_mut();
-            assert_eq!(xg_create_texture_computer(&desc, &mut xg_ptr), 0);
-            assert!(!xg_ptr.is_null());
-            let comp = xg_ptr as *mut XgTextureComputerCom;
-            assert_eq!(((*comp).vtable.get_resource_size_bytes)(xg_ptr), 256 * 1024);
+            let mut suggested_layout = 0u32;
             assert_eq!(
-                ((*comp).vtable.get_resource_base_alignment_bytes)(xg_ptr),
-                65_536
+                crate::xg::xg_suggest_swizzle_mode(&desc, 0, &mut suggested_layout),
+                0
             );
-            assert_eq!(((*comp).vtable.release)(xg_ptr), 0);
+            assert_eq!(suggested_layout, 0x100 | 27); // SW_64KB_R_X
+            desc.layout = suggested_layout;
+
+            let mut xg_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crate::xg::xg_create_texture_computer(&desc, &mut xg_ptr), 0);
+            assert!(!xg_ptr.is_null());
+            let comp = xg_ptr as *mut crate::xg::XgTextureComputerCom;
+            let vt = &(*comp).vtable.0;
+            // Slot 0 = AddRef, Slot 1 = Release, Slot 2 = GetResourceLayout,
+            // Slot 3 = GetResourceSizeBytes, Slot 4 = GetResourceBaseAlignmentBytes.
+            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt[0]);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt[1]);
+            let get_layout: unsafe extern "system" fn(
+                *mut c_void,
+                *mut crate::xg::XgLayoutOut,
+            ) -> i32 = std::mem::transmute(vt[2]);
+            let get_size: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(vt[3]);
+            let get_align: unsafe extern "system" fn(*mut c_void) -> u64 =
+                std::mem::transmute(vt[4]);
+
+            assert_eq!(add_ref(xg_ptr), 2);
+            assert_eq!(release(xg_ptr), 1);
+
+            let mut layout_out = std::mem::MaybeUninit::<crate::xg::XgLayoutOut>::zeroed();
+            assert_eq!(get_layout(xg_ptr, layout_out.as_mut_ptr()), 0);
+            let layout_out = layout_out.assume_init();
+            assert_eq!(layout_out.size, 256 * 1024);
+            assert_eq!(layout_out.alignment, 65_536);
+            assert_eq!(layout_out.mips, 1);
+            assert_eq!(layout_out.planes, 1);
+            assert_eq!(get_size(xg_ptr), 256 * 1024);
+            assert_eq!(get_align(xg_ptr), 65_536);
+            assert_eq!(release(xg_ptr), 0);
         }
     }
 

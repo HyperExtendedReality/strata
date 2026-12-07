@@ -1007,6 +1007,141 @@ unsafe extern "system" fn get_temp_path2_a(len: u32, buf: *mut i8) -> u32 {
     unsafe { get_temp_path_a(len, buf) }
 }
 
+/// `UINT GetTempFileNameW(LPCWSTR lpPathName, LPCWSTR lpPrefixString, UINT uUnique,
+/// LPWSTR lpTempFileName)`: translates VFS-mounted directories (such as `T:\`
+/// returned by `GetTempPathW`) to their backing host folder, generates the temp
+/// file there, and writes back `<guest_dir>\<filename>` so Breakpad / crash
+/// context logs can create and attach temp files.
+unsafe extern "system" fn get_temp_file_name_w(
+    path_name: *const u16,
+    prefix: *const u16,
+    unique: u32,
+    temp_file_name: *mut u16,
+) -> u32 {
+    const MAX_PATH: usize = 260;
+    type F = unsafe extern "system" fn(*const u16, *const u16, u32, *mut u16) -> u32;
+    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempFileNameW")) };
+    if path_name.is_null() || temp_file_name.is_null() {
+        return unsafe { real(path_name, prefix, unique, temp_file_name) };
+    }
+    let mut len = 0usize;
+    while len < 32_768 && unsafe { *path_name.add(len) } != 0 {
+        len += 1;
+    }
+    let guest_dir = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path_name, len) });
+    let rewritten = crate::vfs::global()
+        .read()
+        .ok()
+        .and_then(|vfs| vfs.rewrite(&guest_dir));
+    let Some(host_dir) = rewritten else {
+        return unsafe { real(path_name, prefix, unique, temp_file_name) };
+    };
+    let _ = std::fs::create_dir_all(&host_dir);
+    let host_w: Vec<u16> = host_dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut host_out = [0u16; MAX_PATH];
+    let ret = unsafe { real(host_w.as_ptr(), prefix, unique, host_out.as_mut_ptr()) };
+    if ret == 0 {
+        return 0;
+    }
+    let out_len = host_out
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(host_out.len());
+    let host_file = PathBuf::from(String::from_utf16_lossy(&host_out[..out_len]));
+    let Some(file_name) = host_file.file_name().and_then(|n| n.to_str()) else {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                host_out.as_ptr(),
+                temp_file_name,
+                out_len.min(MAX_PATH - 1),
+            );
+            *temp_file_name.add(out_len.min(MAX_PATH - 1)) = 0;
+        }
+        return ret;
+    };
+    let mut guest_out = guest_dir;
+    if !guest_out.ends_with('\\') && !guest_out.ends_with('/') {
+        guest_out.push('\\');
+    }
+    guest_out.push_str(file_name);
+    let guest_w: Vec<u16> = guest_out.encode_utf16().chain([0]).collect();
+    if guest_w.len() > MAX_PATH {
+        unsafe { set_last_error(ERROR_INVALID_NAME) };
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(guest_w.as_ptr(), temp_file_name, guest_w.len()) };
+    ret
+}
+
+/// Narrow counterpart to [`get_temp_file_name_w`].
+unsafe extern "system" fn get_temp_file_name_a(
+    path_name: *const i8,
+    prefix: *const i8,
+    unique: u32,
+    temp_file_name: *mut i8,
+) -> u32 {
+    const MAX_PATH: usize = 260;
+    type F = unsafe extern "system" fn(*const i8, *const i8, u32, *mut i8) -> u32;
+    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempFileNameA")) };
+    if path_name.is_null() || temp_file_name.is_null() {
+        return unsafe { real(path_name, prefix, unique, temp_file_name) };
+    }
+    let guest_dir = unsafe { CStr::from_ptr(path_name) }
+        .to_string_lossy()
+        .into_owned();
+    let rewritten = crate::vfs::global()
+        .read()
+        .ok()
+        .and_then(|vfs| vfs.rewrite(&guest_dir));
+    let Some(host_dir) = rewritten else {
+        return unsafe { real(path_name, prefix, unique, temp_file_name) };
+    };
+    let _ = std::fs::create_dir_all(&host_dir);
+    let Ok(host_c) = CString::new(host_dir.to_string_lossy().as_bytes()) else {
+        unsafe { set_last_error(ERROR_INVALID_NAME) };
+        return 0;
+    };
+    let mut host_out = [0i8; MAX_PATH];
+    let ret = unsafe { real(host_c.as_ptr(), prefix, unique, host_out.as_mut_ptr()) };
+    if ret == 0 {
+        return 0;
+    }
+    let host_file = PathBuf::from(
+        unsafe { CStr::from_ptr(host_out.as_ptr()) }
+            .to_string_lossy()
+            .as_ref(),
+    );
+    let Some(file_name) = host_file.file_name().and_then(|n| n.to_str()) else {
+        let len = host_out
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(MAX_PATH - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(host_out.as_ptr(), temp_file_name, len);
+            *temp_file_name.add(len) = 0;
+        }
+        return ret;
+    };
+    let mut guest_out = guest_dir;
+    if !guest_out.ends_with('\\') && !guest_out.ends_with('/') {
+        guest_out.push('\\');
+    }
+    guest_out.push_str(file_name);
+    let Ok(guest_c) = CString::new(guest_out) else {
+        unsafe { set_last_error(ERROR_INVALID_NAME) };
+        return 0;
+    };
+    let bytes = guest_c.as_bytes_with_nul();
+    if bytes.len() > MAX_PATH {
+        unsafe { set_last_error(ERROR_INVALID_NAME) };
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<i8>(), temp_file_name, bytes.len());
+    }
+    ret
+}
+
 /// Whether `dll` is one whose path-taking exports we wrap.
 fn wraps_dll(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
@@ -1079,6 +1214,8 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
         "GetTempPathA" => get_temp_path_a as *const () as usize,
         "GetTempPath2W" => get_temp_path2_w as *const () as usize,
         "GetTempPath2A" => get_temp_path2_a as *const () as usize,
+        "GetTempFileNameW" => get_temp_file_name_w as *const () as usize,
+        "GetTempFileNameA" => get_temp_file_name_a as *const () as usize,
         "fopen" => crt_fopen as *const () as usize,
         "_wfopen" => crt_wfopen as *const () as usize,
         "_wfsopen" => crt_wfsopen as *const () as usize,
@@ -1407,11 +1544,51 @@ mod tests {
             ("api-ms-win-crt-filesystem-l1-1-0.dll", "_stat64i32"),
             ("api-ms-win-crt-filesystem-l1-1-0.dll", "_wchmod"),
             ("api-ms-win-crt-stdio-l1-1-0.dll", "_wfsopen"),
+            ("kernel32.dll", "GetTempPathW"),
+            ("kernel32.dll", "GetTempFileNameW"),
+            ("kernel32.dll", "GetTempFileNameA"),
         ] {
             assert!(
                 file_override(dll, func).is_some(),
                 "missing VFS override for {dll}!{func}"
             );
         }
+    }
+
+    #[test]
+    fn get_temp_path_and_file_name_round_trip_on_mounted_t_drive() {
+        let root =
+            std::env::temp_dir().join(format!("strata-temp-file-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let mut vfs = crate::vfs::global().write().unwrap();
+            vfs.mount('T', &root);
+        }
+
+        let mut dir_buf = [0u16; 32];
+        let n = unsafe { get_temp_path_w(dir_buf.len() as u32, dir_buf.as_mut_ptr()) };
+        assert_eq!(n, 3);
+        let dir_str = String::from_utf16_lossy(&dir_buf[..n as usize]);
+        assert_eq!(dir_str, "T:\\");
+
+        let prefix: Vec<u16> = "brk".encode_utf16().chain([0]).collect();
+        let mut out_buf = [0u16; 260];
+        let u = unsafe {
+            get_temp_file_name_w(dir_buf.as_ptr(), prefix.as_ptr(), 0, out_buf.as_mut_ptr())
+        };
+        assert_ne!(u, 0, "GetTempFileNameW on T:\\ should succeed");
+        let out_len = out_buf.iter().position(|&c| c == 0).unwrap();
+        let guest_path = String::from_utf16_lossy(&out_buf[..out_len]);
+        assert!(
+            guest_path.starts_with("T:\\"),
+            "expected T:\\ prefix, got {guest_path}"
+        );
+        let file_name = guest_path.trim_start_matches("T:\\");
+        assert!(
+            root.join(file_name).exists(),
+            "temp file should exist in host temp root"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
