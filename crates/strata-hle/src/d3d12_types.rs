@@ -653,6 +653,14 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         99 => bc(122, 16, true),
         103 | 107 | 130..=132 => m(1, 1, X001), // YUV planar/packed (NV12, YUY2, P208, V208, V408)
         115 => m(82, 2, XYZW),                  // B4G4R4A4_UNORM
+        // Console-only DXGI formats (Xbox Series X|S / GDK).
+        116 | 117 => m(50, 4, XYZW), // R10G10B10_7E3_A2_FLOAT / R10G10B10_6E4_A2_FLOAT
+        118 => depth(30, 4, VK_D24_UNORM_S8_UINT), // D16_UNORM_S8_UINT (2-plane depth+stencil)
+        119 => depth(30, 4, VK_D24_UNORM_S8_UINT), // R16_UNORM_X8_TYPELESS
+        120 => depth(30, 4, VK_D24_UNORM_S8_UINT), // X16_TYPELESS_G8_UINT
+        189 => m(50, 4, XYZW),       // R10G10B10_SNORM_A2_UNORM
+        190 => m(1, 1, XY01),        // R4G4_UNORM
+        191 => m(30, 4, XY01),       // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
         _ => return None,
     })
 }

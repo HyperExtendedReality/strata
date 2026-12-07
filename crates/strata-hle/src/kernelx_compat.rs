@@ -53,6 +53,7 @@ mod host {
             c: *mut ProcessMemoryCountersEx,
             cb: u32,
         ) -> i32;
+        pub fn GlobalMemoryStatusEx(status: *mut super::MemoryStatusEx) -> i32;
     }
     #[link(name = "ntdll")]
     unsafe extern "system" {
@@ -269,6 +270,92 @@ pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -
     1
 }
 
+/// `MEMORYSTATUSEX` (64 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemoryStatusEx {
+    pub length: u32,
+    pub memory_load: u32,
+    pub total_phys: u64,
+    pub avail_phys: u64,
+    pub total_page_file: u64,
+    pub avail_page_file: u64,
+    pub total_virtual: u64,
+    pub avail_virtual: u64,
+    pub avail_extended_virtual: u64,
+}
+
+pub(crate) fn apply_title_memory_status(status: &mut MemoryStatusEx, limit: u64, used: u64) {
+    let available = limit.saturating_sub(used);
+    status.total_phys = limit;
+    status.avail_phys = available;
+    status.memory_load = (limit.min(used).saturating_mul(100))
+        .checked_div(limit)
+        .unwrap_or(100) as u32;
+    status.total_page_file = status.total_page_file.max(limit);
+    // Keep `avail_page_file` as reported by the host: raising it to the title's
+    // available memory would promise commit the PC may not have.
+}
+
+/// `BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX)`: reports the console title
+/// memory budget rather than raw host RAM so titles size their pools for the
+/// target console profile.
+pub unsafe extern "system" fn global_memory_status_ex(status: *mut MemoryStatusEx) -> i32 {
+    if status.is_null()
+        || unsafe { (*status).length } < std::mem::size_of::<MemoryStatusEx>() as u32
+    {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        if unsafe { host::GlobalMemoryStatusEx(status) } == 0 {
+            return 0;
+        }
+    }
+    let total = crate::config::runtime().console.title_memory_bytes;
+    let cap = total.saturating_mul(85) / 100;
+    let used = private_bytes().min(cap);
+    let st = unsafe { &mut *status };
+    apply_title_memory_status(st, total, used);
+    1
+}
+
+/// `BOOL DisableThreadLibraryCalls(HMODULE)`: succeeds for title-loaded DLLs
+/// (which are not registered with the Windows loader) and forwards host modules.
+pub unsafe extern "system" fn disable_thread_library_calls(module: *mut c_void) -> i32 {
+    if module.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if crate::title::module_by_handle(module as usize).is_some() {
+        return 1;
+    }
+    type F = unsafe extern "system" fn(*mut c_void) -> i32;
+    match unsafe { host_kernel32::<F>("DisableThreadLibraryCalls") } {
+        Some(real) => unsafe { real(module) },
+        None => 1,
+    }
+}
+
+/// `BOOL SetThreadGroupAffinity(HANDLE, const GROUP_AFFINITY*, PGROUP_AFFINITY)`:
+/// forwards to the host kernel32 when available.
+pub unsafe extern "system" fn set_thread_group_affinity(
+    thread: *mut c_void,
+    group_affinity: *const c_void,
+    previous_group_affinity: *mut c_void,
+) -> i32 {
+    if group_affinity.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    type F = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void) -> i32;
+    match unsafe { host_kernel32::<F>("SetThreadGroupAffinity") } {
+        Some(real) => unsafe { real(thread, group_affinity, previous_group_affinity) },
+        None => 1,
+    }
+}
+
 /// `BOOL ToolingMemoryStatus(UINT32* status)`: no tooling memory in retail.
 pub unsafe extern "system" fn tooling_memory_status(out: *mut u32) -> i32 {
     if out.is_null() || unsafe { out.read_unaligned() } < 40 {
@@ -366,6 +453,9 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
         "GetThreadName" => get_thread_name as *const () as usize,
         "TitleMemoryStatus" | "JobTitleMemoryStatus" => title_memory_status as *const () as usize,
         "ToolingMemoryStatus" => tooling_memory_status as *const () as usize,
+        "GlobalMemoryStatusEx" => global_memory_status_ex as *const () as usize,
+        "DisableThreadLibraryCalls" => disable_thread_library_calls as *const () as usize,
+        "SetThreadGroupAffinity" => set_thread_group_affinity as *const () as usize,
         _ => return None,
     })
 }
@@ -716,5 +806,26 @@ mod tests {
         assert_eq!(ty, REG_DWORD);
         assert_eq!(u32::from_le_bytes(buf), 0x64);
         assert_eq!(unsafe { reg_close_key(hkey) }, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn global_memory_status_ex_applies_title_budget_and_preserves_host_avail_pagefile() {
+        let mut st = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            total_page_file: 4 << 30,
+            avail_page_file: 3 << 30,
+            ..Default::default()
+        };
+        apply_title_memory_status(&mut st, 10 << 30, 2 << 30);
+        assert_eq!(st.total_phys, 10 << 30);
+        assert_eq!(st.avail_phys, 8 << 30);
+        assert_eq!(st.memory_load, 20);
+        assert_eq!(st.total_page_file, 10 << 30);
+        assert_eq!(st.avail_page_file, 3 << 30);
+
+        assert!(resolve("kernel32.dll", "GlobalMemoryStatusEx").is_some());
+        assert!(resolve("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx").is_some());
+        assert!(resolve("kernel32.dll", "DisableThreadLibraryCalls").is_some());
+        assert!(resolve("kernel32.dll", "SetThreadGroupAffinity").is_some());
     }
 }

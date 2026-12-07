@@ -2538,41 +2538,40 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     vertices,
                     primitives,
                 } => {
-                    let m = prim
-                        .mesh
-                        .as_ref()
-                        .expect("SetMeshOutputs outside a mesh shader");
-                    let v = w.id();
-                    w.inst(
-                        OP_EXT_INST,
-                        &[
-                            t_u32,
-                            v,
-                            glsl_ext,
-                            GLSL_UMIN,
-                            val_map[vertices],
-                            m.c_max_vertices,
-                        ],
-                    );
-                    let p = w.id();
-                    w.inst(
-                        OP_EXT_INST,
-                        &[
-                            t_u32,
-                            p,
-                            glsl_ext,
-                            GLSL_UMIN,
-                            val_map[primitives],
-                            m.c_max_primitives,
-                        ],
-                    );
-                    w.inst(OP_SET_MESH_OUTPUTS_EXT, &[v, p]);
+                    if let Some(m) = prim.mesh.as_ref() {
+                        let v = w.id();
+                        w.inst(
+                            OP_EXT_INST,
+                            &[
+                                t_u32,
+                                v,
+                                glsl_ext,
+                                GLSL_UMIN,
+                                val_map[vertices],
+                                m.c_max_vertices,
+                            ],
+                        );
+                        let p = w.id();
+                        w.inst(
+                            OP_EXT_INST,
+                            &[
+                                t_u32,
+                                p,
+                                glsl_ext,
+                                GLSL_UMIN,
+                                val_map[primitives],
+                                m.c_max_primitives,
+                            ],
+                        );
+                        w.inst(OP_SET_MESH_OUTPUTS_EXT, &[v, p]);
+                    }
                     val_map.insert(inst.id, c_zero);
                 }
                 SsaOp::TaskCounts { x, y, z } => {
-                    let vars = prim.task_counts.expect("TaskCounts outside a task shader");
-                    for (var, v) in vars.into_iter().zip([x, y, z]) {
-                        w.inst(OP_STORE, &[var, val_map[v]]);
+                    if let Some(vars) = prim.task_counts {
+                        for (var, v) in vars.into_iter().zip([x, y, z]) {
+                            w.inst(OP_STORE, &[var, val_map[v]]);
+                        }
                     }
                     val_map.insert(inst.id, c_zero);
                 }
@@ -2596,84 +2595,88 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     target: ExportTarget::Primitive,
                     values,
                 } => {
-                    let m = prim
-                        .mesh
-                        .as_ref()
-                        .expect("a primitive export outside a mesh shader");
-                    let lane = w.id();
-                    w.inst(OP_LOAD, &[t_u32, lane, local_idx_var.unwrap()]);
-                    // NGG connectivity: 9-bit indices at bits 0, 10 and 20;
-                    // bit 31 marks a null primitive (made degenerate here).
-                    let packed = val_map[&values[0]];
-                    let null_bit = w.id();
-                    w.inst(
-                        OP_SHIFT_RIGHT_LOGICAL,
-                        &[t_u32, null_bit, packed, const_u32[&31]],
-                    );
-                    let is_null = w.id();
-                    w.inst(OP_I_EQUAL, &[t_bool, is_null, null_bit, c_one]);
-                    let mut idx = Vec::new();
-                    for k in 0..m.indices_per_primitive {
-                        let shifted = w.id();
+                    if let (Some(m), Some(idx_var)) = (prim.mesh.as_ref(), local_idx_var) {
+                        let lane = w.id();
+                        w.inst(OP_LOAD, &[t_u32, lane, idx_var]);
+                        // NGG connectivity: 9-bit indices at bits 0, 10 and 20;
+                        // bit 31 marks a null primitive (made degenerate here).
+                        let packed = val_map[&values[0]];
+                        let null_bit = w.id();
                         w.inst(
                             OP_SHIFT_RIGHT_LOGICAL,
-                            &[t_u32, shifted, packed, const_u32[&(10 * k)]],
+                            &[t_u32, null_bit, packed, const_u32[&31]],
                         );
-                        let masked = w.id();
-                        w.inst(OP_BITWISE_AND, &[t_u32, masked, shifted, const_u32[&0x1ff]]);
-                        let v = w.id();
-                        w.inst(OP_SELECT, &[t_u32, v, is_null, c_zero, masked]);
-                        idx.push(v);
+                        let is_null = w.id();
+                        w.inst(OP_I_EQUAL, &[t_bool, is_null, null_bit, c_one]);
+                        let mut idx = Vec::new();
+                        for k in 0..m.indices_per_primitive {
+                            let shifted = w.id();
+                            w.inst(
+                                OP_SHIFT_RIGHT_LOGICAL,
+                                &[t_u32, shifted, packed, const_u32[&(10 * k)]],
+                            );
+                            let masked = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, masked, shifted, const_u32[&0x1ff]]);
+                            let v = w.id();
+                            w.inst(OP_SELECT, &[t_u32, v, is_null, c_zero, masked]);
+                            idx.push(v);
+                        }
+                        let value = if idx.len() == 1 {
+                            idx[0]
+                        } else {
+                            let v = w.id();
+                            let mut ops = vec![m.t_index, v];
+                            ops.extend(&idx);
+                            w.inst(OP_COMPOSITE_CONSTRUCT, &ops);
+                            v
+                        };
+                        let ptr = w.id();
+                        w.inst(OP_ACCESS_CHAIN, &[m.t_ptr_index, ptr, m.prim_var, lane]);
+                        w.inst(OP_STORE, &[ptr, value]);
                     }
-                    let value = if idx.len() == 1 {
-                        idx[0]
-                    } else {
-                        let v = w.id();
-                        let mut ops = vec![m.t_index, v];
-                        ops.extend(&idx);
-                        w.inst(OP_COMPOSITE_CONSTRUCT, &ops);
-                        v
-                    };
-                    let ptr = w.id();
-                    w.inst(OP_ACCESS_CHAIN, &[m.t_ptr_index, ptr, m.prim_var, lane]);
-                    w.inst(OP_STORE, &[ptr, value]);
                     val_map.insert(inst.id, c_zero);
                 }
                 SsaOp::Export { target, values } => {
-                    let var = out_vars.iter().find(|o| o.0 == *target).unwrap().1;
-                    let fs: Vec<u32> = values
-                        .iter()
-                        .map(|v| {
-                            let f = w.id();
-                            w.inst(OP_BITCAST, &[t_f32, f, val_map[v]]);
-                            f
-                        })
-                        .collect();
-                    if *target == ExportTarget::Depth {
-                        w.inst(OP_STORE, &[var, fs[0]]);
-                    } else if stage == Stage::Mesh {
-                        // Lane i writes vertex i.
-                        let v4 = w.id();
-                        w.inst(
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[t_v4f, v4, fs[0], fs[1], fs[2], fs[3]],
-                        );
-                        let lane = w.id();
-                        w.inst(OP_LOAD, &[t_u32, lane, local_idx_var.unwrap()]);
-                        let ptr = w.id();
-                        if *target == ExportTarget::Position {
-                            w.inst(OP_ACCESS_CHAIN, &[t_ptr_out_v4f, ptr, var, lane, c_zero]);
+                    if let Some(var) = out_vars.iter().find(|o| o.0 == *target).map(|o| o.1) {
+                        let fs: Vec<u32> = values
+                            .iter()
+                            .map(|v| {
+                                let f = w.id();
+                                w.inst(OP_BITCAST, &[t_f32, f, val_map[v]]);
+                                f
+                            })
+                            .collect();
+                        if *target == ExportTarget::Depth {
+                            w.inst(OP_STORE, &[var, fs[0]]);
+                        } else if stage == Stage::Mesh {
+                            if let Some(idx_var) = local_idx_var {
+                                // Lane i writes vertex i.
+                                let v4 = w.id();
+                                w.inst(
+                                    OP_COMPOSITE_CONSTRUCT,
+                                    &[t_v4f, v4, fs[0], fs[1], fs[2], fs[3]],
+                                );
+                                let lane = w.id();
+                                w.inst(OP_LOAD, &[t_u32, lane, idx_var]);
+                                let ptr = w.id();
+                                if *target == ExportTarget::Position {
+                                    w.inst(
+                                        OP_ACCESS_CHAIN,
+                                        &[t_ptr_out_v4f, ptr, var, lane, c_zero],
+                                    );
+                                } else {
+                                    w.inst(OP_ACCESS_CHAIN, &[t_ptr_out_v4f, ptr, var, lane]);
+                                }
+                                w.inst(OP_STORE, &[ptr, v4]);
+                            }
                         } else {
-                            w.inst(OP_ACCESS_CHAIN, &[t_ptr_out_v4f, ptr, var, lane]);
+                            let v4 = w.id();
+                            w.inst(
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[t_v4f, v4, fs[0], fs[1], fs[2], fs[3]],
+                            );
+                            w.inst(OP_STORE, &[var, v4]);
                         }
-                        w.inst(OP_STORE, &[ptr, v4]);
-                    } else {
-                        let v4 = w.id();
-                        w.inst(
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[t_v4f, v4, fs[0], fs[1], fs[2], fs[3]],
-                        );
-                        w.inst(OP_STORE, &[var, v4]);
                     }
                     val_map.insert(inst.id, c_zero);
                 }
@@ -5487,5 +5490,60 @@ impl PrimIds {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_guard_tests {
+    use super::*;
+    use crate::ssa::{SsaBlock, SsaInst, SsaModule, SsaOp, Stage, Terminator, Ty, ValueId};
+
+    #[test]
+    fn emit_spirv_does_not_panic_on_mismatched_mesh_or_task_ops() {
+        let mut module = SsaModule::new([64, 1, 1]);
+        module.stage = Stage::Compute;
+        module.blocks.push(SsaBlock {
+            id: 0,
+            insts: vec![
+                SsaInst {
+                    id: ValueId(0),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(3),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(1),
+                    ty: Ty::U32,
+                    op: SsaOp::SetMeshOutputs {
+                        vertices: ValueId(0),
+                        primitives: ValueId(0),
+                    },
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(2),
+                    ty: Ty::U32,
+                    op: SsaOp::TaskCounts {
+                        x: ValueId(0),
+                        y: ValueId(0),
+                        z: ValueId(0),
+                    },
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(3),
+                    ty: Ty::U32,
+                    op: SsaOp::Export {
+                        target: ExportTarget::Primitive,
+                        values: [ValueId(0); 4],
+                    },
+                    dead: false,
+                },
+            ],
+            term: Terminator::Return,
+        });
+        let words = emit_spirv(&module);
+        assert!(words.len() >= 5);
+        assert_eq!(words[0], 0x0723_0203);
     }
 }

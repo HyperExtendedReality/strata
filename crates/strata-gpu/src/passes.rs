@@ -241,8 +241,9 @@ pub fn msaa_resolve_cpu_reference(
                     }
                 }
                 let dst_off = p * 4;
+                let half_samples = sample_count >> 1;
                 for c in 0..4 {
-                    out[dst_off + c] = (acc[c] / sample_count) as u8;
+                    out[dst_off + c] = ((acc[c] + half_samples) / sample_count) as u8;
                 }
             }
         }

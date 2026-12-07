@@ -898,15 +898,34 @@ wrap1!(set_file_attributes_a, A, Intent::Modify, "kernel32.dll", "SetFileAttribu
 wrap1!(get_full_path_name_w, W, Intent::Read, "kernel32.dll", "GetFullPathNameW", (len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32, fail = 0, ok = |r: &u32| *r != 0);
 wrap1!(get_full_path_name_a, A, Intent::Read, "kernel32.dll", "GetFullPathNameA", (len: u32, buf: *mut i8, file_part: *mut *mut i8) -> u32, fail = 0, ok = |r: &u32| *r != 0);
 wrap1!(get_disk_free_space_ex_w, W, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceExW", (avail: *mut u64, total: *mut u64, free: *mut u64) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_disk_free_space_ex_a, A, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceExA", (avail: *mut u64, total: *mut u64, free: *mut u64) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_disk_free_space_w, W, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceW", (spc: *mut u32, bps: *mut u32, free: *mut u32, total: *mut u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_disk_free_space_a, A, Intent::Read, "kernel32.dll", "GetDiskFreeSpaceA", (spc: *mut u32, bps: *mut u32, free: *mut u32, total: *mut u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_drive_type_w, W, Intent::Read, "kernel32.dll", "GetDriveTypeW", () -> u32, fail = 1, ok = |r: &u32| *r > 1);
+wrap1!(get_drive_type_a, A, Intent::Read, "kernel32.dll", "GetDriveTypeA", () -> u32, fail = 1, ok = |r: &u32| *r > 1);
+wrap1!(get_volume_information_w, W, Intent::Read, "kernel32.dll", "GetVolumeInformationW", (vol_name: *mut u16, vol_size: u32, serial: *mut u32, max_comp: *mut u32, flags: *mut u32, fs_name: *mut u16, fs_size: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_volume_information_a, A, Intent::Read, "kernel32.dll", "GetVolumeInformationA", (vol_name: *mut i8, vol_size: u32, serial: *mut u32, max_comp: *mut u32, flags: *mut u32, fs_name: *mut i8, fs_size: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_volume_path_name_w, W, Intent::Read, "kernel32.dll", "GetVolumePathNameW", (buf: *mut u16, len: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(get_volume_path_name_a, A, Intent::Read, "kernel32.dll", "GetVolumePathNameA", (buf: *mut i8, len: u32) -> i32, fail = 0, ok = |r: &i32| *r != 0);
 wrap2!(create_directory_ex_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CreateDirectoryExW", (sa: Ptr), true);
+wrap2!(create_directory_ex_a, i8, narrow_text, encode_a, Intent::Read, Intent::Create, false, "kernel32.dll", "CreateDirectoryExA", (sa: Ptr), true);
+wrap2!(copy_file_ex_w, u16, wide_text, encode_w, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileExW", (progress: Ptr, data: Ptr, cancel: Ptr, flags: u32), flags & 1 != 0);
+wrap2!(copy_file_ex_a, i8, narrow_text, encode_a, Intent::Read, Intent::Create, false, "kernel32.dll", "CopyFileExA", (progress: Ptr, data: Ptr, cancel: Ptr, flags: u32), flags & 1 != 0);
+wrap2!(replace_file_w, u16, wide_text, encode_w, Intent::Modify, Intent::Read, false, "kernel32.dll", "ReplaceFileW", (backup: *const u16, flags: u32, exclude: Ptr, reserved: Ptr), false);
+wrap2!(replace_file_a, i8, narrow_text, encode_a, Intent::Modify, Intent::Read, false, "kernel32.dll", "ReplaceFileA", (backup: *const i8, flags: u32, exclude: Ptr, reserved: Ptr), false);
+wrap1!(set_current_directory_w, W, Intent::Read, "kernel32.dll", "SetCurrentDirectoryW", () -> i32, fail = 0, ok = |r: &i32| *r != 0);
+wrap1!(set_current_directory_a, A, Intent::Read, "kernel32.dll", "SetCurrentDirectoryA", () -> i32, fail = 0, ok = |r: &i32| *r != 0);
 wrap1!(crt_fopen, A, mode_intent(&narrow_text(mode)), "ucrtbase.dll", "fopen", (mode: *const i8) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
 wrap1!(crt_wfopen, W, mode_intent(&wide_text(mode)), "ucrtbase.dll", "_wfopen", (mode: *const u16) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
+wrap1!(crt_wfsopen, W, mode_intent(&wide_text(mode)), "ucrtbase.dll", "_wfsopen", (mode: *const u16, shflag: i32) -> Ptr, fail = std::ptr::null_mut(), ok = |r: &Ptr| !r.is_null());
 wrap1!(crt_open, A, oflag_intent(oflag), "ucrtbase.dll", "_open", (oflag: i32, pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r >= 0);
 wrap1!(crt_wopen, W, oflag_intent(oflag), "ucrtbase.dll", "_wopen", (oflag: i32, pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r >= 0);
 wrap1!(crt_stat64, A, Intent::Read, "ucrtbase.dll", "_stat64", (buf: Ptr) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 wrap1!(crt_wstat64, W, Intent::Read, "ucrtbase.dll", "_wstat64", (buf: Ptr) -> i32, fail = -1, ok = |r: &i32| *r == 0);
+wrap1!(crt_stat64i32, A, Intent::Read, "ucrtbase.dll", "_stat64i32", (buf: Ptr) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 wrap1!(crt_access, A, Intent::Read, "ucrtbase.dll", "_access", (mode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 wrap1!(crt_waccess, W, Intent::Read, "ucrtbase.dll", "_waccess", (mode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
+wrap1!(crt_wchmod, W, Intent::Modify, "ucrtbase.dll", "_wchmod", (pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 
 unsafe extern "system" fn crt_fopen_s(out: *mut Ptr, path: *const i8, mode: *const i8) -> i32 {
     type F = unsafe extern "system" fn(*mut Ptr, *const i8, *const i8) -> i32;
@@ -945,7 +964,9 @@ fn wraps_dll(dll: &str) -> bool {
         || d.starts_with("kernelx")
         || d.starts_with("kernelbase")
         || d.starts_with("api-ms-win-core-file-")
+        || d.starts_with("api-ms-win-core-processenvironment-")
         || d.starts_with("api-ms-win-crt-stdio-")
+        || d.starts_with("api-ms-win-crt-filesystem-")
         || d.starts_with("ucrtbase")
         || d.starts_with("msvcrt")
 }
@@ -987,17 +1008,36 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
         "GetFullPathNameW" => get_full_path_name_w as *const () as usize,
         "GetFullPathNameA" => get_full_path_name_a as *const () as usize,
         "GetDiskFreeSpaceExW" => get_disk_free_space_ex_w as *const () as usize,
+        "GetDiskFreeSpaceExA" => get_disk_free_space_ex_a as *const () as usize,
+        "GetDiskFreeSpaceW" => get_disk_free_space_w as *const () as usize,
+        "GetDiskFreeSpaceA" => get_disk_free_space_a as *const () as usize,
+        "GetDriveTypeW" => get_drive_type_w as *const () as usize,
+        "GetDriveTypeA" => get_drive_type_a as *const () as usize,
+        "GetVolumeInformationW" => get_volume_information_w as *const () as usize,
+        "GetVolumeInformationA" => get_volume_information_a as *const () as usize,
+        "GetVolumePathNameW" => get_volume_path_name_w as *const () as usize,
+        "GetVolumePathNameA" => get_volume_path_name_a as *const () as usize,
         "CreateDirectoryExW" => create_directory_ex_w as *const () as usize,
+        "CreateDirectoryExA" => create_directory_ex_a as *const () as usize,
+        "CopyFileExW" => copy_file_ex_w as *const () as usize,
+        "CopyFileExA" => copy_file_ex_a as *const () as usize,
+        "ReplaceFileW" => replace_file_w as *const () as usize,
+        "ReplaceFileA" => replace_file_a as *const () as usize,
+        "SetCurrentDirectoryW" => set_current_directory_w as *const () as usize,
+        "SetCurrentDirectoryA" => set_current_directory_a as *const () as usize,
         "fopen" => crt_fopen as *const () as usize,
         "_wfopen" => crt_wfopen as *const () as usize,
+        "_wfsopen" => crt_wfsopen as *const () as usize,
         "fopen_s" => crt_fopen_s as *const () as usize,
         "_wfopen_s" => crt_wfopen_s as *const () as usize,
         "_open" => crt_open as *const () as usize,
         "_wopen" => crt_wopen as *const () as usize,
         "_stat64" => crt_stat64 as *const () as usize,
         "_wstat64" => crt_wstat64 as *const () as usize,
+        "_stat64i32" => crt_stat64i32 as *const () as usize,
         "_access" => crt_access as *const () as usize,
         "_waccess" => crt_waccess as *const () as usize,
+        "_wchmod" => crt_wchmod as *const () as usize,
         _ => return None,
     };
     Some(f)
@@ -1294,5 +1334,30 @@ mod tests {
         assert_eq!(unsafe { find_close(h) }, 1);
         assert_eq!(names, [".", "..", "x.bin"]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_override_covers_drive_volume_and_crt_filesystem_apis() {
+        for (dll, func) in [
+            ("kernel32.dll", "GetDriveTypeW"),
+            ("kernel32.dll", "GetDriveTypeA"),
+            ("kernel32.dll", "GetVolumeInformationW"),
+            ("kernel32.dll", "GetVolumePathNameW"),
+            ("kernel32.dll", "GetDiskFreeSpaceExA"),
+            ("kernel32.dll", "CopyFileExW"),
+            ("kernel32.dll", "ReplaceFileW"),
+            (
+                "api-ms-win-core-processenvironment-l1-1-0.dll",
+                "SetCurrentDirectoryW",
+            ),
+            ("api-ms-win-crt-filesystem-l1-1-0.dll", "_stat64i32"),
+            ("api-ms-win-crt-filesystem-l1-1-0.dll", "_wchmod"),
+            ("api-ms-win-crt-stdio-l1-1-0.dll", "_wfsopen"),
+        ] {
+            assert!(
+                file_override(dll, func).is_some(),
+                "missing VFS override for {dll}!{func}"
+            );
+        }
     }
 }

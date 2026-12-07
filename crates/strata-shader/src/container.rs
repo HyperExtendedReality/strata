@@ -413,18 +413,253 @@ mod tests {
         let fssm_parsed = parse_fssm(parsed.fssm_payload.unwrap()).expect("embedded FSSM");
         assert_eq!(fssm_parsed.stage, ShaderStage::Pixel);
     }
+
+    #[test]
+    fn parse_fspx_v1_structured_compute_program() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"FSPX");
+        blob.extend_from_slice(&1u32.to_le_bytes()); // version
+        blob.extend_from_slice(&3u32.to_le_bytes()); // 3 entries: packet, code, metadata
+        blob.extend_from_slice(&0u32.to_le_bytes());
+
+        // Entry table at +0x10..+0x40 (3 * 16 bytes)
+        let packet_off = 0x40u32;
+        let packet_size = 0x1cu32;
+        let code_off = packet_off + packet_size;
+        let code_size = 8u32; // 2 dwords
+        let meta_off = code_off + code_size;
+        let meta_size = (0x18 + 32 * 2) as u32; // header + 0x41 + 0x43
+
+        for (kind, off, size) in [
+            (0u32, packet_off, packet_size),
+            (6u32, code_off, code_size),
+            (7u32, meta_off, meta_size),
+        ] {
+            blob.extend_from_slice(&kind.to_le_bytes());
+            blob.extend_from_slice(&off.to_le_bytes());
+            blob.extend_from_slice(&size.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        // Kind 0: packet (wave32 flag set, threads 8x8x1, rsrc1 granules=3 -> 32 VGPRs)
+        let mut packet = vec![0u8; packet_size as usize];
+        packet[0x0c..0x0e].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x0e..0x10].copy_from_slice(&8u16.to_le_bytes());
+        packet[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        packet[0x12..0x14].copy_from_slice(&(1u16 << 4).to_le_bytes()); // wave32
+        packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes()); // (3+1)*8 = 32 VGPRs
+        packet[0x18..0x1c].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        blob.extend_from_slice(&packet);
+
+        // Kind 6: 2 dwords of RDNA2 code
+        blob.extend_from_slice(&0xbf81_0000u32.to_le_bytes()); // s_endpgm
+        blob.extend_from_slice(&0xbf80_0000u32.to_le_bytes()); // s_nop
+
+        // Kind 7: metadata
+        let mut meta = vec![0u8; meta_size as usize];
+        meta[8..12].copy_from_slice(&2u32.to_le_bytes()); // 2 code dwords
+        // 0x41 resource record (CBV root constants, 4 dwords at slot 2)
+        meta[0x18] = 0x41;
+        meta[0x18 + 4] = 2; // CBV
+        meta[0x18 + 5] = 0; // Root constants
+        meta[0x18 + 12..0x18 + 16].copy_from_slice(&500u32.to_le_bytes());
+        meta[0x18 + 20] = 4; // dwords
+        meta[0x18 + 21] = 2; // user_data
+        meta[0x18 + 22] = 1; // slot
+        // 0x43 hash terminator
+        meta[0x18 + 32] = 0x43;
+        blob.extend_from_slice(&meta);
+
+        let parsed = parse_fspx(&blob).expect("structured FSPX v1 should parse");
+        let prog = parsed.program.expect("structured FSPX program");
+        assert!(!prog.wave64);
+        assert_eq!(prog.vgprs, 32);
+        assert_eq!(prog.rsrc2, 0x1234_5678);
+        assert_eq!(prog.workgroup_size, [8, 8, 1]);
+        assert_eq!(prog.code_dwords.len(), 8);
+        assert_eq!(prog.resources.len(), 1);
+        assert_eq!(prog.resources[0].resource_type, 2);
+        assert_eq!(prog.resources[0].dwords, 4);
+        assert_eq!(prog.resources[0].lower_bound, 500);
+
+        // Mismatched code_dwords in metadata must fail cleanly.
+        let mut bad = blob.clone();
+        bad[(meta_off as usize) + 8..(meta_off as usize) + 12]
+            .copy_from_slice(&99u32.to_le_bytes());
+        assert!(matches!(
+            parse_fspx_program(&bad),
+            Err(ContainerError::InvalidSize { .. })
+        ));
+    }
 }
 
-/// Parsed `FSPX` console driver shader container (used by `amd_fidelityfx_upscaler_xbox.dll`
-/// and other precompiled Xbox Series X|S middleware DLLs).
+/// Parsed `FSPX` console driver shader container (used by `amd_fidelityfx_upscaler_xbox.dll`,
+/// loose compute pipelines `0x218`, and other precompiled Xbox Series X|S middleware DLLs).
 #[derive(Debug, Clone)]
 pub struct FspxContainer<'a> {
     pub version: u32,
     pub dxbc_payload: Option<&'a [u8]>,
     pub fssm_payload: Option<&'a [u8]>,
+    /// Structured FSPX v1 compute program (packet kind 0, code kind 6, metadata kind 7).
+    pub program: Option<FspxProgram<'a>>,
 }
 
-/// Parse an `FSPX` console shader container and locate its embedded `DXBC` or `FSSM` payload.
+/// Resource record (`0x41`) from an FSPX kind-7 metadata table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FspxResource {
+    /// Resource kind: 0 = SRV, 1 = Sampler, 2 = CBV, 3 = UAV.
+    pub resource_type: u8,
+    /// Root binding type: 0 = Constants, 1 = Table, 2 = Descriptor, 3 = ImmediateSampler.
+    pub root_type: u8,
+    pub table_offset_dwords: u32,
+    pub lower_bound: u32,
+    pub dwords: u8,
+    pub user_data: u8,
+    pub slot: u8,
+}
+
+/// Parsed structured `FSPX` v1 compute program.
+#[derive(Debug, Clone)]
+pub struct FspxProgram<'a> {
+    pub wave64: bool,
+    pub vgprs: u16,
+    pub rsrc2: u32,
+    pub workgroup_size: [u32; 3],
+    pub code_dwords: &'a [u8],
+    pub resources: Vec<FspxResource>,
+}
+
+/// Parse a structured `FSPX` v1 compute program (entries: kind 0 packet, kind 6 code, kind 7 metadata).
+pub fn parse_fspx_program(bytes: &[u8]) -> Result<FspxProgram<'_>, ContainerError> {
+    const FSPX_VERSION: u32 = 1;
+    const FSPX_HEADER: usize = 0x10;
+    const MAX_ENTRIES: usize = 64;
+    const KIND_PACKET: u32 = 0;
+    const KIND_CODE: u32 = 6;
+    const KIND_METADATA: u32 = 7;
+    const PACKET_THREADS: usize = 0x0c;
+    const PACKET_FLAGS: usize = 0x12;
+    const PACKET_WAVE32: u16 = 1 << 4;
+    const PACKET_RSRC1: usize = 0x14;
+    const PACKET_RSRC2: usize = 0x18;
+    const META_RECORDS: usize = 0x18;
+    const RECORD_SIZE: usize = 32;
+
+    if bytes.len() < FSPX_HEADER {
+        return Err(ContainerError::TooSmall { len: bytes.len() });
+    }
+    if &bytes[0..4] != b"FSPX" {
+        return Err(ContainerError::BadMagic);
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != FSPX_VERSION {
+        return Err(ContainerError::BadMagic);
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if count == 0 || count > MAX_ENTRIES {
+        return Err(ContainerError::OutOfBounds { offset: count });
+    }
+    let table_end = FSPX_HEADER
+        .checked_add(count.saturating_mul(16))
+        .filter(|&end| end <= bytes.len())
+        .ok_or(ContainerError::OutOfBounds {
+            offset: bytes.len(),
+        })?;
+
+    let find_entry = |kind: u32| -> Result<&[u8], ContainerError> {
+        for i in 0..count {
+            let at = FSPX_HEADER + i * 16;
+            let k = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            if k == kind {
+                let off = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+                let size = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+                let end = off
+                    .checked_add(size)
+                    .filter(|&e| off >= table_end && e <= bytes.len())
+                    .ok_or(ContainerError::OutOfBounds { offset: off })?;
+                return Ok(&bytes[off..end]);
+            }
+        }
+        Err(ContainerError::OutOfBounds {
+            offset: bytes.len(),
+        })
+    };
+
+    let packet = find_entry(KIND_PACKET)?;
+    let code = find_entry(KIND_CODE)?;
+    let meta = find_entry(KIND_METADATA)?;
+
+    if packet.len() < PACKET_RSRC2 + 4 || meta.len() < 12 {
+        return Err(ContainerError::TooSmall {
+            len: packet.len().min(meta.len()),
+        });
+    }
+    let meta_code_dwords = u32::from_le_bytes(meta[8..12].try_into().unwrap()) as usize;
+    if meta_code_dwords.saturating_mul(4) != code.len() {
+        return Err(ContainerError::InvalidSize {
+            declared: meta_code_dwords.saturating_mul(4),
+            actual: code.len(),
+        });
+    }
+
+    let flags = u16::from_le_bytes(packet[PACKET_FLAGS..PACKET_FLAGS + 2].try_into().unwrap());
+    let wave64 = (flags & PACKET_WAVE32) == 0;
+    let rsrc1 = u32::from_le_bytes(packet[PACKET_RSRC1..PACKET_RSRC1 + 4].try_into().unwrap());
+    let granules = (rsrc1 & 0x3F) + 1;
+    let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
+    let rsrc2 = u32::from_le_bytes(packet[PACKET_RSRC2..PACKET_RSRC2 + 4].try_into().unwrap());
+    let workgroup_size = [
+        u32::from(u16::from_le_bytes(
+            packet[PACKET_THREADS..PACKET_THREADS + 2]
+                .try_into()
+                .unwrap(),
+        )),
+        u32::from(u16::from_le_bytes(
+            packet[PACKET_THREADS + 2..PACKET_THREADS + 4]
+                .try_into()
+                .unwrap(),
+        )),
+        u32::from(u16::from_le_bytes(
+            packet[PACKET_THREADS + 4..PACKET_THREADS + 6]
+                .try_into()
+                .unwrap(),
+        )),
+    ];
+
+    let mut resources = Vec::new();
+    for rec in meta
+        .get(META_RECORDS..)
+        .unwrap_or(&[])
+        .chunks_exact(RECORD_SIZE)
+    {
+        match rec[0] {
+            0x41 => resources.push(FspxResource {
+                resource_type: rec[4],
+                root_type: rec[5],
+                table_offset_dwords: u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                lower_bound: u32::from_le_bytes(rec[12..16].try_into().unwrap()),
+                dwords: rec[20],
+                user_data: rec[21],
+                slot: rec[22],
+            }),
+            0x42 => continue,
+            0x43 => break,
+            _ => return Err(ContainerError::BadMagic),
+        }
+    }
+
+    Ok(FspxProgram {
+        wave64,
+        vgprs,
+        rsrc2,
+        workgroup_size,
+        code_dwords: code,
+        resources,
+    })
+}
+
+/// Parse an `FSPX` console shader container and locate its structured v1 program
+/// and/or embedded `DXBC` or `FSSM` payload.
 pub fn parse_fspx(bytes: &[u8]) -> Result<FspxContainer<'_>, ContainerError> {
     if bytes.len() < 8 {
         return Err(ContainerError::TooSmall { len: bytes.len() });
@@ -433,6 +668,7 @@ pub fn parse_fspx(bytes: &[u8]) -> Result<FspxContainer<'_>, ContainerError> {
         return Err(ContainerError::BadMagic);
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let program = parse_fspx_program(bytes).ok();
     let dxbc_payload = bytes
         .windows(4)
         .position(|w| w == b"DXBC")
@@ -441,7 +677,7 @@ pub fn parse_fspx(bytes: &[u8]) -> Result<FspxContainer<'_>, ContainerError> {
         .windows(4)
         .position(|w| w == b"FSSM")
         .map(|pos| &bytes[pos..]);
-    if dxbc_payload.is_none() && fssm_payload.is_none() {
+    if program.is_none() && dxbc_payload.is_none() && fssm_payload.is_none() {
         return Err(ContainerError::OutOfBounds {
             offset: bytes.len(),
         });
@@ -450,5 +686,6 @@ pub fn parse_fspx(bytes: &[u8]) -> Result<FspxContainer<'_>, ContainerError> {
         version,
         dxbc_payload,
         fssm_payload,
+        program,
     })
 }

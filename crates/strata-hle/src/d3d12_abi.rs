@@ -5154,15 +5154,26 @@ impl DeviceCaps {
 /// are rejected rather than partly filled.
 fn feature_data_size(feature: u32) -> Option<u32> {
     Some(match feature {
-        0 => 60, // D3D12_OPTIONS
-        1 => 16, // ARCHITECTURE
-        2 => 24, // FEATURE_LEVELS
-        3 => 12, // FORMAT_SUPPORT
-        4 => 16, // MULTISAMPLE_QUALITY_LEVELS
-        5 => 8,  // FORMAT_INFO
-        6 => 8,  // GPU_VIRTUAL_ADDRESS_SUPPORT
-        7 => 4,  // SHADER_MODEL
-        12 => 4, // ROOT_SIGNATURE
+        0 => 60,  // D3D12_OPTIONS
+        1 => 16,  // ARCHITECTURE
+        2 => 24,  // FEATURE_LEVELS
+        3 => 12,  // FORMAT_SUPPORT
+        4 => 16,  // MULTISAMPLE_QUALITY_LEVELS
+        5 => 8,   // FORMAT_INFO
+        6 => 8,   // GPU_VIRTUAL_ADDRESS_SUPPORT
+        7 => 4,   // SHADER_MODEL
+        8 => 24,  // D3D12_OPTIONS1
+        12 => 4,  // ROOT_SIGNATURE
+        16 => 20, // ARCHITECTURE1
+        18 => 8,  // D3D12_OPTIONS2
+        19 => 4,  // SHADER_CACHE
+        20 => 12, // COMMAND_QUEUE_PRIORITY
+        21 => 20, // D3D12_OPTIONS3
+        22 => 4,  // EXISTING_HEAPS
+        23 => 12, // D3D12_OPTIONS4
+        27 => 12, // D3D12_OPTIONS5
+        30 => 20, // D3D12_OPTIONS6
+        32 => 8,  // D3D12_OPTIONS7
         _ => return None,
     })
 }
@@ -5365,12 +5376,16 @@ unsafe extern "system" fn dev_check_feature_support(
         }
         5 => {
             // FORMAT_INFO: Format (in), PlaneCount (u8).
-            let Some(f) = dxgi_format(r32(0)) else {
+            let fmt = r32(0);
+            let Some(f) = dxgi_format(fmt) else {
                 return E_INVALIDARG;
             };
-            let planes = match f.depth {
-                Some(VK_D24_UNORM_S8_UINT) | Some(VK_D32_SFLOAT_S8_UINT) => 2,
-                _ => 1,
+            let planes = match fmt {
+                19..=22 | 44..=47 | 103..=106 | 110 | 118..=120 | 130 => 2,
+                _ => match f.depth {
+                    Some(VK_D24_UNORM_S8_UINT) | Some(VK_D32_SFLOAT_S8_UINT) => 2,
+                    _ => 1,
+                },
             };
             unsafe { *data.add(4) = planes };
         }
@@ -5380,8 +5395,22 @@ unsafe extern "system" fn dev_check_feature_support(
             w32(4, 47);
         }
         7 => {
-            // SHADER_MODEL: HighestShaderModel (in/out).
-            w32(0, r32(0).min(0x66));
+            // SHADER_MODEL: HighestShaderModel (in/out), up to SM 6.7.
+            let asked = r32(0);
+            if asked < 0x51 {
+                return E_INVALIDARG;
+            }
+            w32(0, asked.min(0x67));
+        }
+        8 => {
+            // D3D12_OPTIONS1: WaveOps, WaveLaneCountMin, WaveLaneCountMax,
+            // TotalLaneCount (52 CUs * 64), ExpandedComputeResourceStates, Int64ShaderOps.
+            w32(0, 1);
+            w32(4, 32);
+            w32(8, 64);
+            w32(12, 52 * 64);
+            w32(16, 1);
+            w32(20, 1);
         }
         12 => {
             // ROOT_SIGNATURE: HighestVersion (in/out); 1.0 = 1, 1.1 = 2.
@@ -5390,6 +5419,76 @@ unsafe extern "system" fn dev_check_feature_support(
                 return E_INVALIDARG;
             }
             w32(0, v.min(2));
+        }
+        16 => {
+            // ARCHITECTURE1: NodeIndex (in), TileBasedRenderer, UMA,
+            // CacheCoherentUMA, IsolatedMMU.
+            if r32(0) != 0 {
+                return E_INVALIDARG;
+            }
+            w32(4, 0);
+            w32(8, 1);
+            w32(12, 1);
+            w32(16, 1);
+        }
+        18 => {
+            // D3D12_OPTIONS2: DepthBoundsTestSupported, ProgrammableSamplePositionsTier.
+            w32(0, 1);
+            w32(4, 2);
+        }
+        19 => {
+            // SHADER_CACHE: SupportFlags (SINGLE_PSO | LIBRARY).
+            w32(0, 0x1 | 0x2);
+        }
+        20 => {
+            // COMMAND_QUEUE_PRIORITY: CommandListType (in), Priority (in),
+            // PriorityForTypeIsSupported (out). Normal (0) and High (100).
+            w32(8, u32::from(matches!(r32(4), 0 | 100)));
+        }
+        21 => {
+            // D3D12_OPTIONS3: CopyQueueTimestampQueriesSupported,
+            // CastingFullyTypedFormatSupported, WriteBufferImmediateSupportFlags,
+            // ViewInstancingTier, BarycentricsSupported.
+            w32(0, 1);
+            w32(4, 1);
+            w32(8, 0x1 | 0x4 | 0x8);
+            w32(12, 1);
+            w32(16, 1);
+        }
+        22 => {
+            // EXISTING_HEAPS: Supported (0 on console).
+            w32(0, 0);
+        }
+        23 => {
+            // D3D12_OPTIONS4: MSAA64KBAlignedTextureSupported,
+            // SharedResourceCompatibilityTier, Native16BitShaderOpsSupported.
+            w32(0, 1);
+            w32(4, 0);
+            w32(8, 1);
+        }
+        27 => {
+            // D3D12_OPTIONS5: SRVOnlyTiledResourceTier3, RenderPassesTier,
+            // RaytracingTier (11 = TIER_1_1).
+            w32(0, 1);
+            w32(4, 0);
+            w32(8, 11);
+        }
+        30 => {
+            // D3D12_OPTIONS6: AdditionalShadingRatesSupported,
+            // PerPrimitiveShadingRateSupportedWithViewportIndexing,
+            // VariableShadingRateTier (2), ShadingRateImageTileSize (8),
+            // BackgroundProcessingSupported (0).
+            w32(0, 0);
+            w32(4, 1);
+            w32(8, 2);
+            w32(12, 8);
+            w32(16, 0);
+        }
+        32 => {
+            // D3D12_OPTIONS7: MeshShaderTier (10 = TIER_1),
+            // SamplerFeedbackTier (100 = TIER_1_0).
+            w32(0, 10);
+            w32(4, 100);
         }
         _ => return E_INVALIDARG,
     }
@@ -6281,6 +6380,9 @@ unsafe extern "system" fn dev_create_command_signature(
         return E_INVALIDARG;
     }
     let d = unsafe { *desc };
+    if d.num_argument_descs > 0 && d.argument_descs.is_null() {
+        return E_INVALIDARG;
+    }
     let _sanitized_node_mask =
         crate::indirect_guard::sanitize_command_signature_node_mask(d.node_mask);
     let layout = root_of(root);
@@ -8641,6 +8743,81 @@ mod abi_contract_tests {
             (fl.as_mut_ptr() as *mut u32).write_unaligned(1);
             (fl.as_mut_ptr().add(8) as *mut *const u32).write_unaligned(levels.as_ptr());
             assert_eq!(check(dev, 2, fl.as_mut_ptr(), 24), DXGI_ERROR_UNSUPPORTED);
+
+            // Console extended feature queries (OPTIONS1..OPTIONS7, ARCHITECTURE1,
+            // SHADER_CACHE, COMMAND_QUEUE_PRIORITY, EXISTING_HEAPS, SM 6.7, console formats).
+            let mut opt1 = [0u32; 6];
+            assert_eq!(check(dev, 8, opt1.as_mut_ptr().cast(), 24), S_OK);
+            assert_eq!(opt1, [1, 32, 64, 52 * 64, 1, 1]);
+
+            let mut arch1 = [0u32; 5];
+            assert_eq!(check(dev, 16, arch1.as_mut_ptr().cast(), 20), S_OK);
+            assert_eq!(arch1[1..], [0, 1, 1, 1]);
+            arch1[0] = 1;
+            assert_eq!(check(dev, 16, arch1.as_mut_ptr().cast(), 20), E_INVALIDARG);
+
+            let mut opt5 = [0u32; 3];
+            assert_eq!(check(dev, 27, opt5.as_mut_ptr().cast(), 12), S_OK);
+            assert_eq!(opt5, [1, 0, 11]); // RaytracingTier 1.1
+
+            let mut opt6 = [0u32; 5];
+            assert_eq!(check(dev, 30, opt6.as_mut_ptr().cast(), 20), S_OK);
+            assert_eq!(opt6, [0, 1, 2, 8, 0]); // VRS tier 2, 8x8
+
+            let mut opt7 = [0u32; 2];
+            assert_eq!(check(dev, 32, opt7.as_mut_ptr().cast(), 8), S_OK);
+            assert_eq!(opt7, [10, 100]); // Mesh shaders tier 1, sampler feedback 1.0
+
+            let mut sm = 0x67u32;
+            assert_eq!(check(dev, 7, (&mut sm as *mut u32).cast(), 4), S_OK);
+            assert_eq!(sm, 0x67);
+            let mut bad_sm = 0x50u32;
+            assert_eq!(
+                check(dev, 7, (&mut bad_sm as *mut u32).cast(), 4),
+                E_INVALIDARG
+            );
+
+            // Console-only formats and 2-plane FORMAT_INFO (NV12=103, D16_UNORM_S8_UINT=118).
+            for fmt_id in [103u32, 118u32] {
+                let mut fi = [0u8; 8];
+                fi[..4].copy_from_slice(&fmt_id.to_le_bytes());
+                assert_eq!(check(dev, 5, fi.as_mut_ptr(), 8), S_OK);
+                assert_eq!(fi[4], 2);
+            }
+            for console_fmt in [116u32, 117, 189, 190, 191] {
+                let mut fi = [0u8; 8];
+                fi[..4].copy_from_slice(&console_fmt.to_le_bytes());
+                assert_eq!(check(dev, 5, fi.as_mut_ptr(), 8), S_OK);
+                assert_eq!(fi[4], 1);
+            }
+
+            // CreateCommandSignature rejects null argument_descs when count > 0.
+            let create_sig: unsafe extern "system" fn(
+                *mut c_void,
+                *const CommandSignatureDesc,
+                *mut c_void,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = f(dev, DEVICE_SLOT_CREATE_COMMAND_SIGNATURE);
+            let bad_sig = CommandSignatureDesc {
+                byte_stride: 16,
+                num_argument_descs: 1,
+                argument_descs: std::ptr::null(),
+                node_mask: 0,
+            };
+            let mut sig_out = std::ptr::null_mut();
+            assert_eq!(
+                create_sig(
+                    dev,
+                    &bad_sig,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut sig_out,
+                ),
+                E_INVALIDARG
+            );
+            assert!(sig_out.is_null());
+
             release(dev);
         }
     }

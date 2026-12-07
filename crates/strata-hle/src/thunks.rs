@@ -1467,6 +1467,154 @@ unsafe extern "system" fn xmem_free(ptr: *mut c_void, attrs: u64) {
     unsafe { xmem_free_default(ptr, attrs) }
 }
 
+/// `XMEM_OPTION`: an option and its value passed to `XMemSetOption`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct XMemOption {
+    pub option: u32,
+    pub value: u64,
+}
+
+static XMEM_WIN32_HEAP_NAMES: std::sync::Mutex<std::collections::BTreeMap<usize, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `HANDLE XMemCreateWin32Heap(UINT64 flags, PVOID base)`.
+pub(crate) unsafe extern "system" fn xmem_create_win32_heap(
+    flags: u64,
+    _base: *mut c_void,
+) -> *mut c_void {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn HeapCreate(
+                fl_options: u32,
+                dw_initial_size: usize,
+                dw_maximum_size: usize,
+            ) -> *mut c_void;
+        }
+        // HEAP_NO_SERIALIZE (0x1) | HEAP_GENERATE_EXCEPTIONS (0x4) | HEAP_CREATE_ENABLE_EXECUTE (0x40000)
+        const KNOWN: u32 = 0x0000_0001 | 0x0000_0004 | 0x0004_0000;
+        unsafe { HeapCreate((flags as u32) & KNOWN, 0, 0) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = flags;
+        std::ptr::null_mut()
+    }
+}
+
+/// `HANDLE XMemGetTitleHeap()`.
+pub(crate) unsafe extern "system" fn xmem_get_title_heap() -> *mut c_void {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetProcessHeap() -> *mut c_void;
+        }
+        unsafe { GetProcessHeap() }
+    }
+    #[cfg(not(windows))]
+    {
+        std::ptr::null_mut()
+    }
+}
+
+/// `BOOL XMemSetWin32HeapName(HANDLE heap, PCSTR name, SIZE_T size)`.
+pub(crate) unsafe extern "system" fn xmem_set_win32_heap_name(
+    heap: *mut c_void,
+    name: *const u8,
+    size: usize,
+) -> i32 {
+    if heap.is_null() || name.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name, size) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    XMEM_WIN32_HEAP_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(heap as usize, text);
+    1
+}
+
+/// `BOOL XMemGetWin32HeapName(HANDLE heap, PSTR buffer, SIZE_T size, SIZE_T* length)`.
+pub(crate) unsafe extern "system" fn xmem_get_win32_heap_name(
+    heap: *mut c_void,
+    buffer: *mut u8,
+    size: usize,
+    length: *mut usize,
+) -> i32 {
+    let names = XMEM_WIN32_HEAP_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(name) = names.get(&(heap as usize)) else {
+        return 0;
+    };
+    let needed = name.len() + 1;
+    if !length.is_null() {
+        unsafe { length.write(needed) };
+    }
+    if buffer.is_null() || size < needed {
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(name.as_ptr(), buffer, name.len());
+        buffer.add(name.len()).write(0);
+    }
+    1
+}
+
+/// `void XMemSetOption(XMEM_OPTION option)`: ignored (host allocator used).
+pub(crate) unsafe extern "system" fn xmem_set_option(option: XMemOption) {
+    let _ = (option.option, option.value);
+}
+
+/// `UINT XMemGetWriteWatch(...)`: forwards to host `GetWriteWatch`.
+pub(crate) unsafe extern "system" fn xmem_get_write_watch(
+    flags: u32,
+    base: *mut c_void,
+    size: usize,
+    addresses: *mut *mut c_void,
+    count: *mut usize,
+    granularity: *mut u32,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetWriteWatch(
+                dw_flags: u32,
+                lp_base_address: *mut c_void,
+                dw_region_size: usize,
+                lp_addresses: *mut *mut c_void,
+                lpdw_count: *mut usize,
+                lpdw_granularity: *mut u32,
+            ) -> u32;
+        }
+        unsafe { GetWriteWatch(flags, base, size, addresses, count, granularity) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (flags, base, size, addresses, count, granularity);
+        u32::MAX
+    }
+}
+
+/// `UINT XMemResetWriteWatch(PVOID base, SIZE_T size)`: forwards to host `ResetWriteWatch`.
+pub(crate) unsafe extern "system" fn xmem_reset_write_watch(base: *mut c_void, size: usize) -> u32 {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn ResetWriteWatch(lp_base_address: *mut c_void, dw_region_size: usize) -> u32;
+        }
+        unsafe { ResetWriteWatch(base, size) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, size);
+        u32::MAX
+    }
+}
+
 /// `void XMemSetAllocationHooks(alloc, free)`. VIctory-xmem and Darner do not
 /// export this at all (their resolvers leave it unresolved: titles take hooks
 /// from `__XMemAllocationHooks__` instead); XCL exports it and stores both. It
@@ -5800,6 +5948,13 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             "XMemMapPhysicalPagesScatter" => xmem_map_physical_pages_scatter as *const () as usize,
             "XMemUnmapPhysicalPages" => xmem_unmap_physical_pages as *const () as usize,
             "XMemTransferMemory" => xmem_transfer_memory as *const () as usize,
+            "XMemCreateWin32Heap" => xmem_create_win32_heap as *const () as usize,
+            "XMemGetTitleHeap" => xmem_get_title_heap as *const () as usize,
+            "XMemSetWin32HeapName" => xmem_set_win32_heap_name as *const () as usize,
+            "XMemGetWin32HeapName" => xmem_get_win32_heap_name as *const () as usize,
+            "XMemSetOption" => xmem_set_option as *const () as usize,
+            "XMemGetWriteWatch" => xmem_get_write_watch as *const () as usize,
+            "XMemResetWriteWatch" => xmem_reset_write_watch as *const () as usize,
             _ => return crate::xmem_query::resolve(func_name),
         }),
         "d3d12_xs.dll" | "d3d12_x.dll" => Some(match func_name {
@@ -7472,5 +7627,45 @@ mod placeholder_tests {
         let expected = crate::config::runtime().console.title_memory_bytes;
         assert_eq!(xmem_title_memory_limit_bytes(), expected);
         assert_ne!(expected, 10 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn xmem_win32_heap_and_write_watch_exports_resolve_and_roundtrip_name() {
+        for name in [
+            "XMemCreateWin32Heap",
+            "XMemGetTitleHeap",
+            "XMemSetWin32HeapName",
+            "XMemGetWin32HeapName",
+            "XMemSetOption",
+            "XMemGetWriteWatch",
+            "XMemResetWriteWatch",
+        ] {
+            assert!(
+                resolve_hle("xmem.dll", name).is_some(),
+                "missing xmem.dll!{name}"
+            );
+        }
+
+        let fake_heap = 0x1234_5678usize as *mut c_void;
+        let label = b"TitleHeap";
+        assert_eq!(
+            unsafe { xmem_set_win32_heap_name(fake_heap, label.as_ptr(), label.len()) },
+            1
+        );
+        let mut needed = 0usize;
+        assert_eq!(
+            unsafe { xmem_get_win32_heap_name(fake_heap, std::ptr::null_mut(), 0, &mut needed) },
+            0
+        );
+        assert_eq!(needed, label.len() + 1);
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                xmem_get_win32_heap_name(fake_heap, buf.as_mut_ptr(), buf.len(), &mut needed)
+            },
+            1
+        );
+        assert_eq!(&buf[..label.len()], label);
+        assert_eq!(buf[label.len()], 0);
     }
 }

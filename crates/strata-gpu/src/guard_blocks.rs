@@ -214,16 +214,20 @@ impl GuardedRange {
     /// Opens the blocks of `addr..addr + len` (clamped to this range) for a
     /// kernel write; `hold` keeps them open until it surely ended.
     fn open(&self, addr: usize, len: usize, hold: Option<Instant>) {
-        let start = addr.max(self.base) - self.base;
-        let end = addr.saturating_add(len).min(self.base + self.size) - self.base;
+        let range_end = self.base.saturating_add(self.size);
+        let start = addr.max(self.base).saturating_sub(self.base);
+        let end = addr
+            .saturating_add(len)
+            .min(range_end)
+            .saturating_sub(self.base);
         if start >= end {
             return;
         }
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut held = self.held_until.lock().unwrap_or_else(|e| e.into_inner());
         for i in start / BLOCK..end.div_ceil(BLOCK) {
-            if self.state[i].load(Ordering::Acquire) == ARMED {
-                self.protect(i, PAGE_READWRITE);
+            if self.state[i].load(Ordering::Acquire) == ARMED && !self.protect(i, PAGE_READWRITE) {
+                continue;
             }
             match hold {
                 Some(until) => {
@@ -270,14 +274,15 @@ fn protect(addr: usize, len: usize, protection: u32) -> bool {
 /// blocks start written; the first [`GuardedRange::take_written`] arms them.
 /// `None` when no handler takes the faults or the range overlaps another.
 pub fn track(base: usize, size: usize) -> Option<Arc<GuardedRange>> {
+    let end = base.checked_add(size)?;
     if !handler_ready() || base % BLOCK != 0 || size == 0 {
         return None;
     }
     let range = Arc::new(GuardedRange::new(base, size));
     let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
     let at = ranges.partition_point(|r| r.base < base);
-    let overlaps_prev = at > 0 && ranges[at - 1].base + ranges[at - 1].size > base;
-    let overlaps_next = ranges.get(at).is_some_and(|r| r.base < base + size);
+    let overlaps_prev = at > 0 && ranges[at - 1].base.saturating_add(ranges[at - 1].size) > base;
+    let overlaps_next = ranges.get(at).is_some_and(|r| r.base < end);
     if overlaps_prev || overlaps_next {
         return None;
     }
@@ -317,19 +322,22 @@ pub fn on_write_fault(addr: usize) -> bool {
 /// writes there. `asynchronous`: the call may write after it returns
 /// (overlapped I/O), so the blocks stay open for [`HOLD`].
 pub fn open_for_kernel(addr: usize, len: usize, asynchronous: bool) {
-    if len == 0 || RANGES.read().map(|r| r.is_empty()).unwrap_or(true) {
+    if len == 0 {
         return;
     }
-    let hold = asynchronous.then(|| Instant::now() + HOLD);
     let end = addr.saturating_add(len);
     let ranges: Vec<_> = {
         let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+        if ranges.is_empty() {
+            return;
+        }
         ranges
             .iter()
-            .filter(|r| r.base < end && addr < r.base + r.size)
+            .filter(|r| r.base < end && addr < r.base.saturating_add(r.size))
             .cloned()
             .collect()
     };
+    let hold = asynchronous.then(|| Instant::now() + HOLD);
     for range in ranges {
         range.open(addr, len, hold);
     }
@@ -483,5 +491,12 @@ mod tests {
         with_range(2, |p, _| {
             assert!(track(p as usize + BLOCK, BLOCK).is_none());
         });
+    }
+
+    #[test]
+    fn overflowing_range_is_refused() {
+        let _handler = test_support::install();
+        let high_base = usize::MAX - (BLOCK - 1);
+        assert!(track(high_base, BLOCK).is_none());
     }
 }

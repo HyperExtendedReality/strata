@@ -140,10 +140,14 @@ const SLOT_DXGI_SET_PRIVATE_DATA_INTERFACE: usize = 4;
 const SLOT_DXGI_GET_PRIVATE_DATA: usize = 5;
 const SLOT_DXGI_GET_PARENT: usize = 6;
 
-pub const DXGI_DEVICE_VTABLE_LEN: usize = 17;
-pub const DXGI_ADAPTER_VTABLE_LEN: usize = 12;
-pub const DXGI_OUTPUT_VTABLE_LEN: usize = 22;
-pub const DXGI_FACTORY_VTABLE_LEN: usize = 13;
+/// Table sizes: sized with room past the last method of `IDXGIDevice2`,
+/// `IDXGIAdapter2`, `IDXGIOutput`, and `IDXGIFactory2`..`IDXGIFactory6` so
+/// calls to unimplemented higher-version slots hit `E_NOTIMPL` instead of
+/// reading past the vtable.
+pub const DXGI_DEVICE_VTABLE_LEN: usize = 32;
+pub const DXGI_ADAPTER_VTABLE_LEN: usize = 24;
+pub const DXGI_OUTPUT_VTABLE_LEN: usize = 32;
+pub const DXGI_FACTORY_VTABLE_LEN: usize = 40;
 
 /// Whether `iid` names the device's DXGI view (`IDXGIDevice`..`IDXGIDevice2`).
 pub fn is_dxgi_device_iid(iid: &[u8; 16]) -> bool {
@@ -966,6 +970,40 @@ mod tests {
             assert!(stale.is_null());
 
             for o in [adapter0, factory, adapter, dxgi] {
+                assert_eq!(com_release(o), 0);
+            }
+            com_release(dev);
+        }
+    }
+
+    #[test]
+    fn dxgi_factory_vtable_has_room_for_higher_factory_interfaces() {
+        assert!(DXGI_FACTORY_VTABLE.len() >= 40);
+        assert!(DXGI_DEVICE_VTABLE.len() >= 32);
+        assert!(DXGI_ADAPTER_VTABLE.len() >= 24);
+        assert!(DXGI_OUTPUT_VTABLE.len() >= 32);
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            let mut dxgi = std::ptr::null_mut();
+            assert_eq!(hand_out_dxgi_device(dev, &mut dxgi), S_OK);
+            let mut adapter = std::ptr::null_mut();
+            let get_adapter: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                method(dxgi, 7);
+            assert_eq!(get_adapter(dxgi, &mut adapter), S_OK);
+            let mut factory = std::ptr::null_mut();
+            let get_parent: unsafe extern "system" fn(
+                *mut c_void,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = method(adapter, SLOT_DXGI_GET_PARENT);
+            assert_eq!(
+                get_parent(adapter, IID_DXGI_FACTORY2.as_ptr().cast(), &mut factory),
+                S_OK
+            );
+            // Calling an unimplemented IDXGIFactory2 slot (e.g. slot 24) hits E_NOTIMPL safely.
+            let unimpl: unsafe extern "system" fn(*mut c_void) -> i32 = method(factory, 24);
+            assert_eq!(unimpl(factory), E_NOTIMPL);
+            for o in [factory, adapter, dxgi] {
                 assert_eq!(com_release(o), 0);
             }
             com_release(dev);

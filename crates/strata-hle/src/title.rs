@@ -178,7 +178,7 @@ fn find_module(name: &str) -> Option<&'static TitleModule> {
     registry().modules.iter().copied().find(|m| m.name == name)
 }
 
-fn module_by_handle(handle: usize) -> Option<&'static TitleModule> {
+pub(crate) fn module_by_handle(handle: usize) -> Option<&'static TitleModule> {
     registry()
         .modules
         .iter()

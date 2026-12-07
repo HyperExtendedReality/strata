@@ -3032,12 +3032,7 @@ impl ComputeRunner {
                         // Earlier submissions may still reference the semaphores
                         // or command pool. Drain both queues before releasing them.
                         for queue in [compute, self.queue] {
-                            loop {
-                                match dev.queue_wait_idle(queue) {
-                                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
-                                    Err(_) => std::thread::yield_now(),
-                                }
-                            }
+                            let _ = self.drain_queue_idle(queue);
                         }
                         Err(error)
                     }
@@ -3995,10 +3990,33 @@ impl ComputeRunner {
 
     /// A host allocation failure in the wait does not make pending objects safe
     /// to free. Keep waiting for completion or device loss in that case.
+    /// Drain `queue` with a bounded retry budget on transient non-fatal errors
+    /// so a persistent `ERROR_OUT_OF_HOST_MEMORY`/`ERROR_OUT_OF_DEVICE_MEMORY`
+    /// never hangs the host thread. Logs device fault on `ERROR_DEVICE_LOST`.
+    pub(crate) unsafe fn drain_queue_idle(&self, queue: vk::Queue) -> Result<(), vk::Result> {
+        const MAX_RETRIES: u32 = 64;
+        let mut last_err = vk::Result::ERROR_UNKNOWN;
+        for _ in 0..MAX_RETRIES {
+            match unsafe { self.device.queue_wait_idle(queue) } {
+                Ok(()) => return Ok(()),
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.log_device_fault();
+                    return Err(vk::Result::ERROR_DEVICE_LOST);
+                }
+                Err(err) => {
+                    last_err = err;
+                    std::thread::yield_now();
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Wait for a submitted fence.
     ///
     /// Returns `Ok(())` exactly when the fenced work is known to have completed
     /// (fence signaled, or the queue drained after a non-fatal wait error), and
-    /// `ERROR_DEVICE_LOST` otherwise.
+    /// `Err(...)` otherwise.
     ///
     /// The caller must hold the lock protecting `queue`: the recovery path
     /// calls `vkQueueWaitIdle`, which requires external queue synchronization.
@@ -4014,18 +4032,7 @@ impl ComputeRunner {
                 self.log_device_fault();
             }
             let result = if matches!(result, Err(err) if err != vk::Result::ERROR_DEVICE_LOST) {
-                loop {
-                    match self.device.queue_wait_idle(queue) {
-                        // The queue drained, so the fenced submission completed:
-                        // report success so callers commit state matching the GPU.
-                        Ok(()) => break Ok(()),
-                        Err(vk::Result::ERROR_DEVICE_LOST) => {
-                            self.log_device_fault();
-                            return Err(vk::Result::ERROR_DEVICE_LOST);
-                        }
-                        Err(_) => std::thread::yield_now(),
-                    }
-                }
+                self.drain_queue_idle(queue)
             } else {
                 result
             };

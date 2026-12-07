@@ -768,6 +768,35 @@ unsafe extern "system" fn uuid_from_string_a(s: *const c_char, out: *mut Uuid) -
     0
 }
 
+unsafe extern "system" fn uuid_from_string_w(s: *const u16, out: *mut Uuid) -> i32 {
+    if s.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut len = 0usize;
+    while len < 128 && unsafe { *s.add(len) } != 0 {
+        len += 1;
+    }
+    let units = unsafe { std::slice::from_raw_parts(s, len) };
+    let text = String::from_utf16_lossy(units);
+    let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 32 {
+        return E_INVALIDARG;
+    }
+    let mut b = [0u8; 16];
+    for i in 0..16 {
+        b[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    unsafe {
+        *out = Uuid {
+            data1: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            data2: u16::from_be_bytes([b[4], b[5]]),
+            data3: u16::from_be_bytes([b[6], b[7]]),
+            data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]],
+        };
+    }
+    0
+}
+
 // ============================================================================
 // Dispatcher called from thunks::resolve_hle
 // ============================================================================
@@ -875,6 +904,7 @@ pub fn resolve_os_hle(dll_lower: &str, func_name: &str) -> Option<usize> {
             "UuidToStringA" => uuid_to_string_a as *const () as usize,
             "UuidToStringW" => uuid_to_string_w as *const () as usize,
             "UuidFromStringA" => uuid_from_string_a as *const () as usize,
+            "UuidFromStringW" => uuid_from_string_w as *const () as usize,
             "RpcStringFreeA" => rpc_string_free_a as *const () as usize,
             "RpcStringFreeW" => rpc_string_free_w as *const () as usize,
             "UuidIsNil" => uuid_is_nil as *const () as usize,
@@ -1183,5 +1213,24 @@ mod tests {
             "unregister returned while callback was still in flight"
         );
         notifier.join().unwrap();
+    }
+
+    #[test]
+    fn uuid_from_string_w_parses_standard_guid_and_resolves() {
+        assert!(resolve_os_hle("rpcrt4.dll", "UuidFromStringW").is_some());
+        let wide: Vec<u16> = "12345678-9abc-def0-1122-334455667788\0"
+            .encode_utf16()
+            .collect();
+        let mut out = Uuid {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        assert_eq!(unsafe { uuid_from_string_w(wide.as_ptr(), &mut out) }, 0);
+        assert_eq!(out.data1, 0x1234_5678);
+        assert_eq!(out.data2, 0x9abc);
+        assert_eq!(out.data3, 0xdef0);
+        assert_eq!(out.data4, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
     }
 }

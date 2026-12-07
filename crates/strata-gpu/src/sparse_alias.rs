@@ -789,8 +789,11 @@ impl ComputeRunner {
         } else {
             vk::BindSparseInfo::default().image_binds(&images)
         }];
+        if self.is_device_lost() {
+            return Err(vk::Result::ERROR_DEVICE_LOST.into());
+        }
         let waited = {
-            let _queue = self.queue_lock.lock().unwrap();
+            let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 let fence = self
                     .device
@@ -813,18 +816,19 @@ impl ComputeRunner {
                 let submitted = self
                     .device
                     .queue_submit(self.queue, &marker, vk::Fence::null());
+                if submitted == Err(vk::Result::ERROR_DEVICE_LOST) {
+                    self.log_device_fault();
+                }
                 let outcome = submitted.and_then(|()| {
                     let info = [info[0].wait_semaphores(&waits)];
                     match self.device.queue_bind_sparse(self.queue, &info, fence) {
                         Ok(()) => Ok(self.wait_submitted_fence(self.queue, fence)),
                         Err(error) => {
-                            // A submitted marker still owns the semaphore.
-                            loop {
-                                match self.device.queue_wait_idle(self.queue) {
-                                    Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => break,
-                                    Err(_) => std::thread::yield_now(),
-                                }
+                            if error == vk::Result::ERROR_DEVICE_LOST {
+                                self.log_device_fault();
                             }
+                            // A submitted marker still owns the semaphore.
+                            let _ = self.drain_queue_idle(self.queue);
                             Err(error)
                         }
                     }
@@ -869,11 +873,11 @@ impl ComputeRunner {
 
     /// Drop heap ownership after all mappings have acquired their own references.
     pub fn release_sparse_heap(&self, heap_va: u64) {
-        let map = self.sparse_images.lock().unwrap();
+        let map = self.sparse_images.lock().unwrap_or_else(|e| e.into_inner());
         let retired: Vec<_> = self
             .sparse_heap_tiles
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .extract_if(|&(address, _), _| address == heap_va)
             .collect();
         drop(map);
@@ -882,17 +886,12 @@ impl ComputeRunner {
 
     /// Retire a sparse image before its guest VA can be reused.
     pub fn release_sparse_resource(&self, resource_va: u64) -> Result<(), GpuError> {
-        let mut map = self.sparse_images.lock().unwrap();
+        let mut map = self.sparse_images.lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&resource_va) {
             return Ok(());
         }
-        let queue = self.queue_lock.lock().unwrap();
-        let idle = loop {
-            match unsafe { self.device.queue_wait_idle(self.queue) } {
-                result @ (Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) => break result,
-                Err(_) => std::thread::yield_now(),
-            }
-        };
+        let queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = unsafe { self.drain_queue_idle(self.queue) };
         let retired = map.remove(&resource_va);
         drop(queue);
         drop(map);
