@@ -6,7 +6,10 @@
 
 use ash::vk;
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Encodes `(submission, list, command, kind)` into a 64-bit GPU checkpoint/marker
 /// for `VK_NV_device_diagnostic_checkpoints` / `VK_AMD_buffer_marker` (Item 11).
@@ -347,6 +350,319 @@ impl DeviceFaultDiagnostic {
             description: description.into(),
         }
     }
+
+    /// Formats this diagnostic as a single-line JSON record suitable for
+    /// appending to `strata-crash.log` / `strata-gpu-fault.log`.
+    pub fn to_json_line(&self) -> String {
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let decoded = self.decoded_marker.map(|(sub, list, cmd, kind)| {
+            serde_json::json!({
+                "submission": sub,
+                "list": list,
+                "command": cmd,
+                "kind": kind,
+            })
+        });
+        serde_json::json!({
+            "event": "gpu_device_lost",
+            "timestamp_ms": timestamp_ms,
+            "pid": std::process::id(),
+            "backend": format!("{:?}", self.backend),
+            "last_marker_word": self.last_marker_word.map(|w| format!("{w:#018x}")),
+            "decoded_marker": decoded,
+            "fault_address": self.fault_address.map(|a| format!("{a:#018x}")),
+            "description": self.description,
+        })
+        .to_string()
+    }
+}
+
+/// Callback invoked whenever a structured GPU device-fault diagnostic is emitted.
+pub type FaultLogCallback = Arc<dyn Fn(&DeviceFaultDiagnostic) + Send + Sync>;
+
+static FAULT_LOG_CALLBACK: Mutex<Option<FaultLogCallback>> = Mutex::new(None);
+
+/// Registers a process-wide callback (e.g. `strata-hle` crash-log / IPC reporter)
+/// invoked whenever `persist_device_fault` records a `VK_ERROR_DEVICE_LOST`.
+pub fn register_fault_log_callback(cb: FaultLogCallback) {
+    *FAULT_LOG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+}
+
+/// Clears the registered fault-log callback (primarily for tests).
+pub fn clear_fault_log_callback() {
+    *FAULT_LOG_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Default cache directory used for one-shot sentinels and GPU fault logs.
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(dir) = crate::envx::var("STRATA_CACHE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join("strata");
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("strata");
+        }
+    }
+    std::env::temp_dir().join("strata")
+}
+
+/// Default crash-log file path for structured GPU fault diagnostics.
+pub fn default_fault_log_path() -> PathBuf {
+    if let Ok(path) = crate::envx::var("STRATA_CRASH_LOG") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_cache_dir().join("strata-crash.log")
+}
+
+/// Persists `diag` as a structured JSON line to `path` and invokes any registered
+/// [`FaultLogCallback`].
+pub fn persist_device_fault(diag: &DeviceFaultDiagnostic, path: &Path) -> std::io::Result<()> {
+    if let Some(cb) = FAULT_LOG_CALLBACK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        cb(diag);
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{}", diag.to_json_line())?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Filename of the one-shot sentinel that auto-arms `VK_EXT_device_fault` /
+/// `VK_NV_device_diagnostic_checkpoints` / `VK_AMD_buffer_marker` on the next
+/// start after a `VK_ERROR_DEVICE_LOST`.
+pub const FAULT_MARKERS_SENTINEL_NAME: &str = "fault-markers-next-start";
+
+/// Returns `true` when the user explicitly forces hardware fault markers on via
+/// `STRATA_FAULT_MARKERS=1` or `STRATA_GPU_MARKERS=1`.
+pub fn fault_markers_forced_by_env() -> bool {
+    fault_markers_forced_from(|k| crate::envx::var(k).ok())
+}
+
+pub fn fault_markers_forced_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
+    for key in ["STRATA_FAULT_MARKERS", "STRATA_GPU_MARKERS"] {
+        if let Some(v) = get(key) {
+            let trimmed = v.trim();
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One-shot sentinel file controller:
+/// - Steady-state runs keep hardware checkpoint/marker overhead off unless forced.
+/// - When `VK_ERROR_DEVICE_LOST` occurs without hardware markers active,
+///   [`arm_for_next_start`] writes `fault-markers-next-start`.
+/// - On the next boot, [`consume_on_boot`] detects and deletes the sentinel,
+///   arming `VK_EXT_device_fault` / NV checkpoints / AMD buffer markers for that
+///   single run only.
+#[derive(Debug, Clone)]
+pub struct FaultMarkerSentinel {
+    path: PathBuf,
+}
+
+impl FaultMarkerSentinel {
+    pub fn default_path() -> PathBuf {
+        default_cache_dir().join(FAULT_MARKERS_SENTINEL_NAME)
+    }
+
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn default_location() -> Self {
+        Self::new(Self::default_path())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns `true` if the sentinel currently exists on disk (without consuming it).
+    pub fn is_armed(&self) -> bool {
+        self.path.exists()
+    }
+
+    /// Arms hardware fault markers for the *next* run by writing the sentinel file.
+    pub fn arm_for_next_start(&self, reason: &str) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.path, format!("armed: {reason}\n"))
+    }
+
+    /// Consumes the sentinel on boot (one-shot): returns `true` iff the sentinel
+    /// existed and was removed, so subsequent starts return to zero-overhead mode.
+    pub fn consume_on_boot(&self) -> bool {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => {
+                // File existed but could not be removed; still arm markers for this run.
+                self.path.exists()
+            }
+        }
+    }
+}
+
+/// Windows `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` TDR settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TdrRegistryConfig {
+    /// `TdrLevel`: 0 = off (hard PC freeze), 1 = bugcheck (BSOD), 2 = recover VGA, 3 = recover (default).
+    pub tdr_level: Option<u32>,
+    /// `TdrDelay`: seconds before GPU reset (Windows default 2 s).
+    pub tdr_delay_secs: Option<u32>,
+    /// `TdrDdiDelay`: seconds allowed in DDI calls (Windows default 5 s).
+    pub tdr_ddi_delay_secs: Option<u32>,
+}
+
+/// Result of evaluating Windows TDR registry settings during device init.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TdrPreflightStatus {
+    Ok,
+    DangerousTdrLevel { level: u32, warning: String },
+}
+
+/// Pure evaluation of Windows TDR registry values (cross-platform testable).
+pub fn evaluate_tdr_registry(cfg: TdrRegistryConfig) -> TdrPreflightStatus {
+    match cfg.tdr_level {
+        Some(0) => TdrPreflightStatus::DangerousTdrLevel {
+            level: 0,
+            warning: format!(
+                "[strata-gpu] WARNING: Windows TdrLevel=0 (TDR disabled; GPU hang will hard-freeze the PC; TdrDelay={:?}, TdrDdiDelay={:?})",
+                cfg.tdr_delay_secs, cfg.tdr_ddi_delay_secs
+            ),
+        },
+        Some(1) => TdrPreflightStatus::DangerousTdrLevel {
+            level: 1,
+            warning: format!(
+                "[strata-gpu] WARNING: Windows TdrLevel=1 (TDR bugcheck enabled; GPU hang will trigger a BSOD; TdrDelay={:?}, TdrDdiDelay={:?})",
+                cfg.tdr_delay_secs, cfg.tdr_ddi_delay_secs
+            ),
+        },
+        _ => TdrPreflightStatus::Ok,
+    }
+}
+
+/// Reads `TdrLevel`, `TdrDelay`, and `TdrDdiDelay` from
+/// `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers` on Windows.
+/// Returns all `None` on non-Windows platforms.
+pub fn read_windows_tdr_registry() -> TdrRegistryConfig {
+    #[cfg(windows)]
+    {
+        type HKey = *mut std::ffi::c_void;
+        const HKEY_LOCAL_MACHINE: HKey = 0x8000_0002usize as HKey;
+        const KEY_READ: u32 = 0x20019;
+        const REG_DWORD: u32 = 4;
+        const ERROR_SUCCESS: i32 = 0;
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegOpenKeyExW(
+                hkey: HKey,
+                sub_key: *const u16,
+                options: u32,
+                sam_desired: u32,
+                result: *mut HKey,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hkey: HKey,
+                value_name: *const u16,
+                reserved: *mut u32,
+                reg_type: *mut u32,
+                data: *mut u8,
+                cb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(hkey: HKey) -> i32;
+        }
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn read_dword(hkey: HKey, name: &str) -> Option<u32> {
+            let wname = wide(name);
+            let mut ty: u32 = 0;
+            let mut val: u32 = 0;
+            let mut size: u32 = std::mem::size_of::<u32>() as u32;
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    wname.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    (&mut val as *mut u32).cast::<u8>(),
+                    &mut size,
+                )
+            };
+            if rc == ERROR_SUCCESS && ty == REG_DWORD && size == 4 {
+                Some(val)
+            } else {
+                None
+            }
+        }
+
+        let subkey = wide(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers");
+        let mut hkey: HKey = std::ptr::null_mut();
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != ERROR_SUCCESS || hkey.is_null() {
+            return TdrRegistryConfig::default();
+        }
+        let cfg = TdrRegistryConfig {
+            tdr_level: read_dword(hkey, "TdrLevel"),
+            tdr_delay_secs: read_dword(hkey, "TdrDelay"),
+            tdr_ddi_delay_secs: read_dword(hkey, "TdrDdiDelay"),
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        cfg
+    }
+    #[cfg(not(windows))]
+    {
+        TdrRegistryConfig::default()
+    }
+}
+
+/// Runs the Windows TDR registry preflight check at device init, logging a
+/// warning if `TdrLevel` is `0` (hard freeze) or `1` (BSOD).
+pub fn run_tdr_preflight_check() -> (TdrRegistryConfig, TdrPreflightStatus) {
+    let cfg = read_windows_tdr_registry();
+    let status = evaluate_tdr_registry(cfg);
+    if let TdrPreflightStatus::DangerousTdrLevel { ref warning, .. } = status {
+        eprintln!("{warning}");
+    }
+    (cfg, status)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,5 +920,110 @@ mod tests {
         assert_eq!(diag.fault_address, Some(0xDEAD_BEEF_0000));
         assert!(diag.description.contains("RayTracePass"));
         assert!(diag.description.contains("000000000000bbbb.spv"));
+    }
+
+    #[test]
+    fn fault_marker_sentinel_is_strictly_one_shot() {
+        let dir = std::env::temp_dir().join(format!("strata-sentinel-test-{}", std::process::id()));
+        let sentinel = FaultMarkerSentinel::new(dir.join(FAULT_MARKERS_SENTINEL_NAME));
+        let _ = std::fs::remove_file(sentinel.path());
+
+        // Initially unarmed.
+        assert!(!sentinel.is_armed());
+        assert!(!sentinel.consume_on_boot());
+
+        // Arming after VK_ERROR_DEVICE_LOST creates the sentinel.
+        sentinel.arm_for_next_start("VK_ERROR_DEVICE_LOST").unwrap();
+        assert!(sentinel.is_armed());
+
+        // First boot consumes it and returns true.
+        assert!(sentinel.consume_on_boot());
+        assert!(!sentinel.is_armed());
+
+        // Second boot sees it already consumed (one-shot!).
+        assert!(!sentinel.consume_on_boot());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_device_fault_writes_json_and_invokes_callback() {
+        let dir =
+            std::env::temp_dir().join(format!("strata-fault-log-test-{}", std::process::id()));
+        let log_path = dir.join("strata-crash.log");
+        let _ = std::fs::remove_file(&log_path);
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen);
+        register_fault_log_callback(Arc::new(move |diag| {
+            seen_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(diag.description.clone());
+        }));
+
+        let word = encode_gpu_marker(12, 3, 45, 1);
+        let diag = DeviceFaultDiagnostic::from_marker(
+            FaultMarkerBackend::ExtDeviceFault,
+            Some(word),
+            Some(0xDEAD_BEEF_0000),
+            "test GPU page fault",
+        );
+        persist_device_fault(&diag, &log_path).unwrap();
+        clear_fault_log_callback();
+
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
+        assert_eq!(parsed["event"], "gpu_device_lost");
+        assert_eq!(parsed["backend"], "ExtDeviceFault");
+        assert_eq!(parsed["description"], "test GPU page fault");
+        assert_eq!(parsed["decoded_marker"]["submission"], 12);
+        assert_eq!(parsed["decoded_marker"]["command"], 45);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &["test GPU page fault".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tdr_registry_preflight_warns_on_level_0_and_1_only() {
+        assert_eq!(
+            evaluate_tdr_registry(TdrRegistryConfig::default()),
+            TdrPreflightStatus::Ok
+        );
+        assert_eq!(
+            evaluate_tdr_registry(TdrRegistryConfig {
+                tdr_level: Some(3),
+                tdr_delay_secs: Some(2),
+                tdr_ddi_delay_secs: Some(5),
+            }),
+            TdrPreflightStatus::Ok
+        );
+
+        match evaluate_tdr_registry(TdrRegistryConfig {
+            tdr_level: Some(0),
+            tdr_delay_secs: Some(2),
+            tdr_ddi_delay_secs: Some(5),
+        }) {
+            TdrPreflightStatus::DangerousTdrLevel { level, warning } => {
+                assert_eq!(level, 0);
+                assert!(warning.contains("hard-freeze"));
+            }
+            other => panic!("expected DangerousTdrLevel(0), got {other:?}"),
+        }
+
+        match evaluate_tdr_registry(TdrRegistryConfig {
+            tdr_level: Some(1),
+            tdr_delay_secs: Some(2),
+            tdr_ddi_delay_secs: Some(5),
+        }) {
+            TdrPreflightStatus::DangerousTdrLevel { level, warning } => {
+                assert_eq!(level, 1);
+                assert!(warning.contains("BSOD"));
+            }
+            other => panic!("expected DangerousTdrLevel(1), got {other:?}"),
+        }
     }
 }

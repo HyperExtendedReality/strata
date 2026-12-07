@@ -1,8 +1,6 @@
 //! Measured bare-launch hardware defaults, RDNA2/RDNA3 FSR 4/3 fallback matrix,
 //! Series S upscale grey-out, ultrawide Series X gating, and non-DLSS GPU fallback (Item #57).
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 
 /// Environment variable controlling measured bare-launch defaults (`STRATA_DEFAULTS=0` disables).
@@ -228,6 +226,7 @@ pub fn resolve_defaults(probe: &HardwareProbe) -> LaunchDefaults {
 
 /// Resolve a requested upscaler against the detected GPU vendor, falling back cleanly
 /// if DLSS was requested on a non-DLSS GPU.
+#[allow(dead_code)]
 pub fn resolve_upscaler_with_fallback(
     requested: DefaultUpscaler,
     vendor: GpuVendor,
@@ -279,6 +278,7 @@ pub fn apply_safe_start_defaults(defaults: &mut LaunchDefaults) {
 }
 
 /// Clamps a `PRESETS` slider value strictly to `[min, max]` endpoints (Item 7.4).
+#[allow(dead_code)]
 pub fn clamp_preset_slider(value: i32, min: i32, max: i32) -> i32 {
     if min > max {
         return value.clamp(max, min);
@@ -288,11 +288,13 @@ pub fn clamp_preset_slider(value: i32, min: i32, max: i32) -> i32 {
 
 /// Standard `PRESETS` slider bounds for endpoint clamping (Item 7.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct PresetSliderBounds {
     pub min: i32,
     pub max: i32,
 }
 
+#[allow(dead_code)]
 impl PresetSliderBounds {
     pub const RESOLUTION_SCALE_PCT: Self = Self { min: 50, max: 200 };
     pub const FRAME_CAP_FPS: Self = Self { min: 0, max: 240 };

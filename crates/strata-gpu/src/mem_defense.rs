@@ -1362,3 +1362,460 @@ mod tests {
         assert_eq!(d.offset, b.offset);
     }
 }
+
+// ============================================================================
+// 11. Pressure-Aware Driver Shader-Cache Working-Set Trimmer
+// ============================================================================
+
+/// Chunk size (64 MiB) used when trimming mapped Vulkan driver shader caches.
+pub const DRIVER_CACHE_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Pause between 64 MiB trim chunks so background trimming never stalls frame pacing.
+pub const DRIVER_CACHE_CHUNK_PAUSE_MS: u64 = 2;
+
+/// Default available-RAM threshold (3072 MiB) below which driver caches are re-trimmed.
+pub const DEFAULT_DRIVER_CACHE_PRESSURE_MB: u64 = 3072;
+
+/// Returns `true` if `path` matches a known Vulkan/GPU driver on-disk shader-cache
+/// directory whose read-only file mapping can safely be trimmed from working set.
+pub fn is_driver_shader_cache_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    normalized.contains("\\nvidia\\glcache\\")
+        || normalized.contains("\\nvidia\\perfdiskcache\\")
+        || normalized.contains("\\nvidia\\dxcache\\")
+        || normalized.contains("\\amd\\vkcache\\")
+        || normalized.contains("\\amd\\dxcache\\")
+        || normalized.contains("\\mesa\\")
+        || normalized.contains("mesa_shader_cache")
+}
+
+/// Parses `STRATA_DRIVER_CACHE_PRESSURE_MB` (default `3072` MiB; `0` disables).
+pub fn driver_cache_pressure_threshold_from<F: Fn(&str) -> Option<String>>(get: F) -> u64 {
+    match get("STRATA_DRIVER_CACHE_PRESSURE_MB") {
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(mb) => mb.saturating_mul(MIB),
+            Err(_) => DEFAULT_DRIVER_CACHE_PRESSURE_MB * MIB,
+        },
+        None => DEFAULT_DRIVER_CACHE_PRESSURE_MB * MIB,
+    }
+}
+
+/// Reads `STRATA_DRIVER_CACHE_PRESSURE_MB` from the process environment.
+pub fn driver_cache_pressure_threshold_bytes() -> u64 {
+    driver_cache_pressure_threshold_from(|k| crate::envx::var(k).ok())
+}
+
+/// Summary of one driver shader-cache trim pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DriverCacheTrimReport {
+    pub regions_found: usize,
+    pub chunks_trimmed: usize,
+    pub bytes_trimmed: u64,
+    pub pressure_triggered: bool,
+}
+
+/// Session-long working-set trimmer for read-only mapped Vulkan driver shader-cache
+/// files. Trims in 64 MiB chunks with 2 ms pauses (Windows `VirtualUnlock`, Linux
+/// `madvise(MADV_DONTNEED)`) so driver caches do not force Tier 1 host memory to page.
+#[derive(Debug)]
+pub struct DriverCacheTrimmer {
+    pub pressure_threshold_bytes: u64,
+    pub chunk_bytes: usize,
+    pub chunk_pause: std::time::Duration,
+    trimmed_regions: HashSet<(usize, usize)>,
+}
+
+impl Default for DriverCacheTrimmer {
+    fn default() -> Self {
+        Self::new(driver_cache_pressure_threshold_bytes())
+    }
+}
+
+impl DriverCacheTrimmer {
+    pub fn new(pressure_threshold_bytes: u64) -> Self {
+        Self {
+            pressure_threshold_bytes,
+            chunk_bytes: DRIVER_CACHE_CHUNK_BYTES,
+            chunk_pause: std::time::Duration::from_millis(DRIVER_CACHE_CHUNK_PAUSE_MS),
+            trimmed_regions: HashSet::new(),
+        }
+    }
+
+    /// Returns `true` when available RAM is below the configured pressure threshold.
+    pub fn is_under_pressure(&self, avail_ram_bytes: Option<u64>) -> bool {
+        self.pressure_threshold_bytes > 0
+            && avail_ram_bytes.is_some_and(|avail| avail < self.pressure_threshold_bytes)
+    }
+
+    /// Splits a `[base, base + len)` region into `chunk_bytes` slices for incremental trim.
+    pub fn plan_chunks(&self, base: usize, len: usize) -> Vec<(usize, usize)> {
+        let step = self.chunk_bytes.max(4096);
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (len - off).min(step);
+            out.push((base.saturating_add(off), chunk));
+            off = off.saturating_add(chunk);
+        }
+        out
+    }
+
+    /// Scans mapped driver shader-cache regions and trims new regions (or all regions
+    /// when under RAM pressure). Safe to call periodically from a watchdog thread.
+    pub fn trim_if_needed(
+        &mut self,
+        avail_ram_bytes: Option<u64>,
+        scan_new_mappings: bool,
+    ) -> DriverCacheTrimReport {
+        if self.pressure_threshold_bytes == 0 && !scan_new_mappings {
+            return DriverCacheTrimReport::default();
+        }
+        let pressure = self.is_under_pressure(avail_ram_bytes);
+        if !pressure && !scan_new_mappings {
+            return DriverCacheTrimReport::default();
+        }
+        let regions = discover_driver_cache_mappings();
+        let mut report = DriverCacheTrimReport {
+            regions_found: regions.len(),
+            pressure_triggered: pressure,
+            ..Default::default()
+        };
+        for (base, len) in regions {
+            if !pressure && self.trimmed_regions.contains(&(base, len)) {
+                continue;
+            }
+            let chunks = self.plan_chunks(base, len);
+            for (i, (addr, chunk_len)) in chunks.iter().copied().enumerate() {
+                trim_mapped_chunk(addr, chunk_len);
+                report.chunks_trimmed += 1;
+                report.bytes_trimmed = report.bytes_trimmed.saturating_add(chunk_len as u64);
+                if i + 1 < chunks.len() && !self.chunk_pause.is_zero() {
+                    std::thread::sleep(self.chunk_pause);
+                }
+            }
+            self.trimmed_regions.insert((base, len));
+        }
+        report
+    }
+}
+
+/// Queries current available physical RAM in bytes (best-effort, cross-platform).
+pub fn query_available_ram_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: `status` is properly initialized with `dw_length = size_of::<MemoryStatusEx>()`.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            Some(status.ull_avail_phys)
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Extracts the pathname field from a Linux `/proc/self/maps` line (everything
+/// after the 5th whitespace-separated column), preserving spaces in filenames.
+fn extract_linux_maps_pathname(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    for _ in 0..5 {
+        let Some(ws) = rest.find(char::is_whitespace) else {
+            return "";
+        };
+        rest = rest[ws..].trim_start();
+    }
+    rest.trim_end()
+}
+
+/// Returns `true` iff a Windows `MEMORY_BASIC_INFORMATION` entry is a committed,
+/// file-mapped, read-only region without `PAGE_GUARD`.
+pub(crate) const fn is_readonly_unprotected_mapping(state: u32, type_: u32, protect: u32) -> bool {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_MAPPED: u32 = 0x40000;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_GUARD: u32 = 0x100;
+    state == MEM_COMMIT
+        && type_ == MEM_MAPPED
+        && (protect & PAGE_GUARD) == 0
+        && (protect & 0xFF) == PAGE_READONLY
+}
+
+/// Parses a Linux `/proc/self/maps` text block and returns `(base, len)` for
+/// read-only mapped driver shader-cache files.
+pub fn parse_linux_driver_cache_maps(maps_text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for line in maps_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        if !perms.starts_with("r--") {
+            continue;
+        }
+        let path = extract_linux_maps_pathname(line);
+        if !is_driver_shader_cache_path(path) {
+            continue;
+        }
+        let Some((start_hex, end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_hex, 16),
+            usize::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        if end > start {
+            out.push((start, end - start));
+        }
+    }
+    out
+}
+
+fn discover_driver_cache_mappings() -> Vec<(usize, usize)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryBasicInformation {
+            base_address: *mut core::ffi::c_void,
+            allocation_base: *mut core::ffi::c_void,
+            allocation_protect: u32,
+            #[cfg(target_pointer_width = "64")]
+            partition_id: u16,
+            region_size: usize,
+            state: u32,
+            protect: u32,
+            type_: u32,
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn VirtualQuery(
+                lp_address: *const core::ffi::c_void,
+                lp_buffer: *mut MemoryBasicInformation,
+                dw_length: usize,
+            ) -> usize;
+            fn K32GetMappedFileNameW(
+                h_process: *mut core::ffi::c_void,
+                lpv: *mut core::ffi::c_void,
+                lp_filename: *mut u16,
+                n_size: u32,
+            ) -> u32;
+        }
+        let mut out = Vec::new();
+        let mut cursor: usize = 0;
+        let mut name_buf = [0u16; 512];
+        // SAFETY: Read-only inspection of the current process's own virtual memory table.
+        let proc = unsafe { GetCurrentProcess() };
+        loop {
+            let mut mbi = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
+            let ret = unsafe {
+                VirtualQuery(
+                    cursor as *const core::ffi::c_void,
+                    mbi.as_mut_ptr(),
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            if ret == 0 {
+                break;
+            }
+            let mbi = unsafe { mbi.assume_init() };
+            let region_size = mbi.region_size;
+            if region_size == 0 {
+                break;
+            }
+            if is_readonly_unprotected_mapping(mbi.state, mbi.type_, mbi.protect) {
+                let len = unsafe {
+                    K32GetMappedFileNameW(
+                        proc,
+                        mbi.base_address,
+                        name_buf.as_mut_ptr(),
+                        name_buf.len() as u32,
+                    )
+                } as usize;
+                if len > 0 && len <= name_buf.len() {
+                    let path = String::from_utf16_lossy(&name_buf[..len]);
+                    if is_driver_shader_cache_path(&path) {
+                        out.push((mbi.base_address as usize, region_size));
+                    }
+                }
+            }
+            let Some(next) = (mbi.base_address as usize).checked_add(region_size) else {
+                break;
+            };
+            if next <= cursor {
+                break;
+            }
+            cursor = next;
+        }
+        out
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/maps")
+            .map(|text| parse_linux_driver_cache_maps(&text))
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+fn trim_mapped_chunk(addr: usize, len: usize) {
+    if addr == 0 || len == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn VirtualUnlock(lp_address: *const core::ffi::c_void, dw_size: usize) -> i32;
+        }
+        // SAFETY: `VirtualUnlock` on a read-only mapped file is a safe advisory hint
+        // to remove resident pages from the process working set without unmapping them.
+        let _ = unsafe { VirtualUnlock(addr as *const core::ffi::c_void, len) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const MADV_DONTNEED: i32 = 4;
+        unsafe extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+        }
+        // SAFETY: `MADV_DONTNEED` on a read-only file-backed mapping safely drops
+        // clean page-cache references from the process RSS; future reads reload from disk.
+        let _ = unsafe { madvise(addr as *mut core::ffi::c_void, len, MADV_DONTNEED) };
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (addr, len);
+    }
+}
+
+#[cfg(test)]
+mod driver_cache_trimmer_tests {
+    use super::*;
+
+    #[test]
+    fn matches_vulkan_driver_shader_cache_paths() {
+        assert!(is_driver_shader_cache_path(
+            r"\Device\HarddiskVolume3\Users\u\AppData\Local\NVIDIA\GLCache\abc.bin"
+        ));
+        assert!(is_driver_shader_cache_path(
+            r"C:\Users\u\AppData\LocalLow\NVIDIA\PerfdiskCache\cache.toc"
+        ));
+        assert!(is_driver_shader_cache_path(
+            r"C:\Users\u\AppData\Local\AMD\VkCache\shader.bin"
+        ));
+        assert!(is_driver_shader_cache_path(
+            "/home/user/.cache/mesa/shader_db/01.bin"
+        ));
+        assert!(is_driver_shader_cache_path(
+            "/home/user/.cache/mesa_shader_cache/index"
+        ));
+        assert!(!is_driver_shader_cache_path(
+            r"C:\Games\Title\assets\textures.pak"
+        ));
+    }
+
+    #[test]
+    fn chunks_large_cache_regions_into_64_mib_slices_and_checks_pressure() {
+        let trimmer = DriverCacheTrimmer::new(3072 * MIB);
+        assert!(trimmer.is_under_pressure(Some(2048 * MIB)));
+        assert!(!trimmer.is_under_pressure(Some(4096 * MIB)));
+        assert!(!trimmer.is_under_pressure(None));
+
+        let chunks = trimmer.plan_chunks(0x1000_0000, 150 * 1024 * 1024);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0], (0x1000_0000, 64 * 1024 * 1024));
+        assert_eq!(chunks[1], (0x1400_0000, 64 * 1024 * 1024));
+        assert_eq!(chunks[2], (0x1800_0000, 22 * 1024 * 1024));
+    }
+
+    #[test]
+    fn parses_linux_proc_maps_for_driver_caches() {
+        let sample = "\
+7f0000000000-7f0004000000 r--s 00000000 08:01 1234 /home/u/.cache/mesa/vk_cache.bin
+7f0004000000-7f0005000000 rw-p 00000000 08:01 1235 /home/u/.cache/mesa/writable.bin
+7f0005000000-7f0006000000 r--p 00000000 08:01 1236 /usr/lib/libvulkan.so.1
+";
+        let regions = parse_linux_driver_cache_maps(sample);
+        assert_eq!(regions, vec![(0x7f00_0000_0000, 0x0400_0000)]);
+    }
+
+    #[test]
+    fn parses_linux_proc_maps_paths_containing_spaces() {
+        let sample = "\
+7f1000000000-7f1002000000 r--s 00000000 08:01 5678   /home/user/My Games/mesa_shader_cache/my cache.bin
+7f1002000000-7f1003000000 r--p 00000000 08:01 5679   /home/user/My Games/normal file.bin
+7f1003000000-7f1004000000 r--p 00000000 00:00 0
+";
+        let regions = parse_linux_driver_cache_maps(sample);
+        assert_eq!(regions, vec![(0x7f10_0000_0000, 0x0200_0000)]);
+    }
+
+    #[test]
+    fn windows_mapping_filter_excludes_page_guard() {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_MAPPED: u32 = 0x40000;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_GUARD: u32 = 0x100;
+
+        assert!(is_readonly_unprotected_mapping(
+            MEM_COMMIT,
+            MEM_MAPPED,
+            PAGE_READONLY
+        ));
+        assert!(!is_readonly_unprotected_mapping(
+            MEM_COMMIT,
+            MEM_MAPPED,
+            PAGE_READONLY | PAGE_GUARD
+        ));
+        assert!(!is_readonly_unprotected_mapping(
+            MEM_COMMIT,
+            MEM_MAPPED,
+            PAGE_READWRITE
+        ));
+    }
+}

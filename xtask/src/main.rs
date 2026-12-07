@@ -36,6 +36,93 @@ const DENIED_MAGIC: &[(&[u8], &str)] = &[
 /// Larger files need a reason to be here.
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Threshold for contiguous encoded hex/base64 runs that indicate smuggled binary payloads.
+const MAX_ENCODED_RUN: usize = 4096;
+
+/// Minimum length for an encoded run carrying a known forbidden binary magic prefix.
+const MIN_MAGIC_ENCODED_RUN: usize = 256;
+
+/// Base64-encoded prefixes of forbidden binary container magic headers.
+const DENIED_BASE64_MAGIC: &[(&str, &str)] = &[
+    ("TVqQ", "base64-encoded Windows executable (PE/MZ)"),
+    ("RFhCQw", "base64-encoded shader container (DXBC)"),
+    ("WEJDSA", "base64-encoded console shader container (XBCH)"),
+    ("RlNTTQ", "base64-encoded console shader microcode (FSSM)"),
+];
+
+/// Hex-encoded prefixes (lowercase) of forbidden binary container magic headers.
+const DENIED_HEX_MAGIC: &[(&str, &str)] = &[
+    ("4d5a9000", "hex-encoded Windows executable (PE/MZ)"),
+    ("44584243", "hex-encoded shader container (DXBC)"),
+    ("58424348", "hex-encoded console shader container (XBCH)"),
+    ("4653534d", "hex-encoded console shader microcode (FSSM)"),
+];
+
+fn is_hex_byte(b: u8) -> bool {
+    b.is_ascii_hexdigit()
+}
+
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+/// Scans text content for smuggled hex or base64 binary blobs (either very long
+/// contiguous encoded runs or shorter runs beginning with forbidden binary magic).
+fn detect_encoded_smuggling(content: &[u8]) -> Option<String> {
+    let Ok(text) = std::str::from_utf8(content) else {
+        return None;
+    };
+    for token in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        if token.len() < MIN_MAGIC_ENCODED_RUN {
+            continue;
+        }
+        let bytes = token.as_bytes();
+        let all_hex = bytes.iter().all(|&b| is_hex_byte(b));
+        if all_hex {
+            if token.len() >= MAX_ENCODED_RUN {
+                return Some(format!(
+                    "contains smuggled hex blob ({} contiguous hex chars)",
+                    token.len()
+                ));
+            }
+            let lower = token[..16.min(token.len())].to_ascii_lowercase();
+            if let Some((_, what)) = DENIED_HEX_MAGIC
+                .iter()
+                .find(|(prefix, _)| lower.starts_with(prefix))
+            {
+                return Some(format!("contains {what} ({} hex chars)", token.len()));
+            }
+            continue;
+        }
+        let all_b64 = bytes.iter().all(|&b| is_base64_byte(b));
+        if all_b64 {
+            // Require at least one digit or base64 symbol so plain English/identifier runs are ignored.
+            let has_b64_signal = bytes
+                .iter()
+                .any(|&b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
+            if has_b64_signal && token.len() >= MAX_ENCODED_RUN {
+                return Some(format!(
+                    "contains smuggled base64 blob ({} contiguous base64 chars)",
+                    token.len()
+                ));
+            }
+            if let Some((_, what)) = DENIED_BASE64_MAGIC
+                .iter()
+                .find(|(prefix, _)| token.starts_with(prefix))
+            {
+                return Some(format!("contains {what} ({} base64 chars)", token.len()));
+            }
+        }
+    }
+    None
+}
+
 /// Why `path` (with leading `head` bytes and `size`) must not be committed.
 fn violation(path: &str, head: &[u8], size: u64) -> Option<String> {
     let lower = path.to_ascii_lowercase();
@@ -97,6 +184,14 @@ fn asset_check() -> Result<usize, String> {
             .and_then(|mut h| std::io::Read::read(&mut h, &mut head))
             .unwrap_or(0);
         if let Some(why) = violation(f, &head[..n], meta.len()) {
+            eprintln!("asset-check: {f}: {why}");
+            bad += 1;
+            continue;
+        }
+        if meta.len() >= MIN_MAGIC_ENCODED_RUN as u64
+            && let Ok(content) = std::fs::read(f)
+            && let Some(why) = detect_encoded_smuggling(&content)
+        {
             eprintln!("asset-check: {f}: {why}");
             bad += 1;
         }
@@ -509,6 +604,41 @@ mod tests {
             0,
             "repository has asset policy violations"
         );
+    }
+
+    #[test]
+    fn encoded_smuggling_detection_refuses_blobs_and_allows_normal_code() {
+        let pe_b64 = format!("const PAYLOAD: &str = \"TVqQ{}\";", "A".repeat(300));
+        assert!(
+            detect_encoded_smuggling(pe_b64.as_bytes())
+                .unwrap()
+                .contains("base64-encoded Windows executable")
+        );
+
+        let dxbc_hex = format!("let data = \"44584243{}\";", "00".repeat(150));
+        assert!(
+            detect_encoded_smuggling(dxbc_hex.as_bytes())
+                .unwrap()
+                .contains("hex-encoded shader container")
+        );
+
+        let big_hex = "deadbeef".repeat(600); // 4800 hex chars
+        assert!(
+            detect_encoded_smuggling(big_hex.as_bytes())
+                .unwrap()
+                .contains("smuggled hex blob")
+        );
+
+        let big_b64 = format!("{}+/=", "AbCdEf01".repeat(520));
+        assert!(
+            detect_encoded_smuggling(big_b64.as_bytes())
+                .unwrap()
+                .contains("smuggled base64 blob")
+        );
+
+        // Normal Rust source with a 64-char SHA-256 hex digest passes cleanly.
+        let normal = "const SHA256: &str = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\";\n";
+        assert_eq!(detect_encoded_smuggling(normal.as_bytes()), None);
     }
 
     #[test]

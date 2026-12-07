@@ -308,6 +308,14 @@ impl SnapshotReturnPool {
         self.pooled_bytes
     }
 
+    pub fn len(&self) -> usize {
+        self.pooled.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pooled.is_empty()
+    }
+
     pub fn pooled_count(&self) -> usize {
         self.pooled.len()
     }

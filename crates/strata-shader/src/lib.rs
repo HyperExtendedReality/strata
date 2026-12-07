@@ -236,6 +236,16 @@ pub fn compile_rdna2_to_spirv(
     compile_rdna2_with(words, workgroup_size, &ssa::BuildOptions::default())
 }
 
+/// As [`compile_rdna2_to_spirv`], also returning the decoded RDNA2 instruction
+/// stream so callers (e.g. descriptor/image-binding tracers) do not decode
+/// the program a second time.
+pub fn compile_rdna2_to_spirv_with_decoded(
+    words: &[u32],
+    workgroup_size: [u32; 3],
+) -> Result<(CompiledShader, Vec<rdna2::DecodedInst>), CompileError> {
+    compile_rdna2_with_decoded(words, workgroup_size, &ssa::BuildOptions::default())
+}
+
 /// As [`compile_rdna2_to_spirv`], for any stage (vertex and pixel shaders
 /// ignore `workgroup_size`).
 pub fn compile_rdna2_with(
@@ -243,6 +253,17 @@ pub fn compile_rdna2_with(
     workgroup_size: [u32; 3],
     opts: &ssa::BuildOptions,
 ) -> Result<CompiledShader, CompileError> {
+    compile_rdna2_with_decoded(words, workgroup_size, opts).map(|(compiled, _)| compiled)
+}
+
+/// Single-decode variant of [`compile_rdna2_with`] that returns both the
+/// [`CompiledShader`] and the decoded RDNA2 instructions produced during
+/// compilation, eliminating redundant `rdna2::decode_program` calls.
+pub fn compile_rdna2_with_decoded(
+    words: &[u32],
+    workgroup_size: [u32; 3],
+    opts: &ssa::BuildOptions,
+) -> Result<(CompiledShader, Vec<rdna2::DecodedInst>), CompileError> {
     let rewritten_words = water_tile::rewrite_water_tile_slots_words(words);
     let active_words = rewritten_words.as_deref().unwrap_or(words);
     let shader_digest = cache::hash_rdna2(active_words);
@@ -574,47 +595,50 @@ pub fn compile_rdna2_with(
                 None
             }
         });
-    Ok(CompiledShader {
-        spirv,
-        opt_stats,
-        wave,
-        half_views,
-        pixel_inputs,
-        mesh_expansion,
-        fold_decision,
-        paired_stats,
-        host_float_mask,
-        particle_emitter_widened,
-        water_light_writer_rewritten,
-        native_variant,
-        wave_local_check,
-        ps_mask_analysis,
-        direct_dxil,
-        bvh_miss_stubbed,
-        loops_wave_enabled,
-        lds_first_init_enabled,
-        hdr_clamped_channels,
-        lds_init_hoisted,
-        lds_loop_atomics_separated,
-        divergent_quad_reads,
-        loose_guard_retried,
-        ps_half_wave_plan,
-        raw_twin_report,
-        unified_bvh64_report,
-        compiler_fixes_report,
-        mesh_link_enabled,
-        ps_halves_enabled,
-        split_wave64_report,
-        split_wave64_idioms,
-        exact64_fold_plan,
-        sampled_mark_early_z,
-        quad_guarded_reads,
-        dispatch_chain_plan,
-        underwater_wave32_guard,
-        mesh_output_validation,
-        bvh4_lowering_report,
-        sampler_cache_entries,
-    })
+    Ok((
+        CompiledShader {
+            spirv,
+            opt_stats,
+            wave,
+            half_views,
+            pixel_inputs,
+            mesh_expansion,
+            fold_decision,
+            paired_stats,
+            host_float_mask,
+            particle_emitter_widened,
+            water_light_writer_rewritten,
+            native_variant,
+            wave_local_check,
+            ps_mask_analysis,
+            direct_dxil,
+            bvh_miss_stubbed,
+            loops_wave_enabled,
+            lds_first_init_enabled,
+            hdr_clamped_channels,
+            lds_init_hoisted,
+            lds_loop_atomics_separated,
+            divergent_quad_reads,
+            loose_guard_retried,
+            ps_half_wave_plan,
+            raw_twin_report,
+            unified_bvh64_report,
+            compiler_fixes_report,
+            mesh_link_enabled,
+            ps_halves_enabled,
+            split_wave64_report,
+            split_wave64_idioms,
+            exact64_fold_plan,
+            sampled_mark_early_z,
+            quad_guarded_reads,
+            dispatch_chain_plan,
+            underwater_wave32_guard,
+            mesh_output_validation,
+            bvh4_lowering_report,
+            sampler_cache_entries,
+        },
+        decoded,
+    ))
 }
 
 #[cfg(test)]
@@ -1591,5 +1615,26 @@ mod tests {
             has_is_nan,
             "expected OpIsNan for saturating cvt / NAN_SCRUB"
         );
+    }
+
+    #[test]
+    fn single_decode_compile_variants_match_legacy_apis() {
+        let words = [rdna2::encode::s_endpgm()];
+        let legacy = compile_rdna2_to_spirv(&words, [64, 1, 1]).unwrap();
+        let (single, decoded) = compile_rdna2_to_spirv_with_decoded(&words, [64, 1, 1]).unwrap();
+        let expected_decoded = rdna2::decode_program(&words).unwrap();
+        assert_eq!(single.spirv, legacy.spirv);
+        assert_eq!(decoded.len(), expected_decoded.len());
+        assert_eq!(format!("{decoded:?}"), format!("{expected_decoded:?}"));
+
+        let opts = ssa::BuildOptions {
+            stage: ssa::Stage::Vertex,
+            ..Default::default()
+        };
+        let legacy_vs = compile_rdna2_with(&words, [1, 1, 1], &opts).unwrap();
+        let (single_vs, decoded_vs) = compile_rdna2_with_decoded(&words, [1, 1, 1], &opts).unwrap();
+        assert_eq!(single_vs.spirv, legacy_vs.spirv);
+        assert_eq!(decoded_vs.len(), expected_decoded.len());
+        assert_eq!(format!("{decoded_vs:?}"), format!("{expected_decoded:?}"));
     }
 }

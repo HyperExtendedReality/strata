@@ -45,38 +45,70 @@ pub struct XMemAllocationHooks {
     pub free: Option<XMemHookFreeFn>,
 }
 
-static XMEM_HOOKS: Mutex<Option<XMemAllocationHooks>> = Mutex::new(None);
+static XMEM_HOOK_ALLOC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static XMEM_HOOK_FREE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static XMEM_HOOKS_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Registers the title's `__XMemAllocationHooks__` export callbacks.
+/// Registers the title's `__XMemAllocationHooks__` export callbacks (lock-free).
 pub fn register_xmem_allocation_hooks(hooks: XMemAllocationHooks) {
-    if let Ok(mut guard) = XMEM_HOOKS.lock() {
-        *guard = Some(hooks);
-    }
+    use std::sync::atomic::Ordering;
+    let alloc = hooks.alloc.map_or(0, |f| f as usize);
+    let free = hooks.free.map_or(0, |f| f as usize);
+    XMEM_HOOK_ALLOC.store(alloc, Ordering::Release);
+    XMEM_HOOK_FREE.store(free, Ordering::Release);
+    XMEM_HOOKS_REGISTERED.store(true, Ordering::Release);
 }
 
-/// Clears any registered `__XMemAllocationHooks__`.
+/// Clears any registered `__XMemAllocationHooks__` (lock-free).
 pub fn clear_xmem_allocation_hooks() {
-    if let Ok(mut guard) = XMEM_HOOKS.lock() {
-        *guard = None;
-    }
+    use std::sync::atomic::Ordering;
+    XMEM_HOOKS_REGISTERED.store(false, Ordering::Release);
+    XMEM_HOOK_ALLOC.store(0, Ordering::Release);
+    XMEM_HOOK_FREE.store(0, Ordering::Release);
 }
 
-/// Returns the currently registered `__XMemAllocationHooks__`, if any.
+/// Returns the currently registered `__XMemAllocationHooks__`, if any (lock-free).
 pub fn current_xmem_allocation_hooks() -> Option<XMemAllocationHooks> {
-    XMEM_HOOKS.lock().ok().and_then(|g| *g)
+    use std::sync::atomic::Ordering;
+    if !XMEM_HOOKS_REGISTERED.load(Ordering::Acquire) {
+        return None;
+    }
+    let alloc_addr = XMEM_HOOK_ALLOC.load(Ordering::Acquire);
+    let free_addr = XMEM_HOOK_FREE.load(Ordering::Acquire);
+    // SAFETY: addresses stored by `register_xmem_allocation_hooks` came from valid fn pointers.
+    let alloc = (alloc_addr != 0)
+        .then(|| unsafe { std::mem::transmute::<usize, XMemHookAllocFn>(alloc_addr) });
+    let free = (free_addr != 0)
+        .then(|| unsafe { std::mem::transmute::<usize, XMemHookFreeFn>(free_addr) });
+    Some(XMemAllocationHooks { alloc, free })
 }
 
-/// Invokes the title's `__XMemAllocationHooks__` allocator if registered.
+/// Invokes the title's `__XMemAllocationHooks__` allocator if registered (lock-free fast path).
 pub unsafe fn xmem_hook_alloc(size: usize, attributes: u64) -> Option<*mut c_void> {
-    let func = current_xmem_allocation_hooks()?.alloc?;
+    use std::sync::atomic::Ordering;
+    if !XMEM_HOOKS_REGISTERED.load(Ordering::Acquire) {
+        return None;
+    }
+    let addr = XMEM_HOOK_ALLOC.load(Ordering::Acquire);
+    if addr == 0 {
+        return None;
+    }
+    let func: XMemHookAllocFn = unsafe { std::mem::transmute(addr) };
     Some(unsafe { func(size, attributes) })
 }
 
-/// Invokes the title's `__XMemAllocationHooks__` free callback if registered.
+/// Invokes the title's `__XMemAllocationHooks__` free callback if registered (lock-free fast path).
 pub unsafe fn xmem_hook_free(ptr: *mut c_void, attributes: u64) -> bool {
-    let Some(func) = current_xmem_allocation_hooks().and_then(|h| h.free) else {
+    use std::sync::atomic::Ordering;
+    if !XMEM_HOOKS_REGISTERED.load(Ordering::Acquire) {
         return false;
-    };
+    }
+    let addr = XMEM_HOOK_FREE.load(Ordering::Acquire);
+    if addr == 0 {
+        return false;
+    }
+    let func: XMemHookFreeFn = unsafe { std::mem::transmute(addr) };
     unsafe { func(ptr, attributes) };
     true
 }

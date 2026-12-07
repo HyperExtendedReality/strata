@@ -339,7 +339,7 @@ pub unsafe extern "system" fn disable_thread_library_calls(module: *mut c_void) 
 }
 
 /// `BOOL SetThreadGroupAffinity(HANDLE, const GROUP_AFFINITY*, PGROUP_AFFINITY)`:
-/// forwards to the host kernel32 when available.
+/// remaps the guest processor mask onto the host physical-core / largest-L3 layout.
 pub unsafe extern "system" fn set_thread_group_affinity(
     thread: *mut c_void,
     group_affinity: *const c_void,
@@ -349,10 +349,12 @@ pub unsafe extern "system" fn set_thread_group_affinity(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    type F = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void) -> i32;
-    match unsafe { host_kernel32::<F>("SetThreadGroupAffinity") } {
-        Some(real) => unsafe { real(thread, group_affinity, previous_group_affinity) },
-        None => 1,
+    unsafe {
+        crate::cpu_topology::set_thread_group_affinity_remapped(
+            thread,
+            group_affinity,
+            previous_group_affinity,
+        )
     }
 }
 
@@ -456,6 +458,9 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
         "GlobalMemoryStatusEx" => global_memory_status_ex as *const () as usize,
         "DisableThreadLibraryCalls" => disable_thread_library_calls as *const () as usize,
         "SetThreadGroupAffinity" => set_thread_group_affinity as *const () as usize,
+        "SetThreadAffinityMask" => {
+            crate::cpu_topology::set_thread_affinity_mask_remapped as *const () as usize
+        }
         _ => return None,
     })
 }

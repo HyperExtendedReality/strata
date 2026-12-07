@@ -69,12 +69,113 @@ impl UploadRetirement {
     }
 }
 
+/// Cross-queue wait reason indices for telemetry and ordering diagnostics.
+pub const WHY_TITLE: usize = 0;
+pub const WHY_SHARED: usize = 1;
+pub const WHY_SEND: usize = 2;
+pub const WHY_UNTOLD: usize = 3;
+pub const WHY_SETUP: usize = 4;
+pub const WHY_FETCH: usize = 5;
+pub const WHY_COUNT: usize = 6;
+
+/// Explicit reason why a submission inserted a cross-queue timeline semaphore wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum WaitReason {
+    /// Guest/title explicit dependency (e.g. graphics-dependent compute list).
+    Title = WHY_TITLE,
+    /// Shared resource RAW / WAR / WAW hazard across queues.
+    Shared = WHY_SHARED,
+    /// Transfer/upload queue completion before consumer reads uploaded data.
+    Send = WHY_SEND,
+    /// Ordering guard against async compute shaders dynamically indexing bindless
+    /// descriptors before graphics/copy layout transitions or destructive writes.
+    Untold = WHY_UNTOLD,
+    /// Resource setup / sparse-bind / initial transition prerequisite.
+    Setup = WHY_SETUP,
+    /// Readback / fetch synchronization before host or copy reads GPU output.
+    Fetch = WHY_FETCH,
+}
+
+impl WaitReason {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Shared => "shared",
+            Self::Send => "send",
+            Self::Untold => "untold",
+            Self::Setup => "setup",
+            Self::Fetch => "fetch",
+        }
+    }
+}
+
+/// Per-reason counter table for cross-queue waits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WaitReasonCounts {
+    counts: [u64; WHY_COUNT],
+}
+
+impl WaitReasonCounts {
+    #[inline]
+    pub fn record(&mut self, reason: WaitReason) {
+        let idx = reason.index();
+        self.counts[idx] = self.counts[idx].saturating_add(1);
+    }
+
+    #[inline]
+    pub fn get(&self, reason: WaitReason) -> u64 {
+        self.counts[reason.index()]
+    }
+
+    pub fn total(&self) -> u64 {
+        self.counts.iter().copied().fold(0u64, u64::saturating_add)
+    }
+
+    pub fn format_summary(&self) -> String {
+        format!(
+            "waits[title={} shared={} send={} untold={} setup={} fetch={}]",
+            self.counts[WHY_TITLE],
+            self.counts[WHY_SHARED],
+            self.counts[WHY_SEND],
+            self.counts[WHY_UNTOLD],
+            self.counts[WHY_SETUP],
+            self.counts[WHY_FETCH],
+        )
+    }
+}
+
+/// Returns `true` when `STRATA_ONE_QUEUE=1` is set to bisect multi-queue bugs
+/// by routing all work onto the single Graphics queue.
+pub fn one_queue_mode_from_env() -> bool {
+    one_queue_mode_from(|k| crate::envx::var(k).ok())
+}
+
+pub fn one_queue_mode_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
+    matches!(
+        get("STRATA_ONE_QUEUE")
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
 /// Tracks per-queue `VK_KHR_timeline_semaphore` counters and cross-queue edges.
 #[derive(Debug)]
 pub struct TimelineScheduler {
     next_value: [u64; QueueKind::COUNT],
     completed_value: [u64; QueueKind::COUNT],
     pending_waits: [Vec<TimelinePoint>; QueueKind::COUNT],
+    wait_reasons: WaitReasonCounts,
+    /// When `true` (`STRATA_ONE_QUEUE=1`), collapses all submissions onto `Graphics`.
+    pub one_queue_mode: bool,
     /// Two-queue async compute planner & engine split (`two_queues`).
     pub two_queue_planner: crate::two_queues::TwoQueuePlanner,
 }
@@ -91,8 +192,34 @@ impl TimelineScheduler {
             next_value: [0; QueueKind::COUNT],
             completed_value: [0; QueueKind::COUNT],
             pending_waits: std::array::from_fn(|_| Vec::new()),
+            wait_reasons: WaitReasonCounts::default(),
+            one_queue_mode: one_queue_mode_from_env(),
             two_queue_planner: crate::two_queues::TwoQueuePlanner::default(),
         }
+    }
+
+    /// Enables or disables single-queue bisection mode explicitly (for tests or runtime).
+    pub fn set_one_queue_mode(&mut self, enabled: bool) {
+        self.one_queue_mode = enabled;
+        if enabled {
+            self.two_queue_planner.mode = crate::two_queues::AsyncQueueMode::Disabled;
+        }
+    }
+
+    /// Resolves the actual hardware queue for `requested`, collapsing onto
+    /// `QueueKind::Graphics` when `one_queue_mode` (`STRATA_ONE_QUEUE=1`) is active.
+    #[inline]
+    pub fn effective_queue(&self, requested: QueueKind) -> QueueKind {
+        if self.one_queue_mode {
+            QueueKind::Graphics
+        } else {
+            requested
+        }
+    }
+
+    /// Snapshot of cross-queue wait counts grouped by [`WaitReason`].
+    pub fn wait_reason_counts(&self) -> WaitReasonCounts {
+        self.wait_reasons
     }
 
     /// Plan a batch of passes across Graphics + Async Compute queues using
@@ -129,6 +256,11 @@ impl TimelineScheduler {
         if point.value == 0 {
             return;
         }
+        let consumer = self.effective_queue(consumer);
+        let producer = self.effective_queue(point.queue);
+        if consumer == producer && self.one_queue_mode {
+            return;
+        }
         let waits = &mut self.pending_waits[consumer.index()];
         if let Some(existing) = waits.iter_mut().find(|w| w.queue == point.queue) {
             if point.value > existing.value {
@@ -140,12 +272,61 @@ impl TimelineScheduler {
         }
     }
 
+    /// Record a cross-queue wait attributed to an explicit [`WaitReason`].
+    pub fn add_wait_with_reason(
+        &mut self,
+        consumer: QueueKind,
+        point: TimelinePoint,
+        reason: WaitReason,
+    ) {
+        if point.value == 0 {
+            return;
+        }
+        let consumer_eff = self.effective_queue(consumer);
+        let producer_eff = self.effective_queue(point.queue);
+        if consumer_eff == producer_eff && self.one_queue_mode {
+            return;
+        }
+        self.wait_reasons.record(reason);
+        self.add_wait(consumer, point);
+    }
+
+    /// `WHY_UNTOLD` ordering guard: before `consumer` (`Graphics` or `TransferCopy`)
+    /// performs a layout transition, destructive write, or readback on a resource
+    /// that async compute shaders may dynamically index via bindless descriptors,
+    /// wait for all currently in-flight `AsyncCompute` work to land.
+    pub fn guard_untold_read(
+        &mut self,
+        consumer: QueueKind,
+        stage_mask: vk::PipelineStageFlags2,
+        reason: WaitReason,
+    ) -> Option<TimelinePoint> {
+        if self.one_queue_mode || consumer == QueueKind::AsyncCompute {
+            return None;
+        }
+        if self.is_queue_empty(QueueKind::AsyncCompute) {
+            return None;
+        }
+        let ac_val = self.submitted(QueueKind::AsyncCompute);
+        if ac_val == 0 {
+            return None;
+        }
+        let point = TimelinePoint {
+            queue: QueueKind::AsyncCompute,
+            value: ac_val,
+            stage_mask,
+        };
+        self.add_wait_with_reason(consumer, point, reason);
+        Some(point)
+    }
+
     /// Plan a submission on `queue`, advancing its timeline counter and draining pending waits.
     pub fn plan_submit(
         &mut self,
         queue: QueueKind,
         signal_stage: vk::PipelineStageFlags2,
     ) -> QueueSubmitPlan {
+        let queue = self.effective_queue(queue);
         let idx = queue.index();
         self.next_value[idx] += 1;
         let signal = TimelinePoint {
@@ -215,13 +396,14 @@ impl AsyncComputeScheduler {
         if let Some(writer) = state.last_write {
             if writer.queue != queue {
                 // RAW (if read) or WAW (if write) across queues.
-                self.scheduler.add_wait(
+                self.scheduler.add_wait_with_reason(
                     queue,
                     TimelinePoint {
                         queue: writer.queue,
                         value: writer.value,
                         stage_mask,
                     },
+                    WaitReason::Shared,
                 );
             }
         }
@@ -229,13 +411,14 @@ impl AsyncComputeScheduler {
             // WAR across any other queue that read this resource.
             for reader in state.last_reads.iter().flatten() {
                 if reader.queue != queue {
-                    self.scheduler.add_wait(
+                    self.scheduler.add_wait_with_reason(
                         queue,
                         TimelinePoint {
                             queue: reader.queue,
                             value: reader.value,
                             stage_mask,
                         },
+                        WaitReason::Shared,
                     );
                 }
             }
@@ -354,13 +537,14 @@ impl AsyncComputeScheduler {
         if wait_upload {
             let v = self.scheduler.submitted(QueueKind::TransferCopy);
             if v > 0 {
-                self.scheduler.add_wait(
+                self.scheduler.add_wait_with_reason(
                     QueueKind::AsyncCompute,
                     TimelinePoint {
                         queue: QueueKind::TransferCopy,
                         value: v,
                         stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
                     },
+                    WaitReason::Send,
                 );
             }
         }
@@ -380,17 +564,34 @@ impl AsyncComputeScheduler {
         if graphics_dependent {
             let g = self.scheduler.submitted(QueueKind::Graphics);
             if g > 0 {
-                self.scheduler.add_wait(
+                self.scheduler.add_wait_with_reason(
                     QueueKind::AsyncCompute,
                     TimelinePoint {
                         queue: QueueKind::Graphics,
                         value: g,
                         stage_mask: vk::PipelineStageFlags2::COMPUTE_SHADER,
                     },
+                    WaitReason::Title,
                 );
             }
         }
         self.submit_compute(wait_upload)
+    }
+
+    /// Guards a Graphics or TransferCopy layout transition or readback against
+    /// in-flight async compute shaders that may dynamically index bindless descriptors
+    /// (`WHY_UNTOLD` for transitions, `WHY_FETCH` for readbacks).
+    pub fn guard_graphics_or_copy_against_async_compute(
+        &mut self,
+        consumer: QueueKind,
+        is_readback: bool,
+    ) -> Option<TimelinePoint> {
+        let (stage, reason) = if is_readback {
+            (vk::PipelineStageFlags2::ALL_TRANSFER, WaitReason::Fetch)
+        } else {
+            (vk::PipelineStageFlags2::ALL_COMMANDS, WaitReason::Untold)
+        };
+        self.scheduler.guard_untold_read(consumer, stage, reason)
     }
 
     /// Logs a warning when an override re-enables a known-TDR compute shader.
@@ -1242,5 +1443,97 @@ impl CrossQueueFetchGuard {
             }
         }
         waits
+    }
+}
+
+#[cfg(test)]
+mod wait_reason_and_ordering_tests {
+    use super::*;
+
+    #[test]
+    fn wait_reason_accounting_and_untold_read_ordering_guard() {
+        let mut ac = AsyncComputeScheduler::new();
+        ac.scheduler.set_one_queue_mode(false);
+
+        // 1. Transfer upload -> AsyncCompute wait_upload records WHY_SEND.
+        let _up = ac.scheduler.plan_submit(
+            QueueKind::TransferCopy,
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+        );
+        let ac_plan1 = ac.submit_compute(true);
+        assert_eq!(ac_plan1.queue, QueueKind::AsyncCompute);
+        assert_eq!(ac_plan1.waits.len(), 1);
+        assert_eq!(ac_plan1.waits[0].queue, QueueKind::TransferCopy);
+        assert_eq!(ac.scheduler.wait_reason_counts().get(WaitReason::Send), 1);
+
+        // 2. Graphics layout transition while AsyncCompute is still in-flight triggers WHY_UNTOLD.
+        let untold = ac.guard_graphics_or_copy_against_async_compute(QueueKind::Graphics, false);
+        assert!(untold.is_some());
+        assert_eq!(untold.unwrap().queue, QueueKind::AsyncCompute);
+        assert_eq!(untold.unwrap().value, ac_plan1.signal.value);
+        assert_eq!(ac.scheduler.wait_reason_counts().get(WaitReason::Untold), 1);
+
+        // Graphics submission drains the WHY_UNTOLD wait so it cannot race with async compute.
+        let gfx_plan = ac
+            .scheduler
+            .plan_submit(QueueKind::Graphics, vk::PipelineStageFlags2::ALL_GRAPHICS);
+        assert_eq!(gfx_plan.waits.len(), 1);
+        assert_eq!(gfx_plan.waits[0].queue, QueueKind::AsyncCompute);
+        assert_eq!(gfx_plan.waits[0].value, ac_plan1.signal.value);
+
+        // 3. Graphics-dependent compute list records WHY_TITLE.
+        let ac_plan2 = ac.submit_console_compute_list(true, false);
+        assert_eq!(ac.scheduler.wait_reason_counts().get(WaitReason::Title), 1);
+        assert_eq!(ac_plan2.waits.len(), 1);
+        assert_eq!(ac_plan2.waits[0].queue, QueueKind::Graphics);
+
+        // 4. Readback while AsyncCompute is in-flight records WHY_FETCH.
+        let fetch = ac.guard_graphics_or_copy_against_async_compute(QueueKind::TransferCopy, true);
+        assert!(fetch.is_some());
+        assert_eq!(ac.scheduler.wait_reason_counts().get(WaitReason::Fetch), 1);
+
+        // 5. Once AsyncCompute completes, WHY_UNTOLD guard is a no-op.
+        ac.retire_completed(QueueKind::AsyncCompute, ac_plan2.signal.value);
+        assert!(
+            ac.guard_graphics_or_copy_against_async_compute(QueueKind::Graphics, false)
+                .is_none()
+        );
+
+        let summary = ac.scheduler.wait_reason_counts().format_summary();
+        assert!(summary.contains("title=1"));
+        assert!(summary.contains("send=1"));
+        assert!(summary.contains("untold=1"));
+        assert!(summary.contains("fetch=1"));
+    }
+
+    #[test]
+    fn one_queue_bisection_routes_all_work_to_graphics_without_cross_queue_waits() {
+        assert!(one_queue_mode_from(|k| {
+            (k == "STRATA_ONE_QUEUE").then(|| "1".into())
+        }));
+        assert!(!one_queue_mode_from(|_| None));
+
+        let mut sched = TimelineScheduler::new();
+        sched.set_one_queue_mode(true);
+        let p1 = sched.plan_submit(
+            QueueKind::AsyncCompute,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+        );
+        assert_eq!(p1.queue, QueueKind::Graphics);
+        let p2 = sched.plan_submit(
+            QueueKind::TransferCopy,
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+        );
+        assert_eq!(p2.queue, QueueKind::Graphics);
+        assert!(
+            sched
+                .guard_untold_read(
+                    QueueKind::Graphics,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    WaitReason::Untold,
+                )
+                .is_none()
+        );
+        assert_eq!(sched.wait_reason_counts().total(), 0);
     }
 }

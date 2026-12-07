@@ -1029,6 +1029,10 @@ impl ComputeRunner {
                 }
             }
             dev.cmd_begin_rendering(cmd, &render_info);
+            self.last_bound_pipeline.store(
+                vk::Handle::as_raw(pipeline),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             dev.cmd_bind_descriptor_sets(
                 cmd,

@@ -5,8 +5,9 @@
 //! tag, and SPIR-V word count so interrupted batch runs can resume without
 //! re-translating already-stored entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache::{
     COMPILER_VERSION, ShaderDiskCache, hash_rdna2, hash_rdna2_for_stage, hash_words,
@@ -147,32 +148,155 @@ impl ShaderStore {
         self.records.values()
     }
 
-    /// Translate and persist every program not already in the store.
+    /// Translate and persist every program not already in the store,
+    /// parallelizing translation and atomic cache writes across available CPU cores.
     pub fn ingest_programs(&mut self, programs: &[Program]) -> std::io::Result<BatchStats> {
-        let mut stats = BatchStats::default();
+        let mut stats = BatchStats {
+            total: programs.len(),
+            ..Default::default()
+        };
+
+        let mut seen_pending: HashSet<u64> = HashSet::new();
+        let mut pending: Vec<(u64, &Program)> = Vec::new();
+        let mut duplicate_keys: Vec<u64> = Vec::new();
+
         for prog in programs {
-            stats.total += 1;
             let key = program_key(prog);
             if self.records.contains_key(&key) && self.cache.load_key(key).is_some() {
                 stats.skipped_cached += 1;
                 continue;
             }
-            let (_, Some(spirv)) = translate_module(prog) else {
-                stats.failed += 1;
-                continue;
-            };
-            self.cache.store_key(key, &spirv)?;
-            self.records.insert(
-                key,
-                StoreRecord {
-                    hash: key,
-                    stage: format!("{:?}", prog.stage.unwrap_or(ShaderStage::Compute)),
-                    source: prog.source.clone(),
-                    spirv_words: spirv.len(),
-                },
-            );
-            stats.newly_translated += 1;
+            if seen_pending.insert(key) {
+                pending.push((key, prog));
+            } else {
+                duplicate_keys.push(key);
+            }
         }
+
+        if !pending.is_empty() {
+            enum WorkOutcome {
+                Translated(StoreRecord),
+                Failed,
+                IoError(std::io::Error),
+            }
+
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(pending.len());
+
+            let translate_one =
+                |key: u64, prog: &Program, cache: &ShaderDiskCache| -> WorkOutcome {
+                    let (_, Some(spirv)) = translate_module(prog) else {
+                        return WorkOutcome::Failed;
+                    };
+                    if let Err(err) = cache.store_key(key, &spirv) {
+                        return WorkOutcome::IoError(err);
+                    }
+                    WorkOutcome::Translated(StoreRecord {
+                        hash: key,
+                        stage: format!("{:?}", prog.stage.unwrap_or(ShaderStage::Compute)),
+                        source: prog.source.clone(),
+                        spirv_words: spirv.len(),
+                    })
+                };
+
+            let outcomes: Vec<WorkOutcome> = if workers <= 1 {
+                pending
+                    .iter()
+                    .map(|&(key, prog)| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            translate_one(key, prog, &self.cache)
+                        }))
+                        .unwrap_or_else(|_| {
+                            eprintln!(
+                                "[strata-shader] worker panic while translating shader {key:#018x}"
+                            );
+                            WorkOutcome::Failed
+                        })
+                    })
+                    .collect()
+            } else {
+                let next = AtomicUsize::new(0);
+                let cache = &self.cache;
+                let pending_slice = &pending;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= pending_slice.len() {
+                                    break;
+                                }
+                                let (key, prog) = pending_slice[idx];
+                                let outcome = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        translate_one(key, prog, cache)
+                                    }),
+                                )
+                                .unwrap_or_else(|_| {
+                                    eprintln!(
+                                        "[strata-shader] worker panic while translating shader {key:#018x}"
+                                    );
+                                    WorkOutcome::Failed
+                                });
+                                local.push(outcome);
+                            }
+                            local
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(pending_slice.len());
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(local) => all.extend(local),
+                            Err(_) => {
+                                eprintln!(
+                                    "[strata-shader] ingest_programs worker thread panicked unexpectedly"
+                                );
+                            }
+                        }
+                    }
+                    all
+                })
+            };
+
+            let missing_from_panics = pending.len().saturating_sub(outcomes.len());
+            if missing_from_panics > 0 {
+                stats.failed += missing_from_panics;
+            }
+
+            let mut first_io_err: Option<std::io::Error> = None;
+            for outcome in outcomes {
+                match outcome {
+                    WorkOutcome::Translated(rec) => {
+                        self.records.insert(rec.hash, rec);
+                        stats.newly_translated += 1;
+                    }
+                    WorkOutcome::Failed => {
+                        stats.failed += 1;
+                    }
+                    WorkOutcome::IoError(err) => {
+                        if first_io_err.is_none() {
+                            first_io_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_io_err {
+                return Err(err);
+            }
+        }
+
+        for key in duplicate_keys {
+            if self.records.contains_key(&key) {
+                stats.skipped_cached += 1;
+            } else {
+                stats.failed += 1;
+            }
+        }
+
         self.save_manifest()?;
         Ok(stats)
     }
@@ -205,6 +329,43 @@ mod tests {
         let second = reopened.ingest_programs(&[prog]).unwrap();
         assert_eq!(second.newly_translated, 0);
         assert_eq!(second.skipped_cached, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_ingest_handles_batch_and_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "strata_shader_store_parallel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut programs = Vec::new();
+        for i in 0..8u32 {
+            programs.push(Program {
+                source: format!("batch.pack@{i:#x}"),
+                stage: Some(ShaderStage::Compute),
+                workgroup_size: Some([64, 1, i + 1]),
+                words: vec![encode::s_endpgm()],
+            });
+        }
+        // Duplicate of entry 0 within the same batch.
+        programs.push(programs[0].clone());
+
+        let mut store = ShaderStore::open(&dir);
+        let stats = store.ingest_programs(&programs).unwrap();
+        assert_eq!(stats.total, 9);
+        assert_eq!(stats.newly_translated, 8);
+        assert_eq!(stats.skipped_cached, 1);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(store.len(), 8);
+
+        // Re-running the entire batch skips all 9.
+        let second = store.ingest_programs(&programs).unwrap();
+        assert_eq!(second.newly_translated, 0);
+        assert_eq!(second.skipped_cached, 9);
+        assert_eq!(second.failed, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

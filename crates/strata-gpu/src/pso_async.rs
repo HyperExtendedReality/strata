@@ -432,6 +432,27 @@ pub enum BindWaitOutcome {
     ComputeBackstopExpired,
 }
 
+/// Returns `true` if `name_or_role` identifies a culling-chain PSO (HiZ,
+/// depth-pyramid, batch-cull, occlusion/frustum/indirect cull) that MUST be
+/// exempt from skip-on-miss so indirect draw counts never read stale frames
+/// and flicker.
+pub fn is_culling_chain_pso(name_or_role: &str) -> bool {
+    let lower = name_or_role.to_ascii_lowercase();
+    lower.contains("hiz")
+        || lower.contains("hi_z")
+        || lower.contains("hi-z")
+        || lower.contains("depth_pyramid")
+        || lower.contains("depthpyramid")
+        || lower.contains("depth-pyramid")
+        || lower.contains("batch_cull")
+        || lower.contains("batchcull")
+        || lower.contains("batch-cull")
+        || lower.contains("cull_batch")
+        || lower.contains("occlusion_cull")
+        || lower.contains("frustum_cull")
+        || lower.contains("indirect_cull")
+}
+
 /// Tracks cumulative per-frame graphics PSO bind wait time since the last present.
 #[derive(Debug, Clone)]
 pub struct BindStallBudget {
@@ -444,6 +465,7 @@ pub struct BindStallBudget {
     stale_frame_resets_ignored: u64,
     graphics_skips: u64,
     compute_waits: u64,
+    culling_waits: u64,
     pub startup_hold: StartupPresentHold,
 }
 
@@ -465,6 +487,7 @@ impl BindStallBudget {
             stale_frame_resets_ignored: 0,
             graphics_skips: 0,
             compute_waits: 0,
+            culling_waits: 0,
             startup_hold: StartupPresentHold::default(),
         }
     }
@@ -485,6 +508,7 @@ impl BindStallBudget {
             stale_frame_resets_ignored: 0,
             graphics_skips: 0,
             compute_waits: 0,
+            culling_waits: 0,
             startup_hold: StartupPresentHold::default(),
         }
     }
@@ -616,6 +640,59 @@ impl BindStallBudget {
 
     pub fn compute_waits(&self) -> u64 {
         self.compute_waits
+    }
+
+    pub fn culling_waits(&self) -> u64 {
+        self.culling_waits
+    }
+
+    /// Waits for an in-flight PSO build, exempting culling-chain PSOs
+    /// (HiZ / depth-pyramid / batch-cull) from skip-on-miss and per-frame wait
+    /// caps so indirect draw counts never read stale frames and flicker.
+    pub fn wait_for_bind_with_role<F: FnMut() -> bool>(
+        &mut self,
+        is_compute: bool,
+        is_screen_pass: bool,
+        is_culling_chain: bool,
+        mut is_ready: F,
+    ) -> BindWaitOutcome {
+        if !is_culling_chain {
+            return self.wait_for_bind_pass(is_compute, is_screen_pass, is_ready);
+        }
+        if is_ready() {
+            return BindWaitOutcome::Ready;
+        }
+        self.culling_waits += 1;
+        let start = Instant::now();
+        let deadline = start + self.backstop;
+        while Instant::now() < deadline {
+            if is_ready() {
+                return BindWaitOutcome::Ready;
+            }
+            std::thread::yield_now();
+        }
+        if is_ready() {
+            BindWaitOutcome::Ready
+        } else {
+            BindWaitOutcome::ComputeBackstopExpired
+        }
+    }
+
+    /// Convenience wrapper that classifies `name_or_role` via
+    /// [`is_culling_chain_pso`] before waiting.
+    pub fn wait_for_bind_named<F: FnMut() -> bool>(
+        &mut self,
+        name_or_role: &str,
+        is_compute: bool,
+        is_screen_pass: bool,
+        is_ready: F,
+    ) -> BindWaitOutcome {
+        self.wait_for_bind_with_role(
+            is_compute,
+            is_screen_pass,
+            is_culling_chain_pso(name_or_role),
+            is_ready,
+        )
     }
 
     /// Waits for an in-flight PSO build with separate non-screen (80 ms) vs
@@ -1034,5 +1111,31 @@ mod tests {
         // then Preload 4 KiB, then Preload 32 KiB.
         let order: Vec<u64> = std::iter::from_fn(|| sched.pop_next().map(|j| j.pso_hash)).collect();
         assert_eq!(order, vec![0x5, 0x4, 0x3, 0x2, 0x1]);
+    }
+
+    #[test]
+    fn culling_chain_psos_are_exempt_from_skip_on_miss() {
+        assert!(is_culling_chain_pso("HiZ_BuildMip"));
+        assert!(is_culling_chain_pso("depth_pyramid_downsample"));
+        assert!(is_culling_chain_pso("batch_cull_indirect"));
+        assert!(!is_culling_chain_pso("gbuffer_foliage_ps"));
+
+        let mut budget = BindStallBudget::new(Duration::from_millis(10), Duration::from_millis(1));
+        // Exhaust the graphics frame budget first.
+        assert_eq!(
+            budget.wait_for_bind(false, || false),
+            BindWaitOutcome::SkippedGraphicsDraw
+        );
+        assert!(budget.remaining_frame_budget().is_zero());
+
+        // Culling-chain PSO (even if marked non-compute) is NOT skipped; it waits until ready.
+        let mut polls = 0u32;
+        let outcome = budget.wait_for_bind_named("HiZ_DepthPyramid", false, false, || {
+            polls += 1;
+            polls >= 3
+        });
+        assert_eq!(outcome, BindWaitOutcome::Ready);
+        assert_eq!(budget.culling_waits(), 1);
+        assert_eq!(budget.graphics_skips(), 1);
     }
 }

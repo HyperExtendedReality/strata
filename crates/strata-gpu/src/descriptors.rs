@@ -489,11 +489,22 @@ impl DescriptorHeap {
         }
     }
 
+    pub fn byte_len(&self) -> u64 {
+        (self.slots.len() as u64).saturating_mul(self.stride)
+    }
+
+    pub fn contains_va_range(&self, at: u64, len: u64) -> bool {
+        in_shader_heap(self.base_va, self.byte_len(), at, len)
+    }
+
     pub fn handle_at(&self, index: usize) -> Option<u64> {
         (index < self.slots.len()).then_some(self.base_va + (index as u64) * self.stride)
     }
 
     pub fn index_of(&self, handle: u64) -> Option<usize> {
+        if !in_shader_heap(self.base_va, self.byte_len(), handle, self.stride) {
+            return None;
+        }
         let off = handle.checked_sub(self.base_va)?;
         if !off.is_multiple_of(self.stride) {
             return None;
@@ -503,6 +514,12 @@ impl DescriptorHeap {
     }
 
     pub fn write(&mut self, index: usize, desc: RawDescriptor) -> bool {
+        let Some(handle) = self.handle_at(index) else {
+            return false;
+        };
+        if !in_shader_heap(self.base_va, self.byte_len(), handle, self.stride) {
+            return false;
+        }
         let active_dwords = match self.kind {
             DescriptorHeapKind::Sampler | DescriptorHeapKind::Rtv | DescriptorHeapKind::Dsv => 4,
             DescriptorHeapKind::CbvSrvUav => {
@@ -520,11 +537,38 @@ impl DescriptorHeap {
     pub fn write_normalized(
         &mut self,
         index: usize,
-        desc: RawDescriptor,
+        mut desc: RawDescriptor,
         active_dwords: usize,
     ) -> bool {
+        if placed_normal_enabled()
+            && self.kind == DescriptorHeapKind::CbvSrvUav
+            && active_dwords < 8
+        {
+            normalize_placed_view_words(&mut desc.words, false, active_dwords.saturating_sub(3));
+        }
         if let Some(slot) = self.slots.get_mut(index) {
             *slot = desc.normalized(active_dwords);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes a placed SRV/UAV view descriptor into `index`, applying
+    /// [`normalize_placed_view_words`] when `STRATA_PLACED_NORMAL` is enabled
+    /// so uninitialized guest stack padding cannot cause unbounded view-cache growth.
+    pub fn write_placed_view(
+        &mut self,
+        index: usize,
+        mut desc: RawDescriptor,
+        is_srv: bool,
+        active_union_words: usize,
+    ) -> bool {
+        if placed_normal_enabled() {
+            normalize_placed_view_words(&mut desc.words, is_srv, active_union_words);
+        }
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = desc;
             true
         } else {
             false
@@ -750,6 +794,52 @@ impl DescriptorState {
         id
     }
 
+    /// Canonicalizes a placed `(resource_desc, view_desc)` word pair for
+    /// view-shape deduplication when `STRATA_PLACED_NORMAL` is enabled.
+    pub fn canonical_placed_key(
+        mut resource_words: [u32; 16],
+        mut view_words: [u32; 8],
+        is_srv: bool,
+        active_union_words: usize,
+    ) -> ([u32; 16], [u32; 8]) {
+        if placed_normal_enabled() {
+            normalize_placed_resource_words(&mut resource_words);
+            normalize_placed_view_words(&mut view_words, is_srv, active_union_words);
+        }
+        (resource_words, view_words)
+    }
+
+    /// Writes a placed SRV/UAV descriptor at a shader-visible heap GPU VA `handle`.
+    /// Normalizes both `resource_words` and `view_words` (when `STRATA_PLACED_NORMAL`
+    /// is enabled) and validates `[handle, handle + stride)` against `in_shader_heap`.
+    /// Returns `Some((heap_id, slot_index))` on success, or `None` if `handle` does
+    /// not fall inside any shader-visible heap.
+    pub fn create_placed_view_descriptor(
+        &mut self,
+        handle: u64,
+        resource_words: &mut [u32; 16],
+        view_words: &mut [u32; 8],
+        is_srv: bool,
+        active_union_words: usize,
+    ) -> Option<(u64, usize)> {
+        if placed_normal_enabled() {
+            normalize_placed_resource_words(resource_words);
+            normalize_placed_view_words(view_words, is_srv, active_union_words);
+        }
+        let target = self.heaps.iter().find_map(|(&heap_id, heap)| {
+            if in_shader_heap(heap.base_va, heap.byte_len(), handle, heap.stride) {
+                heap.index_of(handle).map(|slot| (heap_id, slot))
+            } else {
+                None
+            }
+        })?;
+        let (heap_id, slot_idx) = target;
+        let heap = self.heaps.get_mut(&heap_id)?;
+        let desc = RawDescriptor { words: *view_words };
+        heap.write_placed_view(slot_idx, desc, is_srv, active_union_words)
+            .then_some((heap_id, slot_idx))
+    }
+
     /// Copy descriptors between heaps (`CopyDescriptorsSimple`).
     pub fn copy_descriptors(
         &mut self,
@@ -759,10 +849,20 @@ impl DescriptorState {
         dst_idx: usize,
         count: usize,
     ) -> usize {
+        if count == 0 {
+            return 0;
+        }
         let Some(src_slice) = self
             .heaps
             .get(&src_heap)
-            .and_then(|h| h.slots.get(src_idx..src_idx + count))
+            .and_then(|h| {
+                let src_va = h.handle_at(src_idx)?;
+                let span = (count as u64).checked_mul(h.stride)?;
+                if !in_shader_heap(h.base_va, h.byte_len(), src_va, span) {
+                    return None;
+                }
+                h.slots.get(src_idx..src_idx + count)
+            })
             .map(|s| s.to_vec())
         else {
             return 0;
@@ -770,6 +870,15 @@ impl DescriptorState {
         let Some(dst) = self.heaps.get_mut(&dst_heap) else {
             return 0;
         };
+        let Some(dst_va) = dst.handle_at(dst_idx) else {
+            return 0;
+        };
+        let Some(dst_span) = (count as u64).checked_mul(dst.stride) else {
+            return 0;
+        };
+        if !in_shader_heap(dst.base_va, dst.byte_len(), dst_va, dst_span) {
+            return 0;
+        }
         let mut copied = 0;
         for (i, desc) in src_slice.into_iter().enumerate() {
             if dst.write(dst_idx + i, desc) {
@@ -1016,6 +1125,27 @@ impl StaticSamplerOrderLog {
 // #3: Placed Descriptor Normalization (`STRATA_PLACED_NORMAL`)
 // #4: Zero-Refcount Dynamic Descriptor Slots (`STRATA_LISTED_REFS`) & `keep_ref`
 // ============================================================================
+
+thread_local! {
+    static PLACED_NORMAL_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only thread-local override for [`placed_normal_enabled`] so unit and
+/// integration tests can toggle `STRATA_PLACED_NORMAL` without mutating process env.
+#[doc(hidden)]
+pub fn set_placed_normal_override_for_tests(value: Option<bool>) {
+    PLACED_NORMAL_OVERRIDE.with(|cell| cell.set(value));
+}
+
+/// Cached process-wide check for `STRATA_PLACED_NORMAL` (default: enabled).
+pub fn placed_normal_enabled() -> bool {
+    if let Some(overridden) = PLACED_NORMAL_OVERRIDE.with(|cell| cell.get()) {
+        return overridden;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| placed_normal_enabled_from(|k| crate::envx::var(k).ok()))
+}
 
 /// Whether placed descriptor normalization is enabled (default: true).
 pub fn placed_normal_enabled_from<F>(get: F) -> bool
@@ -2298,5 +2428,58 @@ mod shader_heap_and_sequence_retire_tests {
         assert_eq!(retirer.pending_count(), 1);
         assert_eq!(retirer.collect_ready(8), vec![102]);
         assert_eq!(retirer.pending_count(), 0);
+    }
+
+    #[test]
+    fn live_placed_view_creation_normalizes_words_and_enforces_in_shader_heap() {
+        let mut ds = DescriptorState::new();
+        let heap_id = ds.create_heap(DescriptorHeapKind::CbvSrvUav, 8);
+        let handle = ds.heaps[&heap_id].handle_at(2).unwrap();
+        let oob_handle = ds.heaps[&heap_id].base_va + 8 * 32;
+
+        let mut res = [0x1111_2222u32; 16];
+        let mut view = [1, 2, 3, 0xDEAD_BEEF, 5, 6, 0xAAAA_AAAA, 0xBBBB_BBBB];
+        let written = ds.create_placed_view_descriptor(handle, &mut res, &mut view, true, 3);
+        assert_eq!(written, Some((heap_id, 2)));
+        assert_eq!(res[1], 0);
+        assert_eq!(res[13], 0);
+        assert_eq!(view[3], 0);
+        assert_eq!(view[6], 0);
+        assert_eq!(view[7], 0);
+        assert_eq!(ds.heaps[&heap_id].read(2).unwrap().words, view);
+
+        // Out-of-heap handle is rejected by `in_shader_heap`.
+        assert_eq!(
+            ds.create_placed_view_descriptor(oob_handle, &mut res, &mut view, true, 3),
+            None
+        );
+    }
+
+    #[test]
+    fn placed_normal_override_hook_toggles_without_mutating_env() {
+        set_placed_normal_override_for_tests(Some(false));
+        assert!(!placed_normal_enabled());
+        let (res, view) = DescriptorState::canonical_placed_key(
+            [0x1234_5678; 16],
+            [1, 2, 3, 0xDEAD_BEEF, 5, 6, 7, 8],
+            true,
+            2,
+        );
+        assert_eq!(res[1], 0x1234_5678);
+        assert_eq!(view[3], 0xDEAD_BEEF);
+
+        set_placed_normal_override_for_tests(Some(true));
+        assert!(placed_normal_enabled());
+        let (res2, view2) = DescriptorState::canonical_placed_key(
+            [0x1234_5678; 16],
+            [1, 2, 3, 0xDEAD_BEEF, 5, 6, 7, 8],
+            true,
+            2,
+        );
+        assert_eq!(res2[1], 0);
+        assert_eq!(view2[3], 0);
+        assert_eq!(view2[5], 0);
+
+        set_placed_normal_override_for_tests(None);
     }
 }

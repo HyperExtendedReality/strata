@@ -14,6 +14,9 @@ const VERSION: &str = "usage-v1";
 const MAX_RECIPES: usize = 256;
 const MAX_RECIPE_BYTES: u64 = 4 * 1024 * 1024;
 pub const WARM_ORDER_FILE: &str = "warm-order.json";
+pub const PRECOMPILED_STAMP_FILE: &str = "precompiled.txt";
+pub const DEFAULT_CHECKPOINT_MIN_PSOS: u32 = 16;
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 30;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PipelineStats {
@@ -234,6 +237,201 @@ impl Recipe {
     }
 }
 
+/// Async warm-order handoff produced during device creation without running
+/// synchronous 250 ms serial shader compiles on the critical path.
+#[derive(Debug, Default, Clone)]
+pub struct AsyncWarmHandoff {
+    pub directory: PathBuf,
+    /// Ordered recipe paths (used-first, excluding `warm-order.json` and refused entries).
+    pub recipes: Vec<PathBuf>,
+}
+
+/// Incremental `VkPipelineCache` checkpoint policy so newly compiled PSOs are
+/// persisted periodically instead of only on clean exit.
+#[derive(Debug, Clone)]
+pub struct PipelineCacheCheckpointPolicy {
+    min_new_psos: u32,
+    min_interval: Duration,
+    psos_since_checkpoint: u32,
+    last_checkpoint: Option<Instant>,
+}
+
+impl Default for PipelineCacheCheckpointPolicy {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_CHECKPOINT_MIN_PSOS,
+            Duration::from_secs(DEFAULT_CHECKPOINT_INTERVAL_SECS),
+        )
+    }
+}
+
+impl PipelineCacheCheckpointPolicy {
+    pub fn new(min_new_psos: u32, min_interval: Duration) -> Self {
+        Self {
+            min_new_psos: min_new_psos.max(1),
+            min_interval,
+            psos_since_checkpoint: 0,
+            last_checkpoint: None,
+        }
+    }
+
+    pub fn record_compiled(&mut self) {
+        self.psos_since_checkpoint = self.psos_since_checkpoint.saturating_add(1);
+    }
+
+    pub fn should_checkpoint(&self, now: Instant) -> bool {
+        if self.psos_since_checkpoint >= self.min_new_psos {
+            return true;
+        }
+        self.psos_since_checkpoint > 0
+            && self
+                .last_checkpoint
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.min_interval)
+    }
+
+    pub fn mark_checkpointed(&mut self, now: Instant) {
+        self.psos_since_checkpoint = 0;
+        self.last_checkpoint = Some(now);
+    }
+
+    pub fn psos_since_checkpoint(&self) -> u32 {
+        self.psos_since_checkpoint
+    }
+}
+
+/// Recipe entry for used-first precompile ordering:
+/// `used compute` -> `used graphics` -> `other compute` -> `other graphics`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmRecipeCandidate {
+    pub name: String,
+    pub is_compute: bool,
+    pub first_used_interval: Option<u64>,
+}
+
+/// Returns `true` if a recipe filename denotes a compute pipeline (`cs-...` or `cs_...`).
+pub fn is_compute_recipe_name(name: &str) -> bool {
+    name.starts_with("cs-")
+        || name.starts_with("cs_")
+        || name.contains("-cs-")
+        || name.contains("_cs_")
+}
+
+/// Builds a used-first [`AsyncWarmHandoff`] from `warm-order.json` entries,
+/// excluding any recipes recorded in `warm-refused.txt` for the active
+/// `(adapter_key, translator_version)` fingerprint.
+pub fn build_async_warm_handoff(
+    directory: &Path,
+    ordered: &[(String, u64)],
+    adapter_key: &str,
+    translator_version: &str,
+) -> AsyncWarmHandoff {
+    let refused = RefusedPipelineLog::load(directory, adapter_key, translator_version);
+    let mut candidates: Vec<WarmRecipeCandidate> = ordered
+        .iter()
+        .filter(|(name, _)| {
+            let stem = name.strip_suffix(".json").unwrap_or(name);
+            !refused.is_refused(name) && !refused.is_refused(stem)
+        })
+        .map(|(name, interval)| WarmRecipeCandidate {
+            name: name.clone(),
+            is_compute: is_compute_recipe_name(name),
+            first_used_interval: Some(*interval),
+        })
+        .collect();
+    sort_recipes_used_first(&mut candidates);
+    let recipes = candidates
+        .into_iter()
+        .map(|c| directory.join(c.name))
+        .collect();
+    AsyncWarmHandoff {
+        directory: directory.to_path_buf(),
+        recipes,
+    }
+}
+
+/// Sorts precompile candidates in strict used-first order:
+/// 1. Previously used compute PSOs (earliest `first_used_interval` first)
+/// 2. Previously used graphics PSOs (earliest `first_used_interval` first)
+/// 3. Remaining compute PSOs
+/// 4. Remaining graphics PSOs
+pub fn sort_recipes_used_first(candidates: &mut [WarmRecipeCandidate]) {
+    candidates.sort_by(|a, b| {
+        let bucket = |c: &WarmRecipeCandidate| match (c.first_used_interval.is_some(), c.is_compute)
+        {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => 3u8,
+        };
+        bucket(a)
+            .cmp(&bucket(b))
+            .then_with(|| {
+                a.first_used_interval
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.first_used_interval.unwrap_or(u64::MAX))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Stamp persisted to `precompiled.txt` keying translator flags, cache folder tag,
+/// and pipeline counts so `--if-needed` skips return in <5 ms when up to date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecompiledStamp {
+    pub translator_flags: String,
+    pub cache_dir_tag: String,
+    pub compute_count: usize,
+    pub graphics_count: usize,
+}
+
+impl PrecompiledStamp {
+    pub fn encode(&self) -> String {
+        format!(
+            "translator_flags={}\ncache_dir_tag={}\ncompute_count={}\ngraphics_count={}\n",
+            self.translator_flags, self.cache_dir_tag, self.compute_count, self.graphics_count
+        )
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut translator_flags = None;
+        let mut cache_dir_tag = None;
+        let mut compute_count = None;
+        let mut graphics_count = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "translator_flags" => translator_flags = Some(v.trim().to_string()),
+                    "cache_dir_tag" => cache_dir_tag = Some(v.trim().to_string()),
+                    "compute_count" => compute_count = v.trim().parse::<usize>().ok(),
+                    "graphics_count" => graphics_count = v.trim().parse::<usize>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        Some(Self {
+            translator_flags: translator_flags?,
+            cache_dir_tag: cache_dir_tag?,
+            compute_count: compute_count?,
+            graphics_count: graphics_count?,
+        })
+    }
+
+    pub fn load(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join(PRECOMPILED_STAMP_FILE)).ok()?;
+        Self::decode(&text)
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        crate::present::write_atomic(&dir.join(PRECOMPILED_STAMP_FILE), self.encode().as_bytes())
+    }
+
+    /// Returns `true` iff `precompiled.txt` in `dir` matches `expected` identically.
+    pub fn is_up_to_date(dir: &Path, expected: &Self) -> bool {
+        Self::load(dir).is_some_and(|stored| stored == *expected)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Usage {
     directory: Option<PathBuf>,
@@ -241,6 +439,8 @@ pub(crate) struct Usage {
     first_created_before_present: BTreeMap<String, u64>,
     present_interval: u64,
     stats: PipelineStats,
+    async_warm_handoff: Option<AsyncWarmHandoff>,
+    checkpoint: PipelineCacheCheckpointPolicy,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -282,7 +482,10 @@ impl ComputeRunner {
         Ok(serde_json::from_slice::<Recipe>(bytes)?.warm(self))
     }
 
-    /// Load the device-specific driver cache and a bounded set of earlier PSOs.
+    /// Load the device-specific driver cache (`driver.bin` + optional `seed`) on the
+    /// critical path and prepare an async warm-order handoff (no 250 ms serial compile
+    /// on the device-creation thread). Call [`Self::take_async_warm_handoff`] from a
+    /// background worker pool to warm queued recipes asynchronously.
     pub fn enable_pipeline_cache(&self, root: &Path, prewarm: bool) -> PipelineStats {
         self.enable_pipeline_cache_with_seed(root, prewarm, None)
     }
@@ -293,61 +496,110 @@ impl ComputeRunner {
         prewarm: bool,
         seed: Option<&Path>,
     ) -> PipelineStats {
-        let directory = root.join(VERSION).join(self.adapter_cache_key());
+        let start = Instant::now();
+        let adapter_key = self.adapter_cache_key();
+        let directory = root.join(VERSION).join(&adapter_key);
         let mut driver_cache_loaded = self
             .load_pipeline_cache(&directory.join("driver.bin"))
             .unwrap_or(false);
         if let Some(seed) = seed {
             driver_cache_loaded |= self.load_pipeline_cache(seed).unwrap_or(false);
         }
-        let start = Instant::now();
-        let mut prewarmed = 0;
-        let priorities: BTreeMap<_, _> = warm_order(&directory).into_iter().collect();
-        if prewarm && let Ok(entries) = std::fs::read_dir(&directory) {
-            let mut entries: Vec<_> = entries
-                .flatten()
-                .filter(|e| {
-                    e.file_name() != WARM_ORDER_FILE
-                        && e.path().extension().is_some_and(|ext| ext == "json")
-                })
-                .collect();
-            entries.sort_by_cached_key(|e| {
-                (
-                    priorities
-                        .get(e.file_name().to_string_lossy().as_ref())
-                        .copied()
-                        .unwrap_or(u64::MAX),
-                    std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()),
-                    e.file_name(),
-                )
-            });
-            for entry in entries.into_iter().take(32) {
-                if start.elapsed() > Duration::from_millis(250) {
-                    break;
-                }
-                if entry.metadata().is_ok_and(|m| m.len() <= MAX_RECIPE_BYTES)
-                    && let Ok(file) = std::fs::File::open(entry.path())
-                    && let Ok(recipe) =
-                        serde_json::from_reader::<_, Recipe>(std::io::BufReader::new(file))
-                    && recipe.warm(self)
-                {
-                    prewarmed += 1;
-                }
-            }
-        }
+        let ordered = warm_order(&directory);
+        let priorities: BTreeMap<_, _> = ordered.iter().cloned().collect();
+        let handoff = if prewarm {
+            // Fast metadata-free handoff: use `warm-order.json` directly (filtered by
+            // `warm-refused.txt`) so the device-creation critical path never runs
+            // `read_dir` + `metadata()` or blocks for 250 ms compiling PSOs serially.
+            Some(build_async_warm_handoff(
+                &directory,
+                &ordered,
+                &adapter_key,
+                strata_shader::cache::COMPILER_SOURCE_HASH,
+            ))
+        } else {
+            None
+        };
         let mut usage = self
             .pipeline_usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.directory = Some(directory);
         usage.first_created_before_present = priorities;
+        usage.async_warm_handoff = handoff;
         usage.stats = PipelineStats {
             driver_cache_loaded,
-            prewarmed,
+            prewarmed: 0,
             warmup_ms: start.elapsed().as_secs_f64() * 1000.0,
             ..PipelineStats::default()
         };
         usage.stats
+    }
+
+    /// Takes the pending [`AsyncWarmHandoff`] prepared by [`Self::enable_pipeline_cache_with_seed`]
+    /// so background worker threads can compile recipes off the device-creation critical path.
+    pub fn take_async_warm_handoff(&self) -> Option<AsyncWarmHandoff> {
+        self.pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .async_warm_handoff
+            .take()
+    }
+
+    /// Warms a single recipe `.json` file from an [`AsyncWarmHandoff`] on a background
+    /// thread and updates `PipelineStats::prewarmed`.
+    pub fn warm_recipe_file(&self, path: &Path) -> bool {
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        if meta.len() > MAX_RECIPE_BYTES {
+            return false;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let Ok(recipe) = serde_json::from_reader::<_, Recipe>(std::io::BufReader::new(file)) else {
+            return false;
+        };
+        let warmed = recipe.warm(self);
+        if warmed {
+            let mut usage = self
+                .pipeline_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usage.stats.prewarmed = usage.stats.prewarmed.saturating_add(1);
+            usage.checkpoint.record_compiled();
+        }
+        warmed
+    }
+
+    /// Incrementally checkpoints `driver.bin` when enough new pipelines have been
+    /// compiled or the checkpoint interval has elapsed, preventing loss of compiled
+    /// PSOs on crash. Returns `Ok(true)` if a checkpoint was written.
+    pub fn maybe_checkpoint_pipeline_cache(&self) -> Result<bool, crate::context::GpuError> {
+        let now = Instant::now();
+        let directory = {
+            let usage = self
+                .pipeline_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !usage.checkpoint.should_checkpoint(now) {
+                return Ok(false);
+            }
+            let Some(dir) = usage.directory.clone() else {
+                return Ok(false);
+            };
+            dir
+        };
+        let io = |e: std::io::Error| crate::context::GpuError::Io(e.to_string());
+        std::fs::create_dir_all(&directory).map_err(io)?;
+        self.save_pipeline_cache(&directory.join("driver.bin"))?;
+        self.pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .checkpoint
+            .mark_checkpointed(now);
+        Ok(true)
     }
 
     pub fn pipeline_stats(&self) -> PipelineStats {
@@ -358,11 +610,14 @@ impl ComputeRunner {
     }
 
     pub fn pipeline_end_present_interval(&self) {
-        let mut usage = self
-            .pipeline_usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        usage.present_interval = usage.present_interval.saturating_add(1);
+        {
+            let mut usage = self
+                .pipeline_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usage.present_interval = usage.present_interval.saturating_add(1);
+        }
+        self.on_frame_boundary();
     }
 
     pub(crate) fn record_pipeline(
@@ -383,6 +638,7 @@ impl ComputeRunner {
             stats.created_compute += 1;
         }
         stats.creation_ms += elapsed.as_secs_f64() * 1000.0;
+        usage.checkpoint.record_compiled();
         if usage.directory.is_some() && usage.pending.len() < MAX_RECIPES {
             let interval = usage.present_interval;
             usage
@@ -693,6 +949,131 @@ mod tests {
             0
         );
         assert_eq!(bounded_eager_count(1000, DEFAULT_PIPELINE_EAGER), 256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn used_first_ordering_prioritizes_used_compute_then_used_graphics() {
+        let mut list = vec![
+            WarmRecipeCandidate {
+                name: "gfx_unused.json".into(),
+                is_compute: false,
+                first_used_interval: None,
+            },
+            WarmRecipeCandidate {
+                name: "cs_unused.json".into(),
+                is_compute: true,
+                first_used_interval: None,
+            },
+            WarmRecipeCandidate {
+                name: "gfx_used_late.json".into(),
+                is_compute: false,
+                first_used_interval: Some(5),
+            },
+            WarmRecipeCandidate {
+                name: "cs_used_late.json".into(),
+                is_compute: true,
+                first_used_interval: Some(3),
+            },
+            WarmRecipeCandidate {
+                name: "cs_used_early.json".into(),
+                is_compute: true,
+                first_used_interval: Some(1),
+            },
+        ];
+        sort_recipes_used_first(&mut list);
+        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "cs_used_early.json",
+                "cs_used_late.json",
+                "gfx_used_late.json",
+                "cs_unused.json",
+                "gfx_unused.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn incremental_checkpoint_policy_triggers_on_count_or_interval() {
+        let t0 = Instant::now();
+        let mut policy = PipelineCacheCheckpointPolicy::new(4, Duration::from_secs(30));
+        assert!(!policy.should_checkpoint(t0));
+        policy.mark_checkpointed(t0);
+
+        for _ in 0..3 {
+            policy.record_compiled();
+        }
+        assert!(!policy.should_checkpoint(t0 + Duration::from_secs(10)));
+        assert!(policy.should_checkpoint(t0 + Duration::from_secs(30)));
+
+        policy.record_compiled();
+        assert!(policy.should_checkpoint(t0 + Duration::from_secs(1)));
+        policy.mark_checkpointed(t0 + Duration::from_secs(1));
+        assert_eq!(policy.psos_since_checkpoint(), 0);
+    }
+
+    #[test]
+    fn precompiled_stamp_roundtrips_for_if_needed_skip() {
+        let dir = std::env::temp_dir().join(format!("strata-precompiled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let stamp = PrecompiledStamp {
+            translator_flags: "rdna2-v3+bda".into(),
+            cache_dir_tag: "usage-v1/amd-rdna3".into(),
+            compute_count: 142,
+            graphics_count: 890,
+        };
+        assert!(!PrecompiledStamp::is_up_to_date(&dir, &stamp));
+        stamp.save(&dir).unwrap();
+        assert!(PrecompiledStamp::is_up_to_date(&dir, &stamp));
+
+        let changed = PrecompiledStamp {
+            graphics_count: 891,
+            ..stamp
+        };
+        assert!(!PrecompiledStamp::is_up_to_date(&dir, &changed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_warm_handoff_classifies_hyphen_and_underscore_compute_and_filters_refused() {
+        let dir = std::env::temp_dir().join(format!("strata-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut refused = RefusedPipelineLog::new("amd-24.10", "hash-v1");
+        refused.record("cs-deadbeef-0.json");
+        refused.record("gfx-bad");
+        refused.save(&dir).unwrap();
+
+        let ordered = vec![
+            ("gfx-0001.json".to_string(), 1),
+            ("cs-0002-0.json".to_string(), 4),
+            ("cs_legacy_3.json".to_string(), 2),
+            ("cs-deadbeef-0.json".to_string(), 0),
+            ("gfx-bad.json".to_string(), 0),
+        ];
+
+        assert!(is_compute_recipe_name("cs-0002-0.json"));
+        assert!(is_compute_recipe_name("cs_legacy_3.json"));
+        assert!(is_compute_recipe_name("pre-cs-0002.json"));
+        assert!(!is_compute_recipe_name("gfx-0001.json"));
+
+        let handoff = build_async_warm_handoff(&dir, &ordered, "amd-24.10", "hash-v1");
+        let names: Vec<String> = handoff
+            .recipes
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // Used compute first (interval 2 then 4), then used graphics (interval 1);
+        // refused entries (`cs-deadbeef-0.json` and `gfx-bad.json`) are excluded.
+        assert_eq!(
+            names,
+            vec!["cs_legacy_3.json", "cs-0002-0.json", "gfx-0001.json"]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

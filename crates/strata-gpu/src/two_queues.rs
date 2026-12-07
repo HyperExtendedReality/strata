@@ -18,7 +18,15 @@ pub enum AsyncQueueMode {
 
 impl AsyncQueueMode {
     pub fn from_env() -> Self {
-        match crate::envx::var("STRATA_ASYNC_QUEUE")
+        Self::from_env_with(|k| crate::envx::var(k).ok())
+    }
+
+    pub fn from_env_with<F: Fn(&str) -> Option<String>>(get: F) -> Self {
+        // `STRATA_ONE_QUEUE=1` bisection switch forces all passes onto Graphics.
+        if crate::queues::one_queue_mode_from(&get) {
+            return Self::Disabled;
+        }
+        match get("STRATA_ASYNC_QUEUE")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -162,5 +170,21 @@ mod tests {
         assert_eq!(plan.edges[0].consumer_pass, 2);
         assert_eq!(plan.edges[1].producer_pass, 2);
         assert_eq!(plan.edges[1].consumer_pass, 3);
+    }
+
+    #[test]
+    fn one_queue_switch_overrides_async_queue_mode() {
+        let mode = AsyncQueueMode::from_env_with(|k| match k {
+            "STRATA_ASYNC_QUEUE" => Some("1".into()),
+            "STRATA_ONE_QUEUE" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(mode, AsyncQueueMode::Disabled);
+
+        let enabled = AsyncQueueMode::from_env_with(|k| match k {
+            "STRATA_ASYNC_QUEUE" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(enabled, AsyncQueueMode::Enabled);
     }
 }

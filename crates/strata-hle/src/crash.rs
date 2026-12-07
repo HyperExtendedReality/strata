@@ -247,6 +247,39 @@ pub fn install_panic_hook() {
     });
 }
 
+/// Installs the GPU device-fault callback in [`strata_gpu::tdr`] so any
+/// `VK_ERROR_DEVICE_LOST` diagnostic is routed directly to `strata-crash.log`,
+/// the launcher IPC crash pipe, and wakes parked multi-fence waiters.
+pub fn install_gpu_fault_callback() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        strata_gpu::tdr::register_fault_log_callback(std::sync::Arc::new(report_gpu_device_fault));
+    });
+}
+
+/// Logs a [`strata_gpu::tdr::DeviceFaultDiagnostic`] to `strata-crash.log` and
+/// the launcher IPC pipe, and wakes parked multi-fence waiters.
+pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
+    log_line(&format!("gpu device lost: {}", diag.to_json_line()));
+    let location = diag
+        .fault_address
+        .map(|addr| format!("gpu:{addr:#018x}"))
+        .or_else(|| {
+            diag.last_marker_word
+                .map(|word| format!("marker:{word:#018x}"))
+        });
+    let report = CrashReport {
+        kind: "gpu_device_lost",
+        code: Some(0x887A_0005), // DXGI_ERROR_DEVICE_REMOVED
+        message: diag.description.clone(),
+        location,
+        backtrace: vec![diag.to_json_line()],
+        timestamp_secs: unix_timestamp_secs(),
+    };
+    let _ = emit_ipc_crash_report(&report);
+    crate::d3d12_abi::notify_device_lost();
+}
+
 /// Appends a path-scrubbed line to the crash log (and stderr) without
 /// clobbering the calling thread's Win32 `GetLastError()` value.
 pub fn log_line(text: &str) {
@@ -721,8 +754,11 @@ mod tests {
         assert_eq!(exception_name(0x1234), "exception");
     }
 
+    static IPC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn emits_structured_crash_report_to_ipc_pipe() {
+        let _serial = IPC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp =
             std::env::temp_dir().join(format!("strata-crash-ipc-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
@@ -742,6 +778,35 @@ mod tests {
         assert!(written.contains("test panic \\\"quoted\\\""));
         set_ipc_pipe(None);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn gpu_fault_callback_routes_diagnostic_to_ipc_and_log() {
+        let _serial = IPC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ipc_tmp =
+            std::env::temp_dir().join(format!("strata-gpu-fault-ipc-{}.jsonl", std::process::id()));
+        let log_tmp =
+            std::env::temp_dir().join(format!("strata-gpu-fault-log-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&ipc_tmp);
+        let _ = std::fs::remove_file(&log_tmp);
+        set_ipc_pipe(Some(ipc_tmp.clone()));
+
+        install_gpu_fault_callback();
+        let diag = strata_gpu::tdr::DeviceFaultDiagnostic::from_marker(
+            strata_gpu::tdr::FaultMarkerBackend::SoftwareBreadcrumbOnly,
+            Some(0x1234_5678),
+            Some(0xDEAD_BEEF),
+            "synthetic VK_ERROR_DEVICE_LOST",
+        );
+        strata_gpu::tdr::persist_device_fault(&diag, &log_tmp).unwrap();
+
+        let ipc_written = std::fs::read_to_string(&ipc_tmp).unwrap();
+        assert!(ipc_written.contains("\"kind\":\"gpu_device_lost\""));
+        assert!(ipc_written.contains("\"code\":\"0x887A0005\""));
+        assert!(ipc_written.contains("synthetic VK_ERROR_DEVICE_LOST"));
+        set_ipc_pipe(None);
+        let _ = std::fs::remove_file(&ipc_tmp);
+        let _ = std::fs::remove_file(&log_tmp);
     }
 
     #[test]

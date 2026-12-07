@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 thiserror.workspace = true
 ash.workspace = true
+blake3 = "1.8.7"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 strata-formats = { path = "../strata-formats" }
 strata-gpu = { path = "../strata-gpu" }
 strata-shader = { path = "../strata-shader" }

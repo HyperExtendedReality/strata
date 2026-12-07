@@ -229,6 +229,7 @@ pub struct Queue {
     work: Arc<Port>,
     completion: Arc<Port>,
     monitors: Mutex<Vec<(u64, MonitorCallback, usize)>>,
+    has_monitors: AtomicBool,
     waiters: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     lifecycle: Arc<(Mutex<QueueLifecycle>, Condvar)>,
     is_composite: bool,
@@ -258,6 +259,7 @@ fn new_queue_inner(work: Arc<Port>, completion: Arc<Port>, is_composite: bool) -
         work,
         completion,
         monitors: Mutex::new(Vec::new()),
+        has_monitors: AtomicBool::new(false),
         waiters: Mutex::new(HashMap::new()),
         lifecycle: Arc::new((
             Mutex::new(QueueLifecycle {
@@ -309,11 +311,14 @@ impl Queue {
                 p.submit(self.id, pending.take().unwrap());
             }
         }
-        let monitors = self
-            .monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let monitors = if self.has_monitors.load(Ordering::Acquire) {
+            self.monitors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            Vec::new()
+        };
         // Immediate callbacks can reenter the queue, so never run them while
         // holding the lifecycle lock. Thread-pool jobs likewise run outside it.
         if let Some(wrapped) = pending {
@@ -371,11 +376,14 @@ impl Queue {
                 p.submit(self.id, pending.take().unwrap());
             }
         }
-        let monitors = self
-            .monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let monitors = if self.has_monitors.load(Ordering::Acquire) {
+            self.monitors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            Vec::new()
+        };
         if let Some(w) = pending {
             p.submit(self.id, w);
         }
@@ -444,17 +452,61 @@ impl Queue {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+const MAX_POOL_WORKERS: usize = 64;
+
 struct Pool {
     jobs: Mutex<VecDeque<Job>>,
     ready: Condvar,
+    idle: std::sync::atomic::AtomicUsize,
+    workers: std::sync::atomic::AtomicUsize,
 }
 
 impl Pool {
-    fn spawn(&self, job: Job) {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(job);
+    fn spawn_worker(&'static self, id: usize) {
+        let spawned = std::thread::Builder::new()
+            .name(format!("strata-taskq-{id}"))
+            .spawn(move || {
+                crate::cpu_topology::apply_primary_ccd_affinity();
+                loop {
+                    let job = {
+                        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        self.idle.fetch_add(1, Ordering::AcqRel);
+                        let job = loop {
+                            if let Some(j) = jobs.pop_front() {
+                                break j;
+                            }
+                            jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                        };
+                        self.idle.fetch_sub(1, Ordering::AcqRel);
+                        job
+                    };
+                    job();
+                }
+            });
+        if spawned.is_err() {
+            self.workers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn spawn(&'static self, job: Job) {
+        let queued = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.push_back(job);
+            jobs.len()
+        };
+        // Grow on starvation: if queued jobs exceed idle workers (e.g. callbacks
+        // blocking on other callbacks), spin up an extra worker up to the cap.
+        if queued > self.idle.load(Ordering::Acquire) {
+            let cur = self.workers.load(Ordering::Acquire);
+            if cur < MAX_POOL_WORKERS
+                && self
+                    .workers
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.spawn_worker(cur);
+            }
+        }
         self.ready.notify_one();
     }
 }
@@ -462,29 +514,15 @@ impl Pool {
 fn pool() -> &'static Pool {
     static P: OnceLock<&'static Pool> = OnceLock::new();
     P.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         let p: &'static Pool = Box::leak(Box::new(Pool {
             jobs: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
+            idle: std::sync::atomic::AtomicUsize::new(0),
+            workers: std::sync::atomic::AtomicUsize::new(n),
         }));
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         for i in 0..n {
-            let _ = std::thread::Builder::new()
-                .name(format!("strata-taskq-{i}"))
-                .spawn(move || {
-                    crate::cpu_topology::apply_primary_ccd_affinity();
-                    loop {
-                        let job = {
-                            let mut jobs = p.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if let Some(j) = jobs.pop_front() {
-                                    break j;
-                                }
-                                jobs = p.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                            }
-                        };
-                        job();
-                    }
-                });
+            p.spawn_worker(i);
         }
         p
     })
@@ -766,20 +804,21 @@ unsafe extern "system" fn xtq_register_monitor(
         return E_INVALIDARG;
     };
     let t = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    q.monitors
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((t, cb, ctx as usize));
+    {
+        let mut monitors = q.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        monitors.push((t, cb, ctx as usize));
+        q.has_monitors.store(true, Ordering::Release);
+    }
     unsafe { *token = t };
     S_OK
 }
 
 unsafe extern "system" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
     if let Some(q) = queue(resolve_queue(h)) {
-        q.monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|m| m.0 != token);
+        let mut monitors = q.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        monitors.retain(|m| m.0 != token);
+        q.has_monitors
+            .store(!monitors.is_empty(), Ordering::Release);
     }
 }
 

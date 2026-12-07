@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -179,6 +179,64 @@ impl DriverQuirks {
     }
 }
 
+/// Slice duration for bounded Vulkan fence waits (1.5 s, within the 1-2 s budget).
+pub const FENCE_WAIT_SLICE_NS: u64 = 1_500_000_000;
+
+/// Elapsed wait threshold (10 s) before dumping unfinished in-flight
+/// submissions/pipelines and checking `collect_device_fault_diagnostic()`.
+pub const FENCE_HANG_WARN_SECS: u64 = 10;
+
+/// Metadata for an in-flight Vulkan submission tracked for hang diagnostics.
+#[derive(Debug, Clone)]
+pub struct InFlightSubmission {
+    pub submission_id: u64,
+    pub cmd_count: usize,
+    pub started_at: std::time::Instant,
+    pub pipeline_hint: Option<u64>,
+}
+
+/// Pure, deterministic driver for sliced fence waits: waits in `slice_ns`
+/// increments, stops immediately if `is_device_lost()` becomes true, and
+/// invokes `on_hang_warn(elapsed_ns)` once elapsed time crosses `warn_after_ns`
+/// (and periodically every `warn_after_ns` thereafter). If `on_hang_warn`
+/// returns `true`, aborts with `VK_ERROR_DEVICE_LOST`.
+pub fn wait_fence_sliced_driver<FWait, FCheckLost, FDiag>(
+    slice_ns: u64,
+    warn_after_ns: u64,
+    mut wait_slice: FWait,
+    mut is_device_lost: FCheckLost,
+    mut on_hang_warn: FDiag,
+) -> Result<(), vk::Result>
+where
+    FWait: FnMut(u64) -> Result<(), vk::Result>,
+    FCheckLost: FnMut() -> bool,
+    FDiag: FnMut(u64) -> bool,
+{
+    let slice_ns = slice_ns.max(1);
+    let warn_after_ns = warn_after_ns.max(slice_ns);
+    let mut elapsed_ns: u64 = 0;
+    let mut next_warn_ns: u64 = warn_after_ns;
+
+    loop {
+        match wait_slice(slice_ns) {
+            Ok(()) => return Ok(()),
+            Err(vk::Result::TIMEOUT) => {
+                if is_device_lost() {
+                    return Err(vk::Result::ERROR_DEVICE_LOST);
+                }
+                elapsed_ns = elapsed_ns.saturating_add(slice_ns);
+                if elapsed_ns >= next_warn_ns {
+                    next_warn_ns = elapsed_ns.saturating_add(warn_after_ns);
+                    if on_hang_warn(elapsed_ns) {
+                        return Err(vk::Result::ERROR_DEVICE_LOST);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub struct ComputeRunner {
     pub(crate) _entry: ash::Entry,
     pub(crate) instance: ash::Instance,
@@ -190,6 +248,8 @@ pub struct ComputeRunner {
     pub(crate) queue: vk::Queue,
     pub(crate) queue_lock: Mutex<()>,
     device_lost: AtomicBool,
+    in_flight_submissions: Mutex<std::collections::VecDeque<InFlightSubmission>>,
+    next_submission_id: std::sync::atomic::AtomicU64,
     gpu_markers: crate::tdr::GpuMarkerEmitter,
     aftermath: Mutex<crate::tdr::AftermathBridge>,
     pub(crate) cmd_pool: vk::CommandPool,
@@ -340,6 +400,22 @@ pub struct ComputeRunner {
     pub(crate) frame_dump_trigger: Mutex<crate::render_fixes::FrameTargetDumpTrigger>,
     /// Live unified GPU submission runtime coordinator (Item 1.1).
     pub(crate) submission_runtime: Mutex<GpuSubmissionRuntime>,
+    /// Per-frame cached `VK_EXT_memory_budget` snapshot honoring `STRATA_CARD_BUDGET`.
+    pub(crate) cached_budget: Mutex<crate::residency::CachedBudgetSnapshot>,
+    /// Session-long working-set trimmer for read-only mapped Vulkan driver shader caches.
+    pub(crate) driver_cache_trimmer: Mutex<crate::mem_defense::DriverCacheTrimmer>,
+    /// Process memory census for periodic 60s attribution.
+    pub(crate) procmem: Mutex<crate::procmem::ProcMemCensus>,
+    /// Once-a-minute `ProcMemCensus` + Tier 0–3 UMA delta attribution emitter.
+    pub(crate) mem_attribution: Mutex<crate::procmem::PeriodicMemAttribution>,
+    /// Pressure-aware idle CPU snapshot return pool (`trim_policy::SnapshotReturnPool`).
+    pub(crate) snapshot_return_pool: Mutex<crate::trim_policy::SnapshotReturnPool>,
+    /// Monotonic frame/present counter for cached budget refresh & periodic maintenance.
+    pub(crate) frame_counter: AtomicU64,
+    /// Most recently bound Vulkan pipeline handle (raw `u64`) for 10s hang dumps.
+    pub(crate) last_bound_pipeline: AtomicU64,
+    /// Fast-path flag avoiding `submission_runtime` lock on completion when no misses exist.
+    has_lost_work_misses: AtomicBool,
 }
 
 /// FNV-1a over SPIR-V words: the pipeline table's key.
@@ -412,6 +488,19 @@ impl ComputeRunner {
     }
 
     pub fn new_on(selector: Option<&str>) -> Result<Self, GpuError> {
+        // Preflight Windows TDR registry settings (warns on TdrLevel 0 / 1).
+        let _ = crate::tdr::run_tdr_preflight_check();
+        // One-shot sentinel: auto-arm hardware fault markers for this single run
+        // if the previous run hit VK_ERROR_DEVICE_LOST without markers, or if
+        // explicitly forced via STRATA_FAULT_MARKERS=1.
+        let fault_markers_armed = crate::tdr::FaultMarkerSentinel::default_location()
+            .consume_on_boot()
+            || crate::tdr::fault_markers_forced_by_env();
+        if fault_markers_armed {
+            eprintln!(
+                "[strata] hardware fault markers armed for this run (one-shot sentinel or env override)"
+            );
+        }
         // Per-device rejection reasons, reported if every adapter fails.
         let mut rejected_devices: Vec<String> = Vec::new();
         let (entry, instance, candidates, wsi_inst, hdr_colorspaces, surface_maintenance1_inst) = unsafe {
@@ -758,9 +847,10 @@ impl ComputeRunner {
                         && t(av_lines.bresenham_lines),
                     conservative_rasterization: x.conservative_rasterization,
                     sample_locations: x.sample_locations,
-                    device_fault: x.device_fault && t(av_fault.device_fault),
-                    nv_device_diagnostic_checkpoints: x.nv_device_diagnostic_checkpoints,
-                    amd_buffer_marker: x.amd_buffer_marker,
+                    device_fault: fault_markers_armed && x.device_fault && t(av_fault.device_fault),
+                    nv_device_diagnostic_checkpoints: fault_markers_armed
+                        && x.nv_device_diagnostic_checkpoints,
+                    amd_buffer_marker: fault_markers_armed && x.amd_buffer_marker,
                     present_wait: x.present_id
                         && x.present_wait
                         && t(av_pid.present_id)
@@ -1227,6 +1317,8 @@ impl ComputeRunner {
                     idle_recording: Mutex::default(),
                     queue_lock: Mutex::new(()),
                     device_lost: AtomicBool::new(false),
+                    in_flight_submissions: Mutex::new(std::collections::VecDeque::new()),
+                    next_submission_id: std::sync::atomic::AtomicU64::new(1),
                     gpu_markers,
                     aftermath: Mutex::new(crate::tdr::AftermathBridge::probe()),
                     transfer,
@@ -1347,8 +1439,26 @@ impl ComputeRunner {
                         ),
                     ),
                     submission_runtime: Mutex::new(GpuSubmissionRuntime::new()),
+                    cached_budget: Mutex::new(crate::residency::CachedBudgetSnapshot::default()),
+                    driver_cache_trimmer: Mutex::new(
+                        crate::mem_defense::DriverCacheTrimmer::default(),
+                    ),
+                    procmem: Mutex::new(crate::procmem::ProcMemCensus::default()),
+                    mem_attribution: Mutex::new(crate::procmem::PeriodicMemAttribution::default()),
+                    snapshot_return_pool: Mutex::new(crate::trim_policy::SnapshotReturnPool::new(
+                        128,
+                    )),
+                    frame_counter: AtomicU64::new(0),
+                    last_bound_pipeline: AtomicU64::new(0),
+                    has_lost_work_misses: AtomicBool::new(false),
                 };
                 runner.init_defaults()?;
+                // Start the 1 Hz lock-free stall watchdog monitor thread once per process.
+                static STALL_WATCHDOG_MONITOR: std::sync::OnceLock<
+                    crate::stall::StallMonitorHandle,
+                > = std::sync::OnceLock::new();
+                let _ = STALL_WATCHDOG_MONITOR
+                    .get_or_init(|| crate::stall::StallWatchdog::global().start_monitor());
                 return Ok(runner);
             }
         }
@@ -1623,30 +1733,37 @@ impl ComputeRunner {
     }
 
     /// Queries both `DEVICE_LOCAL` and shared/non-`DEVICE_LOCAL` heap budgets
-    /// via `VK_EXT_memory_budget` along with OS physical/commit headroom.
+    /// via `VK_EXT_memory_budget` along with OS physical/commit headroom,
+    /// cached per frame through [`crate::residency::CachedBudgetSnapshot`].
     pub fn memory_budget_snapshot(&self) -> Option<crate::residency::HeapBudgetSnapshot> {
         if !self.memory_budget {
             return None;
         }
-        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        unsafe {
-            self.instance
-                .get_physical_device_memory_properties2(self.pdev, &mut properties)
-        };
-        let memory = properties.memory_properties;
-        let mut snap = crate::residency::HeapBudgetSnapshot::from_vk(
-            &memory,
-            Some((&budget.heap_budget, &budget.heap_usage)),
-            0,
-            0,
-        );
-        if let Some((phys, commit)) = crate::residency::os_memory_status() {
-            snap.os_phys_avail = Some(phys);
-            snap.os_commit_avail = Some(commit);
-        } else {
-            snap.os_commit_avail = crate::residency::available_commit_bytes();
-        }
+        let frame = self.frame_counter.load(Ordering::Relaxed);
+        let mut cache = self.cached_budget.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = cache.get_or_refresh(frame, frame == 0, std::time::Instant::now(), || {
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut properties =
+                vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            unsafe {
+                self.instance
+                    .get_physical_device_memory_properties2(self.pdev, &mut properties)
+            };
+            let memory = properties.memory_properties;
+            let mut snap = crate::residency::HeapBudgetSnapshot::from_vk(
+                &memory,
+                Some((&budget.heap_budget, &budget.heap_usage)),
+                0,
+                0,
+            );
+            if let Some((phys, commit)) = crate::residency::os_memory_status() {
+                snap.os_phys_avail = Some(phys);
+                snap.os_commit_avail = Some(commit);
+            } else {
+                snap.os_commit_avail = crate::residency::available_commit_bytes();
+            }
+            snap
+        });
         Some(snap)
     }
 
@@ -1661,6 +1778,69 @@ impl ComputeRunner {
         } else {
             crate::residency::PressureTier::Normal
         }
+    }
+
+    /// Returns a completed submission's CPU snapshot buffer to the pressure-aware
+    /// [`crate::trim_policy::SnapshotReturnPool`], immediately releasing it under
+    /// memory pressure instead of refilling the pool between sweeps.
+    pub fn give_back_cpu_snapshot(&self, snapshot_id: u64, bytes: u64) -> bool {
+        let under_pressure = self.poll_pressure() != crate::residency::PressureTier::Normal;
+        self.snapshot_return_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(snapshot_id, bytes, under_pressure)
+    }
+
+    /// Runs periodic frame-boundary maintenance: advances the frame counter,
+    /// refreshes `CachedBudgetSnapshot` / pressure tier, trims excess CPU
+    /// snapshots and read-only driver shader-cache mappings under RAM pressure,
+    /// emits the 60s `PeriodicMemAttribution` delta line, and incrementally
+    /// checkpoints `driver.bin` via `maybe_checkpoint_pipeline_cache`.
+    pub fn on_frame_boundary(&self) {
+        let frame = self.frame_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let tier = self.poll_pressure();
+        let under_pressure = tier != crate::residency::PressureTier::Normal;
+        if under_pressure {
+            let _ = self
+                .snapshot_return_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .excess_snapshots(true);
+        }
+        // Check driver shader-cache working-set trimming periodically or under pressure.
+        if under_pressure || frame.is_multiple_of(60) {
+            let avail_ram = crate::mem_defense::query_available_ram_bytes();
+            let scan_new = frame.is_multiple_of(300);
+            let _ = self
+                .driver_cache_trimmer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trim_if_needed(avail_ram, scan_new);
+        }
+        // Emit once-a-minute ProcMemCensus + Tier 0–3 UMA delta attribution line.
+        let uma_snap = {
+            let snap = self.memory_budget_snapshot().unwrap_or_default();
+            crate::procmem::UmaTierSnapshot {
+                tier0_rebar_bytes: 0,
+                tier1_zerocopy_bytes: snap.shared_used,
+                tier2_vram_mirror_bytes: snap.device_local_used,
+                tier3_sparse_bytes: self
+                    .sparse_heap_tiles
+                    .lock()
+                    .map(|m| (m.len() as u64).saturating_mul(64 * 1024))
+                    .unwrap_or(0),
+            }
+        };
+        if let Ok(census) = self.procmem.lock()
+            && let Some(line) = self
+                .mem_attribution
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poll_emit(&census, uma_snap)
+        {
+            eprintln!("[strata-gpu] {line}");
+        }
+        let _ = self.maybe_checkpoint_pipeline_cache();
     }
 
     /// Minimum VRAM required to enable direct ReBAR placement (16 GiB; never 8 GiB GPUs).
@@ -1694,6 +1874,16 @@ impl ComputeRunner {
     pub fn emergency_reclaim(&self) {
         let _ = self.let_go_idle_chunked(usize::MAX);
         let _ = self.trim_transient_rings(0, u64::MAX);
+        let _ = self
+            .snapshot_return_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .excess_snapshots(true);
+        let _ = self
+            .driver_cache_trimmer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_if_needed(crate::mem_defense::query_available_ram_bytes(), true);
     }
 
     /// Chunked `let_go_idle`: destroys up to `max_chunks` idle command pools per call
@@ -1871,18 +2061,26 @@ impl ComputeRunner {
                 self.default_3d = Some(img);
             } else {
                 // SAFETY: a view of an image we own, destroyed with the runner.
+                let cube_range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(6);
+                crate::images::validate_image_view_bounds(
+                    1,
+                    6,
+                    1,
+                    vk::ImageViewType::CUBE,
+                    cube_range,
+                    0,
+                    0,
+                )?;
                 self.default_cube_view = unsafe {
                     self.device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
                             .image(img.image)
                             .view_type(vk::ImageViewType::CUBE)
                             .format(img.format)
-                            .subresource_range(
-                                vk::ImageSubresourceRange::default()
-                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                    .level_count(1)
-                                    .layer_count(6),
-                            ),
+                            .subresource_range(cube_range),
                         None,
                     )?
                 };
@@ -2618,18 +2816,28 @@ impl ComputeRunner {
             )?;
             self.device.bind_image_memory(img, img_mem, 0)?;
 
+            let blit_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            crate::images::validate_image_view_bounds(
+                1,
+                1,
+                1,
+                vk::ImageViewType::TYPE_2D,
+                blit_range,
+                0,
+                0,
+            )?;
             let view = self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(img)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(vk::Format::R8G8B8A8_UNORM)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }),
+                    .subresource_range(blit_range),
                 None,
             )?;
 
@@ -2757,6 +2965,8 @@ impl ComputeRunner {
                 .color_attachments(&att);
 
             self.device.cmd_begin_rendering(cmd, &render_info);
+            self.last_bound_pipeline
+                .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
 
@@ -2937,6 +3147,8 @@ impl ComputeRunner {
                     cmd,
                     &vk::DependencyInfo::default().memory_barriers(&host_writes),
                 );
+                self.last_bound_pipeline
+                    .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
                 self.device
                     .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 for (push_bytes, groups) in dispatches {
@@ -3177,6 +3389,8 @@ impl ComputeRunner {
                     &vk::DependencyInfo::default().memory_barriers(&full),
                 );
                 if bound != Some(pipeline) {
+                    self.last_bound_pipeline
+                        .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
                     dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                     dev.cmd_bind_descriptor_sets(
                         cmd,
@@ -3240,6 +3454,8 @@ impl ComputeRunner {
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&prior_writes),
             );
+            self.last_bound_pipeline
+                .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
@@ -3720,10 +3936,23 @@ impl ComputeRunner {
                     .create_fence(&vk::FenceCreateInfo::default(), None)
                     .map_err(GpuError::from)?,
             };
+            let submission_id = self.next_submission_id.fetch_add(1, Ordering::Relaxed);
             let submitted = {
+                let _stall = crate::stall::enter_wait(
+                    crate::stall::WaitKind::QueueLock,
+                    (&self.queue_lock as *const _) as u64,
+                );
                 let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.device.queue_submit(self.queue, &submit, fence)
             };
+            if submitted.is_ok() {
+                let hint = self.last_bound_pipeline.load(Ordering::Relaxed);
+                self.record_in_flight_submission(
+                    submission_id,
+                    cmds.len(),
+                    (hint != 0).then_some(hint),
+                );
+            }
             if submitted == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.log_device_fault();
             }
@@ -3735,20 +3964,30 @@ impl ComputeRunner {
             );
             let result = submitted.and_then(|()| {
                 let start = crate::perf::start();
-                let wait = self.device.wait_for_fences(&[fence], true, u64::MAX);
+                let wait = self.wait_fence_sliced(fence);
                 if let Some(start) = start {
                     crate::perf::fence_wait_ns(start.elapsed().as_nanos() as u64);
                 }
                 if wait == Err(vk::Result::ERROR_DEVICE_LOST) {
                     self.log_device_fault();
                 }
-                if matches!(wait, Err(error) if error != vk::Result::ERROR_DEVICE_LOST) {
+                let final_res = if matches!(wait, Err(error) if error != vk::Result::ERROR_DEVICE_LOST) {
                     // Keep the command buffers live until the submission lands;
                     // once it has, the work completed and the call succeeded.
+                    let _stall = crate::stall::enter_wait(
+                        crate::stall::WaitKind::QueueLock,
+                        (&self.queue_lock as *const _) as u64,
+                    );
                     let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    return self.wait_submitted_fence(self.queue, fence);
+                    self.wait_submitted_fence(self.queue, fence)
+                } else {
+                    wait
+                };
+                self.finish_in_flight_submission(submission_id);
+                if final_res.is_ok() {
+                    self.poll_lost_work_on_completion();
                 }
-                wait
+                final_res
             });
             let mut idle = self.idle_fences.lock().unwrap_or_else(|e| e.into_inner());
             if result.is_ok() && idle.len() < 8 && self.device.reset_fences(&[fence]).is_ok() {
@@ -4027,7 +4266,7 @@ impl ComputeRunner {
     ) -> Result<(), vk::Result> {
         unsafe {
             let start = crate::perf::start();
-            let result = self.device.wait_for_fences(&[fence], true, u64::MAX);
+            let result = self.wait_fence_sliced(fence);
             if result == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.log_device_fault();
             }
@@ -4040,6 +4279,127 @@ impl ComputeRunner {
                 crate::perf::fence_wait_ns(start.elapsed().as_nanos() as u64);
             }
             result
+        }
+    }
+
+    fn record_in_flight_submission(
+        &self,
+        submission_id: u64,
+        cmd_count: usize,
+        pipeline_hint: Option<u64>,
+    ) {
+        let mut flights = self
+            .in_flight_submissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if flights.len() >= 128 {
+            flights.pop_front();
+        }
+        flights.push_back(InFlightSubmission {
+            submission_id,
+            cmd_count,
+            started_at: std::time::Instant::now(),
+            pipeline_hint,
+        });
+    }
+
+    fn finish_in_flight_submission(&self, submission_id: u64) {
+        let mut flights = self
+            .in_flight_submissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = flights
+            .iter()
+            .position(|f| f.submission_id == submission_id)
+        {
+            flights.remove(pos);
+        }
+    }
+
+    /// Waits for `fence` in bounded 1.5 s slices (replacing unbounded `u64::MAX`
+    /// waits). After 10 s, logs unfinished in-flight submissions/pipelines and
+    /// checks `collect_device_fault_diagnostic()`.
+    pub(crate) unsafe fn wait_fence_sliced(&self, fence: vk::Fence) -> Result<(), vk::Result> {
+        let _stall =
+            crate::stall::enter_wait(crate::stall::WaitKind::FenceWait, vk::Handle::as_raw(fence));
+        wait_fence_sliced_driver(
+            FENCE_WAIT_SLICE_NS,
+            FENCE_HANG_WARN_SECS * 1_000_000_000,
+            |slice_ns| unsafe { self.device.wait_for_fences(&[fence], true, slice_ns) },
+            || self.is_device_lost(),
+            |elapsed_ns| {
+                let elapsed_s = elapsed_ns / 1_000_000_000;
+                let flights: Vec<InFlightSubmission> = self
+                    .in_flight_submissions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect();
+                let pipelines_loaded = self
+                    .pipelines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
+                eprintln!(
+                    "[strata-gpu] WARNING: fence wait exceeded {elapsed_s}s (in_flight={}, compute_pipelines={})",
+                    flights.len(),
+                    pipelines_loaded
+                );
+                for f in &flights {
+                    eprintln!(
+                        "  in-flight sub={} cmds={} age={}ms pipeline={:?}",
+                        f.submission_id,
+                        f.cmd_count,
+                        f.started_at.elapsed().as_millis(),
+                        f.pipeline_hint.map(|h| format!("{h:#018x}"))
+                    );
+                }
+                let diag = self.collect_device_fault_diagnostic();
+                eprintln!("[strata-gpu] hang diagnostic check: {}", diag.description);
+                self.is_device_lost() || diag.fault_address.is_some()
+            },
+        )
+    }
+
+    /// Records a missed pipeline draw/bake/dispatch in the live [`crate::lost::LostWorkTracker`].
+    pub fn record_lost_work_miss(&self, key: crate::lost::LostWorkKey) {
+        self.has_lost_work_misses.store(true, Ordering::Release);
+        self.submission_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lost_work
+            .record_miss(key, std::time::Instant::now());
+    }
+
+    /// Marks `pipeline_hash` as recovered in the live [`crate::lost::LostWorkTracker`].
+    pub fn record_lost_work_recovery(&self, pipeline_hash: u64) -> usize {
+        self.submission_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lost_work
+            .record_recovery(pipeline_hash, std::time::Instant::now())
+    }
+
+    /// Polls the live [`crate::lost::LostWorkTracker`] for pipelines that failed to recover.
+    pub fn poll_lost_work_non_recoveries(&self) -> Vec<crate::lost::LostWorkReport> {
+        self.submission_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lost_work
+            .poll_non_recoveries(std::time::Instant::now())
+    }
+
+    fn poll_lost_work_on_completion(&self) {
+        if !self.has_lost_work_misses.load(Ordering::Acquire) {
+            return;
+        }
+        let alerts = self.poll_lost_work_non_recoveries();
+        for alert in alerts {
+            eprintln!(
+                "[strata-gpu] lost-work non-recovery: pipeline={:#018x} kind={:?} misses={} elapsed={}ms",
+                alert.key.pipeline_hash, alert.key.kind, alert.miss_count, alert.elapsed_ms
+            );
         }
     }
 
@@ -4186,6 +4546,34 @@ impl ComputeRunner {
             eprintln!(
                 "[strata] last GPU marker: submission={sub} list={list} command={cmd} kind={kind}"
             );
+        }
+        // Persist structured fault diagnostic to crash-log file and any registered callback.
+        let log_path = crate::tdr::default_fault_log_path();
+        if let Err(err) = crate::tdr::persist_device_fault(&diag, &log_path) {
+            eprintln!(
+                "[strata] failed to persist GPU fault log to {}: {err}",
+                log_path.display()
+            );
+        }
+        // If hardware markers were not active on this run, write the one-shot
+        // `fault-markers-next-start` sentinel so the next run auto-arms
+        // VK_EXT_device_fault / NV checkpoints / AMD buffer markers.
+        let had_hw_markers = self.optional.device_fault
+            || self.optional.nv_device_diagnostic_checkpoints
+            || self.optional.amd_buffer_marker;
+        if !had_hw_markers {
+            let sentinel = crate::tdr::FaultMarkerSentinel::default_location();
+            if let Err(err) = sentinel.arm_for_next_start(&diag.description) {
+                eprintln!(
+                    "[strata] failed to arm one-shot fault-markers sentinel at {}: {err}",
+                    sentinel.path().display()
+                );
+            } else {
+                eprintln!(
+                    "[strata] armed one-shot fault markers for next start ({})",
+                    sentinel.path().display()
+                );
+            }
         }
     }
 
@@ -4630,6 +5018,7 @@ pub struct GpuSubmissionRuntime {
     pub rt_toggles: crate::raytracing::RtShaderToggles,
     pub bvh_quarantine: crate::raytracing::BvhQuarantineTable,
     pub ray_telemetry: crate::raytracing::RayIntersectionTelemetry,
+    pub lost_work: crate::lost::LostWorkTracker,
 }
 
 impl Default for GpuSubmissionRuntime {
@@ -4698,6 +5087,7 @@ impl GpuSubmissionRuntime {
             rt_toggles: crate::raytracing::RtShaderToggles::from_env(),
             bvh_quarantine: crate::raytracing::BvhQuarantineTable::from_env(),
             ray_telemetry: crate::raytracing::RayIntersectionTelemetry::from_env(),
+            lost_work: crate::lost::LostWorkTracker::default(),
         }
     }
 
@@ -4715,6 +5105,15 @@ impl GpuSubmissionRuntime {
         self.flash_recorder.check_capture_timeout();
         self.land_recycler.recycle_completed(completed_fence);
         self.bury_aside.release_completed(completed_fence);
+        for alert in self
+            .lost_work
+            .poll_non_recoveries(std::time::Instant::now())
+        {
+            eprintln!(
+                "[strata-gpu] lost-work non-recovery: pipeline={:#018x} kind={:?} misses={} elapsed={}ms",
+                alert.key.pipeline_hash, alert.key.kind, alert.miss_count, alert.elapsed_ms
+            );
+        }
     }
 
     /// Syncs bindless relaxed-cast mirrors after a primary target write (Item 1.2).
@@ -5186,5 +5585,74 @@ mod tier_pick_tests {
             pick_tier_memory_type(&t, MemoryTier::VramMirror, 0b111, "t").unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn sliced_fence_wait_triggers_hang_diagnostic_after_10s_and_bails_on_fault() {
+        let mut slices_called = 0u32;
+        let mut hang_warnings = Vec::new();
+        let res = wait_fence_sliced_driver(
+            FENCE_WAIT_SLICE_NS,
+            FENCE_HANG_WARN_SECS * 1_000_000_000,
+            |slice_ns| {
+                assert_eq!(slice_ns, FENCE_WAIT_SLICE_NS);
+                slices_called += 1;
+                Err(vk::Result::TIMEOUT)
+            },
+            || false,
+            |elapsed_ns| {
+                hang_warnings.push(elapsed_ns);
+                // Signal fault detected on first 10s diagnostic check.
+                true
+            },
+        );
+        assert_eq!(res, Err(vk::Result::ERROR_DEVICE_LOST));
+        // 7 slices * 1.5 s = 10.5 s >= 10 s threshold.
+        assert_eq!(slices_called, 7);
+        assert_eq!(hang_warnings, vec![7 * FENCE_WAIT_SLICE_NS]);
+    }
+
+    #[test]
+    fn sliced_fence_wait_returns_ok_when_fence_signals_before_hang_threshold() {
+        let mut slices = 0u32;
+        let mut warned = false;
+        let res = wait_fence_sliced_driver(
+            FENCE_WAIT_SLICE_NS,
+            FENCE_HANG_WARN_SECS * 1_000_000_000,
+            |_| {
+                slices += 1;
+                if slices >= 3 {
+                    Ok(())
+                } else {
+                    Err(vk::Result::TIMEOUT)
+                }
+            },
+            || false,
+            |_| {
+                warned = true;
+                false
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(slices, 3);
+        assert!(!warned);
+    }
+
+    #[test]
+    fn submission_runtime_wires_lost_work_tracker() {
+        let mut rt = GpuSubmissionRuntime::new();
+        rt.lost_work = crate::lost::LostWorkTracker::new(true, std::time::Duration::ZERO);
+        let key = crate::lost::LostWorkKey {
+            pipeline_hash: 0x1234_5678,
+            target_va: 0x2000,
+            viewport_w: 1920,
+            viewport_h: 1080,
+            kind: crate::lost::WorkKind::Draw,
+        };
+        let t0 = std::time::Instant::now();
+        rt.lost_work.record_miss(key, t0);
+        assert_eq!(rt.lost_work.totals(), (1, 0, 0));
+        assert_eq!(rt.lost_work.record_recovery(0x1234_5678, t0), 1);
+        rt.on_frame_begin(1, 0);
     }
 }

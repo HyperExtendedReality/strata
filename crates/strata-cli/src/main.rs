@@ -72,6 +72,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "--frame-interval-ms",
     "--adaptive-fps",
     "--vram-budget-gib",
+    "--card-budget",
     "--data-root",
     "--report",
     "--frame-times",
@@ -165,7 +166,7 @@ fn main() {
         }
         #[cfg(windows)]
         "run" => {
-            let usage = "Usage: strata-cli run <path-to-exe> [--window] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
+            let usage = "Usage: strata-cli run <path-to-exe> [--window] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
             let args: Vec<String> = std::env::args().skip(2).collect();
             if has_help_flag(&args) {
                 println!("{usage}");
@@ -176,6 +177,7 @@ fn main() {
                 std::process::exit(1);
             };
             strata_gpu::uma::reserve_low_va_spare();
+            strata_hle::loader::reserve_title_pe_range_from_file(std::path::Path::new(path));
             cmd_run(path);
         }
         #[cfg(not(windows))]
@@ -2604,6 +2606,109 @@ fn cmd_bind_check(path: &str) {
     }
 }
 
+/// Applies resolved bare-launch hardware defaults (and Shift safe-start overrides)
+/// to `config` and process environment variables without clobbering explicit user
+/// flags or environment overrides.
+fn apply_launch_defaults<H, S>(
+    config: &mut strata_hle::config::StrataConfig,
+    resolved: &defaults::LaunchDefaults,
+    safe_start: bool,
+    console_explicit: bool,
+    has_env: H,
+    mut set_env: S,
+) where
+    H: Fn(&str) -> bool,
+    S: FnMut(&str, &str),
+{
+    if safe_start {
+        config.safe_mode = true;
+        config.fsr_4k_preset = None;
+        set_env("STRATA_UPSCALE", "off");
+        set_env("STRATA_FRAMEGEN", "off");
+        set_env("STRATA_FRAME_GEN", "0");
+    } else {
+        if resolved.ultrawide_gated_to_series_x && !console_explicit {
+            config.console = strata_hle::profile::ConsoleProfile::series_x();
+        }
+        match resolved.upscaler {
+            defaults::DefaultUpscaler::Disabled | defaults::DefaultUpscaler::Native => {
+                if !has_env("STRATA_UPSCALE") {
+                    set_env("STRATA_UPSCALE", "off");
+                }
+            }
+            defaults::DefaultUpscaler::Dlss => {
+                if !has_env("STRATA_UPSCALER") {
+                    set_env("STRATA_UPSCALER", "dlss");
+                }
+            }
+            defaults::DefaultUpscaler::Fsr4 => {
+                if !has_env("STRATA_UPSCALER") {
+                    set_env("STRATA_UPSCALER", "fsr4");
+                }
+            }
+            defaults::DefaultUpscaler::Fsr3 => {
+                if !has_env("STRATA_UPSCALER") {
+                    set_env("STRATA_UPSCALER", "fsr3");
+                }
+            }
+            defaults::DefaultUpscaler::Xess => {
+                if !has_env("STRATA_UPSCALER") {
+                    set_env("STRATA_UPSCALER", "xess");
+                }
+            }
+        }
+        if !has_env("STRATA_FRAMEGEN") && !has_env("STRATA_FRAME_GEN") {
+            match resolved.frame_gen {
+                defaults::DefaultFrameGen::Off => {
+                    set_env("STRATA_FRAMEGEN", "off");
+                    set_env("STRATA_FRAME_GEN", "0");
+                }
+                defaults::DefaultFrameGen::DlssFg2x => {
+                    set_env("STRATA_FRAMEGEN", "dlss");
+                    set_env("STRATA_FRAME_GEN", "2");
+                }
+                defaults::DefaultFrameGen::Fsr3Fg => {
+                    set_env("STRATA_FRAMEGEN", "fsr3");
+                    set_env("STRATA_FRAME_GEN", "2");
+                }
+                defaults::DefaultFrameGen::MagpieXessFg => {
+                    set_env("STRATA_FRAMEGEN", "xess3");
+                    set_env("STRATA_FRAME_GEN", "2");
+                }
+            }
+        }
+    }
+
+    match resolved.vram_tier {
+        defaults::VramTier::Low4Gb => {
+            if config.vram_budget_gib.is_none() {
+                config.vram_budget_gib = Some(4);
+            }
+            if !has_env("STRATA_MEMORY_PROFILE")
+                && config.memory_profile == strata_hle::config::MemoryProfile::Normal
+            {
+                config.memory_profile = strata_hle::config::MemoryProfile::VeryLight;
+            }
+        }
+        defaults::VramTier::Balanced8Gb => {
+            if config.vram_budget_gib.is_none() {
+                config.vram_budget_gib = Some(8);
+            }
+            if !has_env("STRATA_MEMORY_PROFILE")
+                && config.memory_profile == strata_hle::config::MemoryProfile::Normal
+            {
+                config.memory_profile = strata_hle::config::MemoryProfile::Light;
+            }
+        }
+        defaults::VramTier::High12Gb => {
+            if config.vram_budget_gib.is_none() {
+                config.vram_budget_gib = Some(12);
+            }
+        }
+        defaults::VramTier::Ultra20GbPlus => {}
+    }
+}
+
 /// `run <exe> [--unimplemented trap|zero|notimpl] [--mount D=C:\path]... [--search-dir DIR] [--crash-log FILE]`
 #[cfg(windows)]
 fn cmd_run(path: &str) {
@@ -2614,9 +2719,6 @@ fn cmd_run(path: &str) {
     }
     if strata_gpu::graphics::no_draws_enabled() {
         eprintln!("[strata] CPU ceiling profiler active (STRATA_NO_DRAWS=1): GPU draws suppressed");
-    }
-    if let Some(warn) = strata_hle::cpu_topology::check_linux_rlimit_nice_warning() {
-        eprintln!("strata: {warn}");
     }
     let args: Vec<String> = std::env::args().skip(3).collect();
     let data_root = args
@@ -2634,6 +2736,7 @@ fn cmd_run(path: &str) {
         ..Default::default()
     };
     let mut enable_window = false;
+    let mut console_explicit = false;
     let mut prewarm = true;
     let mut use_cache = true;
     let mut cache_seed = None;
@@ -2698,6 +2801,7 @@ fn cmd_run(path: &str) {
         });
         match args[i].as_str() {
             "--console" => {
+                console_explicit = true;
                 config.console = strata_hle::profile::ConsoleProfile::from_name(&value)
                     .unwrap_or_else(|| invalid("--console requires series-x or series-s"))
             }
@@ -2748,6 +2852,17 @@ fn cmd_run(path: &str) {
                     config::parse_vram_budget(&value)
                         .unwrap_or_else(|| invalid("--vram-budget-gib requires 4, 8 or 12")),
                 )
+            }
+            "--card-budget" => {
+                if strata_gpu::residency::card_budget_override_from(|_| Some(value.clone()))
+                    .is_none()
+                {
+                    invalid(
+                        "--card-budget requires a positive MiB integer or size with M/G suffix (e.g. 4096 or 8G)",
+                    );
+                }
+                // SAFETY: single-threaded CLI arg parsing before worker threads start.
+                unsafe { std::env::set_var("STRATA_CARD_BUDGET", &value) };
             }
             "--data-root" => config.title_data_root = Some(value.into()),
             "--unimplemented" => config.unimplemented = value,
@@ -2806,6 +2921,7 @@ fn cmd_run(path: &str) {
         invalid("--capture-count requires --capture");
     }
     let cache_dir = use_cache.then(|| config.cache_dir.join("pipelines"));
+    let dstorage_cache_dir = config.cache_dir.join("dstorage");
     opts.unimplemented = config
         .unimplemented
         .parse()
@@ -2816,6 +2932,53 @@ fn cmd_run(path: &str) {
         if config::is_inside_dir(root, &repo_root) {
             invalid("--data-root must be outside the Strata repository");
         }
+    }
+    if defaults::defaults_enabled() {
+        let adapter_name = config
+            .gpu_adapter
+            .clone()
+            .or_else(|| std::env::var("STRATA_GPU_ADAPTER").ok())
+            .unwrap_or_default();
+        let vendor = defaults::classify_adapter(&adapter_name);
+        let vram_gib = config.vram_budget_gib.unwrap_or(12);
+        let console = match config.console.model {
+            strata_hle::profile::ConsoleModel::SeriesX => defaults::ConsoleProfile::SeriesX,
+            strata_hle::profile::ConsoleModel::SeriesS => defaults::ConsoleProfile::SeriesS,
+        };
+        let (output_width, output_height) = config.output_override.unwrap_or((1920, 1080));
+        let probe = defaults::HardwareProbe {
+            adapter_name,
+            vendor,
+            vram_gib,
+            console,
+            output_width,
+            output_height,
+        };
+        let mut resolved = defaults::resolve_defaults(&probe);
+        let safe_start = defaults::is_shift_held_at_launch();
+        if safe_start {
+            defaults::apply_safe_start_defaults(&mut resolved);
+            eprintln!("[strata] safe-start active: {}", resolved.reason);
+        } else if resolved.ultrawide_gated_to_series_x && !console_explicit {
+            eprintln!(
+                "[strata] ultrawide output ({output_width}x{output_height}) gated console profile to Series X"
+            );
+        }
+        apply_launch_defaults(
+            &mut config,
+            &resolved,
+            safe_start,
+            console_explicit,
+            |key| std::env::var_os(key).is_some(),
+            |key, val| {
+                // SAFETY: CLI startup runs single-threaded before worker/title threads start.
+                unsafe { std::env::set_var(key, val) };
+            },
+        );
+        eprintln!(
+            "[strata] launch defaults: upscaler={:?} fg={:?} vram={:?} ({})",
+            resolved.upscaler, resolved.frame_gen, resolved.vram_tier, resolved.reason
+        );
     }
     config::configure_runtime(config).unwrap_or_else(|error| invalid(error));
     if !use_cache && cache_seed.is_some() {
@@ -2851,6 +3014,7 @@ fn cmd_run(path: &str) {
         );
     }
     let _ram_watchdog_guard = ram_watchdog::RamWatchdogGuard::start_if_enabled();
+    strata_hle::dstorage::use_cache(dstorage_cache_dir);
     strata_hle::pipeline_cache::configure(cache_dir, prewarm, cache_seed);
     let metrics = run_metrics::RunMetrics::new(frame_times.as_deref()).unwrap_or_else(|error| {
         eprintln!("[FAIL] Frame timing CSV: {error}");
@@ -3605,6 +3769,145 @@ mod cli_unit_tests {
         assert_eq!(
             first_positional_path(&s(&["game.exe", "--window"]), RUN_VALUE_FLAGS),
             Some("game.exe")
+        );
+    }
+
+    #[test]
+    fn apply_launch_defaults_wires_upscaler_fg_vram_and_respects_overrides() {
+        use std::collections::HashMap;
+        use strata_hle::config::{MemoryProfile, StrataConfig};
+        use strata_hle::profile::{ConsoleModel, ConsoleProfile};
+
+        // 1. AMD RDNA2/3 8 GB bare launch: sets FSR4, FSR3 FG, 8 GiB budget, Light profile.
+        let mut cfg = StrataConfig::default();
+        let probe = defaults::HardwareProbe {
+            adapter_name: "AMD Radeon RX 6700 XT".into(),
+            vendor: defaults::GpuVendor::AmdRdna2Or3,
+            vram_gib: 8,
+            console: defaults::ConsoleProfile::SeriesX,
+            output_width: 2560,
+            output_height: 1440,
+        };
+        let resolved = defaults::resolve_defaults(&probe);
+        let mut env_out: HashMap<String, String> = HashMap::new();
+        apply_launch_defaults(
+            &mut cfg,
+            &resolved,
+            false,
+            false,
+            |_| false,
+            |k, v| {
+                env_out.insert(k.to_string(), v.to_string());
+            },
+        );
+        assert_eq!(
+            env_out.get("STRATA_UPSCALER").map(String::as_str),
+            Some("fsr4")
+        );
+        assert_eq!(
+            env_out.get("STRATA_FRAMEGEN").map(String::as_str),
+            Some("fsr3")
+        );
+        assert_eq!(
+            env_out.get("STRATA_FRAME_GEN").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(cfg.vram_budget_gib, Some(8));
+        assert_eq!(cfg.memory_profile, MemoryProfile::Light);
+
+        // 2. Explicit user env vars and explicit VRAM budget are preserved.
+        let mut cfg2 = StrataConfig {
+            vram_budget_gib: Some(12),
+            ..Default::default()
+        };
+        let mut env_out2: HashMap<String, String> = HashMap::new();
+        apply_launch_defaults(
+            &mut cfg2,
+            &resolved,
+            false,
+            false,
+            |k| {
+                matches!(
+                    k,
+                    "STRATA_UPSCALER" | "STRATA_FRAMEGEN" | "STRATA_MEMORY_PROFILE"
+                )
+            },
+            |k, v| {
+                env_out2.insert(k.to_string(), v.to_string());
+            },
+        );
+        assert!(env_out2.is_empty());
+        assert_eq!(cfg2.vram_budget_gib, Some(12));
+        assert_eq!(cfg2.memory_profile, MemoryProfile::Normal);
+
+        // 3. Shift safe-start overrides safe_mode, clears fsr_4k_preset, disables upscaling & FG.
+        let mut cfg3 = StrataConfig {
+            fsr_4k_preset: Some("quality".into()),
+            ..Default::default()
+        };
+        let mut safe_resolved = resolved.clone();
+        defaults::apply_safe_start_defaults(&mut safe_resolved);
+        let mut env_out3: HashMap<String, String> = HashMap::new();
+        apply_launch_defaults(
+            &mut cfg3,
+            &safe_resolved,
+            true,
+            false,
+            |_| true,
+            |k, v| {
+                env_out3.insert(k.to_string(), v.to_string());
+            },
+        );
+        assert!(cfg3.safe_mode);
+        assert_eq!(cfg3.fsr_4k_preset, None);
+        assert_eq!(
+            env_out3.get("STRATA_UPSCALE").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            env_out3.get("STRATA_FRAMEGEN").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            env_out3.get("STRATA_FRAME_GEN").map(String::as_str),
+            Some("0")
+        );
+
+        // 4. Low 4 GB VRAM + ultrawide Series S gating.
+        let mut cfg4 = StrataConfig {
+            console: ConsoleProfile::series_s(),
+            ..Default::default()
+        };
+        let uw_probe = defaults::HardwareProbe {
+            adapter_name: "NVIDIA GeForce GTX 1650".into(),
+            vendor: defaults::GpuVendor::NvidiaLegacy,
+            vram_gib: 4,
+            console: defaults::ConsoleProfile::SeriesS,
+            output_width: 3440,
+            output_height: 1440,
+        };
+        let uw_resolved = defaults::resolve_defaults(&uw_probe);
+        let mut env_out4: HashMap<String, String> = HashMap::new();
+        apply_launch_defaults(
+            &mut cfg4,
+            &uw_resolved,
+            false,
+            false,
+            |_| false,
+            |k, v| {
+                env_out4.insert(k.to_string(), v.to_string());
+            },
+        );
+        assert_eq!(cfg4.console.model, ConsoleModel::SeriesX);
+        assert_eq!(cfg4.vram_budget_gib, Some(4));
+        assert_eq!(cfg4.memory_profile, MemoryProfile::VeryLight);
+        assert_eq!(
+            env_out4.get("STRATA_UPSCALER").map(String::as_str),
+            Some("fsr3")
+        );
+        assert_eq!(
+            env_out4.get("STRATA_FRAMEGEN").map(String::as_str),
+            Some("off")
         );
     }
 }

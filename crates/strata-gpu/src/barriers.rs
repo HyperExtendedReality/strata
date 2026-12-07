@@ -17,6 +17,8 @@ pub struct BarrierStats {
     pub aliasing_barriers: u64,
     /// Aliasing barriers elided because neither resource is a placed/aliased allocation.
     pub elided_committed_aliasing: u64,
+    /// Read-only copy-source layout transitions folded to keep textures in `GENERAL`.
+    pub folded_readonly_copy_src: u64,
 }
 
 /// Inline 8-element resource ID set that spills to `HashSet<u64>` only for large batches (Item 13).
@@ -243,6 +245,29 @@ impl BarrierCoalescer {
             self.seal();
         }
         self.image_barriers.push(barrier);
+    }
+
+    /// Read-only copy-source layout folding: when a shader-read texture is
+    /// already in `GENERAL` and an upscaler / frame-gen / readback copy requests
+    /// `TRANSFER_SRC_OPTIMAL`, keep the image in `GENERAL` so no bracketing
+    /// `GENERAL -> TRANSFER_SRC_OPTIMAL -> GENERAL` barriers are needed.
+    ///
+    /// - If neither side is a write and there is no queue ownership transfer,
+    ///   the transition folds into a complete no-op (`returns false`).
+    /// - If a prior write must be made visible to the copy, the layout stays
+    ///   `GENERAL` while preserving the Synchronization2 execution/memory barrier.
+    pub fn push_readonly_copy_source_image(
+        &mut self,
+        mut barrier: vk::ImageMemoryBarrier2<'static>,
+    ) -> bool {
+        let folded = fold_readonly_copy_source_layout(barrier.old_layout, barrier.new_layout);
+        if folded != barrier.new_layout {
+            barrier.new_layout = folded;
+            self.stats.folded_readonly_copy_src += 1;
+        }
+        let before_dropped = self.stats.dropped_noop;
+        self.push_image(barrier);
+        self.stats.dropped_noop == before_dropped
     }
 
     /// Close the pending batch so later barriers are emitted after it.
@@ -607,6 +632,43 @@ fn same_subresource_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceR
         && a.layer_count == b.layer_count
 }
 
+/// Returns `true` if `layout` can be sampled directly as a Vulkan copy/blit
+/// source without an extra layout transition.
+#[inline]
+pub const fn is_readonly_copy_source_compatible(layout: vk::ImageLayout) -> bool {
+    matches!(
+        layout,
+        vk::ImageLayout::GENERAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+    )
+}
+
+/// Folds `GENERAL -> TRANSFER_SRC_OPTIMAL` back into `GENERAL` so read-only
+/// copy consumers (upscaler, frame-gen, readback) avoid bracketing transitions.
+#[inline]
+pub const fn fold_readonly_copy_source_layout(
+    current_layout: vk::ImageLayout,
+    requested_layout: vk::ImageLayout,
+) -> vk::ImageLayout {
+    if matches!(current_layout, vk::ImageLayout::GENERAL)
+        && matches!(requested_layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+    {
+        vk::ImageLayout::GENERAL
+    } else {
+        requested_layout
+    }
+}
+
+/// Returns the preferred read-only image layout when copy-source consumers
+/// (upscaler, frame-gen, readback) may sample the texture alongside shaders.
+#[inline]
+pub const fn preferred_readonly_copy_layout(has_copy_src_consumers: bool) -> vk::ImageLayout {
+    if has_copy_src_consumers {
+        vk::ImageLayout::GENERAL
+    } else {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +895,51 @@ mod tests {
         assert!(!b.should_emit_aliasing(true, true));
         assert!(b.should_emit_aliasing(true, false));
         assert_eq!(b.aliasing_elided, 1);
+    }
+
+    #[test]
+    fn readonly_copy_source_layout_folding_avoids_bracketing_barriers() {
+        use vk::{AccessFlags2 as A, ImageLayout as L};
+        assert!(is_readonly_copy_source_compatible(L::GENERAL));
+        assert!(is_readonly_copy_source_compatible(L::TRANSFER_SRC_OPTIMAL));
+        assert!(!is_readonly_copy_source_compatible(
+            L::COLOR_ATTACHMENT_OPTIMAL
+        ));
+        assert_eq!(
+            fold_readonly_copy_source_layout(L::GENERAL, L::TRANSFER_SRC_OPTIMAL),
+            L::GENERAL
+        );
+        assert_eq!(preferred_readonly_copy_layout(true), L::GENERAL);
+        assert_eq!(
+            preferred_readonly_copy_layout(false),
+            L::SHADER_READ_ONLY_OPTIMAL
+        );
+
+        let mut c = BarrierCoalescer::new();
+        // Pure read-only copy source in GENERAL -> folded to complete no-op.
+        let emitted = c.push_readonly_copy_source_image(image_barrier(
+            L::GENERAL,
+            L::TRANSFER_SRC_OPTIMAL,
+            A::SHADER_READ,
+            A::TRANSFER_READ,
+            (0, 1),
+        ));
+        assert!(!emitted);
+        assert_eq!(c.stats().folded_readonly_copy_src, 1);
+        assert_eq!(c.stats().dropped_noop, 1);
+        assert_eq!(c.take_counts(), (0, 0, 0));
+
+        // Prior write in GENERAL -> stays in GENERAL (no layout transition) while keeping barrier.
+        let emitted_raw = c.push_readonly_copy_source_image(image_barrier(
+            L::GENERAL,
+            L::TRANSFER_SRC_OPTIMAL,
+            A::SHADER_WRITE,
+            A::TRANSFER_READ,
+            (0, 1),
+        ));
+        assert!(emitted_raw);
+        assert_eq!(c.stats().folded_readonly_copy_src, 2);
+        assert_eq!(c.image_barriers.len(), 1);
+        assert_eq!(c.image_barriers[0].new_layout, L::GENERAL);
     }
 }

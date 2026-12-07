@@ -19,6 +19,54 @@ struct TileEntry {
     ref_count: u32,
 }
 
+/// Idle grace window (`IDLE_US = 2s`) before issuing `vkQueueBindSparse` unmaps
+/// for unreferenced sparse chunks, eliminating frame-to-frame bind/unbind churn.
+pub const SPARSE_UNMAP_IDLE_US: u64 = 2_000_000;
+
+/// Hysteresis tracker that defers `vkQueueBindSparse` unmaps until a sparse
+/// page/chunk has remained unreferenced for at least [`SPARSE_UNMAP_IDLE_US`] (2s).
+#[derive(Debug, Default, Clone)]
+pub struct SparseIdleUnmapQueue {
+    idle_since_us: HashMap<u64, u64>,
+}
+
+impl SparseIdleUnmapQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `key` (page index or resource VA) as unreferenced starting at `now_us`.
+    pub fn mark_idle(&mut self, key: u64, now_us: u64) {
+        self.idle_since_us.entry(key).or_insert(now_us);
+    }
+
+    /// Cancels a pending idle unmap when `key` is referenced again before the
+    /// 2-second grace window expires. Returns `true` if a pending unmap was canceled.
+    pub fn touch_active(&mut self, key: u64) -> bool {
+        self.idle_since_us.remove(&key).is_some()
+    }
+
+    /// Drains all keys whose idle duration has reached [`SPARSE_UNMAP_IDLE_US`].
+    pub fn drain_ready_unmaps(&mut self, now_us: u64) -> Vec<u64> {
+        let mut ready: Vec<u64> = self
+            .idle_since_us
+            .iter()
+            .filter_map(|(&key, &since)| {
+                (now_us.saturating_sub(since) >= SPARSE_UNMAP_IDLE_US).then_some(key)
+            })
+            .collect();
+        ready.sort_unstable();
+        for key in &ready {
+            self.idle_since_us.remove(key);
+        }
+        ready
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.idle_since_us.len()
+    }
+}
+
 /// Pure-logic 64 KiB page-to-VRAM-tile allocator (decoupled from Vulkan handles for unit testing).
 #[derive(Debug, Default)]
 pub struct SparseTilePool {
@@ -28,6 +76,7 @@ pub struct SparseTilePool {
     mapped: HashMap<u64, TileEntry>,
     tile_refs: HashMap<TileId, usize>,
     heap_tiles: HashMap<(u64, u32), TileId>,
+    pub idle_unmaps: SparseIdleUnmapQueue,
     pub eviction_policy: RoomWeightedEvictionPolicy,
 }
 
@@ -68,6 +117,7 @@ impl SparseTilePool {
         let mut out = Vec::with_capacity((last_page - first_page + 1) as usize);
 
         for page in first_page..=last_page {
+            self.idle_unmaps.touch_active(page);
             if !self.mapped.contains_key(&page) {
                 let tile = self.new_tile();
                 self.mapped.insert(page, TileEntry { tile, ref_count: 0 });
@@ -78,6 +128,47 @@ impl SparseTilePool {
         }
 
         out
+    }
+
+    /// Decrements refcounts for `[console_va, console_va + size_bytes)`, deferring
+    /// actual tile unmapping for 2 seconds ([`SPARSE_UNMAP_IDLE_US`]) when a page's
+    /// refcount reaches 0 so short-lived re-uses avoid `vkQueueBindSparse` churn.
+    pub fn release_range_deferred(&mut self, console_va: u64, size_bytes: u64, now_us: u64) {
+        let Some(end) = size_bytes
+            .checked_sub(1)
+            .and_then(|n| console_va.checked_add(n))
+        else {
+            return;
+        };
+        let first_page = console_va / TILE_BYTES;
+        let last_page = end / TILE_BYTES;
+
+        for page in first_page..=last_page {
+            if let Some(entry) = self.mapped.get_mut(&page) {
+                entry.ref_count = entry.ref_count.saturating_sub(1);
+                if entry.ref_count == 0 {
+                    self.idle_unmaps.mark_idle(page, now_us);
+                }
+            }
+        }
+    }
+
+    /// Unmaps and returns tiles for all pages that have been idle for at least
+    /// [`SPARSE_UNMAP_IDLE_US`] (2s). Returns the list of unmapped page indices.
+    pub fn flush_idle_unmaps(&mut self, now_us: u64) -> Vec<u64> {
+        let ready = self.idle_unmaps.drain_ready_unmaps(now_us);
+        let mut unmapped = Vec::with_capacity(ready.len());
+        for page in ready {
+            if let Some(entry) = self.mapped.get(&page)
+                && entry.ref_count == 0
+            {
+                let tile = entry.tile;
+                self.mapped.remove(&page);
+                self.release_tile(tile);
+                unmapped.push(page);
+            }
+        }
+        unmapped
     }
 
     /// Release a target's references to `[console_va, console_va + size_bytes)`.
@@ -1666,5 +1757,405 @@ mod rebar_and_skip_clean_tests {
         let full = plan_clean_page_upload(&src, &last, 4096, false);
         assert_eq!(full.pages_skipped, 0);
         assert_eq!(full.dirty_spans, vec![(0, 4 * 4096)]);
+    }
+}
+
+// ============================================================================
+// Fullest-Heap Sub-Allocation Placement Pool (128 MiB blocks, 64 KiB granularity,
+// 1-spare retention, mutex never held across vkAllocateMemory / vkFreeMemory)
+// ============================================================================
+
+/// Default backing block size (128 MiB) for sub-allocated placement heaps.
+pub const PLACEMENT_BLOCK_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Sub-allocation granularity (64 KiB) matching Vulkan sparse/placed alignment.
+pub const PLACEMENT_GRANULARITY_BYTES: u64 = 64 * 1024;
+
+/// Number of empty spare blocks retained per memory type to avoid boundary thrash.
+pub const PLACEMENT_SPARE_HEAPS: usize = 1;
+
+/// Handle to a sub-allocation carved from a [`PlacementPool`] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementSuballoc<H> {
+    pub block_id: u64,
+    pub memory_type: u32,
+    pub handle: H,
+    pub offset: u64,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug)]
+struct PlacementBlock<H> {
+    id: u64,
+    memory_type: u32,
+    handle: H,
+    size_bytes: u64,
+    /// Sorted, non-overlapping, coalesced free `(offset, len)` ranges.
+    free_spans: Vec<(u64, u64)>,
+    used_bytes: u64,
+    /// Retired allocations waiting for GPU timeline completion: `(retire_fence, offset, len)`.
+    retired_pending: Vec<(u64, u64, u64)>,
+}
+
+impl<H> PlacementBlock<H> {
+    fn new(id: u64, memory_type: u32, handle: H, size_bytes: u64) -> Self {
+        Self {
+            id,
+            memory_type,
+            handle,
+            size_bytes,
+            free_spans: vec![(0, size_bytes)],
+            used_bytes: 0,
+            retired_pending: Vec::new(),
+        }
+    }
+
+    /// Finds the first aligned span that fits `size_bytes`.
+    fn find_fit(&self, size_bytes: u64, alignment: u64) -> Option<(usize, u64)> {
+        let align = alignment.max(PLACEMENT_GRANULARITY_BYTES);
+        for (idx, &(start, len)) in self.free_spans.iter().enumerate() {
+            let aligned = start.next_multiple_of(align);
+            let pad = aligned.saturating_sub(start);
+            if len >= pad.saturating_add(size_bytes) {
+                return Some((idx, aligned));
+            }
+        }
+        None
+    }
+
+    fn carve(&mut self, span_idx: usize, aligned_offset: u64, size_bytes: u64) {
+        let (start, len) = self.free_spans.remove(span_idx);
+        let end = start + len;
+        let alloc_end = aligned_offset + size_bytes;
+        let mut insert_at = span_idx;
+        if aligned_offset > start {
+            self.free_spans
+                .insert(insert_at, (start, aligned_offset - start));
+            insert_at += 1;
+        }
+        if alloc_end < end {
+            self.free_spans
+                .insert(insert_at, (alloc_end, end - alloc_end));
+        }
+        self.used_bytes = self.used_bytes.saturating_add(size_bytes);
+    }
+
+    fn return_span(&mut self, offset: u64, size_bytes: u64) {
+        self.used_bytes = self.used_bytes.saturating_sub(size_bytes);
+        let pos = self
+            .free_spans
+            .binary_search_by_key(&offset, |&(s, _)| s)
+            .unwrap_or_else(|i| i);
+        self.free_spans.insert(pos, (offset, size_bytes));
+        // Coalesce with next span.
+        if pos + 1 < self.free_spans.len() {
+            let (s0, l0) = self.free_spans[pos];
+            let (s1, l1) = self.free_spans[pos + 1];
+            if s0 + l0 == s1 {
+                self.free_spans[pos].1 = l0 + l1;
+                self.free_spans.remove(pos + 1);
+            }
+        }
+        // Coalesce with previous span.
+        if pos > 0 {
+            let (s0, l0) = self.free_spans[pos - 1];
+            let (s1, l1) = self.free_spans[pos];
+            if s0 + l0 == s1 {
+                self.free_spans[pos - 1].1 = l0 + l1;
+                self.free_spans.remove(pos);
+            }
+        }
+    }
+
+    fn is_completely_empty(&self) -> bool {
+        self.used_bytes == 0
+            && self.retired_pending.is_empty()
+            && self.free_spans.len() == 1
+            && self.free_spans[0] == (0, self.size_bytes)
+    }
+}
+
+#[derive(Debug)]
+struct PlacementPoolInner<H> {
+    next_block_id: u64,
+    block_bytes: u64,
+    spare_heaps: usize,
+    blocks: Vec<PlacementBlock<H>>,
+}
+
+/// Fullest-heap sub-allocation placement pool with 1-spare retention.
+///
+/// Packs short-lived upload/readback/RT-scratch/sparse-tile sub-allocations into
+/// 128 MiB blocks (64 KiB granularity), always choosing the **fullest** fitting
+/// heap so sparser heaps drain and return to Vulkan. Retains 1 empty spare heap
+/// per memory type to avoid boundary thrash. Releases only after GPU timeline
+/// retirement and **never holds its internal mutex across `alloc_block`/`free_block`**.
+#[derive(Debug)]
+pub struct PlacementPool<H> {
+    inner: std::sync::Mutex<PlacementPoolInner<H>>,
+}
+
+impl<H> Default for PlacementPool<H> {
+    fn default() -> Self {
+        Self::new(PLACEMENT_BLOCK_BYTES, PLACEMENT_SPARE_HEAPS)
+    }
+}
+
+impl<H> PlacementPool<H> {
+    pub fn new(block_bytes: u64, spare_heaps: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(PlacementPoolInner {
+                next_block_id: 1,
+                block_bytes: block_bytes.max(PLACEMENT_GRANULARITY_BYTES),
+                spare_heaps,
+                blocks: Vec::new(),
+            }),
+        }
+    }
+
+    /// Allocates a sub-range of `size_bytes` (rounded up to 64 KiB granularity)
+    /// from the fullest fitting block of `memory_type`. If no existing block fits,
+    /// releases the pool mutex before invoking `alloc_block(memory_type, block_bytes)`.
+    pub fn allocate<E, F>(
+        &self,
+        memory_type: u32,
+        size_bytes: u64,
+        alignment: u64,
+        alloc_block: F,
+    ) -> Result<PlacementSuballoc<H>, E>
+    where
+        H: Copy,
+        F: FnOnce(u32, u64) -> Result<H, E>,
+    {
+        let aligned_size = size_bytes
+            .max(1)
+            .next_multiple_of(PLACEMENT_GRANULARITY_BYTES);
+        let align = alignment.max(PLACEMENT_GRANULARITY_BYTES);
+
+        let block_size = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Fullest-heap packing: pick the fitting block with the highest `used_bytes`.
+            let best = guard
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.memory_type == memory_type)
+                .filter_map(|(b_idx, b)| {
+                    b.find_fit(aligned_size, align)
+                        .map(|(s_idx, off)| (b.used_bytes, b_idx, s_idx, off))
+                })
+                .max_by_key(|&(used, _, _, _)| used);
+
+            if let Some((_, b_idx, s_idx, off)) = best {
+                let block = &mut guard.blocks[b_idx];
+                block.carve(s_idx, off, aligned_size);
+                return Ok(PlacementSuballoc {
+                    block_id: block.id,
+                    memory_type,
+                    handle: block.handle,
+                    offset: off,
+                    size_bytes: aligned_size,
+                });
+            }
+            guard.block_bytes.max(aligned_size)
+        };
+        // Mutex is DROPPED here before calling `vkAllocateMemory` / `alloc_block`.
+        let handle = alloc_block(memory_type, block_size)?;
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = guard.next_block_id;
+        guard.next_block_id += 1;
+        let mut block = PlacementBlock::new(id, memory_type, handle, block_size);
+        let (s_idx, off) = block
+            .find_fit(aligned_size, align)
+            .expect("freshly allocated block fits aligned_size");
+        block.carve(s_idx, off, aligned_size);
+        guard.blocks.push(block);
+        Ok(PlacementSuballoc {
+            block_id: id,
+            memory_type,
+            handle,
+            offset: off,
+            size_bytes: aligned_size,
+        })
+    }
+
+    /// Retires a sub-allocation behind `retire_fence`; its span will not be reused
+    /// until [`Self::reclaim_completed`] observes `completed_fence >= retire_fence`.
+    pub fn retire(&self, suballoc: PlacementSuballoc<H>, retire_fence: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(block) = guard.blocks.iter_mut().find(|b| b.id == suballoc.block_id) {
+            block
+                .retired_pending
+                .push((retire_fence, suballoc.offset, suballoc.size_bytes));
+        }
+    }
+
+    /// Reclaims all retired sub-allocations with `retire_fence <= completed_fence`,
+    /// retains up to `spare_heaps` (default 1) empty blocks per memory type, and
+    /// releases the pool mutex BEFORE invoking `free_block` on excess empty blocks.
+    pub fn reclaim_completed<F>(&self, completed_fence: u64, mut free_block: F) -> usize
+    where
+        F: FnMut(H),
+    {
+        let to_free: Vec<H> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for block in &mut guard.blocks {
+                let mut i = 0;
+                while i < block.retired_pending.len() {
+                    if block.retired_pending[i].0 <= completed_fence {
+                        let (_, off, len) = block.retired_pending.swap_remove(i);
+                        block.return_span(off, len);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            let spare_limit = guard.spare_heaps;
+            let mut empty_seen_per_type: HashMap<u32, usize> = HashMap::new();
+            let mut freed = Vec::new();
+            let mut kept = Vec::with_capacity(guard.blocks.len());
+            for block in guard.blocks.drain(..) {
+                if block.is_completely_empty() {
+                    let count = empty_seen_per_type.entry(block.memory_type).or_insert(0);
+                    if *count < spare_limit {
+                        *count += 1;
+                        kept.push(block);
+                    } else {
+                        freed.push(block.handle);
+                    }
+                } else {
+                    kept.push(block);
+                }
+            }
+            guard.blocks = kept;
+            freed
+        };
+        // Mutex is DROPPED here before calling `vkFreeMemory` / `free_block`.
+        let freed_count = to_free.len();
+        for handle in to_free {
+            free_block(handle);
+        }
+        freed_count
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocks
+            .len()
+    }
+}
+
+/// Vulkan `VkDeviceMemory`-backed placement pool alias.
+pub type VkPlacementPool = PlacementPool<ash::vk::DeviceMemory>;
+
+impl VkPlacementPool {
+    /// Allocates from the placement pool, calling `vkAllocateMemory` outside the pool mutex.
+    pub fn allocate_vk(
+        &self,
+        device: &ash::Device,
+        memory_type: u32,
+        size_bytes: u64,
+        alignment: u64,
+    ) -> Result<PlacementSuballoc<ash::vk::DeviceMemory>, ash::vk::Result> {
+        self.allocate(memory_type, size_bytes, alignment, |mt, block_bytes| {
+            let ci = ash::vk::MemoryAllocateInfo::default()
+                .allocation_size(block_bytes)
+                .memory_type_index(mt);
+            // SAFETY: Plain Vulkan memory allocation; pool mutex is NOT held.
+            unsafe { device.allocate_memory(&ci, None) }
+        })
+    }
+
+    /// Reclaims completed sub-allocations, calling `vkFreeMemory` outside the pool mutex.
+    pub fn reclaim_vk(&self, device: &ash::Device, completed_fence: u64) -> usize {
+        self.reclaim_completed(completed_fence, |mem| {
+            // SAFETY: Block is empty and all GPU fences have completed; pool mutex is NOT held.
+            unsafe { device.free_memory(mem, None) };
+        })
+    }
+}
+
+#[cfg(test)]
+mod placement_pool_and_sparse_hysteresis_tests {
+    use super::*;
+
+    #[test]
+    fn fullest_heap_packing_1_spare_retention_and_unlocked_callbacks() {
+        let pool = PlacementPool::<u64>::default();
+        let next_handle = std::sync::atomic::AtomicU64::new(1);
+
+        // Allocate 64 MiB + 64 MiB -> fills block 1 (128 MiB).
+        let a = pool
+            .allocate(0, 64 << 20, 64 << 10, |_, _| {
+                // Verify mutex is NOT held during alloc_block by checking try_lock!
+                assert!(pool.inner.try_lock().is_ok(), "mutex held during alloc");
+                Ok::<u64, ()>(next_handle.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            })
+            .unwrap();
+        let b = pool
+            .allocate(0, 64 << 20, 64 << 10, |_, _| {
+                Ok::<u64, ()>(next_handle.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            })
+            .unwrap();
+        assert_eq!(a.block_id, b.block_id);
+        assert_eq!(pool.block_count(), 1);
+
+        // Allocate 32 MiB -> spills to block 2.
+        let c = pool
+            .allocate(0, 32 << 20, 64 << 10, |_, _| {
+                Ok::<u64, ()>(next_handle.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            })
+            .unwrap();
+        assert_ne!(c.block_id, a.block_id);
+        assert_eq!(pool.block_count(), 2);
+
+        // Retire `b` (64 MiB in block 1) at fence 5. Before fence 5, not reused.
+        pool.retire(b, 5);
+        assert_eq!(pool.reclaim_completed(4, |_| {}), 0);
+        assert_eq!(pool.reclaim_completed(5, |_| {}), 0);
+
+        // Now block 1 has 64 MiB used, block 2 has 32 MiB used.
+        // Fullest-heap packing MUST choose block 1 (64 MiB used > 32 MiB used)!
+        let d = pool
+            .allocate(0, 16 << 20, 64 << 10, |_, _| Ok::<u64, ()>(999))
+            .unwrap();
+        assert_eq!(d.block_id, a.block_id);
+
+        // Retire everything at fence 10 -> 2 empty blocks -> retains 1 spare, frees 1!
+        pool.retire(a, 10);
+        pool.retire(c, 10);
+        pool.retire(d, 10);
+        let mut freed = Vec::new();
+        let n = pool.reclaim_completed(10, |h| {
+            assert!(pool.inner.try_lock().is_ok(), "mutex held during free");
+            freed.push(h);
+        });
+        assert_eq!(n, 1);
+        assert_eq!(freed.len(), 1);
+        assert_eq!(pool.block_count(), 1);
+    }
+
+    #[test]
+    fn sparse_idle_unmap_hysteresis_waits_2s_and_cancels_on_reuse() {
+        let mut pool = SparseTilePool::new();
+        let _ = pool.acquire_range(0x10_0000, TILE_BYTES * 2);
+        assert_eq!(pool.active_tile_count(), 2);
+
+        // Release deferred at t = 1_000_000 us.
+        pool.release_range_deferred(0x10_0000, TILE_BYTES * 2, 1_000_000);
+        // At t = 2_500_000 us (1.5s elapsed < 2s), nothing unmapped yet.
+        assert!(pool.flush_idle_unmaps(2_500_000).is_empty());
+        assert_eq!(pool.active_tile_count(), 2);
+
+        // Re-touch first page at t = 2_600_000 us -> cancels its pending unmap.
+        let _ = pool.acquire_range(0x10_0000, TILE_BYTES);
+
+        // At t = 3_000_000 us (2.0s elapsed), only the second page unmaps.
+        let unmapped = pool.flush_idle_unmaps(3_000_000);
+        assert_eq!(unmapped, vec![(0x10_0000 / TILE_BYTES) + 1]);
+        assert_eq!(pool.active_tile_count(), 1);
     }
 }

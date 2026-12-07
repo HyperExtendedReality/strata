@@ -17,6 +17,8 @@
 //! writes, attachments and copies alike; every use is a whole synchronous
 //! submission, so barriers are full-image and coarse.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ash::vk;
 use strata_shader::descriptor::{Clamp, Filter, SamplerDescriptor};
 use strata_shader::resource::ImageDim;
@@ -59,6 +61,161 @@ impl ImageShape {
     /// Slices a level holds (layers, or 3D slices): what upload data repeats.
     pub fn slices(self) -> u32 {
         self.layers() * self.depth()
+    }
+}
+
+/// Validates that a requested `VkImageView` subresource range lies strictly
+/// within the backing image's mip levels, array layers, and (for 3D views)
+/// depth slices. Rejecting out-of-bounds views before `vkCreateImageView`
+/// prevents GPU MMU page faults from malformed guest descriptors.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn in_image_bounds(
+    image_mips: u32,
+    image_layers: u32,
+    image_depth: u32,
+    view_type: vk::ImageViewType,
+    base_mip: u32,
+    level_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> bool {
+    in_image_bounds_3d(
+        image_mips,
+        image_layers,
+        image_depth,
+        view_type,
+        base_mip,
+        level_count,
+        base_layer,
+        layer_count,
+        0,
+        if view_type == vk::ImageViewType::TYPE_3D {
+            (image_depth >> base_mip.min(31)).max(1)
+        } else {
+            0
+        },
+    )
+}
+
+/// Validates mip, array-layer, and optional 3D slice ranges for a `VkImageView`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn in_image_bounds_3d(
+    image_mips: u32,
+    image_layers: u32,
+    image_depth: u32,
+    view_type: vk::ImageViewType,
+    base_mip: u32,
+    level_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    first_slice: u32,
+    slice_count: u32,
+) -> bool {
+    if image_mips == 0 || image_layers == 0 || image_depth == 0 {
+        return false;
+    }
+    if level_count == 0 || layer_count == 0 {
+        return false;
+    }
+    let Some(mip_end) = base_mip.checked_add(level_count) else {
+        return false;
+    };
+    if mip_end > image_mips {
+        return false;
+    }
+    let Some(layer_end) = base_layer.checked_add(layer_count) else {
+        return false;
+    };
+    if layer_end > image_layers {
+        return false;
+    }
+    match view_type {
+        vk::ImageViewType::TYPE_3D => {
+            if image_layers != 1 || base_layer != 0 || layer_count != 1 {
+                return false;
+            }
+            let mip_depth = (image_depth >> base_mip.min(31)).max(1);
+            if slice_count > 0 {
+                let Some(slice_end) = first_slice.checked_add(slice_count) else {
+                    return false;
+                };
+                if slice_end > mip_depth {
+                    return false;
+                }
+            }
+            true
+        }
+        vk::ImageViewType::CUBE => layer_count == 6,
+        vk::ImageViewType::CUBE_ARRAY => layer_count >= 6 && layer_count.is_multiple_of(6),
+        vk::ImageViewType::TYPE_1D | vk::ImageViewType::TYPE_2D => layer_count == 1,
+        _ => true,
+    }
+}
+
+/// Rate-limited warning counter for rejected out-of-bounds image views.
+static OOB_IMAGE_VIEW_WARNINGS: AtomicU64 = AtomicU64::new(0);
+
+/// Records an out-of-bounds image-view rejection and emits a rate-limited
+/// warning (first 8 occurrences, then every 1024th).
+pub fn warn_oob_image_view(
+    view_type: vk::ImageViewType,
+    base_mip: u32,
+    level_count: u32,
+    image_mips: u32,
+    base_layer: u32,
+    layer_count: u32,
+    image_layers: u32,
+    image_depth: u32,
+) -> u64 {
+    let count = OOB_IMAGE_VIEW_WARNINGS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 8 || count.is_multiple_of(1024) {
+        eprintln!(
+            "strata-gpu: rejected OOB VkImageView #{count} ({view_type:?}: mips {base_mip}+{level_count}/{image_mips}, layers {base_layer}+{layer_count}/{image_layers}, depth {image_depth})"
+        );
+    }
+    count
+}
+
+/// Validates a `VkImageView` subresource range (including 3D slice ranges) against
+/// image extents, emitting a rate-limited warning and returning `Err` on OOB so
+/// `VK_NULL_HANDLE` is never stored into a live `GpuImage` view slot.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_image_view_bounds(
+    image_mips: u32,
+    image_layers: u32,
+    image_depth: u32,
+    view_type: vk::ImageViewType,
+    range: vk::ImageSubresourceRange,
+    first_slice: u32,
+    slice_count: u32,
+) -> Result<(), vk::Result> {
+    if in_image_bounds_3d(
+        image_mips,
+        image_layers,
+        image_depth,
+        view_type,
+        range.base_mip_level,
+        range.level_count,
+        range.base_array_layer,
+        range.layer_count,
+        first_slice,
+        slice_count,
+    ) {
+        Ok(())
+    } else {
+        warn_oob_image_view(
+            view_type,
+            range.base_mip_level,
+            range.level_count,
+            image_mips,
+            range.base_array_layer,
+            range.layer_count,
+            image_layers,
+            image_depth,
+        );
+        Err(vk::Result::ERROR_VALIDATION_FAILED_EXT)
     }
 }
 
@@ -459,77 +616,143 @@ impl ComputeRunner {
             };
             self.device.bind_image_memory(image, memory, 0)?;
             let view_aspect = data_aspect(format);
-            let make_aspect_view = |ty: vk::ImageViewType, layer_count: u32, aspect, levels| {
-                self.device.create_image_view(
+            let depth = spec.shape.depth();
+            let mut created_views: Vec<vk::ImageView> = Vec::with_capacity(4);
+            let mut make_aspect_view = |ty: vk::ImageViewType,
+                                        layer_count: u32,
+                                        aspect: vk::ImageAspectFlags,
+                                        levels: u32|
+             -> Result<vk::ImageView, vk::Result> {
+                let range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .level_count(levels)
+                    .layer_count(layer_count);
+                let slice_count = if ty == vk::ImageViewType::TYPE_3D {
+                    depth
+                } else {
+                    0
+                };
+                validate_image_view_bounds(mips, layers, depth, ty, range, 0, slice_count)?;
+                let view = self.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(ty)
                         .format(format)
                         .components(components)
-                        .subresource_range(
-                            vk::ImageSubresourceRange::default()
-                                .aspect_mask(aspect)
-                                .level_count(levels)
-                                .layer_count(layer_count),
-                        ),
+                        .subresource_range(range),
                     None,
-                )
+                )?;
+                created_views.push(view);
+                Ok(view)
             };
-            let make_view = |ty, layers| make_aspect_view(ty, layers, view_aspect, mips);
-            let (view, alt_views) = match spec.shape {
-                ImageShape::D3 { .. } => (make_view(vk::ImageViewType::TYPE_3D, 1)?, [None, None]),
-                ImageShape::Cube { cubes } => {
-                    let ty = if cubes > 1 {
-                        vk::ImageViewType::CUBE_ARRAY
-                    } else {
-                        vk::ImageViewType::CUBE
-                    };
-                    // A cube view cannot be a storage view: storage binds the array.
-                    let main = if spec.storage {
-                        make_view(vk::ImageViewType::TYPE_2D_ARRAY, layers)?
-                    } else {
-                        make_view(ty, layers)?
-                    };
-                    (
-                        main,
-                        [
-                            Some(make_view(vk::ImageViewType::TYPE_2D, 1)?),
-                            Some(make_view(vk::ImageViewType::TYPE_2D_ARRAY, layers)?),
-                        ],
-                    )
-                }
-                ImageShape::D2 { layers } if layers > 1 => (
-                    make_view(vk::ImageViewType::TYPE_2D_ARRAY, layers)?,
-                    [Some(make_view(vk::ImageViewType::TYPE_2D, 1)?), None],
+            let views_res: Result<
+                (
+                    vk::ImageView,
+                    [Option<vk::ImageView>; 2],
+                    Option<vk::ImageView>,
                 ),
-                ImageShape::D2 { .. } => (
-                    make_view(vk::ImageViewType::TYPE_2D, 1)?,
-                    [None, Some(make_view(vk::ImageViewType::TYPE_2D_ARRAY, 1)?)],
-                ),
-            };
-            let depth_stencil_attachment_view = if packed_stencil_offset(format).is_some()
-                && usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
-                && !matches!(spec.shape, ImageShape::D3 { .. })
-            {
-                let ty = if layers > 1 {
-                    vk::ImageViewType::TYPE_2D_ARRAY
-                } else {
-                    vk::ImageViewType::TYPE_2D
-                };
-                match make_aspect_view(ty, layers, aspect, 1) {
-                    Ok(attachment) => Some(attachment),
-                    Err(error) => {
-                        for alt in alt_views.into_iter().flatten() {
-                            self.device.destroy_image_view(alt, None);
-                        }
-                        self.device.destroy_image_view(view, None);
-                        self.device.destroy_image(image, None);
-                        self.device.free_memory(memory, None);
-                        return Err(error.into());
+                vk::Result,
+            > = (|| {
+                let (view, alt_views) = match spec.shape {
+                    ImageShape::D3 { .. } => (
+                        make_aspect_view(vk::ImageViewType::TYPE_3D, 1, view_aspect, mips)?,
+                        [None, None],
+                    ),
+                    ImageShape::Cube { cubes } => {
+                        let ty = if cubes > 1 {
+                            vk::ImageViewType::CUBE_ARRAY
+                        } else {
+                            vk::ImageViewType::CUBE
+                        };
+                        // A cube view cannot be a storage view: storage binds the array.
+                        let main = if spec.storage {
+                            make_aspect_view(
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                layers,
+                                view_aspect,
+                                mips,
+                            )?
+                        } else {
+                            make_aspect_view(ty, layers, view_aspect, mips)?
+                        };
+                        (
+                            main,
+                            [
+                                Some(make_aspect_view(
+                                    vk::ImageViewType::TYPE_2D,
+                                    1,
+                                    view_aspect,
+                                    mips,
+                                )?),
+                                Some(make_aspect_view(
+                                    vk::ImageViewType::TYPE_2D_ARRAY,
+                                    layers,
+                                    view_aspect,
+                                    mips,
+                                )?),
+                            ],
+                        )
                     }
+                    ImageShape::D2 { layers } if layers > 1 => (
+                        make_aspect_view(
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            layers,
+                            view_aspect,
+                            mips,
+                        )?,
+                        [
+                            Some(make_aspect_view(
+                                vk::ImageViewType::TYPE_2D,
+                                1,
+                                view_aspect,
+                                mips,
+                            )?),
+                            None,
+                        ],
+                    ),
+                    ImageShape::D2 { .. } => (
+                        make_aspect_view(vk::ImageViewType::TYPE_2D, 1, view_aspect, mips)?,
+                        [
+                            None,
+                            Some(make_aspect_view(
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                1,
+                                view_aspect,
+                                mips,
+                            )?),
+                        ],
+                    ),
+                };
+                let depth_stencil_attachment_view = if packed_stencil_offset(format).is_some()
+                    && usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                    && !matches!(spec.shape, ImageShape::D3 { .. })
+                {
+                    let ty = if layers > 1 {
+                        vk::ImageViewType::TYPE_2D_ARRAY
+                    } else {
+                        vk::ImageViewType::TYPE_2D
+                    };
+                    Some(make_aspect_view(ty, layers, aspect, 1)?)
+                } else {
+                    None
+                };
+                Ok((view, alt_views, depth_stencil_attachment_view))
+            })();
+            let (view, alt_views, depth_stencil_attachment_view) = match views_res {
+                Ok(v) => v,
+                Err(error) => {
+                    for v in created_views {
+                        self.device.destroy_image_view(v, None);
+                    }
+                    if let Some(slot) = pooled_slot {
+                        let mut pool = self.image_pool.lock().unwrap_or_else(|e| e.into_inner());
+                        pool.retire(0, slot);
+                        pool.collect(u64::MAX);
+                    }
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(error.into());
                 }
-            } else {
-                None
             };
             Ok(GpuImage {
                 image,
@@ -2558,5 +2781,80 @@ mod detile_job_validation_tests {
         };
         assert!(validate_detile_jobs(&[job], 512, 24).is_ok());
         assert!(validate_detile_jobs(&[job], 511, 24).is_err());
+    }
+
+    #[test]
+    fn in_image_bounds_validates_mips_layers_and_3d_slices() {
+        assert!(in_image_bounds(
+            4,
+            6,
+            1,
+            vk::ImageViewType::CUBE,
+            0,
+            4,
+            0,
+            6
+        ));
+        // OOB mip range rejected.
+        assert!(!in_image_bounds(
+            4,
+            1,
+            1,
+            vk::ImageViewType::TYPE_2D,
+            2,
+            3,
+            0,
+            1
+        ));
+        // OOB array layer range rejected.
+        assert!(!in_image_bounds(
+            1,
+            4,
+            1,
+            vk::ImageViewType::TYPE_2D_ARRAY,
+            0,
+            1,
+            2,
+            3
+        ));
+        // 3D slice bounds at mip 1 (depth 8 >> 1 = 4 slices).
+        assert!(in_image_bounds_3d(
+            4,
+            1,
+            8,
+            vk::ImageViewType::TYPE_3D,
+            1,
+            1,
+            0,
+            1,
+            0,
+            4
+        ));
+        assert!(!in_image_bounds_3d(
+            4,
+            1,
+            8,
+            vk::ImageViewType::TYPE_3D,
+            1,
+            1,
+            0,
+            1,
+            2,
+            3
+        ));
+        let ok_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(1)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        assert!(
+            validate_image_view_bounds(4, 1, 8, vk::ImageViewType::TYPE_3D, ok_range, 0, 4).is_ok()
+        );
+        // OOB 3D slice range must return Err (never Ok(VK_NULL_HANDLE)).
+        assert_eq!(
+            validate_image_view_bounds(4, 1, 8, vk::ImageViewType::TYPE_3D, ok_range, 2, 3),
+            Err(vk::Result::ERROR_VALIDATION_FAILED_EXT)
+        );
     }
 }

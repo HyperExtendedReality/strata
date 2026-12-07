@@ -29,6 +29,7 @@ pub mod d3d12_types;
 pub mod d3d12x;
 pub mod dsp;
 pub mod dstorage;
+pub mod dstorage_store;
 pub mod dxc_heap;
 pub mod envx;
 pub mod files;

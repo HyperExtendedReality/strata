@@ -123,11 +123,81 @@ pub fn reserve_preferred_image_range(
     reserve_preferred_pe_image_range(preferred_base, size_of_image)
 }
 
+static STARTUP_PE_RESERVATION: std::sync::Mutex<Option<PreferredImageReservation>> =
+    std::sync::Mutex::new(None);
+
+/// Stores a run-start preferred PE VA reservation so [`MappedImage`] can drop
+/// it immediately before `LoadLibraryExW` maps the title executable.
+pub fn hold_startup_pe_reservation(reservation: PreferredImageReservation) {
+    let mut guard = STARTUP_PE_RESERVATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(reservation);
+}
+
+/// Releases any held run-start preferred PE VA reservation matching `preferred_base`
+/// (or unconditionally when `preferred_base == 0`).
+pub fn release_startup_pe_reservation(preferred_base: u64) {
+    let mut guard = STARTUP_PE_RESERVATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if preferred_base == 0
+        || guard
+            .as_ref()
+            .is_some_and(|r| r.base == preferred_base as usize)
+    {
+        *guard = None;
+    }
+}
+
+/// Parses a PE32+ image header (full image or header-only prefix) and returns
+/// `(image_base, size_of_image)`.
+fn parse_pe64_base_and_size(pe_bytes: &[u8]) -> Option<(u64, u32)> {
+    if let Ok(pe) = parse_pe64(pe_bytes) {
+        return Some((pe.image_base, pe.size_of_image));
+    }
+    if pe_bytes.len() < 0x40 || &pe_bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32_at(pe_bytes, 0x3c) as usize;
+    let opt = pe_off.checked_add(24)?;
+    let end = opt.checked_add(60)?;
+    if end > pe_bytes.len() || &pe_bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    // PE32+ optional header magic is 0x020b.
+    if u16_at(pe_bytes, opt) != 0x020b {
+        return None;
+    }
+    let image_base = u64_at(pe_bytes, opt + 24);
+    let size_of_image = u32_at(pe_bytes, opt + 56);
+    Some((image_base, size_of_image))
+}
+
 /// Parses a PE32+ image header and reserves its preferred virtual address range
 /// at run start.
 pub fn reserve_title_pe_range_at_start(pe_bytes: &[u8]) -> Option<PreferredImageReservation> {
-    let pe = parse_pe64(pe_bytes).ok()?;
-    reserve_preferred_image_range(pe.image_base, pe.size_of_image)
+    let (image_base, size_of_image) = parse_pe64_base_and_size(pe_bytes)?;
+    reserve_preferred_image_range(image_base, size_of_image)
+}
+
+/// Reads only the PE header prefix of `path`, reserves its preferred virtual
+/// address range, and holds the reservation until `LoadLibraryExW` maps it.
+pub fn reserve_title_pe_range_from_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4096];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    if let Some(res) = reserve_title_pe_range_at_start(&header[..n]) {
+        hold_startup_pe_reservation(res);
+        true
+    } else {
+        false
+    }
 }
 
 /// Applies DIR64 relocations to an in-memory PE image, skipping any target past
@@ -322,6 +392,8 @@ pub struct MappedImage {
     /// `IMAGE_FILE_DLL`: `entry_point` is `DllMain`.
     pub is_dll: bool,
     pub exports: Vec<crate::pe::ExportFunc>,
+    /// Imported DLL names from the PE import directory (for PC-exe detection and diagnostics).
+    pub import_dlls: Vec<String>,
     /// The Windows loader tells this image of every thread (entry thunk in place).
     pub thread_notices: bool,
     /// [`AttachState`] as a `u8`, shared with the entry thunk's target.
@@ -452,6 +524,25 @@ impl MappedImage {
 
     /// As [`Self::load_from_bytes`], with `resolver` deciding every import.
     pub fn load_with(bytes: &[u8], resolver: &mut dyn ImportResolver) -> Result<Self, MapError> {
+        Self::load_inner(bytes, None, resolver)
+    }
+
+    /// As [`Self::load_with`], taking ownership of the raw PE buffer so it can
+    /// be dropped immediately after `LoadLibraryExW` before `patch_iat` and
+    /// recursive title-DLL loading.
+    pub fn load_with_owned(
+        bytes: Vec<u8>,
+        resolver: &mut dyn ImportResolver,
+    ) -> Result<Self, MapError> {
+        Self::load_inner(&[], Some(bytes), resolver)
+    }
+
+    fn load_inner(
+        borrowed: &[u8],
+        mut owned: Option<Vec<u8>>,
+        resolver: &mut dyn ImportResolver,
+    ) -> Result<Self, MapError> {
+        let bytes: &[u8] = owned.as_deref().unwrap_or(borrowed);
         if bytes.len() >= 0x40 && &bytes[0..2] == b"MZ" {
             let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
             if let Some(m_end) = e_lfanew.checked_add(6)
@@ -484,13 +575,45 @@ impl MappedImage {
                 });
             }
         }
-        let prepared = prepare_image(bytes, &pe)?;
-        let original_callbacks = prepared.original_callbacks;
-        // Key the mapped image by the bytes actually written. Preparation can
-        // change between versions or with enabled patches, and a raw staged
-        // network copy must never share this path with the prepared DLL.
-        let path = image_cache_path("prepared", &prepared.bytes);
-        write_if_changed(&path, &prepared.bytes)?;
+
+        // Walk and sort DIR64 relocations once for the whole load (shared
+        // across pre-Haswell patching, relocation count, and TlsSetup).
+        let mut reloc_targets = Vec::new();
+        for_each_dir64_reloc(bytes, &pe, |_, rva| reloc_targets.push(rva));
+        reloc_targets.sort_unstable();
+
+        // Key the cached prepared DLL by (blake3(original), PREP_VERSION, cpu_patch_flags, rt_preset)
+        // under `config.cache_dir/images`. On a warm hit with no CPU instruction
+        // patches, a metadata length check avoids both re-preparing (~115 MB copy)
+        // and reading the cached DLL back from disk.
+        let original_hash = blake3::hash(bytes);
+        let patch_flags = cpu_patch_flags();
+        let rt_preset = crate::bvh_builder::RtQualityPreset::from_env();
+        let path = prepared_image_cache_path(
+            &original_hash,
+            PREP_VERSION,
+            patch_flags,
+            rt_preset,
+            bytes.len(),
+        );
+        let (original_callbacks, notify_slot_rva, patched_cnt_sites) = if patch_flags == 0
+            && let Some((expected_slot, expected_len)) = expected_notify_slot_and_len(bytes, &pe)
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() == expected_len as u64)
+        {
+            let original_callbacks = read_original_tls_callbacks(bytes, &pe)?;
+            (original_callbacks, expected_slot, Vec::new())
+        } else {
+            let prepared = prepare_image_with_relocs(bytes, &pe, Some(&reloc_targets))?;
+            write_cached_image_if_absent(&path, &prepared.bytes)?;
+            let Prepared {
+                bytes: prepared_bytes,
+                original_callbacks,
+                notify_slot_rva,
+                patched_cnt_sites,
+            } = prepared;
+            drop(prepared_bytes);
+            (original_callbacks, notify_slot_rva, patched_cnt_sites)
+        };
 
         let wide: Vec<u16> = path
             .as_os_str()
@@ -502,9 +625,15 @@ impl MappedImage {
             // Its TLS index and IAT were already rewritten by the first load.
             return Err(MapError::AlreadyLoaded { path });
         }
+        // Release the run-start preferred-base reservation right before
+        // `LoadLibraryExW` so the OS maps the title at its preferred VA.
+        release_startup_pe_reservation(pe.image_base);
         // SAFETY: as above. The image has no imports and no entry point, so
         // the loader runs none of its code.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        // Free the raw PE buffer immediately after `LoadLibraryExW` before
+        // `patch_iat` and recursive title-DLL loads to cut peak RAM (~230 MB).
+        drop(owned.take());
         if module.is_null() {
             // SAFETY: no preconditions.
             let code = unsafe { GetLastError() };
@@ -512,11 +641,12 @@ impl MappedImage {
         }
 
         let base = module as *mut u8;
-        crate::bmi_emu::register_patched_cnt_sites(base as u64, &prepared.patched_cnt_sites);
+        crate::bmi_emu::register_patched_cnt_sites(base as u64, &patched_cnt_sites);
         let size = pe.size_of_image as usize;
         // From here on `image`'s `Drop` unmaps the module and unregisters the
         // patch sites, so every early return below cleans up after itself.
         let relocated = base as u64 != pe.image_base;
+        let import_dlls = pe.imports.iter().map(|d| d.dll_name.clone()).collect();
         let mut image = Self {
             module,
             base,
@@ -527,33 +657,27 @@ impl MappedImage {
                 0
             },
             stack_reserve: usize::try_from(pe.stack_reserve).unwrap_or(0),
-            relocations_applied: if relocated {
-                count_dir64_relocs(bytes, &pe)
-            } else {
-                0
-            },
+            relocations_applied: if relocated { reloc_targets.len() } else { 0 },
             bind_report: BindReport::default(),
             tls: None,
             path,
             is_dll: pe.is_dll,
             exports: pe.exports.clone(),
+            import_dlls,
             thread_notices: false,
             attached: std::sync::Arc::new(AtomicU8::new(AttachState::Detached as u8)),
-            patched_cnt_sites: prepared.patched_cnt_sites,
+            patched_cnt_sites,
             released: AtomicBool::new(false),
         };
         resolver.mapped(&image, &pe);
         // SAFETY: the image is mapped at `base` and nothing runs it yet.
         image.bind_report = unsafe { patch_iat(&pe, base, size, resolver) }?;
         // SAFETY: as above.
-        let mut reloc_targets = Vec::new();
-        for_each_dir64_reloc(bytes, &pe, |_, rva| reloc_targets.push(rva));
-        reloc_targets.sort_unstable();
         image.tls = unsafe {
             TlsSetup::init_for_loaded_image(base, &pe, original_callbacks, &reloc_targets)
         }
         .map_err(MapError::Tls)?;
-        if let Some(slot) = prepared.notify_slot_rva {
+        if let Some(slot) = notify_slot_rva {
             notify_targets()
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -915,6 +1039,14 @@ pub struct Prepared {
 ///   only when Strata calls them, after binding;
 /// - `FORCE_INTEGRITY`, checksum and certificate cleared: the copy is unsigned.
 pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> {
+    prepare_image_with_relocs(bytes, pe, None)
+}
+
+fn prepare_image_with_relocs(
+    bytes: &[u8],
+    pe: &Pe64Info,
+    precomputed_reloc_targets: Option<&[u32]>,
+) -> Result<Prepared, MapError> {
     let mut out = bytes.to_vec();
     let pe_off = u32_at(bytes, 0x3c) as usize;
     let opt = pe_off + 24;
@@ -998,16 +1130,23 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
             }
         }
     }
-    let patched_cnt_sites = if !exec_sections.is_empty() {
-        let missing = crate::cpu_features::missing_console_features();
-        let lack_lzcnt = missing.iter().any(|(f, _)| *f == "lzcnt");
-        let lack_tzcnt = missing.iter().any(|(f, _)| *f == "bmi1");
+    let missing = crate::cpu_features::missing_console_features();
+    let lack_lzcnt = missing.iter().any(|(f, _)| *f == "lzcnt");
+    let lack_tzcnt = missing.iter().any(|(f, _)| *f == "bmi1");
+    let patched_cnt_sites = if (lack_lzcnt || lack_tzcnt) && !exec_sections.is_empty() {
         // Bytes the OS loader rebases are pointers, not instructions: a
         // pattern overlapping one must not be patched (the rebase would also
         // corrupt the `UD2`).
-        let mut reloc_targets = Vec::new();
-        for_each_dir64_reloc(bytes, pe, |_, rva| reloc_targets.push(rva));
-        reloc_targets.sort_unstable();
+        let owned_targets;
+        let reloc_targets: &[u32] = if let Some(targets) = precomputed_reloc_targets {
+            targets
+        } else {
+            let mut v = Vec::new();
+            for_each_dir64_reloc(bytes, pe, |_, rva| v.push(rva));
+            v.sort_unstable();
+            owned_targets = v;
+            &owned_targets
+        };
         // Exact: each `.pdata` function is walked on real instruction
         // boundaries; only bytes the walk cannot vouch for fall back to the
         // bytewise heuristic (reported below).
@@ -1019,7 +1158,7 @@ pub fn prepare_image(bytes: &[u8], pe: &Pe64Info) -> Result<Prepared, MapError> 
             lack_lzcnt,
             lack_tzcnt,
             true,
-            |rva, len| !overlaps_dir64_target(&reloc_targets, rva, len),
+            |rva, len| !overlaps_dir64_target(reloc_targets, rva, len),
         );
         if report.uncertain_functions > 0 || report.unpatchable_sites > 0 {
             crate::crash::log_line(&format!(
@@ -1161,9 +1300,109 @@ unsafe extern "system" fn entry_notify(
     1
 }
 
+/// Predicts `(notify_slot_rva, prepared_len)` from raw PE headers without
+/// copying or mutating the image buffer, so warm cache hits can skip
+/// `prepare_image` completely.
+fn expected_notify_slot_and_len(bytes: &[u8], pe: &Pe64Info) -> Option<(Option<u32>, usize)> {
+    if bytes.len() < 0x40 {
+        return None;
+    }
+    let pe_off = u32_at(bytes, 0x3c) as usize;
+    let opt = pe_off.checked_add(24)?;
+    if opt + 40 > bytes.len() {
+        return None;
+    }
+    let nsec = u16_at(bytes, pe_off + 6) as usize;
+    let table = opt.checked_add(u16_at(bytes, pe_off + 20) as usize)?;
+    let new_hdr = table.checked_add(nsec.checked_mul(40)?)?;
+    let headers_end = (pe.size_of_headers as usize).min(bytes.len());
+    let first_raw = pe
+        .sections
+        .iter()
+        .map(|s| s.raw_offset as usize)
+        .filter(|&o| o != 0)
+        .min()
+        .unwrap_or(headers_end);
+    if new_hdr + 40 > headers_end.min(first_raw)
+        || bytes[new_hdr..new_hdr + 40].iter().any(|&b| b != 0)
+    {
+        return Some((None, bytes.len()));
+    }
+    let section_align = u32_at(bytes, opt + 32).max(0x1000);
+    let file_align = u32_at(bytes, opt + 36).max(0x200);
+    let va = pe.size_of_image.next_multiple_of(section_align);
+    let raw = u32::try_from(bytes.len())
+        .ok()?
+        .next_multiple_of(file_align);
+    let expected_len = raw.checked_add(file_align)? as usize;
+    Some((Some(va.checked_add(NOTIFY_SLOT_OFFSET)?), expected_len))
+}
+
+fn read_original_tls_callbacks(bytes: &[u8], pe: &Pe64Info) -> Result<u64, MapError> {
+    if pe.tls_dir_rva == 0 {
+        return Ok(0);
+    }
+    let field_rva = pe
+        .tls_dir_rva
+        .checked_add(TLS_DIR_CALLBACKS_OFFSET as u32)
+        .ok_or(MapError::Prepare("TLS directory RVA overflow"))?;
+    pe.validate_write_target(HeaderWriteTarget::TlsIndex, u64::from(field_rva), 8)
+        .map_err(|_| MapError::Prepare("TLS directory write targets PE headers"))?;
+    let field = rva_to_offset(&pe.sections, field_rva)
+        .filter(|&o| o + 8 <= bytes.len())
+        .ok_or(MapError::Prepare("TLS directory is outside the file"))?;
+    Ok(u64_at(bytes, field))
+}
+
 /// RVA of 20 zero bytes in the file-backed part of a section. (Windows
 /// ignores an import directory inside the headers, and with it the TLS setup.)
+///
+/// Fast path: jumps in O(1) directly to the import table's 20-byte zero
+/// terminator (`import_dir_rva + imports.len() * 20`), falling back to a
+/// linear section scan only when the image has no import directory or a
+/// non-standard terminator.
 fn find_empty_import_descriptor(bytes: &[u8], pe: &Pe64Info) -> Option<u32> {
+    if bytes.len() >= 0x40 {
+        let pe_off = u32_at(bytes, 0x3c) as usize;
+        let opt = pe_off.saturating_add(24);
+        if opt + OPT_DIRS + (DIR_IMPORT + 1) * 8 <= bytes.len() {
+            let num_dirs = u32_at(bytes, opt + OPT_NUM_DIRS) as usize;
+            if num_dirs > DIR_IMPORT {
+                let imp_rva = u32_at(bytes, opt + OPT_DIRS + DIR_IMPORT * 8);
+                if imp_rva != 0
+                    && let Some(term_off) = u32::try_from(pe.imports.len())
+                        .ok()
+                        .and_then(|n| n.checked_mul(IMPORT_DESCRIPTOR_LEN as u32))
+                    && let Some(term_rva) = imp_rva.checked_add(term_off)
+                {
+                    let in_mapped_section = pe.sections.iter().any(|s| {
+                        let mapped = if s.virtual_size == 0 {
+                            s.raw_size
+                        } else {
+                            s.raw_size.min(s.virtual_size)
+                        };
+                        let Some(rel) = term_rva.checked_sub(s.virtual_addr) else {
+                            return false;
+                        };
+                        let Some(rel_end) = rel.checked_add(IMPORT_DESCRIPTOR_LEN as u32) else {
+                            return false;
+                        };
+                        if rel_end > mapped {
+                            return false;
+                        }
+                        let off = s.raw_offset as usize + rel as usize;
+                        off + IMPORT_DESCRIPTOR_LEN <= bytes.len()
+                            && bytes[off..off + IMPORT_DESCRIPTOR_LEN]
+                                .iter()
+                                .all(|&b| b == 0)
+                    });
+                    if in_mapped_section {
+                        return Some(term_rva);
+                    }
+                }
+            }
+        }
+    }
     pe.sections.iter().find_map(|s| {
         let start = s.raw_offset as usize;
         // Raw padding beyond VirtualSize is not part of the mapped section.
@@ -1300,12 +1539,6 @@ fn neutralize_dir64_reloc(out: &mut [u8], pe: &Pe64Info, target_rva: u32) {
     }
 }
 
-fn count_dir64_relocs(bytes: &[u8], pe: &Pe64Info) -> usize {
-    let mut n = 0;
-    for_each_dir64_reloc(bytes, pe, |_, _| n += 1);
-    n
-}
-
 /// Locale-safe ASCII case-folding guard for Turkish (`tr-TR`) and Azerbaijani
 /// (`az-AZ`) Windows locales, where locale-sensitive folding turns `'I'` into
 /// dotless `'ı'` (`U+0131`) or `'i'` into dotted `'İ'` (`U+0130`), breaking
@@ -1326,16 +1559,86 @@ pub fn ascii_eq_ignore_case_locale_safe(a: &str, b: &str) -> bool {
     ascii_fold_locale_safe(a) == ascii_fold_locale_safe(b)
 }
 
-/// Cache path of the prepared copy, unique per original build.
+/// Bump whenever `prepare_image`'s binary output format changes so stale
+/// prepared DLLs under `config.cache_dir/images` are never reused.
+const PREP_VERSION: u32 = 1;
+
+fn cpu_patch_flags() -> u32 {
+    let missing = crate::cpu_features::missing_console_features();
+    let mut flags = 0u32;
+    if missing.iter().any(|(f, _)| *f == "lzcnt") {
+        flags |= 1 << 0;
+    }
+    if missing.iter().any(|(f, _)| *f == "bmi1") {
+        flags |= 1 << 1;
+    }
+    flags
+}
+
+fn image_cache_dir() -> PathBuf {
+    crate::config::runtime().cache_dir.join("images")
+}
+
+/// Cache path of a prepared DLL keyed by
+/// `(blake3(original), prep_version, cpu_patch_flags, rt_preset)`.
+fn prepared_image_cache_path(
+    original_hash: &blake3::Hash,
+    prep_version: u32,
+    patch_flags: u32,
+    rt_preset: crate::bvh_builder::RtQualityPreset,
+    original_len: usize,
+) -> PathBuf {
+    let hex = original_hash.to_hex();
+    let preset = rt_preset.name();
+    image_cache_dir().join(format!(
+        "strata-prepared-v{prep_version}-f{patch_flags:x}-rt{preset}-{}-{original_len:x}.dll",
+        &hex[..32]
+    ))
+}
+
+/// Cache path of a staged or prepared image copy, content-addressed via SIMD BLAKE3
+/// under `config.cache_dir/images` (covered by `strata-cli clear-cache`).
 fn image_cache_path(kind: &str, original: &[u8]) -> PathBuf {
-    // FNV-1a: a file name, not a security boundary.
-    let hash = original.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    });
-    std::env::temp_dir().join("strata-images").join(format!(
-        "strata-{kind}-{hash:016x}-{:x}.dll",
+    let hash = blake3::hash(original);
+    let hex = hash.to_hex();
+    image_cache_dir().join(format!(
+        "strata-{kind}-{}-{:x}.dll",
+        &hex[..32],
         original.len()
     ))
+}
+
+/// Writes a content-addressed cached image only if missing or length-mismatched,
+/// avoiding a ~115 MB full-file disk read-back on warm hits.
+fn write_cached_image_if_absent(path: &Path, bytes: &[u8]) -> Result<(), MapError> {
+    let io = |source| MapError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    if std::fs::metadata(path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    let pid = std::process::id();
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("strata.{pid}.{sequence}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(io)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            // Concurrent process/thread rename race: if the final file now
+            // exists with the expected byte length, treat as success.
+            if std::fs::metadata(path).is_ok_and(|m| m.len() == bytes.len() as u64) {
+                Ok(())
+            } else {
+                Err(io(err))
+            }
+        }
+    }
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), MapError> {
@@ -1375,7 +1678,7 @@ pub fn is_network_share_path(path: &Path) -> bool {
     s.starts_with(r"\\") || s.starts_with("//")
 }
 
-/// Stages a network-share binary into `%TEMP%\strata-images` so `LoadLibraryExW`
+/// Stages a network-share binary into `config.cache_dir/images` so `LoadLibraryExW`
 /// works reliably even when SMB/UNC image mapping fails.
 pub fn stage_network_share_copy(path: &Path) -> Result<PathBuf, MapError> {
     let bytes = std::fs::read(path).map_err(|source| MapError::Read {
@@ -1383,7 +1686,7 @@ pub fn stage_network_share_copy(path: &Path) -> Result<PathBuf, MapError> {
         source,
     })?;
     let local = image_cache_path("staged", &bytes);
-    write_if_changed(&local, &bytes)?;
+    write_cached_image_if_absent(&local, &bytes)?;
     Ok(local)
 }
 
@@ -1748,6 +2051,67 @@ mod tests {
         assert_eq!(
             super::image_cache_path("prepared", prepared),
             super::image_cache_path("prepared", prepared)
+        );
+        // Cached images must live under `config.cache_dir/images` so `clear-cache` covers them.
+        let p = super::image_cache_path("prepared", prepared);
+        assert_eq!(
+            p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str()),
+            Some("images")
+        );
+        let h = blake3::hash(raw);
+        let stock = crate::bvh_builder::RtQualityPreset::Stock;
+        let balanced = crate::bvh_builder::RtQualityPreset::Balanced;
+        let perf = crate::bvh_builder::RtQualityPreset::Performance;
+        let k1 = super::prepared_image_cache_path(&h, 1, 0, stock, raw.len());
+        let k2 = super::prepared_image_cache_path(&h, 2, 0, stock, raw.len());
+        let k3 = super::prepared_image_cache_path(&h, 1, 1, stock, raw.len());
+        let k4 = super::prepared_image_cache_path(&h, 1, 0, balanced, raw.len());
+        let k5 = super::prepared_image_cache_path(&h, 1, 0, perf, raw.len());
+        assert_ne!(k1, k2, "prep_version must differentiate cache key");
+        assert_ne!(k1, k3, "cpu_patch_flags must differentiate cache key");
+        assert_ne!(
+            k1, k4,
+            "STRATA_RT_PRESET=balanced must differentiate cache key"
+        );
+        assert_ne!(
+            k1, k5,
+            "STRATA_RT_PRESET=performance must differentiate cache key"
+        );
+        assert_ne!(
+            k4, k5,
+            "balanced vs performance must differentiate cache key"
+        );
+    }
+
+    #[test]
+    fn reserve_title_pe_range_works_on_header_prefix() {
+        let pe_bytes = TestPe::default().build();
+        let prefix = &pe_bytes[..pe_bytes.len().min(512)];
+        let (base, size) =
+            super::parse_pe64_base_and_size(prefix).expect("header prefix should parse");
+        assert_eq!(base, BASE);
+        assert!(size >= 0x4000);
+    }
+
+    #[test]
+    fn empty_import_descriptor_fast_path_hits_terminator() {
+        let mut pe = TestPe {
+            text: vec![0x90; 64],
+            rdata: vec![0; 0x80],
+            dirs: vec![(1, RDATA + 0x40, 20)],
+            ..Default::default()
+        };
+        // Leave 20 zero bytes at RDATA+0x00 too, so the linear scan would pick
+        // RDATA+0x00, whereas the O(1) import-terminator fast path jumps straight
+        // to RDATA+0x40.
+        pe.rdata[0x20..0x40].fill(0xAA);
+        let bytes = pe.build();
+        let info = parse_pe64(&bytes).unwrap();
+        assert_eq!(
+            find_empty_import_descriptor(&bytes, &info),
+            Some(RDATA + 0x40)
         );
     }
 

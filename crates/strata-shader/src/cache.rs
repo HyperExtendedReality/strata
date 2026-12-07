@@ -3,7 +3,9 @@
 //! Keys translated SPIR-V binaries by `(compiler_version, FNV-1a-64(rdna2_bytes))`
 //! using atomic `.tmp` rename writes so concurrent/crashed runs never corrupt cache entries.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const COMPILER_VERSION: u32 = 12;
@@ -13,14 +15,213 @@ pub const COMPILER_VERSION: u32 = 12;
 pub const COMPILER_SOURCE_HASH: &str = env!("STRATA_SHADER_SOURCE_HASH");
 
 /// Parses [`COMPILER_SOURCE_HASH`] into a `u64` seed for cache key auto-invalidation.
+/// Memoized in a [`OnceLock`] so hot cache-key lookups do not re-parse hex on every call.
+#[inline]
 pub fn compiler_source_hash_u64() -> u64 {
-    u64::from_str_radix(COMPILER_SOURCE_HASH, 16).unwrap_or_else(|_| {
-        COMPILER_SOURCE_HASH
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-            })
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        u64::from_str_radix(COMPILER_SOURCE_HASH, 16).unwrap_or_else(|_| {
+            COMPILER_SOURCE_HASH
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                })
+        })
     })
+}
+
+/// Process-lifetime memoized snapshot of all immutable `cache.rs` environment flags,
+/// skip-hash sets, and the 56-flag [`semantic_flags_seed`].
+#[derive(Debug, Clone)]
+struct CachedCacheEnv {
+    cache_only_mode: bool,
+    mesh_output_strict: bool,
+    mesh_alloc_counts: bool,
+    rdna_opt_level: u32,
+    rdna_float_mode: RdnaFloatMode,
+    rdna_wave32: bool,
+    gather_level_const: bool,
+    null_guard_proof: bool,
+    pack16: bool,
+    exact64: bool,
+    quad_guard: bool,
+    hdr_clamp: bool,
+    early_depth: bool,
+    fp16_round_modes: bool,
+    semantic_flags_seed: u64,
+    skip_pipelines: bool,
+    skip_pipeline_hashes: HashSet<u64>,
+    shader_opt_mask: u32,
+    loops_wave: bool,
+    lds_first_init: bool,
+    bvh_miss: bool,
+    rt_off_skip_hashes: HashSet<u64>,
+    library_config: ShaderLibraryConfig,
+}
+
+impl CachedCacheEnv {
+    fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+        let truthy = |name: &str| lookup(name).is_some_and(|v| v != "0" && !v.is_empty());
+        let truthy_either = |primary: &str, fallback: &str| {
+            lookup(primary)
+                .or_else(|| lookup(fallback))
+                .is_some_and(|v| v != "0" && !v.is_empty())
+        };
+        let cache_only_mode = lookup("STRATA_SHADER_CACHE_ONLY").is_some_and(|v| v != "0");
+        let mesh_output_strict =
+            truthy_either("STRATA_MESH_OUTPUT_STRICT", "VESPER_MESH_OUTPUT_STRICT");
+        let mesh_alloc_counts =
+            truthy_either("STRATA_MESH_ALLOC_COUNTS", "VESPER_MESH_ALLOC_COUNTS");
+        let rdna_opt_level = lookup("STRATA_RDNA_OPT")
+            .or_else(|| lookup("VESPER_RDNA_OPT"))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        let rdna_float_mode = match lookup("STRATA_RDNA_FLOAT")
+            .or_else(|| lookup("VESPER_RDNA_FLOAT"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "strict" | "exact" | "1" => RdnaFloatMode::Strict,
+            "fast" | "2" => RdnaFloatMode::Fast,
+            _ => RdnaFloatMode::Default,
+        };
+        let rdna_wave32 = truthy_either("STRATA_RDNA_WAVE32", "VESPER_RDNA_WAVE32");
+        let gather_level_const = truthy("STRATA_GATHER_LEVEL_CONST");
+        let null_guard_proof = truthy("STRATA_NULL_GUARD_PROOF");
+        let pack16 = truthy("STRATA_PACK16");
+        let exact64 = truthy("STRATA_EXACT64");
+        let quad_guard = truthy("STRATA_QUAD_GUARD");
+        let hdr_clamp = truthy("STRATA_HDR_CLAMP");
+        let early_depth = lookup("STRATA_EARLY_DEPTH").is_none_or(|v| v != "0");
+        let fp16_round_modes = truthy("STRATA_FP16_ROUND_MODES");
+        let semantic_flags_seed = semantic_flags_seed_with(&lookup);
+        let skip_pipelines = truthy("STRATA_SKIP_PIPELINES");
+        let skip_pipeline_hashes = lookup("STRATA_SKIP_PIPELINES")
+            .map(|v| parse_shader_hash_list(&v))
+            .unwrap_or_default();
+        let shader_opt_mask = lookup("STRATA_SHADER_OPT")
+            .or_else(|| lookup("SHADER_OPT"))
+            .and_then(|v| {
+                let t = v.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    t.parse::<u32>().ok()
+                }
+            })
+            .unwrap_or(SHADER_OPT_DEFAULT);
+        let loops_wave = truthy("STRATA_LOOPS_WAVE");
+        let lds_first_init = truthy("STRATA_LDS_FIRST_INIT");
+        let bvh_miss = truthy_either("STRATA_BVH_MISS", "BVH_MISS");
+        let rt_off_skip_hashes = lookup("STRATA_RT_OFF_SKIP_HASHES")
+            .map(|v| parse_shader_hash_list(&v))
+            .unwrap_or_default();
+        let save_interval_s = lookup("STRATA_LIBRARY_SAVE_S")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30);
+        let store_later = lookup("STRATA_LIBRARY_STORE_LATER").is_none_or(|v| v != "0");
+        let trim_max_entries = lookup("STRATA_LIBRARY_TRIM")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4096);
+        let library_config = ShaderLibraryConfig {
+            save_interval_s,
+            store_later,
+            trim_max_entries,
+            skip_pipelines,
+        };
+        Self {
+            cache_only_mode,
+            mesh_output_strict,
+            mesh_alloc_counts,
+            rdna_opt_level,
+            rdna_float_mode,
+            rdna_wave32,
+            gather_level_const,
+            null_guard_proof,
+            pack16,
+            exact64,
+            quad_guard,
+            hdr_clamp,
+            early_depth,
+            fp16_round_modes,
+            semantic_flags_seed,
+            skip_pipelines,
+            skip_pipeline_hashes,
+            shader_opt_mask,
+            loops_wave,
+            lds_first_init,
+            bvh_miss,
+            rt_off_skip_hashes,
+            library_config,
+        }
+    }
+
+    fn from_process_env() -> Self {
+        Self::from_lookup(|name| crate::envx::var(name).ok())
+    }
+}
+
+static CACHED_ENV: std::sync::RwLock<Option<CachedCacheEnv>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ENV_OVERRIDE: std::cell::RefCell<Option<CachedCacheEnv>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn with_cached_env<R>(f: impl FnOnce(&CachedCacheEnv) -> R) -> R {
+    #[cfg(test)]
+    let f = {
+        let mut f = Some(f);
+        let overridden = TEST_ENV_OVERRIDE
+            .with(|cell| cell.borrow().as_ref().map(|env| (f.take().unwrap())(env)));
+        if let Some(res) = overridden {
+            return res;
+        }
+        f.unwrap()
+    };
+    {
+        let guard = CACHED_ENV.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref env) = *guard {
+            return f(env);
+        }
+    }
+    let mut guard = CACHED_ENV.write().unwrap_or_else(|e| e.into_inner());
+    let env = guard.get_or_insert_with(CachedCacheEnv::from_process_env);
+    f(env)
+}
+
+/// Clears the memoized `cache.rs` environment snapshot so unit and downstream
+/// integration tests that mutate process environment variables observe updated values.
+#[doc(hidden)]
+pub fn reset_env_cache_for_tests() {
+    let mut guard = CACHED_ENV.write().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+/// Runs `body` on the current thread with a custom environment lookup overriding
+/// the memoized `cache.rs` snapshot (parallel-test-safe; does not touch process env).
+#[cfg(test)]
+pub fn with_env_override_for_tests<R>(
+    lookup: impl Fn(&str) -> Option<String>,
+    body: impl FnOnce() -> R,
+) -> R {
+    let snapshot = CachedCacheEnv::from_lookup(lookup);
+    let prev = TEST_ENV_OVERRIDE.with(|cell| cell.borrow_mut().replace(snapshot));
+    struct Restore(Option<CachedCacheEnv>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TEST_ENV_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+    let _restore = Restore(prev);
+    body()
 }
 
 /// Canonicalizes shader source/IR text by stripping `//` comments and outer
@@ -38,8 +239,9 @@ pub fn canonicalize_shader_text(src: &str) -> String {
 }
 
 /// Fail-closed cache-only mode (`STRATA_SHADER_CACHE_ONLY=1`).
+#[inline]
 pub fn cache_only_mode_enabled() -> bool {
-    crate::envx::var_os("STRATA_SHADER_CACHE_ONLY").is_some_and(|v| v != "0")
+    with_cached_env(|env| env.cache_only_mode)
 }
 
 /// Per-component graphics/compute cache receipt v2.
@@ -134,17 +336,15 @@ pub const SHADER_AFFECTING_ENV_FLAGS: &[&str] = &[
 ];
 
 /// Returns `true` when strict mesh-shader output validation (`STRATA_MESH_OUTPUT_STRICT=1`) is enabled (Item 2.16).
+#[inline]
 pub fn mesh_output_strict_enabled() -> bool {
-    crate::envx::var_os("STRATA_MESH_OUTPUT_STRICT")
-        .or_else(|| crate::envx::var_os("VESPER_MESH_OUTPUT_STRICT"))
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.mesh_output_strict)
 }
 
 /// Returns `true` when mesh-shader allocation-count tracking (`STRATA_MESH_ALLOC_COUNTS=1`) is enabled (Item 2.16).
+#[inline]
 pub fn mesh_alloc_counts_enabled() -> bool {
-    crate::envx::var_os("STRATA_MESH_ALLOC_COUNTS")
-        .or_else(|| crate::envx::var_os("VESPER_MESH_ALLOC_COUNTS"))
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.mesh_alloc_counts)
 }
 
 /// RDNA float precision/contract mode controlled by `STRATA_RDNA_FLOAT` (Item 2.17).
@@ -156,62 +356,58 @@ pub enum RdnaFloatMode {
 }
 
 /// Returns the RDNA optimization level from `STRATA_RDNA_OPT` (default `1`, `0` disables optional passes) (Item 2.17).
+#[inline]
 pub fn rdna_opt_level() -> u32 {
-    crate::envx::var("STRATA_RDNA_OPT")
-        .or_else(|_| crate::envx::var("VESPER_RDNA_OPT"))
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1)
+    with_cached_env(|env| env.rdna_opt_level)
 }
 
 /// Returns the RDNA float lowering mode from `STRATA_RDNA_FLOAT` (Item 2.17).
+#[inline]
 pub fn rdna_float_mode() -> RdnaFloatMode {
-    let val = crate::envx::var("STRATA_RDNA_FLOAT")
-        .or_else(|_| crate::envx::var("VESPER_RDNA_FLOAT"))
-        .unwrap_or_default();
-    match val.trim().to_ascii_lowercase().as_str() {
-        "strict" | "exact" | "1" => RdnaFloatMode::Strict,
-        "fast" | "2" => RdnaFloatMode::Fast,
-        _ => RdnaFloatMode::Default,
-    }
+    with_cached_env(|env| env.rdna_float_mode)
 }
 
 /// Returns `true` when Wave32 preference (`STRATA_RDNA_WAVE32=1`) is enabled (Item 2.17).
+#[inline]
 pub fn rdna_wave32_enabled() -> bool {
-    crate::envx::var_os("STRATA_RDNA_WAVE32")
-        .or_else(|| crate::envx::var_os("VESPER_RDNA_WAVE32"))
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.rdna_wave32)
 }
 
 /// Returns `true` when constant-LOD gather lowering (`STRATA_GATHER_LEVEL_CONST=1`) is enabled (Item 2.18).
+#[inline]
 pub fn gather_level_const_enabled() -> bool {
-    crate::envx::var_os("STRATA_GATHER_LEVEL_CONST").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.gather_level_const)
 }
 
 /// Returns `true` when null-guard elision proof (`STRATA_NULL_GUARD_PROOF=1`) is enabled (Item 2.18).
+#[inline]
 pub fn null_guard_proof_enabled() -> bool {
-    crate::envx::var_os("STRATA_NULL_GUARD_PROOF").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.null_guard_proof)
 }
 
 /// Returns `true` when 16-bit packing optimization (`STRATA_PACK16=1`) is enabled (Item 2.18).
+#[inline]
 pub fn pack16_enabled() -> bool {
-    crate::envx::var_os("STRATA_PACK16").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.pack16)
 }
 
 /// Returns `true` when LDS-ordered 64-lane wave folding (`STRATA_EXACT64=1`) is enabled (Item 2.9).
+#[inline]
 pub fn exact64_enabled() -> bool {
-    crate::envx::var_os("STRATA_EXACT64").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.exact64)
 }
 
 /// Returns `true` when pixel quad read inactive-lane guard (`STRATA_QUAD_GUARD=1`) is enabled (Item 2.11).
+#[inline]
 pub fn quad_guard_enabled() -> bool {
-    crate::envx::var_os("STRATA_QUAD_GUARD").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.quad_guard)
 }
 
 /// Returns `true` when pixel-shader float color output HDR clamping
 /// (`STRATA_HDR_CLAMP`) is enabled (Item 2.8).
+#[inline]
 pub fn hdr_clamp_enabled() -> bool {
-    crate::envx::var_os("STRATA_HDR_CLAMP").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.hdr_clamp)
 }
 
 /// `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER`).
@@ -219,9 +415,9 @@ pub const DB_SHADER_CONTROL_EARLY_DEPTH_BIT: u32 = 1 << 12;
 
 /// Returns `true` when `STRATA_EARLY_DEPTH` (or `STRATA_EARLY_DEPTH`) is enabled.
 /// Default: `true`.
+#[inline]
 pub fn early_depth_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_EARLY_DEPTH").is_none_or(|v| v != "0");
-    strata
+    with_cached_env(|env| env.early_depth)
 }
 
 /// Selective per-container cache-key predicate for `STRATA_EARLY_DEPTH`:
@@ -245,8 +441,9 @@ pub fn hash_rdna2_with_early_depth(words: &[u32], db_shader_control: u32) -> u64
 
 /// Opt-in FP16 rounding-mode preservation (`STRATA_FP16_ROUND_MODES=1` or
 /// `STRATA_FP16_ROUND_MODES=1`). Included in the shader cache key.
+#[inline]
 pub fn fp16_round_modes_enabled() -> bool {
-    crate::envx::var_os("STRATA_FP16_ROUND_MODES").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.fp16_round_modes)
 }
 
 fn semantic_flags_seed_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
@@ -265,8 +462,9 @@ fn semantic_flags_seed_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
     h
 }
 
+#[inline]
 fn semantic_flags_seed() -> u64 {
-    semantic_flags_seed_with(|name| crate::envx::var(name).ok())
+    with_cached_env(|env| env.semantic_flags_seed)
 }
 
 pub fn hash_rdna2(words: &[u32]) -> u64 {
@@ -459,8 +657,9 @@ impl ShaderDiskCache {
 }
 
 /// Returns `true` when `STRATA_SKIP_PIPELINES` (or `STRATA_SKIP_PIPELINES`) is enabled.
+#[inline]
 pub fn skip_pipelines_enabled() -> bool {
-    crate::envx::var_os("STRATA_SKIP_PIPELINES").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.skip_pipelines)
 }
 
 /// Parses a comma-, semicolon-, or whitespace-separated list of 64-bit shader
@@ -489,17 +688,16 @@ pub fn parse_shader_hash_list(raw: &str) -> std::collections::HashSet<u64> {
 /// Returns the per-shader hash skip list parsed from `STRATA_SKIP_PIPELINES` or
 /// `STRATA_SKIP_PIPELINES` (Item 50).
 pub fn skip_pipeline_hashes_from_env() -> std::collections::HashSet<u64> {
-    crate::envx::var("STRATA_SKIP_PIPELINES")
-        .ok()
-        .map(|v| parse_shader_hash_list(&v))
-        .unwrap_or_default()
+    with_cached_env(|env| env.skip_pipeline_hashes.clone())
 }
 
 /// Early pre-compilation check for `STRATA_SKIP_PIPELINES`:
 /// returns `true` if `shader_digest` is present in the per-shader skip list.
+#[inline]
 pub fn should_skip_pipeline(shader_digest: u64) -> bool {
-    let hashes = skip_pipeline_hashes_from_env();
-    !hashes.is_empty() && hashes.contains(&shader_digest)
+    with_cached_env(|env| {
+        !env.skip_pipeline_hashes.is_empty() && env.skip_pipeline_hashes.contains(&shader_digest)
+    })
 }
 
 /// Default `SHADER_OPT` bitmask (`63` = bits 0..5 enabled, cross-branch raw SRV reuse off).
@@ -508,60 +706,50 @@ pub const SHADER_OPT_DEFAULT: u32 = 63;
 pub const SHADER_OPT_CROSS_BRANCH_RAW_SRV_REUSE: u32 = 1 << 7;
 
 /// Returns the active `STRATA_SHADER_OPT` / `SHADER_OPT` bitmask (Item 51).
+#[inline]
 pub fn shader_opt_mask() -> u32 {
-    crate::envx::var("STRATA_SHADER_OPT")
-        .ok()
-        .or_else(|| crate::envx::var("SHADER_OPT").ok())
-        .and_then(|v| {
-            let t = v.trim();
-            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                u32::from_str_radix(hex, 16).ok()
-            } else {
-                t.parse::<u32>().ok()
-            }
-        })
-        .unwrap_or(SHADER_OPT_DEFAULT)
+    with_cached_env(|env| env.shader_opt_mask)
 }
 
 /// Returns `true` when experimental cross-branch raw SRV load reuse is enabled
 /// (`STRATA_SHADER_OPT=191` or any mask with bit 7 set).
+#[inline]
 pub fn cross_branch_raw_srv_reuse_enabled() -> bool {
     (shader_opt_mask() & SHADER_OPT_CROSS_BRANCH_RAW_SRV_REUSE) != 0
 }
 
 /// Returns `true` when wave-loop lowering (`STRATA_LOOPS_WAVE`)
 /// is enabled (Item 53).
+#[inline]
 pub fn loops_wave_enabled() -> bool {
-    crate::envx::var_os("STRATA_LOOPS_WAVE").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.loops_wave)
 }
 
 /// Returns `true` when LDS first-use zero-initialization (`STRATA_LDS_FIRST_INIT` /
 /// `STRATA_LDS_FIRST_INIT`) is enabled (Item 53).
+#[inline]
 pub fn lds_first_init_enabled() -> bool {
-    crate::envx::var_os("STRATA_LDS_FIRST_INIT").is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.lds_first_init)
 }
 
 /// Returns `true` when BVH miss-stub emission (`STRATA_BVH_MISS` /
 /// `BVH_MISS`) is enabled (Item 44).
+#[inline]
 pub fn bvh_miss_enabled() -> bool {
-    crate::envx::var_os("STRATA_BVH_MISS")
-        .or_else(|| crate::envx::var_os("BVH_MISS"))
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    with_cached_env(|env| env.bvh_miss)
 }
 
 /// Returns the RT-off shader hash skip list parsed from `STRATA_RT_OFF_SKIP_HASHES`
 /// or `STRATA_RT_OFF_SKIP_HASHES` (Item 44).
 pub fn rt_off_skip_hashes_from_env() -> std::collections::HashSet<u64> {
-    crate::envx::var("STRATA_RT_OFF_SKIP_HASHES")
-        .ok()
-        .map(|v| parse_shader_hash_list(&v))
-        .unwrap_or_default()
+    with_cached_env(|env| env.rt_off_skip_hashes.clone())
 }
 
 /// Returns `true` when `bvh_miss_enabled()` is active and `shader_digest` is in the
 /// RT-off shader hash skip list (Item 44).
+#[inline]
 pub fn should_skip_rt_shader(shader_digest: u64) -> bool {
-    bvh_miss_enabled() && rt_off_skip_hashes_from_env().contains(&shader_digest)
+    with_cached_env(|env| env.bvh_miss && env.rt_off_skip_hashes.contains(&shader_digest))
 }
 
 /// Configuration for deferred / periodic shader library saving and trimming
@@ -591,23 +779,9 @@ impl Default for ShaderLibraryConfig {
 }
 
 impl ShaderLibraryConfig {
+    #[inline]
     pub fn from_env() -> Self {
-        let save_interval_s = crate::envx::var("STRATA_LIBRARY_SAVE_S")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let store_later =
-            crate::envx::var_os("STRATA_LIBRARY_STORE_LATER").is_none_or(|v| v != "0");
-        let trim_max_entries = crate::envx::var("STRATA_LIBRARY_TRIM")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4096);
-        Self {
-            save_interval_s,
-            store_later,
-            trim_max_entries,
-            skip_pipelines: skip_pipelines_enabled(),
-        }
+        with_cached_env(|env| env.library_config)
     }
 }
 
@@ -923,5 +1097,54 @@ mod tests {
         let disk = ShaderDiskCache::new(&dir);
         assert_eq!(disk.load_key(0xABCD), Some(spv));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memoized_env_flags_support_test_override_and_reset() {
+        let words = [0xbf81_0000u32, 0xdead_beef];
+        let base_hash = with_env_override_for_tests(
+            |_| None,
+            || {
+                assert!(!cache_only_mode_enabled());
+                assert!(early_depth_enabled());
+                assert_eq!(rdna_opt_level(), 1);
+                assert_eq!(rdna_float_mode(), RdnaFloatMode::Default);
+                assert_eq!(shader_opt_mask(), SHADER_OPT_DEFAULT);
+                assert!(!should_skip_pipeline(0x1234));
+                hash_rdna2(&words)
+            },
+        );
+
+        let toggled_hash = with_env_override_for_tests(
+            |name| match name {
+                "STRATA_SHADER_CACHE_ONLY" => Some("1".to_string()),
+                "STRATA_EARLY_DEPTH" => Some("0".to_string()),
+                "STRATA_RDNA_OPT" => Some("0".to_string()),
+                "STRATA_RDNA_FLOAT" => Some("strict".to_string()),
+                "STRATA_SHADER_OPT" => Some("191".to_string()),
+                "STRATA_SKIP_PIPELINES" => Some("0x1234".to_string()),
+                "STRATA_BVH_MISS" => Some("1".to_string()),
+                "STRATA_RT_OFF_SKIP_HASHES" => Some("0x5678".to_string()),
+                "STRATA_WAVE64_FOLD" => Some("1".to_string()),
+                _ => None,
+            },
+            || {
+                assert!(cache_only_mode_enabled());
+                assert!(!early_depth_enabled());
+                assert_eq!(rdna_opt_level(), 0);
+                assert_eq!(rdna_float_mode(), RdnaFloatMode::Strict);
+                assert_eq!(shader_opt_mask(), 191);
+                assert!(cross_branch_raw_srv_reuse_enabled());
+                assert!(should_skip_pipeline(0x1234));
+                assert!(!should_skip_pipeline(0x9999));
+                assert!(should_skip_rt_shader(0x5678));
+                hash_rdna2(&words)
+            },
+        );
+        assert_ne!(base_hash, toggled_hash);
+        // Memoized source hash is stable across repeated calls.
+        assert_eq!(compiler_source_hash_u64(), compiler_source_hash_u64());
+        // Calling reset_env_cache_for_tests() succeeds cleanly.
+        reset_env_cache_for_tests();
     }
 }

@@ -55,6 +55,166 @@ impl SparseTileTable {
 // Residency Manager (`MakeResident` / `Evict` / Budget)
 // ============================================================================
 
+/// Strict 4-class eviction order for VRAM pressure management:
+/// `Cache` -> `Placeable` (demotes Tier 2 VRAM mirror -> Tier 1 zero-copy host)
+/// -> `TitleDemand` -> `Required` (pinned / never auto-evicted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum EvictionClass {
+    /// Ephemeral caches / scratch copies — evicted first.
+    Cache = 0,
+    /// Placeable Tier 2 VRAM mirrors — demoted to Tier 1 zero-copy host before evicting title demand.
+    Placeable = 1,
+    /// Title-demanded resident resources.
+    #[default]
+    TitleDemand = 2,
+    /// Required frame-critical resources — spared from automatic eviction.
+    Required = 3,
+}
+
+/// One eviction/demotion step emitted by [`ResidencyManager::evict_by_4class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictionPlanEntry {
+    pub id: u64,
+    pub class: EvictionClass,
+    pub size_bytes: u64,
+    /// True for `EvictionClass::Placeable`: caller should demote Tier 2 -> Tier 1
+    /// instead of discarding backing data.
+    pub demote_tier2_to_tier1: bool,
+}
+
+/// Refresh interval (50 ms) for `VK_EXT_memory_budget` queries during loading screens
+/// when frame numbers do not advance rapidly.
+pub const CARD_BUDGET_LOAD_REFRESH_MS: u64 = 50;
+
+/// Minimum safety margin (256 MiB) reserved below the effective card budget.
+pub const CARD_BUDGET_MIN_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Computes the safety margin `max(budget / 16, 256 MiB)` clamped to `budget`.
+#[inline]
+pub const fn card_budget_safety_margin(budget_bytes: u64) -> u64 {
+    let sixteenth = budget_bytes / 16;
+    let margin = if sixteenth > CARD_BUDGET_MIN_MARGIN_BYTES {
+        sixteenth
+    } else {
+        CARD_BUDGET_MIN_MARGIN_BYTES
+    };
+    if margin > budget_bytes {
+        budget_bytes
+    } else {
+        margin
+    }
+}
+
+/// Parses `STRATA_CARD_BUDGET` simulation override (supports plain MiB integer,
+/// or suffixed `G`/`GiB`/`M`/`MiB`/`B`).
+pub fn card_budget_override_from<F: Fn(&str) -> Option<String>>(get: F) -> Option<u64> {
+    let raw = get("STRATA_CARD_BUDGET")?;
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let upper = s.to_ascii_uppercase();
+    let (num_str, mult) = if let Some(n) = upper.strip_suffix("GIB") {
+        (n, 1024 * 1024 * 1024u64)
+    } else if let Some(n) = upper.strip_suffix('G') {
+        (n, 1024 * 1024 * 1024u64)
+    } else if let Some(n) = upper.strip_suffix("MIB") {
+        (n, 1024 * 1024u64)
+    } else if let Some(n) = upper.strip_suffix('M') {
+        (n, 1024 * 1024u64)
+    } else if let Some(n) = upper.strip_suffix('B') {
+        (n, 1u64)
+    } else {
+        (upper.as_str(), 1024 * 1024u64)
+    };
+    let val = num_str.trim().parse::<u64>().ok()?;
+    (val > 0).then(|| val.saturating_mul(mult))
+}
+
+/// Reads `STRATA_CARD_BUDGET` from the process environment.
+pub fn card_budget_override_bytes() -> Option<u64> {
+    card_budget_override_from(|k| crate::envx::var(k).ok())
+}
+
+/// Per-frame cached `VK_EXT_memory_budget` snapshot (or 50 ms cadence during loads),
+/// with optional `STRATA_CARD_BUDGET` simulation override and safety margin.
+#[derive(Debug, Clone)]
+pub struct CachedBudgetSnapshot {
+    snapshot: HeapBudgetSnapshot,
+    last_frame: Option<u64>,
+    last_refresh: Option<std::time::Instant>,
+    load_refresh_interval: std::time::Duration,
+    override_budget_bytes: Option<u64>,
+}
+
+impl Default for CachedBudgetSnapshot {
+    fn default() -> Self {
+        Self::new(card_budget_override_bytes())
+    }
+}
+
+impl CachedBudgetSnapshot {
+    pub fn new(override_budget_bytes: Option<u64>) -> Self {
+        Self {
+            snapshot: HeapBudgetSnapshot::default(),
+            last_frame: None,
+            last_refresh: None,
+            load_refresh_interval: std::time::Duration::from_millis(CARD_BUDGET_LOAD_REFRESH_MS),
+            override_budget_bytes,
+        }
+    }
+
+    /// Returns the cached `HeapBudgetSnapshot` if fresh for `frame` (or within
+    /// 50 ms during loading); otherwise invokes `query` once and caches the result.
+    pub fn get_or_refresh<F>(
+        &mut self,
+        frame: u64,
+        is_loading: bool,
+        now: std::time::Instant,
+        query: F,
+    ) -> HeapBudgetSnapshot
+    where
+        F: FnOnce() -> HeapBudgetSnapshot,
+    {
+        let cache_hit = if is_loading {
+            self.last_refresh
+                .is_some_and(|t| now.saturating_duration_since(t) < self.load_refresh_interval)
+        } else {
+            self.last_frame == Some(frame)
+        };
+        if cache_hit {
+            return self.snapshot;
+        }
+        let mut snap = query();
+        if let Some(cap) = self.override_budget_bytes {
+            snap.device_local_budget = if snap.device_local_budget == 0 {
+                cap
+            } else {
+                snap.device_local_budget.min(cap)
+            };
+        }
+        self.snapshot = snap;
+        self.last_frame = Some(frame);
+        self.last_refresh = Some(now);
+        snap
+    }
+
+    pub fn last_snapshot(&self) -> HeapBudgetSnapshot {
+        self.snapshot
+    }
+
+    /// Effective device-local budget after `STRATA_CARD_BUDGET` override (if any).
+    pub fn effective_budget_bytes(&self) -> u64 {
+        self.snapshot.device_local_budget
+    }
+
+    /// Target usage ceiling after subtracting the `max(budget/16, 256 MiB)` safety margin.
+    pub fn target_bytes_with_margin(&self) -> u64 {
+        let budget = self.effective_budget_bytes();
+        budget.saturating_sub(card_budget_safety_margin(budget))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResidentObject {
     pub id: u64,
@@ -63,6 +223,8 @@ pub struct ResidentObject {
     pub last_used_frame: u64,
     /// Per-heap-class residency priority (`0..=255`, higher = evict later, M5).
     pub priority: u8,
+    /// 4-class eviction tier (`Cache` -> `Placeable` -> `TitleDemand` -> `Required`).
+    pub eviction_class: EvictionClass,
     owner: Option<crate::vram_ledger::VramOwner>,
 }
 
@@ -244,6 +406,8 @@ pub struct ResidencyManager {
     pub commit_valve: crate::commit_valve::CommitChargeValve,
     pub soft_pages: crate::soft_pages::SoftPageTable,
     pub trim_config: crate::trim_policy::GranularTrimConfig,
+    pub snapshot_pool: crate::trim_policy::SnapshotReturnPool,
+    pub cached_budget: CachedBudgetSnapshot,
     pub procmem: crate::procmem::ProcMemCensus,
     pub os_reservation: crate::vram::OsVramReservation,
     pub page_adaptive: AdaptivePageMigrationBudget,
@@ -280,13 +444,18 @@ impl ResidencyReservation {
 
 impl ResidencyManager {
     pub fn new(budget_bytes: u64) -> Self {
+        let trim_config = crate::trim_policy::GranularTrimConfig::from_env();
+        let snapshot_pool =
+            crate::trim_policy::SnapshotReturnPool::new(trim_config.snapshot_pool_mb);
         Self {
             budget_bytes,
             resident_bytes: 0,
             ledger: crate::vram_ledger::VramLedger::new(true, budget_bytes),
             commit_valve: crate::commit_valve::CommitChargeValve::default(),
             soft_pages: crate::soft_pages::SoftPageTable::default(),
-            trim_config: crate::trim_policy::GranularTrimConfig::from_env(),
+            trim_config,
+            snapshot_pool,
+            cached_budget: CachedBudgetSnapshot::default(),
             procmem: crate::procmem::ProcMemCensus::default(),
             os_reservation: crate::vram::OsVramReservation::request(budget_bytes, budget_bytes / 2),
             page_adaptive: AdaptivePageMigrationBudget::default(),
@@ -367,6 +536,97 @@ impl ResidencyManager {
             self.trim_config.snapshot_pool_mb,
             normal_idle_ms,
         )
+    }
+
+    /// Returns a completed submission's CPU snapshot buffer to `snapshot_pool`
+    /// via `trim_policy::SnapshotReturnPool::give_back`. Under budget or commit
+    /// pressure, returns `false` so the caller releases it directly to the OS.
+    pub fn give_back_snapshot(&mut self, snapshot_id: u64, bytes: u64) -> bool {
+        let under_pressure =
+            self.over_budget() || !self.commit_valve.allow_speculative_alloc_live(bytes);
+        let kept = self
+            .snapshot_pool
+            .give_back(snapshot_id, bytes, under_pressure);
+        if kept {
+            self.procmem
+                .record_alloc(crate::procmem::MemBucket::StagingRing, bytes);
+        }
+        kept
+    }
+
+    /// Drains excess idle CPU snapshots from `snapshot_pool` (dropping the cap to 0
+    /// when over budget) and returns their IDs for immediate OS release.
+    pub fn drain_excess_snapshots(&mut self) -> Vec<u64> {
+        self.snapshot_pool.excess_snapshots(self.over_budget())
+    }
+
+    /// Registers a resident object with an explicit 4-class eviction tier.
+    pub fn register_classified(
+        &mut self,
+        id: u64,
+        class: EvictionClass,
+        size_bytes: u64,
+        frame: u64,
+    ) {
+        let prio = match class {
+            EvictionClass::Cache => 16,
+            EvictionClass::Placeable => 64,
+            EvictionClass::TitleDemand => 128,
+            EvictionClass::Required => 255,
+        };
+        self.register_with_priority(id, size_bytes, frame, prio);
+        if let Some(obj) = self.objects.get_mut(&id) {
+            obj.eviction_class = class;
+        }
+    }
+
+    /// Enforces strict 4-class eviction order (`Cache` -> `Placeable` [demote Tier 2 -> Tier 1]
+    /// -> `TitleDemand`; `Required` is spared) down to `budget_bytes - max(budget/16, 256 MiB)`.
+    pub fn evict_by_4class(
+        &mut self,
+        budget_bytes: u64,
+        current_frame: u64,
+        min_idle_frames: u64,
+    ) -> Vec<EvictionPlanEntry> {
+        let target = budget_bytes.saturating_sub(card_budget_safety_margin(budget_bytes));
+        if self.resident_bytes.saturating_add(self.reserved_bytes) <= target {
+            return Vec::new();
+        }
+        // Drain pooled snapshots first before touching GPU-resident objects.
+        let _ = self.snapshot_pool.excess_snapshots(true);
+
+        let mut candidates: Vec<(EvictionClass, u64, u64, u64)> = self
+            .objects
+            .values()
+            .filter(|o| {
+                o.residency_count > 0
+                    && o.eviction_class != EvictionClass::Required
+                    && current_frame.saturating_sub(o.last_used_frame) >= min_idle_frames
+            })
+            .map(|o| (o.eviction_class, o.last_used_frame, o.id, o.size_bytes))
+            .collect();
+        candidates.sort_by_key(|&(class, frame, id, _)| (class, frame, id));
+
+        let mut plan = Vec::new();
+        for (class, _, id, size_bytes) in candidates {
+            if self.resident_bytes.saturating_add(self.reserved_bytes) <= target {
+                break;
+            }
+            let old = self.accounting_snapshot(id);
+            let Some(obj) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            obj.residency_count = 0;
+            self.resident_bytes = self.resident_bytes.saturating_sub(obj.size_bytes);
+            self.reconcile_accounting(old, None);
+            plan.push(EvictionPlanEntry {
+                id,
+                class,
+                size_bytes,
+                demote_tier2_to_tier1: class == EvictionClass::Placeable,
+            });
+        }
+        plan
     }
 
     /// Returns whether a speculative allocation of `request_bytes` is allowed by
@@ -525,6 +785,9 @@ impl ResidencyManager {
         {
             return Vec::new();
         }
+        if tier != PressureTier::Normal {
+            let _ = self.snapshot_pool.excess_snapshots(true);
+        }
         let mut evicted = Vec::new();
         for id in self.eviction_candidates(idle, current_frame) {
             if self.resident_bytes.saturating_add(self.reserved_bytes) <= target {
@@ -585,6 +848,7 @@ impl ResidencyManager {
                     residency_count: 1,
                     last_used_frame: frame,
                     priority,
+                    eviction_class: EvictionClass::TitleDemand,
                     owner: None,
                 });
                 self.resident_bytes = self.resident_bytes.saturating_add(size_bytes);
@@ -2168,5 +2432,79 @@ mod duplicate_residency_and_prospective_budget_tests {
         assert_eq!(mgr.evict_under_pressure(PressureTier::Mild, 0, 10), vec![1]);
         assert!(mgr.release_reservation(r));
         assert!(mgr.accounting_consistent());
+    }
+
+    #[test]
+    fn cached_budget_snapshot_and_4class_eviction_order() {
+        assert_eq!(
+            card_budget_override_from(|k| (k == "STRATA_CARD_BUDGET").then(|| "8G".into())),
+            Some(8 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            card_budget_override_from(|k| (k == "STRATA_CARD_BUDGET").then(|| "4096".into())),
+            Some(4096 * 1024 * 1024)
+        );
+        // Margin is max(budget/16, 256 MiB).
+        assert_eq!(
+            card_budget_safety_margin(2 * 1024 * 1024 * 1024),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            card_budget_safety_margin(16 * 1024 * 1024 * 1024),
+            1024 * 1024 * 1024
+        );
+
+        let mut cache = CachedBudgetSnapshot::new(Some(6 * 1024 * 1024 * 1024));
+        let mut calls = 0u32;
+        let t0 = std::time::Instant::now();
+        let make_snap = |c: &mut u32| {
+            *c += 1;
+            HeapBudgetSnapshot {
+                device_local_budget: 12 * 1024 * 1024 * 1024,
+                device_local_used: 2 * 1024 * 1024 * 1024,
+                ..Default::default()
+            }
+        };
+        let s1 = cache.get_or_refresh(10, false, t0, || make_snap(&mut calls));
+        assert_eq!(s1.device_local_budget, 6 * 1024 * 1024 * 1024);
+        assert_eq!(calls, 1);
+        // Same frame hits cache.
+        let _ = cache.get_or_refresh(10, false, t0, || make_snap(&mut calls));
+        assert_eq!(calls, 1);
+        // During loading, within 50ms hits cache; after 50ms refreshes.
+        let _ = cache.get_or_refresh(10, true, t0 + std::time::Duration::from_millis(20), || {
+            make_snap(&mut calls)
+        });
+        assert_eq!(calls, 1);
+        let _ = cache.get_or_refresh(10, true, t0 + std::time::Duration::from_millis(60), || {
+            make_snap(&mut calls)
+        });
+        assert_eq!(calls, 2);
+
+        // 4-class eviction order: Cache -> Placeable (demote Tier 2 -> Tier 1) -> TitleDemand, sparing Required.
+        let gib = 1024 * 1024 * 1024;
+        let mut mgr = ResidencyManager::new(gib);
+        mgr.register_classified(1, EvictionClass::Required, 300 << 20, 0);
+        mgr.register_classified(2, EvictionClass::TitleDemand, 300 << 20, 0);
+        mgr.register_classified(3, EvictionClass::Placeable, 300 << 20, 0);
+        mgr.register_classified(4, EvictionClass::Cache, 300 << 20, 0);
+        // Budget = 1 GiB -> margin = 256 MiB -> target = 768 MiB. Resident = 1200 MiB.
+        // Evicting 4 (Cache, 300M) -> 900M, then 3 (Placeable, 300M) -> 600M <= 768M.
+        let plan = mgr.evict_by_4class(gib, 10, 1);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].id, 4);
+        assert_eq!(plan[0].class, EvictionClass::Cache);
+        assert!(!plan[0].demote_tier2_to_tier1);
+        assert_eq!(plan[1].id, 3);
+        assert_eq!(plan[1].class, EvictionClass::Placeable);
+        assert!(plan[1].demote_tier2_to_tier1);
+        assert!(mgr.is_resident(1));
+        assert!(mgr.is_resident(2));
+
+        // Verify live `give_back_snapshot` drops when over budget.
+        assert!(mgr.give_back_snapshot(99, 1024));
+        mgr.register_classified(5, EvictionClass::TitleDemand, 800 << 20, 10);
+        assert!(mgr.over_budget());
+        assert!(!mgr.give_back_snapshot(100, 1024));
     }
 }

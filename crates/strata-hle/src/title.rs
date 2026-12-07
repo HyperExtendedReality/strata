@@ -107,6 +107,11 @@ struct Registry {
     pending: Vec<(String, usize, Vec<ExportFunc>)>,
     main: Option<&'static TitleModule>,
     search_dirs: Vec<PathBuf>,
+    /// Cached lowercase filename -> full path map for `search_dirs` so IAT
+    /// binding resolves title DLLs in O(1) without repeated `read_dir` scans.
+    dll_cache: std::collections::HashMap<String, PathBuf>,
+    /// Snapshot of `search_dirs` for which `dll_cache` was built.
+    dll_cache_dirs: Vec<PathBuf>,
     /// DLLs bound but not yet attached, dependencies first.
     unattached: Vec<&'static TitleModule>,
     /// DLLs in successful process-attach order.
@@ -195,11 +200,48 @@ pub fn title_module_at(addr: usize) -> Option<(String, usize)> {
         .map(|m| (m.name.clone(), m.base()))
 }
 
-/// The file of a DLL the title ships, if `name` is one.
-fn title_dll_file(name: &str) -> Option<PathBuf> {
-    find_title_dll(&registry().search_dirs.clone(), name)
+fn build_dll_cache(dirs: &[PathBuf]) -> std::collections::HashMap<String, PathBuf> {
+    let mut cache = std::collections::HashMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let key = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                cache.entry(key).or_insert(path);
+            }
+        }
+    }
+    cache
 }
 
+/// The file of a DLL the title ships, if `name` is one (O(1) cached lookup).
+fn title_dll_file(name: &str) -> Option<PathBuf> {
+    let key = name.to_ascii_lowercase();
+    let mut reg = registry();
+    if reg.dll_cache_dirs != reg.search_dirs {
+        reg.dll_cache = build_dll_cache(&reg.search_dirs);
+        reg.dll_cache_dirs = reg.search_dirs.clone();
+    }
+    reg.dll_cache.get(&key).cloned()
+}
+
+/// Like [`title_dll_file`], refreshing the directory cache once on a miss
+/// (for late runtime `LoadLibrary` calls).
+fn title_dll_file_or_refresh(name: &str) -> Option<PathBuf> {
+    if let Some(path) = title_dll_file(name) {
+        return Some(path);
+    }
+    let key = name.to_ascii_lowercase();
+    let mut reg = registry();
+    reg.dll_cache = build_dll_cache(&reg.search_dirs);
+    reg.dll_cache_dirs = reg.search_dirs.clone();
+    reg.dll_cache.get(&key).cloned()
+}
+
+#[cfg(test)]
 fn find_title_dll(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter().find_map(|dir| {
         std::fs::read_dir(dir)
@@ -405,7 +447,7 @@ fn load_module(name: &str, path: &Path) -> Result<&'static TitleModule, MapError
         name: name.to_owned(),
         deps: Vec::new(),
     };
-    let result = MappedImage::load_with(&bytes, &mut resolver);
+    let result = MappedImage::load_with_owned(bytes, &mut resolver);
     registry().pending.retain(|(n, ..)| n != name);
     let image = result?;
     // Each title module bound into holds a reference for this importer.
@@ -659,7 +701,12 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
     if !dirs.iter().any(|dir| dir == package_dir) {
         dirs.push(package_dir.to_path_buf());
     }
-    registry().search_dirs = dirs;
+    {
+        let mut reg = registry();
+        reg.dll_cache = build_dll_cache(&dirs);
+        reg.dll_cache_dirs = dirs.clone();
+        reg.search_dirs = dirs;
+    }
     let name = module_file_name(&path.to_string_lossy());
     let main = match load_module(&name, path) {
         Ok(main) => main,
@@ -705,7 +752,8 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
                 .join(", ")
         ));
     }
-    if crate::loader::looks_like_pc_exe(&[name.as_str()]) {
+    let import_names: Vec<&str> = main.image.import_dlls.iter().map(String::as_str).collect();
+    if crate::loader::looks_like_pc_exe(&import_names) {
         eprintln!(
             "[strata-hle] WARNING: '{name}' appears to be a standard PC binary rather than an Xbox/GDK console title"
         );
@@ -1270,7 +1318,7 @@ fn load_library_for_title(raw: &str, flags: u32) -> Option<Handle> {
     if !may_be_title_dll(&name) {
         return None;
     }
-    let path = title_dll_file(&name)?;
+    let path = title_dll_file_or_refresh(&name)?;
     let _lock = lock_loader();
     let start = registry().unattached.len();
     match load_module(&name, &path) {

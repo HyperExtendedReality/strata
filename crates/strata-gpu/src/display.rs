@@ -1978,28 +1978,41 @@ impl Display {
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
             let cmds = [slot.cmd];
             let signals = [self.blitted[index as usize]];
-            let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             dev.reset_fences(&[slot.fence])?;
-            dev.queue_submit(
-                runner.queue,
-                &[vk::SubmitInfo::default()
-                    .wait_semaphores(&waits)
-                    .wait_dst_stage_mask(&stages)
-                    .command_buffers(&cmds)
-                    .signal_semaphores(&signals)],
-                slot.fence,
-            )?;
+            {
+                let _stall = crate::stall::enter_wait(
+                    crate::stall::WaitKind::QueueLock,
+                    (&runner.queue_lock as *const _) as u64,
+                );
+                let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                dev.queue_submit(
+                    runner.queue,
+                    &[vk::SubmitInfo::default()
+                        .wait_semaphores(&waits)
+                        .wait_dst_stage_mask(&stages)
+                        .command_buffers(&cmds)
+                        .signal_semaphores(&signals)],
+                    slot.fence,
+                )?;
+            }
             slot.unsubmitted_acquire = false;
             slot.pending = true;
             let swapchains = [self.swapchain];
             let indices = [index];
-            let present_suboptimal = self.swapchain_loader.queue_present(
-                runner.queue,
-                &vk::PresentInfoKHR::default()
-                    .wait_semaphores(&signals)
-                    .swapchains(&swapchains)
-                    .image_indices(&indices),
-            )?;
+            let present_suboptimal = {
+                let _stall = crate::stall::enter_wait(
+                    crate::stall::WaitKind::PresentWait,
+                    vk::Handle::as_raw(self.swapchain),
+                );
+                let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.swapchain_loader.queue_present(
+                    runner.queue,
+                    &vk::PresentInfoKHR::default()
+                        .wait_semaphores(&signals)
+                        .swapchains(&swapchains)
+                        .image_indices(&indices),
+                )?
+            };
             Ok(Some(acquire_suboptimal || present_suboptimal))
         }
     }

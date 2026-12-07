@@ -77,6 +77,22 @@ pub fn write_last_build(cache_dir: &Path, current_build: &str) -> io::Result<()>
     )
 }
 
+/// Fast O(1) freshness check for `warm --if-needed`: returns `true` when
+/// `last-build.txt` matches `current_build`, `translator-version.txt` matches
+/// `strata_shader::cache::COMPILER_VERSION`, and the pipeline cache file exists.
+pub fn is_warm_up_to_date(cache_dir: &Path, cache: &Path, current_build: &str) -> bool {
+    if !check_cache_freshness(cache_dir, current_build).is_warm() {
+        return false;
+    }
+    if !cache.is_file() {
+        return false;
+    }
+    let current_compiler = strata_shader::cache::COMPILER_VERSION.to_string();
+    fs::read_to_string(cache_dir.join(COMPILER_VERSION_FILE))
+        .ok()
+        .is_some_and(|v| v.trim() == current_compiler)
+}
+
 /// Returns true when shader warming is explicitly bypassed via `STRATA_WARM=0`.
 pub fn is_warm_disabled() -> bool {
     std::env::var("STRATA_WARM")
@@ -90,7 +106,7 @@ fn is_permanently_excluded(status: Status) -> bool {
     matches!(status, Status::Crashed | Status::Stalled)
 }
 
-pub const USAGE: &str = "Usage: strata-cli warm <cache-dir> [pipeline-cache-file] [--check] [--manifest FILE] [--full|--mesh-only] [--giants-only [--floor-mb N]] [--budget-secs N] [--stall-secs N] [--retry-failed] [--progress-json] [--rest]";
+pub const USAGE: &str = "Usage: strata-cli warm <cache-dir> [pipeline-cache-file] [--check] [--if-needed] [--manifest FILE] [--full|--mesh-only] [--giants-only [--floor-mb N]] [--budget-secs N] [--stall-secs N] [--retry-failed] [--progress-json] [--rest]";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Job {
@@ -151,6 +167,7 @@ pub fn command() -> Result<(), String> {
     let mut progress_json = false;
     let mut rest_mode = false;
     let mut check_only = false;
+    let mut if_needed = false;
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or(USAGE)?;
         let mut value = || {
@@ -159,6 +176,7 @@ pub fn command() -> Result<(), String> {
         };
         match flag {
             "--check" => check_only = true,
+            "--if-needed" => if_needed = true,
             "--manifest" => manifest = Some(PathBuf::from(value()?)),
             "--full" => mesh_only = false,
             "--mesh-only" => mesh_only = true,
@@ -188,6 +206,10 @@ pub fn command() -> Result<(), String> {
                 status
             ))
         };
+    }
+    if if_needed && is_warm_up_to_date(&dir, &cache, env!("CARGO_PKG_VERSION")) {
+        println!("strata-cli warm --if-needed: cache is already warm (skipped)");
+        return Ok(());
     }
     if rest_mode && !is_on_ac_power() {
         println!("strata-cli warm --rest: paused (running on battery power)");
@@ -736,11 +758,19 @@ pub fn worker(request: &Path) -> Result<(), String> {
 }
 
 /// Removes all runtime cache subdirectories (`shaders`, `pipelines`, `prepared`,
-/// `dxil`, `warm`) under `cache_root`, returning how many were removed.
+/// `images`, `dxil`, `warm`, `dstorage`) under `cache_root`, returning how many were removed.
 #[allow(dead_code)]
 pub fn clear_all_runtime_caches(cache_root: &Path) -> std::io::Result<usize> {
     let mut removed = 0usize;
-    for sub in ["shaders", "pipelines", "prepared", "dxil", "warm"] {
+    for sub in [
+        "shaders",
+        "pipelines",
+        "prepared",
+        "images",
+        "dxil",
+        "warm",
+        "dstorage",
+    ] {
         let dir = cache_root.join(sub);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
@@ -1253,6 +1283,64 @@ mod p1_tests {
         assert!(recipe.exists(), "pipeline book recipes must be preserved");
         assert!(!purge_cache_on_version_mismatch(&dir, &cache).unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_if_needed_skips_when_fresh_and_runs_when_stale() {
+        let dir = std::env::temp_dir().join(format!("strata_p1_if_needed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("pipelines.bin");
+
+        assert!(!is_warm_up_to_date(&dir, &cache, "0.1.0"));
+
+        write_last_build(&dir, "0.1.0").unwrap();
+        assert!(
+            !is_warm_up_to_date(&dir, &cache, "0.1.0"),
+            "missing cache file must not skip"
+        );
+
+        fs::write(&cache, b"vk-cache").unwrap();
+        assert!(
+            !is_warm_up_to_date(&dir, &cache, "0.1.0"),
+            "missing translator-version.txt must not skip"
+        );
+
+        fs::write(
+            dir.join(COMPILER_VERSION_FILE),
+            format!("{}\n", strata_shader::cache::COMPILER_VERSION),
+        )
+        .unwrap();
+        assert!(is_warm_up_to_date(&dir, &cache, "0.1.0"));
+        assert!(
+            !is_warm_up_to_date(&dir, &cache, "0.2.0"),
+            "mismatched build version must not skip"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_all_runtime_caches_removes_dstorage_and_peers() {
+        let dir = std::env::temp_dir().join(format!("strata_clear_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in [
+            "shaders",
+            "pipelines",
+            "prepared",
+            "images",
+            "dxil",
+            "warm",
+            "dstorage",
+        ] {
+            let sub_dir = dir.join(sub);
+            fs::create_dir_all(&sub_dir).unwrap();
+            fs::write(sub_dir.join("dummy.bin"), b"x").unwrap();
+        }
+        let removed = clear_all_runtime_caches(&dir).unwrap();
+        assert_eq!(removed, 7);
+        assert!(!dir.join("dstorage").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1091,7 +1091,10 @@ impl D3D12CommandQueueX {
         let Some(runner) = &self.gpu_runner else {
             return false;
         };
-        if lists.is_empty() || crate::envx::var_os("STRATA_SERIAL_LISTS").is_some() {
+        static SERIAL_LISTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if lists.is_empty()
+            || *SERIAL_LISTS.get_or_init(|| crate::envx::var_os("STRATA_SERIAL_LISTS").is_some())
+        {
             return false;
         }
         let _mapped = MappedScope::enter();
@@ -1259,8 +1262,8 @@ pub fn translate_compute(
     rdna2_words: &[u32],
     workgroup_size: [u32; 3],
 ) -> Result<PipelineEntry, strata_shader::CompileError> {
-    let compiled = strata_shader::compile_rdna2_to_spirv(rdna2_words, workgroup_size)?;
-    let decoded = strata_shader::rdna2::decode_program(rdna2_words)?;
+    let (compiled, decoded) =
+        strata_shader::compile_rdna2_to_spirv_with_decoded(rdna2_words, workgroup_size)?;
     let uses = trace_descriptors(&decoded);
     let images = planned_image_bindings(&decoded, &uses, 0, 0)
         .into_iter()
@@ -1312,8 +1315,8 @@ pub fn translate_graphics_with_flags(
         amd_rdna4_get_dimensions_split: flags.amd_rdna4_get_dimensions_split,
         ..Default::default()
     };
-    let vs = strata_shader::compile_rdna2_with(vs_words, [1, 1, 1], &vs_opts)?;
-    let vs_decoded = strata_shader::rdna2::decode_program(vs_words)?;
+    let (vs, vs_decoded) =
+        strata_shader::compile_rdna2_with_decoded(vs_words, [1, 1, 1], &vs_opts)?;
     let vs_uses = trace_descriptors(&vs_decoded);
     let vs_bind = planned_image_bindings(&vs_decoded, &vs_uses, 0, 0);
     let next = |pick: fn(&ImageBinding) -> Option<u32>| {
@@ -1344,8 +1347,8 @@ pub fn translate_graphics_with_flags(
         tess_factor_srsrc: None,
         ..BuildOptions::default()
     };
-    let ps = strata_shader::compile_rdna2_with(ps_words, [1, 1, 1], &ps_opts)?;
-    let ps_decoded = strata_shader::rdna2::decode_program(ps_words)?;
+    let (ps, ps_decoded) =
+        strata_shader::compile_rdna2_with_decoded(ps_words, [1, 1, 1], &ps_opts)?;
     let ps_uses = trace_descriptors(&ps_decoded);
     let ps_bind = planned_image_bindings(&ps_decoded, &ps_uses, tex_base, stor_base);
     let images = vs_bind

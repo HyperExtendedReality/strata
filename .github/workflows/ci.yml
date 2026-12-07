@@ -49,6 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Asset policy check
         run: cargo xtask asset-check
+      - name: Switch documentation check
+        run: python scripts/check_switches.py --check
       - name: Unit & integration tests
         run: pwsh -NoProfile -File scripts/test.ps1
       - name: Bounded malformed-format smoke (including SGD5)

@@ -8,6 +8,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
+pub use crate::vram::{
+    PLACEMENT_BLOCK_BYTES, PLACEMENT_GRANULARITY_BYTES, PLACEMENT_SPARE_HEAPS, PlacementPool,
+    PlacementSuballoc, VkPlacementPool,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostAllocatorKind {
     System,

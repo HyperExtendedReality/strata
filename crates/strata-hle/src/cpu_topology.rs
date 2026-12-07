@@ -23,10 +23,10 @@ pub struct HostCpu {
     pub efficiency_class: u8,
 }
 
-/// Host logical processors in mapping order.
+/// Host logical processors in mapping order (largest-L3 CCD first when detected).
 pub fn host_order() -> &'static [HostCpu] {
     static O: OnceLock<Vec<HostCpu>> = OnceLock::new();
-    O.get_or_init(|| order(enumerate()))
+    O.get_or_init(|| order_with_preferred_mask(enumerate(), detect_largest_l3_ccd_mask()))
 }
 
 /// On Linux, warns when `RLIMIT_NICE` prevents deprioritizing background
@@ -119,6 +119,103 @@ pub fn spread_affinity_order(mut cpus: Vec<HostCpu>) -> Vec<HostCpu> {
     keyed.into_iter().map(|(c, _)| c).collect()
 }
 
+/// Orders host CPUs, preferring logical processors inside `preferred_l3_mask`
+/// (from `GetLogicalProcessorInformationEx(RelationCache)` largest-L3 CCD detection)
+/// when available and non-empty.
+pub fn order_with_preferred_mask(
+    cpus: Vec<HostCpu>,
+    preferred_l3_mask: Option<u64>,
+) -> Vec<HostCpu> {
+    let ordered = order(cpus);
+    let Some(mask) = preferred_l3_mask.filter(|&m| m != 0) else {
+        return ordered;
+    };
+    if title_affinity_spread_enabled() {
+        return ordered;
+    }
+    let (mut primary, mut secondary): (Vec<HostCpu>, Vec<HostCpu>) = ordered
+        .into_iter()
+        .partition(|c| c.index < 64 && (mask & (1u64 << c.index)) != 0);
+    primary.append(&mut secondary);
+    primary
+}
+
+/// Given `(cache_size_bytes, group0_processor_mask)` entries for all L3 caches,
+/// returns the union mask of logical processors sharing the largest L3 cache(s).
+pub fn select_largest_l3_ccd_mask(l3_caches: &[(u32, u64)]) -> u64 {
+    let Some(max_size) = l3_caches.iter().map(|&(sz, _)| sz).max().filter(|&s| s > 0) else {
+        return 0;
+    };
+    l3_caches
+        .iter()
+        .filter(|&&(sz, _)| sz == max_size)
+        .fold(0u64, |acc, &(_, mask)| acc | mask)
+}
+
+/// Queries Windows `GetLogicalProcessorInformationEx(RelationCache)` to detect
+/// the logical processor mask of the largest L3 cache domain (e.g. the V-Cache
+/// CCD on dual-CCD X3D CPUs).
+#[cfg(windows)]
+pub fn detect_largest_l3_ccd_mask() -> Option<u64> {
+    static MASK: OnceLock<Option<u64>> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        const RELATION_CACHE: u32 = 2;
+        const ENTRY_MIN: usize = 56;
+        unsafe extern "system" {
+            fn GetLogicalProcessorInformationEx(
+                relationship: u32,
+                buffer: *mut u8,
+                returned_len: *mut u32,
+            ) -> i32;
+        }
+        let mut len = 0u32;
+        unsafe { GetLogicalProcessorInformationEx(RELATION_CACHE, std::ptr::null_mut(), &mut len) };
+        if len == 0 {
+            return None;
+        }
+        let mut words = vec![0u64; (len as usize).div_ceil(8)];
+        if unsafe {
+            GetLogicalProcessorInformationEx(RELATION_CACHE, words.as_mut_ptr().cast(), &mut len)
+        } == 0
+        {
+            return None;
+        }
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len as usize) };
+        let mut caches = Vec::new();
+        let mut at = 0usize;
+        while at + 8 <= bytes.len() {
+            let rel = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            if size < 8 || at + size > bytes.len() {
+                break;
+            }
+            if rel == RELATION_CACHE && size >= ENTRY_MIN {
+                // CACHE_RELATIONSHIP: Level at +8, CacheSize (u32) at +12,
+                // GroupMask.Mask (u64) at +40, GroupMask.Group (u16) at +48.
+                let level = bytes[at + 8];
+                let group = u16::from_le_bytes(bytes[at + 48..at + 50].try_into().unwrap());
+                if level == 3 && group == 0 {
+                    let cache_size =
+                        u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+                    let mask = u64::from_le_bytes(bytes[at + 40..at + 48].try_into().unwrap());
+                    if mask != 0 {
+                        caches.push((cache_size, mask));
+                    }
+                }
+            }
+            at += size;
+        }
+        let mask = select_largest_l3_ccd_mask(&caches);
+        (mask != 0).then_some(mask)
+    })
+}
+
+#[cfg(not(windows))]
+pub fn detect_largest_l3_ccd_mask() -> Option<u64> {
+    None
+}
+
 /// Returns the affinity bitmask of logical processors sharing the primary (first)
 /// L3 cache / CCD domain, keeping GPU submit/prep threads on the V-Cache CCD on
 /// dual-CCD X3D CPUs.
@@ -135,10 +232,12 @@ pub fn primary_ccd_affinity_mask(cpus: &[HostCpu]) -> u64 {
     mask
 }
 
-/// Applies the primary CCD/L3 affinity mask to the current thread and publishes
-/// it to `strata-gpu` worker threads.
+/// Applies the primary (largest-L3) CCD affinity mask to the current thread and
+/// publishes it to `strata-gpu` worker threads.
 pub fn apply_primary_ccd_affinity() -> bool {
-    let mask = primary_ccd_affinity_mask(host_order());
+    let mask = detect_largest_l3_ccd_mask()
+        .filter(|&m| m != 0)
+        .unwrap_or_else(|| primary_ccd_affinity_mask(host_order()));
     if mask == 0 {
         return false;
     }
@@ -246,20 +345,95 @@ pub fn host_mask(console: u64, order: &[HostCpu]) -> u64 {
     if m == 0 { console } else { m }
 }
 
+/// `GROUP_AFFINITY` layout (Windows x64).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GroupAffinity {
+    pub mask: usize,
+    pub group: u16,
+    pub reserved: [u16; 3],
+}
+
 #[cfg(windows)]
 unsafe extern "system" {
     #[link_name = "SetThreadAffinityMask"]
     fn host_set_thread_affinity_mask(thread: *mut c_void, mask: usize) -> usize;
+    #[link_name = "SetThreadGroupAffinity"]
+    fn host_set_thread_group_affinity(
+        thread: *mut c_void,
+        group_affinity: *const GroupAffinity,
+        previous_group_affinity: *mut GroupAffinity,
+    ) -> i32;
     #[link_name = "SetThreadIdealProcessor"]
     fn host_set_thread_ideal_processor(thread: *mut c_void, ideal: u32) -> u32;
     #[link_name = "SetProcessAffinityMask"]
     fn host_set_process_affinity_mask(process: *mut c_void, mask: usize) -> i32;
 }
 
+/// Remaps a guest `SetThreadAffinityMask` call onto the host physical-core /
+/// largest-L3 layout (or passes through if `STRATA_RAW_AFFINITY` is set).
 #[cfg(windows)]
-unsafe extern "system" fn set_thread_affinity_mask(thread: *mut c_void, mask: usize) -> usize {
-    let m = host_mask(mask as u64, host_order()) as usize;
+pub unsafe extern "system" fn set_thread_affinity_mask_remapped(
+    thread: *mut c_void,
+    mask: usize,
+) -> usize {
+    if unpin_affinity_enabled() {
+        let all = primary_ccd_affinity_mask(host_order());
+        let wide = if all != 0 { all as usize } else { mask };
+        return unsafe { host_set_thread_affinity_mask(thread, wide) };
+    }
+    let m = if crate::envx::var_os("STRATA_RAW_AFFINITY").is_some() {
+        mask
+    } else {
+        host_mask(mask as u64, host_order()) as usize
+    };
     unsafe { host_set_thread_affinity_mask(thread, m) }
+}
+
+/// Remaps a guest `SetThreadGroupAffinity` call onto the host physical-core /
+/// largest-L3 layout (avoiding SMT sibling crowding on Windows).
+#[cfg(windows)]
+pub unsafe extern "system" fn set_thread_group_affinity_remapped(
+    thread: *mut c_void,
+    group_affinity: *const c_void,
+    previous_group_affinity: *mut c_void,
+) -> i32 {
+    if group_affinity.is_null() {
+        return 0;
+    }
+    let mut ga = unsafe { *(group_affinity as *const GroupAffinity) };
+    if ga.group == 0 && crate::envx::var_os("STRATA_RAW_AFFINITY").is_none() {
+        if unpin_affinity_enabled() {
+            let ccd = detect_largest_l3_ccd_mask()
+                .filter(|&m| m != 0)
+                .unwrap_or_else(|| primary_ccd_affinity_mask(host_order()));
+            if ccd != 0 {
+                ga.mask = ccd as usize;
+            }
+        } else {
+            ga.mask = host_mask(ga.mask as u64, host_order()) as usize;
+        }
+    }
+    unsafe {
+        host_set_thread_group_affinity(thread, &ga, previous_group_affinity as *mut GroupAffinity)
+    }
+}
+
+#[cfg(not(windows))]
+pub unsafe extern "system" fn set_thread_affinity_mask_remapped(
+    _thread: *mut c_void,
+    mask: usize,
+) -> usize {
+    mask
+}
+
+#[cfg(not(windows))]
+pub unsafe extern "system" fn set_thread_group_affinity_remapped(
+    _thread: *mut c_void,
+    group_affinity: *const c_void,
+    _previous_group_affinity: *mut c_void,
+) -> i32 {
+    if group_affinity.is_null() { 0 } else { 1 }
 }
 
 #[cfg(windows)]
@@ -291,27 +465,36 @@ unsafe extern "system" fn x_set_thread_processor(thread: *mut c_void, processor:
     0
 }
 
-/// kernelx exports remapped onto the host layout.
+/// Affinity exports remapped onto the host layout across `kernelx`, `kernel32`,
+/// `kernelbase`, and `api-ms-win-core-processtopology-*`.
 pub fn resolve(dll: &str, func: &str) -> Option<usize> {
-    if !dll.eq_ignore_ascii_case("kernelx.dll")
-        || crate::envx::var_os("STRATA_RAW_AFFINITY").is_some()
-    {
+    if crate::envx::var_os("STRATA_RAW_AFFINITY").is_some() {
+        return None;
+    }
+    let dll_lower = dll.to_ascii_lowercase();
+    let is_kernelx = dll_lower == "kernelx.dll";
+    let is_affinity_dll = is_kernelx
+        || matches!(dll_lower.as_str(), "kernel32.dll" | "kernelbase.dll")
+        || dll_lower.starts_with("api-ms-win-core-processtopology-")
+        || dll_lower.starts_with("api-ms-win-core-processthreads-");
+    if !is_affinity_dll {
         return None;
     }
     #[cfg(windows)]
     {
         let p = |f: *const ()| Some(f as usize);
         match func {
-            "SetThreadAffinityMask" => p(set_thread_affinity_mask as *const ()),
-            "SetThreadIdealProcessor" => p(set_thread_ideal_processor as *const ()),
-            "SetProcessAffinityMask" => p(set_process_affinity_mask as *const ()),
-            "XSetThreadProcessor" => p(x_set_thread_processor as *const ()),
+            "SetThreadAffinityMask" => p(set_thread_affinity_mask_remapped as *const ()),
+            "SetThreadGroupAffinity" => p(set_thread_group_affinity_remapped as *const ()),
+            "SetThreadIdealProcessor" if is_kernelx => p(set_thread_ideal_processor as *const ()),
+            "SetProcessAffinityMask" if is_kernelx => p(set_process_affinity_mask as *const ()),
+            "XSetThreadProcessor" if is_kernelx => p(x_set_thread_processor as *const ()),
             _ => None,
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = func;
+        let _ = (func, is_kernelx);
         None
     }
 }
@@ -574,5 +757,26 @@ mod tests {
         let plan = build_affinity_plan(&cpus, Some(8), Some(0xFF), None);
         assert_eq!(plan.title_mask, 0xFF);
         assert_eq!(plan.title_workers.len(), 8);
+    }
+
+    #[test]
+    fn select_largest_l3_ccd_mask_picks_vcache_ccd() {
+        // Dual-CCD X3D: CCD0 has 32 MiB L3 (bits 0..8), CCD1 has 96 MiB V-Cache L3 (bits 8..16).
+        let caches = [(32 << 20, 0x00FFu64), (96 << 20, 0xFF00u64)];
+        assert_eq!(select_largest_l3_ccd_mask(&caches), 0xFF00);
+        // Symmetric dual-CCD: both have 32 MiB L3 -> union of both.
+        let sym = [(32 << 20, 0x00FFu64), (32 << 20, 0xFF00u64)];
+        assert_eq!(select_largest_l3_ccd_mask(&sym), 0xFFFF);
+        assert_eq!(select_largest_l3_ccd_mask(&[]), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_affinity_apis_across_kernel_dlls() {
+        for dll in ["kernelx.dll", "kernel32.dll", "kernelbase.dll"] {
+            assert!(resolve(dll, "SetThreadAffinityMask").is_some(), "{dll}");
+            assert!(resolve(dll, "SetThreadGroupAffinity").is_some(), "{dll}");
+        }
+        assert!(resolve("user32.dll", "SetThreadAffinityMask").is_none());
     }
 }

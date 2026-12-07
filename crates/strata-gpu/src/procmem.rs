@@ -417,3 +417,193 @@ mod detailed_census_tests {
         assert!(summary.contains("non_local_vram=16.00 MiB"));
     }
 }
+
+// ============================================================================
+// Periodic 60s ProcMemCensus + Tier 0–3 UMA Delta Attribution Line
+// ============================================================================
+
+/// Default cadence for the periodic process memory + 4-Tier UMA attribution line.
+pub const MEM_ATTRIBUTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Live byte totals across Strata's 4-Tier UMA model.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UmaTierSnapshot {
+    /// Tier 0: ReBAR direct (`DEVICE_LOCAL | HOST_VISIBLE`, WC).
+    pub tier0_rebar_bytes: u64,
+    /// Tier 1: Zero-copy imported host RAM (`VK_EXT_external_memory_host`).
+    pub tier1_zerocopy_bytes: u64,
+    /// Tier 2: Device-local VRAM mirror.
+    pub tier2_vram_mirror_bytes: u64,
+    /// Tier 3: 64 KiB sparse-resident tile pool.
+    pub tier3_sparse_bytes: u64,
+}
+
+impl UmaTierSnapshot {
+    pub const fn total_bytes(self) -> u64 {
+        self.tier0_rebar_bytes
+            .saturating_add(self.tier1_zerocopy_bytes)
+            .saturating_add(self.tier2_vram_mirror_bytes)
+            .saturating_add(self.tier3_sparse_bytes)
+    }
+}
+
+/// Combined snapshot of `ProcMemCensus` buckets and 4-Tier UMA residency.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProcMemAttributionSnapshot {
+    pub procmem_total_bytes: u64,
+    pub upload_wc_bytes: u64,
+    pub descriptor_bytes: u64,
+    pub shader_cache_bytes: u64,
+    pub uma: UmaTierSnapshot,
+}
+
+impl ProcMemAttributionSnapshot {
+    pub fn capture(census: &ProcMemCensus, uma: UmaTierSnapshot) -> Self {
+        let upload_wc_bytes = census
+            .usage(MemBucket::UploadHeap)
+            .live_bytes
+            .saturating_add(census.usage(MemBucket::WriteCombinedBar).live_bytes);
+        Self {
+            procmem_total_bytes: census.total_live_bytes(),
+            upload_wc_bytes,
+            descriptor_bytes: census.usage(MemBucket::DescriptorHeap).live_bytes,
+            shader_cache_bytes: census.usage(MemBucket::ShaderCache).live_bytes,
+            uma,
+        }
+    }
+}
+
+/// Emits a once-a-minute `ProcMemCensus` + Tier 0–3 UMA delta attribution line.
+#[derive(Debug)]
+pub struct PeriodicMemAttribution {
+    interval: std::time::Duration,
+    last_emit: Option<std::time::Instant>,
+    prev: Option<ProcMemAttributionSnapshot>,
+}
+
+impl Default for PeriodicMemAttribution {
+    fn default() -> Self {
+        Self::new(MEM_ATTRIBUTION_INTERVAL)
+    }
+}
+
+impl PeriodicMemAttribution {
+    pub fn new(interval: std::time::Duration) -> Self {
+        Self {
+            interval,
+            last_emit: None,
+            prev: None,
+        }
+    }
+
+    /// Formats a single attribution line with current MiB values and signed deltas
+    /// since `prev` (if any).
+    pub fn format_delta_line(
+        prev: Option<ProcMemAttributionSnapshot>,
+        cur: ProcMemAttributionSnapshot,
+    ) -> String {
+        fn fmt_mib(cur: u64, prev: Option<u64>) -> String {
+            let cur_mib = cur as f64 / (1024.0 * 1024.0);
+            if let Some(p) = prev {
+                let delta_mib = (cur as i128 - p as i128) as f64 / (1024.0 * 1024.0);
+                format!("{cur_mib:.1}M({delta_mib:+.1})")
+            } else {
+                format!("{cur_mib:.1}M")
+            }
+        }
+        format!(
+            "mem-census: procmem={} wc={} desc={} scache={} | uma[T0_rebar={} T1_host={} T2_vram={} T3_sparse={}]",
+            fmt_mib(cur.procmem_total_bytes, prev.map(|p| p.procmem_total_bytes)),
+            fmt_mib(cur.upload_wc_bytes, prev.map(|p| p.upload_wc_bytes)),
+            fmt_mib(cur.descriptor_bytes, prev.map(|p| p.descriptor_bytes)),
+            fmt_mib(cur.shader_cache_bytes, prev.map(|p| p.shader_cache_bytes)),
+            fmt_mib(
+                cur.uma.tier0_rebar_bytes,
+                prev.map(|p| p.uma.tier0_rebar_bytes)
+            ),
+            fmt_mib(
+                cur.uma.tier1_zerocopy_bytes,
+                prev.map(|p| p.uma.tier1_zerocopy_bytes)
+            ),
+            fmt_mib(
+                cur.uma.tier2_vram_mirror_bytes,
+                prev.map(|p| p.uma.tier2_vram_mirror_bytes)
+            ),
+            fmt_mib(
+                cur.uma.tier3_sparse_bytes,
+                prev.map(|p| p.uma.tier3_sparse_bytes)
+            ),
+        )
+    }
+
+    /// Polls at `now`; returns `Some(line)` on the first call or whenever at least
+    /// `self.interval` has elapsed since the previous emission.
+    pub fn poll_emit_at(
+        &mut self,
+        now: std::time::Instant,
+        census: &ProcMemCensus,
+        uma: UmaTierSnapshot,
+    ) -> Option<String> {
+        if let Some(last) = self.last_emit
+            && now.saturating_duration_since(last) < self.interval
+        {
+            return None;
+        }
+        let cur = ProcMemAttributionSnapshot::capture(census, uma);
+        let line = Self::format_delta_line(self.prev, cur);
+        self.prev = Some(cur);
+        self.last_emit = Some(now);
+        Some(line)
+    }
+
+    /// Convenience wrapper using `Instant::now()`.
+    pub fn poll_emit(&mut self, census: &ProcMemCensus, uma: UmaTierSnapshot) -> Option<String> {
+        self.poll_emit_at(std::time::Instant::now(), census, uma)
+    }
+}
+
+#[cfg(test)]
+mod periodic_attribution_tests {
+    use super::*;
+
+    #[test]
+    fn emits_once_per_interval_with_signed_uma_deltas() {
+        let mut census = ProcMemCensus::default();
+        census.record_alloc(MemBucket::WriteCombinedBar, 32 << 20);
+        census.record_alloc(MemBucket::DescriptorHeap, 4 << 20);
+        let t0 = std::time::Instant::now();
+        let mut tracker = PeriodicMemAttribution::new(std::time::Duration::from_secs(60));
+        let uma1 = UmaTierSnapshot {
+            tier0_rebar_bytes: 64 << 20,
+            tier1_zerocopy_bytes: 512 << 20,
+            tier2_vram_mirror_bytes: 256 << 20,
+            tier3_sparse_bytes: 16 << 20,
+        };
+        let line1 = tracker
+            .poll_emit_at(t0, &census, uma1)
+            .expect("first tick emits");
+        assert!(line1.contains("T0_rebar=64.0M"));
+        assert!(line1.contains("T1_host=512.0M"));
+        assert!(line1.contains("T2_vram=256.0M"));
+        assert!(line1.contains("T3_sparse=16.0M"));
+
+        // Before 60s elapses, nothing is emitted.
+        assert!(
+            tracker
+                .poll_emit_at(t0 + std::time::Duration::from_secs(30), &census, uma1)
+                .is_none()
+        );
+
+        // At 60s, delta line reflects +16M Tier 2 and -8M WC.
+        census.record_free(MemBucket::WriteCombinedBar, 8 << 20);
+        let uma2 = UmaTierSnapshot {
+            tier2_vram_mirror_bytes: 272 << 20,
+            ..uma1
+        };
+        let line2 = tracker
+            .poll_emit_at(t0 + std::time::Duration::from_secs(60), &census, uma2)
+            .expect("second tick emits at 60s");
+        assert!(line2.contains("wc=24.0M(-8.0)"));
+        assert!(line2.contains("T2_vram=272.0M(+16.0)"));
+    }
+}

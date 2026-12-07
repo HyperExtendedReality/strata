@@ -570,3 +570,15 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_XMA_DUMP`: Dump raw XMA audio packets to disk for diagnostics (`1`).
 - `STRATA_XMA_REFERENCE`: Compare XMA decoder output against reference PCM (`1`).
 - `STRATA_XMA_STREAMS`: Filter active XMA audio stream indices (comma-separated).
+- `STRATA_CARD_BUDGET`: Simulated device-local VRAM budget override (MiB integer or size with `M`/`G` suffix, e.g. `4096` or `8G`; also set by `strata-cli run --card-budget`).
+- `STRATA_CRASH_LOG`: Override path for structured GPU/HLE crash and device-fault log output.
+- `STRATA_DRIVER_CACHE_PRESSURE_MB`: Available-RAM threshold in MiB (default `3072`) below which mapped Vulkan driver shader-cache working sets are trimmed.
+- `STRATA_DSTORAGE_CACHE_GB`: Maximum size in GiB (default `8`) of the persistent circular on-disk DirectStorage decoded-block store (`cache_dir/dstorage`).
+- `STRATA_DSTORAGE_WORKERS`: Override worker thread count for the shared unbound DirectStorage decompression pool.
+- `STRATA_FAULT_MARKERS`: Force Vulkan fault/diagnostic checkpoint markers (`VK_EXT_device_fault`, NV/AMD markers) on or off (`1`/`0`; auto-armed for one run after `VK_ERROR_DEVICE_LOST`).
+- `STRATA_FRAME_WAITS`: Enable lock-free zero-wait frame wait-reason breakdown and fence signal-to-reach latency histogram (`1`/`0`).
+- `STRATA_GPU_MARKERS`: Enable GPU command-buffer breadcrumb/checkpoint markers (`1`/`0`).
+- `STRATA_ONE_QUEUE`: Route async-compute submissions onto the primary graphics queue for cross-queue ordering bisection (`1`/`0`).
+- `STRATA_PSO_WORKERS`: Override worker thread count for the background PSO precompiler pool (default `available_parallelism / 2`, clamped `2..=16`).
+- `STRATA_STALL_S`: Stall/deadlock watchdog threshold in seconds (default `20`; `0` disables).
+- `STRATA_TRACY_FINE`: Enable high-frequency fine-grained Tracy zones (`zone_fine!`) when built with `--features tracy` (`1`/`0`).

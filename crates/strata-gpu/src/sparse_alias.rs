@@ -488,6 +488,114 @@ impl LiveReservedTexturePool {
     }
 }
 
+/// Gates copy-queue writes behind graphics/sparse-bind timeline semaphore signals
+/// and applies 2-second idle hysteresis ([`crate::vram::SPARSE_UNMAP_IDLE_US`])
+/// before issuing `vkQueueBindSparse` unmaps.
+#[derive(Debug, Default)]
+pub struct SparseCopyTimelineGate {
+    /// Latest graphics/sparse-bind timeline value signaled per sparse resource VA.
+    resource_bind_timeline: std::collections::HashMap<u64, u64>,
+    /// Global latest sparse-bind timeline value.
+    latest_bind_timeline: u64,
+    /// Pending unmaps waiting for the 2s idle grace window.
+    idle_unmaps: crate::vram::SparseIdleUnmapQueue,
+}
+
+impl SparseCopyTimelineGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records that `vkQueueBindSparse` (or a graphics queue transition) signaled
+    /// `timeline_value` for `resource_va`.
+    pub fn record_sparse_bind_signal(&mut self, resource_va: u64, timeline_value: u64) {
+        self.idle_unmaps.touch_active(resource_va);
+        let entry = self.resource_bind_timeline.entry(resource_va).or_insert(0);
+        *entry = (*entry).max(timeline_value);
+        self.latest_bind_timeline = self.latest_bind_timeline.max(timeline_value);
+    }
+
+    /// Returns the timeline semaphore value the copy queue MUST wait on before
+    /// writing to `resource_va`, or `None` if `copy_observed_value` already covers it.
+    pub fn required_copy_queue_wait(
+        &self,
+        resource_va: u64,
+        copy_observed_value: u64,
+    ) -> Option<u64> {
+        let req = self
+            .resource_bind_timeline
+            .get(&resource_va)
+            .copied()
+            .unwrap_or(0);
+        (req > copy_observed_value).then_some(req)
+    }
+
+    /// Builds a `VkSemaphoreSubmitInfo` (`COPY` stage) gating a copy-queue write
+    /// behind the sparse-bind timeline semaphore when needed.
+    pub fn build_copy_wait_semaphore_info(
+        &self,
+        timeline_semaphore: vk::Semaphore,
+        resource_va: u64,
+        copy_observed_value: u64,
+    ) -> Option<vk::SemaphoreSubmitInfo<'static>> {
+        let value = self.required_copy_queue_wait(resource_va, copy_observed_value)?;
+        Some(
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(timeline_semaphore)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::COPY),
+        )
+    }
+
+    /// Schedules an unreferenced sparse resource for unmap after `SPARSE_UNMAP_IDLE_US` (2s).
+    pub fn schedule_unmap_idle(&mut self, resource_va: u64, now_us: u64) {
+        self.idle_unmaps.mark_idle(resource_va, now_us);
+    }
+
+    /// Cancels a pending idle unmap if the resource becomes active again within 2s.
+    pub fn cancel_unmap_idle(&mut self, resource_va: u64) -> bool {
+        self.idle_unmaps.touch_active(resource_va)
+    }
+
+    /// Drains all sparse resources whose 2-second idle hysteresis window has elapsed.
+    pub fn drain_due_unmaps(&mut self, now_us: u64) -> Vec<u64> {
+        let due = self.idle_unmaps.drain_ready_unmaps(now_us);
+        for va in &due {
+            self.resource_bind_timeline.remove(va);
+        }
+        due
+    }
+
+    pub fn latest_bind_timeline(&self) -> u64 {
+        self.latest_bind_timeline
+    }
+}
+
+#[cfg(test)]
+mod sparse_copy_timeline_gate_tests {
+    use super::*;
+
+    #[test]
+    fn copy_queue_waits_on_sparse_bind_timeline_and_honors_2s_unmap_hysteresis() {
+        let mut gate = SparseCopyTimelineGate::new();
+        gate.record_sparse_bind_signal(0x5000_0000, 42);
+        assert_eq!(gate.required_copy_queue_wait(0x5000_0000, 41), Some(42));
+        assert_eq!(gate.required_copy_queue_wait(0x5000_0000, 42), None);
+        let info = gate
+            .build_copy_wait_semaphore_info(vk::Semaphore::null(), 0x5000_0000, 10)
+            .expect("must emit wait info");
+        assert_eq!(info.value, 42);
+        assert_eq!(info.stage_mask, vk::PipelineStageFlags2::COPY);
+
+        gate.schedule_unmap_idle(0x5000_0000, 100);
+        assert!(gate.drain_due_unmaps(100 + 1_999_999).is_empty());
+        assert_eq!(
+            gate.drain_due_unmaps(100 + crate::vram::SPARSE_UNMAP_IDLE_US),
+            vec![0x5000_0000]
+        );
+    }
+}
+
 #[cfg(test)]
 mod live_reserved_pool_tests {
     use super::*;

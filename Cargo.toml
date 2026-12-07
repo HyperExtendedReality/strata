@@ -7,6 +7,7 @@ members = [
     "crates/strata-gpu",
     "crates/strata-hle",
     "crates/strata-cli",
+    "crates/strata-tracy",
     "xtask",
 ]
 # Vendored third-party code keeps its own license and lints.
@@ -58,3 +59,9 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+[profile.tracy]
+inherits = "release"
+debug = true
+lto = "thin"
+codegen-units = 1

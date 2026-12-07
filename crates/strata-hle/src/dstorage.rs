@@ -27,18 +27,17 @@
 //! guard slots: a call past the slots implemented here logs the interface and
 //! slot and returns `E_NOTIMPL` instead of jumping through a missing entry.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
 
 use strata_formats::bcpack::{BcPackTables, decode as bcpack_decode};
-use strata_shader::inflate::{InflateError, inflate_zlib_bounded};
 
 use crate::d3d12_abi::{FenceInner, ResourceInner};
+use crate::dstorage_store::{self, FileId, StoreKey};
 use crate::vfs::{Intent, Vfs};
 
 const S_OK: i32 = 0;
@@ -111,6 +110,12 @@ impl DirectStorageTuning {
             retries,
             staging_mb,
         }
+    }
+
+    /// Process-cached tuning snapshot (avoids repeated OS environment lookups on hot paths).
+    pub fn cached() -> Self {
+        static TUNING: OnceLock<DirectStorageTuning> = OnceLock::new();
+        *TUNING.get_or_init(Self::from_env)
     }
 
     pub fn effective_workers(&self, base_workers: usize) -> usize {
@@ -385,6 +390,69 @@ fn gdeflate(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
     Ok(dst)
 }
 
+/// Inflates a zlib stream to exactly `out_len` bytes using a thread-local
+/// SIMD-accelerated `zlib-rs` state.
+fn inflate_zlib_simd(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
+    thread_local! {
+        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
+            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+    }
+    INFLATE.with_borrow_mut(|state| {
+        state.reset(true);
+        let mut out = vec![0u8; out_len];
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 {
+            &mut scratch[..]
+        } else {
+            out.as_mut_slice()
+        };
+        let (mut in_pos, mut out_pos) = (0usize, 0usize);
+        let status = loop {
+            match state.decompress(
+                &src[in_pos..],
+                &mut dest[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            ) {
+                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
+                Ok(zlib_rs::Status::Ok) => {
+                    let next_in = state.total_in() as usize;
+                    let next_out = state.total_out() as usize;
+                    if next_in == in_pos && next_out == out_pos {
+                        break Ok(zlib_rs::Status::BufError);
+                    }
+                    in_pos = next_in;
+                    out_pos = next_out;
+                }
+                other => break other,
+            }
+        };
+        let written = state.total_out() as usize;
+        match status {
+            Ok(zlib_rs::Status::StreamEnd) => {
+                if written > out_len {
+                    Err(E_INVALIDARG)
+                } else if written != out_len {
+                    Err(E_FAIL)
+                } else {
+                    Ok(out)
+                }
+            }
+            Ok(zlib_rs::Status::BufError) => {
+                let mut probe = [0u8; 1];
+                let before = state.total_out();
+                let _ =
+                    state.decompress(&src[in_pos..], &mut probe, zlib_rs::InflateFlush::NoFlush);
+                if state.total_out() > before || written > out_len {
+                    Err(E_INVALIDARG)
+                } else {
+                    Err(E_FAIL)
+                }
+            }
+            _ => Err(E_FAIL),
+        }
+    })
+}
+
 /// Decompresses `src` in `format` to exactly `out_len` bytes (uncompressed
 /// data passes through unchanged). Output larger than `out_len` is
 /// `E_INVALIDARG`; a stream that ends short of it is `E_FAIL`.
@@ -397,16 +465,7 @@ pub fn decompress(
     match format {
         COMPRESSION_NONE => Ok(src.to_vec()),
         COMPRESSION_GDEFLATE => gdeflate(src, out_len),
-        COMPRESSION_ZLIB => {
-            let out = inflate_zlib_bounded(src, out_len).map_err(|e| match e {
-                InflateError::OutputLimit => E_INVALIDARG,
-                _ => E_FAIL,
-            })?;
-            if out.len() != out_len {
-                return Err(E_FAIL);
-            }
-            Ok(out)
-        }
+        COMPRESSION_ZLIB => inflate_zlib_simd(src, out_len),
         f @ COMPRESSION_BCPACK..=0x87 => {
             let mut dst = vec![0u8; out_len];
             bcpack_decode(f - COMPRESSION_BCPACK + 1, src, &mut dst, tables).map_err(|_| E_FAIL)?;
@@ -422,27 +481,79 @@ pub fn decompress(
 
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum cached independent read-only handles per `FileInner`.
+const MAX_CACHED_READERS: usize = 8;
+
 pub struct FileInner {
     id: u64,
     pub path: PathBuf,
+    /// Kept for `xs::xfile_get_handle` and `file_get_information`.
     pub file: Mutex<Option<File>>,
+    /// Pool of independent read-only handles so concurrent worker threads do
+    /// not share a synchronous Windows kernel file object/file pointer with
+    /// `self.file` or with each other (`None` once closed).
+    readers: Mutex<Option<Vec<File>>>,
+    /// Metadata identity for the on-disk decoded BCPack store.
+    store_id: Option<FileId>,
+}
+
+impl FileInner {
+    fn is_open(&self) -> bool {
+        self.readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+fn read_with_retries(file: &File, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+    let mut buf = vec![0u8; size as usize];
+    let max_retries = DirectStorageTuning::cached().retries;
+    for attempt in 0..=max_retries {
+        match dstorage_store::read_all_at(file, &mut buf, offset) {
+            Ok(()) => return Ok(buf),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && attempt < max_retries => {}
+            Err(_) => return Err(E_FAIL),
+        }
+    }
+    Err(E_FAIL)
 }
 
 fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
-    let mut guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
-    let file = guard.as_mut().ok_or(E_HANDLE)?;
-    file.seek(SeekFrom::Start(offset)).map_err(|_| E_FAIL)?;
-    let mut buf = vec![0u8; size as usize];
-    file.read_exact(&mut buf).map_err(|_| E_FAIL)?;
-    Ok(buf)
+    let checked_out = {
+        let mut guard = f.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else {
+            return Err(E_HANDLE);
+        };
+        pool.pop()
+    };
+    let handle = match checked_out {
+        Some(handle) => Some(handle),
+        None => File::open(&f.path).ok(),
+    };
+    if let Some(handle) = handle {
+        let result = read_with_retries(&handle, offset, size);
+        let mut guard = f.readers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = guard.as_mut()
+            && pool.len() < MAX_CACHED_READERS
+        {
+            pool.push(handle);
+        }
+        return result;
+    }
+    // Fallback when the underlying path was renamed/unlinked after OpenFile:
+    // serialize against the original open handle.
+    let guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = guard.as_ref() else {
+        return Err(E_HANDLE);
+    };
+    read_with_retries(file, offset, size)
 }
 
 unsafe extern "system" fn file_close(this: *mut c_void) {
-    *unsafe { com::<Arc<FileInner>>(this) }
-        .inner
-        .file
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+    let inner = &unsafe { com::<Arc<FileInner>>(this) }.inner;
+    *inner.readers.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *inner.file.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// `GetFileInformation(BY_HANDLE_FILE_INFORMATION*)`: attributes, times,
@@ -485,29 +596,24 @@ static FILE_VTABLE: [Slot; 13] = guarded_vtable!(1, [
 // ============================================================================
 
 pub struct StatusInner {
-    /// `E_PENDING` until the entry completes, then its HRESULT.
-    pub entries: Mutex<Vec<i32>>,
+    /// `E_PENDING` until the entry completes, then its HRESULT (lock-free).
+    pub entries: Box<[AtomicI32]>,
 }
 
 unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u8 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     u8::from(
         s.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
-            .is_some_and(|&h| h != E_PENDING),
+            .is_some_and(|e| e.load(Ordering::Acquire) != E_PENDING),
     )
 }
 
 unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     s.entries
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(index as usize)
-        .copied()
-        .unwrap_or(E_INVALIDARG)
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
 static STATUS_VTABLE: [Slot; 13] = guarded_vtable!(2, [
@@ -739,69 +845,567 @@ enum Op {
 // are AddRef'd by the enqueue and only read on the worker.
 unsafe impl Send for Op {}
 
+/// Priority weights per class (low, normal, high/realtime): ~10x per level.
+const COST: [u64; 3] = [100, 10, 1];
+
+struct RequestData {
+    source: Source,
+    format: u8,
+    uncompressed: u32,
+    intermediate: u32,
+    destination: Destination,
+    cancellation: Arc<RequestCancellation>,
+}
+
+// SAFETY: raw addresses are title memory named by the request; COM handles are
+// AddRef'd by enqueue and live until completion.
+unsafe impl Send for RequestData {}
+
+impl RequestData {
+    fn staging_bytes(&self) -> u64 {
+        let file = match self.source {
+            Source::File(_, _, size) => u64::from(size),
+            Source::Memory(_, _) => 0,
+        };
+        let mid = if (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&self.format) {
+            u64::from(self.intermediate)
+        } else {
+            0
+        };
+        file + mid
+    }
+
+    fn size_weight(&self) -> u64 {
+        let src = match self.source {
+            Source::File(_, _, n) | Source::Memory(_, n) => u64::from(n),
+        };
+        u64::from(self.uncompressed).max(src).max(1)
+    }
+
+    fn dest_overlap(&self) -> DestOverlap {
+        match &self.destination {
+            Destination::Memory(p, n) if *n > 0 => {
+                DestOverlap::Range(*p, p.saturating_add(*n as usize))
+            }
+            Destination::Host(p, n) if *n > 0 => {
+                DestOverlap::Range(*p, p.saturating_add(*n as usize))
+            }
+            Destination::Rows(rows) => {
+                let mut start = usize::MAX;
+                let mut end = 0usize;
+                for &(base, len) in rows {
+                    if len > 0 {
+                        start = start.min(base);
+                        end = end.max(base.saturating_add(len));
+                    }
+                }
+                if start < end {
+                    DestOverlap::Range(start, end)
+                } else {
+                    DestOverlap::Empty
+                }
+            }
+            Destination::PageList(_) => DestOverlap::Conservative,
+            Destination::Memory(_, _) | Destination::Host(_, _) => DestOverlap::Empty,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DestOverlap {
+    /// Zero-byte write; never conflicts.
+    Empty,
+    /// Contiguous or bounding-box host address range `[start, end)`.
+    Range(usize, usize),
+    /// Scattered or land-time-resolved destination (`PageList`); serialize
+    /// against any other non-empty in-flight request in the same lane.
+    Conservative,
+}
+
+impl DestOverlap {
+    fn conflicts_with(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => false,
+            (Self::Conservative, _) | (_, Self::Conservative) => true,
+            (Self::Range(a0, a1), Self::Range(b0, b1)) => a0 < b1 && b0 < a1,
+        }
+    }
+}
+
+enum BarrierOp {
+    Error(i32),
+    Status(Arc<StatusInner>, u32),
+    Signal(FenceRef, u64),
+    Event(usize),
+    BatchDone(Arc<(Mutex<u64>, Condvar)>),
+}
+
+// SAFETY: FenceRef and event handles are valid until executed on completion.
+unsafe impl Send for BarrierOp {}
+
+struct QueuedRead {
+    seq: u64,
+    req: RequestData,
+    staging: u64,
+    dest_overlap: DestOverlap,
+}
+
+struct Job {
+    lane: u64,
+    seq: u64,
+    req: RequestData,
+    staging: u64,
+}
+
+struct Lane {
+    class: usize,
+    clock: u64,
+    reads: VecDeque<QueuedRead>,
+    barriers: VecDeque<(u64, BarrierOp)>,
+    running: BTreeMap<u64, DestOverlap>,
+    failures: BTreeMap<u64, i32>,
+    closed: bool,
+}
+
+struct Lanes {
+    lanes: HashMap<u64, Lane>,
+    next_id: u64,
+    next_seq: u64,
+    staged: u64,
+    staging: u64,
+    starved: bool,
+    clock: [u64; 3],
+    now: u64,
+    lane_now: [u64; 3],
+}
+
+struct Scheduler {
+    lanes: Mutex<Lanes>,
+    work: Condvar,
+    finished: Condvar,
+}
+
+impl Lane {
+    fn new(class: usize) -> Self {
+        Self {
+            class: class.min(2),
+            clock: 0,
+            reads: VecDeque::new(),
+            barriers: VecDeque::new(),
+            running: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            closed: false,
+        }
+    }
+
+    fn front_blocked_by_overlap(&self) -> bool {
+        let Some(front) = self.reads.front() else {
+            return false;
+        };
+        self.running
+            .values()
+            .any(|&r| front.dest_overlap.conflicts_with(r))
+    }
+
+    /// Drains all barriers whose earlier reads have completed. Status stores happen
+    /// atomically right away; signals/events/batch-done notifications are returned
+    /// so the caller runs them after dropping the scheduler lock.
+    fn flush(&mut self, deferred: &mut Vec<BarrierOp>) {
+        while let Some(&(seq, _)) = self.barriers.front() {
+            let waiting = self.reads.front().map(|r| r.seq);
+            let running = self.running.first_key_value().map(|(&s, _)| s);
+            if waiting.into_iter().chain(running).any(|s| s < seq) {
+                return;
+            }
+            let Some((_, barrier)) = self.barriers.pop_front() else {
+                return;
+            };
+            match barrier {
+                BarrierOp::Error(hr) => {
+                    if hr != S_OK {
+                        self.failures.entry(seq).or_insert(hr);
+                    }
+                }
+                BarrierOp::Status(status, index) => {
+                    let later = self.failures.split_off(&seq);
+                    let first = std::mem::replace(&mut self.failures, later)
+                        .into_values()
+                        .next()
+                        .unwrap_or(S_OK);
+                    if let Some(entry) = status.entries.get(index as usize) {
+                        entry.store(first, Ordering::Release);
+                    }
+                }
+                other @ (BarrierOp::Signal(_, _)
+                | BarrierOp::Event(_)
+                | BarrierOp::BatchDone(_)) => {
+                    deferred.push(other);
+                }
+            }
+        }
+    }
+}
+
+fn run_deferred_barriers(deferred: Vec<BarrierOp>) {
+    for op in deferred {
+        match op {
+            BarrierOp::Signal(fence, value) => {
+                unsafe {
+                    (*(fence.0 as *const crate::d3d12_abi::Com<FenceInner>))
+                        .inner
+                        .signal(value)
+                };
+            }
+            BarrierOp::Event(h) => unsafe {
+                SetEvent(h as *mut c_void);
+            },
+            BarrierOp::BatchDone(idle) => {
+                let (m, cv) = &*idle;
+                *m.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                cv.notify_all();
+            }
+            BarrierOp::Error(_) | BarrierOp::Status(_, _) => {}
+        }
+    }
+}
+
+impl Lanes {
+    fn start(&mut self) -> Option<Job> {
+        let eligible = |l: &Lane| !l.reads.is_empty() && !l.front_blocked_by_overlap();
+        let (_, class) = self
+            .lanes
+            .values()
+            .filter(|l| eligible(l))
+            .map(|l| (self.clock[l.class], l.class))
+            .min()?;
+        let (_, _, id) = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| l.class == class && eligible(l))
+            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.seq, id)))
+            .min()?;
+        let lane = self.lanes.get_mut(&id)?;
+        let staging = lane.reads.front()?.staging;
+        if self.staged > 0 && self.staged + staging > self.staging {
+            self.starved = true;
+            return None;
+        }
+        let read = lane.reads.pop_front()?;
+        let size = read.req.size_weight();
+        lane.running.insert(read.seq, read.dest_overlap);
+        self.staged += read.staging;
+        self.now = self.clock[class];
+        self.clock[class] = self.clock[class].saturating_add(size.saturating_mul(COST[class]));
+        self.lane_now[class] = lane.clock;
+        lane.clock = lane.clock.saturating_add(size);
+        Some(Job {
+            lane: id,
+            seq: read.seq,
+            req: read.req,
+            staging: read.staging,
+        })
+    }
+
+    fn finish(
+        &mut self,
+        lane_id: u64,
+        seq: u64,
+        staging: u64,
+        hr: i32,
+        deferred: &mut Vec<BarrierOp>,
+    ) {
+        self.staged = self.staged.saturating_sub(staging);
+        if let Some(lane) = self.lanes.get_mut(&lane_id) {
+            lane.running.remove(&seq);
+            if hr != S_OK {
+                lane.failures.insert(seq, hr);
+            }
+            lane.flush(deferred);
+        }
+    }
+
+    fn submit_batch(
+        &mut self,
+        lane_id: u64,
+        batch: Vec<Op>,
+        idle: Arc<(Mutex<u64>, Condvar)>,
+        deferred: &mut Vec<BarrierOp>,
+    ) -> bool {
+        let Some(class) = self
+            .lanes
+            .get(&lane_id)
+            .filter(|l| !l.closed)
+            .map(|l| l.class)
+        else {
+            abort_batch(batch);
+            return false;
+        };
+        if !self
+            .lanes
+            .values()
+            .any(|l| l.class == class && !l.reads.is_empty())
+        {
+            self.clock[class] = self.clock[class].max(self.now);
+        }
+        let Some(lane) = self.lanes.get_mut(&lane_id) else {
+            abort_batch(batch);
+            return false;
+        };
+        if lane.reads.is_empty() {
+            lane.clock = lane.clock.max(self.lane_now[class]);
+        }
+        let mut added_reads = false;
+        for op in batch {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            match op {
+                Op::Request {
+                    source,
+                    format,
+                    uncompressed,
+                    intermediate,
+                    destination,
+                    cancellation,
+                } => {
+                    let req = RequestData {
+                        source,
+                        format,
+                        uncompressed,
+                        intermediate,
+                        destination,
+                        cancellation,
+                    };
+                    let staging = req.staging_bytes();
+                    let dest_overlap = req.dest_overlap();
+                    lane.reads.push_back(QueuedRead {
+                        seq,
+                        req,
+                        staging,
+                        dest_overlap,
+                    });
+                    added_reads = true;
+                }
+                Op::Error(hr) => lane.barriers.push_back((seq, BarrierOp::Error(hr))),
+                Op::Status(s, i) => lane.barriers.push_back((seq, BarrierOp::Status(s, i))),
+                Op::Signal(f, v) => lane.barriers.push_back((seq, BarrierOp::Signal(f, v))),
+                Op::Event(h) => lane.barriers.push_back((seq, BarrierOp::Event(h))),
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        lane.barriers.push_back((seq, BarrierOp::BatchDone(idle)));
+        lane.flush(deferred);
+        added_reads
+    }
+}
+
+fn bcpack_tables() -> &'static BcPackTables {
+    static TABLES: OnceLock<BcPackTables> = OnceLock::new();
+    TABLES.get_or_init(BcPackTables::uniform_default)
+}
+
+fn shared_block_cache() -> &'static Mutex<DecodedBlockCache> {
+    static CACHE: OnceLock<Mutex<DecodedBlockCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DecodedBlockCache::from_env()))
+}
+
+fn pool_worker_count() -> usize {
+    if let Ok(raw) = crate::envx::var("STRATA_DSTORAGE_WORKERS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.clamp(1, 64);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let base = (cpus / 2).clamp(2, 16);
+    DirectStorageTuning::cached().effective_workers(base)
+}
+
+fn scheduler() -> &'static Scheduler {
+    static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+    static STARTED: Once = Once::new();
+    let sched = SCHEDULER.get_or_init(|| {
+        let staging = (u64::from(DirectStorageTuning::cached().staging_mb)) << 20;
+        Scheduler {
+            lanes: Mutex::new(Lanes {
+                lanes: HashMap::new(),
+                next_id: 1,
+                next_seq: 1,
+                staged: 0,
+                staging,
+                starved: false,
+                clock: [0; 3],
+                now: 0,
+                lane_now: [0; 3],
+            }),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        }
+    });
+    STARTED.call_once(|| {
+        let workers = pool_worker_count();
+        for i in 0..workers {
+            let _ = std::thread::Builder::new()
+                .name(format!("strata-dstorage-{i}"))
+                .spawn(move || {
+                    // Leave DirectStorage workers unbound from the primary title CCD
+                    // and at below-normal helper priority so they never contend with
+                    // title/render threads on V-Cache cores.
+                    crate::cores::apply_helper_priority_for_current_thread();
+                    pool_worker(sched);
+                });
+        }
+    });
+    sched
+}
+
+fn pool_worker(sched: &'static Scheduler) {
+    let tables = bcpack_tables();
+    let mut deferred = Vec::new();
+    let mut lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let Some(Job {
+            lane,
+            seq,
+            req,
+            staging,
+        }) = lanes.start()
+        else {
+            lanes = sched.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        drop(lanes);
+        let hr = execute_request(req, tables);
+        lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.finish(lane, seq, staging, hr, &mut deferred);
+        let wake_starved = std::mem::take(&mut lanes.starved);
+        let notify_overlap = lanes.lanes.get(&lane).is_some_and(|l| !l.reads.is_empty());
+        sched.finished.notify_all();
+        if wake_starved || notify_overlap {
+            sched.work.notify_all();
+        }
+        drop(lanes);
+        if !deferred.is_empty() {
+            run_deferred_barriers(std::mem::take(&mut deferred));
+        }
+        lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Enables the persistent circular on-disk decoded BCPack cache under `dir`
+/// (typically `cache_dir/dstorage`).
+pub fn use_cache(dir: PathBuf) {
+    dstorage_store::open(dir);
+}
+
 pub struct QueueInner {
-    tx: Mutex<Option<mpsc::Sender<Vec<Op>>>>,
+    lane_id: u64,
+    closed: AtomicBool,
     batch: Mutex<Vec<Op>>,
     requests: Mutex<Vec<Weak<RequestCancellation>>>,
     idle: Arc<(Mutex<u64>, Condvar)>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub desc: [u64; 4],
 }
 
 impl Drop for QueueInner {
     fn drop(&mut self) {
-        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = w.join();
-        }
+        self.closed.store(true, Ordering::Release);
         abort_batch(std::mem::take(
             self.batch.get_mut().unwrap_or_else(|e| e.into_inner()),
         ));
+        let sched = scheduler();
+        let mut lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lane) = lanes.lanes.get_mut(&self.lane_id) {
+            lane.closed = true;
+            lane.reads.clear();
+            for (_, barrier) in lane.barriers.drain(..) {
+                if let BarrierOp::Status(status, index) = barrier
+                    && let Some(entry) = status.entries.get(index as usize)
+                {
+                    entry.store(E_ABORT, Ordering::Release);
+                }
+            }
+        }
+        while lanes
+            .lanes
+            .get(&self.lane_id)
+            .is_some_and(|l| !l.running.is_empty())
+        {
+            lanes = sched
+                .finished
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        lanes.lanes.remove(&self.lane_id);
+        sched.finished.notify_all();
     }
 }
 
 fn abort_batch(batch: Vec<Op>) {
     for op in batch {
         if let Op::Status(status, index) = op
-            && let Some(entry) = status
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(index as usize)
+            && let Some(entry) = status.entries.get(index as usize)
         {
-            *entry = E_ABORT;
+            entry.store(E_ABORT, Ordering::Release);
         }
     }
 }
 
-fn run_request(op: Op, tables: &BcPackTables, cache: Option<&mut DecodedBlockCache>) -> i32 {
-    let Op::Request {
+fn is_bcpack_format(format: u8) -> bool {
+    (COMPRESSION_BCPACK..=0x87).contains(&format)
+        || (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&format)
+}
+
+fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
+    let RequestData {
         source,
         format,
         uncompressed,
         intermediate,
         destination,
         cancellation,
-    } = op
-    else {
-        return S_OK;
-    };
+    } = req;
     if cancellation.is_cancelled() {
         return E_ABORT;
     }
-    let cache_key = match &source {
+    let (cache_key, disk_lookup) = match &source {
         Source::File(f, off, size) if format != COMPRESSION_NONE => {
-            if f.file.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            if !f.is_open() {
                 return E_HANDLE;
             }
-            Some((f.id, *off, *size, format, uncompressed))
+            let mem_key = (f.id, *off, *size, format, uncompressed);
+            let disk = if is_bcpack_format(format) {
+                f.store_id.as_ref().map(|fid| {
+                    (
+                        fid.clone(),
+                        StoreKey::of(fid, *off, *size, intermediate, uncompressed, format),
+                    )
+                })
+            } else {
+                None
+            };
+            (Some(mem_key), disk)
         }
-        _ => None,
+        _ => (None, None),
     };
-    if let (Some(key), Some(c)) = (cache_key, cache.as_deref())
-        && let Some(hit) = c.get(&key)
+    if let Some(key) = cache_key {
+        let hit = shared_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|s| s.to_vec());
+        if let Some(hit) = hit {
+            return land_request(destination, &hit);
+        }
+    }
+    if let Some((ref fid, ref store_key)) = disk_lookup
+        && let Some(hit) = dstorage_store::lookup_and_read(fid, store_key)
     {
-        return land_request(destination, hit);
+        if cancellation.is_cancelled() {
+            return E_ABORT;
+        }
+        return land_request(destination, &hit);
     }
     let raw = match source {
         Source::File(f, off, size) => match file_read(&f, off, size) {
@@ -848,10 +1452,16 @@ fn run_request(op: Op, tables: &BcPackTables, cache: Option<&mut DecodedBlockCac
             res as u32
         );
     }
-    if res == S_OK
-        && let (Some(key), Some(c)) = (cache_key, cache)
-    {
-        c.insert(key, out);
+    if res == S_OK {
+        if let Some((ref fid, store_key)) = disk_lookup {
+            dstorage_store::enqueue_store(fid, store_key, out.clone());
+        }
+        if let Some(key) = cache_key {
+            shared_block_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, out);
+        }
     }
     res
 }
@@ -988,9 +1598,11 @@ impl DecodedBlockCache {
 }
 
 /// Whether bounded DirectStorage failure diagnostics (`STRATA_DSTORAGE_FAILURE_DETAILS`)
-/// are enabled for local debugging.
+/// are enabled for local debugging (cached in `OnceLock`).
 pub fn failure_details_enabled() -> bool {
-    crate::envx::var("STRATA_DSTORAGE_FAILURE_DETAILS").is_ok_and(|v| v == "1")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| crate::envx::var("STRATA_DSTORAGE_FAILURE_DETAILS").is_ok_and(|v| v == "1"))
 }
 
 fn land_request(destination: Destination, out: &[u8]) -> i32 {
@@ -1045,194 +1657,6 @@ fn land_request(destination: Destination, out: &[u8]) -> i32 {
         }
     }
     S_OK
-}
-
-const PARALLEL_STAGING_BYTES: usize = 32 << 20;
-static PARALLEL_DECOMPRESS: AtomicBool = AtomicBool::new(false);
-
-struct DecompressPermit;
-
-impl DecompressPermit {
-    fn acquire() -> Option<Self> {
-        PARALLEL_DECOMPRESS
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for DecompressPermit {
-    fn drop(&mut self) {
-        PARALLEL_DECOMPRESS.store(false, Ordering::Release);
-    }
-}
-
-fn parallel_staging_limit() -> usize {
-    let tuning = DirectStorageTuning::from_env();
-    (tuning.staging_mb as usize) << 20
-}
-
-fn staging_bytes(op: &Op) -> Option<usize> {
-    if let Op::Request {
-        source: Source::File(_, _, size),
-        format: COMPRESSION_ZLIB,
-        uncompressed,
-        destination: Destination::Memory(_, _),
-        ..
-    } = op
-    {
-        let bound = *uncompressed as usize;
-        if bound != 0 {
-            return bound
-                .checked_add(*size as usize)
-                .filter(|&bytes| bytes <= parallel_staging_limit());
-        }
-    }
-    None
-}
-
-fn parallel_requests(
-    ops: Vec<Op>,
-    tables: &BcPackTables,
-    mut block_cache: Option<&mut DecodedBlockCache>,
-) -> Vec<i32> {
-    // Workers only read and decompress. The queue's original worker writes
-    // destinations in issue order, even when the ranges overlap.
-    let decoded = std::thread::scope(|scope| {
-        let workers: Vec<_> = ops
-            .iter()
-            .map(|op| {
-                std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let Op::Request {
-                        source: Source::File(file, offset, size),
-                        uncompressed,
-                        cancellation,
-                        ..
-                    } = op
-                    else {
-                        unreachable!("parallel jobs are filtered by staging_bytes");
-                    };
-                    if cancellation.is_cancelled() {
-                        return Some(Err(E_ABORT));
-                    }
-                    let bytes = match file_read(file, *offset, *size) {
-                        Ok(bytes) => bytes,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    match inflate_zlib_bounded(&bytes, *uncompressed as usize) {
-                        Ok(bytes) if bytes.len() == *uncompressed as usize => Some(Ok(bytes)),
-                        Ok(_) => Some(Err(E_FAIL)),
-                        Err(InflateError::OutputLimit) => None,
-                        Err(_) => Some(Err(E_FAIL)),
-                    }
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| worker.ok().and_then(|thread| thread.join().ok().flatten()))
-            .collect::<Vec<_>>()
-    });
-    if decoded.iter().any(Option::is_none) {
-        drop(decoded);
-        return ops
-            .into_iter()
-            .map(|op| run_request(op, tables, block_cache.as_deref_mut()))
-            .collect();
-    }
-    ops.into_iter()
-        .zip(decoded)
-        .map(|(op, output)| match output {
-            Some(Ok(bytes)) => {
-                let Op::Request {
-                    destination,
-                    cancellation,
-                    ..
-                } = op
-                else {
-                    unreachable!()
-                };
-                if cancellation.is_cancelled() {
-                    E_ABORT
-                } else {
-                    land_request(destination, &bytes)
-                }
-            }
-            Some(Err(error)) => error,
-            None => unreachable!("fallback runs the group serially"),
-        })
-        .collect()
-}
-
-fn worker(rx: mpsc::Receiver<Vec<Op>>, idle: Arc<(Mutex<u64>, Condvar)>) {
-    let tables = BcPackTables::uniform_default();
-    let mut block_cache = DecodedBlockCache::from_env();
-    while let Ok(batch) = rx.recv() {
-        let mut failed = S_OK;
-        let mut batch = batch.into_iter().peekable();
-        while let Some(op) = batch.next() {
-            match op {
-                Op::Request { .. } => {
-                    if let Some(mut bytes) = staging_bytes(&op)
-                        && batch
-                            .peek()
-                            .and_then(staging_bytes)
-                            .is_some_and(|next| bytes + next <= PARALLEL_STAGING_BYTES)
-                        && let Some(_permit) = DecompressPermit::acquire()
-                    {
-                        let mut group = vec![op];
-                        while group.len() < 4
-                            && let Some(next) = batch.peek().and_then(staging_bytes)
-                            && bytes + next <= PARALLEL_STAGING_BYTES
-                        {
-                            bytes += next;
-                            group.push(batch.next().unwrap());
-                        }
-                        for result in parallel_requests(group, &tables, Some(&mut block_cache)) {
-                            if failed == S_OK {
-                                failed = result;
-                            }
-                        }
-                    } else {
-                        let result = run_request(op, &tables, Some(&mut block_cache));
-                        if failed == S_OK {
-                            failed = result;
-                        }
-                    }
-                }
-                Op::Error(hr) => {
-                    if failed == S_OK {
-                        failed = hr;
-                    }
-                }
-                // A status reports the first failure since the previous one.
-                Op::Status(s, i) => {
-                    if let Some(e) = s
-                        .entries
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(i as usize)
-                    {
-                        *e = failed;
-                    }
-                    failed = S_OK;
-                }
-                Op::Signal(fence, value) => {
-                    unsafe {
-                        (*(fence.0 as *const crate::d3d12_abi::Com<FenceInner>))
-                            .inner
-                            .signal(value)
-                    };
-                }
-                Op::Event(h) => unsafe {
-                    SetEvent(h as *mut c_void);
-                },
-            }
-        }
-        let (m, cv) = &*idle;
-        *m.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        cv.notify_all();
-    }
 }
 
 unsafe fn release_com(p: *mut c_void) {
@@ -1431,14 +1855,8 @@ unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_voi
         return;
     }
     let s = unsafe { com::<Arc<StatusInner>>(status) };
-    if let Some(e) = s
-        .inner
-        .entries
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(index as usize)
-    {
-        *e = E_PENDING;
+    if let Some(e) = s.inner.entries.get(index as usize) {
+        e.store(E_PENDING, Ordering::Release);
     }
     queue(this)
         .batch
@@ -1473,20 +1891,27 @@ unsafe extern "system" fn q_submit(this: *mut c_void) {
     if batch.is_empty() {
         return;
     }
-    send_batch(
-        &q.tx.lock().unwrap_or_else(|e| e.into_inner()),
-        std::mem::take(&mut *batch),
-    );
+    let ops = std::mem::take(&mut *batch);
+    drop(batch);
+    if q.closed.load(Ordering::Acquire) {
+        abort_batch(ops);
+        return;
+    }
+    submit_to_scheduler(q, ops);
 }
 
-fn send_batch(tx: &Option<mpsc::Sender<Vec<Op>>>, batch: Vec<Op>) {
-    match tx {
-        Some(tx) => {
-            if let Err(error) = tx.send(batch) {
-                abort_batch(error.0);
-            }
-        }
-        None => abort_batch(batch),
+fn submit_to_scheduler(q: &QueueInner, ops: Vec<Op>) {
+    let sched = scheduler();
+    let mut deferred = Vec::new();
+    let added_reads = {
+        let mut lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.submit_batch(q.lane_id, ops, Arc::clone(&q.idle), &mut deferred)
+    };
+    if added_reads {
+        sched.work.notify_all();
+    }
+    if !deferred.is_empty() {
+        run_deferred_barriers(deferred);
     }
 }
 
@@ -1508,10 +1933,14 @@ unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
 
 unsafe extern "system" fn q_close(this: *mut c_void) {
     let q = queue(this);
-    let mut batch = q.batch.lock().unwrap_or_else(|e| e.into_inner());
-    let tx = q.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if !batch.is_empty() {
-        send_batch(&tx, std::mem::take(&mut *batch));
+    let ops = std::mem::take(&mut *q.batch.lock().unwrap_or_else(|e| e.into_inner()));
+    let was_closed = q.closed.swap(true, Ordering::AcqRel);
+    if !ops.is_empty() {
+        if was_closed {
+            abort_batch(ops);
+        } else {
+            submit_to_scheduler(q, ops);
+        }
     }
 }
 
@@ -1605,24 +2034,25 @@ fn queue_desc_valid(d: &[u64; 4]) -> bool {
     source_type <= 1 && capacity <= 0x2000
 }
 
-/// A queue with its worker thread running; `None` if the thread can't start.
+/// Registers a queue lane in the shared DirectStorage worker pool.
 fn new_queue_inner(desc: [u64; 4]) -> Option<QueueInner> {
-    let (tx, rx) = mpsc::channel();
-    let idle = Arc::new((Mutex::new(0u64), Condvar::new()));
-    let i2 = Arc::clone(&idle);
-    let handle = std::thread::Builder::new()
-        .name("strata-dstorage".into())
-        .spawn(move || {
-            crate::cpu_topology::apply_primary_ccd_affinity();
-            worker(rx, i2)
-        })
-        .ok()?;
+    // Priority is i8 in DSTORAGE_QUEUE_DESC (low=-1, normal=0, high=1, realtime=2).
+    let prio = ((desc[0] >> 48) as i8).clamp(-1, 1);
+    let class = (prio + 1) as usize;
+    let sched = scheduler();
+    let lane_id = {
+        let mut lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let id = lanes.next_id;
+        lanes.next_id += 1;
+        lanes.lanes.insert(id, Lane::new(class));
+        id
+    };
     Some(QueueInner {
-        tx: Mutex::new(Some(tx)),
+        lane_id,
+        closed: AtomicBool::new(false),
         batch: Mutex::new(Vec::new()),
         requests: Mutex::new(Vec::new()),
-        idle,
-        worker: Mutex::new(Some(handle)),
+        idle: Arc::new((Mutex::new(0u64), Condvar::new())),
         desc,
     })
 }
@@ -1672,10 +2102,17 @@ unsafe fn open_file_as(
     };
     match File::open(&host) {
         Ok(f) => {
+            let store_id = FileId::of(&host, &f);
+            let readers = match File::open(&host).or_else(|_| f.try_clone()) {
+                Ok(r) => Some(vec![r]),
+                Err(_) => Some(Vec::new()),
+            };
             let inner = Arc::new(FileInner {
                 id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
                 path: host,
                 file: Mutex::new(Some(f)),
+                readers: Mutex::new(readers),
+                store_id,
             });
             unsafe { *out = boxed_as(vtable, read_iid(riid), inner) };
             S_OK
@@ -1713,15 +2150,15 @@ unsafe fn create_status_array_as(
     }
     // The capacity is title-supplied: an unsatisfiable size fails cleanly
     // instead of aborting the process on allocation.
-    let mut entries = Vec::new();
+    let mut entries: Vec<AtomicI32> = Vec::new();
     if entries.try_reserve_exact(capacity as usize).is_err() {
         unsafe { *out = std::ptr::null_mut() };
         return E_OUTOFMEMORY;
     }
     // Unused entries read as complete with S_OK.
-    entries.resize(capacity as usize, S_OK);
+    entries.resize_with(capacity as usize, || AtomicI32::new(S_OK));
     let inner = Arc::new(StatusInner {
-        entries: Mutex::new(entries),
+        entries: entries.into_boxed_slice(),
     });
     unsafe { *out = boxed_as(vtable, read_iid(riid), inner) };
     S_OK
@@ -2105,11 +2542,14 @@ mod tests {
         ));
         std::fs::write(&path, b"1234567").unwrap();
         let file = File::open(&path).unwrap();
+        let readers = File::open(&path).ok().map(|r| vec![r]);
         let inner = Arc::new(FileInner {
             id: NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed),
             // Deliberately unrelated to the open handle.
             path: path.with_extension("missing"),
             file: Mutex::new(Some(file)),
+            readers: Mutex::new(readers),
+            store_id: None,
         });
         let object = boxed(&FILE_VTABLE, inner);
         let mut info = [0u32; 13];
@@ -2331,5 +2771,62 @@ mod tests {
                 release_com(o);
             }
         }
+    }
+
+    #[test]
+    fn rows_and_page_list_destinations_serialize_overlaps() {
+        let make_read = |seq: u64, destination: Destination| {
+            let req = RequestData {
+                source: Source::Memory(0, 0),
+                format: 0,
+                uncompressed: 0,
+                intermediate: 0,
+                destination,
+                cancellation: Arc::new(RequestCancellation {
+                    tag: 0,
+                    cancelled: AtomicBool::new(false),
+                }),
+            };
+            let dest_overlap = req.dest_overlap();
+            QueuedRead {
+                seq,
+                req,
+                staging: 0,
+                dest_overlap,
+            }
+        };
+
+        // Overlapping Destination::Rows must block in the same lane.
+        let mut lane = Lane::new(1);
+        let r1 = make_read(1, Destination::Rows(vec![(0x1000, 64), (0x1100, 64)]));
+        let r2 = make_read(2, Destination::Rows(vec![(0x1080, 64)]));
+        let r3 = make_read(3, Destination::Rows(vec![(0x2000, 64)]));
+        lane.running.insert(r1.seq, r1.dest_overlap);
+        lane.reads.push_back(r2);
+        assert!(lane.front_blocked_by_overlap());
+        lane.reads.pop_front();
+        // Disjoint Destination::Rows can run concurrently.
+        lane.reads.push_back(r3);
+        assert!(!lane.front_blocked_by_overlap());
+
+        // Destination::PageList must conservatively serialize against any active write,
+        // and block subsequent writes while it is in flight.
+        lane.reads.clear();
+        let p1 = make_read(
+            4,
+            Destination::PageList(PageDestinationList::Deferred {
+                list_ptr: 0x3000,
+                count: 2,
+                page_size: 4096,
+            }),
+        );
+        lane.reads.push_back(p1);
+        assert!(lane.front_blocked_by_overlap());
+        let p1 = lane.reads.pop_front().unwrap();
+        lane.running.clear();
+        lane.running.insert(p1.seq, p1.dest_overlap);
+        lane.reads
+            .push_back(make_read(5, Destination::Memory(0x4000, 64)));
+        assert!(lane.front_blocked_by_overlap());
     }
 }

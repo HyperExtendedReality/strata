@@ -1,0 +1,14 @@
+[package]
+name = "strata-tracy"
+description = "Optional zero-cost Tracy-compatible timeline instrumentation, Vulkan GPU clock row, and RVA-attributing Sleep helper."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Enables runtime zone/GPU/Sleep recording; without this feature every macro and
+# helper compiles down to zero-cost no-ops.
+tracy = []
+
+[lints]
+workspace = true

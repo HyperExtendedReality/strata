@@ -5,6 +5,7 @@
 //! - Known-bad AMD compiler-hang shader skip list (`39f0e9aeb156a61c`)
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -96,9 +97,15 @@ struct Job {
     formats: Vec<vk::Format>,
 }
 
+enum WorkItem {
+    Pipeline(Box<Job>, bool),
+    Recipe(PathBuf),
+}
+
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
+    recipes: VecDeque<PathBuf>,
     pending: HashSet<Key>,
     policy: WarmupPolicy,
     stop: bool,
@@ -106,127 +113,212 @@ struct Queue {
 
 static RDNA2_MESH_PSO_LOCK: Mutex<()> = Mutex::new(());
 
+/// Maximum number of queued background PSO warm-up jobs.
+const MAX_PENDING_JOBS: usize = 256;
+
+fn pso_worker_count() -> usize {
+    if let Ok(raw) = crate::envx::var("STRATA_PSO_WORKERS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.clamp(1, 32);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    (cpus / 2).clamp(2, 16)
+}
+
 pub(crate) struct Precompiler {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Precompiler {
     pub(crate) fn spawn(runner: &Arc<ComputeRunner>) -> Option<Self> {
-        let runner = Arc::downgrade(runner);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-        let worker_queue = Arc::clone(&queue);
-        let worker = std::thread::Builder::new()
-            .name("strata-pso".into())
-            .spawn(move || {
-                crate::cpu_topology::apply_primary_ccd_affinity();
-                let (lock, ready) = &*worker_queue;
-                loop {
-                    let (job, serialize_mesh) = {
-                        let mut queue = ready
-                            .wait_while(lock.lock().unwrap(), |queue| {
-                                !queue.stop && queue.jobs.is_empty()
-                            })
-                            .unwrap();
-                        if queue.stop {
+        let count = pso_worker_count();
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let runner = Arc::downgrade(runner);
+            let worker_queue = Arc::clone(&queue);
+            let handle = std::thread::Builder::new()
+                .name(format!("strata-pso-{idx}"))
+                .spawn(move || {
+                    // Leave PSO compile threads unbound from the primary CCD at
+                    // below-normal priority so they never starve title threads.
+                    crate::cores::apply_helper_priority_for_current_thread();
+                    let (lock, ready) = &*worker_queue;
+                    loop {
+                        let work = {
+                            let mut queue = ready
+                                .wait_while(
+                                    lock.lock().unwrap_or_else(|e| e.into_inner()),
+                                    |queue| {
+                                        !queue.stop
+                                            && queue.jobs.is_empty()
+                                            && queue.recipes.is_empty()
+                                    },
+                                )
+                                .unwrap_or_else(|e| e.into_inner());
+                            if queue.stop {
+                                return;
+                            }
+                            if !queue.jobs.is_empty() {
+                                let next = queue
+                                    .jobs
+                                    .iter()
+                                    .position(|job| matches!(job.key, Key::Compute(_)))
+                                    .unwrap_or(0);
+                                let job = queue.jobs.remove(next).unwrap();
+                                WorkItem::Pipeline(
+                                    Box::new(job),
+                                    queue.policy.serialize_rdna2_mesh_pso,
+                                )
+                            } else {
+                                WorkItem::Recipe(queue.recipes.pop_front().unwrap())
+                            }
+                        };
+                        let Some(runner) = runner.upgrade() else {
                             return;
-                        }
-                        let next = queue
-                            .jobs
-                            .iter()
-                            .position(|job| matches!(job.key, Key::Compute(_)))
-                            .unwrap_or(0);
-                        let job = queue.jobs.remove(next).unwrap();
-                        (job, queue.policy.serialize_rdna2_mesh_pso)
-                    };
-                    let Some(runner) = runner.upgrade() else {
-                        return;
-                    };
-                    let hash = job.key.hash_value();
-                    if lock.lock().unwrap().policy.should_skip(hash) {
-                        lock.lock().unwrap().pending.remove(&job.key);
-                        continue;
-                    }
-                    let compile_once = || -> Result<(), String> {
-                        let pipeline = &job.pipeline;
-                        if matches!(job.key, Key::Compute(_)) {
-                            runner
-                                .pipeline_for(&pipeline.spirv, None)
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        } else if let Some(mesh) = &pipeline.mesh {
-                            let _mesh_guard = serialize_mesh
-                                .then(|| RDNA2_MESH_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
-                            let stages = GraphicsStages::Mesh {
-                                task: pipeline.task.as_deref(),
-                                mesh,
-                                ps: &pipeline.spirv,
-                            };
-                            runner
-                                .precompile_graphics(
-                                    stages,
-                                    &job.formats,
-                                    &pipeline.gfx.clone().unwrap_or_default(),
-                                )
-                                .map_err(|e| e.to_string())
-                        } else if let Some(vs) = &pipeline.vertex {
-                            let stages = GraphicsStages::Classic {
-                                vs,
-                                hs: pipeline.hull.as_deref(),
-                                ds: pipeline.domain.as_deref(),
-                                gs: pipeline.geometry.as_deref(),
-                                ps: &pipeline.spirv,
-                            };
-                            runner
-                                .precompile_graphics(
-                                    stages,
-                                    &job.formats,
-                                    &pipeline.gfx.clone().unwrap_or_default(),
-                                )
-                                .map_err(|e| e.to_string())
-                        } else {
-                            Ok(())
-                        }
-                    };
-
-                    let started = Instant::now();
-                    let result = compile_once();
-                    let elapsed = started.elapsed();
-                    let mut q = lock.lock().unwrap();
-                    if q.policy.is_stuck(elapsed) {
-                        crate::crash::log_line(&format!(
-                            "pipeline warm-up exceeded {}s deadline for {hash:#018x}",
-                            q.policy.deadline.as_secs()
-                        ));
-                    }
-                    if let Err(error) = result {
-                        if q.policy.record_failure_should_retry(hash) {
-                            drop(q);
-                            // Isolated single-pipeline retry before blacklisting.
-                            if let Err(retry_err) = compile_once() {
-                                let mut q2 = lock.lock().unwrap();
-                                q2.policy.record_failure_should_retry(hash);
-                                crate::crash::log_line(&format!(
-                                    "background pipeline retry failed (blacklisted {hash:#018x}): {retry_err}"
-                                ));
-                                q2.pending.remove(&job.key);
+                        };
+                        let (job, serialize_mesh) = match work {
+                            WorkItem::Recipe(path) => {
+                                if runner.warm_recipe_file(&path)
+                                    && let Err(error) = runner.maybe_checkpoint_pipeline_cache()
+                                {
+                                    crate::crash::log_line(&format!(
+                                        "pipeline cache checkpoint: {error}"
+                                    ));
+                                }
                                 continue;
                             }
-                            lock.lock().unwrap().pending.remove(&job.key);
+                            WorkItem::Pipeline(job, serialize_mesh) => (job, serialize_mesh),
+                        };
+                        let hash = job.key.hash_value();
+                        if lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .policy
+                            .should_skip(hash)
+                        {
+                            lock.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pending
+                                .remove(&job.key);
                             continue;
                         }
-                        crate::crash::log_line(&format!(
-                            "background pipeline compilation: {error}"
-                        ));
+                        let compile_once = || -> Result<(), String> {
+                            let pipeline = &job.pipeline;
+                            if matches!(job.key, Key::Compute(_)) {
+                                runner
+                                    .pipeline_for(&pipeline.spirv, None)
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string())
+                            } else if let Some(mesh) = &pipeline.mesh {
+                                let _mesh_guard = serialize_mesh.then(|| {
+                                    RDNA2_MESH_PSO_LOCK
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                });
+                                let stages = GraphicsStages::Mesh {
+                                    task: pipeline.task.as_deref(),
+                                    mesh,
+                                    ps: &pipeline.spirv,
+                                };
+                                runner
+                                    .precompile_graphics(
+                                        stages,
+                                        &job.formats,
+                                        &pipeline.gfx.clone().unwrap_or_default(),
+                                    )
+                                    .map_err(|e| e.to_string())
+                            } else if let Some(vs) = &pipeline.vertex {
+                                let stages = GraphicsStages::Classic {
+                                    vs,
+                                    hs: pipeline.hull.as_deref(),
+                                    ds: pipeline.domain.as_deref(),
+                                    gs: pipeline.geometry.as_deref(),
+                                    ps: &pipeline.spirv,
+                                };
+                                runner
+                                    .precompile_graphics(
+                                        stages,
+                                        &job.formats,
+                                        &pipeline.gfx.clone().unwrap_or_default(),
+                                    )
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                Ok(())
+                            }
+                        };
+
+                        let started = Instant::now();
+                        let result = compile_once();
+                        let elapsed = started.elapsed();
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.policy.is_stuck(elapsed) {
+                            crate::crash::log_line(&format!(
+                                "pipeline warm-up exceeded {}s deadline for {hash:#018x}",
+                                q.policy.deadline.as_secs()
+                            ));
+                        }
+                        if let Err(error) = result {
+                            if q.policy.record_failure_should_retry(hash) {
+                                drop(q);
+                                // Isolated single-pipeline retry before blacklisting.
+                                if let Err(retry_err) = compile_once() {
+                                    let mut q2 = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    q2.policy.record_failure_should_retry(hash);
+                                    crate::crash::log_line(&format!(
+                                        "background pipeline retry failed (blacklisted {hash:#018x}): {retry_err}"
+                                    ));
+                                    q2.pending.remove(&job.key);
+                                    continue;
+                                }
+                                lock.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending
+                                    .remove(&job.key);
+                                if let Err(error) = runner.maybe_checkpoint_pipeline_cache() {
+                                    crate::crash::log_line(&format!(
+                                        "pipeline cache checkpoint: {error}"
+                                    ));
+                                }
+                                continue;
+                            }
+                            crate::crash::log_line(&format!(
+                                "background pipeline compilation: {error}"
+                            ));
+                            q.pending.remove(&job.key);
+                        } else {
+                            q.pending.remove(&job.key);
+                            drop(q);
+                            if let Err(error) = runner.maybe_checkpoint_pipeline_cache() {
+                                crate::crash::log_line(&format!(
+                                    "pipeline cache checkpoint: {error}"
+                                ));
+                            }
+                        }
                     }
-                    q.pending.remove(&job.key);
-                }
-            })
-            .ok()?;
-        Some(Self {
-            queue,
-            worker: Some(worker),
-        })
+                });
+            if let Ok(h) = handle {
+                workers.push(h);
+            }
+        }
+        if workers.is_empty() {
+            return None;
+        }
+        Some(Self { queue, workers })
+    }
+
+    pub(crate) fn enqueue_recipes(&self, recipes: Vec<PathBuf>) {
+        if recipes.is_empty() {
+            return;
+        }
+        let (lock, ready) = &*self.queue;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue.recipes.extend(recipes);
+        ready.notify_all();
     }
 
     pub(crate) fn enqueue(
@@ -258,7 +350,7 @@ impl Precompiler {
         if queue.policy.should_skip(key.hash_value()) {
             return;
         }
-        if queue.pending.len() < 16 && queue.pending.insert(key) {
+        if queue.pending.len() < MAX_PENDING_JOBS && queue.pending.insert(key) {
             queue.jobs.push_back(Job {
                 key,
                 pipeline: pipeline.clone(),
@@ -272,9 +364,9 @@ impl Precompiler {
 impl Drop for Precompiler {
     fn drop(&mut self) {
         let (lock, ready) = &*self.queue;
-        lock.lock().unwrap().stop = true;
-        ready.notify_one();
-        if let Some(worker) = self.worker.take() {
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        ready.notify_all();
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }

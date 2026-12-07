@@ -1212,6 +1212,112 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// High-resolution wait using `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`
+/// on Windows plus a ~0.5 ms spin tail to avoid 1–15.6 ms OS sleep overshoot.
+fn precise_sleep(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    const SPIN_TAIL: Duration = Duration::from_micros(500);
+    let deadline = Instant::now() + duration;
+
+    #[cfg(windows)]
+    {
+        struct HighResTimer(*mut c_void);
+        impl Drop for HighResTimer {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
+        unsafe extern "system" {
+            fn CreateWaitableTimerExW(
+                attrs: *const c_void,
+                name: *const u16,
+                flags: u32,
+                desired_access: u32,
+            ) -> *mut c_void;
+            fn SetWaitableTimer(
+                timer: *mut c_void,
+                due_time: *const i64,
+                period: i32,
+                completion: *const c_void,
+                arg: *const c_void,
+                resume: i32,
+            ) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+
+        thread_local! {
+            static TIMER: HighResTimer = {
+                // SAFETY: anonymous waitable timer owned by this thread.
+                let mut h = unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                if h.is_null() {
+                    h = unsafe {
+                        CreateWaitableTimerExW(
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                            TIMER_ALL_ACCESS,
+                        )
+                    };
+                }
+                HighResTimer(h)
+            };
+        }
+
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem <= SPIN_TAIL {
+                break;
+            }
+            let sleep_for = rem - SPIN_TAIL;
+            let waited = TIMER.with(|t| {
+                if t.0.is_null() {
+                    return false;
+                }
+                let due = -((sleep_for.as_nanos() / 100).max(1) as i64);
+                // SAFETY: valid thread-local waitable timer handle and due_time pointer.
+                unsafe {
+                    if SetWaitableTimer(t.0, &due, 0, std::ptr::null(), std::ptr::null(), 0) != 0 {
+                        WaitForSingleObject(t.0, INFINITE);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            });
+            if !waited {
+                std::thread::sleep(sleep_for);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(rem) = deadline.checked_duration_since(Instant::now())
+            && rem > SPIN_TAIL
+        {
+            std::thread::sleep(rem - SPIN_TAIL);
+        }
+    }
+
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// `WaitFrameEventX(kind, time-out ms, list, flags, token)`: blocks until
 /// the next tick or the time-out (`S_FALSE`). Ticks are absolute, so
 /// lateness does not accumulate; a wait for an event that already happened
@@ -1232,11 +1338,11 @@ unsafe extern "system" fn dev_wait_frame_event_x(
         wait = Duration::ZERO;
     }
     if wait > limit {
-        std::thread::sleep(limit);
+        precise_sleep(limit);
         return S_FALSE;
     }
     if !wait.is_zero() {
-        std::thread::sleep(wait);
+        precise_sleep(wait);
     }
     last_tick(kind).fetch_max(tick, Ordering::Relaxed);
     if kind == FRAME_EVENT_ORIGIN && !token.is_null() {

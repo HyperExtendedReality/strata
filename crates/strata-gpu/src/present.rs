@@ -50,11 +50,19 @@ pub struct ScheduledFrameEvent {
     pub fired: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameWaitOutcome {
+    pub target_tick: u64,
+    pub sleep_duration: std::time::Duration,
+    pub overrun_catch_up: bool,
+}
+
 #[derive(Debug)]
 pub struct FramePacingClock {
     pub current_tick: u64,
     pub target_fps: u32,
     pub presented_frames: u64,
+    pub overrun_catch_ups: u64,
     events: Vec<ScheduledFrameEvent>,
 }
 
@@ -64,7 +72,53 @@ impl FramePacingClock {
             current_tick: 0,
             target_fps: target_fps.max(1),
             presented_frames: 0,
+            overrun_catch_ups: 0,
             events: Vec::new(),
+        }
+    }
+
+    /// Duration of one pacing tick at `target_fps`.
+    pub fn tick_interval(&self) -> std::time::Duration {
+        let fps = u64::from(self.target_fps.max(1));
+        std::time::Duration::from_nanos(1_000_000_000 / fps)
+    }
+
+    /// Computes how long a frame wait should sleep given `elapsed_since_origin`
+    /// and the caller's wait `limit`.
+    ///
+    /// Overrun catch-up: when the previous frame overran one or more ticks past
+    /// `self.current_tick` and the caller issued a blocking wait (`limit >= wait`),
+    /// return immediately on the already-elapsed tick (`tick -= 1`, `wait = ZERO`)
+    /// instead of sleeping a full extra ~16.7 ms interval. Short polls
+    /// (`limit < wait`) remain unchanged.
+    pub fn compute_frame_wait(
+        &mut self,
+        elapsed_since_origin: std::time::Duration,
+        limit: std::time::Duration,
+    ) -> FrameWaitOutcome {
+        let interval_ns = self.tick_interval().as_nanos().max(1);
+        let elapsed_ticks = (elapsed_since_origin.as_nanos() / interval_ns) as u64;
+        let mut tick = elapsed_ticks.saturating_add(1);
+        let next_deadline_ns = u128::from(tick).saturating_mul(interval_ns);
+        let wait_ns = next_deadline_ns.saturating_sub(elapsed_since_origin.as_nanos());
+        let mut wait = std::time::Duration::from_nanos(wait_ns.min(u128::from(u64::MAX)) as u64);
+
+        let overran = elapsed_ticks > self.current_tick;
+        if overran && limit >= wait {
+            tick = tick.saturating_sub(1);
+            wait = std::time::Duration::ZERO;
+            self.overrun_catch_ups = self.overrun_catch_ups.saturating_add(1);
+            return FrameWaitOutcome {
+                target_tick: tick,
+                sleep_duration: wait,
+                overrun_catch_up: true,
+            };
+        }
+
+        FrameWaitOutcome {
+            target_tick: tick,
+            sleep_duration: wait.min(limit),
+            overrun_catch_up: false,
         }
     }
 
@@ -337,6 +391,44 @@ mod tests {
         assert_eq!(presented_va, Some(0x1000));
         assert_eq!(presenter.fallback_count(), 1);
         assert_eq!(presenter.present_count(), 1);
+    }
+
+    #[test]
+    fn frame_wait_overrun_catches_up_on_blocking_wait_but_preserves_short_poll() {
+        let mut clock = FramePacingClock::new(60); // ~16.666 ms per tick
+        clock.current_tick = 1;
+
+        // No overrun: at 25 ms (elapsed_ticks = 1 == current_tick), blocking wait sleeps ~8.33 ms for tick 2.
+        let on_time = clock.compute_frame_wait(
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_secs(1),
+        );
+        assert!(!on_time.overrun_catch_up);
+        assert_eq!(on_time.target_tick, 2);
+        assert!(on_time.sleep_duration > std::time::Duration::from_millis(7));
+
+        // Overrun: frame took 38 ms (elapsed_ticks = 2 > current_tick = 1).
+        // Short poll (limit = 1 ms < ~12 ms wait) must NOT catch up early.
+        let short_poll = clock.compute_frame_wait(
+            std::time::Duration::from_millis(38),
+            std::time::Duration::from_millis(1),
+        );
+        assert!(!short_poll.overrun_catch_up);
+        assert_eq!(short_poll.target_tick, 3);
+        assert_eq!(
+            short_poll.sleep_duration,
+            std::time::Duration::from_millis(1)
+        );
+
+        // Blocking wait (limit = 1 s >= wait) returns immediately on the elapsed tick (2) with ZERO sleep.
+        let catch_up = clock.compute_frame_wait(
+            std::time::Duration::from_millis(38),
+            std::time::Duration::from_secs(1),
+        );
+        assert!(catch_up.overrun_catch_up);
+        assert_eq!(catch_up.target_tick, 2);
+        assert_eq!(catch_up.sleep_duration, std::time::Duration::ZERO);
+        assert_eq!(clock.overrun_catch_ups, 1);
     }
 }
 

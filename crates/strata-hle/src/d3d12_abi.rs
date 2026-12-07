@@ -673,7 +673,7 @@ pub struct Backend {
     pub textures: SharedTextures,
     replay_guard: Arc<Mutex<()>>,
     pub residency: crate::d3d12x::SharedResidency,
-    precompiler: Option<crate::pipeline_warm::Precompiler>,
+    pub(crate) precompiler: Option<crate::pipeline_warm::Precompiler>,
     /// The key of each pipeline content made so far (`PsoDigest::wide`):
     /// a creation identical to an earlier one shares its key and entry.
     pipeline_keys: Mutex<HashMap<u128, PipelineKey>>,
@@ -950,8 +950,119 @@ struct FenceProgress {
 
 impl Drop for FenceInner {
     fn drop(&mut self) {
-        self.progress.released.store(true, Ordering::Release);
+        self.progress.released.store(true, Ordering::SeqCst);
+        multi_fence_hub_notify();
     }
+}
+
+struct MultiFenceWaiter {
+    pairs: Vec<(Arc<FenceProgress>, u64)>,
+    flags: u32,
+    runner: Option<std::sync::Weak<strata_gpu::runner::ComputeRunner>>,
+    event: FenceEvent,
+}
+
+impl MultiFenceWaiter {
+    fn eval(&self) -> Result<bool, i32> {
+        eval_multi_fence(&self.pairs, self.flags, self.runner.as_ref())
+    }
+}
+
+#[cfg(test)]
+static TEST_MULTI_FENCE_DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
+fn eval_multi_fence(
+    pairs: &[(Arc<FenceProgress>, u64)],
+    flags: u32,
+    runner: Option<&std::sync::Weak<strata_gpu::runner::ComputeRunner>>,
+) -> Result<bool, i32> {
+    #[cfg(test)]
+    if TEST_MULTI_FENCE_DEVICE_LOST.load(Ordering::SeqCst) {
+        return Err(DXGI_ERROR_DEVICE_REMOVED);
+    }
+    if runner
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|runner| runner.is_device_lost())
+    {
+        return Err(DXGI_ERROR_DEVICE_REMOVED);
+    }
+    let mut ready = 0;
+    let mut pending = 0;
+    for (fence, target) in pairs {
+        let released = fence.released.load(Ordering::SeqCst);
+        if fence.value.load(Ordering::SeqCst) >= *target {
+            ready += 1;
+        } else if !released {
+            pending += 1;
+        }
+    }
+    if flags == 1 {
+        if ready + pending == 0 {
+            Err(E_FAIL)
+        } else {
+            Ok(ready > 0)
+        }
+    } else if ready + pending == pairs.len() {
+        Ok(pending == 0)
+    } else {
+        Err(E_FAIL)
+    }
+}
+
+struct MultiFenceHub {
+    waiters: Mutex<Vec<MultiFenceWaiter>>,
+    cv: Condvar,
+}
+
+static MULTI_FENCE_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn multi_fence_hub() -> &'static MultiFenceHub {
+    static HUB: std::sync::OnceLock<MultiFenceHub> = std::sync::OnceLock::new();
+    HUB.get_or_init(|| MultiFenceHub {
+        waiters: Mutex::new(Vec::new()),
+        cv: Condvar::new(),
+    })
+}
+
+fn multi_fence_hub_notify() {
+    if MULTI_FENCE_ACTIVE.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let hub = multi_fence_hub();
+    let mut to_signal = Vec::new();
+    {
+        let mut waiters = hub.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        let mut i = 0;
+        while i < waiters.len() {
+            match waiters[i].eval() {
+                Ok(false) => i += 1,
+                Ok(true) | Err(DXGI_ERROR_DEVICE_REMOVED) => {
+                    let w = waiters.swap_remove(i);
+                    to_signal.push(w.event);
+                    removed += 1;
+                }
+                Err(_) => {
+                    waiters.swap_remove(i);
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            MULTI_FENCE_ACTIVE.fetch_sub(removed, Ordering::SeqCst);
+        }
+        hub.cv.notify_all();
+    }
+    for event in to_signal {
+        event.signal();
+    }
+}
+
+/// Wakes any parked `SetEventOnMultipleFenceCompletion` waiters when the
+/// underlying Vulkan device reports `VK_ERROR_DEVICE_LOST`.
+pub(crate) fn notify_device_lost() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    multi_fence_hub_notify();
 }
 
 pub type StandardFence = Com<FenceInner>;
@@ -1031,7 +1142,7 @@ impl FenceInner {
     pub fn signal(&self, v: u64) {
         let ready = {
             let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            self.progress.value.store(v, Ordering::Release);
+            self.progress.value.store(v, Ordering::SeqCst);
             let (ready, pending): (Vec<_>, Vec<_>) =
                 waiters.drain(..).partition(|(target, _)| *target <= v);
             *waiters = pending;
@@ -1042,6 +1153,8 @@ impl FenceInner {
         }
         let _g = self.cv_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
+        drop(_g);
+        multi_fence_hub_notify();
     }
 
     fn wait(&self, v: u64, timeout: std::time::Duration, device: *mut c_void) -> i32 {
@@ -7003,45 +7116,34 @@ unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
         .backend
         .as_ref()
         .map(|backend| Arc::downgrade(&backend.runner));
-    let done = move || {
-        if runner
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|runner| runner.is_device_lost())
-        {
-            return Err(DXGI_ERROR_DEVICE_REMOVED);
-        }
-        let mut ready = 0;
-        let mut pending = 0;
-        for (fence, target) in &pairs {
-            let released = fence.released.load(Ordering::Acquire);
-            if fence.value.load(Ordering::Acquire) >= *target {
-                ready += 1;
-            } else if !released {
-                pending += 1;
-            }
-        }
-        if flags == 1 {
-            if ready + pending == 0 {
-                Err(E_FAIL)
-            } else {
-                Ok(ready > 0)
-            }
-        } else if ready + pending == pairs.len() {
-            Ok(pending == 0)
-        } else {
-            Err(E_FAIL)
-        }
-    };
-    let interval = std::time::Duration::from_millis(1);
+    let hub = multi_fence_hub();
     if event.is_null() {
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                MULTI_FENCE_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        MULTI_FENCE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveGuard;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut guard = hub.waiters.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            match done() {
+            match eval_multi_fence(&pairs, flags, runner.as_ref()) {
                 Ok(true) => return S_OK,
                 Err(error) => return error,
-                Ok(false) if std::time::Instant::now() >= deadline => return HRESULT_WAIT_TIMEOUT,
-                Ok(false) => std::thread::sleep(interval),
+                Ok(false) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return HRESULT_WAIT_TIMEOUT;
+                    }
+                    let step = (deadline - now).min(std::time::Duration::from_millis(50));
+                    guard = hub
+                        .cv
+                        .wait_timeout(guard, step)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
             }
         }
     }
@@ -7049,24 +7151,27 @@ unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
         Ok(event) => event,
         Err(error) => return error,
     };
-    match done() {
-        Ok(true) => event.signal(),
-        Err(error) => return error,
+    let mut guard = hub.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Publish active count with SeqCst before inspecting fence progress so
+    // `FenceInner::signal` / `notify_device_lost` cannot miss a newly parked waiter.
+    MULTI_FENCE_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    match eval_multi_fence(&pairs, flags, runner.as_ref()) {
+        Ok(true) => {
+            MULTI_FENCE_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+            event.signal();
+        }
+        Err(error) => {
+            MULTI_FENCE_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            return error;
+        }
         Ok(false) => {
-            let worker = std::thread::Builder::new()
-                .name("strata-fence-event".into())
-                .spawn(move || {
-                    loop {
-                        match done() {
-                            Ok(true) | Err(DXGI_ERROR_DEVICE_REMOVED) => return event.signal(),
-                            Err(_) => return,
-                            Ok(false) => std::thread::sleep(interval),
-                        }
-                    }
-                });
-            if worker.is_err() {
-                return E_OUTOFMEMORY;
-            }
+            guard.push(MultiFenceWaiter {
+                pairs,
+                flags,
+                runner,
+                event,
+            });
         }
     }
     S_OK
@@ -7702,6 +7807,7 @@ impl Com<DeviceInner> {
     /// The GPU backend a new device runs on (`None`: no usable GPU).
     #[allow(clippy::arc_with_non_send_sync)]
     fn default_backend() -> Option<Arc<Backend>> {
+        crate::crash::install_gpu_fault_callback();
         let config = crate::config::runtime();
         ComputeRunner::new_on(config.gpu_adapter.as_deref())
             .ok()
@@ -7867,8 +7973,14 @@ mod tests {
     }
 
     #[cfg(windows)]
+    static TEST_MULTI_FENCE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
     #[test]
     fn multiple_fence_events_wait_for_the_selected_targets() {
+        let _serial = TEST_MULTI_FENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe extern "system" {
             fn CreateEventW(
                 attributes: *const c_void,
@@ -7911,6 +8023,115 @@ mod tests {
             release(second);
             assert_eq!(WaitForSingleObject(event, 1000), 0);
             CloseHandle(event);
+            release(device);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn multi_fence_hub_never_loses_concurrent_signal_wakeup() {
+        let _serial = TEST_MULTI_FENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe extern "system" {
+            fn CreateEventW(
+                attributes: *const c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(event: *mut c_void, milliseconds: u32) -> u32;
+        }
+        let device = StandardDevice::new_headless().cast::<c_void>();
+        for iter in 1..=200u64 {
+            unsafe {
+                let fence = StandardFence::new_boxed_with_device(0, device).cast::<c_void>();
+                let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+                assert!(!event.is_null());
+                let fence_addr = fence as usize;
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let b2 = Arc::clone(&barrier);
+                let signaler = std::thread::spawn(move || {
+                    b2.wait();
+                    assert_eq!(fence_signal(fence_addr as *mut c_void, iter), S_OK);
+                });
+                let fences = [fence];
+                let values = [iter];
+                barrier.wait();
+                assert_eq!(
+                    dev_set_event_on_multiple_fence_completion(
+                        device,
+                        fences.as_ptr(),
+                        values.as_ptr(),
+                        1,
+                        0,
+                        event,
+                    ),
+                    S_OK
+                );
+                assert_eq!(
+                    WaitForSingleObject(event, 2000),
+                    0,
+                    "lost wakeup on iteration {iter}"
+                );
+                signaler.join().unwrap();
+                CloseHandle(event);
+                release(fence);
+            }
+        }
+        unsafe { release(device) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn multi_fence_hub_wakes_parked_waiter_on_device_lost() {
+        let _serial = TEST_MULTI_FENCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetLost;
+        impl Drop for ResetLost {
+            fn drop(&mut self) {
+                TEST_MULTI_FENCE_DEVICE_LOST.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetLost;
+        unsafe extern "system" {
+            fn CreateEventW(
+                attributes: *const c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(event: *mut c_void, milliseconds: u32) -> u32;
+        }
+        unsafe {
+            let device = StandardDevice::new_headless().cast::<c_void>();
+            let fence = StandardFence::new_boxed_with_device(0, device).cast::<c_void>();
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            assert!(!event.is_null());
+            let fences = [fence];
+            let values = [99u64];
+            assert_eq!(
+                dev_set_event_on_multiple_fence_completion(
+                    device,
+                    fences.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    0,
+                    event,
+                ),
+                S_OK
+            );
+            assert_eq!(WaitForSingleObject(event, 20), 0x102);
+            TEST_MULTI_FENCE_DEVICE_LOST.store(true, Ordering::SeqCst);
+            notify_device_lost();
+            assert_eq!(
+                WaitForSingleObject(event, 2000),
+                0,
+                "parked waiter was not woken on device lost"
+            );
+            CloseHandle(event);
+            release(fence);
             release(device);
         }
     }

@@ -39,13 +39,31 @@ pub(crate) fn background_warmup_enabled() -> bool {
 pub(crate) fn register(backend: &Arc<Backend>) {
     let mut run = RUN.lock().unwrap();
     if let Some(root) = &run.root {
+        // Load `driver.bin` and collect the sorted async warm-order handoff on
+        // device creation (non-blocking; no serial shader compiles here), then
+        // hand the sorted recipes to the multi-threaded `Precompiler` pool.
         let stats =
             backend
                 .runner
                 .enable_pipeline_cache_with_seed(root, run.prewarm, run.seed.as_deref());
+        let queued_recipes = if run.prewarm
+            && let Some(handoff) = backend.runner.take_async_warm_handoff()
+            && !handoff.recipes.is_empty()
+            && let Some(precompiler) = &backend.precompiler
+        {
+            let count = handoff.recipes.len();
+            precompiler.enqueue_recipes(handoff.recipes);
+            count
+        } else {
+            0
+        };
         eprintln!(
-            "[PIPELINES] {} driver-cache hit={}, prewarmed={}, warmup={:.2} ms",
-            backend.runner.device_name, stats.driver_cache_loaded, stats.prewarmed, stats.warmup_ms
+            "[PIPELINES] {} driver-cache hit={}, prewarmed={}, queued_recipes={}, warmup={:.2} ms",
+            backend.runner.device_name,
+            stats.driver_cache_loaded,
+            stats.prewarmed,
+            queued_recipes,
+            stats.warmup_ms
         );
     }
     run.devices.retain(|device| device.strong_count() != 0);
