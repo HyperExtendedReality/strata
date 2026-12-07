@@ -816,10 +816,30 @@ impl Drop for Backend {
     }
 }
 
-/// Memory an object owns, freed through its device when the object goes.
+/// Memory an object owns, freed through its device (or the title's
+/// `__XMemAllocationHooks__` when `xmem_attrs` is `Some`) when the object goes.
 pub struct Owned {
     pub dev: *mut c_void,
     pub mem: Block,
+    pub xmem_attrs: Option<u64>,
+}
+
+impl Owned {
+    pub fn block(dev: *mut c_void, mem: Block) -> Self {
+        Self {
+            dev,
+            mem,
+            xmem_attrs: None,
+        }
+    }
+
+    pub fn xmem_hook(dev: *mut c_void, mem: Block, attrs: u64) -> Self {
+        Self {
+            dev,
+            mem,
+            xmem_attrs: Some(attrs),
+        }
+    }
 }
 
 // SAFETY: the device pointer is a COM reference the owner keeps alive.
@@ -828,6 +848,13 @@ unsafe impl Sync for Owned {}
 
 impl Drop for Owned {
     fn drop(&mut self) {
+        if let Some(attrs) = self.xmem_attrs {
+            // SAFETY: allocated through the title's `__XMemAllocationHooks__` with `attrs`.
+            unsafe {
+                let _ = crate::thunks::xmem_title_hook_free(self.mem.host as *mut c_void, attrs);
+            }
+            return;
+        }
         free_block(self.dev, &self.mem);
     }
 }
@@ -1408,14 +1435,67 @@ const RESOURCE_TABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = {
 };
 static RESOURCE_VTABLE: [VTableSlot; RESOURCE_VTABLE_LEN] = RESOURCE_TABLE;
 
+/// Xbox `XALLOC_ATTRIBUTES` for committed D3D12 resource memory routed through
+/// the title's `__XMemAllocationHooks__`: allocator ID `0x80` (`eXALLOCAllocatorId_D3D`),
+/// page size (bits 14..15: 2 = 2 MiB for `>= 2 MiB`, else 1 = 64 KiB),
+/// alignment log2 (bits 24..28), and memory type (bits 29..32: 1 for DEFAULT,
+/// 3 for CPU-visible heaps).
+fn console_resource_xmem_attributes(size: u64, alignment: u64, heap_type: u32) -> u64 {
+    const GRAPHICS_ALLOCATOR: u64 = 128 << 16;
+    const DEFAULT_HEAP: u32 = 1;
+    let pages: u64 = if size >= (2 << 20) { 2 } else { 1 };
+    let memory: u64 = if heap_type == DEFAULT_HEAP { 1 } else { 3 };
+    let align_log2 = u64::from(alignment.max(1).trailing_zeros());
+    GRAPHICS_ALLOCATOR | (pages << 14) | (align_log2 << 24) | (memory << 29)
+}
+
 impl Com<ResourceInner> {
-    /// A committed resource: its own memory, sized by Strata's layout.
+    /// A committed resource: on a console device with `__XMemAllocationHooks__`
+    /// installed, allocates through the title's hook (so scanout/render-target
+    /// pool trackers count it); otherwise allocates through Strata's `alloc_block`.
     pub fn new_boxed(
         desc: ResourceDesc,
         heap_props: HeapProperties,
         device: *mut c_void,
     ) -> *mut Self {
         let size = resource_size(&desc);
+        if console::is_console_device(device)
+            && usize::try_from(size).is_ok_and(|s| s > 0 && s <= isize::MAX as usize)
+        {
+            let attrs = console_resource_xmem_attributes(size, 65536, heap_props.heap_type);
+            if let Some(ptr) = unsafe { crate::thunks::xmem_title_hook_alloc(size as usize, attrs) }
+                && !ptr.is_null()
+            {
+                let addr = ptr as u64;
+                if crate::xmem_reserve::range_tracked(addr, size) {
+                    let _ = crate::thunks::ensure_xmem_reserved_committed(addr, size);
+                }
+                if strata_gpu::guard_blocks::enabled() {
+                    strata_gpu::guard_blocks::open_for_kernel(addr as usize, size as usize, false);
+                }
+                // SAFETY: the title's hook handed out `size` writable bytes.
+                unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize) };
+                let mem = Block {
+                    console_va: addr,
+                    host: addr,
+                    gpu_va: addr,
+                    size,
+                    owned: true,
+                    uma: false,
+                };
+                return Com::boxed(
+                    &RESOURCE_VTABLE,
+                    device,
+                    ResourceInner {
+                        desc,
+                        heap_props,
+                        mem,
+                        heap: std::ptr::null_mut(),
+                        _owned: Some(Owned::xmem_hook(device, mem, attrs)),
+                    },
+                );
+            }
+        }
         let Some(mem) = alloc_block(device, size) else {
             return std::ptr::null_mut();
         };
@@ -1437,7 +1517,7 @@ impl Com<ResourceInner> {
                 heap_props,
                 mem,
                 heap,
-                _owned: mem.owned.then_some(Owned { dev: device, mem }),
+                _owned: mem.owned.then_some(Owned::block(device, mem)),
             },
         )
     }
@@ -5512,7 +5592,7 @@ unsafe extern "system" fn dev_create_descriptor_heap(
     let inner = DescriptorHeapInner {
         desc: d,
         mem,
-        _owned: Some(Owned { dev: this, mem }),
+        _owned: Some(Owned::block(this, mem)),
     };
     unsafe { hand_out(Com::boxed(&DESCRIPTOR_HEAP_VTABLE, this, inner), out) }
 }
@@ -5567,7 +5647,7 @@ unsafe extern "system" fn dev_create_root_signature(
                 RootSignatureInner {
                     layout: Arc::new(layout),
                     samplers,
-                    _owned: samplers.map(|mem| Owned { dev: this, mem }),
+                    _owned: samplers.map(|mem| Owned::block(this, mem)),
                 },
             ),
             out,
@@ -6193,7 +6273,7 @@ unsafe extern "system" fn dev_create_heap(
     let inner = HeapInner {
         desc: d,
         mem,
-        _owned: Owned { dev: this, mem },
+        _owned: Owned::block(this, mem),
     };
     unsafe { hand_out(Com::boxed(&HEAP_VTABLE, this, inner), out) }
 }
@@ -6357,7 +6437,7 @@ unsafe extern "system" fn dev_create_query_heap(
         desc: d,
         mem,
         stride,
-        _owned: Owned { dev: this, mem },
+        _owned: Owned::block(this, mem),
     };
     unsafe { hand_out(Com::boxed(&QUERY_HEAP_VTABLE, this, inner), out) }
 }
@@ -6823,7 +6903,7 @@ unsafe extern "system" fn dev_open_existing_heap_from_address(
     let inner = HeapInner {
         desc,
         mem,
-        _owned: Owned { dev: this, mem },
+        _owned: Owned::block(this, mem),
     };
     unsafe { hand_out(Com::boxed(&HEAP_VTABLE, this, inner), out) }
 }
@@ -7641,10 +7721,7 @@ mod tests {
             },
             mem,
             stride: 88,
-            _owned: Owned {
-                dev: std::ptr::null_mut(),
-                mem,
-            },
+            _owned: Owned::block(std::ptr::null_mut(), mem),
         };
         assert_eq!(query_range_address(&h, 3, 1, 1), Some((0x1058, 88)));
         assert_eq!(query_range_address(&h, 3, 1, 2), None);
@@ -9005,5 +9082,138 @@ mod command_signature_tests {
         };
         assert_eq!(hr, E_INVALIDARG);
         unsafe { com_release(dev) };
+    }
+
+    #[test]
+    fn console_resource_xmem_attributes_encodes_page_size_alignment_and_heap() {
+        let small = console_resource_xmem_attributes(65536, 65536, 1);
+        assert_eq!((small >> 16) & 0xff, 0x80);
+        assert_eq!((small >> 14) & 3, 1); // 64 KiB pages
+        assert_eq!((small >> 24) & 0x1f, 16); // log2(65536)
+        assert_eq!((small >> 29) & 0xf, 1); // DEFAULT heap
+
+        let back_buffer = console_resource_xmem_attributes(33_226_752, 65536, 1);
+        assert_eq!((back_buffer >> 16) & 0xff, 0x80);
+        assert_eq!((back_buffer >> 14) & 3, 2); // 2 MiB pages
+        assert_eq!((back_buffer >> 24) & 0x1f, 16);
+        assert_eq!((back_buffer >> 29) & 0xf, 1);
+
+        let upload = console_resource_xmem_attributes(4 * 1024 * 1024, 65536, 2);
+        assert_eq!((upload >> 29) & 0xf, 3); // CPU-visible heap
+    }
+
+    #[test]
+    fn console_committed_resource_routes_through_xmem_hooks_for_scanout_pool() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        static LAST_ALLOC_SIZE: AtomicUsize = AtomicUsize::new(0);
+        static LAST_ALLOC_ATTRS: AtomicU64 = AtomicU64::new(0);
+        static LAST_FREE_PTR: AtomicUsize = AtomicUsize::new(0);
+        static LAST_FREE_ATTRS: AtomicU64 = AtomicU64::new(0);
+        static POOL_USED: AtomicUsize = AtomicUsize::new(0);
+        static POOL_BASE: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
+            LAST_ALLOC_SIZE.store(size, Ordering::SeqCst);
+            LAST_ALLOC_ATTRS.store(attrs, Ordering::SeqCst);
+            let off = POOL_USED.fetch_add(size, Ordering::SeqCst);
+            (POOL_BASE.load(Ordering::SeqCst) + off) as *mut c_void
+        }
+        unsafe extern "system" fn hook_free(ptr: *mut c_void, attrs: u64) {
+            LAST_FREE_PTR.store(ptr as usize, Ordering::SeqCst);
+            LAST_FREE_ATTRS.store(attrs, Ordering::SeqCst);
+        }
+
+        // 64 MiB Series X scanout pool (matches 0x4000000 at +0x247AD4A).
+        let mut pool = vec![0u8; 0x400_0000];
+        POOL_BASE.store(pool.as_mut_ptr() as usize, Ordering::SeqCst);
+        POOL_USED.store(0, Ordering::SeqCst);
+        LAST_ALLOC_SIZE.store(0, Ordering::SeqCst);
+        LAST_FREE_PTR.store(0, Ordering::SeqCst);
+
+        let set_hooks = crate::thunks::resolve_hle("xmem.dll", "XMemSetAllocationHooks")
+            .expect("XMemSetAllocationHooks");
+        type SetHooks = unsafe extern "system" fn(usize, usize);
+        let set_hooks: SetHooks = unsafe { std::mem::transmute(set_hooks) };
+        unsafe {
+            set_hooks(
+                hook_alloc as *const () as usize,
+                hook_free as *const () as usize,
+            );
+        }
+
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let desc = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 3840,
+            height: 2160,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 1, // ALLOW_RENDER_TARGET
+        };
+        let hp = HeapProperties {
+            heap_type: 1, // DEFAULT
+            ..Default::default()
+        };
+        let mut r0 = std::ptr::null_mut();
+        let mut r1 = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                dev_create_committed_resource(
+                    dev,
+                    &hp,
+                    0,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut r0,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                dev_create_committed_resource(
+                    dev,
+                    &hp,
+                    0,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut r1,
+                ),
+                S_OK
+            );
+        }
+
+        let used = POOL_USED.load(Ordering::SeqCst);
+        assert_eq!(LAST_ALLOC_SIZE.load(Ordering::SeqCst), 33_226_752);
+        assert_eq!((LAST_ALLOC_ATTRS.load(Ordering::SeqCst) >> 14) & 3, 2);
+        // Two 3840x2160 RGBA8 back buffers fit in 64 MiB with <= 2 MiB remaining.
+        assert!(
+            0x400_0000 - used <= 0x1F_FFFF,
+            "leftover={:#x}",
+            0x400_0000 - used
+        );
+
+        let r0_va = unsafe { Com::<ResourceInner>::from(r0).inner.mem.gpu_va };
+        assert_eq!(r0_va, pool.as_ptr() as u64);
+
+        unsafe {
+            com_release(r1);
+            com_release(r0);
+            com_release(dev);
+            set_hooks(0, 0);
+        }
+        assert_eq!(LAST_FREE_PTR.load(Ordering::SeqCst), pool.as_ptr() as usize);
+        assert_eq!(
+            LAST_FREE_ATTRS.load(Ordering::SeqCst),
+            LAST_ALLOC_ATTRS.load(Ordering::SeqCst)
+        );
     }
 }

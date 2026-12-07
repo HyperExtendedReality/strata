@@ -1447,6 +1447,31 @@ fn xmem_free_routine() -> usize {
     }
 }
 
+/// Allocates `size` bytes through the title's `__XMemAllocationHooks__`
+/// (or `XMemSetAllocationHooks`) if installed; returns `None` when no hook
+/// is registered.
+pub(crate) unsafe fn xmem_title_hook_alloc(size: usize, attrs: u64) -> Option<*mut c_void> {
+    let hook = xmem_alloc_routine();
+    if hook == 0 {
+        return None;
+    }
+    let f: unsafe extern "system" fn(usize, u64) -> *mut c_void =
+        unsafe { std::mem::transmute(hook) };
+    Some(unsafe { f(size, attrs) })
+}
+
+/// Frees `ptr` through the title's `__XMemAllocationHooks__` (or
+/// `XMemSetAllocationHooks`) if installed.
+pub(crate) unsafe fn xmem_title_hook_free(ptr: *mut c_void, attrs: u64) -> bool {
+    let hook = xmem_free_routine();
+    if hook == 0 {
+        return false;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u64) = unsafe { std::mem::transmute(hook) };
+    unsafe { f(ptr, attrs) };
+    true
+}
+
 unsafe extern "system" fn xmem_alloc(size: usize, attrs: u64) -> *mut c_void {
     let hook = xmem_alloc_routine();
     if hook != 0 {
