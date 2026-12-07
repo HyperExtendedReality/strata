@@ -453,6 +453,7 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
 ) -> *mut c_void {
     // `VirtualAlloc` fails an empty request; so does this.
     if size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
     if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
@@ -469,6 +470,7 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     // An unrepresentable rounded size fails like any other exhausted
     // allocation instead of panicking across the guest ABI boundary.
     let Some(aligned_size) = xmem_alloc_size(size, alloc_type) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     };
     let req_va = address as u64;
@@ -481,6 +483,7 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         {
             address
         } else {
+            set_last_error(ERROR_INVALID_PARAMETER);
             std::ptr::null_mut()
         };
     }
@@ -770,6 +773,52 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free(
     }
 }
 
+/// Strips console-only page-size bits (`MEM_LARGE_PAGES`, `MEM_PHYSICAL`) and
+/// GPU protection/cache-modifier bits before forwarding to host `VirtualAlloc*`.
+/// Promotes GPU-accessible pages with no CPU protection bits to `PAGE_READWRITE`
+/// (matching XSEmu/Darner) so host/DirectStorage writes do not fault.
+fn sanitize_host_virtual_alloc(alloc_type: u32, protect: u32) -> (u32, u32) {
+    const HOST_PROTECTION: u32 = 0x1ff;
+    const CONSOLE_GPU_PROTECTION: u32 = 0x0007_F800;
+    const PAGE_READWRITE: u32 = 0x04;
+    let host_type = alloc_type & !(MEM_LARGE_PAGES | crate::xmem_reserve::MEM_PHYSICAL);
+    let cpu_prot = protect & HOST_PROTECTION;
+    let host_prot = if cpu_prot == 0 && (protect & CONSOLE_GPU_PROTECTION) != 0 {
+        PAGE_READWRITE
+    } else if protect & !HOST_PROTECTION != 0 {
+        cpu_prot
+    } else {
+        protect
+    };
+    (host_type, host_prot)
+}
+
+#[cfg(test)]
+mod virtual_alloc_sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn strips_console_page_and_gpu_protect_bits() {
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_GUARD: u32 = 0x100;
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+        const PAGE_GPU_COHERENT: u32 = 0x2_0000;
+
+        let (ty, prot) = sanitize_host_virtual_alloc(
+            MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES | crate::xmem_reserve::MEM_PHYSICAL,
+            PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_GPU_COHERENT,
+        );
+        assert_eq!(ty, MEM_RESERVE | MEM_COMMIT);
+        assert_eq!(prot, PAGE_READWRITE);
+
+        let (_, promoted) = sanitize_host_virtual_alloc(MEM_COMMIT, PAGE_GPU_COHERENT);
+        assert_eq!(promoted, PAGE_READWRITE);
+
+        let (_, guarded) = sanitize_host_virtual_alloc(MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+        assert_eq!(guarded, PAGE_READWRITE | PAGE_GUARD);
+    }
+}
+
 /// The title's `VirtualAlloc` (kernel32 and `api-ms-win-core-memory`):
 /// placeholder reservations/replacements and commits inside XMem VA-only
 /// reservations are handled here so host `VirtualAlloc` never rejects a
@@ -812,12 +861,13 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
     if real == 0 {
         return std::ptr::null_mut();
     }
-    // SAFETY: kernel32's `VirtualAlloc`, with the title's arguments.
+    let (host_type, host_protect) = sanitize_host_virtual_alloc(alloc_type, protect);
+    // SAFETY: kernel32's `VirtualAlloc`, with console-only bits stripped.
     unsafe {
         std::mem::transmute::<
             usize,
             unsafe extern "system" fn(*mut c_void, usize, u32, u32) -> *mut c_void,
-        >(real)(address, size, alloc_type, protect)
+        >(real)(address, size, host_type, host_protect)
     }
 }
 
@@ -919,7 +969,8 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
     if real == 0 {
         return std::ptr::null_mut();
     }
-    // SAFETY: kernelbase's `VirtualAlloc2`, with the title's arguments.
+    let (host_type, host_protect) = sanitize_host_virtual_alloc(alloc_type, page_protection);
+    // SAFETY: kernelbase's `VirtualAlloc2`, with console-only bits stripped.
     unsafe {
         std::mem::transmute::<
             usize,
@@ -936,8 +987,8 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
             process,
             base_address,
             size,
-            alloc_type,
-            page_protection,
+            host_type,
+            host_protect,
             extended_params,
             param_count,
         )
@@ -1380,6 +1431,9 @@ unsafe extern "system" fn xmem_get_physical_page_count() -> usize {
 
 static XMEM_ALLOC_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static XMEM_FREE_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) static XMEM_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe extern "system" fn xmem_alloc_default(size: usize, attrs: u64) -> *mut c_void {
     // Everything is cacheable host memory the GPU reads in place, so memory
@@ -7417,6 +7471,17 @@ mod tests {
 
     #[test]
     fn xmem_abi_signatures_hooks_and_scatter_unmap() {
+        let _hook_lock = XMEM_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                unsafe { xmem_set_allocation_hooks(0, 0) };
+            }
+        }
+        let _reset = ResetHooks;
+
         assert!(resolve_hle("xmem.dll", "XMemSetAllocationHooks").is_some());
         assert!(resolve_hle("xmem.dll", "XMemAllocDefault").is_some());
         assert!(resolve_hle("xmem.dll", "XMemFreeDefault").is_some());

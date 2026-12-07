@@ -1449,6 +1449,28 @@ fn console_resource_xmem_attributes(size: u64, alignment: u64, heap_type: u32) -
     GRAPHICS_ALLOCATOR | (pages << 14) | (align_log2 << 24) | (memory << 29)
 }
 
+/// Per-resource alignment in bytes: honors explicit power-of-two
+/// `desc.alignment`, uses 4 MiB for MSAA textures (`sample_count > 1`),
+/// and defaults to 64 KiB otherwise.
+pub(super) fn resource_alignment(desc: &ResourceDesc) -> u64 {
+    if desc.alignment != 0 && desc.alignment.is_power_of_two() {
+        return desc.alignment;
+    }
+    if desc.dimension != DIMENSION_BUFFER && desc.sample_count > 1 {
+        return 4 << 20;
+    }
+    65_536
+}
+
+/// Resource byte size rounded up to its effective alignment.
+pub(super) fn aligned_resource_size(desc: &ResourceDesc) -> (u64, u64) {
+    let align = resource_alignment(desc);
+    let size = resource_size(desc)
+        .checked_next_multiple_of(align)
+        .unwrap_or(u64::MAX);
+    (size, align)
+}
+
 impl Com<ResourceInner> {
     /// A committed resource: on a console device with `__XMemAllocationHooks__`
     /// installed, allocates through the title's hook (so scanout/render-target
@@ -1458,11 +1480,11 @@ impl Com<ResourceInner> {
         heap_props: HeapProperties,
         device: *mut c_void,
     ) -> *mut Self {
-        let size = resource_size(&desc);
+        let (size, alignment) = aligned_resource_size(&desc);
         if console::is_console_device(device)
             && usize::try_from(size).is_ok_and(|s| s > 0 && s <= isize::MAX as usize)
         {
-            let attrs = console_resource_xmem_attributes(size, 65536, heap_props.heap_type);
+            let attrs = console_resource_xmem_attributes(size, alignment, heap_props.heap_type);
             if let Some(ptr) = unsafe { crate::thunks::xmem_title_hook_alloc(size as usize, attrs) }
                 && !ptr.is_null()
             {
@@ -1475,13 +1497,21 @@ impl Com<ResourceInner> {
                 }
                 // SAFETY: the title's hook handed out `size` writable bytes.
                 unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize) };
+                let in_uma = !device.is_null()
+                    && device_inner(device).backend.as_ref().is_some_and(|b| {
+                        b.uma
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .translate_va(addr)
+                            .is_some()
+                    });
                 let mem = Block {
                     console_va: addr,
                     host: addr,
                     gpu_va: addr,
                     size,
                     owned: true,
-                    uma: false,
+                    uma: in_uma,
                 };
                 return Com::boxed(
                     &RESOURCE_VTABLE,
@@ -5405,16 +5435,44 @@ unsafe extern "system" fn dev_check_feature_support(
     let r32 = |o: usize| unsafe { (data.add(o) as *const u32).read_unaligned() };
     match feature {
         0 => {
-            // D3D12_FEATURE_DATA_D3D12_OPTIONS (60 bytes): zero, then what
-            // Strata implements. Double precision, min precision, typed UAV
-            // load formats, ROVs, stencil export, standard swizzle and
-            // VP/RT array index from any stage stay 0 (unsupported).
-            unsafe { std::ptr::write_bytes(data, 0, need as usize) };
-            w32(12, if caps.sparse { 2 } else { 0 }); // TiledResourcesTier
-            w32(16, 3); // ResourceBindingTier (bindless heaps)
-            w32(32, u32::from(caps.conservative_raster)); // ConservativeRasterizationTier
-            w32(36, 40); // MaxGPUVirtualAddressBitsPerResource
-            w32(56, 2); // ResourceHeapTier (one UMA heap holds every kind)
+            if console::is_console_device(this) && size >= 64 {
+                // Console D3D12_FEATURE_DATA_D3D12_OPTIONS (64 bytes / 16 u32s):
+                // includes a console-only field at index 11, shifting ResourceHeapTier
+                // to index 15 (offset 60) (matching larp/crates/larp-gpu/src/device.rs).
+                unsafe { std::ptr::write_bytes(data, 0, 64) };
+                let options: [u32; 16] = [
+                    1,                               // DoublePrecisionFloatShaderOps
+                    1,                               // OutputMergerLogicOp
+                    2,                               // MinPrecisionSupport (16-bit)
+                    if caps.sparse { 3 } else { 2 }, // TiledResourcesTier
+                    3,                               // ResourceBindingTier
+                    1,                               // PSSpecifiedStencilRefSupported
+                    1,                               // TypedUAVLoadAdditionalFormats
+                    1,                               // ROVsSupported
+                    3,                               // ConservativeRasterizationTier
+                    40,                              // MaxGPUVirtualAddressBitsPerResource
+                    0,                               // StandardSwizzle64KBSupported
+                    0,                               // console-only field
+                    0,                               // CrossNodeSharingTier
+                    0,                               // CrossAdapterRowMajorTextureSupported
+                    1, // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer
+                    2, // ResourceHeapTier (offset 60)
+                ];
+                for (i, v) in options.into_iter().enumerate() {
+                    w32(i * 4, v);
+                }
+            } else {
+                // PC D3D12_FEATURE_DATA_D3D12_OPTIONS (60 bytes): zero, then what
+                // Strata implements. Double precision, min precision, typed UAV
+                // load formats, ROVs, stencil export, standard swizzle and
+                // VP/RT array index from any stage stay 0 (unsupported).
+                unsafe { std::ptr::write_bytes(data, 0, need as usize) };
+                w32(12, if caps.sparse { 2 } else { 0 }); // TiledResourcesTier
+                w32(16, 3); // ResourceBindingTier (bindless heaps)
+                w32(32, u32::from(caps.conservative_raster)); // ConservativeRasterizationTier
+                w32(36, 40); // MaxGPUVirtualAddressBitsPerResource
+                w32(56, 2); // ResourceHeapTier (one UMA heap holds every kind)
+            }
         }
         1 => {
             // ARCHITECTURE: NodeIndex (in), TileBasedRenderer, UMA, CacheCoherentUMA.
@@ -6144,16 +6202,20 @@ unsafe extern "system" fn dev_get_resource_allocation_info(
 ) -> *mut ResourceAllocationInfo {
     let (_this, out) = this_and_out::<ResourceAllocationInfo>(arg0, arg1, &device_tables());
     let mut size = 0u64;
+    let mut max_align = 65_536u64;
     if !descs.is_null() {
         for i in 0..n as usize {
-            size = size.saturating_add(resource_size(unsafe { &*descs.add(i) }));
+            let (s, a) = aligned_resource_size(unsafe { &*descs.add(i) });
+            size = size.checked_next_multiple_of(a).unwrap_or(u64::MAX);
+            size = size.saturating_add(s);
+            max_align = max_align.max(a);
         }
     }
     if !out.is_null() {
         unsafe {
             *out = ResourceAllocationInfo {
                 size,
-                alignment: 65536,
+                alignment: max_align,
             }
         };
     }
@@ -6171,8 +6233,9 @@ unsafe extern "system" fn dev_get_resource_allocation_info1(
     if !info1.is_null() && !descs.is_null() {
         let mut off = 0u64;
         for i in 0..n as usize {
-            let s = resource_size(unsafe { &*descs.add(i) });
-            unsafe { *info1.add(i) = [off, 65536, s] };
+            let (s, a) = aligned_resource_size(unsafe { &*descs.add(i) });
+            off = off.checked_next_multiple_of(a).unwrap_or(u64::MAX);
+            unsafe { *info1.add(i) = [off, a, s] };
             off = off.saturating_add(s);
         }
     }
@@ -9106,6 +9169,11 @@ mod command_signature_tests {
     fn console_committed_resource_routes_through_xmem_hooks_for_scanout_pool() {
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+        const POOL_LEN: usize = 0x400_0000;
+        let _hook_lock = crate::thunks::XMEM_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
         static LAST_ALLOC_SIZE: AtomicUsize = AtomicUsize::new(0);
         static LAST_ALLOC_ATTRS: AtomicU64 = AtomicU64::new(0);
         static LAST_FREE_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -9117,6 +9185,9 @@ mod command_signature_tests {
             LAST_ALLOC_SIZE.store(size, Ordering::SeqCst);
             LAST_ALLOC_ATTRS.store(attrs, Ordering::SeqCst);
             let off = POOL_USED.fetch_add(size, Ordering::SeqCst);
+            if off.checked_add(size).is_none_or(|end| end > POOL_LEN) {
+                return std::ptr::null_mut();
+            }
             (POOL_BASE.load(Ordering::SeqCst) + off) as *mut c_void
         }
         unsafe extern "system" fn hook_free(ptr: *mut c_void, attrs: u64) {
@@ -9125,7 +9196,7 @@ mod command_signature_tests {
         }
 
         // 64 MiB Series X scanout pool (matches 0x4000000 at +0x247AD4A).
-        let mut pool = vec![0u8; 0x400_0000];
+        let mut pool = vec![0u8; POOL_LEN];
         POOL_BASE.store(pool.as_mut_ptr() as usize, Ordering::SeqCst);
         POOL_USED.store(0, Ordering::SeqCst);
         LAST_ALLOC_SIZE.store(0, Ordering::SeqCst);
@@ -9135,12 +9206,19 @@ mod command_signature_tests {
             .expect("XMemSetAllocationHooks");
         type SetHooks = unsafe extern "system" fn(usize, usize);
         let set_hooks: SetHooks = unsafe { std::mem::transmute(set_hooks) };
+        struct ResetHooks(SetHooks);
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                unsafe { (self.0)(0, 0) };
+            }
+        }
         unsafe {
             set_hooks(
                 hook_alloc as *const () as usize,
                 hook_free as *const () as usize,
             );
         }
+        let _reset = ResetHooks(set_hooks);
 
         let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
         let desc = ResourceDesc {
