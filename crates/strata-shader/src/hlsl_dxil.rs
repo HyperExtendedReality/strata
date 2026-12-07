@@ -274,7 +274,7 @@ pub fn emit_dxil_from_ssa(module: &SsaModule) -> Vec<u8> {
 /// Returns `true` when the direct standalone DXIL emitter is enabled
 /// (`STRATA_DIRECT_DXIL=1`). Default: `false` (SPIR-V primary).
 pub fn direct_dxil_enabled() -> bool {
-    std::env::var_os("STRATA_DIRECT_DXIL").is_some_and(|v| v != "0")
+    crate::envx::var_os("STRATA_DIRECT_DXIL").is_some_and(|v| v != "0")
 }
 
 /// Backend selected for DXIL emission with separate cache-key namespaces so

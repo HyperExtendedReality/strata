@@ -559,8 +559,8 @@ pub struct BindlessFeedbackConfig {
 
 impl Default for BindlessFeedbackConfig {
     fn default() -> Self {
-        let enabled =
-            std::env::var_os("STRATA_BINDLESS_FEEDBACK").is_some_and(|v| v != "0" && !v.is_empty());
+        let enabled = crate::envx::var_os("STRATA_BINDLESS_FEEDBACK")
+            .is_some_and(|v| v != "0" && !v.is_empty());
         Self {
             enabled,
             feedback_uav_slot: 0,

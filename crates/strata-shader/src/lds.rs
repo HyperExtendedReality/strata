@@ -15,7 +15,7 @@ use crate::rdna2::{DecodedInst, Inst};
 /// Returns `true` when `STRATA_LDS_BATCH` (or `STRATA_LDS_BATCH`) is enabled.
 /// Default: `true`.
 pub fn lds_batch_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_LDS_BATCH").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_LDS_BATCH").is_none_or(|v| v != "0");
     strata
 }
 
@@ -23,8 +23,8 @@ pub fn lds_batch_enabled() -> bool {
 /// (`STRATA_LDS_INIT_HOIST` / `VESPER_LDS_INIT_HOIST`)
 /// is enabled (Item 2.9). Default: `true`.
 pub fn lds_init_hoist_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_LDS_INIT_HOIST").is_none_or(|v| v != "0");
-    let vesper = std::env::var_os("VESPER_LDS_INIT_HOIST").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_LDS_INIT_HOIST").is_none_or(|v| v != "0");
+    let vesper = crate::envx::var_os("VESPER_LDS_INIT_HOIST").is_none_or(|v| v != "0");
     strata && vesper
 }
 
@@ -32,7 +32,7 @@ pub fn lds_init_hoist_enabled() -> bool {
 /// (`STRATA_LDS_LOOP_ATOMICS`) is enabled (Item 2.9).
 /// Default: `true`.
 pub fn lds_loop_atomics_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0");
     strata
 }
 

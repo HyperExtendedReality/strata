@@ -21,18 +21,28 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-/// The display: one 1080p mode at 60 Hz, as XSEmu reports it.
-pub const WIDTH: u32 = 1920;
-pub const HEIGHT: u32 = 1080;
-pub const REFRESH_HZ: u32 = 60;
+/// Active `(width, height, refresh_hz)` from the configured console profile
+/// (honoring `output_override` when set). Matching the console profile's native
+/// output (e.g. 3840x2160 on Series X) avoids UI render-target pool asserts
+/// (`+0x247af2d`) caused by a Series X profile paired with a 1080p DXGI mode.
+fn active_display_mode() -> (u32, u32, u32) {
+    let cfg = crate::config::runtime();
+    let (w, h) = cfg
+        .output_override
+        .unwrap_or((cfg.console.output_width, cfg.console.output_height));
+    (w.max(1), h.max(1), cfg.console.target_fps.max(30))
+}
+
+/// Active title shared memory budget from the configured console profile.
+fn active_shared_memory() -> u64 {
+    crate::config::runtime().console.title_memory_bytes
+}
 
 const DXGI_ERROR_INVALID_CALL: i32 = 0x887A_0001u32 as i32;
 const DXGI_ERROR_MORE_DATA: i32 = 0x887A_0003u32 as i32;
 const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 const DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE: u32 = 1;
 const VENDOR_AMD: u32 = 0x1002;
-/// Title memory of a Series X (13.5 GiB), shared with the GPU.
-const SHARED_MEMORY: u64 = 13_824 * 1024 * 1024;
 
 const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
     let a = a.to_le_bytes();
@@ -563,7 +573,7 @@ fn adapter_desc(device: *mut c_void) -> AdapterDesc2 {
         revision: 0,
         dedicated_video_memory: 0,
         dedicated_system_memory: 0,
-        shared_system_memory: SHARED_MEMORY as usize,
+        shared_system_memory: active_shared_memory() as usize,
         luid,
         flags: 0,
         graphics_preemption: 0, // DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY
@@ -658,9 +668,10 @@ unsafe extern "system" fn dxgi_output_get_desc(_this: *mut c_void, out: *mut Out
     for (d, s) in device_name.iter_mut().zip(r"\\.\DISPLAY1".encode_utf16()) {
         *d = s;
     }
+    let (w, h, _) = active_display_mode();
     let desc = OutputDesc {
         device_name,
-        desktop: [0, 0, WIDTH as i32, HEIGHT as i32],
+        desktop: [0, 0, w as i32, h as i32],
         attached_to_desktop: 1,
         rotation: 1, // DXGI_MODE_ROTATION_IDENTITY
         monitor: 0,
@@ -697,10 +708,11 @@ const _: () = {
 
 /// The display's mode in `format`.
 fn mode(format: u32) -> ModeDesc {
+    let (width, height, refresh_hz) = active_display_mode();
     ModeDesc {
-        width: WIDTH,
-        height: HEIGHT,
-        refresh: [REFRESH_HZ, 1],
+        width,
+        height,
+        refresh: [refresh_hz, 1],
         format,
         scanline_ordering: DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE,
         scaling: 0,
@@ -791,7 +803,8 @@ unsafe extern "system" fn dxgi_output_closest_mode(
 unsafe extern "system" fn dxgi_output_wait_for_vblank(_this: *mut c_void) -> i32 {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = *START.get_or_init(Instant::now);
-    let period = Duration::from_nanos(1_000_000_000 / u64::from(REFRESH_HZ));
+    let (_, _, refresh_hz) = active_display_mode();
+    let period = Duration::from_nanos(1_000_000_000 / u64::from(refresh_hz));
     let elapsed = start.elapsed().as_nanos();
     let next = (elapsed / period.as_nanos() + 1) * period.as_nanos();
     std::thread::sleep(Duration::from_nanos((next - elapsed) as u64));
@@ -804,7 +817,8 @@ unsafe extern "system" fn dxgi_output_refresh_rate(_this: *mut c_void, out: *mut
         return E_INVALIDARG;
     }
     // SAFETY: the title's out pointer.
-    unsafe { out.write_unaligned([REFRESH_HZ, 1]) };
+    let (_, _, refresh_hz) = active_display_mode();
+    unsafe { out.write_unaligned([refresh_hz, 1]) };
     S_OK
 }
 
@@ -872,10 +886,11 @@ mod tests {
             count = 2;
             assert_eq!(list(output, 0, 0, &mut count, modes.as_mut_ptr()), S_OK);
             assert_eq!(count, 1);
-            assert_eq!(modes[0].mode.refresh, [60, 1]);
+            let (exp_w, exp_h, exp_hz) = active_display_mode();
+            assert_eq!(modes[0].mode.refresh, [exp_hz, 1]);
             assert_eq!(
                 (modes[0].mode.width, modes[0].mode.height, modes[0].flags),
-                (1920, 1080, 0)
+                (exp_w, exp_h, 0)
             );
 
             // The DXGI view gives the D3D12 device back.

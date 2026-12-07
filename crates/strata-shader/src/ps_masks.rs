@@ -182,7 +182,7 @@ pub fn analyze_ps_compare_masks_with_wave(program: &[DecodedInst], wave64: bool)
 /// hardware (`STRATA_PS_HALVES`) is enabled (Item 2.11).
 /// Default: `true`.
 pub fn ps_halves_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_PS_HALVES").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_PS_HALVES").is_none_or(|v| v != "0");
     strata
 }
 

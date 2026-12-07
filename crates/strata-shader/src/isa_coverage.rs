@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn coverage_counts_and_no_decode_regressions() {
         let cov = isa_coverage();
-        let verbose = std::env::var_os("STRATA_ISA_VERBOSE").is_some();
+        let verbose = crate::envx::var_os("STRATA_ISA_VERBOSE").is_some();
         let report = report(&cov, verbose);
         eprintln!("{report}");
         // Preserve a precise baseline for known unsupported behavior without
@@ -315,7 +315,7 @@ mod tests {
             .output()
         else {
             assert!(
-                std::env::var_os("STRATA_REQUIRE_SPIRV_VAL").is_none(),
+                crate::envx::var_os("STRATA_REQUIRE_SPIRV_VAL").is_none(),
                 "spirv-val is required (STRATA_REQUIRE_SPIRV_VAL) but not installed"
             );
             eprintln!("SKIPPED: spirv-val not installed");

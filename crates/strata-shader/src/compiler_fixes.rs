@@ -32,7 +32,7 @@ pub fn should_widen_particle_emitter(digest: u64, wave_size: u32) -> bool {
     if wave_size != 32 {
         return false;
     }
-    if std::env::var_os("STRATA_WAVE32_PARTICLE_WIDEN").is_some_and(|v| v == "0") {
+    if crate::envx::var_os("STRATA_WAVE32_PARTICLE_WIDEN").is_some_and(|v| v == "0") {
         return false;
     }
     WAVE32_PARTICLE_EMITTER_DIGESTS.contains(&digest)
@@ -63,7 +63,7 @@ impl HostFloatMask {
     pub const ALL: Self = Self(0x3F);
 
     pub fn from_env() -> Self {
-        let raw = std::env::var("STRATA_HOST_FLOAT").ok();
+        let raw = crate::envx::var("STRATA_HOST_FLOAT").ok();
         Self::parse(raw.as_deref())
     }
 

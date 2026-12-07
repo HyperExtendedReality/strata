@@ -247,18 +247,21 @@ pub fn install_panic_hook() {
     });
 }
 
-/// Appends a path-scrubbed line to the crash log (and stderr).
+/// Appends a path-scrubbed line to the crash log (and stderr) without
+/// clobbering the calling thread's Win32 `GetLastError()` value.
 pub fn log_line(text: &str) {
-    let clean = strata_gpu::perf::scrub_sensitive_paths(text);
-    eprintln!("[strata] {clean}");
-    let path = log_path().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "{clean}");
-    }
+    crate::envx::keep_last_error(|| {
+        let clean = strata_gpu::perf::scrub_sensitive_paths(text);
+        eprintln!("[strata] {clean}");
+        let path = log_path().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{clean}");
+        }
+    });
 }
 
 /// Returns the current crash-log destination.

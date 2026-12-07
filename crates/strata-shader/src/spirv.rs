@@ -1332,7 +1332,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     w.inst(OP_CONSTANT, &[t_f32, c_fi32_max, 0x4eff_ffffu32]); // 2147483520.0
     let c_fi32_hi = w.id();
     w.inst(OP_CONSTANT, &[t_f32, c_fi32_hi, 0x4f00_0000u32]); // 2147483648.0
-    let nan_scrub_enabled = std::env::var_os("STRATA_NAN_SCRUB").is_none_or(|v| v != "0");
+    let nan_scrub_enabled = crate::envx::var_os("STRATA_NAN_SCRUB").is_none_or(|v| v != "0");
 
     let c_32_u64 = w.id();
     w.inst(OP_CONSTANT, &[t_u64, c_32_u64, 32, 0]);

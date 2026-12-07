@@ -957,6 +957,56 @@ unsafe extern "system" fn crt_wfopen_s(out: *mut Ptr, path: *const u16, mode: *c
     )
 }
 
+/// Returns `Some(host_root)` when the console temp drive `T:` is mounted in the
+/// VFS, ensuring the backing host directory exists so Breakpad / crash context
+/// logs can be created immediately.
+fn mounted_temp_root() -> Option<PathBuf> {
+    let root = crate::vfs::global()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .rewrite("T:\\")?;
+    let _ = std::fs::create_dir_all(&root);
+    Some(root)
+}
+
+unsafe extern "system" fn get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
+    if mounted_temp_root().is_some() {
+        const TEMP_W: [u16; 4] = [b'T' as u16, b':' as u16, b'\\' as u16, 0];
+        if buf.is_null() || (len as usize) < TEMP_W.len() {
+            return TEMP_W.len() as u32;
+        }
+        // SAFETY: `buf` holds at least `TEMP_W.len()` UTF-16 code units.
+        unsafe { std::ptr::copy_nonoverlapping(TEMP_W.as_ptr(), buf, TEMP_W.len()) };
+        return (TEMP_W.len() - 1) as u32;
+    }
+    type F = unsafe extern "system" fn(u32, *mut u16) -> u32;
+    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempPathW")) };
+    unsafe { real(len, buf) }
+}
+
+unsafe extern "system" fn get_temp_path_a(len: u32, buf: *mut i8) -> u32 {
+    if mounted_temp_root().is_some() {
+        const TEMP_A: [i8; 4] = [b'T' as i8, b':' as i8, b'\\' as i8, 0];
+        if buf.is_null() || (len as usize) < TEMP_A.len() {
+            return TEMP_A.len() as u32;
+        }
+        // SAFETY: `buf` holds at least `TEMP_A.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(TEMP_A.as_ptr(), buf, TEMP_A.len()) };
+        return (TEMP_A.len() - 1) as u32;
+    }
+    type F = unsafe extern "system" fn(u32, *mut i8) -> u32;
+    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempPathA")) };
+    unsafe { real(len, buf) }
+}
+
+unsafe extern "system" fn get_temp_path2_w(len: u32, buf: *mut u16) -> u32 {
+    unsafe { get_temp_path_w(len, buf) }
+}
+
+unsafe extern "system" fn get_temp_path2_a(len: u32, buf: *mut i8) -> u32 {
+    unsafe { get_temp_path_a(len, buf) }
+}
+
 /// Whether `dll` is one whose path-taking exports we wrap.
 fn wraps_dll(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
@@ -1025,6 +1075,10 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
         "ReplaceFileA" => replace_file_a as *const () as usize,
         "SetCurrentDirectoryW" => set_current_directory_w as *const () as usize,
         "SetCurrentDirectoryA" => set_current_directory_a as *const () as usize,
+        "GetTempPathW" => get_temp_path_w as *const () as usize,
+        "GetTempPathA" => get_temp_path_a as *const () as usize,
+        "GetTempPath2W" => get_temp_path2_w as *const () as usize,
+        "GetTempPath2A" => get_temp_path2_a as *const () as usize,
         "fopen" => crt_fopen as *const () as usize,
         "_wfopen" => crt_wfopen as *const () as usize,
         "_wfsopen" => crt_wfsopen as *const () as usize,

@@ -21,21 +21,21 @@ use crate::ssa::{SsaModule, SsaOp, ValueId};
 /// Returns `true` when `STRATA_PAIR_FIRST` (or `STRATA_PAIR_FIRST`) is enabled.
 /// Default: `true`.
 pub fn pair_first_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_PAIR_FIRST").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_PAIR_FIRST").is_none_or(|v| v != "0");
     strata
 }
 
 /// Returns `true` when `STRATA_GUARD_LIVENESS` (or `STRATA_GUARD_LIVENESS`) is enabled.
 /// Default: `true`.
 pub fn guard_liveness_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_GUARD_LIVENESS").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_GUARD_LIVENESS").is_none_or(|v| v != "0");
     strata
 }
 
 /// Returns `true` when `STRATA_LEGACY_MUL_FORMS` (or `STRATA_LEGACY_MUL_FORMS`) is enabled.
 /// Default: `true`.
 pub fn legacy_mul_forms_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_LEGACY_MUL_FORMS").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_LEGACY_MUL_FORMS").is_none_or(|v| v != "0");
     strata
 }
 

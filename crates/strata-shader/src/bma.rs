@@ -90,7 +90,7 @@ pub const SPEC_ID_PRIOR_THRESHOLD: u32 = 0x5344;
 
 /// Child-prior pruning threshold from `STRATA_BVH_BMA_PRIOR` (or `0.0` when unset/disabled).
 pub fn prior_threshold_from_env() -> f32 {
-    std::env::var("STRATA_BVH_BMA_PRIOR")
+    crate::envx::var("STRATA_BVH_BMA_PRIOR")
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|&v| v > 0.0 && v <= 1.0)
@@ -149,7 +149,7 @@ impl BmaConfig {
     /// default 0.9; unset, `0` or `off` disables), `STRATA_BVH_BMA_TILE=<px>`,
     /// `STRATA_BVH_BMA_PRIMARY=1`.
     pub fn from_env() -> Option<Self> {
-        Self::from_vars(|k| std::env::var(k).ok())
+        Self::from_vars(|k| crate::envx::var(k).ok())
     }
 
     /// [`Self::from_env`] over any variable lookup.

@@ -11,14 +11,14 @@ use std::collections::HashMap;
 /// Returns `true` when `STRATA_NATIVE_COMPUTE` (or `STRATA_NATIVE_COMPUTE`) is enabled.
 /// Default: `true`.
 pub fn native_compute_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_NATIVE_COMPUTE").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_NATIVE_COMPUTE").is_none_or(|v| v != "0");
     strata
 }
 
 /// Returns `true` when `STRATA_NATIVE_GRAPHICS` (or `STRATA_NATIVE_GRAPHICS`) is enabled.
 /// Default: `true`.
 pub fn native_graphics_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_NATIVE_GRAPHICS").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_NATIVE_GRAPHICS").is_none_or(|v| v != "0");
     strata
 }
 

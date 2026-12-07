@@ -30,11 +30,11 @@ pub struct OptStats {
 }
 
 fn minmax_nonzero_enabled() -> bool {
-    std::env::var_os("STRATA_MINMAX_NONZERO").is_none_or(|v| v != "0")
+    crate::envx::var_os("STRATA_MINMAX_NONZERO").is_none_or(|v| v != "0")
 }
 
 fn legacy_mul_plain_enabled() -> bool {
-    std::env::var_os("STRATA_LEGACY_MUL_PLAIN").is_some_and(|v| v != "0")
+    crate::envx::var_os("STRATA_LEGACY_MUL_PLAIN").is_some_and(|v| v != "0")
 }
 
 pub fn optimize(module: &mut SsaModule) -> OptStats {

@@ -3367,8 +3367,8 @@ impl Builder {
         // 0.0 when NVIDIA host-float `NMin`/`NMax` lowering is active),
         // lower directly to 2 ops `fmin(fmax(val, lo), hi)` instead of 4.
         let host_float = self.m.stage_config.nvidia_exact_float.is_some()
-            || std::env::var_os("STRATA_HOST_FLOAT").is_some_and(|v| v != "0" && !v.is_empty());
-        if std::env::var_os("STRATA_MED3_CLAMP").is_none_or(|v| v != "0") {
+            || crate::envx::var_os("STRATA_HOST_FLOAT").is_some_and(|v| v != "0" && !v.is_empty());
+        if crate::envx::var_os("STRATA_MED3_CLAMP").is_none_or(|v| v != "0") {
             let const_f = |m: &crate::ssa::SsaModule, id: ValueId| -> Option<f32> {
                 let bits = *m.const_f32.get(&id)?;
                 let v = f32::from_bits(bits);

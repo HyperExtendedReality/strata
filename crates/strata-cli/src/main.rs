@@ -39,6 +39,64 @@ use strata_runtime_shaders::{
 };
 use strata_shader::{bvh, compile_rdna2_to_spirv, rdna2::encode};
 
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
+}
+
+/// Returns the first non-flag positional argument in `args`, skipping values
+/// belonging to any flag in `value_flags`. Returns `None` if no positional
+/// argument is found.
+fn first_positional_path<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if value_flags.iter().any(|f| f == arg) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
+const RUN_VALUE_FLAGS: &[&str] = &[
+    "--output",
+    "--console",
+    "--frame-cap",
+    "--frame-interval-ms",
+    "--adaptive-fps",
+    "--vram-budget-gib",
+    "--data-root",
+    "--report",
+    "--frame-times",
+    "--capture",
+    "--capture-frame",
+    "--capture-count",
+    "--keys-file",
+    "--pipeline-cache",
+    "--unimplemented",
+    "--mount",
+    "--search-dir",
+    "--crash-log",
+];
+
+fn print_top_level_help() {
+    let commands = "probe|smoke|selftest|gpu-test|uma-test|warm|translate|dx-compute|isa-coverage|census|replay|preflight|bus-bench|bench|bench-compare|report|verify|monitor|clear-cache|prepare|upscaler-check|depth-uav-probe|shader-fingerprint|get-mfg|pads";
+    #[cfg(windows)]
+    let commands = format!(
+        "{commands}|inspect|bind-check|map-test|run|gdk-coverage|shaders|config|save|data-path"
+    );
+    println!("Usage: strata-cli <command> [options]");
+    println!("Commands: {commands}");
+    println!("Run `strata-cli <command> --help` for subcommand usage.");
+}
+
 fn main() {
     if let Some(warn) = strata_hle::cpu_topology::check_linux_rlimit_nice_warning() {
         eprintln!("[strata] warning: {warn}");
@@ -47,6 +105,10 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "selftest".to_string());
     match cmd.as_str() {
+        "-h" | "--help" | "help" => {
+            print_top_level_help();
+            return;
+        }
         "probe" => cmd_probe(),
         "smoke" => {
             if let Err(error) = smoke::command() {
@@ -59,43 +121,62 @@ fn main() {
         "uma-test" => cmd_uma_test(),
         #[cfg(windows)]
         "inspect" => {
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli inspect <game-dir-or-exe> [--map]");
+            let usage = "Usage: strata-cli inspect <game-dir-or-exe> [--map]";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let Some(path) = first_positional_path(&args, &[]) else {
+                eprintln!("{usage}");
                 std::process::exit(1);
-            });
-            let show_map = std::env::args().any(|a| a == "--map");
-            cmd_inspect(&path, show_map);
+            };
+            let show_map = args.iter().any(|a| a == "--map");
+            cmd_inspect(path, show_map);
         }
         #[cfg(windows)]
         "bind-check" => {
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli bind-check <path-to-exe-or-dll>");
+            let usage = "Usage: strata-cli bind-check <path-to-exe-or-dll>";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let Some(path) = first_positional_path(&args, &[]) else {
+                eprintln!("{usage}");
                 std::process::exit(1);
-            });
-            cmd_bind_check(&path);
+            };
+            cmd_bind_check(path);
         }
         #[cfg(windows)]
         "map-test" => {
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli map-test <path-to-exe-or-dll> [--execute]");
+            let usage = "Usage: strata-cli map-test <path-to-exe-or-dll> [--execute]";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let Some(path) = first_positional_path(&args, &[]) else {
+                eprintln!("{usage}");
                 std::process::exit(1);
-            });
-            let execute = std::env::args().any(|a| a == "--execute");
-            cmd_map_test(&path, execute);
+            };
+            let execute = args.iter().any(|a| a == "--execute");
+            cmd_map_test(path, execute);
         }
         #[cfg(windows)]
         "run" => {
             let usage = "Usage: strata-cli run <path-to-exe> [--window] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("{usage}");
-                std::process::exit(1);
-            });
-            if path == "--help" || path == "-h" {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
                 println!("{usage}");
                 return;
             }
+            let Some(path) = first_positional_path(&args, RUN_VALUE_FLAGS) else {
+                eprintln!("{usage}");
+                std::process::exit(1);
+            };
             strata_gpu::uma::reserve_low_va_spare();
-            cmd_run(&path);
+            cmd_run(path);
         }
         #[cfg(not(windows))]
         "run" => {
@@ -410,9 +491,25 @@ fn main() {
             }
         }
         "replay-parity" => {
+            let usage = "Usage: strata-cli replay-parity <capture.json> [--trim] [--diff-slots <other.json>] [--diff-ref <ref.rgba> --diff-actual <act.rgba> --width W --height H]";
             let args: Vec<String> = std::env::args().skip(2).collect();
-            let capture_path = args.first().cloned().unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli replay-parity <capture.json> [--trim] [--diff-slots <other.json>] [--diff-ref <ref.rgba> --diff-actual <act.rgba> --width W --height H]");
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let capture_path = first_positional_path(
+                &args,
+                &[
+                    "--diff-slots",
+                    "--diff-ref",
+                    "--diff-actual",
+                    "--width",
+                    "--height",
+                ],
+            )
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                eprintln!("{usage}");
                 std::process::exit(1);
             });
             let raw = std::fs::read_to_string(&capture_path).unwrap_or_else(|e| {
@@ -496,13 +593,18 @@ fn main() {
             );
         }
         "report" => {
+            let usage = "Usage: strata-cli report <title.exe|run-report.json> [--html <out.html>]";
             let args: Vec<String> = std::env::args().skip(2).collect();
-            let target = args.first().cloned().unwrap_or_else(|| {
-                eprintln!(
-                    "Usage: strata-cli report <title.exe|run-report.json> [--html <out.html>]"
-                );
-                std::process::exit(1);
-            });
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let target = first_positional_path(&args, &["--html"])
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    eprintln!("{usage}");
+                    std::process::exit(1);
+                });
             let html_out = args
                 .windows(2)
                 .find(|w| w[0] == "--html")
@@ -567,10 +669,18 @@ fn main() {
             }
         }
         "verify" => {
-            let dir = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli verify <game-dir>");
-                std::process::exit(1);
-            });
+            let usage = "Usage: strata-cli verify <game-dir>";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let dir = first_positional_path(&args, &[])
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    eprintln!("{usage}");
+                    std::process::exit(1);
+                });
             let path = std::path::Path::new(&dir);
             if !path.is_dir() {
                 eprintln!("[FAIL] Game directory does not exist: {}", path.display());
@@ -653,11 +763,20 @@ fn main() {
             }
         }
         "translate" => {
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli translate <shader-file-or-dir> [--write-baseline FILE | --check-baseline FILE] [--report FILE] [--validate] [--require-complete] [--top N]");
+            let usage = "Usage: strata-cli translate <shader-file-or-dir> [--write-baseline FILE | --check-baseline FILE] [--report FILE] [--validate] [--require-complete] [--top N]";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let Some(path) = first_positional_path(
+                &args,
+                &["--write-baseline", "--check-baseline", "--report", "--top"],
+            ) else {
+                eprintln!("{usage}");
                 std::process::exit(1);
-            });
-            if let Err(error) = cmd_translate(&path) {
+            };
+            if let Err(error) = cmd_translate(path) {
                 eprintln!("[FAIL] {error}");
                 std::process::exit(1);
             }
@@ -676,11 +795,17 @@ fn main() {
         }
         #[cfg(windows)]
         "shaders" => {
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli shaders <shader-file-or-dir> [store-dir]");
+            let usage = "Usage: strata-cli shaders <shader-file-or-dir> [store-dir]";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let Some(path) = first_positional_path(&args, &[]) else {
+                eprintln!("{usage}");
                 std::process::exit(1);
-            });
-            cmd_shaders(&path, std::env::args().nth(3));
+            };
+            cmd_shaders(path, std::env::args().nth(3));
         }
         "monitor" => {
             if let Err(error) = stats_ring::command() {
@@ -723,8 +848,13 @@ fn main() {
         }
         #[cfg(windows)]
         "data-path" => {
-            let mut args = std::env::args_os().skip(2);
             let usage = "Usage: strata-cli data-path <title.exe> [--data-root DIR]";
+            let raw_args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&raw_args) {
+                println!("{usage}");
+                return;
+            }
+            let mut args = std::env::args_os().skip(2);
             let Some(title) = args.next() else {
                 eprintln!("{usage}");
                 std::process::exit(1);
@@ -3455,5 +3585,26 @@ mod cli_unit_tests {
         assert_eq!(bm_v1.freeze_count, 1);
         assert_eq!(bm_v1.median_fps, Some(62.5));
         assert_eq!(bm_v1.digest_hex, json["summary"]["digest_hex"]);
+    }
+
+    #[test]
+    fn cli_help_and_positional_path_parsing() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(has_help_flag(&s(&["--help"])));
+        assert!(has_help_flag(&s(&["--window", "-h"])));
+        assert!(!has_help_flag(&s(&["game.exe", "--window"])));
+        assert_eq!(first_positional_path(&s(&["--help"]), &[]), None);
+        assert_eq!(
+            first_positional_path(&s(&["--window", "game.exe"]), RUN_VALUE_FLAGS),
+            Some("game.exe")
+        );
+        assert_eq!(
+            first_positional_path(&s(&["--output", "1920x1080", "game.exe"]), RUN_VALUE_FLAGS),
+            Some("game.exe")
+        );
+        assert_eq!(
+            first_positional_path(&s(&["game.exe", "--window"]), RUN_VALUE_FLAGS),
+            Some("game.exe")
+        );
     }
 }

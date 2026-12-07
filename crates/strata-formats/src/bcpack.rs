@@ -109,7 +109,7 @@ pub struct BcPackTables {
 /// Returns whether the BC7 32-index dictionary unpack path is enabled
 /// (`STRATA_BC7_DICTIONARY`, enabled by default; set to `0`/`false`/`off` to disable).
 pub fn bc7_dictionary_enabled() -> bool {
-    match std::env::var("STRATA_BC7_DICTIONARY") {
+    match crate::envx::var("STRATA_BC7_DICTIONARY") {
         Ok(v) => {
             let s = v.trim();
             !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))

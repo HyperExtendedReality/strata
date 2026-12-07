@@ -4992,7 +4992,7 @@ fn build_ssa_state_machine(
     let _tree = structurize(&cfg_blocks, 0);
     let guard_analysis = crate::structurizer::analyze_guard_tail(&cfg_blocks, 0);
     let guard_tail_entry = guard_analysis.guard_tail.first().copied();
-    let guard_limit: u32 = std::env::var("STRATA_LOOP_GUARD_LIMIT")
+    let guard_limit: u32 = crate::envx::var("STRATA_LOOP_GUARD_LIMIT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1_000_000);

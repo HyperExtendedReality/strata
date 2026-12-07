@@ -39,7 +39,7 @@ fn program_key(program: &Program) -> u64 {
 /// Returns true when fail-closed cache-only mode (`STRATA_CACHE_ONLY=1` or
 /// `STRATA_SHADER_CACHE_ONLY=1`) is enabled.
 pub fn cache_only_mode() -> bool {
-    std::env::var_os("STRATA_CACHE_ONLY").is_some_and(|v| v != "0")
+    crate::envx::var_os("STRATA_CACHE_ONLY").is_some_and(|v| v != "0")
         || crate::cache::cache_only_mode_enabled()
 }
 

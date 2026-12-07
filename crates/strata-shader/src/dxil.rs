@@ -563,7 +563,7 @@ fn disassemble_dxc_external(dxbc: &[u8]) -> Result<String, DxilError> {
     let stdout = temp.0.join("stdout");
     let stderr = temp.0.join("stderr");
     fs::write(&input, dxbc).map_err(io_error)?;
-    let executable = std::env::var_os("STRATA_DXC").unwrap_or_else(|| "dxc".into());
+    let executable = crate::envx::var_os("STRATA_DXC").unwrap_or_else(|| "dxc".into());
     let mut cmd = Command::new(executable);
     #[cfg(windows)]
     {

@@ -207,7 +207,7 @@ pub enum WaveLoweringStrategy {
 ///    static LDS hazard analysis proves zero divergent LDS accesses.
 /// 3. Wave-wide (`TwoWaveSplit`) when divergent LDS or barriers require two-wave meetings.
 pub fn select_wave_strategy(program: &[DecodedInst], wave: &WaveAnalysis) -> WaveLoweringStrategy {
-    if std::env::var_os("STRATA_WAVE64_FOLD").is_some_and(|v| v != "0") && wave.is_wave64 {
+    if crate::envx::var_os("STRATA_WAVE64_FOLD").is_some_and(|v| v != "0") && wave.is_wave64 {
         return WaveLoweringStrategy::PairedLane2x;
     }
     analyze_lds_hazards(program, wave).strategy

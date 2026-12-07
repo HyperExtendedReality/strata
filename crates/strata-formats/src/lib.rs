@@ -6,6 +6,7 @@
 //! - [`xma`]: XMA / XMA2 packet parser and frame-level audio decoder.
 
 pub mod bcpack;
+pub(crate) mod envx;
 pub mod gfx;
 pub mod opus;
 pub mod opus_native;

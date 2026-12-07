@@ -75,7 +75,7 @@ impl FrontBackTrackConfig {
     /// enables two-pass `t_max` pre-shrink; default is single-pass).
     pub fn from_env() -> Self {
         let two_pass =
-            std::env::var_os("STRATA_FBT_TWO_PASS").is_some_and(|v| v != "0" && !v.is_empty());
+            crate::envx::var_os("STRATA_FBT_TWO_PASS").is_some_and(|v| v != "0" && !v.is_empty());
         Self {
             two_pass_tmax_preshrink: two_pass,
             ..Self::default()
@@ -243,7 +243,7 @@ pub enum RayLoopVerdict {
 
 /// `STRATA_RAY_QUERY=1` turns on [`lift_ray_loops`] (off by default).
 pub fn lifting_enabled() -> bool {
-    std::env::var("STRATA_RAY_QUERY").is_ok_and(|v| v.trim() == "1")
+    crate::envx::var("STRATA_RAY_QUERY").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Replaces an SSA traversal loop with [`SsaOp::RayQueryClosestHit`] only

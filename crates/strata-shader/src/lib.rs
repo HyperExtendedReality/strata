@@ -10,6 +10,7 @@ pub mod coverage;
 pub mod descriptor;
 pub mod dx_compute;
 pub mod dxil;
+pub(crate) mod envx;
 pub mod ext;
 pub mod fold;
 pub mod format;
@@ -394,19 +395,19 @@ pub fn compile_rdna2_with(
     module.stage_config.group_pack_factor = if opts.group_pack_factor > 0 {
         opts.group_pack_factor
     } else {
-        std::env::var("STRATA_GROUP_PACK")
+        crate::envx::var("STRATA_GROUP_PACK")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&k| matches!(k, 1 | 2 | 4 | 8))
             .unwrap_or(1)
     };
     module.stage_config.exempt_lds_bounds =
-        opts.exempt_lds_bounds || std::env::var("STRATA_LDS_BOUNDS").is_ok_and(|v| v == "0");
+        opts.exempt_lds_bounds || crate::envx::var("STRATA_LDS_BOUNDS").is_ok_and(|v| v == "0");
     module.stage_config.use_radv_bvh64 =
-        opts.use_radv_bvh64 || std::env::var("STRATA_RADV_BVH64").is_ok_and(|v| v == "1");
+        opts.use_radv_bvh64 || crate::envx::var("STRATA_RADV_BVH64").is_ok_and(|v| v == "1");
     module.stage_config.bvh_residency_guard = opts.bvh_residency_guard;
     module.stage_config.sample_mask_override = opts.sample_mask_override.or_else(|| {
-        std::env::var("STRATA_SAMPLE_MASK_TWIN")
+        crate::envx::var("STRATA_SAMPLE_MASK_TWIN")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
     });
@@ -414,7 +415,7 @@ pub fn compile_rdna2_with(
     module.stage_config.max_record_constant_bytes = if opts.max_record_constant_bytes > 0 {
         opts.max_record_constant_bytes
     } else {
-        std::env::var("STRATA_MAX_RECORD_BYTES")
+        crate::envx::var("STRATA_MAX_RECORD_BYTES")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(0)
@@ -424,7 +425,7 @@ pub fn compile_rdna2_with(
     let host_float_mask = compiler_fixes::HostFloatMask::from_env();
     module.stage_config.nvidia_exact_float = opts.nvidia_exact_float.or_else(|| {
         let enabled = host_float_mask.0 != 0
-            || std::env::var("STRATA_NVIDIA_EXACT_FLOAT")
+            || crate::envx::var("STRATA_NVIDIA_EXACT_FLOAT")
                 .ok()
                 .is_some_and(|v| v != "0" && !v.is_empty());
         enabled.then(vendor_fixes::NvidiaExactFloatConfig::default)
@@ -864,7 +865,7 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             ),
             Err(e)
-                if std::env::var_os("STRATA_REQUIRE_SPIRV_VAL").is_none()
+                if crate::envx::var_os("STRATA_REQUIRE_SPIRV_VAL").is_none()
                     && e.kind() == std::io::ErrorKind::NotFound =>
             {
                 eprintln!("SKIPPED spirv-val: {tag}: {e}");

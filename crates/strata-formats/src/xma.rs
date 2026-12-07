@@ -495,9 +495,9 @@ impl XmaDiagConfig {
 
     pub fn from_env() -> Self {
         Self::parse(
-            std::env::var("STRATA_XMA_DUMP").ok().as_deref(),
-            std::env::var("STRATA_XMA_REFERENCE").ok().as_deref(),
-            std::env::var("STRATA_XMA_STREAMS").ok().as_deref(),
+            crate::envx::var("STRATA_XMA_DUMP").ok().as_deref(),
+            crate::envx::var("STRATA_XMA_REFERENCE").ok().as_deref(),
+            crate::envx::var("STRATA_XMA_STREAMS").ok().as_deref(),
         )
     }
 

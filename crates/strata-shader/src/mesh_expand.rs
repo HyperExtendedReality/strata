@@ -30,7 +30,7 @@ pub const DEFAULT_MESH_EXPANSION_MB: u32 = 64;
 
 /// Returns `true` when portable meshlet expansion (`STRATA_MESH_EXPANSION=1`) is enabled.
 pub fn mesh_expansion_enabled() -> bool {
-    std::env::var("STRATA_MESH_EXPANSION")
+    crate::envx::var("STRATA_MESH_EXPANSION")
         .ok()
         .is_some_and(|v| {
             matches!(
@@ -43,7 +43,7 @@ pub fn mesh_expansion_enabled() -> bool {
 /// Returns the configured meshlet expansion staging budget in MiB (`STRATA_MESH_EXPANSION_MB`,
 /// default 64 MiB, clamped to `1..=1024`).
 pub fn mesh_expansion_budget_mb() -> u32 {
-    std::env::var("STRATA_MESH_EXPANSION_MB")
+    crate::envx::var("STRATA_MESH_EXPANSION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map(|mb| mb.clamp(1, 1024))

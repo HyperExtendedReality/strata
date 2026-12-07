@@ -59,7 +59,7 @@ const BACK: AppendRegion = AppendRegion {
 
 /// Returns whether the water tile slot rewrite is enabled (default: `true`).
 pub fn water_tile_slots_enabled() -> bool {
-    let strata_ok = std::env::var_os("STRATA_WATER_TILE_SLOTS").is_none_or(|v| v != "0");
+    let strata_ok = crate::envx::var_os("STRATA_WATER_TILE_SLOTS").is_none_or(|v| v != "0");
     strata_ok
 }
 

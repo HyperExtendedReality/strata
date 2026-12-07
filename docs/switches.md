@@ -226,6 +226,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_UI_VIEWBOX`: Override UI viewbox rectangle (`x,y,w,h` in pixels).
 - `STRATA_REBAR_DIRECT`: Enable direct PCIe Resizable BAR single-copy window path.
 - `STRATA_VRAM_MARGIN_MB`: Hard VRAM reservation margin in MiB for 4 GB / low-VRAM GPUs.
+- `STRATA_LOW_SPARE_MB`: Virtual address space (in MiB, default `512`, `0` disables) reserved below 4 GiB at startup and released on demand for 32-bit title allocations.
 - `STRATA_SAFE_TEXTURE_SHOW`: Gate texture presentation on residency upload completion to prevent 1-frame black textures.
 - `STRATA_SUBMIT_FRAMES`: Maximum in-flight submission frames ahead (default `2`, `3` for low-VRAM throughput).
 - `STRATA_TABLED_BITS`: Reduce descriptor heap lock contention by taking texture queue lock only when queued.

@@ -936,7 +936,7 @@ pub fn translate_mesh_rdna2_linked(
 /// (`STRATA_MESH_LINK`) is enabled (Item 2.12).
 /// Default: `true`.
 pub fn mesh_link_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_MESH_LINK").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_MESH_LINK").is_none_or(|v| v != "0");
     strata
 }
 

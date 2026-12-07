@@ -637,6 +637,9 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
             vfs.mount('T', data.join("temp"));
         } else {
             let _ = vfs.mount_package_dir(package_dir);
+            let fallback_temp = std::env::temp_dir().join("strata-temp");
+            let _ = std::fs::create_dir_all(&fallback_temp);
+            vfs.mount('T', fallback_temp);
         }
         for (drive, root) in &opts.mounts {
             vfs.mount(*drive, root);

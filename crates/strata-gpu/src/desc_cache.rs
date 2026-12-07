@@ -38,7 +38,7 @@ static INVALIDATED: AtomicU64 = AtomicU64::new(0);
 /// Whether set-0 descriptor sets persist across draws (default on).
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("STRATA_PERSISTENT_SETS").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| crate::envx::var("STRATA_PERSISTENT_SETS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Cache statistics since start-up.

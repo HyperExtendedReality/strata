@@ -2138,7 +2138,7 @@ mod low_va {
         const MEM_TOP_DOWN: u32 = 0x10_0000;
         const PAGE_NOACCESS: u32 = 0x01;
         const ADDRESS_REQUIREMENTS: u64 = 1;
-        let mb = std::env::var("STRATA_LOW_SPARE_MB")
+        let mb = crate::envx::var("STRATA_LOW_SPARE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(512);

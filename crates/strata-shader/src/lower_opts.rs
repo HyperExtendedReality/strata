@@ -124,7 +124,7 @@ pub fn wave_local_checked(program: &[DecodedInst], wave64: bool) -> WaveLocalChe
 /// Returns `true` when group-counter thread ticket numbering is enabled for
 /// split waves (`STRATA_THREAD_TICKET`, default on; set `=0` to disable).
 pub fn thread_ticket_enabled() -> bool {
-    std::env::var_os("STRATA_THREAD_TICKET").is_none_or(|v| v != "0")
+    crate::envx::var_os("STRATA_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
 /// Group-counter ticket assignment for split-wave console workgroups.
@@ -195,13 +195,13 @@ impl ThreadTicketPlan {
 /// Returns `true` when strict IEEE `v_div_scale..v_div_fixup` sequences should
 /// be collapsed into a single `fdiv` (`STRATA_FAST_RCP`, default on; `=0` disables).
 pub fn fast_rcp_enabled() -> bool {
-    std::env::var_os("STRATA_FAST_RCP").is_none_or(|v| v != "0")
+    crate::envx::var_os("STRATA_FAST_RCP").is_none_or(|v| v != "0")
 }
 
 /// Returns `true` when workgroup/memory barriers should be narrowed where safe
 /// (`STRATA_NARROW_BARRIER`, default on; `=0` disables).
 pub fn narrow_barrier_enabled() -> bool {
-    std::env::var_os("STRATA_NARROW_BARRIER").is_none_or(|v| v != "0")
+    crate::envx::var_os("STRATA_NARROW_BARRIER").is_none_or(|v| v != "0")
 }
 
 /// Describes a collapsed RDNA2 IEEE division sequence (`v_div_scale_f32` ->
@@ -294,7 +294,7 @@ pub const COMPUTE_JUMP_LOOP_CAP: u32 = 4096;
 /// Returns the configured compute jump loop cap (`STRATA_CS_LOOP_CAP`, default
 /// `4096`; `0` disables capping).
 pub fn compute_jump_loop_cap() -> u32 {
-    std::env::var("STRATA_CS_LOOP_CAP")
+    crate::envx::var("STRATA_CS_LOOP_CAP")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(COMPUTE_JUMP_LOOP_CAP)
@@ -497,7 +497,7 @@ pub fn analyze_raw_twins_with_liveness(module: &crate::ssa::SsaModule) -> RawTwi
 /// (`STRATA_QUAD_DIVERGENT`) is enabled (Item 2.10).
 /// Default: `true`.
 pub fn quad_divergent_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_QUAD_DIVERGENT").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_QUAD_DIVERGENT").is_none_or(|v| v != "0");
     strata
 }
 
@@ -505,7 +505,7 @@ pub fn quad_divergent_enabled() -> bool {
 /// (`STRATA_GUARD_RETRY`) is enabled (Item 2.10).
 /// Default: `true`.
 pub fn guard_retry_enabled() -> bool {
-    let strata = std::env::var_os("STRATA_GUARD_RETRY").is_none_or(|v| v != "0");
+    let strata = crate::envx::var_os("STRATA_GUARD_RETRY").is_none_or(|v| v != "0");
     strata
 }
 

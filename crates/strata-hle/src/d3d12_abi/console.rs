@@ -465,7 +465,9 @@ fn try_console_descriptor_heap_range(
     let tail = crate::crash::read_process_bytes(tail_addr, 16)?;
     let address = u64::from_le_bytes(tail[0..8].try_into().ok()?);
     let size = u64::from_le_bytes(tail[8..16].try_into().ok()?);
-    if address == 0 || size != expected_size || address.checked_add(size).is_none() {
+    let aligned_size = expected_size.checked_next_multiple_of(65_536);
+    let size_ok = size == expected_size || aligned_size.is_some_and(|a| size == a);
+    if address == 0 || !size_ok || address.checked_add(size).is_none() {
         return None;
     }
     if crate::xmem_reserve::range_tracked(address, size) {
@@ -785,8 +787,8 @@ unsafe extern "system" fn dev_get_resource_allocation_info2(
     each: *mut [u64; 3],
 ) -> *mut ResourceAllocationInfo {
     let (_this, out) = this_and_out::<ResourceAllocationInfo>(arg0, arg1, &device_tables());
-    const ALIGNMENT: u64 = 65_536;
     let mut offset = 0u64;
+    let mut max_align = 65_536u64;
     if !descs.is_null() {
         for i in 0..count as usize {
             // SAFETY: the title's `count` descriptions, `RESOURCE_DESC1_BYTES`
@@ -797,13 +799,14 @@ unsafe extern "system" fn dev_get_resource_allocation_info2(
                     .cast::<ResourceDesc>()
                     .read_unaligned()
             };
-            let size = resource_size(&desc);
-            offset = offset.next_multiple_of(ALIGNMENT);
+            let (size, align) = aligned_resource_size(&desc);
+            offset = offset.checked_next_multiple_of(align).unwrap_or(u64::MAX);
             if !each.is_null() {
                 // SAFETY: the title's `count` D3D12_RESOURCE_ALLOCATION_INFO1s.
-                unsafe { each.add(i).write_unaligned([offset, ALIGNMENT, size]) };
+                unsafe { each.add(i).write_unaligned([offset, align, size]) };
             }
             offset = offset.saturating_add(size);
+            max_align = max_align.max(align);
         }
     }
     if !out.is_null() {
@@ -811,7 +814,7 @@ unsafe extern "system" fn dev_get_resource_allocation_info2(
         unsafe {
             out.write_unaligned(ResourceAllocationInfo {
                 size: offset,
-                alignment: ALIGNMENT,
+                alignment: max_align,
             })
         };
     }
