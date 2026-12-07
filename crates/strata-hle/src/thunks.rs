@@ -434,6 +434,14 @@ fn reserve_in_range_with_spare(lowest: u64, highest: u64, len: usize, align: usi
     None
 }
 
+/// Ensures any lazy VA-only `xmem_reserve` chunks overlapping `[va, va + len)`
+/// are committed and imported before a D3D12 console placement checks writability.
+pub(crate) fn ensure_xmem_reserved_committed(va: u64, len: u64) -> bool {
+    with_hle(|g| materialize_reserved(g, va, len))
+        .flatten()
+        .unwrap_or(false)
+}
+
 /// `PVOID XMemVirtualAlloc(PVOID address, SIZE_T size, ULONG allocation_type,
 /// XALLOC_ATTRIBUTES attributes, ULONG protect)`
 pub(crate) unsafe extern "system" fn xmem_virtual_alloc(

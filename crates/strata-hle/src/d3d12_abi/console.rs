@@ -307,6 +307,7 @@ pub static CONSOLE_DEVICE_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
         DEVICE_SLOT_GET_ADAPTER_LUID + 1,
         DEVICE_VTABLE_LEN - 1,
     );
+    vt[DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP] = slot!(dev_create_descriptor_heap_x);
     vt[DEVICE_SLOT_GET_ADAPTER_LUID] = slot!(dev_get_adapter_luid_x);
     vt[48] = slot!(dev_create_command_queue_x);
     vt[49] = slot!(dev_accept_x); // SetDriverHintX
@@ -362,6 +363,169 @@ pub static CONSOLE_DEVICE_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[135] = slot!(dev_accept_x); // IsLiveDebugServerActiveX: FALSE
     vt
 };
+
+/// Whether the entire `[address, address + size)` span is committed, writable
+/// memory across one or more contiguous `VirtualQuery` regions.
+#[cfg(windows)]
+fn writable_range(address: u64, size: u64) -> bool {
+    #[repr(C)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    unsafe extern "system" {
+        fn VirtualQuery(addr: *const c_void, info: *mut Mbi, len: usize) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_GUARD: u32 = 0x100;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+
+    if address == 0 || size == 0 {
+        return false;
+    }
+    let Ok(mut cur) = usize::try_from(address) else {
+        return false;
+    };
+    let Ok(mut remaining) = usize::try_from(size) else {
+        return false;
+    };
+    if cur.checked_add(remaining).is_none() {
+        return false;
+    }
+    while remaining > 0 {
+        let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+        // SAFETY: `VirtualQuery` only inspects the address space and writes `Mbi`.
+        let n = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<Mbi>(),
+            )
+        };
+        if n == 0 {
+            return false;
+        }
+        // SAFETY: initialized by `VirtualQuery`.
+        let info = unsafe { info.assume_init() };
+        if info.state != MEM_COMMIT || (info.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let low_prot = info.protect & 0xff;
+        if !matches!(
+            low_prot,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        ) {
+            return false;
+        }
+        let region_end = info.base.saturating_add(info.region_size);
+        let avail = region_end.saturating_sub(cur);
+        if avail == 0 {
+            return false;
+        }
+        if avail >= remaining {
+            return true;
+        }
+        remaining -= avail;
+        cur = match cur.checked_add(avail) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
+    true
+}
+
+/// Checks whether a console `CreateDescriptorHeap` descriptor carries the
+/// Xbox 32-byte extended tail (`address: u64` at `+0x10`, `size: u64` at `+0x18`)
+/// pointing to a valid writable backing range of `num_descriptors * stride` bytes.
+#[cfg(windows)]
+fn try_console_descriptor_heap_range(
+    desc: *const DescriptorHeapDesc,
+    d: &DescriptorHeapDesc,
+) -> Option<(u64, u64)> {
+    const SHADER_VISIBLE: u32 = 1;
+    if d.heap_type > HEAP_TYPE_DSV || (d.flags & !SHADER_VISIBLE) != 0 || d.num_descriptors == 0 {
+        return None;
+    }
+    let stride = u64::from(descriptor_increment(d.heap_type));
+    let expected_size = u64::from(d.num_descriptors).checked_mul(stride)?;
+    if expected_size == 0 || expected_size > isize::MAX as u64 {
+        return None;
+    }
+    let tail_addr = (desc as usize).checked_add(std::mem::size_of::<DescriptorHeapDesc>())?;
+    let tail = crate::crash::read_process_bytes(tail_addr, 16)?;
+    let address = u64::from_le_bytes(tail[0..8].try_into().ok()?);
+    let size = u64::from_le_bytes(tail[8..16].try_into().ok()?);
+    if address == 0 || size != expected_size || address.checked_add(size).is_none() {
+        return None;
+    }
+    if crate::xmem_reserve::range_tracked(address, size) {
+        let _ = crate::thunks::ensure_xmem_reserved_committed(address, size);
+    }
+    if strata_gpu::guard_blocks::enabled() {
+        strata_gpu::guard_blocks::open_for_kernel(address as usize, size as usize, false);
+    }
+    if !writable_range(address, size) {
+        return None;
+    }
+    Some((address, size))
+}
+
+#[cfg(not(windows))]
+fn try_console_descriptor_heap_range(
+    _desc: *const DescriptorHeapDesc,
+    _d: &DescriptorHeapDesc,
+) -> Option<(u64, u64)> {
+    None
+}
+
+/// Console `ID3D12Device::CreateDescriptorHeap` (slot 14): honors the Xbox
+/// 32-byte extended descriptor (`DescriptorHeapDesc` + `address: u64` +
+/// `size: u64`) when the tail matches `num_descriptors * stride` and points to
+/// committed writable title memory, so `GetCPUDescriptorHandleForHeapStart()`
+/// returns the title's backing address. Plain 16-byte PC descriptors fall back
+/// to `dev_create_descriptor_heap`.
+unsafe extern "system" fn dev_create_descriptor_heap_x(
+    this: *mut c_void,
+    desc: *const DescriptorHeapDesc,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return unsafe { dev_create_descriptor_heap(this, desc, riid, out) };
+    }
+    // SAFETY: checked non-null.
+    let d = unsafe { desc.read_unaligned() };
+    if let Some((address, size)) = try_console_descriptor_heap_range(desc, &d) {
+        let mem = Block {
+            console_va: address,
+            host: address,
+            gpu_va: address,
+            size,
+            owned: false,
+            uma: false,
+        };
+        let inner = DescriptorHeapInner {
+            desc: d,
+            mem,
+            _owned: None,
+        };
+        return unsafe { hand_out(Com::boxed(&DESCRIPTOR_HEAP_VTABLE, this, inner), out) };
+    }
+    unsafe { dev_create_descriptor_heap(this, desc, riid, out) }
+}
 
 /// `CreateGraphicsPipelineStateX(desc, extension count, extensions, riid,
 /// out)`: PC's description; the extensions tune the console's compiler and
@@ -3064,5 +3228,153 @@ mod xsemu_parity_tests {
             out[0],
             sampler_descriptor(&d.desc)[0] | SAMPLER_FORCE_UNNORMALIZED
         );
+    }
+
+    #[test]
+    fn console_device_slot_14_uses_console_descriptor_heap_handler() {
+        assert_eq!(
+            CONSOLE_DEVICE_VTABLE[DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP].0,
+            dev_create_descriptor_heap_x as *const ()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn console_create_descriptor_heap_honors_title_backing_memory_and_falls_back_for_pc_desc() {
+        #[repr(C)]
+        struct ConsoleHeapDesc {
+            base: DescriptorHeapDesc,
+            address: u64,
+            size: u64,
+        }
+        type CreateHeap = unsafe extern "system" fn(
+            *mut c_void,
+            *const DescriptorHeapDesc,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32;
+
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        unsafe {
+            let create: CreateHeap =
+                std::mem::transmute(CONSOLE_DEVICE_VTABLE[DEVICE_SLOT_CREATE_DESCRIPTOR_HEAP].0);
+
+            // 1. CBV_SRV_UAV console-extended heap at caller-owned writable memory.
+            let cbv_count = 16u32;
+            let cbv_size =
+                u64::from(cbv_count) * u64::from(descriptor_increment(HEAP_TYPE_CBV_SRV_UAV));
+            let mut cbv_buf = vec![0x5Au8; cbv_size as usize];
+            let cbv_addr = cbv_buf.as_mut_ptr() as u64;
+            let cbv_desc = ConsoleHeapDesc {
+                base: DescriptorHeapDesc {
+                    heap_type: HEAP_TYPE_CBV_SRV_UAV,
+                    num_descriptors: cbv_count,
+                    flags: 1, // SHADER_VISIBLE
+                    node_mask: 0,
+                },
+                address: cbv_addr,
+                size: cbv_size,
+            };
+            let mut heap = std::ptr::null_mut();
+            assert_eq!(
+                create(
+                    dev,
+                    std::ptr::from_ref(&cbv_desc).cast(),
+                    std::ptr::null(),
+                    &mut heap
+                ),
+                S_OK
+            );
+            assert!(!heap.is_null());
+            assert_eq!(heap_cpu_start_x(heap), cbv_addr);
+            assert_eq!(heap_gpu_start_x(heap), cbv_addr);
+            assert_eq!(com_release(heap), 0);
+            // Releasing the heap must not free or clobber caller-owned memory.
+            assert!(cbv_buf.iter().all(|&b| b == 0x5A));
+
+            // 2. Sampler console-extended heap (16-byte increment).
+            let smp_count = 8u32;
+            let smp_size =
+                u64::from(smp_count) * u64::from(descriptor_increment(HEAP_TYPE_SAMPLER));
+            let mut smp_buf = vec![0xA5u8; smp_size as usize];
+            let smp_addr = smp_buf.as_mut_ptr() as u64;
+            let smp_desc = ConsoleHeapDesc {
+                base: DescriptorHeapDesc {
+                    heap_type: HEAP_TYPE_SAMPLER,
+                    num_descriptors: smp_count,
+                    flags: 1,
+                    node_mask: 0,
+                },
+                address: smp_addr,
+                size: smp_size,
+            };
+            let mut smp_heap = std::ptr::null_mut();
+            assert_eq!(
+                create(
+                    dev,
+                    std::ptr::from_ref(&smp_desc).cast(),
+                    std::ptr::null(),
+                    &mut smp_heap
+                ),
+                S_OK
+            );
+            assert_eq!(heap_cpu_start_x(smp_heap), smp_addr);
+            assert_eq!(heap_gpu_start_x(smp_heap), smp_addr);
+            assert_eq!(com_release(smp_heap), 0);
+            assert!(smp_buf.iter().all(|&b| b == 0xA5));
+
+            // 3. Mismatched tail size falls back to Strata-allocated PC heap.
+            let bad_size_desc = ConsoleHeapDesc {
+                base: cbv_desc.base,
+                address: cbv_addr,
+                size: cbv_size + 32,
+            };
+            let mut pc_heap = std::ptr::null_mut();
+            assert_eq!(
+                create(
+                    dev,
+                    std::ptr::from_ref(&bad_size_desc).cast(),
+                    std::ptr::null(),
+                    &mut pc_heap
+                ),
+                S_OK
+            );
+            let pc_cpu = heap_cpu_start_x(pc_heap);
+            assert!(pc_cpu != 0 && pc_cpu != cbv_addr);
+            assert_eq!(com_release(pc_heap), 0);
+
+            // 4. Unmapped tail address falls back to Strata-allocated PC heap.
+            let bad_addr_desc = ConsoleHeapDesc {
+                base: cbv_desc.base,
+                address: 0x1000,
+                size: cbv_size,
+            };
+            let mut pc_heap2 = std::ptr::null_mut();
+            assert_eq!(
+                create(
+                    dev,
+                    std::ptr::from_ref(&bad_addr_desc).cast(),
+                    std::ptr::null(),
+                    &mut pc_heap2
+                ),
+                S_OK
+            );
+            let pc_cpu2 = heap_cpu_start_x(pc_heap2);
+            assert!(pc_cpu2 != 0 && pc_cpu2 != 0x1000);
+            assert_eq!(com_release(pc_heap2), 0);
+
+            // 5. Null out pointer returns S_FALSE (1).
+            assert_eq!(
+                create(
+                    dev,
+                    std::ptr::from_ref(&cbv_desc).cast(),
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                1
+            );
+
+            assert_eq!(com_release(dev), 0);
+        }
     }
 }

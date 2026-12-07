@@ -376,7 +376,7 @@ pub fn module_at(addr: usize) -> Option<(String, usize)> {
 /// Reads process memory without dereferencing an address supplied by a faulting
 /// thread. Unreadable or partially readable pages produce no bytes.
 #[cfg(windows)]
-fn read_process_bytes(address: usize, length: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_process_bytes(address: usize, length: usize) -> Option<Vec<u8>> {
     if length == 0 || address.checked_add(length).is_none() {
         return None;
     }

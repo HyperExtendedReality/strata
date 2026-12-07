@@ -1450,7 +1450,7 @@ impl Com<ResourceInner> {
 pub struct DescriptorHeapInner {
     pub desc: DescriptorHeapDesc,
     pub mem: Block,
-    _owned: Owned,
+    _owned: Option<Owned>,
 }
 
 unsafe extern "system" fn heap_get_desc(
@@ -5413,7 +5413,7 @@ unsafe extern "system" fn dev_create_descriptor_heap(
     let inner = DescriptorHeapInner {
         desc: d,
         mem,
-        _owned: Owned { dev: this, mem },
+        _owned: Some(Owned { dev: this, mem }),
     };
     unsafe { hand_out(Com::boxed(&DESCRIPTOR_HEAP_VTABLE, this, inner), out) }
 }
