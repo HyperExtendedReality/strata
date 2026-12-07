@@ -45,8 +45,29 @@ pub enum DefaultUpscaler {
 pub enum DefaultFrameGen {
     Off,
     DlssFg2x,
+    Fsr4Fg,
     Fsr3Fg,
+    XessFg,
     MagpieXessFg,
+}
+
+/// FSR 4 inference precision selected from GPU architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Fsr4Precision {
+    Fp8,
+    Int8,
+}
+
+/// Low-latency pacing provider selected from GPU vendor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultLowLatency {
+    #[default]
+    None,
+    Reflex,
+    AntiLag2,
+    XeLL,
 }
 
 /// VRAM tier bucket used for memory and streaming presets.
@@ -98,6 +119,10 @@ pub struct LaunchDefaults {
     pub upscaler: DefaultUpscaler,
     pub upscaler_greyed_out: bool,
     pub frame_gen: DefaultFrameGen,
+    #[serde(default)]
+    pub fsr4_precision: Option<Fsr4Precision>,
+    #[serde(default)]
+    pub low_latency: DefaultLowLatency,
     pub vram_tier: VramTier,
     pub console: ConsoleProfile,
     pub ultrawide_gated_to_series_x: bool,
@@ -116,6 +141,7 @@ pub fn classify_adapter(name: &str) -> GpuVendor {
     } else if lower.contains("amd") || lower.contains("radeon") {
         if lower.contains("9070")
             || lower.contains("9060")
+            || lower.contains("9050")
             || lower.contains("rdna 4")
             || lower.contains("rdna4")
         {
@@ -138,7 +164,15 @@ pub fn classify_adapter(name: &str) -> GpuVendor {
         } else {
             GpuVendor::AmdLegacy
         }
-    } else if lower.contains("intel") || lower.contains("arc") {
+    } else if lower.contains("intel")
+        || lower.contains("arc")
+        || lower.contains("b580")
+        || lower.contains("b570")
+        || lower.contains("a770")
+        || lower.contains("a750")
+        || lower.contains("a580")
+        || lower.contains("a380")
+    {
         GpuVendor::Intel
     } else {
         GpuVendor::Unknown
@@ -179,6 +213,8 @@ pub fn resolve_defaults(probe: &HardwareProbe) -> LaunchDefaults {
             upscaler: DefaultUpscaler::Disabled,
             upscaler_greyed_out: true,
             frame_gen: DefaultFrameGen::Off,
+            fsr4_precision: None,
+            low_latency: DefaultLowLatency::None,
             vram_tier,
             console: effective_console,
             ultrawide_gated_to_series_x: false,
@@ -186,16 +222,27 @@ pub fn resolve_defaults(probe: &HardwareProbe) -> LaunchDefaults {
         };
     }
 
-    let (upscaler, frame_gen, reason) = match probe.vendor {
-        GpuVendor::AmdRdna2Or3 => (
-            DefaultUpscaler::Fsr4,
-            DefaultFrameGen::Fsr3Fg,
-            "RX 6000/7000 (RDNA2/RDNA3): FSR 4 default with FSR 3 FG fallback",
-        ),
+    let (upscaler, frame_gen, fsr4_precision, low_latency, reason) = match probe.vendor {
+        GpuVendor::AmdRdna2Or3 => {
+            let fg = if matches!(vram_tier, VramTier::Low4Gb) {
+                DefaultFrameGen::Off
+            } else {
+                DefaultFrameGen::Fsr3Fg
+            };
+            (
+                DefaultUpscaler::Fsr4,
+                fg,
+                Some(Fsr4Precision::Int8),
+                DefaultLowLatency::AntiLag2,
+                "RX 6000/7000 (RDNA2/RDNA3): INT8 FSR 4 default with FSR 3 FG + Anti-Lag 2",
+            )
+        }
         GpuVendor::AmdRdna4 => (
             DefaultUpscaler::Fsr4,
-            DefaultFrameGen::MagpieXessFg,
-            "RX 9000 (RDNA4): FSR 4.1.2 default with Magpie XeSS FG option",
+            DefaultFrameGen::Fsr4Fg,
+            Some(Fsr4Precision::Fp8),
+            DefaultLowLatency::AntiLag2,
+            "RX 9000 (RDNA4): FP8 FSR 4.1.2 default with FSR 4 FG + Anti-Lag 2",
         ),
         GpuVendor::NvidiaRtx => {
             let fg = if matches!(vram_tier, VramTier::High12Gb | VramTier::Ultra20GbPlus) {
@@ -206,25 +253,40 @@ pub fn resolve_defaults(probe: &HardwareProbe) -> LaunchDefaults {
             (
                 DefaultUpscaler::Dlss,
                 fg,
-                "NVIDIA RTX: DLSS default (FG enabled on >=12 GB VRAM)",
+                None,
+                DefaultLowLatency::Reflex,
+                "NVIDIA RTX: DLSS (latest transformer preset) + Reflex (FG enabled on >=12 GB VRAM)",
             )
         }
         GpuVendor::NvidiaLegacy | GpuVendor::AmdLegacy | GpuVendor::Unknown => (
             DefaultUpscaler::Fsr3,
             DefaultFrameGen::Off,
+            None,
+            DefaultLowLatency::None,
             "Non-DLSS GPU fallback: FSR 3 instead of DLSS",
         ),
-        GpuVendor::Intel => (
-            DefaultUpscaler::Xess,
-            DefaultFrameGen::Off,
-            "Intel Arc/Xe: XeSS default (non-DLSS fallback)",
-        ),
+        GpuVendor::Intel => {
+            let fg = if matches!(vram_tier, VramTier::Low4Gb) {
+                DefaultFrameGen::Off
+            } else {
+                DefaultFrameGen::XessFg
+            };
+            (
+                DefaultUpscaler::Xess,
+                fg,
+                None,
+                DefaultLowLatency::XeLL,
+                "Intel Arc/Xe: XeSS + XeLL default (XeSS FG enabled on >=8 GB VRAM)",
+            )
+        }
     };
 
     LaunchDefaults {
         upscaler,
         upscaler_greyed_out: false,
         frame_gen,
+        fsr4_precision,
+        low_latency,
         vram_tier,
         console: effective_console,
         ultrawide_gated_to_series_x,
@@ -282,6 +344,8 @@ pub fn apply_safe_start_defaults(defaults: &mut LaunchDefaults) {
     defaults.upscaler = DefaultUpscaler::Native;
     defaults.upscaler_greyed_out = false;
     defaults.frame_gen = DefaultFrameGen::Off;
+    defaults.fsr4_precision = None;
+    defaults.low_latency = DefaultLowLatency::None;
     defaults.reason = format!("safe-start (Shift held): {}", defaults.reason);
 }
 
@@ -354,8 +418,52 @@ mod tests {
             output_height: 1440,
         });
         assert_eq!(d.upscaler, DefaultUpscaler::Fsr4);
+        assert_eq!(d.fsr4_precision, Some(Fsr4Precision::Int8));
         assert_eq!(d.frame_gen, DefaultFrameGen::Fsr3Fg);
+        assert_eq!(d.low_latency, DefaultLowLatency::AntiLag2);
         assert!(!d.upscaler_greyed_out);
+    }
+
+    #[test]
+    fn rdna4_intel_and_nvidia_auto_defaults() {
+        let rdna4 = resolve_defaults(&HardwareProbe {
+            adapter_name: "AMD Radeon RX 9070 XT".into(),
+            vendor: classify_adapter("AMD Radeon RX 9070 XT"),
+            vram_gib: 16,
+            console: ConsoleProfile::SeriesX,
+            output_width: 3840,
+            output_height: 2160,
+        });
+        assert_eq!(rdna4.upscaler, DefaultUpscaler::Fsr4);
+        assert_eq!(rdna4.fsr4_precision, Some(Fsr4Precision::Fp8));
+        assert_eq!(rdna4.frame_gen, DefaultFrameGen::Fsr4Fg);
+        assert_eq!(rdna4.low_latency, DefaultLowLatency::AntiLag2);
+
+        let intel = resolve_defaults(&HardwareProbe {
+            adapter_name: "Intel(R) Arc(TM) B580 Graphics".into(),
+            vendor: classify_adapter("Intel(R) Arc(TM) B580 Graphics"),
+            vram_gib: 12,
+            console: ConsoleProfile::SeriesX,
+            output_width: 2560,
+            output_height: 1440,
+        });
+        assert_eq!(intel.upscaler, DefaultUpscaler::Xess);
+        assert_eq!(intel.fsr4_precision, None);
+        assert_eq!(intel.frame_gen, DefaultFrameGen::XessFg);
+        assert_eq!(intel.low_latency, DefaultLowLatency::XeLL);
+
+        let nvidia = resolve_defaults(&HardwareProbe {
+            adapter_name: "NVIDIA GeForce RTX 5080".into(),
+            vendor: classify_adapter("NVIDIA GeForce RTX 5080"),
+            vram_gib: 16,
+            console: ConsoleProfile::SeriesX,
+            output_width: 3840,
+            output_height: 2160,
+        });
+        assert_eq!(nvidia.upscaler, DefaultUpscaler::Dlss);
+        assert_eq!(nvidia.fsr4_precision, None);
+        assert_eq!(nvidia.frame_gen, DefaultFrameGen::DlssFg2x);
+        assert_eq!(nvidia.low_latency, DefaultLowLatency::Reflex);
     }
 
     #[test]

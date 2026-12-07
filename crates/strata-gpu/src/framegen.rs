@@ -63,6 +63,29 @@ pub enum FsrApiVersion {
     BilinearFallback,
 }
 
+/// FSR 4 inference precision (`STRATA_FSR4_PRECISION`): FP8 on RDNA 4, INT8 on RDNA 2/3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fsr4Precision {
+    Auto,
+    Fp8,
+    Int8,
+}
+
+impl Fsr4Precision {
+    pub fn from_env() -> Self {
+        let raw = crate::envx::var("STRATA_FSR4_PRECISION").unwrap_or_default();
+        Self::parse(&raw)
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "int8" => Self::Int8,
+            "fp8" => Self::Fp8,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Parses the multi-frame-generation multiplier (`STRATA_FRAMEGEN_FRAMES` or
 /// `STRATA_FRAMEGEN_FRAMES`), clamped to `1..=4` (2x / 3x / 4x multi-frame gen).
 /// Returns `None` when unset so the backend default multiplier is used.
@@ -89,6 +112,8 @@ pub struct FsrFrameGenConfig {
     pub active_api: FsrApiVersion,
     /// Multi-frame-generation multiplier (`1..=4`, from `STRATA_FRAMEGEN_FRAMES`).
     pub frame_multiplier: u32,
+    /// FSR 4 inference precision (`STRATA_FSR4_PRECISION`: `auto|fp8|int8`).
+    pub fsr4_precision: Fsr4Precision,
 }
 
 impl Default for FsrFrameGenConfig {
@@ -125,6 +150,7 @@ impl Default for FsrFrameGenConfig {
             debug_view_overlay,
             active_api: FsrApiVersion::BilinearFallback,
             frame_multiplier,
+            fsr4_precision: Fsr4Precision::from_env(),
         }
     }
 }
@@ -272,6 +298,21 @@ impl PresentTimingTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsr4_precision_parses_int8_fp8_and_auto() {
+        assert_eq!(Fsr4Precision::parse("int8"), Fsr4Precision::Int8);
+        assert_eq!(Fsr4Precision::parse("INT8"), Fsr4Precision::Int8);
+        assert_eq!(Fsr4Precision::parse("fp8"), Fsr4Precision::Fp8);
+        assert_eq!(Fsr4Precision::parse("FP8"), Fsr4Precision::Fp8);
+        assert_eq!(Fsr4Precision::parse("auto"), Fsr4Precision::Auto);
+        assert_eq!(Fsr4Precision::parse(""), Fsr4Precision::Auto);
+        let cfg = FsrFrameGenConfig::default();
+        assert!(matches!(
+            cfg.fsr4_precision,
+            Fsr4Precision::Auto | Fsr4Precision::Fp8 | Fsr4Precision::Int8
+        ));
+    }
 
     #[test]
     fn negotiates_fsr4_pc_and_fallback_chain() {

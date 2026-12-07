@@ -780,6 +780,163 @@ pub fn clear_all_runtime_caches(cache_root: &Path) -> std::io::Result<usize> {
     Ok(removed)
 }
 
+/// Marker file inside Strata's AppData root recording the last cleaned build fingerprint.
+pub const BUILD_STAMP_FILE: &str = ".build-stamp";
+
+/// Outcome of an AppData build-change autoclean pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDataCleanReport {
+    pub cleaned: bool,
+    pub previous_build: Option<String>,
+    pub current_build: String,
+    pub removed_entries: usize,
+}
+
+/// Cleans stale build-sensitive runtime artifacts under `appdata_root`
+/// (`Cache/*`, `cache/*`, `driver-cache`, `Overlay`, and `Data/*/temp`)
+/// whenever `.build-stamp` does not match `current_build` (or `force` is true).
+///
+/// User saves (`Data/*/saves`, `saves`, `save-profiles`), `Launcher/`, and
+/// `presets/` are strictly preserved.
+pub fn autoclean_stale_appdata(
+    appdata_root: &Path,
+    current_build: &str,
+    force: bool,
+) -> io::Result<AppDataCleanReport> {
+    let current = current_build.trim().to_string();
+    if !appdata_root.is_dir() {
+        return Ok(AppDataCleanReport {
+            cleaned: false,
+            previous_build: None,
+            current_build: current,
+            removed_entries: 0,
+        });
+    }
+    let stamp_path = appdata_root.join(BUILD_STAMP_FILE);
+    let previous_build = fs::read_to_string(&stamp_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if !force && previous_build.as_deref() == Some(current.as_str()) {
+        return Ok(AppDataCleanReport {
+            cleaned: false,
+            previous_build,
+            current_build: current,
+            removed_entries: 0,
+        });
+    }
+
+    let mut removed_entries = 0usize;
+    for cache_name in ["Cache", "cache"] {
+        let cache_root = appdata_root.join(cache_name);
+        if cache_root.is_dir() {
+            removed_entries += clear_all_runtime_caches(&cache_root)?;
+            for marker in [LAST_BUILD_FILE, COMPILER_VERSION_FILE, INFLIGHT_MARKER_FILE] {
+                let p = cache_root.join(marker);
+                if p.is_file() {
+                    fs::remove_file(&p)?;
+                    removed_entries += 1;
+                }
+            }
+        }
+    }
+
+    for stale_dir in ["driver-cache", "Overlay"] {
+        let dir = appdata_root.join(stale_dir);
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+            removed_entries += 1;
+        }
+    }
+
+    let data_root = appdata_root.join("Data");
+    if data_root.is_dir() {
+        for entry in fs::read_dir(&data_root)? {
+            let entry = entry?;
+            let temp_dir = entry.path().join("temp");
+            if temp_dir.is_dir() {
+                fs::remove_dir_all(&temp_dir)?;
+                removed_entries += 1;
+            }
+        }
+    }
+
+    fs::write(&stamp_path, format!("{current}\n"))?;
+    Ok(AppDataCleanReport {
+        cleaned: true,
+        previous_build,
+        current_build: current,
+        removed_entries,
+    })
+}
+
+#[cfg(test)]
+mod autoclean_tests {
+    use super::*;
+
+    #[test]
+    fn autoclean_removes_stale_caches_and_preserves_saves_and_launcher() {
+        let root = std::env::temp_dir().join(format!(
+            "strata-autoclean-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Cache/shaders")).unwrap();
+        fs::create_dir_all(root.join("cache/pipelines")).unwrap();
+        fs::create_dir_all(root.join("driver-cache")).unwrap();
+        fs::create_dir_all(root.join("Overlay/title-01")).unwrap();
+        fs::create_dir_all(root.join("Data/title-01/temp")).unwrap();
+        fs::create_dir_all(root.join("Data/title-01/saves")).unwrap();
+        fs::create_dir_all(root.join("saves")).unwrap();
+        fs::create_dir_all(root.join("Launcher")).unwrap();
+        fs::create_dir_all(root.join("presets")).unwrap();
+
+        fs::write(root.join("Cache/shaders/a.spv"), b"old").unwrap();
+        fs::write(root.join("Overlay/title-01/file.strata-whiteout"), b"").unwrap();
+        fs::write(root.join("Data/title-01/temp/scratch.tmp"), b"tmp").unwrap();
+        fs::write(root.join("Data/title-01/saves/slot0.sav"), b"save1").unwrap();
+        fs::write(root.join("saves/profile.sav"), b"save2").unwrap();
+        fs::write(root.join("Launcher/titles.json"), b"{}").unwrap();
+        fs::write(root.join("presets/custom.toml"), b"x=1").unwrap();
+
+        let r1 = autoclean_stale_appdata(&root, "0.1.0-debug-abc123", false).unwrap();
+        assert!(r1.cleaned);
+        assert!(r1.removed_entries >= 4);
+        assert!(!root.join("Cache/shaders").exists());
+        assert!(!root.join("cache/pipelines").exists());
+        assert!(!root.join("driver-cache").exists());
+        assert!(!root.join("Overlay").exists());
+        assert!(!root.join("Data/title-01/temp").exists());
+
+        // User saves and config must remain untouched.
+        assert_eq!(
+            fs::read(root.join("Data/title-01/saves/slot0.sav")).unwrap(),
+            b"save1"
+        );
+        assert_eq!(fs::read(root.join("saves/profile.sav")).unwrap(), b"save2");
+        assert_eq!(
+            fs::read(root.join("Launcher/titles.json")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            fs::read(root.join("presets/custom.toml")).unwrap(),
+            b"x=1"
+        );
+
+        // Second run with same fingerprint is a no-op.
+        let r2 = autoclean_stale_appdata(&root, "0.1.0-debug-abc123", false).unwrap();
+        assert!(!r2.cleaned);
+        assert_eq!(r2.removed_entries, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
 /// Returns the path to `prebuild-inflight.txt` next to the pipeline cache.
 pub fn inflight_marker_path(cache: &Path) -> PathBuf {
     cache

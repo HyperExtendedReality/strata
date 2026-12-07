@@ -721,7 +721,7 @@ impl FfxHostFfi {
     }
 }
 
-/// Dynamically loaded Intel XeSS (`libxess.dll`) FFI entry points + optional XeLL hooks.
+/// Dynamically loaded Intel XeSS (`libxess.dll`) FFI entry points + optional XeLL & XeSS-FG hooks.
 #[derive(Debug, Clone, Copy)]
 pub struct XeSSFfi {
     pub xess_vk_create_context: usize,
@@ -729,11 +729,20 @@ pub struct XeSSFfi {
     pub xess_vk_execute: usize,
     pub xess_set_jitter_scale: usize,
     pub xell_sleep: usize,
+    pub xess_fg_create_context: usize,
+    pub xess_fg_destroy_context: usize,
+    pub xess_fg_execute: usize,
 }
 
 impl XeSSFfi {
     pub fn has_xell(&self) -> bool {
         self.xell_sleep != 0
+    }
+
+    pub fn has_framegen(&self) -> bool {
+        self.xess_fg_create_context != 0
+            && self.xess_fg_destroy_context != 0
+            && self.xess_fg_execute != 0
     }
 }
 
@@ -763,6 +772,7 @@ pub fn active_bridge() -> Option<NativeUpscalerBridge> {
         NativeUpscalerBridge::try_load(UpscalerProviderKind::Fsr4)
             .or_else(|| NativeUpscalerBridge::try_load(UpscalerProviderKind::Fsr31))
             .or_else(|| NativeUpscalerBridge::try_load(UpscalerProviderKind::StreamlineDlss))
+            .or_else(|| NativeUpscalerBridge::try_load(UpscalerProviderKind::XeSS))
     })
 }
 
@@ -849,12 +859,21 @@ impl NativeUpscalerBridge {
                 if xess_vk_create_context != 0 && xess_destroy_context != 0 && xess_vk_execute != 0
                 {
                     let xell_sleep = crate::loader::host_export("libxell.dll", "xellSleep");
+                    let xess_fg_create_context =
+                        crate::loader::host_export("libxess_fg.dll", "xessFGCreateContext");
+                    let xess_fg_destroy_context =
+                        crate::loader::host_export("libxess_fg.dll", "xessFGDestroyContext");
+                    let xess_fg_execute =
+                        crate::loader::host_export("libxess_fg.dll", "xessFGExecute");
                     Some(Self::XeSS(XeSSFfi {
                         xess_vk_create_context,
                         xess_destroy_context,
                         xess_vk_execute,
                         xess_set_jitter_scale,
                         xell_sleep,
+                        xess_fg_create_context,
+                        xess_fg_destroy_context,
+                        xess_fg_execute,
                     }))
                 } else {
                     None

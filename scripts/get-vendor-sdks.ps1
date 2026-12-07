@@ -1,7 +1,7 @@
 # On-demand vendor upscaler SDK & opt-in mod downloader/verifier
 # (Authenticode publisher check + pinned SHA-256, Item 64 / 7.8).
 param(
-    [ValidateSet("verify", "get-fsr", "get-dlss", "get-mfg")]
+    [ValidateSet("verify", "get-fsr", "get-dlss", "get-xess", "get-mfg")]
     [string]$Action = "verify",
     [ValidateSet("fsr", "dlss", "xess", "mfg-unlocker")]
     [string]$Sdk = "fsr",
@@ -18,6 +18,7 @@ $ErrorActionPreference = "Stop"
 $DefaultUrls = @{
     "get-fsr"  = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/latest"
     "get-dlss" = "https://github.com/NVIDIAGameWorks/Streamline/releases/latest"
+    "get-xess" = "https://github.com/intel/xess/releases/latest"
     "get-mfg"  = "https://github.com/Nukem9/dlssg-to-fsr3/releases/latest"
 }
 
@@ -90,9 +91,10 @@ Invoke-WebRequest -Uri $url -OutFile $destPath -UseBasicParsing
 $label = switch ($Action) {
     "get-fsr"  { "fsr" }
     "get-dlss" { "dlss" }
+    "get-xess" { "xess" }
     "get-mfg"  { "mfg-unlocker" }
 }
-$signer = if ($Action -eq "get-fsr" -or $Action -eq "get-dlss") { $ExpectedSigners[$label] } else { "" }
+$signer = if ($Action -eq "get-fsr" -or $Action -eq "get-dlss" -or $Action -eq "get-xess") { $ExpectedSigners[$label] } else { "" }
 $strict = ($Action -eq "get-fsr") -or $RequireSignature
 
 $verifiedHash = Test-ArtifactIntegrity -Label $label -FilePath $destPath -Sha256 $ExpectedSha256 -SignerSubstring $signer -StrictSig:$strict

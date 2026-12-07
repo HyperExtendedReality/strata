@@ -582,3 +582,6 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_PSO_WORKERS`: Override worker thread count for the background PSO precompiler pool (default `available_parallelism / 2`, clamped `2..=16`).
 - `STRATA_STALL_S`: Stall/deadlock watchdog threshold in seconds (default `20`; `0` disables).
 - `STRATA_TRACY_FINE`: Enable high-frequency fine-grained Tracy zones (`zone_fine!`) when built with `--features tracy` (`1`/`0`).
+- `STRATA_FSR4_PRECISION`: Select FSR 4 inference precision (`auto|fp8|int8`; auto-set to `int8` on RDNA 2/3 and `fp8` on RDNA 4).
+- `STRATA_NO_BUILD_CLEAN`: Disable automatic stale AppData cache/overlay cleanup on build and startup (`1`).
+- `STRATA_FORCE_BUILD_CLEAN`: Force stale AppData cache/overlay cleanup even when `.build-stamp` matches (`1`).

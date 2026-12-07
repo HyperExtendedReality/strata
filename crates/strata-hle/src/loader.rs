@@ -1744,6 +1744,9 @@ pub(crate) fn load_system_media_foundation(dll_name: &str) -> Option<*mut c_void
 pub(crate) fn load_system32_dll(name: &str) -> Option<usize> {
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    #[cfg(windows)]
+    // SAFETY: reading and restoring the calling thread's last-error code.
+    let saved = unsafe { GetLastError() };
     // SAFETY: NUL-terminated wide name.
     let h = unsafe {
         LoadLibraryExW(
@@ -1752,6 +1755,11 @@ pub(crate) fn load_system32_dll(name: &str) -> Option<usize> {
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     };
+    #[cfg(windows)]
+    // SAFETY: restores the caller's last-error code after internal host-DLL probing.
+    unsafe {
+        SetLastError(saved);
+    }
     (!h.is_null()).then_some(h as usize)
 }
 
@@ -1764,22 +1772,28 @@ pub(crate) fn proc_address(module: usize, name: &str) -> Option<usize> {
 }
 
 fn load_host_dll(dll_name: &str) -> *mut c_void {
-    if let Some(module) = load_system_media_foundation(dll_name) {
-        return module;
-    }
-    // Restrict simple host DLL names to System32 so a DLL planted in CWD or the
-    // title directory cannot hijack host imports (A13 safe DLL search).
-    if is_simple_dll_filename(dll_name) {
-        if let Some(module) = load_system32_dll(dll_name) {
-            return module as *mut c_void;
+    #[cfg(windows)]
+    // SAFETY: reading and restoring the calling thread's last-error code.
+    let saved = unsafe { GetLastError() };
+    let module = if let Some(module) = load_system_media_foundation(dll_name) {
+        module
+    } else if is_simple_dll_filename(dll_name) {
+        // Restrict simple host DLL names to System32 so a DLL planted in CWD or the
+        // title directory cannot hijack host imports (A13 safe DLL search).
+        load_system32_dll(dll_name).map_or(std::ptr::null_mut(), |m| m as *mut c_void)
+    } else {
+        match CString::new(dll_name) {
+            // SAFETY: NUL-terminated name.
+            Ok(s) => unsafe { LoadLibraryA(s.as_ptr()) },
+            Err(_) => std::ptr::null_mut(),
         }
-        return std::ptr::null_mut();
+    };
+    #[cfg(windows)]
+    // SAFETY: restores the caller's last-error code after internal host-DLL probing.
+    unsafe {
+        SetLastError(saved);
     }
-    match CString::new(dll_name) {
-        // SAFETY: NUL-terminated name.
-        Ok(s) => unsafe { LoadLibraryA(s.as_ptr()) },
-        Err(_) => std::ptr::null_mut(),
-    }
+    module
 }
 
 /// Where an import was bound.

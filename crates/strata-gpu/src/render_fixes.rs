@@ -1088,6 +1088,16 @@ pub fn plan_amd_fsr_stack(
     UpscaleFrameGenPlan { upscale, frame_gen }
 }
 
+/// Recommended FSR 4 inference precision for an AMD GPU generation:
+/// RDNA 4 has native FP8 WMMA hardware, while RDNA 2/3 uses INT8 FSR 4.
+pub fn recommended_fsr4_precision(gpu: AmdGpuGen) -> crate::framegen::Fsr4Precision {
+    match gpu {
+        AmdGpuGen::Rdna4 => crate::framegen::Fsr4Precision::Fp8,
+        AmdGpuGen::Rdna2 | AmdGpuGen::Rdna3 => crate::framegen::Fsr4Precision::Int8,
+        _ => crate::framegen::Fsr4Precision::Auto,
+    }
+}
+
 /// Ultrawide Series X display profile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UltrawideProfile {

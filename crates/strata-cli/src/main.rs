@@ -2634,8 +2634,11 @@ fn apply_launch_defaults<H, S>(
         config.safe_mode = true;
         config.fsr_4k_preset = None;
         set_env("STRATA_UPSCALE", "off");
+        set_env("STRATA_DLSS", "0");
         set_env("STRATA_FRAMEGEN", "off");
         set_env("STRATA_FRAME_GEN", "0");
+        set_env("STRATA_LOW_LATENCY", "off");
+        set_env("STRATA_FSR4_PRECISION", "off");
     } else {
         if resolved.ultrawide_gated_to_series_x && !console_explicit {
             config.console = strata_hle::profile::ConsoleProfile::series_x();
@@ -2650,10 +2653,30 @@ fn apply_launch_defaults<H, S>(
                 if !has_env("STRATA_UPSCALER") {
                     set_env("STRATA_UPSCALER", "dlss");
                 }
+                if !has_env("STRATA_DLSS") {
+                    set_env("STRATA_DLSS", "1");
+                }
+                if !has_env("STRATA_DLSS_PRESET") {
+                    set_env("STRATA_DLSS_PRESET", "k");
+                }
             }
             defaults::DefaultUpscaler::Fsr4 => {
                 if !has_env("STRATA_UPSCALER") {
                     set_env("STRATA_UPSCALER", "fsr4");
+                }
+                if !has_env("STRATA_FSR_PC") {
+                    set_env("STRATA_FSR_PC", "1");
+                }
+                if !has_env("STRATA_FSR4_PRECISION") {
+                    match resolved.fsr4_precision {
+                        Some(defaults::Fsr4Precision::Fp8) => {
+                            set_env("STRATA_FSR4_PRECISION", "fp8");
+                        }
+                        Some(defaults::Fsr4Precision::Int8) => {
+                            set_env("STRATA_FSR4_PRECISION", "int8");
+                        }
+                        None => {}
+                    }
                 }
             }
             defaults::DefaultUpscaler::Fsr3 => {
@@ -2677,14 +2700,32 @@ fn apply_launch_defaults<H, S>(
                     set_env("STRATA_FRAMEGEN", "dlss");
                     set_env("STRATA_FRAME_GEN", "2");
                 }
+                defaults::DefaultFrameGen::Fsr4Fg => {
+                    set_env("STRATA_FRAMEGEN", "fsr4");
+                    set_env("STRATA_FRAME_GEN", "2");
+                    if !has_env("STRATA_FRAMEGEN_VERSION") {
+                        set_env("STRATA_FRAMEGEN_VERSION", "4");
+                    }
+                }
                 defaults::DefaultFrameGen::Fsr3Fg => {
                     set_env("STRATA_FRAMEGEN", "fsr3");
                     set_env("STRATA_FRAME_GEN", "2");
+                    if !has_env("STRATA_FRAMEGEN_VERSION") {
+                        set_env("STRATA_FRAMEGEN_VERSION", "3");
+                    }
                 }
-                defaults::DefaultFrameGen::MagpieXessFg => {
+                defaults::DefaultFrameGen::XessFg | defaults::DefaultFrameGen::MagpieXessFg => {
                     set_env("STRATA_FRAMEGEN", "xess3");
                     set_env("STRATA_FRAME_GEN", "2");
                 }
+            }
+        }
+        if !has_env("STRATA_LOW_LATENCY") {
+            match resolved.low_latency {
+                defaults::DefaultLowLatency::Reflex => set_env("STRATA_LOW_LATENCY", "reflex"),
+                defaults::DefaultLowLatency::AntiLag2 => set_env("STRATA_LOW_LATENCY", "antilag2"),
+                defaults::DefaultLowLatency::XeLL => set_env("STRATA_LOW_LATENCY", "xell"),
+                defaults::DefaultLowLatency::None => {}
             }
         }
     }
@@ -2726,6 +2767,31 @@ fn cmd_run(path: &str) {
     strata_hle::cpu_features::warn_missing();
     if let Some(commit) = preflight::read_commit_stamp() {
         eprintln!("[strata] build commit: {commit}");
+    }
+    let no_build_clean = std::env::var("STRATA_NO_BUILD_CLEAN")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+        .unwrap_or(false);
+    if !no_build_clean {
+        let force_clean = std::env::var("STRATA_FORCE_BUILD_CLEAN")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+            .unwrap_or(false);
+        let appdata_root = runtime_env::StrataHomeLayout::resolve().root;
+        match warm::autoclean_stale_appdata(
+            &appdata_root,
+            env!("STRATA_BUILD_FINGERPRINT"),
+            force_clean,
+        ) {
+            Ok(report) if report.cleaned => {
+                eprintln!(
+                    "[strata] autoclean: removed {} stale AppData item(s) for build {}",
+                    report.removed_entries, report.current_build
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[strata] autoclean skipped: {e}");
+            }
+        }
     }
     if strata_gpu::graphics::no_draws_enabled() {
         eprintln!("[strata] CPU ceiling profiler active (STRATA_NO_DRAWS=1): GPU draws suppressed");
@@ -2944,21 +3010,18 @@ fn cmd_run(path: &str) {
         }
     }
     if defaults::defaults_enabled() {
-        let mut adapter_name = config
+        let adapter_selector = config
             .gpu_adapter
             .clone()
             .or_else(|| std::env::var("STRATA_GPU_ADAPTER").ok())
+            .filter(|s| !s.trim().is_empty());
+        let probed_caps =
+            strata_gpu::context::probe_capabilities_for(adapter_selector.as_deref()).ok();
+        let adapter_name = probed_caps
+            .as_ref()
+            .map(|caps| caps.device_name.clone())
+            .or(adapter_selector)
             .unwrap_or_default();
-        let probed_caps = if adapter_name.is_empty() || config.vram_budget_gib.is_none() {
-            strata_gpu::context::probe_capabilities().ok()
-        } else {
-            None
-        };
-        if adapter_name.is_empty()
-            && let Some(caps) = probed_caps.as_ref()
-        {
-            adapter_name = caps.device_name.clone();
-        }
         let vendor = defaults::classify_adapter(&adapter_name);
         let vram_gib = config.vram_budget_gib.unwrap_or_else(|| {
             probed_caps
@@ -3003,8 +3066,13 @@ fn cmd_run(path: &str) {
             },
         );
         eprintln!(
-            "[strata] launch defaults: upscaler={:?} fg={:?} vram={:?} ({})",
-            resolved.upscaler, resolved.frame_gen, resolved.vram_tier, resolved.reason
+            "[strata] launch defaults: upscaler={:?} fsr4_precision={:?} fg={:?} low_latency={:?} vram={:?} ({})",
+            resolved.upscaler,
+            resolved.fsr4_precision,
+            resolved.frame_gen,
+            resolved.low_latency,
+            resolved.vram_tier,
+            resolved.reason
         );
     }
     config::configure_runtime(config).unwrap_or_else(|error| invalid(error));
@@ -3832,12 +3900,24 @@ mod cli_unit_tests {
             Some("fsr4")
         );
         assert_eq!(
+            env_out.get("STRATA_FSR4_PRECISION").map(String::as_str),
+            Some("int8")
+        );
+        assert_eq!(
+            env_out.get("STRATA_FSR_PC").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             env_out.get("STRATA_FRAMEGEN").map(String::as_str),
             Some("fsr3")
         );
         assert_eq!(
             env_out.get("STRATA_FRAME_GEN").map(String::as_str),
             Some("2")
+        );
+        assert_eq!(
+            env_out.get("STRATA_LOW_LATENCY").map(String::as_str),
+            Some("antilag2")
         );
         assert_eq!(cfg.vram_budget_gib, Some(8));
         assert_eq!(cfg.memory_profile, MemoryProfile::Light);
@@ -3856,7 +3936,12 @@ mod cli_unit_tests {
             |k| {
                 matches!(
                     k,
-                    "STRATA_UPSCALER" | "STRATA_FRAMEGEN" | "STRATA_MEMORY_PROFILE"
+                    "STRATA_UPSCALER"
+                        | "STRATA_FSR_PC"
+                        | "STRATA_FSR4_PRECISION"
+                        | "STRATA_FRAMEGEN"
+                        | "STRATA_LOW_LATENCY"
+                        | "STRATA_MEMORY_PROFILE"
                 )
             },
             |k, v| {

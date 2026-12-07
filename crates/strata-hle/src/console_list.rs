@@ -785,6 +785,7 @@ fn decode_packet(
     let n = b.len();
     match opcode {
         PKT3_NOP | PKT3_CONTEXT_CONTROL | PKT3_PREAMBLE_CNTL | PKT3_ACQUIRE_MEM => {}
+        PKT3_WAIT_REG_MEM if n >= 6 && ((b[0] >> 4) & 1 == 0) => {}
         PKT3_WAIT_REG_MEM if n >= 6 && ((b[0] >> 4) & 1 == 1) && b[4] == u32::MAX => {
             let cmp = match b[0] & 7 {
                 0 => 7, // ALWAYS
@@ -1143,6 +1144,23 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn decodes_register_space_wait_reg_mem_as_noop() {
+        let words = [
+            pkt3(PKT3_WAIT_REG_MEM, 6),
+            3, // mem_space=0 (register poll), func=EQ
+            0x0000_2004,
+            0,
+            0,
+            0x0000_0001,
+            10,
+        ];
+        let d = decode_pm4(&words, &mut 1);
+        assert_eq!(d.consumed, words.len());
+        assert_eq!(d.undecoded, 0);
+        assert!(d.ops.is_empty());
     }
 
     #[test]
