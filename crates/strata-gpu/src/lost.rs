@@ -68,7 +68,10 @@ pub struct LostWorkTracker {
 
 impl Default for LostWorkTracker {
     fn default() -> Self {
-        Self::new(Self::env_enabled(), Duration::from_secs(DEFAULT_NON_RECOVERY_SECS))
+        Self::new(
+            Self::env_enabled(),
+            Duration::from_secs(DEFAULT_NON_RECOVERY_SECS),
+        )
     }
 }
 
@@ -230,10 +233,17 @@ mod tests {
         tracker.record_miss(disp_key, t0);
 
         assert_eq!(tracker.totals(), (0, 2, 1));
-        assert!(tracker.poll_non_recoveries(t0 + Duration::from_secs(5)).is_empty());
+        assert!(
+            tracker
+                .poll_non_recoveries(t0 + Duration::from_secs(5))
+                .is_empty()
+        );
 
         // Recover dispatch before 10s; bake stays unrecovered.
-        assert_eq!(tracker.record_recovery(0x1234, t0 + Duration::from_secs(6)), 1);
+        assert_eq!(
+            tracker.record_recovery(0x1234, t0 + Duration::from_secs(6)),
+            1
+        );
 
         let alerts = tracker.poll_non_recoveries(t0 + Duration::from_secs(11));
         assert_eq!(alerts.len(), 1);
@@ -242,11 +252,14 @@ mod tests {
         assert!(!alerts[0].recovered);
 
         // Subsequent poll does not duplicate already-logged non-recovery.
-        assert!(tracker.poll_non_recoveries(t0 + Duration::from_secs(20)).is_empty());
+        assert!(
+            tracker
+                .poll_non_recoveries(t0 + Duration::from_secs(20))
+                .is_empty()
+        );
         assert!(tracker.format_summary().contains("char_bakes=2"));
     }
 }
-
 
 /// DRED device-removal context logged on every build (`log_removal_context`),
 /// including page-fault VA, breadcrumb ring tail, COM list identity, and
@@ -324,7 +337,10 @@ pub enum PipelineMissAction {
 
 /// Returns the safe miss policy for `kind` and whether the work has persistent
 /// guest-visible side effects.
-pub fn classify_pipeline_miss(kind: WorkKind, has_persistent_side_effects: bool) -> PipelineMissAction {
+pub fn classify_pipeline_miss(
+    kind: WorkKind,
+    has_persistent_side_effects: bool,
+) -> PipelineMissAction {
     if has_persistent_side_effects || matches!(kind, WorkKind::CharacterBake) {
         PipelineMissAction::DeferForReplay
     } else {
@@ -414,7 +430,11 @@ impl DeferredPersistentWorkQueue {
         if self.failed_pipelines.contains(&item.pipeline_hash) {
             return Err(EnqueueError::PipelineFailed(item));
         }
-        if item.resource_ids.iter().any(|id| self.poisoned_resources.contains(id)) {
+        if item
+            .resource_ids
+            .iter()
+            .any(|id| self.poisoned_resources.contains(id))
+        {
             return Err(EnqueueError::ResourcePoisoned(item));
         }
         if self.items.len() >= self.capacity {
@@ -465,9 +485,13 @@ impl DeferredPersistentWorkQueue {
         let mut kept = Vec::with_capacity(self.items.len());
         for item in self.items.drain(..) {
             let depends_on_failure = item.pipeline_hash == pipeline_hash
-                || item.resource_ids.iter().any(|id| self.poisoned_resources.contains(id));
+                || item
+                    .resource_ids
+                    .iter()
+                    .any(|id| self.poisoned_resources.contains(id));
             if depends_on_failure {
-                self.poisoned_resources.extend(item.resource_ids.iter().copied());
+                self.poisoned_resources
+                    .extend(item.resource_ids.iter().copied());
                 failed.push(item);
             } else {
                 kept.push(item);
@@ -490,8 +514,13 @@ mod persistent_work_tests {
     fn ready_pipeline_cannot_overtake_earlier_work() {
         let mut q = DeferredPersistentWorkQueue::new();
         for (pipeline_hash, submit_order) in [(2, 2), (1, 1), (2, 3), (3, 4), (2, 5)] {
-            q.enqueue(DeferredWorkItem { pipeline_hash, submit_order, kind: WorkKind::Dispatch, resource_ids: vec![] })
-                .unwrap();
+            q.enqueue(DeferredWorkItem {
+                pipeline_hash,
+                submit_order,
+                kind: WorkKind::Dispatch,
+                resource_ids: vec![],
+            })
+            .unwrap();
         }
         assert!(q.drain_ready(2).is_empty());
         // Pipeline 2 is already ready, so its work behind 1 replays too, but
@@ -516,10 +545,20 @@ mod persistent_work_tests {
         q.enqueue(item(0xB, 2, &[1, 2])).unwrap(); // reads what 0xA writes
         q.enqueue(item(0xC, 3, &[2])).unwrap(); // transitively dependent
         q.enqueue(item(0xC, 4, &[9])).unwrap(); // independent
-        let failed: Vec<u64> = q.fail_pipeline(0xA).iter().map(|i| i.submit_order).collect();
+        let failed: Vec<u64> = q
+            .fail_pipeline(0xA)
+            .iter()
+            .map(|i| i.submit_order)
+            .collect();
         assert_eq!(failed, [1, 2, 3]);
         assert_eq!(q.pending_len(), 1);
-        assert_eq!(q.enqueue(item(0xA, 5, &[])).unwrap_err().into_item().submit_order, 5);
+        assert_eq!(
+            q.enqueue(item(0xA, 5, &[]))
+                .unwrap_err()
+                .into_item()
+                .submit_order,
+            5
+        );
         let ready: Vec<u64> = q.drain_ready(0xC).iter().map(|i| i.submit_order).collect();
         assert_eq!(ready, [4]);
     }
@@ -580,7 +619,12 @@ mod hardening_tests {
     use super::*;
 
     fn item(p: u64, o: u64, r: &[u64]) -> DeferredWorkItem {
-        DeferredWorkItem { pipeline_hash: p, submit_order: o, kind: WorkKind::Dispatch, resource_ids: r.to_vec() }
+        DeferredWorkItem {
+            pipeline_hash: p,
+            submit_order: o,
+            kind: WorkKind::Dispatch,
+            resource_ids: r.to_vec(),
+        }
     }
 
     #[test]
@@ -588,7 +632,9 @@ mod hardening_tests {
         let mut q = DeferredPersistentWorkQueue::with_capacity(2);
         q.enqueue(item(1, 1, &[])).unwrap();
         q.enqueue(item(1, 2, &[])).unwrap();
-        assert!(matches!(q.enqueue(item(1, 3, &[])), Err(EnqueueError::QueueFull(i)) if i.submit_order == 3));
+        assert!(
+            matches!(q.enqueue(item(1, 3, &[])), Err(EnqueueError::QueueFull(i)) if i.submit_order == 3)
+        );
         assert_eq!(q.pending_len(), 2);
     }
 
@@ -597,7 +643,10 @@ mod hardening_tests {
         let mut q = DeferredPersistentWorkQueue::new();
         q.enqueue(item(0xA, 1, &[7])).unwrap();
         assert_eq!(q.fail_pipeline(0xA).len(), 1);
-        assert!(matches!(q.enqueue(item(0xB, 2, &[7, 8])), Err(EnqueueError::ResourcePoisoned(_))));
+        assert!(matches!(
+            q.enqueue(item(0xB, 2, &[7, 8])),
+            Err(EnqueueError::ResourcePoisoned(_))
+        ));
         assert!(q.clear_poisoned_resource(7));
         q.enqueue(item(0xB, 3, &[7])).unwrap();
     }
@@ -619,14 +668,26 @@ mod hardening_tests {
     fn re_miss_after_recovery_rearms_alert_and_sites_are_bounded() {
         let mut t = LostWorkTracker::new(true, Duration::from_secs(10));
         let t0 = Instant::now();
-        let key = LostWorkKey { pipeline_hash: 1, target_va: 0, viewport_w: 1, viewport_h: 1, kind: WorkKind::Draw };
+        let key = LostWorkKey {
+            pipeline_hash: 1,
+            target_va: 0,
+            viewport_w: 1,
+            viewport_h: 1,
+            kind: WorkKind::Draw,
+        };
         t.record_miss(key, t0);
         t.record_recovery(1, t0 + Duration::from_secs(1));
         t.record_miss(key, t0 + Duration::from_secs(2));
         assert_eq!(t.poll_non_recoveries(t0 + Duration::from_secs(13)).len(), 1);
 
         for i in 0..(MAX_TRACKED_SITES as u64 + 100) {
-            t.record_miss(LostWorkKey { pipeline_hash: 100 + i, ..key }, t0);
+            t.record_miss(
+                LostWorkKey {
+                    pipeline_hash: 100 + i,
+                    ..key
+                },
+                t0,
+            );
         }
         assert!(t.entries.len() <= MAX_TRACKED_SITES);
         assert_eq!(t.totals().0, MAX_TRACKED_SITES as u64 + 102);
@@ -635,9 +696,18 @@ mod hardening_tests {
     #[test]
     fn disabled_tracker_records_nothing() {
         let mut t = LostWorkTracker::new(false, Duration::from_secs(1));
-        let key = LostWorkKey { pipeline_hash: 1, target_va: 0, viewport_w: 0, viewport_h: 0, kind: WorkKind::Dispatch };
+        let key = LostWorkKey {
+            pipeline_hash: 1,
+            target_va: 0,
+            viewport_w: 0,
+            viewport_h: 0,
+            kind: WorkKind::Dispatch,
+        };
         t.record_miss(key, Instant::now());
         assert_eq!(t.totals(), (0, 0, 0));
-        assert!(t.poll_non_recoveries(Instant::now() + Duration::from_secs(5)).is_empty());
+        assert!(
+            t.poll_non_recoveries(Instant::now() + Duration::from_secs(5))
+                .is_empty()
+        );
     }
 }

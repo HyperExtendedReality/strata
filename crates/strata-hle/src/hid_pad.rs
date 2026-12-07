@@ -678,16 +678,36 @@ pub fn parse_stadia_report(r: &[u8]) -> Option<GamepadState> {
         7 => xi::BTN_DPAD_UP | xi::BTN_DPAD_LEFT,
         _ => 0,
     };
-    if b3 & 0x40 != 0 { buttons |= xi::BTN_A; }
-    if b3 & 0x20 != 0 { buttons |= xi::BTN_B; }
-    if b3 & 0x10 != 0 { buttons |= xi::BTN_X; }
-    if b3 & 0x08 != 0 { buttons |= xi::BTN_Y; }
-    if b3 & 0x04 != 0 { buttons |= xi::BTN_LEFT_SHOULDER; }
-    if b3 & 0x02 != 0 { buttons |= xi::BTN_RIGHT_SHOULDER; }
-    if b2 & 0x40 != 0 { buttons |= xi::BTN_VIEW; }
-    if b2 & 0x20 != 0 { buttons |= xi::BTN_MENU; }
-    if b3 & 0x01 != 0 { buttons |= xi::BTN_LEFT_THUMB; }
-    if b2 & 0x80 != 0 { buttons |= xi::BTN_RIGHT_THUMB; }
+    if b3 & 0x40 != 0 {
+        buttons |= xi::BTN_A;
+    }
+    if b3 & 0x20 != 0 {
+        buttons |= xi::BTN_B;
+    }
+    if b3 & 0x10 != 0 {
+        buttons |= xi::BTN_X;
+    }
+    if b3 & 0x08 != 0 {
+        buttons |= xi::BTN_Y;
+    }
+    if b3 & 0x04 != 0 {
+        buttons |= xi::BTN_LEFT_SHOULDER;
+    }
+    if b3 & 0x02 != 0 {
+        buttons |= xi::BTN_RIGHT_SHOULDER;
+    }
+    if b2 & 0x40 != 0 {
+        buttons |= xi::BTN_VIEW;
+    }
+    if b2 & 0x20 != 0 {
+        buttons |= xi::BTN_MENU;
+    }
+    if b3 & 0x01 != 0 {
+        buttons |= xi::BTN_LEFT_THUMB;
+    }
+    if b2 & 0x80 != 0 {
+        buttons |= xi::BTN_RIGHT_THUMB;
+    }
 
     let axis = |v: u8| -> f32 { ((v as f32 - 128.0) / 127.0).clamp(-1.0, 1.0) };
     Some(GamepadState {
@@ -709,15 +729,31 @@ pub fn parse_generic_hid_report(r: &[u8]) -> Option<GamepadState> {
     let axis = |v: u8| -> f32 { ((v as f32 - 128.0) / 127.0).clamp(-1.0, 1.0) };
     let mut buttons = 0u16;
     let face = r[4];
-    if face & 0x10 != 0 { buttons |= xi::BTN_A; }
-    if face & 0x20 != 0 { buttons |= xi::BTN_B; }
-    if face & 0x40 != 0 { buttons |= xi::BTN_X; }
-    if face & 0x80 != 0 { buttons |= xi::BTN_Y; }
+    if face & 0x10 != 0 {
+        buttons |= xi::BTN_A;
+    }
+    if face & 0x20 != 0 {
+        buttons |= xi::BTN_B;
+    }
+    if face & 0x40 != 0 {
+        buttons |= xi::BTN_X;
+    }
+    if face & 0x80 != 0 {
+        buttons |= xi::BTN_Y;
+    }
     let sh = r[5];
-    if sh & 0x01 != 0 { buttons |= xi::BTN_LEFT_SHOULDER; }
-    if sh & 0x02 != 0 { buttons |= xi::BTN_RIGHT_SHOULDER; }
-    if sh & 0x10 != 0 { buttons |= xi::BTN_VIEW; }
-    if sh & 0x20 != 0 { buttons |= xi::BTN_MENU; }
+    if sh & 0x01 != 0 {
+        buttons |= xi::BTN_LEFT_SHOULDER;
+    }
+    if sh & 0x02 != 0 {
+        buttons |= xi::BTN_RIGHT_SHOULDER;
+    }
+    if sh & 0x10 != 0 {
+        buttons |= xi::BTN_VIEW;
+    }
+    if sh & 0x20 != 0 {
+        buttons |= xi::BTN_MENU;
+    }
 
     Some(GamepadState {
         buttons,
@@ -823,12 +859,21 @@ mod tests {
 
     #[test]
     fn stadia_generic_and_menu_pad_parse_correctly() {
-        assert_eq!(extended_kind_of(STADIA_VID, STADIA_PID), Some(ExtendedPadKind::Stadia));
-        assert_eq!(extended_kind_of(0x2DC8, 0x3106), Some(ExtendedPadKind::GenericHid));
+        assert_eq!(
+            extended_kind_of(STADIA_VID, STADIA_PID),
+            Some(ExtendedPadKind::Stadia)
+        );
+        assert_eq!(
+            extended_kind_of(0x2DC8, 0x3106),
+            Some(ExtendedPadKind::GenericHid)
+        );
 
         let stadia = [0x03, 0x00, 0x20, 0x44, 0xFF, 0x80, 0x80, 0x80, 0xFF, 0x00];
         let s = parse_stadia_report(&stadia).unwrap();
-        assert_eq!(s.buttons, xi::BTN_DPAD_UP | xi::BTN_A | xi::BTN_LEFT_SHOULDER | xi::BTN_MENU);
+        assert_eq!(
+            s.buttons,
+            xi::BTN_DPAD_UP | xi::BTN_A | xi::BTN_LEFT_SHOULDER | xi::BTN_MENU
+        );
         assert_eq!(s.left_trigger, 1.0);
 
         let generic = [0x80, 0x80, 0x80, 0x80, 0x10, 0x20, 0x00, 0xFF];

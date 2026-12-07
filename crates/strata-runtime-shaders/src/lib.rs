@@ -7,7 +7,8 @@ pub const SLANGC_FLAGS: &str = env!("STRATA_SLANGC_FLAGS");
 /// Build provenance: compiler name and version, options, and per shader its
 /// entry point, stage and every transitively included source with a
 /// content hash (relative paths only, no timestamps).
-pub const SLANG_BUILD_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/slang_manifest.txt"));
+pub const SLANG_BUILD_MANIFEST: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/slang_manifest.txt"));
 /// FNV-1a 64 of [`SLANG_BUILD_MANIFEST`], for quick provenance comparison.
 pub const SLANG_BUILD_MANIFEST_HASH: &str = env!("STRATA_SLANG_MANIFEST_HASH");
 
@@ -48,8 +49,7 @@ pub const PRESENT_BLIT_FS_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/present_blit_fs.spv"));
 pub const DEPTH24_CONVERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/depth24_convert.spv"));
-pub const RGB9E5_PACK_SPV: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/rgb9e5_pack.spv"));
+pub const RGB9E5_PACK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rgb9e5_pack.spv"));
 pub const MESH_INDIRECT_TASK_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh_indirect_task.spv"));
 pub const UPSCALE_BILINEAR_SPV: &[u8] =
@@ -140,7 +140,6 @@ pub fn reflect_push_constant_layout(spv_bytes: &[u8]) -> Option<(u32, Vec<u32>)>
     }
     Some((max_end, offsets))
 }
-
 
 /// Descriptor `(set, binding)` pairs a SPIR-V module declares, sorted. The
 /// BDA-only internal passes must declare none: their host wrappers bind
@@ -303,11 +302,20 @@ mod tests {
     fn build_manifest_records_compiler_options_and_transitive_sources() {
         assert!(SLANG_BUILD_MANIFEST.contains(&format!("flags {SLANGC_FLAGS}")));
         assert!(SLANG_BUILD_MANIFEST.contains(&format!("version {SLANGC_VERSION}")));
-        assert_eq!(SLANG_BUILD_MANIFEST.matches("
-shader ").count(), 29);
+        assert_eq!(
+            SLANG_BUILD_MANIFEST
+                .matches(
+                    "
+shader "
+                )
+                .count(),
+            29
+        );
         let detile = SLANG_BUILD_MANIFEST
-            .split("
-shader ")
+            .split(
+                "
+shader ",
+            )
             .find(|s| s.starts_with("detile.slang"))
             .expect("detile entry");
         assert!(detile.contains("source detile.slang "), "{detile}");

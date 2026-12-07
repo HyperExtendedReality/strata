@@ -188,7 +188,10 @@ mod tests {
         }
         assert_eq!(rec.len(), 3);
         let dump = rec.trigger_dump();
-        assert_eq!(dump.iter().map(|e| e.frame_index).collect::<Vec<_>>(), vec![3, 4, 5]);
+        assert_eq!(
+            dump.iter().map(|e| e.frame_index).collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
         assert_eq!(
             dump[0].diagnostics.as_ref().unwrap().stand_in_slots[0].reason,
             StandInReason::CopyQueuePending

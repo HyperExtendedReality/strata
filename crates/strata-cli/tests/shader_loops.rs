@@ -138,13 +138,26 @@ fn dispatch_limits_reject_oversized_work_without_submitting_partial_batches() {
                 if requested == groups && adapter == limits
         ));
     }
-    let valid = ListDispatch { spirv: &compiled.spirv, push: &push, groups: [total, 1, 1] };
-    let invalid = ListDispatch { groups: [total + 1, 1, 1], ..valid };
+    let valid = ListDispatch {
+        spirv: &compiled.spirv,
+        push: &push,
+        groups: [total, 1, 1],
+    };
+    let invalid = ListDispatch {
+        groups: [total + 1, 1, 1],
+        ..valid
+    };
     assert!(matches!(
         runner.try_dispatch_lists_parallel(&[vec![valid], vec![invalid]]),
-        Err(ParallelDispatchError::Recording(GpuError::DispatchGroups { .. }))
+        Err(ParallelDispatchError::Recording(
+            GpuError::DispatchGroups { .. }
+        ))
     ));
-    assert!(unsafe { out.as_slice::<u32>(total as usize) }.iter().all(|&value| value == 0));
+    assert!(
+        unsafe { out.as_slice::<u32>(total as usize) }
+            .iter()
+            .all(|&value| value == 0)
+    );
     runner
         .dispatch_spirv(&compiled.spirv, &push, [total, 1, 1])
         .expect("dispatch");

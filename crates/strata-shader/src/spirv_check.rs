@@ -323,7 +323,10 @@ impl<'a> Checker<'a> {
             if func.is_none() {
                 if let Some(r) = section_rank(inst.op) {
                     if r < rank {
-                        self.err(inst.at, format!("opcode {} is out of logical-layout order", inst.op));
+                        self.err(
+                            inst.at,
+                            format!("opcode {} is out of logical-layout order", inst.op),
+                        );
                     } else {
                         rank = r;
                     }
@@ -345,7 +348,10 @@ impl<'a> Checker<'a> {
             self.err(words.len(), "module ends inside a function");
         }
         if memory_model != 1 {
-            self.err(0, format!("expected exactly one OpMemoryModel, found {memory_model}"));
+            self.err(
+                0,
+                format!("expected exactly one OpMemoryModel, found {memory_model}"),
+            );
         }
         if !self.caps.contains(&1) && !self.caps.contains(&6) {
             self.err(0, "neither Shader nor Kernel capability declared");
@@ -414,14 +420,17 @@ impl<'a> Checker<'a> {
         let phi = inst.op == 245;
         let mut phi_pairs: Vec<(u32, u32)> = Vec::new();
         let handle = |this: &mut Self,
-                          func: &mut Option<&mut FuncState>,
-                          c: char,
-                          idx: &mut usize,
-                          ty_id: &mut u32,
-                          res_id: &mut u32|
+                      func: &mut Option<&mut FuncState>,
+                      c: char,
+                      idx: &mut usize,
+                      ty_id: &mut u32,
+                      res_id: &mut u32|
          -> bool {
             if *idx >= ops.len() {
-                this.err(at, format!("opcode {} is missing operand {}", inst.op, *idx));
+                this.err(
+                    at,
+                    format!("opcode {} is missing operand {}", inst.op, *idx),
+                );
                 this.bad = true;
                 return false;
             }
@@ -511,7 +520,11 @@ impl<'a> Checker<'a> {
         } else if idx < ops.len() && !matches!(inst.op, 2..=8 | 317 | 330) {
             self.err(
                 at,
-                format!("opcode {} has {} trailing operand words", inst.op, ops.len() - idx),
+                format!(
+                    "opcode {} has {} trailing operand words",
+                    inst.op,
+                    ops.len() - idx
+                ),
             );
         }
         if phi {
@@ -539,7 +552,16 @@ impl<'a> Checker<'a> {
         *idx += 1;
         // Bias, Lod, Grad(2), ConstOffset, Offset, ConstOffsets, Sample, MinLod.
         let mut need = 0;
-        for (bit, n) in [(0x1, 1), (0x2, 1), (0x4, 2), (0x8, 1), (0x10, 1), (0x20, 1), (0x40, 1), (0x80, 1)] {
+        for (bit, n) in [
+            (0x1, 1),
+            (0x2, 1),
+            (0x4, 2),
+            (0x8, 1),
+            (0x10, 1),
+            (0x20, 1),
+            (0x40, 1),
+            (0x80, 1),
+        ] {
             if mask & bit != 0 {
                 need += n;
             }
@@ -598,11 +620,15 @@ impl<'a> Checker<'a> {
             10 => {
                 let bytes: Vec<u8> = ops.iter().flat_map(|w| w.to_le_bytes()).collect();
                 let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                self.exts.insert(String::from_utf8_lossy(&bytes[..end]).into_owned());
+                self.exts
+                    .insert(String::from_utf8_lossy(&bytes[..end]).into_owned());
             }
             14 => {
                 if ops[0] == 5348 && !self.caps.contains(&5347) {
-                    self.err(at, "PhysicalStorageBuffer64 addressing without PhysicalStorageBufferAddresses");
+                    self.err(
+                        at,
+                        "PhysicalStorageBuffer64 addressing without PhysicalStorageBufferAddresses",
+                    );
                 }
             }
             15 => self.entry_funcs.push((ops[1], ops[0], at)),
@@ -645,9 +671,10 @@ impl<'a> Checker<'a> {
                 let ret = ops[0];
                 match self.fn_types.get(&ft) {
                     None => self.err(at, "OpFunction type is not an OpTypeFunction"),
-                    Some((r, _)) if *r != ret => {
-                        self.err(at, "OpFunction result type differs from its function type return type")
-                    }
+                    Some((r, _)) if *r != ret => self.err(
+                        at,
+                        "OpFunction result type differs from its function type return type",
+                    ),
                     _ => {}
                 }
                 let def = Def {
@@ -688,7 +715,10 @@ impl<'a> Checker<'a> {
                 let class = ops[2];
                 match self.ty_of(ty_id) {
                     Some(Ty::Pointer { class: c, .. }) if c == class => {}
-                    _ => self.err(at, "global OpVariable result type is not a matching pointer"),
+                    _ => self.err(
+                        at,
+                        "global OpVariable result type is not a matching pointer",
+                    ),
                 }
                 if class == 7 {
                     self.err(at, "Function-class variable outside a function");
@@ -812,7 +842,10 @@ impl<'a> Checker<'a> {
         if op == 254 {
             let vt = self.value_ty(ops[0]);
             if vt != f.ret {
-                self.err(at, "OpReturnValue type differs from the function return type");
+                self.err(
+                    at,
+                    "OpReturnValue type differs from the function return type",
+                );
             }
         }
         if op == 250 {
@@ -843,7 +876,10 @@ impl<'a> Checker<'a> {
             };
             self.define(res_id, def, at);
             for pair in ops[2..].chunks(2) {
-                if pair.len() == 2 && self.value_ty_forward(pair[0]) != 0 && self.value_ty_forward(pair[0]) != ty_id {
+                if pair.len() == 2
+                    && self.value_ty_forward(pair[0]) != 0
+                    && self.value_ty_forward(pair[0]) != ty_id
+                {
                     self.err(at, "OpPhi operand type differs from the result type");
                 }
             }
@@ -893,18 +929,30 @@ impl<'a> Checker<'a> {
                     Some(Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
                 );
                 if !elem_ok {
-                    self.err(at, "OpTypeVector component is not a scalar numeric/bool type");
+                    self.err(
+                        at,
+                        "OpTypeVector component is not a scalar numeric/bool type",
+                    );
                 }
                 if !(2..=4).contains(&ops[2]) && !self.caps.contains(&63) {
                     self.err(at, "vector component count outside 2..=4");
                 }
-                Ty::Vector { elem: ops[1], count: ops[2] }
+                Ty::Vector {
+                    elem: ops[1],
+                    count: ops[2],
+                }
             }
             32 => {
                 if ops[1] == 5349 && !self.caps.contains(&5347) {
-                    self.err(at, "PhysicalStorageBuffer pointer without PhysicalStorageBufferAddresses");
+                    self.err(
+                        at,
+                        "PhysicalStorageBuffer pointer without PhysicalStorageBufferAddresses",
+                    );
                 }
-                Ty::Pointer { class: ops[1], pointee: ops[2] }
+                Ty::Pointer {
+                    class: ops[1],
+                    pointee: ops[2],
+                }
             }
             33 => {
                 self.fn_types.insert(id, (ops[1], ops[2..].to_vec()));
@@ -952,20 +1000,24 @@ impl<'a> Checker<'a> {
 
     fn expect_ray_query_ptr(&mut self, id: u32, at: usize, what: &str) {
         let ok = match self.ty_of(self.value_ty(id)) {
-            Some(Ty::Pointer { class: 6 | 7, pointee }) => {
+            Some(Ty::Pointer {
+                class: 6 | 7,
+                pointee,
+            }) => {
                 matches!(self.ty_of(pointee), Some(Ty::RayQuery))
             }
             _ => false,
         };
         if !ok {
-            self.err(at, format!("{what} is not a Private/Function pointer to OpTypeRayQueryKHR"));
+            self.err(
+                at,
+                format!("{what} is not a Private/Function pointer to OpTypeRayQueryKHR"),
+            );
         }
     }
 
     fn expect_ty(&mut self, ty: u32, at: usize, what: &str, ok: impl Fn(Ty, u32) -> bool) {
-        let good = self
-            .scalar_of(ty)
-            .is_some_and(|t| ok(t, self.lanes(ty)));
+        let good = self.scalar_of(ty).is_some_and(|t| ok(t, self.lanes(ty)));
         if !good {
             self.err(at, format!("{what} has the wrong type"));
         }
@@ -985,7 +1037,10 @@ impl<'a> Checker<'a> {
                         self.ty_of(self.value_ty(ops[0])),
                         Some(Ty::AccelerationStructure)
                     ) {
-                        self.err(at, "OpTraceRayKHR acceleration structure operand has the wrong type");
+                        self.err(
+                            at,
+                            "OpTraceRayKHR acceleration structure operand has the wrong type",
+                        );
                     }
                 }
             }
@@ -1002,13 +1057,24 @@ impl<'a> Checker<'a> {
                     self.ty_of(self.value_ty(ops[1])),
                     Some(Ty::AccelerationStructure)
                 ) {
-                    self.err(at, "OpRayQueryInitializeKHR acceleration structure operand has the wrong type");
+                    self.err(
+                        at,
+                        "OpRayQueryInitializeKHR acceleration structure operand has the wrong type",
+                    );
                 }
-                self.expect_ty(self.value_ty(ops[2]), at, "ray flags", |t, n| u32_(t) && n == 1);
-                self.expect_ty(self.value_ty(ops[3]), at, "cull mask", |t, n| u32_(t) && n == 1);
-                self.expect_ty(self.value_ty(ops[4]), at, "ray origin", |t, n| f32_(t, n, 3));
+                self.expect_ty(self.value_ty(ops[2]), at, "ray flags", |t, n| {
+                    u32_(t) && n == 1
+                });
+                self.expect_ty(self.value_ty(ops[3]), at, "cull mask", |t, n| {
+                    u32_(t) && n == 1
+                });
+                self.expect_ty(self.value_ty(ops[4]), at, "ray origin", |t, n| {
+                    f32_(t, n, 3)
+                });
                 self.expect_ty(self.value_ty(ops[5]), at, "ray TMin", |t, n| f32_(t, n, 1));
-                self.expect_ty(self.value_ty(ops[6]), at, "ray direction", |t, n| f32_(t, n, 3));
+                self.expect_ty(self.value_ty(ops[6]), at, "ray direction", |t, n| {
+                    f32_(t, n, 3)
+                });
                 self.expect_ty(self.value_ty(ops[7]), at, "ray TMax", |t, n| f32_(t, n, 1));
             }
             4474 | 4476 => {
@@ -1031,9 +1097,12 @@ impl<'a> Checker<'a> {
                 self.need_ray_support(at, "ray query getter", true, false);
                 self.expect_ray_query_ptr(ops[2], at, "ray query operand");
                 if ops.len() > 3 {
-                    self.expect_ty(self.value_ty(ops[3]), at, "intersection selector", |t, n| {
-                        u32_(t) && n == 1
-                    });
+                    self.expect_ty(
+                        self.value_ty(ops[3]),
+                        at,
+                        "intersection selector",
+                        |t, n| u32_(t) && n == 1,
+                    );
                 }
                 match inst.op {
                     6016 | 6018 => self.expect_ty(rt, at, "result", |t, n| f32_(t, n, 1)),
@@ -1041,9 +1110,9 @@ impl<'a> Checker<'a> {
                         self.expect_ty(rt, at, "result", |t, n| u32_(t) && n == 1)
                     }
                     6024 => self.expect_ty(rt, at, "result", |t, n| f32_(t, n, 2)),
-                    6025 | 6026 => self.expect_ty(rt, at, "result", |t, n| {
-                        matches!(t, Ty::Bool) && n == 1
-                    }),
+                    6025 | 6026 => {
+                        self.expect_ty(rt, at, "result", |t, n| matches!(t, Ty::Bool) && n == 1)
+                    }
                     6027..=6030 => self.expect_ty(rt, at, "result", |t, n| f32_(t, n, 3)),
                     _ => {} // matrices: shape not modelled
                 }
@@ -1105,7 +1174,10 @@ impl<'a> Checker<'a> {
                     _ => false,
                 };
                 if !ok {
-                    self.err(at, "comparison operand scalar kind does not suit the opcode");
+                    self.err(
+                        at,
+                        "comparison operand scalar kind does not suit the opcode",
+                    );
                 }
             }
             164..=167 => {
@@ -1119,7 +1191,10 @@ impl<'a> Checker<'a> {
             }
             154..=159 => {
                 self.expect_scalar(rt, at, "bool", |t| matches!(t, Ty::Bool));
-                if !matches!(self.scalar_of(self.value_ty(ops[2])), Some(Ty::Float { .. })) {
+                if !matches!(
+                    self.scalar_of(self.value_ty(ops[2])),
+                    Some(Ty::Float { .. })
+                ) {
                     self.err(at, "float classification operand is not a float");
                 }
             }
@@ -1155,8 +1230,12 @@ impl<'a> Checker<'a> {
                 let base = self.ty_of(self.value_ty(ops[2]));
                 let res = self.ty_of(rt);
                 match (base, res) {
-                    (Some(Ty::Pointer { class: a, .. }), Some(Ty::Pointer { class: b, .. })) if a == b => {}
-                    _ => self.err(at, "access chain base/result are not pointers of one storage class"),
+                    (Some(Ty::Pointer { class: a, .. }), Some(Ty::Pointer { class: b, .. }))
+                        if a == b => {}
+                    _ => self.err(
+                        at,
+                        "access chain base/result are not pointers of one storage class",
+                    ),
                 }
             }
             124 => {
@@ -1173,12 +1252,16 @@ impl<'a> Checker<'a> {
                 if !matches!(ptr, Some(Ty::Pointer { .. })) {
                     self.err(at, "atomic pointer operand is not a pointer");
                 }
-                if matches!(self.ty_of(rt), Some(Ty::Int { width: 64 })) && !self.caps.contains(&12) {
+                if matches!(self.ty_of(rt), Some(Ty::Int { width: 64 })) && !self.caps.contains(&12)
+                {
                     self.err(at, "64-bit atomic without Int64Atomics");
                 }
             }
             333..=366 if !self.caps.contains(&61) => {
-                self.err(at, "group non-uniform operation without GroupNonUniform capability");
+                self.err(
+                    at,
+                    "group non-uniform operation without GroupNonUniform capability",
+                );
             }
             _ => {}
         }
@@ -1205,7 +1288,10 @@ impl<'a> Checker<'a> {
     fn same(&mut self, expected: u32, operand: u32, at: usize, what: &str) {
         let have = self.value_ty(operand);
         if have != expected {
-            self.err(at, format!("{what} (id {operand}) has type {have}, expected {expected}"));
+            self.err(
+                at,
+                format!("{what} (id {operand}) has type {have}, expected {expected}"),
+            );
         }
     }
 
@@ -1225,7 +1311,10 @@ impl<'a> Checker<'a> {
         if let Some((_, ft)) = self.func_ret.get(&f.id).copied() {
             if let Some((_, want)) = self.fn_types.get(&ft) {
                 if *want != f.params {
-                    self.err(at, format!("function {} parameters differ from its function type", f.id));
+                    self.err(
+                        at,
+                        format!("function {} parameters differ from its function type", f.id),
+                    );
                 }
             }
         }
@@ -1241,7 +1330,10 @@ impl<'a> Checker<'a> {
                             preds[si as usize].push(bi);
                         }
                     }
-                    None => self.err(b.first, format!("branch target {s} is not a block of this function")),
+                    None => self.err(
+                        b.first,
+                        format!("branch target {s} is not a block of this function"),
+                    ),
                 }
             }
         }
@@ -1319,7 +1411,9 @@ impl<'a> Checker<'a> {
         };
         // Merge placement and structured-dominance.
         for (bi, b) in f.blocks.iter().enumerate() {
-            let Some((merge, cont, mat)) = b.merge else { continue };
+            let Some((merge, cont, mat)) = b.merge else {
+                continue;
+            };
             match f.label_index.get(&merge) {
                 Some(&mi) => {
                     let mi = mi as usize;
@@ -1342,7 +1436,10 @@ impl<'a> Checker<'a> {
             }
             // The merge instruction must immediately precede the terminator.
             if b.terminated && b.prev_at != mat {
-                self.err(mat, "merge instruction is not immediately before the terminator");
+                self.err(
+                    mat,
+                    "merge instruction is not immediately before the terminator",
+                );
             }
         }
         // SSA dominance of uses.
@@ -1403,7 +1500,10 @@ impl<'a> Checker<'a> {
                         let pi = f.label_index[&parent] as usize;
                         let db = d.block as usize;
                         if db < n && idom[pi] != usize::MAX && !dominates(db, pi) {
-                            self.err(*pat, format!("OpPhi value {value} does not dominate parent {parent}"));
+                            self.err(
+                                *pat,
+                                format!("OpPhi value {value} does not dominate parent {parent}"),
+                            );
                         }
                     }
                 }
@@ -1484,7 +1584,9 @@ mod tests {
         while b.len() % 4 != 0 {
             b.push(0);
         }
-        b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        b.chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
     }
 
     /// Minimal valid compute module: void main() { }
@@ -1723,7 +1825,10 @@ mod tests {
         let mut b = rq_body();
         b[4] = inst(4477, &[8, 19, 18]);
         let e = validate(&rq_module(RQ, RQ_EXT, b)).unwrap_err();
-        assert!(e.iter().any(|s| s.contains("pointer to OpTypeRayQueryKHR")), "{e:?}");
+        assert!(
+            e.iter().any(|s| s.contains("pointer to OpTypeRayQueryKHR")),
+            "{e:?}"
+        );
         // Proceed must produce bool.
         let mut b = rq_body();
         b[4] = inst(4477, &[7, 19, 17]);

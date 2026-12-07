@@ -84,7 +84,13 @@ impl PortDescriptorRouter {
     }
 
     /// Register or update an in-place CBV entry (Port #5).
-    pub fn register_inplace_cbv(&mut self, slot_key: u64, gpu_va: u64, size_bytes: u32, generation: u64) {
+    pub fn register_inplace_cbv(
+        &mut self,
+        slot_key: u64,
+        gpu_va: u64,
+        size_bytes: u32,
+        generation: u64,
+    ) {
         self.cbv_cache.insert(
             slot_key,
             InPlaceCbvEntry {

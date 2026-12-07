@@ -59,7 +59,9 @@ pub fn parse_microsoft_game_config(xml: &str) -> MicrosoftGameConfig {
 }
 
 /// Resolves a `<game-dir>` or direct `.exe`/`.dll` path into `(pe_path, optional_config)`.
-pub fn resolve_inspect_target(input: &Path) -> Result<(PathBuf, Option<MicrosoftGameConfig>), String> {
+pub fn resolve_inspect_target(
+    input: &Path,
+) -> Result<(PathBuf, Option<MicrosoftGameConfig>), String> {
     if input.is_file() {
         let cfg = input
             .parent()
@@ -123,9 +125,21 @@ pub fn build_dry_run_map(info: &strata_hle::pe::Pe64Info) -> Vec<DryRunMapRow> {
             let va_start = info.image_base.saturating_add(s.virtual_addr as u64);
             let size = s.virtual_size.max(s.raw_size);
             let va_end = va_start.saturating_add(size as u64);
-            let r = if (s.characteristics & 0x4000_0000) != 0 { 'R' } else { '-' };
-            let w = if (s.characteristics & 0x8000_0000) != 0 { 'W' } else { '-' };
-            let x = if (s.characteristics & 0x2000_0000) != 0 { 'X' } else { '-' };
+            let r = if (s.characteristics & 0x4000_0000) != 0 {
+                'R'
+            } else {
+                '-'
+            };
+            let w = if (s.characteristics & 0x8000_0000) != 0 {
+                'W'
+            } else {
+                '-'
+            };
+            let x = if (s.characteristics & 0x2000_0000) != 0 {
+                'X'
+            } else {
+                '-'
+            };
             DryRunMapRow {
                 name: s.name.clone(),
                 va_start,

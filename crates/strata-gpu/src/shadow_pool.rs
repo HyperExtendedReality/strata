@@ -72,7 +72,9 @@ impl ImmediateDescriptorTextureTracker {
         texture_va: u64,
         present_mip_mask: u32,
     ) -> bool {
-        let prev = self.slots.insert(slot_index, (texture_va, present_mip_mask));
+        let prev = self
+            .slots
+            .insert(slot_index, (texture_va, present_mip_mask));
         let created = prev.is_none_or(|(old_va, _)| old_va != texture_va);
         if created {
             self.immediate_creations += 1;
@@ -81,7 +83,12 @@ impl ImmediateDescriptorTextureTracker {
     }
 
     /// Updates a moved texture's mip mask to only the mip levels present at its new placement.
-    pub fn on_texture_moved(&mut self, old_va: u64, new_va: u64, new_present_mip_mask: u32) -> usize {
+    pub fn on_texture_moved(
+        &mut self,
+        old_va: u64,
+        new_va: u64,
+        new_present_mip_mask: u32,
+    ) -> usize {
         let mut updated = 0usize;
         for (va, mip_mask) in self.slots.values_mut() {
             if *va == old_va {
@@ -346,7 +353,9 @@ impl AliasingBarrierGuard {
     /// different prior owner, returning `true` when an explicit aliasing barrier
     /// + async refresh sync must be emitted.
     pub fn require_aliasing_barrier(&mut self, physical_page_id: u64, resource_id: u64) -> bool {
-        let prev = self.last_owner_by_page.insert(physical_page_id, resource_id);
+        let prev = self
+            .last_owner_by_page
+            .insert(physical_page_id, resource_id);
         let needs_barrier = prev.is_some_and(|old| old != resource_id);
         if needs_barrier {
             self.barriers_emitted += 1;
@@ -560,7 +569,11 @@ impl ShadowUnderDiffConfig {
             fused: bool_or("STRATA_UNDER_FUSED", "VESPER_UNDER_FUSED", def.fused),
             wide: bool_or("STRATA_UNDER_WIDE", "VESPER_UNDER_WIDE", def.wide),
             threads: usize_or("STRATA_UNDER_THREADS", "VESPER_UNDER_THREADS", def.threads),
-            words_per_chunk: usize_or("STRATA_UNDER_WORDS", "VESPER_UNDER_WORDS", def.words_per_chunk),
+            words_per_chunk: usize_or(
+                "STRATA_UNDER_WORDS",
+                "VESPER_UNDER_WORDS",
+                def.words_per_chunk,
+            ),
         }
     }
 

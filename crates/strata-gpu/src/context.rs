@@ -331,7 +331,10 @@ pub(crate) fn missing_required_features(
 /// Parses a 16-hex-digit LUID (optional `0x` prefix) into Vulkan's byte order.
 pub(crate) fn parse_luid_hex(text: &str) -> Option<[u8; 8]> {
     let hex = text.trim();
-    let hex = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X")).unwrap_or(hex);
+    let hex = hex
+        .strip_prefix("0x")
+        .or_else(|| hex.strip_prefix("0X"))
+        .unwrap_or(hex);
     if hex.len() != 16 {
         return None;
     }
@@ -421,7 +424,9 @@ fn os_monitor_luid() -> Option<[u8; 8]> {
     if unsafe { D3DKMTOpenAdapterFromGdiDisplayName(&mut open) } != 0 {
         return None;
     }
-    let close = CloseAdapter { h_adapter: open.h_adapter };
+    let close = CloseAdapter {
+        h_adapter: open.h_adapter,
+    };
     unsafe { D3DKMTCloseAdapter(&close) };
     let mut luid = [0u8; 8];
     luid[..4].copy_from_slice(&open.luid_low.to_le_bytes());
@@ -596,7 +601,10 @@ mod tests {
         assert!(matches!(no_device_error(&[]), GpuError::NoDevice));
         let e = no_device_error(&["A: missing x".into(), "B: no compute queue family".into()]);
         let text = e.to_string();
-        assert!(text.contains("A: missing x") && text.contains("B: no compute"), "{text}");
+        assert!(
+            text.contains("A: missing x") && text.contains("B: no compute"),
+            "{text}"
+        );
     }
 
     #[test]

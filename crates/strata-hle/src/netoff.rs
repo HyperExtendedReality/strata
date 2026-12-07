@@ -421,8 +421,7 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
             | "inet_addr" | "ioctlsocket" | "recv" | "recvfrom" | "select" | "setsockopt"
             | "shutdown" | "socket" | "gethostname" | "WSAStartup" | "WSACleanup"
             | "WSAGetLastError" | "WSASetLastError" | "__WSAFDIsSet" | "freeaddrinfo"
-            | "FreeAddrInfoW" | "FreeAddrInfoEx" | "FreeAddrInfoExW" | "htonl"
-            | "ntohl" | "ntohs",
+            | "FreeAddrInfoW" | "FreeAddrInfoEx" | "FreeAddrInfoExW" | "htonl" | "ntohl" | "ntohs",
         ) => {
             let addr = crate::loader::host_export("ws2_32.dll", func_name);
             (addr != 0).then_some(addr)

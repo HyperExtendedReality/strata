@@ -27,22 +27,54 @@ const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
     ]
 }
 
-pub const IID_FACTORY_X: [u8; 16] =
-    guid(0xfb3b54ac, 0xbf82, 0x463a, [0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d]);
-pub const IID_FACTORY_X1: [u8; 16] =
-    guid(0xc74c2a5b, 0x1e43, 0x46a5, [0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18]);
-pub const IID_FACTORY_X2: [u8; 16] =
-    guid(0x62959d11, 0xd45f, 0x4884, [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae]);
-pub const IID_FILE_X: [u8; 16] =
-    guid(0x43704f9f, 0x27c6, 0x4a9f, [0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4]);
-pub const IID_STATUS_ARRAY_X: [u8; 16] =
-    guid(0xcd66d752, 0x2786, 0x44f7, [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b]);
-pub const IID_QUEUE_X: [u8; 16] =
-    guid(0xa3f6649a, 0x8c2c, 0x4b3a, [0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc]);
-pub const IID_QUEUE_X1: [u8; 16] =
-    guid(0x3c02cb0c, 0xc050, 0x4195, [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5]);
-pub const IID_QUEUE_X2: [u8; 16] =
-    guid(0x3af5c948, 0x6297, 0x426c, [0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b]);
+pub const IID_FACTORY_X: [u8; 16] = guid(
+    0xfb3b54ac,
+    0xbf82,
+    0x463a,
+    [0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d],
+);
+pub const IID_FACTORY_X1: [u8; 16] = guid(
+    0xc74c2a5b,
+    0x1e43,
+    0x46a5,
+    [0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18],
+);
+pub const IID_FACTORY_X2: [u8; 16] = guid(
+    0x62959d11,
+    0xd45f,
+    0x4884,
+    [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
+);
+pub const IID_FILE_X: [u8; 16] = guid(
+    0x43704f9f,
+    0x27c6,
+    0x4a9f,
+    [0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4],
+);
+pub const IID_STATUS_ARRAY_X: [u8; 16] = guid(
+    0xcd66d752,
+    0x2786,
+    0x44f7,
+    [0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b],
+);
+pub const IID_QUEUE_X: [u8; 16] = guid(
+    0xa3f6649a,
+    0x8c2c,
+    0x4b3a,
+    [0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc],
+);
+pub const IID_QUEUE_X1: [u8; 16] = guid(
+    0x3c02cb0c,
+    0xc050,
+    0x4195,
+    [0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5],
+);
+pub const IID_QUEUE_X2: [u8; 16] = guid(
+    0x3af5c948,
+    0x6297,
+    0x426c,
+    [0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b],
+);
 
 const FACTORY_IDS: &[[u8; 16]] = &[IID_FACTORY_X, IID_FACTORY_X1, IID_FACTORY_X2];
 const QUEUE_IDS: &[[u8; 16]] = &[IID_QUEUE_X, IID_QUEUE_X1, IID_QUEUE_X2];
@@ -117,7 +149,9 @@ unsafe extern "system" fn xs_qi<const KIND: u8>(
             ));
             return E_NOINTERFACE;
         }
-        (*(this as *const Com<()>)).refs.fetch_add(1, Ordering::Relaxed);
+        (*(this as *const Com<()>))
+            .refs
+            .fetch_add(1, Ordering::Relaxed);
         *out = this;
     }
     S_OK
@@ -134,7 +168,9 @@ unsafe extern "system" fn xfile_get_handle(this: *mut c_void) -> *mut c_void {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        guard.as_ref().map_or(std::ptr::null_mut(), |file| file.as_raw_handle())
+        guard
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |file| file.as_raw_handle())
     }
     #[cfg(not(windows))]
     {
@@ -189,7 +225,9 @@ const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(size_of::<RequestX>() == 72);
     assert!(offset_of!(RequestX, destination_size) == 24 && offset_of!(RequestX, source) == 32);
-    assert!(offset_of!(RequestX, source_size) == 48 && offset_of!(RequestX, intermediate_size) == 52);
+    assert!(
+        offset_of!(RequestX, source_size) == 48 && offset_of!(RequestX, intermediate_size) == 52
+    );
     assert!(offset_of!(RequestX, cancellation_tag) == 56 && offset_of!(RequestX, name) == 64);
 };
 
@@ -373,7 +411,12 @@ impl Drop for XsQueue {
 mod os {
     use std::ffi::c_void;
     unsafe extern "system" {
-        fn CreateEventW(attrs: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> *mut c_void;
         fn CloseHandle(h: *mut c_void) -> i32;
     }
     /// A manual-reset event that starts unsignalled.
@@ -405,7 +448,10 @@ fn xqueue<'a>(this: *mut c_void) -> &'a XsQueue {
 unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const RequestX) {
     let q = &xqueue(this).base;
     if req.is_null() {
-        q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
+        q.batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Op::Error(E_INVALIDARG));
         return;
     }
     let r = unsafe { *req };
@@ -413,7 +459,14 @@ unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const Requ
         // SAFETY: a non-null source word of a file request is an `IDStorageFileX`.
         (p != 0).then(|| Arc::clone(&unsafe { com::<Arc<FileInner>>(p as *mut c_void) }.inner))
     };
-    match unsafe { decode_mode(&r, file, crate::thunks::xmem_pfn_view, page_list_read_mode()) } {
+    match unsafe {
+        decode_mode(
+            &r,
+            file,
+            crate::thunks::xmem_pfn_view,
+            page_list_read_mode(),
+        )
+    } {
         Ok(d) => push_request(
             q,
             d.source,
@@ -430,7 +483,10 @@ unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const Requ
                     r.options, hr as u32
                 );
             }
-            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(hr));
+            q.batch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Op::Error(hr));
         }
     }
 }
@@ -487,7 +543,12 @@ static XS_QUEUE_VTABLE: [Slot; 20] = guarded_vtable!(3, [
 // ============================================================================
 
 /// Creates a queue from a description of `bytes` (24 or 32).
-unsafe fn create_queue(desc: *const u8, bytes: usize, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe fn create_queue(
+    desc: *const u8,
+    bytes: usize,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     static CAPACITY_NOTED: AtomicBool = AtomicBool::new(false);
     if out.is_null() || desc.is_null() {
         return E_INVALIDARG;
@@ -504,7 +565,9 @@ unsafe fn create_queue(desc: *const u8, bytes: usize, riid: *const c_void, out: 
         // Requests never wait for queue slots here, so any capacity works.
         log_once(
             &CAPACITY_NOTED,
-            &format!("DirectStorage (console): queue capacity {capacity} is outside 128..=8192; accepted"),
+            &format!(
+                "DirectStorage (console): queue capacity {capacity} is outside 128..=8192; accepted"
+            ),
         );
     }
     let Some(base) = new_queue_inner(desc1) else {
@@ -624,7 +687,10 @@ pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_
         Ok(iid) => iid,
         Err(hr) => return hr,
     };
-    let vfs = crate::vfs::global().read().map(|v| v.clone()).unwrap_or_default();
+    let vfs = crate::vfs::global()
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_default();
     unsafe { *out = boxed_as(&XS_FACTORY_VTABLE, iid, FactoryInner { vfs }) };
     S_OK
 }
@@ -633,7 +699,8 @@ pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_
 mod tests {
     use super::*;
 
-    type Fn3 = unsafe extern "system" fn(*mut c_void, *const u8, *const c_void, *mut *mut c_void) -> i32;
+    type Fn3 =
+        unsafe extern "system" fn(*mut c_void, *const u8, *const c_void, *mut *mut c_void) -> i32;
 
     unsafe fn slot<T: Copy>(p: *mut c_void, i: usize) -> T {
         unsafe {
@@ -649,10 +716,22 @@ mod tests {
     #[test]
     fn ids_match_the_titles_own() {
         // The ids `vice_game.exe` passes, read from its .rdata.
-        assert_eq!(format_iid(&IID_FACTORY_X2), "{62959D11-D45F-4884-A0A3-F7862EA243AE}");
-        assert_eq!(format_iid(&IID_QUEUE_X1), "{3C02CB0C-C050-4195-99A1-A1CE94BA33C5}");
-        assert_eq!(format_iid(&IID_STATUS_ARRAY_X), "{CD66D752-2786-44F7-9070-E2A6FDAD3F1B}");
-        assert_eq!(format_iid(&IID_FILE_X), "{43704F9F-27C6-4A9F-8815-D16527894DF4}");
+        assert_eq!(
+            format_iid(&IID_FACTORY_X2),
+            "{62959D11-D45F-4884-A0A3-F7862EA243AE}"
+        );
+        assert_eq!(
+            format_iid(&IID_QUEUE_X1),
+            "{3C02CB0C-C050-4195-99A1-A1CE94BA33C5}"
+        );
+        assert_eq!(
+            format_iid(&IID_STATUS_ARRAY_X),
+            "{CD66D752-2786-44F7-9070-E2A6FDAD3F1B}"
+        );
+        assert_eq!(
+            format_iid(&IID_FILE_X),
+            "{43704F9F-27C6-4A9F-8815-D16527894DF4}"
+        );
     }
 
     #[test]
@@ -749,7 +828,10 @@ mod tests {
         r.destination_size = 0x2000;
         // No view is consulted at decode time, so unmapped pages still decode.
         let d = unsafe { decode_mode(&r, no_file, |_| None, PageListReadMode::AtSubmit) }.unwrap();
-        let Destination::PageList(PageDestinationList::Pfns { count, first, size, .. }) = d.destination else {
+        let Destination::PageList(PageDestinationList::Pfns {
+            count, first, size, ..
+        }) = d.destination
+        else {
             panic!("expected a deferred pfn list");
         };
         assert_eq!((count, first, size), (2, 0xF000, 0x2000));
@@ -770,12 +852,23 @@ mod tests {
             let desc: [u64; 4] = [1, 0x80 | (1 << 16), name.as_ptr() as u64, 1];
             let mut q = std::ptr::null_mut();
             let create1: Fn3 = slot(f, 10);
-            assert_eq!(create1(f, desc.as_ptr().cast(), IID_QUEUE_X1.as_ptr().cast(), &mut q), S_OK);
+            assert_eq!(
+                create1(
+                    f,
+                    desc.as_ptr().cast(),
+                    IID_QUEUE_X1.as_ptr().cast(),
+                    &mut q
+                ),
+                S_OK
+            );
             // Query1 echoes the description and capacity.
             let mut info = [0u8; 40];
             let query1: unsafe extern "system" fn(*mut c_void, *mut u8) = slot(q, 13);
             query1(q, info.as_mut_ptr());
-            assert_eq!(&info[..32], std::slice::from_raw_parts(desc.as_ptr().cast::<u8>(), 32));
+            assert_eq!(
+                &info[..32],
+                std::slice::from_raw_parts(desc.as_ptr().cast::<u8>(), 32)
+            );
             assert_eq!(u16::from_le_bytes([info[32], info[33]]), 0x80);
             // A memory -> memory request through the console request layout.
             let src = [0xABu8; 64];
@@ -801,7 +894,13 @@ mod tests {
                 *mut *mut c_void,
             ) -> i32 = slot(f, 5);
             assert_eq!(
-                create_status(f, 1, std::ptr::null(), IID_STATUS_ARRAY_X.as_ptr().cast(), &mut status),
+                create_status(
+                    f,
+                    1,
+                    std::ptr::null(),
+                    IID_STATUS_ARRAY_X.as_ptr().cast(),
+                    &mut status
+                ),
                 S_OK
             );
             slot::<unsafe extern "system" fn(*mut c_void, *const RequestX)>(q, 3)(q, &r);
@@ -823,10 +922,17 @@ mod tests {
 
     #[test]
     fn pc_ids_are_refused() {
-        let pc_factory: [u8; 16] =
-            guid(0x6924ea0c, 0xc3cd, 0x4826, [0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9, 0x27, 0xc1]);
+        let pc_factory: [u8; 16] = guid(
+            0x6924ea0c,
+            0xc3cd,
+            0x4826,
+            [0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9, 0x27, 0xc1],
+        );
         let mut f = std::ptr::null_mut();
-        assert_eq!(unsafe { get_factory(pc_factory.as_ptr().cast(), &mut f) }, E_NOINTERFACE);
+        assert_eq!(
+            unsafe { get_factory(pc_factory.as_ptr().cast(), &mut f) },
+            E_NOINTERFACE
+        );
         assert!(f.is_null());
     }
 }

@@ -295,10 +295,9 @@ impl AsyncComputeScheduler {
                 vk::PipelineStageFlags2::ALL_GRAPHICS,
             );
         }
-        let plan = self.scheduler.plan_submit(
-            QueueKind::Graphics,
-            vk::PipelineStageFlags2::ALL_GRAPHICS,
-        );
+        let plan = self
+            .scheduler
+            .plan_submit(QueueKind::Graphics, vk::PipelineStageFlags2::ALL_GRAPHICS);
         for &(va, is_write) in accesses {
             self.commit_resource_access(va, is_write, plan.signal);
         }
@@ -798,7 +797,8 @@ impl FetchGuard {
     }
 
     pub fn retire(&mut self, completed_fence: u64) {
-        self.in_flight_ranges.retain(|&(_, _, f)| f > completed_fence);
+        self.in_flight_ranges
+            .retain(|&(_, _, f)| f > completed_fence);
     }
 }
 
@@ -1024,7 +1024,10 @@ mod tests {
         assert_eq!(gfx2.waits[0].value, c1.signal.value);
 
         // Retire async compute submission once GPU completes it.
-        assert_eq!(ac.retire_completed(QueueKind::AsyncCompute, c1.signal.value), 1);
+        assert_eq!(
+            ac.retire_completed(QueueKind::AsyncCompute, c1.signal.value),
+            1
+        );
         assert_eq!(ac.pending_retirements(), 0);
     }
 
@@ -1044,7 +1047,8 @@ mod tests {
         let c1 = ac.submit_compute_with_hazards(&[(depth_va, true)], false);
         assert_eq!(c1.waits.len(), 1);
         assert_eq!(c1.waits[0].queue, QueueKind::Graphics);
-        let action = shadow.sync_before_uav(depth_va, QueueKind::AsyncCompute, true, c1.signal.value);
+        let action =
+            shadow.sync_before_uav(depth_va, QueueKind::AsyncCompute, true, c1.signal.value);
         match action {
             ShadowSyncAction::CopyDepthToShadow { handoff, .. } => {
                 assert!(handoff.is_depth_twin);
@@ -1066,7 +1070,10 @@ mod tests {
             }
             other => panic!("expected WritebackShadowToDepth, got {other:?}"),
         }
-        assert_eq!(shadow.sync_before_depth(depth_va), ShadowSyncAction::UpToDate);
+        assert_eq!(
+            shadow.sync_before_depth(depth_va),
+            ShadowSyncAction::UpToDate
+        );
     }
 
     #[test]

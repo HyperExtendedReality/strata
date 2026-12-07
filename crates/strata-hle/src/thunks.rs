@@ -2718,111 +2718,31 @@ unsafe extern "system" fn audio_stub_silent() -> i32 {
     0 // S_OK
 }
 
-/// `CreateAudioReverb(IUnknown**)` / `CreateAudioVolumeMeter(IUnknown**)`:
-/// Minimal built-in `IXAPO` COM object backing `CreateAudioReverb`,
-/// `CreateAudioVolumeMeter`, and `CreateFX`.
-#[repr(C)]
-struct BuiltinXapo {
-    vtable: *const [ComSlot; 13],
-    refs: AtomicU32,
-}
-
-unsafe extern "system" fn xapo_qi(
-    this: *mut c_void,
-    _riid: *const c_void,
-    out: *mut *mut c_void,
-) -> i32 {
-    if out.is_null() {
-        return 0x8000_4003u32 as i32; // E_POINTER
-    }
-    unsafe {
-        *out = this;
-        xapo_add_ref(this);
-    }
-    0
-}
-
-unsafe extern "system" fn xapo_add_ref(this: *mut c_void) -> u32 {
-    let obj = unsafe { &*(this as *const BuiltinXapo) };
-    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-unsafe extern "system" fn xapo_release(this: *mut c_void) -> u32 {
-    let obj = unsafe { &*(this as *const BuiltinXapo) };
-    let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        unsafe { drop(Box::from_raw(this as *mut BuiltinXapo)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
-
-unsafe extern "system" fn xapo_get_registration_properties(
-    _this: *mut c_void,
-    out: *mut *mut c_void,
-) -> i32 {
-    if out.is_null() {
-        return 0x8007_0057u32 as i32;
-    }
-    unsafe { *out = std::ptr::null_mut() };
-    0x8000_4001u32 as i32 // E_NOTIMPL for CoTaskMemAlloc registration block
-}
-
-unsafe extern "system" fn xapo_is_format_supported(
-    _this: *mut c_void,
-    _a: *const c_void,
-    _b: *const c_void,
-    supported: *mut *mut c_void,
-) -> i32 {
-    if !supported.is_null() {
-        unsafe { *supported = std::ptr::null_mut() };
-    }
-    0
-}
-
-unsafe extern "system" fn xapo_ok(_this: *mut c_void) -> i32 {
-    0
-}
-
-unsafe extern "system" fn xapo_void(_this: *mut c_void) {}
-
-unsafe extern "system" fn xapo_calc_frames(_this: *mut c_void, frames: u32) -> u32 {
-    frames
-}
-
-static BUILTIN_XAPO_VTABLE: [ComSlot; 13] = [
-    ComSlot(xapo_qi as *const ()),
-    ComSlot(xapo_add_ref as *const ()),
-    ComSlot(xapo_release as *const ()),
-    ComSlot(xapo_get_registration_properties as *const ()),
-    ComSlot(xapo_is_format_supported as *const ()),
-    ComSlot(xapo_is_format_supported as *const ()),
-    ComSlot(xapo_ok as *const ()),   // Initialize
-    ComSlot(xapo_void as *const ()), // Reset
-    ComSlot(xapo_ok as *const ()),   // LockForProcess
-    ComSlot(xapo_void as *const ()), // UnlockForProcess
-    ComSlot(xapo_void as *const ()), // Process (in-place pass-through)
-    ComSlot(xapo_calc_frames as *const ()),
-    ComSlot(xapo_calc_frames as *const ()),
-];
-
-/// Built-in XAPO factory (`CreateAudioReverb` / `CreateAudioVolumeMeter`).
-unsafe extern "system" fn xaudio2_create_builtin_apo(out: *mut *mut c_void) -> i32 {
+/// `CreateAudioReverb(IUnknown**)` — real built-in `IXAPO` + `IXAPOParameters` reverb.
+unsafe extern "system" fn xaudio2_create_reverb(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
-    let apo = Box::new(BuiltinXapo {
-        vtable: &BUILTIN_XAPO_VTABLE,
-        refs: AtomicU32::new(1),
-    });
-    unsafe { *out = Box::into_raw(apo).cast() };
+    unsafe { *out = crate::xapo::create_builtin_xapo(crate::xapo::BuiltinKind::Reverb) };
+    0
+}
+
+/// `CreateAudioVolumeMeter(IUnknown**)` — real built-in `IXAPO` + `IXAPOParameters` volume meter.
+unsafe extern "system" fn xaudio2_create_volume_meter(out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    unsafe { *out = crate::xapo::create_builtin_xapo(crate::xapo::BuiltinKind::VolumeMeter) };
     0
 }
 
 /// `CreateFX(REFCLSID, IUnknown**, const void* pInitData, UINT32 InitDataByteSize)`.
-unsafe extern "system" fn xaudio2_create_fx(_clsid: *const c_void, out: *mut *mut c_void) -> i32 {
-    unsafe { xaudio2_create_builtin_apo(out) }
+unsafe extern "system" fn xaudio2_create_fx(clsid: *const c_void, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    unsafe { *out = crate::xapo::create_builtin_fx(clsid.cast()) };
+    0
 }
 
 /// `X3DAudioInitialize(UINT32 SpeakerChannelMask, FLOAT32 SpeedOfSound, X3DAUDIO_HANDLE Instance)`.
@@ -6016,13 +5936,12 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
             _ => logged_unimplemented_stub as *const () as usize,
         }),
         "xaudio2_9.dll" | "xaudio2_9redist.dll" => Some(match func_name {
-            "XAudio2Create" | "XAudio2CreateWithVersionInfo" => {
-                xaudio2_create as *const () as usize
-            }
+            "XAudio2Create"
+            | "XAudio2CreateWithVersionInfo"
+            | "XAudio2CreateWithSharedContexts" => xaudio2_create as *const () as usize,
             // Built-in XAPO factories.
-            "CreateAudioReverb" | "CreateAudioVolumeMeter" => {
-                xaudio2_create_builtin_apo as *const () as usize
-            }
+            "CreateAudioReverb" => xaudio2_create_reverb as *const () as usize,
+            "CreateAudioVolumeMeter" => xaudio2_create_volume_meter as *const () as usize,
             "CreateFX" => xaudio2_create_fx as *const () as usize,
             // X3DAudio 3D spatialization.
             "X3DAudioInitialize" => x3daudio_initialize as *const () as usize,
@@ -6732,15 +6651,27 @@ mod tests {
     #[test]
     fn xaudio2_factories_and_voice_parameters_do_not_fabricate_success() {
         assert!(resolve_hle("xaudio2_9.dll", "CreateAudioReverb").is_some());
+        assert!(resolve_hle("xaudio2_9.dll", "CreateAudioVolumeMeter").is_some());
+        assert!(resolve_hle("xaudio2_9.dll", "XAudio2CreateWithSharedContexts").is_some());
         unsafe {
+            let release_com = |obj: *mut c_void| -> u32 {
+                let vtbl = *(obj as *const *const usize);
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                rel(obj)
+            };
             let mut apo = std::ptr::null_mut::<c_void>();
-            assert_eq!(xaudio2_create_builtin_apo(&mut apo), 0);
+            assert_eq!(xaudio2_create_reverb(&mut apo), 0);
             assert!(!apo.is_null());
-            assert_eq!(xapo_release(apo), 0);
+            assert_eq!(release_com(apo), 0);
+            apo = std::ptr::null_mut();
+            assert_eq!(xaudio2_create_volume_meter(&mut apo), 0);
+            assert!(!apo.is_null());
+            assert_eq!(release_com(apo), 0);
             apo = std::ptr::null_mut();
             assert_eq!(xaudio2_create_fx(std::ptr::null(), &mut apo), 0);
             assert!(!apo.is_null());
-            assert_eq!(xapo_release(apo), 0);
+            assert_eq!(release_com(apo), 0);
 
             let mut x3d_handle = [0u8; 20];
             assert_eq!(x3daudio_initialize(0x3, 343.5, x3d_handle.as_mut_ptr()), 0);

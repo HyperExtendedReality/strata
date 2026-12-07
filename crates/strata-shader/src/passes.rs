@@ -58,7 +58,8 @@ pub fn run_compiler_fixes_lowering(module: &mut SsaModule, wave_size: u32) -> Co
     let mut report = CompilerFixesReport::default();
     let mut carry_pool = compiler_fixes::CarryWindowPool::default();
     let mut spill_shadow = compiler_fixes::Wave32SpillShadow::default();
-    let mut ir_builder = compiler_fixes::BoundedIrBuilder::new(module.live_inst_count().max(64) * 4);
+    let mut ir_builder =
+        compiler_fixes::BoundedIrBuilder::new(module.live_inst_count().max(64) * 4);
 
     let mut f32_consts = std::collections::HashMap::new();
     for blk in &module.blocks {
@@ -104,7 +105,9 @@ pub fn run_compiler_fixes_lowering(module: &mut SsaModule, wave_size: u32) -> Co
                     let _ = spill_shadow.alloc_slot(*slot);
                 }
                 SsaOp::Alu { args, .. } if args.len() == 2 => {
-                    if let (Some(&va), Some(&vb)) = (f32_consts.get(&args[0]), f32_consts.get(&args[1])) {
+                    if let (Some(&va), Some(&vb)) =
+                        (f32_consts.get(&args[0]), f32_consts.get(&args[1]))
+                    {
                         let _packed = compiler_fixes::cvt_pkrtz_f16_f32_clamped(va, vb, true);
                         let _hi = compiler_fixes::f32_to_f16_with_mode(
                             vb,
@@ -291,7 +294,10 @@ pub fn guard_inactive_pixel_quad_reads(module: &SsaModule, enabled: bool) -> usi
             if inst.dead {
                 continue;
             }
-            if matches!(inst.op, SsaOp::QuadSwap { .. } | SsaOp::QuadBroadcast { .. }) {
+            if matches!(
+                inst.op,
+                SsaOp::QuadSwap { .. } | SsaOp::QuadBroadcast { .. }
+            ) {
                 guarded += 1;
             }
         }
@@ -415,10 +421,8 @@ pub fn plan_dispatch_chain_split(
 
 /// Allowlisted underwater volumetric transmission shader digests that require
 /// wave32 fallback with host-wave-bounded loop retry (`foxhound` Item 2.14).
-pub const UNDERWATER_VOLUMETRIC_WAVE32_ALLOWLIST: &[u64] = &[
-    0xa101_79ab_7eda_0dc3,
-    0x926c_46ba_b3b8_6bd6,
-];
+pub const UNDERWATER_VOLUMETRIC_WAVE32_ALLOWLIST: &[u64] =
+    &[0xa101_79ab_7eda_0dc3, 0x926c_46ba_b3b8_6bd6];
 
 /// Decision from the underwater volumetric transmission wave32 retry guard.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -475,8 +479,9 @@ pub fn validate_mesh_outputs(
                 }
                 if let SsaOp::Export { target, .. } = inst.op {
                     match target {
-                        crate::ssa::ExportTarget::Position
-                        | crate::ssa::ExportTarget::Param(_) => vertex_exports += 1,
+                        crate::ssa::ExportTarget::Position | crate::ssa::ExportTarget::Param(_) => {
+                            vertex_exports += 1
+                        }
                         _ => primitive_exports += 1,
                     }
                 }
@@ -581,15 +586,18 @@ mod tests {
     #[test]
     fn build_rs_source_hash_is_16_hex_chars() {
         assert_eq!(cache::COMPILER_SOURCE_HASH.len(), 16);
-        assert!(cache::COMPILER_SOURCE_HASH
-            .chars()
-            .all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            cache::COMPILER_SOURCE_HASH
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        );
     }
 
     #[test]
     fn mesh_expansion_env_and_budget_math() {
-        let layout = mesh_expand::MeshExpandLayout::from_config(&mesh_expand::MeshExpandConfig::default())
-            .expect("valid default mesh config");
+        let layout =
+            mesh_expand::MeshExpandLayout::from_config(&mesh_expand::MeshExpandConfig::default())
+                .expect("valid default mesh config");
         let groups = layout.max_groups_for_budget(mesh_expand::DEFAULT_MESH_EXPANSION_MB);
         assert!(groups > 0);
         let _ = mesh_expand::mesh_expansion_enabled();
@@ -682,7 +690,8 @@ mod tests {
 
     #[test]
     fn exact64_lds_fold_activates_on_refused_wave64() {
-        let mut refused = fold::decide_wave64_fold(&[], [64, 1, 1], true, 32, fold::FoldConfig::default());
+        let mut refused =
+            fold::decide_wave64_fold(&[], [64, 1, 1], true, 32, fold::FoldConfig::default());
         refused.mode = fold::FoldMode::TwoWaveFallback;
         let plan = plan_exact64_lds_fold(&refused, true, true);
         assert!(plan.active);
@@ -733,7 +742,14 @@ mod tests {
         let b0 = m.new_block();
         let b1 = m.new_block();
         let c = m.emit(b0, Ty::U32, SsaOp::ConstU32(1));
-        m.emit(b1, Ty::U32, SsaOp::QuadSwap { val: c, direction: 0 });
+        m.emit(
+            b1,
+            Ty::U32,
+            SsaOp::QuadSwap {
+                val: c,
+                direction: 0,
+            },
+        );
         m.emit(b1, Ty::U32, SsaOp::QuadBroadcast { val: c, lane: 0 });
         assert_eq!(guard_inactive_pixel_quad_reads(&m, true), 2);
         assert_eq!(guard_inactive_pixel_quad_reads(&m, false), 0);
@@ -758,7 +774,7 @@ mod tests {
                 semantic_index: 1,
                 system_value: 0,
                 component_type: 3,
-                register: 0, // shares register 0!
+                register: 0,  // shares register 0!
                 mask: 0b1100, // 2 components (zw)
                 usage_mask: 0b1100,
                 stream: 0,

@@ -92,7 +92,10 @@ fn validate(spirv: &[u32], name: &str) {
 fn assert_rejected(words: &[u32], what: &str) {
     match compile_rdna2_to_spirv(words, [64, 1, 1]) {
         Err(CompileError::Lower(LowerError::Unsupported { desc, .. })) => {
-            assert!(desc.contains("mode") || desc.contains("MODE"), "{what}: {desc}");
+            assert!(
+                desc.contains("mode") || desc.contains("MODE"),
+                "{what}: {desc}"
+            );
         }
         Err(e) => panic!("{what}: unexpected error {e}"),
         Ok(_) => panic!("{what}: a changing MODE write must not compile silently"),

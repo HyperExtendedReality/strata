@@ -122,7 +122,10 @@ impl ProcMemCensus {
     }
 
     pub fn wc_size_usage(&self, bucket: WcSizeBucket) -> BucketUsage {
-        self.wc_size_buckets.get(&bucket).copied().unwrap_or_default()
+        self.wc_size_buckets
+            .get(&bucket)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn total_live_bytes(&self) -> u64 {
@@ -201,10 +204,26 @@ mod tests {
         census.record_alloc(MemBucket::UploadHeap, 256 * 1024);
         census.record_alloc(MemBucket::UploadHeap, 16 * 1024);
 
-        assert_eq!(census.wc_size_usage(WcSizeBucket::PoolBlock64M).live_allocs, 1);
-        assert_eq!(census.wc_size_usage(WcSizeBucket::SpareScratchChunk).live_allocs, 1);
-        assert_eq!(census.wc_size_usage(WcSizeBucket::CopySource).live_allocs, 1);
-        assert_eq!(census.wc_size_usage(WcSizeBucket::PerListUpload).live_allocs, 1);
+        assert_eq!(
+            census.wc_size_usage(WcSizeBucket::PoolBlock64M).live_allocs,
+            1
+        );
+        assert_eq!(
+            census
+                .wc_size_usage(WcSizeBucket::SpareScratchChunk)
+                .live_allocs,
+            1
+        );
+        assert_eq!(
+            census.wc_size_usage(WcSizeBucket::CopySource).live_allocs,
+            1
+        );
+        assert_eq!(
+            census
+                .wc_size_usage(WcSizeBucket::PerListUpload)
+                .live_allocs,
+            1
+        );
 
         let breakdown = census.format_upload_breakdown_line();
         assert!(breakdown.contains("pool_64m=64.00 MiB"));
@@ -275,16 +294,31 @@ impl DetailedMemoryCensus {
         }
     }
 
-    pub fn record_alloc(&mut self, owner: &str, object_name: &str, segment: CardSegment, bytes: u64) {
+    pub fn record_alloc(
+        &mut self,
+        owner: &str,
+        object_name: &str,
+        segment: CardSegment,
+        bytes: u64,
+    ) {
         if !self.enabled {
             return;
         }
         Self::bump_alloc(self.by_owner.entry(owner.to_string()).or_default(), bytes);
-        Self::bump_alloc(self.by_object.entry(object_name.to_string()).or_default(), bytes);
+        Self::bump_alloc(
+            self.by_object.entry(object_name.to_string()).or_default(),
+            bytes,
+        );
         Self::bump_alloc(self.by_segment.entry(segment).or_default(), bytes);
     }
 
-    pub fn record_free(&mut self, owner: &str, object_name: &str, segment: CardSegment, bytes: u64) {
+    pub fn record_free(
+        &mut self,
+        owner: &str,
+        object_name: &str,
+        segment: CardSegment,
+        bytes: u64,
+    ) {
         if !self.enabled {
             return;
         }
@@ -343,18 +377,41 @@ mod detailed_census_tests {
 
     #[test]
     fn detailed_memory_census_tracks_owner_object_and_segment() {
-        assert!(memory_census_enabled_from(|k| (k == "STRATA_MEMORY_CENSUS").then(|| "1".into())));
+        assert!(memory_census_enabled_from(|k| (k
+            == "STRATA_MEMORY_CENSUS")
+            .then(|| "1".into())));
         assert!(!memory_census_enabled_from(|_| None));
 
         let mut census = DetailedMemoryCensus::new(true);
-        census.record_alloc("texture_pool", "albedo_atlas", CardSegment::LocalVram, 32 << 20);
-        census.record_alloc("shadow_pool", "staging_ring", CardSegment::NonLocalVram, 16 << 20);
-        census.record_free("texture_pool", "albedo_atlas", CardSegment::LocalVram, 8 << 20);
+        census.record_alloc(
+            "texture_pool",
+            "albedo_atlas",
+            CardSegment::LocalVram,
+            32 << 20,
+        );
+        census.record_alloc(
+            "shadow_pool",
+            "staging_ring",
+            CardSegment::NonLocalVram,
+            16 << 20,
+        );
+        census.record_free(
+            "texture_pool",
+            "albedo_atlas",
+            CardSegment::LocalVram,
+            8 << 20,
+        );
 
         assert_eq!(census.owner_usage("texture_pool").live_bytes, 24 << 20);
         assert_eq!(census.object_usage("albedo_atlas").peak_bytes, 32 << 20);
-        assert_eq!(census.segment_usage(CardSegment::LocalVram).live_bytes, 24 << 20);
-        assert_eq!(census.segment_usage(CardSegment::NonLocalVram).live_bytes, 16 << 20);
+        assert_eq!(
+            census.segment_usage(CardSegment::LocalVram).live_bytes,
+            24 << 20
+        );
+        assert_eq!(
+            census.segment_usage(CardSegment::NonLocalVram).live_bytes,
+            16 << 20
+        );
         let summary = census.format_summary();
         assert!(summary.contains("local_vram=24.00 MiB"));
         assert!(summary.contains("non_local_vram=16.00 MiB"));

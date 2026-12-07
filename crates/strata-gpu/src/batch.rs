@@ -109,7 +109,10 @@ impl ComputeRunner {
     /// Opens a batch on this thread (when enabled and none is open).
     pub fn open_batch(&self) -> BatchScope<'_> {
         if !enabled() {
-            return BatchScope { runner: None, thread_bound: std::marker::PhantomData };
+            return BatchScope {
+                runner: None,
+                thread_bound: std::marker::PhantomData,
+            };
         }
         self.open_batch_always()
     }
@@ -124,7 +127,10 @@ impl ComputeRunner {
             *b = Some(Pending::new(self.id()));
             true
         });
-        BatchScope { runner: opened.then_some(self), thread_bound: std::marker::PhantomData }
+        BatchScope {
+            runner: opened.then_some(self),
+            thread_bound: std::marker::PhantomData,
+        }
     }
 
     /// Runs `f` with its submissions allowed to stay pending in this
@@ -175,7 +181,11 @@ impl ComputeRunner {
 
     /// Keeps something a pending submission may use until it is done.
     /// Gives it back when nothing is pending on this thread.
-    fn keep_while_pending<T>(&self, item: T, slot: impl FnOnce(&mut Pending) -> &mut Vec<T>) -> Option<T> {
+    fn keep_while_pending<T>(
+        &self,
+        item: T,
+        slot: impl FnOnce(&mut Pending) -> &mut Vec<T>,
+    ) -> Option<T> {
         let me = self.id();
         BATCH.with(|b| match b.borrow_mut().as_mut() {
             Some(p) if p.runner == me && !p.cmds.is_empty() => {
@@ -186,7 +196,10 @@ impl ComputeRunner {
         })
     }
 
-    pub(crate) fn keep_set_while_pending(&self, set: vk::DescriptorSet) -> Option<vk::DescriptorSet> {
+    pub(crate) fn keep_set_while_pending(
+        &self,
+        set: vk::DescriptorSet,
+    ) -> Option<vk::DescriptorSet> {
         self.keep_while_pending(set, |p| &mut p.sets)
     }
 
@@ -231,7 +244,12 @@ impl ComputeRunner {
         // A batch flushed without holding the pool lock can retire more than
         // the cache limit; trim it once the next recorder owns the lock.
         unsafe { self.trim_retired_cmds() };
-        if let Some(cmd) = self.retired_cmds.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        if let Some(cmd) = self
+            .retired_cmds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
             return Ok(cmd);
         }
         unsafe {
@@ -250,7 +268,9 @@ impl ComputeRunner {
         const MAX_IDLE: usize = 64;
         let excess = {
             let mut cmds = self.retired_cmds.lock().unwrap_or_else(|e| e.into_inner());
-            if cmds.len() <= MAX_IDLE { return; }
+            if cmds.len() <= MAX_IDLE {
+                return;
+            }
             cmds.split_off(MAX_IDLE)
         };
         unsafe { self.device.free_command_buffers(self.cmd_pool, &excess) };
@@ -268,7 +288,11 @@ impl ComputeRunner {
     /// Whether this thread holds deferred work for this runner.
     pub fn batch_pending(&self) -> bool {
         let me = self.id();
-        BATCH.with(|b| b.borrow().as_ref().is_some_and(|p| p.runner == me && !p.cmds.is_empty()))
+        BATCH.with(|b| {
+            b.borrow()
+                .as_ref()
+                .is_some_and(|p| p.runner == me && !p.cmds.is_empty())
+        })
     }
 }
 
@@ -318,7 +342,13 @@ mod tests {
         run_fills(&runner, out.bda, n, k, false);
         let one_by_one = start.elapsed();
         assert_eq!(unsafe { out.as_slice::<u32>(n as usize) }, &expect[..]);
-        unsafe { std::ptr::write_bytes(out.as_slice::<u32>(n as usize).as_ptr() as *mut u32, 0xff, n as usize) };
+        unsafe {
+            std::ptr::write_bytes(
+                out.as_slice::<u32>(n as usize).as_ptr() as *mut u32,
+                0xff,
+                n as usize,
+            )
+        };
 
         let (submissions, deferred) = counts();
         let start = std::time::Instant::now();
@@ -350,7 +380,9 @@ mod tests {
         for v in [n, 1, 7, 0] {
             pc.extend_from_slice(&v.to_le_bytes());
         }
-        runner.deferrable(|| runner.dispatch_spirv(&words, &pc, [n / 64, 1, 1])).unwrap();
+        runner
+            .deferrable(|| runner.dispatch_spirv(&words, &pc, [n / 64, 1, 1]))
+            .unwrap();
         assert!(runner.batch_pending());
         // Not deferrable: submits the pending dispatch first and waits.
         pc[24..28].copy_from_slice(&9u32.to_le_bytes());

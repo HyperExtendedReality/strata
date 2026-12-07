@@ -8,7 +8,12 @@ use std::process::Command;
 
 // Keep the reported compiler options and the actual invocation in sync.
 const COMMON_FLAGS: &[&str] = &[
-    "-target", "spirv", "-profile", "spirv_1_6", "-fvk-use-entrypoint-name", "-O2",
+    "-target",
+    "spirv",
+    "-profile",
+    "spirv_1_6",
+    "-fvk-use-entrypoint-name",
+    "-O2",
 ];
 
 const SHADERS: &[(&str, &str, &str, &str)] = &[
@@ -83,12 +88,7 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
         "main",
         "compute",
     ),
-    (
-        "rgb9e5_pack.slang",
-        "rgb9e5_pack.spv",
-        "main",
-        "compute",
-    ),
+    ("rgb9e5_pack.slang", "rgb9e5_pack.spv", "main", "compute"),
     (
         "mesh_indirect_task.slang",
         "mesh_indirect_task.spv",
@@ -108,7 +108,8 @@ fn find_slangc() -> PathBuf {
         let compiler = PathBuf::from(path);
         // Explicit overrides can also be executable names resolved through PATH.
         // Track the resolved file so replacing it invalidates Cargo's output.
-        if compiler.components().count() == 1 && !compiler.is_file()
+        if compiler.components().count() == 1
+            && !compiler.is_file()
             && let Some(path) = env::var_os("PATH")
             && let Some(resolved) = resolve_named_on_path(&path, &compiler)
         {
@@ -187,7 +188,9 @@ fn literal_include(line: &str) -> Option<&str> {
         return None;
     }
     let rest = rest.trim_start();
-    let (inner, terminator) = rest.strip_prefix('"').map(|s| (s, '"'))
+    let (inner, terminator) = rest
+        .strip_prefix('"')
+        .map(|s| (s, '"'))
         .or_else(|| rest.strip_prefix('<').map(|s| (s, '>')))?;
     let end = inner.find(terminator)?;
     Some(&inner[..end])
@@ -289,17 +292,24 @@ fn build_manifest(
     flags: &str,
     per_shader: &[(&str, &str, &str, &str, BTreeSet<PathBuf>)],
 ) -> String {
-    let mut out = format!("slangc {compiler_name}
+    let mut out = format!(
+        "slangc {compiler_name}
 version {version}
 flags {flags}
-");
+"
+    );
     for (src, spv, entry, stage, files) in per_shader {
-        out.push_str(&format!("shader {src} -> {spv} entry {entry} stage {stage}
-"));
+        out.push_str(&format!(
+            "shader {src} -> {spv} entry {entry} stage {stage}
+"
+        ));
         for file in files {
             let hash = fs::read(file).map_or(0, |bytes| fnv64(&bytes));
-            out.push_str(&format!("  source {} {hash:016x}
-", relative_display(shader_dir, file)));
+            out.push_str(&format!(
+                "  source {} {hash:016x}
+",
+                relative_display(shader_dir, file)
+            ));
         }
     }
     out
@@ -307,9 +317,16 @@ flags {flags}
 
 /// Bind the manifest to the actual compiler and output bytes, including when
 /// modules came from the precompiled fallback instead of the compiler.
-fn append_artifact_provenance(manifest: &mut String, compiler: Option<&[u8]>, outputs: &[(&str, Vec<u8>)]) {
+fn append_artifact_provenance(
+    manifest: &mut String,
+    compiler: Option<&[u8]>,
+    outputs: &[(&str, Vec<u8>)],
+) {
     match compiler {
-        Some(bytes) => manifest.push_str(&format!("source-mode compiled\ncompiler-hash {:016x}\n", fnv64(bytes))),
+        Some(bytes) => manifest.push_str(&format!(
+            "source-mode compiled\ncompiler-hash {:016x}\n",
+            fnv64(bytes)
+        )),
         None => manifest.push_str("source-mode precompiled\n"),
     }
     for (name, bytes) in outputs {
@@ -370,9 +387,19 @@ fn main() {
     let compiler_name = slangc
         .file_name()
         .map_or_else(|| "slangc".into(), |n| n.to_string_lossy().into_owned());
-    let mut manifest = build_manifest(&shader_dir, &compiler_name, &slangc_version, &flags, &per_shader);
-    append_source_inventory(&mut manifest, &shader_dir)
-        .unwrap_or_else(|e| panic!("cannot inventory Slang sources in {}: {e}", shader_dir.display()));
+    let mut manifest = build_manifest(
+        &shader_dir,
+        &compiler_name,
+        &slangc_version,
+        &flags,
+        &per_shader,
+    );
+    append_source_inventory(&mut manifest, &shader_dir).unwrap_or_else(|e| {
+        panic!(
+            "cannot inventory Slang sources in {}: {e}",
+            shader_dir.display()
+        )
+    });
 
     println!("cargo:rerun-if-env-changed=STRATA_PRECOMPILED_SPV_DIR");
     let precompiled = env::var_os("STRATA_PRECOMPILED_SPV_DIR").map(PathBuf::from);
@@ -438,13 +465,21 @@ stderr:
         }
         outputs.push((out_name, bytes));
     }
-    let compiler_bytes = compiler_usable.then(|| fs::read(&slangc).unwrap_or_else(|e| {
-        panic!("cannot read Slang compiler {} for provenance: {e}", slangc.display())
-    }));
+    let compiler_bytes = compiler_usable.then(|| {
+        fs::read(&slangc).unwrap_or_else(|e| {
+            panic!(
+                "cannot read Slang compiler {} for provenance: {e}",
+                slangc.display()
+            )
+        })
+    });
     append_artifact_provenance(&mut manifest, compiler_bytes.as_deref(), &outputs);
     fs::write(out_dir.join("slang_manifest.txt"), &manifest)
         .unwrap_or_else(|e| panic!("cannot write the Slang build manifest: {e}"));
-    println!("cargo:rustc-env=STRATA_SLANG_MANIFEST_HASH={:016x}", fnv64(manifest.as_bytes()));
+    println!(
+        "cargo:rustc-env=STRATA_SLANG_MANIFEST_HASH={:016x}",
+        fnv64(manifest.as_bytes())
+    );
 }
 
 /// Structural SPIR-V check: magic, version >= 1.6, word alignment, and a
@@ -453,7 +488,14 @@ fn validate_spirv_header(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 20 || bytes.len() % 4 != 0 {
         return Err(format!("bad length {}", bytes.len()));
     }
-    let word = |i: usize| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
+    let word = |i: usize| {
+        u32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ])
+    };
     if word(0) != 0x0723_0203 {
         return Err(format!("bad magic {:#x}", word(0)));
     }
@@ -483,8 +525,10 @@ fn validate_spirv_entry(bytes: &[u8], entry: &str, stage: &str) -> Result<(), St
         "amplification" => 5364, // TaskEXT
         _ => return Err(format!("unsupported shader stage {stage}")),
     };
-    let words: Vec<u32> = bytes.chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
     let mut i = 5;
     while i < words.len() {
         let count = (words[i] >> 16) as usize;
@@ -515,9 +559,15 @@ mod tests {
             append_artifact_provenance(&mut result, compiler, &[("test.spv", output.to_vec())]);
             result
         };
-        assert_ne!(manifest(Some(b"compiler-a"), b"shader"), manifest(Some(b"compiler-b"), b"shader"));
+        assert_ne!(
+            manifest(Some(b"compiler-a"), b"shader"),
+            manifest(Some(b"compiler-b"), b"shader")
+        );
         assert_ne!(manifest(None, b"shader-a"), manifest(None, b"shader-b"));
-        assert_ne!(manifest(Some(b"compiler-a"), b"shader"), manifest(None, b"shader"));
+        assert_ne!(
+            manifest(Some(b"compiler-a"), b"shader"),
+            manifest(None, b"shader")
+        );
     }
 
     #[test]
@@ -527,7 +577,11 @@ mod tests {
         let second = root.join("second");
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&second).unwrap();
-        let compiler = second.join(if cfg!(windows) { "slangc.exe" } else { "slangc" });
+        let compiler = second.join(if cfg!(windows) {
+            "slangc.exe"
+        } else {
+            "slangc"
+        });
         fs::write(&compiler, b"test").unwrap();
         let search = env::join_paths([&first, &second]).unwrap();
         assert_eq!(resolve_on_path(&search, cfg!(windows)), Some(compiler));
@@ -548,7 +602,10 @@ mod tests {
 
     #[test]
     fn parses_literal_include_directives_without_accepting_other_text() {
-        assert_eq!(literal_include(" \t# \tinclude \"file.slang\" // note"), Some("file.slang"));
+        assert_eq!(
+            literal_include(" \t# \tinclude \"file.slang\" // note"),
+            Some("file.slang")
+        );
         assert_eq!(literal_include("#include<file.slang>"), Some("file.slang"));
         assert_eq!(literal_include("#include_next <file.slang>"), None);
         assert_eq!(literal_include("// #include \"file.slang\""), None);
@@ -560,22 +617,47 @@ mod tests {
     fn manifest_is_relative_and_changes_with_any_transitive_source() {
         let root = env::temp_dir().join(format!("strata-slang-manifest-{}", std::process::id()));
         fs::create_dir_all(root.join("inc")).unwrap();
-        fs::write(root.join("a.slang"), "#include \"inc/b.slang\"
-").unwrap();
-        fs::write(root.join("inc/b.slang"), "// v1
-").unwrap();
+        fs::write(
+            root.join("a.slang"),
+            "#include \"inc/b.slang\"
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("inc/b.slang"),
+            "// v1
+",
+        )
+        .unwrap();
         let collect = || {
             let mut files = BTreeSet::new();
             collect_transitive_includes(&root, &root.join("a.slang"), &mut files);
-            build_manifest(&root, "slangc", "1.0", "-O2", &[("a.slang", "a.spv", "main", "compute", files)])
+            build_manifest(
+                &root,
+                "slangc",
+                "1.0",
+                "-O2",
+                &[("a.slang", "a.spv", "main", "compute", files)],
+            )
         };
         let first = collect();
         assert!(first.contains("source inc/b.slang "), "{first}");
-        assert!(!first.contains(&*root.to_string_lossy()), "absolute path leaked: {first}");
+        assert!(
+            !first.contains(&*root.to_string_lossy()),
+            "absolute path leaked: {first}"
+        );
         assert_eq!(collect(), first, "manifest must be deterministic");
-        fs::write(root.join("inc/b.slang"), "// v2
-").unwrap();
-        assert_ne!(collect(), first, "nested include change must change provenance");
+        fs::write(
+            root.join("inc/b.slang"),
+            "// v2
+",
+        )
+        .unwrap();
+        assert_ne!(
+            collect(),
+            first,
+            "nested include change must change provenance"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -627,8 +709,18 @@ mod tests {
 
     #[test]
     fn validates_entry_name_and_stage() {
-        let words = [0x0723_0203u32, 0x0001_0600, 0, 2, 0,
-            0x0005_000f, 5, 1, 0x6e69_616d, 0];
+        let words = [
+            0x0723_0203u32,
+            0x0001_0600,
+            0,
+            2,
+            0,
+            0x0005_000f,
+            5,
+            1,
+            0x6e69_616d,
+            0,
+        ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert!(validate_spirv_entry(&bytes, "main", "compute").is_ok());
         assert!(validate_spirv_entry(&bytes, "other", "compute").is_err());
@@ -642,7 +734,10 @@ mod tests {
         let compiler = root.join("custom-slangc");
         fs::write(&compiler, b"test").unwrap();
         let path = env::join_paths([&root]).unwrap();
-        assert_eq!(resolve_named_on_path(&path, Path::new("custom-slangc")), Some(compiler));
+        assert_eq!(
+            resolve_named_on_path(&path, Path::new("custom-slangc")),
+            Some(compiler)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

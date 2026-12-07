@@ -35,23 +35,101 @@ impl From<VecSrc> for GprSrc {
 /// Decoded BMI1 / BMI2 / MOVBE / LZCNT / TZCNT operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BmiOp {
-    Andn { dst: u8, vsrc: u8, src: GprSrc, wide: bool },
-    Bextr { dst: u8, src: GprSrc, ctrl: u8, wide: bool },
-    Blsi { dst: u8, src: GprSrc, wide: bool },
-    Blsmsk { dst: u8, src: GprSrc, wide: bool },
-    Blsr { dst: u8, src: GprSrc, wide: bool },
-    Bzhi { dst: u8, src: GprSrc, idx: u8, wide: bool },
-    Mulx { dst_hi: u8, dst_lo: u8, src: GprSrc, wide: bool },
-    Pdep { dst: u8, vsrc: u8, src: GprSrc, wide: bool },
-    Pext { dst: u8, vsrc: u8, src: GprSrc, wide: bool },
-    Rorx { dst: u8, src: GprSrc, imm8: u8, wide: bool },
-    Sarx { dst: u8, src: GprSrc, cnt: u8, wide: bool },
-    Shlx { dst: u8, src: GprSrc, cnt: u8, wide: bool },
-    Shrx { dst: u8, src: GprSrc, cnt: u8, wide: bool },
-    MovbeLoad { dst: u8, mem: Mem, bytes: u8 },
-    MovbeStore { mem: Mem, src: u8, bytes: u8 },
-    Lzcnt { dst: u8, src: GprSrc, bytes: u8 },
-    Tzcnt { dst: u8, src: GprSrc, bytes: u8 },
+    Andn {
+        dst: u8,
+        vsrc: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Bextr {
+        dst: u8,
+        src: GprSrc,
+        ctrl: u8,
+        wide: bool,
+    },
+    Blsi {
+        dst: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Blsmsk {
+        dst: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Blsr {
+        dst: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Bzhi {
+        dst: u8,
+        src: GprSrc,
+        idx: u8,
+        wide: bool,
+    },
+    Mulx {
+        dst_hi: u8,
+        dst_lo: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Pdep {
+        dst: u8,
+        vsrc: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Pext {
+        dst: u8,
+        vsrc: u8,
+        src: GprSrc,
+        wide: bool,
+    },
+    Rorx {
+        dst: u8,
+        src: GprSrc,
+        imm8: u8,
+        wide: bool,
+    },
+    Sarx {
+        dst: u8,
+        src: GprSrc,
+        cnt: u8,
+        wide: bool,
+    },
+    Shlx {
+        dst: u8,
+        src: GprSrc,
+        cnt: u8,
+        wide: bool,
+    },
+    Shrx {
+        dst: u8,
+        src: GprSrc,
+        cnt: u8,
+        wide: bool,
+    },
+    MovbeLoad {
+        dst: u8,
+        mem: Mem,
+        bytes: u8,
+    },
+    MovbeStore {
+        mem: Mem,
+        src: u8,
+        bytes: u8,
+    },
+    Lzcnt {
+        dst: u8,
+        src: GprSrc,
+        bytes: u8,
+    },
+    Tzcnt {
+        dst: u8,
+        src: GprSrc,
+        bytes: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,9 +182,21 @@ fn decode_vex_bmi(b: &[u8]) -> Option<BmiInsn> {
         // BMI1: BLSR (/1), BLSMSK (/2), BLSI (/3) (0F 38 F3)
         (2, 0, 0xF3) => {
             let op = match reg & 7 {
-                1 => BmiOp::Blsr { dst: vex.vvvv, src, wide },
-                2 => BmiOp::Blsmsk { dst: vex.vvvv, src, wide },
-                3 => BmiOp::Blsi { dst: vex.vvvv, src, wide },
+                1 => BmiOp::Blsr {
+                    dst: vex.vvvv,
+                    src,
+                    wide,
+                },
+                2 => BmiOp::Blsmsk {
+                    dst: vex.vvvv,
+                    src,
+                    wide,
+                },
+                3 => BmiOp::Blsi {
+                    dst: vex.vvvv,
+                    src,
+                    wide,
+                },
                 _ => return None,
             };
             Some(BmiInsn { op, len: i })
@@ -153,22 +243,42 @@ fn decode_vex_bmi(b: &[u8]) -> Option<BmiInsn> {
         }),
         // BMI2: SHLX (66 0F 38 F7), SARX (F3 0F 38 F7), SHRX (F2 0F 38 F7)
         (2, 1, 0xF7) => Some(BmiInsn {
-            op: BmiOp::Shlx { dst: reg, src, cnt: vex.vvvv, wide },
+            op: BmiOp::Shlx {
+                dst: reg,
+                src,
+                cnt: vex.vvvv,
+                wide,
+            },
             len: i,
         }),
         (2, 2, 0xF7) => Some(BmiInsn {
-            op: BmiOp::Sarx { dst: reg, src, cnt: vex.vvvv, wide },
+            op: BmiOp::Sarx {
+                dst: reg,
+                src,
+                cnt: vex.vvvv,
+                wide,
+            },
             len: i,
         }),
         (2, 3, 0xF7) => Some(BmiInsn {
-            op: BmiOp::Shrx { dst: reg, src, cnt: vex.vvvv, wide },
+            op: BmiOp::Shrx {
+                dst: reg,
+                src,
+                cnt: vex.vvvv,
+                wide,
+            },
             len: i,
         }),
         // BMI2: RORX (F2 0F 3A F0 /r ib)
         (3, 3, 0xF0) => {
             let imm8 = *b.get(i)?;
             Some(BmiInsn {
-                op: BmiOp::Rorx { dst: reg, src, imm8, wide },
+                op: BmiOp::Rorx {
+                    dst: reg,
+                    src,
+                    imm8,
+                    wide,
+                },
                 len: i + 1,
             })
         }
@@ -229,9 +339,17 @@ fn decode_legacy_movbe_or_cnt(b: &[u8]) -> Option<BmiInsn> {
             GprSrc::Mem(mem)
         };
         let op = if opc1 == 0xBD {
-            BmiOp::Lzcnt { dst: reg, src, bytes }
+            BmiOp::Lzcnt {
+                dst: reg,
+                src,
+                bytes,
+            }
         } else {
-            BmiOp::Tzcnt { dst: reg, src, bytes }
+            BmiOp::Tzcnt {
+                dst: reg,
+                src,
+                bytes,
+            }
         };
         return Some(BmiInsn { op, len: i });
     }
@@ -253,9 +371,17 @@ fn decode_legacy_movbe_or_cnt(b: &[u8]) -> Option<BmiInsn> {
             let (mem, used) = decode_mem_operand(&b[i..], md, rm_low, rex)?;
             i += used;
             let op = if opc2 == 0xF0 {
-                BmiOp::MovbeLoad { dst: reg, mem, bytes }
+                BmiOp::MovbeLoad {
+                    dst: reg,
+                    mem,
+                    bytes,
+                }
             } else {
-                BmiOp::MovbeStore { mem, src: reg, bytes }
+                BmiOp::MovbeStore {
+                    mem,
+                    src: reg,
+                    bytes,
+                }
             };
             return Some(BmiInsn { op, len: i });
         }
@@ -264,13 +390,7 @@ fn decode_legacy_movbe_or_cnt(b: &[u8]) -> Option<BmiInsn> {
     None
 }
 
-fn read_gpr_src<E, R>(
-    src: GprSrc,
-    bytes: u8,
-    gpr: &[u64; 16],
-    ea: &mut E,
-    read_mem: &mut R,
-) -> u64
+fn read_gpr_src<E, R>(src: GprSrc, bytes: u8, gpr: &[u64; 16], ea: &mut E, read_mem: &mut R) -> u64
 where
     E: FnMut(Mem) -> u64,
     R: FnMut(u64, &mut [u8]),
@@ -308,7 +428,11 @@ const BMI_FLAG_MASK: u32 = 0x1 | 0x40 | 0x80 | 0x800;
 /// leaving the caller's stale flags in place would change control flow.
 fn bmi_flags(result: u64, bytes: u8, cf: bool) -> (u32, u32) {
     let bits = u32::from(bytes) * 8;
-    let masked = if bits >= 64 { result } else { result & ((1u64 << bits) - 1) };
+    let masked = if bits >= 64 {
+        result
+    } else {
+        result & ((1u64 << bits) - 1)
+    };
     let sf = (masked >> (bits - 1)) & 1 != 0;
     (
         BMI_FLAG_MASK,
@@ -325,21 +449,32 @@ pub fn execute<E, R, W>(
     mut ea: E,
     mut read_mem: R,
     mut write_mem: W,
-) -> (u32, u32) where
+) -> (u32, u32)
+where
     E: FnMut(Mem) -> u64,
     R: FnMut(u64, &mut [u8]),
     W: FnMut(u64, &[u8]),
 {
     let mut flags = (0, 0);
     match insn.op {
-        BmiOp::Andn { dst, vsrc, src, wide } => {
+        BmiOp::Andn {
+            dst,
+            vsrc,
+            src,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let out = (!gpr[vsrc as usize]) & s;
             write_gpr_sized(gpr, dst, out, bytes);
             flags = bmi_flags(out, bytes, false);
         }
-        BmiOp::Bextr { dst, src, ctrl, wide } => {
+        BmiOp::Bextr {
+            dst,
+            src,
+            ctrl,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let start = (gpr[ctrl as usize] & 0xFF) as u32;
@@ -379,20 +514,26 @@ pub fn execute<E, R, W>(
             write_gpr_sized(gpr, dst, out, bytes);
             flags = bmi_flags(out, bytes, s == 0);
         }
-        BmiOp::Bzhi { dst, src, idx, wide } => {
+        BmiOp::Bzhi {
+            dst,
+            src,
+            idx,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let n = (gpr[idx as usize] & 0xFF) as u32;
             let bits = u32::from(bytes) * 8;
-            let out = if n >= bits {
-                s
-            } else {
-                s & ((1u64 << n) - 1)
-            };
+            let out = if n >= bits { s } else { s & ((1u64 << n) - 1) };
             write_gpr_sized(gpr, dst, out, bytes);
             flags = bmi_flags(out, bytes, n >= bits);
         }
-        BmiOp::Mulx { dst_hi, dst_lo, src, wide } => {
+        BmiOp::Mulx {
+            dst_hi,
+            dst_lo,
+            src,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let rdx = gpr[2]; // RDX
@@ -406,7 +547,12 @@ pub fn execute<E, R, W>(
                 write_gpr_sized(gpr, dst_hi, prod >> 32, 4);
             }
         }
-        BmiOp::Pdep { dst, vsrc, src, wide } => {
+        BmiOp::Pdep {
+            dst,
+            vsrc,
+            src,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let mask = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let val = gpr[vsrc as usize];
@@ -422,7 +568,12 @@ pub fn execute<E, R, W>(
             }
             write_gpr_sized(gpr, dst, out, bytes);
         }
-        BmiOp::Pext { dst, vsrc, src, wide } => {
+        BmiOp::Pext {
+            dst,
+            vsrc,
+            src,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let mask = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let val = gpr[vsrc as usize];
@@ -438,7 +589,12 @@ pub fn execute<E, R, W>(
             }
             write_gpr_sized(gpr, dst, out, bytes);
         }
-        BmiOp::Rorx { dst, src, imm8, wide } => {
+        BmiOp::Rorx {
+            dst,
+            src,
+            imm8,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let out = if wide {
@@ -448,7 +604,12 @@ pub fn execute<E, R, W>(
             };
             write_gpr_sized(gpr, dst, out, bytes);
         }
-        BmiOp::Sarx { dst, src, cnt, wide } => {
+        BmiOp::Sarx {
+            dst,
+            src,
+            cnt,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let out = if wide {
@@ -458,7 +619,12 @@ pub fn execute<E, R, W>(
             };
             write_gpr_sized(gpr, dst, out, bytes);
         }
-        BmiOp::Shlx { dst, src, cnt, wide } => {
+        BmiOp::Shlx {
+            dst,
+            src,
+            cnt,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let out = if wide {
@@ -468,7 +634,12 @@ pub fn execute<E, R, W>(
             };
             write_gpr_sized(gpr, dst, out, bytes);
         }
-        BmiOp::Shrx { dst, src, cnt, wide } => {
+        BmiOp::Shrx {
+            dst,
+            src,
+            cnt,
+            wide,
+        } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
             let out = if wide {
@@ -614,17 +785,18 @@ pub fn patch_lzcnt_tzcnt_in_sections_filtered(
                     .ok()
                     .and_then(|offset| virtual_addr.checked_add(offset))
                     .filter(|&rva| allow(rva, insn.len));
-                let should_patch = rva.is_some() && match insn.op {
-                    BmiOp::Lzcnt { .. } if patch_lzcnt => {
-                        report.lzcnt_patched += 1;
-                        true
-                    }
-                    BmiOp::Tzcnt { .. } if patch_tzcnt => {
-                        report.tzcnt_patched += 1;
-                        true
-                    }
-                    _ => false,
-                };
+                let should_patch = rva.is_some()
+                    && match insn.op {
+                        BmiOp::Lzcnt { .. } if patch_lzcnt => {
+                            report.lzcnt_patched += 1;
+                            true
+                        }
+                        BmiOp::Tzcnt { .. } if patch_tzcnt => {
+                            report.tzcnt_patched += 1;
+                            true
+                        }
+                        _ => false,
+                    };
                 if should_patch {
                     code[pos] = 0x0F;
                     code[pos + 1] = 0x0B; // UD2 -> trapped by VEH
@@ -647,7 +819,9 @@ pub fn register_patched_cnt_sites(base_va: u64, sites: &[(u32, BmiInsn)]) {
     }
     // A poisoned lock still holds a consistent map (inserts cannot panic):
     // silently dropping the registration would leave `UD2` traps nothing emulates.
-    let mut table = patched_cnt_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = patched_cnt_sites()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for &(rva, insn) in sites {
         if let Some(address) = base_va.checked_add(u64::from(rva)) {
             table.insert(address, insn);
@@ -662,7 +836,9 @@ pub fn unregister_patched_cnt_sites(base_va: u64, sites: &[(u32, BmiInsn)]) {
     if sites.is_empty() {
         return;
     }
-    let mut table = patched_cnt_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = patched_cnt_sites()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for &(rva, insn) in sites {
         if let Some(address) = base_va.checked_add(u64::from(rva))
             && table.get(&address) == Some(&insn)
@@ -776,7 +952,18 @@ pub mod x86len {
             // encoding is not one we vouch for.
             if matches!(
                 op,
-                0x40..=0x4F | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26 | 0x64 | 0x65
+                0x40..=0x4F
+                    | 0x66
+                    | 0x67
+                    | 0xF0
+                    | 0xF2
+                    | 0xF3
+                    | 0x2E
+                    | 0x36
+                    | 0x3E
+                    | 0x26
+                    | 0x64
+                    | 0x65
             ) {
                 return None;
             }
@@ -843,10 +1030,30 @@ pub mod x86len {
                         total(i, true, 1)
                     }
                     0x0F => total(i, true, 1), // 3DNow!: opcode suffix after ModRM
-                    0x04 | 0x0A | 0x0C | 0x24..=0x27 | 0x36 | 0x39 | 0x3B..=0x3F | 0x7A | 0x7B
-                    | 0xA6 | 0xA7 => None,
-                    0x05..=0x09 | 0x0B | 0x0E | 0x30..=0x35 | 0x37 | 0x77 | 0xA0 | 0xA1 | 0xA2
-                    | 0xA8 | 0xA9 | 0xAA | 0xC8..=0xCF => total(i, false, 0),
+                    0x04
+                    | 0x0A
+                    | 0x0C
+                    | 0x24..=0x27
+                    | 0x36
+                    | 0x39
+                    | 0x3B..=0x3F
+                    | 0x7A
+                    | 0x7B
+                    | 0xA6
+                    | 0xA7 => None,
+                    0x05..=0x09
+                    | 0x0B
+                    | 0x0E
+                    | 0x30..=0x35
+                    | 0x37
+                    | 0x77
+                    | 0xA0
+                    | 0xA1
+                    | 0xA2
+                    | 0xA8
+                    | 0xA9
+                    | 0xAA
+                    | 0xC8..=0xCF => total(i, false, 0),
                     0x80..=0x8F => total(i, false, 4),
                     _ => total(i, true, map1_imm(op2)),
                 };
@@ -892,7 +1099,14 @@ pub mod x86len {
             0xEC..=0xEF | 0xF1 | 0xF4 | 0xF5 | 0xF8..=0xFD => (false, 0),
             0xF6 | 0xF7 => {
                 let reg = (*b.get(i)? >> 3) & 7;
-                (true, if reg < 2 { if op == 0xF6 { 1 } else { immz } } else { 0 })
+                (
+                    true,
+                    if reg < 2 {
+                        if op == 0xF6 { 1 } else { immz }
+                    } else {
+                        0
+                    },
+                )
             }
             0xFE | 0xFF => (true, 0),
             _ => return None,
@@ -996,7 +1210,9 @@ impl CntPatcher<'_> {
                 && let Some(insn) = decode_legacy_movbe_or_cnt(&code[pos..hi])
                 && insn.len >= 2
             {
-                let rva = u32::try_from(pos - lo).ok().and_then(|o| rva_lo.checked_add(o));
+                let rva = u32::try_from(pos - lo)
+                    .ok()
+                    .and_then(|o| rva_lo.checked_add(o));
                 if let Some(rva) = rva {
                     self.apply(code, pos, rva, insn, true);
                     pos += insn.len;
@@ -1116,15 +1332,61 @@ mod tests {
     #[test]
     fn count_instructions_report_defined_flags() {
         for (op, input, expected) in [
-            (BmiOp::Lzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 0, 1),
-            (BmiOp::Lzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 0x8000_0000, 0x40),
-            (BmiOp::Tzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 0, 1),
-            (BmiOp::Tzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 1, 0x40),
-            (BmiOp::Tzcnt { dst: 0, src: GprSrc::Reg(1), bytes: 4 }, 2, 0),
+            (
+                BmiOp::Lzcnt {
+                    dst: 0,
+                    src: GprSrc::Reg(1),
+                    bytes: 4,
+                },
+                0,
+                1,
+            ),
+            (
+                BmiOp::Lzcnt {
+                    dst: 0,
+                    src: GprSrc::Reg(1),
+                    bytes: 4,
+                },
+                0x8000_0000,
+                0x40,
+            ),
+            (
+                BmiOp::Tzcnt {
+                    dst: 0,
+                    src: GprSrc::Reg(1),
+                    bytes: 4,
+                },
+                0,
+                1,
+            ),
+            (
+                BmiOp::Tzcnt {
+                    dst: 0,
+                    src: GprSrc::Reg(1),
+                    bytes: 4,
+                },
+                1,
+                0x40,
+            ),
+            (
+                BmiOp::Tzcnt {
+                    dst: 0,
+                    src: GprSrc::Reg(1),
+                    bytes: 4,
+                },
+                2,
+                0,
+            ),
         ] {
             let mut regs = [0; 16];
             regs[1] = input;
-            let flags = execute(&BmiInsn { op, len: 4 }, &mut regs, |_| 0, |_, _| {}, |_, _| {});
+            let flags = execute(
+                &BmiInsn { op, len: 4 },
+                &mut regs,
+                |_| 0,
+                |_, _| {},
+                |_, _| {},
+            );
             assert_eq!(flags, (0x41, expected));
         }
     }
@@ -1137,7 +1399,8 @@ mod tests {
         assert_eq!(report, LzcntPatchReport::default());
         assert_eq!(direct, original);
         let mut sections = original;
-        let (report, sites) = patch_lzcnt_tzcnt_in_sections(&mut sections, &[(0, 5, u32::MAX)], true, true);
+        let (report, sites) =
+            patch_lzcnt_tzcnt_in_sections(&mut sections, &[(0, 5, u32::MAX)], true, true);
         assert_eq!(report, LzcntPatchReport::default());
         assert!(sites.is_empty());
         assert_eq!(sections, original);
@@ -1275,35 +1538,98 @@ mod tests {
         let mut r = [0u64; 16];
         // BLSR: clearing the last set bit of 0b100 gives 0 -> ZF; CF = src == 0.
         r[2] = 0b100;
-        let (mask, f) = run(BmiOp::Blsr { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Blsr {
+                dst: 1,
+                src: GprSrc::Reg(2),
+                wide: false,
+            },
+            &mut r,
+        );
         assert_eq!((r[1], mask & f), (0, zf));
         assert_eq!(mask & (cf | zf | sf | 0x800), mask);
         r[2] = 0;
-        let (mask, f) = run(BmiOp::Blsr { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Blsr {
+                dst: 1,
+                src: GprSrc::Reg(2),
+                wide: false,
+            },
+            &mut r,
+        );
         assert_eq!(mask & f, cf | zf);
         // BLSI: CF = src != 0, ZF on zero result.
         r[2] = 0x8000_0000;
-        let (mask, f) = run(BmiOp::Blsi { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Blsi {
+                dst: 1,
+                src: GprSrc::Reg(2),
+                wide: false,
+            },
+            &mut r,
+        );
         assert_eq!((r[1], mask & f), (0x8000_0000, cf | sf));
         // BLSMSK of 0: result all ones, CF set, ZF clear.
         r[2] = 0;
-        let (mask, f) = run(BmiOp::Blsmsk { dst: 1, src: GprSrc::Reg(2), wide: false }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Blsmsk {
+                dst: 1,
+                src: GprSrc::Reg(2),
+                wide: false,
+            },
+            &mut r,
+        );
         assert_eq!((r[1], mask & f), (0xFFFF_FFFF, cf | sf));
         // ANDN: ZF when nothing survives, CF cleared.
         r[3] = 0xFF;
         r[2] = 0xFF;
-        let (mask, f) = run(BmiOp::Andn { dst: 1, vsrc: 3, src: GprSrc::Reg(2), wide: true }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Andn {
+                dst: 1,
+                vsrc: 3,
+                src: GprSrc::Reg(2),
+                wide: true,
+            },
+            &mut r,
+        );
         assert_eq!((r[1], mask & f), (0, zf));
         // BZHI: index past the operand width sets CF and keeps the value.
         r[2] = 0xABCD;
         r[3] = 40;
-        let (mask, f) = run(BmiOp::Bzhi { dst: 1, src: GprSrc::Reg(2), idx: 3, wide: false }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Bzhi {
+                dst: 1,
+                src: GprSrc::Reg(2),
+                idx: 3,
+                wide: false,
+            },
+            &mut r,
+        );
         assert_eq!((r[1], mask & f), (0xABCD, cf));
         r[3] = 4;
-        let (mask, f) = run(BmiOp::Bzhi { dst: 1, src: GprSrc::Reg(2), idx: 3, wide: false }, &mut r);
+        let (mask, f) = run(
+            BmiOp::Bzhi {
+                dst: 1,
+                src: GprSrc::Reg(2),
+                idx: 3,
+                wide: false,
+            },
+            &mut r,
+        );
         assert_eq!((r[1], mask & f), (0xD, 0));
         // MULX, SHLX etc. leave the flags alone.
-        assert_eq!(run(BmiOp::Shlx { dst: 1, src: GprSrc::Reg(2), cnt: 3, wide: true }, &mut r), (0, 0));
+        assert_eq!(
+            run(
+                BmiOp::Shlx {
+                    dst: 1,
+                    src: GprSrc::Reg(2),
+                    cnt: 3,
+                    wide: true
+                },
+                &mut r
+            ),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -1318,7 +1644,8 @@ mod tests {
         // Candidate truncated by the range end: modrm byte lies outside.
         let original = [0x90, 0xF3, 0x0F, 0xBD, 0xC1, 0x90];
         let mut code = original;
-        let (report, sites) = patch_lzcnt_tzcnt_in_sections(&mut code, &[(0, 4, 0x1000)], true, true);
+        let (report, sites) =
+            patch_lzcnt_tzcnt_in_sections(&mut code, &[(0, 4, 0x1000)], true, true);
         assert_eq!((report, sites.len()), (LzcntPatchReport::default(), 0));
         assert_eq!(code, original);
         // Inverted and out-of-file ranges are inert.

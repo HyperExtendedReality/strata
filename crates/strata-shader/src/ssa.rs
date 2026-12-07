@@ -332,6 +332,12 @@ pub enum SsaOp {
 
     // Workgroup Shared Memory (LDS) & Synchronization
     WorkgroupBarrier,
+    /// Memory-only barrier (`OpMemoryBarrier`) with SPIR-V memory scope
+    /// (`1` = Device, `2` = Workgroup) and memory semantics bitmask.
+    MemoryBarrier {
+        scope: u32,
+        semantics: u32,
+    },
     LdsLoadU32 {
         byte_addr: ValueId,
     },
@@ -835,7 +841,10 @@ pub fn analyze_halves_only(module: &SsaModule) -> Vec<u32> {
                 const_u32.insert(inst.id.0, c);
             }
             if let SsaOp::PushConstSgpr(slot) = inst.op {
-                slot_defs.entry(u32::from(slot)).or_default().push(inst.id.0);
+                slot_defs
+                    .entry(u32::from(slot))
+                    .or_default()
+                    .push(inst.id.0);
             }
             if let SsaOp::ImageFetch { slot, .. } = inst.op {
                 slot_defs.entry(slot).or_default().push(inst.id.0);
@@ -977,7 +986,6 @@ pub fn clamp_lod_and_slice(lod: f32, max_lod: f32, slice: i32, array_layers: u32
 }
 
 impl SsaModule {
-
     pub fn emit(&mut self, block: usize, ty: Ty, op: SsaOp) -> ValueId {
         if matches!(
             op,
@@ -992,10 +1000,7 @@ impl SsaModule {
         ) {
             self.uses_lds = true;
         }
-        if matches!(
-            op,
-            SsaOp::WaveBallot64(_) | SsaOp::WaveBallot64Paired(_, _)
-        ) {
+        if matches!(op, SsaOp::WaveBallot64(_) | SsaOp::WaveBallot64Paired(_, _)) {
             self.uses_wave64_ballot = true;
         }
         let id = ValueId(self.next_id);
@@ -4735,14 +4740,13 @@ impl Builder {
                     });
                 }
                 let flat = *op == InterpOp::Mov;
-                let (mapped_loc, mapped_chan) = b
-                    .m
-                    .stage_config
-                    .sig_registers
-                    .iter()
-                    .find(|r| r.param_index == *attr)
-                    .map(|r| (r.location as u8, ((r.component as u8) + *chan).min(3)))
-                    .unwrap_or((*attr, *chan));
+                let (mapped_loc, mapped_chan) =
+                    b.m.stage_config
+                        .sig_registers
+                        .iter()
+                        .find(|r| r.param_index == *attr)
+                        .map(|r| (r.location as u8, ((r.component as u8) + *chan).min(3)))
+                        .unwrap_or((*attr, *chan));
                 if *b.m.inputs.entry(mapped_loc).or_insert(flat) != flat {
                     return Err(LowerError::Unsupported {
                         pc: di.pc,
@@ -4779,14 +4783,13 @@ impl Builder {
                         t @ 32..=63,
                     ) => {
                         let raw_param = t - 32;
-                        let mapped = b
-                            .m
-                            .stage_config
-                            .sig_registers
-                            .iter()
-                            .find(|r| r.param_index == raw_param)
-                            .map(|r| r.location as u8)
-                            .unwrap_or(raw_param);
+                        let mapped =
+                            b.m.stage_config
+                                .sig_registers
+                                .iter()
+                                .find(|r| r.param_index == raw_param)
+                                .map(|r| r.location as u8)
+                                .unwrap_or(raw_param);
                         Some(ExportTarget::Param(mapped))
                     }
                     (Stage::Mesh, 20) => Some(ExportTarget::Primitive),
@@ -5189,43 +5192,42 @@ fn build_ssa_state_machine(
         b.m.blocks[switch_merge_blk].term = Terminator::Branch(latch_blk);
 
         // If a guard_tail exists, bound loop iterations and route to guard_tail[0] on budget exhaustion.
-        let latched_next_state = if let (Some(tail_state), Some(iter_id)) =
-            (guard_tail_entry, iter_phi)
-        {
-            let c_one = b.m.emit(0, Ty::U32, SsaOp::ConstU32(1));
-            let c_limit = b.m.emit(0, Ty::U32, SsaOp::ConstU32(guard_limit));
-            let c_tail = b.m.emit(0, Ty::U32, SsaOp::ConstU32(tail_state as u32));
-            let next_iter = b.m.emit(latch_blk, Ty::U32, SsaOp::AddU32(iter_id, c_one));
-            if let Some(inst) = b.m.blocks[header_blk]
-                .insts
-                .iter_mut()
-                .find(|i| i.id == iter_id)
-                && let SsaOp::Phi { incoming } = &mut inst.op
-            {
-                incoming[1].1 = next_iter;
-            }
-            let hit_guard = b.m.emit(
-                latch_blk,
-                Ty::Bool,
-                SsaOp::Cmp {
-                    op: CmpOp::Ge,
-                    ty: CmpType::U32,
-                    a: next_iter,
-                    b: c_limit,
-                },
-            );
-            b.m.emit(
-                latch_blk,
-                Ty::U32,
-                SsaOp::SelectU32 {
-                    cond: hit_guard,
-                    t: c_tail,
-                    f: next_state_phi,
-                },
-            )
-        } else {
-            next_state_phi
-        };
+        let latched_next_state =
+            if let (Some(tail_state), Some(iter_id)) = (guard_tail_entry, iter_phi) {
+                let c_one = b.m.emit(0, Ty::U32, SsaOp::ConstU32(1));
+                let c_limit = b.m.emit(0, Ty::U32, SsaOp::ConstU32(guard_limit));
+                let c_tail = b.m.emit(0, Ty::U32, SsaOp::ConstU32(tail_state as u32));
+                let next_iter = b.m.emit(latch_blk, Ty::U32, SsaOp::AddU32(iter_id, c_one));
+                if let Some(inst) = b.m.blocks[header_blk]
+                    .insts
+                    .iter_mut()
+                    .find(|i| i.id == iter_id)
+                    && let SsaOp::Phi { incoming } = &mut inst.op
+                {
+                    incoming[1].1 = next_iter;
+                }
+                let hit_guard = b.m.emit(
+                    latch_blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: CmpOp::Ge,
+                        ty: CmpType::U32,
+                        a: next_iter,
+                        b: c_limit,
+                    },
+                );
+                b.m.emit(
+                    latch_blk,
+                    Ty::U32,
+                    SsaOp::SelectU32 {
+                        cond: hit_guard,
+                        t: c_tail,
+                        f: next_state_phi,
+                    },
+                )
+            } else {
+                next_state_phi
+            };
 
         // Patch header's state_phi and register phis' latch incoming values.
         if let SsaOp::Phi { incoming } = &mut b.m.blocks[header_blk].insts[0].op {
@@ -5290,13 +5292,25 @@ mod halves_only_tests {
         let c_one = m.emit(0, Ty::U32, SsaOp::ConstU32(1));
 
         // Slot 0 flows through Phi -> ExtractLane -> HalfToF32 & AndU32(0xFFFF): half-only!
-        let phi0 = m.emit(0, Ty::U32, SsaOp::Phi { incoming: vec![(0, s0)] });
+        let phi0 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::Phi {
+                incoming: vec![(0, s0)],
+            },
+        );
         let ext0 = m.emit(0, Ty::U32, SsaOp::ExtractLane(phi0, 0));
         let _ = m.emit(0, Ty::F32, SsaOp::HalfToF32(ext0));
         let _ = m.emit(0, Ty::U32, SsaOp::AndU32(ext0, c_mask));
 
         // Slot 1 flows through Phi -> AddU32 (full 32-bit use): NOT half-only!
-        let phi1 = m.emit(0, Ty::U32, SsaOp::Phi { incoming: vec![(0, s1)] });
+        let phi1 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::Phi {
+                incoming: vec![(0, s1)],
+            },
+        );
         let _ = m.emit(0, Ty::U32, SsaOp::AddU32(phi1, c_one));
 
         assert_eq!(analyze_halves_only(&m), vec![0]);

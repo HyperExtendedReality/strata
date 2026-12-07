@@ -286,8 +286,14 @@ mod tests {
 
         assert_eq!(sanitize_fence_flags(0x8000_0005), 0x5);
         assert_eq!(sanitize_command_signature_node_mask(0xF), 0);
-        assert_eq!(validate_command_signature_args(true, false, 1), Err(0x8000_4003));
-        assert_eq!(validate_command_signature_args(false, true, 1), Err(0x8000_4003));
+        assert_eq!(
+            validate_command_signature_args(true, false, 1),
+            Err(0x8000_4003)
+        );
+        assert_eq!(
+            validate_command_signature_args(false, true, 1),
+            Err(0x8000_4003)
+        );
         assert_eq!(validate_command_signature_args(false, false, 0x3), Ok(0));
 
         assert_eq!(d3d12_query_byte_size(0), Some(8));

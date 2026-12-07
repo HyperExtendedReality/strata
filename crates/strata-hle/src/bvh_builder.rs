@@ -115,7 +115,10 @@ unsafe extern "system" fn bvh_build_batched_2x(
             0x2000_0000u64.wrapping_add(frame.wrapping_add(u64::from(i)) * 4096)
         };
         if guest_va != 0 {
-            if mgr.register_blas(guest_va, 4096, 64, false, frame).is_none() {
+            if mgr
+                .register_blas(guest_va, 4096, 64, false, frame)
+                .is_none()
+            {
                 let next_base = 0x1_0000_0000 + (mgr.stats().slab_count as u64) * AS_SLAB_BYTES;
                 mgr.add_slab(next_base, AS_SLAB_BYTES);
                 let _ = mgr.register_blas(guest_va, 4096, 64, false, frame);
@@ -677,7 +680,10 @@ impl RtQualityPreset {
 /// Applies the runtime [`RtQualityPreset`] selected via `STRATA_RT_PRESET`
 /// (or an explicit preset override) to a mapped title PE image slice at
 /// [`RT_PRESET1_RVA`], returning `(preset, patched)`.
-pub fn apply_rt_preset_to_image(image: &mut [u8], override_preset: Option<RtQualityPreset>) -> (RtQualityPreset, bool) {
+pub fn apply_rt_preset_to_image(
+    image: &mut [u8],
+    override_preset: Option<RtQualityPreset>,
+) -> (RtQualityPreset, bool) {
     let preset = override_preset.unwrap_or_else(RtQualityPreset::from_env);
     if preset == RtQualityPreset::Stock {
         return (preset, false);
@@ -801,7 +807,10 @@ mod tests {
 
     #[test]
     fn r5_rt_quality_presets_parse_and_patch_bytes() {
-        assert_eq!(RtQualityPreset::parse("balanced"), RtQualityPreset::Balanced);
+        assert_eq!(
+            RtQualityPreset::parse("balanced"),
+            RtQualityPreset::Balanced
+        );
         assert_eq!(
             RtQualityPreset::parse("PERFORMANCE"),
             RtQualityPreset::Performance
@@ -811,9 +820,7 @@ mod tests {
         let mut buf = [0u8; RT_PRESET_LEN];
         RtQualityPreset::Performance.apply_to_preset_bytes(&mut buf);
         assert_eq!(u32::from_le_bytes(buf[0x04..0x08].try_into().unwrap()), 2);
-        assert!(
-            (f32::from_le_bytes(buf[0x08..0x0c].try_into().unwrap()) - 0.35).abs() < 1e-6
-        );
+        assert!((f32::from_le_bytes(buf[0x08..0x0c].try_into().unwrap()) - 0.35).abs() < 1e-6);
         assert_eq!(u32::from_le_bytes(buf[0x20..0x24].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(buf[0x40..0x44].try_into().unwrap()), 12);
         assert_eq!(buf[0xbc], 0);

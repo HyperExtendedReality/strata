@@ -64,12 +64,7 @@ pub enum MenuFrameGen {
 }
 
 impl MenuFrameGen {
-    pub const ALL: [Self; 4] = [
-        Self::Off,
-        Self::Fsr3Fg,
-        Self::DlssFg2x,
-        Self::MagpieXessFg,
-    ];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Fsr3Fg, Self::DlssFg2x, Self::MagpieXessFg];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -305,11 +300,10 @@ impl F1MenuState {
         }
         match self.selected_row() {
             MenuRow::RenderScale => {
-                let next = (self.settings.render_scale_percent as isize + delta * 5)
-                    .clamp(
-                        F1MenuSettings::MIN_RENDER_SCALE as isize,
-                        F1MenuSettings::MAX_RENDER_SCALE as isize,
-                    ) as u8;
+                let next = (self.settings.render_scale_percent as isize + delta * 5).clamp(
+                    F1MenuSettings::MIN_RENDER_SCALE as isize,
+                    F1MenuSettings::MAX_RENDER_SCALE as isize,
+                ) as u8;
                 self.settings.render_scale_percent = next;
             }
             MenuRow::Upscaler => {
@@ -367,7 +361,10 @@ impl F1MenuState {
             let cursor = if idx == self.selected_index { ">" } else { " " };
             let text = match row {
                 MenuRow::RenderScale => {
-                    format!("{cursor} Render Scale: {}%", self.settings.render_scale_percent)
+                    format!(
+                        "{cursor} Render Scale: {}%",
+                        self.settings.render_scale_percent
+                    )
                 }
                 MenuRow::Upscaler => {
                     format!("{cursor} Upscaler: {}", self.settings.upscaler.label())
@@ -401,7 +398,11 @@ impl F1MenuState {
                 MenuRow::HudOverlay => {
                     format!(
                         "{cursor} HUD Overlay: {}",
-                        if self.settings.hud_overlay { "On" } else { "Off" }
+                        if self.settings.hud_overlay {
+                            "On"
+                        } else {
+                            "Off"
+                        }
                     )
                 }
             };
@@ -477,10 +478,7 @@ mod tests {
 
     #[test]
     fn f1_menu_persists_render_scale_and_last_choice_wins() {
-        let dir = std::env::temp_dir().join(format!(
-            "strata_f1_menu_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("strata_f1_menu_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("f1_settings.json");
         let _ = fs::remove_file(&path);

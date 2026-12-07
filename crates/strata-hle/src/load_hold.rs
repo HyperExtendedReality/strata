@@ -6,9 +6,9 @@
 //! tracks pending DirectStorage transfer count and holds loading-screen
 //! progression until transfers settle or a bounded safety timeout elapses.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::sync::Mutex;
 
 /// Default maximum time to hold a loading screen before releasing as a safety
 /// valve against stalled transfers.
@@ -80,8 +80,7 @@ impl LoadHoldController {
 
     /// Returns `true` if loading-screen progression should be held at `now`.
     pub fn should_hold(&self, now: Instant) -> bool {
-        if !self.enabled.load(Ordering::Acquire)
-            || !self.in_loading_screen.load(Ordering::Acquire)
+        if !self.enabled.load(Ordering::Acquire) || !self.in_loading_screen.load(Ordering::Acquire)
         {
             return false;
         }

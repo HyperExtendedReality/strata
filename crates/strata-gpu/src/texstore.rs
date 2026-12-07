@@ -150,7 +150,12 @@ impl TextureStore {
     /// must equal `identity` byte for byte (so a 64-bit key collision is a
     /// miss, not a wrong texture) and the payload must be `expected` bytes
     /// with a matching digest. Reads are bounded by the expected sizes.
-    pub fn get_identified(&mut self, key: u64, identity: &[u8], expected: usize) -> Option<Vec<u8>> {
+    pub fn get_identified(
+        &mut self,
+        key: u64,
+        identity: &[u8],
+        expected: usize,
+    ) -> Option<Vec<u8>> {
         use std::io::Read;
 
         let decoded = (|| {
@@ -194,8 +199,9 @@ impl TextureStore {
 
     /// Persist `data` with its full source identity (see [`Self::get_identified`]).
     pub fn put_identified(&self, key: u64, identity: &[u8], data: &[u8]) -> std::io::Result<()> {
-        let identity_len = u32::try_from(identity.len())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "identity too long"))?;
+        let identity_len = u32::try_from(identity.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "identity too long")
+        })?;
         let mut header = Vec::with_capacity(20 + identity.len() + 24);
         header.extend_from_slice(IDENTIFIED_MAGIC);
         header.extend_from_slice(&key.to_le_bytes());
@@ -299,7 +305,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = TextureStore::open(&dir).unwrap();
         store.put_identified(9, b"layout-a", &[1, 2, 3, 4]).unwrap();
-        assert_eq!(store.get_identified(9, b"layout-a", 4).as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(
+            store.get_identified(9, b"layout-a", 4).as_deref(),
+            Some(&[1, 2, 3, 4][..])
+        );
         // Same key, different identity (a key collision) is a miss.
         assert_eq!(store.get_identified(9, b"layout-b", 4), None);
         assert_eq!(store.get_identified(9, b"layout-aa", 4), None);
@@ -316,9 +325,13 @@ mod tests {
         // Legacy STRATEX1 entries are misses for identified reads.
         store.put(9, &[1, 2, 3, 4]).unwrap();
         assert_eq!(store.get_identified(9, b"layout-a", 4), None);
-        assert!(!std::fs::read_dir(&dir)
-            .unwrap()
-            .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "tmp")));
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "tmp"))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

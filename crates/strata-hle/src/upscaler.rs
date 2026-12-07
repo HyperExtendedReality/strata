@@ -66,7 +66,9 @@ pub fn validate_temporal_dispatch_ex(
         return Err("zero upscaler extent");
     }
     if provider != UpscalerProviderKind::SlangEasuRcas {
-        let valid_jitter = inputs.jitter.is_some_and(|j| j.into_iter().all(f32::is_finite));
+        let valid_jitter = inputs
+            .jitter
+            .is_some_and(|j| j.into_iter().all(f32::is_finite));
         if !valid_jitter || !inputs.has_motion_vectors || !inputs.has_depth {
             return Err("temporal upscaling requires finite jitter, motion vectors and depth");
         }
@@ -253,9 +255,9 @@ pub unsafe extern "system" fn ffx_create_context(
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
     match active_bridge() {
-        Some(NativeUpscalerBridge::Ffx { ffi, .. }) => {
-            unsafe { ffi.create_context(ctx_out, desc, mem_cb) }
-        }
+        Some(NativeUpscalerBridge::Ffx { ffi, .. }) => unsafe {
+            ffi.create_context(ctx_out, desc, mem_cb)
+        },
         Some(NativeUpscalerBridge::Streamline(_)) => ffx_without_provider(
             "ffxCreateContext: only Streamline is loaded; FFX descriptors are not translated to DLSS",
         ),
@@ -363,7 +365,9 @@ impl UpscalerContract {
 
     /// Probes for the requested host SDK DLL (`sl.interposer.dll`, `ffx_fsr3upscaler_x64.dll`,
     /// or `amd_fidelityfx_vk.dll`) and automatically falls back to `SlangEasuRcas` when unavailable.
-    pub fn probe_with_host_bridge(requested: UpscalerProviderKind) -> (Self, Option<NativeUpscalerBridge>) {
+    pub fn probe_with_host_bridge(
+        requested: UpscalerProviderKind,
+    ) -> (Self, Option<NativeUpscalerBridge>) {
         if let Some(bridge) = NativeUpscalerBridge::try_load(requested) {
             (
                 Self {
@@ -529,7 +533,9 @@ impl StreamlineAsked {
         };
         let dir = first("STRATA_STREAMLINE_DIR", "STRATA_STREAMLINE_DIR")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64"));
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64")
+            });
 
         Ok(Self {
             dlss,
@@ -770,7 +776,8 @@ impl NativeUpscalerBridge {
             UpscalerProviderKind::StreamlineDlss => {
                 let sl_init = crate::loader::host_export(dll, "slInit");
                 let sl_shutdown = crate::loader::host_export(dll, "slShutdown");
-                let sl_is_feature_supported = crate::loader::host_export(dll, "slIsFeatureSupported");
+                let sl_is_feature_supported =
+                    crate::loader::host_export(dll, "slIsFeatureSupported");
                 let sl_evaluate_feature = crate::loader::host_export(dll, "slEvaluateFeature");
                 if sl_init != 0
                     && sl_shutdown != 0
@@ -786,8 +793,7 @@ impl NativeUpscalerBridge {
                     let sl_reflex_set_options =
                         crate::loader::host_export(dll, "slReflexSetOptions");
                     let sl_reflex_sleep = crate::loader::host_export(dll, "slReflexSleep");
-                    let sl_reflex_set_marker =
-                        crate::loader::host_export(dll, "slReflexSetMarker");
+                    let sl_reflex_set_marker = crate::loader::host_export(dll, "slReflexSetMarker");
                     Some(Self::Streamline(StreamlineFfi {
                         sl_init,
                         sl_shutdown,
@@ -814,10 +820,7 @@ impl NativeUpscalerBridge {
                     let ffx_configure = crate::loader::host_export(candidate, "ffxConfigure");
                     let ffx_query = crate::loader::host_export(candidate, "ffxQuery");
                     let ffx_dispatch = crate::loader::host_export(candidate, "ffxDispatch");
-                    if ffx_create_context != 0
-                        && ffx_destroy_context != 0
-                        && ffx_dispatch != 0
-                    {
+                    if ffx_create_context != 0 && ffx_destroy_context != 0 && ffx_dispatch != 0 {
                         let antilag2_initialize =
                             crate::loader::host_export("amd_antilag2.dll", "amdAntiLag2Initialize");
                         let antilag2_update =
@@ -839,15 +842,11 @@ impl NativeUpscalerBridge {
                 None
             }
             UpscalerProviderKind::XeSS => {
-                let xess_vk_create_context =
-                    crate::loader::host_export(dll, "xessVKCreateContext");
+                let xess_vk_create_context = crate::loader::host_export(dll, "xessVKCreateContext");
                 let xess_destroy_context = crate::loader::host_export(dll, "xessDestroyContext");
                 let xess_vk_execute = crate::loader::host_export(dll, "xessVKExecute");
-                let xess_set_jitter_scale =
-                    crate::loader::host_export(dll, "xessSetJitterScale");
-                if xess_vk_create_context != 0
-                    && xess_destroy_context != 0
-                    && xess_vk_execute != 0
+                let xess_set_jitter_scale = crate::loader::host_export(dll, "xessSetJitterScale");
+                if xess_vk_create_context != 0 && xess_destroy_context != 0 && xess_vk_execute != 0
                 {
                     let xell_sleep = crate::loader::host_export("libxell.dll", "xellSleep");
                     Some(Self::XeSS(XeSSFfi {
@@ -981,11 +980,10 @@ mod tests {
             jitter: None,
             ..inputs
         };
-        assert!(validate_temporal_dispatch(
-            UpscalerProviderKind::StreamlineDlss,
-            &dlss_missing_jitter
-        )
-        .is_err());
+        assert!(
+            validate_temporal_dispatch(UpscalerProviderKind::StreamlineDlss, &dlss_missing_jitter)
+                .is_err()
+        );
     }
 
     #[test]
@@ -998,7 +996,10 @@ mod tests {
         ] {
             let (contract, bridge) = UpscalerContract::probe_with_host_bridge(req);
             if bridge.is_none() {
-                assert_eq!(contract.active_provider, UpscalerProviderKind::SlangEasuRcas);
+                assert_eq!(
+                    contract.active_provider,
+                    UpscalerProviderKind::SlangEasuRcas
+                );
             } else {
                 assert_eq!(contract.active_provider, req);
             }
@@ -1078,7 +1079,12 @@ mod tests {
 
         let clean = probe_upscaler_inputs(&[0.5, 0.5, 0.5, 1.0], &[0.9], &[0.1, -0.1], 1.0);
         assert!(clean.is_clean());
-        let dirty = probe_upscaler_inputs(&[f32::NAN, 0.5], &[f32::INFINITY], &[0.0, f32::NEG_INFINITY], 0.0);
+        let dirty = probe_upscaler_inputs(
+            &[f32::NAN, 0.5],
+            &[f32::INFINITY],
+            &[0.0, f32::NEG_INFINITY],
+            0.0,
+        );
         assert!(!dirty.is_clean());
         assert_eq!(dirty.color_non_finite, 1);
         assert_eq!(dirty.depth_non_finite, 1);
@@ -1114,10 +1120,10 @@ mod tests {
         assert_eq!(fg_only.mode, StreamlineDlssMode::Dlaa);
 
         // Unknown mode/preset rejected
-        assert!(StreamlineAsked::parse_from(|k| {
-            (k == "STRATA_DLSS_MODE").then(|| "bogus".into())
-        })
-        .is_err());
+        assert!(
+            StreamlineAsked::parse_from(|k| { (k == "STRATA_DLSS_MODE").then(|| "bogus".into()) })
+                .is_err()
+        );
     }
 
     #[test]

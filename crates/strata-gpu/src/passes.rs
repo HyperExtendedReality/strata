@@ -137,7 +137,9 @@ impl<'a, B: PassBackend> ScopedBda<'a, B> {
 
     fn read(&self, out: &mut [u8]) -> Result<(), GpuError> {
         if out.len() as u64 > B::size(self.get()) {
-            return Err(GpuError::Unsupported("pass readback larger than its buffer"));
+            return Err(GpuError::Unsupported(
+                "pass readback larger than its buffer",
+            ));
         }
         B::read(self.get(), out);
         Ok(())
@@ -198,7 +200,9 @@ pub fn validate_msaa_resolve_inputs(
     let dst_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(pixel_bytes))
-        .ok_or(GpuError::Unsupported("msaa_resolve destination size overflow"))?;
+        .ok_or(GpuError::Unsupported(
+            "msaa_resolve destination size overflow",
+        ))?;
     let required_src_len = dst_len
         .checked_mul(sample_count as usize)
         .ok_or(GpuError::Unsupported("msaa_resolve source size overflow"))?;
@@ -248,7 +252,9 @@ pub fn msaa_resolve_cpu_reference(
                 for s in 0..samples {
                     let off = (p * samples + s) * 16;
                     for c in 0..4 {
-                        let v = f32::from_le_bytes(src[off + c * 4..off + c * 4 + 4].try_into().unwrap());
+                        let v = f32::from_le_bytes(
+                            src[off + c * 4..off + c * 4 + 4].try_into().unwrap(),
+                        );
                         acc[c] += v;
                     }
                 }
@@ -262,11 +268,16 @@ pub fn msaa_resolve_cpu_reference(
         2 | 3 => {
             for p in 0..pixels {
                 let first_off = (p * samples) * 4;
-                let mut best = f32::from_le_bytes(src[first_off..first_off + 4].try_into().unwrap());
+                let mut best =
+                    f32::from_le_bytes(src[first_off..first_off + 4].try_into().unwrap());
                 for s in 1..samples {
                     let off = (p * samples + s) * 4;
                     let v = f32::from_le_bytes(src[off..off + 4].try_into().unwrap());
-                    best = if format_mode == 2 { best.min(v) } else { best.max(v) };
+                    best = if format_mode == 2 {
+                        best.min(v)
+                    } else {
+                        best.max(v)
+                    };
                 }
                 out[p * 4..p * 4 + 4].copy_from_slice(&best.to_le_bytes());
             }
@@ -286,7 +297,7 @@ pub fn validate_bcpack_decode_inputs(
     format_id: u32,
 ) -> Result<(usize, usize), GpuError> {
     let expected_bytes = match format_id {
-        1 | 4 => 8u32,         // BC1, BC4
+        1 | 4 => 8u32,              // BC1, BC4
         2 | 3 | 5 | 6 | 7 => 16u32, // BC2, BC3, BC5, BC6H, BC7
         _ => {
             return Err(GpuError::Unsupported(
@@ -590,7 +601,9 @@ pub fn validate_msaa_resolve_region(
         origin.checked_add(len).is_some_and(|end| end <= extent)
     };
     if !inside(rx, rw, sw) || !inside(ry, rh, sh) {
-        return Err(GpuError::Unsupported("msaa_resolve source rectangle out of bounds"));
+        return Err(GpuError::Unsupported(
+            "msaa_resolve source rectangle out of bounds",
+        ));
     }
     if !inside(dx, rw, dw) || !inside(dy, rh, dh) {
         return Err(GpuError::Unsupported(
@@ -601,7 +614,9 @@ pub fn validate_msaa_resolve_region(
     let required_dst = (dw as usize)
         .checked_mul(dh as usize)
         .and_then(|px| px.checked_mul(pixel_bytes))
-        .ok_or(GpuError::Unsupported("msaa_resolve destination size overflow"))?;
+        .ok_or(GpuError::Unsupported(
+            "msaa_resolve destination size overflow",
+        ))?;
     if dst_len < required_dst {
         return Err(GpuError::Unsupported(
             "msaa_resolve destination buffer too small for its extent",
@@ -994,7 +1009,14 @@ impl ComputeRunner {
         block_bytes: u32,
         format_id: u32,
     ) -> Result<Vec<u8>, GpuError> {
-        bcpack_decode_with(self, endpoints, indices, block_count, block_bytes, format_id)
+        bcpack_decode_with(
+            self,
+            endpoints,
+            indices,
+            block_count,
+            block_bytes,
+            format_id,
+        )
     }
 }
 
@@ -1199,7 +1221,10 @@ mod tests {
         let fb = [0.1, 0.1, 0.1];
         assert_eq!(filter_rtgi_garbage_probe([0.0, 10.0, 0.0], fb), fb);
         assert_eq!(filter_rtgi_garbage_probe([8.0, 0.0, 8.0], fb), fb);
-        assert_eq!(filter_rtgi_garbage_probe([0.5, 0.4, 0.3], fb), [0.5, 0.4, 0.3]);
+        assert_eq!(
+            filter_rtgi_garbage_probe([0.5, 0.4, 0.3], fb),
+            [0.5, 0.4, 0.3]
+        );
 
         let clamped = bound_reflection_miss([4.0, 2.0, 1.0], 0.2, 2.0);
         let luma = 0.2126 * clamped[0] + 0.7152 * clamped[1] + 0.0722 * clamped[2];
@@ -1275,18 +1300,38 @@ mod tests {
                 cas_9tap_push(1, 2, 3, 4, 0.5, 0.1).len(),
                 &[0, 8, 16, 20, 24, 28],
             ),
-            ("upscale_easu", rs::UPSCALE_EASU_SPV, upscale_len, upscale_offsets),
-            ("upscale_rcas", rs::UPSCALE_RCAS_SPV, upscale_len, upscale_offsets),
+            (
+                "upscale_easu",
+                rs::UPSCALE_EASU_SPV,
+                upscale_len,
+                upscale_offsets,
+            ),
+            (
+                "upscale_rcas",
+                rs::UPSCALE_RCAS_SPV,
+                upscale_len,
+                upscale_offsets,
+            ),
         ];
         for (name, spv, host_len, host_offsets) in cases {
             let (size, offsets) = rs::reflect_push_constant_layout(spv)
                 .unwrap_or_else(|| panic!("{name}: no push-constant block"));
             // Host blocks may carry trailing padding the shader never reads.
-            assert!(host_len >= size as usize, "{name}: host {host_len} < shader {size}");
-            assert!(host_len <= size.next_multiple_of(8) as usize, "{name}: host {host_len} vs shader {size}");
-            assert_eq!(offsets, host_offsets, "{name}: push-constant member offsets");
+            assert!(
+                host_len >= size as usize,
+                "{name}: host {host_len} < shader {size}"
+            );
+            assert!(
+                host_len <= size.next_multiple_of(8) as usize,
+                "{name}: host {host_len} vs shader {size}"
+            );
+            assert_eq!(
+                offsets, host_offsets,
+                "{name}: push-constant member offsets"
+            );
         }
-        let (detile_size, detile_offsets) = rs::reflect_push_constant_layout(rs::DETILE_SPV).unwrap();
+        let (detile_size, detile_offsets) =
+            rs::reflect_push_constant_layout(rs::DETILE_SPV).unwrap();
         assert_eq!(detile_offsets, [0, 8, 16, 20, 24, 28]);
         let job = crate::gpu_decode::GpuDetileJob {
             width: 8,
@@ -1298,7 +1343,10 @@ mod tests {
             dst_offset: 0,
             tile_to_linear: true,
         };
-        assert_eq!(job.to_push_constants(0, 0).unwrap().len(), detile_size as usize);
+        assert_eq!(
+            job.to_push_constants(0, 0).unwrap().len(),
+            detile_size as usize
+        );
     }
 
     #[test]
@@ -1366,7 +1414,8 @@ mod tests {
                 }
             }
             let expected = msaa_resolve_cpu_reference(&src, width, height, samples, mode).unwrap();
-            let actual = runner.msaa_resolve_gpu(&src, width, height, samples, mode)
+            let actual = runner
+                .msaa_resolve_gpu(&src, width, height, samples, mode)
                 .expect("MSAA GPU resolve failed");
             assert_eq!(actual, expected, "resolve mode {mode}");
         }
@@ -1383,9 +1432,14 @@ mod tests {
         assert!(validate_bcpack_decode_inputs(8, 7, 1, 16, 7).is_err());
         let max_blocks = MAX_DISPATCH_GROUPS_PER_DIM * 64;
         assert!(validate_bcpack_decode_inputs(usize::MAX, usize::MAX, max_blocks, 16, 7).is_ok());
-        assert!(validate_bcpack_decode_inputs(usize::MAX, usize::MAX, max_blocks + 1, 16, 7).is_err());
+        assert!(
+            validate_bcpack_decode_inputs(usize::MAX, usize::MAX, max_blocks + 1, 16, 7).is_err()
+        );
         // Zero blocks succeeds with empty output.
-        assert_eq!(validate_bcpack_decode_inputs(0, 0, 0, 16, 7).unwrap(), (0, 0));
+        assert_eq!(
+            validate_bcpack_decode_inputs(0, 0, 0, 16, 7).unwrap(),
+            (0, 0)
+        );
 
         // 8-byte BC1 interleaving (2 blocks).
         let ep8 = [1u8, 2, 3, 4, 5, 6, 7, 8];
@@ -1415,10 +1469,16 @@ mod tests {
             // Exercises both a full workgroup and trailing inactive lanes.
             for count in [1, 63, 64, 65, 129] {
                 let len = count as usize * block_bytes as usize / 2;
-                let endpoints: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(17) & 255) as u8).collect();
-                let indices: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(7) & 255) as u8).collect();
-                let expected = bcpack_decode_cpu_reference(&endpoints, &indices, count, block_bytes, format).unwrap();
-                let actual = runner.bcpack_decode_gpu(&endpoints, &indices, count, block_bytes, format)
+                let endpoints: Vec<u8> =
+                    (0..len).map(|i| (i.wrapping_mul(17) & 255) as u8).collect();
+                let indices: Vec<u8> = (0..len)
+                    .map(|i| (i.wrapping_mul(31).wrapping_add(7) & 255) as u8)
+                    .collect();
+                let expected =
+                    bcpack_decode_cpu_reference(&endpoints, &indices, count, block_bytes, format)
+                        .unwrap();
+                let actual = runner
+                    .bcpack_decode_gpu(&endpoints, &indices, count, block_bytes, format)
                     .expect("BCPack GPU unpack failed");
                 assert_eq!(actual, expected, "format {format}, block count {count}");
             }
@@ -1498,7 +1558,10 @@ mod tests {
             let short = vec![0; required - 1];
             for (endpoints, indices) in [(&short, &full), (&full, &short)] {
                 let backend = FaultyBackend::default();
-                assert!(bcpack_decode_with(&backend, endpoints, indices, 2, block_bytes, format).is_err());
+                assert!(
+                    bcpack_decode_with(&backend, endpoints, indices, 2, block_bytes, format)
+                        .is_err()
+                );
                 assert_eq!(backend.allocs.get(), 0, "format {format}");
                 assert_eq!(backend.dispatches.get(), 0, "format {format}");
             }
@@ -1511,8 +1574,12 @@ mod tests {
     fn pass_buffers_are_released_on_every_failure_path() {
         type Pass = fn(&FaultyBackend) -> Result<(), GpuError>;
         let passes: [(&str, usize, Pass); 7] = [
-            ("msaa", 2, |b| msaa_resolve_with(b, &[0; 64], 2, 2, 4, 0).map(drop)),
-            ("cas", 2, |b| cas_9tap_with(b, &[0; 16], 2, 2, 0.5, 0.1).map(drop)),
+            ("msaa", 2, |b| {
+                msaa_resolve_with(b, &[0; 64], 2, 2, 4, 0).map(drop)
+            }),
+            ("cas", 2, |b| {
+                cas_9tap_with(b, &[0; 16], 2, 2, 0.5, 0.1).map(drop)
+            }),
             ("chunk_hash", 3, |b| {
                 let mut prev = [7u32; 2];
                 let result = chunk_dirty_hash_with(b, &[1; 128], &mut prev).map(drop);
@@ -1521,10 +1588,16 @@ mod tests {
                 }
                 result
             }),
-            ("scatter", 1, |b| scatter_upload_with(b, 0xdead_0000, &[(0, 1), (4, 2)])),
+            ("scatter", 1, |b| {
+                scatter_upload_with(b, 0xdead_0000, &[(0, 1), (4, 2)])
+            }),
             ("rect", 2, |b| rect_expand_with(b, &[[0.0; 4]; 3]).map(drop)),
-            ("hud", 1, |b| overlay_hud_with(b, 0xdead_0000, &[16.0], 64, 64, [0, 0, 8, 8], 0.5, 0.5, 0.5)),
-            ("bcpack", 3, |b| bcpack_decode_with(b, &[0; 8], &[0; 8], 1, 16, 7).map(drop)),
+            ("hud", 1, |b| {
+                overlay_hud_with(b, 0xdead_0000, &[16.0], 64, 64, [0, 0, 8, 8], 0.5, 0.5, 0.5)
+            }),
+            ("bcpack", 3, |b| {
+                bcpack_decode_with(b, &[0; 8], &[0; 8], 1, 16, 7).map(drop)
+            }),
         ];
         for (name, buffers, pass) in passes {
             let ok = FaultyBackend::default();
@@ -1533,15 +1606,37 @@ mod tests {
             assert!(ok.live.borrow().is_empty(), "{name} leaked on success");
             assert!(!ok.freed_during_dispatch.get(), "{name}");
             for fail_at in 0..buffers {
-                let b = FaultyBackend { fail_alloc_at: Some(fail_at), ..Default::default() };
-                assert!(pass(&b).is_err(), "{name} ignored allocation failure {fail_at}");
-                assert_eq!(b.dispatches.get(), 0, "{name} dispatched after failed allocation");
-                assert!(b.live.borrow().is_empty(), "{name} leaked after allocation {fail_at} failed");
+                let b = FaultyBackend {
+                    fail_alloc_at: Some(fail_at),
+                    ..Default::default()
+                };
+                assert!(
+                    pass(&b).is_err(),
+                    "{name} ignored allocation failure {fail_at}"
+                );
+                assert_eq!(
+                    b.dispatches.get(),
+                    0,
+                    "{name} dispatched after failed allocation"
+                );
+                assert!(
+                    b.live.borrow().is_empty(),
+                    "{name} leaked after allocation {fail_at} failed"
+                );
             }
-            let b = FaultyBackend { fail_dispatch: true, ..Default::default() };
+            let b = FaultyBackend {
+                fail_dispatch: true,
+                ..Default::default()
+            };
             assert!(pass(&b).is_err(), "{name} ignored dispatch failure");
-            assert!(b.live.borrow().is_empty(), "{name} leaked after dispatch failure");
-            assert!(!b.freed_during_dispatch.get(), "{name} freed a buffer before dispatch");
+            assert!(
+                b.live.borrow().is_empty(),
+                "{name} leaked after dispatch failure"
+            );
+            assert!(
+                !b.freed_during_dispatch.get(),
+                "{name} freed a buffer before dispatch"
+            );
         }
         // Mismatched CAS input is rejected before any allocation.
         let b = FaultyBackend::default();
@@ -1583,16 +1678,37 @@ mod tests {
         let bad = |r: MsaaResolveRegion| {
             validate_msaa_resolve_region(src.len(), dst.len(), &r, samples, 0).is_err()
         };
-        assert!(bad(MsaaResolveRegion { src_rect: [5, 1, 5, 4], ..region }));
-        assert!(bad(MsaaResolveRegion { src_rect: [u32::MAX, 0, 2, 1], ..region }));
-        assert!(bad(MsaaResolveRegion { dst_origin: [4, 2], ..region }));
-        assert!(bad(MsaaResolveRegion { dst_origin: [0, u32::MAX], ..region }));
-        assert!(bad(MsaaResolveRegion { dst_extent: [9, 6], ..region }));
-        assert!(validate_msaa_resolve_region(src.len() - 1, dst.len(), &region, samples, 0).is_err());
+        assert!(bad(MsaaResolveRegion {
+            src_rect: [5, 1, 5, 4],
+            ..region
+        }));
+        assert!(bad(MsaaResolveRegion {
+            src_rect: [u32::MAX, 0, 2, 1],
+            ..region
+        }));
+        assert!(bad(MsaaResolveRegion {
+            dst_origin: [4, 2],
+            ..region
+        }));
+        assert!(bad(MsaaResolveRegion {
+            dst_origin: [0, u32::MAX],
+            ..region
+        }));
+        assert!(bad(MsaaResolveRegion {
+            dst_extent: [9, 6],
+            ..region
+        }));
+        assert!(
+            validate_msaa_resolve_region(src.len() - 1, dst.len(), &region, samples, 0).is_err()
+        );
         // An empty rectangle is a no-op.
         let before = dst.clone();
         for (src_rect, dst_origin) in [([9, 0, 0, 4], [8, 2]), ([0, 7, 2, 0], [1, 6])] {
-            let empty = MsaaResolveRegion { src_rect, dst_origin, ..region };
+            let empty = MsaaResolveRegion {
+                src_rect,
+                dst_origin,
+                ..region
+            };
             msaa_resolve_region_cpu_reference(&src, &mut dst, &empty, samples, 0).unwrap();
         }
         assert_eq!(dst, before);
@@ -1657,14 +1773,16 @@ mod tests {
 
         let barriers = upscaler_interop_barriers(&desc);
         assert_eq!(barriers.len(), 5);
-        assert_eq!(barriers[0].new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(
+            barriers[0].new_layout,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        );
         assert_eq!(barriers[4].new_layout, vk::ImageLayout::GENERAL);
 
         desc.command_buffer = vk::CommandBuffer::null();
         assert!(desc.validate().is_err());
     }
 }
-
 
 // ============================================================================
 // Selective Expensive-Pass Omission (Item 11: STRATA_LEAVE_OUT / STRATA_LEAVE_OUT)
@@ -1688,7 +1806,9 @@ impl LeaveOutFilter {
         let mut omitted_hashes = Vec::new();
         if let Some(raw) = spec {
             for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))
+                if let Some(hex) = token
+                    .strip_prefix("0x")
+                    .or_else(|| token.strip_prefix("0X"))
                     && let Ok(h) = u64::from_str_radix(hex, 16)
                 {
                     omitted_hashes.push(h);
@@ -1705,8 +1825,7 @@ impl LeaveOutFilter {
     }
 
     pub fn from_env() -> Self {
-        let spec = crate::envx::var("STRATA_LEAVE_OUT")
-            .ok();
+        let spec = crate::envx::var("STRATA_LEAVE_OUT").ok();
         Self::from_spec(spec.as_deref())
     }
 
@@ -1715,7 +1834,9 @@ impl LeaveOutFilter {
         let hit = self.omitted_hashes.contains(&shader_hash)
             || (!self.omitted_names.is_empty() && {
                 let lower = pass_name.to_ascii_lowercase();
-                self.omitted_names.iter().any(|n| lower.contains(n.as_str()))
+                self.omitted_names
+                    .iter()
+                    .any(|n| lower.contains(n.as_str()))
             });
         if hit {
             self.omitted_count += 1;
@@ -1734,18 +1855,24 @@ pub fn plan_frame_ambient_passes(
     active_light_count: u32,
     leave_out: &mut LeaveOutFilter,
 ) -> Vec<crate::ambient_rt::LdsAmbientDispatch> {
-    crate::ambient_rt::plan_lds_ambient_passes(mode, width, height, sky_fraction, active_light_count)
-        .into_iter()
-        .filter(|d| {
-            let name = match d.kind {
-                crate::ambient_rt::LdsAmbientPassKind::SkyShare => "sky_share",
-                crate::ambient_rt::LdsAmbientPassKind::TallyRaw => "tally_raw",
-                crate::ambient_rt::LdsAmbientPassKind::BoundRaymiss => "bound_raymiss",
-                crate::ambient_rt::LdsAmbientPassKind::GatherLights => "gather_lights",
-            };
-            !leave_out.should_omit(name, 0)
-        })
-        .collect()
+    crate::ambient_rt::plan_lds_ambient_passes(
+        mode,
+        width,
+        height,
+        sky_fraction,
+        active_light_count,
+    )
+    .into_iter()
+    .filter(|d| {
+        let name = match d.kind {
+            crate::ambient_rt::LdsAmbientPassKind::SkyShare => "sky_share",
+            crate::ambient_rt::LdsAmbientPassKind::TallyRaw => "tally_raw",
+            crate::ambient_rt::LdsAmbientPassKind::BoundRaymiss => "bound_raymiss",
+            crate::ambient_rt::LdsAmbientPassKind::GatherLights => "gather_lights",
+        };
+        !leave_out.should_omit(name, 0)
+    })
+    .collect()
 }
 
 #[cfg(test)]

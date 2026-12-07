@@ -107,7 +107,12 @@ impl FrameDiagSession {
         });
     }
 
-    pub fn record_texlate(&mut self, resource_hash: u64, requested_frame: u64, resident_frame: u64) {
+    pub fn record_texlate(
+        &mut self,
+        resource_hash: u64,
+        requested_frame: u64,
+        resident_frame: u64,
+    ) {
         if !self.texlate_enabled {
             return;
         }
@@ -129,7 +134,12 @@ impl FrameDiagSession {
         }
     }
 
-    pub fn record_frame_health(&mut self, frametime_ms: f64, flash_detected: bool, face_alert: bool) {
+    pub fn record_frame_health(
+        &mut self,
+        frametime_ms: f64,
+        flash_detected: bool,
+        face_alert: bool,
+    ) {
         if frametime_ms > self.report.cardmeter_peak_ms {
             self.report.cardmeter_peak_ms = frametime_ms;
         }
@@ -270,7 +280,10 @@ impl RuntimeXmemCensus {
 
 /// Formats the startup build-version + executable SHA-256 banner (Item 7.1).
 #[allow(dead_code)]
-pub fn format_startup_banner(exe_path: &std::path::Path, build_version: &str) -> Result<String, String> {
+pub fn format_startup_banner(
+    exe_path: &std::path::Path,
+    build_version: &str,
+) -> Result<String, String> {
     let bytes = std::fs::read(exe_path)
         .map_err(|e| format!("failed to read {}: {e}", exe_path.display()))?;
     let digest = crate::preflight::sha256_hex(&bytes);
@@ -310,8 +323,12 @@ pub fn flush_device_loss_report(
         .create(true)
         .append(true)
         .open(log_path)?;
-    let line = serde_json::to_string(report)
-        .unwrap_or_else(|_| format!("{{\"frame\":{},\"reason\":\"{}\"}}", report.frame, report.reason));
+    let line = serde_json::to_string(report).unwrap_or_else(|_| {
+        format!(
+            "{{\"frame\":{},\"reason\":\"{}\"}}",
+            report.frame, report.reason
+        )
+    });
     writeln!(file, "{line}")?;
     file.flush()?;
     file.sync_all()?;
@@ -480,8 +497,16 @@ mod tests {
     #[test]
     fn slow_frame_logger_and_device_loss_flush_work() {
         let mut logger = SlowFrameLogger::new(true);
-        assert!(logger.record_frame(1, 1.0, 16.0, SlowFrameCauses::default()).is_none());
-        assert!(logger.record_frame(2, 2.0, 18.0, SlowFrameCauses::default()).is_none());
+        assert!(
+            logger
+                .record_frame(1, 1.0, 16.0, SlowFrameCauses::default())
+                .is_none()
+        );
+        assert!(
+            logger
+                .record_frame(2, 2.0, 18.0, SlowFrameCauses::default())
+                .is_none()
+        );
         let line = logger
             .record_frame(
                 3,

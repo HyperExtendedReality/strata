@@ -230,21 +230,34 @@ pub fn validate_opaque_triangle_query(
     params: RayProbeInstance,
 ) -> Result<(), GpuError> {
     if !origin.iter().chain(&direction).all(|n| n.is_finite()) {
-        return Err(GpuError::Unsupported("ray probe: non-finite ray origin or direction"));
+        return Err(GpuError::Unsupported(
+            "ray probe: non-finite ray origin or direction",
+        ));
     }
     if direction == [0.0; 3] {
         return Err(GpuError::Unsupported("ray probe: zero ray direction"));
     }
     if !t_max.is_finite() || t_max < 0.0 {
-        return Err(GpuError::Unsupported("ray probe: t_max must be finite and non-negative"));
+        return Err(GpuError::Unsupported(
+            "ray probe: t_max must be finite and non-negative",
+        ));
     }
     if !params.translation.iter().all(|n| n.is_finite()) {
-        return Err(GpuError::Unsupported("ray probe: non-finite instance transform"));
+        return Err(GpuError::Unsupported(
+            "ray probe: non-finite instance transform",
+        ));
     }
     if !triangles.iter().flatten().flatten().all(|n| n.is_finite()) {
-        return Err(GpuError::Unsupported("ray probe: non-finite triangle vertex"));
+        return Err(GpuError::Unsupported(
+            "ray probe: non-finite triangle vertex",
+        ));
     }
-    if triangles.len().checked_mul(3).and_then(|v| u32::try_from(v).ok()).is_none() {
+    if triangles
+        .len()
+        .checked_mul(3)
+        .and_then(|v| u32::try_from(v).ok())
+        .is_none()
+    {
         return Err(GpuError::Unsupported("ray probe: too many triangles"));
     }
     Ok(())
@@ -393,7 +406,9 @@ impl ComputeRunner {
             ));
         }
         if limits.max_instance_count == 0 {
-            return Err(GpuError::Unsupported("ray probe: device reports no TLAS instances"));
+            return Err(GpuError::Unsupported(
+                "ray probe: device reports no TLAS instances",
+            ));
         }
         validate_opaque_triangle_query(triangles, origin, direction, t_max, params)?;
         let build = std::time::Instant::now();
@@ -602,15 +617,17 @@ mod tests {
     fn query_validation_reports_explicit_reasons() {
         let tri = [[[-1.0, -1.0, 2.0], [1.0, -1.0, 2.0], [0.0, 1.0, 2.0]]];
         let ok = RayProbeInstance::default();
-        let check = |tris: &[[[f32; 3]; 3]], o, d, t, p| {
-            validate_opaque_triangle_query(tris, o, d, t, p)
-        };
+        let check =
+            |tris: &[[[f32; 3]; 3]], o, d, t, p| validate_opaque_triangle_query(tris, o, d, t, p);
         assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], 10.0, ok).is_ok());
         assert!(check(&tri, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, ok).is_err());
         assert!(check(&tri, [0.0; 3], [0.0; 3], 10.0, ok).is_err());
         assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], -1.0, ok).is_err());
         assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], f32::INFINITY, ok).is_err());
-        let moved = RayProbeInstance { translation: [f32::INFINITY, 0.0, 0.0], ..ok };
+        let moved = RayProbeInstance {
+            translation: [f32::INFINITY, 0.0, 0.0],
+            ..ok
+        };
         assert!(check(&tri, [0.0; 3], [0.0, 0.0, 1.0], 10.0, moved).is_err());
         let bad = [[[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
         assert!(check(&bad, [0.0; 3], [0.0, 0.0, 1.0], 10.0, ok).is_err());
@@ -652,12 +669,23 @@ mod tests {
         let hit = cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, ok).unwrap();
         assert_eq!((hit.primitive, hit.t), (1, 3.0));
         assert!(cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 2.5, ok).is_none());
-        let back = cpu_closest_opaque_triangle(&scene, [0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 20.0, ok);
+        let back =
+            cpu_closest_opaque_triangle(&scene, [0.0, 0.0, 10.0], [0.0, 0.0, -1.0], 20.0, ok);
         assert_eq!(back.map(|h| h.primitive), Some(0));
-        let masked = RayProbeInstance { instance_mask: 0x0f, ray_mask: 0xf0, ..ok };
-        assert!(cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, masked).is_none());
-        let moved = RayProbeInstance { translation: [0.0, 0.0, 1.0], ..ok };
-        let hit = cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, moved).unwrap();
+        let masked = RayProbeInstance {
+            instance_mask: 0x0f,
+            ray_mask: 0xf0,
+            ..ok
+        };
+        assert!(
+            cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, masked).is_none()
+        );
+        let moved = RayProbeInstance {
+            translation: [0.0, 0.0, 1.0],
+            ..ok
+        };
+        let hit =
+            cpu_closest_opaque_triangle(&scene, [0.0; 3], [0.0, 0.0, 1.0], 20.0, moved).unwrap();
         assert_eq!((hit.primitive, hit.t), (1, 4.0));
     }
 
@@ -680,12 +708,20 @@ mod tests {
         let scene = differential_scene();
         let instances = [
             RayProbeInstance::default(),
-            RayProbeInstance { translation: [0.5, -0.25, 1.0], ..Default::default() },
-            RayProbeInstance { instance_mask: 0x01, ray_mask: 0x02, ..Default::default() },
+            RayProbeInstance {
+                translation: [0.5, -0.25, 1.0],
+                ..Default::default()
+            },
+            RayProbeInstance {
+                instance_mask: 0x01,
+                ray_mask: 0x02,
+                ..Default::default()
+            },
         ];
         for params in instances {
             for (origin, direction, t_max) in differential_rays() {
-                let expected = cpu_closest_opaque_triangle(&scene, origin, direction, t_max, params);
+                let expected =
+                    cpu_closest_opaque_triangle(&scene, origin, direction, t_max, params);
                 let (actual, _) = runner
                     .query_opaque_instance_timed(&scene, origin, direction, t_max, params)
                     .unwrap();
@@ -702,7 +738,10 @@ mod tests {
                             let [u, v] = h.barycentrics;
                             u < 1e-3 || v < 1e-3 || (1.0 - u - v) < 1e-3
                         });
-                        assert!(near_edge, "{origin:?} {params:?}: cpu {e:?} vs device {a:?}");
+                        assert!(
+                            near_edge,
+                            "{origin:?} {params:?}: cpu {e:?} vs device {a:?}"
+                        );
                     }
                 }
             }

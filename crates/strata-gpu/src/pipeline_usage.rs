@@ -335,7 +335,10 @@ impl ComputeRunner {
                 }
             }
         }
-        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut usage = self
+            .pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.directory = Some(directory);
         usage.first_created_before_present = priorities;
         usage.stats = PipelineStats {
@@ -348,11 +351,17 @@ impl ComputeRunner {
     }
 
     pub fn pipeline_stats(&self) -> PipelineStats {
-        self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stats
+        self.pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats
     }
 
     pub fn pipeline_end_present_interval(&self) {
-        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut usage = self
+            .pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.present_interval = usage.present_interval.saturating_add(1);
     }
 
@@ -363,7 +372,10 @@ impl ComputeRunner {
         elapsed: Duration,
         recipe: impl FnOnce() -> Recipe,
     ) {
-        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut usage = self
+            .pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stats = &mut usage.stats;
         if graphics {
             stats.created_graphics += 1;
@@ -382,7 +394,10 @@ impl ComputeRunner {
 
     pub fn flush_pipeline_cache(&self) -> Result<(), crate::context::GpuError> {
         let (directory, pending, mut priorities) = {
-            let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut usage = self
+                .pipeline_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(directory) = usage.directory.clone() else {
                 return Ok(());
             };
@@ -463,7 +478,10 @@ impl ComputeRunner {
             }
             Ok(())
         })();
-        let mut usage = self.pipeline_usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut usage = self
+            .pipeline_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if result.is_err() {
             for (key, recipe) in pending {
                 usage.pending.entry(key).or_insert(recipe);
@@ -631,10 +649,7 @@ mod tests {
 
     #[test]
     fn refused_pipeline_log_persists_and_invalidates_on_fingerprint_change() {
-        let dir = std::env::temp_dir().join(format!(
-            "strata-refused-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("strata-refused-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut log = RefusedPipelineLog::new("amd-24.10", "translator-v1");
@@ -654,10 +669,7 @@ mod tests {
 
     #[test]
     fn purge_incompatible_shader_cache_clears_old_translator_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "strata-purge-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("strata-purge-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(TRANSLATOR_VERSION_FILE), "translator-v1").unwrap();
@@ -666,11 +678,20 @@ mod tests {
         std::fs::write(dir.join(WARM_REFUSED_FILE), b"# fingerprint=x\n").unwrap();
 
         // Same version -> no purge
-        assert_eq!(purge_incompatible_shader_cache(&dir, "translator-v1").unwrap(), 0);
+        assert_eq!(
+            purge_incompatible_shader_cache(&dir, "translator-v1").unwrap(),
+            0
+        );
         // Newer version -> purges all 3 cache files
-        assert_eq!(purge_incompatible_shader_cache(&dir, "translator-v2").unwrap(), 3);
+        assert_eq!(
+            purge_incompatible_shader_cache(&dir, "translator-v2").unwrap(),
+            3
+        );
         // Second call with v2 -> 0 purged
-        assert_eq!(purge_incompatible_shader_cache(&dir, "translator-v2").unwrap(), 0);
+        assert_eq!(
+            purge_incompatible_shader_cache(&dir, "translator-v2").unwrap(),
+            0
+        );
         assert_eq!(bounded_eager_count(1000, DEFAULT_PIPELINE_EAGER), 256);
 
         let _ = std::fs::remove_dir_all(&dir);

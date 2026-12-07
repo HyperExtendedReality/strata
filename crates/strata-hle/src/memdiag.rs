@@ -178,11 +178,12 @@ fn query_process_memory() -> (u64, u64) {
         cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
         ..Default::default()
     };
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok != 0 {
-        (counters.working_set_size as u64, counters.private_usage as u64)
+        (
+            counters.working_set_size as u64,
+            counters.private_usage as u64,
+        )
     } else {
         (0, 0)
     }

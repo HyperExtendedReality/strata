@@ -44,9 +44,9 @@ pub mod tessellation;
 #[doc(hidden)]
 pub mod test_kernels;
 pub mod vendor_fixes;
+pub mod water_tile;
 pub mod wave;
 pub mod wave_ops;
-pub mod water_tile;
 
 use thiserror::Error;
 
@@ -58,7 +58,9 @@ pub enum CompileError {
     Lower(#[from] ssa::LowerError),
     #[error("shader pipeline {0:#018x} skipped by STRATA_SKIP_PIPELINES / RT-off skip list")]
     Skipped(u64),
-    #[error("sampled image offset form (cube, or dynamic/out-of-range offset with a non-level-0 LOD) is not supported by the SPIR-V translator")]
+    #[error(
+        "sampled image offset form (cube, or dynamic/out-of-range offset with a non-level-0 LOD) is not supported by the SPIR-V translator"
+    )]
     UnsupportedSampleOffset,
 }
 
@@ -116,26 +118,10 @@ fn resolve_sample_offsets(module: &mut ssa::SsaModule) -> Result<(), CompileErro
         .flat_map(|block| &mut block.insts)
         .filter(|inst| !inst.dead)
     {
-        let (dim, ext, level_zero_only) = match &mut inst.op {
-            SsaOp::ImageSample {
-                dim,
-                lod,
-                bias,
-                implicit,
-                ext,
-                ..
-            } => {
-                let lz = !*implicit && lod.is_none() && bias.is_none();
-                (*dim, ext, lz)
-            }
-            SsaOp::ImageSampleDref {
-                dim,
-                lod,
-                implicit,
-                ext,
-                ..
-            } => (*dim, ext, !*implicit && lod.is_none()),
-            SsaOp::ImageGather { dim, ext, .. } => (*dim, ext, true),
+        let (dim, ext) = match &mut inst.op {
+            SsaOp::ImageSample { dim, ext, .. } => (*dim, ext),
+            SsaOp::ImageSampleDref { dim, ext, .. } => (*dim, ext),
+            SsaOp::ImageGather { dim, ext, .. } => (*dim, ext),
             _ => continue,
         };
         let Some(off) = ext.offset else {
@@ -157,13 +143,9 @@ fn resolve_sample_offsets(module: &mut ssa::SsaModule) -> Result<(), CompileErro
                 continue;
             }
         }
-        let level_zero_only = level_zero_only
-            && ext.grad.is_none()
-            && ext.bias.is_none()
-            && ext.min_lod.is_none();
-        if !level_zero_only {
-            return Err(CompileError::UnsupportedSampleOffset);
-        }
+        // Non-cube dynamic or out-of-[-8, 7] offsets remain in `ext.offset`
+        // and are folded into coordinates using LOD-aware `OpImageQuerySizeLod`
+        // (and `OpImageQueryLod` for implicit LODs) during SPIR-V emission.
     }
     Ok(())
 }
@@ -276,17 +258,9 @@ pub fn compile_rdna2_with(
 
     // Item 34: Deep Wave64->Wave32 folding + static LDS alias/hazard analysis.
     let fold_cfg = fold::FoldConfig::default();
-    let fold_decision = fold::decide_wave64_fold(
-        &decoded,
-        workgroup_size,
-        wave64,
-        32,
-        fold_cfg,
-    );
-    let mut paired_emitter = paired::PairedLaneEmitter::new(
-        fold_cfg.pair_first,
-        fold_cfg.guard_liveness,
-    );
+    let fold_decision = fold::decide_wave64_fold(&decoded, workgroup_size, wave64, 32, fold_cfg);
+    let mut paired_emitter =
+        paired::PairedLaneEmitter::new(fold_cfg.pair_first, fold_cfg.guard_liveness);
     if matches!(
         fold_decision.mode,
         fold::FoldMode::PairFirstFold | fold::FoldMode::PairedLaneFold
@@ -305,18 +279,19 @@ pub fn compile_rdna2_with(
     }
     let paired_stats = paired_emitter.stats;
 
-    let (mut module, loose_guard_retried) = match ssa::build_ssa_with(&decoded, &wave, workgroup_size, opts) {
-        Ok(m) => (m, false),
-        Err(err) if lower_opts::guard_retry_enabled() => {
-            let mut relaxed = opts.clone();
-            relaxed.exempt_lds_bounds = true;
-            match ssa::build_ssa_with(&decoded, &wave, workgroup_size, &relaxed) {
-                Ok(m) => (m, true),
-                Err(_) => return Err(err.into()),
+    let (mut module, loose_guard_retried) =
+        match ssa::build_ssa_with(&decoded, &wave, workgroup_size, opts) {
+            Ok(m) => (m, false),
+            Err(err) if lower_opts::guard_retry_enabled() => {
+                let mut relaxed = opts.clone();
+                relaxed.exempt_lds_bounds = true;
+                match ssa::build_ssa_with(&decoded, &wave, workgroup_size, &relaxed) {
+                    Ok(m) => (m, true),
+                    Err(_) => return Err(err.into()),
+                }
             }
-        }
-        Err(err) => return Err(err.into()),
-    };
+            Err(err) => return Err(err.into()),
+        };
     if fold_cfg.guard_liveness {
         let _ = fold::elide_dead_guard_selects(&mut module);
     }
@@ -337,13 +312,18 @@ pub fn compile_rdna2_with(
     };
     // Item 2.8: Split-wave64 mask exchanges & idiom passes.
     let is_compute_or_mesh = matches!(module.stage, ssa::Stage::Compute | ssa::Stage::Mesh);
-    let split_wave64_report = wave::analyze_split_wave64_mask_exchanges(&decoded, is_compute_or_mesh);
+    let split_wave64_report =
+        wave::analyze_split_wave64_mask_exchanges(&decoded, is_compute_or_mesh);
     let split_wave64_idioms = passes::analyze_split_wave64_idioms(&decoded, wave64);
     // Item 2.9: LDS-ordered 64-lane wave folding for refused 32-lane shaders (`STRATA_EXACT64`).
     let exact64_fold_plan =
         passes::plan_exact64_lds_fold(&fold_decision, wave64, cache::exact64_enabled());
     // Item 2.14: Underwater volumetric transmission wave32 fallback & retry guard.
-    let host_wave_size = if cache::rdna_wave32_enabled() { 32 } else { wave_size };
+    let host_wave_size = if cache::rdna_wave32_enabled() {
+        32
+    } else {
+        wave_size
+    };
     let underwater_wave32_guard =
         passes::evaluate_underwater_wave32_guard(shader_digest, host_wave_size, wave_size);
     // Item 2.8: Pixel-shader float color output HDR clamp (`STRATA_HDR_CLAMP`).
@@ -407,8 +387,8 @@ pub fn compile_rdna2_with(
     }
     let sampler_cache_entries = sampler_cache.len();
 
-    module.stage_config.early_fragment_tests = opts.early_fragment_tests
-        && cache::early_depth_enabled();
+    module.stage_config.early_fragment_tests =
+        opts.early_fragment_tests && cache::early_depth_enabled();
     module.stage_config.amd_rdna4_get_dimensions_split = opts.amd_rdna4_get_dimensions_split;
     module.stage_config.wave_strategy = wave.strategy;
     module.stage_config.group_pack_factor = if opts.group_pack_factor > 0 {
@@ -420,10 +400,10 @@ pub fn compile_rdna2_with(
             .filter(|&k| matches!(k, 1 | 2 | 4 | 8))
             .unwrap_or(1)
     };
-    module.stage_config.exempt_lds_bounds = opts.exempt_lds_bounds
-        || std::env::var("STRATA_LDS_BOUNDS").is_ok_and(|v| v == "0");
-    module.stage_config.use_radv_bvh64 = opts.use_radv_bvh64
-        || std::env::var("STRATA_RADV_BVH64").is_ok_and(|v| v == "1");
+    module.stage_config.exempt_lds_bounds =
+        opts.exempt_lds_bounds || std::env::var("STRATA_LDS_BOUNDS").is_ok_and(|v| v == "0");
+    module.stage_config.use_radv_bvh64 =
+        opts.use_radv_bvh64 || std::env::var("STRATA_RADV_BVH64").is_ok_and(|v| v == "1");
     module.stage_config.bvh_residency_guard = opts.bvh_residency_guard;
     module.stage_config.sample_mask_override = opts.sample_mask_override.or_else(|| {
         std::env::var("STRATA_SAMPLE_MASK_TWIN")
@@ -548,7 +528,9 @@ pub fn compile_rdna2_with(
         );
         pixel_inputs.sort_unstable();
         pixel_inputs.dedup();
-        Some(ps_masks::analyze_ps_compare_masks_with_wave(&decoded, wave64))
+        Some(ps_masks::analyze_ps_compare_masks_with_wave(
+            &decoded, wave64,
+        ))
     } else {
         None
     };
@@ -679,7 +661,15 @@ mod tests {
             ..Default::default()
         };
         let sample = |dim, lod, bias, implicit, ext| ssa::SsaOp::ImageSample {
-            slot: 0, dim, u: v, v, w: v, lod, bias, implicit, ext,
+            slot: 0,
+            dim,
+            u: v,
+            v,
+            w: v,
+            lod,
+            bias,
+            implicit,
+            ext,
         };
         let reject = |op, packed| {
             let mut m = offset_module(op, packed);
@@ -689,24 +679,59 @@ mod tests {
             ));
         };
 
-        // Dynamic offsets with any LOD but level 0 cannot be folded exactly.
-        reject(sample(ssa::ImageDim::D2, Some(v), None, false, ext(dynamic)), None);
-        reject(sample(ssa::ImageDim::D2Array, None, None, true, ext(dynamic)), None);
-        reject(sample(ssa::ImageDim::D2, None, Some(v), false, ext(dynamic)), None);
-        reject(
-            ssa::SsaOp::ImageSampleDref {
-                slot: 0, dim: ssa::ImageDim::D3, u: v, v, w: v, dref: v, lod: None,
-                implicit: false,
-                ext: ssa::SampleExt { grad: Some(([v; 3], [v; 3])), ..ext(dynamic) },
-            },
-            None,
-        );
-        // Out-of-range constant (x = 31) with explicit LOD.
-        reject(sample(ssa::ImageDim::D2, Some(v), None, false, ext(konst)), Some(31));
+        // Dynamic and out-of-range offsets with explicit, implicit, biased,
+        // and gradient LODs are preserved in `ext.offset` for LOD-aware folding.
+        for (op, packed) in [
+            (
+                sample(ssa::ImageDim::D2, Some(v), None, false, ext(dynamic)),
+                None,
+            ),
+            (
+                sample(ssa::ImageDim::D2Array, None, None, true, ext(dynamic)),
+                None,
+            ),
+            (
+                sample(ssa::ImageDim::D2, None, Some(v), false, ext(dynamic)),
+                None,
+            ),
+            (
+                ssa::SsaOp::ImageSampleDref {
+                    slot: 0,
+                    dim: ssa::ImageDim::D3,
+                    u: v,
+                    v,
+                    w: v,
+                    dref: v,
+                    lod: None,
+                    implicit: false,
+                    ext: ssa::SampleExt {
+                        grad: Some(([v; 3], [v; 3])),
+                        ..ext(dynamic)
+                    },
+                },
+                None,
+            ),
+            (
+                sample(ssa::ImageDim::D2, Some(v), None, false, ext(konst)),
+                Some(31),
+            ),
+        ] {
+            let mut m = offset_module(op, packed);
+            resolve_sample_offsets(&mut m).unwrap();
+            let e = resolved_ext(&m);
+            assert!(e.offset.is_some());
+            assert_eq!(e.const_offset, None);
+        }
         // Cube offsets: never, even constant ones.
         reject(
             ssa::SsaOp::ImageGather {
-                slot: 0, dim: ssa::ImageDim::Cube, u: v, v, w: v, comp: 0, dref: None,
+                slot: 0,
+                dim: ssa::ImageDim::Cube,
+                u: v,
+                v,
+                w: v,
+                comp: 0,
+                dref: None,
                 ext: ext(konst),
             },
             Some(1),
@@ -730,7 +755,13 @@ mod tests {
         for op in [
             sample(ssa::ImageDim::D2, None, None, false, ext(dynamic)),
             ssa::SsaOp::ImageGather {
-                slot: 0, dim: ssa::ImageDim::D2, u: v, v, w: v, comp: 0, dref: None,
+                slot: 0,
+                dim: ssa::ImageDim::D2,
+                u: v,
+                v,
+                w: v,
+                comp: 0,
+                dref: None,
                 ext: ext(dynamic),
             },
         ] {
@@ -739,14 +770,25 @@ mod tests {
             let e = resolved_ext(&m);
             assert_eq!((e.offset, e.const_offset), (Some(dynamic), None));
         }
-        // ...but not with a minimum-LOD clamp, which can move off level 0.
-        reject(
-            sample(
-                ssa::ImageDim::D2, None, None, false,
-                ssa::SampleExt { min_lod: Some(v), ..ext(dynamic) },
-            ),
-            None,
-        );
+        // Dynamic offsets with a minimum-LOD clamp also fold via LOD-aware query.
+        {
+            let mut m = offset_module(
+                sample(
+                    ssa::ImageDim::D2,
+                    None,
+                    None,
+                    false,
+                    ssa::SampleExt {
+                        min_lod: Some(v),
+                        ..ext(dynamic)
+                    },
+                ),
+                None,
+            );
+            resolve_sample_offsets(&mut m).unwrap();
+            let e = resolved_ext(&m);
+            assert_eq!((e.offset, e.const_offset), (Some(dynamic), None));
+        }
 
         // Dead instructions are ignored.
         let mut m = offset_module(
@@ -761,24 +803,41 @@ mod tests {
     fn sample_offset_constants_propagate_through_reversed_chains() {
         use ssa::{ImageDim, SampleExt, SsaInst, SsaOp, Ty, ValueId};
         let v = ValueId(99);
-        let mut m = offset_module(SsaOp::ImageSample {
-            slot: 0, dim: ImageDim::D2, u: v, v, w: v,
-            lod: None, bias: None, implicit: true,
-            ext: SampleExt { offset: Some(ValueId(5)), ..Default::default() },
-        }, None);
+        let mut m = offset_module(
+            SsaOp::ImageSample {
+                slot: 0,
+                dim: ImageDim::D2,
+                u: v,
+                v,
+                w: v,
+                lod: None,
+                bias: None,
+                implicit: true,
+                ext: SampleExt {
+                    offset: Some(ValueId(5)),
+                    ..Default::default()
+                },
+            },
+            None,
+        );
         let mut sample = m.blocks[0].insts.pop().unwrap();
         sample.id = ValueId(10);
         // Definitions are deliberately in reverse order, and include an AND
         // with the same value on both inputs.
         for (id, a, b) in [(5, 4, 4), (4, 3, 1), (3, 2, 1)] {
             m.blocks[0].insts.push(SsaInst {
-                id: ValueId(id), ty: Ty::U32,
-                op: SsaOp::AndU32(ValueId(a), ValueId(b)), dead: false,
+                id: ValueId(id),
+                ty: Ty::U32,
+                op: SsaOp::AndU32(ValueId(a), ValueId(b)),
+                dead: false,
             });
         }
         for (id, value) in [(1, 0x3f), (2, 0x3f)] {
             m.blocks[0].insts.push(SsaInst {
-                id: ValueId(id), ty: Ty::U32, op: SsaOp::ConstU32(value), dead: false,
+                id: ValueId(id),
+                ty: Ty::U32,
+                op: SsaOp::ConstU32(value),
+                dead: false,
             });
         }
         m.blocks[0].insts.push(sample);
@@ -1123,19 +1182,17 @@ mod tests {
         }
         assert!(checked >= 60, "{checked}");
 
-        // Out of the guaranteed range (x = 31) with an explicit LOD: rejected.
-        assert!(matches!(
-            build(0x34, 1, Some(31), ssa::Stage::Compute),
-            Err(CompileError::UnsupportedSampleOffset)
-        ));
-        // ...but exact on a level-zero sample, where it is folded.
+        // Out of the guaranteed range (x = 31) with an explicit LOD: folded via LOD-aware query.
+        let oob_lod = build(0x34, 1, Some(31), ssa::Stage::Compute).unwrap();
+        assert_spirv_valid(&oob_lod.spirv, "offset_lod_out_of_range");
+        // ...and on a level-zero sample.
         let lz = build(0x37, 1, Some(31), ssa::Stage::Compute).unwrap();
         assert_spirv_valid(&lz.spirv, "offset_lz_out_of_range");
-        // Dynamic offsets (v0 = thread id): level-zero sample and gather fold;
-        // explicit-LOD and gradient samples are rejected.
-        for (op, ok) in [(0x37, true), (0x57, true), (0x34, false), (0x32, false)] {
-            let res = build(op, 1, None, ssa::Stage::Compute);
-            assert_eq!(res.is_ok(), ok, "dynamic offset op {op:#x}: {:?}", res.err());
+        // Dynamic offsets (v0 = thread id): level-zero, gather, explicit-LOD, and gradient all fold cleanly.
+        for op in [0x37u32, 0x57, 0x34, 0x32] {
+            let shader = build(op, 1, None, ssa::Stage::Compute)
+                .unwrap_or_else(|e| panic!("dynamic offset op {op:#x}: {e}"));
+            assert_spirv_valid(&shader.spirv, &format!("dynamic_offset_{op:x}"));
         }
     }
 
@@ -1485,7 +1542,11 @@ mod tests {
         let mut m = ssa::SsaModule::new([64, 1, 1]);
         m.storage_slots = 1;
         let a = m.emit(0, ssa::Ty::F32, ssa::SsaOp::ConstF32(0x0000_0001)); // subnormal
-        let b = m.emit(0, ssa::Ty::F32, ssa::SsaOp::ConstF32(f32::INFINITY.to_bits()));
+        let b = m.emit(
+            0,
+            ssa::Ty::F32,
+            ssa::SsaOp::ConstF32(f32::INFINITY.to_bits()),
+        );
         let prod = m.emit(0, ssa::Ty::F32, ssa::SsaOp::MulLegacyF32(a, b));
         let _u = m.emit(0, ssa::Ty::U32, ssa::SsaOp::CvtU32F32(prod));
         let _i = m.emit(0, ssa::Ty::U32, ssa::SsaOp::CvtI32F32(prod));
@@ -1525,6 +1586,9 @@ mod tests {
             }
             i += wc.max(1);
         }
-        assert!(has_is_nan, "expected OpIsNan for saturating cvt / NAN_SCRUB");
+        assert!(
+            has_is_nan,
+            "expected OpIsNan for saturating cvt / NAN_SCRUB"
+        );
     }
 }

@@ -270,15 +270,19 @@ impl WriteCombinedSubrangeSkip {
         let Some(end) = va.checked_add(len) else {
             return;
         };
-        let start_idx = self.wc_ranges.partition_point(|&(s, l)| s.saturating_add(l) < va);
+        let start_idx = self
+            .wc_ranges
+            .partition_point(|&(s, l)| s.saturating_add(l) < va);
         let end_idx = self.wc_ranges.partition_point(|&(s, _)| s <= end);
         let overlapping = &self.wc_ranges[start_idx..end_idx];
         let merged_start = overlapping.first().map_or(va, |&(s, _)| va.min(s));
         let merged_end = overlapping
             .last()
             .map_or(end, |&(s, l)| end.max(s.saturating_add(l)));
-        self.wc_ranges
-            .splice(start_idx..end_idx, [(merged_start, merged_end - merged_start)]);
+        self.wc_ranges.splice(
+            start_idx..end_idx,
+            [(merged_start, merged_end - merged_start)],
+        );
     }
 
     pub fn unmark_wc_subrange(&mut self, va: u64, len: u64) {
@@ -415,7 +419,10 @@ mod tests {
         wc.mark_wc_subrange(0x2000, 0x1000);
         wc.mark_wc_subrange(0x5000, 0x1000);
         let kept = wc.filter_copyback_range(0x1000, 0x6000);
-        assert_eq!(kept, vec![(0x1000, 0x1000), (0x3000, 0x2000), (0x6000, 0x1000)]);
+        assert_eq!(
+            kept,
+            vec![(0x1000, 0x1000), (0x3000, 0x2000), (0x6000, 0x1000)]
+        );
 
         wc.unmark_wc_subrange(0x2000, 0x1000);
         let kept2 = wc.filter_copyback_range(0x1000, 0x3000);
@@ -908,7 +915,6 @@ pub fn detile_sw_64kb_r_x_ocean(tiled: &[u8], width: usize, height: usize, bpp: 
     }
     linear
 }
-
 
 /// Async compute relay copy mode (`STRATA_RELAY_COPY=0|1|2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1417,7 +1423,10 @@ fn scan_under_diff_chunk(
     wide: bool,
     fused: bool,
 ) -> ShadowUnderDiffStats {
-    let len = gpu_shadow.len().min(prior_shadow.len()).min(title_dst.len());
+    let len = gpu_shadow
+        .len()
+        .min(prior_shadow.len())
+        .min(title_dst.len());
     let mut stats = ShadowUnderDiffStats {
         used_wide: wide,
         used_fused: fused,
@@ -1468,7 +1477,10 @@ pub fn scan_shadow_under_diff(
     title_dst: &mut [u8],
     cfg: ShadowUnderDiffConfig,
 ) -> ShadowUnderDiffStats {
-    let len = gpu_shadow.len().min(prior_shadow.len()).min(title_dst.len());
+    let len = gpu_shadow
+        .len()
+        .min(prior_shadow.len())
+        .min(title_dst.len());
     let total_words = len / 4;
     if cfg.threads <= 1 || total_words < cfg.min_words {
         return scan_under_diff_chunk(

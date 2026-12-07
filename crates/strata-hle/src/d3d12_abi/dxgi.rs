@@ -39,34 +39,99 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
     let b = b.to_le_bytes();
     let c = c.to_le_bytes();
     [
-        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6],
+        d[7],
     ]
 }
 
-const IID_IUNKNOWN: [u8; 16] =
+pub(super) const IID_IUNKNOWN: [u8; 16] =
     guid(0x0000_0000, 0x0000, 0x0000, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
-const IID_DXGI_OBJECT: [u8; 16] =
-    guid(0xaec22fb8, 0x76f3, 0x4639, [0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e]);
-const IID_DXGI_DEVICE: [u8; 16] =
-    guid(0x54ec77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
-const IID_DXGI_DEVICE1: [u8; 16] =
-    guid(0x77db970f, 0x6276, 0x48ba, [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c]);
-const IID_DXGI_DEVICE2: [u8; 16] =
-    guid(0x05008617, 0xfbfd, 0x4051, [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9]);
-const IID_DXGI_ADAPTER: [u8; 16] =
-    guid(0x2411e7e1, 0x12ac, 0x4ccf, [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0]);
-const IID_DXGI_ADAPTER1: [u8; 16] =
-    guid(0x29038f61, 0x3839, 0x4626, [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05]);
-const IID_DXGI_ADAPTER2: [u8; 16] =
-    guid(0x0aa1ae0a, 0xfa0e, 0x4b84, [0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5]);
-const IID_DXGI_OUTPUT: [u8; 16] =
-    guid(0xae02eedb, 0xc735, 0x4690, [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa]);
+const IID_DXGI_OBJECT: [u8; 16] = guid(
+    0xaec22fb8,
+    0x76f3,
+    0x4639,
+    [0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e],
+);
+const IID_DXGI_DEVICE: [u8; 16] = guid(
+    0x54ec77fa,
+    0x1377,
+    0x44e6,
+    [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c],
+);
+const IID_DXGI_DEVICE1: [u8; 16] = guid(
+    0x77db970f,
+    0x6276,
+    0x48ba,
+    [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c],
+);
+const IID_DXGI_DEVICE2: [u8; 16] = guid(
+    0x05008617,
+    0xfbfd,
+    0x4051,
+    [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9],
+);
+const IID_DXGI_ADAPTER: [u8; 16] = guid(
+    0x2411e7e1,
+    0x12ac,
+    0x4ccf,
+    [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0],
+);
+const IID_DXGI_ADAPTER1: [u8; 16] = guid(
+    0x29038f61,
+    0x3839,
+    0x4626,
+    [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
+);
+const IID_DXGI_ADAPTER2: [u8; 16] = guid(
+    0x0aa1ae0a,
+    0xfa0e,
+    0x4b84,
+    [0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5],
+);
+const IID_DXGI_OUTPUT: [u8; 16] = guid(
+    0xae02eedb,
+    0xc735,
+    0x4690,
+    [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
+);
+const IID_DXGI_FACTORY: [u8; 16] = guid(
+    0x7b7166ec,
+    0x21c7,
+    0x44ae,
+    [0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69],
+);
+const IID_DXGI_FACTORY1: [u8; 16] = guid(
+    0x770aae78,
+    0xf26f,
+    0x4dba,
+    [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+);
+const IID_DXGI_FACTORY2: [u8; 16] = guid(
+    0x50c83a1c,
+    0xe072,
+    0x4c48,
+    [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0],
+);
 
-const DEVICE_IIDS: [[u8; 16]; 4] =
-    [IID_DXGI_DEVICE2, IID_DXGI_DEVICE1, IID_DXGI_DEVICE, IID_DXGI_OBJECT];
-const ADAPTER_IIDS: [[u8; 16]; 4] =
-    [IID_DXGI_ADAPTER2, IID_DXGI_ADAPTER1, IID_DXGI_ADAPTER, IID_DXGI_OBJECT];
+const DEVICE_IIDS: [[u8; 16]; 4] = [
+    IID_DXGI_DEVICE2,
+    IID_DXGI_DEVICE1,
+    IID_DXGI_DEVICE,
+    IID_DXGI_OBJECT,
+];
+const ADAPTER_IIDS: [[u8; 16]; 4] = [
+    IID_DXGI_ADAPTER2,
+    IID_DXGI_ADAPTER1,
+    IID_DXGI_ADAPTER,
+    IID_DXGI_OBJECT,
+];
 const OUTPUT_IIDS: [[u8; 16]; 2] = [IID_DXGI_OUTPUT, IID_DXGI_OBJECT];
+const FACTORY_IIDS: [[u8; 16]; 4] = [
+    IID_DXGI_FACTORY2,
+    IID_DXGI_FACTORY1,
+    IID_DXGI_FACTORY,
+    IID_DXGI_OBJECT,
+];
 
 /// `IDXGIObject` slots (3..7): the private data methods in DXGI's order,
 /// which is not `ID3D12Object`'s.
@@ -78,6 +143,7 @@ const SLOT_DXGI_GET_PARENT: usize = 6;
 pub const DXGI_DEVICE_VTABLE_LEN: usize = 17;
 pub const DXGI_ADAPTER_VTABLE_LEN: usize = 12;
 pub const DXGI_OUTPUT_VTABLE_LEN: usize = 22;
+pub const DXGI_FACTORY_VTABLE_LEN: usize = 13;
 
 /// Whether `iid` names the device's DXGI view (`IDXGIDevice`..`IDXGIDevice2`).
 pub fn is_dxgi_device_iid(iid: &[u8; 16]) -> bool {
@@ -98,6 +164,7 @@ pub unsafe fn hand_out_dxgi_device(device: *mut c_void, out: *mut *mut c_void) -
 pub struct DxgiDeviceInner;
 pub struct DxgiAdapterInner;
 pub struct DxgiOutputInner;
+pub struct DxgiFactoryInner;
 
 /// The D3D12 device a DXGI object belongs to.
 ///
@@ -122,7 +189,12 @@ unsafe fn read_iid(riid: *const c_void) -> Option<[u8; 16]> {
 ///
 /// # Safety
 /// `this` is one of this module's objects; `riid` null or an IID.
-unsafe fn qi_own(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void, own: &[[u8; 16]]) -> i32 {
+unsafe fn qi_own(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+    own: &[[u8; 16]],
+) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -159,14 +231,20 @@ unsafe fn new_adapter(device: *mut c_void, out: *mut *mut c_void) -> i32 {
 }
 
 /// `GetParent(iid, out)` of a device or output: the adapter.
-unsafe extern "system" fn parent_adapter(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn parent_adapter(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: the title's IID.
     match unsafe { read_iid(riid) } {
         // SAFETY: one of our objects; the title's out pointer.
-        Some(iid) if ADAPTER_IIDS[..3].contains(&iid) => unsafe { new_adapter(device_of(this), out) },
+        Some(iid) if ADAPTER_IIDS[..3].contains(&iid) => unsafe {
+            new_adapter(device_of(this), out)
+        },
         _ => {
             // SAFETY: the title's out pointer.
             unsafe { *out = std::ptr::null_mut() };
@@ -213,7 +291,11 @@ pub static DXGI_DEVICE_VTABLE: [VTableSlot; DXGI_DEVICE_VTABLE_LEN] = {
 
 /// The DXGI view's own interfaces, and the D3D12 device's through the
 /// device (the view is the device, so asking it for them gives the device).
-unsafe extern "system" fn dxgi_device_qi(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn dxgi_device_qi(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     // SAFETY: the title's IID.
     let iid = unsafe { read_iid(riid) };
     if iid.is_some_and(|i| i == IID_IUNKNOWN || console::is_device_iid(&i)) {
@@ -287,7 +369,12 @@ unsafe extern "system" fn dxgi_device_get_latency(_this: *mut c_void, out: *mut 
 }
 
 /// `OfferResources(count, resources, priority)`: nothing is taken back.
-unsafe extern "system" fn dxgi_device_offer(_this: *mut c_void, _count: u32, _resources: *const *mut c_void, _priority: u32) -> i32 {
+unsafe extern "system" fn dxgi_device_offer(
+    _this: *mut c_void,
+    _count: u32,
+    _resources: *const *mut c_void,
+    _priority: u32,
+) -> i32 {
     S_OK
 }
 
@@ -313,7 +400,7 @@ unsafe extern "system" fn dxgi_device_reclaim(
 
 pub static DXGI_ADAPTER_VTABLE: [VTableSlot; DXGI_ADAPTER_VTABLE_LEN] = {
     let mut vt = dxgi_base::<DXGI_ADAPTER_VTABLE_LEN>(slot!(dxgi_adapter_qi));
-    // 6: GetParent (the factory) stays E_NOTIMPL: no title has asked.
+    vt[SLOT_DXGI_GET_PARENT] = slot!(dxgi_adapter_get_parent);
     vt[7] = slot!(dxgi_adapter_enum_outputs);
     vt[8] = slot!(dxgi_adapter_get_desc);
     vt[9] = slot!(dxgi_adapter_check_interface_support);
@@ -322,13 +409,90 @@ pub static DXGI_ADAPTER_VTABLE: [VTableSlot; DXGI_ADAPTER_VTABLE_LEN] = {
     vt
 };
 
-unsafe extern "system" fn dxgi_adapter_qi(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+/// `GetParent(iid, out)` of an adapter: the DXGI factory.
+unsafe extern "system" fn dxgi_adapter_get_parent(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's IID.
+    match unsafe { read_iid(riid) } {
+        Some(iid) if FACTORY_IIDS[..3].contains(&iid) => {
+            // SAFETY: our adapter's device.
+            let factory = Com::boxed(
+                &DXGI_FACTORY_VTABLE,
+                unsafe { device_of(this) },
+                DxgiFactoryInner,
+            );
+            // SAFETY: the title's out pointer.
+            unsafe { *out = factory.cast() };
+            S_OK
+        }
+        _ => {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IDXGIFactory2
+// ---------------------------------------------------------------------------
+
+pub static DXGI_FACTORY_VTABLE: [VTableSlot; DXGI_FACTORY_VTABLE_LEN] = {
+    let mut vt = dxgi_base::<DXGI_FACTORY_VTABLE_LEN>(slot!(dxgi_factory_qi));
+    vt[7] = slot!(dxgi_factory_enum_adapters); // EnumAdapters
+    vt[12] = slot!(dxgi_factory_enum_adapters); // EnumAdapters1
+    vt
+};
+
+unsafe extern "system" fn dxgi_factory_qi(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: as the method's.
+    unsafe { qi_own(this, riid, out, &FACTORY_IIDS) }
+}
+
+/// `EnumAdapters(index, out)` / `EnumAdapters1(index, out)`: adapter 0 is the
+/// console GPU; any other index clears `out` and returns `DXGI_ERROR_NOT_FOUND`.
+unsafe extern "system" fn dxgi_factory_enum_adapters(
+    this: *mut c_void,
+    index: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if index != 0 {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    // SAFETY: our factory's device; the title's out pointer.
+    unsafe { new_adapter(device_of(this), out) }
+}
+
+unsafe extern "system" fn dxgi_adapter_qi(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     // SAFETY: as the method's.
     unsafe { qi_own(this, riid, out, &ADAPTER_IIDS) }
 }
 
 /// `EnumOutputs(index, out)`: output 0 is the display; there is no other.
-unsafe extern "system" fn dxgi_adapter_enum_outputs(this: *mut c_void, index: u32, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn dxgi_adapter_enum_outputs(
+    this: *mut c_void,
+    index: u32,
+    out: *mut *mut c_void,
+) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -338,7 +502,11 @@ unsafe extern "system" fn dxgi_adapter_enum_outputs(this: *mut c_void, index: u3
         return DXGI_ERROR_NOT_FOUND;
     }
     // SAFETY: our adapter's device.
-    let output = Com::boxed(&DXGI_OUTPUT_VTABLE, unsafe { device_of(this) }, DxgiOutputInner);
+    let output = Com::boxed(
+        &DXGI_OUTPUT_VTABLE,
+        unsafe { device_of(this) },
+        DxgiOutputInner,
+    );
     // SAFETY: the title's out pointer.
     unsafe { *out = output.cast() };
     S_OK
@@ -374,7 +542,10 @@ const _: () = {
 
 fn adapter_desc(device: *mut c_void) -> AdapterDesc2 {
     let mut description = [0u16; 128];
-    for (d, s) in description.iter_mut().zip("Strata console GPU".encode_utf16()) {
+    for (d, s) in description
+        .iter_mut()
+        .zip("Strata console GPU".encode_utf16())
+    {
         *d = s;
     }
     let mut luid = [0u32; 2];
@@ -455,7 +626,11 @@ pub static DXGI_OUTPUT_VTABLE: [VTableSlot; DXGI_OUTPUT_VTABLE_LEN] = {
     vt
 };
 
-unsafe extern "system" fn dxgi_output_qi(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "system" fn dxgi_output_qi(
+    this: *mut c_void,
+    riid: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
     // SAFETY: as the method's.
     unsafe { qi_own(this, riid, out, &OUTPUT_IIDS) }
 }
@@ -578,7 +753,10 @@ unsafe extern "system" fn dxgi_output_mode_list_x(
     count: *mut u32,
     modes: *mut ConsoleMode,
 ) -> i32 {
-    let m = ConsoleMode { mode: mode(format), flags: 0 };
+    let m = ConsoleMode {
+        mode: mode(format),
+        flags: 0,
+    };
     // SAFETY: the title's count and array.
     unsafe { write_list(count, modes, &[m]) }
 }
@@ -643,7 +821,8 @@ mod tests {
     type Qi = unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
     type GetObj = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
     type EnumOutputs = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-    type ModeListX = unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32, *mut ConsoleMode) -> i32;
+    type ModeListX =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32, *mut ConsoleMode) -> i32;
 
     /// Slot `i` of `obj`'s table as `F`.
     unsafe fn method<F: Copy>(obj: *mut c_void, i: usize) -> F {
@@ -682,17 +861,26 @@ mod tests {
             let mut count = 0u32;
             assert_eq!(list(output, 0, 0, &mut count, std::ptr::null_mut()), S_OK);
             assert_eq!(count, 1);
-            let mut modes = [ConsoleMode { mode: mode(0), flags: 9 }; 2];
+            let mut modes = [ConsoleMode {
+                mode: mode(0),
+                flags: 9,
+            }; 2];
             count = 2;
             assert_eq!(list(output, 0, 0, &mut count, modes.as_mut_ptr()), S_OK);
             assert_eq!(count, 1);
             assert_eq!(modes[0].mode.refresh, [60, 1]);
-            assert_eq!((modes[0].mode.width, modes[0].mode.height, modes[0].flags), (1920, 1080, 0));
+            assert_eq!(
+                (modes[0].mode.width, modes[0].mode.height, modes[0].flags),
+                (1920, 1080, 0)
+            );
 
             // The DXGI view gives the D3D12 device back.
             let mut back = std::ptr::null_mut();
             let view_qi: Qi = method(dxgi, 0);
-            assert_eq!(view_qi(dxgi, console::DEVICE_IIDS[11].as_ptr().cast(), &mut back), S_OK);
+            assert_eq!(
+                view_qi(dxgi, console::DEVICE_IIDS[11].as_ptr().cast(), &mut back),
+                S_OK
+            );
             assert_eq!(back, dev);
             com_release(back);
 
@@ -715,9 +903,71 @@ mod tests {
             let mut buf = [0xAAu8; 320];
             assert_eq!(dxgi_adapter_get_desc(adapter, buf.as_mut_ptr()), S_OK);
             assert_eq!(&buf[304..], &[0xAA; 16]);
-            assert_eq!(u32::from_le_bytes(buf[256..260].try_into().unwrap()), VENDOR_AMD);
-            assert_eq!(u32::from_le_bytes(buf[296..300].try_into().unwrap()), 0x5354_5241);
+            assert_eq!(
+                u32::from_le_bytes(buf[256..260].try_into().unwrap()),
+                VENDOR_AMD
+            );
+            assert_eq!(
+                u32::from_le_bytes(buf[296..300].try_into().unwrap()),
+                0x5354_5241
+            );
             com_release(adapter);
+            com_release(dev);
+        }
+    }
+
+    #[test]
+    fn console_device_qi_rejects_unsupported_dxgi_device3_and_adapter_returns_factory() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        // IDXGIDevice3: must return E_NOINTERFACE (not the D3D12 device).
+        let iid_dxgi_device3 = guid(
+            0x6007896c,
+            0x3244,
+            0x4afd,
+            [0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23],
+        );
+        unsafe {
+            let qi: Qi = method(dev, 0);
+            let mut out = dev;
+            assert_eq!(
+                qi(dev, iid_dxgi_device3.as_ptr().cast(), &mut out),
+                E_NOINTERFACE
+            );
+            assert!(out.is_null());
+
+            let mut unk = std::ptr::null_mut();
+            assert_eq!(qi(dev, IID_IUNKNOWN.as_ptr().cast(), &mut unk), S_OK);
+            assert_eq!(unk, dev);
+            com_release(unk);
+
+            let mut dxgi = std::ptr::null_mut();
+            assert_eq!(qi(dev, IID_DXGI_DEVICE2.as_ptr().cast(), &mut dxgi), S_OK);
+            assert!(!dxgi.is_null() && dxgi != dev);
+
+            let mut adapter = std::ptr::null_mut();
+            let get_adapter: GetObj = method(dxgi, 7);
+            assert_eq!(get_adapter(dxgi, &mut adapter), S_OK);
+
+            let mut factory = std::ptr::null_mut();
+            let get_parent: Qi = method(adapter, SLOT_DXGI_GET_PARENT);
+            assert_eq!(
+                get_parent(adapter, IID_DXGI_FACTORY2.as_ptr().cast(), &mut factory),
+                S_OK
+            );
+            assert!(!factory.is_null());
+
+            let enum_adapters: EnumOutputs = method(factory, 7);
+            let enum_adapters1: EnumOutputs = method(factory, 12);
+            let mut adapter0 = std::ptr::null_mut();
+            assert_eq!(enum_adapters(factory, 0, &mut adapter0), S_OK);
+            assert!(!adapter0.is_null());
+            let mut stale = adapter0;
+            assert_eq!(enum_adapters1(factory, 1, &mut stale), DXGI_ERROR_NOT_FOUND);
+            assert!(stale.is_null());
+
+            for o in [adapter0, factory, adapter, dxgi] {
+                assert_eq!(com_release(o), 0);
+            }
             com_release(dev);
         }
     }

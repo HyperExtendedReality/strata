@@ -23,7 +23,10 @@ impl Drop for TemporaryOutput {
 
 /// Reap the child on timeout as well as on normal completion. This helper is
 /// shared by both compiler and validator processes so the deadline is tested.
-fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> std::io::Result<Option<std::process::ExitStatus>> {
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -32,7 +35,9 @@ fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> std:
         if Instant::now() >= deadline {
             // The process can exit between try_wait and kill. Always reap it.
             if let Err(error) = child.kill() {
-                if let Some(status) = child.try_wait()? { return Ok(Some(status)); }
+                if let Some(status) = child.try_wait()? {
+                    return Ok(Some(status));
+                }
                 return Err(error);
             }
             child.wait()?;
@@ -189,7 +194,7 @@ fn build_corpus() -> Vec<CorpusCase> {
     irreducible_cfg.push(encode::s_movk_i32(7, 0));
     irreducible_cfg.push(encode::s_cmp_eq_u32(4, 7));
     irreducible_cfg.push(encode::s_cbranch_scc1(3)); // jump into middle of loop (pc=9)
-                                                     // loop header A (pc=6):
+    // loop header A (pc=6):
     irreducible_cfg.extend_from_slice(&encode::v_mov_b32_literal(0, 1));
     irreducible_cfg.push(s_add_u32(4, 4, 6));
     // loop entry B (pc=9):
@@ -294,7 +299,11 @@ fn fixed_corpus_shader_translation_regression_gate() {
         let status = wait_with_timeout(&mut child, Duration::from_secs(30))
             .expect("wait for corpus case")
             .unwrap_or_else(|| panic!("corpus case '{}' timed out after 30 seconds", case.name));
-        assert!(status.success(), "corpus case '{}' failed: {status}", case.name);
+        assert!(
+            status.success(),
+            "corpus case '{}' failed: {status}",
+            case.name
+        );
         if case.expected == ExpectedOutcome::CompileOk {
             let mut header = [0; 4];
             std::fs::File::open(&output_path)
@@ -332,8 +341,11 @@ fn corpus_case_subprocess() {
                 case.name
             );
             strata_shader::spirv_check::check(&shader.spirv).unwrap_or_else(|e| {
-                panic!("corpus case '{}' fails structural SPIR-V validation:
-{e}", case.name)
+                panic!(
+                    "corpus case '{}' fails structural SPIR-V validation:
+{e}",
+                    case.name
+                )
             });
             let path = std::env::var_os("STRATA_CORPUS_OUTPUT").expect("missing corpus output");
             let mut file = std::fs::File::create(path).expect("open corpus output");
@@ -361,8 +373,15 @@ fn timed_out_corpus_child_is_terminated_and_reaped() {
         .env("STRATA_CORPUS_CASE", "__timeout_fixture")
         .spawn()
         .expect("start timeout fixture");
-    assert!(wait_with_timeout(&mut child, Duration::from_millis(200)).unwrap().is_none());
-    assert!(child.try_wait().unwrap().is_some(), "timed-out child was not reaped");
+    assert!(
+        wait_with_timeout(&mut child, Duration::from_millis(200))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "timed-out child was not reaped"
+    );
 }
 
 #[test]

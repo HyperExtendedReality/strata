@@ -225,8 +225,15 @@ mod tests {
 
         let (rewritten, count) = rewrite_keycap_tags(&gfx, &map).unwrap();
         assert_eq!(count, 1);
-        assert_eq!(parse_header(&rewritten).unwrap().file_length as usize, rewritten.len());
-        assert!(rewritten.windows(keycap.len()).any(|w| w == keycap.as_slice()));
+        assert_eq!(
+            parse_header(&rewritten).unwrap().file_length as usize,
+            rewritten.len()
+        );
+        assert!(
+            rewritten
+                .windows(keycap.len())
+                .any(|w| w == keycap.as_slice())
+        );
     }
 
     #[test]

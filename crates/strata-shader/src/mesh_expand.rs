@@ -32,7 +32,12 @@ pub const DEFAULT_MESH_EXPANSION_MB: u32 = 64;
 pub fn mesh_expansion_enabled() -> bool {
     std::env::var("STRATA_MESH_EXPANSION")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
 }
 
 /// Returns the configured meshlet expansion staging budget in MiB (`STRATA_MESH_EXPANSION_MB`,

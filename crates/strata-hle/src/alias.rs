@@ -57,7 +57,10 @@ pub enum PageList {
     None,
     Same,
     OnStack,
-    Changed { entries: u8, stale: u8 },
+    Changed {
+        entries: u8,
+        stale: u8,
+    },
     NotPages,
 }
 
@@ -237,7 +240,12 @@ mod tests {
         ledger.record_payload_write(
             0x2000_0000,
             &data,
-            |_| Some(Backing { page: 7, kind: "xmem" }),
+            |_| {
+                Some(Backing {
+                    page: 7,
+                    kind: "xmem",
+                })
+            },
             PageList::Same,
         );
         assert_eq!(ledger.verify_page(7, &data), Some(true));

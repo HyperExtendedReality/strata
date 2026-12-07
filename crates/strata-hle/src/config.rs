@@ -400,13 +400,9 @@ impl StrataConfig {
             if title_toml.exists() {
                 match std::fs::read_to_string(&title_toml) {
                     Ok(text) => {
-                        values.extend(
-                            config_values(&text)
-                                .into_iter()
-                                .filter(|(key, _)| {
-                                    key.starts_with("gpu.") || key.starts_with("runtime.")
-                                }),
-                        );
+                        values.extend(config_values(&text).into_iter().filter(|(key, _)| {
+                            key.starts_with("gpu.") || key.starts_with("runtime.")
+                        }));
                     }
                     Err(_) => {
                         let _ = quarantine_damaged_toml(&title_toml);

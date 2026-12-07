@@ -281,11 +281,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.translator_version, 4);
-        assert_eq!(cfg.negotiate(true, true, true, true), FsrApiVersion::Fsr412Pc);
-        assert_eq!(cfg.negotiate(false, true, true, true), FsrApiVersion::Fsr400);
-        assert_eq!(cfg.negotiate(false, false, true, true), FsrApiVersion::Fsr317Fallback);
-        assert_eq!(cfg.negotiate(false, false, false, true), FsrApiVersion::Fsr230SdkFallback);
-        assert_eq!(cfg.negotiate(false, false, false, false), FsrApiVersion::BilinearFallback);
+        assert_eq!(
+            cfg.negotiate(true, true, true, true),
+            FsrApiVersion::Fsr412Pc
+        );
+        assert_eq!(
+            cfg.negotiate(false, true, true, true),
+            FsrApiVersion::Fsr400
+        );
+        assert_eq!(
+            cfg.negotiate(false, false, true, true),
+            FsrApiVersion::Fsr317Fallback
+        );
+        assert_eq!(
+            cfg.negotiate(false, false, false, true),
+            FsrApiVersion::Fsr230SdkFallback
+        );
+        assert_eq!(
+            cfg.negotiate(false, false, false, false),
+            FsrApiVersion::BilinearFallback
+        );
     }
 
     #[test]
@@ -388,8 +403,10 @@ impl LiveFrameGenControls {
     }
 
     pub fn set_backend(&self, backend: FrameGenBackend) {
-        self.fg_backend
-            .store(Self::encode_backend(backend), std::sync::atomic::Ordering::Release);
+        self.fg_backend.store(
+            Self::encode_backend(backend),
+            std::sync::atomic::Ordering::Release,
+        );
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
@@ -408,13 +425,11 @@ impl LiveFrameGenControls {
     }
 
     pub fn fsr_version(&self) -> u32 {
-        self.fsr_version
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.fsr_version.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

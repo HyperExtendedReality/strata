@@ -5,6 +5,7 @@
 //! absent on older Intel/AMD CPUs (`clwb`, `rdpid`). Decoding and emulating
 //! them on illegal-instruction faults prevents `0xC000001D` / `SIGILL` crashes.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,7 +40,32 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
     fn GetCurrentProcessorNumber() -> u32;
     fn GetCurrentThreadId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn VirtualAlloc(
+        lp_address: *mut c_void,
+        dw_size: usize,
+        fl_allocation_type: u32,
+        fl_protect: u32,
+    ) -> *mut c_void;
+    fn VirtualProtect(
+        lp_address: *mut c_void,
+        dw_size: usize,
+        fl_new_protect: u32,
+        lpfl_old_protect: *mut u32,
+    ) -> i32;
+    fn FlushInstructionCache(
+        h_process: *mut c_void,
+        lp_base_address: *const c_void,
+        dw_size: usize,
+    ) -> i32;
 }
+
+#[cfg(windows)]
+const MEM_COMMIT: u32 = 0x0000_1000;
+#[cfg(windows)]
+const MEM_RESERVE: u32 = 0x0000_2000;
+#[cfg(windows)]
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
 #[cfg(windows)]
 const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
@@ -131,6 +157,22 @@ pub fn clzero_bulk_enabled() -> bool {
 /// `STRATA_CLZERO_ASK=1`: logs each fused counted `CLZERO` bulk-clear site.
 pub fn clzero_ask_enabled() -> bool {
     crate::envx::var("STRATA_CLZERO_ASK").is_ok_and(|v| v == "1")
+}
+
+/// `STRATA_PATCH_WAITS` (default `true`): patches `monitorx`/`mwaitx` in-place
+/// on first fault (`STRATA_PATCH_WAITS=0` disables patching and emulates each fault).
+pub fn patch_waits_enabled() -> bool {
+    crate::envx::var("STRATA_PATCH_WAITS")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// `STRATA_PATCH_CLZERO` (default `true`): patches 12-byte `clzero; add rax, 0x40; cmp rax, reg; jb`
+/// loops in-place with a `jmp rel32` to a plain-store trampoline (`STRATA_PATCH_CLZERO=0` disables).
+pub fn patch_clzero_enabled() -> bool {
+    crate::envx::var("STRATA_PATCH_CLZERO")
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 /// `STRATA_CPU_INSN_STATS=1`: enables periodic CPU instruction emulation stats logging.
@@ -283,8 +325,25 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let ctx = unsafe { &mut *(*info).context_record };
-    let code = unsafe { std::slice::from_raw_parts(ctx.rip as *const u8, 15) };
-    if let Some(i) = crate::bmi_emu::lookup_patched_cnt_at(ctx.rip, code).or_else(|| crate::bmi_emu::decode(code)) {
+    // Snapshot the faulting instruction bytes under the patch lock so a second
+    // thread that faulted before the first thread finished patching can resume
+    // cleanly at the installed replacement or trampoline without re-decoding
+    // half-written or already-patched bytes.
+    let mut snapshot = [0u8; 16];
+    {
+        let installed = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::ptr::copy_nonoverlapping(ctx.rip as *const u8, snapshot.as_mut_ptr(), 16);
+        }
+        if let Some(resume) = lookup_replacement_locked(&installed, ctx.rip as usize, &snapshot) {
+            ctx.rip = resume as u64;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    let code = &snapshot[..15];
+    if let Some(i) = crate::bmi_emu::lookup_patched_cnt_at(ctx.rip, code)
+        .or_else(|| crate::bmi_emu::decode(code))
+    {
         unsafe { run_bmi(ctx, &i) };
         ctx.rip += i.len as u64;
         EMULATED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -311,8 +370,20 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     };
 
     match insn {
+        ConsoleInsn::MonitorWaitX { len } => {
+            if len == 3
+                && patch_waits_enabled()
+                && let Some(patch_bytes) = monitorx_mwaitx_patch_bytes(code)
+                && unsafe {
+                    patch_code_atomic(ctx.rip as usize, &code[..3], patch_bytes, ctx.rip as usize)
+                }
+            {
+                PATCHED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            std::hint::spin_loop();
+            ctx.rip += len as u64;
+        }
         ConsoleInsn::Clwb { len }
-        | ConsoleInsn::MonitorWaitX { len }
         | ConsoleInsn::Wbnoinvd { len }
         | ConsoleInsn::Prefetchw { len }
         | ConsoleInsn::Clflushopt { len }
@@ -327,6 +398,15 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
             ctx.rip += len as u64;
         }
         ConsoleInsn::Clzero { len } => {
+            if patch_clzero_enabled()
+                && match_clzero_cmp_loop(code).is_some()
+                && let Some(stub) = unsafe { try_patch_clzero_loop(ctx.rip as usize, &code[..12]) }
+            {
+                PATCHED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
+                EMULATED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
+                ctx.rip = stub as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if clzero_bulk_enabled()
                 && let Some(fused) = match_clzero_loop(code)
                 && ctx.rcx > 1
@@ -744,6 +824,247 @@ impl ThreadRegionCache {
     }
 }
 
+/// Recorded in-place replacement at a patched RIP so concurrent late faults
+/// on other threads can resume cleanly at `resume`.
+#[derive(Debug, Clone)]
+pub(crate) struct PatchReplacement {
+    pub bytes: Box<[u8]>,
+    pub resume: usize,
+}
+
+/// Serialises changing code protection, publishing replacements, and reading
+/// faulting instruction bytes on concurrent faults.
+static PATCHING: Mutex<BTreeMap<usize, PatchReplacement>> = Mutex::new(BTreeMap::new());
+
+/// Looks up an installed replacement at `rip` whose patched bytes match `snapshot`.
+pub(crate) fn lookup_replacement_locked(
+    installed: &BTreeMap<usize, PatchReplacement>,
+    rip: usize,
+    snapshot: &[u8],
+) -> Option<usize> {
+    let rep = installed.get(&rip)?;
+    if snapshot.starts_with(&rep.bytes) {
+        Some(rep.resume)
+    } else {
+        None
+    }
+}
+
+/// Computes an aligned 16-byte word with `patch` spliced at `at & 15`, or `None`
+/// if the patch would cross a 16-byte boundary.
+pub fn with_patch_u128(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
+    let offset = at & 15;
+    if offset + patch.len() > 16 {
+        return None;
+    }
+    let mut bytes = word.to_le_bytes();
+    bytes[offset..offset + patch.len()].copy_from_slice(patch);
+    Some(u128::from_le_bytes(bytes))
+}
+
+/// Encodes `jmp rel32` at `at` targeting `to`, if reachable within `i32` displacement.
+pub fn jump_rel32(at: usize, to: usize) -> Option<[u8; 5]> {
+    let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xE9, a, b, c, d])
+}
+
+/// Recognizes a 12-byte `clzero; add rax, 0x40; cmp rax, reg; jb -12` loop
+/// (`0F 01 FC`, `48 83 C0 40`, `[48|4C] 39 C0..FF` with `reg != rax`, `72 F4`)
+/// and returns the 3-byte `cmp rax, reg` instruction.
+pub fn match_clzero_cmp_loop(code: &[u8]) -> Option<[u8; 3]> {
+    if code.len() < 12 {
+        return None;
+    }
+    if code[0..3] != [0x0F, 0x01, 0xFC]
+        || code[3..7] != [0x48, 0x83, 0xC0, 0x40]
+        || code[10..12] != [0x72, 0xF4]
+    {
+        return None;
+    }
+    let cmp = [code[7], code[8], code[9]];
+    if !matches!(cmp[0], 0x48 | 0x4C)
+        || cmp[1] != 0x39
+        || (cmp[2] & 0xC7) != 0xC0
+        || (cmp[0] == 0x48 && cmp[2] == 0xC0)
+    {
+        return None;
+    }
+    Some(cmp)
+}
+
+/// Emits a plain-store trampoline at `stub` equivalent to the 12-byte
+/// `clzero; add rax, 0x40; cmp rax, reg; jb -12` loop at `at`.
+/// Preserves all registers and flags (saves `rcx` on the stack around the 8 qword stores).
+pub fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
+    if !matches!(cmp[0], 0x48 | 0x4C)
+        || cmp[1] != 0x39
+        || (cmp[2] & 0xC7) != 0xC0
+        || (cmp[0] == 0x48 && cmp[2] == 0xC0)
+    {
+        return None;
+    }
+    let mut code = vec![
+        0x51, // push rcx
+        0x48, 0x89, 0xC1, // mov rcx, rax
+        0x48, 0x83, 0xE1, 0xC0, // and rcx, -64
+    ];
+    for k in 0..8u8 {
+        code.extend([0x48, 0xC7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8*k], 0
+    }
+    code.push(0x59); // pop rcx
+    code.extend([0x48, 0x83, 0xC0, 0x40]); // add rax, 0x40
+    code.extend(cmp); // cmp rax, reg
+    let back = -(code.len() as i64 + 2);
+    code.extend([0x72, i8::try_from(back).ok()? as u8]); // jb stub
+    let end = stub.checked_add(code.len())?;
+    code.extend(jump_rel32(end, at.checked_add(12)?)?);
+    Some(code)
+}
+
+#[cfg(windows)]
+static CLZERO_STUBS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+#[cfg(windows)]
+const CLZERO_STUBS_LEN: usize = 64 << 10;
+
+#[cfg(windows)]
+fn flush_icache(at: usize, len: usize) -> bool {
+    unsafe { FlushInstructionCache(GetCurrentProcess(), at as *const c_void, len) != 0 }
+}
+
+#[cfg(windows)]
+fn alloc_near_code(at: usize) -> Option<usize> {
+    let base = at & !0xFFFF;
+    (0x10_0000usize..0x7000_0000)
+        .step_by(0x10_0000)
+        .flat_map(|d| [base.checked_sub(d), base.checked_add(d)])
+        .flatten()
+        .find_map(|place| {
+            let got = unsafe {
+                VirtualAlloc(
+                    place as *mut c_void,
+                    CLZERO_STUBS_LEN,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            } as usize;
+            (got != 0).then_some(got)
+        })
+}
+
+/// Atomically patches `was` -> `new` at `at` using `cmpxchg16b` under `PATCHING` lock,
+/// recording `resume` so concurrent late faults at `at` resume cleanly.
+#[cfg(windows)]
+unsafe fn patch_code_atomic(at: usize, was: &[u8], new: &[u8], resume: usize) -> bool {
+    let len = new.len();
+    if len != was.len() || (at & 15) + len > 16 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return false;
+        }
+        let mut installed = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let word = (at & !15) as *mut u128;
+        let here = (at & 15)..(at & 15) + len;
+        let mut old = 0u32;
+        if unsafe { VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            return false;
+        }
+        let mut now = unsafe {
+            std::arch::x86_64::cmpxchg16b(word, 0, 0, Ordering::SeqCst, Ordering::SeqCst)
+        };
+        let done = loop {
+            let bytes = &now.to_le_bytes()[here.clone()];
+            let Some(next) = (bytes == was)
+                .then(|| with_patch_u128(now, at, new))
+                .flatten()
+            else {
+                break false;
+            };
+            let there = unsafe {
+                std::arch::x86_64::cmpxchg16b(word, now, next, Ordering::SeqCst, Ordering::SeqCst)
+            };
+            if there == now {
+                break true;
+            }
+            now = there;
+        };
+        unsafe { VirtualProtect(word.cast(), 16, old, &mut old) };
+        if !done {
+            return false;
+        }
+        let _ = flush_icache(at, len);
+        installed.insert(
+            at,
+            PatchReplacement {
+                bytes: new.into(),
+                resume,
+            },
+        );
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (at, was, new, resume);
+        false
+    }
+}
+
+/// Patches a 12-byte `clzero; add rax, 0x40; cmp rax, reg; jb -12` loop at `at`
+/// by emitting a plain-store trampoline and atomically replacing the first 5 bytes
+/// with `jmp rel32` to the trampoline. Returns the trampoline address on success.
+#[cfg(windows)]
+unsafe fn try_patch_clzero_loop(at: usize, code: &[u8]) -> Option<usize> {
+    let cmp = match_clzero_cmp_loop(code)?;
+    if (at & 15) + 5 > 16 || clzero_stub(at, at, cmp).is_none() {
+        return None;
+    }
+    let mut stubs = CLZERO_STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chosen = None;
+    for (i, (place, used)) in stubs.iter().enumerate() {
+        if *used >= CLZERO_STUBS_LEN {
+            continue;
+        }
+        let stub = *place + *used;
+        let Some(body) = clzero_stub(at, stub, cmp) else {
+            continue;
+        };
+        if body.len() > CLZERO_STUBS_LEN - *used {
+            continue;
+        }
+        let Some(jmp) = jump_rel32(at, stub) else {
+            continue;
+        };
+        chosen = Some((i, body, jmp));
+        break;
+    }
+    if chosen.is_none() {
+        let place = alloc_near_code(at)?;
+        let pair = (clzero_stub(at, place, cmp), jump_rel32(at, place));
+        stubs.push((place, 0));
+        let (Some(body), Some(jmp)) = pair else {
+            return None;
+        };
+        chosen = Some((stubs.len() - 1, body, jmp));
+    }
+    let (i, body, jmp) = chosen?;
+    let (place, used) = &mut stubs[i];
+    let stub = *place + *used;
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+    if !flush_icache(stub, body.len()) {
+        return None;
+    }
+    *used += body.len().next_multiple_of(16);
+    drop(stubs);
+    if unsafe { patch_code_atomic(at, &code[..5], &jmp, stub) } {
+        Some(stub)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,5 +1149,64 @@ mod tests {
         cache.insert(0x1000, 0x4000, true);
         assert_eq!(cache.lookup(0x1234), Some(true));
         assert_eq!(cache.lookup(0x5000), None);
+    }
+
+    #[test]
+    fn clzero_cmp_loop_codegen_and_boundary_checks() {
+        // clzero; add rax, 0x40; cmp rax, rdx; jb -12
+        let cmp_rdx_loop = [
+            0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4,
+        ];
+        let cmp = match_clzero_cmp_loop(&cmp_rdx_loop).expect("must match cmp rax, rdx");
+        assert_eq!(cmp, [0x48, 0x39, 0xD0]);
+
+        // Reject `cmp rax, rax` (0x48 0x39 0xC0)
+        let cmp_rax_loop = [
+            0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xC0, 0x72, 0xF4,
+        ];
+        assert_eq!(match_clzero_cmp_loop(&cmp_rax_loop), None);
+
+        // Emit trampoline stub and verify jmp rel32 back to at + 12
+        let at = 0x1_0000_0000usize;
+        let stub = 0x1_0001_0000usize;
+        let body = clzero_stub(at, stub, cmp).expect("stub codegen must succeed");
+        assert_eq!(body[0], 0x51); // push rcx
+        assert_eq!(body[body.len() - 5], 0xE9); // jmp rel32
+        let rel = i32::from_le_bytes(body[body.len() - 4..].try_into().unwrap());
+        let jmp_end = (stub + body.len()) as i64;
+        assert_eq!(jmp_end + rel as i64, (at + 12) as i64);
+
+        // 16-byte boundary splicing checks
+        let word = 0x0011_2233_4455_6677_8899_AABB_CCDD_EEFFu128;
+        let patched = with_patch_u128(word, 0x1000, &MWAITX_PAUSE_PATCH).unwrap();
+        assert_eq!(&patched.to_le_bytes()[0..3], &MWAITX_PAUSE_PATCH);
+        // Crossing 16-byte boundary must return None
+        assert_eq!(with_patch_u128(word, 0x100E, &MWAITX_PAUSE_PATCH), None);
+    }
+
+    #[test]
+    fn concurrent_fault_replacement_lookup_is_safe() {
+        let mut table = BTreeMap::new();
+        let rip = 0x7FF6_0000_1000usize;
+        let stub = 0x7FF6_0001_0000usize;
+        let jmp = jump_rel32(rip, stub).unwrap();
+        table.insert(
+            rip,
+            PatchReplacement {
+                bytes: jmp.into(),
+                resume: stub,
+            },
+        );
+
+        // Matching patched bytes resume at stub
+        let mut snap = [0x90u8; 16];
+        snap[..5].copy_from_slice(&jmp);
+        assert_eq!(lookup_replacement_locked(&table, rip, &snap), Some(stub));
+
+        // Mismatched bytes (e.g. unmapped/reused code) do not match
+        let orig = [
+            0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4, 0, 0, 0, 0,
+        ];
+        assert_eq!(lookup_replacement_locked(&table, rip, &orig), None);
     }
 }

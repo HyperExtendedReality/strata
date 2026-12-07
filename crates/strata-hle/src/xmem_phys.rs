@@ -152,7 +152,10 @@ impl PlaceholderTable {
         flags: u32,
     ) -> Result<usize, &'static str> {
         // `MEM_COMMIT | MEM_REPLACE_PLACEHOLDER` replaces too, as Windows takes it.
-        if flags & MEM_REPLACE_PLACEHOLDER == 0 || flags & (MEM_RESERVE | MEM_COMMIT) == 0 || size == 0 {
+        if flags & MEM_REPLACE_PLACEHOLDER == 0
+            || flags & (MEM_RESERVE | MEM_COMMIT) == 0
+            || size == 0
+        {
             return Err("invalid replace_placeholder flags");
         }
         let aligned = round_up_aligned(size, XMEM_PAGE_BYTES).ok_or("size overflow")?;
@@ -383,7 +386,8 @@ impl Below4GiBReservation {
             }
             // Scan downward from 3.5 GiB in 64 MiB steps so we stay well below 4 GiB.
             let step: usize = 64 * 1024 * 1024;
-            let mut candidate: usize = (FOUR_GIB_CEILING as usize).saturating_sub(size) & !(step - 1);
+            let mut candidate: usize =
+                (FOUR_GIB_CEILING as usize).saturating_sub(size) & !(step - 1);
             while candidate >= 0x1000_0000 {
                 let ptr = unsafe {
                     VirtualAlloc(
@@ -425,7 +429,11 @@ impl Below4GiBReservation {
         if self.base != 0 {
             const MEM_RELEASE: u32 = 0x8000;
             unsafe extern "system" {
-                fn VirtualFree(lp_address: *mut std::ffi::c_void, dw_size: usize, dw_free_type: u32) -> i32;
+                fn VirtualFree(
+                    lp_address: *mut std::ffi::c_void,
+                    dw_size: usize,
+                    dw_free_type: u32,
+                ) -> i32;
             }
             unsafe {
                 let _ = VirtualFree(self.base as *mut std::ffi::c_void, 0, MEM_RELEASE);
@@ -886,7 +894,9 @@ impl PhysicalPagePool {
                 continue;
             }
             self.allocated.insert(pfn, true);
-            self.lazy_commit.pages.insert(pfn, PageCommitState::Reserved);
+            self.lazy_commit
+                .pages
+                .insert(pfn, PageCommitState::Reserved);
             out.push(pfn);
         }
         out
@@ -1212,16 +1222,22 @@ mod tests {
     #[test]
     fn validates_large_pages_fallback_and_era_reserved_bits() {
         // XMEM_LARGE_PAGES (0x20000000) maps to 2 MiB alignment in ordinary memory.
-        let (kind, protect, align) =
-            validate_xmem_virtual_alloc(MEM_COMMIT | MEM_RESERVE | XMEM_LARGE_PAGES, 0x0001_0002, 0x04)
-                .expect("valid large page alloc");
+        let (kind, protect, align) = validate_xmem_virtual_alloc(
+            MEM_COMMIT | MEM_RESERVE | XMEM_LARGE_PAGES,
+            0x0001_0002,
+            0x04,
+        )
+        .expect("valid large page alloc");
         assert_eq!(kind, MEM_COMMIT | MEM_RESERVE);
         assert_eq!(protect, 0x04);
         assert_eq!(align, XMEM_LARGE_PAGE_BYTES);
 
         // Non-zero ERA reserved bits (upper 32 bits) must be rejected.
         assert!(validate_xmem_virtual_alloc(MEM_COMMIT | MEM_RESERVE, 1u64 << 32, 0x04).is_err());
-        assert_eq!(round_up_aligned(1, XMEM_LARGE_PAGE_BYTES), Some(XMEM_LARGE_PAGE_BYTES));
+        assert_eq!(
+            round_up_aligned(1, XMEM_LARGE_PAGE_BYTES),
+            Some(XMEM_LARGE_PAGE_BYTES)
+        );
     }
 
     #[test]
@@ -1254,8 +1270,13 @@ mod tests {
         let mut tbl = PlaceholderTable::new();
         let base = 0x1_0000_0000usize;
         let len = 4 * XMEM_PAGE_BYTES;
-        tbl.reserve_placeholder(base, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS)
-            .expect("reserve placeholder");
+        tbl.reserve_placeholder(
+            base,
+            len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+        )
+        .expect("reserve placeholder");
         assert_eq!(tbl.region_count(), 1);
 
         // Split middle 64 KiB page -> 3 placeholders.
@@ -1278,9 +1299,10 @@ mod tests {
         .expect("replace middle placeholder");
 
         // Coalescing across a replaced region must fail.
-        assert!(tbl
-            .free_placeholder(base, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
-            .is_err());
+        assert!(
+            tbl.free_placeholder(base, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
+                .is_err()
+        );
 
         // Release middle region, then release remaining.
         assert_eq!(
@@ -1415,7 +1437,10 @@ mod tests {
         let mut pool = PhysicalPagePool::new();
         let mut space = AddressSpace::new();
         let pfns = pool.alloc_pages(2);
-        let mapped = pool.map_pages_single_lock(&mut space, &[(0x4000_0000, pfns[0]), (0x4001_0000, pfns[1])]);
+        let mapped = pool.map_pages_single_lock(
+            &mut space,
+            &[(0x4000_0000, pfns[0]), (0x4001_0000, pfns[1])],
+        );
         assert_eq!(mapped, 2);
 
         let mut holes = SplitHoleMap::new();
@@ -1431,7 +1456,14 @@ mod tests {
         let total = (200 * 1024 * 1024) as u64;
         let chunks = split_lazy_reserve_sections(total, max_chunk);
         assert_eq!(chunks.len(), 4);
-        assert_eq!(chunks[0], LazySectionChunk { section_index: 0, offset: 0, size: max_chunk });
+        assert_eq!(
+            chunks[0],
+            LazySectionChunk {
+                section_index: 0,
+                offset: 0,
+                size: max_chunk
+            }
+        );
         assert_eq!(chunks[1].offset, max_chunk as u64);
         assert_eq!(chunks[2].size, max_chunk);
         assert_eq!(chunks[3].size, 8 * 1024 * 1024);
@@ -1445,11 +1477,17 @@ mod tests {
         let mut space = AddressSpace::new();
         let pfns = pool.alloc_pages(2);
         assert!(pool.lazy_commit_mut().on_cpu_fault_commit(pfns[0]));
-        assert_eq!(pool.lazy_commit().home_lookup(pfns[0]), Some(PageCommitState::Committed));
+        assert_eq!(
+            pool.lazy_commit().home_lookup(pfns[0]),
+            Some(PageCommitState::Committed)
+        );
         let released = pool.release_local_physical_pages(&mut space, &[pfns[0]]);
         assert_eq!(released, 1);
         assert_eq!(pool.lazy_commit().home_lookup(pfns[0]), None);
         assert_eq!(pool.lazy_commit().local_releases(), 1);
-        assert_eq!(pool.lazy_commit().home_lookup(pfns[1]), Some(PageCommitState::Reserved));
+        assert_eq!(
+            pool.lazy_commit().home_lookup(pfns[1]),
+            Some(PageCommitState::Reserved)
+        );
     }
 }

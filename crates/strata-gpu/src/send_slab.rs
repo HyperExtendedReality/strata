@@ -136,13 +136,12 @@ impl WcSubrangeElisionConfig {
         F: Fn(&str) -> Option<String>,
     {
         let first = |a: &str, b: &str| get(a).or_else(|| get(b));
-        let subrange_no_back = get("STRATA_WC_SUBRANGE_NO_BACK")
-            .is_none_or(|v| v.trim() != "0");
+        let subrange_no_back = get("STRATA_WC_SUBRANGE_NO_BACK").is_none_or(|v| v.trim() != "0");
         let min_kb = first("STRATA_WC_NO_BACK_MIN_KB", "WC_NO_BACK_MIN_KB")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(4);
-        let copy_plain = first("STRATA_COPY_PLAIN", "KELVAROQ_COPY_PLAIN")
-            .is_none_or(|v| v.trim() != "0");
+        let copy_plain =
+            first("STRATA_COPY_PLAIN", "KELVAROQ_COPY_PLAIN").is_none_or(|v| v.trim() != "0");
         Self {
             subrange_no_back,
             min_elide_bytes: min_kb * 1024,
@@ -157,7 +156,11 @@ impl WcSubrangeElisionConfig {
 
     /// Returns `true` if an in-process `copy-plain` copy can be eliminated because
     /// source and destination share direct physical backing with matching layout.
-    pub const fn can_elide_plain_copy(&self, same_physical_backing: bool, linear_layout: bool) -> bool {
+    pub const fn can_elide_plain_copy(
+        &self,
+        same_physical_backing: bool,
+        linear_layout: bool,
+    ) -> bool {
         self.copy_plain && same_physical_backing && linear_layout
     }
 }
@@ -200,11 +203,7 @@ pub struct RebarPreflightReport {
 }
 
 impl RebarPreflightReport {
-    pub fn evaluate(
-        requested: bool,
-        gpu_upload_heap_supported: bool,
-        vram_bytes: u64,
-    ) -> Self {
+    pub fn evaluate(requested: bool, gpu_upload_heap_supported: bool, vram_bytes: u64) -> Self {
         if !requested {
             return Self {
                 requested,
@@ -241,11 +240,7 @@ impl RebarPreflightReport {
         }
     }
 
-    pub fn from_env_and_adapter<F>(
-        get: F,
-        gpu_upload_heap_supported: bool,
-        vram_bytes: u64,
-    ) -> Self
+    pub fn from_env_and_adapter<F>(get: F, gpu_upload_heap_supported: bool, vram_bytes: u64) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -262,9 +257,8 @@ mod tests {
 
     #[test]
     fn send_own_slab_allocates_wraps_and_uses_not_zeroed() {
-        let mut slab = SendOwnSlab::parse_from(|k| {
-            (k == "VESPER_SEND_OWN_SLAB_MB").then(|| "128".into())
-        });
+        let mut slab =
+            SendOwnSlab::parse_from(|k| (k == "VESPER_SEND_OWN_SLAB_MB").then(|| "128".into()));
         assert_eq!(slab.capacity_bytes, 128 * 1024 * 1024);
         assert!(slab.create_not_zeroed);
         assert_eq!(slab.alloc(64 * 1024 * 1024, 4096), Some(0));
@@ -295,15 +289,30 @@ mod tests {
         assert!(cfg.can_elide_plain_copy(true, true));
 
         let runs = coalesce_physical_scatter_runs(&[
-            PhysicalRun { phys_addr: 0x1000, byte_len: 0x1000 },
-            PhysicalRun { phys_addr: 0x2000, byte_len: 0x2000 },
-            PhysicalRun { phys_addr: 0x8000, byte_len: 0x1000 },
+            PhysicalRun {
+                phys_addr: 0x1000,
+                byte_len: 0x1000,
+            },
+            PhysicalRun {
+                phys_addr: 0x2000,
+                byte_len: 0x2000,
+            },
+            PhysicalRun {
+                phys_addr: 0x8000,
+                byte_len: 0x1000,
+            },
         ]);
         assert_eq!(
             runs,
             vec![
-                PhysicalRun { phys_addr: 0x1000, byte_len: 0x3000 },
-                PhysicalRun { phys_addr: 0x8000, byte_len: 0x1000 },
+                PhysicalRun {
+                    phys_addr: 0x1000,
+                    byte_len: 0x3000
+                },
+                PhysicalRun {
+                    phys_addr: 0x8000,
+                    byte_len: 0x1000
+                },
             ]
         );
     }
@@ -370,7 +379,8 @@ mod fill_forward_tests {
         assert!(pol.can_fill_forward(4096));
         assert!(!pol.can_fill_forward(4097));
 
-        let off = FillForwardPolicy::from_lookup(|k| (k == "VESPER_FILL_FORWARD").then(|| "0".into()));
+        let off =
+            FillForwardPolicy::from_lookup(|k| (k == "VESPER_FILL_FORWARD").then(|| "0".into()));
         assert!(!off.can_fill_forward(256));
     }
 }
@@ -524,7 +534,10 @@ mod rebar_and_clean_skip_tests {
         let prev = vec![0u8; 4096 * 4];
         src[4096 + 10] = 0x42;
         src[4096 * 3 + 5] = 0x99;
-        assert_eq!(pol.dirty_upload_runs(&src, &prev), vec![(4096, 4096), (12288, 4096)]);
+        assert_eq!(
+            pol.dirty_upload_runs(&src, &prev),
+            vec![(4096, 4096), (12288, 4096)]
+        );
 
         let off = CleanPageUploadSkipPolicy::parse_from(|k| {
             (k == "STRATA_UPLOAD_SKIP_CLEAN").then(|| "0".into())

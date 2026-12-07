@@ -283,7 +283,11 @@ where
             let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             frame_times_ms.push(dt_ms.max(0.001));
         }
-        scorecards.push(compute_scene_scorecard(&scene.id, &scene.name, &frame_times_ms));
+        scorecards.push(compute_scene_scorecard(
+            &scene.id,
+            &scene.name,
+            &frame_times_ms,
+        ));
     }
     build_circuit_report(&script.title, scorecards)
 }

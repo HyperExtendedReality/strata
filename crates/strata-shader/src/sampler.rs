@@ -318,7 +318,9 @@ pub fn rewrite_sampler_waterfalls(module: &mut SsaModule) -> WaterfallRewriteRep
     }
 
     if !report.non_uniform_tags.is_empty() {
-        report.required_capabilities.push(SPV_CAP_SHADER_NON_UNIFORM);
+        report
+            .required_capabilities
+            .push(SPV_CAP_SHADER_NON_UNIFORM);
     }
 
     report
@@ -602,7 +604,10 @@ mod tests {
 
         let report = rewrite_sampler_waterfalls(&mut m);
         assert_eq!(report.rewritten_loops.len(), 1);
-        assert_eq!(report.required_capabilities, vec![SPV_CAP_SHADER_NON_UNIFORM]);
+        assert_eq!(
+            report.required_capabilities,
+            vec![SPV_CAP_SHADER_NON_UNIFORM]
+        );
         assert_eq!(
             report.non_uniform_tags,
             vec![NonUniformTag {
@@ -611,7 +616,10 @@ mod tests {
                 decoration: SPV_DEC_NON_UNIFORM,
             }]
         );
-        assert_eq!(report.rewritten_loops[0].eliminated_first_lanes, vec![first_lane]);
+        assert_eq!(
+            report.rewritten_loops[0].eliminated_first_lanes,
+            vec![first_lane]
+        );
         assert_eq!(report.rewritten_loops[0].image_ops.len(), 1);
 
         // Control flow is collapsed to straight-line branches.
@@ -634,11 +642,10 @@ mod tests {
         let (mut m, _idx, _first_lane) = build_waterfall_module();
         let stats = crate::opt::optimize(&mut m);
         assert_eq!(stats.collapsed_waterfalls, 1);
-        assert!(
-            !m.blocks
-                .iter()
-                .any(|b| matches!(b.term, Terminator::Loop { .. } | Terminator::BackEdge { .. }))
-        );
+        assert!(!m.blocks.iter().any(|b| matches!(
+            b.term,
+            Terminator::Loop { .. } | Terminator::BackEdge { .. }
+        )));
         assert!(
             !m.blocks
                 .iter()

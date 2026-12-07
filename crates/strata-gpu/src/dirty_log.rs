@@ -486,11 +486,8 @@ pub fn wait_resident_policy() -> WaitResidentPolicy {
 /// Marks a batch of `(addr, len)` view-memory ranges as write-watched in a
 /// single lock acquisition, returning the number of non-empty ranges registered.
 pub fn watch_batch(ranges: &[(u64, u64)]) -> usize {
-    let mut non_empty: Vec<(u64, u64)> = ranges
-        .iter()
-        .copied()
-        .filter(|&(_, len)| len > 0)
-        .collect();
+    let mut non_empty: Vec<(u64, u64)> =
+        ranges.iter().copied().filter(|&(_, len)| len > 0).collect();
     if non_empty.is_empty() {
         return 0;
     }

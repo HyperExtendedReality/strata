@@ -246,7 +246,9 @@ pub fn clear_rt_queue_gate_bit(flags: u32) -> (u32, bool) {
 /// `Ok(false)` if already patched, or `Err` on bounds/signature mismatch.
 pub fn apply_half_rate_code_patch(image: &mut [u8], offset: usize) -> Result<bool, &'static str> {
     let end = offset.checked_add(4).ok_or("offset overflow")?;
-    let slot = image.get_mut(offset..end).ok_or("patch site out of bounds")?;
+    let slot = image
+        .get_mut(offset..end)
+        .ok_or("patch site out of bounds")?;
     if slot == HALF_RATE_PATCHED_BYTES {
         return Ok(false);
     }

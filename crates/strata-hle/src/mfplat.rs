@@ -91,7 +91,8 @@ const ID3D12_DEVICE_GET_ADAPTER_LUID: usize = 43;
 /// `IDXGIFactory4::EnumAdapterByLuid` is vtable slot 26.
 const IDXGI_FACTORY4_ENUM_ADAPTER_BY_LUID: usize = 26;
 
-type QueryInterfaceFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+type QueryInterfaceFn =
+    unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
 type ResetDeviceFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32;
 type SetMultithreadProtectedFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
@@ -203,35 +204,36 @@ pub unsafe fn create_d3d11_bridge(luid: Option<Luid>) -> Result<*mut c_void, i32
         let create_device: D3D11CreateDeviceFn = std::mem::transmute(create_addr);
         let adapter = luid.and_then(|l| adapter_for_luid(l));
 
-        let try_create = |adapter_ptr: *mut c_void, driver_type: i32, flags: u32| -> Result<*mut c_void, i32> {
-            let mut dev: *mut c_void = std::ptr::null_mut();
-            let mut ctx: *mut c_void = std::ptr::null_mut();
-            let mut fl: u32 = 0;
-            let hr = create_device(
-                adapter_ptr,
-                driver_type,
-                std::ptr::null_mut(),
-                flags,
-                D3D_FEATURE_LEVELS.as_ptr(),
-                D3D_FEATURE_LEVELS.len() as u32,
-                D3D11_SDK_VERSION,
-                &mut dev,
-                &mut fl,
-                &mut ctx,
-            );
-            if !ctx.is_null() {
-                com_release(ctx);
-            }
-            if hr >= 0 && !dev.is_null() {
-                enable_multithread_protection(dev);
-                Ok(dev)
-            } else {
-                if !dev.is_null() {
-                    com_release(dev);
+        let try_create =
+            |adapter_ptr: *mut c_void, driver_type: i32, flags: u32| -> Result<*mut c_void, i32> {
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                let mut ctx: *mut c_void = std::ptr::null_mut();
+                let mut fl: u32 = 0;
+                let hr = create_device(
+                    adapter_ptr,
+                    driver_type,
+                    std::ptr::null_mut(),
+                    flags,
+                    D3D_FEATURE_LEVELS.as_ptr(),
+                    D3D_FEATURE_LEVELS.len() as u32,
+                    D3D11_SDK_VERSION,
+                    &mut dev,
+                    &mut fl,
+                    &mut ctx,
+                );
+                if !ctx.is_null() {
+                    com_release(ctx);
                 }
-                Err(hr)
-            }
-        };
+                if hr >= 0 && !dev.is_null() {
+                    enable_multithread_protection(dev);
+                    Ok(dev)
+                } else {
+                    if !dev.is_null() {
+                        com_release(dev);
+                    }
+                    Err(hr)
+                }
+            };
 
         let mut last_hr = E_FAIL;
         let flag_sets = [
@@ -338,7 +340,10 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
-            && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
+            && let (Some(h), Some(l)) = (
+                (b[i + 1] as char).to_digit(16),
+                (b[i + 2] as char).to_digit(16),
+            )
         {
             out.push((h * 16 + l) as u8);
             i += 3;
@@ -370,7 +375,11 @@ impl LocalWavCapture {
     }
 
     /// Creates a local 16-bit PCM WAV file at `path`.
-    pub fn create(path: &std::path::Path, sample_rate: u32, channels: u16) -> std::io::Result<Self> {
+    pub fn create(
+        path: &std::path::Path,
+        sample_rate: u32,
+        channels: u16,
+    ) -> std::io::Result<Self> {
         use std::io::Write;
         let ch = channels.max(1);
         let rate = sample_rate.max(1000);
@@ -525,8 +534,7 @@ mod tests {
 
     #[test]
     fn local_wav_capture_writes_valid_riff_header_and_pcm() {
-        let path =
-            std::env::temp_dir().join(format!("strata-mf-cap-{}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!("strata-mf-cap-{}.wav", std::process::id()));
         let mut cap = LocalWavCapture::create(&path, 48_000, 2).unwrap();
         cap.write_f32(&[0.5, -0.5, 1.0, -1.0]).unwrap();
         let data_bytes = cap.finish().unwrap();

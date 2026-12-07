@@ -257,10 +257,7 @@ mod tests {
 
     #[test]
     fn hot_ab_polls_and_diffs_changes() {
-        let dir = std::env::temp_dir().join(format!(
-            "strata_hot_ab_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("strata_hot_ab_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("hot_ab.cfg");
         std::fs::write(&file, "# comment\nSTRATA_CAS=1\nSTRATA_FG=0\n").unwrap();

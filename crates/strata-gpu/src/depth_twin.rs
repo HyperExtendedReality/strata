@@ -156,7 +156,10 @@ pub fn depth_twins_enabled() -> bool {
 
 pub fn depth_twins_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     match get("STRATA_DEPTH_TWINS") {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
         None => true,
     }
 }
@@ -216,8 +219,14 @@ mod f118_120_and_inplace_tests {
         assert!(is_depth_uav_guest_fmt(119));
         assert!(is_depth_uav_guest_fmt(120));
         assert!(!is_depth_uav_guest_fmt(121));
-        assert_eq!(depth_twin_format_for_guest_fmt(118), Some(DepthTwinFormat::D24UnormS8Uint));
-        assert_eq!(depth_twin_format_for_guest_fmt(120), Some(DepthTwinFormat::D32FloatS8Uint));
+        assert_eq!(
+            depth_twin_format_for_guest_fmt(118),
+            Some(DepthTwinFormat::D24UnormS8Uint)
+        );
+        assert_eq!(
+            depth_twin_format_for_guest_fmt(120),
+            Some(DepthTwinFormat::D32FloatS8Uint)
+        );
 
         let mut guard = InplaceSlotGuard::default();
         assert!(guard.can_reclaim_slot(7));

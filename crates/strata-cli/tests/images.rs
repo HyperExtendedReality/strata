@@ -401,7 +401,10 @@ fn rgb9e5_typed_stores_match_shared_exponent_reference_words() {
     let Some(runner) = runner() else { return };
     let buffer = runner.alloc_bda_buffer(4).unwrap();
     let cases = [
-        ([1.0f32, 0.5, 0.25], (16 << 27) | (64 << 18) | (128 << 9) | 256),
+        (
+            [1.0f32, 0.5, 0.25],
+            (16 << 27) | (64 << 18) | (128 << 9) | 256,
+        ),
         ([-1.0, 2f32.powi(-24), 0.0], 1 << 9),
         ([65_408.0, 0.0, 32_768.0], (31 << 27) | (256 << 18) | 511),
     ];
@@ -416,7 +419,9 @@ fn rgb9e5_typed_stores_match_shared_exponent_reference_words() {
         prog.extend_from_slice(&tbuffer_store_format_idx(4, 3, 0, 4, 81, 0));
         prog.push(s_endpgm());
         let shader = compile_rdna2_to_spirv(&prog, [1, 1, 1]).unwrap();
-        runner.dispatch_spirv(&shader.spirv, &bytes, [1, 1, 1]).unwrap();
+        runner
+            .dispatch_spirv(&shader.spirv, &bytes, [1, 1, 1])
+            .unwrap();
         assert_eq!(unsafe { buffer.as_slice::<u32>(1)[0] }, expected, "{rgb:?}");
     }
     runner.free_bda_buffer(buffer);
@@ -435,7 +440,11 @@ fn rgb9e5_volume_samples_point_and_trilinear_through_console_descriptors() {
     let runner = Arc::new(runner);
     let uma = Arc::new(Mutex::new(UmaManager::new()));
     let mut desc = ImageDescriptor {
-        width: 2, height: 2, depth: 2, kind: ImageKind::Tex3D, format: 81,
+        width: 2,
+        height: 2,
+        depth: 2,
+        kind: ImageKind::Tex3D,
+        format: 81,
         ..t_sharp(0, 0, XYZW)
     };
     let (tiling, footprint) = source_layout(&desc, 4).unwrap();
@@ -455,8 +464,12 @@ fn rgb9e5_volume_samples_point_and_trilinear_through_console_descriptors() {
             return;
         };
         desc.base_address = alloc.console_va;
-        let image = unsafe { std::slice::from_raw_parts_mut(alloc.cpu_ptr().unwrap(), footprint * 2) };
-        for (slice, dest) in tight.chunks_exact(16).zip(image.chunks_exact_mut(footprint)) {
+        let image =
+            unsafe { std::slice::from_raw_parts_mut(alloc.cpu_ptr().unwrap(), footprint * 2) };
+        for (slice, dest) in tight
+            .chunks_exact(16)
+            .zip(image.chunks_exact_mut(footprint))
+        {
             retile(&desc, 4, tiling, slice, dest);
         }
     }
@@ -468,7 +481,12 @@ fn rgb9e5_volume_samples_point_and_trilinear_through_console_descriptors() {
     prog.push(s_waitcnt());
     prog.push(v_lshlrev_b32_imm(2, 4, 0));
     for channel in 0..4u8 {
-        prog.extend_from_slice(&global_store_dword(2, 4 + channel, 0, u16::from(channel) * 4));
+        prog.extend_from_slice(&global_store_dword(
+            2,
+            4 + channel,
+            0,
+            u16::from(channel) * 4,
+        ));
     }
     prog.push(s_endpgm());
 
@@ -478,7 +496,10 @@ fn rgb9e5_volume_samples_point_and_trilinear_through_console_descriptors() {
         sgprs[18] = filter;
         let got = floats(&run_through_queue(&runner, &uma, &prog, sgprs));
         for sample in got.chunks_exact(4) {
-            assert!(sample[..3].iter().all(|&v| close(v, expected)), "{sample:?}");
+            assert!(
+                sample[..3].iter().all(|&v| close(v, expected)),
+                "{sample:?}"
+            );
             assert_eq!(sample[3], 1.0);
         }
     }
@@ -497,7 +518,10 @@ fn rgb9e5_image_store_repacks_guest_bytes_and_samples_through_a_second_view() {
         };
         (alloc.console_va, alloc.cpu_ptr().unwrap())
     };
-    let desc = ImageDescriptor { format: 81, ..t_sharp(va, 0, XYZW) };
+    let desc = ImageDescriptor {
+        format: 81,
+        ..t_sharp(va, 0, XYZW)
+    };
     let mut sgprs = [0u32; 32];
     sgprs[8..16].copy_from_slice(&desc.encode());
     run_through_queue(&runner, &uma, &image_store_8x8(), sgprs);
@@ -512,7 +536,12 @@ fn rgb9e5_image_store_repacks_guest_bytes_and_samples_through_a_second_view() {
         ..desc
     };
     sgprs[8..16].copy_from_slice(&other.encode());
-    let got = floats(&run_through_queue(&runner, &uma, &image_sample_lz_fixed(), sgprs));
+    let got = floats(&run_through_queue(
+        &runner,
+        &uma,
+        &image_sample_lz_fixed(),
+        sgprs,
+    ));
     for sample in got.chunks_exact(4) {
         assert_eq!(sample, [0.5, 1.0, 0.0, 1.0]);
     }

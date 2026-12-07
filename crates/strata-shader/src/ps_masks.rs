@@ -71,9 +71,9 @@ fn operand_matches_mask(op: &Operand, dst: Option<u8>, wave64: bool) -> bool {
 
 fn reads_mask(inst: &Inst, dst: Option<u8>, wave64: bool) -> bool {
     match inst {
-        Inst::VCndMaskB32 { .. }
-        | Inst::SCBranchVccz { .. }
-        | Inst::SCBranchVccnz { .. } => dst.is_none(),
+        Inst::VCndMaskB32 { .. } | Inst::SCBranchVccz { .. } | Inst::SCBranchVccnz { .. } => {
+            dst.is_none()
+        }
         Inst::SAndSaveExecB64 { src0, .. }
         | Inst::SOrSaveExecB64 { src0, .. }
         | Inst::SMovB32 { src0, .. }
@@ -215,7 +215,7 @@ pub fn plan_ps_half_waves(decoded: &[DecodedInst], wave64: bool) -> PsHalfWavePl
 }
 
 pub use crate::passes::{
-    guard_inactive_pixel_quad_reads, restore_early_z_on_sampled_mark_ps, SampledMarkEarlyZReport,
+    SampledMarkEarlyZReport, guard_inactive_pixel_quad_reads, restore_early_z_on_sampled_mark_ps,
 };
 
 #[cfg(test)]

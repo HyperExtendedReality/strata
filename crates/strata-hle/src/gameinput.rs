@@ -129,11 +129,7 @@ impl RawInputKeyboard {
                 hwnd_target: hwnd as isize,
             };
             let ok = unsafe {
-                RegisterRawInputDevices(
-                    &dev,
-                    1,
-                    std::mem::size_of::<RawInputDevice>() as u32,
-                ) != 0
+                RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RawInputDevice>() as u32) != 0
             };
             self.registered = ok;
             if ok {
@@ -356,7 +352,9 @@ impl LiveInputControls {
 
     /// Scales a raw microsecond timestamp by `time_scale`.
     pub fn scale_timestamp_us(&self, raw_us: u64) -> u64 {
-        ((raw_us as f64) * (self.time_scale as f64)).round().max(0.0) as u64
+        ((raw_us as f64) * (self.time_scale as f64))
+            .round()
+            .max(0.0) as u64
     }
 }
 
@@ -473,8 +471,10 @@ impl InputRecorder {
             } else {
                 keys_str
                     .split(',')
-                    .map(|hex| u8::from_str_radix(hex, 16)
-                        .map_err(|_| format!("invalid key on line {}", idx + 1)))
+                    .map(|hex| {
+                        u8::from_str_radix(hex, 16)
+                            .map_err(|_| format!("invalid key on line {}", idx + 1))
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             };
             frames.push(RecordedInputFrame {
@@ -671,10 +671,7 @@ fn playstation_glyphs_and_mirrored_sony_pad_deduplication() {
         prompt_glyph_for_family(ControllerFamily::PlayStation, BTN_B),
         "Circle"
     );
-    assert_eq!(
-        prompt_glyph_for_family(ControllerFamily::Xbox, BTN_A),
-        "A"
-    );
+    assert_eq!(prompt_glyph_for_family(ControllerFamily::Xbox, BTN_A), "A");
     assert_eq!(
         prompt_glyph_for_family(ControllerFamily::KeyboardMouse, BTN_A),
         "Space"
@@ -872,9 +869,7 @@ impl GameInputManager {
 
     /// Polls the autonomous A-button trigger file and injects `BTN_A` into `gp` when active.
     pub fn apply_a_pulse(&mut self, gp: &mut GamepadState) -> bool {
-        self.a_pulse
-            .as_mut()
-            .is_some_and(|p| p.poll_and_apply(gp))
+        self.a_pulse.as_mut().is_some_and(|p| p.poll_and_apply(gp))
     }
 
     /// Replaces the automated camera-spin bench driver (`STRATA_SPIN`).
@@ -933,7 +928,8 @@ impl GameInputManager {
         {
             let milliseconds = self.current_timestamp_us() / 1000;
             let mut cursor = [0i32; 2];
-            let have_cursor = !scripted && focused && unsafe { GetCursorPos(cursor.as_mut_ptr()) } != 0;
+            let have_cursor =
+                !scripted && focused && unsafe { GetCursorPos(cursor.as_mut_ptr()) } != 0;
             if let Some(playback) = &mut self.playback {
                 playback.advance(crate::thunks::frame_counts().0, milliseconds);
                 keys.extend(playback.pressed.iter().copied());
@@ -1025,8 +1021,16 @@ impl GameInputManager {
                 }
                 self.current_mouse = MouseState {
                     buttons,
-                    position_x: if have_cursor { i64::from(cursor[0]) } else { self.current_mouse.position_x },
-                    position_y: if have_cursor { i64::from(cursor[1]) } else { self.current_mouse.position_y },
+                    position_x: if have_cursor {
+                        i64::from(cursor[0])
+                    } else {
+                        self.current_mouse.position_x
+                    },
+                    position_y: if have_cursor {
+                        i64::from(cursor[1])
+                    } else {
+                        self.current_mouse.position_y
+                    },
                     ..self.current_mouse
                 };
             } else if !focused {
@@ -1144,9 +1148,10 @@ impl GameInputManager {
         timestamp_us: u64,
         device_id: Option<u32>,
     ) -> Option<&InputReading> {
-        self.history.iter().rev().find(|r| {
-            r.timestamp_us <= timestamp_us && device_id.is_none_or(|d| r.device_id == d)
-        })
+        self.history
+            .iter()
+            .rev()
+            .find(|r| r.timestamp_us <= timestamp_us && device_id.is_none_or(|d| r.device_id == d))
     }
 
     /// Inject a gamepad state snapshot (used by host adapters or tests).
@@ -1158,7 +1163,10 @@ impl GameInputManager {
     pub fn push_gamepad_for_device(&mut self, device_id: u32, state: GamepadState) -> u64 {
         self.current_gamepad = state;
         // A gamepad reading also answers UI navigation queries.
-        self.record(GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_UI_NAVIGATION, device_id)
+        self.record(
+            GAME_INPUT_KIND_GAMEPAD | GAME_INPUT_KIND_UI_NAVIGATION,
+            device_id,
+        )
     }
 
     pub fn push_mouse(&mut self, state: MouseState) -> u64 {
@@ -1215,9 +1223,7 @@ impl GameInputManager {
         let matching: Vec<ReadingCallback> = self
             .reading_callbacks
             .iter()
-            .filter(|e| {
-                (e.kind_mask & kind) != 0 && e.device_id.is_none_or(|d| d == device_id)
-            })
+            .filter(|e| (e.kind_mask & kind) != 0 && e.device_id.is_none_or(|d| d == device_id))
             .map(|e| std::sync::Arc::clone(&e.callback))
             .collect();
         self.history.push_back(reading.clone());
@@ -1236,9 +1242,10 @@ impl GameInputManager {
         kind_mask: u32,
         device_id: Option<u32>,
     ) -> Option<&InputReading> {
-        self.history.iter().rev().find(|r| {
-            (r.kind & kind_mask) != 0 && device_id.is_none_or(|d| r.device_id == d)
-        })
+        self.history
+            .iter()
+            .rev()
+            .find(|r| (r.kind & kind_mask) != 0 && device_id.is_none_or(|d| r.device_id == d))
     }
 
     pub fn get_next_reading(&self, after_id: u64, kind_mask: u32) -> Option<&InputReading> {
@@ -1510,8 +1517,8 @@ impl OverlayChordDetector {
     /// Update with the current gamepad button bitmask and monotonic timestamp in ms.
     /// Returns `true` on the rising edge when the 250 ms hold threshold is crossed.
     pub fn update(&mut self, buttons: u32, now_ms: u64) -> bool {
-        let both = (buttons & (BTN_LEFT_THUMB | BTN_RIGHT_THUMB))
-            == (BTN_LEFT_THUMB | BTN_RIGHT_THUMB);
+        let both =
+            (buttons & (BTN_LEFT_THUMB | BTN_RIGHT_THUMB)) == (BTN_LEFT_THUMB | BTN_RIGHT_THUMB);
         if !both {
             self.held_since_ms = None;
             self.fired = false;
@@ -1589,7 +1596,11 @@ impl KbmPromptRewriter {
         let mut replacements = Vec::new();
         for line in ini.lines() {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with(';')
+                || trimmed.starts_with('[')
+            {
                 continue;
             }
             if let Some((k, v)) = trimmed.split_once('=') {

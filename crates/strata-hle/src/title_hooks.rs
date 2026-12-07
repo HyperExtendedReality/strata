@@ -7,7 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// and jump straight to the Initial Interactive Screen (IIS).
 pub fn skip_to_iis_enabled() -> bool {
     crate::envx::var("STRATA_SKIP_TO_IIS")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -17,7 +22,12 @@ pub fn global_load_hold_gate() -> &'static crate::load_hold::LoadHoldController 
         std::sync::OnceLock::new();
     GATE.get_or_init(|| {
         let enabled = crate::envx::var("STRATA_LOAD_HOLD")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
             .unwrap_or(true);
         crate::load_hold::LoadHoldController::new(enabled, std::time::Duration::from_secs(15))
     })
@@ -271,10 +281,13 @@ impl StreamPumpHook {
     /// Retires `completed` batches and returns whether a new batch can be issued.
     pub fn retire_and_can_issue(&self, completed: u32) -> bool {
         if completed > 0 {
-            let _ = self.in_flight.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(completed))
-            });
-            self.retired_total.fetch_add(completed as u64, Ordering::Relaxed);
+            let _ = self
+                .in_flight
+                .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(completed))
+                });
+            self.retired_total
+                .fetch_add(completed as u64, Ordering::Relaxed);
         }
         self.in_flight.load(Ordering::Acquire) < self.max_in_flight
     }
@@ -395,7 +408,8 @@ impl TitleQualityAndCheats {
         } else {
             1.0
         };
-        self.small_cull_bits.store(clamped.to_bits(), Ordering::Release);
+        self.small_cull_bits
+            .store(clamped.to_bits(), Ordering::Release);
     }
 
     pub fn small_cull(&self) -> f32 {
@@ -429,7 +443,8 @@ impl TitleQualityAndCheats {
     }
 
     pub fn set_lod_scale_pct(&self, pct: u32) {
-        self.lod_scale_pct.store(pct.clamp(25, 200), Ordering::Release);
+        self.lod_scale_pct
+            .store(pct.clamp(25, 200), Ordering::Release);
     }
 
     pub fn lod_scale_pct(&self) -> u32 {
@@ -479,7 +494,12 @@ impl Default for UiPlaneOverride {
 impl UiPlaneOverride {
     pub fn from_env() -> Self {
         let ui_plane_enabled = crate::envx::var("STRATA_UI_PLANE")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
             .unwrap_or(true);
         let viewbox = crate::envx::var("STRATA_UI_VIEWBOX").ok().and_then(|v| {
             let parts: Vec<f32> = v
@@ -615,15 +635,34 @@ mod tests {
     fn title_submission_guard_wires_all_indirect_guard_helpers() {
         use crate::indirect_guard::{DispatchIndirectArgs, DrawIndirectArgs, GuardAction};
         let guard = global_submission_guard();
-        let mut bad_dispatch = DispatchIndirectArgs { x: 1_000_000, y: 1, z: 1 };
-        assert_eq!(guard.guard_dispatch(&mut bad_dispatch), GuardAction::ZeroedOutOfRange);
+        let mut bad_dispatch = DispatchIndirectArgs {
+            x: 1_000_000,
+            y: 1,
+            z: 1,
+        };
+        assert_eq!(
+            guard.guard_dispatch(&mut bad_dispatch),
+            GuardAction::ZeroedOutOfRange
+        );
         let mut chain = [
             DispatchIndirectArgs { x: 8, y: 1, z: 1 },
-            DispatchIndirectArgs { x: 999_999, y: 1, z: 1 },
+            DispatchIndirectArgs {
+                x: 999_999,
+                y: 1,
+                z: 1,
+            },
         ];
         assert_eq!(guard.guard_split_dispatch_chain(&mut chain), 1);
-        let mut bad_draw = DrawIndirectArgs { vertex_count: u32::MAX, instance_count: 1, start_vertex: 0, start_instance: 0 };
-        assert_eq!(guard.guard_draw(&mut bad_draw), GuardAction::ZeroedOutOfRange);
+        let mut bad_draw = DrawIndirectArgs {
+            vertex_count: u32::MAX,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        };
+        assert_eq!(
+            guard.guard_draw(&mut bad_draw),
+            GuardAction::ZeroedOutOfRange
+        );
         assert_eq!(guard.sanitize_fence_flags(0xFFFF_FFFF), 0x7);
         assert_eq!(guard.sanitize_command_signature(false, false, 0xF), Ok(0));
         assert!(guard.sanitize_command_signature(true, false, 0).is_err());

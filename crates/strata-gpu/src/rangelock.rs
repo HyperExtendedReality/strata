@@ -61,11 +61,16 @@ impl RangeLockTable {
             return vec![0];
         }
         let last = va.saturating_add(len.max(1) - 1);
-        let (first_g, last_g) = (va >> RANGE_LOCK_GRANULE_SHIFT, last >> RANGE_LOCK_GRANULE_SHIFT);
+        let (first_g, last_g) = (
+            va >> RANGE_LOCK_GRANULE_SHIFT,
+            last >> RANGE_LOCK_GRANULE_SHIFT,
+        );
         let mut v: Vec<usize> = if last_g - first_g >= RANGE_LOCK_STRIPES as u64 {
             (0..RANGE_LOCK_STRIPES).collect()
         } else {
-            (first_g..=last_g).map(|g| (g as usize) & (RANGE_LOCK_STRIPES - 1)).collect()
+            (first_g..=last_g)
+                .map(|g| (g as usize) & (RANGE_LOCK_STRIPES - 1))
+                .collect()
         };
         v.sort_unstable();
         v.dedup();
@@ -118,6 +123,9 @@ mod tests {
         assert_eq!(s, vec![0, 63]);
         let _a = tbl.write_range(g - 1, 2);
         let _b = tbl.read_range(5 * g, 10);
-        assert_eq!(RangeLockTable::new(false).stripes_for_range(g, g * 9), vec![0]);
+        assert_eq!(
+            RangeLockTable::new(false).stripes_for_range(g, g * 9),
+            vec![0]
+        );
     }
 }

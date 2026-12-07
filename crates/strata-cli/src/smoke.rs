@@ -171,7 +171,10 @@ fn synthetic(
     };
     trace.record(CapturedOp::Present { frame_index: 1 });
     let frame = ExecutableFrame {
-        provenance: Some(CaptureProvenance::new(&runner, CaptureProducer::SyntheticSmoke)),
+        provenance: Some(CaptureProvenance::new(
+            &runner,
+            CaptureProducer::SyntheticSmoke,
+        )),
         trace,
         planes: planes
             .iter()
@@ -257,9 +260,13 @@ fn verify_copy_sweep(runner: &ComputeRunner) -> Result<Value, String> {
     use strata_gpu::dirty_log::texture_digest_128;
     use strata_gpu::thin_list::{ThinCommand, ThinCommandList};
 
-    let mut source = runner.alloc_bda_buffer(1 << 20).map_err(|e| e.to_string())?;
+    let mut source = runner
+        .alloc_bda_buffer(1 << 20)
+        .map_err(|e| e.to_string())?;
     let result = (|| {
-        let target = runner.alloc_bda_buffer(1 << 20).map_err(|e| e.to_string())?;
+        let target = runner
+            .alloc_bda_buffer(1 << 20)
+            .map_err(|e| e.to_string())?;
         let result = (|| {
             let src_buffer = source.buffer;
             let bytes = unsafe { source.as_mut_slice::<u8>(1 << 20) };
@@ -269,20 +276,30 @@ fn verify_copy_sweep(runner: &ComputeRunner) -> Result<Value, String> {
             let mut checks = Vec::new();
             for len in [4usize, 4096, 64 << 10, 1 << 20] {
                 let mut list = ThinCommandList::new();
-                list.push(ThinCommand::CopyMemory { dst: 0x200000, src: 0x100000, len: len as u64 });
+                list.push(ThinCommand::CopyMemory {
+                    dst: 0x200000,
+                    src: 0x100000,
+                    len: len as u64,
+                });
                 let mut capture = FrameCapture::default();
                 capture.record_list(&list);
-                let reopened = FrameCapture::decode(&capture.encode()).ok_or("copy trace decode failed")?;
+                let reopened =
+                    FrameCapture::decode(&capture.encode()).ok_or("copy trace decode failed")?;
                 if reopened.explicit_accesses(0x200000 + len as u64 - 1) != (Some(1), None) {
-                    return Err(format!("copy trace did not record its {len}-byte destination"));
+                    return Err(format!(
+                        "copy trace did not record its {len}-byte destination"
+                    ));
                 }
-                runner.copy_buffer_regions(src_buffer, target.buffer, &[(0, 0, len as u64)])
+                runner
+                    .copy_buffer_regions(src_buffer, target.buffer, &[(0, 0, len as u64)])
                     .map_err(|e| e.to_string())?;
                 let actual = unsafe { target.as_slice::<u8>(len) };
                 if actual != &bytes[..len] {
                     return Err(format!("GPU copy diverged at size {len}"));
                 }
-                checks.push(json!({"bytes": len, "digest": format!("{:032x}", texture_digest_128(actual))}));
+                checks.push(
+                    json!({"bytes": len, "digest": format!("{:032x}", texture_digest_128(actual))}),
+                );
             }
             Ok(json!(checks))
         })();
@@ -334,7 +351,10 @@ fn ray_query_parity(runner: &ComputeRunner) -> Result<Value, String> {
                 primitive == hit.primitive
                     && (t - nearest).abs() < 1e-5
                     && (t - hit.t).abs() < 1e-5
-                    && uv.into_iter().zip(hit.barycentrics).all(|(a, b)| (a - b).abs() < 1e-5)
+                    && uv
+                        .into_iter()
+                        .zip(hit.barycentrics)
+                        .all(|(a, b)| (a - b).abs() < 1e-5)
             }),
             _ => false,
         };
@@ -351,12 +371,23 @@ fn ray_query_parity(runner: &ComputeRunner) -> Result<Value, String> {
     }
     use strata_gpu::ray_probe::RayProbeInstance;
     for (ray_mask, expected) in [(0b0001, None), (0b0110, Some(3.0))] {
-        let (hit, timing) = runner.query_opaque_instance_timed(
-            &base, [1.25, 0.125, 0.0], [0.0, 0.0, 1.0], 10.0,
-            RayProbeInstance { translation: [1.0, 0.0, 1.0], instance_mask: 0b0010, ray_mask },
-        ).map_err(|e| e.to_string())?;
+        let (hit, timing) = runner
+            .query_opaque_instance_timed(
+                &base,
+                [1.25, 0.125, 0.0],
+                [0.0, 0.0, 1.0],
+                10.0,
+                RayProbeInstance {
+                    translation: [1.0, 0.0, 1.0],
+                    instance_mask: 0b0010,
+                    ray_mask,
+                },
+            )
+            .map_err(|e| e.to_string())?;
         if hit.map(|hit| (hit.primitive, hit.t)) != expected.map(|t| (1, t)) {
-            return Err(format!("translated instance ray mask {ray_mask:#04x}: {hit:?}"));
+            return Err(format!(
+                "translated instance ray mask {ray_mask:#04x}: {hit:?}"
+            ));
         }
         timings.push(json!({
             "hit": hit.is_some(), "ray_mask": ray_mask,

@@ -89,7 +89,12 @@ impl Default for DirectStorageTuning {
 impl DirectStorageTuning {
     pub fn from_env() -> Self {
         let half_concurrency = crate::envx::var("STRATA_DSTORAGE_HALF")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
             .unwrap_or(false);
         let retries = crate::envx::var("STRATA_DSTORAGE_RETRIES")
             .ok()
@@ -173,14 +178,14 @@ fn format_iid(iid: &[u8; 16]) -> String {
     let d2 = u16::from_le_bytes([iid[4], iid[5]]);
     let d3 = u16::from_le_bytes([iid[6], iid[7]]);
     let tail: String = iid[8..].iter().map(|b| format!("{b:02X}")).collect();
-    format!("{{{d1:08X}-{d2:04X}-{d3:04X}-{}-{}}}", &tail[..4], &tail[4..])
+    format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{}-{}}}",
+        &tail[..4],
+        &tail[4..]
+    )
 }
 
-unsafe extern "system" fn qi(
-    this: *mut c_void,
-    riid: *const c_void,
-    out: *mut *mut c_void,
-) -> i32 {
+unsafe extern "system" fn qi(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() || riid.is_null() {
         return E_INVALIDARG;
     }
@@ -203,7 +208,9 @@ unsafe extern "system" fn qi(
 
 /// A vtable slot past the ones implemented for the public PC layout: an
 /// unknown ABI variant (e.g. a console-only method) lands here.
-unsafe extern "system" fn unknown_slot<const IFACE: u8, const SLOT: usize>(_this: *mut c_void) -> i32 {
+unsafe extern "system" fn unknown_slot<const IFACE: u8, const SLOT: usize>(
+    _this: *mut c_void,
+) -> i32 {
     let iface = match IFACE {
         0 => "IDStorageFactory",
         1 => "IDStorageFile",
@@ -320,11 +327,21 @@ fn gdeflate_pure_rust(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
         return Err(E_INVALIDARG);
     }
     if num_tiles == 0 {
-        return if out_len == 0 { Ok(Vec::new()) } else { Err(E_INVALIDARG) };
+        return if out_len == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(E_INVALIDARG)
+        };
     }
     let total = (num_tiles - 1)
         .checked_mul(TILE_SIZE)
-        .and_then(|n| n.checked_add(if last_tile_size != 0 { last_tile_size } else { TILE_SIZE }))
+        .and_then(|n| {
+            n.checked_add(if last_tile_size != 0 {
+                last_tile_size
+            } else {
+                TILE_SIZE
+            })
+        })
         .ok_or(E_INVALIDARG)?;
     if total != out_len {
         return Err(E_INVALIDARG);
@@ -424,7 +441,8 @@ unsafe extern "system" fn file_close(this: *mut c_void) {
     *unsafe { com::<Arc<FileInner>>(this) }
         .inner
         .file
-        .lock().unwrap_or_else(|e| e.into_inner()) = None;
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// `GetFileInformation(BY_HANDLE_FILE_INFORMATION*)`: attributes, times,
@@ -475,7 +493,8 @@ unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     u8::from(
         s.entries
-            .lock().unwrap_or_else(|e| e.into_inner())
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(index as usize)
             .is_some_and(|&h| h != E_PENDING),
     )
@@ -484,7 +503,8 @@ unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u
 unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     s.entries
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(index as usize)
         .copied()
         .unwrap_or(E_INVALIDARG)
@@ -581,7 +601,14 @@ impl PageDestinationList {
     /// `list_ptr` must still point to `count` readable PFNs.
     pub unsafe fn resolve_rows(&self) -> Result<Vec<(usize, usize)>, i32> {
         const PAGE: u64 = 64 * 1024;
-        let Self::Pfns { list_ptr, count, first, size, view } = self else {
+        let Self::Pfns {
+            list_ptr,
+            count,
+            first,
+            size,
+            view,
+        } = self
+        else {
             return Err(E_INVALIDARG);
         };
         if *list_ptr == 0 || *first >= PAGE {
@@ -727,14 +754,20 @@ impl Drop for QueueInner {
         if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = w.join();
         }
-        abort_batch(std::mem::take(self.batch.get_mut().unwrap_or_else(|e| e.into_inner())));
+        abort_batch(std::mem::take(
+            self.batch.get_mut().unwrap_or_else(|e| e.into_inner()),
+        ));
     }
 }
 
 fn abort_batch(batch: Vec<Op>) {
     for op in batch {
         if let Op::Status(status, index) = op
-            && let Some(entry) = status.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(index as usize)
+            && let Some(entry) = status
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(index as usize)
         {
             *entry = E_ABORT;
         }
@@ -1174,7 +1207,12 @@ fn worker(rx: mpsc::Receiver<Vec<Op>>, idle: Arc<(Mutex<u64>, Condvar)>) {
                 }
                 // A status reports the first failure since the previous one.
                 Op::Status(s, i) => {
-                    if let Some(e) = s.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(i as usize) {
+                    if let Some(e) = s
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(i as usize)
+                    {
                         *e = failed;
                     }
                     failed = S_OK;
@@ -1295,25 +1333,37 @@ unsafe fn destination(r: &Request) -> Result<Destination, i32> {
 unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Request) {
     let q = queue(this);
     if req.is_null() {
-        q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
+        q.batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Op::Error(E_INVALIDARG));
         return;
     }
     let r = unsafe { *req };
     let format = (r.options & 0xff) as u8;
     if format != COMPRESSION_NONE && r.uncompressed_size == 0 {
-        q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
+        q.batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Op::Error(E_INVALIDARG));
         return;
     }
     let source = if (r.options >> 8) & 1 == 0 {
         if r.source[0] == 0 {
-            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
+            q.batch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Op::Error(E_INVALIDARG));
             return;
         }
         let f = unsafe { com::<Arc<FileInner>>(r.source[0] as *mut c_void) };
         Source::File(Arc::clone(&f.inner), r.source[1], r.source[2] as u32)
     } else {
         if r.source[0] == 0 && r.source[1] != 0 {
-            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(E_INVALIDARG));
+            q.batch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Op::Error(E_INVALIDARG));
             return;
         }
         Source::Memory(r.source[0] as usize, r.source[1] as u32)
@@ -1322,11 +1372,22 @@ unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Reque
         Ok(d) => d,
         Err(hr) => {
             crate::crash::log_line("DirectStorage: unsupported destination type");
-            q.batch.lock().unwrap_or_else(|e| e.into_inner()).push(Op::Error(hr));
+            q.batch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Op::Error(hr));
             return;
         }
     };
-    push_request(q, source, format, r.uncompressed_size, 0, destination, r.cancellation_tag);
+    push_request(
+        q,
+        source,
+        format,
+        r.uncompressed_size,
+        0,
+        destination,
+        r.cancellation_tag,
+    );
 }
 
 /// Queues a validated request, registering it for `CancelRequestsWithTag`.
@@ -1370,12 +1431,19 @@ unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_voi
         return;
     }
     let s = unsafe { com::<Arc<StatusInner>>(status) };
-    if let Some(e) = s.inner.entries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(index as usize) {
+    if let Some(e) = s
+        .inner
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(index as usize)
+    {
         *e = E_PENDING;
     }
     queue(this)
         .batch
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .push(Op::Status(Arc::clone(&s.inner), index));
 }
 
@@ -1386,14 +1454,16 @@ unsafe extern "system" fn q_enqueue_signal(this: *mut c_void, fence: *mut c_void
     unsafe { add_ref_com(fence) };
     queue(this)
         .batch
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .push(Op::Signal(FenceRef(fence as usize), value));
 }
 
 unsafe extern "system" fn q_enqueue_set_event(this: *mut c_void, event: *mut c_void) {
     queue(this)
         .batch
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .push(Op::Event(event as usize));
 }
 
@@ -1403,7 +1473,10 @@ unsafe extern "system" fn q_submit(this: *mut c_void) {
     if batch.is_empty() {
         return;
     }
-    send_batch(&q.tx.lock().unwrap_or_else(|e| e.into_inner()), std::mem::take(&mut *batch));
+    send_batch(
+        &q.tx.lock().unwrap_or_else(|e| e.into_inner()),
+        std::mem::take(&mut *batch),
+    );
 }
 
 fn send_batch(tx: &Option<mpsc::Sender<Vec<Op>>>, batch: Vec<Op>) {
@@ -1418,15 +1491,19 @@ fn send_batch(tx: &Option<mpsc::Sender<Vec<Op>>>, batch: Vec<Op>) {
 }
 
 unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
-    queue(this).requests.lock().unwrap_or_else(|e| e.into_inner()).retain(|request| {
-        let Some(request) = request.upgrade() else {
-            return false;
-        };
-        if request.tag & mask == value {
-            request.cancelled.store(true, Ordering::Release);
-        }
-        true
-    });
+    queue(this)
+        .requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|request| {
+            let Some(request) = request.upgrade() else {
+                return false;
+            };
+            if request.tag & mask == value {
+                request.cancelled.store(true, Ordering::Release);
+            }
+            true
+        });
 }
 
 unsafe extern "system" fn q_close(this: *mut c_void) {
@@ -1679,7 +1756,11 @@ impl Com<FactoryInner> {
     /// # Safety
     /// `riid` is null or points at 16 readable bytes.
     pub unsafe fn new_boxed_for(vfs: Vfs, riid: *const c_void) -> *mut c_void {
-        boxed_as(&FACTORY_VTABLE, unsafe { read_iid(riid) }, FactoryInner { vfs })
+        boxed_as(
+            &FACTORY_VTABLE,
+            unsafe { read_iid(riid) },
+            FactoryInner { vfs },
+        )
     }
 }
 
@@ -1693,7 +1774,10 @@ pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let vfs = crate::vfs::global().read().map(|v| v.clone()).unwrap_or_default();
+    let vfs = crate::vfs::global()
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_default();
     unsafe { *out = DStorageFactory::new_boxed_for(vfs, riid) };
     S_OK
 }
@@ -1869,24 +1953,54 @@ mod tests {
             view,
         };
         // Second page unmapped at land time: fails.
-        assert_eq!(land_request(Destination::PageList(list.clone()), b"WXYZ"), E_INVALIDARG);
+        assert_eq!(
+            land_request(Destination::PageList(list.clone()), b"WXYZ"),
+            E_INVALIDARG
+        );
         // The title fills the list in after enqueue; landing sees it.
         pfns[1] = b.as_mut_ptr() as u64;
         assert_eq!(land_request(Destination::PageList(list), b"WXYZ"), S_OK);
         assert_eq!(&a[65_534..], b"WX");
         assert_eq!(&b[..2], b"YZ");
-        let few = PageDestinationList::Pfns { list_ptr: pfns.as_ptr() as usize, count: 1, first: 65_534, size: 4, view };
-        assert_eq!(land_request(Destination::PageList(few), b"WXYZ"), E_INVALIDARG);
-        let past = PageDestinationList::Pfns { list_ptr: pfns.as_ptr() as usize, count: 2, first: 65_536, size: 4, view };
-        assert_eq!(land_request(Destination::PageList(past), b"WXYZ"), E_INVALIDARG);
+        let few = PageDestinationList::Pfns {
+            list_ptr: pfns.as_ptr() as usize,
+            count: 1,
+            first: 65_534,
+            size: 4,
+            view,
+        };
+        assert_eq!(
+            land_request(Destination::PageList(few), b"WXYZ"),
+            E_INVALIDARG
+        );
+        let past = PageDestinationList::Pfns {
+            list_ptr: pfns.as_ptr() as usize,
+            count: 2,
+            first: 65_536,
+            size: 4,
+            view,
+        };
+        assert_eq!(
+            land_request(Destination::PageList(past), b"WXYZ"),
+            E_INVALIDARG
+        );
     }
 
     #[test]
     fn page_list_read_mode_enqueue_vs_submit() {
         assert_eq!(parse_page_list_read_mode(None), PageListReadMode::AtEnqueue);
-        assert_eq!(parse_page_list_read_mode(Some("enqueue")), PageListReadMode::AtEnqueue);
-        assert_eq!(parse_page_list_read_mode(Some("submit")), PageListReadMode::AtSubmit);
-        assert_eq!(parse_page_list_read_mode(Some("1")), PageListReadMode::AtSubmit);
+        assert_eq!(
+            parse_page_list_read_mode(Some("enqueue")),
+            PageListReadMode::AtEnqueue
+        );
+        assert_eq!(
+            parse_page_list_read_mode(Some("submit")),
+            PageListReadMode::AtSubmit
+        );
+        assert_eq!(
+            parse_page_list_read_mode(Some("1")),
+            PageListReadMode::AtSubmit
+        );
 
         let mut p0 = [0u8; 4];
         let mut p1 = [0u8; 4];
@@ -1909,7 +2023,10 @@ mod tests {
         assert_eq!(&p1, b"BBBB");
         assert_eq!(&p2, &[0, 0, 0, 0]);
 
-        assert_eq!(land_request(Destination::PageList(deferred), b"CCCCDDDD"), S_OK);
+        assert_eq!(
+            land_request(Destination::PageList(deferred), b"CCCCDDDD"),
+            S_OK
+        );
         assert_eq!(&p0, b"CCCC");
         assert_eq!(&p1, b"BBBB");
         assert_eq!(&p2, b"DDDD");
@@ -1938,7 +2055,10 @@ mod tests {
         z.extend_from_slice(&((b << 16) | a).to_be_bytes());
 
         // Exact bound succeeds; smaller bound fails with E_INVALIDARG.
-        assert_eq!(decompress(COMPRESSION_ZLIB, &z, text.len(), &tables).unwrap(), text);
+        assert_eq!(
+            decompress(COMPRESSION_ZLIB, &z, text.len(), &tables).unwrap(),
+            text
+        );
         assert_eq!(
             decompress(COMPRESSION_ZLIB, &z, text.len() - 1, &tables),
             Err(E_INVALIDARG)
@@ -1948,7 +2068,10 @@ mod tests {
         assert_eq!(gdeflate_pure_rust(&z, text.len()), Err(E_INVALIDARG));
 
         // A longer bound than the stream decodes to is a size-contract failure.
-        assert_eq!(decompress(COMPRESSION_ZLIB, &z, text.len() + 1, &tables), Err(E_FAIL));
+        assert_eq!(
+            decompress(COMPRESSION_ZLIB, &z, text.len() + 1, &tables),
+            Err(E_FAIL)
+        );
 
         // Without the codec, a well-formed container is reported unsupported
         // rather than guessed at, even if its tile looks stored.
@@ -1963,7 +2086,10 @@ mod tests {
         assert_eq!(gdeflate_pure_rust(&gd[..10], 4), Err(E_INVALIDARG));
         let mut many = vec![0x04, 0xFB, 0xFF, 0xFF];
         many.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(gdeflate_pure_rust(&many, 0xFFFF * 65_536), Err(E_INVALIDARG));
+        assert_eq!(
+            gdeflate_pure_rust(&many, 0xFFFF * 65_536),
+            Err(E_INVALIDARG)
+        );
         let mut empty = vec![0x04, 0xFB, 0, 0];
         empty.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(gdeflate_pure_rust(&empty, 0), Ok(Vec::new()));
@@ -2002,19 +2128,40 @@ mod tests {
     #[test]
     fn destinations_never_truncate_or_scatter_partially() {
         let mut small = [0u8; 3];
-        assert_eq!(land_request(Destination::Memory(small.as_mut_ptr() as usize, 3), b"ABCD"), E_INVALIDARG);
+        assert_eq!(
+            land_request(Destination::Memory(small.as_mut_ptr() as usize, 3), b"ABCD"),
+            E_INVALIDARG
+        );
         assert_eq!(small, [0; 3]);
-        assert_eq!(land_request(Destination::Memory(0, 4), b"ABCD"), E_INVALIDARG);
+        assert_eq!(
+            land_request(Destination::Memory(0, 4), b"ABCD"),
+            E_INVALIDARG
+        );
         let mut exact = [0u8; 4];
-        assert_eq!(land_request(Destination::Memory(exact.as_mut_ptr() as usize, 4), b"ABCD"), S_OK);
+        assert_eq!(
+            land_request(Destination::Memory(exact.as_mut_ptr() as usize, 4), b"ABCD"),
+            S_OK
+        );
         assert_eq!(&exact, b"ABCD");
 
         let mut p0 = [0u8; 4];
-        let short = PageDestinationList::Snapshot { pages: vec![p0.as_mut_ptr() as usize], page_size: 4 };
-        assert_eq!(land_request(Destination::PageList(short), b"AAAABB"), E_INVALIDARG);
+        let short = PageDestinationList::Snapshot {
+            pages: vec![p0.as_mut_ptr() as usize],
+            page_size: 4,
+        };
+        assert_eq!(
+            land_request(Destination::PageList(short), b"AAAABB"),
+            E_INVALIDARG
+        );
         assert_eq!(p0, [0; 4]);
-        let holey = PageDestinationList::Snapshot { pages: vec![p0.as_mut_ptr() as usize, 0], page_size: 4 };
-        assert_eq!(land_request(Destination::PageList(holey), b"AAAABB"), E_INVALIDARG);
+        let holey = PageDestinationList::Snapshot {
+            pages: vec![p0.as_mut_ptr() as usize, 0],
+            page_size: 4,
+        };
+        assert_eq!(
+            land_request(Destination::PageList(holey), b"AAAABB"),
+            E_INVALIDARG
+        );
         assert_eq!(p0, [0; 4]);
     }
 
@@ -2022,9 +2169,16 @@ mod tests {
     fn query_interface_and_unknown_slots_are_explicit() {
         type Qi = unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
         type Guard = unsafe extern "system" fn(*mut c_void) -> i32;
-        type CreateStatus =
-            unsafe extern "system" fn(*mut c_void, u32, *const u8, *const c_void, *mut *mut c_void) -> i32;
-        let some_iid: [u8; 16] = [0x87, 0x75, 0x39, 0x82, 0x87, 0x7c, 0x3b, 0x45, 1, 2, 3, 4, 5, 6, 7, 8];
+        type CreateStatus = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const u8,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32;
+        let some_iid: [u8; 16] = [
+            0x87, 0x75, 0x39, 0x82, 0x87, 0x7c, 0x3b, 0x45, 1, 2, 3, 4, 5, 6, 7, 8,
+        ];
         let other_iid: [u8; 16] = [9; 16];
         unsafe {
             let factory = DStorageFactory::new_boxed(Vfs::new());
@@ -2032,19 +2186,34 @@ mod tests {
             let mut out = std::ptr::null_mut();
             assert_eq!(qi_fn(factory, IID_IUNKNOWN.as_ptr().cast(), &mut out), S_OK);
             release_com(out);
-            assert_eq!(qi_fn(factory, other_iid.as_ptr().cast(), &mut out), E_NOINTERFACE);
+            assert_eq!(
+                qi_fn(factory, other_iid.as_ptr().cast(), &mut out),
+                E_NOINTERFACE
+            );
             assert!(out.is_null());
             assert_eq!(qi_fn(factory, std::ptr::null(), &mut out), E_INVALIDARG);
 
             // A created object serves the id it was created for.
             let create: CreateStatus = f(factory, 5);
             let mut st = std::ptr::null_mut();
-            assert_eq!(create(factory, 1, std::ptr::null(), some_iid.as_ptr().cast(), &mut st), S_OK);
+            assert_eq!(
+                create(
+                    factory,
+                    1,
+                    std::ptr::null(),
+                    some_iid.as_ptr().cast(),
+                    &mut st
+                ),
+                S_OK
+            );
             let qi_st: Qi = f(st, 0);
             assert_eq!(qi_st(st, some_iid.as_ptr().cast(), &mut out), S_OK);
             assert_eq!(out, st);
             release_com(out);
-            assert_eq!(qi_st(st, other_iid.as_ptr().cast(), &mut out), E_NOINTERFACE);
+            assert_eq!(
+                qi_st(st, other_iid.as_ptr().cast(), &mut out),
+                E_NOINTERFACE
+            );
 
             // A console-only slot past the PC layout fails explicitly.
             let guard: Guard = f(factory, 8);
@@ -2052,7 +2221,10 @@ mod tests {
             let guard: Guard = f(st, 5);
             assert_eq!(guard(st), E_NOTIMPL);
 
-            assert_eq!(get_factory(some_iid.as_ptr().cast(), std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(
+                get_factory(some_iid.as_ptr().cast(), std::ptr::null_mut()),
+                E_INVALIDARG
+            );
             let mut g = std::ptr::null_mut();
             assert_eq!(get_factory(some_iid.as_ptr().cast(), &mut g), S_OK);
             let qi_g: Qi = f(g, 0);
@@ -2068,17 +2240,57 @@ mod tests {
     fn compressed_requests_without_a_size_fail_their_status() {
         let factory = DStorageFactory::new_boxed(Vfs::new());
         unsafe {
-            type CreateQ = unsafe extern "system" fn(*mut c_void, *const [u64; 4], *const c_void, *mut *mut c_void) -> i32;
-            type CreateStatus =
-                unsafe extern "system" fn(*mut c_void, u32, *const u8, *const c_void, *mut *mut c_void) -> i32;
+            type CreateQ = unsafe extern "system" fn(
+                *mut c_void,
+                *const [u64; 4],
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            type CreateStatus = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const u8,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32;
             let create_q: CreateQ = f(factory, 3);
             let create_st: CreateStatus = f(factory, 5);
             let (mut q, mut st) = (std::ptr::null_mut(), std::ptr::null_mut());
-            assert_eq!(create_q(factory, &[0u64; 4], std::ptr::null(), &mut q), S_OK);
-            assert_eq!(create_q(factory, std::ptr::null(), std::ptr::null(), &mut std::ptr::null_mut()), E_INVALIDARG);
-            assert_eq!(create_q(factory, &[0x3000u64 << 32, 0, 0, 0], std::ptr::null(), &mut std::ptr::null_mut()), E_INVALIDARG);
-            assert_eq!(create_q(factory, &[2u64, 0, 0, 0], std::ptr::null(), &mut std::ptr::null_mut()), E_INVALIDARG);
-            assert_eq!(create_st(factory, 2, std::ptr::null(), std::ptr::null(), &mut st), S_OK);
+            assert_eq!(
+                create_q(factory, &[0u64; 4], std::ptr::null(), &mut q),
+                S_OK
+            );
+            assert_eq!(
+                create_q(
+                    factory,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut std::ptr::null_mut()
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                create_q(
+                    factory,
+                    &[0x3000u64 << 32, 0, 0, 0],
+                    std::ptr::null(),
+                    &mut std::ptr::null_mut()
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                create_q(
+                    factory,
+                    &[2u64, 0, 0, 0],
+                    std::ptr::null(),
+                    &mut std::ptr::null_mut()
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                create_st(factory, 2, std::ptr::null(), std::ptr::null(), &mut st),
+                S_OK
+            );
             let src = [0u8; 8];
             let mut dst = [0xAAu8; 8];
             let r = Request {

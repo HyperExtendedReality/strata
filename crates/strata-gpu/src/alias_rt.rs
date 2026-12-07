@@ -73,7 +73,8 @@ impl TransientTargetAliaser {
                         }
                         let other_end = other_off.saturating_add(other.size_bytes);
                         if candidate < other_end && other_off < end {
-                            conflict_end = Some(conflict_end.map_or(other_end, |c: u64| c.max(other_end)));
+                            conflict_end =
+                                Some(conflict_end.map_or(other_end, |c: u64| c.max(other_end)));
                         }
                     }
                     if let Some(next_start) = conflict_end {
@@ -100,7 +101,8 @@ impl TransientTargetAliaser {
     }
 
     pub fn bytes_saved(&self) -> u64 {
-        self.unaliased_total_bytes.saturating_sub(self.peak_pool_bytes)
+        self.unaliased_total_bytes
+            .saturating_sub(self.peak_pool_bytes)
     }
 }
 

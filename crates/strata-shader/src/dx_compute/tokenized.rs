@@ -258,8 +258,16 @@ mod sync_tests {
     use super::*;
 
     fn program(sync_flags: u32) -> Vec<u8> {
-        let words = [0x0005_0050u32, 8, (4 << 24) | 155, 1, 1, 1,
-                     (1 << 24) | sync_flags | 119, (1 << 24) | 62];
+        let words = [
+            0x0005_0050u32,
+            8,
+            (4 << 24) | 155,
+            1,
+            1,
+            1,
+            (1 << 24) | sync_flags | 119,
+            (1 << 24) | 62,
+        ];
         words.into_iter().flat_map(u32::to_le_bytes).collect()
     }
 
@@ -269,8 +277,13 @@ mod sync_tests {
             assert!(compile_tokens(&program(flags), &[]).is_ok(), "{flags:#x}");
         }
         for flags in [0, 0x1000, 0x2000, 0x2800, 0x4000, 0x5800, 0x8000] {
-            assert!(matches!(compile_tokens(&program(flags), &[]),
-                             Err(DxilError::UnsupportedInstruction(_))), "{flags:#x}");
+            assert!(
+                matches!(
+                    compile_tokens(&program(flags), &[]),
+                    Err(DxilError::UnsupportedInstruction(_))
+                ),
+                "{flags:#x}"
+            );
         }
     }
 }

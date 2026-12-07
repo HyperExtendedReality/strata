@@ -46,8 +46,8 @@ pub fn parse_ndjson(text: &str) -> Result<Vec<NdjsonBenchRecord>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let rec: NdjsonBenchRecord = serde_json::from_str(line)
-            .map_err(|e| format!("NDJSON line {}: {e}", idx + 1))?;
+        let rec: NdjsonBenchRecord =
+            serde_json::from_str(line).map_err(|e| format!("NDJSON line {}: {e}", idx + 1))?;
         out.push(rec);
     }
     Ok(out)
@@ -95,13 +95,23 @@ pub fn compare_records(
 
 pub fn format_table(report: &BenchCompareReport) -> String {
     let mut out = String::new();
-    out.push_str("Scene                | Base FPS | Cand FPS |  Delta % | Base p99 | Cand p99 | Status\n");
-    out.push_str("---------------------+----------+----------+----------+----------+----------+-------\n");
+    out.push_str(
+        "Scene                | Base FPS | Cand FPS |  Delta % | Base p99 | Cand p99 | Status\n",
+    );
+    out.push_str(
+        "---------------------+----------+----------+----------+----------+----------+-------\n",
+    );
     for s in &report.scenes {
         let status = if s.regressed { "REGRESS" } else { "OK" };
         out.push_str(&format!(
             "{:<20} | {:>8.2} | {:>8.2} | {:>+7.2}% | {:>8.2} | {:>8.2} | {}\n",
-            s.scene, s.base_avg_fps, s.cand_avg_fps, s.delta_fps_pct, s.base_p99_ms, s.cand_p99_ms, status
+            s.scene,
+            s.base_avg_fps,
+            s.cand_avg_fps,
+            s.delta_fps_pct,
+            s.base_p99_ms,
+            s.cand_p99_ms,
+            status
         ));
     }
     out

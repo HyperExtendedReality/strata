@@ -108,7 +108,11 @@ pub fn classify_adapter(name: &str) -> GpuVendor {
             GpuVendor::NvidiaLegacy
         }
     } else if lower.contains("amd") || lower.contains("radeon") {
-        if lower.contains("9070") || lower.contains("9060") || lower.contains("rdna 4") || lower.contains("rdna4") {
+        if lower.contains("9070")
+            || lower.contains("9060")
+            || lower.contains("rdna 4")
+            || lower.contains("rdna4")
+        {
             GpuVendor::AmdRdna4
         } else if lower.contains("6000")
             || lower.contains("6600")

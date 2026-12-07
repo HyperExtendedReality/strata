@@ -1206,8 +1206,7 @@ unsafe extern "system" fn speech_to_text_noop_hypothesis(_id: u32) -> i32 {
 
 /// Ref-counted hold preventing host display/system sleep while the title holds
 /// `XDisplayAcquireTimeoutDeferral` (`TITLE_SLEEP_HOLD`).
-pub static TITLE_SLEEP_HOLD: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
+pub static TITLE_SLEEP_HOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Returns true if the title currently holds a display/sleep timeout deferral.
 pub fn title_sleep_held() -> bool {
@@ -1241,10 +1240,7 @@ unsafe extern "system" fn display_close_timeout_deferral(_handle: *mut c_void) {
     });
 }
 
-unsafe extern "system" fn display_try_enable_hdr(
-    _min_tone_map: u32,
-    out_info: *mut c_void,
-) -> u32 {
+unsafe extern "system" fn display_try_enable_hdr(_min_tone_map: u32, out_info: *mut c_void) -> u32 {
     // 0 = XDisplayHdrModeResult::Unknown / SDR fallback
     let _ = out_info;
     0
@@ -1324,10 +1320,7 @@ unsafe extern "system" fn ui_complete_ok_async(block: *mut c_void) -> i32 {
     complete(block, S_OK, Vec::new())
 }
 
-unsafe extern "system" fn ui_player_picker_count(
-    block: *mut c_void,
-    out_count: *mut u32,
-) -> i32 {
+unsafe extern "system" fn ui_player_picker_count(block: *mut c_void, out_count: *mut u32) -> i32 {
     if out_count.is_null() {
         return E_INVALIDARG;
     }
@@ -1414,17 +1407,11 @@ unsafe extern "system" fn net_query_config(_setting: u32, out_value: *mut u64) -
     S_OK
 }
 
-unsafe extern "system" fn net_security_info_async(
-    _url: *const c_void,
-    block: *mut c_void,
-) -> i32 {
+unsafe extern "system" fn net_security_info_async(_url: *const c_void, block: *mut c_void) -> i32 {
     complete(block, E_NETWORK_UNREACHABLE, Vec::new())
 }
 
-unsafe extern "system" fn net_query_statistics(
-    _stat_type: u32,
-    out_buf: *mut c_void,
-) -> i32 {
+unsafe extern "system" fn net_query_statistics(_stat_type: u32, out_buf: *mut c_void) -> i32 {
     if out_buf.is_null() {
         return E_INVALIDARG;
     }
@@ -1467,7 +1454,12 @@ mod tests {
     fn offline_registration_has_a_single_unregister_winner() {
         let mut token = 0;
         let status = unsafe {
-            register_with_queue(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::without_provenance_mut(1), &mut token)
+            register_with_queue(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::without_provenance_mut(1),
+                &mut token,
+            )
         };
         assert_eq!(status, S_OK);
         let result = std::thread::scope(|scope| {

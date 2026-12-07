@@ -112,7 +112,13 @@ impl SetCache {
     }
 
     /// Do not retain a set built across a resource invalidation.
-    pub(crate) fn insert_if_current(&mut self, epoch: u64, key: Key, set: vk::DescriptorSet, evicted: &mut Vec<vk::DescriptorSet>) -> bool {
+    pub(crate) fn insert_if_current(
+        &mut self,
+        epoch: u64,
+        key: Key,
+        set: vk::DescriptorSet,
+        evicted: &mut Vec<vk::DescriptorSet>,
+    ) -> bool {
         if epoch != self.invalidation_epoch {
             return false;
         }
@@ -132,7 +138,12 @@ impl SetCache {
     /// Keeps the freshly written `set` (used once) under `key`. Gives back
     /// sets evicted to make room, to free now, and `false` when there was no
     /// room (the caller then frees `set` itself after use).
-    pub(crate) fn insert(&mut self, key: Key, set: vk::DescriptorSet, evicted: &mut Vec<vk::DescriptorSet>) -> bool {
+    pub(crate) fn insert(
+        &mut self,
+        key: Key,
+        set: vk::DescriptorSet,
+        evicted: &mut Vec<vk::DescriptorSet>,
+    ) -> bool {
         MISSES.fetch_add(1, Ordering::Relaxed);
         if self.by_key.contains_key(&key) {
             return false;
@@ -153,7 +164,14 @@ impl SetCache {
         }
         self.tick += 1;
         self.by_key.insert(key.clone(), set);
-        self.sets.insert(set, Cached { key: Some(key), refs: 1, last_use: self.tick });
+        self.sets.insert(
+            set,
+            Cached {
+                key: Some(key),
+                refs: 1,
+                last_use: self.tick,
+            },
+        );
         true
     }
 
@@ -167,7 +185,11 @@ impl SetCache {
 
     /// Ends one use of each set; gives back the ones to free now (sets the
     /// cache does not hold, and doomed sets at their last use).
-    pub(crate) fn release(&mut self, sets: &[vk::DescriptorSet], free: &mut Vec<vk::DescriptorSet>) {
+    pub(crate) fn release(
+        &mut self,
+        sets: &[vk::DescriptorSet],
+        free: &mut Vec<vk::DescriptorSet>,
+    ) {
         for &set in sets {
             match self.sets.get_mut(&set) {
                 Some(c) => {
@@ -191,7 +213,10 @@ impl SetCache {
         }
         // A set being written outside this lock may name one of the handles,
         // even when the cache itself is empty. Reject its eventual insertion.
-        self.invalidation_epoch = self.invalidation_epoch.checked_add(1).expect("descriptor invalidation epoch exhausted");
+        self.invalidation_epoch = self
+            .invalidation_epoch
+            .checked_add(1)
+            .expect("descriptor invalidation epoch exhausted");
         let doomed: Vec<Key> = self
             .by_key
             .keys()
@@ -212,7 +237,12 @@ impl SetCache {
 
     /// Takes every unused set out of the cache, to free now.
     pub(crate) fn evict_unused(&mut self, free: &mut Vec<vk::DescriptorSet>) {
-        let idle: Vec<_> = self.sets.iter().filter(|(_, c)| c.refs == 0).map(|(&s, _)| s).collect();
+        let idle: Vec<_> = self
+            .sets
+            .iter()
+            .filter(|(_, c)| c.refs == 0)
+            .map(|(&s, _)| s)
+            .collect();
         for set in idle {
             self.drop_set(set);
             free.push(set);
@@ -244,14 +274,27 @@ mod tests {
     #[test]
     fn keys_name_contents_and_ignore_trailing_defaults() {
         let mut a = ImageBindings::default();
-        a.set_texture(1, vk::ImageView::from_raw(7), Some(vk::Sampler::from_raw(9)));
+        a.set_texture(
+            1,
+            vk::ImageView::from_raw(7),
+            Some(vk::Sampler::from_raw(9)),
+        );
         let mut b = a.clone();
         b.storage.resize(6, None);
         b.textures.resize(5, None);
         assert_eq!(key_of(&a, 64), key_of(&b, 64));
         let mut c = a.clone();
-        c.set_texture_dim(1, vk::ImageView::from_raw(7), Some(vk::Sampler::from_raw(9)), ImageDim::D3);
-        assert_ne!(key_of(&a, 64), key_of(&c, 64), "the image class is part of the contents");
+        c.set_texture_dim(
+            1,
+            vk::ImageView::from_raw(7),
+            Some(vk::Sampler::from_raw(9)),
+            ImageDim::D3,
+        );
+        assert_ne!(
+            key_of(&a, 64),
+            key_of(&c, 64),
+            "the image class is part of the contents"
+        );
         assert!(key_of(&ImageBindings::default(), 64).is_empty());
         // Slots the layout does not have are never written.
         assert!(key_of(&a, 1).is_empty());
@@ -389,7 +432,9 @@ mod tests {
         let s1 = unsafe { runner.image_set(&b).unwrap() };
         unsafe { runner.free_image_set(s1) };
         for _ in 0..8 {
-            runner.dispatch_spirv_bound(&words, &pc, [1, 1, 1], None, &b).unwrap();
+            runner
+                .dispatch_spirv_bound(&words, &pc, [1, 1, 1], None, &b)
+                .unwrap();
         }
         let s2 = unsafe { runner.image_set(&b).unwrap() };
         assert_eq!(s1, s2, "the written set is reused");
@@ -406,7 +451,11 @@ mod tests {
         }
         assert_eq!(unsafe { out.as_slice::<u32>(64) }, &[3u32; 64][..]);
         runner.destroy_image(img);
-        assert_eq!(runner.persistent_set_count(), before, "a destroyed view leaves the cache");
+        assert_eq!(
+            runner.persistent_set_count(),
+            before,
+            "a destroyed view leaves the cache"
+        );
         runner.free_bda_buffer(out);
     }
 

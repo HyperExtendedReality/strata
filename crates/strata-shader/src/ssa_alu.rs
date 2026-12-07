@@ -61,8 +61,10 @@ pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
             targets.contains(&d.pc)
                 || !matches!(
                     d.inst,
-                    Inst::SSetReg { id: hwreg::MODE, .. }
-                        | Inst::SSetMode { .. }
+                    Inst::SSetReg {
+                        id: hwreg::MODE,
+                        ..
+                    } | Inst::SSetMode { .. }
                         | Inst::SNop
                         | Inst::SWaitcnt
                         | Inst::SHint { .. }
@@ -1516,10 +1518,11 @@ impl Builder {
                     mode = mode.and_then(|m| apply_mode_write(m, 4, 4, Some(u32::from(*d))));
                 }
                 if mode != Some(self.float_mode) {
-                    self.set_entry_mode(pc, mode).map_err(|()| LowerError::Unsupported {
-                        pc,
-                        desc: "mid-shader or SPIR-V-unrepresentable floating-point mode change",
-                    })?;
+                    self.set_entry_mode(pc, mode)
+                        .map_err(|()| LowerError::Unsupported {
+                            pc,
+                            desc: "mid-shader or SPIR-V-unrepresentable floating-point mode change",
+                        })?;
                 }
             }
             Inst::SMemTime { dst, real } => {

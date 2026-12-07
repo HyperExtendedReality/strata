@@ -209,13 +209,24 @@ mod tests {
     #[test]
     fn pressure_aware_idle_snapshot_return_accelerates_under_low_ram() {
         let entries = [
-            IdleSnapshotEntry { id: 1, bytes: 64 << 20, idle_ms: 1500 },
-            IdleSnapshotEntry { id: 2, bytes: 64 << 20, idle_ms: 300 },
+            IdleSnapshotEntry {
+                id: 1,
+                bytes: 64 << 20,
+                idle_ms: 1500,
+            },
+            IdleSnapshotEntry {
+                id: 2,
+                bytes: 64 << 20,
+                idle_ms: 300,
+            },
         ];
         // Plenty of RAM -> neither hits 4000ms threshold
         assert!(select_snapshots_to_return(&entries, 8192, 512, 4000).is_empty());
         // Low RAM (< 2 GiB) -> threshold drops to 1000ms -> id=1 returned
-        assert_eq!(select_snapshots_to_return(&entries, 1024, 512, 4000), vec![1]);
+        assert_eq!(
+            select_snapshots_to_return(&entries, 1024, 512, 4000),
+            vec![1]
+        );
     }
 
     #[test]
@@ -277,7 +288,11 @@ impl SnapshotReturnPool {
     /// Drains and returns IDs of excess snapshots above the effective cap
     /// (which drops to 0 when `under_pressure` is true) (`4.14`).
     pub fn excess_snapshots(&mut self, under_pressure: bool) -> Vec<u64> {
-        let target_cap = if under_pressure { 0 } else { self.pool_cap_bytes };
+        let target_cap = if under_pressure {
+            0
+        } else {
+            self.pool_cap_bytes
+        };
         let mut evicted = Vec::new();
         while self.pooled_bytes > target_cap {
             let Some((id, bytes)) = self.pooled.pop() else {

@@ -88,8 +88,7 @@ pub const CONSOLE_MODE_REG_VALUE: u32 = 0x64;
 
 /// Redirects known Xbox console registry queries to their expected values.
 pub fn redirect_console_registry_dword(subkey: &str, value_name: &str) -> Option<u32> {
-    if value_name.eq_ignore_ascii_case("ConsoleMode")
-        && subkey.to_ascii_lowercase().contains("oem")
+    if value_name.eq_ignore_ascii_case("ConsoleMode") && subkey.to_ascii_lowercase().contains("oem")
     {
         return Some(CONSOLE_MODE_REG_VALUE);
     }
@@ -136,7 +135,10 @@ mod tests {
     fn xcurl_offline_lifecycle_returns_immediately() {
         let mut mgr = XCurlOfflineManager::default();
         let h = mgr.easy_init();
-        assert_eq!(mgr.easy_setopt_url(h, "https://example.invalid/telemetry"), CURLE_OK);
+        assert_eq!(
+            mgr.easy_setopt_url(h, "https://example.invalid/telemetry"),
+            CURLE_OK
+        );
         assert_eq!(mgr.easy_perform(h), CURLE_COULDNT_CONNECT);
         assert!(mgr.easy_cleanup(h));
         assert!(!mgr.easy_cleanup(h));
@@ -145,10 +147,16 @@ mod tests {
     #[test]
     fn registry_redirection_returns_console_mode_0x64() {
         assert_eq!(
-            redirect_console_registry_dword(r"SOFTWARE\Microsoft\Windows\CurrentVersion\OEM", "ConsoleMode"),
+            redirect_console_registry_dword(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\OEM",
+                "ConsoleMode"
+            ),
             Some(0x64)
         );
-        assert_eq!(redirect_console_registry_dword(r"SOFTWARE\Other", "Foo"), None);
+        assert_eq!(
+            redirect_console_registry_dword(r"SOFTWARE\Other", "Foo"),
+            None
+        );
     }
 
     #[test]

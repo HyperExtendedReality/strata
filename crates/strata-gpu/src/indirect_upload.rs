@@ -358,13 +358,15 @@ impl PipelineLibrary {
         let mut cur = 8usize;
         let mut entries = HashMap::with_capacity(count);
         for _ in 0..count {
-            let nlen = u32::from_le_bytes(bytes.get(cur..cur.checked_add(4)?)?.try_into().ok()?) as usize;
+            let nlen =
+                u32::from_le_bytes(bytes.get(cur..cur.checked_add(4)?)?.try_into().ok()?) as usize;
             cur += 4;
             let name = std::str::from_utf8(bytes.get(cur..cur.checked_add(nlen)?)?)
                 .ok()?
                 .to_string();
             cur += nlen;
-            let blen = u32::from_le_bytes(bytes.get(cur..cur.checked_add(4)?)?.try_into().ok()?) as usize;
+            let blen =
+                u32::from_le_bytes(bytes.get(cur..cur.checked_add(4)?)?.try_into().ok()?) as usize;
             cur += 4;
             let blob = bytes.get(cur..cur.checked_add(blen)?)?.to_vec();
             cur += blen;
@@ -623,8 +625,19 @@ mod tests {
     fn indirect_count_guard_zeroes_bogus_dispatch_and_draw_counts() {
         let mut guard = IndirectCountGuard::default();
         // Normal dispatch passes through untouched.
-        let ok = guard.guard_command(DecodedIndirectCommand::Dispatch { x: 240, y: 135, z: 1 });
-        assert_eq!(ok, DecodedIndirectCommand::Dispatch { x: 240, y: 135, z: 1 });
+        let ok = guard.guard_command(DecodedIndirectCommand::Dispatch {
+            x: 240,
+            y: 135,
+            z: 1,
+        });
+        assert_eq!(
+            ok,
+            DecodedIndirectCommand::Dispatch {
+                x: 240,
+                y: 135,
+                z: 1
+            }
+        );
         assert_eq!(guard.clamped_count(), 0);
 
         // Bogus float-bits (1.0f = 0x3F80_0000 = 1,065,353,216 groups) is zeroed to prevent TDR.
@@ -980,7 +993,6 @@ mod g2_g13_tests {
     }
 }
 
-
 // ============================================================================
 // Indirect Command Batching + UAV -> INDIRECT_ARGUMENT Coalescing (Item 5)
 // ============================================================================
@@ -1223,7 +1235,9 @@ mod split_chain_and_mesh_1d_tests {
         assert_eq!(vis.visibility_barriers_emitted, 1);
 
         assert!(mesh_one_dim_enabled_from(|_| None));
-        assert!(!mesh_one_dim_enabled_from(|k| (k == "STRATA_MESH_ONE_DIM").then(|| "0".into())));
+        assert!(!mesh_one_dim_enabled_from(
+            |k| (k == "STRATA_MESH_ONE_DIM").then(|| "0".into())
+        ));
         assert_eq!(normalize_dispatch_mesh_1d(128, 0, 0, true), (128, 1, 1));
         assert_eq!(normalize_dispatch_mesh_1d(0, 0, 0, true), (0, 0, 0));
         assert_eq!(normalize_dispatch_mesh_1d(128, 0, 0, false), (128, 0, 0));

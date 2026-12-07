@@ -291,7 +291,9 @@ fn apply_debug_registers_all_threads(addrs: [u64; MAX_WATCH_SLOTS], dr7: u64) {
                     if unsafe { SuspendThread(h) } != u32::MAX {
                         let mut ctx: Context64 = unsafe { std::mem::zeroed() };
                         ctx.context_flags = CONTEXT_DEBUG_REGISTERS;
-                        if unsafe { wp_get_thread_context(h, (&mut ctx as *mut Context64).cast()) } != 0 {
+                        if unsafe { wp_get_thread_context(h, (&mut ctx as *mut Context64).cast()) }
+                            != 0
+                        {
                             ctx.dr0 = addrs[0];
                             ctx.dr1 = addrs[1];
                             ctx.dr2 = addrs[2];

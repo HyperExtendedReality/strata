@@ -63,8 +63,7 @@ impl HostFloatMask {
     pub const ALL: Self = Self(0x3F);
 
     pub fn from_env() -> Self {
-        let raw = std::env::var("STRATA_HOST_FLOAT")
-            .ok();
+        let raw = std::env::var("STRATA_HOST_FLOAT").ok();
         Self::parse(raw.as_deref())
     }
 
@@ -96,11 +95,7 @@ impl HostFloatMask {
 /// even when the other operand is `NaN` or `±Inf`.
 #[inline]
 pub fn legacy_mul_f32(a: f32, b: f32) -> f32 {
-    if a == 0.0 || b == 0.0 {
-        0.0f32
-    } else {
-        a * b
-    }
+    if a == 0.0 || b == 0.0 { 0.0f32 } else { a * b }
 }
 
 /// Bit-exact RDNA2 `v_min_f32` (IEEE-754 `minNum`: returns the non-NaN operand).
@@ -361,8 +356,20 @@ pub fn f32_to_f16_with_mode(v: f32, mode: Fp16RoundMode) -> u16 {
         // Overflow
         return match mode {
             Fp16RoundMode::Rtz => sign | 0x7BFF,
-            Fp16RoundMode::Rtp => if sign != 0 { sign | 0x7BFF } else { 0x7C00 },
-            Fp16RoundMode::Rtn => if sign == 0 { 0x7BFF } else { sign | 0x7C00 },
+            Fp16RoundMode::Rtp => {
+                if sign != 0 {
+                    sign | 0x7BFF
+                } else {
+                    0x7C00
+                }
+            }
+            Fp16RoundMode::Rtn => {
+                if sign == 0 {
+                    0x7BFF
+                } else {
+                    sign | 0x7C00
+                }
+            }
             Fp16RoundMode::Rte => sign | 0x7C00,
         };
     }
@@ -499,15 +506,10 @@ impl WideLoadBoundsGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructuredBufferLowering {
     /// Descriptor is cleanly aligned (`stride > 0` and `byte_offset % stride == 0`).
-    TypedStructured {
-        first_element: u32,
-        stride: u32,
-    },
+    TypedStructured { first_element: u32, stride: u32 },
     /// Unaligned offset or zero stride: preserve as raw `ByteAddressBuffer`
     /// instead of collapsing to a NULL descriptor.
-    RawByteAddressFallback {
-        byte_offset: u32,
-    },
+    RawByteAddressFallback { byte_offset: u32 },
 }
 
 /// Resolves a `StructuredBuffer` descriptor lowering without collapsing
@@ -825,7 +827,10 @@ mod tests {
         // Bit-exact legacy_mul_f32: 0 * NaN == +0.0, 0 * Inf == +0.0, -0 * Inf == +0.0
         assert_eq!(legacy_mul_f32(0.0, f32::NAN).to_bits(), 0x0000_0000);
         assert_eq!(legacy_mul_f32(f32::INFINITY, 0.0).to_bits(), 0x0000_0000);
-        assert_eq!(legacy_mul_f32(-0.0, f32::NEG_INFINITY).to_bits(), 0x0000_0000);
+        assert_eq!(
+            legacy_mul_f32(-0.0, f32::NEG_INFINITY).to_bits(),
+            0x0000_0000
+        );
         assert_eq!(legacy_mul_f32(2.5, -4.0).to_bits(), (-10.0f32).to_bits());
 
         // Bit-exact IEEE min/max
@@ -868,8 +873,14 @@ mod tests {
 
         let rodata = [0x807F_FE01u32];
         assert_eq!(extract_sub_dword_rodata(&rodata, 1, 1, false), Some(0xFE));
-        assert_eq!(extract_sub_dword_rodata(&rodata, 1, 1, true), Some(0xFFFF_FFFE));
-        assert_eq!(extract_sub_dword_rodata(&rodata, 2, 2, true), Some(0xFFFF_807F));
+        assert_eq!(
+            extract_sub_dword_rodata(&rodata, 1, 1, true),
+            Some(0xFFFF_FFFE)
+        );
+        assert_eq!(
+            extract_sub_dword_rodata(&rodata, 2, 2, true),
+            Some(0xFFFF_807F)
+        );
 
         let mut spill = Wave32SpillShadow::default();
         assert_eq!(spill.alloc_slot(5), 0);

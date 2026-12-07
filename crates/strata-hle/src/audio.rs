@@ -19,13 +19,30 @@ use strata_formats::xma::XmaDecoder;
 /// Audio sample format submitted to a source voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveFormat {
-    Pcm16 { channels: u16, sample_rate: u32 },
-    PcmF32 { channels: u16, sample_rate: u32 },
-    Xma2 { channels: u16, sample_rate: u32 },
+    Pcm16 {
+        channels: u16,
+        sample_rate: u32,
+    },
+    PcmF32 {
+        channels: u16,
+        sample_rate: u32,
+    },
+    Xma2 {
+        channels: u16,
+        sample_rate: u32,
+    },
     /// XMA1: `streams` interleaved streams (at most 8); bit `i` of
     /// `stereo_mask` marks stream `i` stereo, otherwise mono.
-    Xma1 { channels: u16, sample_rate: u32, streams: u8, stereo_mask: u8 },
-    Opus { channels: u16, sample_rate: u32 },
+    Xma1 {
+        channels: u16,
+        sample_rate: u32,
+        streams: u8,
+        stereo_mask: u8,
+    },
+    Opus {
+        channels: u16,
+        sample_rate: u32,
+    },
 }
 
 impl WaveFormat {
@@ -266,10 +283,7 @@ pub fn blocks_to_samples(ir: &[f32], channels: usize, p: usize) -> Option<Recove
             }
             fft_radix2(&mut buf, true);
             // Recover the omitted Nyquist bin from the alternating-sign difference in the first half.
-            let alt = (0..p)
-                .map(|j| (buf[j].0 - prev[j]) * sign(j))
-                .sum::<f32>()
-                / p as f32;
+            let alt = (0..p).map(|j| (buf[j].0 - prev[j]) * sign(j)).sum::<f32>() / p as f32;
             for j in 0..p {
                 let d = buf[j].0 - prev[j] - alt * sign(j);
                 residue += (d * d) as f64;
@@ -325,7 +339,10 @@ pub fn analyse_ir(ir: &[f32], channels: usize, p: usize) -> ConvolutionAnalysis 
     let is_table = |i: usize| {
         blocks.as_ref().is_some_and(|b| b.reduction) && per >= block && i % per >= per - block
     };
-    let finite = ir.iter().enumerate().all(|(i, v)| v.is_finite() || is_table(i));
+    let finite = ir
+        .iter()
+        .enumerate()
+        .all(|(i, v)| v.is_finite() || is_table(i));
     let peak = ir
         .iter()
         .map(|v| if v.is_finite() { v.abs() } else { 0.0 })
@@ -755,7 +772,11 @@ pub struct VoiceFilter {
 impl VoiceFilter {
     /// The default every voice starts with: low pass at 1.0, treated as
     /// pass-through.
-    pub const DEFAULT: Self = Self { kind: 0, frequency: 1.0, one_over_q: 1.0 };
+    pub const DEFAULT: Self = Self {
+        kind: 0,
+        frequency: 1.0,
+        one_over_q: 1.0,
+    };
 
     /// Validates raw `XAUDIO2_FILTER_PARAMETERS` fields.
     pub fn new(kind: u32, frequency: f32, one_over_q: f32) -> Option<Self> {
@@ -764,7 +785,11 @@ impl VoiceFilter {
             && (0.0..=1.0).contains(&frequency)
             && one_over_q.is_finite()
             && (0.0..=1.5).contains(&one_over_q);
-        ok.then_some(Self { kind, frequency, one_over_q })
+        ok.then_some(Self {
+            kind,
+            frequency,
+            one_over_q,
+        })
     }
 
     /// A low pass at the maximum frequency is the documented "no filtering".
@@ -812,7 +837,10 @@ pub struct BusFilter {
 
 impl BusFilter {
     pub fn new(params: VoiceFilter) -> Self {
-        Self { params, state: [FilterState::default(); 2] }
+        Self {
+            params,
+            state: [FilterState::default(); 2],
+        }
     }
 
     pub fn set(&mut self, params: VoiceFilter) {
@@ -1069,7 +1097,9 @@ impl SourceVoice {
             let mut input = Vec::with_capacity(BLOCK * ch);
             let mut n = 0;
             while n < BLOCK {
-                let Some(f) = self.next_raw_frame(events) else { break };
+                let Some(f) = self.next_raw_frame(events) else {
+                    break;
+                };
                 input.extend_from_slice(&f[..ch]);
                 n += 1;
             }
@@ -1333,8 +1363,16 @@ impl DspEffect {
                 for (i, frame) in buf.chunks_exact_mut(2).enumerate() {
                     let yl = dry * frame[0] + w * conv_l[i];
                     let yr = dry * frame[1] + w * conv_r[i];
-                    frame[0] = if yl.is_finite() { yl.clamp(-4.0, 4.0) } else { 0.0 };
-                    frame[1] = if yr.is_finite() { yr.clamp(-4.0, 4.0) } else { 0.0 };
+                    frame[0] = if yl.is_finite() {
+                        yl.clamp(-4.0, 4.0)
+                    } else {
+                        0.0
+                    };
+                    frame[1] = if yr.is_finite() {
+                        yr.clamp(-4.0, 4.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
@@ -1438,14 +1476,41 @@ pub fn stereo_rows_from_level_matrix(
 /// A deferred XAudio2 voice parameter change queued under a non-zero `OperationSet`.
 #[derive(Debug, Clone)]
 pub enum PendingVoiceOp {
-    SetVolume { voice_id: u32, volume: f32 },
-    SetChannelVolumes { voice_id: u32, volumes: Vec<f32> },
-    SetOutputMatrix { voice_id: u32, matrix: Vec<f32> },
-    SetSendTargets { voice_id: u32, targets: Vec<u32> },
-    SetFilter { voice_id: u32, filter: VoiceFilter },
-    SetOutputFilter { voice_id: u32, destination: u32, filter: VoiceFilter },
-    SetEffectEnabled { voice_id: u32, index: usize, enabled: bool },
-    SetEffectParameters { voice_id: u32, index: usize, data: Vec<u8> },
+    SetVolume {
+        voice_id: u32,
+        volume: f32,
+    },
+    SetChannelVolumes {
+        voice_id: u32,
+        volumes: Vec<f32>,
+    },
+    SetOutputMatrix {
+        voice_id: u32,
+        matrix: Vec<f32>,
+    },
+    SetSendTargets {
+        voice_id: u32,
+        targets: Vec<u32>,
+    },
+    SetFilter {
+        voice_id: u32,
+        filter: VoiceFilter,
+    },
+    SetOutputFilter {
+        voice_id: u32,
+        destination: u32,
+        filter: VoiceFilter,
+    },
+    SetEffectEnabled {
+        voice_id: u32,
+        index: usize,
+        enabled: bool,
+    },
+    SetEffectParameters {
+        voice_id: u32,
+        index: usize,
+        data: Vec<u8>,
+    },
 }
 
 /// XAudio2 engine state managing mastering, submix, and source voices.
@@ -1550,7 +1615,9 @@ impl XAudio2Engine {
                 let target = if let Some(v) = self.sources.get_mut(&voice_id) {
                     Some(&mut v.channel_volumes)
                 } else {
-                    self.submixes.get_mut(&voice_id).map(|s| &mut s.channel_volumes)
+                    self.submixes
+                        .get_mut(&voice_id)
+                        .map(|s| &mut s.channel_volumes)
                 };
                 if let Some(channel_volumes) = target {
                     for (dst, &src) in channel_volumes.iter_mut().zip(volumes.iter()) {
@@ -1565,7 +1632,11 @@ impl XAudio2Engine {
                     // `matrix` is in stereo-row form: [L row; R row].
                     let half = matrix.len() / 2;
                     let at = |row: usize, col: usize| {
-                        if col < half { matrix[row * half + col] } else { 0.0 }
+                        if col < half {
+                            matrix[row * half + col]
+                        } else {
+                            0.0
+                        }
                     };
                     s.output_matrix = Some(if half == 1 {
                         // Mono submix: its one bus (both stereo lanes carry it).
@@ -1582,21 +1653,35 @@ impl XAudio2Engine {
                     s.filter.set(filter);
                 }
             }
-            PendingVoiceOp::SetEffectEnabled { voice_id, index, enabled } => {
+            PendingVoiceOp::SetEffectEnabled {
+                voice_id,
+                index,
+                enabled,
+            } => {
                 if let Some(fx) = self.effect_mut(voice_id, index) {
                     fx.enabled = enabled;
                 }
             }
-            PendingVoiceOp::SetEffectParameters { voice_id, index, data } => {
+            PendingVoiceOp::SetEffectParameters {
+                voice_id,
+                index,
+                data,
+            } => {
                 if let Some(fx) = self.effect_mut(voice_id, index) {
                     fx.set_parameters(&data);
                 }
             }
-            PendingVoiceOp::SetOutputFilter { voice_id, destination, filter } => {
+            PendingVoiceOp::SetOutputFilter {
+                voice_id,
+                destination,
+                filter,
+            } => {
                 let map = if let Some(v) = self.sources.get_mut(&voice_id) {
                     Some(&mut v.send_filters)
                 } else {
-                    self.submixes.get_mut(&voice_id).map(|s| &mut s.send_filters)
+                    self.submixes
+                        .get_mut(&voice_id)
+                        .map(|s| &mut s.send_filters)
                 };
                 if let Some(map) = map {
                     map.entry(destination)
@@ -1641,12 +1726,7 @@ impl XAudio2Engine {
     /// sends to (deepest first). Chains longer than 16 or cycles are cut:
     /// their remaining output goes to the master bus.
     fn submix_order(&self) -> Vec<u32> {
-        fn depth(
-            eng: &XAudio2Engine,
-            id: u32,
-            memo: &mut HashMap<u32, u32>,
-            guard: u32,
-        ) -> u32 {
+        fn depth(eng: &XAudio2Engine, id: u32, memo: &mut HashMap<u32, u32>, guard: u32) -> u32 {
             if let Some(&d) = memo.get(&id) {
                 return d;
             }
@@ -1656,7 +1736,9 @@ impl XAudio2Engine {
                 eng.submixes.get(&id).map_or(0, |s| {
                     s.send_targets
                         .iter()
-                        .filter(|&&t| t != id && t != eng.mastering && eng.submixes.contains_key(&t))
+                        .filter(|&&t| {
+                            t != id && t != eng.mastering && eng.submixes.contains_key(&t)
+                        })
                         .map(|&t| 1 + depth(eng, t, memo, guard + 1))
                         .max()
                         .unwrap_or(0)
@@ -1719,15 +1801,16 @@ impl XAudio2Engine {
         let mastering = self.mastering;
         // Adds `src` to `target`'s bus, or the master bus when `target` is
         // the mastering voice or not a pending submix.
-        let route = |bufs: &mut HashMap<u32, Vec<f32>>, master: &mut [f32], target: u32, src: &[f32]| {
-            let dst = match bufs.get_mut(&target) {
-                Some(buf) if target != mastering => buf.as_mut_slice(),
-                _ => master,
+        let route =
+            |bufs: &mut HashMap<u32, Vec<f32>>, master: &mut [f32], target: u32, src: &[f32]| {
+                let dst = match bufs.get_mut(&target) {
+                    Some(buf) if target != mastering => buf.as_mut_slice(),
+                    _ => master,
+                };
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d += s;
+                }
             };
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d += s;
-            }
-        };
         for id in ids {
             let voice = self.sources.get_mut(&id).expect("listed");
             if voice.output_disabled {
@@ -1782,7 +1865,11 @@ impl XAudio2Engine {
             if sub.output_disabled {
                 continue;
             }
-            let targets = if sub.send_targets.is_empty() { vec![mastering] } else { sub.send_targets.clone() };
+            let targets = if sub.send_targets.is_empty() {
+                vec![mastering]
+            } else {
+                sub.send_targets.clone()
+            };
             for target in targets {
                 match sub.send_filters.get_mut(&target) {
                     Some(f) if !f.params.is_pass_through() => {
@@ -1798,7 +1885,10 @@ impl XAudio2Engine {
         let mv = self.master_volume;
         if let Some(m) = self.submixes.get(&mastering) {
             // The mastering voice's own volume and per-channel gains.
-            let (gl, gr) = (m.volume * m.channel_volumes[0], m.volume * m.channel_volumes[1]);
+            let (gl, gr) = (
+                m.volume * m.channel_volumes[0],
+                m.volume * m.channel_volumes[1],
+            );
             for frame in master.chunks_exact_mut(2) {
                 frame[0] *= gl;
                 frame[1] *= gr;
@@ -2340,7 +2430,10 @@ impl WasapiSink {
 
     #[cfg(not(windows))]
     pub fn writable_frames(&self) -> Result<u32, i32> {
-        self.alsa.as_ref().ok_or(0x8000_4001u32 as i32)?.writable_frames()
+        self.alsa
+            .as_ref()
+            .ok_or(0x8000_4001u32 as i32)?
+            .writable_frames()
     }
 
     /// Writes interleaved stereo frames (at most [`Self::writable_frames`]).
@@ -2375,7 +2468,10 @@ impl WasapiSink {
 
     #[cfg(not(windows))]
     pub fn write_f32(&mut self, stereo: &[f32]) -> Result<(), i32> {
-        self.alsa.as_mut().ok_or(0x8000_4001u32 as i32)?.write_f32(stereo)?;
+        self.alsa
+            .as_mut()
+            .ok_or(0x8000_4001u32 as i32)?
+            .write_f32(stereo)?;
         self.frames_written += (stereo.len() / 2) as u64;
         Ok(())
     }
@@ -2399,7 +2495,9 @@ mod tests {
     #[test]
     fn xma_context_allocation_is_all_or_nothing_and_bounded() {
         let mut hal = XapuHal::new();
-        let first = hal.allocate_xma_contexts(2, 2, 48_000).expect("two contexts");
+        let first = hal
+            .allocate_xma_contexts(2, 2, 48_000)
+            .expect("two contexts");
         assert_eq!(first.len(), 2);
         assert_ne!(first[0], first[1]);
         assert_eq!(hal.contexts.len(), 2);
@@ -2553,7 +2651,10 @@ mod tests {
     #[test]
     fn source_voice_applies_its_filter_to_source_frames() {
         let mut eng = XAudio2Engine::new(48_000);
-        let id = eng.create_source_voice(WaveFormat::PcmF32 { channels: 1, sample_rate: 48_000 });
+        let id = eng.create_source_voice(WaveFormat::PcmF32 {
+            channels: 1,
+            sample_rate: 48_000,
+        });
         let samples: Vec<u8> = (0..64).flat_map(|_| 1.0f32.to_le_bytes()).collect();
         let play = |eng: &mut XAudio2Engine, filtered: bool| {
             let v = eng.sources.get_mut(&id).unwrap();
@@ -2563,13 +2664,19 @@ mod tests {
                 VoiceFilter::DEFAULT
             });
             v.playing = true;
-            v.submit_buffer(AudioBuffer { data: samples.clone(), ..Default::default() });
+            v.submit_buffer(AudioBuffer {
+                data: samples.clone(),
+                ..Default::default()
+            });
             eng.render_stereo(32).iter().map(|x| x.abs()).sum::<f32>()
         };
         let dry = play(&mut eng, false);
         let wet = play(&mut eng, true);
         assert!(dry > 20.0, "dry {dry}");
-        assert!(wet < dry * 0.6, "high pass should drain DC: wet {wet} dry {dry}");
+        assert!(
+            wet < dry * 0.6,
+            "high pass should drain DC: wet {wet} dry {dry}"
+        );
     }
 
     #[test]
@@ -2578,10 +2685,16 @@ mod tests {
             let samples: Vec<u8> = (0..256).flat_map(|_| 1.0f32.to_le_bytes()).collect();
             let v = eng.sources.get_mut(&id).unwrap();
             v.playing = true;
-            v.submit_buffer(AudioBuffer { data: samples, ..Default::default() });
+            v.submit_buffer(AudioBuffer {
+                data: samples,
+                ..Default::default()
+            });
             eng.render_stereo(128).iter().map(|x| x.abs()).sum::<f32>()
         };
-        let fmt = WaveFormat::PcmF32 { channels: 1, sample_rate: 48_000 };
+        let fmt = WaveFormat::PcmF32 {
+            channels: 1,
+            sample_rate: 48_000,
+        };
         let hp = VoiceFilter::new(2, 0.2, 1.0).unwrap();
 
         // Baseline: source straight to the mastering bus.
@@ -2594,22 +2707,45 @@ mod tests {
         let sub = eng.create_submix_voice();
         let src = eng.create_source_voice(fmt);
         eng.sources.get_mut(&src).unwrap().submix_target = Some(sub);
-        eng.apply_or_queue_op(0, PendingVoiceOp::SetFilter { voice_id: sub, filter: hp });
+        eng.apply_or_queue_op(
+            0,
+            PendingVoiceOp::SetFilter {
+                voice_id: sub,
+                filter: hp,
+            },
+        );
         let via_submix = dc(&mut eng, src);
-        assert!(via_submix < dry * 0.6, "submix filter: {via_submix} vs {dry}");
+        assert!(
+            via_submix < dry * 0.6,
+            "submix filter: {via_submix} vs {dry}"
+        );
 
         // A high pass on the send to the mastering voice does the same.
         let mut eng = XAudio2Engine::new(48_000);
         let src = eng.create_source_voice(fmt);
         let mastering = eng.create_submix_voice();
         eng.mastering = mastering;
-        eng.apply_or_queue_op(0, PendingVoiceOp::SetOutputFilter { voice_id: src, destination: mastering, filter: hp });
+        eng.apply_or_queue_op(
+            0,
+            PendingVoiceOp::SetOutputFilter {
+                voice_id: src,
+                destination: mastering,
+                filter: hp,
+            },
+        );
         let via_send = dc(&mut eng, src);
         assert!(via_send < dry * 0.6, "send filter: {via_send} vs {dry}");
         // A send filter for another destination leaves this route alone.
         let mut eng = XAudio2Engine::new(48_000);
         let src = eng.create_source_voice(fmt);
-        eng.apply_or_queue_op(0, PendingVoiceOp::SetOutputFilter { voice_id: src, destination: 99, filter: hp });
+        eng.apply_or_queue_op(
+            0,
+            PendingVoiceOp::SetOutputFilter {
+                voice_id: src,
+                destination: 99,
+                filter: hp,
+            },
+        );
         assert!((dc(&mut eng, src) - dry).abs() < 1e-3);
     }
 
@@ -2627,7 +2763,12 @@ mod tests {
         let f = WaveFormat::from_waveformatex(&h).expect("XMA1 plays");
         assert_eq!(
             f,
-            WaveFormat::Xma1 { channels: 3, sample_rate: 48_000, streams: 2, stereo_mask: 0b01 }
+            WaveFormat::Xma1 {
+                channels: 3,
+                sample_rate: 48_000,
+                streams: 2,
+                stereo_mask: 0b01
+            }
         );
         assert_eq!((f.channels(), f.sample_rate()), (3, 48_000));
         assert!(SourceVoice::new(1, f).xma.is_some());

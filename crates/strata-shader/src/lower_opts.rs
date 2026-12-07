@@ -165,7 +165,12 @@ impl ThreadTicketPlan {
     /// Maps a `(group_wave_ticket, lane_id)` pair to the 3D console
     /// `(local_x, local_y, local_z)` coordinates, returning `None` for
     /// out-of-bounds tail lanes.
-    pub fn decode_3d(&self, group_wave_ticket: u32, lane_id: u32, wg: [u32; 3]) -> Option<[u32; 3]> {
+    pub fn decode_3d(
+        &self,
+        group_wave_ticket: u32,
+        lane_id: u32,
+        wg: [u32; 3],
+    ) -> Option<[u32; 3]> {
         let linear = group_wave_ticket
             .checked_mul(self.host_wave_size)?
             .checked_add(lane_id)?;
@@ -519,8 +524,7 @@ pub fn lower_divergent_pixel_quad_reads(module: &mut crate::ssa::SsaModule) -> u
             }
             if matches!(
                 inst.op,
-                crate::ssa::SsaOp::WaveReadFirstLane(_)
-                    | crate::ssa::SsaOp::WavePermute { .. }
+                crate::ssa::SsaOp::WaveReadFirstLane(_) | crate::ssa::SsaOp::WavePermute { .. }
             ) {
                 lowered += 1;
             }
@@ -676,7 +680,9 @@ mod tests {
 
     #[test]
     fn hdr_clamp_raw_twins_lds_hoist_ps_halves_ngg_tri_and_unified_bvh64() {
-        use crate::ssa::{ExportTarget, SsaBlock, SsaInst, SsaModule, SsaOp, Stage, Terminator, Ty, ValueId};
+        use crate::ssa::{
+            ExportTarget, SsaBlock, SsaInst, SsaModule, SsaOp, Stage, Terminator, Ty, ValueId,
+        };
 
         // 2.8: Pixel shader HDR clamp clamps 4 MRT channels to [-65024, 65024].
         let mut ps = SsaModule::new([1, 1, 1]);
@@ -684,7 +690,12 @@ mod tests {
         ps.blocks.push(SsaBlock {
             id: 0,
             insts: vec![
-                SsaInst { id: ValueId(0), ty: Ty::U32, op: SsaOp::ConstU32(0x7F80_0000), dead: false },
+                SsaInst {
+                    id: ValueId(0),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(0x7F80_0000),
+                    dead: false,
+                },
                 SsaInst {
                     id: ValueId(1),
                     ty: Ty::U32,
@@ -704,9 +715,28 @@ mod tests {
         cs.blocks.push(SsaBlock {
             id: 0,
             insts: vec![
-                SsaInst { id: ValueId(0), ty: Ty::U64, op: SsaOp::ConstU32(0x1000), dead: false },
-                SsaInst { id: ValueId(1), ty: Ty::U32, op: SsaOp::BdaLoad { addr: ValueId(0), byte_offset: 0, count: 1 }, dead: false },
-                SsaInst { id: ValueId(2), ty: Ty::U32, op: SsaOp::ConstU32(0), dead: false },
+                SsaInst {
+                    id: ValueId(0),
+                    ty: Ty::U64,
+                    op: SsaOp::ConstU32(0x1000),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(1),
+                    ty: Ty::U32,
+                    op: SsaOp::BdaLoad {
+                        addr: ValueId(0),
+                        byte_offset: 0,
+                        count: 1,
+                    },
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(2),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(0),
+                    dead: false,
+                },
             ],
             term: Terminator::Branch(1),
         });
@@ -714,7 +744,15 @@ mod tests {
             id: 1,
             insts: vec![
                 // 2.9: Constant-0 LDS init write in non-entry block should be hoisted.
-                SsaInst { id: ValueId(3), ty: Ty::U32, op: SsaOp::LdsStoreU32 { byte_addr: ValueId(2), val: ValueId(2) }, dead: false },
+                SsaInst {
+                    id: ValueId(3),
+                    ty: Ty::U32,
+                    op: SsaOp::LdsStoreU32 {
+                        byte_addr: ValueId(2),
+                        val: ValueId(2),
+                    },
+                    dead: false,
+                },
             ],
             term: Terminator::Return,
         });
@@ -728,8 +766,18 @@ mod tests {
         img_mod.blocks.push(SsaBlock {
             id: 0,
             insts: vec![
-                SsaInst { id: ValueId(0), ty: Ty::U32, op: SsaOp::ConstU32(0), dead: false },
-                SsaInst { id: ValueId(1), ty: Ty::U32, op: SsaOp::ConstU32(0x8000), dead: false },
+                SsaInst {
+                    id: ValueId(0),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(0),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(1),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(0x8000),
+                    dead: false,
+                },
                 SsaInst {
                     id: ValueId(2),
                     ty: Ty::U32,
@@ -746,7 +794,10 @@ mod tests {
             ],
             term: Terminator::Return,
         });
-        assert_eq!(crate::compiler_fixes::rewrite_d16_image_store_sint(&mut img_mod, &[0]), 1);
+        assert_eq!(
+            crate::compiler_fixes::rewrite_d16_image_store_sint(&mut img_mod, &[0]),
+            1
+        );
 
         // 2.11: 32-lane PS half-wave plan.
         let half_plan = crate::ps_masks::plan_ps_half_waves(&[], false);
@@ -755,10 +806,31 @@ mod tests {
 
         // 2.13: NGG fixed procedural triangle detection.
         let ngg_prog = vec![
-            DecodedInst { pc: 0, len_dw: 2, inst: Inst::Exp { target: 12, en: 0xF, compr: false, done: false, vsrc: [0, 1, 2, 3] } },
-            DecodedInst { pc: 2, len_dw: 2, inst: Inst::Exp { target: 20, en: 0x1, compr: false, done: true, vsrc: [4, 0, 0, 0] } },
+            DecodedInst {
+                pc: 0,
+                len_dw: 2,
+                inst: Inst::Exp {
+                    target: 12,
+                    en: 0xF,
+                    compr: false,
+                    done: false,
+                    vsrc: [0, 1, 2, 3],
+                },
+            },
+            DecodedInst {
+                pc: 2,
+                len_dw: 2,
+                inst: Inst::Exp {
+                    target: 20,
+                    en: 0x1,
+                    compr: false,
+                    done: true,
+                    vsrc: [4, 0, 0, 0],
+                },
+            },
         ];
-        let tri = crate::geometry::detect_ngg_fixed_procedural_triangle(&ngg_prog).expect("ngg tri");
+        let tri =
+            crate::geometry::detect_ngg_fixed_procedural_triangle(&ngg_prog).expect("ngg tri");
         assert_eq!(tri.vertex_count, 3);
         assert_eq!(tri.primitive_count, 1);
         assert_eq!(tri.indices, [0, 1, 2]);

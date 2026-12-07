@@ -108,7 +108,9 @@ pub struct Windows {
 
 impl Windows {
     pub const fn new() -> Self {
-        Self { windows: Vec::new() }
+        Self {
+            windows: Vec::new(),
+        }
     }
 
     pub fn add(&mut self, hwnd: isize) {
@@ -126,7 +128,10 @@ impl Windows {
 
     /// The visibility kept for `hwnd`; `None` for a window that isn't the title's.
     pub fn visible(&self, hwnd: isize) -> Option<bool> {
-        self.windows.iter().find(|&&(h, _)| h == hwnd).map(|&(_, v)| v)
+        self.windows
+            .iter()
+            .find(|&&(h, _)| h == hwnd)
+            .map(|&(_, v)| v)
     }
 
     /// Sets the visibility kept for `hwnd` and returns what it was.
@@ -188,20 +193,48 @@ mod host {
     unsafe extern "system" {
         #[link_name = "CreateWindowExA"]
         fn host_create_window_ex_a(
-            ex: u32, class: *const u8, name: *const u8, style: u32, x: i32, y: i32, w: i32, h: i32,
-            parent: isize, menu: isize, instance: isize, param: *const c_void,
+            ex: u32,
+            class: *const u8,
+            name: *const u8,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *const c_void,
         ) -> isize;
         #[link_name = "CreateWindowExW"]
         fn host_create_window_ex_w(
-            ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
-            parent: isize, menu: isize, instance: isize, param: *const c_void,
+            ex: u32,
+            class: *const u16,
+            name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *const c_void,
         ) -> isize;
         #[link_name = "ShowWindow"]
         fn host_show_window(h: isize, command: i32) -> i32;
         #[link_name = "ShowWindowAsync"]
         fn host_show_window_async(h: isize, command: i32) -> i32;
         #[link_name = "SetWindowPos"]
-        fn host_set_window_pos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn host_set_window_pos(
+            h: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
         #[link_name = "MoveWindow"]
         fn host_move_window(h: isize, x: i32, y: i32, w: i32, height: i32, repaint: i32) -> i32;
         #[link_name = "IsWindowVisible"]
@@ -292,7 +325,11 @@ mod host {
         // Made hidden, so a show from `WM_CREATE` (before the handle is
         // known here) reaches the host and is undone by the style only
         // until the visibility below is recorded.
-        let h = make(hidden_ex_style(ex_style), hidden_style(style), (0, 0, OUTPUT.0, OUTPUT.1));
+        let h = make(
+            hidden_ex_style(ex_style),
+            hidden_style(style),
+            (0, 0, OUTPUT.0, OUTPUT.1),
+        );
         if h != 0 {
             windows().add(h);
             crate::crash::log_line(&format!(
@@ -308,24 +345,64 @@ mod host {
 
     #[allow(clippy::too_many_arguments)]
     unsafe extern "system" fn create_window_ex_a(
-        ex_style: u32, class: *const u8, name: *const u8, style: u32, x: i32, y: i32, width: i32,
-        height: i32, parent: isize, menu: isize, instance: isize, param: *const c_void,
+        ex_style: u32,
+        class: *const u8,
+        name: *const u8,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *const c_void,
     ) -> isize {
-        create(style, parent, ex_style, (x, y, width, height), |ex, st, (x, y, w, h)| {
-            // SAFETY: the title's arguments, with its window's styles and place replaced.
-            unsafe { host_create_window_ex_a(ex, class, name, st, x, y, w, h, parent, menu, instance, param) }
-        })
+        create(
+            style,
+            parent,
+            ex_style,
+            (x, y, width, height),
+            |ex, st, (x, y, w, h)| {
+                // SAFETY: the title's arguments, with its window's styles and place replaced.
+                unsafe {
+                    host_create_window_ex_a(
+                        ex, class, name, st, x, y, w, h, parent, menu, instance, param,
+                    )
+                }
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe extern "system" fn create_window_ex_w(
-        ex_style: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, width: i32,
-        height: i32, parent: isize, menu: isize, instance: isize, param: *const c_void,
+        ex_style: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *const c_void,
     ) -> isize {
-        create(style, parent, ex_style, (x, y, width, height), |ex, st, (x, y, w, h)| {
-            // SAFETY: the title's arguments, with its window's styles and place replaced.
-            unsafe { host_create_window_ex_w(ex, class, name, st, x, y, w, h, parent, menu, instance, param) }
-        })
+        create(
+            style,
+            parent,
+            ex_style,
+            (x, y, width, height),
+            |ex, st, (x, y, w, h)| {
+                // SAFETY: the title's arguments, with its window's styles and place replaced.
+                unsafe {
+                    host_create_window_ex_w(
+                        ex, class, name, st, x, y, w, h, parent, menu, instance, param,
+                    )
+                }
+            },
+        )
     }
 
     /// `ShowWindow`: for the title's window, whether it was visible before.
@@ -345,7 +422,15 @@ mod host {
         }
     }
 
-    unsafe extern "system" fn set_window_pos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
+    unsafe extern "system" fn set_window_pos(
+        h: isize,
+        after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32 {
         if !known(h) {
             // SAFETY: the title's arguments, for a window that isn't virtualised.
             return unsafe { host_set_window_pos(h, after, x, y, cx, cy, flags) };
@@ -358,7 +443,14 @@ mod host {
         unsafe { host_set_window_pos(h, 0, 0, 0, 0, 0, kept) }
     }
 
-    unsafe extern "system" fn move_window(h: isize, x: i32, y: i32, width: i32, height: i32, repaint: i32) -> i32 {
+    unsafe extern "system" fn move_window(
+        h: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        repaint: i32,
+    ) -> i32 {
         if known(h) {
             return 1;
         }
@@ -380,7 +472,14 @@ mod host {
             return 0;
         }
         // SAFETY: the title's out pointer.
-        unsafe { rect.write(Rect { left: 0, top: 0, right: OUTPUT.0, bottom: OUTPUT.1 }) };
+        unsafe {
+            rect.write(Rect {
+                left: 0,
+                top: 0,
+                right: OUTPUT.0,
+                bottom: OUTPUT.1,
+            })
+        };
         1
     }
 
@@ -402,7 +501,11 @@ mod host {
             return 0;
         }
         // SAFETY: user32's `GetWindowRect(HWND, RECT*)`, with the title's arguments.
-        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(isize, *mut Rect) -> i32>(real)(h, rect) }
+        unsafe {
+            std::mem::transmute::<usize, unsafe extern "system" fn(isize, *mut Rect) -> i32>(real)(
+                h, rect,
+            )
+        }
     }
 
     unsafe extern "system" fn destroy_window(h: isize) -> i32 {
@@ -454,7 +557,10 @@ mod tests {
         let (flags, shown) = kept_in_place(SWP_SHOWWINDOW);
         assert_eq!(shown, Some(true));
         assert_eq!(flags & SWP_SHOWWINDOW, 0);
-        assert_eq!(flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE), SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        assert_eq!(
+            flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE),
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        );
         assert_eq!(kept_in_place(SWP_HIDEWINDOW).1, Some(false));
         assert_eq!(kept_in_place(0).1, None);
         assert!(shows(5) && !shows(SW_HIDE));
@@ -473,7 +579,13 @@ mod tests {
         assert!(resolve("kernel32.dll", "CreateWindowExA").is_none());
         #[cfg(windows)]
         {
-            assert!(resolve("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA").is_some());
+            assert!(
+                resolve(
+                    "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                    "CreateWindowExA"
+                )
+                .is_some()
+            );
             assert!(resolve("ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", "ShowWindow").is_some());
             assert!(resolve("USER32.dll", "GetClientRect").is_some());
             assert!(resolve("user32.dll", "DefWindowProcA").is_none());

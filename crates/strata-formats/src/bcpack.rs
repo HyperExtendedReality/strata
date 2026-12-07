@@ -1,11 +1,14 @@
-//! Clean-room BCPack lossless block-compression stream decoder (BC1, BC3, BC4,
-//! BC5, BC6H, BC7).
+//! Clean-room BCPack lossless block-compression stream decoder (BC1, BC2, BC3,
+//! BC4, BC5, BC6H, BC7).
 //!
-//! BCPack packs block-compressed textures into 12 or 16 interleaved rANS lanes
-//! coded with 128 static 9-bucket probability models, followed by history/dictionary
-//! delta reconstruction for endpoints and indices.
+//! BCPack packs block-compressed textures into 12, 15, or 16 interleaved rANS
+//! lanes coded with 128 static 9-bucket probability models, followed by
+//! history/dictionary delta reconstruction for endpoints and indices.
 
 use thiserror::Error;
+
+#[path = "bcpack_bc2_tables.rs"]
+mod bc2_tables;
 
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
@@ -17,8 +20,7 @@ const ROUND_BYTES: usize = 8;
 /// 16-entry LUT spreading a 4-bit nibble across even bit positions
 /// (`0b_dcba` -> `0b_0d0c_0b0a`), used for branch-free index interleaving.
 pub const SPREAD4: [u8; 16] = [
-    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
-    0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
+    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
 ];
 
 /// Interleave two 4-bit symbols into one byte, with `a` on even bits and `b` on odd bits.
@@ -450,10 +452,18 @@ unsafe fn decode_lanes_avx2(
     src: &[u8],
     records: &mut [u8],
 ) -> Result<(), BcPackError> {
-    decode_lanes_impl(tables, widths, per_block, blocks, src, records, |t, m, s| {
-        // SAFETY: inside `target_feature(enable = "avx2")`.
-        unsafe { t.bucket_of_avx2(m, s) }
-    })
+    decode_lanes_impl(
+        tables,
+        widths,
+        per_block,
+        blocks,
+        src,
+        records,
+        |t, m, s| {
+            // SAFETY: inside `target_feature(enable = "avx2")`.
+            unsafe { t.bucket_of_avx2(m, s) }
+        },
+    )
 }
 
 #[inline(always)]
@@ -675,10 +685,13 @@ fn decode_table_driven(
     if dst.is_empty() || !dst.len().is_multiple_of(block_bytes) {
         return Err(BcPackError::InvalidDestination);
     }
+    if bc == 2 {
+        return decode_bc2(src, dst, tables);
+    }
     let blocks = dst.len() / block_bytes;
     let (widths, per): (&[u8], usize) = match bc {
         1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        2 | 3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
         4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
         5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
         6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
@@ -776,28 +789,7 @@ fn decode_table_driven(
                     cur.ix[6 + i] = out[12 + i];
                 }
             }
-            2 => {
-                // BC2: 8 bytes explicit 4-bit alpha followed by 8 bytes BC1 color block.
-                for i in 0..8 {
-                    out[i] = rec[2 + i] ^ cur.ix[i % 10];
-                    cur.ix[i % 10] = out[i];
-                }
-                for i in 0..6 {
-                    cur.ep[i] = cur.ep[i].wrapping_add(rec[10 + i]);
-                }
-                let c0 = u16::from(cur.ep[0] & 31)
-                    | (u16::from(cur.ep[1] & 63) << 5)
-                    | (u16::from(cur.ep[2] & 31) << 11);
-                let c1 = u16::from(cur.ep[3] & 31)
-                    | (u16::from(cur.ep[4] & 63) << 5)
-                    | (u16::from(cur.ep[5] & 31) << 11);
-                out[8..10].copy_from_slice(&c0.to_le_bytes());
-                out[10..12].copy_from_slice(&c1.to_le_bytes());
-                for i in 0..4 {
-                    out[12 + i] = tables.rank3c[rec[16 + i] as usize] ^ cur.ix[6 + i];
-                    cur.ix[6 + i] = out[12 + i];
-                }
-            }
+            2 => unreachable!("BC2 is routed to decode_bc2"),
             5 => {
                 for i in 0..4 {
                     cur.ep[i] = cur.ep[i].wrapping_add(rec[2 + i]);
@@ -881,9 +873,9 @@ fn decode_table_driven(
             _ => {
                 let d_idx = usize::from(rec[0]) % tables.bc7.len().max(1);
                 let d7 = &tables.bc7[d_idx];
-                let mut ctrl =
-                    tables.ctrl7[((u16::from(rec[2]) << 1) | u16::from(rec[3] & 1)) as usize & 511]
-                        ^ d7.ctrl;
+                let mut ctrl = tables.ctrl7
+                    [((u16::from(rec[2]) << 1) | u16::from(rec[3] & 1)) as usize & 511]
+                    ^ d7.ctrl;
                 // Ensure a valid BC7 mode bit (0..=7) is set; default to mode 6 if zero.
                 if (ctrl & 0x00FF) == 0 {
                     ctrl |= 1 << 6;
@@ -896,8 +888,7 @@ fn decode_table_driven(
                 out[0] = (ctrl & 0xFF) as u8;
                 out[1] = (ctrl >> 8) as u8;
                 if bc7_dictionary_enabled() {
-                    let unpacked_ix =
-                        unpack_bc7_dictionary_32_indices(&d7.ix, d7.bits, &rec[2..]);
+                    let unpacked_ix = unpack_bc7_dictionary_32_indices(&d7.ix, d7.bits, &rec[2..]);
                     for i in 2..10 {
                         let pred = (d7.rows[(i - 2) % 3][(i - 2) % 8] & 0xFF) as u8;
                         out[i] = rec[2 + i].wrapping_add(pred);
@@ -943,29 +934,125 @@ pub struct Bc6hModeSpec {
 
 /// All 14 valid BC6H modes (D3D11 / Khronos Data Format Specification).
 pub const BC6H_MODES: [Bc6hModeSpec; 14] = [
-    Bc6hModeSpec { mode_bits: 0b00, mode_bit_len: 2, subsets: 2, transformed: true, ep_bits: 10, delta_bits: [5, 5, 5] },
-    Bc6hModeSpec { mode_bits: 0b01, mode_bit_len: 2, subsets: 2, transformed: true, ep_bits: 7, delta_bits: [6, 6, 6] },
-    Bc6hModeSpec { mode_bits: 0b00010, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 11, delta_bits: [5, 4, 4] },
-    Bc6hModeSpec { mode_bits: 0b00110, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 11, delta_bits: [4, 5, 4] },
-    Bc6hModeSpec { mode_bits: 0b01010, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 11, delta_bits: [4, 4, 5] },
-    Bc6hModeSpec { mode_bits: 0b01110, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 9, delta_bits: [5, 5, 5] },
-    Bc6hModeSpec { mode_bits: 0b10010, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 8, delta_bits: [6, 5, 5] },
-    Bc6hModeSpec { mode_bits: 0b10110, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 8, delta_bits: [5, 6, 5] },
-    Bc6hModeSpec { mode_bits: 0b11010, mode_bit_len: 5, subsets: 2, transformed: true, ep_bits: 8, delta_bits: [5, 5, 6] },
-    Bc6hModeSpec { mode_bits: 0b11110, mode_bit_len: 5, subsets: 2, transformed: false, ep_bits: 6, delta_bits: [6, 6, 6] },
-    Bc6hModeSpec { mode_bits: 0b00011, mode_bit_len: 5, subsets: 1, transformed: false, ep_bits: 10, delta_bits: [10, 10, 10] },
-    Bc6hModeSpec { mode_bits: 0b00111, mode_bit_len: 5, subsets: 1, transformed: true, ep_bits: 11, delta_bits: [9, 9, 9] },
-    Bc6hModeSpec { mode_bits: 0b01011, mode_bit_len: 5, subsets: 1, transformed: true, ep_bits: 12, delta_bits: [8, 8, 8] },
-    Bc6hModeSpec { mode_bits: 0b01111, mode_bit_len: 5, subsets: 1, transformed: true, ep_bits: 16, delta_bits: [4, 4, 4] },
+    Bc6hModeSpec {
+        mode_bits: 0b00,
+        mode_bit_len: 2,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 10,
+        delta_bits: [5, 5, 5],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b01,
+        mode_bit_len: 2,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 7,
+        delta_bits: [6, 6, 6],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b00010,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 11,
+        delta_bits: [5, 4, 4],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b00110,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 11,
+        delta_bits: [4, 5, 4],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b01010,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 11,
+        delta_bits: [4, 4, 5],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b01110,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 9,
+        delta_bits: [5, 5, 5],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b10010,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 8,
+        delta_bits: [6, 5, 5],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b10110,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 8,
+        delta_bits: [5, 6, 5],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b11010,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: true,
+        ep_bits: 8,
+        delta_bits: [5, 5, 6],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b11110,
+        mode_bit_len: 5,
+        subsets: 2,
+        transformed: false,
+        ep_bits: 6,
+        delta_bits: [6, 6, 6],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b00011,
+        mode_bit_len: 5,
+        subsets: 1,
+        transformed: false,
+        ep_bits: 10,
+        delta_bits: [10, 10, 10],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b00111,
+        mode_bit_len: 5,
+        subsets: 1,
+        transformed: true,
+        ep_bits: 11,
+        delta_bits: [9, 9, 9],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b01011,
+        mode_bit_len: 5,
+        subsets: 1,
+        transformed: true,
+        ep_bits: 12,
+        delta_bits: [8, 8, 8],
+    },
+    Bc6hModeSpec {
+        mode_bits: 0b01111,
+        mode_bit_len: 5,
+        subsets: 1,
+        transformed: true,
+        ep_bits: 16,
+        delta_bits: [4, 4, 4],
+    },
 ];
 
 /// Second anchor texel index for each of the 32 BC6H 2-subset partitions
 /// (the first anchor texel is always 0).
 pub const BC6H_ANCHOR2: [u8; 32] = [
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15,
-    15,  2,  8,  2,  2,  8,  8, 15,
-     2,  8,  2,  2,  8,  8,  2,  2,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8,
+    2, 2, 8, 8, 2, 2,
 ];
 
 /// Unpacked representation of a 128-bit BC6H block.
@@ -993,136 +1080,304 @@ struct Bc6hField {
 }
 
 const fn f(ep: u8, ch: u8, lo: u8, len: u8) -> Bc6hField {
-    Bc6hField { ep, ch, lo, len, rev: false }
+    Bc6hField {
+        ep,
+        ch,
+        lo,
+        len,
+        rev: false,
+    }
 }
 
 const fn frev(ep: u8, ch: u8, lo: u8, len: u8) -> Bc6hField {
-    Bc6hField { ep, ch, lo, len, rev: true }
+    Bc6hField {
+        ep,
+        ch,
+        lo,
+        len,
+        rev: true,
+    }
 }
 
 // Endpoint indices: 0=w, 1=x, 2=y, 3=z. Channel indices: 0=r, 1=g, 2=b.
 const BC6H_FIELDS: [&[Bc6hField]; 14] = [
     // Mode 0 (2-bit prefix, bits 2..77 = 75 endpoint bits)
     &[
-        f(2, 1, 4, 1), f(2, 2, 4, 1), f(3, 2, 4, 1),
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 5), f(3, 1, 4, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 5), f(3, 2, 0, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 5), f(3, 2, 1, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 5), f(3, 2, 2, 1), f(3, 0, 0, 5), f(3, 2, 3, 1),
+        f(2, 1, 4, 1),
+        f(2, 2, 4, 1),
+        f(3, 2, 4, 1),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 5),
+        f(3, 1, 4, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 5),
+        f(3, 2, 0, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 5),
+        f(3, 2, 1, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 5),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 5),
+        f(3, 2, 3, 1),
     ],
     // Mode 1 (2-bit prefix, bits 2..77 = 75 endpoint bits)
     &[
-        f(2, 1, 5, 1), f(3, 1, 4, 1), f(3, 1, 5, 1),
-        f(0, 0, 0, 7), f(3, 2, 0, 1), f(3, 2, 1, 1), f(2, 2, 4, 1),
-        f(0, 1, 0, 7), f(2, 2, 5, 1), f(3, 2, 2, 1), f(2, 1, 4, 1),
-        f(0, 2, 0, 7), f(3, 2, 3, 1), f(3, 2, 5, 1), f(3, 2, 4, 1),
-        f(1, 0, 0, 6), f(2, 1, 0, 4),
-        f(1, 1, 0, 6), f(3, 1, 0, 4),
-        f(1, 2, 0, 6), f(2, 2, 0, 4),
-        f(2, 0, 0, 6), f(3, 0, 0, 6),
+        f(2, 1, 5, 1),
+        f(3, 1, 4, 1),
+        f(3, 1, 5, 1),
+        f(0, 0, 0, 7),
+        f(3, 2, 0, 1),
+        f(3, 2, 1, 1),
+        f(2, 2, 4, 1),
+        f(0, 1, 0, 7),
+        f(2, 2, 5, 1),
+        f(3, 2, 2, 1),
+        f(2, 1, 4, 1),
+        f(0, 2, 0, 7),
+        f(3, 2, 3, 1),
+        f(3, 2, 5, 1),
+        f(3, 2, 4, 1),
+        f(1, 0, 0, 6),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 6),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 6),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 6),
+        f(3, 0, 0, 6),
     ],
     // Mode 2 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 5), f(0, 0, 10, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 4), f(0, 1, 10, 1), f(3, 2, 0, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 4), f(0, 2, 10, 1), f(3, 2, 1, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 5), f(3, 2, 2, 1), f(3, 0, 0, 5), f(3, 2, 3, 1),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 5),
+        f(0, 0, 10, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 4),
+        f(0, 1, 10, 1),
+        f(3, 2, 0, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 4),
+        f(0, 2, 10, 1),
+        f(3, 2, 1, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 5),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 5),
+        f(3, 2, 3, 1),
     ],
     // Mode 3 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 4), f(0, 0, 10, 1), f(3, 1, 4, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 5), f(0, 1, 10, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 4), f(0, 2, 10, 1), f(3, 2, 1, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 4), f(3, 2, 0, 1), f(3, 2, 2, 1),
-        f(3, 0, 0, 4), f(2, 1, 4, 1), f(3, 2, 3, 1),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 4),
+        f(0, 0, 10, 1),
+        f(3, 1, 4, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 5),
+        f(0, 1, 10, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 4),
+        f(0, 2, 10, 1),
+        f(3, 2, 1, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 4),
+        f(3, 2, 0, 1),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 4),
+        f(2, 1, 4, 1),
+        f(3, 2, 3, 1),
     ],
     // Mode 4 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 4), f(0, 0, 10, 1), f(2, 2, 4, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 4), f(0, 1, 10, 1), f(3, 2, 0, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 5), f(0, 2, 10, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 4), f(3, 2, 1, 1), f(3, 2, 2, 1),
-        f(3, 0, 0, 4), f(3, 2, 4, 1), f(3, 2, 3, 1),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 4),
+        f(0, 0, 10, 1),
+        f(2, 2, 4, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 4),
+        f(0, 1, 10, 1),
+        f(3, 2, 0, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 5),
+        f(0, 2, 10, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 4),
+        f(3, 2, 1, 1),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 4),
+        f(3, 2, 4, 1),
+        f(3, 2, 3, 1),
     ],
     // Mode 5 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 9), f(2, 2, 4, 1),
-        f(0, 1, 0, 9), f(2, 1, 4, 1),
-        f(0, 2, 0, 9), f(3, 2, 4, 1),
-        f(1, 0, 0, 5), f(3, 1, 4, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 5), f(3, 2, 0, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 5), f(3, 2, 1, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 5), f(3, 2, 2, 1), f(3, 0, 0, 5), f(3, 2, 3, 1),
+        f(0, 0, 0, 9),
+        f(2, 2, 4, 1),
+        f(0, 1, 0, 9),
+        f(2, 1, 4, 1),
+        f(0, 2, 0, 9),
+        f(3, 2, 4, 1),
+        f(1, 0, 0, 5),
+        f(3, 1, 4, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 5),
+        f(3, 2, 0, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 5),
+        f(3, 2, 1, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 5),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 5),
+        f(3, 2, 3, 1),
     ],
     // Mode 6 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 8), f(3, 1, 4, 1), f(2, 2, 4, 1),
-        f(0, 1, 0, 8), f(3, 2, 2, 1), f(2, 1, 4, 1),
-        f(0, 2, 0, 8), f(3, 2, 3, 1), f(3, 2, 4, 1),
-        f(1, 0, 0, 6), f(2, 1, 0, 4),
-        f(1, 1, 0, 5), f(3, 2, 0, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 5), f(3, 2, 1, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 6), f(3, 0, 0, 6),
+        f(0, 0, 0, 8),
+        f(3, 1, 4, 1),
+        f(2, 2, 4, 1),
+        f(0, 1, 0, 8),
+        f(3, 2, 2, 1),
+        f(2, 1, 4, 1),
+        f(0, 2, 0, 8),
+        f(3, 2, 3, 1),
+        f(3, 2, 4, 1),
+        f(1, 0, 0, 6),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 5),
+        f(3, 2, 0, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 5),
+        f(3, 2, 1, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 6),
+        f(3, 0, 0, 6),
     ],
     // Mode 7 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 8), f(3, 2, 0, 1), f(2, 2, 4, 1),
-        f(0, 1, 0, 8), f(2, 1, 5, 1), f(2, 1, 4, 1),
-        f(0, 2, 0, 8), f(3, 1, 5, 1), f(3, 2, 4, 1),
-        f(1, 0, 0, 5), f(3, 1, 4, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 6), f(3, 1, 0, 4),
-        f(1, 2, 0, 5), f(3, 2, 1, 1), f(2, 2, 0, 4),
-        f(2, 0, 0, 5), f(3, 2, 2, 1), f(3, 0, 0, 5), f(3, 2, 3, 1),
+        f(0, 0, 0, 8),
+        f(3, 2, 0, 1),
+        f(2, 2, 4, 1),
+        f(0, 1, 0, 8),
+        f(2, 1, 5, 1),
+        f(2, 1, 4, 1),
+        f(0, 2, 0, 8),
+        f(3, 1, 5, 1),
+        f(3, 2, 4, 1),
+        f(1, 0, 0, 5),
+        f(3, 1, 4, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 6),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 5),
+        f(3, 2, 1, 1),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 5),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 5),
+        f(3, 2, 3, 1),
     ],
     // Mode 8 (5-bit prefix, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 8), f(3, 2, 1, 1), f(2, 2, 4, 1),
-        f(0, 1, 0, 8), f(2, 2, 5, 1), f(2, 1, 4, 1),
-        f(0, 2, 0, 8), f(3, 2, 5, 1), f(3, 2, 4, 1),
-        f(1, 0, 0, 5), f(3, 1, 4, 1), f(2, 1, 0, 4),
-        f(1, 1, 0, 5), f(3, 2, 0, 1), f(3, 1, 0, 4),
-        f(1, 2, 0, 6), f(2, 2, 0, 4),
-        f(2, 0, 0, 5), f(3, 2, 2, 1), f(3, 0, 0, 5), f(3, 2, 3, 1),
+        f(0, 0, 0, 8),
+        f(3, 2, 1, 1),
+        f(2, 2, 4, 1),
+        f(0, 1, 0, 8),
+        f(2, 2, 5, 1),
+        f(2, 1, 4, 1),
+        f(0, 2, 0, 8),
+        f(3, 2, 5, 1),
+        f(3, 2, 4, 1),
+        f(1, 0, 0, 5),
+        f(3, 1, 4, 1),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 5),
+        f(3, 2, 0, 1),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 6),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 5),
+        f(3, 2, 2, 1),
+        f(3, 0, 0, 5),
+        f(3, 2, 3, 1),
     ],
     // Mode 9 (5-bit prefix, untransformed, bits 5..77 = 72 endpoint bits)
     &[
-        f(0, 0, 0, 6), f(3, 1, 4, 1), f(3, 2, 0, 1), f(3, 2, 1, 1), f(2, 2, 4, 1),
-        f(0, 1, 0, 6), f(2, 1, 5, 1), f(2, 2, 5, 1), f(3, 2, 2, 1), f(2, 1, 4, 1),
-        f(0, 2, 0, 6), f(3, 1, 5, 1), f(3, 2, 3, 1), f(3, 2, 5, 1), f(3, 2, 4, 1),
-        f(1, 0, 0, 6), f(2, 1, 0, 4),
-        f(1, 1, 0, 6), f(3, 1, 0, 4),
-        f(1, 2, 0, 6), f(2, 2, 0, 4),
-        f(2, 0, 0, 6), f(3, 0, 0, 6),
+        f(0, 0, 0, 6),
+        f(3, 1, 4, 1),
+        f(3, 2, 0, 1),
+        f(3, 2, 1, 1),
+        f(2, 2, 4, 1),
+        f(0, 1, 0, 6),
+        f(2, 1, 5, 1),
+        f(2, 2, 5, 1),
+        f(3, 2, 2, 1),
+        f(2, 1, 4, 1),
+        f(0, 2, 0, 6),
+        f(3, 1, 5, 1),
+        f(3, 2, 3, 1),
+        f(3, 2, 5, 1),
+        f(3, 2, 4, 1),
+        f(1, 0, 0, 6),
+        f(2, 1, 0, 4),
+        f(1, 1, 0, 6),
+        f(3, 1, 0, 4),
+        f(1, 2, 0, 6),
+        f(2, 2, 0, 4),
+        f(2, 0, 0, 6),
+        f(3, 0, 0, 6),
     ],
     // Mode 10 (5-bit prefix, 1-subset untransformed, bits 5..65 = 60 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 10), f(1, 1, 0, 10), f(1, 2, 0, 10),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 10),
+        f(1, 1, 0, 10),
+        f(1, 2, 0, 10),
     ],
     // Mode 11 (5-bit prefix, 1-subset transformed, bits 5..65 = 60 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 9), f(0, 0, 10, 1),
-        f(1, 1, 0, 9), f(0, 1, 10, 1),
-        f(1, 2, 0, 9), f(0, 2, 10, 1),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 9),
+        f(0, 0, 10, 1),
+        f(1, 1, 0, 9),
+        f(0, 1, 10, 1),
+        f(1, 2, 0, 9),
+        f(0, 2, 10, 1),
     ],
     // Mode 12 (5-bit prefix, 1-subset transformed, bits 5..65 = 60 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 8), frev(0, 0, 10, 2),
-        f(1, 1, 0, 8), frev(0, 1, 10, 2),
-        f(1, 2, 0, 8), frev(0, 2, 10, 2),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 8),
+        frev(0, 0, 10, 2),
+        f(1, 1, 0, 8),
+        frev(0, 1, 10, 2),
+        f(1, 2, 0, 8),
+        frev(0, 2, 10, 2),
     ],
     // Mode 13 (5-bit prefix, 1-subset transformed, bits 5..65 = 60 endpoint bits)
     &[
-        f(0, 0, 0, 10), f(0, 1, 0, 10), f(0, 2, 0, 10),
-        f(1, 0, 0, 4), frev(0, 0, 10, 6),
-        f(1, 1, 0, 4), frev(0, 1, 10, 6),
-        f(1, 2, 0, 4), frev(0, 2, 10, 6),
+        f(0, 0, 0, 10),
+        f(0, 1, 0, 10),
+        f(0, 2, 0, 10),
+        f(1, 0, 0, 4),
+        frev(0, 0, 10, 6),
+        f(1, 1, 0, 4),
+        frev(0, 1, 10, 6),
+        f(1, 2, 0, 4),
+        frev(0, 2, 10, 6),
     ],
 ];
 
@@ -1287,7 +1542,9 @@ fn decode_rans_16lane_scalar(
         slots[i] = slot as u16;
         let f = u32::from(freqs[i].max(1));
         let st = u32::from(starts[i]);
-        states[i] = f.wrapping_mul(s >> prob_bits).wrapping_add(slot.wrapping_sub(st));
+        states[i] = f
+            .wrapping_mul(s >> prob_bits)
+            .wrapping_add(slot.wrapping_sub(st));
     }
     slots
 }
@@ -1395,7 +1652,12 @@ mod tests {
         let tables = BcPackTables::uniform_default();
         let w = bcpack::bc1::Window::default_table();
         let q = bcpack::bc1::QuadTable::default_table();
-        for (seed, blocks) in [(0x1001u64, 1usize), (0x2002, 16), (0x3003, 64), (0x4004, 128)] {
+        for (seed, blocks) in [
+            (0x1001u64, 1usize),
+            (0x2002, 16),
+            (0x3003, 64),
+            (0x4004, 128),
+        ] {
             let (chunk, _) = bcpack::encode::synthetic(Mode::Bc7, seed, blocks, 17);
             let reference = bcpack::decode_chunk(Mode::Bc7, &chunk, blocks, &w, &q).unwrap();
             let mut dst = vec![0u8; blocks * 16];
@@ -1527,8 +1789,8 @@ mod tests {
                         indices,
                     };
                     let packed = pack_bc6h_block(&block);
-                    let unpacked = unpack_bc6h_block(&packed)
-                        .expect("packed BC6H block must unpack cleanly");
+                    let unpacked =
+                        unpack_bc6h_block(&packed).expect("packed BC6H block must unpack cleanly");
                     assert_eq!(
                         unpacked, block,
                         "BC6H round-trip mismatch mode={mode} partition={partition}"
@@ -1646,11 +1908,7 @@ mod tests {
 /// Uses AVX2 8-wide 32-bit integer arithmetic (`_mm256_mullo_epi32`,
 /// `_mm256_srli_epi32`, `_mm256_and_si256`) across two 8-lane vectors when
 /// AVX2 is available at runtime, with a bit-exact scalar fallback.
-pub fn rans_step_16lane_branchless(
-    states: &mut [u32; 16],
-    freq: &[u32; 16],
-    start: &[u32; 16],
-) {
+pub fn rans_step_16lane_branchless(states: &mut [u32; 16], freq: &[u32; 16], start: &[u32; 16]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -1671,11 +1929,7 @@ pub fn rans_step_16lane_branchless(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn rans_step_16lane_avx2(
-    states: &mut [u32; 16],
-    freq: &[u32; 16],
-    start: &[u32; 16],
-) {
+unsafe fn rans_step_16lane_avx2(states: &mut [u32; 16], freq: &[u32; 16], start: &[u32; 16]) {
     use std::arch::x86_64::*;
     let mask = _mm256_set1_epi32(0xFFFF);
     for half in [0usize, 8usize] {
@@ -1691,6 +1945,123 @@ unsafe fn rans_step_16lane_avx2(
             _mm256_storeu_si256(states.as_mut_ptr().add(half).cast(), next);
         }
     }
+}
+
+/// 15-lane rANS header model widths for BC2 (2 symbols per lane per block = 30-byte record).
+const BC2_WIDTHS: [u8; 15] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 4, 7, 7];
+
+type Bc2State = ([u8; 16], [u8; 6], [u8; 16]);
+
+#[inline(always)]
+fn references_paired(s: &[u8]) -> (usize, usize) {
+    let d = interleave_nibbles(s[0], s[1]);
+    let ix = interleave_nibbles(s[2], s[3]);
+    let delta = (d >> 1) ^ (d & 1).wrapping_neg();
+    (usize::from(ix.wrapping_add(delta)), usize::from(ix))
+}
+
+#[inline(always)]
+fn pick_bc2<'a>(
+    i: usize,
+    r: usize,
+    history: &'a [Bc2State; HISTORY],
+    dictionary: &'a [Bc2State],
+    zero: &'a Bc2State,
+) -> &'a Bc2State {
+    if r == 0 {
+        zero
+    } else if r <= i {
+        &history[(i - r) & (HISTORY - 1)]
+    } else {
+        &dictionary[(r - i - 1).min(dictionary.len() - 1)]
+    }
+}
+
+#[inline(always)]
+fn zz_u8(v: u8) -> u8 {
+    (v >> 1) ^ (v & 1).wrapping_neg()
+}
+
+#[inline(always)]
+fn pack_ix2(ix: &[u8; 16]) -> u32 {
+    let mut out = 0u32;
+    for (p, &v) in ix.iter().enumerate() {
+        out |= u32::from(v & 3) << (2 * p);
+    }
+    out
+}
+
+/// SWAR conversion of 16 packed 2-bit linear indices `[0,1,2,3]` -> BC1 codes `[0,2,3,1]`.
+#[inline(always)]
+fn swar_bc1_code(ix: u32) -> u32 {
+    let lo = (ix >> 1) & 0x5555_5555;
+    let hi = (ix ^ (ix << 1)) & 0xaaaa_aaaa;
+    lo | hi
+}
+
+#[inline(always)]
+fn write_bc1_color(ep: &[u8; 6], ix: u32, out: &mut [u8]) {
+    let c0 = (u16::from(ep[0] & 31) << 11) | (u16::from(ep[1] & 63) << 5) | u16::from(ep[2] & 31);
+    let c1 = (u16::from(ep[3] & 31) << 11) | (u16::from(ep[4] & 63) << 5) | u16::from(ep[5] & 31);
+    let bits = swar_bc1_code(ix);
+    let block = u64::from(c0) | (u64::from(c1) << 16) | (u64::from(bits) << 32);
+    out[..8].copy_from_slice(&block.to_le_bytes());
+}
+
+/// Reconstruct one 16-byte BC2 block from its 30-byte 15-lane symbol record.
+fn reconstruct_bc2_block(
+    block_idx: usize,
+    s: &[u8],
+    history: &mut [Bc2State; HISTORY],
+    out: &mut [u8],
+) {
+    let zero: Bc2State = ([0u8; 16], [0u8; 6], [0u8; 16]);
+    let (er, xr) = references_paired(s);
+    let ep = *pick_bc2(block_idx, er, history, &bc2_tables::DICTIONARY, &zero);
+    let ix = *pick_bc2(block_idx, xr, history, &bc2_tables::DICTIONARY, &zero);
+    let mut state = zero;
+    let mut alpha = 0u64;
+    for p in 0..16 {
+        state.0[p] = ep.0[p].wrapping_add(zz_u8(s[4 + p])) & 15;
+        alpha |= u64::from(state.0[p] ^ 8) << (4 * p);
+    }
+    for c in 0..3 {
+        let bits = if c == 1 { 6 } else { 5 };
+        let mask = (1u8 << bits) - 1;
+        for e in 0..2 {
+            let p = 3 * e + c;
+            state.1[p] = ep.1[p].wrapping_add(zz_u8(s[20 + 2 * c + e])) & mask;
+        }
+    }
+    for q in 0..4 {
+        let base = (q >> 1) * 8 + (q & 1) * 2;
+        for (k, offset) in [0usize, 1, 4, 5].into_iter().enumerate() {
+            let p = base + offset;
+            state.2[p] = ix.2[p].wrapping_add(bc2_tables::RANK[usize::from(s[26 + q])][k]) & 3;
+        }
+    }
+    out[..8].copy_from_slice(&alpha.to_le_bytes());
+    write_bc1_color(&state.1, pack_ix2(&state.2), &mut out[8..16]);
+    history[block_idx & (HISTORY - 1)] = state;
+}
+
+/// Clean-room 15-lane BCPack BC2 decoder (explicit 4-bit alpha + BC1 color).
+fn decode_bc2(src: &[u8], dst: &mut [u8], tables: &BcPackTables) -> Result<(), BcPackError> {
+    let blocks = dst.len() / 16;
+    let stride = BC2_WIDTHS.len() * 2; // 30 symbols per block
+    let mut records = vec![0u8; blocks * stride];
+    decode_lanes(tables, &BC2_WIDTHS, 2, blocks, src, &mut records)?;
+
+    let zero: Bc2State = ([0u8; 16], [0u8; 6], [0u8; 16]);
+    let mut history = [zero; HISTORY];
+    for (block_idx, (rec, out)) in records
+        .chunks_exact(stride)
+        .zip(dst.chunks_exact_mut(16))
+        .enumerate()
+    {
+        reconstruct_bc2_block(block_idx, rec, &mut history, out);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1715,5 +2086,105 @@ mod bc7_dict_tests {
         assert_eq!(unpacked[17], 2); // (2 + 0) & 3
         assert!(unpacked[..16].iter().all(|&v| v <= 7));
         assert!(unpacked[16..].iter().all(|&v| v <= 3));
+    }
+}
+
+#[cfg(test)]
+mod bc2_tests {
+    use super::*;
+
+    #[test]
+    fn bc2_tables_invariants() {
+        assert_eq!(bc2_tables::RANK.len(), 256);
+        for quad in bc2_tables::RANK {
+            assert!(quad.iter().all(|&v| v <= 3));
+        }
+        assert_eq!(bc2_tables::DICTIONARY.len(), DICTIONARY);
+        for (alpha, ep, ix) in bc2_tables::DICTIONARY {
+            assert!(alpha.iter().all(|&a| a <= 15));
+            assert!(ep[0] <= 31 && ep[1] <= 63 && ep[2] <= 31);
+            assert!(ep[3] <= 31 && ep[4] <= 63 && ep[5] <= 31);
+            assert!(ix.iter().all(|&v| v <= 3));
+        }
+    }
+
+    #[test]
+    fn bc2_reconstruct_zero_ref_applies_alpha_bias_and_bc1_index_remap() {
+        let zero: Bc2State = ([0u8; 16], [0u8; 6], [0u8; 16]);
+        let mut history = [zero; HISTORY];
+        let mut rec = [0u8; 30];
+        // ep_ref = 0, ix_ref = 0 => zero base.
+        // Alpha residual 0 => state.0[p] = 0 => stored nibble = 0 ^ 8 = 8 => 0x8888_8888_8888_8888.
+        // Endpoints: c0 = (r=2, g=4, b=6) => zigzag(2)=4, zigzag(4)=8, zigzag(6)=12
+        rec[20] = 4; // r0 = +2
+        rec[21] = 2; // r1 = +1
+        rec[22] = 8; // g0 = +4
+        rec[23] = 6; // g1 = +3
+        rec[24] = 12; // b0 = +6
+        rec[25] = 10; // b1 = +5
+        // RANK[0] = [1, 1, 1, 1]; swar_bc1_code maps linear 1 -> BC1 code 2 (0b10),
+        // so all 16 texels become 0b10 => 0xAAAA_AAAA.
+        let mut out = [0u8; 16];
+        reconstruct_bc2_block(0, &rec, &mut history, &mut out);
+
+        assert_eq!(
+            u64::from_le_bytes(out[..8].try_into().unwrap()),
+            0x8888_8888_8888_8888
+        );
+        let c0 = u16::from_le_bytes(out[8..10].try_into().unwrap());
+        let c1 = u16::from_le_bytes(out[10..12].try_into().unwrap());
+        let ix = u32::from_le_bytes(out[12..16].try_into().unwrap());
+        assert_eq!(c0, (2 << 11) | (4 << 5) | 6);
+        assert_eq!(c1, (1 << 11) | (3 << 5) | 5);
+        assert_eq!(ix, 0xAAAA_AAAA);
+    }
+
+    #[test]
+    fn bc2_reconstruct_dictionary_and_history_backref() {
+        let zero: Bc2State = ([0u8; 16], [0u8; 6], [0u8; 16]);
+        let mut history = [zero; HISTORY];
+
+        // Block 0: ep_ref = 1, ix_ref = 1 -> DICTIONARY[0]
+        // DICTIONARY[0] = (alpha=[8;16], ep=[0,0,1,0,0,0], ix=[3;16]).
+        // With s[26..30] = 3 -> RANK[3] = [0,0,0,0], so ix stays [3;16].
+        // swar_bc1_code maps linear 3 -> BC1 code 1 (0b01) => 0x5555_5555.
+        // Alpha: 8 ^ 8 = 0 => 0x0000_0000_0000_0000.
+        let mut rec0 = [0u8; 30];
+        rec0[2] = 1; // ix = interleave(1, 0) = 1; d = interleave(0, 0) = 0 => er = 1, xr = 1
+        rec0[26] = 3;
+        rec0[27] = 3;
+        rec0[28] = 3;
+        rec0[29] = 3;
+        let mut out0 = [0u8; 16];
+        reconstruct_bc2_block(0, &rec0, &mut history, &mut out0);
+        assert_eq!(u64::from_le_bytes(out0[..8].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(out0[8..10].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(out0[10..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(out0[12..16].try_into().unwrap()),
+            0x5555_5555
+        );
+
+        // Block 1: ep_ref = 1, ix_ref = 1 -> history[0], zero residuals -> identical block.
+        let mut out1 = [0u8; 16];
+        reconstruct_bc2_block(1, &rec0, &mut history, &mut out1);
+        assert_eq!(out1, out0);
+    }
+
+    #[test]
+    fn bc2_decode_rejects_bad_dst_and_truncated_input() {
+        let tables = BcPackTables::uniform_default();
+        assert_eq!(
+            decode(2, &[], &mut [], &tables),
+            Err(BcPackError::InvalidDestination)
+        );
+        assert_eq!(
+            decode(2, &[], &mut [0u8; 8], &tables),
+            Err(BcPackError::InvalidDestination)
+        );
+        assert_eq!(
+            decode(2, &[0u8; 15], &mut [0u8; 16], &tables),
+            Err(BcPackError::TruncatedStream)
+        );
     }
 }

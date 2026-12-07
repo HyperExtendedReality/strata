@@ -162,7 +162,11 @@ pub unsafe fn gxdk_edition_in_image(base: *const u8, size: usize) -> Option<u32>
     }
     // SAFETY: the caller's mapped image, `size` bytes.
     let image = unsafe { std::slice::from_raw_parts(base, size) };
-    let u16_at = |o: usize| image.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u16_at = |o: usize| {
+        image
+            .get(o..o + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
     let u32_at = |o: usize| {
         image
             .get(o..o + 4)
@@ -208,7 +212,10 @@ pub fn method_name(iface: usize, slot: usize) -> &'static str {
         IFACE_DMA_LIST => &DMA_LIST_METHODS,
         _ => &[],
     };
-    names.get(slot).copied().unwrap_or("(past the known interface)")
+    names
+        .get(slot)
+        .copied()
+        .unwrap_or("(past the known interface)")
 }
 
 /// A console slot without an implementation: logs once, fails.
@@ -448,7 +455,11 @@ const SAMPLER_FORCE_UNNORMALIZED: u32 = 1 << 15;
 /// `CreateSampler2(desc2, handle)`: `CreateSampler`, with unnormalized
 /// coordinates when asked. A UINT border colour is not encoded here (nor is
 /// any border colour by `CreateSampler`).
-unsafe extern "system" fn dev_create_sampler2(_this: *mut c_void, desc: *const SamplerDesc2, handle: u64) {
+unsafe extern "system" fn dev_create_sampler2(
+    _this: *mut c_void,
+    desc: *const SamplerDesc2,
+    handle: u64,
+) {
     if desc.is_null() || handle == 0 {
         return;
     }
@@ -586,7 +597,11 @@ unsafe extern "system" fn dev_unregister_page_pool_x(_this: *mut c_void, handle:
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&handle);
-    if removed.is_some() { S_OK } else { E_INVALIDARG }
+    if removed.is_some() {
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 /// `D3D12_RESOURCE_DESC1`: PC's description, then the sampler feedback mip
@@ -737,7 +752,13 @@ pub fn sampler_descriptor_x(s: &SamplerDescX) -> [u32; 4] {
         5 => Clamp::MirrorOnceToEdge,
         _ => Clamp::Wrap,
     };
-    let xy = |f: u32| if f & 1 != 0 { Filter::Linear } else { Filter::Point };
+    let xy = |f: u32| {
+        if f & 1 != 0 {
+            Filter::Linear
+        } else {
+            Filter::Point
+        }
+    };
     let aniso = s.filter_mag >= 2 || s.filter_min >= 2;
     SamplerDescriptor {
         clamp: s.address.map(clamp),
@@ -809,7 +830,13 @@ unsafe fn with_placed<R>(
         owned: false,
         uma: false,
     };
-    let r = Com::<ResourceInner>::with_memory(d, HeapProperties::default(), device, mem, std::ptr::null_mut());
+    let r = Com::<ResourceInner>::with_memory(
+        d,
+        HeapProperties::default(),
+        device,
+        mem,
+        std::ptr::null_mut(),
+    );
     let out = f(r.cast());
     // SAFETY: the one reference `with_memory` made; the memory is the title's.
     unsafe { com_release(r.cast()) };
@@ -1012,7 +1039,10 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let interval = c.interval.as_nanos().max(1);
     let tick = (c.first + (elapsed / interval + 1) as u64).max(last + 1);
     let at = u128::from(tick - c.first) * interval;
-    (tick, Duration::from_nanos(at.saturating_sub(elapsed) as u64))
+    (
+        tick,
+        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+    )
 }
 
 /// `WaitFrameEventX(kind, time-out ms, list, flags, token)`: blocks until
@@ -1071,18 +1101,78 @@ unsafe extern "system" fn dev_get_frame_statistics_x(
 /// `ID3D12Device` and `ID3D12Device1`..`ID3D12Device11`, as `d3d12.h` has
 /// them; titles create their device as one of these.
 pub(super) const DEVICE_IIDS: [[u8; 16]; 12] = [
-    guid(0x189819f1, 0x1db6, 0x4b57, [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7]),
-    guid(0x77acce80, 0x638e, 0x4e65, [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e]),
-    guid(0x30baa41e, 0xb15b, 0x475c, [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28]),
-    guid(0x81dadc15, 0x2bad, 0x4392, [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98]),
-    guid(0xe865df17, 0xa9ee, 0x46f9, [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5]),
-    guid(0x8b4f173b, 0x2fea, 0x4b80, [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d]),
-    guid(0xc70b221b, 0x40e4, 0x4a17, [0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc]),
-    guid(0x5c014b53, 0x68a1, 0x4b9b, [0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b]),
-    guid(0x728f1fa2, 0xea11, 0x4a9f, [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9]),
-    guid(0x4c80e962, 0xf032, 0x4f60, [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c]),
-    guid(0x517f8718, 0xaa66, 0x49f9, [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31]),
-    guid(0x5405c344, 0xd457, 0x444e, [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39]),
+    guid(
+        0x189819f1,
+        0x1db6,
+        0x4b57,
+        [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    ),
+    guid(
+        0x77acce80,
+        0x638e,
+        0x4e65,
+        [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e],
+    ),
+    guid(
+        0x30baa41e,
+        0xb15b,
+        0x475c,
+        [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28],
+    ),
+    guid(
+        0x81dadc15,
+        0x2bad,
+        0x4392,
+        [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98],
+    ),
+    guid(
+        0xe865df17,
+        0xa9ee,
+        0x46f9,
+        [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5],
+    ),
+    guid(
+        0x8b4f173b,
+        0x2fea,
+        0x4b80,
+        [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d],
+    ),
+    guid(
+        0xc70b221b,
+        0x40e4,
+        0x4a17,
+        [0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc],
+    ),
+    guid(
+        0x5c014b53,
+        0x68a1,
+        0x4b9b,
+        [0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b],
+    ),
+    guid(
+        0x728f1fa2,
+        0xea11,
+        0x4a9f,
+        [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9],
+    ),
+    guid(
+        0x4c80e962,
+        0xf032,
+        0x4f60,
+        [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+    ),
+    guid(
+        0x517f8718,
+        0xaa66,
+        0x49f9,
+        [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
+    ),
+    guid(
+        0x5405c344,
+        0xd457,
+        0x444e,
+        [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
+    ),
 ];
 
 const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
@@ -1090,7 +1180,8 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
     let b = b.to_le_bytes();
     let c = c.to_le_bytes();
     [
-        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6],
+        d[7],
     ]
 }
 
@@ -1115,10 +1206,15 @@ impl Com<DeviceInner> {
     /// A device with the console table and the fields titles' inlined code
     /// reads (see the module documentation), on `backend`.
     pub fn console_with_backend(backend: Option<Arc<Backend>>) -> *mut Self {
-        let device = Com::boxed(&CONSOLE_DEVICE_VTABLE, std::ptr::null_mut(), DeviceInner { backend });
+        let device = Com::boxed(
+            &CONSOLE_DEVICE_VTABLE,
+            std::ptr::null_mut(),
+            DeviceInner { backend },
+        );
         // The zeroed buffer behind null constant buffer views lives as long
         // as the process's one device.
-        let null_cb = alloc_block(device.cast(), NULL_CONSTANT_BUFFER_BYTES).map_or(0, |b| b.gpu_va);
+        let null_cb =
+            alloc_block(device.cast(), NULL_CONSTANT_BUFFER_BYTES).map_or(0, |b| b.gpu_va);
         // SAFETY: just made; nothing else holds it yet.
         let base = unsafe { &(*device).base };
         base.packet_head.store(null_cb, Ordering::Release);
@@ -1167,7 +1263,9 @@ pub fn list_vtable(device: *mut c_void, list_type: u32) -> &'static [VTableSlot]
     match (is_console_device(device), title_edition()) {
         (false, _) => &CMDLIST_VTABLE,
         (true, Edition::Marked) if list_type == LIST_TYPE_DMA => &CONSOLE_DMA_LIST_VTABLE,
-        (true, Edition::Unmarked) if list_type == LIST_TYPE_DMA => &CONSOLE_DMA_LIST_VTABLE_UNMARKED,
+        (true, Edition::Unmarked) if list_type == LIST_TYPE_DMA => {
+            &CONSOLE_DMA_LIST_VTABLE_UNMARKED
+        }
         (true, Edition::Marked) => &CONSOLE_LIST_VTABLE,
         (true, Edition::Unmarked) => &CONSOLE_LIST_VTABLE_UNMARKED,
     }
@@ -1240,7 +1338,12 @@ unsafe extern "system" fn queue_ok(_this: *mut c_void) -> i32 {
 }
 
 /// `SignalX(fence, value, flush flags)`.
-unsafe extern "system" fn q_signal_x(this: *mut c_void, fence: *mut c_void, value: u64, _flush: u32) -> i32 {
+unsafe extern "system" fn q_signal_x(
+    this: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+    _flush: u32,
+) -> i32 {
     unsafe { q_signal(this, fence, value) }
 }
 
@@ -1265,7 +1368,10 @@ struct PageBatch {
 }
 
 /// `ranges[..count]` as remap requests, or `None` for a null array.
-unsafe fn read_ranges(ranges: *const PageRange, count: u32) -> Option<Vec<crate::thunks::PageRemap>> {
+unsafe fn read_ranges(
+    ranges: *const PageRange,
+    count: u32,
+) -> Option<Vec<crate::thunks::PageRemap>> {
     if count == 0 {
         return Some(Vec::new());
     }
@@ -1278,8 +1384,14 @@ unsafe fn read_ranges(ranges: *const PageRange, count: u32) -> Option<Vec<crate:
         ranges
             .iter()
             .map(|r| match r.kind {
-                0 => crate::thunks::PageRemap::Pool { start: r.start, count: r.count },
-                1 => crate::thunks::PageRemap::Repeat { page: r.start, count: r.count },
+                0 => crate::thunks::PageRemap::Pool {
+                    start: r.start,
+                    count: r.count,
+                },
+                1 => crate::thunks::PageRemap::Repeat {
+                    page: r.start,
+                    count: r.count,
+                },
                 2 => crate::thunks::PageRemap::Unmap { count: r.count },
                 _ => crate::thunks::PageRemap::Keep { count: r.count },
             })
@@ -1314,7 +1426,10 @@ unsafe extern "system" fn q_clear_page_mappings_x(
     _flags: u32,
 ) -> i32 {
     crate::thunks::remap_pages(
-        &[(destination, vec![crate::thunks::PageRemap::Unmap { count: pages }])],
+        &[(
+            destination,
+            vec![crate::thunks::PageRemap::Unmap { count: pages }],
+        )],
         0,
         0,
     )
@@ -1504,7 +1619,12 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe2_x(
 /// `Wait32BitValueX` / `Wait64BitValueX(address, comparison, reference)`:
 /// the replay is in order, so values written earlier in the stream are
 /// already there; waits on other writers are not modelled.
-unsafe extern "system" fn cl_wait_value_x(_this: *mut c_void, _va: u64, _cmp: u32, _reference: u64) {
+unsafe extern "system" fn cl_wait_value_x(
+    _this: *mut c_void,
+    _va: u64,
+    _cmp: u32,
+    _reference: u64,
+) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         crate::crash::log_line(
@@ -1514,12 +1634,24 @@ unsafe extern "system" fn cl_wait_value_x(_this: *mut c_void, _va: u64, _cmp: u3
 }
 
 /// `FillMemoryWith32BitValueX(address, bytes, value, flags)`.
-unsafe extern "system" fn cl_fill32_x(this: *mut c_void, va: u64, len: u64, value: u32, _flags: u32) {
+unsafe extern "system" fn cl_fill32_x(
+    this: *mut c_void,
+    va: u64,
+    len: u64,
+    value: u32,
+    _flags: u32,
+) {
     fill(this, va, len, [value; 4], 1);
 }
 
 /// `FillMemoryWith64BitValueX(address, bytes, value, flags)`.
-unsafe extern "system" fn cl_fill64_x(this: *mut c_void, va: u64, len: u64, value: u64, _flags: u32) {
+unsafe extern "system" fn cl_fill64_x(
+    this: *mut c_void,
+    va: u64,
+    len: u64,
+    value: u64,
+    _flags: u32,
+) {
     let (lo, hi) = (value as u32, (value >> 32) as u32);
     fill(this, va, len, [lo, hi, lo, hi], 2);
 }
@@ -1541,7 +1673,15 @@ unsafe extern "system" fn cl_fill128_x(
 
 fn fill(this: *mut c_void, va: u64, len: u64, pattern: [u32; 4], dwords: u8) {
     if va != 0 && len != 0 {
-        record(this, ThinCommand::FillMemory { va, len, pattern, dwords });
+        record(
+            this,
+            ThinCommand::FillMemory {
+                va,
+                len,
+                pattern,
+                dwords,
+            },
+        );
     }
 }
 
@@ -1558,7 +1698,11 @@ unsafe extern "system" fn cl_write64_x(this: *mut c_void, va: u64, value: u64) {
 }
 
 /// `OMSetFrontAndBackStencilRef(front, back)`: one reference for both faces.
-unsafe extern "system" fn cl_om_set_front_and_back_stencil_ref(this: *mut c_void, front: u32, _back: u32) {
+unsafe extern "system" fn cl_om_set_front_and_back_stencil_ref(
+    this: *mut c_void,
+    front: u32,
+    _back: u32,
+) {
     record(this, ThinCommand::SetStencilRef(front));
 }
 
@@ -1588,9 +1732,27 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     // QueryInterface .. ExecuteBundle, as on PC.
     copy_run(&mut vt, 0, pc, 0, CMDLIST_SLOT_EXECUTE_BUNDLE);
     // BeginQuery .. SetPredication come before SetDescriptorHeaps.
-    copy_run(&mut vt, 28, pc, CMDLIST_SLOT_BEGIN_QUERY, CMDLIST_SLOT_SET_PREDICATION);
-    copy_run(&mut vt, 32, pc, CMDLIST_SLOT_SET_DESCRIPTOR_HEAPS, CMDLIST_SLOT_DISCARD_RESOURCE);
-    copy_run(&mut vt, 56, pc, CMDLIST_SLOT_SET_MARKER, CMDLIST_SLOT_END_EVENT);
+    copy_run(
+        &mut vt,
+        28,
+        pc,
+        CMDLIST_SLOT_BEGIN_QUERY,
+        CMDLIST_SLOT_SET_PREDICATION,
+    );
+    copy_run(
+        &mut vt,
+        32,
+        pc,
+        CMDLIST_SLOT_SET_DESCRIPTOR_HEAPS,
+        CMDLIST_SLOT_DISCARD_RESOURCE,
+    );
+    copy_run(
+        &mut vt,
+        56,
+        pc,
+        CMDLIST_SLOT_SET_MARKER,
+        CMDLIST_SLOT_END_EVENT,
+    );
     vt[59] = slot!(list_noop); // InsertGpuMarker
     vt[60] = slot!(list_noop); // InsertTimingMarker
     vt[61] = pc[CMDLIST_SLOT_EXECUTE_INDIRECT];
@@ -1628,7 +1790,13 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[105] = slot!(list_noop); // SetDeferredPrimitiveBatchBinningX
     vt[106] = slot!(list_noop); // DeferredPrimitiveBreakBatchX
     // AtomicCopyBufferUINT .. DispatchRays: the PC List1..List4 methods.
-    copy_run(&mut vt, 107, pc, CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT, CMDLIST_SLOT_DISPATCH_RAYS);
+    copy_run(
+        &mut vt,
+        107,
+        pc,
+        CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT,
+        CMDLIST_SLOT_DISPATCH_RAYS,
+    );
     vt[126] = pc[CMDLIST_SLOT_RS_SET_SHADING_RATE];
     vt[127] = pc[CMDLIST_SLOT_RS_SET_SHADING_RATE_IMAGE];
     vt[129] = pc[CMDLIST_SLOT_DISPATCH_MESH];
@@ -1768,14 +1936,21 @@ unsafe extern "system" fn res_set_validation_flags_x(_this: *mut c_void, _flags:
 /// `GetDesc1()`, a struct return (the buffer first on the console, as
 /// XSEmu has it; either order is taken).
 unsafe extern "system" fn res_get_desc1(arg0: *mut c_void, arg1: *mut c_void) -> *mut u8 {
-    let (this, out) = this_and_out::<u8>(arg0, arg1, &[CONSOLE_RESOURCE_VTABLE.as_ptr(), RESOURCE_VTABLE.as_ptr()]);
+    let (this, out) = this_and_out::<u8>(
+        arg0,
+        arg1,
+        &[CONSOLE_RESOURCE_VTABLE.as_ptr(), RESOURCE_VTABLE.as_ptr()],
+    );
     if !out.is_null() {
         // SAFETY: a resource of Strata's.
         let desc = unsafe { Com::<ResourceInner>::from(this) }.inner.desc;
         let mut bytes = [0u8; RESOURCE_DESC1_BYTES];
         // SAFETY: a plain `repr(C)` description, 56 bytes.
         let pc = unsafe {
-            std::slice::from_raw_parts(std::ptr::addr_of!(desc).cast::<u8>(), std::mem::size_of::<ResourceDesc>())
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!(desc).cast::<u8>(),
+                std::mem::size_of::<ResourceDesc>(),
+            )
         };
         bytes[..pc.len()].copy_from_slice(pc);
         // SAFETY: the title's `D3D12_RESOURCE_DESC1`.
@@ -1819,13 +1994,19 @@ unsafe extern "system" fn heap_get_sampler_border_color_table_x(_this: *mut c_vo
 /// whatever RDX held.
 unsafe extern "system" fn heap_cpu_start_x(this: *mut c_void) -> u64 {
     // SAFETY: a descriptor heap of Strata's.
-    unsafe { Com::<DescriptorHeapInner>::from(this) }.inner.mem.host
+    unsafe { Com::<DescriptorHeapInner>::from(this) }
+        .inner
+        .mem
+        .host
 }
 
 /// `GetGPUDescriptorHandleForHeapStart()`, in RAX like the CPU start.
 unsafe extern "system" fn heap_gpu_start_x(this: *mut c_void) -> u64 {
     // SAFETY: a descriptor heap of Strata's.
-    unsafe { Com::<DescriptorHeapInner>::from(this) }.inner.mem.gpu_va
+    unsafe { Com::<DescriptorHeapInner>::from(this) }
+        .inner
+        .mem
+        .gpu_va
 }
 
 /// The console descriptor heap table.
@@ -1920,161 +2101,484 @@ pub fn is_pipeline_state_vtable(vt: *const VTableSlot) -> bool {
 
 /// `ID3D12Device` on the console, by slot.
 pub const DEVICE_METHODS: [&str; 139] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetNodeCount", "CreateCommandQueue",
-    "CreateCommandAllocator", "CreateGraphicsPipelineState", "CreateComputePipelineState",
-    "CreateCommandList", "CheckFeatureSupport", "CreateDescriptorHeap",
-    "GetDescriptorHandleIncrementSize", "CreateRootSignature", "CreateConstantBufferView",
-    "CreateShaderResourceView", "CreateUnorderedAccessView", "CreateRenderTargetView",
-    "CreateDepthStencilView", "CreateSampler", "CopyDescriptors", "CopyDescriptorsSimple",
-    "GetResourceAllocationInfo", "GetCustomHeapProperties", "CreateCommittedResource",
-    "CreateHeap", "CreatePlacedResource", "CreateReservedResource", "CreateSharedHandle",
-    "OpenSharedHandle", "OpenSharedHandleByName", "MakeResident", "Evict", "CreateFence",
-    "GetDeviceRemovedReason", "GetCopyableFootprints", "CreateQueryHeap", "SetStablePowerState",
-    "CreateCommandSignature", "GetResourceTiling", "GetAdapterLuid", "CreatePlacedResourceX",
-    "CreateComponentPlacedResourceX", "CreatePlacedShaderResourceViewX",
-    "CreatePlacedUnorderedAccessViewX", "CreateCommandQueueX", "SetDriverHintX",
-    "SetHangCallbacksX", "ReportGpuHangX", "SetDebugFlagsX", "GetDebugFlagsX",
-    "SetDebugCallbackX", "CreateDerivedGraphicsPipelineStateX",
-    "SerializeGraphicsPipelineStateX", "DeserializeGraphicsPipelineStateX",
-    "EnableManualGraphicsTLBInvalidationX", "GetDefaultMSAAParametersX",
-    "CreateGraphicsPipelineStateX", "CreateSamplerX", "CreateComputePipelineStateX",
-    "CreateDerivedComputePipelineStateX", "RegisterCustomFenceLocationX",
-    "UnregisterCustomFenceLocationX", "SerializeComputePipelineStateX",
-    "DeserializeComputePipelineStateX", "GetGpuHardwareConfigurationX", "SetDebugErrorFilterX",
-    "CreatePlacedRawShaderResourceViewX", "CreatePlacedRawUnorderedAccessViewX",
-    "SetGpuMemoryPriorityX", "CreateCommandListX", "RegisterPagePoolX", "UnregisterPagePoolX",
-    "CreateCommittedResourceX", "CreateComponentPlacedResourceX1", "SetFrameIntervalX",
-    "ScheduleFrameEventX", "WaitFrameEventX", "GetFrameStatisticsX", "CreateCounterSetX",
-    "CreatePipelineLibrary", "SetEventOnMultipleFenceCompletion", "SetResidencyPriority",
-    "CreatePipelineState", "OpenExistingHeapFromAddress", "OpenExistingHeapFromFileMapping",
-    "EnqueueMakeResident", "CreateCommandList1", "CreateProtectedResourceSession",
-    "CreateCommittedResource1", "CreateHeap1", "CreateReservedResource1",
-    "GetResourceAllocationInfo1", "CreateLifetimeTracker", "RemoveDevice",
-    "EnumerateMetaCommands", "EnumerateMetaCommandParameters", "CreateMetaCommand",
-    "CreateStateObject", "GetRaytracingAccelerationStructurePrebuildInfo",
-    "CheckDriverMatchingIdentifier", "StoreDXRStateObjectDescX_DeprecatedUnused",
-    "SetBackgroundProcessingMode", "AddToStateObject", "CreateProtectedResourceSession1",
-    "GetResourceAllocationInfo2", "CreateCommittedResource2", "CreatePlacedResource1",
-    "CreateSamplerFeedbackUnorderedAccessViewX", "GetCopyableFootprints1",
-    "CreateMinMipShaderResourceViewX", "SerializeStateObjectX", "DeserializeStateObjectX",
-    "GetRaytracingAccelerationStructurePrebuildInfoX", "GetShaderResourceViewPRTLODIndexX",
-    "SetShaderResourceViewPRTLODIndexX", "AddBlobToGpuHangDumpX", "RegisterPagePool2X",
-    "SetShaderRecompileCallbackX", "SetCompileTimeShaderPdbPathX", "XboxReserved1",
-    "CreateCommandQueue1", "CreateShaderCacheSession", "ShaderCacheControl",
-    "CreateCommittedResource3", "CreatePlacedResource2", "CreateReservedResource2",
-    "CreateSampler2", "EnableLiveDebuggingX", "ReportGpuHaltX", "CreatePlacedResourceX1",
-    "CreateComponentPlacedResourceX2", "IsLiveDebugServerActiveX",
-    "RehydrateRaytracingAccelerationStructureX", "ValidateAccelerationStructureBuildDescCrc32X",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetNodeCount",
+    "CreateCommandQueue",
+    "CreateCommandAllocator",
+    "CreateGraphicsPipelineState",
+    "CreateComputePipelineState",
+    "CreateCommandList",
+    "CheckFeatureSupport",
+    "CreateDescriptorHeap",
+    "GetDescriptorHandleIncrementSize",
+    "CreateRootSignature",
+    "CreateConstantBufferView",
+    "CreateShaderResourceView",
+    "CreateUnorderedAccessView",
+    "CreateRenderTargetView",
+    "CreateDepthStencilView",
+    "CreateSampler",
+    "CopyDescriptors",
+    "CopyDescriptorsSimple",
+    "GetResourceAllocationInfo",
+    "GetCustomHeapProperties",
+    "CreateCommittedResource",
+    "CreateHeap",
+    "CreatePlacedResource",
+    "CreateReservedResource",
+    "CreateSharedHandle",
+    "OpenSharedHandle",
+    "OpenSharedHandleByName",
+    "MakeResident",
+    "Evict",
+    "CreateFence",
+    "GetDeviceRemovedReason",
+    "GetCopyableFootprints",
+    "CreateQueryHeap",
+    "SetStablePowerState",
+    "CreateCommandSignature",
+    "GetResourceTiling",
+    "GetAdapterLuid",
+    "CreatePlacedResourceX",
+    "CreateComponentPlacedResourceX",
+    "CreatePlacedShaderResourceViewX",
+    "CreatePlacedUnorderedAccessViewX",
+    "CreateCommandQueueX",
+    "SetDriverHintX",
+    "SetHangCallbacksX",
+    "ReportGpuHangX",
+    "SetDebugFlagsX",
+    "GetDebugFlagsX",
+    "SetDebugCallbackX",
+    "CreateDerivedGraphicsPipelineStateX",
+    "SerializeGraphicsPipelineStateX",
+    "DeserializeGraphicsPipelineStateX",
+    "EnableManualGraphicsTLBInvalidationX",
+    "GetDefaultMSAAParametersX",
+    "CreateGraphicsPipelineStateX",
+    "CreateSamplerX",
+    "CreateComputePipelineStateX",
+    "CreateDerivedComputePipelineStateX",
+    "RegisterCustomFenceLocationX",
+    "UnregisterCustomFenceLocationX",
+    "SerializeComputePipelineStateX",
+    "DeserializeComputePipelineStateX",
+    "GetGpuHardwareConfigurationX",
+    "SetDebugErrorFilterX",
+    "CreatePlacedRawShaderResourceViewX",
+    "CreatePlacedRawUnorderedAccessViewX",
+    "SetGpuMemoryPriorityX",
+    "CreateCommandListX",
+    "RegisterPagePoolX",
+    "UnregisterPagePoolX",
+    "CreateCommittedResourceX",
+    "CreateComponentPlacedResourceX1",
+    "SetFrameIntervalX",
+    "ScheduleFrameEventX",
+    "WaitFrameEventX",
+    "GetFrameStatisticsX",
+    "CreateCounterSetX",
+    "CreatePipelineLibrary",
+    "SetEventOnMultipleFenceCompletion",
+    "SetResidencyPriority",
+    "CreatePipelineState",
+    "OpenExistingHeapFromAddress",
+    "OpenExistingHeapFromFileMapping",
+    "EnqueueMakeResident",
+    "CreateCommandList1",
+    "CreateProtectedResourceSession",
+    "CreateCommittedResource1",
+    "CreateHeap1",
+    "CreateReservedResource1",
+    "GetResourceAllocationInfo1",
+    "CreateLifetimeTracker",
+    "RemoveDevice",
+    "EnumerateMetaCommands",
+    "EnumerateMetaCommandParameters",
+    "CreateMetaCommand",
+    "CreateStateObject",
+    "GetRaytracingAccelerationStructurePrebuildInfo",
+    "CheckDriverMatchingIdentifier",
+    "StoreDXRStateObjectDescX_DeprecatedUnused",
+    "SetBackgroundProcessingMode",
+    "AddToStateObject",
+    "CreateProtectedResourceSession1",
+    "GetResourceAllocationInfo2",
+    "CreateCommittedResource2",
+    "CreatePlacedResource1",
+    "CreateSamplerFeedbackUnorderedAccessViewX",
+    "GetCopyableFootprints1",
+    "CreateMinMipShaderResourceViewX",
+    "SerializeStateObjectX",
+    "DeserializeStateObjectX",
+    "GetRaytracingAccelerationStructurePrebuildInfoX",
+    "GetShaderResourceViewPRTLODIndexX",
+    "SetShaderResourceViewPRTLODIndexX",
+    "AddBlobToGpuHangDumpX",
+    "RegisterPagePool2X",
+    "SetShaderRecompileCallbackX",
+    "SetCompileTimeShaderPdbPathX",
+    "XboxReserved1",
+    "CreateCommandQueue1",
+    "CreateShaderCacheSession",
+    "ShaderCacheControl",
+    "CreateCommittedResource3",
+    "CreatePlacedResource2",
+    "CreateReservedResource2",
+    "CreateSampler2",
+    "EnableLiveDebuggingX",
+    "ReportGpuHaltX",
+    "CreatePlacedResourceX1",
+    "CreateComponentPlacedResourceX2",
+    "IsLiveDebugServerActiveX",
+    "RehydrateRaytracingAccelerationStructureX",
+    "ValidateAccelerationStructureBuildDescCrc32X",
     "QueryBVHStatsCPUX",
 ];
 
 /// `ID3D12CommandQueue` on the console (marked), by slot.
 pub const QUEUE_METHODS: [&str; 38] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "UpdateTileMappings", "CopyTileMappings",
-    "ExecuteCommandLists", "SetMarker", "BeginEvent", "EndEvent", "InsertGpuMarker",
-    "InsertTimingMarker", "Signal", "Wait", "GetTimestampFrequency", "GetClockCalibration",
-    "PIXGpuCaptureNextFrame", "PIXGpuBeginCapture", "PIXGpuEndCapture", "SuspendX", "ResumeX",
-    "SignalX", "InvalidateGraphicsTLBX", "KickoffX", "GetDesc", "CopyPageMappingsX",
-    "ClearPageMappingsX", "CopyPageMappingsBatchX", "PresentX", "SetHDRToneMapperX", "Signal2X",
-    "ExecuteCommandLists2X", "EnableLiveDebuggingX", "WaitX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "UpdateTileMappings",
+    "CopyTileMappings",
+    "ExecuteCommandLists",
+    "SetMarker",
+    "BeginEvent",
+    "EndEvent",
+    "InsertGpuMarker",
+    "InsertTimingMarker",
+    "Signal",
+    "Wait",
+    "GetTimestampFrequency",
+    "GetClockCalibration",
+    "PIXGpuCaptureNextFrame",
+    "PIXGpuBeginCapture",
+    "PIXGpuEndCapture",
+    "SuspendX",
+    "ResumeX",
+    "SignalX",
+    "InvalidateGraphicsTLBX",
+    "KickoffX",
+    "GetDesc",
+    "CopyPageMappingsX",
+    "ClearPageMappingsX",
+    "CopyPageMappingsBatchX",
+    "PresentX",
+    "SetHDRToneMapperX",
+    "Signal2X",
+    "ExecuteCommandLists2X",
+    "EnableLiveDebuggingX",
+    "WaitX",
 ];
 
 /// `ID3D12GraphicsCommandList` on the console (marked), by slot.
 pub const LIST_METHODS: [&str; 150] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetType", "Close", "Reset", "ClearState",
-    "DrawInstanced", "DrawIndexedInstanced", "Dispatch", "CopyBufferRegion", "CopyTextureRegion",
-    "CopyResource", "CopyTiles", "ResolveSubresource", "IASetPrimitiveTopology", "RSSetViewports",
-    "RSSetScissorRects", "OMSetBlendFactor", "OMSetStencilRef", "SetPipelineState",
-    "ResourceBarrier", "ExecuteBundle", "BeginQuery", "EndQuery", "ResolveQueryData",
-    "SetPredication", "SetDescriptorHeaps", "SetComputeRootSignature", "SetGraphicsRootSignature",
-    "SetComputeRootDescriptorTable", "SetGraphicsRootDescriptorTable",
-    "SetComputeRoot32BitConstant", "SetGraphicsRoot32BitConstant", "SetComputeRoot32BitConstants",
-    "SetGraphicsRoot32BitConstants", "SetComputeRootConstantBufferView",
-    "SetGraphicsRootConstantBufferView", "SetComputeRootShaderResourceView",
-    "SetGraphicsRootShaderResourceView", "SetComputeRootUnorderedAccessView",
-    "SetGraphicsRootUnorderedAccessView", "IASetIndexBuffer", "IASetVertexBuffers", "SOSetTargets",
-    "OMSetRenderTargets", "ClearDepthStencilView", "ClearRenderTargetView",
-    "ClearUnorderedAccessViewUint", "ClearUnorderedAccessViewFloat", "DiscardResource",
-    "SetMarker", "BeginEvent", "EndEvent", "InsertGpuMarker", "InsertTimingMarker",
-    "ExecuteIndirect", "CopyMemoryToMemoryX", "FillMemoryWith32BitValueX",
-    "FillMemoryWith64BitValueX", "FillMemoryWith128BitValueX", "SetOcclusionQueryControlX",
-    "SetPerfectOcclusionQueriesX", "SetHiStencilControlX", "FlushPipelineX", "OMSetDepthBoundsX",
-    "Write32BitValueBottomOfPipeX", "Write64BitValueBottomOfPipeX", "Wait32BitValueX",
-    "Wait64BitValueX", "SetPixelShaderDepthForceZOrderX", "ExecuteIndirectBundleX",
-    "SetupOrderedAppendCounterX", "WriteGDSX", "ReadGDSX", "DispatchX", "SetHiStencilStateX",
-    "RSSetMSAAParametersX", "DrawIndexedX", "NopX", "CopyTextureRegionX", "CopyResourceX",
-    "Deprecated_SetPredicationBufferX", "Deprecated_AdvancePredicationX", "ExecuteCommandListsX",
-    "Write32BitValueTopOfPipeX", "Write64BitValueTopOfPipeX", "Write32BitValueBottomOfShaderX",
-    "GetExecutionCommandSizeX", "CloseBundleX", "KickoffX", "RSSetDepthBiasX",
-    "SetGraphicsShaderLimitsX", "SetComputeShaderLimitsX", "SetResourceCompressionStateX",
-    "DispatchMeshX", "DriverHintX", "StartCountersX", "SampleCountersX", "StopCountersX",
-    "SetDeferredPrimitiveBatchBinningX", "DeferredPrimitiveBreakBatchX", "AtomicCopyBufferUINT",
-    "AtomicCopyBufferUINT64", "OMSetDepthBounds", "SetSamplePositions", "ResolveSubresourceRegion",
-    "SetViewInstanceMask", "WriteBufferImmediate", "SetProtectedResourceSession",
-    "BeginRenderPass", "EndRenderPass", "InitializeMetaCommand", "ExecuteMetaCommand",
-    "BuildRaytracingAccelerationStructure", "EmitRaytracingAccelerationStructurePostbuildInfo",
-    "CopyRaytracingAccelerationStructure", "SetPipelineState1", "DispatchRays",
-    "CpuValidateResultX", "BuildRaytracingAccelerationStructureFromCanonicalBVH",
-    "RSSetShadingRate", "RSSetShadingRateImage", "RSSetShadingRateX", "DispatchMesh",
-    "BuildRaytracingAccelerationStructureBatchedX", "SyncTopOfPipeX", "SyncBottomOfPipeX",
-    "BuildRaytracingAccelerationStructureBatched2X", "DispatchRaysX", "PrefetchMemoryX",
-    "PrefetchPipelineStateX", "Write32BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipe2X",
-    "ResetX", "ResourceBarrierX", "SetShaderScratchSpaceX", "OMSetSampleMaskX",
-    "WritePRTLODStatisticsX", "EnableLiveDebuggingX", "SetComputeShaderLaunchParametersX",
-    "Barrier", "OMSetFrontAndBackStencilRef", "AllocateFromCommandAllocatorX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetType",
+    "Close",
+    "Reset",
+    "ClearState",
+    "DrawInstanced",
+    "DrawIndexedInstanced",
+    "Dispatch",
+    "CopyBufferRegion",
+    "CopyTextureRegion",
+    "CopyResource",
+    "CopyTiles",
+    "ResolveSubresource",
+    "IASetPrimitiveTopology",
+    "RSSetViewports",
+    "RSSetScissorRects",
+    "OMSetBlendFactor",
+    "OMSetStencilRef",
+    "SetPipelineState",
+    "ResourceBarrier",
+    "ExecuteBundle",
+    "BeginQuery",
+    "EndQuery",
+    "ResolveQueryData",
+    "SetPredication",
+    "SetDescriptorHeaps",
+    "SetComputeRootSignature",
+    "SetGraphicsRootSignature",
+    "SetComputeRootDescriptorTable",
+    "SetGraphicsRootDescriptorTable",
+    "SetComputeRoot32BitConstant",
+    "SetGraphicsRoot32BitConstant",
+    "SetComputeRoot32BitConstants",
+    "SetGraphicsRoot32BitConstants",
+    "SetComputeRootConstantBufferView",
+    "SetGraphicsRootConstantBufferView",
+    "SetComputeRootShaderResourceView",
+    "SetGraphicsRootShaderResourceView",
+    "SetComputeRootUnorderedAccessView",
+    "SetGraphicsRootUnorderedAccessView",
+    "IASetIndexBuffer",
+    "IASetVertexBuffers",
+    "SOSetTargets",
+    "OMSetRenderTargets",
+    "ClearDepthStencilView",
+    "ClearRenderTargetView",
+    "ClearUnorderedAccessViewUint",
+    "ClearUnorderedAccessViewFloat",
+    "DiscardResource",
+    "SetMarker",
+    "BeginEvent",
+    "EndEvent",
+    "InsertGpuMarker",
+    "InsertTimingMarker",
+    "ExecuteIndirect",
+    "CopyMemoryToMemoryX",
+    "FillMemoryWith32BitValueX",
+    "FillMemoryWith64BitValueX",
+    "FillMemoryWith128BitValueX",
+    "SetOcclusionQueryControlX",
+    "SetPerfectOcclusionQueriesX",
+    "SetHiStencilControlX",
+    "FlushPipelineX",
+    "OMSetDepthBoundsX",
+    "Write32BitValueBottomOfPipeX",
+    "Write64BitValueBottomOfPipeX",
+    "Wait32BitValueX",
+    "Wait64BitValueX",
+    "SetPixelShaderDepthForceZOrderX",
+    "ExecuteIndirectBundleX",
+    "SetupOrderedAppendCounterX",
+    "WriteGDSX",
+    "ReadGDSX",
+    "DispatchX",
+    "SetHiStencilStateX",
+    "RSSetMSAAParametersX",
+    "DrawIndexedX",
+    "NopX",
+    "CopyTextureRegionX",
+    "CopyResourceX",
+    "Deprecated_SetPredicationBufferX",
+    "Deprecated_AdvancePredicationX",
+    "ExecuteCommandListsX",
+    "Write32BitValueTopOfPipeX",
+    "Write64BitValueTopOfPipeX",
+    "Write32BitValueBottomOfShaderX",
+    "GetExecutionCommandSizeX",
+    "CloseBundleX",
+    "KickoffX",
+    "RSSetDepthBiasX",
+    "SetGraphicsShaderLimitsX",
+    "SetComputeShaderLimitsX",
+    "SetResourceCompressionStateX",
+    "DispatchMeshX",
+    "DriverHintX",
+    "StartCountersX",
+    "SampleCountersX",
+    "StopCountersX",
+    "SetDeferredPrimitiveBatchBinningX",
+    "DeferredPrimitiveBreakBatchX",
+    "AtomicCopyBufferUINT",
+    "AtomicCopyBufferUINT64",
+    "OMSetDepthBounds",
+    "SetSamplePositions",
+    "ResolveSubresourceRegion",
+    "SetViewInstanceMask",
+    "WriteBufferImmediate",
+    "SetProtectedResourceSession",
+    "BeginRenderPass",
+    "EndRenderPass",
+    "InitializeMetaCommand",
+    "ExecuteMetaCommand",
+    "BuildRaytracingAccelerationStructure",
+    "EmitRaytracingAccelerationStructurePostbuildInfo",
+    "CopyRaytracingAccelerationStructure",
+    "SetPipelineState1",
+    "DispatchRays",
+    "CpuValidateResultX",
+    "BuildRaytracingAccelerationStructureFromCanonicalBVH",
+    "RSSetShadingRate",
+    "RSSetShadingRateImage",
+    "RSSetShadingRateX",
+    "DispatchMesh",
+    "BuildRaytracingAccelerationStructureBatchedX",
+    "SyncTopOfPipeX",
+    "SyncBottomOfPipeX",
+    "BuildRaytracingAccelerationStructureBatched2X",
+    "DispatchRaysX",
+    "PrefetchMemoryX",
+    "PrefetchPipelineStateX",
+    "Write32BitValueBottomOfPipe2X",
+    "Write64BitValueBottomOfPipe2X",
+    "ResetX",
+    "ResourceBarrierX",
+    "SetShaderScratchSpaceX",
+    "OMSetSampleMaskX",
+    "WritePRTLODStatisticsX",
+    "EnableLiveDebuggingX",
+    "SetComputeShaderLaunchParametersX",
+    "Barrier",
+    "OMSetFrontAndBackStencilRef",
+    "AllocateFromCommandAllocatorX",
     "RehydrateRaytracingAccelerationStructureBatchedX",
 ];
 
 /// `ID3D12XboxDmaCommandList`, by slot.
 pub const DMA_LIST_METHODS: [&str; 34] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetType", "Close", "Reset",
-    "CopyBufferRegion", "CopyTextureRegion", "CopyResource", "CopyTiles", "ResourceBarrier",
-    "BeginQuery", "EndQuery", "ResolveQueryData", "SetMarker", "BeginEvent", "EndEvent",
-    "InsertGpuMarker", "InsertTimingMarker", "CopyMemoryToMemoryX", "FillMemoryWith32BitValueX",
-    "Write64BitValueBottomOfPipeX", "Wait64BitValueX", "CopyLastErrorCodeToMemoryX",
-    "LZDecompressMemoryX", "LZCompressMemoryX", "JPEGDecodeMemoryX", "EnqueueDwordsX", "KickoffX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetType",
+    "Close",
+    "Reset",
+    "CopyBufferRegion",
+    "CopyTextureRegion",
+    "CopyResource",
+    "CopyTiles",
+    "ResourceBarrier",
+    "BeginQuery",
+    "EndQuery",
+    "ResolveQueryData",
+    "SetMarker",
+    "BeginEvent",
+    "EndEvent",
+    "InsertGpuMarker",
+    "InsertTimingMarker",
+    "CopyMemoryToMemoryX",
+    "FillMemoryWith32BitValueX",
+    "Write64BitValueBottomOfPipeX",
+    "Wait64BitValueX",
+    "CopyLastErrorCodeToMemoryX",
+    "LZDecompressMemoryX",
+    "LZCompressMemoryX",
+    "JPEGDecodeMemoryX",
+    "EnqueueDwordsX",
+    "KickoffX",
 ];
 
 /// The console child interfaces' methods, by slot.
 pub const FENCE_METHODS: [&str; 13] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetCompletedValue",
-    "SetEventOnCompletion", "Signal", "GetCreationFlags", "GetGpuAddressX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetCompletedValue",
+    "SetEventOnCompletion",
+    "Signal",
+    "GetCreationFlags",
+    "GetGpuAddressX",
 ];
 pub const RESOURCE_METHODS: [&str; 20] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "Map", "Unmap", "GetDesc",
-    "GetGPUVirtualAddress", "WriteToSubresource", "ReadFromSubresource", "GetHeapProperties",
-    "GetPlacementDescX", "GetValidationFlagsX", "SetValidationFlagsX",
-    "GetProtectedResourceSession", "GetDesc1",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "Map",
+    "Unmap",
+    "GetDesc",
+    "GetGPUVirtualAddress",
+    "WriteToSubresource",
+    "ReadFromSubresource",
+    "GetHeapProperties",
+    "GetPlacementDescX",
+    "GetValidationFlagsX",
+    "SetValidationFlagsX",
+    "GetProtectedResourceSession",
+    "GetDesc1",
 ];
 pub const HEAP_METHODS: [&str; 11] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetDesc",
-    "GetProtectedResourceSession", "GetGpuAddressX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetDesc",
+    "GetProtectedResourceSession",
+    "GetGpuAddressX",
 ];
 pub const DESCRIPTOR_HEAP_METHODS: [&str; 12] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetDesc",
-    "GetCPUDescriptorHandleForHeapStart", "GetGPUDescriptorHandleForHeapStart",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetDesc",
+    "GetCPUDescriptorHandleForHeapStart",
+    "GetGPUDescriptorHandleForHeapStart",
     "GetSamplerBorderColorTableX",
 ];
 pub const ROOT_SIGNATURE_METHODS: [&str; 9] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetComputeDescriptorX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetComputeDescriptorX",
 ];
 pub const PIPELINE_STATE_METHODS: [&str; 14] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "GetCachedBlob", "GetGraphicsDesc",
-    "GetComputeDesc", "GetInformationX", "SetOptionX", "PatchShadersX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "GetCachedBlob",
+    "GetGraphicsDesc",
+    "GetComputeDesc",
+    "GetInformationX",
+    "SetOptionX",
+    "PatchShadersX",
 ];
 pub const ALLOCATOR_METHODS: [&str; 10] = [
-    "QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData",
-    "SetPrivateDataInterface", "SetName", "GetDevice", "Reset", "SetAllocatorCallbackX",
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetPrivateData",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetName",
+    "GetDevice",
+    "Reset",
+    "SetAllocatorCallbackX",
 ];
 
 #[cfg(test)]
@@ -2092,17 +2596,29 @@ mod tests {
         assert_eq!(at(vt, 48), dev_create_command_queue_x as *const ());
         assert_eq!(at(vt, 73), dev_create_command_list_x as *const ());
         // PC methods through GetAdapterLuid keep their slots.
-        assert_eq!(at(vt, DEVICE_SLOT_CREATE_FENCE), DEVICE_TABLE[DEVICE_SLOT_CREATE_FENCE].0);
+        assert_eq!(
+            at(vt, DEVICE_SLOT_CREATE_FENCE),
+            DEVICE_TABLE[DEVICE_SLOT_CREATE_FENCE].0
+        );
         // ID3D12Device1.. move 39 slots on.
-        assert_eq!(DEVICE_METHODS[DEVICE_SLOT_CREATE_PIPELINE_STATE + DEVICE1_SHIFT], "CreatePipelineState");
+        assert_eq!(
+            DEVICE_METHODS[DEVICE_SLOT_CREATE_PIPELINE_STATE + DEVICE1_SHIFT],
+            "CreatePipelineState"
+        );
         assert_eq!(
             at(vt, 86),
             DEVICE_TABLE[DEVICE_SLOT_CREATE_PIPELINE_STATE].0,
         );
         assert_eq!(DEVICE_METHODS[103], "CheckDriverMatchingIdentifier");
-        assert_eq!(at(vt, 103), DEVICE_TABLE[DEVICE_SLOT_CHECK_DRIVER_MATCHING_IDENTIFIER].0);
+        assert_eq!(
+            at(vt, 103),
+            DEVICE_TABLE[DEVICE_SLOT_CHECK_DRIVER_MATCHING_IDENTIFIER].0
+        );
         // A PC Device1 method must not answer at its PC slot.
-        assert_ne!(at(vt, DEVICE_SLOT_CREATE_COMMAND_LIST1), DEVICE_TABLE[DEVICE_SLOT_CREATE_COMMAND_LIST1].0);
+        assert_ne!(
+            at(vt, DEVICE_SLOT_CREATE_COMMAND_LIST1),
+            DEVICE_TABLE[DEVICE_SLOT_CREATE_COMMAND_LIST1].0
+        );
     }
 
     #[test]
@@ -2111,7 +2627,10 @@ mod tests {
         assert_eq!(QUEUE_METHODS[16], "Signal");
         assert_eq!(at(vt, 16), QUEUE_TABLE[QUEUE_SLOT_SIGNAL].0);
         assert_eq!(at(vt, 17), QUEUE_TABLE[QUEUE_SLOT_WAIT].0);
-        assert_eq!(at(vt, 18), QUEUE_TABLE[QUEUE_SLOT_GET_TIMESTAMP_FREQUENCY].0);
+        assert_eq!(
+            at(vt, 18),
+            QUEUE_TABLE[QUEUE_SLOT_GET_TIMESTAMP_FREQUENCY].0
+        );
         assert_eq!(QUEUE_METHODS[28], "GetDesc");
         assert_eq!(at(vt, 28), QUEUE_TABLE[QUEUE_SLOT_GET_DESC].0);
         assert_eq!(QUEUE_METHODS[32], "PresentX");
@@ -2152,7 +2671,11 @@ mod tests {
             E_NOTIMPL
         );
         let notimpl = stub_notimpl as *const ();
-        for vt in [&CONSOLE_DEVICE_VTABLE[..], &CONSOLE_QUEUE_VTABLE[..], &CONSOLE_LIST_VTABLE[..]] {
+        for vt in [
+            &CONSOLE_DEVICE_VTABLE[..],
+            &CONSOLE_QUEUE_VTABLE[..],
+            &CONSOLE_LIST_VTABLE[..],
+        ] {
             assert!(vt.iter().all(|s| s.0 != notimpl));
         }
     }
@@ -2163,7 +2686,10 @@ mod tests {
         assert_eq!(gxdk_edition_of_xbld(section), Some(250_402));
         assert_eq!(Edition::of_gxdk(250_402), Edition::Marked);
         assert_eq!(Edition::of_gxdk(241_000), Edition::Unmarked);
-        assert_eq!(gxdk_edition_of_xbld(b"_xbld_edition_sdktype=GRDK,250402"), None);
+        assert_eq!(
+            gxdk_edition_of_xbld(b"_xbld_edition_sdktype=GRDK,250402"),
+            None
+        );
     }
 
     #[test]
@@ -2173,11 +2699,23 @@ mod tests {
         let unknown = [7u8; 16];
         let mut out = std::ptr::null_mut();
         let never = || -> *mut c_void { panic!("no device is made for a bad call") };
-        assert_eq!(xbox_create_device(std::ptr::null(), &title_iid, &mut out, never), E_INVALIDARG);
-        assert_eq!(xbox_create_device(params.as_ptr(), &unknown, &mut out, never), E_NOINTERFACE);
-        assert_eq!(xbox_create_device(params.as_ptr(), &title_iid, std::ptr::null_mut(), never), S_FALSE);
+        assert_eq!(
+            xbox_create_device(std::ptr::null(), &title_iid, &mut out, never),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            xbox_create_device(params.as_ptr(), &unknown, &mut out, never),
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            xbox_create_device(params.as_ptr(), &title_iid, std::ptr::null_mut(), never),
+            S_FALSE
+        );
         assert!(out.is_null());
-        assert_eq!(guid_text(&title_iid), "5405c344-d457-444e-b4dd-2366e45aee39");
+        assert_eq!(
+            guid_text(&title_iid),
+            "5405c344-d457-444e-b4dd-2366e45aee39"
+        );
     }
 
     #[test]
@@ -2193,11 +2731,20 @@ mod tests {
         // Children of a console device get console tables.
         assert_eq!(queue_vtable(dev).as_ptr(), CONSOLE_QUEUE_VTABLE.as_ptr());
         assert_eq!(list_vtable(dev, 0).as_ptr(), CONSOLE_LIST_VTABLE.as_ptr());
-        assert_eq!(list_vtable(dev, LIST_TYPE_DMA).as_ptr(), CONSOLE_DMA_LIST_VTABLE.as_ptr());
-        assert_eq!(list_vtable(pc_device_for_lists(), LIST_TYPE_DMA).as_ptr(), CMDLIST_VTABLE.as_ptr());
+        assert_eq!(
+            list_vtable(dev, LIST_TYPE_DMA).as_ptr(),
+            CONSOLE_DMA_LIST_VTABLE.as_ptr()
+        );
+        assert_eq!(
+            list_vtable(pc_device_for_lists(), LIST_TYPE_DMA).as_ptr(),
+            CMDLIST_VTABLE.as_ptr()
+        );
         // Objects a console device makes carry the console's interfaces.
         let fence = Com::<FenceInner>::new_boxed_with_device(5, dev).cast::<c_void>();
-        assert_eq!(unsafe { fence.cast::<*const VTableSlot>().read() }, CONSOLE_FENCE_VTABLE.as_ptr());
+        assert_eq!(
+            unsafe { fence.cast::<*const VTableSlot>().read() },
+            CONSOLE_FENCE_VTABLE.as_ptr()
+        );
         let address = unsafe { fence_get_gpu_address_x(fence) };
         assert_eq!(unsafe { (address as *const u64).read() }, 5);
         assert_eq!(unsafe { fence_get_creation_flags(fence) }, 0);
@@ -2226,27 +2773,45 @@ mod tests {
             let ret = unsafe { dev_get_custom_heap_properties(a, b, 0, 1) };
             assert_eq!(ret.cast::<c_void>(), buf);
             let props = unsafe { ret.read_unaligned() };
-            assert_eq!(props, HeapProperties {
-                heap_type: 4,
-                cpu_page_property: 1,
-                memory_pool_preference: 1,
-                creation_node_mask: 1,
-                visible_node_mask: 1,
-            });
+            assert_eq!(
+                props,
+                HeapProperties {
+                    heap_type: 4,
+                    cpu_page_property: 1,
+                    memory_pool_preference: 1,
+                    creation_node_mask: 1,
+                    visible_node_mask: 1,
+                }
+            );
             assert_eq!(unsafe { dev.cast::<*const VTableSlot>().read() }, table);
         }
         let upload = unsafe { dev_get_custom_heap_properties(buf, dev, 0, 2).read_unaligned() };
-        assert_eq!((upload.cpu_page_property, upload.memory_pool_preference), (3, 1));
+        assert_eq!(
+            (upload.cpu_page_property, upload.memory_pool_preference),
+            (3, 1)
+        );
         let unknown = unsafe { dev_get_custom_heap_properties(buf, dev, 0, 9).read_unaligned() };
-        assert_eq!((unknown.cpu_page_property, unknown.memory_pool_preference), (0, 0));
+        assert_eq!(
+            (unknown.cpu_page_property, unknown.memory_pool_preference),
+            (0, 0)
+        );
         // 8-byte results come back in RAX with only `this` passed.
-        assert_eq!(unsafe { dev_get_adapter_luid_x(dev) } & 0xffff_ffff, 0x5354_5241);
+        assert_eq!(
+            unsafe { dev_get_adapter_luid_x(dev) } & 0xffff_ffff,
+            0x5354_5241
+        );
         assert_eq!(
             CONSOLE_DEVICE_VTABLE[DEVICE_SLOT_GET_ADAPTER_LUID].0,
             dev_get_adapter_luid_x as *const ()
         );
-        assert_eq!(CONSOLE_DESCRIPTOR_HEAP_VTABLE[9].0, heap_cpu_start_x as *const ());
-        assert_eq!(CONSOLE_DESCRIPTOR_HEAP_VTABLE[10].0, heap_gpu_start_x as *const ());
+        assert_eq!(
+            CONSOLE_DESCRIPTOR_HEAP_VTABLE[9].0,
+            heap_cpu_start_x as *const ()
+        );
+        assert_eq!(
+            CONSOLE_DESCRIPTOR_HEAP_VTABLE[10].0,
+            heap_gpu_start_x as *const ()
+        );
         unsafe { com_release(dev) };
     }
 
@@ -2275,17 +2840,37 @@ mod tests {
         assert_eq!(FENCE_METHODS.len(), CONSOLE_FENCE_VTABLE.len());
         assert_eq!(RESOURCE_METHODS.len(), CONSOLE_RESOURCE_VTABLE.len());
         assert_eq!(HEAP_METHODS.len(), CONSOLE_HEAP_VTABLE.len());
-        assert_eq!(DESCRIPTOR_HEAP_METHODS.len(), CONSOLE_DESCRIPTOR_HEAP_VTABLE.len());
-        assert_eq!(ROOT_SIGNATURE_METHODS.len(), CONSOLE_ROOT_SIGNATURE_VTABLE.len());
-        assert_eq!(PIPELINE_STATE_METHODS.len(), CONSOLE_PIPELINE_STATE_VTABLE.len());
+        assert_eq!(
+            DESCRIPTOR_HEAP_METHODS.len(),
+            CONSOLE_DESCRIPTOR_HEAP_VTABLE.len()
+        );
+        assert_eq!(
+            ROOT_SIGNATURE_METHODS.len(),
+            CONSOLE_ROOT_SIGNATURE_VTABLE.len()
+        );
+        assert_eq!(
+            PIPELINE_STATE_METHODS.len(),
+            CONSOLE_PIPELINE_STATE_VTABLE.len()
+        );
         assert_eq!(ALLOCATOR_METHODS.len(), CONSOLE_ALLOCATOR_VTABLE.len());
         // PC methods keep their slots in the console forms.
-        assert_eq!(at(&CONSOLE_RESOURCE_VTABLE, RESOURCE_SLOT_MAP), RESOURCE_TABLE[RESOURCE_SLOT_MAP].0);
-        assert_eq!(at(&CONSOLE_FENCE_VTABLE, FENCE_SLOT_SIGNAL), FENCE_TABLE[FENCE_SLOT_SIGNAL].0);
+        assert_eq!(
+            at(&CONSOLE_RESOURCE_VTABLE, RESOURCE_SLOT_MAP),
+            RESOURCE_TABLE[RESOURCE_SLOT_MAP].0
+        );
+        assert_eq!(
+            at(&CONSOLE_FENCE_VTABLE, FENCE_SLOT_SIGNAL),
+            FENCE_TABLE[FENCE_SLOT_SIGNAL].0
+        );
         assert!(is_resource_vtable(CONSOLE_RESOURCE_VTABLE.as_ptr()));
         assert!(is_heap_vtable(HEAP_VTABLE.as_ptr()));
-        assert!(is_pipeline_state_vtable(CONSOLE_PIPELINE_STATE_VTABLE.as_ptr()));
-        assert_eq!(child_vtable(&QUERY_HEAP_VTABLE).as_ptr(), QUERY_HEAP_VTABLE.as_ptr());
+        assert!(is_pipeline_state_vtable(
+            CONSOLE_PIPELINE_STATE_VTABLE.as_ptr()
+        ));
+        assert_eq!(
+            child_vtable(&QUERY_HEAP_VTABLE).as_ptr(),
+            QUERY_HEAP_VTABLE.as_ptr()
+        );
     }
 
     #[test]
@@ -2313,16 +2898,30 @@ mod tests {
         assert_eq!(DEVICE_METHODS[67], "DeserializeComputePipelineStateX");
 
         let mut out = std::ptr::without_provenance_mut::<c_void>(0x1234);
-        let hr = unsafe { dev_deserialize_pipeline_x(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut out) };
+        let hr = unsafe {
+            dev_deserialize_pipeline_x(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut out,
+            )
+        };
         assert_eq!(hr, E_NOTIMPL);
         assert!(out.is_null(), "a failed load hands out no object");
 
-        let mut config = HardwareConfiguration { gpu_frequency: 0, hardware_version: 0, _pad: 0 };
+        let mut config = HardwareConfiguration {
+            gpu_frequency: 0,
+            hardware_version: 0,
+            _pad: 0,
+        };
         unsafe { dev_get_gpu_hardware_configuration_x(std::ptr::null_mut(), &mut config) };
         assert_eq!(config, HARDWARE_CONFIGURATION);
 
         let mut pipeline_info = std::ptr::without_provenance_mut::<c_void>(1);
-        assert_eq!(unsafe { pso_get_information_x(std::ptr::null_mut(), 0, 0, &mut pipeline_info) }, E_NOTIMPL);
+        assert_eq!(
+            unsafe { pso_get_information_x(std::ptr::null_mut(), 0, 0, &mut pipeline_info) },
+            E_NOTIMPL
+        );
         assert!(pipeline_info.is_null());
     }
 
@@ -2342,12 +2941,21 @@ mod tests {
         let mut slot = [0u32; 4];
         unsafe { dev_create_sampler_x(std::ptr::null_mut(), &desc, slot.as_mut_ptr() as u64) };
         let s = SamplerDescriptor::decode(slot);
-        assert_eq!(s.clamp, [Clamp::ClampToEdge, Clamp::Wrap, Clamp::ClampToBorder]);
-        assert_eq!((s.mag, s.min, s.mip), (Filter::Linear, Filter::Linear, Some(Filter::Linear)));
+        assert_eq!(
+            s.clamp,
+            [Clamp::ClampToEdge, Clamp::Wrap, Clamp::ClampToBorder]
+        );
+        assert_eq!(
+            (s.mag, s.min, s.mip),
+            (Filter::Linear, Filter::Linear, Some(Filter::Linear))
+        );
         assert_eq!(s.max_aniso, 8);
         assert_eq!(s.depth_compare_func, 3);
         let point = SamplerDescriptor::decode(sampler_descriptor_x(&SamplerDescX::default()));
-        assert_eq!((point.mag, point.mip, point.max_aniso), (Filter::Point, None, 1));
+        assert_eq!(
+            (point.mag, point.mip, point.max_aniso),
+            (Filter::Point, None, 1)
+        );
     }
 }
 
@@ -2358,7 +2966,10 @@ mod xsemu_parity_tests {
     /// The slots of `vt` that still trap.
     fn traps<const IFACE: usize>(vt: &[VTableSlot], names: &[&'static str]) -> Vec<&'static str> {
         let t = missing_table::<IFACE>();
-        (0..names.len()).filter(|&i| vt[i].0 == t[i].0).map(|i| names[i]).collect()
+        (0..names.len())
+            .filter(|&i| vt[i].0 == t[i].0)
+            .map(|i| names[i])
+            .collect()
     }
 
     /// Every method XSEmu implements (GDK 261000, marked layouts) has an
@@ -2368,13 +2979,28 @@ mod xsemu_parity_tests {
     #[test]
     fn console_tables_implement_what_xsemu_implements() {
         let xsemu_device = [
-            "CreatePlacedResourceX", "CreateGraphicsPipelineStateX", "CreateCounterSetX",
-            "SetBackgroundProcessingMode", "CreateCommittedResource2", "CreatePlacedResource1",
-            "GetCopyableFootprints1", "AddBlobToGpuHangDumpX", "RegisterPagePool2X",
-            "SetShaderRecompileCallbackX", "SetCompileTimeShaderPdbPathX", "CreateCommandQueue1",
-            "CreatePlacedResource2", "CreateSampler2", "EnableLiveDebuggingX", "IsLiveDebugServerActiveX",
-            "CreateComputePipelineStateX", "CreateCommittedResourceX", "CreatePlacedResourceX1",
-            "CreateCommittedResource3", "SetFrameIntervalX", "WaitFrameEventX",
+            "CreatePlacedResourceX",
+            "CreateGraphicsPipelineStateX",
+            "CreateCounterSetX",
+            "SetBackgroundProcessingMode",
+            "CreateCommittedResource2",
+            "CreatePlacedResource1",
+            "GetCopyableFootprints1",
+            "AddBlobToGpuHangDumpX",
+            "RegisterPagePool2X",
+            "SetShaderRecompileCallbackX",
+            "SetCompileTimeShaderPdbPathX",
+            "CreateCommandQueue1",
+            "CreatePlacedResource2",
+            "CreateSampler2",
+            "EnableLiveDebuggingX",
+            "IsLiveDebugServerActiveX",
+            "CreateComputePipelineStateX",
+            "CreateCommittedResourceX",
+            "CreatePlacedResourceX1",
+            "CreateCommittedResource3",
+            "SetFrameIntervalX",
+            "WaitFrameEventX",
         ];
         let device = traps::<IFACE_DEVICE>(&CONSOLE_DEVICE_VTABLE, &DEVICE_METHODS);
         for m in xsemu_device {
@@ -2382,18 +3008,41 @@ mod xsemu_parity_tests {
         }
         assert!(device.contains(&"CreateDerivedGraphicsPipelineStateX"));
         let list = traps::<IFACE_LIST>(&CONSOLE_LIST_VTABLE, &LIST_METHODS);
-        for m in ["Write32BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipeX"] {
+        for m in [
+            "Write32BitValueBottomOfPipe2X",
+            "Write64BitValueBottomOfPipe2X",
+            "Write64BitValueBottomOfPipeX",
+        ] {
             assert!(!list.contains(&m), "list {m} traps");
         }
         for (name, t) in [
-            ("queue", traps::<IFACE_QUEUE>(&CONSOLE_QUEUE_VTABLE, &QUEUE_METHODS)),
-            ("fence", traps::<IFACE_FENCE>(&CONSOLE_FENCE_VTABLE, &FENCE_METHODS)),
-            ("heap", traps::<IFACE_HEAP>(&CONSOLE_HEAP_VTABLE, &HEAP_METHODS)),
-            ("descriptor heap", traps::<IFACE_DESCRIPTOR_HEAP>(&CONSOLE_DESCRIPTOR_HEAP_VTABLE, &DESCRIPTOR_HEAP_METHODS)),
-            ("allocator", traps::<IFACE_ALLOCATOR>(&CONSOLE_ALLOCATOR_VTABLE, &ALLOCATOR_METHODS)),
+            (
+                "queue",
+                traps::<IFACE_QUEUE>(&CONSOLE_QUEUE_VTABLE, &QUEUE_METHODS),
+            ),
+            (
+                "fence",
+                traps::<IFACE_FENCE>(&CONSOLE_FENCE_VTABLE, &FENCE_METHODS),
+            ),
+            (
+                "heap",
+                traps::<IFACE_HEAP>(&CONSOLE_HEAP_VTABLE, &HEAP_METHODS),
+            ),
+            (
+                "descriptor heap",
+                traps::<IFACE_DESCRIPTOR_HEAP>(
+                    &CONSOLE_DESCRIPTOR_HEAP_VTABLE,
+                    &DESCRIPTOR_HEAP_METHODS,
+                ),
+            ),
+            (
+                "allocator",
+                traps::<IFACE_ALLOCATOR>(&CONSOLE_ALLOCATOR_VTABLE, &ALLOCATOR_METHODS),
+            ),
         ] {
             assert!(
-                t.iter().all(|m| m.ends_with('X') || *m == "EnableLiveDebuggingX"),
+                t.iter()
+                    .all(|m| m.ends_with('X') || *m == "EnableLiveDebuggingX"),
                 "{name}: {t:?}"
             );
         }
@@ -2402,12 +3051,18 @@ mod xsemu_parity_tests {
     /// `CreateSampler2` sets the unnormalized bit only when asked.
     #[test]
     fn sampler2_forces_unnormalized_coordinates_when_asked() {
-        let mut d = SamplerDesc2 { desc: SamplerDesc::default(), flags: 0 };
+        let mut d = SamplerDesc2 {
+            desc: SamplerDesc::default(),
+            flags: 0,
+        };
         let mut out = [0u32; 4];
         unsafe { dev_create_sampler2(std::ptr::null_mut(), &d, out.as_mut_ptr() as u64) };
         assert_eq!(out, sampler_descriptor(&d.desc));
         d.flags = SAMPLER_FLAG_NON_NORMALIZED;
         unsafe { dev_create_sampler2(std::ptr::null_mut(), &d, out.as_mut_ptr() as u64) };
-        assert_eq!(out[0], sampler_descriptor(&d.desc)[0] | SAMPLER_FORCE_UNNORMALIZED);
+        assert_eq!(
+            out[0],
+            sampler_descriptor(&d.desc)[0] | SAMPLER_FORCE_UNNORMALIZED
+        );
     }
 }

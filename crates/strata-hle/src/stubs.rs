@@ -131,7 +131,12 @@ pub fn first_callers() -> Vec<FirstCaller> {
             .iter()
             .filter_map(|(_, s)| {
                 let ret = s.first_caller_address()?;
-                Some((s.dll.clone(), s.symbol.clone(), s.calls.load(Ordering::Relaxed), ret))
+                Some((
+                    s.dll.clone(),
+                    s.symbol.clone(),
+                    s.calls.load(Ordering::Relaxed),
+                    ret,
+                ))
             })
             .collect()
     };
@@ -181,12 +186,9 @@ fn registry() -> &'static Mutex<Registry> {
 extern "system" fn on_unimplemented(site: &'static ImportSite, return_address: usize) -> u64 {
     crate::thunks::note_unimplemented_call();
     // First caller wins; recorded before any policy can exit the process.
-    let _ = site.first_caller.compare_exchange(
-        0,
-        return_address,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
+    let _ =
+        site.first_caller
+            .compare_exchange(0, return_address, Ordering::Relaxed, Ordering::Relaxed);
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     let (dll, symbol) = (&site.dll, &site.symbol);
     match policy() {
@@ -410,7 +412,11 @@ mod tests {
         let addr = stub_for("firstcall.dll", "StrataFirstCaller").unwrap();
         let site = site_of(addr).unwrap();
         assert_eq!(site.first_caller_address(), None);
-        assert!(!first_callers().iter().any(|c| c.symbol == "StrataFirstCaller"));
+        assert!(
+            !first_callers()
+                .iter()
+                .any(|c| c.symbol == "StrataFirstCaller")
+        );
         let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr) };
         f();
         let first = site.first_caller_address().expect("recorded");

@@ -1267,10 +1267,7 @@ mod tests {
         assert_eq!(sanitize_geometry_flags(0xFC | 0x02), 0x02);
         assert_eq!(sanitize_instance_flags(0xCF), 0x0F);
         assert_eq!(sanitize_instance_flags(0xC0), 0x00);
-        assert_eq!(
-            sanitize_instance_contrib_flags(0xCF12_3456),
-            0x0F12_3456
-        );
+        assert_eq!(sanitize_instance_contrib_flags(0xCF12_3456), 0x0F12_3456);
 
         // Verify TLAS instance build strips 0xC0 from the flags byte while keeping contribution.
         let mem_cells = RefCell::new(HashMap::new());
@@ -1322,7 +1319,10 @@ mod tests {
         leaves.push(make_leaf(100.5));
         let mut items: Vec<usize> = (0..leaves.len()).collect();
         let mid = split(&leaves, &mut items);
-        assert_eq!(mid, 16, "SAH should separate the 16-leaf cluster from the 2 outliers");
+        assert_eq!(
+            mid, 16,
+            "SAH should separate the 16-leaf cluster from the 2 outliers"
+        );
 
         // Degenerate identical centroids must fall back cleanly to median split.
         let same: Vec<Leaf> = (0..8).map(|_| make_leaf(5.0)).collect();

@@ -284,10 +284,7 @@ impl IdleScreenshotCapture {
     where
         F: FnOnce() -> Vec<u8>,
     {
-        if !self
-            .armed
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+        if !self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return false;
         }
         let rgba = capture_fn();

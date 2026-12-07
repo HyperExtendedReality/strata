@@ -1167,7 +1167,11 @@ impl PresentSlot {
         if self.pending {
             let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { runner.wait_submitted_fence(runner.queue, self.fence)? };
-            unsafe { runner.device.wait_for_fences(&[self.acquire_fence], true, u64::MAX)? };
+            unsafe {
+                runner
+                    .device
+                    .wait_for_fences(&[self.acquire_fence], true, u64::MAX)?
+            };
             self.pending = false;
         }
         Ok(())
@@ -1231,7 +1235,10 @@ impl PresentSlot {
     unsafe fn destroy(self, runner: &ComputeRunner) {
         if self.pending || self.unsubmitted_acquire {
             loop {
-                match runner.device.wait_for_fences(&[self.acquire_fence], true, u64::MAX) {
+                match runner
+                    .device
+                    .wait_for_fences(&[self.acquire_fence], true, u64::MAX)
+                {
                     Ok(()) => break,
                     Err(vk::Result::ERROR_DEVICE_LOST) => {
                         runner.log_device_fault();
@@ -1279,8 +1286,16 @@ fn choose_swapchain_extent(
     }
     let clamp = |value: u32, min: u32, max: u32| value.max(min).min(max.max(min));
     vk::Extent2D {
-        width: clamp(width, caps.min_image_extent.width, caps.max_image_extent.width),
-        height: clamp(height, caps.min_image_extent.height, caps.max_image_extent.height),
+        width: clamp(
+            width,
+            caps.min_image_extent.width,
+            caps.max_image_extent.width,
+        ),
+        height: clamp(
+            height,
+            caps.min_image_extent.height,
+            caps.max_image_extent.height,
+        ),
     }
 }
 
@@ -1428,13 +1443,13 @@ impl Display {
             }
             self.images.clear();
             if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
                 self.swapchain = vk::SwapchainKHR::null();
             }
             self.surface_loader.destroy_surface(self.surface, None);
             self.surface = vk::SurfaceKHR::null();
-            self.surface =
-                Self::create_checked_surface(runner, &self.surface_loader, self.handle)?;
+            self.surface = Self::create_checked_surface(runner, &self.surface_loader, self.handle)?;
             self.suboptimal = false;
             Ok(())
         }
@@ -1645,7 +1660,9 @@ impl Display {
         if aspect_of(frame.format) != vk::ImageAspectFlags::COLOR
             || matches!(frame.shape, crate::images::ImageShape::D3 { .. })
         {
-            return Err(GpuError::Unsupported("presentation requires a 2D color image"));
+            return Err(GpuError::Unsupported(
+                "presentation requires a 2D color image",
+            ));
         }
         let request_changed = self.requested != (width, height, mode);
         if needs_swapchain_rebuild(
@@ -1673,9 +1690,9 @@ impl Display {
                     fallback.image.width != frame.width || fallback.image.height != frame.height
                 }) {
                     runner.wait_idle()?;
-            // Release all live FG snapshots on swapchain resize/recreate.
-            let _ = self.fg_snapshot_ring.clear_all();
-            self.streamline.on_host_list_reset();
+                    // Release all live FG snapshots on swapchain resize/recreate.
+                    let _ = self.fg_snapshot_ring.clear_all();
+                    self.streamline.on_host_list_reset();
                     if let Some(fallback) = self.sdr_fallback.take() {
                         fallback.destroy(runner);
                     }
@@ -1784,8 +1801,8 @@ impl Display {
         if self.checked_blit_formats == Some((source, self.format)) {
             return Ok(());
         }
-        let source_features = vk::FormatFeatureFlags::BLIT_SRC
-            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        let source_features =
+            vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
         if !runner.format_supports(source, source_features)
             || !runner.format_supports(self.format, vk::FormatFeatureFlags::BLIT_DST)
         {
@@ -2058,7 +2075,11 @@ impl Default for AmbientSettleState {
 
 impl AmbientSettleState {
     pub fn step(&mut self, target: f32, dt_ms: f32) -> f32 {
-        let target = if target.is_finite() { target.max(0.0) } else { self.current };
+        let target = if target.is_finite() {
+            target.max(0.0)
+        } else {
+            self.current
+        };
         if (target - self.current).abs() >= self.jump_threshold || self.settle_ms <= 0.0 {
             self.current = target;
         } else {
@@ -2158,10 +2179,16 @@ where
     let out = upscale_fn(&src, src_w, src_h, dst_w, dst_h);
     let expected = (dst_w * dst_h * 4) as usize;
     if out.len() != expected {
-        return Err(format!("upscaler probe output len {} != expected {}", out.len(), expected));
+        return Err(format!(
+            "upscaler probe output len {} != expected {}",
+            out.len(),
+            expected
+        ));
     }
     if let Some((idx, &val)) = out.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-        return Err(format!("upscaler probe leaked non-finite value {val} at index {idx}"));
+        return Err(format!(
+            "upscaler probe leaked non-finite value {val} at index {idx}"
+        ));
     }
     Ok(())
 }
@@ -2268,22 +2295,43 @@ mod post_pass_tests {
     #[test]
     fn swapchain_extent_prefers_fixed_current_extent_and_clamps_otherwise() {
         let mut caps = vk::SurfaceCapabilitiesKHR {
-            current_extent: vk::Extent2D { width: 800, height: 600 },
-            min_image_extent: vk::Extent2D { width: 1, height: 1 },
-            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            current_extent: vk::Extent2D {
+                width: 800,
+                height: 600,
+            },
+            min_image_extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 4096,
+                height: 4096,
+            },
             ..Default::default()
         };
         assert_eq!(choose_swapchain_extent(&caps, 1920, 1080).width, 800);
-        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        caps.current_extent = vk::Extent2D {
+            width: u32::MAX,
+            height: u32::MAX,
+        };
         let e = choose_swapchain_extent(&caps, 99_999, 0);
         assert_eq!((e.width, e.height), (4096, 1));
         // Malformed min > max must not panic.
-        caps.min_image_extent = vk::Extent2D { width: 64, height: 64 };
-        caps.max_image_extent = vk::Extent2D { width: 32, height: 0 };
+        caps.min_image_extent = vk::Extent2D {
+            width: 64,
+            height: 64,
+        };
+        caps.max_image_extent = vk::Extent2D {
+            width: 32,
+            height: 0,
+        };
         let e = choose_swapchain_extent(&caps, 10, 10);
         assert_eq!((e.width, e.height), (64, 64));
         // Minimised (0x0 current extent) stays zero for the caller to skip.
-        caps.current_extent = vk::Extent2D { width: 0, height: 0 };
+        caps.current_extent = vk::Extent2D {
+            width: 0,
+            height: 0,
+        };
         assert_eq!(choose_swapchain_extent(&caps, 640, 480).width, 0);
     }
 
@@ -2308,8 +2356,8 @@ mod post_pass_tests {
     #[ignore = "opens a window and requires Vulkan window-system integration"]
     fn present_recovers_after_an_acquired_image_is_abandoned() {
         let runner = ComputeRunner::new().expect("Vulkan runner");
-        let window = crate::window::Win32Window::create("Strata acquire recovery", 160, 90)
-            .expect("window");
+        let window =
+            crate::window::Win32Window::create("Strata acquire recovery", 160, 90).expect("window");
         let handle = SurfaceHandle::Win32 {
             hinstance: window.hinstance,
             hwnd: window.hwnd,
@@ -2317,7 +2365,13 @@ mod post_pass_tests {
         let (width, height) = window.client_size();
         let mut display = Display::new(&runner, handle, width, height).expect("swapchain");
         let frame = runner
-            .create_image_2d(vk::Format::R8G8B8A8_UNORM, width, height, false, Default::default())
+            .create_image_2d(
+                vk::Format::R8G8B8A8_UNORM,
+                width,
+                height,
+                false,
+                Default::default(),
+            )
             .expect("frame");
         runner.clear_image(&frame, [0; 4], 0.0, 0).expect("clear");
         assert!(matches!(
@@ -2334,16 +2388,42 @@ mod post_pass_tests {
         display.suboptimal = true;
         assert!(!display.present(&runner, &frame, 0, 0).expect("minimised"));
         assert_eq!(display.frames, 0);
-        assert!(display.present(&runner, &frame, width, height).expect("recovery present"));
+        assert!(
+            display
+                .present(&runner, &frame, width, height)
+                .expect("recovery present")
+        );
         assert_ne!(display.slots[0].acquired, abandoned);
-        assert!(display.present(&runner, &frame, width, height).expect("next slot"));
-        assert!(display.present(&runner, &frame, width, height).expect("reused slot"));
+        assert!(
+            display
+                .present(&runner, &frame, width, height)
+                .expect("next slot")
+        );
+        assert!(
+            display
+                .present(&runner, &frame, width, height)
+                .expect("reused slot")
+        );
         let before = display.observed_present_stats;
-        assert!(display.present_generated(&runner, &frame, width, height).expect("generated"));
-        assert_eq!(display.observed_present_stats.generated_frames, before.generated_frames + 1);
+        assert!(
+            display
+                .present_generated(&runner, &frame, width, height)
+                .expect("generated")
+        );
+        assert_eq!(
+            display.observed_present_stats.generated_frames,
+            before.generated_frames + 1
+        );
         // A generated frame that is not queued (minimised) is not counted.
-        assert!(!display.present_generated(&runner, &frame, 0, 0).expect("minimised"));
-        assert_eq!(display.observed_present_stats.generated_frames, before.generated_frames + 1);
+        assert!(
+            !display
+                .present_generated(&runner, &frame, 0, 0)
+                .expect("minimised")
+        );
+        assert_eq!(
+            display.observed_present_stats.generated_frames,
+            before.generated_frames + 1
+        );
         display.destroy(&runner);
         runner.destroy_image(frame);
     }

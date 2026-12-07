@@ -160,13 +160,19 @@ pub fn parse_proc_meminfo(text: &str) -> Option<RamSample> {
 
     for line in text.lines().take(256) {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if total_kb.is_some() { return None; }
+            if total_kb.is_some() {
+                return None;
+            }
             total_kb = Some(parse_kb(rest)?);
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if avail_kb.is_some() { return None; }
+            if avail_kb.is_some() {
+                return None;
+            }
             avail_kb = Some(parse_kb(rest)?);
         } else if let Some(rest) = line.strip_prefix("MemFree:") {
-            if free_kb.is_some() { return None; }
+            if free_kb.is_some() {
+                return None;
+            }
             free_kb = Some(parse_kb(rest)?);
         } else if let Some(rest) = line.strip_prefix("Buffers:") {
             buffers_kb = parse_kb(rest)?;
@@ -197,7 +203,10 @@ pub enum RamTelemetryError {
     /// The OS memory query failed.
     QueryFailed,
     /// A telemetry file could not be read (permissions, missing mount, size limit).
-    Unreadable { path: String, kind: std::io::ErrorKind },
+    Unreadable {
+        path: String,
+        kind: std::io::ErrorKind,
+    },
     /// A telemetry file was read but its contents were not understood.
     Malformed { path: String },
     /// A memory limit exists but the matching usage could not be read, so the
@@ -444,7 +453,10 @@ pub(crate) fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Resul
         .take(limit + 1)
         .read_to_string(&mut text)?;
     if text.len() as u64 > limit {
-        return Err(Error::new(ErrorKind::InvalidData, "telemetry exceeds size limit"));
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "telemetry exceeds size limit",
+        ));
     }
     Ok(text)
 }
@@ -590,8 +602,8 @@ mod tests {
     fn linux_sampling_reports_restricted_and_missing_sources() {
         use std::io::ErrorKind;
         // Host only: no cgroup file at all (e.g. minimal chroot).
-        let s = sample_linux_with(fake_reader(Files::from([("/proc/meminfo", Ok(MEMINFO))])))
-            .unwrap();
+        let s =
+            sample_linux_with(fake_reader(Files::from([("/proc/meminfo", Ok(MEMINFO))]))).unwrap();
         assert_eq!(s.total_bytes, 16 * GIB_U);
 
         // /proc/meminfo hidden by a sandbox: explicit unreadable state.
@@ -600,7 +612,13 @@ mod tests {
             Err(ErrorKind::PermissionDenied),
         )])))
         .unwrap_err();
-        assert!(matches!(err, RamTelemetryError::Unreadable { kind: ErrorKind::PermissionDenied, .. }));
+        assert!(matches!(
+            err,
+            RamTelemetryError::Unreadable {
+                kind: ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
         assert!(err.to_string().contains("/proc/meminfo"));
         let err = sample_linux_with(fake_reader(Files::from([("/proc/meminfo", Ok("garbage"))])))
             .unwrap_err();
@@ -632,9 +650,15 @@ mod tests {
 
         // A limit whose usage counter is hidden is not silently ignored.
         let mut files = Files::from(base);
-        files.insert("/sys/fs/cgroup/pod/memory.current", Err(ErrorKind::PermissionDenied));
+        files.insert(
+            "/sys/fs/cgroup/pod/memory.current",
+            Err(ErrorKind::PermissionDenied),
+        );
         let err = sample_linux_with(fake_reader(files)).unwrap_err();
-        assert!(matches!(err, RamTelemetryError::LimitWithoutUsage { .. }), "{err}");
+        assert!(
+            matches!(err, RamTelemetryError::LimitWithoutUsage { .. }),
+            "{err}"
+        );
 
         let mut files = Files::from(base);
         files.insert("/sys/fs/cgroup/pod/memory.max", Ok("lots"));
@@ -643,7 +667,10 @@ mod tests {
             RamTelemetryError::Malformed { .. }
         ));
         let mut files = Files::from(base);
-        files.insert("/sys/fs/cgroup/pod/memory.max", Err(ErrorKind::PermissionDenied));
+        files.insert(
+            "/sys/fs/cgroup/pod/memory.max",
+            Err(ErrorKind::PermissionDenied),
+        );
         assert!(matches!(
             sample_linux_with(fake_reader(files)).unwrap_err(),
             RamTelemetryError::Unreadable { .. }
@@ -660,9 +687,18 @@ mod tests {
         // Namespaced container: the host path is absent, the mount root is ours.
         let s = sample_linux_with(fake_reader(Files::from([
             ("/proc/meminfo", Ok(MEMINFO)),
-            ("/proc/self/cgroup", Ok("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n")),
-            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", Ok("2147483648\n")),
-            ("/sys/fs/cgroup/memory/memory.usage_in_bytes", Ok("1073741824\n")),
+            (
+                "/proc/self/cgroup",
+                Ok("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n"),
+            ),
+            (
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                Ok("2147483648\n"),
+            ),
+            (
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+                Ok("1073741824\n"),
+            ),
         ])))
         .unwrap();
         assert_eq!(s.total_bytes, 2 * GIB_U);
@@ -671,8 +707,14 @@ mod tests {
         let s = sample_linux_with(fake_reader(Files::from([
             ("/proc/meminfo", Ok(MEMINFO)),
             ("/proc/self/cgroup", Ok("4:memory:/\n")),
-            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", Ok("9223372036854771712\n")),
-            ("/sys/fs/cgroup/memory/memory.usage_in_bytes", Ok("1073741824\n")),
+            (
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                Ok("9223372036854771712\n"),
+            ),
+            (
+                "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+                Ok("1073741824\n"),
+            ),
         ])))
         .unwrap();
         assert_eq!(s.total_bytes, 16 * GIB_U);
@@ -686,18 +728,36 @@ mod tests {
         let base = [
             ("/proc/meminfo", Ok(MEMINFO)),
             ("/proc/self/cgroup", Ok("4:memory:/pod/ctr\n")),
-            ("/sys/fs/cgroup/memory/pod/ctr/memory.limit_in_bytes", Ok("8589934592\n")),
-            ("/sys/fs/cgroup/memory/pod/ctr/memory.usage_in_bytes", Ok("1073741824\n")),
-            ("/sys/fs/cgroup/memory/pod/memory.limit_in_bytes", Ok("4294967296\n")),
-            ("/sys/fs/cgroup/memory/pod/memory.usage_in_bytes", Ok("3221225472\n")),
+            (
+                "/sys/fs/cgroup/memory/pod/ctr/memory.limit_in_bytes",
+                Ok("8589934592\n"),
+            ),
+            (
+                "/sys/fs/cgroup/memory/pod/ctr/memory.usage_in_bytes",
+                Ok("1073741824\n"),
+            ),
+            (
+                "/sys/fs/cgroup/memory/pod/memory.limit_in_bytes",
+                Ok("4294967296\n"),
+            ),
+            (
+                "/sys/fs/cgroup/memory/pod/memory.usage_in_bytes",
+                Ok("3221225472\n"),
+            ),
         ];
         let sample = sample_linux_with(fake_reader(Files::from(base))).unwrap();
         assert_eq!(sample.total_bytes, 4 * GIB_U);
         assert_eq!(sample.free_bytes, GIB_U);
 
         let mut files = Files::from(base);
-        files.insert("/sys/fs/cgroup/memory/pod/memory.usage_in_bytes", Err(ErrorKind::PermissionDenied));
-        assert!(matches!(sample_linux_with(fake_reader(files)), Err(RamTelemetryError::LimitWithoutUsage { .. })));
+        files.insert(
+            "/sys/fs/cgroup/memory/pod/memory.usage_in_bytes",
+            Err(ErrorKind::PermissionDenied),
+        );
+        assert!(matches!(
+            sample_linux_with(fake_reader(files)),
+            Err(RamTelemetryError::LimitWithoutUsage { .. })
+        ));
     }
 
     #[test]
@@ -719,8 +779,13 @@ mod tests {
         assert!(parse_proc_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n").is_none());
         assert!(parse_proc_meminfo("MemTotal: 16384000 kB\n").is_none());
         assert!(parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 1 MB\n").is_none());
-        assert!(parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 1 kB\nMemAvailable: 0 kB\n").is_none());
-        assert!(parse_proc_meminfo("MemTotal: 18446744073709551615 kB\nMemAvailable: 1 kB\n").is_none());
+        assert!(
+            parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 1 kB\nMemAvailable: 0 kB\n")
+                .is_none()
+        );
+        assert!(
+            parse_proc_meminfo("MemTotal: 18446744073709551615 kB\nMemAvailable: 1 kB\n").is_none()
+        );
 
         // Cgroup v2 container limit clamps host RAM.
         let capped = apply_cgroup_v2_limit(s, "4294967296\n", "1073741824\n");
@@ -732,7 +797,11 @@ mod tests {
         assert_eq!(zero.total_bytes, 0);
         assert_eq!(zero.free_bytes, 0);
         assert!(RamWatchdogConfig::default().evaluate(zero).is_some());
-        let constrained_host = RamSample { total_bytes: 16, used_bytes: 14, free_bytes: 2 };
+        let constrained_host = RamSample {
+            total_bytes: 16,
+            used_bytes: 14,
+            free_bytes: 2,
+        };
         let constrained = apply_cgroup_v2_limit(constrained_host, "8", "1");
         assert_eq!(constrained.free_bytes, 2);
         assert_eq!(constrained.used_bytes, 1);

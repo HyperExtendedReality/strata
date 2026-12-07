@@ -117,9 +117,18 @@ mod tests {
         bd.record_alloc(XMemCategory::StreamingPager, 128 * 1024 * 1024);
         bd.record_free(XMemCategory::StreamingPager, 32 * 1024 * 1024);
 
-        assert_eq!(bd.stats(XMemCategory::GraphicsTexture).live_bytes, 64 * 1024 * 1024);
-        assert_eq!(bd.stats(XMemCategory::StreamingPager).live_bytes, 96 * 1024 * 1024);
-        assert_eq!(bd.stats(XMemCategory::StreamingPager).peak_bytes, 128 * 1024 * 1024);
+        assert_eq!(
+            bd.stats(XMemCategory::GraphicsTexture).live_bytes,
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            bd.stats(XMemCategory::StreamingPager).live_bytes,
+            96 * 1024 * 1024
+        );
+        assert_eq!(
+            bd.stats(XMemCategory::StreamingPager).peak_bytes,
+            128 * 1024 * 1024
+        );
         assert_eq!(bd.total_live_bytes(), 160 * 1024 * 1024);
 
         let report = bd.format_report();

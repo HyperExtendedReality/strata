@@ -98,7 +98,11 @@ mod tests {
     #[test]
     fn target_missing_directory_and_file() {
         let dir = temp_dir("target");
-        assert!(validate_target(&dir.join("nope.exe")).unwrap_err().contains("does not exist"));
+        assert!(
+            validate_target(&dir.join("nope.exe"))
+                .unwrap_err()
+                .contains("does not exist")
+        );
         assert!(validate_target(&dir).unwrap_err().contains("not a file"));
         let exe = dir.join("t.exe");
         std::fs::write(&exe, b"MZ").unwrap();

@@ -210,8 +210,8 @@ fn no_draws_cpu_ceiling_toggle_conformance() {
 fn console_list_pm4_inline_replay_conformance() {
     use std::sync::atomic::Ordering;
     use strata_hle::console_list::{
-        DISPATCH_RECORD, InlineBuffer, InlineOp, InlineRecordSlots, NoMemory,
-        PKT3_DISPATCH_DIRECT, PKT3_DRAW_INDEX_AUTO, PKT3_NUM_INSTANCES, pkt3,
+        DISPATCH_RECORD, InlineBuffer, InlineOp, InlineRecordSlots, NoMemory, PKT3_DISPATCH_DIRECT,
+        PKT3_DRAW_INDEX_AUTO, PKT3_NUM_INSTANCES, pkt3,
     };
 
     let buf = InlineBuffer::new(256);

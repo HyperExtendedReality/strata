@@ -153,9 +153,9 @@ impl TlsSetup {
             callbacks = collect_tls_callbacks(image, offset, base_addr)?;
         }
 
-        let raw_template_bytes = dir
-            .end_address_of_raw_data
-            .saturating_sub(dir.start_address_of_raw_data) as usize;
+        let raw_template_bytes =
+            dir.end_address_of_raw_data
+                .saturating_sub(dir.start_address_of_raw_data) as usize;
         let zero_fill_bytes = dir.size_of_zero_fill as usize;
         if check_tls_block_size(raw_template_bytes, zero_fill_bytes).is_err() {
             return Err("static TLS block (template + SizeOfZeroFill) exceeds the 64 MiB limit");
@@ -336,7 +336,8 @@ unsafe fn redirect_gs_loads(
             // would corrupt the pointer.
             found.retain(|&(off, _)| {
                 let rva = (va + off) as u32;
-                let overlaps = crate::loader::overlaps_dir64_target(reloc_targets, rva, GS_LOAD_LEN);
+                let overlaps =
+                    crate::loader::overlaps_dir64_target(reloc_targets, rva, GS_LOAD_LEN);
                 if overlaps {
                     skipped.push(rva);
                 }
@@ -366,9 +367,8 @@ unsafe fn redirect_gs_loads(
     }
     let mut old = 0;
     // SAFETY: the page is ours.
-    let sealed = unsafe {
-        VirtualProtect(page as *mut c_void, THUNK_PAGE, PAGE_EXECUTE_READ, &mut old)
-    };
+    let sealed =
+        unsafe { VirtualProtect(page as *mut c_void, THUNK_PAGE, PAGE_EXECUTE_READ, &mut old) };
     if sealed == 0 {
         // SAFETY: allocated above and not yet referenced by any code.
         unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
@@ -464,10 +464,7 @@ pub(crate) fn collect_tls_callbacks(
     let mut callbacks = Vec::new();
     let mut at = offset;
     loop {
-        let Some(slot) = at
-            .checked_add(8)
-            .and_then(|end| image.get(at..end))
-        else {
+        let Some(slot) = at.checked_add(8).and_then(|end| image.get(at..end)) else {
             return Err("TLS callback array is not terminated inside the image");
         };
         let cb = u64::from_le_bytes(slot.try_into().expect("8 bytes"));
@@ -565,7 +562,10 @@ mod tests {
     #[test]
     fn oversized_tls_blocks_are_refused_not_allocated() {
         assert_eq!(check_tls_block_size(16, 48), Ok(64));
-        assert_eq!(check_tls_block_size(MAX_TLS_BLOCK_BYTES, 0), Ok(MAX_TLS_BLOCK_BYTES));
+        assert_eq!(
+            check_tls_block_size(MAX_TLS_BLOCK_BYTES, 0),
+            Ok(MAX_TLS_BLOCK_BYTES)
+        );
         assert!(check_tls_block_size(1, MAX_TLS_BLOCK_BYTES).is_err());
         assert!(check_tls_block_size(usize::MAX, 1).is_err());
         let err = build_backed_tls_block(&[0; 4], u32::MAX as usize).unwrap_err();
@@ -577,11 +577,31 @@ mod tests {
         // A `mov rax, gs:[58h]` whose bytes sit inside an 8-byte rebased
         // pointer at RVA 0x1004: the load at 0x1000 spans 0x1000..0x1009.
         let targets = [0x1004u32];
-        assert!(crate::loader::overlaps_dir64_target(&targets, 0x1000, GS_LOAD_LEN));
-        assert!(crate::loader::overlaps_dir64_target(&targets, 0x100B, GS_LOAD_LEN));
-        assert!(!crate::loader::overlaps_dir64_target(&targets, 0x100C, GS_LOAD_LEN));
-        assert!(!crate::loader::overlaps_dir64_target(&targets, 0xFFB, GS_LOAD_LEN));
-        assert!(crate::loader::overlaps_dir64_target(&targets, 0xFFC, GS_LOAD_LEN));
+        assert!(crate::loader::overlaps_dir64_target(
+            &targets,
+            0x1000,
+            GS_LOAD_LEN
+        ));
+        assert!(crate::loader::overlaps_dir64_target(
+            &targets,
+            0x100B,
+            GS_LOAD_LEN
+        ));
+        assert!(!crate::loader::overlaps_dir64_target(
+            &targets,
+            0x100C,
+            GS_LOAD_LEN
+        ));
+        assert!(!crate::loader::overlaps_dir64_target(
+            &targets,
+            0xFFB,
+            GS_LOAD_LEN
+        ));
+        assert!(crate::loader::overlaps_dir64_target(
+            &targets,
+            0xFFC,
+            GS_LOAD_LEN
+        ));
     }
 
     fn image_with(words: &[u64]) -> Vec<u8> {
@@ -600,7 +620,10 @@ mod tests {
             collect_tls_callbacks(&image, 0x10, base),
             Ok(vec![base as usize + 0x20, base as usize + 0x30])
         );
-        assert_eq!(collect_tls_callbacks(&image_with(&[0]), 0x10, base), Ok(vec![]));
+        assert_eq!(
+            collect_tls_callbacks(&image_with(&[0]), 0x10, base),
+            Ok(vec![])
+        );
     }
 
     #[test]

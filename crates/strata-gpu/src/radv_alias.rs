@@ -246,7 +246,10 @@ mod tests {
     fn radv_alias_map_request_and_adaptive_safecopy_work() {
         let mut buf = vec![0xABu8; 8192];
         let req = RadvAliasMapRequest::new(0x1000_0000, 0, 8192, buf.as_mut_ptr().cast());
-        assert_eq!(req.alias_info.s_type, VK_STRUCTURE_TYPE_MEMORY_ALIAS_INFO_RADV);
+        assert_eq!(
+            req.alias_info.s_type,
+            VK_STRUCTURE_TYPE_MEMORY_ALIAS_INFO_RADV
+        );
         assert!(!req.p_next_ptr().is_null());
 
         let mut dst = vec![0u8; 8192];

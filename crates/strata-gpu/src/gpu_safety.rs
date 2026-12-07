@@ -11,11 +11,7 @@
 /// when `mip >= 32`.
 #[inline]
 pub fn mip_extent_checked(base: u32, mip: u32) -> u32 {
-    if mip >= 32 {
-        1
-    } else {
-        (base >> mip).max(1)
-    }
+    if mip >= 32 { 1 } else { (base >> mip).max(1) }
 }
 
 /// Checked D3D12 subresource index calculation:
@@ -110,7 +106,12 @@ pub fn checked_committed_memory_advance(cursor: u64, step: u64, limit: u64) -> O
 pub fn stream_bound_enabled() -> bool {
     crate::envx::var("STRATA_STREAM_BOUND")
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -154,7 +155,10 @@ impl LiveTextureStreamIndex {
         }
         let Some(&next_tex_va) = self
             .live_texture_vas
-            .range((std::ops::Bound::Excluded(stream_va), std::ops::Bound::Unbounded))
+            .range((
+                std::ops::Bound::Excluded(stream_va),
+                std::ops::Bound::Unbounded,
+            ))
             .next()
         else {
             return requested_len;
@@ -174,10 +178,7 @@ mod tests {
         assert_eq!(mip_extent_checked(1024, 99), 1);
         assert_eq!(subresource_index_checked(2, 1, 0, 4, 2), Some(6));
         assert_eq!(subresource_index_checked(4, 0, 0, 4, 2), None);
-        assert_eq!(
-            subresource_index_checked(0, 0, u32::MAX, 16, 16),
-            None
-        );
+        assert_eq!(subresource_index_checked(0, 0, u32::MAX, 16, 16), None);
     }
 
     #[test]
@@ -211,7 +212,10 @@ mod tests {
     fn committed_memory_advance_guarantees_forward_progress() {
         assert_eq!(checked_committed_memory_advance(0, 0, 4096), None);
         assert_eq!(checked_committed_memory_advance(4096, 64, 4096), None);
-        assert_eq!(checked_committed_memory_advance(u64::MAX - 4, 16, u64::MAX), None);
+        assert_eq!(
+            checked_committed_memory_advance(u64::MAX - 4, 16, u64::MAX),
+            None
+        );
         assert_eq!(checked_committed_memory_advance(0, 4096, 8192), Some(4096));
     }
 

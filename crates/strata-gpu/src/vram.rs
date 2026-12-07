@@ -493,7 +493,11 @@ impl HostPressureBudget {
         } else {
             Self::VRAM_TEXTURE_COPY_HEADROOM_BYTES
         };
-        let max_staging_blocks = if total_host_ram_bytes <= 32 * GIB { 2 } else { 4 };
+        let max_staging_blocks = if total_host_ram_bytes <= 32 * GIB {
+            2
+        } else {
+            4
+        };
         let shadow_window_slice_bytes = if total_host_ram_bytes < 24 * GIB {
             256 * 1024
         } else {
@@ -674,9 +678,24 @@ mod tests {
         assert!(std_pol.poll_due(2100));
 
         let blocks = [
-            VramBlockInfo { id: 1, capacity_bytes: 64, live_bytes: 10, free_bytes: 54 },
-            VramBlockInfo { id: 2, capacity_bytes: 64, live_bytes: 48, free_bytes: 16 },
-            VramBlockInfo { id: 3, capacity_bytes: 64, live_bytes: 60, free_bytes: 4 },
+            VramBlockInfo {
+                id: 1,
+                capacity_bytes: 64,
+                live_bytes: 10,
+                free_bytes: 54,
+            },
+            VramBlockInfo {
+                id: 2,
+                capacity_bytes: 64,
+                live_bytes: 48,
+                free_bytes: 16,
+            },
+            VramBlockInfo {
+                id: 3,
+                capacity_bytes: 64,
+                live_bytes: 60,
+                free_bytes: 4,
+            },
         ];
         // Fullest block with >= 16 bytes free is index 1 (live=48)
         assert_eq!(VramBudgetPolicy::fullest_first_block(&blocks, 16), Some(1));
@@ -735,8 +754,14 @@ mod tests {
 
     #[test]
     fn heap_class_priority_host_pressure_budget_and_low_vram_auto_profile() {
-        assert!(HeapClass::RenderTarget.residency_priority() > HeapClass::StreamedTexture.residency_priority());
-        assert!(HeapClass::StreamedTexture.residency_priority() > HeapClass::StagingUpload.residency_priority());
+        assert!(
+            HeapClass::RenderTarget.residency_priority()
+                > HeapClass::StreamedTexture.residency_priority()
+        );
+        assert!(
+            HeapClass::StreamedTexture.residency_priority()
+                > HeapClass::StagingUpload.residency_priority()
+        );
 
         let low_host = HostPressureBudget::compute(8 << 30, 16 << 30);
         assert_eq!(low_host.texture_copy_headroom_bytes, 512 << 20);
@@ -927,7 +952,6 @@ mod card_first_tests {
     }
 }
 
-
 /// 256 MiB real-budget headroom guard (`STRATA_ROOM_REAL`).
 pub const ROOM_REAL_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -987,7 +1011,12 @@ impl RoomWeightedEvictionPolicy {
     /// Real-budget 256 MiB headroom guard (`STRATA_ROOM_REAL`): returns `false`
     /// when granting `request_bytes` would breach the 256 MiB headroom below
     /// `adapter_budget_bytes`.
-    pub fn has_real_room(&self, used_bytes: u64, adapter_budget_bytes: u64, request_bytes: u64) -> bool {
+    pub fn has_real_room(
+        &self,
+        used_bytes: u64,
+        adapter_budget_bytes: u64,
+        request_bytes: u64,
+    ) -> bool {
         if !self.room_real_guard || adapter_budget_bytes == 0 {
             return true;
         }
@@ -1010,11 +1039,7 @@ impl RoomWeightedEvictionPolicy {
         current_frame: u64,
         min_idle_frames: u64,
     ) -> Vec<u64> {
-        let total_bar: u64 = entries
-            .iter()
-            .filter(|e| e.3)
-            .map(|e| e.1)
-            .sum();
+        let total_bar: u64 = entries.iter().filter(|e| e.3).map(|e| e.1).sum();
         if total_bar <= bar_budget_bytes {
             return Vec::new();
         }
@@ -1092,9 +1117,21 @@ mod room_eviction_tests {
         assert!(policy.sweep_cold_mapped_at_rung(4, true));
 
         let holes = [
-            PoolHole { offset: 0, size_bytes: 2048, resting: false },
-            PoolHole { offset: 4096, size_bytes: 1024, resting: true },
-            PoolHole { offset: 8192, size_bytes: 1536, resting: false },
+            PoolHole {
+                offset: 0,
+                size_bytes: 2048,
+                resting: false,
+            },
+            PoolHole {
+                offset: 4096,
+                size_bytes: 1024,
+                resting: true,
+            },
+            PoolHole {
+                offset: 8192,
+                size_bytes: 1536,
+                resting: false,
+            },
         ];
         assert_eq!(select_tightest_hole(&holes, 1024), Some(2));
     }
@@ -1134,7 +1171,12 @@ mod room_eviction_tests {
 pub fn pool_tile_kinds_enabled() -> bool {
     crate::envx::var("STRATA_POOL_TILE_KINDS")
         .ok()
-        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .is_some_and(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
 }
 
 /// Optional arena tile layout dump file path (`STRATA_TILE_KINDS_FILE` /
@@ -1487,7 +1529,12 @@ impl RebarUploadPlanner {
     }
 
     /// Choose and reserve an upload route for `bytes`.
-    pub fn plan_upload(&mut self, bytes: u64, rebar_supported: bool, direct_eligible: bool) -> RebarUploadRoute {
+    pub fn plan_upload(
+        &mut self,
+        bytes: u64,
+        rebar_supported: bool,
+        direct_eligible: bool,
+    ) -> RebarUploadRoute {
         if !rebar_supported || bytes == 0 || self.cfg.window_bytes == 0 {
             return RebarUploadRoute::SystemStaging;
         }

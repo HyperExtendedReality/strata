@@ -40,8 +40,7 @@ impl SmallResourceSet {
             self.inline_len += 1;
             return true;
         }
-        let mut set: std::collections::HashSet<u64> =
-            self.inline.iter().copied().collect();
+        let mut set: std::collections::HashSet<u64> = self.inline.iter().copied().collect();
         let inserted = set.insert(id);
         self.overflow = Some(set);
         inserted
@@ -363,9 +362,21 @@ impl BarrierJoinConfig {
         };
         Self {
             join_barriers: flag("STRATA_JOIN_BARRIERS", Some("STRATA_JOIN_BARRIERS"), true),
-            join_more: flag("STRATA_JOIN_BARRIERS_MORE", Some("STRATA_JOIN_BARRIERS_MORE"), false),
-            join_clamp: flag("STRATA_JOIN_CLAMP_BARRIERS", Some("STRATA_JOIN_CLAMP_BARRIERS"), false),
-            target_barriers: flag("STRATA_TARGET_BARRIERS", Some("STRATA_TARGET_BARRIERS"), false),
+            join_more: flag(
+                "STRATA_JOIN_BARRIERS_MORE",
+                Some("STRATA_JOIN_BARRIERS_MORE"),
+                false,
+            ),
+            join_clamp: flag(
+                "STRATA_JOIN_CLAMP_BARRIERS",
+                Some("STRATA_JOIN_CLAMP_BARRIERS"),
+                false,
+            ),
+            target_barriers: flag(
+                "STRATA_TARGET_BARRIERS",
+                Some("STRATA_TARGET_BARRIERS"),
+                false,
+            ),
         }
     }
 }
@@ -419,10 +430,7 @@ impl ConsecutiveBarrierBatcher {
     /// as a single-item batch. If the same resource is already in the current batch,
     /// flushes the current batch first so same-resource transitions are never reordered
     /// or merged.
-    pub fn push_transition(
-        &mut self,
-        tr: ResourceTransition,
-    ) -> Option<Vec<ResourceTransition>> {
+    pub fn push_transition(&mut self, tr: ResourceTransition) -> Option<Vec<ResourceTransition>> {
         if tr.before_state == tr.after_state {
             return None;
         }
@@ -480,7 +488,10 @@ pub fn smart_barriers_enabled() -> bool {
 
 pub fn smart_barriers_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     match get("STRATA_SMART_BARRIERS").or_else(|| get("VESPER_SMART_BARRIERS")) {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
         None => true,
     }
 }
@@ -578,11 +589,14 @@ fn ranges_overlap(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) ->
     let overlap = |(a0, a1): (u64, u64), (b0, b1): (u64, u64)| a0 < b1 && b0 < a1;
     same_subresource_range(a, b)
         || a.aspect_mask.intersects(b.aspect_mask)
-        && overlap(span(a.base_mip_level, a.level_count), span(b.base_mip_level, b.level_count))
-        && overlap(
-            span(a.base_array_layer, a.layer_count),
-            span(b.base_array_layer, b.layer_count),
-        )
+            && overlap(
+                span(a.base_mip_level, a.level_count),
+                span(b.base_mip_level, b.level_count),
+            )
+            && overlap(
+                span(a.base_array_layer, a.layer_count),
+                span(b.base_array_layer, b.layer_count),
+            )
 }
 
 fn same_subresource_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
@@ -678,9 +692,21 @@ mod tests {
     fn same_layout_write_after_read_barrier_is_kept() {
         use vk::{AccessFlags2 as A, ImageLayout as L};
         let mut c = BarrierCoalescer::new();
-        c.push_image(image_barrier(L::GENERAL, L::GENERAL, A::SHADER_READ, A::SHADER_WRITE, (0, 1)));
+        c.push_image(image_barrier(
+            L::GENERAL,
+            L::GENERAL,
+            A::SHADER_READ,
+            A::SHADER_WRITE,
+            (0, 1),
+        ));
         assert_eq!(c.take_counts(), (0, 0, 1));
-        c.push_image(image_barrier(L::GENERAL, L::GENERAL, A::SHADER_READ, A::SHADER_READ, (0, 1)));
+        c.push_image(image_barrier(
+            L::GENERAL,
+            L::GENERAL,
+            A::SHADER_READ,
+            A::SHADER_READ,
+            (0, 1),
+        ));
         assert_eq!(c.take_counts(), (0, 0, 0));
     }
 
@@ -689,14 +715,38 @@ mod tests {
         use vk::{AccessFlags2 as A, ImageLayout as L};
         let mut c = BarrierCoalescer::new();
         // Whole image to TRANSFER_DST, then only mip 0 onward: ranges differ.
-        c.push_image(image_barrier(L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, A::NONE, A::TRANSFER_WRITE, (0, vk::REMAINING_MIP_LEVELS)));
-        c.push_image(image_barrier(L::TRANSFER_DST_OPTIMAL, L::GENERAL, A::TRANSFER_WRITE, A::SHADER_READ, (0, 1)));
+        c.push_image(image_barrier(
+            L::UNDEFINED,
+            L::TRANSFER_DST_OPTIMAL,
+            A::NONE,
+            A::TRANSFER_WRITE,
+            (0, vk::REMAINING_MIP_LEVELS),
+        ));
+        c.push_image(image_barrier(
+            L::TRANSFER_DST_OPTIMAL,
+            L::GENERAL,
+            A::TRANSFER_WRITE,
+            A::SHADER_READ,
+            (0, 1),
+        ));
         assert_eq!(c.pending_batches(), 2);
         // Disjoint mip on the same image stays in the current batch.
-        c.push_image(image_barrier(L::UNDEFINED, L::GENERAL, A::NONE, A::SHADER_WRITE, (5, 1)));
+        c.push_image(image_barrier(
+            L::UNDEFINED,
+            L::GENERAL,
+            A::NONE,
+            A::SHADER_WRITE,
+            (5, 1),
+        ));
         assert_eq!(c.pending_batches(), 2);
         // Identical range chained after the split folds into the latest batch.
-        c.push_image(image_barrier(L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL, A::SHADER_WRITE, A::SHADER_READ, (0, 1)));
+        c.push_image(image_barrier(
+            L::GENERAL,
+            L::SHADER_READ_ONLY_OPTIMAL,
+            A::SHADER_WRITE,
+            A::SHADER_READ,
+            (0, 1),
+        ));
         assert_eq!(c.pending_batches(), 2);
         assert_eq!(c.take_counts(), (0, 0, 3));
         assert_eq!(c.pending_batches(), 0);
@@ -710,7 +760,13 @@ mod tests {
         release.src_queue_family_index = 1;
         release.dst_queue_family_index = 0;
         c.push_image(release);
-        c.push_image(image_barrier(L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL, A::SHADER_WRITE, A::SHADER_READ, (0, 1)));
+        c.push_image(image_barrier(
+            L::GENERAL,
+            L::SHADER_READ_ONLY_OPTIMAL,
+            A::SHADER_WRITE,
+            A::SHADER_READ,
+            (0, 1),
+        ));
         assert_eq!(c.pending_batches(), 2);
         assert_eq!(c.take_counts(), (0, 0, 2));
     }

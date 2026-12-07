@@ -221,7 +221,10 @@ fn sampler_filter_limits(
         }
         bias += user_bias.unwrap_or_default();
     }
-    (aniso.min(aniso_limit), bias.clamp(-lod_bias_limit, lod_bias_limit))
+    (
+        aniso.min(aniso_limit),
+        bias.clamp(-lod_bias_limit, lod_bias_limit),
+    )
 }
 
 /// The aspect of a format's image (depth/stencil formats are not colour).
@@ -362,7 +365,9 @@ impl ComputeRunner {
         let is_depth = aspect.contains(vk::ImageAspectFlags::DEPTH)
             || aspect.contains(vk::ImageAspectFlags::STENCIL);
         if is_depth && spec.storage {
-            return Err(GpuError::Unsupported("depth/stencil requires a separate storage image"));
+            return Err(GpuError::Unsupported(
+                "depth/stencil requires a separate storage image",
+            ));
         }
         let mut usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -506,7 +511,11 @@ impl ComputeRunner {
                 && usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
                 && !matches!(spec.shape, ImageShape::D3 { .. })
             {
-                let ty = if layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+                let ty = if layers > 1 {
+                    vk::ImageViewType::TYPE_2D_ARRAY
+                } else {
+                    vk::ImageViewType::TYPE_2D
+                };
                 match make_aspect_view(ty, layers, aspect, 1) {
                     Ok(attachment) => Some(attachment),
                     Err(error) => {
@@ -519,7 +528,9 @@ impl ComputeRunner {
                         return Err(error.into());
                     }
                 }
-            } else { None };
+            } else {
+                None
+            };
             Ok(GpuImage {
                 image,
                 memory,
@@ -723,7 +734,9 @@ impl ComputeRunner {
         validate_mirror_patch(jobs, mirror.size, tight_len, entries)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         if (entries.len() as u64).div_ceil(64) > u64::from(self.max_workgroup_count[0]) {
-            return Err(GpuError::Unsupported("GPU mirror patch exceeds dispatch limits"));
+            return Err(GpuError::Unsupported(
+                "GPU mirror patch exceeds dispatch limits",
+            ));
         }
         let mirror_bda = mirror.bda;
         let detile = self.pipeline_for(&detile_words(), None)?;
@@ -881,7 +894,11 @@ impl ComputeRunner {
         crate::perf::upload_bytes(src.len() as u64);
         let bytes = staging.size + tight.size;
         Ok(PendingUpload {
-            ticket: self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).submitted(),
+            ticket: self
+                .upload_retirement
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .submitted(),
             fence,
             cmd,
             staging,
@@ -934,7 +951,13 @@ impl ComputeRunner {
                 vk::ImageLayout::GENERAL,
             );
             if !regions.is_empty() {
-                dev.cmd_copy_image_to_buffer(cmd, img.image, vk::ImageLayout::GENERAL, buffer, regions);
+                dev.cmd_copy_image_to_buffer(
+                    cmd,
+                    img.image,
+                    vk::ImageLayout::GENERAL,
+                    buffer,
+                    regions,
+                );
             }
         });
         // SAFETY: the copy above finished (one_shot waits).
@@ -1035,7 +1058,8 @@ impl ComputeRunner {
         };
         let (max_aniso, mip_bias) = sampler_filter_limits(
             s,
-            self.sampler_anisotropy_limit.min(crate::descriptors::max_anisotropy_cap() as f32),
+            self.sampler_anisotropy_limit
+                .min(crate::descriptors::max_anisotropy_cap() as f32),
             self.sampler_lod_bias_limit,
             crate::descriptors::min_anisotropy_floor(),
             crate::descriptors::material_mip_lod_bias(),
@@ -1175,8 +1199,9 @@ impl ComputeRunner {
         ) || needs_cross_format_depth_scratch(src.format, dst.format);
 
         if use_scratch {
-            let bytes = ((extent.width as u64) * (extent.height as u64) * (extent.depth as u64) * 16)
-                .max(4096);
+            let bytes =
+                ((extent.width as u64) * (extent.height as u64) * (extent.depth as u64) * 16)
+                    .max(4096);
             let scratch = self.alloc_bda_buffer(bytes)?;
             let aspect = data_aspect(src.format);
             let res = self.one_shot(|dev, cmd| {
@@ -1538,8 +1563,14 @@ pub fn needs_cross_format_depth_scratch(src: vk::Format, dst: vk::Format) -> boo
             | (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT)
             | (vk::Format::D16_UNORM_S8_UINT, vk::Format::D16_UNORM)
             | (vk::Format::D16_UNORM, vk::Format::D16_UNORM_S8_UINT)
-            | (vk::Format::D24_UNORM_S8_UINT, vk::Format::X8_D24_UNORM_PACK32)
-            | (vk::Format::X8_D24_UNORM_PACK32, vk::Format::D24_UNORM_S8_UINT)
+            | (
+                vk::Format::D24_UNORM_S8_UINT,
+                vk::Format::X8_D24_UNORM_PACK32
+            )
+            | (
+                vk::Format::X8_D24_UNORM_PACK32,
+                vk::Format::D24_UNORM_S8_UINT
+            )
     )
 }
 
@@ -1720,8 +1751,11 @@ pub fn plan_unaligned_buffer_clear(offset: u64, size: u64) -> UnalignedClearPlan
 impl PackedDepthStencil {
     fn new(img: &GpuImage, bytes: usize, stencil_offset: usize) -> Self {
         let mut layout = Self {
-            copies: Vec::new(), levels: Vec::new(), plane_bytes: 0,
-            texel_bytes: element_bytes(img.format), stencil_offset,
+            copies: Vec::new(),
+            levels: Vec::new(),
+            plane_bytes: 0,
+            texel_bytes: element_bytes(img.format),
+            stencil_offset,
         };
         let mut packed_offset = 0;
         for level in 0..img.mips {
@@ -1734,17 +1768,33 @@ impl PackedDepthStencil {
             let depth_offset = layout.plane_bytes.next_multiple_of(512);
             let stencil_plane = (depth_offset + texels * 4).next_multiple_of(512);
             layout.plane_bytes = (stencil_plane + texels).next_multiple_of(512);
-            layout.levels.push((packed_offset, depth_offset, stencil_plane, texels));
-            let depth = if matches!(img.shape, ImageShape::D3 { .. }) { img.level_slices(level) } else { 1 };
+            layout
+                .levels
+                .push((packed_offset, depth_offset, stencil_plane, texels));
+            let depth = if matches!(img.shape, ImageShape::D3 { .. }) {
+                img.level_slices(level)
+            } else {
+                1
+            };
             for (aspect, offset) in [
                 (vk::ImageAspectFlags::DEPTH, depth_offset),
                 (vk::ImageAspectFlags::STENCIL, stencil_plane),
             ] {
-                layout.copies.push(vk::BufferImageCopy::default()
-                    .buffer_offset(offset as u64)
-                    .image_subresource(vk::ImageSubresourceLayers::default()
-                        .aspect_mask(aspect).mip_level(level).layer_count(img.shape.layers()))
-                    .image_extent(vk::Extent3D { width, height, depth }));
+                layout.copies.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset as u64)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(aspect)
+                                .mip_level(level)
+                                .layer_count(img.shape.layers()),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth,
+                        }),
+                );
             }
             packed_offset += packed_size;
         }
@@ -1900,29 +1950,52 @@ pub struct GpuDetileJob {
 /// Reject malformed jobs before GPU buffer-device-address accesses. The output
 /// must be entirely covered exactly once, so the image copy cannot read
 /// uninitialized bytes and concurrent invocations cannot race on output.
-fn validate_detile_jobs(jobs: &[GpuDetileJob], src_len: usize, tight_len: usize) -> Result<(), GpuError> {
+fn validate_detile_jobs(
+    jobs: &[GpuDetileJob],
+    src_len: usize,
+    tight_len: usize,
+) -> Result<(), GpuError> {
     let invalid = || GpuError::Unsupported("invalid GPU detile job or buffer range");
     let mut outputs = Vec::with_capacity(jobs.len());
     for job in jobs {
-        if job.width == 0 || job.height == 0 || job.width > u32::MAX - 7
+        if job.width == 0
+            || job.height == 0
+            || job.width > u32::MAX - 7
             || !matches!(job.bpp, 1 | 2 | 4 | 8 | 16)
             || !matches!(job.mode, 0 | 1 | 2 | 25 | 26 | 27)
         {
             return Err(invalid());
         }
-        let (w, h, bpp) = (u64::from(job.width), u64::from(job.height), u64::from(job.bpp));
-        let linear = w.checked_mul(h).and_then(|n| n.checked_mul(bpp)).ok_or_else(invalid)?;
+        let (w, h, bpp) = (
+            u64::from(job.width),
+            u64::from(job.height),
+            u64::from(job.bpp),
+        );
+        let linear = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(invalid)?;
         let tiled = match job.mode {
             0 => Some(linear),
-            2 => w.checked_mul(bpp).and_then(|n| n.checked_add(255))
-                .map(|n| n & !255).and_then(|pitch| pitch.checked_mul(h)),
-            _ => w.div_ceil(8).checked_mul(h.div_ceil(8))
-                .and_then(|n| n.checked_mul(64)).and_then(|n| n.checked_mul(bpp)),
-        }.ok_or_else(invalid)?;
+            2 => w
+                .checked_mul(bpp)
+                .and_then(|n| n.checked_add(255))
+                .map(|n| n & !255)
+                .and_then(|pitch| pitch.checked_mul(h)),
+            _ => w
+                .div_ceil(8)
+                .checked_mul(h.div_ceil(8))
+                .and_then(|n| n.checked_mul(64))
+                .and_then(|n| n.checked_mul(bpp)),
+        }
+        .ok_or_else(invalid)?;
         let src_end = job.src_offset.checked_add(tiled).ok_or_else(invalid)?;
         let dst_end = job.dst_offset.checked_add(linear).ok_or_else(invalid)?;
-        if src_end > src_len as u64 || dst_end > tight_len as u64
-            || job.src_offset % bpp != 0 || job.dst_offset % bpp != 0 {
+        if src_end > src_len as u64
+            || dst_end > tight_len as u64
+            || job.src_offset % bpp != 0
+            || job.dst_offset % bpp != 0
+        {
             return Err(invalid());
         }
         outputs.push((job.dst_offset, dst_end));
@@ -1930,15 +2003,22 @@ fn validate_detile_jobs(jobs: &[GpuDetileJob], src_len: usize, tight_len: usize)
     outputs.sort_unstable();
     let mut cursor = 0;
     for (start, end) in outputs {
-        if start != cursor { return Err(invalid()); }
+        if start != cursor {
+            return Err(invalid());
+        }
         cursor = end;
     }
-    if cursor != tight_len as u64 || cursor == 0 { return Err(invalid()); }
+    if cursor != tight_len as u64 || cursor == 0 {
+        return Err(invalid());
+    }
     Ok(())
 }
 
 fn validate_mirror_patch(
-    jobs: &[GpuDetileJob], mirror_size: u64, tight_len: usize, entries: &[(u32, u32)],
+    jobs: &[GpuDetileJob],
+    mirror_size: u64,
+    tight_len: usize,
+    entries: &[(u32, u32)],
 ) -> Result<(), GpuError> {
     let invalid = || GpuError::Unsupported("invalid GPU mirror patch or buffer range");
     let size = usize::try_from(mirror_size).map_err(|_| invalid())?;
@@ -1955,10 +2035,15 @@ fn validate_mirror_patch(
     Ok(())
 }
 
-fn validate_detile_dispatch_limits(jobs: &[GpuDetileJob], limits: [u32; 3]) -> Result<(), GpuError> {
-    if limits[2] == 0 || jobs.iter().any(|job| {
-        job.width.div_ceil(8) > limits[0] || job.height.div_ceil(8) > limits[1]
-    }) {
+fn validate_detile_dispatch_limits(
+    jobs: &[GpuDetileJob],
+    limits: [u32; 3],
+) -> Result<(), GpuError> {
+    if limits[2] == 0
+        || jobs
+            .iter()
+            .any(|job| job.width.div_ceil(8) > limits[0] || job.height.div_ceil(8) > limits[1])
+    {
         return Err(GpuError::Unsupported("GPU detile exceeds dispatch limits"));
     }
     Ok(())
@@ -2128,7 +2213,11 @@ impl ComputeRunner {
             crate::perf::upload_bytes(tight.len() as u64);
             let bytes = staging.size;
             Ok(Some(PendingUpload {
-                ticket: self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).submitted(),
+                ticket: self
+                    .upload_retirement
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .submitted(),
                 fence,
                 cmd,
                 staging,
@@ -2156,13 +2245,19 @@ impl ComputeRunner {
         let result = self.finish_upload_inner(p);
         // Both success and error paths drain or lose the device before
         // destroying the ticket resources. Successful publication remains per image.
-        self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).finish(ticket);
+        self.upload_retirement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(ticket);
         result
     }
 
     /// Last contiguous upload ticket whose resources have been retired.
     pub fn retired_upload_prefix(&self) -> u64 {
-        self.upload_retirement.lock().unwrap_or_else(|e| e.into_inner()).retired()
+        self.upload_retirement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retired()
     }
 
     fn finish_upload_inner(&self, p: PendingUpload) -> Result<(), GpuError> {
@@ -2293,9 +2388,17 @@ mod queue_conformance {
             eprintln!("SKIPPED transfer ownership: no Vulkan device");
             return;
         };
-        let make = || runner.create_image_2d(
-            vk::Format::R8G8B8A8_UNORM, 8, 4, false, vk::ComponentMapping::default(),
-        ).unwrap();
+        let make = || {
+            runner
+                .create_image_2d(
+                    vk::Format::R8G8B8A8_UNORM,
+                    8,
+                    4,
+                    false,
+                    vk::ComponentMapping::default(),
+                )
+                .unwrap()
+        };
         let expected: Vec<_> = (0..128).map(|i| (i * 37) as u8).collect();
         let alternate: Vec<_> = expected.iter().map(|byte| !byte).collect();
 
@@ -2304,8 +2407,14 @@ mod queue_conformance {
 
         let first = make();
         let second = make();
-        if let Some(pending_a) = runner.upload_image_levels_async(&first, &expected, 1).unwrap() {
-            let pending_b = runner.upload_image_levels_async(&second, &alternate, 1).unwrap().unwrap();
+        if let Some(pending_a) = runner
+            .upload_image_levels_async(&first, &expected, 1)
+            .unwrap()
+        {
+            let pending_b = runner
+                .upload_image_levels_async(&second, &alternate, 1)
+                .unwrap()
+                .unwrap();
             let before = runner.retired_upload_prefix();
             runner.finish_upload(pending_b).unwrap();
             assert_eq!(runner.retired_upload_prefix(), before);
@@ -2316,7 +2425,10 @@ mod queue_conformance {
             runner.upload_image(&first, &expected).unwrap();
             runner.upload_image(&second, &alternate).unwrap();
         }
-        assert_eq!(runner.read_image(&first, 128).unwrap(), runner.read_image(&reference, 128).unwrap());
+        assert_eq!(
+            runner.read_image(&first, 128).unwrap(),
+            runner.read_image(&reference, 128).unwrap()
+        );
         assert_eq!(runner.read_image(&second, 128).unwrap(), alternate);
         runner.upload_image(&first, &alternate).unwrap();
         assert_eq!(runner.read_image(&first, 128).unwrap(), alternate);
@@ -2331,7 +2443,10 @@ mod queue_conformance {
         assert_eq!(d32_sfloat_to_d24_unorm_rne(1.0), 0x00FF_FFFF);
         assert_eq!(d32_sfloat_to_d24_unorm_rne(f32::NAN), 0);
         let mid = 0x0080_0000u32;
-        assert_eq!(d32_sfloat_to_d24_unorm_rne(d24_unorm_to_d32_sfloat(mid)), mid);
+        assert_eq!(
+            d32_sfloat_to_d24_unorm_rne(d24_unorm_to_d32_sfloat(mid)),
+            mid
+        );
         let q = quantize_d24_frag_depth(0.5, 1.0 / 16_777_215.0);
         assert!(q > 0.5 && q < 0.5001);
 
@@ -2362,7 +2477,14 @@ mod detile_job_validation_tests {
 
     #[test]
     fn mirror_patch_rejects_out_of_bounds_and_racing_writes() {
-        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 4, height: 4, bpp: 4, mode: 0 };
+        let job = GpuDetileJob {
+            src_offset: 0,
+            dst_offset: 0,
+            width: 4,
+            height: 4,
+            bpp: 4,
+            mode: 0,
+        };
         assert!(validate_mirror_patch(&[job], 64, 64, &[(0, 1), (15, 2)]).is_ok());
         assert!(validate_mirror_patch(&[job], 64, 64, &[(16, 1)]).is_err());
         assert!(validate_mirror_patch(&[job], 64, 64, &[(1, 1), (1, 2)]).is_err());
@@ -2371,7 +2493,14 @@ mod detile_job_validation_tests {
 
     #[test]
     fn rejects_dispatches_exceeding_device_limits() {
-        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 9, height: 17, bpp: 4, mode: 0 };
+        let job = GpuDetileJob {
+            src_offset: 0,
+            dst_offset: 0,
+            width: 9,
+            height: 17,
+            bpp: 4,
+            mode: 0,
+        };
         assert!(validate_detile_dispatch_limits(&[job], [2, 3, 1]).is_ok());
         assert!(validate_detile_dispatch_limits(&[job], [1, 3, 1]).is_err());
         assert!(validate_detile_dispatch_limits(&[job], [2, 2, 1]).is_err());
@@ -2380,19 +2509,53 @@ mod detile_job_validation_tests {
 
     #[test]
     fn rejects_short_buffers_overlaps_gaps_and_unsupported_modes() {
-        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 9, height: 9, bpp: 4, mode: 1 };
+        let job = GpuDetileJob {
+            src_offset: 0,
+            dst_offset: 0,
+            width: 9,
+            height: 9,
+            bpp: 4,
+            mode: 1,
+        };
         assert!(validate_detile_jobs(&[job], 1024, 324).is_ok());
         assert!(validate_detile_jobs(&[job], 1023, 324).is_err());
         assert!(validate_detile_jobs(&[job], 1024, 323).is_err());
         assert!(validate_detile_jobs(&[job, job], 1024, 648).is_err());
-        assert!(validate_detile_jobs(&[GpuDetileJob { dst_offset: 4, ..job }], 1024, 328).is_err());
+        assert!(
+            validate_detile_jobs(
+                &[GpuDetileJob {
+                    dst_offset: 4,
+                    ..job
+                }],
+                1024,
+                328
+            )
+            .is_err()
+        );
         assert!(validate_detile_jobs(&[GpuDetileJob { mode: 0x101, ..job }], 1024, 324).is_err());
-        assert!(validate_detile_jobs(&[GpuDetileJob { src_offset: u64::MAX, ..job }], 1024, 324).is_err());
+        assert!(
+            validate_detile_jobs(
+                &[GpuDetileJob {
+                    src_offset: u64::MAX,
+                    ..job
+                }],
+                1024,
+                324
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn validates_pitched_rows_and_partial_tiles() {
-        let job = GpuDetileJob { src_offset: 0, dst_offset: 0, width: 3, height: 2, bpp: 4, mode: 2 };
+        let job = GpuDetileJob {
+            src_offset: 0,
+            dst_offset: 0,
+            width: 3,
+            height: 2,
+            bpp: 4,
+            mode: 2,
+        };
         assert!(validate_detile_jobs(&[job], 512, 24).is_ok());
         assert!(validate_detile_jobs(&[job], 511, 24).is_err());
     }

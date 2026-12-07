@@ -39,7 +39,10 @@ pub enum PieceError {
     /// Descriptor had an invalid or unsupported stage mask (e.g., 0).
     EmptyStageMask,
     /// A referenced shader slice had zero length or non-4-byte alignment.
-    InvalidShaderSlice { stage: &'static str, byte_len: usize },
+    InvalidShaderSlice {
+        stage: &'static str,
+        byte_len: usize,
+    },
     /// Workgroup dimensions in a compute piece were zero.
     ZeroWorkgroupDim([u32; 3]),
 }
@@ -53,7 +56,9 @@ impl std::fmt::Display for PieceError {
                     "invalid loose-piece descriptor size: expected 0x{expected:x}, got 0x{actual:x}"
                 )
             }
-            Self::EmptyStageMask => write!(f, "loose-piece graphics descriptor has empty stage mask"),
+            Self::EmptyStageMask => {
+                write!(f, "loose-piece graphics descriptor has empty stage mask")
+            }
             Self::InvalidShaderSlice { stage, byte_len } => {
                 write!(
                     f,
@@ -61,7 +66,10 @@ impl std::fmt::Display for PieceError {
                 )
             }
             Self::ZeroWorkgroupDim(dims) => {
-                write!(f, "compute loose-piece has zero workgroup dimension: {dims:?}")
+                write!(
+                    f,
+                    "compute loose-piece has zero workgroup dimension: {dims:?}"
+                )
             }
         }
     }
@@ -337,18 +345,20 @@ pub fn compile_graphics_piece_all_stages(
         })
     })?;
 
-    let compile_stage =
-        |words: Option<&[u32]>, stage: Stage, early_depth: bool| -> Result<Option<CompiledShader>, CompileError> {
-            let Some(w) = words else {
-                return Ok(None);
-            };
-            let mut opts = base_opts.clone();
-            opts.stage = stage;
-            if early_depth {
-                opts.early_fragment_tests = true;
-            }
-            Ok(Some(compile_rdna2_with(w, [1, 1, 1], &opts)?))
+    let compile_stage = |words: Option<&[u32]>,
+                         stage: Stage,
+                         early_depth: bool|
+     -> Result<Option<CompiledShader>, CompileError> {
+        let Some(w) = words else {
+            return Ok(None);
         };
+        let mut opts = base_opts.clone();
+        opts.stage = stage;
+        if early_depth {
+            opts.early_fragment_tests = true;
+        }
+        Ok(Some(compile_rdna2_with(w, [1, 1, 1], &opts)?))
+    };
 
     let vertex = compile_stage(stages.vs, Stage::Vertex, false)?;
     let hull = compile_stage(stages.hs, Stage::TessControl, false)?;

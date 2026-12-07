@@ -1060,7 +1060,11 @@ impl Update {
         for (name, _) in current {
             if !self.writes.contains_key(&name) && !self.deletes.contains(&name) {
                 let encoded = encode_name(&name);
-                copy_synced(&active.join(&encoded), &inactive.join(&encoded), index.is_some())?;
+                copy_synced(
+                    &active.join(&encoded),
+                    &inactive.join(&encoded),
+                    index.is_some(),
+                )?;
                 manifest_entries.push(encoded);
             }
         }
@@ -2467,10 +2471,8 @@ mod tests {
 
     #[test]
     fn save_version_blob_validation_falls_back_to_last_complete_version() {
-        let root = std::env::temp_dir().join(format!(
-            "strata_save_blob_val_test_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("strata_save_blob_val_test_{}", std::process::id()));
         let v1 = root.join("v1");
         let v2 = root.join("v2");
         let _ = fs::remove_dir_all(&root);
@@ -2486,8 +2488,8 @@ mod tests {
         assert!(validate_save_version_blobs(&v1, &["0", "1"]).unwrap());
         assert!(!validate_save_version_blobs(&v2, &["0", "1"]).unwrap());
 
-        let chosen = select_latest_complete_save_version(&[v2.clone(), v1.clone()], &["0", "1"])
-            .unwrap();
+        let chosen =
+            select_latest_complete_save_version(&[v2.clone(), v1.clone()], &["0", "1"]).unwrap();
         assert_eq!(chosen, Some(v1));
 
         let _ = fs::remove_dir_all(&root);
@@ -2565,7 +2567,12 @@ mod tests {
         // Ample host space: the quota bounds availability.
         assert_eq!(
             space_info(gib, gib / 4, Some(100 * gib)),
-            SpaceInfo { available_free: gib * 3 / 4, total_free: 100 * gib, used: gib / 4, total: gib }
+            SpaceInfo {
+                available_free: gib * 3 / 4,
+                total_free: 100 * gib,
+                used: gib / 4,
+                total: gib
+            }
         );
         // Nearly full disk caps availability below the remaining quota.
         assert_eq!(space_info(gib, 0, Some(4096)).available_free, 4096);
@@ -2573,11 +2580,19 @@ mod tests {
         // Exhausted or exceeded quota reports zero without wrapping.
         assert_eq!(space_info(gib, gib, Some(gib)).available_free, 0);
         let over = space_info(gib, 2 * gib, Some(gib));
-        assert_eq!((over.available_free, over.used, over.total), (0, 2 * gib, gib));
+        assert_eq!(
+            (over.available_free, over.used, over.total),
+            (0, 2 * gib, gib)
+        );
         // Unavailable host metrics fall back to the quota alone.
         assert_eq!(
             space_info(gib, 10, None),
-            SpaceInfo { available_free: gib - 10, total_free: gib - 10, used: 10, total: gib }
+            SpaceInfo {
+                available_free: gib - 10,
+                total_free: gib - 10,
+                used: 10,
+                total: gib
+            }
         );
         assert_eq!(std::mem::size_of::<SpaceInfo>(), 32);
     }

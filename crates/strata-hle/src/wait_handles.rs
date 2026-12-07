@@ -174,10 +174,7 @@ pub fn describe_wait(tid: u32) -> Option<String> {
             let set_info = if obj.sets == 0 {
                 "never signaled".to_string()
             } else {
-                format!(
-                    "signaled {}x (last by {:#x})",
-                    obj.sets, obj.last_set_by[0]
-                )
+                format!("signaled {}x (last by {:#x})", obj.sets, obj.last_set_by[0])
             };
             Some(format!(
                 "waiting {:.2}s on {} {:#x}{}{} [created by {:#x}; {}]",

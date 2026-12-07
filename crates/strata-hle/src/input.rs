@@ -75,7 +75,11 @@ pub fn handle_live_hotkey(vk: u16) -> bool {
         let bypassed = toggle_vehicle_auto_center_bypass();
         eprintln!(
             "[strata] vehicle camera auto-center {}",
-            if bypassed { "bypassed (F8)" } else { "enabled (F8)" }
+            if bypassed {
+                "bypassed (F8)"
+            } else {
+                "enabled (F8)"
+            }
         );
         return true;
     }
@@ -83,9 +87,11 @@ pub fn handle_live_hotkey(vk: u16) -> bool {
 }
 
 /// Global keyboard event translator bridging raw Win32 VK events into `keyboard_events`.
-fn global_keyboard_queue() -> &'static std::sync::Mutex<crate::keyboard_events::KeyboardEventTranslator> {
-    static Q: std::sync::OnceLock<std::sync::Mutex<crate::keyboard_events::KeyboardEventTranslator>> =
-        std::sync::OnceLock::new();
+fn global_keyboard_queue()
+-> &'static std::sync::Mutex<crate::keyboard_events::KeyboardEventTranslator> {
+    static Q: std::sync::OnceLock<
+        std::sync::Mutex<crate::keyboard_events::KeyboardEventTranslator>,
+    > = std::sync::OnceLock::new();
     Q.get_or_init(|| std::sync::Mutex::new(crate::keyboard_events::KeyboardEventTranslator::new()))
 }
 
@@ -119,8 +125,10 @@ pub fn apply_native_mouse_delta(state: &mut GamepadState, dx: i32, dy: i32) {
         return;
     }
     let sign_y = if cfg.invert_y { 1.0 } else { -1.0 };
-    state.right_stick_x = (state.right_stick_x + (dx as f32) * cfg.sensitivity * 10.0).clamp(-1.0, 1.0);
-    state.right_stick_y = (state.right_stick_y + (dy as f32) * cfg.sensitivity * 10.0 * sign_y).clamp(-1.0, 1.0);
+    state.right_stick_x =
+        (state.right_stick_x + (dx as f32) * cfg.sensitivity * 10.0).clamp(-1.0, 1.0);
+    state.right_stick_y =
+        (state.right_stick_y + (dy as f32) * cfg.sensitivity * 10.0 * sign_y).clamp(-1.0, 1.0);
 }
 
 /// Map WASD + Enter/Esc keyboard virtual-key codes into a standard Xbox pad state.
@@ -633,7 +641,12 @@ pub fn prompt_style_from_env() -> PromptStyle {
 /// `STRATA_MOUSE_CLIP=1` confines the OS cursor to the game window while focused.
 pub fn mouse_clip_enabled() -> bool {
     crate::envx::var("STRATA_MOUSE_CLIP")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 

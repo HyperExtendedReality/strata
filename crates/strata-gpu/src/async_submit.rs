@@ -778,7 +778,6 @@ impl SubmitSplitPipeline {
     }
 }
 
-
 /// Overlapped submission pipeline & frame-queueing configuration
 /// (`STRATA_SUBMIT_SPLIT`, `STRATA_ASK_FIRST`, `STRATA_OFF_LINE`,
 /// `STRATA_SUBMIT_FRAMES`, `STRATA_TELL_FIRST`, `STRATA_SIGNAL_EARLY`).
@@ -890,19 +889,29 @@ pub fn host_parts_joinable(
     next_reads: &[(u64, u64)],
     next_writes: &[(u64, u64)],
 ) -> bool {
-    if prev_reads.iter().chain(prev_writes).chain(next_reads).chain(next_writes)
+    if prev_reads
+        .iter()
+        .chain(prev_writes)
+        .chain(next_reads)
+        .chain(next_writes)
         .any(|&(start, len)| start.checked_add(len).is_none())
     {
         return false;
     }
     let overlaps = |a: (u64, u64), b: (u64, u64)| {
-        if a.1 == 0 || b.1 == 0 { return false; }
+        if a.1 == 0 || b.1 == 0 {
+            return false;
+        }
         let a_end = a.0 + a.1;
         let b_end = b.0 + b.1;
         a.0 < b_end && b.0 < a_end
     };
     for &w in prev_writes {
-        if next_reads.iter().chain(next_writes).any(|&r| overlaps(w, r)) {
+        if next_reads
+            .iter()
+            .chain(next_writes)
+            .any(|&r| overlaps(w, r))
+        {
             return false;
         }
     }
@@ -935,12 +944,42 @@ mod overlapped_submit_tests {
 
     #[test]
     fn host_joinable_blocks_read_write_hazard() {
-        assert!(host_parts_joinable(&[(0x1000, 64)], &[], &[(0x2000, 64)], &[(0x3000, 64)]));
-        assert!(!host_parts_joinable(&[(0x1000, 64)], &[], &[], &[(0x1020, 64)]));
-        assert!(!host_parts_joinable(&[], &[(0x1000, 64)], &[(0x1000, 32)], &[]));
-        assert!(!host_parts_joinable(&[], &[(0x1000, 64)], &[], &[(0x1020, 64)]));
-        assert!(host_parts_joinable(&[], &[(0x1000, 64)], &[], &[(0x1040, 64)]));
-        assert!(host_parts_joinable(&[], &[(0x1000, 64)], &[], &[(0x1020, 0)]));
+        assert!(host_parts_joinable(
+            &[(0x1000, 64)],
+            &[],
+            &[(0x2000, 64)],
+            &[(0x3000, 64)]
+        ));
+        assert!(!host_parts_joinable(
+            &[(0x1000, 64)],
+            &[],
+            &[],
+            &[(0x1020, 64)]
+        ));
+        assert!(!host_parts_joinable(
+            &[],
+            &[(0x1000, 64)],
+            &[(0x1000, 32)],
+            &[]
+        ));
+        assert!(!host_parts_joinable(
+            &[],
+            &[(0x1000, 64)],
+            &[],
+            &[(0x1020, 64)]
+        ));
+        assert!(host_parts_joinable(
+            &[],
+            &[(0x1000, 64)],
+            &[],
+            &[(0x1040, 64)]
+        ));
+        assert!(host_parts_joinable(
+            &[],
+            &[(0x1000, 64)],
+            &[],
+            &[(0x1020, 0)]
+        ));
         assert!(!host_parts_joinable(&[], &[(u64::MAX, 1)], &[], &[]));
     }
 }
@@ -953,7 +992,7 @@ mod barrier_coalescing_safety_tests {
     fn preserves_transition_chains_and_same_state_dependencies() {
         let mut list = ThinCommandList::new();
         let barriers = [
-            (0x1000, 0x8, 0x8), // same-state write dependency
+            (0x1000, 0x8, 0x8),   // same-state write dependency
             (0x2000, 0x40, 0x40), // same-state read dependency
             (0x3000, 0x1, 0x4),
             (0x3000, 0x4, 0x1), // round trip must retain both transitions
@@ -975,9 +1014,17 @@ mod barrier_coalescing_safety_tests {
                 resource_va, state_before, state_after
             } if (*resource_va, *state_before, *state_after) == (va, before, after)));
         }
-        assert!(matches!(batch.ops[barriers.len()], ThinCommand::Dispatch { .. }));
-        assert!(matches!(batch.ops[barriers.len() + 1], ThinCommand::ResourceBarrier {
-            resource_va: 0x4000, state_before: 0x40, state_after: 0x4
-        }));
+        assert!(matches!(
+            batch.ops[barriers.len()],
+            ThinCommand::Dispatch { .. }
+        ));
+        assert!(matches!(
+            batch.ops[barriers.len() + 1],
+            ThinCommand::ResourceBarrier {
+                resource_va: 0x4000,
+                state_before: 0x40,
+                state_after: 0x4
+            }
+        ));
     }
 }

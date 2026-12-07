@@ -379,8 +379,12 @@ pub(crate) type VaryingLocations = std::collections::BTreeMap<(u32, u8), u8>;
 
 fn varying_locations(elements: &[DxSignatureElement]) -> Result<VaryingLocations, DxilError> {
     let mut locations = VaryingLocations::new();
-    let varyings = elements.iter().filter(|element| element.system_value == 0 && element.register < 32);
-    let mut occupied = varyings.clone().fold(0u32, |bits, element| bits | 1 << element.register);
+    let varyings = elements
+        .iter()
+        .filter(|element| element.system_value == 0 && element.register < 32);
+    let mut occupied = varyings
+        .clone()
+        .fold(0u32, |bits, element| bits | 1 << element.register);
     let mut register_masks = [0u8; 32];
     for element in varyings {
         let mask = &mut register_masks[element.register as usize];
@@ -394,7 +398,9 @@ fn varying_locations(elements: &[DxSignatureElement]) -> Result<VaryingLocations
             // their own slots so they can carry independent interpolation.
             let free = occupied.trailing_ones();
             if free >= 32 {
-                return Err(DxilError::InvalidProgram("DXIL varying locations exceed 32"));
+                return Err(DxilError::InvalidProgram(
+                    "DXIL varying locations exceed 32",
+                ));
             }
             occupied |= 1 << free;
             free
@@ -425,30 +431,51 @@ pub fn compile_dxil_graphics_pair_with_bindings(
     if vertex.len() > LIMIT || pixel.len() > LIMIT {
         return Err(DxilError::InvalidProgram("shader container exceeds 16 MiB"));
     }
-    if parse_dxil(vertex)?.stage != DxilStage::Vertex || parse_dxil(pixel)?.stage != DxilStage::Pixel {
-        return Err(DxilError::InvalidProgram("DXIL graphics PSO requires a vertex and pixel shader"));
+    if parse_dxil(vertex)?.stage != DxilStage::Vertex
+        || parse_dxil(pixel)?.stage != DxilStage::Pixel
+    {
+        return Err(DxilError::InvalidProgram(
+            "DXIL graphics PSO requires a vertex and pixel shader",
+        ));
     }
     let vs = reflect_dx_shader(vertex)?;
     let ps = reflect_dx_shader(pixel)?;
     let vertex_locations = varying_locations(&vs.outputs)?;
     let mut locations = VaryingLocations::new();
-    for input in ps.inputs.iter().filter(|input| input.system_value == 0 && input.register < 32) {
+    for input in ps
+        .inputs
+        .iter()
+        .filter(|input| input.system_value == 0 && input.register < 32)
+    {
         let matches = |output: &&DxSignatureElement| {
-            output.system_value == 0 && output.semantic_index == input.semantic_index
-                && output.semantic_name.eq_ignore_ascii_case(&input.semantic_name)
+            output.system_value == 0
+                && output.semantic_index == input.semantic_index
+                && output
+                    .semantic_name
+                    .eq_ignore_ascii_case(&input.semantic_name)
         };
         let mut producer = vs.outputs.iter().filter(matches);
         let Some(output) = producer.next() else {
-            return Err(DxilError::InvalidProgram("DXIL pixel varying has no vertex output"));
+            return Err(DxilError::InvalidProgram(
+                "DXIL pixel varying has no vertex output",
+            ));
         };
-        let location = vertex_locations.get(&(output.register, output.mask)).copied().ok_or(
-            DxilError::InvalidProgram("DXIL varying signatures do not match"),
-        )?;
-        if producer.next().is_some() || input.mask.count_ones() > output.mask.count_ones()
+        let location = vertex_locations
+            .get(&(output.register, output.mask))
+            .copied()
+            .ok_or(DxilError::InvalidProgram(
+                "DXIL varying signatures do not match",
+            ))?;
+        if producer.next().is_some()
+            || input.mask.count_ones() > output.mask.count_ones()
             || input.component_type != output.component_type
-            || locations.insert((input.register, input.mask), location).is_some()
+            || locations
+                .insert((input.register, input.mask), location)
+                .is_some()
         {
-            return Err(DxilError::InvalidProgram("DXIL varying signatures do not match"));
+            return Err(DxilError::InvalidProgram(
+                "DXIL varying signatures do not match",
+            ));
         }
     }
     let vertex = crate::dx_compute::compile_graphics(
@@ -595,7 +622,7 @@ fn disassemble_dxc_external(dxbc: &[u8]) -> Result<String, DxilError> {
     Ok(output)
 }
 
-pub use crate::passes::{map_packed_isg1_vertex_inputs, PackedVertexInputSlot};
+pub use crate::passes::{PackedVertexInputSlot, map_packed_isg1_vertex_inputs};
 
 #[cfg(test)]
 mod tests {
@@ -797,7 +824,10 @@ mod tests {
             .position(|w| w == b"BC\xc0\xde")
             .expect("synthetic DXIL must contain BC magic");
         bad_magic[pos] = b'X';
-        assert!(matches!(parse_dxil(&bad_magic), Err(DxilError::BadBitcodeMagic)));
+        assert!(matches!(
+            parse_dxil(&bad_magic),
+            Err(DxilError::BadBitcodeMagic)
+        ));
 
         // Truncated container must fail cleanly without panicking.
         assert!(parse_dxil(&bad_magic[..16]).is_err());

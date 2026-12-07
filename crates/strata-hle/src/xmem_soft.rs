@@ -237,7 +237,12 @@ impl IdleCpuSnapshotPolicy {
 /// Returns whether `STRATA_SOFT_PAGES` GPU software page-table backing is enabled.
 pub fn soft_pages_enabled() -> bool {
     crate::envx::var("STRATA_SOFT_PAGES")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -342,7 +347,9 @@ impl SoftPageTable {
     pub fn read(&mut self, va: u64, dst: &mut [u8]) -> usize {
         let mut page_map = BTreeMap::new();
         let start_vpage = (va as usize) / self.page_size;
-        let end_vpage = ((va as usize).saturating_add(dst.len()).saturating_add(self.page_size - 1))
+        let end_vpage = ((va as usize)
+            .saturating_add(dst.len())
+            .saturating_add(self.page_size - 1))
             / self.page_size;
         for vp in start_vpage..end_vpage {
             if let Some(e) = self.entries.get(&vp) {
@@ -360,7 +367,9 @@ impl SoftPageTable {
     pub fn write(&mut self, va: u64, src: &[u8]) -> usize {
         let mut page_map = BTreeMap::new();
         let start_vpage = (va as usize) / self.page_size;
-        let end_vpage = ((va as usize).saturating_add(src.len()).saturating_add(self.page_size - 1))
+        let end_vpage = ((va as usize)
+            .saturating_add(src.len())
+            .saturating_add(self.page_size - 1))
             / self.page_size;
         for vp in start_vpage..end_vpage {
             if let Some(e) = self.entries.get_mut(&vp) {
@@ -486,7 +495,10 @@ mod tests {
         let mut spt = SoftPageTable::new(8);
         assert_eq!(spt.backing_bytes(), 8 * PAGE_SIZE);
         let base = 0x20000u64;
-        assert_eq!(spt.map_pages(base, &[10, 11], SoftPageProtect::ReadWrite), 2);
+        assert_eq!(
+            spt.map_pages(base, &[10, 11], SoftPageProtect::ReadWrite),
+            2
+        );
         assert_eq!(spt.mapped_pages(), 2);
         assert!(spt.translate(base + 128).is_some());
 

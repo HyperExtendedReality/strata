@@ -109,7 +109,11 @@ impl Default for CompileMemGuard {
 }
 
 impl CompileMemGuard {
-    pub fn max_concurrent_compiles(&self, available_commit_bytes: u64, physical_cores: usize) -> usize {
+    pub fn max_concurrent_compiles(
+        &self,
+        available_commit_bytes: u64,
+        physical_cores: usize,
+    ) -> usize {
         if available_commit_bytes <= self.commit_floor_bytes {
             return 1;
         }
@@ -364,8 +368,10 @@ impl PipelineWaitBudget {
         frame: u64,
         thread_floor: std::time::Duration,
     ) -> crate::pso_async::SharedPipelineWaitBudget {
-        let shared =
-            crate::pso_async::SharedPipelineWaitBudget::new(self.cap_for_frame(frame), thread_floor);
+        let shared = crate::pso_async::SharedPipelineWaitBudget::new(
+            self.cap_for_frame(frame),
+            thread_floor,
+        );
         shared.reset_frame_monotonic(frame);
         shared
     }
@@ -483,7 +489,10 @@ impl ComputeRunner {
         {
             return Ok(p);
         }
-        let _cache = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache = self
+            .pipeline_cache_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, p)) = self
             .gfx_pipelines
             .lock()
@@ -695,8 +704,8 @@ impl ComputeRunner {
                 }
             }
             let ci = [gpci];
-            let _compile_token = crate::compilemem::CompileMemoryGuard::global()
-                .try_begin(false, false);
+            let _compile_token =
+                crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
             let pipeline =
                 match self
                     .device
@@ -845,8 +854,18 @@ impl ComputeRunner {
         query: Option<&mut DrawQueryResults>,
     ) -> Result<(), GpuError> {
         let targets: Vec<_> = targets.iter().copied().map(Some).collect();
-        self.draw_attachment_slots(stages, push, args, mesh_groups, &targets,
-            depth_target, index_buffer, images, state, query)
+        self.draw_attachment_slots(
+            stages,
+            push,
+            args,
+            mesh_groups,
+            &targets,
+            depth_target,
+            index_buffer,
+            images,
+            state,
+            query,
+        )
     }
 
     /// Draws with explicit color attachment locations, including unbound slots.
@@ -866,7 +885,8 @@ impl ComputeRunner {
         let Some(first) = targets.iter().copied().flatten().next().or(depth_target) else {
             return Ok(());
         };
-        let formats: Vec<_> = targets.iter()
+        let formats: Vec<_> = targets
+            .iter()
             .map(|slot| slot.map_or(vk::Format::UNDEFINED, |image| image.format))
             .collect();
         let mut state_with_depth;
@@ -1178,7 +1198,10 @@ impl ComputeRunner {
     /// Lazily builds and caches a minimal dummy vertex ("rest") pipeline bound
     /// after mesh draws on Intel Arc (`0x8086`) to avoid driver state hangs.
     pub(crate) fn get_or_create_mesh_rest_pipeline(&self) -> Result<vk::Pipeline, GpuError> {
-        let mut slot = self.mesh_rest_pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .mesh_rest_pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((_, pipe)) = *slot {
             return Ok(pipe);
         }
@@ -1212,15 +1235,13 @@ impl ComputeRunner {
             (2 << 16) | 248,
             4, // OpLabel %4
             (1 << 16) | 253, // OpReturn
-            // OpFunctionEnd appended below via slice? Wait: 28 words exact -> include OpFunctionEnd!
+               // OpFunctionEnd appended below via slice? Wait: 28 words exact -> include OpFunctionEnd!
         ];
         let mut words = vert_spv.to_vec();
         words.push((1 << 16) | 56); // OpFunctionEnd
         let module = unsafe {
-            self.device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(&words),
-                None,
-            )?
+            self.device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?
         };
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
@@ -1255,9 +1276,12 @@ impl ComputeRunner {
             .layout(self.pipe_layout)
             .push_next(&mut rendering);
         let pipe = unsafe {
-            let _compile_token = crate::compilemem::CompileMemoryGuard::global()
-                .try_begin(false, false);
-            let _lock = self.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _compile_token =
+                crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
+            let _lock = self
+                .pipeline_cache_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.device
                 .create_graphics_pipelines(self.pipeline_cache(), &[ci], None)
                 .map_err(|(_, e)| GpuError::from(e))?[0]

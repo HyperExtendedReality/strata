@@ -220,7 +220,11 @@ fn main() {
                 "[get-mfg] STRATA_MFG_UNLOCKER={} | sl.dlss_g.dll={} ({})",
                 if mfg_enabled { "1" } else { "0" },
                 sl_dll.display(),
-                if sl_dll.exists() { "present" } else { "missing" }
+                if sl_dll.exists() {
+                    "present"
+                } else {
+                    "missing"
+                }
             );
             if !check_only {
                 let script = std::path::Path::new("scripts/get-mfg.ps1");
@@ -245,10 +249,15 @@ fn main() {
                     }
                     #[cfg(not(windows))]
                     {
-                        println!("[INFO] scripts/get-mfg.ps1 is Windows-only; place sl.dlss_g.dll in {}", sl_dll.display());
+                        println!(
+                            "[INFO] scripts/get-mfg.ps1 is Windows-only; place sl.dlss_g.dll in {}",
+                            sl_dll.display()
+                        );
                     }
                 } else {
-                    println!("[INFO] Run scripts/get-mfg.ps1 from the strata root to install RTX 20/30 DLSS MFG unlocker.");
+                    println!(
+                        "[INFO] Run scripts/get-mfg.ps1 from the strata root to install RTX 20/30 DLSS MFG unlocker."
+                    );
                 }
             }
         }
@@ -257,12 +266,24 @@ fn main() {
             let custom_map = std::env::var("STRATA_PAD_BUTTONS").unwrap_or_default();
             println!(
                 "[pads] Generic HID/DirectInput pads: {} | STRATA_PAD_BUTTONS={}",
-                if generic_enabled { "enabled" } else { "disabled (STRATA_GENERIC_PADS=0)" },
-                if custom_map.is_empty() { "<default>" } else { &custom_map }
+                if generic_enabled {
+                    "enabled"
+                } else {
+                    "disabled (STRATA_GENERIC_PADS=0)"
+                },
+                if custom_map.is_empty() {
+                    "<default>"
+                } else {
+                    &custom_map
+                }
             );
             let once = std::env::args().any(|a| a == "--once");
-            println!("[pads] Interactive button probe ready (pass --once for non-interactive summary).");
-            println!("[pads] Map format: STRATA_PAD_BUTTONS=a=0,b=1,x=2,y=3,lb=4,rb=5,view=6,menu=7");
+            println!(
+                "[pads] Interactive button probe ready (pass --once for non-interactive summary)."
+            );
+            println!(
+                "[pads] Map format: STRATA_PAD_BUTTONS=a=0,b=1,x=2,y=3,lb=4,rb=5,view=6,menu=7"
+            );
             if !once {
                 println!("[pads] Listening for controller button events (press Ctrl+C to exit)...");
             }
@@ -272,7 +293,9 @@ fn main() {
             if sub == "compare-xbox" {
                 let args: Vec<String> = std::env::args().skip(3).collect();
                 if args.len() < 2 {
-                    eprintln!("Usage: strata-cli replay compare-xbox <xbox.ppm> <strata.ppm> [--out diff.html] [--cmdlog log.txt]");
+                    eprintln!(
+                        "Usage: strata-cli replay compare-xbox <xbox.ppm> <strata.ppm> [--out diff.html] [--cmdlog log.txt]"
+                    );
                     std::process::exit(1);
                 }
                 let xbox_bytes = std::fs::read(&args[0]).unwrap_or_else(|e| {
@@ -350,14 +373,19 @@ fn main() {
                 .windows(2)
                 .find(|w| w[0] == "--frames")
                 .and_then(|w| w[1].parse::<u32>().ok());
-            let script = bench_harness::BenchScript::load_from_env_or_default().unwrap_or_else(|e| {
-                eprintln!("[FAIL] {e}");
-                std::process::exit(1);
-            });
-            if execute {
-                let report = bench_harness::execute_circuit(&script, max_frames.or(Some(30)), |_scene, frame| {
-                    std::hint::black_box(frame.wrapping_mul(2654435761));
+            let script =
+                bench_harness::BenchScript::load_from_env_or_default().unwrap_or_else(|e| {
+                    eprintln!("[FAIL] {e}");
+                    std::process::exit(1);
                 });
+            if execute {
+                let report = bench_harness::execute_circuit(
+                    &script,
+                    max_frames.or(Some(30)),
+                    |_scene, frame| {
+                        std::hint::black_box(frame.wrapping_mul(2654435761));
+                    },
+                );
                 if json_out {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 } else {
@@ -404,13 +432,17 @@ fn main() {
             };
             let callers = cap.unique_predication_callers();
             let mut slot_diff_count = 0usize;
-            if let Some(other_path) = args.windows(2).find(|w| w[0] == "--diff-slots").map(|w| &w[1]) {
+            if let Some(other_path) = args
+                .windows(2)
+                .find(|w| w[0] == "--diff-slots")
+                .map(|w| &w[1])
+            {
                 let other_raw = std::fs::read_to_string(other_path).unwrap_or_else(|e| {
                     eprintln!("[FAIL] Cannot read {other_path}: {e}");
                     std::process::exit(1);
                 });
-                let other: replay::FrameReplayCapture =
-                    serde_json::from_str(&other_raw).unwrap_or_else(|e| {
+                let other: replay::FrameReplayCapture = serde_json::from_str(&other_raw)
+                    .unwrap_or_else(|e| {
                         eprintln!("[FAIL] Invalid comparison capture JSON: {e}");
                         std::process::exit(1);
                     });
@@ -418,8 +450,12 @@ fn main() {
                 slot_diff_count = diffs.len();
             }
             if let (Some(ref_p), Some(act_p)) = (
-                args.windows(2).find(|w| w[0] == "--diff-ref").map(|w| &w[1]),
-                args.windows(2).find(|w| w[0] == "--diff-actual").map(|w| &w[1]),
+                args.windows(2)
+                    .find(|w| w[0] == "--diff-ref")
+                    .map(|w| &w[1]),
+                args.windows(2)
+                    .find(|w| w[0] == "--diff-actual")
+                    .map(|w| &w[1]),
             ) {
                 let w = args
                     .windows(2)
@@ -462,10 +498,15 @@ fn main() {
         "report" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let target = args.first().cloned().unwrap_or_else(|| {
-                eprintln!("Usage: strata-cli report <title.exe|run-report.json> [--html <out.html>]");
+                eprintln!(
+                    "Usage: strata-cli report <title.exe|run-report.json> [--html <out.html>]"
+                );
                 std::process::exit(1);
             });
-            let html_out = args.windows(2).find(|w| w[0] == "--html").map(|w| w[1].clone());
+            let html_out = args
+                .windows(2)
+                .find(|w| w[0] == "--html")
+                .map(|w| w[1].clone());
             if target.ends_with(".json") {
                 let raw = std::fs::read_to_string(&target).unwrap_or_else(|e| {
                     eprintln!("[FAIL] Cannot read {target}: {e}");
@@ -475,10 +516,22 @@ fn main() {
                     eprintln!("[FAIL] Invalid JSON report {target}: {e}");
                     std::process::exit(1);
                 });
-                let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let p50 = val.get("frame_ms_p50").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let p99 = val.get("frame_ms_p99").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let title = val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let status = val
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let p50 = val
+                    .get("frame_ms_p50")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let p99 = val
+                    .get("frame_ms_p99")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 let html = format!(
                     "<!doctype html><html><head><meta charset='utf-8'><title>Strata Session Report</title></head><body><h1>Strata Session Report</h1><p><b>Title:</b> {title}</p><p><b>Status:</b> {status}</p><p><b>Frame p50:</b> {p50:.2} ms | <b>p99:</b> {p99:.2} ms</p><pre>{}</pre></body></html>",
                     serde_json::to_string_pretty(&val).unwrap_or_default()
@@ -490,7 +543,9 @@ fn main() {
                     });
                     println!("[OK] Wrote HTML session report to {out_path}");
                 } else {
-                    println!("[OK] Session report for {title}: status={status}, p50={p50:.2}ms, p99={p99:.2}ms");
+                    println!(
+                        "[OK] Session report for {title}: status={status}, p50={p50:.2}ms, p99={p99:.2}ms"
+                    );
                 }
             } else {
                 let bytes = std::fs::read(&target).unwrap_or_else(|e| {
@@ -2529,10 +2584,10 @@ fn cmd_run(path: &str) {
                     .filter(|&f: &f64| f.is_finite() && f >= 1.0 && f <= 1000.0)
                     .unwrap_or_else(|| invalid("--frame-cap requires an FPS between 1 and 1000"));
                 let ms_str = format!("{:.3}", 1000.0 / fps);
-                config.frame_interval_ms = Some(
-                    config::parse_frame_interval(&ms_str)
-                        .unwrap_or_else(|| invalid("--frame-cap produced an invalid frame interval")),
-                );
+                config.frame_interval_ms =
+                    Some(config::parse_frame_interval(&ms_str).unwrap_or_else(|| {
+                        invalid("--frame-cap produced an invalid frame interval")
+                    }));
                 // SAFETY: single-threaded CLI arg parsing before worker threads start.
                 unsafe { std::env::set_var("STRATA_FRAME_CAP", &value) };
             }
@@ -2654,10 +2709,16 @@ fn cmd_run(path: &str) {
     let warmup_marker_pending =
         use_cache && prewarm && overlay::warmup_restart_needed(&home_layout.cache_dir, build_ver);
     if warmup_marker_pending {
-        eprintln!("[strata] STRATA_WARMUP_RESTART: first-run build {build_ver} detected; waiting for successful presentation and exit");
+        eprintln!(
+            "[strata] STRATA_WARMUP_RESTART: first-run build {build_ver} detected; waiting for successful presentation and exit"
+        );
     }
-    if let Some(delay_s) = overlay::first_start_restart_delay_secs(&home_layout.cache_dir, build_ver) {
-        eprintln!("[strata] STRATA_FIRST_START_RESTART armed ({delay_s}s post-entry workaround for new-build 14 fps lock)");
+    if let Some(delay_s) =
+        overlay::first_start_restart_delay_secs(&home_layout.cache_dir, build_ver)
+    {
+        eprintln!(
+            "[strata] STRATA_FIRST_START_RESTART armed ({delay_s}s post-entry workaround for new-build 14 fps lock)"
+        );
     }
     let _ram_watchdog_guard = ram_watchdog::RamWatchdogGuard::start_if_enabled();
     strata_hle::pipeline_cache::configure(cache_dir, prewarm, cache_seed);
@@ -2667,8 +2728,10 @@ fn cmd_run(path: &str) {
     });
     let metrics = std::sync::Arc::new(std::sync::Mutex::new(metrics));
     let live_switches = std::sync::Arc::new(overlay::LiveAtomicSwitches::default());
-    let hot_ab_state = std::sync::Arc::new(std::sync::Mutex::new(hot_ab::HotAbSwitches::from_env()));
-    let overlay_state = std::sync::Arc::new(std::sync::Mutex::new(overlay::OverlayState::new(path)));
+    let hot_ab_state =
+        std::sync::Arc::new(std::sync::Mutex::new(hot_ab::HotAbSwitches::from_env()));
+    let overlay_state =
+        std::sync::Arc::new(std::sync::Mutex::new(overlay::OverlayState::new(path)));
     let monitor_state = std::sync::Arc::new(std::sync::Mutex::new(
         telemetry::LiveMonitor::new(monitor_enabled, monitor_log.as_deref()).unwrap_or_else(|e| {
             eprintln!("[FAIL] Live monitor: {e}");
@@ -2678,13 +2741,20 @@ fn cmd_run(path: &str) {
     let copy_census = std::sync::Arc::new(telemetry::MemoryCopyCensus::default());
     let signal_stats_enabled = telemetry::SignalStats::enabled_from_env();
     let signal_stats = std::sync::Arc::new(telemetry::SignalStats::default());
-    let frame_diag = std::sync::Arc::new(std::sync::Mutex::new(frame_diag::FrameDiagSession::from_env()));
+    let frame_diag = std::sync::Arc::new(std::sync::Mutex::new(
+        frame_diag::FrameDiagSession::from_env(),
+    ));
     let sampler_guard = stacksample::LiveSamplerGuard::start_if_enabled();
     if report.is_some()
         || frame_times.is_some()
         || monitor_enabled
-        || hot_ab_state.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || live_switches.overlay_visible.load(std::sync::atomic::Ordering::Relaxed)
+        || hot_ab_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        || live_switches
+            .overlay_visible
+            .load(std::sync::atomic::Ordering::Relaxed)
     {
         strata_gpu::perf::enable();
         let data = metrics.clone();
@@ -2710,9 +2780,13 @@ fn cmd_run(path: &str) {
                             sw.apply_change(c);
                             // Propagate live switch changes to runtime environment for GPU/shader consumers.
                             if let Some(val) = c.new_value.as_deref() {
-                                unsafe { std::env::set_var(&c.key, val); }
+                                unsafe {
+                                    std::env::set_var(&c.key, val);
+                                }
                             } else {
-                                unsafe { std::env::remove_var(&c.key); }
+                                unsafe {
+                                    std::env::remove_var(&c.key);
+                                }
                             }
                             eprintln!("[hot-ab] {} -> {:?}", c.key, c.new_value);
                         }
@@ -2839,10 +2913,12 @@ fn cmd_run(path: &str) {
         let called_gdk_stubs = strata_hle::gdk_api::unimplemented_calls();
         let called_import_sites: Vec<_> = strata_hle::stubs::first_callers()
             .into_iter()
-            .map(|caller| serde_json::json!({
-                "dll": caller.dll, "symbol": caller.symbol,
-                "calls": caller.calls, "first_caller": caller.location,
-            }))
+            .map(|caller| {
+                serde_json::json!({
+                    "dll": caller.dll, "symbol": caller.symbol,
+                    "calls": caller.calls, "first_caller": caller.location,
+                })
+            })
             .collect();
         let failed_stage = result.as_ref().err().map(|error| error.stage().to_string());
         let events = strata_hle::thunks::present_event_counts();
@@ -2871,8 +2947,10 @@ fn cmd_run(path: &str) {
         let missing_files = strata_hle::files::missing_title_files();
         let [read, modify, create, delete, remove_dir] = strata_hle::vfs::operation_counts();
         let (translated, translation_failed) = strata_hle::d3d12_abi::shader_translation_counts();
-        let completed = matches!(result, Ok(0)) && !forced_guest_termination
-            && capture_error.is_none() && csv_failed.is_none();
+        let completed = matches!(result, Ok(0))
+            && !forced_guest_termination
+            && capture_error.is_none()
+            && csv_failed.is_none();
         let data = serde_json::json!({"schema_version": 1, "title": path, "status": if completed { "finished" } else { "failed" },
             "capture_error": capture_error,
             "exit_code": result.as_ref().ok(), "title_error": result.as_ref().err().map(ToString::to_string),
@@ -2950,7 +3028,9 @@ fn cmd_run(path: &str) {
     match result {
         Ok(exit_code) => {
             if forced_guest_termination {
-                eprintln!("[FAIL] Guest main thread required forced termination (guest exit code {exit_code})");
+                eprintln!(
+                    "[FAIL] Guest main thread required forced termination (guest exit code {exit_code})"
+                );
                 std::process::exit(if exit_code == 0 { 1 } else { exit_code as i32 });
             }
             if exit_code == 0
@@ -2998,14 +3078,17 @@ fn shutdown_watchdog() -> std::time::Duration {
         fn TerminateProcess(process: isize, code: u32) -> i32;
     }
     const ERROR_TIMEOUT: u32 = 1460;
-    let budget = parse_shutdown_timeout(std::env::var("STRATA_SHUTDOWN_TIMEOUT_MS").ok().as_deref());
+    let budget =
+        parse_shutdown_timeout(std::env::var("STRATA_SHUTDOWN_TIMEOUT_MS").ok().as_deref());
     if !budget.is_zero() {
-        let watchdog = std::thread::Builder::new().name("shutdown-watchdog".into()).spawn(move || {
-            std::thread::sleep(budget);
-            // Terminate without acquiring stderr or other process locks.
-            // SAFETY: the pseudo-handle -1 is this process.
-            unsafe { TerminateProcess(-1, ERROR_TIMEOUT) };
-        });
+        let watchdog = std::thread::Builder::new()
+            .name("shutdown-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(budget);
+                // Terminate without acquiring stderr or other process locks.
+                // SAFETY: the pseudo-handle -1 is this process.
+                unsafe { TerminateProcess(-1, ERROR_TIMEOUT) };
+            });
         if let Err(error) = watchdog {
             eprintln!("[FAIL] Cannot start the teardown watchdog: {error}");
             std::process::exit(1);
@@ -3277,12 +3360,8 @@ fn build_benchmark_json(
     scene: &str,
 ) -> serde_json::Value {
     let summary = run_metrics::BenchmarkSummary::from_frame_times_ms(intervals);
-    let bm_v1 = run_metrics::BmV1Report::from_summary(
-        env!("CARGO_PKG_VERSION"),
-        adapter,
-        scene,
-        &summary,
-    );
+    let bm_v1 =
+        run_metrics::BmV1Report::from_summary(env!("CARGO_PKG_VERSION"), adapter, scene, &summary);
     serde_json::json!({
         "schema_version": 1,
         "sample_source": "vulkan_swapchain_queue_acceptance",
@@ -3308,8 +3387,14 @@ mod cli_unit_tests {
     fn shutdown_timeout_parses_with_default() {
         use std::time::Duration;
         assert_eq!(parse_shutdown_timeout(None), Duration::from_secs(15));
-        assert_eq!(parse_shutdown_timeout(Some("junk")), Duration::from_secs(15));
-        assert_eq!(parse_shutdown_timeout(Some("250")), Duration::from_millis(250));
+        assert_eq!(
+            parse_shutdown_timeout(Some("junk")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_shutdown_timeout(Some("250")),
+            Duration::from_millis(250)
+        );
         assert!(parse_shutdown_timeout(Some("0")).is_zero());
     }
 

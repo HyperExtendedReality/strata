@@ -101,11 +101,23 @@ impl Port {
             Mode::Immediate => w.run(false),
             Mode::ThreadPool => pool().spawn(Box::new(move || w.run(false))),
             Mode::Manual => {
-                self.items.lock().unwrap_or_else(|e| e.into_inner()).push_back(QueuedWork { owner_queue_id, work: w });
+                self.items
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(QueuedWork {
+                        owner_queue_id,
+                        work: w,
+                    });
                 self.ready.notify_one();
             }
             Mode::SerializedThreadPool => {
-                self.items.lock().unwrap_or_else(|e| e.into_inner()).push_back(QueuedWork { owner_queue_id, work: w });
+                self.items
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(QueuedWork {
+                        owner_queue_id,
+                        work: w,
+                    });
                 if !self.draining.swap(true, Ordering::AcqRel) {
                     let port = Arc::clone(self);
                     pool().spawn(Box::new(move || port.drain_serial()));
@@ -116,13 +128,21 @@ impl Port {
 
     fn drain_serial(&self) {
         loop {
-            let next = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            let next = self
+                .items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
             match next {
                 Some(item) => item.work.run(false),
                 None => {
                     self.draining.store(false, Ordering::Release);
                     // An item may have arrived between the pop and the store.
-                    if self.items.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    if self
+                        .items
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
                         || self.draining.swap(true, Ordering::AcqRel)
                     {
                         return;
@@ -146,7 +166,11 @@ impl Port {
             if now >= deadline {
                 return false;
             }
-            items = self.ready.wait_timeout(items, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            items = self
+                .ready
+                .wait_timeout(items, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -285,7 +309,11 @@ impl Queue {
                 p.submit(self.id, pending.take().unwrap());
             }
         }
-        let monitors = self.monitors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let monitors = self
+            .monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // Immediate callbacks can reenter the queue, so never run them while
         // holding the lifecycle lock. Thread-pool jobs likewise run outside it.
         if let Some(wrapped) = pending {
@@ -343,7 +371,11 @@ impl Queue {
                 p.submit(self.id, pending.take().unwrap());
             }
         }
-        let monitors = self.monitors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let monitors = self
+            .monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(w) = pending {
             p.submit(self.id, w);
         }
@@ -382,7 +414,10 @@ impl Queue {
                         if now >= deadline {
                             break;
                         }
-                        st = cv.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+                        st = cv
+                            .wait_timeout(st, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
                     }
                 }
                 // SAFETY: the reference taken above keeps the handle valid;
@@ -416,7 +451,10 @@ struct Pool {
 
 impl Pool {
     fn spawn(&self, job: Job) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(job);
         self.ready.notify_one();
     }
 }
@@ -514,7 +552,10 @@ unsafe extern "system" fn xtq_get_port(h: *mut Queue, port: u32, out: *mut *mut 
         return E_INVALIDARG;
     };
     let ptr = Arc::as_ptr(p) as usize;
-    ports().lock().unwrap_or_else(|e| e.into_inner()).insert(ptr, Arc::clone(p));
+    ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr, Arc::clone(p));
     unsafe { *out = ptr as *mut c_void };
     S_OK
 }
@@ -549,7 +590,9 @@ unsafe extern "system" fn xtq_duplicate(h: *mut Queue, out: *mut *mut Queue) -> 
 
 unsafe extern "system" fn xtq_close(h: *mut Queue) {
     let Some(q) = queue(h) else { return };
-    if h as usize == *process_queue().lock().unwrap_or_else(|e| e.into_inner()) && q.refs.load(Ordering::Acquire) <= 1 {
+    if h as usize == *process_queue().lock().unwrap_or_else(|e| e.into_inner())
+        && q.refs.load(Ordering::Acquire) <= 1
+    {
         return; // the process queue lives for the process
     }
     if q.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -649,7 +692,10 @@ unsafe extern "system" fn xtq_register_waiter(
         };
         let t = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
-        q.waiters.lock().unwrap_or_else(|e| e.into_inner()).insert(t, Arc::clone(&stop));
+        q.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(t, Arc::clone(&stop));
         let (hq, w) = (h as usize, wait as usize);
         let spawned = std::thread::Builder::new()
             .name("strata-taskq-wait".into())
@@ -664,7 +710,12 @@ unsafe extern "system" fn xtq_register_waiter(
                             // Only the party that removes the token may act:
                             // an unregistered, closed or terminated waiter
                             // never fires (its admitted work is dropped).
-                            if q.waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&t).is_some() {
+                            if q.waiters
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&t)
+                                .is_some()
+                            {
                                 q.deliver_admitted(hq as *mut Queue, port, admitted);
                             }
                             return;
@@ -673,12 +724,18 @@ unsafe extern "system" fn xtq_register_waiter(
                         _ => break,
                     }
                 }
-                q.waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+                q.waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&t);
                 // Dropping `admitted` releases its in-flight count without
                 // invoking the callback.
             });
         if spawned.is_err() {
-            q.waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+            q.waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&t);
             return E_OUTOFMEMORY;
         }
         unsafe { *token = t };
@@ -688,7 +745,11 @@ unsafe extern "system" fn xtq_register_waiter(
 
 unsafe extern "system" fn xtq_unregister_waiter(h: *mut Queue, token: u64) {
     if let Some(q) = queue(resolve_queue(h))
-        && let Some(stop) = q.waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&token)
+        && let Some(stop) = q
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&token)
     {
         stop.store(true, Ordering::Release);
     }
@@ -705,14 +766,20 @@ unsafe extern "system" fn xtq_register_monitor(
         return E_INVALIDARG;
     };
     let t = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    q.monitors.lock().unwrap_or_else(|e| e.into_inner()).push((t, cb, ctx as usize));
+    q.monitors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((t, cb, ctx as usize));
     unsafe { *token = t };
     S_OK
 }
 
 unsafe extern "system" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
     if let Some(q) = queue(resolve_queue(h)) {
-        q.monitors.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.0 != token);
+        q.monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| m.0 != token);
     }
 }
 
@@ -724,7 +791,12 @@ unsafe extern "system" fn xtq_is_empty(handle: *mut Queue, port: u32) -> bool {
     let Some(q) = queue(handle) else { return true };
     let Some(p) = q.port(port) else { return true };
     let queued = !p.items.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    let in_flight = q.lifecycle.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight;
+    let in_flight = q
+        .lifecycle
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .in_flight;
     !queued && in_flight == 0
 }
 
@@ -906,7 +978,10 @@ unsafe extern "system" fn xasync_begin(
     };
     {
         let mut entries = providers().lock().unwrap_or_else(|e| e.into_inner());
-        if entries.get(&(block as usize)).is_some_and(|entry| entry.status == E_PENDING) {
+        if entries
+            .get(&(block as usize))
+            .is_some_and(|entry| entry.status == E_PENDING)
+        {
             return E_INVALIDARG;
         }
         entries.insert(block as usize, st);
@@ -914,7 +989,10 @@ unsafe extern "system" fn xasync_begin(
     crate::gdk_services::begin(block.cast());
     let hr = call_provider(block, &st, OP_BEGIN, std::ptr::null_mut(), 0);
     if hr < 0 {
-        providers().lock().unwrap_or_else(|e| e.into_inner()).remove(&(block as usize));
+        providers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(block as usize));
         crate::gdk_services::finish(block.cast());
         return hr;
     }
@@ -926,12 +1004,22 @@ unsafe extern "system" fn xasync_schedule(block: *mut XAsyncBlock, delay_ms: u32
         return E_INVALIDARG;
     }
     let addr = block as usize;
-    let Some(generation) = providers().lock().unwrap_or_else(|e| e.into_inner()).get(&addr).map(|entry| entry.generation) else {
+    let Some(generation) = providers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&addr)
+        .map(|entry| entry.generation)
+    else {
         return E_INVALIDARG;
     };
     let run = move |canceled: bool| {
         let block = addr as *mut XAsyncBlock;
-        let Some(st) = providers().lock().unwrap_or_else(|e| e.into_inner()).get(&addr).copied() else {
+        let Some(st) = providers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .copied()
+        else {
             return;
         };
         if st.generation != generation || st.status != E_PENDING {
@@ -997,7 +1085,12 @@ unsafe extern "system" fn xasync_get_result(
     buffer: *mut c_void,
     used: *mut usize,
 ) -> i32 {
-    let Some(st) = providers().lock().unwrap_or_else(|e| e.into_inner()).get(&(block as usize)).copied() else {
+    let Some(st) = providers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(block as usize))
+        .copied()
+    else {
         return legacy_result(block.cast(), size, buffer, used);
     };
     if st.status == E_PENDING {
@@ -1017,7 +1110,10 @@ unsafe extern "system" fn xasync_get_result(
     }
     let hr = call_provider(block, &st, OP_GET_RESULT, buffer, size);
     cleanup(block);
-    providers().lock().unwrap_or_else(|e| e.into_inner()).remove(&(block as usize));
+    providers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(block as usize));
     crate::gdk_services::finish(block.cast());
     if hr < 0 { hr } else { st.status }
 }
@@ -1048,11 +1144,16 @@ unsafe extern "system" fn xasync_get_status(block: *mut XAsyncBlock, wait: bool)
     if block.is_null() {
         return E_INVALIDARG;
     }
-    if providers().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(block as usize)) {
+    if providers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(block as usize))
+    {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let s = providers()
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .get(&(block as usize))
                 .map_or(S_OK, |s| s.status);
             if s != E_PENDING || !wait || Instant::now() >= deadline {
@@ -1068,7 +1169,12 @@ unsafe extern "system" fn xasync_get_result_size(block: *mut XAsyncBlock, out: *
     if block.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
-    if let Some(st) = providers().lock().unwrap_or_else(|e| e.into_inner()).get(&(block as usize)).copied() {
+    if let Some(st) = providers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(block as usize))
+        .copied()
+    {
         if st.status == E_PENDING || st.status < 0 {
             return st.status;
         }
@@ -1086,7 +1192,12 @@ unsafe extern "system" fn xasync_get_result_size(block: *mut XAsyncBlock, out: *
 }
 
 unsafe extern "system" fn xasync_cancel(block: *mut XAsyncBlock) {
-    let Some(st) = providers().lock().unwrap_or_else(|e| e.into_inner()).get(&(block as usize)).copied() else {
+    let Some(st) = providers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(block as usize))
+        .copied()
+    else {
         return;
     };
     if st.status != E_PENDING {
@@ -1271,7 +1382,10 @@ mod tests {
             assert_eq!(xasync_get_status(b, false), E_PENDING);
             assert!(xtq_dispatch(q, 0, 0));
             assert_eq!(xasync_get_status(b, false), 0x8000_4005_u32 as i32);
-            providers().lock().unwrap_or_else(|e| e.into_inner()).remove(&(b as usize));
+            providers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(b as usize));
             crate::gdk_services::finish(b.cast());
             xtq_close(q);
         }
@@ -1334,7 +1448,10 @@ mod tests {
             assert_eq!(xasync_run(b, Some(work)), S_OK);
             xasync_cancel(b);
             assert_eq!(xasync_get_status(b, false), E_ABORT);
-            assert!(xtq_dispatch(q, 0, 0), "cancelled work is drained without running");
+            assert!(
+                xtq_dispatch(q, 0, 0),
+                "cancelled work is drained without running"
+            );
             assert_eq!(xasync_get_status(b, false), E_ABORT);
 
             assert_eq!(xasync_run(b, Some(work)), S_OK);
@@ -1370,27 +1487,49 @@ mod tests {
             assert_eq!(xtq_get_port(src, 1, &mut comp_port), S_OK);
 
             let mut composite = std::ptr::null_mut();
-            assert_eq!(xtq_create_composite(work_port, comp_port, &mut composite), S_OK);
+            assert_eq!(
+                xtq_create_composite(work_port, comp_port, &mut composite),
+                S_OK
+            );
 
-            let src_rec = Rec { ran: AtomicUsize::new(0), canceled: AtomicUsize::new(0) };
-            let comp_rec = Rec { ran: AtomicUsize::new(0), canceled: AtomicUsize::new(0) };
+            let src_rec = Rec {
+                ran: AtomicUsize::new(0),
+                canceled: AtomicUsize::new(0),
+            };
+            let comp_rec = Rec {
+                ran: AtomicUsize::new(0),
+                canceled: AtomicUsize::new(0),
+            };
 
             assert_eq!(
                 xtq_submit(src, 0, (&src_rec as *const Rec).cast_mut().cast(), Some(cb)),
                 S_OK
             );
             assert_eq!(
-                xtq_submit(composite, 0, (&comp_rec as *const Rec).cast_mut().cast(), Some(cb)),
+                xtq_submit(
+                    composite,
+                    0,
+                    (&comp_rec as *const Rec).cast_mut().cast(),
+                    Some(cb)
+                ),
                 S_OK
             );
             assert_eq!(
-                xtq_submit(composite, 1, (&comp_rec as *const Rec).cast_mut().cast(), Some(cb)),
+                xtq_submit(
+                    composite,
+                    1,
+                    (&comp_rec as *const Rec).cast_mut().cast(),
+                    Some(cb)
+                ),
                 S_OK
             );
 
             // Terminating the composite queue cancels its own pending work & completion
             // callbacks, without touching the source queue's pending callback.
-            assert_eq!(xtq_terminate(composite, true, std::ptr::null_mut(), None), S_OK);
+            assert_eq!(
+                xtq_terminate(composite, true, std::ptr::null_mut(), None),
+                S_OK
+            );
             assert_eq!(comp_rec.canceled.load(Ordering::Relaxed), 2);
             assert_eq!(comp_rec.ran.load(Ordering::Relaxed), 0);
             assert_eq!(src_rec.canceled.load(Ordering::Relaxed), 0);
@@ -1464,16 +1603,23 @@ mod tests {
             let submitter = std::thread::spawn(move || {
                 started_tx.send(()).unwrap();
                 let q = handle as *mut Queue;
-                queue(q).unwrap().submit(q, 0, Work::Rust(Box::new(move |is_canceled| {
-                    if is_canceled {
-                        result.fetch_add(1, Ordering::Relaxed);
-                    }
-                })))
+                queue(q).unwrap().submit(
+                    q,
+                    0,
+                    Work::Rust(Box::new(move |is_canceled| {
+                        if is_canceled {
+                            result.fetch_add(1, Ordering::Relaxed);
+                        }
+                    })),
+                )
             });
             started_rx.recv().unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             while lifecycle.0.try_lock().is_ok() {
-                assert!(Instant::now() < deadline, "submitter did not reach admission");
+                assert!(
+                    Instant::now() < deadline,
+                    "submitter did not reach admission"
+                );
                 std::thread::yield_now();
             }
             let (done_tx, done_rx) = mpsc::channel();
@@ -1525,7 +1671,10 @@ mod tests {
             assert_eq!(xtq_submit_delayed(q, 7, 10, ctx, Some(cb)), E_INVALIDARG);
             let start = Instant::now();
             assert_eq!(xtq_terminate(q, true, ctx, Some(done)), S_OK);
-            assert!(start.elapsed() < Duration::from_secs(10), "terminate must wake delayed work");
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "terminate must wake delayed work"
+            );
             assert_eq!(rec.canceled.load(Ordering::SeqCst), 2);
             assert_eq!(rec.ran.load(Ordering::SeqCst), 0);
             // The terminated callback observed both cancellations already.
@@ -1541,7 +1690,12 @@ mod tests {
     fn waiters_fire_once_and_never_after_unregister_or_terminate() {
         use std::sync::atomic::AtomicUsize;
         unsafe extern "system" {
-            fn CreateEventW(sa: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+            fn CreateEventW(
+                sa: *const c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> *mut c_void;
             fn SetEvent(h: *mut c_void) -> i32;
             fn CloseHandle(h: *mut c_void) -> i32;
         }
@@ -1561,25 +1715,41 @@ mod tests {
             assert!(!ev.is_null());
             let mut token = 0u64;
             assert_eq!(
-                xtq_register_waiter(q, 0, std::ptr::null_mut(), std::ptr::null_mut(), Some(on_wait), &mut token),
+                xtq_register_waiter(
+                    q,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    Some(on_wait),
+                    &mut token
+                ),
                 E_INVALIDARG
             );
 
             // Unregistered before the signal: never fires.
-            assert_eq!(xtq_register_waiter(q, 0, ev, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
+            assert_eq!(
+                xtq_register_waiter(q, 0, ev, std::ptr::null_mut(), Some(on_wait), &mut token),
+                S_OK
+            );
             xtq_unregister_waiter(q, token);
             SetEvent(ev);
             assert!(!xtq_dispatch(q, 0, 200));
 
             // Signalled (manual-reset event still set): fires exactly once.
-            assert_eq!(xtq_register_waiter(q, 0, ev, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
+            assert_eq!(
+                xtq_register_waiter(q, 0, ev, std::ptr::null_mut(), Some(on_wait), &mut token),
+                S_OK
+            );
             assert!(xtq_dispatch(q, 0, 2000));
             assert!(!xtq_dispatch(q, 0, 150));
             assert_eq!(FIRED.load(Ordering::SeqCst), 1);
 
             // A pending waiter on a terminated queue is dropped, not invoked.
             let ev2 = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-            assert_eq!(xtq_register_waiter(q, 0, ev2, std::ptr::null_mut(), Some(on_wait), &mut token), S_OK);
+            assert_eq!(
+                xtq_register_waiter(q, 0, ev2, std::ptr::null_mut(), Some(on_wait), &mut token),
+                S_OK
+            );
             assert_eq!(xtq_terminate(q, true, std::ptr::null_mut(), None), S_OK);
             SetEvent(ev2);
             std::thread::sleep(Duration::from_millis(100));

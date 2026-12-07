@@ -986,7 +986,12 @@ fn mesh_link_plan(
     attributes.dedup();
     if !mesh_link_enabled() {
         let bytes_per_vertex = 16 * (attributes.len() as u32 + 1);
-        return link_mesh_to_pixel(&attributes, &attributes, bytes_per_vertex, desc.max_vertices);
+        return link_mesh_to_pixel(
+            &attributes,
+            &attributes,
+            bytes_per_vertex,
+            desc.max_vertices,
+        );
     }
     // SPIR-V writes a four-component position plus a vec4 per parameter.
     let bytes_per_vertex = 16 * (attributes.len() as u32 + 1);

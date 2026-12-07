@@ -100,13 +100,15 @@ impl AdaptivePageMigrationBudget {
         if !self.enabled {
             return self.current_budget_bytes;
         }
-        if present_interval_us > self.target_present_us || migration_us > (self.target_present_us / 4) {
+        if present_interval_us > self.target_present_us
+            || migration_us > (self.target_present_us / 4)
+        {
             // Under frame-time pressure: halve budget down to min_budget_bytes.
             self.current_budget_bytes = (self.current_budget_bytes / 2).max(self.min_budget_bytes);
         } else if migration_us < (self.target_present_us / 8) {
             // Headroom available: ramp budget up by 25% up to max_budget_bytes.
-            self.current_budget_bytes = (self.current_budget_bytes.saturating_mul(5) / 4)
-                .min(self.max_budget_bytes);
+            self.current_budget_bytes =
+                (self.current_budget_bytes.saturating_mul(5) / 4).min(self.max_budget_bytes);
         }
         self.current_budget_bytes
     }
@@ -313,19 +315,29 @@ impl ResidencyManager {
     }
 
     fn accounting_snapshot(&self, id: u64) -> Option<(crate::vram_ledger::VramOwner, u64)> {
-        self.objects.get(&id).filter(|o| o.residency_count > 0)
+        self.objects
+            .get(&id)
+            .filter(|o| o.residency_count > 0)
             .and_then(|o| o.owner.map(|owner| (owner, o.size_bytes)))
     }
 
-    fn reconcile_accounting(&mut self, old: Option<(crate::vram_ledger::VramOwner, u64)>, new: Option<(crate::vram_ledger::VramOwner, u64)>) {
-        if old == new { return; }
+    fn reconcile_accounting(
+        &mut self,
+        old: Option<(crate::vram_ledger::VramOwner, u64)>,
+        new: Option<(crate::vram_ledger::VramOwner, u64)>,
+    ) {
+        if old == new {
+            return;
+        }
         if let Some((owner, size)) = old {
             self.ledger.record_free(owner, size, 0);
-            self.procmem.record_free(crate::procmem::MemBucket::UploadHeap, size);
+            self.procmem
+                .record_free(crate::procmem::MemBucket::UploadHeap, size);
         }
         if let Some((owner, size)) = new {
             self.ledger.record_alloc(owner, size, 0);
-            self.procmem.record_alloc(crate::procmem::MemBucket::UploadHeap, size);
+            self.procmem
+                .record_alloc(crate::procmem::MemBucket::UploadHeap, size);
         }
     }
 
@@ -367,7 +379,10 @@ impl ResidencyManager {
             .checked_add(self.reserved_bytes)
             .and_then(|used| used.checked_add(request_bytes))
             .is_some_and(|projected| projected <= self.budget_bytes);
-        within_vram_budget && self.commit_valve.allow_speculative_alloc_live(request_bytes)
+        within_vram_budget
+            && self
+                .commit_valve
+                .allow_speculative_alloc_live(request_bytes)
     }
 
     /// Bytes held by outstanding reservations.
@@ -386,7 +401,9 @@ impl ResidencyManager {
         if projected > self.budget_bytes {
             return None;
         }
-        let id = NEXT_RESERVATION_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
+        let id = NEXT_RESERVATION_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()?;
         self.reservations.insert(id, bytes);
         self.reserved_bytes = self.reserved_bytes.checked_add(bytes)?;
         Some(ResidencyReservation { id, bytes })
@@ -420,14 +437,21 @@ impl ResidencyManager {
         let Some(&held) = self.reservations.get(&reservation.id) else {
             return false;
         };
-        let replaced = self.objects.get(&id).filter(|o| o.residency_count > 0)
+        let replaced = self
+            .objects
+            .get(&id)
+            .filter(|o| o.residency_count > 0)
             .map_or(0, |o| o.size_bytes);
-        let fits = self.resident_bytes.checked_sub(replaced)
+        let fits = self
+            .resident_bytes
+            .checked_sub(replaced)
             .and_then(|used| used.checked_add(self.reserved_bytes - held))
             .and_then(|used| used.checked_add(size_bytes))
             .is_some_and(|used| used <= self.budget_bytes);
         self.release_reservation(reservation);
-        if !fits { return false; }
+        if !fits {
+            return false;
+        }
         self.register_owned(id, owner, size_bytes, frame);
         true
     }
@@ -496,7 +520,9 @@ impl ResidencyManager {
             PressureTier::Critical => (1, 80),
         };
         let target = (self.budget_bytes as u128 * target_pct / 100) as u64;
-        if tier == PressureTier::Normal && self.resident_bytes.saturating_add(self.reserved_bytes) <= self.budget_bytes {
+        if tier == PressureTier::Normal
+            && self.resident_bytes.saturating_add(self.reserved_bytes) <= self.budget_bytes
+        {
             return Vec::new();
         }
         let mut evicted = Vec::new();
@@ -606,7 +632,9 @@ impl ResidencyManager {
         if obj.residency_count == 0 {
             self.resident_bytes = self.resident_bytes.saturating_add(obj.size_bytes);
         }
-        let Some(count) = obj.residency_count.checked_add(1) else { return false; };
+        let Some(count) = obj.residency_count.checked_add(1) else {
+            return false;
+        };
         obj.residency_count = count;
         obj.last_used_frame = frame;
         self.reconcile_accounting(old, self.accounting_snapshot(id));
@@ -1011,12 +1039,17 @@ fn is_bar_window_heap(mp: &ash::vk::PhysicalDeviceMemoryProperties, heap: usize)
     use ash::vk;
     let n = (mp.memory_heap_count as usize).min(16);
     let h = mp.memory_heaps[heap];
-    if heap >= n || !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) || h.size > BAR_WINDOW_MAX_BYTES {
+    if heap >= n
+        || !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        || h.size > BAR_WINDOW_MAX_BYTES
+    {
         return false;
     }
     let larger_local = (0..n).any(|o| {
         o != heap
-            && mp.memory_heaps[o].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            && mp.memory_heaps[o]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
             && mp.memory_heaps[o].size / 4 > h.size
     });
     let mut types = 0;
@@ -1024,7 +1057,9 @@ fn is_bar_window_heap(mp: &ash::vk::PhysicalDeviceMemoryProperties, heap: usize)
         .filter(|&t| mp.memory_types[t].heap_index as usize == heap)
         .all(|t| {
             types += 1;
-            mp.memory_types[t].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            mp.memory_types[t]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
         });
     larger_local && types > 0 && all_host_visible
 }
@@ -1054,12 +1089,23 @@ impl HeapBudgetSnapshot {
                 continue;
             }
             let reported = budget.filter(|(b, _)| b[i] != 0);
-            let hb = reported.map_or(heap.size - heap.size / 100 * (100 - UNREPORTED_BUDGET_PERCENT), |(b, _)| b[i].min(heap.size));
+            let hb = reported.map_or(
+                heap.size - heap.size / 100 * (100 - UNREPORTED_BUDGET_PERCENT),
+                |(b, _)| b[i].min(heap.size),
+            );
             let hu = budget.map_or(0, |(_, u)| u[i]);
             let (used, bud, rep) = if local {
-                (&mut snap.device_local_used, &mut snap.device_local_budget, &mut dl_reported)
+                (
+                    &mut snap.device_local_used,
+                    &mut snap.device_local_budget,
+                    &mut dl_reported,
+                )
             } else {
-                (&mut snap.shared_used, &mut snap.shared_budget, &mut sh_reported)
+                (
+                    &mut snap.shared_used,
+                    &mut snap.shared_budget,
+                    &mut sh_reported,
+                )
             };
             *used = used.saturating_add(hu);
             *bud = bud.saturating_add(hb);
@@ -1077,7 +1123,8 @@ impl HeapBudgetSnapshot {
 
     /// Bytes this process may still place in device-local memory.
     pub fn device_local_headroom(&self) -> u64 {
-        self.device_local_budget.saturating_sub(self.device_local_used)
+        self.device_local_budget
+            .saturating_sub(self.device_local_used)
     }
 }
 
@@ -1375,7 +1422,9 @@ impl Default for VramEvictionPolicy {
 
 impl VramEvictionPolicy {
     pub const fn should_backoff(&self, evicted: u64, refaulted: u64) -> bool {
-        evicted > 0 && refaulted.saturating_mul(100) >= evicted.saturating_mul(self.thrash_refault_pct as u64)
+        evicted > 0
+            && refaulted.saturating_mul(100)
+                >= evicted.saturating_mul(self.thrash_refault_pct as u64)
     }
 }
 
@@ -1616,7 +1665,9 @@ mod tests {
         for _ in 0..(RESIDENCY_WAVE_TICKS - 1) {
             assert!(bits.advance_tick().is_none());
         }
-        let drained = bits.advance_tick().expect("wave boundary drains seen pages");
+        let drained = bits
+            .advance_tick()
+            .expect("wave boundary drains seen pages");
         assert_eq!(drained, vec![5, 130]);
         assert!(!bits.is_seen(5));
         assert!(!bits.is_seen(130));
@@ -1850,16 +1901,22 @@ mod duplicate_residency_and_prospective_budget_tests {
 
     #[test]
     fn owned_accounting_follows_resize_owner_and_residency_transitions() {
-        use crate::vram_ledger::VramOwner::{TextureStream, WindowPool};
         use crate::procmem::MemBucket;
+        use crate::vram_ledger::VramOwner::{TextureStream, WindowPool};
         let mut mgr = ResidencyManager::new(1024);
         mgr.register_owned(1, TextureStream, 500, 1);
         mgr.register_owned(1, TextureStream, 200, 2);
-        assert_eq!(mgr.ledger.owner_stats(TextureStream).dedicated_vram_bytes, 200);
+        assert_eq!(
+            mgr.ledger.owner_stats(TextureStream).dedicated_vram_bytes,
+            200
+        );
         assert_eq!(mgr.ledger.owner_stats(TextureStream).allocation_count, 1);
         assert_eq!(mgr.procmem.usage(MemBucket::UploadHeap).live_bytes, 200);
         mgr.register_owned(1, WindowPool, 300, 3);
-        assert_eq!(mgr.ledger.owner_stats(TextureStream).dedicated_vram_bytes, 0);
+        assert_eq!(
+            mgr.ledger.owner_stats(TextureStream).dedicated_vram_bytes,
+            0
+        );
         assert_eq!(mgr.ledger.owner_stats(WindowPool).dedicated_vram_bytes, 300);
         assert!(mgr.update_mapped_tile_bytes(1, 100));
         assert_eq!(mgr.procmem.usage(MemBucket::UploadHeap).live_bytes, 100);
@@ -1895,7 +1952,10 @@ mod duplicate_residency_and_prospective_budget_tests {
         assert_eq!(mgr.resident_bytes, 720);
         assert_eq!(mgr.ledger.total_dedicated_bytes(), 720);
         // Stale or foreign reservations are refused and register nothing.
-        let forged = ResidencyReservation { id: u64::MAX, bytes: 10 };
+        let forged = ResidencyReservation {
+            id: u64::MAX,
+            bytes: 10,
+        };
         assert!(!mgr.commit_reservation(forged, 3, TextureStream, 10, 3));
         assert!(!mgr.is_known(3));
         assert!(mgr.accounting_consistent());
@@ -1951,7 +2011,12 @@ mod duplicate_residency_and_prospective_budget_tests {
         assert!(!mgr.unregister(3));
         assert_eq!(mgr.resident_bytes, 0);
         assert_eq!(mgr.ledger.total_dedicated_bytes(), 0);
-        assert_eq!(mgr.procmem.usage(crate::procmem::MemBucket::UploadHeap).live_bytes, 0);
+        assert_eq!(
+            mgr.procmem
+                .usage(crate::procmem::MemBucket::UploadHeap)
+                .live_bytes,
+            0
+        );
         assert!(mgr.accounting_consistent());
     }
 
@@ -1993,13 +2058,24 @@ mod duplicate_residency_and_prospective_budget_tests {
         use crate::memory::fake_heaps::*;
         let mp = nvidia_no_rebar();
         // Heap 2 is the 246 MiB BAR window onto VRAM and must not be summed.
-        let (b, u) = budget_arrays(&[(0, 20 * GIB, 3 * GIB), (1, 12 * GIB, GIB), (2, 200 * MIB, 0)]);
+        let (b, u) = budget_arrays(&[
+            (0, 20 * GIB, 3 * GIB),
+            (1, 12 * GIB, GIB),
+            (2, 200 * MIB, 0),
+        ]);
         let snap = HeapBudgetSnapshot::from_vk(&mp, Some((&b, &u)), 0, 0);
-        assert_eq!(snap.device_local_budget, apply_linux_vram_headroom(8 * GIB), "clamped to heap size");
+        assert_eq!(
+            snap.device_local_budget,
+            apply_linux_vram_headroom(8 * GIB),
+            "clamped to heap size"
+        );
         assert_eq!(snap.device_local_used, 3 * GIB);
         assert_eq!(snap.shared_budget, 12 * GIB);
         assert_eq!(snap.shared_used, GIB);
-        assert_eq!(snap.device_local_headroom(), snap.device_local_budget - 3 * GIB);
+        assert_eq!(
+            snap.device_local_headroom(),
+            snap.device_local_budget - 3 * GIB
+        );
     }
 
     #[test]
@@ -2007,8 +2083,17 @@ mod duplicate_residency_and_prospective_budget_tests {
         use crate::memory::fake_heaps::*;
         let mp = arc_rebar();
         let snap = HeapBudgetSnapshot::from_vk(&mp, None, 5 * GIB, 7 * GIB);
-        assert_eq!(snap.device_local_budget, apply_linux_vram_headroom(16 * GIB - 16 * GIB / 100 * (100 - UNREPORTED_BUDGET_PERCENT)));
-        assert_eq!(snap.device_local_used, 5 * GIB, "own tracking stands in for usage");
+        assert_eq!(
+            snap.device_local_budget,
+            apply_linux_vram_headroom(
+                16 * GIB - 16 * GIB / 100 * (100 - UNREPORTED_BUDGET_PERCENT)
+            )
+        );
+        assert_eq!(
+            snap.device_local_used,
+            5 * GIB,
+            "own tracking stands in for usage"
+        );
         assert_eq!(snap.shared_used, 7 * GIB);
         // Zero budget for the device-local heap only: that heap falls back, shared is honored.
         let (b, u) = budget_arrays(&[(1, 10 * GIB, 0)]);
@@ -2044,12 +2129,21 @@ mod duplicate_residency_and_prospective_budget_tests {
         mgr.register_with_priority(4, 100, 99, 64); // used this frame
         assert_eq!(mgr.resident_bytes, 1000);
         // Normal pressure at exactly budget: nothing to do.
-        assert!(mgr.evict_under_pressure(PressureTier::Normal, 5, 100).is_empty());
+        assert!(
+            mgr.evict_under_pressure(PressureTier::Normal, 5, 100)
+                .is_empty()
+        );
         // Mild: target 900 -> evict one object; low priority + oldest (3) first.
-        assert_eq!(mgr.evict_under_pressure(PressureTier::Mild, 5, 100), vec![3]);
+        assert_eq!(
+            mgr.evict_under_pressure(PressureTier::Mild, 5, 100),
+            vec![3]
+        );
         assert_eq!(mgr.resident_bytes, 700);
         // Critical: target 800 already met -> nothing evicted.
-        assert!(mgr.evict_under_pressure(PressureTier::Critical, 5, 100).is_empty());
+        assert!(
+            mgr.evict_under_pressure(PressureTier::Critical, 5, 100)
+                .is_empty()
+        );
         // Shrink budget; critical evicts further, sparing the object used this frame.
         assert!(mgr.set_budget(300));
         let ev = mgr.evict_under_pressure(PressureTier::Critical, 5, 99);
@@ -2063,7 +2157,10 @@ mod duplicate_residency_and_prospective_budget_tests {
     fn pressure_eviction_respects_reservations_and_huge_budgets() {
         let mut mgr = ResidencyManager::new(u64::MAX);
         mgr.register(1, 10, 0);
-        assert!(mgr.evict_under_pressure(PressureTier::Critical, 0, 5).is_empty());
+        assert!(
+            mgr.evict_under_pressure(PressureTier::Critical, 0, 5)
+                .is_empty()
+        );
         let mut mgr = ResidencyManager::new(100);
         mgr.register(1, 60, 0);
         let r = mgr.reserve(40).unwrap();

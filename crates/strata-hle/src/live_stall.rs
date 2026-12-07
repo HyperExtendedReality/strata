@@ -172,8 +172,16 @@ mod tests {
             queue: Some(0),
         });
         let stalls = active_stalls();
-        assert!(stalls.iter().any(|s| s.tid == 99 && s.stage == Stage::FenceWait));
-        let txt = stalls.iter().find(|s| s.tid == 99).unwrap().text(Instant::now());
+        assert!(
+            stalls
+                .iter()
+                .any(|s| s.tid == 99 && s.stage == Stage::FenceWait)
+        );
+        let txt = stalls
+            .iter()
+            .find(|s| s.tid == 99)
+            .unwrap()
+            .text(Instant::now());
         assert!(txt.contains("CPU waiting on GPU fence"));
         assert!(txt.contains("TID 99"));
         assert!(txt.contains("q0"));

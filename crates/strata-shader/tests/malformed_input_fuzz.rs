@@ -25,7 +25,10 @@ fn no_panic<T>(what: &str, seed: u64, f: impl FnOnce() -> T) {
     let t = Instant::now();
     let r = catch_unwind(AssertUnwindSafe(f));
     assert!(r.is_ok(), "{what} panicked (seed {seed})");
-    assert!(t.elapsed() < Duration::from_secs(10), "{what} too slow (seed {seed})");
+    assert!(
+        t.elapsed() < Duration::from_secs(10),
+        "{what} too slow (seed {seed})"
+    );
 }
 
 #[test]

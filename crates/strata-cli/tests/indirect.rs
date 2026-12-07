@@ -63,7 +63,11 @@ fn indirect_dispatch_reads_args_and_validates_the_adapter_limits() {
         let executed = &(*queue).executed_gpu_dispatches;
         let order = std::sync::atomic::Ordering::Relaxed;
         assert_eq!(executed.load(order), 1);
-        assert!(out.as_slice::<u32>(group_limit as usize).iter().all(|&v| v == 1));
+        assert!(
+            out.as_slice::<u32>(group_limit as usize)
+                .iter()
+                .all(|&v| v == 1)
+        );
 
         // Replay the same list after the guest edits the indirect argument.
         // The allocation guard space also covers the first out-of-range group.

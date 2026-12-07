@@ -71,10 +71,7 @@ impl HeapSpanIndex {
         if !self.index_spans_enabled {
             return None;
         }
-        let (&(h, _), &span) = self
-            .spans
-            .range(..=(heap_id, slot_index))
-            .next_back()?;
+        let (&(h, _), &span) = self.spans.range(..=(heap_id, slot_index)).next_back()?;
         if h == heap_id && slot_index < span.start_slot.saturating_add(span.slot_count) {
             Some(span)
         } else {

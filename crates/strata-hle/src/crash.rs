@@ -268,9 +268,24 @@ pub fn log_destination() -> PathBuf {
 
 fn announce_log_destination() {
     let path = log_destination();
-    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        Ok(_) => eprintln!("[strata] crash log: {}", path.display()),
-        Err(error) => eprintln!("[strata] warning: cannot write crash log {}: {error}", path.display()),
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            let _ = writeln!(
+                f,
+                "--- strata session start (pid={}, ts={}) ---",
+                std::process::id(),
+                unix_timestamp_secs()
+            );
+            eprintln!("[strata] crash log: {}", path.display());
+        }
+        Err(error) => eprintln!(
+            "[strata] warning: cannot write crash log {}: {error}",
+            path.display()
+        ),
     }
 }
 
@@ -511,12 +526,24 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
     } else {
         String::new()
     };
-    log_line(&format!("fault address 0x{:016X}{module}{data}", rec.address as usize));
+    log_line(&format!(
+        "fault address 0x{:016X}{module}{data}",
+        rec.address as usize
+    ));
     if rec.code != 0x8000_0003 {
         log_line(&format!(
             "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RBX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} RSI=0x{:016X} RDI=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
-            ctx.reg(0xf8), ctx.reg(0x98), ctx.reg(0xa0), ctx.reg(0x78), ctx.reg(0x90),
-            ctx.reg(0x80), ctx.reg(0x88), ctx.reg(0xa8), ctx.reg(0xb0), ctx.reg(0xb8), ctx.reg(0xc0),
+            ctx.reg(0xf8),
+            ctx.reg(0x98),
+            ctx.reg(0xa0),
+            ctx.reg(0x78),
+            ctx.reg(0x90),
+            ctx.reg(0x80),
+            ctx.reg(0x88),
+            ctx.reg(0xa8),
+            ctx.reg(0xb0),
+            ctx.reg(0xb8),
+            ctx.reg(0xc0),
         ));
     }
     if rec.code == 0x8000_0003 {
@@ -526,8 +553,14 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         ));
         log_line(&format!(
             "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
-            ctx.reg(0xf8), ctx.reg(0x98), ctx.reg(0xa0), ctx.reg(0x78),
-            ctx.reg(0x80), ctx.reg(0x88), ctx.reg(0xb8), ctx.reg(0xc0),
+            ctx.reg(0xf8),
+            ctx.reg(0x98),
+            ctx.reg(0xa0),
+            ctx.reg(0x78),
+            ctx.reg(0x80),
+            ctx.reg(0x88),
+            ctx.reg(0xb8),
+            ctx.reg(0xc0),
         ));
         if let Some(bytes) = breakpoint_instruction_bytes(rec.address as usize) {
             log_line(&format!("bytes at exception address: {bytes}"));
@@ -629,7 +662,9 @@ pub unsafe extern "system" fn hook_output_debug_string_w(text: *const u16) {
         while n < 4096 && unsafe { *text.add(n) } != 0 {
             n += 1;
         }
-        note_debug_output(&String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, n) }));
+        note_debug_output(&String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(text, n)
+        }));
     }
     let real = crate::loader::host_export("kernel32.dll", "OutputDebugStringW");
     if real != 0 {

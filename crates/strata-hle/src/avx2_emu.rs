@@ -59,7 +59,12 @@ pub enum Avx2Op {
     /// `vcvtph2ps xmm/ymm, xmm/m64/m128`
     Vcvtph2ps { dst: u8, src: VecSrc, wide: bool },
     /// `vcvtps2ph xmm/m64/m128, xmm/ymm, imm8`
-    Vcvtps2ph { dst: VecSrc, src: u8, imm8: u8, wide: bool },
+    Vcvtps2ph {
+        dst: VecSrc,
+        src: u8,
+        imm8: u8,
+        wide: bool,
+    },
     /// FMA3 packed/scalar single/double multiply-add/sub.
     Fma {
         kind: FmaKind,
@@ -525,9 +530,9 @@ pub fn f32_to_f16(v: f32, imm8: u8) -> u16 {
     let rem = frac & 0x1FFF;
     let round_up = match imm8 & 3 {
         0 => rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0), // RNE
-        1 => sign != 0 && rem != 0,                                 // floor
-        2 => sign == 0 && rem != 0,                                 // ceil
-        _ => false,                                                 // trunc
+        1 => sign != 0 && rem != 0,                                // floor
+        2 => sign == 0 && rem != 0,                                // ceil
+        _ => false,                                                // trunc
     };
     let mut out = sign | h_exp | h_frac;
     if round_up {
@@ -652,7 +657,13 @@ pub fn execute<E, R, W>(
             };
 
             if double {
-                let lanes = if scalar { 1 } else if wide { 4 } else { 2 };
+                let lanes = if scalar {
+                    1
+                } else if wide {
+                    4
+                } else {
+                    2
+                };
                 for l in 0..lanes {
                     let a = f64::from_le_bytes(op1[l * 8..(l + 1) * 8].try_into().unwrap());
                     let b = f64::from_le_bytes(op2[l * 8..(l + 1) * 8].try_into().unwrap());
@@ -671,7 +682,13 @@ pub fn execute<E, R, W>(
                     out[l * 8..(l + 1) * 8].copy_from_slice(&r.to_le_bytes());
                 }
             } else {
-                let lanes = if scalar { 1 } else if wide { 8 } else { 4 };
+                let lanes = if scalar {
+                    1
+                } else if wide {
+                    8
+                } else {
+                    4
+                };
                 for l in 0..lanes {
                     let a = f32::from_le_bytes(op1[l * 4..(l + 1) * 4].try_into().unwrap());
                     let b = f32::from_le_bytes(op2[l * 4..(l + 1) * 4].try_into().unwrap());
@@ -800,8 +817,20 @@ pub fn execute<E, R, W>(
                 let val = u32::from_le_bytes(a[l * 4..(l + 1) * 4].try_into().unwrap());
                 let cnt = u32::from_le_bytes(b[l * 4..(l + 1) * 4].try_into().unwrap());
                 let r = match kind {
-                    ShiftKind::Sll => if cnt >= 32 { 0 } else { val << cnt },
-                    ShiftKind::Srl => if cnt >= 32 { 0 } else { val >> cnt },
+                    ShiftKind::Sll => {
+                        if cnt >= 32 {
+                            0
+                        } else {
+                            val << cnt
+                        }
+                    }
+                    ShiftKind::Srl => {
+                        if cnt >= 32 {
+                            0
+                        } else {
+                            val >> cnt
+                        }
+                    }
                     ShiftKind::Sra => {
                         let s = val as i32;
                         (if cnt >= 32 { s >> 31 } else { s >> cnt }) as u32

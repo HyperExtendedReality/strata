@@ -216,15 +216,16 @@ mod tests {
         assert!(t.contains("title.exe", 0x1234));
         assert!(t.contains("title.exe", 0x5678));
 
-        let (t, rejected) =
-            SiteTable::parse_lines_checked("a.dll 0x10
+        let (t, rejected) = SiteTable::parse_lines_checked(
+            "a.dll 0x10
 bad
 b.dll zz
 c.dll 0X20 extra
 
 # c
 d.dll 30
-");
+",
+        );
         assert_eq!(t.len(), 2);
         assert!(t.contains("a.dll", 0x10) && t.contains("d.dll", 0x30));
         assert_eq!(rejected, [2, 3, 4]);

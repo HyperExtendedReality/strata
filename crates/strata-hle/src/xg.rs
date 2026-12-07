@@ -107,7 +107,10 @@ mod tests {
         // Non-power-of-two 1080p RGBA8 tiled layout matches 8x8 tile ceiling.
         let hd = TextureLayout::compute_2d(1920, 1080, 4, SwizzleMode::Swizzle64KS);
         assert_eq!(hd.row_pitch_bytes, 240 * 8 * 4);
-        assert_eq!(hd.total_size_bytes, (240u64 * 135 * 64 * 4).next_multiple_of(65_536));
+        assert_eq!(
+            hd.total_size_bytes,
+            (240u64 * 135 * 64 * 4).next_multiple_of(65_536)
+        );
     }
 
     #[test]

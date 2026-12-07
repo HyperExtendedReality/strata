@@ -653,10 +653,8 @@ mod tests {
                 is_thread_count: false
             }
         );
-
     }
 }
-
 
 // ============================================================================
 // Host Command-List Reuse During Thin Replay (Item 6: STRATA_LIST_CREATE_POOL)
@@ -669,8 +667,7 @@ pub fn list_create_pool_enabled_from<F>(get: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    get("STRATA_LIST_CREATE_POOL")
-        .is_none_or(|v| v.trim() != "0")
+    get("STRATA_LIST_CREATE_POOL").is_none_or(|v| v.trim() != "0")
 }
 
 pub fn list_create_pool_enabled() -> bool {
@@ -735,8 +732,7 @@ pub fn thin_bake_enabled_from<F>(get: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    get("STRATA_THIN_BAKE")
-        .is_none_or(|v| v.trim() != "0")
+    get("STRATA_THIN_BAKE").is_none_or(|v| v.trim() != "0")
 }
 
 pub fn thin_bake_enabled() -> bool {

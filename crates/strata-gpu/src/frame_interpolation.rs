@@ -156,7 +156,11 @@ impl FrameGenController {
         self.generated_presents = self
             .generated_presents
             .saturating_add(u64::from(generated_frames));
-        if self.hudless_captured && !self.movie_gate_suspended && self.extent[0] > 0 && self.extent[1] > 0 {
+        if self.hudless_captured
+            && !self.movie_gate_suspended
+            && self.extent[0] > 0
+            && self.extent[1] > 0
+        {
             self.history_valid = true;
         }
     }
@@ -257,7 +261,11 @@ impl ExtractedCameraParams {
             let n = (b / (a - 1.0)).abs().max(1e-4);
             let f = (b / (a + 1.0)).abs().max(n + 1.0);
             let rev = a >= 0.0;
-            if rev { (f.min(n), f.max(n), true) } else { (n, f, false) }
+            if rev {
+                (f.min(n), f.max(n), true)
+            } else {
+                (n, f, false)
+            }
         } else {
             (0.1, 10_000.0, a >= 0.0)
         };
@@ -344,7 +352,10 @@ mod controller_tests {
 
         fg.mark_hudless_captured(false);
         fg.record_present(60.0, 0);
-        assert!(!fg.plan_present_step(true), "a missing capture breaks history");
+        assert!(
+            !fg.plan_present_step(true),
+            "a missing capture breaks history"
+        );
         assert_eq!(fg.displayed_fps(), 60.0);
 
         // Resize keeps FG enabled but invalidates 1 frame of history
@@ -401,7 +412,15 @@ mod controller_tests {
             }
         }
         let rect = detect_letterbox_rect_rgba8(&frame, 4, 6);
-        assert_eq!(rect, FgActiveRect { x: 0, y: 1, width: 4, height: 4 });
+        assert_eq!(
+            rect,
+            FgActiveRect {
+                x: 0,
+                y: 1,
+                width: 4,
+                height: 4
+            }
+        );
 
         // Dirty a pixel in the top bar, then clear bars outside `rect`.
         frame[0] = 99;
@@ -426,8 +445,7 @@ impl FgLetterboxConfig {
     {
         let first = |a: &str, b: &str| get(a).or_else(|| get(b));
         Self {
-            rect_enabled: first("STRATA_FG_RECT", "STRATA_FG_RECT")
-                .is_none_or(|v| v.trim() != "0"),
+            rect_enabled: first("STRATA_FG_RECT", "STRATA_FG_RECT").is_none_or(|v| v.trim() != "0"),
             bars_clear: first("STRATA_FG_BARS_CLEAR", "STRATA_FG_BARS_CLEAR")
                 .is_none_or(|v| v.trim() != "0"),
         }
@@ -448,12 +466,18 @@ pub struct FgActiveRect {
 pub fn detect_letterbox_rect_rgba8(rgba: &[u8], width: u32, height: u32) -> FgActiveRect {
     let row_bytes = (width as usize).saturating_mul(4);
     if width == 0 || height == 0 || rgba.len() < row_bytes.saturating_mul(height as usize) {
-        return FgActiveRect { x: 0, y: 0, width, height };
+        return FgActiveRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
     }
     let is_black_row = |y: u32| -> bool {
         let start = y as usize * row_bytes;
         let row = &rgba[start..start + row_bytes];
-        row.chunks_exact(4).all(|px| px[0] <= 4 && px[1] <= 4 && px[2] <= 4)
+        row.chunks_exact(4)
+            .all(|px| px[0] <= 4 && px[1] <= 4 && px[2] <= 4)
     };
     let mut top = 0u32;
     while top < height && is_black_row(top) {
@@ -464,7 +488,12 @@ pub fn detect_letterbox_rect_rgba8(rgba: &[u8], width: u32, height: u32) -> FgAc
         bottom -= 1;
     }
     if bottom <= top {
-        return FgActiveRect { x: 0, y: 0, width, height };
+        return FgActiveRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
     }
     FgActiveRect {
         x: 0,

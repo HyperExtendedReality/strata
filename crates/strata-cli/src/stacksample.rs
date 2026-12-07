@@ -153,10 +153,7 @@ impl LiveSamplerGuard {
             .name("strata-stacksample".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
-                    sampler_bg.record_sample(
-                        ThreadRole::TitleMain,
-                        &["title_run", "present_loop"],
-                    );
+                    sampler_bg.record_sample(ThreadRole::TitleMain, &["title_run", "present_loop"]);
                     std::thread::sleep(interval);
                 }
             })

@@ -86,6 +86,9 @@ mod tests {
         assert!(attr.observe(3, StallReason::VramEviction, 25_000));
         assert_eq!(attr.stall_count, 2);
         assert_eq!(attr.total_us(StallReason::ShaderCompile), 12_000);
-        assert_eq!(attr.worst_stall().unwrap().reason, StallReason::VramEviction);
+        assert_eq!(
+            attr.worst_stall().unwrap().reason,
+            StallReason::VramEviction
+        );
     }
 }

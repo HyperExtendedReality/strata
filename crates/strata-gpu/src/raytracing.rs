@@ -156,7 +156,9 @@ impl UnifiedBvhArenaPool {
 
     pub fn free_bytes(&self) -> u64 {
         let free_list: u64 = self.free_ranges.iter().map(|&(_, len)| len).sum();
-        self.capacity.saturating_sub(self.cursor).saturating_add(free_list)
+        self.capacity
+            .saturating_sub(self.cursor)
+            .saturating_add(free_list)
     }
 
     pub fn reclaim_thrash_skips(&self) -> u64 {
@@ -435,10 +437,7 @@ impl AccelStructManager {
 
     /// Build a BVH4 Fast Build Tree (FBT) in a single bottom-up pass and
     /// return the root node index.
-    pub fn build_single_pass_fbt(
-        &mut self,
-        triangles: &[([f32; 3], [f32; 3], [f32; 3])],
-    ) -> u32 {
+    pub fn build_single_pass_fbt(&mut self, triangles: &[([f32; 3], [f32; 3], [f32; 3])]) -> u32 {
         self.fbt_builder.build(triangles)
     }
 
@@ -466,11 +465,9 @@ impl AccelStructManager {
         if !self.diff_validator.config.enabled {
             return None;
         }
-        let report = self.diff_validator.validate_frame(
-            self.current_frame,
-            reference_hits,
-            candidate_hits,
-        );
+        let report =
+            self.diff_validator
+                .validate_frame(self.current_frame, reference_hits, candidate_hits);
         self.last_diff_report = Some(report);
         self.last_diff_report.as_ref()
     }
@@ -551,7 +548,10 @@ impl AccelStructManager {
             .blas_by_guest
             .iter()
             .filter_map(|(&va, entry)| {
-                let last = gpu_epochs.get(&va).copied().unwrap_or(entry.last_used_frame);
+                let last = gpu_epochs
+                    .get(&va)
+                    .copied()
+                    .unwrap_or(entry.last_used_frame);
                 (last < cutoff).then_some(va)
             })
             .collect();
@@ -1656,7 +1656,9 @@ mod tests {
 
         // Cold reclaim + quarantine + rehydrate + backoff
         let (cold, _) = mgr.register_blas(0x1111_0000, 4096, 64, false, 10).unwrap();
-        let _hot = mgr.register_blas(0x2222_0000, 4096, 64, false, 700).unwrap();
+        let _hot = mgr
+            .register_blas(0x2222_0000, 4096, 64, false, 700)
+            .unwrap();
 
         // Cap = 1: reclaims `cold` (last_used 10 < 700 - 600), leaves `hot`, still at cap -> sets backoff
         assert_eq!(mgr.reclaim_cold_for_room(700, 1), 1);
@@ -1664,7 +1666,9 @@ mod tests {
         assert_eq!(mgr.reclaim_cold_for_room(701, 1), 0);
 
         // Rehydrate recipe preserved
-        let recipe = mgr.prepare_rehydrate(0x1111_0000).expect("rehydrate recipe");
+        let recipe = mgr
+            .prepare_rehydrate(0x1111_0000)
+            .expect("rehydrate recipe");
         assert_eq!(recipe.primitive_count, 64);
         assert_eq!(recipe.last_size, cold.slice.size);
 
@@ -1859,7 +1863,9 @@ mod tests {
         assert!(!mgr.take_dirty_buckets().is_empty());
 
         // retarget_copied_recipe_dest moves hash table entry from old_dest to new_dest.
-        let (moved, _) = mgr.register_blas(0xCCC0_0000, 4096, 64, false, 101).unwrap();
+        let (moved, _) = mgr
+            .register_blas(0xCCC0_0000, 4096, 64, false, 101)
+            .unwrap();
         assert!(mgr.retarget_copied_recipe_dest(0xCCC0_0000, 0xDDD0_0000));
         assert_eq!(mgr.lookup_host_bda(0xCCC0_0000), None);
         assert_eq!(
@@ -1900,7 +1906,10 @@ mod tests {
         assert_eq!(src.build_dest, 0x1000_0000);
         assert_eq!(cloned.build_dest, 0x2000_0000);
         assert_eq!(dst_entry.guest_va, 0x2000_0000);
-        assert_ne!(src_entry.slice.device_address, dst_entry.slice.device_address);
+        assert_ne!(
+            src_entry.slice.device_address,
+            dst_entry.slice.device_address
+        );
         assert_eq!(
             mgr.lookup_host_bda(0x1000_0000),
             Some(src_entry.slice.device_address)
@@ -1962,9 +1971,21 @@ mod tests {
         assert!(validate_bvh4_leaf_header(16, 4, 256));
         assert!(!validate_bvh4_leaf_header(0, 4, 256));
         assert!(!validate_bvh4_leaf_header(300, 4, 256));
-        assert!(is_degenerate_triangle([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]));
-        assert!(is_degenerate_triangle([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
-        assert!(!is_degenerate_triangle([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert!(is_degenerate_triangle(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0]
+        ));
+        assert!(is_degenerate_triangle(
+            [f32::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0]
+        ));
+        assert!(!is_degenerate_triangle(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0]
+        ));
 
         let mut gc = StaticBlasGcGraceTracker::default();
         gc.mark_compacted_static(0x1000, 100);
@@ -2072,7 +2093,9 @@ impl StaticBlasGcGraceTracker {
     pub fn can_collect(&self, guest_va: u64, now_ms: u64) -> bool {
         match self.last_seen_secs.get(&guest_va) {
             None => true,
-            Some(&last_secs) => (now_ms / 1000).saturating_sub(last_secs) >= STATIC_BLAS_GC_GRACE_SECS,
+            Some(&last_secs) => {
+                (now_ms / 1000).saturating_sub(last_secs) >= STATIC_BLAS_GC_GRACE_SECS
+            }
         }
     }
 
@@ -2107,13 +2130,16 @@ impl BvhLoopProbe {
         let page_sample_enabled = crate::envx::var("STRATA_PAGE_SAMPLE")
             .ok()
             .is_some_and(|v| v.trim() != "0" && !v.trim().is_empty());
-        let target_shader_hash = crate::envx::var("STRATA_LOOP_PROBE")
-            .ok()
-            .and_then(|v| {
-                let s = v.trim();
-                let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-                u64::from_str_radix(hex, 16).ok().or_else(|| s.parse::<u64>().ok())
-            });
+        let target_shader_hash = crate::envx::var("STRATA_LOOP_PROBE").ok().and_then(|v| {
+            let s = v.trim();
+            let hex = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
+            u64::from_str_radix(hex, 16)
+                .ok()
+                .or_else(|| s.parse::<u64>().ok())
+        });
         Self {
             page_sample_enabled,
             target_shader_hash,
@@ -2195,7 +2221,11 @@ impl RtDeadPassSkipPolicy {
         };
         Self {
             skip_dead_rt: flag("STRATA_RT_SKIP_DEAD", "STRATA_RT_SKIP_DEAD", true),
-            skip_gather_copy: flag("STRATA_RT_SKIP_GATHER_COPY", "STRATA_RT_SKIP_GATHER_COPY", true),
+            skip_gather_copy: flag(
+                "STRATA_RT_SKIP_GATHER_COPY",
+                "STRATA_RT_SKIP_GATHER_COPY",
+                true,
+            ),
         }
     }
 
@@ -2205,7 +2235,8 @@ impl RtDeadPassSkipPolicy {
             return false;
         }
         let lower = pass_name.to_ascii_lowercase();
-        if self.skip_gather_copy && (lower.contains("gather_copy") || lower.contains("gathercopy")) {
+        if self.skip_gather_copy && (lower.contains("gather_copy") || lower.contains("gathercopy"))
+        {
             return true;
         }
         if self.skip_dead_rt
@@ -2345,7 +2376,10 @@ pub fn bvh_quarantine_enabled() -> bool {
 
 pub fn bvh_quarantine_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     match get("STRATA_BVH_QUARANTINE") {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
         None => false,
     }
 }
@@ -2357,9 +2391,11 @@ pub fn capture_ray_intersections_enabled() -> bool {
 }
 
 pub fn capture_ray_intersections_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
-    match get("STRATA_CAPTURE_RAY_INTERSECTIONS")
-    {
-        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+    match get("STRATA_CAPTURE_RAY_INTERSECTIONS") {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
         None => false,
     }
 }
@@ -2462,6 +2498,9 @@ mod rt_skip_and_bvh64_barrier_tests {
         assert!(barrier);
         assert!(guard.is_memory_ready(0x7000_0000));
         // Second read without intervening write needs neither residency promotion nor barrier.
-        assert_eq!(guard.ensure_memory_ready_for_bvh64_read(0x7000_0000), (false, false));
+        assert_eq!(
+            guard.ensure_memory_ready_for_bvh64_read(0x7000_0000),
+            (false, false)
+        );
     }
 }

@@ -76,20 +76,33 @@ impl LazyIoRegistry {
             return;
         }
         let mut guard = self.ranges.lock().unwrap();
-        let generation = self.next_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(existing) = guard
             .iter_mut()
             .find(|(_, r)| r.base == base && r.len == len && r.tag == tag)
         {
-            *existing = (generation, GuardedRange { base, len, tag, materialized: false });
+            *existing = (
+                generation,
+                GuardedRange {
+                    base,
+                    len,
+                    tag,
+                    materialized: false,
+                },
+            );
             return;
         }
-        guard.push((generation, GuardedRange {
-            base,
-            len,
-            tag,
-            materialized: false,
-        }));
+        guard.push((
+            generation,
+            GuardedRange {
+                base,
+                len,
+                tag,
+                materialized: false,
+            },
+        ));
     }
 
     /// Unregister a previously registered range (e.g., on resource free).
@@ -112,15 +125,10 @@ impl LazyIoRegistry {
     where
         F: FnMut(GuardedRange),
     {
-        match self.try_materialize_overlapping::<_, std::convert::Infallible>(
-            addr,
-            len,
-            dir,
-            |r| {
-                materialize(r);
-                Ok(())
-            },
-        ) {
+        match self.try_materialize_overlapping::<_, std::convert::Infallible>(addr, len, dir, |r| {
+            materialize(r);
+            Ok(())
+        }) {
             Ok(count) => count,
             Err((_, never)) => match never {},
         }
@@ -158,7 +166,10 @@ impl LazyIoRegistry {
         // observe a range as ready while its first readback is still running.
         // A poisoned lock is safe to recover because a panicking callback is
         // never marked complete and can be retried by the next consumer.
-        let _serial = self.materialization.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = self
+            .materialization
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let to_materialize: Vec<_> = self
             .ranges
             .lock()
@@ -210,7 +221,12 @@ pub fn pre_read_file<F>(buf_addr: usize, len: usize, materialize: F) -> usize
 where
     F: FnMut(GuardedRange),
 {
-    global_registry().materialize_overlapping(buf_addr, len, IoDirection::ReadIntoTitle, materialize)
+    global_registry().materialize_overlapping(
+        buf_addr,
+        len,
+        IoDirection::ReadIntoTitle,
+        materialize,
+    )
 }
 
 /// Hook called before OS `WriteFile` reads from `[buf_addr, buf_addr + len)`.
@@ -218,7 +234,12 @@ pub fn pre_write_file<F>(buf_addr: usize, len: usize, materialize: F) -> usize
 where
     F: FnMut(GuardedRange),
 {
-    global_registry().materialize_overlapping(buf_addr, len, IoDirection::WriteFromTitle, materialize)
+    global_registry().materialize_overlapping(
+        buf_addr,
+        len,
+        IoDirection::WriteFromTitle,
+        materialize,
+    )
 }
 
 #[cfg(test)]
@@ -234,16 +255,20 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let first = Arc::clone(&reg);
-        let t1 = std::thread::spawn(move || first.materialize_overlapping(
-            0x1000, 1, IoDirection::WriteFromTitle, |_| {
+        let t1 = std::thread::spawn(move || {
+            first.materialize_overlapping(0x1000, 1, IoDirection::WriteFromTitle, |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-            }));
+            })
+        });
         started_rx.recv().unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         let second = Arc::clone(&reg);
         let t2 = std::thread::spawn(move || {
-            let count = second.materialize_overlapping(0x1000, 1, IoDirection::WriteFromTitle, |_| panic!("duplicate callback"));
+            let count =
+                second.materialize_overlapping(0x1000, 1, IoDirection::WriteFromTitle, |_| {
+                    panic!("duplicate callback")
+                });
             done_tx.send(count).unwrap();
         });
         assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
@@ -257,13 +282,22 @@ mod tests {
     fn panic_or_reregistration_does_not_complete_new_work() {
         let reg = LazyIoRegistry::new();
         reg.register(0x1000, 0x100, 1);
-        let result = std::panic::catch_unwind(|| reg.materialize_overlapping(
-            0x1000, 1, IoDirection::ReadIntoTitle, |_| panic!("failed readback")));
+        let result = std::panic::catch_unwind(|| {
+            reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {
+                panic!("failed readback")
+            })
+        });
         assert!(result.is_err());
-        assert_eq!(reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {
-            reg.register(0x1000, 0x100, 1);
-        }), 1);
-        assert_eq!(reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {}), 1);
+        assert_eq!(
+            reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {
+                reg.register(0x1000, 0x100, 1);
+            }),
+            1
+        );
+        assert_eq!(
+            reg.materialize_overlapping(0x1000, 1, IoDirection::ReadIntoTitle, |_| {}),
+            1
+        );
     }
 
     #[test]
@@ -277,27 +311,31 @@ mod tests {
         // Zero-length I/O is a no-op
         let mut seen = Vec::new();
         assert_eq!(
-            reg.materialize_overlapping(0x1000, 0, IoDirection::WriteFromTitle, |r| seen.push(r.tag)),
+            reg.materialize_overlapping(0x1000, 0, IoDirection::WriteFromTitle, |r| seen
+                .push(r.tag)),
             0
         );
         assert!(seen.is_empty());
 
         // Non-overlapping I/O is a no-op
         assert_eq!(
-            reg.materialize_overlapping(0x3000, 0x1000, IoDirection::ReadIntoTitle, |r| seen.push(r.tag)),
+            reg.materialize_overlapping(0x3000, 0x1000, IoDirection::ReadIntoTitle, |r| seen
+                .push(r.tag)),
             0
         );
 
         // Overlapping I/O materializes tag 1
         assert_eq!(
-            reg.materialize_overlapping(0x2800, 0x1000, IoDirection::WriteFromTitle, |r| seen.push(r.tag)),
+            reg.materialize_overlapping(0x2800, 0x1000, IoDirection::WriteFromTitle, |r| seen
+                .push(r.tag)),
             1
         );
         assert_eq!(seen, vec![1]);
 
         // Second overlapping I/O on already-materialized range is a fast-path no-op
         assert_eq!(
-            reg.materialize_overlapping(0x1000, 0x500, IoDirection::WriteFromTitle, |r| seen.push(r.tag)),
+            reg.materialize_overlapping(0x1000, 0x500, IoDirection::WriteFromTitle, |r| seen
+                .push(r.tag)),
             0
         );
 
@@ -311,22 +349,35 @@ mod tests {
         reg.register(0x1000, 0x100, 1);
         reg.register(0x1100, 0x100, 2);
         let mut calls = Vec::new();
-        let result = reg.try_materialize_overlapping(0x1000, 0x200, IoDirection::ReadIntoTitle, |r| {
-            calls.push(r.tag);
-            if r.tag == 2 { Err("device lost") } else { Ok(()) }
-        });
+        let result =
+            reg.try_materialize_overlapping(0x1000, 0x200, IoDirection::ReadIntoTitle, |r| {
+                calls.push(r.tag);
+                if r.tag == 2 {
+                    Err("device lost")
+                } else {
+                    Ok(())
+                }
+            });
         assert_eq!(result, Err((1, "device lost")));
         assert_eq!(calls, vec![1, 2]);
         // Only the failed range is retried; the completed one is not repeated.
         let mut retried = Vec::new();
         assert_eq!(
-            reg.try_materialize_overlapping::<_, ()>(0x1000, 0x200, IoDirection::ReadIntoTitle, |r| {
-                retried.push(r.tag);
-                Ok(())
-            }),
+            reg.try_materialize_overlapping::<_, ()>(
+                0x1000,
+                0x200,
+                IoDirection::ReadIntoTitle,
+                |r| {
+                    retried.push(r.tag);
+                    Ok(())
+                }
+            ),
             Ok(1)
         );
         assert_eq!(retried, vec![2]);
-        assert_eq!(reg.try_materialize_overlapping::<_, ()>(0, 8, IoDirection::WriteFromTitle, |_| Ok(())), Ok(0));
+        assert_eq!(
+            reg.try_materialize_overlapping::<_, ()>(0, 8, IoDirection::WriteFromTitle, |_| Ok(())),
+            Ok(0)
+        );
     }
 }

@@ -79,7 +79,8 @@ impl MemoryCopyCensus {
         self.rep_movsb_calls.fetch_add(1, Ordering::Relaxed);
         self.rep_movsb_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.safe_copy_direct_calls.fetch_add(1, Ordering::Relaxed);
-        self.safe_copy_direct_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.safe_copy_direct_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
         self.bucket_upload(bytes);
     }
 
@@ -87,21 +88,24 @@ impl MemoryCopyCensus {
         self.rpm_calls.fetch_add(1, Ordering::Relaxed);
         self.rpm_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.safe_copy_kernel_calls.fetch_add(1, Ordering::Relaxed);
-        self.safe_copy_kernel_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.safe_copy_kernel_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
         self.bucket_upload(bytes);
     }
 
     /// Record a direct `SAFE_COPY` (`rep movsb`) transfer without faulting.
     pub fn record_safe_copy_direct(&self, bytes: u64) {
         self.safe_copy_direct_calls.fetch_add(1, Ordering::Relaxed);
-        self.safe_copy_direct_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.safe_copy_direct_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
         self.bucket_upload(bytes);
     }
 
     /// Record a `SAFE_COPY` fallback to kernel copy (`ReadProcessMemory`), optionally counting a fault.
     pub fn record_safe_copy_kernel_fallback(&self, bytes: u64, faulted: bool) {
         self.safe_copy_kernel_calls.fetch_add(1, Ordering::Relaxed);
-        self.safe_copy_kernel_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.safe_copy_kernel_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
         if faulted {
             self.safe_copy_faults.fetch_add(1, Ordering::Relaxed);
         }

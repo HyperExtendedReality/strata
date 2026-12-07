@@ -765,7 +765,10 @@ impl XmaDecoder {
         }
         if let Some(dir) = &self.diag.dump_dir {
             let _ = std::fs::create_dir_all(dir);
-            let path = dir.join(format!("xma_{}ch_{}hz.bin", self.channels, self.sample_rate));
+            let path = dir.join(format!(
+                "xma_{}ch_{}hz.bin",
+                self.channels, self.sample_rate
+            ));
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -818,7 +821,9 @@ pub enum XmaFormatError {
     WrongTag(u16),
     #[error("XMA format: stream count {0} is out of range")]
     StreamCount(u16),
-    #[error("XMA format: stream {stream} has {channels} channels (XMA1 streams are mono or stereo)")]
+    #[error(
+        "XMA format: stream {stream} has {channels} channels (XMA1 streams are mono or stereo)"
+    )]
     StreamChannels { stream: usize, channels: u8 },
     #[error("XMA format: stream {0} has a zero sample rate")]
     SampleRate(usize),
@@ -886,7 +891,10 @@ impl Xma1Format {
 
     /// Channel count of each stream, in stream order, for multi-stream decoding.
     pub fn stream_channels(&self) -> Vec<usize> {
-        self.streams.iter().map(|s| usize::from(s.channels)).collect()
+        self.streams
+            .iter()
+            .map(|s| usize::from(s.channels))
+            .collect()
     }
 }
 
@@ -898,7 +906,8 @@ impl Xma1Format {
 /// `fmt ` chunks may be padded.
 pub fn parse_xma1_waveformat(bytes: &[u8]) -> Result<Xma1Format, XmaFormatError> {
     let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
-    let u32_at = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let u32_at =
+        |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
     if bytes.len() < XMA1_HEADER_BYTES {
         return Err(XmaFormatError::Truncated(bytes.len()));
     }
@@ -1094,7 +1103,10 @@ mod tests {
         assert_eq!(pcm.len(), FRAME_SAMPLES * 2);
         let dumped = dump_dir.join("xma_2ch_48000hz.bin");
         assert!(dumped.exists());
-        assert_eq!(std::fs::metadata(&dumped).unwrap().len() as usize, PACKET_BYTES);
+        assert_eq!(
+            std::fs::metadata(&dumped).unwrap().len() as usize,
+            PACKET_BYTES
+        );
         let _ = std::fs::remove_dir_all(&dump_dir);
     }
     fn xma1_header(streams: &[(u32, u8)]) -> Vec<u8> {
@@ -1143,13 +1155,19 @@ mod tests {
         let good = xma1_header(&[(44_100, 2)]);
         for len in 0..good.len() {
             assert!(
-                matches!(parse_xma1_waveformat(&good[..len]), Err(XmaFormatError::Truncated(_))),
+                matches!(
+                    parse_xma1_waveformat(&good[..len]),
+                    Err(XmaFormatError::Truncated(_))
+                ),
                 "len {len}"
             );
         }
         let mut xma2 = good.clone();
         xma2[..2].copy_from_slice(&WAVE_FORMAT_XMA2.to_le_bytes());
-        assert_eq!(parse_xma1_waveformat(&xma2), Err(XmaFormatError::WrongTag(0x166)));
+        assert_eq!(
+            parse_xma1_waveformat(&xma2),
+            Err(XmaFormatError::WrongTag(0x166))
+        );
         assert_eq!(
             parse_xma1_waveformat(&xma1_header(&[])),
             Err(XmaFormatError::StreamCount(0))
@@ -1157,14 +1175,23 @@ mod tests {
         // A huge stream count is rejected before any allocation or read.
         let mut huge = good.clone();
         huge[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
-        assert_eq!(parse_xma1_waveformat(&huge), Err(XmaFormatError::StreamCount(u16::MAX)));
+        assert_eq!(
+            parse_xma1_waveformat(&huge),
+            Err(XmaFormatError::StreamCount(u16::MAX))
+        );
         assert_eq!(
             parse_xma1_waveformat(&xma1_header(&[(44_100, 0)])),
-            Err(XmaFormatError::StreamChannels { stream: 0, channels: 0 })
+            Err(XmaFormatError::StreamChannels {
+                stream: 0,
+                channels: 0
+            })
         );
         assert_eq!(
             parse_xma1_waveformat(&xma1_header(&[(44_100, 2), (44_100, 6)])),
-            Err(XmaFormatError::StreamChannels { stream: 1, channels: 6 })
+            Err(XmaFormatError::StreamChannels {
+                stream: 1,
+                channels: 6
+            })
         );
         assert_eq!(
             parse_xma1_waveformat(&xma1_header(&[(0, 1)])),

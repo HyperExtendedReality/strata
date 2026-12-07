@@ -95,8 +95,18 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 255 };
-    pub const TRANSLUCENT_BLACK: Self = Self { r: 0, g: 0, b: 0, a: 150 };
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    pub const TRANSLUCENT_BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 150,
+    };
 
     /// Parse `#RRGGBB` or `#RRGGBBAA`.
     pub fn parse_hex(s: &str) -> Option<Self> {
@@ -247,7 +257,8 @@ impl LuaModHost {
         if self.overlay.len() >= MAX_OVERLAY_COMMANDS {
             return false;
         }
-        self.overlay.push(OverlayCommand::Rect { x, y, w, h, color });
+        self.overlay
+            .push(OverlayCommand::Rect { x, y, w, h, color });
         true
     }
 
@@ -341,7 +352,12 @@ mod tests {
         assert_eq!(m.script, "fps.lua");
         assert_eq!(
             Rgba::parse_hex("#FFE08A"),
-            Some(Rgba { r: 0xFF, g: 0xE0, b: 0x8A, a: 0xFF })
+            Some(Rgba {
+                r: 0xFF,
+                g: 0xE0,
+                b: 0x8A,
+                a: 0xFF
+            })
         );
     }
 
@@ -395,13 +411,7 @@ impl Default for LuaSandboxPolicy {
     fn default() -> Self {
         Self {
             denied_globals: vec![
-                "os",
-                "io",
-                "debug",
-                "package",
-                "dofile",
-                "loadfile",
-                "require",
+                "os", "io", "debug", "package", "dofile", "loadfile", "require",
             ],
             max_memory_bytes: 16 * 1024 * 1024,
             max_instructions_per_hook: 250_000,

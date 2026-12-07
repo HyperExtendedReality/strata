@@ -297,6 +297,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FRAMEGEN_HUDLESS`: Enable HUD-less frame generation capture.
 - `STRATA_GLASS_SSR`: Enable screen-space reflections on glass surfaces.
 - `STRATA_GUEST_IN_PLACE`: Keep eligible guest buffers in-place without shadow copies.
+- `STRATA_PATCH_WAITS`: Enable (`1`, default) or disable (`0`) first-fault in-place patching of `monitorx`/`mwaitx` in the VEH handler.
+- `STRATA_PATCH_CLZERO`: Enable (`1`, default) or disable (`0`) first-fault in-place trampoline patching of 12-byte `clzero` loops in the VEH handler.
 - `STRATA_HEAP_SYNC_AT_SUBMIT`: Defer descriptor heap record sync until submit time.
 - `STRATA_INDEX_HEAP_SPANS`: Maintain indexed heap buffer spans as descriptor slots change.
 - `STRATA_INLINE_CBV0`: Inline root CBV 0 directly into push/inline buffer.

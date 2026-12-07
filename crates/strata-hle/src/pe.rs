@@ -31,7 +31,9 @@ pub enum PeError {
     BadSectionRange { name: String },
     #[error("import table is implausibly large (more than {limit} thunks)")]
     ImportTableTooLarge { limit: usize },
-    #[error("refusing {target:?} write at RVA 0x{rva:x} (len {len}) inside PE headers (size_of_headers=0x{size_of_headers:x})")]
+    #[error(
+        "refusing {target:?} write at RVA 0x{rva:x} (len {len}) inside PE headers (size_of_headers=0x{size_of_headers:x})"
+    )]
     WriteInsidePeHeaders {
         target: HeaderWriteTarget,
         rva: u64,
@@ -350,7 +352,8 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
                     });
                 }
                 let attributes = u32_at(bytes, d_off);
-                let field = |at: usize| delay_field_rva(attributes, u32_at(bytes, d_off + at), image_base);
+                let field =
+                    |at: usize| delay_field_rva(attributes, u32_at(bytes, d_off + at), image_base);
                 if u32_at(bytes, d_off + 4) == 0 {
                     break;
                 }
@@ -382,7 +385,8 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
     // interpreted as executable RVAs when the range wraps or exceeds the image.
     let valid_export_directory = export_dir_size >= 40
         && export_dir_rva != 0
-        && export_dir_rva.checked_add(export_dir_size)
+        && export_dir_rva
+            .checked_add(export_dir_size)
             .is_some_and(|end| end <= size_of_image);
     if valid_export_directory {
         if let Some(exp_off) = rva_to_offset(&sections, export_dir_rva) {
@@ -545,7 +549,10 @@ fn read_thunk_names(
                 .filter(|&rva| rva & 0x8000_0000 == 0)
                 .and_then(|rva| read_export_name(bytes, sections, rva.checked_add(2)?));
             functions.push(name.unwrap_or_else(|| {
-                format!("{INVALID_IMPORT_NAME_PREFIX}{:#x}>", entry & 0x7fff_ffff_ffff_ffff)
+                format!(
+                    "{INVALID_IMPORT_NAME_PREFIX}{:#x}>",
+                    entry & 0x7fff_ffff_ffff_ffff
+                )
             }));
         }
         t_off += 8;
@@ -562,9 +569,10 @@ pub const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 /// File offset one past the last file-backed byte of the section containing
 /// `rva`, clamped to the file length. `None` when `rva` is not file-backed.
 pub(crate) fn section_file_end(bytes: &[u8], sections: &[Section], rva: u32) -> Option<usize> {
-    let s = sections
-        .iter()
-        .find(|s| rva.checked_sub(s.virtual_addr).is_some_and(|r| r < s.raw_size))?;
+    let s = sections.iter().find(|s| {
+        rva.checked_sub(s.virtual_addr)
+            .is_some_and(|r| r < s.raw_size)
+    })?;
     let end = usize::try_from(u64::from(s.raw_offset) + u64::from(s.raw_size)).ok()?;
     Some(end.min(bytes.len()))
 }
@@ -615,28 +623,40 @@ pub(crate) fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
 // Export names must terminate within the file-backed section. Otherwise a
 // malformed name can read bytes from a different section or an appended file.
 fn read_export_name(bytes: &[u8], sections: &[Section], rva: u32) -> Option<String> {
-    let section = sections.iter().find(|s| rva >= s.virtual_addr && rva - s.virtual_addr < s.raw_size)?;
+    let section = sections
+        .iter()
+        .find(|s| rva >= s.virtual_addr && rva - s.virtual_addr < s.raw_size)?;
     let relative = rva - section.virtual_addr;
     let offset = usize::try_from(u64::from(section.raw_offset) + u64::from(relative)).ok()?;
     let length = usize::try_from(section.raw_size - relative).ok()?;
     let available = bytes.get(offset..offset.checked_add(length)?)?;
     let end = available.iter().position(|&b| b == 0)?;
-    if end == 0 { return None; }
+    if end == 0 {
+        return None;
+    }
     Some(std::str::from_utf8(&available[..end]).ok()?.to_owned())
 }
 
 // Forwarder strings must be terminated within both the export directory and
 // the file-backed section, rather than reading into unrelated file contents.
-fn read_export_forwarder(bytes: &[u8], sections: &[Section], rva: u32, dir_end: u32) -> Option<String> {
-    let section = sections.iter().find(|s| {
-        rva >= s.virtual_addr && rva - s.virtual_addr < s.raw_size
-    })?;
+fn read_export_forwarder(
+    bytes: &[u8],
+    sections: &[Section],
+    rva: u32,
+    dir_end: u32,
+) -> Option<String> {
+    let section = sections
+        .iter()
+        .find(|s| rva >= s.virtual_addr && rva - s.virtual_addr < s.raw_size)?;
     let relative = rva - section.virtual_addr;
     let offset = usize::try_from(section.raw_offset.checked_add(relative)?).ok()?;
-    let max_len = usize::try_from((dir_end.checked_sub(rva)?).min(section.raw_size - relative)).ok()?;
+    let max_len =
+        usize::try_from((dir_end.checked_sub(rva)?).min(section.raw_size - relative)).ok()?;
     let remaining = bytes.get(offset..)?.get(..max_len)?;
     let end = remaining.iter().position(|&byte| byte == 0)?;
-    if end == 0 { return None; }
+    if end == 0 {
+        return None;
+    }
     let value = std::str::from_utf8(&remaining[..end]).ok()?;
     parse_forwarder(value)?;
     Some(value.to_string())
@@ -779,9 +799,7 @@ pub fn parse_dir64_relocations_checked(
             match kind {
                 IMAGE_REL_BASED_ABSOLUTE => {}
                 IMAGE_REL_BASED_DIR64 => {
-                    let rva = page_rva
-                        .checked_add(off)
-                        .ok_or("relocation RVA overflow")?;
+                    let rva = page_rva.checked_add(off).ok_or("relocation RVA overflow")?;
                     let end = rva
                         .checked_add(8)
                         .ok_or("relocation 64-bit target overflow")?;
@@ -996,7 +1014,10 @@ mod tests {
 
     #[test]
     fn checked_insn_range_rejects_top_of_memory_wrap() {
-        assert_eq!(checked_insn_range(0x1000, 0x10, 15, 0x100), Some((0x1010, 0x101F)));
+        assert_eq!(
+            checked_insn_range(0x1000, 0x10, 15, 0x100),
+            Some((0x1010, 0x101F))
+        );
         assert_eq!(checked_insn_range(u64::MAX - 4, 0, 8, 0x100), None);
         assert_eq!(checked_insn_range(0x1000, 0xF8, 16, 0x100), None);
     }
@@ -1022,19 +1043,37 @@ mod tests {
         };
         assert!(matches!(
             info.validate_write_target(HeaderWriteTarget::IatSlot, 0x200, 8),
-            Err(PeError::WriteInsidePeHeaders { target: HeaderWriteTarget::IatSlot, .. })
+            Err(PeError::WriteInsidePeHeaders {
+                target: HeaderWriteTarget::IatSlot,
+                ..
+            })
         ));
         assert!(matches!(
             info.validate_write_target(HeaderWriteTarget::DelayLoadModuleHandle, 0x3F8, 8),
-            Err(PeError::WriteInsidePeHeaders { target: HeaderWriteTarget::DelayLoadModuleHandle, .. })
+            Err(PeError::WriteInsidePeHeaders {
+                target: HeaderWriteTarget::DelayLoadModuleHandle,
+                ..
+            })
         ));
         assert!(matches!(
             info.validate_write_target(HeaderWriteTarget::TlsIndex, 0x0, 4),
-            Err(PeError::WriteInsidePeHeaders { target: HeaderWriteTarget::TlsIndex, .. })
+            Err(PeError::WriteInsidePeHeaders {
+                target: HeaderWriteTarget::TlsIndex,
+                ..
+            })
         ));
-        assert!(info.validate_write_target(HeaderWriteTarget::IatSlot, 0x400, 8).is_ok());
-        assert!(info.validate_write_target(HeaderWriteTarget::TlsIndex, 0x1000, 4).is_ok());
-        assert!(info.validate_write_target(HeaderWriteTarget::IatSlot, 0x3FF8, 16).is_err());
+        assert!(
+            info.validate_write_target(HeaderWriteTarget::IatSlot, 0x400, 8)
+                .is_ok()
+        );
+        assert!(
+            info.validate_write_target(HeaderWriteTarget::TlsIndex, 0x1000, 4)
+                .is_ok()
+        );
+        assert!(
+            info.validate_write_target(HeaderWriteTarget::IatSlot, 0x3FF8, 16)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1116,7 +1155,10 @@ mod tests {
         assert_eq!(parsed.export_rva("ordinal#13"), None);
 
         let fwd_named = parsed.export_entry("FwdByName").expect("FwdByName");
-        assert_eq!(fwd_named.forwarder.as_deref(), Some("KERNEL32.GetTickCount"));
+        assert_eq!(
+            fwd_named.forwarder.as_deref(),
+            Some("KERNEL32.GetTickCount")
+        );
         assert_eq!(
             parse_forwarder(fwd_named.forwarder.as_deref().unwrap()),
             Some(("kernel32.dll".to_string(), "GetTickCount".to_string()))
@@ -1134,7 +1176,12 @@ mod tests {
         // forwarder strings into apparently callable code addresses.
         let mut malformed = pe.clone();
         malformed[exp + 0x40..exp + 0x44].copy_from_slice(&0x4000u32.to_le_bytes());
-        assert!(parse_pe64(&malformed).unwrap().export_entry("NamedFn").is_none());
+        assert!(
+            parse_pe64(&malformed)
+                .unwrap()
+                .export_entry("NamedFn")
+                .is_none()
+        );
         for size in [0xffff_ffffu32, 0x3000, 39] {
             let mut malformed = pe.clone();
             malformed[opt + 116..opt + 120].copy_from_slice(&size.to_le_bytes());
@@ -1167,9 +1214,9 @@ mod tests {
         at(&mut pe.rdata, 0, &desc);
         let ilt = [
             u64::from(RDATA + 0xD0),
-            0x7000,              // outside every section
-            0x1_0000_2000,       // reserved bits set
-            (1u64 << 63) | 9,    // by ordinal
+            0x7000,           // outside every section
+            0x1_0000_2000,    // reserved bits set
+            (1u64 << 63) | 9, // by ordinal
             u64::from(RDATA + 0xE0),
             0,
         ]
@@ -1185,8 +1232,16 @@ mod tests {
         let funcs = &parsed.imports[0].functions;
         assert_eq!(funcs.len(), 5, "{funcs:?}");
         assert_eq!(funcs[0], "First");
-        assert!(funcs[1].starts_with(INVALID_IMPORT_NAME_PREFIX), "{}", funcs[1]);
-        assert!(funcs[2].starts_with(INVALID_IMPORT_NAME_PREFIX), "{}", funcs[2]);
+        assert!(
+            funcs[1].starts_with(INVALID_IMPORT_NAME_PREFIX),
+            "{}",
+            funcs[1]
+        );
+        assert!(
+            funcs[2].starts_with(INVALID_IMPORT_NAME_PREFIX),
+            "{}",
+            funcs[2]
+        );
         assert_eq!(funcs[3], "ordinal#9");
         assert_eq!(funcs[4], "Last");
     }
@@ -1241,7 +1296,9 @@ mod tests {
         use crate::testpe::{DATA, RDATA, TestPe, at};
         let mut pe = TestPe::default();
         at(&mut pe.rdata, 0x10, b"a.dll ");
-        let desc = [0u32, 0, 0, RDATA + 0x10, RDATA + 0x20].map(u32::to_le_bytes).concat();
+        let desc = [0u32, 0, 0, RDATA + 0x10, RDATA + 0x20]
+            .map(u32::to_le_bytes)
+            .concat();
         for i in 0..12 {
             at(&mut pe.rdata, 0x100 + i * 20, &desc);
         }
@@ -1261,9 +1318,18 @@ mod tests {
         use crate::testpe::{RDATA, TestPe, at};
         let mut pe = TestPe::default();
         at(&mut pe.rdata, 0x10, b"d.dll ");
-        let desc = [1u32, RDATA + 0x10, RDATA + 0x18, RDATA + 0x20, RDATA + 0x30, 0, 0, 0]
-            .map(u32::to_le_bytes)
-            .concat();
+        let desc = [
+            1u32,
+            RDATA + 0x10,
+            RDATA + 0x18,
+            RDATA + 0x20,
+            RDATA + 0x30,
+            0,
+            0,
+            0,
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
         // Last 32-byte slot of `.rdata`; `.data` begins with an identical one.
         at(&mut pe.rdata, 0x1E0, &desc);
         at(&mut pe.data, 0, &desc);

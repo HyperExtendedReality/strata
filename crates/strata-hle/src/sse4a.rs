@@ -239,9 +239,7 @@ pub unsafe fn try_patch_site(rip: *mut u8, insn: &Insn) -> bool {
             }
             false
         }
-        Op::Extrq { dst, field } => {
-            try_patch_field_op(rip, insn.len, dst, None, Some(field))
-        }
+        Op::Extrq { dst, field } => try_patch_field_op(rip, insn.len, dst, None, Some(field)),
         Op::Insertq { dst, src, field } => {
             try_patch_field_op(rip, insn.len, dst, Some((src, field)), None)
         }

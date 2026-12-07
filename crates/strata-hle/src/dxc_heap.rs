@@ -202,11 +202,7 @@ unsafe extern "system" fn alloc(this: *mut Malloc, bytes: usize) -> *mut c_void 
     }
 }
 
-unsafe extern "system" fn realloc(
-    this: *mut Malloc,
-    p: *mut c_void,
-    bytes: usize,
-) -> *mut c_void {
+unsafe extern "system" fn realloc(this: *mut Malloc, p: *mut c_void, bytes: usize) -> *mut c_void {
     if p.is_null() {
         return unsafe { alloc(this, bytes) };
     }

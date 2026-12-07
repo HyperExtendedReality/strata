@@ -55,12 +55,18 @@ impl AlsaApi {
         unsafe {
             Some(Self {
                 open: std::mem::transmute::<usize, OpenFn>(lookup("snd_pcm_open")?),
-                set_params: std::mem::transmute::<usize, SetParamsFn>(lookup("snd_pcm_set_params")?),
+                set_params: std::mem::transmute::<usize, SetParamsFn>(lookup(
+                    "snd_pcm_set_params",
+                )?),
                 writei: std::mem::transmute::<usize, WriteiFn>(lookup("snd_pcm_writei")?),
-                avail_update: std::mem::transmute::<usize, AvailFn>(lookup("snd_pcm_avail_update")?),
+                avail_update: std::mem::transmute::<usize, AvailFn>(lookup(
+                    "snd_pcm_avail_update",
+                )?),
                 recover: std::mem::transmute::<usize, RecoverFn>(lookup("snd_pcm_recover")?),
                 close: std::mem::transmute::<usize, CloseFn>(lookup("snd_pcm_close")?),
-                get_params: std::mem::transmute::<usize, GetParamsFn>(lookup("snd_pcm_get_params")?),
+                get_params: std::mem::transmute::<usize, GetParamsFn>(lookup(
+                    "snd_pcm_get_params",
+                )?),
             })
         }
     }
@@ -121,7 +127,15 @@ impl AlsaSink {
             return Err(if rc < 0 { rc } else { -1 });
         }
         let rc = unsafe {
-            (api.set_params)(pcm, FORMAT_FLOAT_LE, ACCESS_RW_INTERLEAVED, 2, rate, SOFT_RESAMPLE, LATENCY_US)
+            (api.set_params)(
+                pcm,
+                FORMAT_FLOAT_LE,
+                ACCESS_RW_INTERLEAVED,
+                2,
+                rate,
+                SOFT_RESAMPLE,
+                LATENCY_US,
+            )
         };
         if rc < 0 {
             unsafe { (api.close)(pcm) };
@@ -133,7 +147,12 @@ impl AlsaSink {
             unsafe { (api.close)(pcm) };
             return Err(if rc < 0 { rc } else { -1 });
         }
-        Ok(Self { api, pcm, buffer_frames: buffer.min(u32::MAX as c_ulong) as u32, sample_rate: rate })
+        Ok(Self {
+            api,
+            pcm,
+            buffer_frames: buffer.min(u32::MAX as c_ulong) as u32,
+            sample_rate: rate,
+        })
     }
 
     /// Opens the host's default playback device.
@@ -218,12 +237,25 @@ mod tests {
         f(FAKE.lock().unwrap().as_mut().unwrap())
     }
 
-    unsafe extern "C" fn open(pcm: *mut *mut c_void, _n: *const c_char, stream: c_int, mode: c_int) -> c_int {
+    unsafe extern "C" fn open(
+        pcm: *mut *mut c_void,
+        _n: *const c_char,
+        stream: c_int,
+        mode: c_int,
+    ) -> c_int {
         assert_eq!((stream, mode), (STREAM_PLAYBACK, MODE_NONBLOCK));
         unsafe { *pcm = 0x1000 as *mut c_void };
         0
     }
-    unsafe extern "C" fn set_params(_p: *mut c_void, fmt: c_uint, access: c_uint, ch: c_uint, rate: c_uint, _r: c_int, _l: c_uint) -> c_int {
+    unsafe extern "C" fn set_params(
+        _p: *mut c_void,
+        fmt: c_uint,
+        access: c_uint,
+        ch: c_uint,
+        rate: c_uint,
+        _r: c_int,
+        _l: c_uint,
+    ) -> c_int {
         assert_eq!(access, ACCESS_RW_INTERLEAVED);
         with(|f| {
             f.format = fmt;
@@ -232,7 +264,11 @@ mod tests {
         });
         0
     }
-    unsafe extern "C" fn get_params(_p: *mut c_void, buffer: *mut c_ulong, period: *mut c_ulong) -> c_int {
+    unsafe extern "C" fn get_params(
+        _p: *mut c_void,
+        buffer: *mut c_ulong,
+        period: *mut c_ulong,
+    ) -> c_int {
         unsafe {
             *buffer = 4800;
             *period = 480;
@@ -241,10 +277,16 @@ mod tests {
     }
     unsafe extern "C" fn writei(_p: *mut c_void, data: *const c_void, frames: c_ulong) -> c_long {
         with(|f| {
-            let result = if f.write_script.is_empty() { frames as c_long } else { f.write_script.remove(0) };
+            let result = if f.write_script.is_empty() {
+                frames as c_long
+            } else {
+                f.write_script.remove(0)
+            };
             if result > 0 {
                 let n = (result as usize).min(frames as usize) * 2;
-                f.written.extend_from_slice(unsafe { std::slice::from_raw_parts(data as *const f32, n) });
+                f.written.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(data as *const f32, n)
+                });
             }
             result
         })
@@ -279,7 +321,10 @@ mod tests {
 
     #[test]
     fn sink_negotiates_float_stereo_writes_recovers_and_closes() {
-        *FAKE.lock().unwrap() = Some(Fake { avail: 1000, ..Default::default() });
+        *FAKE.lock().unwrap() = Some(Fake {
+            avail: 1000,
+            ..Default::default()
+        });
         let mut sink = AlsaSink::open_with(fake_api(), c"default", 48_000).unwrap();
         with(|f| assert_eq!((f.format, f.channels, f.rate), (FORMAT_FLOAT_LE, 2, 48_000)));
         assert_eq!(sink.buffer_frames, 4800);
@@ -318,7 +363,9 @@ mod tests {
 
     #[test]
     fn missing_symbols_or_library_report_unavailable() {
-        assert!(AlsaApi::from_lookup(|n| (n != "snd_pcm_close").then_some(open as usize)).is_none());
+        assert!(
+            AlsaApi::from_lookup(|n| (n != "snd_pcm_close").then_some(open as usize)).is_none()
+        );
         if !cfg!(unix) {
             assert!(AlsaApi::load().is_none());
             assert_eq!(AlsaSink::open_default(48_000).err(), Some(-1));

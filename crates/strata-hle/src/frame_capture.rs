@@ -119,7 +119,10 @@ pub(crate) fn finish(runner: &ComputeRunner, planes: &[&GpuImage], frame: &GpuIm
             .collect::<Result<Vec<_>, _>>()?;
         let output = SurfaceSnapshot::capture(runner, frame)?;
         ExecutableFrame {
-            provenance: Some(CaptureProvenance::new(runner, CaptureProducer::GuestPresent)),
+            provenance: Some(CaptureProvenance::new(
+                runner,
+                CaptureProducer::GuestPresent,
+            )),
             trace,
             planes,
             output,
@@ -186,7 +189,10 @@ impl ScreenshotReadbackHook {
     pub const fn new() -> Self {
         Self {
             pending: AtomicBool::new(false),
-            result: Mutex::new(ScreenshotResult { latest: None, last_error: None }),
+            result: Mutex::new(ScreenshotResult {
+                latest: None,
+                last_error: None,
+            }),
         }
     }
 
@@ -228,7 +234,11 @@ impl ScreenshotReadbackHook {
         if !self.pending.swap(false, Ordering::AcqRel) {
             return false;
         }
-        let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).filter(|&n| n > 0) else {
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n > 0)
+        else {
             result.last_error = Some(format!("invalid screenshot size {width}x{height}"));
             return false;
         };
@@ -373,7 +383,10 @@ mod tests {
         let bgra = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         let rgba = rgba8_from_presented(Format::B8G8R8A8_UNORM, bgra.clone()).unwrap();
         assert_eq!(rgba, [3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12]);
-        assert_eq!(rgba8_from_presented(Format::R8G8B8A8_SRGB, bgra.clone()).unwrap(), bgra);
+        assert_eq!(
+            rgba8_from_presented(Format::R8G8B8A8_SRGB, bgra.clone()).unwrap(),
+            bgra
+        );
         assert!(rgba8_from_presented(Format::R16G16B16A16_SFLOAT, bgra).is_err());
 
         // Successive captures of different sizes (a resize) keep their own dimensions.

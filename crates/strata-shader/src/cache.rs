@@ -185,39 +185,33 @@ pub fn rdna_wave32_enabled() -> bool {
 
 /// Returns `true` when constant-LOD gather lowering (`STRATA_GATHER_LEVEL_CONST=1`) is enabled (Item 2.18).
 pub fn gather_level_const_enabled() -> bool {
-    std::env::var_os("STRATA_GATHER_LEVEL_CONST")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_GATHER_LEVEL_CONST").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when null-guard elision proof (`STRATA_NULL_GUARD_PROOF=1`) is enabled (Item 2.18).
 pub fn null_guard_proof_enabled() -> bool {
-    std::env::var_os("STRATA_NULL_GUARD_PROOF")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_NULL_GUARD_PROOF").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when 16-bit packing optimization (`STRATA_PACK16=1`) is enabled (Item 2.18).
 pub fn pack16_enabled() -> bool {
-    std::env::var_os("STRATA_PACK16")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_PACK16").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when LDS-ordered 64-lane wave folding (`STRATA_EXACT64=1`) is enabled (Item 2.9).
 pub fn exact64_enabled() -> bool {
-    std::env::var_os("STRATA_EXACT64")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_EXACT64").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when pixel quad read inactive-lane guard (`STRATA_QUAD_GUARD=1`) is enabled (Item 2.11).
 pub fn quad_guard_enabled() -> bool {
-    std::env::var_os("STRATA_QUAD_GUARD")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_QUAD_GUARD").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when pixel-shader float color output HDR clamping
 /// (`STRATA_HDR_CLAMP`) is enabled (Item 2.8).
 pub fn hdr_clamp_enabled() -> bool {
-    std::env::var_os("STRATA_HDR_CLAMP")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_HDR_CLAMP").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// `DB_SHADER_CONTROL` bit 12 (`DEPTH_BEFORE_SHADER`).
@@ -252,8 +246,7 @@ pub fn hash_rdna2_with_early_depth(words: &[u32], db_shader_control: u32) -> u64
 /// Opt-in FP16 rounding-mode preservation (`STRATA_FP16_ROUND_MODES=1` or
 /// `STRATA_FP16_ROUND_MODES=1`). Included in the shader cache key.
 pub fn fp16_round_modes_enabled() -> bool {
-    std::env::var_os("STRATA_FP16_ROUND_MODES")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_FP16_ROUND_MODES").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 fn semantic_flags_seed_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
@@ -467,8 +460,7 @@ impl ShaderDiskCache {
 
 /// Returns `true` when `STRATA_SKIP_PIPELINES` (or `STRATA_SKIP_PIPELINES`) is enabled.
 pub fn skip_pipelines_enabled() -> bool {
-    std::env::var_os("STRATA_SKIP_PIPELINES")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_SKIP_PIPELINES").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Parses a comma-, semicolon-, or whitespace-separated list of 64-bit shader
@@ -540,15 +532,13 @@ pub fn cross_branch_raw_srv_reuse_enabled() -> bool {
 /// Returns `true` when wave-loop lowering (`STRATA_LOOPS_WAVE`)
 /// is enabled (Item 53).
 pub fn loops_wave_enabled() -> bool {
-    std::env::var_os("STRATA_LOOPS_WAVE")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_LOOPS_WAVE").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when LDS first-use zero-initialization (`STRATA_LDS_FIRST_INIT` /
 /// `STRATA_LDS_FIRST_INIT`) is enabled (Item 53).
 pub fn lds_first_init_enabled() -> bool {
-    std::env::var_os("STRATA_LDS_FIRST_INIT")
-        .is_some_and(|v| v != "0" && !v.is_empty())
+    std::env::var_os("STRATA_LDS_FIRST_INIT").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Returns `true` when BVH miss-stub emission (`STRATA_BVH_MISS` /
@@ -606,8 +596,7 @@ impl ShaderLibraryConfig {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(30);
-        let store_later = std::env::var_os("STRATA_LIBRARY_STORE_LATER")
-            .is_none_or(|v| v != "0");
+        let store_later = std::env::var_os("STRATA_LIBRARY_STORE_LATER").is_none_or(|v| v != "0");
         let trim_max_entries = std::env::var("STRATA_LIBRARY_TRIM")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -758,10 +747,7 @@ impl AsyncPipelineCacheWriter {
     /// returning the total number of entries written.
     pub fn flush_and_stop(mut self) -> usize {
         self.tx.take();
-        self.handle
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or(0)
+        self.handle.take().and_then(|h| h.join().ok()).unwrap_or(0)
     }
 }
 
@@ -893,10 +879,8 @@ mod tests {
 
     #[test]
     fn deferred_shader_library_stages_flushes_and_trims() {
-        let dir = std::env::temp_dir().join(format!(
-            "strata_deferred_lib_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("strata_deferred_lib_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = ShaderLibraryConfig {
             save_interval_s: 60,

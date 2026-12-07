@@ -287,7 +287,13 @@ mod tests {
         );
         assert_eq!(clamp_record_constant_loads(&mut m, 64), 1);
         let inst = m.blocks[b].insts.iter().find(|i| i.id == ld).unwrap();
-        assert!(matches!(inst.op, SsaOp::BdaLoad { byte_offset: 60, .. }));
+        assert!(matches!(
+            inst.op,
+            SsaOp::BdaLoad {
+                byte_offset: 60,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -326,12 +332,30 @@ mod tests {
         for &(a, b) in pairs {
             let (a_lo, a_hi) = (a as u32, (a >> 32) as u32);
             let (b_lo, b_hi) = (b as u32, (b >> 32) as u32);
-            assert_eq!(cmp_int64_dwords(Int64CmpOp::Eq, a_lo, a_hi, b_lo, b_hi), a == b);
-            assert_eq!(cmp_int64_dwords(Int64CmpOp::Ne, a_lo, a_hi, b_lo, b_hi), a != b);
-            assert_eq!(cmp_int64_dwords(Int64CmpOp::ULt, a_lo, a_hi, b_lo, b_hi), a < b);
-            assert_eq!(cmp_int64_dwords(Int64CmpOp::ULe, a_lo, a_hi, b_lo, b_hi), a <= b);
-            assert_eq!(cmp_int64_dwords(Int64CmpOp::UGt, a_lo, a_hi, b_lo, b_hi), a > b);
-            assert_eq!(cmp_int64_dwords(Int64CmpOp::UGe, a_lo, a_hi, b_lo, b_hi), a >= b);
+            assert_eq!(
+                cmp_int64_dwords(Int64CmpOp::Eq, a_lo, a_hi, b_lo, b_hi),
+                a == b
+            );
+            assert_eq!(
+                cmp_int64_dwords(Int64CmpOp::Ne, a_lo, a_hi, b_lo, b_hi),
+                a != b
+            );
+            assert_eq!(
+                cmp_int64_dwords(Int64CmpOp::ULt, a_lo, a_hi, b_lo, b_hi),
+                a < b
+            );
+            assert_eq!(
+                cmp_int64_dwords(Int64CmpOp::ULe, a_lo, a_hi, b_lo, b_hi),
+                a <= b
+            );
+            assert_eq!(
+                cmp_int64_dwords(Int64CmpOp::UGt, a_lo, a_hi, b_lo, b_hi),
+                a > b
+            );
+            assert_eq!(
+                cmp_int64_dwords(Int64CmpOp::UGe, a_lo, a_hi, b_lo, b_hi),
+                a >= b
+            );
             assert_eq!(
                 cmp_int64_dwords(Int64CmpOp::SLt, a_lo, a_hi, b_lo, b_hi),
                 (a as i64) < (b as i64)
@@ -461,7 +485,13 @@ mod tests {
         );
         assert_eq!(apply_rdna1_stride_table_dispatch(&mut m, &strides), 1);
         let inst = m.blocks[0].insts.iter().find(|i| i.id == load).unwrap();
-        assert!(matches!(inst.op, SsaOp::BdaLoad { byte_offset: 48, .. }));
+        assert!(matches!(
+            inst.op,
+            SsaOp::BdaLoad {
+                byte_offset: 48,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -529,8 +559,8 @@ pub struct BindlessFeedbackConfig {
 
 impl Default for BindlessFeedbackConfig {
     fn default() -> Self {
-        let enabled = std::env::var_os("STRATA_BINDLESS_FEEDBACK")
-            .is_some_and(|v| v != "0" && !v.is_empty());
+        let enabled =
+            std::env::var_os("STRATA_BINDLESS_FEEDBACK").is_some_and(|v| v != "0" && !v.is_empty());
         Self {
             enabled,
             feedback_uav_slot: 0,
@@ -588,10 +618,7 @@ pub fn emit_bindless_feedback_read_bit(
 /// pair `(lo, hi)` selected by `cfg.feedback_uav_slot` (defaulting to SGPRs
 /// `30..31` when `feedback_uav_slot == 0`). Returns the number of slots
 /// instrumented.
-pub fn instrument_bindless_feedback(
-    module: &mut SsaModule,
-    cfg: BindlessFeedbackConfig,
-) -> usize {
+pub fn instrument_bindless_feedback(module: &mut SsaModule, cfg: BindlessFeedbackConfig) -> usize {
     if !cfg.enabled {
         return 0;
     }
@@ -664,11 +691,7 @@ pub const fn widen_particle_emitter_workgroup(workgroup: [u32; 3]) -> [u32; 3] {
 ///
 /// Clamps and masks 4 integer channels before packing into a single 32-bit word
 /// so negative signed values do not bleed sign bits into higher channels.
-pub const fn pack_4ch_integer_store_word(
-    channels: [u32; 4],
-    bits_per_ch: u8,
-    signed: bool,
-) -> u32 {
+pub const fn pack_4ch_integer_store_word(channels: [u32; 4], bits_per_ch: u8, signed: bool) -> u32 {
     if bits_per_ch == 0 || bits_per_ch > 8 {
         return 0;
     }
@@ -704,12 +727,8 @@ pub const fn pack_4ch_integer_store_word(
 /// and upper half (`lanes[32..64]`) so wave32 shaders running on wave64 hardware
 /// do not cross-contaminate halves.
 pub fn wave32_on_wave64_per_half_reduce_add(lanes: &[u32; 64]) -> (u32, u32) {
-    let lo = lanes[..32]
-        .iter()
-        .fold(0u32, |acc, &v| acc.wrapping_add(v));
-    let hi = lanes[32..]
-        .iter()
-        .fold(0u32, |acc, &v| acc.wrapping_add(v));
+    let lo = lanes[..32].iter().fold(0u32, |acc, &v| acc.wrapping_add(v));
+    let hi = lanes[32..].iter().fold(0u32, |acc, &v| acc.wrapping_add(v));
     (lo, hi)
 }
 
@@ -911,11 +930,7 @@ pub fn pack_clamped_vop3_pkrtz_f16x2(lo: f32, hi: f32, clamp_01: bool) -> u32 {
 pub const fn nan_scrub_f32_preserve_inf(bits: u32) -> u32 {
     let exp = (bits >> 23) & 0xFF;
     let mant = bits & 0x007F_FFFF;
-    if exp == 0xFF && mant != 0 {
-        0
-    } else {
-        bits
-    }
+    if exp == 0xFF && mant != 0 { 0 } else { bits }
 }
 
 /// Flushes IEEE-754 `f32` subnormals to signed zero (used by RDNA2 legacy `mac`/`mad`).
@@ -951,7 +966,13 @@ pub fn v_med3_f32_exact(a: f32, b: f32, c: f32) -> f32 {
     // RDNA2 v_med3_f32 ignores a single NaN (returns min of the other two)
     // and preserves signed zero ordering via total_cmp on non-NaNs.
     if a.is_nan() {
-        return if b.is_nan() { c } else if c.is_nan() { b } else { b.min(c) };
+        return if b.is_nan() {
+            c
+        } else if c.is_nan() {
+            b
+        } else {
+            b.min(c)
+        };
     }
     if b.is_nan() {
         return if c.is_nan() { a } else { a.min(c) };
@@ -1024,23 +1045,38 @@ mod s2_s3_tests {
 
     #[test]
     fn legacy_mac_mad_and_med3_and_writelane_and_mesh_prim_mask() {
-        assert_eq!(legacy_mac_mad_f32_flush_subnormal(0.0, f32::INFINITY, 1.5), 1.5);
+        assert_eq!(
+            legacy_mac_mad_f32_flush_subnormal(0.0, f32::INFINITY, 1.5),
+            1.5
+        );
         assert_eq!(legacy_mac_mad_f32_flush_subnormal(0.0, f32::NAN, 2.0), 2.0);
         // Subnormal input flushed to zero
         let sub = f32::from_bits(0x0000_0001);
-        assert_eq!(legacy_mac_mad_f32_flush_subnormal(sub, 2.0, 0.0).to_bits(), 0);
+        assert_eq!(
+            legacy_mac_mad_f32_flush_subnormal(sub, 2.0, 0.0).to_bits(),
+            0
+        );
 
         // v_med3_f32_exact
         assert_eq!(v_med3_f32_exact(-0.0, 0.0, 1.0).to_bits(), 0.0f32.to_bits());
         assert_eq!(v_med3_f32_exact(f32::NAN, 3.0, 1.0), 1.0);
 
         // WRITELANE writes inactive lane (exec_mask = 0)
-        assert_eq!(writelane_inactive_lane_preserve(0xAAAA, 0x1234, 5, 5, 0), 0x1234);
-        assert_eq!(writelane_inactive_lane_preserve(0xAAAA, 0x1234, 4, 5, 0), 0xAAAA);
+        assert_eq!(
+            writelane_inactive_lane_preserve(0xAAAA, 0x1234, 5, 5, 0),
+            0x1234
+        );
+        assert_eq!(
+            writelane_inactive_lane_preserve(0xAAAA, 0x1234, 4, 5, 0),
+            0xAAAA
+        );
 
         // 9-bit mesh primitive index masking
         let packed = (0x1FF) | (0x123 << 10) | (0x045 << 20);
-        assert_eq!(mask_mesh_primitive_indices_9bit(packed), Some([0x1FF, 0x123, 0x045]));
+        assert_eq!(
+            mask_mesh_primitive_indices_9bit(packed),
+            Some([0x1FF, 0x123, 0x045])
+        );
         assert_eq!(mask_mesh_primitive_indices_9bit(packed | (1 << 31)), None);
     }
 }

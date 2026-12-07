@@ -138,7 +138,9 @@ impl CpuShaderOracle {
                         SsaOp::XorU32(a, b) => get(*a) ^ get(*b),
                         SsaOp::ShlU32(a, b) => get(*a).wrapping_shl(get(*b) & 31),
                         SsaOp::LshrU32(a, b) => get(*a).wrapping_shr(get(*b) & 31),
-                        SsaOp::AshrI32(a, b) => ((get(*a) as i32).wrapping_shr(get(*b) & 31)) as u32,
+                        SsaOp::AshrI32(a, b) => {
+                            ((get(*a) as i32).wrapping_shr(get(*b) & 31)) as u32
+                        }
                         SsaOp::PackU64 { lo, .. } => get(*lo),
                         SsaOp::UnpackLoU64(a) => get(*a),
                         SsaOp::UnpackHiU64(_) => 0,
@@ -719,31 +721,106 @@ fn half_pack_oracle_handles_ties_subnormals_overflow_and_nan() {
 /// Covers SALU, VALU, VOP3P/FP16, SDWA, DPP, MUBUF, MIMG, and Wave32/Wave64 execution.
 #[derive(Debug, Clone)]
 pub enum Rdna2OracleOp {
-    SMovU32 { dst: usize, imm: u32 },
-    SAddU32 { dst: usize, a: usize, b: usize },
-    VMovTid { dst: usize },
-    VAddConstU32 { dst: usize, src: usize, imm: u32 },
-    VAddF32 { dst: usize, a: usize, b: usize },
-    VMulF32 { dst: usize, a: usize, b: usize },
+    SMovU32 {
+        dst: usize,
+        imm: u32,
+    },
+    SAddU32 {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
+    VMovTid {
+        dst: usize,
+    },
+    VAddConstU32 {
+        dst: usize,
+        src: usize,
+        imm: u32,
+    },
+    VAddF32 {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
+    VMulF32 {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
     // VOP3P / packed FP16 & U16
-    VPkAddF16 { dst: usize, a: usize, b: usize },
-    VPkMulF16 { dst: usize, a: usize, b: usize },
-    VPkFmaF16 { dst: usize, a: usize, b: usize, c: usize },
-    VPkAddU16 { dst: usize, a: usize, b: usize },
+    VPkAddF16 {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
+    VPkMulF16 {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
+    VPkFmaF16 {
+        dst: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+    },
+    VPkAddU16 {
+        dst: usize,
+        a: usize,
+        b: usize,
+    },
     // SDWA (Sub-Dword Addressing)
-    VSdwaSelectByte { dst: usize, src: usize, byte_sel: u8, sext: bool },
+    VSdwaSelectByte {
+        dst: usize,
+        src: usize,
+        byte_sel: u8,
+        sext: bool,
+    },
     // DPP (Data-Parallel Primitives)
-    VDppQuadPerm { dst: usize, src: usize, lane_perm: [u8; 4] },
-    VDppRowShr { dst: usize, src: usize, shift: u8 },
+    VDppQuadPerm {
+        dst: usize,
+        src: usize,
+        lane_perm: [u8; 4],
+    },
+    VDppRowShr {
+        dst: usize,
+        src: usize,
+        shift: u8,
+    },
     // MUBUF (Memory Buffer)
-    MubufLoadDword { vdst: usize, addr_vgpr: usize, offset: u32 },
-    MubufStoreDword { vdata: usize, addr_vgpr: usize, offset: u32 },
+    MubufLoadDword {
+        vdst: usize,
+        addr_vgpr: usize,
+        offset: u32,
+    },
+    MubufStoreDword {
+        vdata: usize,
+        addr_vgpr: usize,
+        offset: u32,
+    },
     // MIMG (Memory Image)
-    MimgLoad { vdst: usize, coord_x: usize, coord_y: usize, slot: u32 },
-    MimgStore { vdata: usize, coord_x: usize, coord_y: usize, slot: u32 },
+    MimgLoad {
+        vdst: usize,
+        coord_x: usize,
+        coord_y: usize,
+        slot: u32,
+    },
+    MimgStore {
+        vdata: usize,
+        coord_x: usize,
+        coord_y: usize,
+        slot: u32,
+    },
     // Wave32 / Wave64 mask ops
-    SetExec { mask: u64 },
-    WaveBallot { sdst_lo: usize, sdst_hi: Option<usize>, cond_vgpr: usize },
+    SetExec {
+        mask: u64,
+    },
+    WaveBallot {
+        sdst_lo: usize,
+        sdst_hi: Option<usize>,
+        cond_vgpr: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -875,12 +952,11 @@ impl Rdna2Oracle {
                                     f16_bits_to_f32((regs[c] & 0xFFFF) as u16),
                                 ),
                             );
-                            let hi = f32_to_f16_bits(
-                                f16_bits_to_f32((regs[a] >> 16) as u16).mul_add(
+                            let hi =
+                                f32_to_f16_bits(f16_bits_to_f32((regs[a] >> 16) as u16).mul_add(
                                     f16_bits_to_f32((regs[b] >> 16) as u16),
                                     f16_bits_to_f32((regs[c] >> 16) as u16),
-                                ),
-                            );
+                                ));
                             regs[dst] = u32::from(lo) | (u32::from(hi) << 16);
                         }
                     }
@@ -892,10 +968,9 @@ impl Rdna2Oracle {
                             && a < regs.len()
                             && b < regs.len()
                         {
-                            let lo = ((regs[a] & 0xFFFF) as u16)
-                                .wrapping_add((regs[b] & 0xFFFF) as u16);
-                            let hi = ((regs[a] >> 16) as u16)
-                                .wrapping_add((regs[b] >> 16) as u16);
+                            let lo =
+                                ((regs[a] & 0xFFFF) as u16).wrapping_add((regs[b] & 0xFFFF) as u16);
+                            let hi = ((regs[a] >> 16) as u16).wrapping_add((regs[b] >> 16) as u16);
                             regs[dst] = u32::from(lo) | (u32::from(hi) << 16);
                         }
                     }
@@ -1213,25 +1288,70 @@ pub fn exec_vop3_int16(
 fn rdna2_reference_oracle_covers_vop3_int16() {
     // Clamped add saturates to 0xFFFF and preserves untouched hi half of dst.
     assert_eq!(
-        exec_vop3_int16(Vop3Int16Op::AddU16, 0xFF00, 0x0200, 0xABCD_0000, false, false, false, true),
+        exec_vop3_int16(
+            Vop3Int16Op::AddU16,
+            0xFF00,
+            0x0200,
+            0xABCD_0000,
+            false,
+            false,
+            false,
+            true
+        ),
         0xABCD_FFFF
     );
     // Wrapping sub targeting hi half preserves lo half.
     assert_eq!(
-        exec_vop3_int16(Vop3Int16Op::SubU16, 0x0001_0000, 0x0003_0000, 0x0000_1234, true, true, true, false),
+        exec_vop3_int16(
+            Vop3Int16Op::SubU16,
+            0x0001_0000,
+            0x0003_0000,
+            0x0000_1234,
+            true,
+            true,
+            true,
+            false
+        ),
         0xFFFE_1234
     );
     // Signed min/max and arithmetic shift right.
     assert_eq!(
-        exec_vop3_int16(Vop3Int16Op::MinI16, 0xFFFE, 0x0002, 0, false, false, false, false),
+        exec_vop3_int16(
+            Vop3Int16Op::MinI16,
+            0xFFFE,
+            0x0002,
+            0,
+            false,
+            false,
+            false,
+            false
+        ),
         0xFFFE
     );
     assert_eq!(
-        exec_vop3_int16(Vop3Int16Op::AshrRevI16, 2, 0xFFF0, 0, false, false, false, false),
+        exec_vop3_int16(
+            Vop3Int16Op::AshrRevI16,
+            2,
+            0xFFF0,
+            0,
+            false,
+            false,
+            false,
+            false
+        ),
         0xFFFC
     );
     assert_eq!(
-        exec_vop3_int16(Vop3Int16Op::MulLoU16, 300, 300, 0, false, false, false, false),
+        exec_vop3_int16(
+            Vop3Int16Op::MulLoU16,
+            300,
+            300,
+            0,
+            false,
+            false,
+            false,
+            false
+        ),
         (90_000u32 & 0xFFFF)
     );
 }

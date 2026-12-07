@@ -49,7 +49,11 @@ impl FlashDetector {
             return None;
         }
         let delta = mean_luma - prev;
-        let ratio = if prev > 1e-4 { mean_luma / prev } else { f32::INFINITY };
+        let ratio = if prev > 1e-4 {
+            mean_luma / prev
+        } else {
+            f32::INFINITY
+        };
         if delta >= self.min_luma_delta && ratio >= self.spike_ratio_threshold {
             let ev = FlashEvent {
                 frame_index,

@@ -30,8 +30,7 @@ pub const MASK_WITH_GLASS: u8 = 0x07;
 /// Whether `STRATA_GLASS_SSR` (or legacy `STRATA_GLASS_SSR`) asks for the patch
 /// (`1`, `on`, or `true`; unset, `0`, or `off`: disabled).
 pub fn asked() -> bool {
-    let val = crate::envx::var("STRATA_GLASS_SSR")
-        .ok();
+    let val = crate::envx::var("STRATA_GLASS_SSR").ok();
     parse(val.as_deref())
 }
 

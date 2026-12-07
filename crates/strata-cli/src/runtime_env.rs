@@ -178,8 +178,8 @@ fn collect_rs_switches(
     dir: &Path,
     out: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -222,7 +222,10 @@ mod tests {
 
     #[test]
     fn ui_plane_and_viewbox_parse_and_validate() {
-        assert_eq!(UiPlaneConfig::parse_plane("2560x1440").unwrap(), (2560, 1440));
+        assert_eq!(
+            UiPlaneConfig::parse_plane("2560x1440").unwrap(),
+            (2560, 1440)
+        );
         assert!(UiPlaneConfig::parse_plane("100x100").is_err());
         assert_eq!(
             UiPlaneConfig::parse_viewbox("120,0,1680,1080").unwrap(),

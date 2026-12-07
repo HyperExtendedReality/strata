@@ -263,7 +263,10 @@ mod tests {
         let root = fbt.build(&tris);
         assert_eq!(fbt.builds_completed, 1);
         assert!(root as usize == fbt.nodes.len() - 1);
-        assert!(matches!(fbt.nodes[root as usize], Bvh4NodeKind::InternalAabb { .. }));
+        assert!(matches!(
+            fbt.nodes[root as usize],
+            Bvh4NodeKind::InternalAabb { .. }
+        ));
     }
 
     #[test]
@@ -283,12 +286,32 @@ mod tests {
     #[test]
     fn rt_diff_detects_mismatches() {
         let sw = [
-            RtRayResult { hit: true, t: 1.0, instance_id: 1, primitive_index: 2 },
-            RtRayResult { hit: true, t: 2.0, instance_id: 1, primitive_index: 3 },
+            RtRayResult {
+                hit: true,
+                t: 1.0,
+                instance_id: 1,
+                primitive_index: 2,
+            },
+            RtRayResult {
+                hit: true,
+                t: 2.0,
+                instance_id: 1,
+                primitive_index: 3,
+            },
         ];
         let native = [
-            RtRayResult { hit: true, t: 1.0001, instance_id: 1, primitive_index: 2 },
-            RtRayResult { hit: false, t: 0.0, instance_id: 0, primitive_index: 0 },
+            RtRayResult {
+                hit: true,
+                t: 1.0001,
+                instance_id: 1,
+                primitive_index: 2,
+            },
+            RtRayResult {
+                hit: false,
+                t: 0.0,
+                instance_id: 0,
+                primitive_index: 0,
+            },
         ];
         let report = diff_sw_vs_native_rt(&sw, &native, 1e-3);
         assert_eq!(report.rays_compared, 2);

@@ -164,11 +164,7 @@ impl StrataAllocator {
                 module: *mut std::ffi::c_void,
                 name: *const i8,
             ) -> *mut std::ffi::c_void;
-            fn GetEnvironmentVariableA(
-                name: *const i8,
-                buf: *mut u8,
-                size: u32,
-            ) -> u32;
+            fn GetEnvironmentVariableA(name: *const i8, buf: *mut u8, size: u32) -> u32;
         }
         // Allocation-free STRATA_ALLOC check so we never recurse into GlobalAlloc.
         let mut buf = [0u8; 32];

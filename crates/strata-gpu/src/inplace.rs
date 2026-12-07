@@ -193,7 +193,8 @@ impl GuestInPlaceTracker {
 
     /// Retires all tracked shader writes for flights `<= completed_flight`.
     pub fn retire_flight(&mut self, completed_flight: u64) {
-        self.flight_writes.retain(|w| w.flight_id > completed_flight);
+        self.flight_writes
+            .retain(|w| w.flight_id > completed_flight);
     }
 
     /// Splits `[start, end)` into reader-only subranges and writer-active subranges

@@ -209,7 +209,10 @@ impl LdsHazardReport {
     }
 }
 
-fn classify_lds_inst(inst: &Inst, const_vgprs: &[Option<u32>; 256]) -> Option<(LdsAccessKind, LdsRegion)> {
+fn classify_lds_inst(
+    inst: &Inst,
+    const_vgprs: &[Option<u32>; 256],
+) -> Option<(LdsAccessKind, LdsRegion)> {
     let make_region = |addr: u8, offset: u16, width: u32| -> LdsRegion {
         if let Some(base) = const_vgprs[usize::from(addr)] {
             LdsRegion {
@@ -226,11 +229,21 @@ fn classify_lds_inst(inst: &Inst, const_vgprs: &[Option<u32>; 256]) -> Option<(L
         }
     };
     match *inst {
-        Inst::DsReadB32 { addr, offset, .. } => Some((LdsAccessKind::Read, make_region(addr, offset, 4))),
-        Inst::DsReadB64 { addr, offset, .. } => Some((LdsAccessKind::Read, make_region(addr, offset, 8))),
-        Inst::DsWriteB32 { addr, offset, .. } => Some((LdsAccessKind::Write, make_region(addr, offset, 4))),
-        Inst::DsWriteB64 { addr, offset, .. } => Some((LdsAccessKind::Write, make_region(addr, offset, 8))),
-        Inst::DsAddU32 { addr, offset, .. } => Some((LdsAccessKind::Atomic, make_region(addr, offset, 4))),
+        Inst::DsReadB32 { addr, offset, .. } => {
+            Some((LdsAccessKind::Read, make_region(addr, offset, 4)))
+        }
+        Inst::DsReadB64 { addr, offset, .. } => {
+            Some((LdsAccessKind::Read, make_region(addr, offset, 8)))
+        }
+        Inst::DsWriteB32 { addr, offset, .. } => {
+            Some((LdsAccessKind::Write, make_region(addr, offset, 4)))
+        }
+        Inst::DsWriteB64 { addr, offset, .. } => {
+            Some((LdsAccessKind::Write, make_region(addr, offset, 8)))
+        }
+        Inst::DsAddU32 { addr, offset, .. } => {
+            Some((LdsAccessKind::Atomic, make_region(addr, offset, 4)))
+        }
         _ => None,
     }
 }
@@ -411,9 +424,23 @@ mod tests {
     #[test]
     fn barrier_separates_write_and_read_making_program_fold_safe() {
         let prog = vec![
-            di(0, Inst::DsWriteB32 { addr: 0, data: 1, offset: 0 }),
+            di(
+                0,
+                Inst::DsWriteB32 {
+                    addr: 0,
+                    data: 1,
+                    offset: 0,
+                },
+            ),
             di(2, Inst::SBarrier),
-            di(3, Inst::DsReadB32 { dst: 2, addr: 0, offset: 0 }),
+            di(
+                3,
+                Inst::DsReadB32 {
+                    dst: 2,
+                    addr: 0,
+                    offset: 0,
+                },
+            ),
         ];
         let report = analyze_lds_hazards(&prog, true);
         assert!(report.hazards.is_empty());
@@ -424,8 +451,22 @@ mod tests {
     #[test]
     fn unbarriered_write_then_read_reports_raw_hazard() {
         let prog = vec![
-            di(0, Inst::DsWriteB32 { addr: 0, data: 1, offset: 0 }),
-            di(2, Inst::DsReadB32 { dst: 2, addr: 0, offset: 0 }),
+            di(
+                0,
+                Inst::DsWriteB32 {
+                    addr: 0,
+                    data: 1,
+                    offset: 0,
+                },
+            ),
+            di(
+                2,
+                Inst::DsReadB32 {
+                    dst: 2,
+                    addr: 0,
+                    offset: 0,
+                },
+            ),
         ];
         let report = analyze_lds_hazards(&prog, true);
         assert_eq!(report.hazards.len(), 1);
@@ -437,11 +478,25 @@ mod tests {
     fn lds_batch_collapses_consecutive_writes_and_reads() {
         let mut prog = Vec::new();
         for i in 0..8 {
-            prog.push(di(i * 2, Inst::DsWriteB32 { addr: 0, data: 1, offset: (i * 4) as u16 }));
+            prog.push(di(
+                i * 2,
+                Inst::DsWriteB32 {
+                    addr: 0,
+                    data: 1,
+                    offset: (i * 4) as u16,
+                },
+            ));
         }
         prog.push(di(16, Inst::SBarrier));
         for i in 0..8 {
-            prog.push(di(18 + i * 2, Inst::DsReadB32 { dst: 2, addr: 0, offset: (i * 4) as u16 }));
+            prog.push(di(
+                18 + i * 2,
+                Inst::DsReadB32 {
+                    dst: 2,
+                    addr: 0,
+                    offset: (i * 4) as u16,
+                },
+            ));
         }
         let unbatched = analyze_lds_hazards(&prog, false);
         let batched = analyze_lds_hazards(&prog, true);

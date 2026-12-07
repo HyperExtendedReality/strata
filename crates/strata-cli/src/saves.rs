@@ -250,15 +250,12 @@ pub fn verify_sha256_manifest(dir: &Path) -> io::Result<usize> {
 /// `ASAV` magic header (either at offset 0 or after a PS5 wrapper prefix) and
 /// normalizing platform header bytes.
 pub fn convert_ps5_asav_bytes(input: &[u8]) -> io::Result<Vec<u8>> {
-    let pos = input
-        .windows(4)
-        .position(|w| w == b"ASAV")
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "input does not contain an ASAV save header",
-            )
-        })?;
+    let pos = input.windows(4).position(|w| w == b"ASAV").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "input does not contain an ASAV save header",
+        )
+    })?;
     Ok(input[pos..].to_vec())
 }
 
@@ -285,7 +282,11 @@ pub fn export_f1_bundle(profile_root: &Path, dest_dir: &Path) -> io::Result<usiz
 }
 
 /// F1 in-menu save import: restores `saves/` and `storage/` from a previously exported bundle.
-pub fn import_f1_bundle(bundle_dir: &Path, profile_root: &Path, replace: bool) -> io::Result<usize> {
+pub fn import_f1_bundle(
+    bundle_dir: &Path,
+    profile_root: &Path,
+    replace: bool,
+) -> io::Result<usize> {
     if !bundle_dir.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

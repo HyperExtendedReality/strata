@@ -32,9 +32,7 @@ pub struct LiveAtomicSwitches {
 impl Default for LiveAtomicSwitches {
     fn default() -> Self {
         Self {
-            overlay_visible: AtomicBool::new(
-                std::env::var("STRATA_OVERLAY").as_deref() == Ok("1"),
-            ),
+            overlay_visible: AtomicBool::new(std::env::var("STRATA_OVERLAY").as_deref() == Ok("1")),
             fps_only: AtomicBool::new(std::env::var("STRATA_FPS_ONLY").as_deref() == Ok("1")),
             cas_enabled: AtomicBool::new(std::env::var("STRATA_CAS").as_deref() == Ok("1")),
             fg_enabled: AtomicBool::new(std::env::var("STRATA_FG").as_deref() == Ok("1")),
@@ -61,7 +59,8 @@ impl LiveAtomicSwitches {
         let val = change.new_value.as_deref();
         match change.key.as_str() {
             "STRATA_OVERLAY" => {
-                self.overlay_visible.store(parse_bool(val), Ordering::Relaxed);
+                self.overlay_visible
+                    .store(parse_bool(val), Ordering::Relaxed);
                 true
             }
             "STRATA_FPS_ONLY" => {
@@ -327,7 +326,13 @@ impl OverlayLocale {
     }
 
     pub fn parse(code: &str) -> Self {
-        match code.trim().to_ascii_lowercase().split(['-', '_']).next().unwrap_or("en") {
+        match code
+            .trim()
+            .to_ascii_lowercase()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("en")
+        {
             "es" => Self::Es,
             "fr" => Self::Fr,
             "de" => Self::De,
@@ -387,7 +392,10 @@ pub fn warmup_restart_needed(cache_dir: &std::path::Path, build_version: &str) -
 }
 
 /// Writes the version-keyed `warmed` marker after a clean run completes first-run warming.
-pub fn write_warmed_marker(cache_dir: &std::path::Path, build_version: &str) -> std::io::Result<()> {
+pub fn write_warmed_marker(
+    cache_dir: &std::path::Path,
+    build_version: &str,
+) -> std::io::Result<()> {
     strata_gpu::present::write_atomic(
         &cache_dir.join("warmed"),
         format!("{}\n", build_version.trim()).as_bytes(),
@@ -398,7 +406,10 @@ pub fn write_warmed_marker(cache_dir: &std::path::Path, build_version: &str) -> 
 ///
 /// Opt-in ~30 s auto-restart after world entry on the first run of a new build to clear
 /// the first-run ~14 fps lock.
-pub fn first_start_restart_delay_secs(cache_dir: &std::path::Path, build_version: &str) -> Option<u64> {
+pub fn first_start_restart_delay_secs(
+    cache_dir: &std::path::Path,
+    build_version: &str,
+) -> Option<u64> {
     let raw = std::env::var("STRATA_FIRST_START_RESTART").ok()?;
     let trimmed = raw.trim();
     if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.is_empty() {
@@ -459,7 +470,10 @@ impl LoadingScreenState {
         self.active_archive = active_archive.to_string();
         self.pipelines_hydrated = pipelines_hydrated;
         self.pipelines_total = pipelines_total;
-        if pipelines_total > 0 && pipelines_hydrated >= pipelines_total && directstorage_mb_s <= 0.01 {
+        if pipelines_total > 0
+            && pipelines_hydrated >= pipelines_total
+            && directstorage_mb_s <= 0.01
+        {
             self.active = false;
             self.audio_auto_muted = false;
         }
@@ -502,7 +516,11 @@ impl LoadingScreenState {
                 self.pipelines_hydrated,
                 self.pipelines_total,
                 self.progress_ratio() * 100.0,
-                if self.should_mute_audio() { "MUTED" } else { "ON" }
+                if self.should_mute_audio() {
+                    "MUTED"
+                } else {
+                    "ON"
+                }
             ),
         ]
     }

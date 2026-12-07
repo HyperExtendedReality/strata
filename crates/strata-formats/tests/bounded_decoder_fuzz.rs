@@ -70,7 +70,11 @@ struct XorShift64(u64);
 
 impl XorShift64 {
     fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
@@ -122,7 +126,10 @@ fn xma1_seed_header() -> Vec<u8> {
 
 fn fuzz_xma1_waveformat(rng: &mut XorShift64) {
     let seed = xma1_seed_header();
-    assert_eq!(xma::parse_xma1_waveformat(&seed).unwrap().total_channels(), 3);
+    assert_eq!(
+        xma::parse_xma1_waveformat(&seed).unwrap().total_channels(),
+        3
+    );
     for _ in 0..4096 {
         let input = rng.mutate(&seed);
         if let Ok(format) = xma::parse_xma1_waveformat(&input) {
@@ -130,7 +137,12 @@ fn fuzz_xma1_waveformat(rng: &mut XorShift64) {
             assert!((1..=xma::MAX_CHANNELS).contains(&n));
             assert!(xma::XMA1_HEADER_BYTES + n * xma::XMA1_STREAM_BYTES <= input.len());
             assert!(format.total_channels() <= xma::MAX_CHANNELS);
-            assert!(format.streams.iter().all(|s| s.sample_rate == format.sample_rate()));
+            assert!(
+                format
+                    .streams
+                    .iter()
+                    .all(|s| s.sample_rate == format.sample_rate())
+            );
         }
     }
 }
@@ -145,15 +157,18 @@ fn fuzz_xma_packets(rng: &mut XorShift64) {
             for p in 0..packets {
                 if rng.below(2) == 0 {
                     // Plausible header: few frames, small offset, no skip.
-                    let word: u32 =
-                        (1 + rng.below(4) as u32) << 26 | (rng.below(64) as u32) << 11;
+                    let word: u32 = (1 + rng.below(4) as u32) << 26 | (rng.below(64) as u32) << 11;
                     data[p * xma::PACKET_BYTES..][..4].copy_from_slice(&word.to_be_bytes());
                 }
             }
             if let Ok(pcm) = decoder.decode_packets(&data) {
                 // A packet cannot yield more than 63 frames per channel.
                 let max = packets * 63 * xma::FRAME_SAMPLES * usize::from(channels);
-                assert!(pcm.len() <= max, "{} samples from {packets} packets", pcm.len());
+                assert!(
+                    pcm.len() <= max,
+                    "{} samples from {packets} packets",
+                    pcm.len()
+                );
                 assert!(pcm.iter().all(|s| s.is_finite()), "non-finite PCM");
             }
             if rng.below(8) == 0 {
@@ -227,7 +242,11 @@ fn fuzz_texture_layouts(rng: &mut XorShift64) {
             // Include zero and out-of-range extents.
             width: [0, 1 + rng.below(96) as u32, 20_000][usize::from(rng.below(16) != 0)],
             height: 1 + rng.below(64) as u32,
-            depth: if dimension == Dimension::Tex3d { 1 + rng.below(4) as u32 } else { 1 },
+            depth: if dimension == Dimension::Tex3d {
+                1 + rng.below(4) as u32
+            } else {
+                1
+            },
             mips: rng.below(6) as u32,
             element_bytes: [1, 2, 4, 8, 16, 3][rng.below(6)],
             block_dim: [1, 4, 2][rng.below(3)],
@@ -238,7 +257,11 @@ fn fuzz_texture_layouts(rng: &mut XorShift64) {
             continue;
         };
         // Small descriptions must produce small surfaces.
-        assert!(layout.total_size <= 64 << 20, "{desc:?} -> {}", layout.total_size);
+        assert!(
+            layout.total_size <= 64 << 20,
+            "{desc:?} -> {}",
+            layout.total_size
+        );
         let mut tiled = vec![0u8; layout.total_size as usize];
         rng.fill(&mut tiled);
         let mip = rng.below(layout.mips.len() + 1) as u32; // includes one past the end
@@ -255,7 +278,10 @@ fn fuzz_texture_layouts(rng: &mut XorShift64) {
         let b = layout.detile_mip_simd(mip, 0, &tiled, &mut simd);
         if let (Ok(()), Ok(copied)) = (a, b) {
             assert_eq!(copied, need, "{desc:?} mip {mip}");
-            assert_eq!(scalar, simd, "scalar and SIMD detile differ for {desc:?} mip {mip}");
+            assert_eq!(
+                scalar, simd,
+                "scalar and SIMD detile differ for {desc:?} mip {mip}"
+            );
             compared += 1;
         }
         // Truncated tiled input and short output must fail, never panic.
@@ -263,10 +289,17 @@ fn fuzz_texture_layouts(rng: &mut XorShift64) {
         let _ = layout.detile_mip(mip, 0, &tiled[..cut], &mut scalar);
         let _ = layout.detile_mip_simd(mip, 0, &tiled[..cut], &mut simd);
         if need > 0 {
-            assert!(layout.detile_mip(mip, 0, &tiled, &mut scalar[..need - 1]).is_err());
+            assert!(
+                layout
+                    .detile_mip(mip, 0, &tiled, &mut scalar[..need - 1])
+                    .is_err()
+            );
         }
     }
-    assert!(compared > 0, "no texture case reached the scalar/SIMD comparison");
+    assert!(
+        compared > 0,
+        "no texture case reached the scalar/SIMD comparison"
+    );
 }
 
 #[test]
@@ -274,6 +307,10 @@ fn bounded_decoder_fuzz_suite() {
     bounded("xma1_waveformat", 0x0165_0001, fuzz_xma1_waveformat);
     bounded("xma_packets", 0x0166_0002, fuzz_xma_packets);
     bounded("wmapro_frames", 0x3a3a_0003, fuzz_wmapro_frames);
-    bounded("bcpack_tables_and_index", 0xbc7a_0004, fuzz_bcpack_tables_and_index);
+    bounded(
+        "bcpack_tables_and_index",
+        0xbc7a_0004,
+        fuzz_bcpack_tables_and_index,
+    );
     bounded("texture_layouts", 0x7e57_0005, fuzz_texture_layouts);
 }

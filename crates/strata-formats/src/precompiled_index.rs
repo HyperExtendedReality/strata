@@ -73,9 +73,9 @@ fn resolve_precompiled_dir(dir: &Path) -> PathBuf {
 /// is already present and populated (> [`MIN_INDEX_BYTES`] bytes) beside `dir`.
 pub fn precompiled_index_present(dir: &Path) -> bool {
     let precompiled = resolve_precompiled_dir(dir);
-    ["index.txt", "index-warm.txt"].iter().any(|file| {
-        fs::metadata(precompiled.join(file)).is_ok_and(|m| m.len() > MIN_INDEX_BYTES)
-    })
+    ["index.txt", "index-warm.txt"]
+        .iter()
+        .any(|file| fs::metadata(precompiled.join(file)).is_ok_and(|m| m.len() > MIN_INDEX_BYTES))
 }
 
 /// Extract program heads from a DXBC/XBCH shader container's `DXIL` or `ACCC`
@@ -94,12 +94,8 @@ pub fn extract_program_heads(container: &[u8]) -> Vec<ProgramHead> {
     if container.len() < 32 || &container[0..4] != b"DXBC" {
         return out;
     }
-    let part_count = u32::from_le_bytes([
-        container[28],
-        container[29],
-        container[30],
-        container[31],
-    ]) as usize;
+    let part_count =
+        u32::from_le_bytes([container[28], container[29], container[30], container[31]]) as usize;
     let table_end = match 32usize.checked_add(part_count.saturating_mul(4)) {
         Some(end) if end <= container.len() => end,
         _ => return out,
@@ -337,7 +333,8 @@ mod tests {
 
         assert!(!precompiled_index_present(&shader_cache));
 
-        let head: [u8; HEAD_LEN] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+        let head: [u8; HEAD_LEN] =
+            std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
         let mut payload = head.to_vec();
         payload.extend_from_slice(&[0xAA; 16]);
         let container = make_dxbc_container(b"ACCC", &payload);
@@ -345,12 +342,19 @@ mod tests {
         let first = index_container(&precompiled, &container).unwrap();
         assert_eq!(first, 1);
         let second = index_container(&precompiled, &container).unwrap();
-        assert_eq!(second, 0, "duplicate container must not append duplicate line");
+        assert_eq!(
+            second, 0,
+            "duplicate container must not append duplicate line"
+        );
 
         let hits = lookup_program_head(&precompiled, &head).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].stage, "Compute");
-        assert!(precompiled.join(format!("{}.cdxil", hits[0].container_hash)).exists());
+        assert!(
+            precompiled
+                .join(format!("{}.cdxil", hits[0].container_hash))
+                .exists()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

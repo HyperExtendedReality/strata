@@ -110,7 +110,9 @@ pub fn surface_cache_key(model: &SurfaceModel, src: &[u8]) -> u64 {
 fn surface_cache_key_of(identity: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    identity.iter().fold(FNV_OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME))
+    identity.iter().fold(FNV_OFFSET, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(FNV_PRIME)
+    })
 }
 
 /// The Vulkan format a translated shader may read a GFX10 format as.
@@ -971,7 +973,9 @@ impl Default for TextureCache {
             wave_promoter: crate::mem_defense::WaveResidencyPromoter::new(),
             bar_copy_planner: crate::mem_defense::DirectBarCopyPlanner::default(),
             hardened_slots: crate::mem_defense::HardenedSlotTable::new(65_536),
-            hole_reuse_pool: crate::mem_defense::VramHoleReusePool::new(16 * crate::mem_defense::MIB),
+            hole_reuse_pool: crate::mem_defense::VramHoleReusePool::new(
+                16 * crate::mem_defense::MIB,
+            ),
         }
     }
 }
@@ -1443,7 +1447,10 @@ impl TextureCache {
             self.key_by_slot.get(&slot).is_some_and(|key| {
                 // An image title memory is still owed stays until it is paid.
                 !owed.iter().any(|w| w.key == *key)
-                    && self.textures.get(key).is_some_and(|entry| entry.pending.is_none())
+                    && self
+                        .textures
+                        .get(key)
+                        .is_some_and(|entry| entry.pending.is_none())
             })
         });
         let mut count = 0usize;
@@ -2261,7 +2268,9 @@ impl TextureCache {
         let mut first_error = None;
         let mut retry = Vec::new();
         for w in owed {
-            if let Err(error) = self.write_back_as(runner, w.words, w.depth, &write_bytes, &read_bytes) {
+            if let Err(error) =
+                self.write_back_as(runner, w.words, w.depth, &write_bytes, &read_bytes)
+            {
                 first_error.get_or_insert(error);
                 retry.push(w);
             }
@@ -2593,12 +2602,20 @@ mod tests {
             d.depth = 3;
             d.last_level = 1;
             let m = TextureCache::model(&d.encode(), None).unwrap();
-            let src: Vec<u8> = (0..m.footprint().unwrap()).map(|i| (i * 7 + 3) as u8).collect();
-            assert_eq!(detile_like_gpu(&m, &src), m.detile_levels(&src).unwrap(), "SW {sw}");
+            let src: Vec<u8> = (0..m.footprint().unwrap())
+                .map(|i| (i * 7 + 3) as u8)
+                .collect();
+            assert_eq!(
+                detile_like_gpu(&m, &src),
+                m.detile_levels(&src).unwrap(),
+                "SW {sw}"
+            );
         }
         // Modes the CPU model refuses have no GPU jobs either.
-        assert!(TextureCache::model(&desc(16, 16, 24).encode(), None)
-            .is_ok_and(|m| m.gpu_detile_jobs().is_none()));
+        assert!(
+            TextureCache::model(&desc(16, 16, 24).encode(), None)
+                .is_ok_and(|m| m.gpu_detile_jobs().is_none())
+        );
     }
 
     #[test]
@@ -2742,7 +2759,10 @@ mod tests {
         assert_eq!(batch[0], (0x1000, 0..4096));
 
         // Tightened dirty-mip span clamps to selected texture span.
-        assert_eq!(tighten_dirty_mip_span(0x1000, 0x2000, 0x1200, 0x1800), Some(0x1200..0x1800));
+        assert_eq!(
+            tighten_dirty_mip_span(0x1000, 0x2000, 0x1200, 0x1800),
+            Some(0x1200..0x1800)
+        );
         assert_eq!(tighten_dirty_mip_span(0x1000, 0x2000, 0x3000, 0x4000), None);
         assert_eq!(
             q.enqueue_trusted_dirty_mip(0x1000, 0x1000, 0x2000, 0x0800, 0x1800),
@@ -2885,7 +2905,12 @@ impl TextureUploadBudgetConfig {
         crate::envx::var(primary)
             .or_else(|_| crate::envx::var(legacy))
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
             .unwrap_or(default)
     }
 
@@ -2997,7 +3022,12 @@ pub fn partial_detile_enabled() -> bool {
     crate::envx::var("STRATA_PARTIAL_DETILE")
         .or_else(|_| crate::envx::var("VESPER_PARTIAL_DETILE"))
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -3149,7 +3179,12 @@ pub fn sampled_evict_enabled() -> bool {
     crate::envx::var("STRATA_SAMPLED_EVICT")
         .or_else(|_| crate::envx::var("SCARLETT_SAMPLED_EVICT"))
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -3260,7 +3295,12 @@ pub fn clamp_texture_dimensions(width: u32, height: u32, max_dim: Option<u32>) -
 pub fn textures_in_pc_enabled() -> bool {
     crate::envx::var("STRATA_TEXTURES_IN_PC")
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -3269,7 +3309,12 @@ pub fn textures_in_pc_enabled() -> bool {
 pub fn textures_back_enabled() -> bool {
     crate::envx::var("STRATA_TEXTURES_BACK")
         .ok()
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -3324,7 +3369,8 @@ impl SystemRamTextureFallback {
     /// Select hottest system-RAM textures to migrate back to VRAM when
     /// `available_vram_bytes` headroom is available.
     pub fn drain_migrate_back(&mut self, available_vram_bytes: u64) -> Vec<u64> {
-        if !self.migrate_back_enabled || available_vram_bytes == 0 || self.host_textures.is_empty() {
+        if !self.migrate_back_enabled || available_vram_bytes == 0 || self.host_textures.is_empty()
+        {
             return Vec::new();
         }
         let mut cands: Vec<HostFallbackTexture> = self.host_textures.values().copied().collect();
@@ -3478,21 +3524,27 @@ mod streaming_budget_and_eviction_tests {
 
     #[test]
     fn persistent_store_round_trips_through_the_live_detile_path() {
-        let dir = std::env::temp_dir()
-            .join(format!("strata_texture_store_live_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("strata_texture_store_live_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cache = TextureCache::new();
         cache.attach_store(crate::texstore::TextureStore::open(&dir).unwrap());
         let model_for = |sw: u8, layers: u32, last_level: u8| {
             let mut d = ImageDescriptor::decode([0; 8]);
             (d.width, d.height, d.sw_mode, d.format) = (24, 16, sw, 56);
-            d.kind = if layers > 1 { ImageKind::Tex2DArray } else { ImageKind::Tex2D };
+            d.kind = if layers > 1 {
+                ImageKind::Tex2DArray
+            } else {
+                ImageKind::Tex2D
+            };
             d.depth = layers;
             d.last_level = last_level;
             TextureCache::model(&d.encode(), None).unwrap()
         };
         let base = model_for(9, 1, 0);
-        let src: Vec<u8> = (0..base.footprint().unwrap()).map(|i| (i * 11) as u8).collect();
+        let src: Vec<u8> = (0..base.footprint().unwrap())
+            .map(|i| (i * 11) as u8)
+            .collect();
         let first = cache.detile_or_store(&base, &src).unwrap();
         assert_eq!(cache.store_hits, 0);
         assert_eq!(cache.detile_or_store(&base, &src).unwrap(), first);

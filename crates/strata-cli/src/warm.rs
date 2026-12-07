@@ -71,7 +71,10 @@ pub fn check_cache_freshness(cache_dir: &Path, current_build: &str) -> CacheFres
 /// Records `current_build` into `cache_dir/last-build.txt` after warming completes (Item 7.3).
 pub fn write_last_build(cache_dir: &Path, current_build: &str) -> io::Result<()> {
     fs::create_dir_all(cache_dir)?;
-    fs::write(cache_dir.join(LAST_BUILD_FILE), format!("{}\n", current_build.trim()))
+    fs::write(
+        cache_dir.join(LAST_BUILD_FILE),
+        format!("{}\n", current_build.trim()),
+    )
 }
 
 /// Returns true when shader warming is explicitly bypassed via `STRATA_WARM=0`.
@@ -180,7 +183,10 @@ pub fn command() -> Result<(), String> {
         return if status.is_warm() {
             Ok(())
         } else {
-            Err(format!("cache not warm for build {current_build}: {:?}", status))
+            Err(format!(
+                "cache not warm for build {current_build}: {:?}",
+                status
+            ))
         };
     }
     if rest_mode && !is_on_ac_power() {

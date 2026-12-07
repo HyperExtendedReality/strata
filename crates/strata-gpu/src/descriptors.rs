@@ -603,8 +603,14 @@ impl DescriptorState {
     }
 
     /// Write or defer a descriptor slot overwrite guarded by active-list sequence barriers.
-    pub fn write_or_defer_slot(&mut self, slot_index: u32, kind: SlotKind, resource_va: u64) -> bool {
-        self.deferred_writer.write_or_defer(slot_index, kind, resource_va)
+    pub fn write_or_defer_slot(
+        &mut self,
+        slot_index: u32,
+        kind: SlotKind,
+        resource_va: u64,
+    ) -> bool {
+        self.deferred_writer
+            .write_or_defer(slot_index, kind, resource_va)
     }
 
     /// Flush all deferred descriptor writes whose active-list sequence barrier
@@ -646,7 +652,10 @@ impl DescriptorState {
         heap_id: u64,
         index: usize,
     ) -> Option<(UnalignedBufferView, usize)> {
-        let view = self.heaps.get(&heap_id)?.read_unaligned_buffer_view(index)?;
+        let view = self
+            .heaps
+            .get(&heap_id)?
+            .read_unaligned_buffer_view(index)?;
         let copy_bytes = (view.byte_size as usize).min(64 * 1024);
         Some((view, copy_bytes))
     }
@@ -694,7 +703,8 @@ impl DescriptorState {
 
     /// Preserves an unknown DXGI view format on a descriptor slot.
     pub fn preserve_unknown_view_format(&mut self, heap_id: u64, slot: usize, dxgi_format: u32) {
-        self.unknown_view_formats.insert((heap_id, slot), dxgi_format);
+        self.unknown_view_formats
+            .insert((heap_id, slot), dxgi_format);
     }
 
     /// Clamps `ResourceMinLODClamp` against the texture's mip count.
@@ -929,8 +939,10 @@ impl DeferredSlotRetirer {
     pub const RETIRE_DELAY_FRAMES: u64 = 3;
 
     pub fn retire_resource(&mut self, resource_id: u64, current_frame: u64) {
-        self.pending
-            .push((resource_id, current_frame.saturating_add(Self::RETIRE_DELAY_FRAMES)));
+        self.pending.push((
+            resource_id,
+            current_frame.saturating_add(Self::RETIRE_DELAY_FRAMES),
+        ));
     }
 
     /// Collect all resources whose 3-frame grace window has elapsed at `current_frame`.
@@ -1010,8 +1022,7 @@ pub fn placed_normal_enabled_from<F>(get: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    get("STRATA_PLACED_NORMAL")
-        .is_none_or(|v| v.trim() != "0")
+    get("STRATA_PLACED_NORMAL").is_none_or(|v| v.trim() != "0")
 }
 
 /// Zeroes ABI padding words (`resource[1]`, `resource[13]`) in a placed
@@ -1171,7 +1182,6 @@ mod extra_descriptor_tests {
     }
 }
 
-
 /// Typed descriptor slot kind used to emit safe typed null descriptors instead of
 /// untyped zero words when clearing or deferring overwrites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1234,7 +1244,10 @@ impl DeferredDescriptorWriter {
     /// the write is deferred behind `active_list_sequence` to prevent live-list TOCTOU.
     pub fn write_or_defer(&mut self, slot_index: u32, kind: SlotKind, resource_va: u64) -> bool {
         if self.active_list_sequence > self.completed_sequence
-            || self.pending.iter().any(|write| write.slot_index == slot_index)
+            || self
+                .pending
+                .iter()
+                .any(|write| write.slot_index == slot_index)
         {
             self.pending.push(DeferredSlotWrite {
                 slot_index,
@@ -1257,8 +1270,11 @@ impl DeferredDescriptorWriter {
         let mut remaining = Vec::new();
         let mut blocked_slots = std::collections::HashSet::new();
         for w in self.pending.drain(..) {
-            if w.barrier_sequence <= self.completed_sequence && !blocked_slots.contains(&w.slot_index) {
-                self.live_slots.insert(w.slot_index, (w.kind, w.resource_va));
+            if w.barrier_sequence <= self.completed_sequence
+                && !blocked_slots.contains(&w.slot_index)
+            {
+                self.live_slots
+                    .insert(w.slot_index, (w.kind, w.resource_va));
                 self.applied_count += 1;
                 flushed += 1;
             } else {
@@ -1424,7 +1440,6 @@ mod deferred_descriptor_tests {
         assert_eq!(small.clamped_size_bytes, 256);
     }
 }
-
 
 // ============================================================================
 // Items 7, 8, 17, 20, 21, 32, 36:
@@ -1879,7 +1894,8 @@ impl DynamicDescriptorChunkPool {
     }
 
     pub fn reset_frame(&self) {
-        self.next_global.store(0, std::sync::atomic::Ordering::Release);
+        self.next_global
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1951,7 +1967,10 @@ mod descriptor_extension_tests {
         assert!(r.retire_completed(10).is_empty());
         assert_eq!(
             r.retire_completed(11),
-            vec![RetiredView { view_va: 0x1000, retire_after: 11 }]
+            vec![RetiredView {
+                view_va: 0x1000,
+                retire_after: 11
+            }]
         );
     }
 
@@ -1967,7 +1986,11 @@ mod descriptor_extension_tests {
         assert_eq!(r.complete_upload(3, 1, 7), None);
         assert_eq!(r.pending_count(), 1);
         assert_eq!(r.complete_upload(3, 2, 8), Some(0x3000));
-        let mut retired: Vec<u64> = r.retire_completed(u64::MAX).iter().map(|v| v.view_va).collect();
+        let mut retired: Vec<u64> = r
+            .retire_completed(u64::MAX)
+            .iter()
+            .map(|v| v.view_va)
+            .collect();
         retired.sort_unstable();
         assert_eq!(retired, [0x1000, 0x2000]);
         assert_eq!(r.retiring_count(), 0);
@@ -2187,10 +2210,13 @@ mod missing_descriptor_improvements_tests {
         assert!(unread.is_empty());
 
         assert_eq!(
-            TextureSweepMode::from_lookup(|k| (k == "STRATA_TEXTURE_SWEEP").then(|| "active".into())),
+            TextureSweepMode::from_lookup(
+                |k| (k == "STRATA_TEXTURE_SWEEP").then(|| "active".into())
+            ),
             TextureSweepMode::Active
         );
-        let every4 = TextureSweepMode::from_lookup(|k| (k == "STRATA_TEXTURE_SWEEP").then(|| "4".into()));
+        let every4 =
+            TextureSweepMode::from_lookup(|k| (k == "STRATA_TEXTURE_SWEEP").then(|| "4".into()));
         assert_eq!(every4, TextureSweepMode::EveryNSubmissions(4));
         assert!(every4.should_sweep(8));
         assert!(!every4.should_sweep(7));

@@ -11,10 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Encodes `(submission, list, command, kind)` into a 64-bit GPU checkpoint/marker
 /// for `VK_NV_device_diagnostic_checkpoints` / `VK_AMD_buffer_marker` (Item 11).
 pub const fn encode_gpu_marker(submission: u16, list: u16, command: u16, kind: u16) -> u64 {
-    ((submission as u64) << 48)
-        | ((list as u64) << 32)
-        | ((command as u64) << 16)
-        | (kind as u64)
+    ((submission as u64) << 48) | ((list as u64) << 32) | ((command as u64) << 16) | (kind as u64)
 }
 
 /// Decodes a 64-bit GPU checkpoint/marker back into `(submission, list, command, kind)`.
@@ -90,13 +87,16 @@ pub unsafe fn query_ext_device_fault_info(
 ) -> Option<ExtDeviceFaultReport> {
     let ext = ash::ext::device_fault::Device::new(instance, device);
     let mut counts = vk::DeviceFaultCountsEXT::default();
-    if unsafe { (ext.fp().get_device_fault_info_ext)(device.handle(), &mut counts, std::ptr::null_mut()) }
-        != vk::Result::SUCCESS
+    if unsafe {
+        (ext.fp().get_device_fault_info_ext)(device.handle(), &mut counts, std::ptr::null_mut())
+    } != vk::Result::SUCCESS
     {
         return None;
     }
-    let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
-    let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+    let mut addrs =
+        vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+    let mut vendors =
+        vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
     let mut info = vk::DeviceFaultInfoEXT::default();
     if !addrs.is_empty() {
         info.p_address_infos = addrs.as_mut_ptr();
@@ -160,8 +160,8 @@ impl GpuMarkerEmitter {
         nv_enabled: bool,
         amd_enabled: bool,
     ) -> Self {
-        let nv_checkpoints =
-            nv_enabled.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, device));
+        let nv_checkpoints = nv_enabled
+            .then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, device));
         let amd_buffer_marker =
             amd_enabled.then(|| ash::amd::buffer_marker::Device::new(instance, device));
         let amd_marker_buffer = if amd_buffer_marker.is_some() {
@@ -189,8 +189,7 @@ impl GpuMarkerEmitter {
         let buf = device.create_buffer(&buf_ci, None).ok()?;
         let req = device.get_buffer_memory_requirements(buf);
         let mem_props = instance.get_physical_device_memory_properties(pdev);
-        let needed =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let needed = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let mem_type = (0..mem_props.memory_type_count).find(|&i| {
             (req.memory_type_bits & (1 << i)) != 0
                 && mem_props.memory_types[i as usize]
@@ -272,7 +271,10 @@ impl GpuMarkerEmitter {
     }
 
     /// Queries `VK_NV_device_diagnostic_checkpoints` from `queue` after `VK_ERROR_DEVICE_LOST`.
-    pub unsafe fn query_nv_checkpoints(&self, queue: vk::Queue) -> Vec<(vk::PipelineStageFlags, u64)> {
+    pub unsafe fn query_nv_checkpoints(
+        &self,
+        queue: vk::Queue,
+    ) -> Vec<(vk::PipelineStageFlags, u64)> {
         let Some(nv) = &self.nv_checkpoints else {
             return Vec::new();
         };
@@ -463,7 +465,9 @@ impl TdrController {
         aftermath: &AftermathBridge,
         ext_fault: Option<&ExtDeviceFaultReport>,
     ) -> DeviceFaultDiagnostic {
-        let marker_word = emitter.read_amd_marker().or_else(|| emitter.last_marker_word());
+        let marker_word = emitter
+            .read_amd_marker()
+            .or_else(|| emitter.last_marker_word());
         let backend = if ext_fault.is_some() {
             FaultMarkerBackend::ExtDeviceFault
         } else {
@@ -566,7 +570,10 @@ mod tests {
     #[test]
     fn software_marker_emitter_tracks_last_emitted_word() {
         let emitter = GpuMarkerEmitter::software_only();
-        assert_eq!(emitter.backend(), FaultMarkerBackend::SoftwareBreadcrumbOnly);
+        assert_eq!(
+            emitter.backend(),
+            FaultMarkerBackend::SoftwareBreadcrumbOnly
+        );
         assert_eq!(emitter.last_marker_word(), None);
         let word = unsafe { emitter.emit_marker(vk::CommandBuffer::null(), 5, 2, 19, 1) };
         assert_eq!(emitter.last_marker_word(), Some(word));

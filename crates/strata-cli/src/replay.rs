@@ -277,7 +277,11 @@ pub fn compare_xbox_frames(
                     tile_x: tx,
                     tile_y: ty,
                     max_delta: max_d,
-                    mean_delta: if count > 0 { sum_d as f64 / count as f64 } else { 0.0 },
+                    mean_delta: if count > 0 {
+                        sum_d as f64 / count as f64
+                    } else {
+                        0.0
+                    },
                     matching_commands,
                 });
             }
@@ -347,9 +351,15 @@ pub fn parse_ppm_p6(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if magic != "P6" {
         return Err(format!("expected P6 PPM, got {magic}"));
     }
-    let width: u32 = next_token(&mut pos)?.parse().map_err(|_| "invalid PPM width")?;
-    let height: u32 = next_token(&mut pos)?.parse().map_err(|_| "invalid PPM height")?;
-    let maxval: u32 = next_token(&mut pos)?.parse().map_err(|_| "invalid PPM maxval")?;
+    let width: u32 = next_token(&mut pos)?
+        .parse()
+        .map_err(|_| "invalid PPM width")?;
+    let height: u32 = next_token(&mut pos)?
+        .parse()
+        .map_err(|_| "invalid PPM height")?;
+    let maxval: u32 = next_token(&mut pos)?
+        .parse()
+        .map_err(|_| "invalid PPM maxval")?;
     if maxval != 255 {
         return Err(format!("unsupported PPM maxval {maxval}"));
     }

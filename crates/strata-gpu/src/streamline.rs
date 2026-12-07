@@ -136,7 +136,13 @@ pub struct FgLetterboxRect {
 
 impl FgLetterboxRect {
     /// Compute centered 16:9 letterbox rect inside an ultrawide/tall output surface.
-    pub fn fit_aspect(surface_w: u32, surface_h: u32, content_w: u32, content_h: u32, clear_bars: bool) -> Self {
+    pub fn fit_aspect(
+        surface_w: u32,
+        surface_h: u32,
+        content_w: u32,
+        content_h: u32,
+        clear_bars: bool,
+    ) -> Self {
         let w = content_w.min(surface_w);
         let h = content_h.min(surface_h);
         Self {
@@ -224,7 +230,12 @@ impl OwnUpscalerPolicy {
         self.enabled && !has_dlss && vram_mb <= self.low_vram_threshold_mb
     }
 
-    pub fn resolve_render_extent(&self, output_extent: [u32; 2], vram_mb: u64, has_dlss: bool) -> [u32; 2] {
+    pub fn resolve_render_extent(
+        &self,
+        output_extent: [u32; 2],
+        vram_mb: u64,
+        has_dlss: bool,
+    ) -> [u32; 2] {
         if !self.should_force_half_scale(vram_mb, has_dlss) {
             return output_extent;
         }
@@ -375,7 +386,8 @@ mod tests {
         assert!(sl.push_fg_snapshot(10));
 
         sl.low_latency = LowLatencyController::new(LowLatencyProvider::NvidiaReflex, true);
-        sl.low_latency.emit_marker(1, LowLatencyMarker::PresentStart);
+        sl.low_latency
+            .emit_marker(1, LowLatencyMarker::PresentStart);
         assert_eq!(sl.low_latency.markers_emitted, 1);
 
         let own = OwnUpscalerPolicy {
@@ -385,7 +397,10 @@ mod tests {
         };
         assert!(own.should_force_half_scale(4096, false));
         assert!(!own.should_force_half_scale(4096, true));
-        assert_eq!(own.resolve_render_extent([1920, 1080], 4096, false), [960, 540]);
+        assert_eq!(
+            own.resolve_render_extent([1920, 1080], 4096, false),
+            [960, 540]
+        );
 
         let mut mfg = MfgUnlockerState {
             enabled: true,

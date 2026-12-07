@@ -484,7 +484,10 @@ pub fn run_cross_branch_raw_srv_reuse(module: &mut SsaModule) -> usize {
             !i.dead
                 && matches!(
                     i.op,
-                    SsaOp::BdaStore { .. } | SsaOp::BdaAtomic { .. } | SsaOp::WorkgroupBarrier
+                    SsaOp::BdaStore { .. }
+                        | SsaOp::BdaAtomic { .. }
+                        | SsaOp::WorkgroupBarrier
+                        | SsaOp::MemoryBarrier { .. }
                 )
         })
     });
@@ -728,6 +731,7 @@ pub(crate) fn has_side_effect(op: &SsaOp) -> bool {
             | SsaOp::SetMeshOutputs { .. }
             | SsaOp::TaskCounts { .. }
             | SsaOp::WorkgroupBarrier
+            | SsaOp::MemoryBarrier { .. }
             | SsaOp::WaveBallot64(_)
             | SsaOp::WaveBallot64Paired(_, _)
     )
@@ -753,7 +757,8 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
         | SsaOp::LocalThreadIndex
         | SsaOp::StageInput(_)
         | SsaOp::SpillLoad { .. }
-        | SsaOp::WorkgroupBarrier => {}
+        | SsaOp::WorkgroupBarrier
+        | SsaOp::MemoryBarrier { .. } => {}
         SsaOp::Phi { incoming } => {
             for (_, v) in incoming {
                 f(v);
@@ -798,7 +803,7 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
             f(a);
             f(b);
         }
-        | SsaOp::WaveAny(a)
+        SsaOp::WaveAny(a)
         | SsaOp::QuadSwap { val: a, .. }
         | SsaOp::QuadBroadcast { val: a, .. }
         | SsaOp::LdsLoadU32 { byte_addr: a }
@@ -1030,7 +1035,8 @@ pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
         | SsaOp::LocalThreadIndex
         | SsaOp::StageInput(_)
         | SsaOp::SpillLoad { .. }
-        | SsaOp::WorkgroupBarrier => {}
+        | SsaOp::WorkgroupBarrier
+        | SsaOp::MemoryBarrier { .. } => {}
         SsaOp::Phi { incoming } => {
             for &(_, v) in incoming {
                 f(v);
@@ -1303,8 +1309,22 @@ mod tests {
         let zero = module.emit(0, Ty::U32, SsaOp::ConstU32(0));
         let base_lo = module.emit(0, Ty::U32, SsaOp::ConstU32(0x1000));
         let four_lo = module.emit(0, Ty::U32, SsaOp::ConstU32(4));
-        let base = module.emit(0, Ty::U64, SsaOp::PackU64 { lo: base_lo, hi: zero });
-        let four = module.emit(0, Ty::U64, SsaOp::PackU64 { lo: four_lo, hi: zero });
+        let base = module.emit(
+            0,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: base_lo,
+                hi: zero,
+            },
+        );
+        let four = module.emit(
+            0,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: four_lo,
+                hi: zero,
+            },
+        );
         let alias = module.emit(0, Ty::U64, SsaOp::AddU64(base, four));
         let value = module.emit(0, Ty::U32, SsaOp::ConstU32(17));
         let replacement = module.emit(0, Ty::U32, SsaOp::ConstU32(23));
@@ -1407,7 +1427,14 @@ mod tests {
         let tid = unopt.emit(0, Ty::U32, SsaOp::ThreadId(0));
         let four = unopt.emit(0, Ty::U32, SsaOp::ConstU32(4));
         let off = unopt.emit(0, Ty::U32, SsaOp::MulU32(tid, four));
-        unopt.emit(0, Ty::U32, SsaOp::LdsStoreU32 { byte_addr: off, val: out });
+        unopt.emit(
+            0,
+            Ty::U32,
+            SsaOp::LdsStoreU32 {
+                byte_addr: off,
+                val: out,
+            },
+        );
 
         let mut opt_mod = unopt.clone();
         let stats = optimize(&mut opt_mod);
@@ -1746,7 +1773,10 @@ pub fn reuse_dominated_raw_srv_loads(module: &mut SsaModule) -> usize {
 fn is_mem_write_or_barrier(op: &SsaOp) -> bool {
     matches!(
         op,
-        SsaOp::BdaStore { .. } | SsaOp::BdaAtomic { .. } | SsaOp::WorkgroupBarrier
+        SsaOp::BdaStore { .. }
+            | SsaOp::BdaAtomic { .. }
+            | SsaOp::WorkgroupBarrier
+            | SsaOp::MemoryBarrier { .. }
     )
 }
 
@@ -2116,8 +2146,8 @@ pub fn bounded_in<'a>(
         Some(SsaOp::CvtF32U32(_)) | Some(SsaOp::CvtF32I32(_)) => true,
         // Zero-identity Add / Sub: x + 0.0 or x - 0.0 preserves boundedness of x.
         Some(SsaOp::AddF32(a, b)) => {
-            let zero_identity = finite_const_f32(defs, *a) == Some(0.0)
-                || finite_const_f32(defs, *b) == Some(0.0);
+            let zero_identity =
+                finite_const_f32(defs, *a) == Some(0.0) || finite_const_f32(defs, *b) == Some(0.0);
             if zero_identity {
                 if finite_const_f32(defs, *a) == Some(0.0) {
                     bounded_in(defs, *b, budget, visited)

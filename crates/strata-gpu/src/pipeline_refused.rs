@@ -137,7 +137,6 @@ mod tests {
     }
 }
 
-
 /// Named dropped-pipeline & texture slot comparison diagnostic record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedDroppedPipeline {
@@ -289,8 +288,7 @@ pub fn parse_pipeline_hash_list(raw: &str) -> HashSet<u64> {
 
 /// Reads `STRATA_SKIP_PIPELINES` (or `STRATA_SKIP_PIPELINES`) into a pre-build skip set (Item 1.2).
 pub fn skip_pipelines_from_env() -> HashSet<u64> {
-    let raw = crate::envx::var("STRATA_SKIP_PIPELINES")
-        .unwrap_or_default();
+    let raw = crate::envx::var("STRATA_SKIP_PIPELINES").unwrap_or_default();
     parse_pipeline_hash_list(&raw)
 }
 
@@ -307,14 +305,11 @@ pub fn should_skip_pipeline_prebuild(pipeline_hash: u64, skip_set: &HashSet<u64>
 
 /// Default `CS_DefragHeap_ComputeRelocations` compute pipeline hashes left out by default
 /// to prevent NVIDIA `nvlddmkm` event 14 / `0x02575b7c` GPU resets and save up to 12 ms/frame.
-pub const DEFAULT_DEFRAG_LEAVE_OUT_HASHES: [u64; 2] = [
-    0x0238_4a60_fda6_f2d0,
-    0x731a_3917_1b56_8298,
-];
+pub const DEFAULT_DEFRAG_LEAVE_OUT_HASHES: [u64; 2] =
+    [0x0238_4a60_fda6_f2d0, 0x731a_3917_1b56_8298];
 
 /// Warning surfaced when the user re-enables `CS_DefragHeap_ComputeRelocations` via F1 menu or env.
-pub const DEFRAG_REENABLE_WARNING: &str =
-    "WARNING: Re-enabling CS_DefragHeap_ComputeRelocations (02384a60fda6f2d0, 731a39171b568298) \
+pub const DEFRAG_REENABLE_WARNING: &str = "WARNING: Re-enabling CS_DefragHeap_ComputeRelocations (02384a60fda6f2d0, 731a39171b568298) \
      may trigger NVIDIA nvlddmkm event 14 / 0x02575b7c GPU resets and cost up to 12 ms/frame.";
 
 /// Policy for `STRATA_LEAVE_OUT` and the F1 menu toggle for `CS_DefragHeap_ComputeRelocations` (Item 1.23).
@@ -336,7 +331,10 @@ impl LeaveOutPolicy {
         let mut defrag_left_out = true;
         if let Some(raw) = get("STRATA_LEAVE_OUT") {
             let trimmed = raw.trim();
-            if trimmed == "0" || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
                 hashes.clear();
                 defrag_left_out = false;
             } else {
@@ -583,7 +581,8 @@ impl BackgroundPipelineCacheWriter {
                                 last_flush = std::time::Instant::now();
                             }
                         }
-                        Ok(BgCacheMsg::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        Ok(BgCacheMsg::Shutdown)
+                        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                             if dirty {
                                 stats.entries_written += pending.len() as u64;
                                 pending.clear();

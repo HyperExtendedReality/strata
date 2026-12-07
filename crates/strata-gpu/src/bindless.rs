@@ -7,7 +7,7 @@
 //!    Copy Queue remain invisible (bound to fallback slot 0) until their upload
 //!    fence completes, eliminating mid-upload page-fault device losses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Raw 128-bit console hardware descriptor (T# / V# / S#).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,11 +42,26 @@ struct SlotRecord {
     last_used_frame: u64,
 }
 
+/// Number of frames a freed bindless slot is held before it can be returned to
+/// the free list, ensuring all in-flight command lists referencing it have
+/// been submitted and retired.
+pub const SLOT_FREE_FRAME_HOLD: u64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredSlotFree {
+    slot: BindlessSlot,
+    freed_frame: u64,
+    retire_fence: u64,
+}
+
 #[derive(Debug)]
 pub struct BindlessManager {
     capacity: u32,
     next_slot: u32,
     free_slots: Vec<BindlessSlot>,
+    /// Freed host slots held until both `SLOT_FREE_FRAME_HOLD` frames have
+    /// elapsed and their in-flight `retire_fence` has completed.
+    deferred_frees: VecDeque<DeferredSlotFree>,
     cache: HashMap<HardwareDesc, SlotRecord>,
     /// Slots waiting on an async copy-queue fence before becoming visible.
     pending_uploads: Vec<(HardwareDesc, u64)>,
@@ -63,6 +78,7 @@ impl BindlessManager {
             capacity,
             next_slot: 1, // slot 0 = FALLBACK_SLOT
             free_slots: Vec::new(),
+            deferred_frees: VecDeque::new(),
             cache: HashMap::new(),
             pending_uploads: Vec::new(),
             inplace_active: std::collections::BTreeSet::new(),
@@ -200,6 +216,76 @@ impl BindlessManager {
     pub fn active_count(&self) -> usize {
         self.cache.len()
     }
+
+    /// Removes `desc` from the live cache and defers returning its host slot to
+    /// the free pool until both [`SLOT_FREE_FRAME_HOLD`] frames have elapsed
+    /// and `retire_fence` has completed on the GPU.
+    pub fn defer_free(
+        &mut self,
+        desc: HardwareDesc,
+        current_frame: u64,
+        retire_fence: u64,
+    ) -> Option<BindlessSlot> {
+        let desc = desc.normalized();
+        let rec = self.cache.remove(&desc)?;
+        self.pending_uploads.retain(|&(d, _)| d != desc);
+        self.relaxed_mirrors
+            .retain(|&alias, canonical| alias != desc && *canonical != desc);
+        self.inplace_active.remove(&rec.slot.0);
+        if rec.slot != FALLBACK_SLOT {
+            self.deferred_frees.push_back(DeferredSlotFree {
+                slot: rec.slot,
+                freed_frame: current_frame,
+                retire_fence,
+            });
+        }
+        Some(rec.slot)
+    }
+
+    /// Defers returning a raw bindless slot until [`SLOT_FREE_FRAME_HOLD`]
+    /// frames have elapsed and `retire_fence` has completed.
+    pub fn defer_free_slot(&mut self, slot: BindlessSlot, current_frame: u64, retire_fence: u64) {
+        if slot == FALLBACK_SLOT {
+            return;
+        }
+        self.inplace_active.remove(&slot.0);
+        self.deferred_frees.push_back(DeferredSlotFree {
+            slot,
+            freed_frame: current_frame,
+            retire_fence,
+        });
+    }
+
+    /// Reclaims all deferred-free slots whose frame hold (`>= SLOT_FREE_FRAME_HOLD`)
+    /// and GPU `retire_fence` have both completed, returning them to `free_slots`
+    /// and reporting the reclaimed slots so callers can clear host descriptors.
+    pub fn reclaim_retired_frees(
+        &mut self,
+        current_frame: u64,
+        completed_fence: u64,
+    ) -> Vec<BindlessSlot> {
+        let mut reclaimed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.deferred_frees.len());
+        while let Some(entry) = self.deferred_frees.pop_front() {
+            let frames_elapsed = current_frame.saturating_sub(entry.freed_frame);
+            if frames_elapsed >= SLOT_FREE_FRAME_HOLD && completed_fence >= entry.retire_fence {
+                self.free_slots.push(entry.slot);
+                reclaimed.push(entry.slot);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        self.deferred_frees = remaining;
+        reclaimed
+    }
+
+    pub fn deferred_free_count(&self) -> usize {
+        self.deferred_frees.len()
+    }
+
+    pub fn is_slot_deferred(&self, slot: BindlessSlot) -> bool {
+        self.deferred_frees.iter().any(|e| e.slot == slot)
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +334,64 @@ mod tests {
         assert_eq!(mgr.active_count(), 1);
         assert_eq!(mgr.relaxed_mirror_count(), 1);
     }
+
+    #[test]
+    fn defer_free_holds_slot_until_frame_hold_and_fence_complete() {
+        let mut mgr = BindlessManager::new(2); // slot 0 = fallback, slot 1 = only allocatable slot
+        let d1 = HardwareDesc([1, 2, 3, 4]);
+        let d2 = HardwareDesc([5, 6, 7, 8]);
+
+        let s1 = mgr.resolve(d1, 1, 1, 10);
+        assert_eq!(s1, BindlessSlot(1));
+        assert_eq!(mgr.active_count(), 1);
+
+        // Free d1 at frame 10 with retire_fence 50.
+        assert_eq!(mgr.defer_free(d1, 10, 50), Some(s1));
+        assert_eq!(mgr.active_count(), 0);
+        assert_eq!(mgr.deferred_free_count(), 1);
+        assert!(mgr.is_slot_deferred(s1));
+
+        // Slot is held: new resolve cannot reuse slot 1 yet.
+        assert_eq!(mgr.resolve(d2, 1, 1, 11), FALLBACK_SLOT);
+
+        // Fence completed, but fewer than SLOT_FREE_FRAME_HOLD frames elapsed -> still held.
+        assert!(mgr.reclaim_retired_frees(12, 50).is_empty());
+        assert_eq!(mgr.deferred_free_count(), 1);
+
+        // Enough frames elapsed, but fence not yet completed -> still held.
+        assert!(
+            mgr.reclaim_retired_frees(10 + SLOT_FREE_FRAME_HOLD, 49)
+                .is_empty()
+        );
+        assert_eq!(mgr.deferred_free_count(), 1);
+
+        // Both frame hold and fence satisfied -> reclaimed and reusable.
+        let reclaimed = mgr.reclaim_retired_frees(10 + SLOT_FREE_FRAME_HOLD, 50);
+        assert_eq!(reclaimed, vec![s1]);
+        assert_eq!(mgr.deferred_free_count(), 0);
+        assert!(!mgr.is_slot_deferred(s1));
+
+        let s2 = mgr.resolve(d2, 1, 1, 10 + SLOT_FREE_FRAME_HOLD);
+        assert_eq!(s2, s1);
+    }
+
+    #[test]
+    fn defer_free_clears_relaxed_mirrors_and_inplace_pin() {
+        let mut mgr = BindlessManager::new(8);
+        let canonical = HardwareDesc([0x10, 0x20, 0x30, 0x01]);
+        let alias = HardwareDesc([0x10, 0x20, 0x30, 0x02]);
+        let slot = mgr.resolve(canonical, 1, 1, 1);
+        mgr.set_inplace_active(slot, true);
+        assert_eq!(mgr.mirror_relaxed_cast(canonical, alias, 1, 1), Some(slot));
+        assert_eq!(mgr.relaxed_mirror_count(), 1);
+
+        assert_eq!(mgr.defer_free(canonical, 1, 5), Some(slot));
+        assert_eq!(mgr.relaxed_mirror_count(), 0);
+        assert_eq!(
+            mgr.reclaim_retired_frees(1 + SLOT_FREE_FRAME_HOLD, 5),
+            vec![slot]
+        );
+    }
 }
 
 // ============================================================================
@@ -266,7 +410,10 @@ pub struct RelaxedCastMirrorTable {
 impl RelaxedCastMirrorTable {
     pub fn register_mirror(&mut self, primary_va: u64, cast_format: u32, mirror_id: u64) {
         let entry = self.mirrors.entry(primary_va).or_default();
-        if !entry.iter().any(|&(fmt, id)| fmt == cast_format && id == mirror_id) {
+        if !entry
+            .iter()
+            .any(|&(fmt, id)| fmt == cast_format && id == mirror_id)
+        {
             entry.push((cast_format, mirror_id));
         }
     }
@@ -323,7 +470,8 @@ pub fn vram_room_with_pool_holes(
 /// Returns heap IDs of sparse pooled heaps ordered from lowest occupancy first,
 /// protecting dense heaps (`occupancy >= 50%`) from being drained.
 pub fn select_sparse_heaps_to_drain(heaps: &[PooledHeapEntry]) -> Vec<u64> {
-    let mut sparse: Vec<PooledHeapEntry> = heaps.iter().copied().filter(|h| h.is_sparse()).collect();
+    let mut sparse: Vec<PooledHeapEntry> =
+        heaps.iter().copied().filter(|h| h.is_sparse()).collect();
     sparse.sort_by_key(|h| h.occupancy_permille());
     sparse.into_iter().map(|h| h.heap_id).collect()
 }
@@ -341,9 +489,24 @@ mod relaxed_cast_and_pool_hole_tests {
         assert_eq!(tbl.sync_count, 2);
 
         let heaps = [
-            PooledHeapEntry { heap_id: 1, total_bytes: 100, live_bytes: 80, reusable_hole_bytes: 10 },
-            PooledHeapEntry { heap_id: 2, total_bytes: 100, live_bytes: 20, reusable_hole_bytes: 60 },
-            PooledHeapEntry { heap_id: 3, total_bytes: 100, live_bytes: 10, reusable_hole_bytes: 80 },
+            PooledHeapEntry {
+                heap_id: 1,
+                total_bytes: 100,
+                live_bytes: 80,
+                reusable_hole_bytes: 10,
+            },
+            PooledHeapEntry {
+                heap_id: 2,
+                total_bytes: 100,
+                live_bytes: 20,
+                reusable_hole_bytes: 60,
+            },
+            PooledHeapEntry {
+                heap_id: 3,
+                total_bytes: 100,
+                live_bytes: 10,
+                reusable_hole_bytes: 80,
+            },
         ];
         // Used == budget (0 raw room), but reusable holes credit 150 bytes.
         assert_eq!(vram_room_with_pool_holes(300, 300, &heaps), 150);

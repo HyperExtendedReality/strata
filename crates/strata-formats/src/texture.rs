@@ -1130,8 +1130,18 @@ impl SurfaceLayout {
             let mut mips = Vec::with_capacity(d.mips as usize);
             let mut offset = 0u64;
             for mip in 0..d.mips {
-                let w = d.width.checked_shr(mip).unwrap_or(0).max(1).div_ceil(d.block_dim);
-                let h = d.height.checked_shr(mip).unwrap_or(0).max(1).div_ceil(d.block_dim);
+                let w = d
+                    .width
+                    .checked_shr(mip)
+                    .unwrap_or(0)
+                    .max(1)
+                    .div_ceil(d.block_dim);
+                let h = d
+                    .height
+                    .checked_shr(mip)
+                    .unwrap_or(0)
+                    .max(1)
+                    .div_ceil(d.block_dim);
                 let z = if d.dimension == Dimension::Tex3d {
                     d.depth.checked_shr(mip).unwrap_or(0).max(1)
                 } else {
@@ -1211,8 +1221,18 @@ impl SurfaceLayout {
         let mut tail_cursor = 0u32;
 
         for mip in 0..d.mips {
-            let w = d.width.checked_shr(mip).unwrap_or(0).max(1).div_ceil(d.block_dim);
-            let h = d.height.checked_shr(mip).unwrap_or(0).max(1).div_ceil(d.block_dim);
+            let w = d
+                .width
+                .checked_shr(mip)
+                .unwrap_or(0)
+                .max(1)
+                .div_ceil(d.block_dim);
+            let h = d
+                .height
+                .checked_shr(mip)
+                .unwrap_or(0)
+                .max(1)
+                .div_ceil(d.block_dim);
             let z = if d.dimension == Dimension::Tex3d {
                 d.depth.checked_shr(mip).unwrap_or(0).max(1)
             } else {

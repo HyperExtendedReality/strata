@@ -100,13 +100,17 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
     code.extend_from_slice(&[0x48, 0x39, 0xC8, 0x74, 0x03, 0x83, 0xCB, 0x02]);
     // bit2: HLE import answers with a console device type (5 or 6)
     rip(&mut code, &[0xFF, 0x15], IAT_XGR);
-    code.extend_from_slice(&[0x8D, 0x40, 0xFB, 0x83, 0xF8, 0x01, 0x76, 0x03, 0x83, 0xCB, 0x04]);
+    code.extend_from_slice(&[
+        0x8D, 0x40, 0xFB, 0x83, 0xF8, 0x01, 0x76, 0x03, 0x83, 0xCB, 0x04,
+    ]);
     // bit3: host passthrough import works
     rip(&mut code, &[0xFF, 0x15], IAT_K32 + 8);
     code.extend_from_slice(&[0x85, 0xC0, 0x75, 0x03, 0x83, 0xCB, 0x08]);
     // bit4: the unresolved slot holds a stub address, not a name RVA
     rip(&mut code, &[0x48, 0x8B, 0x05], IAT_MISSING);
-    code.extend_from_slice(&[0x48, 0x3D, 0x00, 0x00, 0x01, 0x00, 0x73, 0x03, 0x83, 0xCB, 0x10]);
+    code.extend_from_slice(&[
+        0x48, 0x3D, 0x00, 0x00, 0x01, 0x00, 0x73, 0x03, 0x83, 0xCB, 0x10,
+    ]);
     if spec.call_missing {
         // bit5: a stub with the zero policy returns 0
         code.extend_from_slice(&[0xB9, 0x2A, 0x00, 0x00, 0x00]);
@@ -132,20 +136,27 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
     pe.text = code;
     if spec.force_exit {
         // CreateThread(NULL, 0, exit_thread, NULL, 0, NULL).
-        pe.text = vec![0x48, 0x83, 0xEC, 0x38, 0x31, 0xC0, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC9];
+        pe.text = vec![
+            0x48, 0x83, 0xEC, 0x38, 0x31, 0xC0, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC9,
+        ];
         rip(&mut pe.text, &[0x4C, 0x8D, 0x05], EXIT_THREAD); // lea r8,[exit_thread]
-        pe.text.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x28]);
+        pe.text
+            .extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x28]);
         rip(&mut pe.text, &[0xFF, 0x15], IAT_K32 + 16);
         // A null handle returns 255. On success, spin until the loader stops us.
-        pe.text.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x04, 0xF3, 0x90, 0xEB, 0xFC]);
-        pe.text.extend_from_slice(&[0xB8, 0xFF, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3]);
+        pe.text
+            .extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x04, 0xF3, 0x90, 0xEB, 0xFC]);
+        pe.text
+            .extend_from_slice(&[0xB8, 0xFF, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3]);
         let mut worker = vec![0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9]; // ExitProcess(0)
         rip_at(&mut worker, EXIT_THREAD, &[0xFF, 0x15], IAT_K32);
         worker.push(0xCC); // ExitProcess does not return.
         at(&mut pe.text, (EXIT_THREAD - TEXT) as usize, &worker);
     }
     // TLS callback(hModule, reason, reserved): mask |= 1 << (reason & 31)
-    let mut cb = vec![0x89, 0xD1, 0x83, 0xE1, 0x1F, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xD3, 0xE0];
+    let mut cb = vec![
+        0x89, 0xD1, 0x83, 0xE1, 0x1F, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xD3, 0xE0,
+    ];
     rip_at(&mut cb, TLS_CALLBACK, &[0x48, 0x8D, 0x15], TLS_MASK); // lea rdx,[mask]
     cb.extend_from_slice(&[0xF0, 0x09, 0x02, 0xC3]); // lock or [rdx],eax ; ret
     at(&mut pe.text, 0x100, &cb);
@@ -163,7 +174,11 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
         }
     }
     at(&mut pe.rdata, 0x60, &[0; 4]); // keep rdata long enough before the tables below
-    let thunks = |rvas: &[u32]| rvas.iter().flat_map(|r| u64::from(*r).to_le_bytes()).collect::<Vec<u8>>();
+    let thunks = |rvas: &[u32]| {
+        rvas.iter()
+            .flat_map(|r| u64::from(*r).to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
     let int_xgr = thunks(&[NAME_DEVTYPE, 0]);
     let int_k32 = if spec.force_exit {
         thunks(&[NAME_EXIT, NAME_GPID, NAME_CREATE_THREAD, 0])
@@ -186,27 +201,52 @@ fn build_title(spec: TitleSpec) -> Vec<u8> {
         at(&mut pe.rdata, (rva - RDATA) as usize, &entry);
     }
     if spec.force_exit {
-        at(&mut pe.rdata, (NAME_CREATE_THREAD - RDATA) as usize, b"\0\0CreateThread\0");
+        at(
+            &mut pe.rdata,
+            (NAME_CREATE_THREAD - RDATA) as usize,
+            b"\0\0CreateThread\0",
+        );
     }
     for (rva, name) in [
         (DLL_XGR, "xgameruntime.dll"),
         (DLL_K32, "kernel32.dll"),
         (DLL_MISSING, "strata_e2e_missing.dll"),
     ] {
-        at(&mut pe.rdata, (rva - RDATA) as usize, format!("{name}\0").as_bytes());
+        at(
+            &mut pe.rdata,
+            (rva - RDATA) as usize,
+            format!("{name}\0").as_bytes(),
+        );
     }
     // IMAGE_TLS_DIRECTORY64: empty raw template, no zero fill, one callback
-    let tls: [u64; 4] = [abs(TLS_TEMPLATE), abs(TLS_TEMPLATE), abs(TLS_INDEX), abs(TLS_CALLBACKS)];
+    let tls: [u64; 4] = [
+        abs(TLS_TEMPLATE),
+        abs(TLS_TEMPLATE),
+        abs(TLS_INDEX),
+        abs(TLS_CALLBACKS),
+    ];
     for (i, v) in tls.iter().enumerate() {
-        at(&mut pe.rdata, (TLS_DIR - RDATA) as usize + i * 8, &v.to_le_bytes());
+        at(
+            &mut pe.rdata,
+            (TLS_DIR - RDATA) as usize + i * 8,
+            &v.to_le_bytes(),
+        );
     }
     at(&mut pe.rdata, (TLS_DIR - RDATA) as usize + 32, &[0; 8]);
-    at(&mut pe.rdata, (TLS_CALLBACKS - RDATA) as usize, &abs(TLS_CALLBACK).to_le_bytes());
+    at(
+        &mut pe.rdata,
+        (TLS_CALLBACKS - RDATA) as usize,
+        &abs(TLS_CALLBACK).to_le_bytes(),
+    );
     at(&mut pe.rdata, (TLS_CALLBACKS - RDATA) as usize + 8, &[0; 8]);
 
     // .data: IATs start out as copies of the INTs, as a linker writes them
     at(&mut pe.data, 0, &[0; 0x20]);
-    at(&mut pe.data, (SELF_PTR - DATA) as usize, &abs(SELF_PTR).to_le_bytes());
+    at(
+        &mut pe.data,
+        (SELF_PTR - DATA) as usize,
+        &abs(SELF_PTR).to_le_bytes(),
+    );
     at(&mut pe.data, (IAT_XGR - DATA) as usize, &int_xgr);
     at(&mut pe.data, (IAT_K32 - DATA) as usize, &int_k32);
     at(&mut pe.data, (IAT_MISSING - DATA) as usize, &int_missing);
@@ -332,7 +372,10 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 fn preflight_rejects_a_missing_target() {
     let sb = Sandbox::new("preflight-missing");
     let target = sb.dir.join("absent.exe");
-    let outcome = cli(&["preflight", "--json", target.to_str().unwrap()], RUN_TIMEOUT);
+    let outcome = cli(
+        &["preflight", "--json", target.to_str().unwrap()],
+        RUN_TIMEOUT,
+    );
     assert_eq!(outcome.code, Some(1), "{}", outcome.all());
     assert!(outcome.stdout.is_empty());
     assert!(outcome.stderr.contains("[target]"));
@@ -371,7 +414,15 @@ fn run_title(sb: &Sandbox, exe: &Path, extra: &[&str]) -> Outcome {
     let crash = sb.dir.join("crash.log").to_string_lossy().into_owned();
     let report = sb.dir.join("report.json").to_string_lossy().into_owned();
     let mut args = vec![
-        "run", &exe, "--offline", "--data-root", &data, "--crash-log", &crash, "--report", &report,
+        "run",
+        &exe,
+        "--offline",
+        "--data-root",
+        &data,
+        "--crash-log",
+        &crash,
+        "--report",
+        &report,
     ];
     args.extend_from_slice(extra);
     cli(&args, RUN_TIMEOUT)
@@ -380,7 +431,8 @@ fn run_title(sb: &Sandbox, exe: &Path, extra: &[&str]) -> Outcome {
 /// Why this host cannot run the fixture, if it cannot.
 fn skip_reason(o: &Outcome) -> Option<&'static str> {
     let all = o.all().to_ascii_lowercase();
-    if all.contains("smart app control") || all.contains("error 225") || all.contains("error 1260") {
+    if all.contains("smart app control") || all.contains("error 225") || all.contains("error 1260")
+    {
         Some("host policy refuses to map unsigned test images (Smart App Control / AppLocker)")
     } else {
         None
@@ -397,7 +449,11 @@ macro_rules! skip_if_unrunnable {
 }
 
 fn assert_clean(o: &Outcome) {
-    assert!(!o.timed_out, "title did not shut down in {RUN_TIMEOUT:?}\n{}", o.all());
+    assert!(
+        !o.timed_out,
+        "title did not shut down in {RUN_TIMEOUT:?}\n{}",
+        o.all()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -418,15 +474,22 @@ fn run_ok(name: &str, spec: TitleSpec, extra: &[&str]) -> Option<(Sandbox, Outco
 
 #[test]
 fn entry_return_propagates_zero_and_reports_stages() {
-    let Some((sb, out)) = run_ok("ret0", RETURNS_0, &[]) else { return };
+    let Some((sb, out)) = run_ok("ret0", RETURNS_0, &[]) else {
+        return;
+    };
     // Exit 0 also means every self-check inside the title passed: TLS callback
     // saw PROCESS_ATTACH, the relocated pointer is intact, the HLE and host
     // imports answer, and the unresolved slot holds a stub (not a name RVA).
     assert_eq!(out.code, Some(0), "{}", out.all());
-    assert!(out.stdout.contains("[PASS] Title exited with code 0"), "{}", out.all());
+    assert!(
+        out.stdout.contains("[PASS] Title exited with code 0"),
+        "{}",
+        out.all()
+    );
     // The unresolved import is reported, not silently stubbed.
     assert!(
-        out.stdout.contains("unresolved strata_e2e_missing.dll!StrataE2eNotImplemented"),
+        out.stdout
+            .contains("unresolved strata_e2e_missing.dll!StrataE2eNotImplemented"),
         "{}",
         out.all()
     );
@@ -440,46 +503,101 @@ fn entry_return_propagates_zero_and_reports_stages() {
     assert!(report["startup"]["guest_run_ms"].as_f64().unwrap() >= 0.0);
     let main = &report["modules"][0];
     assert_eq!(main["module"], "synthetic_title.exe");
-    assert_eq!(main["hle"], 2, "XSystemGetDeviceType + hooked ExitProcess: {main}");
+    assert_eq!(
+        main["hle"], 2,
+        "XSystemGetDeviceType + hooked ExitProcess: {main}"
+    );
     assert_eq!(main["host"], 1, "GetCurrentProcessId: {main}");
-    assert_eq!(main["unresolved"], serde_json::json!(["strata_e2e_missing.dll!StrataE2eNotImplemented"]));
-    assert_eq!(report["unimplemented_stub_calls"], 0, "nothing called the stub");
+    assert_eq!(
+        main["unresolved"],
+        serde_json::json!(["strata_e2e_missing.dll!StrataE2eNotImplemented"])
+    );
+    assert_eq!(
+        report["unimplemented_stub_calls"], 0,
+        "nothing called the stub"
+    );
     let log = sb.crash_log();
-    assert!(log.contains("bound to stubs") || log.contains("stubs that do not perform the call"), "crash log: {log}");
-    assert!(log.contains("strata_e2e_missing.dll!StrataE2eNotImplemented"), "crash log: {log}");
+    assert!(
+        log.contains("bound to stubs") || log.contains("stubs that do not perform the call"),
+        "crash log: {log}"
+    );
+    assert!(
+        log.contains("strata_e2e_missing.dll!StrataE2eNotImplemented"),
+        "crash log: {log}"
+    );
 }
 
 #[test]
 fn image_is_really_relocated() {
-    let Some((_sb, out)) = run_ok("reloc", RETURNS_0, &[]) else { return };
+    let Some((_sb, out)) = run_ok("reloc", RETURNS_0, &[]) else {
+        return;
+    };
     assert_eq!(out.code, Some(0), "{}", out.all());
-    let line = out.stdout.lines().find(|l| l.contains("synthetic_title.exe at 0x")).expect("module line");
-    let base = line.split("at 0x").nth(1).and_then(|s| s.split(' ').next()).unwrap();
+    let line = out
+        .stdout
+        .lines()
+        .find(|l| l.contains("synthetic_title.exe at 0x"))
+        .expect("module line");
+    let base = line
+        .split("at 0x")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .unwrap();
     let base = u64::from_str_radix(base, 16).unwrap();
-    assert_ne!(base, IMAGE_BASE, "preferred base is unmappable; loader must have moved the image: {line}");
+    assert_ne!(
+        base, IMAGE_BASE,
+        "preferred base is unmappable; loader must have moved the image: {line}"
+    );
 }
 
 #[test]
 fn nonzero_exit_code_propagates_from_entry_return() {
-    let Some((_sb, out)) = run_ok("ret42", TitleSpec { exit_code: 42, ..RETURNS_0 }, &[]) else { return };
+    let Some((_sb, out)) = run_ok(
+        "ret42",
+        TitleSpec {
+            exit_code: 42,
+            ..RETURNS_0
+        },
+        &[],
+    ) else {
+        return;
+    };
     assert_eq!(out.code, Some(42), "{}", out.all());
-    assert!(out.stdout.contains("[FAIL] Title exited with code 42"), "{}", out.all());
+    assert!(
+        out.stdout.contains("[FAIL] Title exited with code 42"),
+        "{}",
+        out.all()
+    );
 }
 
 #[test]
 fn exit_process_call_propagates_code_and_shuts_down() {
-    let spec = TitleSpec { exit_code: 7, via_exit_process: true, ..RETURNS_0 };
-    let Some((sb, out)) = run_ok("exitproc", spec, &[]) else { return };
+    let spec = TitleSpec {
+        exit_code: 7,
+        via_exit_process: true,
+        ..RETURNS_0
+    };
+    let Some((sb, out)) = run_ok("exitproc", spec, &[]) else {
+        return;
+    };
     assert_eq!(out.code, Some(7), "{}", out.all());
-    let report = sb.report().expect("run report is written after ExitProcess");
+    let report = sb
+        .report()
+        .expect("run report is written after ExitProcess");
     assert_eq!(report["status"], "failed");
     assert_eq!(report["exit_code"], 7);
 }
 
 #[test]
 fn exit_process_with_zero_is_a_clean_exit() {
-    let spec = TitleSpec { exit_code: 0, via_exit_process: true, ..RETURNS_0 };
-    let Some((sb, out)) = run_ok("exitproc0", spec, &[]) else { return };
+    let spec = TitleSpec {
+        exit_code: 0,
+        via_exit_process: true,
+        ..RETURNS_0
+    };
+    let Some((sb, out)) = run_ok("exitproc0", spec, &[]) else {
+        return;
+    };
     assert_eq!(out.code, Some(0), "{}", out.all());
     assert_eq!(sb.report().unwrap()["status"], "finished");
 }
@@ -508,7 +626,10 @@ fn exercise_dependency_detach(accept_attach: bool, via_exit_process: bool) {
         "normal-detach"
     };
     let sandbox = Sandbox::new(name);
-    let spec = TitleSpec { via_exit_process, ..RETURNS_0 };
+    let spec = TitleSpec {
+        via_exit_process,
+        ..RETURNS_0
+    };
     let exe = sandbox.write("synthetic_title.exe", &build_title(spec));
     // Supply a title-local DLL for the synthetic fixture's missing import.
     // It either accepts attach or rejects it before the EXE entry.
@@ -544,13 +665,26 @@ fn exercise_dependency_detach(accept_attach: bool, via_exit_process: bool) {
         at(&mut dependency.rdata, offset, &value.to_le_bytes());
     }
     for (offset, value) in [(0x40, RDATA + 0x60), (0x48, RDATA + 0x70)] {
-        at(&mut dependency.rdata, offset, &u64::from(value).to_le_bytes());
-        at(&mut dependency.data, offset - 0x40, &u64::from(value).to_le_bytes());
+        at(
+            &mut dependency.rdata,
+            offset,
+            &u64::from(value).to_le_bytes(),
+        );
+        at(
+            &mut dependency.data,
+            offset - 0x40,
+            &u64::from(value).to_le_bytes(),
+        );
     }
     at(&mut dependency.rdata, 0x60, b"\0\0CreateFileW\0");
     at(&mut dependency.rdata, 0x70, b"\0\0CloseHandle\0");
     at(&mut dependency.rdata, 0x90, b"kernel32.dll\0");
-    let path: Vec<u8> = marker.to_string_lossy().encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let path: Vec<u8> = marker
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
     at(&mut dependency.data, 0x20, &path);
     dependency.dirs.push((1, RDATA, 40));
     sandbox.write(dependency_name, &dependency.build());
@@ -578,38 +712,63 @@ fn exercise_dependency_detach(accept_attach: bool, via_exit_process: bool) {
     let outcome = run_title(&sandbox, &exe, &[]);
     assert_clean(&outcome);
     skip_if_unrunnable!(outcome);
-    assert_eq!(outcome.code, Some(if accept_attach { 0 } else { 1 }), "{}", outcome.all());
+    assert_eq!(
+        outcome.code,
+        Some(if accept_attach { 0 } else { 1 }),
+        "{}",
+        outcome.all()
+    );
     let report = sandbox.report().expect("run report");
     let log = sandbox.crash_log();
     if accept_attach {
         assert_eq!(report["status"], "finished");
         assert_eq!(report["exit_code"], 0);
         assert!(report["startup"]["failed_stage"].is_null());
-        assert!(marker.is_file(), "dependency did not receive process detach with non-null reserved: {log}");
+        assert!(
+            marker.is_file(),
+            "dependency did not receive process detach with non-null reserved: {log}"
+        );
         return;
     }
     assert_eq!(report["status"], "failed");
     assert_eq!(report["startup"]["failed_stage"], "attach");
     assert!(report["exit_code"].is_null());
     let error = report["title_error"].as_str().unwrap();
-    assert!(error.contains(dll_name) && error.contains("DllMain returned FALSE"), "{error}");
+    assert!(
+        error.contains(dll_name) && error.contains("DllMain returned FALSE"),
+        "{error}"
+    );
     assert!(log.contains("aborting title startup"), "{log}");
-    assert!(log.contains(&format!("unloaded title module {dependency_name}")), "{log}");
-    assert!(log.contains(&format!("unloaded title module {dll_name}")), "{log}");
-    assert!(marker.is_file(), "dependency did not receive rollback detach with null reserved: {log}");
+    assert!(
+        log.contains(&format!("unloaded title module {dependency_name}")),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("unloaded title module {dll_name}")),
+        "{log}"
+    );
+    assert!(
+        marker.is_file(),
+        "dependency did not receive rollback detach with null reserved: {log}"
+    );
 }
 
 #[test]
 fn forced_shutdown_fails_even_when_guest_requests_zero() {
     let sb = Sandbox::new("forced-exit");
-    let spec = TitleSpec { force_exit: true, ..RETURNS_0 };
+    let spec = TitleSpec {
+        force_exit: true,
+        ..RETURNS_0
+    };
     let exe = sb.write("synthetic_title.exe", &build_title(spec));
     let outcome = run_title(&sb, &exe, &[]);
     assert_clean(&outcome);
     skip_if_unrunnable!(outcome);
     assert_eq!(outcome.code, Some(1), "{}", outcome.all());
     assert!(
-        outcome.stderr.contains("forced termination (guest exit code 0)"),
+        outcome
+            .stderr
+            .contains("forced termination (guest exit code 0)"),
         "{}",
         outcome.all(),
     );
@@ -621,14 +780,27 @@ fn forced_shutdown_fails_even_when_guest_requests_zero() {
 
 #[test]
 fn calling_unresolved_import_with_zero_policy_is_reported_by_name() {
-    let spec = TitleSpec { call_missing: true, ..RETURNS_0 };
-    let Some((sb, out)) = run_ok("callzero", spec, &["--unimplemented", "zero"]) else { return };
-    assert_eq!(out.code, Some(0), "stub returned 0 and the title carried on: {}", out.all());
+    let spec = TitleSpec {
+        call_missing: true,
+        ..RETURNS_0
+    };
+    let Some((sb, out)) = run_ok("callzero", spec, &["--unimplemented", "zero"]) else {
+        return;
+    };
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stub returned 0 and the title carried on: {}",
+        out.all()
+    );
     let report = sb.report().unwrap();
     assert_eq!(report["unimplemented_stub_calls"], 1, "{report}");
     assert_eq!(report["startup"]["used_unimplemented_calls"], true);
     let called = report["called_import_stubs"].to_string();
-    assert!(called.contains("StrataE2eNotImplemented"), "called stubs: {called}");
+    assert!(
+        called.contains("StrataE2eNotImplemented"),
+        "called stubs: {called}"
+    );
     let sites = report["called_import_sites"].as_array().unwrap();
     assert_eq!(sites.len(), 1, "{sites:?}");
     let site = &sites[0];
@@ -636,14 +808,19 @@ fn calling_unresolved_import_with_zero_policy_is_reported_by_name() {
     assert_eq!(site["symbol"], "StrataE2eNotImplemented");
     assert_eq!(site["calls"], 1);
     assert!(
-        site["first_caller"].as_str().unwrap().starts_with("synthetic_title.exe+0x"),
+        site["first_caller"]
+            .as_str()
+            .unwrap()
+            .starts_with("synthetic_title.exe+0x"),
         "{site}"
     );
 }
 
 #[test]
 fn windowed_run_reports_exit_before_first_present() {
-    let Some((sb, out)) = run_ok("window-no-present", RETURNS_0, &["--window"]) else { return };
+    let Some((sb, out)) = run_ok("window-no-present", RETURNS_0, &["--window"]) else {
+        return;
+    };
     assert_eq!(out.code, Some(0), "{}", out.all());
     let report = sb.report().expect("run report");
     assert_eq!(report["startup"]["presentation"], "no-present-call");
@@ -652,9 +829,20 @@ fn windowed_run_reports_exit_before_first_present() {
 
 #[test]
 fn calling_unresolved_import_with_trap_policy_does_not_continue_silently() {
-    let spec = TitleSpec { exit_code: 3, call_missing: true, ..RETURNS_0 };
-    let Some((_sb, out)) = run_ok("calltrap", spec, &["--unimplemented", "trap"]) else { return };
-    assert_ne!(out.code, Some(3), "a trapped stub must not look like a clean run: {}", out.all());
+    let spec = TitleSpec {
+        exit_code: 3,
+        call_missing: true,
+        ..RETURNS_0
+    };
+    let Some((_sb, out)) = run_ok("calltrap", spec, &["--unimplemented", "trap"]) else {
+        return;
+    };
+    assert_ne!(
+        out.code,
+        Some(3),
+        "a trapped stub must not look like a clean run: {}",
+        out.all()
+    );
     assert_ne!(out.code, Some(0), "{}", out.all());
 }
 
@@ -666,15 +854,35 @@ fn calling_unresolved_import_with_trap_policy_does_not_continue_silently() {
 fn bind_check_lists_exactly_the_unresolved_import() {
     let sb = Sandbox::new("bindcheck");
     let exe = sb.write("synthetic_title.exe", &build_title(RETURNS_0));
-    let out = cli(&["bind-check", &exe.to_string_lossy()], Duration::from_secs(60));
+    let out = cli(
+        &["bind-check", &exe.to_string_lossy()],
+        Duration::from_secs(60),
+    );
     assert_clean(&out);
     assert_eq!(out.code, Some(0), "{}", out.all());
     // `bind-check` applies the same import overrides as `run`, so the hooked
     // `ExitProcess` counts as HLE.
-    assert!(out.stdout.contains("Resolved via Strata HLE thunks: 2"), "{}", out.all());
-    assert!(out.stdout.contains("Resolved via Host Windows DLLs:   1"), "{}", out.all());
-    assert!(out.stdout.contains("Unresolved imports:               1"), "{}", out.all());
-    assert!(out.stdout.contains("[MISSING] strata_e2e_missing.dll!StrataE2eNotImplemented"), "{}", out.all());
+    assert!(
+        out.stdout.contains("Resolved via Strata HLE thunks: 2"),
+        "{}",
+        out.all()
+    );
+    assert!(
+        out.stdout.contains("Resolved via Host Windows DLLs:   1"),
+        "{}",
+        out.all()
+    );
+    assert!(
+        out.stdout.contains("Unresolved imports:               1"),
+        "{}",
+        out.all()
+    );
+    assert!(
+        out.stdout
+            .contains("[MISSING] strata_e2e_missing.dll!StrataE2eNotImplemented"),
+        "{}",
+        out.all()
+    );
 }
 
 #[test]
@@ -682,10 +890,17 @@ fn bind_check_rejects_a_truncated_image_with_the_parse_error() {
     let sb = Sandbox::new("bindtrunc");
     let image = build_title(RETURNS_0);
     let exe = sb.write("short.exe", &image[..0x80]);
-    let out = cli(&["bind-check", &exe.to_string_lossy()], Duration::from_secs(60));
+    let out = cli(
+        &["bind-check", &exe.to_string_lossy()],
+        Duration::from_secs(60),
+    );
     assert_clean(&out);
     assert_eq!(out.code, Some(1), "{}", out.all());
-    assert!(out.stderr.contains("PE32+ parse failed") && out.stderr.contains("too small"), "{}", out.all());
+    assert!(
+        out.stderr.contains("PE32+ parse failed") && out.stderr.contains("too small"),
+        "{}",
+        out.all()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -699,10 +914,18 @@ fn expect_load_failure(name: &str, bytes: Option<Vec<u8>>, stage: &str, needles:
     assert_clean(&out);
     skip_if_unrunnable!(out);
     assert_eq!(out.code, Some(1), "{}", out.all());
-    assert!(out.stderr.contains("failed:"), "error is attributed to the load: {}", out.all());
+    assert!(
+        out.stderr.contains("failed:"),
+        "error is attributed to the load: {}",
+        out.all()
+    );
     let err = out.stderr.to_ascii_lowercase();
     for needle in needles {
-        assert!(err.contains(&needle.to_ascii_lowercase()), "stderr lacks {needle:?}: {}", out.all());
+        assert!(
+            err.contains(&needle.to_ascii_lowercase()),
+            "stderr lacks {needle:?}: {}",
+            out.all()
+        );
     }
     let log = sb.crash_log();
     assert!(
@@ -718,13 +941,23 @@ fn expect_load_failure(name: &str, bytes: Option<Vec<u8>>, stage: &str, needles:
 #[test]
 fn truncated_below_headers() {
     let image = build_title(RETURNS_0);
-    expect_load_failure("trunc-hdr", Some(image[..0x80].to_vec()), "parse", &["too small"]);
+    expect_load_failure(
+        "trunc-hdr",
+        Some(image[..0x80].to_vec()),
+        "parse",
+        &["too small"],
+    );
 }
 
 #[test]
 fn truncated_inside_a_section() {
     let image = build_title(RETURNS_0);
-    expect_load_failure("trunc-sec", Some(image[..0x500].to_vec()), "parse", &["section", "outside"]);
+    expect_load_failure(
+        "trunc-sec",
+        Some(image[..0x500].to_vec()),
+        "parse",
+        &["section", "outside"],
+    );
 }
 
 #[test]
@@ -763,7 +996,12 @@ fn foreign_machine_is_rejected_actionably() {
     // ARM64 image with x64-shaped headers: refused up front, naming the machine.
     let mut image = build_title(RETURNS_0);
     at(&mut image, 0x44, &0xAA64u16.to_le_bytes());
-    expect_load_failure("arm64", Some(image), "parse", &["unsupported machine type", "0xAA64"]);
+    expect_load_failure(
+        "arm64",
+        Some(image),
+        "parse",
+        &["unsupported machine type", "0xAA64"],
+    );
 }
 
 #[test]
@@ -788,8 +1026,16 @@ fn missing_file_is_refused_before_loading_with_the_path() {
     let out = run_title(&sb, &exe, &[]);
     assert_clean(&out);
     assert_eq!(out.code, Some(1), "{}", out.all());
-    assert!(out.stderr.contains("does-not-exist.exe") && out.stderr.contains("does not exist"), "{}", out.all());
-    assert!(out.stderr.contains("check the path"), "message says what to do: {}", out.all());
+    assert!(
+        out.stderr.contains("does-not-exist.exe") && out.stderr.contains("does not exist"),
+        "{}",
+        out.all()
+    );
+    assert!(
+        out.stderr.contains("check the path"),
+        "message says what to do: {}",
+        out.all()
+    );
 }
 
 #[test]

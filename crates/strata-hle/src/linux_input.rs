@@ -97,7 +97,9 @@ pub fn apply_events(keys: &mut [bool; 256], bytes: &[u8]) -> usize {
         if kind != EV_KEY || value == 2 {
             continue;
         }
-        let Some(vk) = vk_for_keycode(code) else { continue };
+        let Some(vk) = vk_for_keycode(code) else {
+            continue;
+        };
         let down = value != 0;
         keys[vk as usize] = down;
         let (generic, pair) = match vk {
@@ -136,7 +138,9 @@ impl EvdevKeyboards {
     fn candidate_paths() -> Vec<PathBuf> {
         let mut out = Vec::new();
         for dir in ["/dev/input/by-path", "/dev/input/by-id"] {
-            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
             for e in entries.flatten() {
                 let name = e.file_name();
                 if name.to_string_lossy().ends_with("-event-kbd") {
@@ -170,7 +174,13 @@ impl EvdevKeyboards {
                 continue;
             }
             if let Some(file) = Self::open(&path) {
-                self.devices.insert(path, Device { file, partial: Vec::new() });
+                self.devices.insert(
+                    path,
+                    Device {
+                        file,
+                        partial: Vec::new(),
+                    },
+                );
             }
         }
         self.devices.len()
@@ -180,7 +190,10 @@ impl EvdevKeyboards {
     /// most every [`RESCAN_MS`]. A device that errors (unplugged) is closed
     /// and its held keys released.
     pub fn poll(&mut self, keys: &mut [bool; 256], now_ms: u64) {
-        if self.last_scan_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RESCAN_MS) {
+        if self
+            .last_scan_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= RESCAN_MS)
+        {
             self.last_scan_ms = Some(now_ms);
             self.scan();
         }
@@ -221,7 +234,9 @@ impl EvdevKeyboards {
 
 impl std::fmt::Debug for EvdevKeyboards {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EvdevKeyboards").field("devices", &self.devices.len()).finish()
+        f.debug_struct("EvdevKeyboards")
+            .field("devices", &self.devices.len())
+            .finish()
     }
 }
 
@@ -292,7 +307,10 @@ mod tests {
         assert_eq!(apply_events(&mut keys, &b), 10);
         assert!(keys[b'A' as usize]);
         let mut keys = [false; 256];
-        assert_eq!(apply_events(&mut keys, &full[..INPUT_EVENT_BYTES - 1]), INPUT_EVENT_BYTES - 1);
+        assert_eq!(
+            apply_events(&mut keys, &full[..INPUT_EVENT_BYTES - 1]),
+            INPUT_EVENT_BYTES - 1
+        );
         assert!(!keys.iter().any(|&k| k));
     }
 

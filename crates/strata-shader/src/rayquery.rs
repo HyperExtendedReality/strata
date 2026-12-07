@@ -74,8 +74,8 @@ impl FrontBackTrackConfig {
     /// Reads `FrontBackTrackConfig` from environment (`STRATA_FBT_TWO_PASS=1`
     /// enables two-pass `t_max` pre-shrink; default is single-pass).
     pub fn from_env() -> Self {
-        let two_pass = std::env::var_os("STRATA_FBT_TWO_PASS")
-            .is_some_and(|v| v != "0" && !v.is_empty());
+        let two_pass =
+            std::env::var_os("STRATA_FBT_TWO_PASS").is_some_and(|v| v != "0" && !v.is_empty());
         Self {
             two_pass_tmax_preshrink: two_pass,
             ..Self::default()
@@ -284,7 +284,8 @@ pub fn lift_ray_loops(module: &SsaModule) -> Vec<(usize, RayLoopVerdict)> {
             merge,
             continue_block,
             ..
-        } = block.term else {
+        } = block.term
+        else {
             continue;
         };
         let blocks = loop_blocks(module, header, body, merge);
@@ -319,7 +320,10 @@ fn has_structured_exit(
     continue_block: usize,
 ) -> bool {
     if !loop_blocks.contains(&continue_block)
-        || !module.blocks[continue_block].term.successors().contains(&header)
+        || !module.blocks[continue_block]
+            .term
+            .successors()
+            .contains(&header)
     {
         return false;
     }
@@ -352,7 +356,9 @@ fn has_structured_exit(
             work.extend(preds);
         }
     }
-    loop_blocks.iter().all(|block| reaches_merge.contains(block))
+    loop_blocks
+        .iter()
+        .all(|block| reaches_merge.contains(block))
 }
 
 /// Reserved bindless slot for `VK_KHR_ray_tracing_position_fetch` synthesized normals.
@@ -559,7 +565,13 @@ mod tests {
             exit: merge,
         };
         let blocks = loop_blocks(&module, header, body, merge);
-        assert!(has_structured_exit(&module, &blocks, header, merge, continue_block));
+        assert!(has_structured_exit(
+            &module,
+            &blocks,
+            header,
+            merge,
+            continue_block
+        ));
 
         module.blocks[0].term = Terminator::BranchCond {
             cond,
@@ -567,7 +579,13 @@ mod tests {
             false_block: body,
             merge_block: merge,
         };
-        assert!(!has_structured_exit(&module, &blocks, header, merge, continue_block));
+        assert!(!has_structured_exit(
+            &module,
+            &blocks,
+            header,
+            merge,
+            continue_block
+        ));
 
         module.blocks[0].term = Terminator::Branch(header);
         let extra_exit = module.new_block();
@@ -578,7 +596,13 @@ mod tests {
             merge_block: merge,
         };
         let blocks = loop_blocks(&module, header, body, merge);
-        assert!(!has_structured_exit(&module, &blocks, header, merge, continue_block));
+        assert!(!has_structured_exit(
+            &module,
+            &blocks,
+            header,
+            merge,
+            continue_block
+        ));
     }
 
     #[test]
@@ -727,7 +751,15 @@ mod tests {
         #[test]
         fn orthonormal_basis_is_unit_and_orthogonal_at_poles() {
             let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-            for n in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0 / 14.0f32.sqrt(), 2.0 / 14.0f32.sqrt(), 3.0 / 14.0f32.sqrt()]] {
+            for n in [
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+                [
+                    1.0 / 14.0f32.sqrt(),
+                    2.0 / 14.0f32.sqrt(),
+                    3.0 / 14.0f32.sqrt(),
+                ],
+            ] {
                 let (t, b) = synthesize_orthonormal_basis(n);
                 assert!((dot(t, t) - 1.0).abs() < 1e-4);
                 assert!((dot(b, b) - 1.0).abs() < 1e-4);

@@ -17,11 +17,7 @@ unsafe extern "system" {
         fl_allocation_type: u32,
         fl_protect: u32,
     ) -> *mut core::ffi::c_void;
-    fn VirtualFree(
-        lp_address: *mut core::ffi::c_void,
-        dw_size: usize,
-        dw_free_type: u32,
-    ) -> i32;
+    fn VirtualFree(lp_address: *mut core::ffi::c_void, dw_size: usize, dw_free_type: u32) -> i32;
 }
 
 #[cfg(windows)]
@@ -54,7 +50,12 @@ impl BigDirectBlock {
         if use_direct {
             // SAFETY: OS VirtualAlloc returns page-aligned zeroed RW memory or null.
             let raw = unsafe {
-                VirtualAlloc(core::ptr::null_mut(), len, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+                VirtualAlloc(
+                    core::ptr::null_mut(),
+                    len,
+                    MEM_COMMIT_RESERVE,
+                    PAGE_READWRITE,
+                )
             };
             if !raw.is_null() {
                 return Some(Self {
@@ -120,7 +121,9 @@ impl Drop for BigDirectBlock {
         }
         // SAFETY: `ptr` came from `Box<[u8]>::into_raw` of exactly `len` bytes.
         unsafe {
-            drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(self.ptr, self.len)));
+            drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                self.ptr, self.len,
+            )));
         }
     }
 }

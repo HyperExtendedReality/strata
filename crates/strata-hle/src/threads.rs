@@ -46,8 +46,7 @@ impl TitlePriorityMode {
 
     /// Resolve from `STRATA_TITLE_PRIORITIES` (or legacy `STRATA_TITLE_PRIORITIES`).
     pub fn from_env() -> Self {
-        let val = crate::envx::var("STRATA_TITLE_PRIORITIES")
-            .ok();
+        let val = crate::envx::var("STRATA_TITLE_PRIORITIES").ok();
         Self::from_env_str(val.as_deref())
     }
 }
@@ -253,7 +252,10 @@ mod tests {
             THREAD_PRIORITY_NORMAL
         );
         assert_eq!(
-            map_title_priority(THREAD_PRIORITY_BELOW_NORMAL, TitlePriorityMode::Balanced8Core),
+            map_title_priority(
+                THREAD_PRIORITY_BELOW_NORMAL,
+                TitlePriorityMode::Balanced8Core
+            ),
             THREAD_PRIORITY_BELOW_NORMAL
         );
         assert_eq!(
@@ -261,12 +263,24 @@ mod tests {
             THREAD_PRIORITY_ABOVE_NORMAL
         );
         assert_eq!(
-            map_title_priority(THREAD_PRIORITY_TIME_CRITICAL, TitlePriorityMode::Balanced8Core),
+            map_title_priority(
+                THREAD_PRIORITY_TIME_CRITICAL,
+                TitlePriorityMode::Balanced8Core
+            ),
             THREAD_PRIORITY_TIME_CRITICAL
         );
 
-        assert_eq!(TitlePriorityMode::from_env_str(Some("0")), TitlePriorityMode::Raw);
-        assert_eq!(TitlePriorityMode::from_env_str(Some("2")), TitlePriorityMode::Balanced8Core);
-        assert_eq!(TitlePriorityMode::from_env_str(None), TitlePriorityMode::LiftIdle);
+        assert_eq!(
+            TitlePriorityMode::from_env_str(Some("0")),
+            TitlePriorityMode::Raw
+        );
+        assert_eq!(
+            TitlePriorityMode::from_env_str(Some("2")),
+            TitlePriorityMode::Balanced8Core
+        );
+        assert_eq!(
+            TitlePriorityMode::from_env_str(None),
+            TitlePriorityMode::LiftIdle
+        );
     }
 }

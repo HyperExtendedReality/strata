@@ -121,8 +121,7 @@ impl Default for PoolDefragConfig {
 impl PoolDefragConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(v) = crate::envx::var("STRATA_POOL_MOVE")
-        {
+        if let Ok(v) = crate::envx::var("STRATA_POOL_MOVE") {
             cfg.enabled = v != "0" && !v.eq_ignore_ascii_case("false");
         }
         cfg
@@ -160,7 +159,12 @@ impl SmallImageSuballocator {
     }
 
     /// Allocates a slot for an image of `size` bytes with `alignment` on `memory_type_index`.
-    pub fn allocate(&mut self, size: u64, alignment: u64, memory_type_index: u32) -> PooledImageSlot {
+    pub fn allocate(
+        &mut self,
+        size: u64,
+        alignment: u64,
+        memory_type_index: u32,
+    ) -> PooledImageSlot {
         let class_size = size_class_bytes(size).max(alignment);
         let align = alignment.max(1);
 
@@ -434,8 +438,7 @@ pub fn pool_tightest_enabled_from<F>(get: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    get("STRATA_POOL_TIGHTEST")
-        .is_some_and(|v| v.trim() == "1")
+    get("STRATA_POOL_TIGHTEST").is_some_and(|v| v.trim() == "1")
 }
 
 /// A free hole inside a texture pool heap.
@@ -674,7 +677,6 @@ mod tests {
         assert_eq!(pool.page_count(), 1);
     }
 }
-
 
 // ============================================================================
 // Item 16: Pooled Texture Hole Credit in `room()` + Sparse-vs-Dense Heap Draining

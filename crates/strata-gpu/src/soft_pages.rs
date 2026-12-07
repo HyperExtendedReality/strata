@@ -197,10 +197,7 @@ impl SoftPageTable {
                     last_touch_frame: frame,
                 },
             );
-            if !matches!(
-                prev.map(|p| p.state),
-                Some(SoftPageState::Resident { .. })
-            ) {
+            if !matches!(prev.map(|p| p.state), Some(SoftPageState::Resident { .. })) {
                 self.total_mapped_bytes = self.total_mapped_bytes.saturating_add(SOFT_PAGE_SIZE);
             }
             count += 1;
@@ -465,7 +462,10 @@ mod tests {
     fn maps_translates_and_coalesces_contiguous_runs() {
         let mut pt = SoftPageTable::new(true);
         let base_va = 0x1_0000_0000u64;
-        assert_eq!(pt.map_range(base_va, 3 * SOFT_PAGE_SIZE, 7, 0x20_0000, 1), 3);
+        assert_eq!(
+            pt.map_range(base_va, 3 * SOFT_PAGE_SIZE, 7, 0x20_0000, 1),
+            3
+        );
         assert_eq!(pt.total_mapped_bytes(), 3 * SOFT_PAGE_SIZE);
         assert_eq!(pt.translate(base_va + 0x1234), Some((7, 0x20_1234)));
 
@@ -511,7 +511,10 @@ mod tests {
         let mut pt = SoftPageTable::new(true);
         // Map only pages 1 and 2 inside a 4-page [0, 4*64KiB) texture range
         pt.map_range(SOFT_PAGE_SIZE, 2 * SOFT_PAGE_SIZE, 1, 0, 1);
-        assert_eq!(pt.mapped_bytes_in_range(0, 4 * SOFT_PAGE_SIZE), 2 * SOFT_PAGE_SIZE);
+        assert_eq!(
+            pt.mapped_bytes_in_range(0, 4 * SOFT_PAGE_SIZE),
+            2 * SOFT_PAGE_SIZE
+        );
         assert_eq!(
             pt.resident_subranges_in_range(0, 4 * SOFT_PAGE_SIZE),
             vec![(SOFT_PAGE_SIZE, 3 * SOFT_PAGE_SIZE)]

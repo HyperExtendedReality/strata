@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,8 @@ pub const DEFAULT_FORECAST_WINDOW: usize = 64;
 /// Present gap threshold that marks a loading-screen segment boundary.
 pub const SEGMENT_GAP_THRESHOLD: Duration = Duration::from_secs(1);
 
-const DRAW_ORDER_HEADER: &str = "# strata draw order: pipelines first drawn per loading-screen segment\n";
+const DRAW_ORDER_HEADER: &str =
+    "# strata draw order: pipelines first drawn per loading-screen segment\n";
 
 /// Configuration for draw-order recording and speculative pre-warming.
 #[derive(Debug, Clone, Copy)]
@@ -202,7 +203,10 @@ impl DrawOrderForecaster {
     /// Saves the recorded draw order to a writer, capped at `MAX_DRAW_ORDER_LINES`.
     pub fn save_to_writer<W: Write>(&self, mut writer: W) -> io::Result<()> {
         writer.write_all(DRAW_ORDER_HEADER.as_bytes())?;
-        let start = self.recorded_lines.len().saturating_sub(MAX_DRAW_ORDER_LINES);
+        let start = self
+            .recorded_lines
+            .len()
+            .saturating_sub(MAX_DRAW_ORDER_LINES);
         for (seg, key) in &self.recorded_lines[start..] {
             writeln!(writer, "{seg}\t{key}")?;
         }
@@ -414,8 +418,12 @@ impl FaceMeshRelocationConfig {
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let enabled = get("STRATA_FACES_FIX")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+        let enabled = get("STRATA_FACES_FIX").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        });
         Self {
             enabled,
             preserve_decal_defrag: true,
@@ -425,7 +433,6 @@ impl FaceMeshRelocationConfig {
 }
 
 impl NonRtPassSkipList {
-
     /// Evaluates whether a pass should be skipped before pipeline compilation.
     /// Always returns `None` when `rt_enabled` is `true` (except explicit non-RT
     /// custom overrides if desired — here RT-enabled runs all RT passes).
@@ -439,7 +446,8 @@ impl NonRtPassSkipList {
             return None;
         }
         let lower = pass_name.to_ascii_lowercase();
-        let reason = if self.bvh_skinning_passes.contains(&lower) || lower.contains("bvh_skinning") {
+        let reason = if self.bvh_skinning_passes.contains(&lower) || lower.contains("bvh_skinning")
+        {
             Some(PassSkipReason::BvhSkinning)
         } else if self.rt_light_probe_passes.contains(&lower) || lower.contains("rt_light_probe") {
             Some(PassSkipReason::RtLightProbe)
@@ -1401,7 +1409,11 @@ impl HostThreadAffinityPlan {
         };
         let masked_title = title_mask & all_mask;
         let complement = all_mask & !masked_title;
-        let host_mask = if complement != 0 { complement } else { all_mask };
+        let host_mask = if complement != 0 {
+            complement
+        } else {
+            all_mask
+        };
         Self {
             title_mask: masked_title,
             host_mask,
@@ -1606,23 +1618,47 @@ mod tests {
             max_span_bytes: 4096,
         };
         let spans = [
-            CardSpan { start: 1000, len: 100 },
-            CardSpan { start: 1200, len: 100 }, // gap 100 <= 256 -> merge
-            CardSpan { start: 5000, len: 64 },  // far -> separate
+            CardSpan {
+                start: 1000,
+                len: 100,
+            },
+            CardSpan {
+                start: 1200,
+                len: 100,
+            }, // gap 100 <= 256 -> merge
+            CardSpan {
+                start: 5000,
+                len: 64,
+            }, // far -> separate
         ];
         let merged = batcher.batch(&spans);
         assert_eq!(
             merged,
             vec![
-                CardSpan { start: 1000, len: 300 },
-                CardSpan { start: 5000, len: 64 },
+                CardSpan {
+                    start: 1000,
+                    len: 300
+                },
+                CardSpan {
+                    start: 5000,
+                    len: 64
+                },
             ]
         );
 
         let pieces = [
-            CardSpan { start: 100, len: 50 },
-            CardSpan { start: 120, len: 80 },
-            CardSpan { start: 500, len: 20 },
+            CardSpan {
+                start: 100,
+                len: 50,
+            },
+            CardSpan {
+                start: 120,
+                len: 80,
+            },
+            CardSpan {
+                start: 500,
+                len: 20,
+            },
         ];
         let dedup = SharedCompareDeduplicator::build(&pieces);
         assert_eq!(dedup.merged_spans().len(), 2);
@@ -1700,12 +1736,24 @@ mod tests {
         assert_eq!(plan.len(), 2);
 
         let mut guards = CoalescedLandingGuards::default();
-        guards.record_landing(CardSpan { start: 0x100, len: 0x100 });
-        guards.record_landing(CardSpan { start: 0x200, len: 0x100 });
+        guards.record_landing(CardSpan {
+            start: 0x100,
+            len: 0x100,
+        });
+        guards.record_landing(CardSpan {
+            start: 0x200,
+            len: 0x100,
+        });
         let mut seen = Vec::new();
         let count = guards.flush(|s| seen.push(s));
         assert_eq!(count, 1);
-        assert_eq!(seen[0], CardSpan { start: 0x100, len: 0x200 });
+        assert_eq!(
+            seen[0],
+            CardSpan {
+                start: 0x100,
+                len: 0x200
+            }
+        );
 
         let watch = LockFreeWatchTracker::new(130);
         watch.mark_dirty(3);
@@ -1727,7 +1775,10 @@ mod tests {
         assert!(!win.can_submit());
         win.record_landed(f1);
         assert!(win.can_submit());
-        assert_eq!(AsyncPresentWindow::clamp_join_count(10), MAX_SUBMIT_JOIN_CAP);
+        assert_eq!(
+            AsyncPresentWindow::clamp_join_count(10),
+            MAX_SUBMIT_JOIN_CAP
+        );
 
         assert_eq!(resolve_copy_back_mode(true, true), CopyBackMode::Separate);
         assert_eq!(resolve_copy_back_mode(false, true), CopyBackMode::Unified);
@@ -1771,7 +1822,10 @@ mod tests {
             },
             |_frame| presenter.try_lock_state(),
         );
-        assert!(lock_was_free, "presenter lock must be released before base-plane present");
+        assert!(
+            lock_was_free,
+            "presenter lock must be released before base-plane present"
+        );
 
         let profiler = QueueSignalProfiler::default();
         profiler.record(Duration::from_micros(500), Duration::from_micros(200));
@@ -1801,16 +1855,18 @@ impl IndirectBatchHeapConfig {
         F: Fn(&str) -> Option<String>,
     {
         Self {
-            batch_heap_reads: get("STRATA_BATCH_HEAP_READS")
-                .is_none_or(|v| v.trim() != "0"),
-            inline_cbv0_reuse: get("STRATA_INLINE_CBV0")
-                .is_none_or(|v| v.trim() != "0"),
+            batch_heap_reads: get("STRATA_BATCH_HEAP_READS").is_none_or(|v| v.trim() != "0"),
+            inline_cbv0_reuse: get("STRATA_INLINE_CBV0").is_none_or(|v| v.trim() != "0"),
         }
     }
 
     /// Returns `true` if an indirect batch can stay open across a shader that
     /// reads from the descriptor heap (only flushes on UAV/heap writes).
-    pub const fn can_keep_batch_open(&self, shader_reads_heap: bool, shader_writes_heap: bool) -> bool {
+    pub const fn can_keep_batch_open(
+        &self,
+        shader_reads_heap: bool,
+        shader_writes_heap: bool,
+    ) -> bool {
         if shader_writes_heap {
             return false;
         }
@@ -1866,11 +1922,7 @@ impl SubmissionSchedulingSwitches {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let on = |a: &str, b: &str| {
-            get(a)
-                .or_else(|| get(b))
-                .is_some_and(|v| v.trim() == "1")
-        };
+        let on = |a: &str, b: &str| get(a).or_else(|| get(b)).is_some_and(|v| v.trim() == "1");
         Self {
             ask_first: on("STRATA_ASK_FIRST", "ASK_FIRST"),
             off_line: on("STRATA_OFF_LINE", "OFF_LINE"),
@@ -1948,7 +2000,6 @@ mod batch_and_sched_tests {
     }
 }
 
-
 /// Adjacent `ExecuteIndirect` record eligible for merging (`STRATA_INDIRECT_MERGE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndirectCallRecord {
@@ -1976,7 +2027,8 @@ pub fn merge_adjacent_indirects(records: &[IndirectCallRecord]) -> Vec<IndirectC
                 && last.arg_stride == rec.arg_stride
                 && rec.arg_offset == expected_offset
             {
-                last.max_command_count = last.max_command_count.saturating_add(rec.max_command_count);
+                last.max_command_count =
+                    last.max_command_count.saturating_add(rec.max_command_count);
                 continue;
             }
         }
@@ -2128,12 +2180,27 @@ mod exec_opt_extra_tests {
     #[test]
     fn batches_card_spans_and_plans_mesh_amplification() {
         let batched = batch_card_compare_spans(vec![
-            CardCompareSpan { base_va: 0x2000, byte_len: 4096 },
-            CardCompareSpan { base_va: 0x1000, byte_len: 4096 },
-            CardCompareSpan { base_va: 0x5000, byte_len: 4096 },
+            CardCompareSpan {
+                base_va: 0x2000,
+                byte_len: 4096,
+            },
+            CardCompareSpan {
+                base_va: 0x1000,
+                byte_len: 4096,
+            },
+            CardCompareSpan {
+                base_va: 0x5000,
+                byte_len: 4096,
+            },
         ]);
         assert_eq!(batched.len(), 2);
-        assert_eq!(batched[0], CardCompareSpan { base_va: 0x1000, byte_len: 8192 });
+        assert_eq!(
+            batched[0],
+            CardCompareSpan {
+                base_va: 0x1000,
+                byte_len: 8192
+            }
+        );
 
         let amp = MeshAmplificationPlan::plan(100, 4, 32);
         assert_eq!(amp.amplification_groups, 13);

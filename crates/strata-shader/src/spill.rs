@@ -124,7 +124,9 @@ pub fn eval_branchless_spill_load_dwords(
     }
     let max_idx = scratch.len() - 1;
     for i in 0..plan.width_dwords as usize {
-        let idx = (plan.safe_dword_idx as usize).saturating_add(i).min(max_idx);
+        let idx = (plan.safe_dword_idx as usize)
+            .saturating_add(i)
+            .min(max_idx);
         let raw = scratch[idx];
         let keep = ((plan.in_bounds_mask >> i) & 1) != 0;
         out[i] = if keep { raw } else { 0 };

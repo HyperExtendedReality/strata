@@ -110,11 +110,13 @@ impl CoherentPoolConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let bool_or = |a: &str, b: &str, def: bool| match get(a).or_else(|| get(b)).as_deref().map(str::trim) {
-            Some("1") | Some("true") => true,
-            Some("0") | Some("false") => false,
-            _ => def,
-        };
+        let bool_or =
+            |a: &str, b: &str, def: bool| match get(a).or_else(|| get(b)).as_deref().map(str::trim)
+            {
+                Some("1") | Some("true") => true,
+                Some("0") | Some("false") => false,
+                _ => def,
+            };
         let def = Self::default();
         Self {
             enabled: bool_or("STRATA_POOL_COHERENT", "STRATA_POOL_COHERENT", def.enabled),
@@ -334,16 +336,24 @@ mod tests {
         let guest = vec![0u8; 64];
         let mut shadow = vec![0u8; 64];
         // Unobserved block skipped in narrow mode
-        assert!(tracker
-            .diff_and_sync_block(0x1000_0000, &guest, &mut shadow, &mut stats)
-            .is_empty());
+        assert!(
+            tracker
+                .diff_and_sync_block(0x1000_0000, &guest, &mut shadow, &mut stats)
+                .is_empty()
+        );
         assert_eq!(stats.blocks_scanned, 0);
 
         // Observed block pushes only changed dwords
         let mut guest2 = vec![0u8; 64];
         guest2[16..24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         let runs = tracker.diff_and_sync_block(0x1001_0000, &guest2, &mut shadow, &mut stats);
-        assert_eq!(runs, vec![CoherentDiffRun { byte_offset: 16, byte_len: 8 }]);
+        assert_eq!(
+            runs,
+            vec![CoherentDiffRun {
+                byte_offset: 16,
+                byte_len: 8
+            }]
+        );
         assert_eq!(stats.dwords_changed, 2);
         assert_eq!(stats.bytes_pushed, 8);
         assert_eq!(shadow, guest2);

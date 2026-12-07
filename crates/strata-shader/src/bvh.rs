@@ -665,9 +665,7 @@ pub fn analyze_unified_bvh64_low_vgpr(module: &crate::ssa::SsaModule) -> Unified
     let mut unified_sites = 0usize;
     for block in &module.blocks {
         for inst in &block.insts {
-            if !inst.dead
-                && matches!(inst.op, crate::ssa::SsaOp::Bvh64IntersectBox32 { .. })
-            {
+            if !inst.dead && matches!(inst.op, crate::ssa::SsaOp::Bvh64IntersectBox32 { .. }) {
                 unified_sites += 1;
             }
         }
@@ -694,11 +692,7 @@ mod tests {
         // Pack 5 vertices into words 0..15, barycentric ID byte in word 15:
         // kind=0 -> map=0x0210 -> vertices 0,1,2; id byte = (j=2)<<2 | (i=1) = 0x09 => first=0
         let mut tri_node = [0u32; 16];
-        let verts: [[f32; 3]; 3] = [
-            [-1.0, -1.0, 5.0],
-            [2.0, -1.0, 5.0],
-            [-1.0, 2.0, 5.0],
-        ];
+        let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 5.0], [2.0, -1.0, 5.0], [-1.0, 2.0, 5.0]];
         for (vi, v) in verts.iter().enumerate() {
             for a in 0..3 {
                 tri_node[vi * 3 + a] = v[a].to_bits();
@@ -886,9 +880,11 @@ mod tests {
         assert!(!sw_insts.iter().any(|&(op, args)| {
             op == 11 && args.len() > 1 && decode_spv_str(&args[1..]) == RADV_BVH64_EXT_NAME
         }));
-        assert!(!sw_insts
-            .iter()
-            .any(|&(op, args)| op == 12 && args.get(3) == Some(&RADV_BVH64_OPCODE)));
+        assert!(
+            !sw_insts
+                .iter()
+                .any(|&(op, args)| op == 12 && args.get(3) == Some(&RADV_BVH64_OPCODE))
+        );
 
         // RADV path must import RADV.bvh64 and emit OpExtInst 0x56424836.
         let ext_id = radv_insts

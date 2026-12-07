@@ -778,7 +778,9 @@ pub fn resource_size(desc: &ResourceDesc) -> u64 {
     } else {
         TextureLayout::of(desc).total_bytes()
     };
-    size.max(256).checked_next_multiple_of(65536).unwrap_or(u64::MAX)
+    size.max(256)
+        .checked_next_multiple_of(65536)
+        .unwrap_or(u64::MAX)
 }
 
 /// `GetCopyableFootprints`: placed footprints for `num` subresources from

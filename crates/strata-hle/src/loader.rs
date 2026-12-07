@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use thiserror::Error;
 
-use crate::pe::{HeaderWriteTarget, Pe64Info, PeError, parse_pe64, rva_to_offset, u16_at, u32_at, u64_at};
+use crate::pe::{
+    HeaderWriteTarget, Pe64Info, PeError, parse_pe64, rva_to_offset, u16_at, u32_at, u64_at,
+};
 use crate::runtime::{DllClass, classify_dll};
 use crate::thunks::{logged_unimplemented_stub, resolve_hle};
 use crate::tls::{TLS_DIR_CALLBACKS_OFFSET, TlsSetup};
@@ -53,11 +55,7 @@ impl Drop for PreferredImageReservation {
         #[cfg(windows)]
         if self.base != 0 {
             unsafe extern "system" {
-                fn VirtualFree(
-                    addr: *mut std::ffi::c_void,
-                    size: usize,
-                    free_type: u32,
-                ) -> i32;
+                fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
             }
             const MEM_RELEASE: u32 = 0x0000_8000;
             unsafe {
@@ -258,7 +256,9 @@ pub enum MapError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("unsupported machine type 0x{machine:04X} (Strata loads x86-64 images only; expected 0x8664)")]
+    #[error(
+        "unsupported machine type 0x{machine:04X} (Strata loads x86-64 images only; expected 0x8664)"
+    )]
     WrongMachine { machine: u16 },
     #[error("{} is already loaded in this process", path.display())]
     AlreadyLoaded { path: PathBuf },
@@ -552,7 +552,7 @@ impl MappedImage {
         image.tls = unsafe {
             TlsSetup::init_for_loaded_image(base, &pe, original_callbacks, &reloc_targets)
         }
-            .map_err(MapError::Tls)?;
+        .map_err(MapError::Tls)?;
         if let Some(slot) = prepared.notify_slot_rva {
             notify_targets()
                 .write()
@@ -717,7 +717,14 @@ impl MappedImage {
         }
         if let Some(tls) = &self.tls {
             // SAFETY: forwarded from the caller.
-            unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, DLL_PROCESS_ATTACH, std::ptr::null_mut()) };
+            unsafe {
+                run_tls_callbacks(
+                    self.module as usize,
+                    &tls.callbacks,
+                    DLL_PROCESS_ATTACH,
+                    std::ptr::null_mut(),
+                )
+            };
         }
         self.attached
             .store(AttachState::Attached as u8, Ordering::SeqCst);
@@ -811,7 +818,9 @@ impl MappedImage {
                 // SAFETY: the PEB of this process is always mapped.
                 let previous_base = unsafe { set_peb_image_base(base) };
                 // SAFETY: forwarded from the caller.
-                unsafe { run_tls_callbacks(module, &callbacks, DLL_PROCESS_ATTACH, std::ptr::null_mut()) };
+                unsafe {
+                    run_tls_callbacks(module, &callbacks, DLL_PROCESS_ATTACH, std::ptr::null_mut())
+                };
                 // An executable's entry point receives the PEB in `rcx`.
                 let entry_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
                     unsafe { std::mem::transmute(ep) };
@@ -867,7 +876,12 @@ impl Drop for MappedImage {
 
 /// # Safety
 /// Each callback is title code taking `(module, reason, reserved)`.
-unsafe fn run_tls_callbacks(module: usize, callbacks: &[usize], reason: u32, reserved: *mut c_void) {
+unsafe fn run_tls_callbacks(
+    module: usize,
+    callbacks: &[usize],
+    reason: u32,
+    reserved: *mut c_void,
+) {
     type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
     for &cb in callbacks {
         // SAFETY: forwarded from the caller.
@@ -1133,9 +1147,7 @@ unsafe extern "system" fn entry_notify(
         .read()
         .ok()
         .and_then(|t| t.get(&(module as usize)).cloned());
-    let Some(t) =
-        target.filter(|t| AttachState::load(&t.attached) == AttachState::Attached)
-    else {
+    let Some(t) = target.filter(|t| AttachState::load(&t.attached) == AttachState::Attached) else {
         return 1;
     };
     // SAFETY: the image's imports are bound (it is attached).
@@ -1235,7 +1247,9 @@ fn for_each_dir64_reloc(bytes: &[u8], pe: &Pe64Info, mut f: impl FnMut(usize, u3
     let Some(start) = rva_to_offset(&pe.sections, pe.reloc_dir_rva) else {
         return;
     };
-    let end = start.saturating_add(pe.reloc_dir_size as usize).min(bytes.len());
+    let end = start
+        .saturating_add(pe.reloc_dir_size as usize)
+        .min(bytes.len());
     let mut off = start;
     while off + 8 <= end {
         let page_rva = u32_at(bytes, off);
@@ -1270,9 +1284,7 @@ pub(crate) fn overlaps_dir64_target(targets: &[u32], rva: u32, len: usize) -> bo
     let end = start + len as u64;
     // First target whose 8 bytes end after `start`.
     let first = targets.partition_point(|&t| u64::from(t) + 8 <= start);
-    targets
-        .get(first)
-        .is_some_and(|&t| u64::from(t) < end)
+    targets.get(first).is_some_and(|&t| u64::from(t) < end)
 }
 
 fn neutralize_dir64_reloc(out: &mut [u8], pe: &Pe64Info, target_rva: u32) {
@@ -1320,9 +1332,10 @@ fn image_cache_path(kind: &str, original: &[u8]) -> PathBuf {
     let hash = original.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     });
-    std::env::temp_dir()
-        .join("strata-images")
-        .join(format!("strata-{kind}-{hash:016x}-{:x}.dll", original.len()))
+    std::env::temp_dir().join("strata-images").join(format!(
+        "strata-{kind}-{hash:016x}-{:x}.dll",
+        original.len()
+    ))
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), MapError> {
@@ -1701,9 +1714,11 @@ pub fn check_import_binding(pe: &Pe64Info) -> BindReport {
             }
             DllClass::TitleLocal => {
                 report.deferred_title_local += dll.functions.len();
-                report
-                    .deferred
-                    .extend(dll.functions.iter().map(|f| format!("{}!{}", dll.dll_name, f)));
+                report.deferred.extend(
+                    dll.functions
+                        .iter()
+                        .map(|f| format!("{}!{}", dll.dll_name, f)),
+                );
             }
             DllClass::NeedsStub => {
                 for func in &dll.functions {
@@ -1722,9 +1737,18 @@ mod tests {
     fn image_cache_separates_raw_and_prepared_content() {
         let raw = b"title image";
         let prepared = b"prepared title image";
-        assert_ne!(super::image_cache_path("staged", raw), super::image_cache_path("prepared", raw));
-        assert_ne!(super::image_cache_path("prepared", raw), super::image_cache_path("prepared", prepared));
-        assert_eq!(super::image_cache_path("prepared", prepared), super::image_cache_path("prepared", prepared));
+        assert_ne!(
+            super::image_cache_path("staged", raw),
+            super::image_cache_path("prepared", raw)
+        );
+        assert_ne!(
+            super::image_cache_path("prepared", raw),
+            super::image_cache_path("prepared", prepared)
+        );
+        assert_eq!(
+            super::image_cache_path("prepared", prepared),
+            super::image_cache_path("prepared", prepared)
+        );
     }
 
     #[test]
@@ -1795,9 +1819,15 @@ mod tests {
         assert_eq!(find_empty_import_descriptor(&data, &info), None);
 
         info.sections[0].virtual_size = 20;
-        assert_eq!(find_empty_import_descriptor(&data, &info), Some(info.sections[0].virtual_addr));
+        assert_eq!(
+            find_empty_import_descriptor(&data, &info),
+            Some(info.sections[0].virtual_addr)
+        );
         info.sections[0].virtual_size = 0;
-        assert_eq!(find_empty_import_descriptor(&data, &info), Some(info.sections[0].virtual_addr));
+        assert_eq!(
+            find_empty_import_descriptor(&data, &info),
+            Some(info.sections[0].virtual_addr)
+        );
     }
 
     #[test]
@@ -2097,15 +2127,35 @@ mod tests {
         assert!(validate_swf_header(b"BAD\x0a\x20\x00\x00\x00").is_err());
         assert!(validate_swf_header(b"FWS\x0a\x04\x00\x00\x00").is_err());
 
-        assert!(looks_like_pc_exe(&["kernel32.dll", "user32.dll", "dxgi.dll"]));
-        assert!(!looks_like_pc_exe(&["kernelx.dll", "d3d12_xs.dll", "user32.dll"]));
+        assert!(looks_like_pc_exe(&[
+            "kernel32.dll",
+            "user32.dll",
+            "dxgi.dll"
+        ]));
+        assert!(!looks_like_pc_exe(&[
+            "kernelx.dll",
+            "d3d12_xs.dll",
+            "user32.dll"
+        ]));
         assert!(!looks_like_pc_exe(&["kernel32.dll"]));
 
         // Turkish/Azerbaijani locale case-folding guard (`tr-TR` / `az-AZ`).
-        assert_eq!(ascii_fold_locale_safe("Game\u{0130}nput.DLL"), "gameinput.dll");
-        assert_eq!(ascii_fold_locale_safe("X\u{0131}NPUT1_4.DLL"), "xinput1_4.dll");
-        assert!(ascii_eq_ignore_case_locale_safe("D3D12_XS.DLL", "d3d12_xs.dll"));
-        assert!(ascii_eq_ignore_case_locale_safe("Game\u{0130}nput", "gameinput"));
+        assert_eq!(
+            ascii_fold_locale_safe("Game\u{0130}nput.DLL"),
+            "gameinput.dll"
+        );
+        assert_eq!(
+            ascii_fold_locale_safe("X\u{0131}NPUT1_4.DLL"),
+            "xinput1_4.dll"
+        );
+        assert!(ascii_eq_ignore_case_locale_safe(
+            "D3D12_XS.DLL",
+            "d3d12_xs.dll"
+        ));
+        assert!(ascii_eq_ignore_case_locale_safe(
+            "Game\u{0130}nput",
+            "gameinput"
+        ));
     }
 
     #[test]
@@ -2138,7 +2188,10 @@ mod tests {
         let size = parse_pe64(&bytes).unwrap().size_of_image;
         for entry in [size, u32::MAX] {
             bytes[entry_offset..entry_offset + 4].copy_from_slice(&entry.to_le_bytes());
-            assert!(matches!(MappedImage::load_from_bytes(&bytes), Err(MapError::Pe(PeError::InvalidOptionalHeader))));
+            assert!(matches!(
+                MappedImage::load_from_bytes(&bytes),
+                Err(MapError::Pe(PeError::InvalidOptionalHeader))
+            ));
         }
     }
 
@@ -2159,7 +2212,10 @@ mod tests {
         let mapped = MappedImage::load_from_bytes(&bytes).expect("map failing dll");
         assert!(mapped.is_dll);
         assert!(!mapped.is_attached());
-        assert!(!unsafe { mapped.attach() }, "DllMain returning 0 must report false");
+        assert!(
+            !unsafe { mapped.attach() },
+            "DllMain returning 0 must report false"
+        );
         assert!(
             !mapped.is_attached(),
             "attached flag must be cleared when DllMain returns FALSE"
@@ -2248,9 +2304,15 @@ mod tests {
     /// touch `0xCC` bytes (title-specific int3 patching is gone).
     #[test]
     fn prepare_image_leaves_console_instructions_and_int3_alone() {
-        use crate::testpe::{TEXT, TestPe, HEADERS};
-        let text = vec![0x90, 0x0F, 0x01, 0xFC, 0xCC, 0xB8, 0xFC, 0x01, 0x0F, 0x00, 0xC3];
-        let raw = TestPe { text: text.clone(), ..Default::default() }.build();
+        use crate::testpe::{HEADERS, TEXT, TestPe};
+        let text = vec![
+            0x90, 0x0F, 0x01, 0xFC, 0xCC, 0xB8, 0xFC, 0x01, 0x0F, 0x00, 0xC3,
+        ];
+        let raw = TestPe {
+            text: text.clone(),
+            ..Default::default()
+        }
+        .build();
         let pe = parse_pe64(&raw).unwrap();
         let prepared = prepare_image(&raw, &pe).unwrap();
         assert_eq!(&prepared.bytes[HEADERS..HEADERS + text.len()], &text[..]);

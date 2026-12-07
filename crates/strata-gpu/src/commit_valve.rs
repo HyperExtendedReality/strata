@@ -31,13 +31,16 @@ struct PerformanceInformation {
 
 #[cfg(windows)]
 unsafe extern "system" {
-    fn K32GetPerformanceInfo(p_performance_information: *mut PerformanceInformation, cb: u32)
-        -> i32;
+    fn K32GetPerformanceInfo(
+        p_performance_information: *mut PerformanceInformation,
+        cb: u32,
+    ) -> i32;
 }
 
 impl CommitChargeSnapshot {
     pub fn headroom_bytes(&self) -> u64 {
-        self.commit_limit_bytes.saturating_sub(self.commit_total_bytes)
+        self.commit_limit_bytes
+            .saturating_sub(self.commit_total_bytes)
     }
 
     /// Queries the live OS commit-charge limit and usage via Win32 `K32GetPerformanceInfo`.
@@ -247,17 +250,16 @@ mod tests {
 
     #[test]
     fn futile_reclaim_hysteresis_downgrades_for_10s_above_floor() {
-        let mut valve = CommitChargeValve::new(
-            true,
-            3 * 1024 * 1024 * 1024,
-            1536 * 1024 * 1024,
-        );
+        let mut valve = CommitChargeValve::new(true, 3 * 1024 * 1024 * 1024, 1536 * 1024 * 1024);
         // 1200 MiB headroom: below close (1536 MiB) but above floor (1024 MiB).
         let snap_above_floor = CommitChargeSnapshot {
             commit_limit_bytes: 32 * 1024 * 1024 * 1024,
             commit_total_bytes: 32 * 1024 * 1024 * 1024 - 1200 * 1024 * 1024,
         };
-        assert_eq!(valve.evaluate_with_hysteresis(snap_above_floor, 1000), CommitValveState::Closed);
+        assert_eq!(
+            valve.evaluate_with_hysteresis(snap_above_floor, 1000),
+            CommitValveState::Closed
+        );
 
         // Futile reclaim (< 128 MiB freed) activates 10 s backoff.
         assert!(valve.record_reclaim_result(64 * 1024 * 1024, 1000));

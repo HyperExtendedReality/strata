@@ -245,14 +245,16 @@ where
     let f_ref = &f;
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| loop {
-                let start = cursor.fetch_add(chunk_size, Ordering::Relaxed);
-                if start >= len {
-                    break;
-                }
-                let end = (start + chunk_size).min(len);
-                for (offset, item) in items[start..end].iter().enumerate() {
-                    f_ref(start + offset, item);
+            s.spawn(|| {
+                loop {
+                    let start = cursor.fetch_add(chunk_size, Ordering::Relaxed);
+                    if start >= len {
+                        break;
+                    }
+                    let end = (start + chunk_size).min(len);
+                    for (offset, item) in items[start..end].iter().enumerate() {
+                        f_ref(start + offset, item);
+                    }
                 }
             });
         }
@@ -320,15 +322,40 @@ mod tests {
     #[test]
     fn select_lane_core_prefers_ecore_or_secondary_ccd() {
         let hybrid = vec![
-            HostCpu { index: 0, core: 0, l3_cache_index: 0, efficiency_class: 1 },
-            HostCpu { index: 1, core: 1, l3_cache_index: 0, efficiency_class: 1 },
-            HostCpu { index: 2, core: 2, l3_cache_index: 0, efficiency_class: 0 },
+            HostCpu {
+                index: 0,
+                core: 0,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            },
+            HostCpu {
+                index: 1,
+                core: 1,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            },
+            HostCpu {
+                index: 2,
+                core: 2,
+                l3_cache_index: 0,
+                efficiency_class: 0,
+            },
         ];
         assert_eq!(select_lane_core(None, &hybrid), Some(2));
 
         let dual_ccd = vec![
-            HostCpu { index: 0, core: 0, l3_cache_index: 0, efficiency_class: 0 },
-            HostCpu { index: 1, core: 1, l3_cache_index: 1, efficiency_class: 0 },
+            HostCpu {
+                index: 0,
+                core: 0,
+                l3_cache_index: 0,
+                efficiency_class: 0,
+            },
+            HostCpu {
+                index: 1,
+                core: 1,
+                l3_cache_index: 1,
+                efficiency_class: 0,
+            },
         ];
         assert_eq!(select_lane_core(None, &dual_ccd), Some(1));
     }

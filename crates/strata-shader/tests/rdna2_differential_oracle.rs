@@ -18,7 +18,10 @@ fn run_rdna2(words: &[u32], cfg: &OracleConfig, init_mem: &[(u64, u32)]) -> CpuS
     let wave = analyze_wave_liveness(&decoded);
     let ssa = build_ssa(&decoded, &wave, [64, 1, 1]).expect("lower RDNA2 to SSA");
     let compiled = compile_rdna2_to_spirv(words, [64, 1, 1]).expect("compile RDNA2 to SPIR-V");
-    assert!(!compiled.spirv.is_empty(), "SPIR-V output must be non-empty");
+    assert!(
+        !compiled.spirv.is_empty(),
+        "SPIR-V output must be non-empty"
+    );
     assert_eq!(compiled.spirv[0], 0x0723_0203, "valid SPIR-V magic");
 
     let mut oracle = CpuShaderOracle::new();
@@ -167,7 +170,11 @@ fn differential_alu_f32_and_u32() {
 
         let expected_f32 = (af_vals[i] * bf_vals[i]) + af_vals[i];
         let got_f32 = f32::from_bits(oracle.memory.get(&(base + 384 + off)).copied().unwrap_or(0));
-        assert_eq!(got_f32.to_bits(), expected_f32.to_bits(), "f32 ALU mismatch on lane {i}");
+        assert_eq!(
+            got_f32.to_bits(),
+            expected_f32.to_bits(),
+            "f32 ALU mismatch on lane {i}"
+        );
     }
 }
 
@@ -288,7 +295,11 @@ fn differential_vop3p_fp16_and_u16() {
         let exp_lo = ((pa & 0xffff) + (pb & 0xffff)) & 0xffff;
         let exp_hi = (((pa >> 16) + (pb >> 16)) & 0xffff) << 16;
         let got_u16 = oracle.memory.get(&(base + 96 + off)).copied().unwrap_or(0);
-        assert_eq!(got_u16, exp_lo | exp_hi, "v_pk_add_u16 mismatch on lane {i}");
+        assert_eq!(
+            got_u16,
+            exp_lo | exp_hi,
+            "v_pk_add_u16 mismatch on lane {i}"
+        );
     }
 }
 

@@ -13,15 +13,89 @@ use crate::ssa::{
 
 const BAD_IR: DxilError = DxilError::InvalidProgram("malformed DXIL IR");
 
-// SSA currently represents only a group execution barrier with workgroup
-// memory semantics. Do not replace UAV fences or memory-only barriers with
-// that stronger execution rendezvous and weaker memory scope.
-fn check_barrier_mode(arg: &str) -> Result<(), DxilError> {
-    let mode = arg.strip_prefix("i32 ").and_then(|s| s.trim().parse::<u32>().ok());
-    match mode {
-        Some(1 | 9) => Ok(()),
-        _ => Err(DxilError::UnsupportedInstruction(format!("DXIL barrier mode {arg}"))),
+// SPIR-V memory scopes and semantics for DXIL `dx.op.barrier(80, mode)`.
+const SPV_SCOPE_DEVICE: u32 = 1;
+const SPV_SCOPE_WORKGROUP: u32 = 2;
+const SPV_SEM_WORKGROUP: u32 = 0x108; // AcquireRelease | WorkgroupMemory
+const SPV_SEM_UAV: u32 = 0x848; // AcquireRelease | UniformMemory (StorageBuffer) | ImageMemory
+const SPV_SEM_UAV_AND_WORKGROUP: u32 = 0x948; // AcquireRelease | UniformMemory | WorkgroupMemory | ImageMemory
+
+// DXIL `BarrierMode` bit flags:
+//   bit 0 (1): SyncThreadGroup (execution barrier)
+//   bit 1 (2): UAVFenceGlobal (Device-scope StorageBuffer + Image memory barrier)
+//   bit 2 (4): UAVFenceThreadGroup (Workgroup-scope StorageBuffer + Image memory barrier)
+//   bit 3 (8): TGSMFence (Workgroup-scope WorkgroupMemory barrier)
+fn emit_dxil_barrier(lower: &mut Lowering, arg: &str) -> Result<(), DxilError> {
+    let mode = arg
+        .strip_prefix("i32 ")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&m| (1..=15).contains(&m))
+        .ok_or_else(|| DxilError::UnsupportedInstruction(format!("DXIL barrier mode {arg}")))?;
+
+    let sync = (mode & 1) != 0;
+    let uav_global = (mode & 2) != 0;
+    let uav_group = (mode & 4) != 0;
+    let tgsm = (mode & 8) != 0;
+
+    if sync {
+        lower.emit(Ty::U32, SsaOp::WorkgroupBarrier);
+        if uav_global {
+            lower.emit(
+                Ty::U32,
+                SsaOp::MemoryBarrier {
+                    scope: SPV_SCOPE_DEVICE,
+                    semantics: SPV_SEM_UAV,
+                },
+            );
+        } else if uav_group {
+            lower.emit(
+                Ty::U32,
+                SsaOp::MemoryBarrier {
+                    scope: SPV_SCOPE_WORKGROUP,
+                    semantics: SPV_SEM_UAV,
+                },
+            );
+        }
+    } else if uav_global {
+        lower.emit(
+            Ty::U32,
+            SsaOp::MemoryBarrier {
+                scope: SPV_SCOPE_DEVICE,
+                semantics: SPV_SEM_UAV,
+            },
+        );
+        if tgsm {
+            lower.emit(
+                Ty::U32,
+                SsaOp::MemoryBarrier {
+                    scope: SPV_SCOPE_WORKGROUP,
+                    semantics: SPV_SEM_WORKGROUP,
+                },
+            );
+        }
+    } else if uav_group {
+        let semantics = if tgsm {
+            SPV_SEM_UAV_AND_WORKGROUP
+        } else {
+            SPV_SEM_UAV
+        };
+        lower.emit(
+            Ty::U32,
+            SsaOp::MemoryBarrier {
+                scope: SPV_SCOPE_WORKGROUP,
+                semantics,
+            },
+        );
+    } else if tgsm {
+        lower.emit(
+            Ty::U32,
+            SsaOp::MemoryBarrier {
+                scope: SPV_SCOPE_WORKGROUP,
+                semantics: SPV_SEM_WORKGROUP,
+            },
+        );
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +161,11 @@ pub(crate) fn compile_ir(text: &str, bindings: &[RootBuffer]) -> Result<Vec<u32>
     for (idx, (_, lines)) in blocks.iter().enumerate() {
         let cur_block = idx;
         lower.set_block(cur_block);
-        let default_merge = if idx + 1 < blocks.len() { idx + 1 } else { cur_block };
+        let default_merge = if idx + 1 < blocks.len() {
+            idx + 1
+        } else {
+            cur_block
+        };
         for &line in lines {
             if line == "ret void" {
                 lower.set_terminator(Terminator::Return);
@@ -109,7 +187,12 @@ pub(crate) fn compile_ir(text: &str, bindings: &[RootBuffer]) -> Result<Vec<u32>
                     _ => return Err(BAD_IR),
                 };
                 let inst_idx = lower.module.blocks[cur_block].insts.len();
-                let vid = lower.emit(ssa_ty, SsaOp::Phi { incoming: Vec::new() });
+                let vid = lower.emit(
+                    ssa_ty,
+                    SsaOp::Phi {
+                        incoming: Vec::new(),
+                    },
+                );
                 pending_phis.push((cur_block, inst_idx, ty_str, incoming));
                 Some(val_ctor(vid))
             } else if operation.starts_with("call ") {
@@ -215,7 +298,11 @@ fn parse_phi(rest: &str) -> Result<(&str, Vec<(&str, &str)>), DxilError> {
     let (ty, pairs_str) = rest.split_once(' ').ok_or(BAD_IR)?;
     let mut incoming = Vec::new();
     for chunk in pairs_str.split("],") {
-        let chunk = chunk.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let chunk = chunk
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim();
         let (val, lbl) = chunk.split_once(',').ok_or(BAD_IR)?;
         let lbl = lbl.trim().strip_prefix('%').ok_or(BAD_IR)?;
         incoming.push((val.trim(), lbl));
@@ -352,9 +439,10 @@ pub(crate) fn compile_graphics(
             (DxilStage::Pixel, "SV_SAMPLEINDEX") => StageInput::RawSampleId,
             (_, "SV_PRIMITIVEID") => StageInput::PrimitiveId,
             (DxilStage::Domain, "SV_DOMAINLOCATION") => StageInput::TessCoord(0),
-            (DxilStage::Hull | DxilStage::Geometry, "SV_OUTPUTCONTROLPOINTID" | "SV_GSINSTANCEID") => {
-                StageInput::InvocationId
-            }
+            (
+                DxilStage::Hull | DxilStage::Geometry,
+                "SV_OUTPUTCONTROLPOINTID" | "SV_GSINSTANCEID",
+            ) => StageInput::InvocationId,
             (DxilStage::Pixel, _)
                 if element.system_value == 0
                     && matches!(element.component_type, 1..=3 | 7..=9)
@@ -362,7 +450,9 @@ pub(crate) fn compile_graphics(
                     && matches!(interpolation, 1..=7) =>
             {
                 StageInput::Attr {
-                    loc: *varying_locations.get(&(element.register, element.mask)).ok_or(BAD_IR)?,
+                    loc: *varying_locations
+                        .get(&(element.register, element.mask))
+                        .ok_or(BAD_IR)?,
                     chan: 0,
                     flat: interpolation == 1 || !matches!(element.component_type, 3 | 8),
                 }
@@ -387,12 +477,13 @@ pub(crate) fn compile_graphics(
             signature.stage,
             output.semantic_name.to_ascii_uppercase().as_str(),
         ) {
-            (DxilStage::Vertex | DxilStage::Domain | DxilStage::Geometry | DxilStage::Mesh, "SV_POSITION")
-                if output.mask == 0xf =>
-            {
-                ExportTarget::Position
+            (
+                DxilStage::Vertex | DxilStage::Domain | DxilStage::Geometry | DxilStage::Mesh,
+                "SV_POSITION",
+            ) if output.mask == 0xf => ExportTarget::Position,
+            (DxilStage::Hull, "SV_TESSFACTOR") => {
+                ExportTarget::TessFactor(output.semantic_index as u8)
             }
-            (DxilStage::Hull, "SV_TESSFACTOR") => ExportTarget::TessFactor(output.semantic_index as u8),
             (DxilStage::Hull, "SV_INSIDETESSFACTOR") => {
                 ExportTarget::TessFactor(4 + output.semantic_index as u8)
             }
@@ -402,7 +493,9 @@ pub(crate) fn compile_graphics(
                     && output.register < 32 =>
             {
                 ExportTarget::Param(
-                    *varying_locations.get(&(output.register, output.mask)).ok_or(BAD_IR)?,
+                    *varying_locations
+                        .get(&(output.register, output.mask))
+                        .ok_or(BAD_IR)?,
                 )
             }
             (DxilStage::Pixel, "SV_TARGET") if output.semantic_index < 8 && output.mask == 0xf => {
@@ -440,7 +533,11 @@ pub(crate) fn compile_graphics(
     for (idx, (_, lines)) in blocks.iter().enumerate() {
         let cur_block = idx;
         lower.set_block(cur_block);
-        let default_merge = if idx + 1 < blocks.len() { idx + 1 } else { cur_block };
+        let default_merge = if idx + 1 < blocks.len() {
+            idx + 1
+        } else {
+            cur_block
+        };
         for &line in lines {
             if line == "ret void" {
                 lower.set_terminator(Terminator::Return);
@@ -464,14 +561,21 @@ pub(crate) fn compile_graphics(
                         _ => return Err(BAD_IR),
                     };
                     let inst_idx = lower.module.blocks[cur_block].insts.len();
-                    let vid = lower.emit(ssa_ty, SsaOp::Phi { incoming: Vec::new() });
+                    let vid = lower.emit(
+                        ssa_ty,
+                        SsaOp::Phi {
+                            incoming: Vec::new(),
+                        },
+                    );
                     pending_phis.push((cur_block, inst_idx, ty_str, incoming));
                     Some(val_ctor(vid))
                 }
                 op if op.starts_with("call ") => {
                     let (name, args) = call_args(op)?;
                     match (name, args.as_slice()) {
-                        ("dx.op.sampleIndex.i32", ["i32 90"]) if signature.stage == DxilStage::Pixel => {
+                        ("dx.op.sampleIndex.i32", ["i32 90"])
+                            if signature.stage == DxilStage::Pixel =>
+                        {
                             Some(Value::Word(
                                 lower.emit(Ty::U32, SsaOp::StageInput(StageInput::RawSampleId)),
                             ))
@@ -481,8 +585,11 @@ pub(crate) fn compile_graphics(
                         )),
                         ("dx.op.domainLocation.f32", ["i32 105", comp]) => {
                             let c = signature_channel(comp)?;
-                            let bits = lower.emit(Ty::U32, SsaOp::StageInput(StageInput::TessCoord(c as u8)));
-                            Some(Value::Float(lower.emit(Ty::F32, SsaOp::BitcastU32ToF32(bits))))
+                            let bits = lower
+                                .emit(Ty::U32, SsaOp::StageInput(StageInput::TessCoord(c as u8)));
+                            Some(Value::Float(
+                                lower.emit(Ty::F32, SsaOp::BitcastU32ToF32(bits)),
+                            ))
                         }
                         ("dx.op.outputControlPointID.i32", ["i32 107"])
                         | ("dx.op.gsInstanceID.i32", ["i32 109"]) => Some(Value::Word(
@@ -502,27 +609,51 @@ pub(crate) fn compile_graphics(
                             None
                         }
                         ("dx.op.barrier", ["i32 80", mode]) => {
-                            check_barrier_mode(mode)?;
-                            lower.emit(Ty::U32, SsaOp::WorkgroupBarrier);
+                            emit_dxil_barrier(&mut lower, mode)?;
                             None
                         }
                         ("dx.op.setMeshOutputCounts", ["i32 168", verts, prims]) => {
-                            let v = word(&mut lower, &values, verts.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
-                            let p = word(&mut lower, &values, prims.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
-                            lower.emit(Ty::U32, SsaOp::SetMeshOutputs { vertices: v, primitives: p });
+                            let v = word(
+                                &mut lower,
+                                &values,
+                                verts.strip_prefix("i32 ").ok_or(BAD_IR)?,
+                            )?;
+                            let p = word(
+                                &mut lower,
+                                &values,
+                                prims.strip_prefix("i32 ").ok_or(BAD_IR)?,
+                            )?;
+                            lower.emit(
+                                Ty::U32,
+                                SsaOp::SetMeshOutputs {
+                                    vertices: v,
+                                    primitives: p,
+                                },
+                            );
                             None
                         }
                         ("dx.op.dispatchMesh", ["i32 173", x, y, z, _]) => {
-                            let xv = word(&mut lower, &values, x.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
-                            let yv = word(&mut lower, &values, y.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
-                            let zv = word(&mut lower, &values, z.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
-                            lower.emit(Ty::U32, SsaOp::TaskCounts { x: xv, y: yv, z: zv });
+                            let xv =
+                                word(&mut lower, &values, x.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
+                            let yv =
+                                word(&mut lower, &values, y.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
+                            let zv =
+                                word(&mut lower, &values, z.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
+                            lower.emit(
+                                Ty::U32,
+                                SsaOp::TaskCounts {
+                                    x: xv,
+                                    y: yv,
+                                    z: zv,
+                                },
+                            );
                             None
                         }
                         ("dx.op.loadInput.i32", ["i32 4", id, row, channel, "i32 undef"]) => {
                             let row_off = signature_number(row)? as u8;
                             let channel = signature_channel(channel)?;
-                            let Some((input, mask)) = inputs.get(&signature_number(id)?).copied() else {
+                            let Some((input, mask)) = inputs.get(&signature_number(id)?).copied()
+                            else {
                                 return Err(unsupported_signature());
                             };
                             if mask & (1 << channel) == 0 {
@@ -555,7 +686,8 @@ pub(crate) fn compile_graphics(
                         ("dx.op.loadInput.f32", ["i32 4", id, row, channel, "i32 undef"]) => {
                             let row_off = signature_number(row)? as u8;
                             let channel = signature_channel(channel)?;
-                            let Some((input, mask)) = inputs.get(&signature_number(id)?).copied() else {
+                            let Some((input, mask)) = inputs.get(&signature_number(id)?).copied()
+                            else {
                                 return Err(unsupported_signature());
                             };
                             if mask & (1 << channel) == 0 {
@@ -567,7 +699,11 @@ pub(crate) fn compile_graphics(
                                 StageInput::Attr { loc, flat, .. } => {
                                     let rloc = loc.saturating_add(row_off);
                                     lower.module.inputs.insert(rloc, flat);
-                                    StageInput::Attr { loc: rloc, flat, chan: channel as u8 }
+                                    StageInput::Attr {
+                                        loc: rloc,
+                                        flat,
+                                        chan: channel as u8,
+                                    }
                                 }
                                 _ => return Err(unsupported_signature()),
                             };
@@ -579,7 +715,8 @@ pub(crate) fn compile_graphics(
                         ("dx.op.storeOutput.i32", ["i32 5", id, row, channel, source]) => {
                             let row_off = signature_number(row)? as u8;
                             let channel = signature_channel(channel)?;
-                            let &(base_target, mask) = targets.get(&signature_number(id)?).ok_or(BAD_IR)?;
+                            let &(base_target, mask) =
+                                targets.get(&signature_number(id)?).ok_or(BAD_IR)?;
                             let target = offset_export_target(base_target, row_off);
                             let (_, channels) = exports.entry(target).or_insert((mask, [None; 4]));
                             if mask & (1 << channel) == 0 || channels[channel].is_some() {
@@ -593,7 +730,8 @@ pub(crate) fn compile_graphics(
                         ("dx.op.storeOutput.f32", ["i32 5", id, row, channel, source]) => {
                             let row_off = signature_number(row)? as u8;
                             let channel = signature_channel(channel)?;
-                            let &(base_target, mask) = targets.get(&signature_number(id)?).ok_or(BAD_IR)?;
+                            let &(base_target, mask) =
+                                targets.get(&signature_number(id)?).ok_or(BAD_IR)?;
                             let target = offset_export_target(base_target, row_off);
                             let (_, channels) = exports.entry(target).or_insert((mask, [None; 4]));
                             if mask & (1 << channel) == 0 || channels[channel].is_some() {
@@ -601,7 +739,8 @@ pub(crate) fn compile_graphics(
                             }
                             let source = source.strip_prefix("float ").ok_or(BAD_IR)?;
                             let value = float(&mut lower, &values, source)?;
-                            channels[channel] = Some(lower.emit(Ty::U32, SsaOp::BitcastF32ToU32(value)));
+                            channels[channel] =
+                                Some(lower.emit(Ty::U32, SsaOp::BitcastF32ToU32(value)));
                             None
                         }
                         _ => call(&mut lower, &values, &resources, &uses, dst, op)?,
@@ -613,71 +752,93 @@ pub(crate) fn compile_graphics(
                         lds_val
                     } else {
                         let (operator, operands) = op.split_once(' ').ok_or(BAD_IR)?;
-                let operands = operands.strip_prefix("fast ").unwrap_or(operands);
-                let value = match operator {
-                    "trunc" => {
-                        let src = operands.strip_prefix("i32 ")
-                            .and_then(|value| value.strip_suffix(" to i1")).ok_or(BAD_IR)?;
-                        let src = word(&mut lower, &values, src)?;
-                        let one = lower.constant(1);
-                        let bit = lower.emit(Ty::U32, SsaOp::AndU32(src, one));
-                        Value::Bool(lower.emit(Ty::Bool, SsaOp::Cmp {
-                            op: CmpOp::Eq, ty: CmpType::U32, a: bit, b: one,
-                        }))
-                    }
-                    "icmp" => integer_comparison(&mut lower, &values, operands)?,
-                    "select" => scalar_select(&mut lower, &values, operands)?,
-                    "zext" | "sext" => {
-                        let condition = operands.strip_prefix("i1 ")
-                            .and_then(|v| v.strip_suffix(" to i32")).ok_or(BAD_IR)?;
-                        let on = lower.constant(if operator == "sext" { u32::MAX } else { 1 });
-                        let off = lower.constant(0);
-                        Value::Word(select_bits(&mut lower, &values, condition, on, off)?)
-                    }
-                    "fadd" | "fsub" | "fmul" | "fdiv" => {
-                        let (lhs, rhs) = operands
-                            .strip_prefix("float ")
-                            .and_then(|operands| operands.split_once(','))
-                            .ok_or(BAD_IR)?;
-                        let lhs = float(&mut lower, &values, lhs)?;
-                        let rhs = float(&mut lower, &values, rhs)?;
-                        let op = match operator {
-                            "fadd" => SsaOp::AddF32(lhs, rhs),
-                            "fsub" => SsaOp::SubF32(lhs, rhs),
-                            "fmul" => SsaOp::MulF32(lhs, rhs),
-                            _ => SsaOp::Alu { op: crate::alu::AluOp::FDiv, args: vec![lhs, rhs] },
+                        let operands = operands.strip_prefix("fast ").unwrap_or(operands);
+                        let value = match operator {
+                            "trunc" => {
+                                let src = operands
+                                    .strip_prefix("i32 ")
+                                    .and_then(|value| value.strip_suffix(" to i1"))
+                                    .ok_or(BAD_IR)?;
+                                let src = word(&mut lower, &values, src)?;
+                                let one = lower.constant(1);
+                                let bit = lower.emit(Ty::U32, SsaOp::AndU32(src, one));
+                                Value::Bool(lower.emit(
+                                    Ty::Bool,
+                                    SsaOp::Cmp {
+                                        op: CmpOp::Eq,
+                                        ty: CmpType::U32,
+                                        a: bit,
+                                        b: one,
+                                    },
+                                ))
+                            }
+                            "icmp" => integer_comparison(&mut lower, &values, operands)?,
+                            "select" => scalar_select(&mut lower, &values, operands)?,
+                            "zext" | "sext" => {
+                                let condition = operands
+                                    .strip_prefix("i1 ")
+                                    .and_then(|v| v.strip_suffix(" to i32"))
+                                    .ok_or(BAD_IR)?;
+                                let on =
+                                    lower.constant(if operator == "sext" { u32::MAX } else { 1 });
+                                let off = lower.constant(0);
+                                Value::Word(select_bits(&mut lower, &values, condition, on, off)?)
+                            }
+                            "fadd" | "fsub" | "fmul" | "fdiv" => {
+                                let (lhs, rhs) = operands
+                                    .strip_prefix("float ")
+                                    .and_then(|operands| operands.split_once(','))
+                                    .ok_or(BAD_IR)?;
+                                let lhs = float(&mut lower, &values, lhs)?;
+                                let rhs = float(&mut lower, &values, rhs)?;
+                                let op = match operator {
+                                    "fadd" => SsaOp::AddF32(lhs, rhs),
+                                    "fsub" => SsaOp::SubF32(lhs, rhs),
+                                    "fmul" => SsaOp::MulF32(lhs, rhs),
+                                    _ => SsaOp::Alu {
+                                        op: crate::alu::AluOp::FDiv,
+                                        args: vec![lhs, rhs],
+                                    },
+                                };
+                                Value::Float(lower.emit(Ty::F32, op))
+                            }
+                            "uitofp" | "sitofp" => {
+                                let operand = operands.strip_suffix(" to float").ok_or(BAD_IR)?;
+                                let value = if let Some(condition) = operand.strip_prefix("i1 ") {
+                                    let on = lower.constant(if operator == "sitofp" {
+                                        u32::MAX
+                                    } else {
+                                        1
+                                    });
+                                    let off = lower.constant(0);
+                                    select_bits(&mut lower, &values, condition, on, off)?
+                                } else {
+                                    word(
+                                        &mut lower,
+                                        &values,
+                                        operand.strip_prefix("i32 ").ok_or(BAD_IR)?,
+                                    )?
+                                };
+                                let op = if operator == "uitofp" {
+                                    SsaOp::CvtF32U32(value)
+                                } else {
+                                    SsaOp::CvtF32I32(value)
+                                };
+                                Value::Float(lower.emit(Ty::F32, op))
+                            }
+                            _ => Value::Word(arithmetic(&mut lower, &values, op)?),
                         };
-                        Value::Float(lower.emit(Ty::F32, op))
-                    }
-                    "uitofp" | "sitofp" => {
-                        let operand = operands.strip_suffix(" to float").ok_or(BAD_IR)?;
-                        let value = if let Some(condition) = operand.strip_prefix("i1 ") {
-                            let on = lower.constant(if operator == "sitofp" { u32::MAX } else { 1 });
-                            let off = lower.constant(0);
-                            select_bits(&mut lower, &values, condition, on, off)?
-                        } else {
-                            word(&mut lower, &values, operand.strip_prefix("i32 ").ok_or(BAD_IR)?)?
-                        };
-                        let op = if operator == "uitofp" {
-                            SsaOp::CvtF32U32(value)
-                        } else {
-                            SsaOp::CvtF32I32(value)
-                        };
-                        Value::Float(lower.emit(Ty::F32, op))
-                    }
-                    _ => Value::Word(arithmetic(&mut lower, &values, op)?),
-                };
                         Some(value)
                     }
                 }
-        };
-        match (dst, value) {
-            (Some(dst), Some(value)) if dst.starts_with('%') && !values.contains_key(dst) => {
-                values.insert(dst, value);
+            };
+            match (dst, value) {
+                (Some(dst), Some(value)) if dst.starts_with('%') && !values.contains_key(dst) => {
+                    values.insert(dst, value);
+                }
+                (None, None) => {}
+                _ => return Err(BAD_IR),
             }
-            (None, None) => {}
-            _ => return Err(BAD_IR),
-        }
         }
     }
     patch_phis(&mut lower, &values, &block_ids, pending_phis)?;
@@ -725,7 +886,11 @@ fn integer_comparison(
     let (a, b) = operands.split_once(',').ok_or(BAD_IR)?;
     let a = word(lower, values, a.trim())?;
     let b = word(lower, values, b.trim())?;
-    let ty = if predicate.starts_with('s') { CmpType::I32 } else { CmpType::U32 };
+    let ty = if predicate.starts_with('s') {
+        CmpType::I32
+    } else {
+        CmpType::U32
+    };
     let op = match predicate {
         "eq" => CmpOp::Eq,
         "ne" => CmpOp::Ne,
@@ -735,7 +900,9 @@ fn integer_comparison(
         "sge" | "uge" => CmpOp::Ge,
         _ => return Err(BAD_IR),
     };
-    Ok(Value::Bool(lower.emit(Ty::Bool, SsaOp::Cmp { op, ty, a, b })))
+    Ok(Value::Bool(
+        lower.emit(Ty::Bool, SsaOp::Cmp { op, ty, a, b }),
+    ))
 }
 
 fn scalar_select(
@@ -744,17 +911,24 @@ fn scalar_select(
     operands: &str,
 ) -> Result<Value, DxilError> {
     let mut fields = operands.split(',').map(str::trim);
-    let cond = fields.next().and_then(|v| v.strip_prefix("i1 ")).ok_or(BAD_IR)?;
+    let cond = fields
+        .next()
+        .and_then(|v| v.strip_prefix("i1 "))
+        .ok_or(BAD_IR)?;
     let t = fields.next().ok_or(BAD_IR)?;
     let f = fields.next().ok_or(BAD_IR)?;
-    if fields.next().is_some() { return Err(BAD_IR); }
+    if fields.next().is_some() {
+        return Err(BAD_IR);
+    }
     if let (Some(t), Some(f)) = (t.strip_prefix("float "), f.strip_prefix("float ")) {
         let t = float(lower, values, t)?;
         let f = float(lower, values, f)?;
         let bits_t = lower.emit(Ty::U32, SsaOp::BitcastF32ToU32(t));
         let bits_f = lower.emit(Ty::U32, SsaOp::BitcastF32ToU32(f));
         let bits = select_bits(lower, values, cond, bits_t, bits_f)?;
-        Ok(Value::Float(lower.emit(Ty::F32, SsaOp::BitcastU32ToF32(bits))))
+        Ok(Value::Float(
+            lower.emit(Ty::F32, SsaOp::BitcastU32ToF32(bits)),
+        ))
     } else {
         let t = word(lower, values, t.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
         let f = word(lower, values, f.strip_prefix("i32 ").ok_or(BAD_IR)?)?;
@@ -763,8 +937,11 @@ fn scalar_select(
 }
 
 fn select_bits(
-    lower: &mut Lowering, values: &BTreeMap<&str, Value>,
-    condition: &str, t: ValueId, f: ValueId,
+    lower: &mut Lowering,
+    values: &BTreeMap<&str, Value>,
+    condition: &str,
+    t: ValueId,
+    f: ValueId,
 ) -> Result<ValueId, DxilError> {
     match condition {
         "true" => Ok(t),
@@ -777,7 +954,10 @@ fn select_bits(
 }
 
 fn signature_number(operand: &str) -> Result<u32, DxilError> {
-    operand.strip_prefix("i32 ").and_then(|value| value.parse().ok()).ok_or(BAD_IR)
+    operand
+        .strip_prefix("i32 ")
+        .and_then(|value| value.parse().ok())
+        .ok_or(BAD_IR)
 }
 
 fn relative_mask(mask: u8) -> u8 {
@@ -792,7 +972,8 @@ fn signature_elements<'a>(
     elements: &'a [DxSignatureElement],
     list: usize,
 ) -> Result<BTreeMap<u32, (&'a DxSignatureElement, u8)>, DxilError> {
-    let metadata: BTreeMap<_, _> = text.lines()
+    let metadata: BTreeMap<_, _> = text
+        .lines()
         .filter_map(|line| {
             let (key, value) = line.trim().split_once(" = !{")?;
             Some((key, value.strip_suffix('}')?))
@@ -803,7 +984,9 @@ fn signature_elements<'a>(
         Ok(value.split(',').map(str::trim).collect())
     };
     let entries = fields("!dx.entryPoints")?;
-    let [entry] = entries.as_slice() else { return Err(BAD_IR) };
+    let [entry] = entries.as_slice() else {
+        return Err(BAD_IR);
+    };
     let entry = fields(entry)?;
     let signature = fields(entry.get(2).ok_or(BAD_IR)?)?;
     let list = signature.get(list).ok_or(BAD_IR)?;
@@ -832,8 +1015,14 @@ fn signature_elements<'a>(
             return Err(BAD_IR);
         }
         let id = signature_number(id)?;
-        let interpolation = interpolation.strip_prefix("i8 ").and_then(|value| value.parse().ok()).ok_or(BAD_IR)?;
-        let name = name.strip_prefix("!\"").and_then(|s| s.strip_suffix('"')).ok_or(BAD_IR)?;
+        let interpolation = interpolation
+            .strip_prefix("i8 ")
+            .and_then(|value| value.parse().ok())
+            .ok_or(BAD_IR)?;
+        let name = name
+            .strip_prefix("!\"")
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or(BAD_IR)?;
         let index_fields = fields(index)?;
         if index_fields.is_empty() {
             return Err(BAD_IR);
@@ -842,15 +1031,18 @@ fn signature_elements<'a>(
         for idx_str in index_fields {
             indices.push(signature_number(idx_str)?);
         }
-        let cols: u32 = cols.strip_prefix("i8 ")
+        let cols: u32 = cols
+            .strip_prefix("i8 ")
             .and_then(|s| s.parse().ok())
             .filter(|n| (1..=4).contains(n))
             .ok_or(BAD_IR)?;
         let (register, column) = if row == "i32 -1" && column == "i8 -1" {
             (u32::MAX, 0)
         } else {
-            let column: u32 = column.strip_prefix("i8 ")
-                .and_then(|value| value.parse().ok()).filter(|&col| col < 4)
+            let column: u32 = column
+                .strip_prefix("i8 ")
+                .and_then(|value| value.parse().ok())
+                .filter(|&col| col < 4)
                 .ok_or(BAD_IR)?;
             (signature_number(row)?, column)
         };
@@ -860,12 +1052,17 @@ fn signature_elements<'a>(
         let mask = ((1 << cols) - 1) << column;
         let primary_index = indices[0];
         let mut candidates = elements.iter().filter(|element| {
-            element.stream == 0 && element.semantic_name.eq_ignore_ascii_case(name)
-                && element.semantic_index == primary_index && element.register == register
+            element.stream == 0
+                && element.semantic_name.eq_ignore_ascii_case(name)
+                && element.semantic_index == primary_index
+                && element.register == register
                 && u32::from(element.mask) == mask
         });
         let element = candidates.next().ok_or(BAD_IR)?;
-        if candidates.next().is_some() || mapped.values().any(|(previous, _)| std::ptr::eq(*previous, element))
+        if candidates.next().is_some()
+            || mapped
+                .values()
+                .any(|(previous, _)| std::ptr::eq(*previous, element))
             || mapped.insert(id, (element, interpolation)).is_some()
         {
             return Err(BAD_IR);
@@ -873,7 +1070,10 @@ fn signature_elements<'a>(
         matched_elements += 1;
         // For multi-row signatures, also account for additional rows in the container.
         for r in 1..row_count {
-            let row_idx = indices.get(r as usize).copied().unwrap_or(primary_index + r);
+            let row_idx = indices
+                .get(r as usize)
+                .copied()
+                .unwrap_or(primary_index + r);
             let row_reg = if register == u32::MAX {
                 u32::MAX
             } else {
@@ -1028,11 +1228,17 @@ merge:
         };
         let bindings = [
             RootBuffer {
-                resource: RawBuffer::Cbv { register: 0, space: 0 },
+                resource: RawBuffer::Cbv {
+                    register: 0,
+                    space: 0,
+                },
                 sgpr: 0,
             },
             RootBuffer {
-                resource: RawBuffer::Uav { register: 0, space: 0 },
+                resource: RawBuffer::Uav {
+                    register: 0,
+                    space: 0,
+                },
                 sgpr: 2,
             },
         ];
@@ -1086,13 +1292,56 @@ entry:
 
     #[test]
     fn dxil_barrier_modes_do_not_silently_lose_scope() {
-        for mode in [1, 9] {
-            let ir = format!("; NumThreads=(1,1,1)\n; EntryFunctionName: main\ndefine void @main() {{\nentry:\n  call void @dx.op.barrier(i32 80, i32 {mode})\n  ret void\n}}\n");
-            assert!(compile_ir(&ir, &[]).is_ok(), "mode {mode}");
+        fn has_opcode(spirv: &[u32], opcode: u16) -> bool {
+            let mut i = 5;
+            while i < spirv.len() {
+                let word = spirv[i];
+                let wc = (word >> 16) as usize;
+                let op = (word & 0xffff) as u16;
+                if wc == 0 || i + wc > spirv.len() {
+                    break;
+                }
+                if op == opcode {
+                    return true;
+                }
+                i += wc;
+            }
+            false
         }
-        for mode in [0, 2, 4, 8, 10, 13, 16] {
-            let ir = format!("; NumThreads=(1,1,1)\n; EntryFunctionName: main\ndefine void @main() {{\nentry:\n  call void @dx.op.barrier(i32 80, i32 {mode})\n  ret void\n}}\n");
-            assert!(matches!(compile_ir(&ir, &[]), Err(DxilError::UnsupportedInstruction(_))), "mode {mode}");
+
+        // All valid DXIL BarrierMode combinations (1..=15) compile and validate.
+        for mode in 1..=15u32 {
+            let ir = format!(
+                "; NumThreads=(1,1,1)\n; EntryFunctionName: main\ndefine void @main() {{\nentry:\n  call void @dx.op.barrier(i32 80, i32 {mode})\n  ret void\n}}\n"
+            );
+            let spirv = compile_ir(&ir, &[]).unwrap_or_else(|e| panic!("mode {mode}: {e}"));
+            crate::spirv_check::check(&spirv)
+                .unwrap_or_else(|e| panic!("mode {mode} SPIR-V invalid: {e}"));
+            let expect_control = (mode & 1) != 0;
+            let expect_memory = (mode & 1) == 0 || (mode & 6) != 0;
+            assert_eq!(
+                has_opcode(&spirv, 224),
+                expect_control,
+                "mode {mode}: OpControlBarrier presence mismatch"
+            );
+            assert_eq!(
+                has_opcode(&spirv, 225),
+                expect_memory,
+                "mode {mode}: OpMemoryBarrier presence mismatch"
+            );
+        }
+        // Invalid modes (0 and out-of-range bits) are still rejected.
+        for mode in [0, 16, 32] {
+            let ir = format!(
+                "; NumThreads=(1,1,1)\n; EntryFunctionName: main\ndefine void @main() {{\nentry:\n  call void @dx.op.barrier(i32 80, i32 {mode})\n  ret void\n}}\n"
+            );
+            assert!(
+                matches!(
+                    compile_ir(&ir, &[]),
+                    Err(DxilError::UnsupportedInstruction(_))
+                ),
+                "mode {mode}"
+            );
         }
     }
 }
@@ -1130,9 +1379,7 @@ fn float(
 }
 
 fn extract(operation: &str) -> Result<(&str, u8), DxilError> {
-    let rest = operation
-        .strip_prefix("extractvalue ")
-        .ok_or(BAD_IR)?;
+    let rest = operation.strip_prefix("extractvalue ").ok_or(BAD_IR)?;
     let arg = rest
         .strip_prefix("%dx.types.ResRet.i32 ")
         .or_else(|| rest.strip_prefix("%dx.types.ResRet.f32 "))
@@ -1187,7 +1434,10 @@ fn try_lds_op(
         let (ty, after_ty) = rest.split_once(',').ok_or(BAD_IR)?;
         let ty = ty.trim();
         let ptr_part = after_ty.split(',').next().map(str::trim).ok_or(BAD_IR)?;
-        let ptr_name = ptr_part.rsplit_once(' ').map(|(_, p)| p.trim()).ok_or(BAD_IR)?;
+        let ptr_name = ptr_part
+            .rsplit_once(' ')
+            .map(|(_, p)| p.trim())
+            .ok_or(BAD_IR)?;
         let byte_addr = match values.get(ptr_name) {
             Some(Value::LdsPtr(a)) => *a,
             _ => lower.constant(0),
@@ -1216,7 +1466,10 @@ fn try_lds_op(
         } else {
             return Err(BAD_IR);
         };
-        let ptr_name = parts[1].rsplit_once(' ').map(|(_, p)| p.trim()).ok_or(BAD_IR)?;
+        let ptr_name = parts[1]
+            .rsplit_once(' ')
+            .map(|(_, p)| p.trim())
+            .ok_or(BAD_IR)?;
         let byte_addr = match values.get(ptr_name) {
             Some(Value::LdsPtr(a)) => *a,
             _ => lower.constant(0),
@@ -1240,7 +1493,11 @@ fn try_lds_op(
             _ => return Err(BAD_IR),
         };
         let (ptr_part, val_part) = after_op.split_once(',').ok_or(BAD_IR)?;
-        let ptr_name = ptr_part.trim().rsplit_once(' ').map(|(_, p)| p.trim()).ok_or(BAD_IR)?;
+        let ptr_name = ptr_part
+            .trim()
+            .rsplit_once(' ')
+            .map(|(_, p)| p.trim())
+            .ok_or(BAD_IR)?;
         let byte_addr = match values.get(ptr_name) {
             Some(Value::LdsPtr(a)) => *a,
             _ => lower.constant(0),
@@ -1304,7 +1561,11 @@ fn resources(text: &str) -> Result<BTreeMap<(u8, u32), ResourceDesc>, DxilError>
                 && !matches!(*dimension, "r/o" | "r/w")
             {
                 let is_uav = id.starts_with('U');
-                let (c, ip, hp) = if is_uav { (1u8, "U", "u") } else { (0u8, "T", "t") };
+                let (c, ip, hp) = if is_uav {
+                    (1u8, "U", "u")
+                } else {
+                    (0u8, "T", "t")
+                };
                 (c, ip, hp, 4u8)
             } else if matches!(
                 *kind_or_fmt,
@@ -1427,8 +1688,7 @@ fn call(
             lower.emit(Ty::U32, SsaOp::LocalThreadIndex),
         ))),
         ("dx.op.barrier", "80", 2) => {
-            check_barrier_mode(args[1])?;
-            lower.emit(Ty::U32, SsaOp::WorkgroupBarrier);
+            emit_dxil_barrier(lower, args[1])?;
             Ok(None)
         }
         ("dx.op.createHandle", "57", 5)

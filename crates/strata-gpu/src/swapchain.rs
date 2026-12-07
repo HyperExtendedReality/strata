@@ -75,8 +75,7 @@ pub fn select_surface_format(
         }
     }
     if let Some(f) = formats.iter().find(|f| {
-        f.format == vk::Format::B8G8R8A8_UNORM
-            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        f.format == vk::Format::B8G8R8A8_UNORM && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
     }) {
         return (f.format, f.color_space, PresentColorSpace::SdrSrgb);
     }
@@ -203,7 +202,9 @@ pub fn negotiate_surface_format(
     }
     formats
         .iter()
-        .find(|f| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR && f.format != vk::Format::UNDEFINED)
+        .find(|f| {
+            f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR && f.format != vk::Format::UNDEFINED
+        })
         .map(|f| (f.format, f.color_space, PresentColorSpace::SdrSrgb))
         .ok_or(GpuError::Unsupported(
             "surface reports no sRGB-nonlinear or supported HDR format",
@@ -237,7 +238,10 @@ unsafe fn build_swapchain(
     old: vk::SwapchainKHR,
 ) -> Result<Option<BuiltSwapchain>, GpuError> {
     let caps = unsafe { surface_loader.get_physical_device_surface_capabilities(pdev, surface)? };
-    if width == 0 || height == 0 || caps.current_extent.width == 0 || caps.current_extent.height == 0
+    if width == 0
+        || height == 0
+        || caps.current_extent.width == 0
+        || caps.current_extent.height == 0
     {
         return Ok(None);
     }
@@ -253,8 +257,10 @@ unsafe fn build_swapchain(
     let flip_mode = FlipModelPresentMode::select(&present_modes, want_vsync);
     let surface_formats =
         unsafe { surface_loader.get_physical_device_surface_formats(pdev, surface)? };
-    let (format, color_space, present_color_space) =
-        negotiate_surface_format(&surface_formats, PresentColorSpace::hdr_requested_from_env())?;
+    let (format, color_space, present_color_space) = negotiate_surface_format(
+        &surface_formats,
+        PresentColorSpace::hdr_requested_from_env(),
+    )?;
     let sc_ci = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(negotiated.image_count)
@@ -489,7 +495,8 @@ impl SwapchainPresenter {
             for view in self.views.drain(..) {
                 device.destroy_image_view(view, None);
             }
-            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            self.swapchain_loader
+                .destroy_swapchain(self.swapchain, None);
         }
         let _ = self.fg_snapshots.clear_all();
         self.fg_snapshots = FgSnapshotRing::new(built.images.len());
@@ -728,11 +735,16 @@ mod swapchain_capability_negotiation_tests {
 
     #[test]
     fn surface_format_negotiation_uses_only_reported_formats() {
-        let f = |format, color_space| vk::SurfaceFormatKHR { format, color_space };
+        let f = |format, color_space| vk::SurfaceFormatKHR {
+            format,
+            color_space,
+        };
         let srgb = vk::ColorSpaceKHR::SRGB_NONLINEAR;
         assert!(negotiate_surface_format(&[], false).is_err());
         assert_eq!(
-            negotiate_surface_format(&[f(vk::Format::UNDEFINED, srgb)], true).unwrap().0,
+            negotiate_surface_format(&[f(vk::Format::UNDEFINED, srgb)], true)
+                .unwrap()
+                .0,
             vk::Format::B8G8R8A8_UNORM
         );
         // The preferred format is absent: fall back to a reported sRGB format.
@@ -744,7 +756,10 @@ mod swapchain_capability_negotiation_tests {
         // HDR is used only when the exact pair is reported.
         let hdr = [
             f(vk::Format::B8G8R8A8_UNORM, srgb),
-            f(vk::Format::A2B10G10R10_UNORM_PACK32, vk::ColorSpaceKHR::HDR10_ST2084_EXT),
+            f(
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+                vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+            ),
         ];
         assert_eq!(
             negotiate_surface_format(&hdr, true).unwrap().2,
@@ -755,7 +770,10 @@ mod swapchain_capability_negotiation_tests {
             vk::Format::B8G8R8A8_UNORM
         );
         // Only an unsupported color space is reported: refuse.
-        let odd = [f(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT)];
+        let odd = [f(
+            vk::Format::B8G8R8A8_UNORM,
+            vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT,
+        )];
         assert!(negotiate_surface_format(&odd, false).is_err());
     }
 
@@ -764,20 +782,32 @@ mod swapchain_capability_negotiation_tests {
         let caps = vk::SurfaceCapabilitiesKHR {
             min_image_count: 2,
             max_image_count: 0,
-            current_extent: vk::Extent2D { width: 800, height: 600 },
+            current_extent: vk::Extent2D {
+                width: 800,
+                height: 600,
+            },
             supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT,
             supported_composite_alpha: vk::CompositeAlphaFlagsKHR::INHERIT,
             ..Default::default()
         };
         // A fixed current extent wins over the request; unlimited count -> 3.
         let n = negotiate_swapchain_capabilities(&caps, 1, 1).unwrap();
-        assert_eq!(n.extent, vk::Extent2D { width: 800, height: 600 });
+        assert_eq!(
+            n.extent,
+            vk::Extent2D {
+                width: 800,
+                height: 600
+            }
+        );
         assert_eq!(n.image_count, 3);
         assert_eq!(n.image_usage, vk::ImageUsageFlags::COLOR_ATTACHMENT);
         assert_eq!(n.composite_alpha, vk::CompositeAlphaFlagsKHR::INHERIT);
         // Variable extent with a zero request clamps to a zero minimum: refused.
         let variable = vk::SurfaceCapabilitiesKHR {
-            current_extent: vk::Extent2D { width: u32::MAX, height: u32::MAX },
+            current_extent: vk::Extent2D {
+                width: u32::MAX,
+                height: u32::MAX,
+            },
             ..caps
         };
         assert!(negotiate_swapchain_capabilities(&variable, 0, 600).is_err());

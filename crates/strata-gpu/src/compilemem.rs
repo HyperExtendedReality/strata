@@ -158,9 +158,12 @@ impl CompileCostEstimator {
     /// Expected bytes one compile will consume.
     pub fn expected(&self) -> u64 {
         if self.samples < TRUSTED_AFTER_SAMPLES {
-            return FIRST_GUESS_BYTES.max(self.peak as u64).min(MAX_ESTIMATE_BYTES);
+            return FIRST_GUESS_BYTES
+                .max(self.peak as u64)
+                .min(MAX_ESTIMATE_BYTES);
         }
-        ((self.mean * 1.5).max(self.peak * 0.5) as u64).clamp(MIN_ESTIMATE_BYTES, MAX_ESTIMATE_BYTES)
+        ((self.mean * 1.5).max(self.peak * 0.5) as u64)
+            .clamp(MIN_ESTIMATE_BYTES, MAX_ESTIMATE_BYTES)
     }
 
     pub const fn samples(&self) -> u64 {
@@ -250,9 +253,7 @@ pub fn process_private_bytes() -> Option<u64> {
 /// Returns whether compile memory admission is enabled (`STRATA_COMPILE_MEMORY != "0"`).
 pub fn compile_memory_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        crate::envx::var_os("STRATA_COMPILE_MEMORY").is_none_or(|v| v != "0")
-    })
+    *ENABLED.get_or_init(|| crate::envx::var_os("STRATA_COMPILE_MEMORY").is_none_or(|v| v != "0"))
 }
 
 /// Returns the configured memory floors for this process.
@@ -346,22 +347,24 @@ impl CompileMemoryGuard {
             let samples = Arc::clone(&self.samples_taken);
             let _ = std::thread::Builder::new()
                 .name("strata-compilemem-sampler".into())
-                .spawn(move || loop {
-                    let (lock, cv) = &*state;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut guard = cv
-                        .wait_while(guard, |s| s.running.is_empty())
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(priv_bytes) = process_private_bytes() {
-                        for r in &mut guard.running {
-                            if priv_bytes > r.peak_private {
-                                r.peak_private = priv_bytes;
+                .spawn(move || {
+                    loop {
+                        let (lock, cv) = &*state;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = cv
+                            .wait_while(guard, |s| s.running.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(priv_bytes) = process_private_bytes() {
+                            for r in &mut guard.running {
+                                if priv_bytes > r.peak_private {
+                                    r.peak_private = priv_bytes;
+                                }
                             }
+                            samples.fetch_add(1, Ordering::Relaxed);
                         }
-                        samples.fetch_add(1, Ordering::Relaxed);
+                        drop(guard);
+                        std::thread::sleep(SAMPLE_INTERVAL);
                     }
-                    drop(guard);
-                    std::thread::sleep(SAMPLE_INTERVAL);
                 });
         }
     }

@@ -227,7 +227,11 @@ fn stage_delete_placeholder(path: &Path, directory: bool) -> std::io::Result<()>
     if directory {
         std::fs::create_dir(path)
     } else {
-        std::fs::OpenOptions::new().write(true).create_new(true).open(path).map(drop)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(drop)
     }
 }
 
@@ -255,7 +259,11 @@ fn lower_hidden(upper_root: &Path, rel: &Path, include_self: bool) -> bool {
     if include_self && upper_root.join(OPAQUE).exists() {
         return true;
     }
-    let count = if include_self { parts.len() } else { parts.len().saturating_sub(1) };
+    let count = if include_self {
+        parts.len()
+    } else {
+        parts.len().saturating_sub(1)
+    };
     let mut acc = PathBuf::new();
     for part in &parts[..count] {
         acc.push(part);
@@ -270,13 +278,19 @@ fn lower_hidden(upper_root: &Path, rel: &Path, include_self: bool) -> bool {
 
 /// Legacy DOS device names that Win32 maps to devices in any directory.
 fn is_dos_device_name(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or(part).trim_end_matches([' ', '.']);
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches([' ', '.']);
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.as_bytes()[3].is_ascii_digit()
-            && upper.as_bytes()[3] != b'0')
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0')
 }
 
 /// Mount containment contract: a guest path resolves inside its mount root.
@@ -318,7 +332,10 @@ fn contained(root: &Path, path: &Path) -> bool {
 // Never truncate an upper file created by another operation after our lookup.
 // Remove a partially copied file if reading or writing fails.
 fn copy_up_new(mut source: impl std::io::Read, target: &Path) -> std::io::Result<()> {
-    let mut destination = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+    let mut destination = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
     if let Err(error) = std::io::copy(&mut source, &mut destination) {
         drop(destination);
         let _ = std::fs::remove_file(target);
@@ -407,7 +424,10 @@ impl Vfs {
         if !mods_enabled() {
             return None;
         }
-        if rel.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        if rel
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
             return None;
         }
         let mods_root = self.mods_root.as_ref()?;
@@ -660,7 +680,9 @@ impl Vfs {
                     let pattern = format!("{}\\*", console_path.trim_end_matches(['\\', '/']));
                     let entries = match self.enumerate_overlay_dir_checked(&pattern) {
                         Some(Ok(entries)) => entries,
-                        Some(Err(EnumerateError::PathNotFound)) => return Err(std::io::Error::from_raw_os_error(3)),
+                        Some(Err(EnumerateError::PathNotFound)) => {
+                            return Err(std::io::Error::from_raw_os_error(3));
+                        }
                         Some(Err(EnumerateError::Denied)) | None => return Err(denied()),
                     };
                     if entries.iter().any(|e| e.name != "." && e.name != "..") {
@@ -722,7 +744,10 @@ impl Vfs {
                     // Never truncate an existing marker or follow a marker
                     // symlink. Failure drops the transaction and its staged
                     // placeholder, leaving the lower entry visible.
-                    std::fs::OpenOptions::new().write(true).create_new(true).open(&wh)?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&wh)?;
                     txn.staged_whiteout = Some(wh);
                 }
                 Ok(Some(txn))
@@ -740,7 +765,10 @@ impl Vfs {
     /// empty list if the directory is missing (see
     /// [`Self::enumerate_overlay_dir_checked`] to tell the two apart).
     pub fn enumerate_overlay_dir(&self, console_pattern: &str) -> Option<Vec<MergedDirEntry>> {
-        Some(self.enumerate_overlay_dir_checked(console_pattern)?.unwrap_or_default())
+        Some(
+            self.enumerate_overlay_dir_checked(console_pattern)?
+                .unwrap_or_default(),
+        )
     }
 
     /// Like [`Self::enumerate_overlay_dir`], but reports a directory that is
@@ -797,52 +825,61 @@ impl Vfs {
 
         // 1. Upper directory: collect whiteouts, then its own entries.
         match std::fs::read_dir(&upper_dir) {
-            Ok(rd) => for entry in rd {
-                let Ok(entry) = entry else { return Some(Err(EnumerateError::Denied)); };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(stem) = name.strip_suffix(WHITEOUT) {
-                    whited_out.insert(fold_case(stem));
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(_) => return Some(Err(EnumerateError::Denied)),
-        }
-        let mut push_layer = |root: &Path, dir: &Path, honor_whiteouts: bool, entries: &mut Vec<MergedDirEntry>| {
-            let rd = match std::fs::read_dir(dir) {
-                Ok(rd) => rd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(_) => return Err(EnumerateError::Denied),
-            };
-            let mut items: Vec<_> = rd.collect::<std::io::Result<_>>().map_err(|_| EnumerateError::Denied)?;
-            items.sort_by_key(|e| e.file_name());
-            for entry in items {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if is_marker(&name) || !wildcard_match_ci(pat_part, &name) {
-                    continue;
-                }
-                let key = fold_case(&name);
-                if honor_whiteouts && whited_out.contains(&key) {
-                    continue;
-                }
-                if seen.insert(key) {
-                    // Metadata follows links. Do not expose targets outside
-                    // this layer. Keep the name shadowed, matching lookup of
-                    // an inaccessible upper entry.
-                    if !contained(root, &entry.path()) {
-                        continue;
+            Ok(rd) => {
+                for entry in rd {
+                    let Ok(entry) = entry else {
+                        return Some(Err(EnumerateError::Denied));
+                    };
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(stem) = name.strip_suffix(WHITEOUT) {
+                        whited_out.insert(fold_case(stem));
                     }
-                    let meta = entry.metadata().map_err(|_| EnumerateError::Denied)?;
-                    entries.push(MergedDirEntry {
-                        name,
-                        host_path: entry.path(),
-                        is_dir: meta.is_dir(),
-                        len: meta.len(),
-                    });
                 }
             }
-            Ok(true)
-        };
-        if let Err(e) = push_layer(upper_root, &upper_dir, false, &mut entries) { return Some(Err(e)); }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some(Err(EnumerateError::Denied)),
+        }
+        let mut push_layer =
+            |root: &Path, dir: &Path, honor_whiteouts: bool, entries: &mut Vec<MergedDirEntry>| {
+                let rd = match std::fs::read_dir(dir) {
+                    Ok(rd) => rd,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(_) => return Err(EnumerateError::Denied),
+                };
+                let mut items: Vec<_> = rd
+                    .collect::<std::io::Result<_>>()
+                    .map_err(|_| EnumerateError::Denied)?;
+                items.sort_by_key(|e| e.file_name());
+                for entry in items {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_marker(&name) || !wildcard_match_ci(pat_part, &name) {
+                        continue;
+                    }
+                    let key = fold_case(&name);
+                    if honor_whiteouts && whited_out.contains(&key) {
+                        continue;
+                    }
+                    if seen.insert(key) {
+                        // Metadata follows links. Do not expose targets outside
+                        // this layer. Keep the name shadowed, matching lookup of
+                        // an inaccessible upper entry.
+                        if !contained(root, &entry.path()) {
+                            continue;
+                        }
+                        let meta = entry.metadata().map_err(|_| EnumerateError::Denied)?;
+                        entries.push(MergedDirEntry {
+                            name,
+                            host_path: entry.path(),
+                            is_dir: meta.is_dir(),
+                            len: meta.len(),
+                        });
+                    }
+                }
+                Ok(true)
+            };
+        if let Err(e) = push_layer(upper_root, &upper_dir, false, &mut entries) {
+            return Some(Err(e));
+        }
 
         if lower_visible {
             // 2. Mods directories (if enabled) in lexicographic order.
@@ -1300,8 +1337,12 @@ mod tests {
         #[cfg(windows)]
         use std::os::windows::fs::symlink_dir as symlink;
         let root = std::env::temp_dir().join(format!(
-            "strata-vfs-mod-link-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            "strata-vfs-mod-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let data = root.join("data");
         let mods = root.join("mods");
@@ -1315,7 +1356,9 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
             // Creating symlinks on Windows may require developer mode or privilege.
             #[cfg(windows)]
-            if error.raw_os_error() == Some(1314) || error.kind() == std::io::ErrorKind::PermissionDenied {
+            if error.raw_os_error() == Some(1314)
+                || error.kind() == std::io::ErrorKind::PermissionDenied
+            {
                 eprintln!("skipping symlink test: {error}");
                 return;
             }
@@ -1325,7 +1368,10 @@ mod tests {
         vfs.mount('D', &data);
         vfs.overlay('D', &upper);
         vfs.set_mods_root(&mods);
-        assert_eq!(vfs.rewrite_for(r"D:\secret.bin", Intent::Read), Some(data.join("secret.bin")));
+        assert_eq!(
+            vfs.rewrite_for(r"D:\secret.bin", Intent::Read),
+            Some(data.join("secret.bin"))
+        );
         let entries = vfs.enumerate_overlay_dir(r"D:\*").unwrap();
         assert!(!entries.iter().any(|entry| entry.name == "secret.bin"));
         std::fs::remove_dir_all(root).unwrap();
@@ -1339,8 +1385,12 @@ mod tests {
         #[cfg(windows)]
         use std::os::windows::fs::symlink_file as symlink;
         let root = std::env::temp_dir().join(format!(
-            "strata-vfs-enumeration-link-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            "strata-vfs-enumeration-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let lower = root.join("lower");
         let upper = root.join("upper");
@@ -1351,7 +1401,9 @@ mod tests {
         if let Err(error) = symlink(root.join("outside.bin"), upper.join("file.bin")) {
             std::fs::remove_dir_all(root).unwrap();
             #[cfg(windows)]
-            if error.raw_os_error() == Some(1314) || error.kind() == std::io::ErrorKind::PermissionDenied {
+            if error.raw_os_error() == Some(1314)
+                || error.kind() == std::io::ErrorKind::PermissionDenied
+            {
                 eprintln!("skipping symlink test: {error}");
                 return;
             }
@@ -1367,7 +1419,14 @@ mod tests {
 
     #[test]
     fn enumeration_errors_do_not_allow_directory_removal() {
-        let dir = std::env::temp_dir().join(format!("strata-enumerate-error-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "strata-enumerate-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let lower = dir.join("lower");
         let upper = dir.join("upper");
         std::fs::create_dir_all(lower.join("folder")).unwrap();
@@ -1378,8 +1437,14 @@ mod tests {
         let mut v = Vfs::new();
         v.mount('D', &lower);
         v.overlay('D', &upper);
-        assert!(matches!(v.enumerate_overlay_dir_checked(r"D:\folder\*"), Some(Err(EnumerateError::Denied))));
-        assert!(v.prepare_overlay_mutation(r"D:\folder", Intent::RemoveDir).is_err());
+        assert!(matches!(
+            v.enumerate_overlay_dir_checked(r"D:\folder\*"),
+            Some(Err(EnumerateError::Denied))
+        ));
+        assert!(
+            v.prepare_overlay_mutation(r"D:\folder", Intent::RemoveDir)
+                .is_err()
+        );
         assert_eq!(std::fs::read(upper.join("folder")).unwrap(), b"upper");
         assert!(lower.join("folder/child").exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -1387,26 +1452,49 @@ mod tests {
 
     #[test]
     fn delete_placeholders_do_not_overwrite_concurrent_entries() {
-        let dir = std::env::temp_dir().join(format!("strata-delete-stage-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "strata-delete-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("save");
         std::fs::write(&file, b"concurrent write").unwrap();
-        assert_eq!(stage_delete_placeholder(&file, false).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            stage_delete_placeholder(&file, false).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"concurrent write");
         let subdir = dir.join("folder");
         std::fs::create_dir(&subdir).unwrap();
-        assert_eq!(stage_delete_placeholder(&subdir, true).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            stage_delete_placeholder(&subdir, true).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert!(subdir.is_dir());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn copy_up_does_not_overwrite_existing_upper_file() {
-        let dir = std::env::temp_dir().join(format!("strata-copy-up-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "strata-copy-up-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("save");
         std::fs::write(&path, b"upper").unwrap();
-        assert_eq!(copy_up_new(&b"lower"[..], &path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            copy_up_new(&b"lower"[..], &path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"upper");
         std::fs::remove_file(&path).unwrap();
         struct Broken;
@@ -1502,7 +1590,10 @@ mod tests {
 
     #[test]
     fn failed_whiteout_creation_aborts_delete_without_losing_lower_file() {
-        let root = std::env::temp_dir().join(format!("strata-vfs-whiteout-failure-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "strata-vfs-whiteout-failure-{}",
+            std::process::id()
+        ));
         let lower = root.join("lower");
         let upper = root.join("upper");
         let _ = std::fs::remove_dir_all(&root);
@@ -1515,10 +1606,19 @@ mod tests {
         vfs.mount('D', &lower);
         vfs.overlay('D', &upper);
 
-        assert!(vfs.prepare_overlay_mutation(r"D:\keep.sav", Intent::Delete).is_err());
+        assert!(
+            vfs.prepare_overlay_mutation(r"D:\keep.sav", Intent::Delete)
+                .is_err()
+        );
         assert!(!upper.join("keep.sav").exists());
-        assert_eq!(std::fs::read(lower.join("keep.sav")).unwrap(), b"lower-bytes");
-        assert_eq!(vfs.rewrite_for(r"D:\keep.sav", Intent::Read), Some(lower.join("keep.sav")));
+        assert_eq!(
+            std::fs::read(lower.join("keep.sav")).unwrap(),
+            b"lower-bytes"
+        );
+        assert_eq!(
+            vfs.rewrite_for(r"D:\keep.sav", Intent::Read),
+            Some(lower.join("keep.sav"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1559,7 +1659,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("strata-vfs-{tag}-{}-{nanos}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("strata-vfs-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(base.join("lower")).unwrap();
         std::fs::create_dir_all(base.join("upper")).unwrap();
         base
@@ -1590,11 +1691,17 @@ mod tests {
         assert!(v.rewrite(r"D:\NUL").is_none());
         assert!(v.rewrite(r"D:\dir\com1.txt").is_none());
         assert!(v.rewrite(r"D:\dir\console.txt").is_some());
-        assert!(v.rewrite(r"D:\..\..\..\escape").unwrap().starts_with(base.join("lower")));
+        assert!(
+            v.rewrite(r"D:\..\..\..\escape")
+                .unwrap()
+                .starts_with(base.join("lower"))
+        );
         assert!(v.is_mounted(r"d:\anything"));
         assert!(!v.is_mounted(r"C:\Windows"));
         // A mutation of an untranslatable mounted path fails closed.
-        let err = v.prepare_overlay_mutation(r"D:\CON", Intent::Create).unwrap_err();
+        let err = v
+            .prepare_overlay_mutation(r"D:\CON", Intent::Create)
+            .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED));
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1619,7 +1726,10 @@ mod tests {
         std::fs::create_dir_all(base.join("lower/real")).unwrap();
         std::fs::write(base.join("lower/real/ok.bin"), b"ok").unwrap();
         if !junction(&base.join("lower").join("escape"), &outside)
-            || !junction(&base.join("lower").join("inner"), &base.join("lower").join("real"))
+            || !junction(
+                &base.join("lower").join("inner"),
+                &base.join("lower").join("real"),
+            )
         {
             eprintln!("junctions unavailable; skipping");
             let _ = std::fs::remove_dir_all(base);
@@ -1627,7 +1737,10 @@ mod tests {
         }
         let v = overlaid(&base);
         assert!(v.rewrite(r"D:\escape\secret.bin").is_none());
-        assert!(v.rewrite_for(r"D:\escape\secret.bin", Intent::Read).is_none());
+        assert!(
+            v.rewrite_for(r"D:\escape\secret.bin", Intent::Read)
+                .is_none()
+        );
         assert_eq!(
             v.prepare_overlay_mutation(r"D:\escape\secret.bin", Intent::Delete)
                 .unwrap_err()
@@ -1656,34 +1769,61 @@ mod tests {
         let v = overlaid(&base);
 
         // Not empty in the merged view: refused before touching anything.
-        let err = v.prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir).unwrap_err();
+        let err = v
+            .prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir)
+            .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(ERROR_DIR_NOT_EMPTY));
 
         // Delete the only child, then the directory (its whiteout marker is
         // cleared for the host call and the directory whited out).
-        let txn = v.prepare_overlay_mutation(r"D:\dir\a.bin", Intent::Delete).unwrap().unwrap();
+        let txn = v
+            .prepare_overlay_mutation(r"D:\dir\a.bin", Intent::Delete)
+            .unwrap()
+            .unwrap();
         std::fs::remove_file(txn.target_path()).unwrap();
         txn.commit().unwrap();
-        assert_eq!(v.enumerate_overlay_dir(r"D:\dir\*").unwrap().len(), 2, ". and ..");
+        assert_eq!(
+            v.enumerate_overlay_dir(r"D:\dir\*").unwrap().len(),
+            2,
+            ". and .."
+        );
 
         // A failed removal restores the cleared marker.
-        let txn = v.prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir).unwrap().unwrap();
+        let txn = v
+            .prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir)
+            .unwrap()
+            .unwrap();
         assert!(!upper.join("dir/a.bin.strata-whiteout").exists());
         drop(txn);
         assert!(upper.join("dir/a.bin.strata-whiteout").exists());
 
-        let txn = v.prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir).unwrap().unwrap();
+        let txn = v
+            .prepare_overlay_mutation(r"D:\dir", Intent::RemoveDir)
+            .unwrap()
+            .unwrap();
         std::fs::remove_dir(txn.target_path()).unwrap();
         txn.commit().unwrap();
-        assert!(!v.rewrite_for(r"D:\dir\a.bin", Intent::Read).unwrap().exists());
+        assert!(
+            !v.rewrite_for(r"D:\dir\a.bin", Intent::Read)
+                .unwrap()
+                .exists()
+        );
         assert_eq!(
             v.enumerate_overlay_dir_checked(r"D:\dir\*"),
             Some(Err(EnumerateError::PathNotFound))
         );
-        assert!(!v.enumerate_overlay_dir(r"D:\*").unwrap().iter().any(|e| e.name == "dir"));
+        assert!(
+            !v.enumerate_overlay_dir(r"D:\*")
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "dir")
+        );
 
         // Recreating the directory keeps the lower children hidden.
-        let txn = v.prepare_overlay_mutation(r"D:\dir", Intent::Create).unwrap().unwrap();
+        let txn = v
+            .prepare_overlay_mutation(r"D:\dir", Intent::Create)
+            .unwrap()
+            .unwrap();
         std::fs::create_dir(txn.target_path()).unwrap();
         txn.commit().unwrap();
         assert!(upper.join("dir").join(OPAQUE).exists());
@@ -1694,7 +1834,11 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names, [".", ".."]);
-        assert!(!v.rewrite_for(r"D:\dir\a.bin", Intent::Read).unwrap().exists());
+        assert!(
+            !v.rewrite_for(r"D:\dir\a.bin", Intent::Read)
+                .unwrap()
+                .exists()
+        );
         assert_eq!(std::fs::read(lower.join("dir/a.bin")).unwrap(), b"a");
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1708,13 +1852,19 @@ mod tests {
         std::fs::write(upper.join("gone.bin.strata-whiteout"), b"").unwrap();
         let v = overlaid(&base);
         for intent in [Intent::Create, Intent::Modify] {
-            let txn = v.prepare_overlay_mutation(r"D:\gone.bin", intent).unwrap().unwrap();
+            let txn = v
+                .prepare_overlay_mutation(r"D:\gone.bin", intent)
+                .unwrap()
+                .unwrap();
             assert!(!txn.visible_exists());
             drop(txn); // host call failed
             assert!(upper.join("gone.bin.strata-whiteout").exists());
             assert!(!upper.join("gone.bin").exists());
         }
-        let txn = v.prepare_overlay_mutation(r"D:\edit.bin", Intent::Modify).unwrap().unwrap();
+        let txn = v
+            .prepare_overlay_mutation(r"D:\edit.bin", Intent::Modify)
+            .unwrap()
+            .unwrap();
         assert_eq!(std::fs::read(txn.target_path()).unwrap(), b"lower");
         txn.rollback();
         assert!(!upper.join("edit.bin").exists());
@@ -1733,22 +1883,35 @@ mod tests {
         let threads: Vec<_> = (0..8)
             .map(|i| {
                 let v = std::sync::Arc::clone(&v);
-                std::thread::spawn(move || match v.prepare_overlay_mutation(r"D:\slot.sav", Intent::Modify) {
-                    Ok(Some(txn)) => {
-                        txn.commit().unwrap();
-                        true
-                    }
-                    Ok(None) => unreachable!(),
-                    Err(e) => {
-                        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "thread {i}: {e}");
-                        false
+                std::thread::spawn(move || {
+                    match v.prepare_overlay_mutation(r"D:\slot.sav", Intent::Modify) {
+                        Ok(Some(txn)) => {
+                            txn.commit().unwrap();
+                            true
+                        }
+                        Ok(None) => unreachable!(),
+                        Err(e) => {
+                            assert_eq!(
+                                e.kind(),
+                                std::io::ErrorKind::AlreadyExists,
+                                "thread {i}: {e}"
+                            );
+                            false
+                        }
                     }
                 })
             })
             .collect();
-        let winners = threads.into_iter().map(|t| t.join().unwrap()).filter(|&w| w).count();
+        let winners = threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|&w| w)
+            .count();
         assert!(winners >= 1);
-        assert_eq!(std::fs::read(base.join("upper/slot.sav")).unwrap(), vec![7u8; 1 << 16]);
+        assert_eq!(
+            std::fs::read(base.join("upper/slot.sav")).unwrap(),
+            vec![7u8; 1 << 16]
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1756,7 +1919,10 @@ mod tests {
     fn parses_persistent_local_storage_sizes() {
         let xml = r#"<Game><PersistentLocalStorage><SizeMB>1024</SizeMB><GrowableToMB>4096</GrowableToMB></PersistentLocalStorage></Game>"#;
         let cfg = parse_microsoft_game_config(xml);
-        assert_eq!((cfg.pls_size_mb, cfg.pls_growable_to_mb), (Some(1024), Some(4096)));
+        assert_eq!(
+            (cfg.pls_size_mb, cfg.pls_growable_to_mb),
+            (Some(1024), Some(4096))
+        );
         let none = parse_microsoft_game_config("<Game><SizeMB>5</SizeMB></Game>");
         assert_eq!((none.pls_size_mb, none.pls_growable_to_mb), (None, None));
     }

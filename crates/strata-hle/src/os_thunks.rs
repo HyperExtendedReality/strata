@@ -5,12 +5,14 @@
 //! - `rpcrt4.dll` UUID generation & formatting
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 
 use crate::services::{AppState, LifecycleManager};
 
 const S_OK: i32 = 0;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 pub(crate) const STORE_OFFLINE: i32 = 0x8007_04cf_u32 as i32; // ERROR_NETWORK_UNREACHABLE
 const WSAEHOSTUNREACH: i32 = 10065;
@@ -250,21 +252,181 @@ unsafe extern "system" fn xgame_get_title_id(title_id: *mut u32) -> i32 {
     S_OK
 }
 
+/// PSM app-state (`quiesced`) or constrained-change (`constrained`) callback.
+pub type PsmRoutine = unsafe extern "system" fn(flag: u8, context: *mut c_void);
+
+type PsmRegistration = (usize, PsmRoutine, usize);
+
+struct PsmNotificationState {
+    entries: Vec<PsmRegistration>,
+    running: Vec<(usize, ThreadId)>,
+}
+
+/// Thread-safe PSM notification list whose `unregister` drains any in-flight
+/// callback on another thread before returning, matching Windows PSM semantics.
+struct PsmNotifications {
+    state: Mutex<PsmNotificationState>,
+    done: Condvar,
+}
+
+impl PsmNotifications {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PsmNotificationState {
+                entries: Vec::new(),
+                running: Vec::new(),
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PsmNotificationState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register(
+        &self,
+        routine: Option<PsmRoutine>,
+        context: *mut c_void,
+        handle_out: *mut *mut c_void,
+    ) -> i32 {
+        let Some(routine) = routine else {
+            return ERROR_INVALID_PARAMETER;
+        };
+        if handle_out.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        static NEXT_PSM_ID: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_PSM_ID.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.lock();
+        // Write handle before publishing so an immediate callback observes it.
+        unsafe { *handle_out = id as *mut c_void };
+        state.entries.push((id, routine, context as usize));
+        S_OK
+    }
+
+    fn unregister(&self, handle: *mut c_void) {
+        let registration = handle as usize;
+        if registration == 0 {
+            return;
+        }
+        let me = std::thread::current().id();
+        let mut state = self.lock();
+        state.entries.retain(|&(id, ..)| id != registration);
+        while state
+            .running
+            .iter()
+            .any(|&(id, thread)| id == registration && thread != me)
+        {
+            state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn notify(&self, flag: u8) {
+        let ids: Vec<usize> = self.lock().entries.iter().map(|&(id, ..)| id).collect();
+        let me = std::thread::current().id();
+        for id in ids {
+            let target = {
+                let mut state = self.lock();
+                let found = state
+                    .entries
+                    .iter()
+                    .find(|&&(entry_id, ..)| entry_id == id)
+                    .map(|&(_, routine, context)| (routine, context));
+                if found.is_some() {
+                    state.running.push((id, me));
+                }
+                found
+            };
+            let Some((routine, context)) = target else {
+                continue;
+            };
+            let _guard = PsmActiveGuard {
+                notifications: self,
+                id,
+                thread: me,
+            };
+            unsafe { routine(flag, context as *mut c_void) };
+        }
+    }
+}
+
+struct PsmActiveGuard<'a> {
+    notifications: &'a PsmNotifications,
+    id: usize,
+    thread: ThreadId,
+}
+
+impl Drop for PsmActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.notifications.lock();
+        if let Some(pos) = state
+            .running
+            .iter()
+            .rposition(|&(id, thread)| id == self.id && thread == self.thread)
+        {
+            state.running.swap_remove(pos);
+        }
+        drop(state);
+        self.notifications.done.notify_all();
+    }
+}
+
+static APP_STATE_NOTIFICATIONS: PsmNotifications = PsmNotifications::new();
+static APP_CONSTRAINED_NOTIFICATIONS: PsmNotifications = PsmNotifications::new();
+
+/// Dispatches all registered `RegisterAppConstrainedChangeNotification` callbacks.
+pub fn notify_app_constrained(constrained: bool) {
+    if let Ok(mut mgr) = lifecycle().lock() {
+        mgr.state = if constrained {
+            AppState::Constrained
+        } else {
+            AppState::Running
+        };
+    }
+    APP_CONSTRAINED_NOTIFICATIONS.notify(u8::from(constrained));
+}
+
+/// Dispatches all registered `RegisterAppStateChangeNotification` callbacks.
+pub fn notify_app_state_change(quiesced: bool) {
+    if let Ok(mut mgr) = lifecycle().lock() {
+        mgr.state = if quiesced {
+            AppState::Suspended
+        } else {
+            AppState::Running
+        };
+    }
+    APP_STATE_NOTIFICATIONS.notify(u8::from(quiesced));
+}
+
+/// Fires console window-close lifecycle sequence: constrained -> suspended.
+pub fn notify_app_shutdown() {
+    notify_app_constrained(true);
+    notify_app_state_change(true);
+}
+
 unsafe extern "system" fn plm_register_app_state(
-    _cb: *mut c_void,
-    _ctx: *mut c_void,
+    cb: Option<PsmRoutine>,
+    ctx: *mut c_void,
     handle_out: *mut *mut c_void,
 ) -> i32 {
-    lifecycle().lock().unwrap().register_callback(|_| {});
-    if !handle_out.is_null() {
-        unsafe { *handle_out = alloc_handle() };
-    }
-    S_OK
+    APP_STATE_NOTIFICATIONS.register(cb, ctx, handle_out)
 }
 
 unsafe extern "system" fn plm_unregister_app_state(handle: *mut c_void) {
-    let _ = lifecycle().lock().unwrap().state;
-    let _ = (handle, AppState::Running);
+    APP_STATE_NOTIFICATIONS.unregister(handle);
+}
+
+unsafe extern "system" fn plm_register_app_constrained(
+    cb: Option<PsmRoutine>,
+    ctx: *mut c_void,
+    handle_out: *mut *mut c_void,
+) -> i32 {
+    APP_CONSTRAINED_NOTIFICATIONS.register(cb, ctx, handle_out)
+}
+
+unsafe extern "system" fn plm_unregister_app_constrained(handle: *mut c_void) {
+    APP_CONSTRAINED_NOTIFICATIONS.unregister(handle);
 }
 
 unsafe extern "system" fn xspeech_create(out: *mut *mut c_void) -> i32 {
@@ -650,12 +812,15 @@ pub fn resolve_os_hle(dll_lower: &str, func_name: &str) -> Option<usize> {
             "XTaskQueueCloseHandle" => xtask_queue_close_handle as *const () as usize,
             "XTaskQueueSubmitCallback" => xtask_queue_submit_callback as *const () as usize,
             "XGameGetXboxTitleId" => xgame_get_title_id as *const () as usize,
-            "RegisterAppStateChangeNotification" | "RegisterAppConstrainedChangeNotification" => {
-                plm_register_app_state as *const () as usize
+            "RegisterAppStateChangeNotification" => plm_register_app_state as *const () as usize,
+            "RegisterAppConstrainedChangeNotification" => {
+                plm_register_app_constrained as *const () as usize
             }
-            "UnregisterAppStateChangeNotification"
-            | "UnregisterAppConstrainedChangeNotification" => {
+            "UnregisterAppStateChangeNotification" => {
                 plm_unregister_app_state as *const () as usize
+            }
+            "UnregisterAppConstrainedChangeNotification" => {
+                plm_unregister_app_constrained as *const () as usize
             }
             "XSpeechSynthesizerCreate" => xspeech_create as *const () as usize,
             "XSpeechSynthesizerCloseHandle" => xspeech_close as *const () as usize,
@@ -925,5 +1090,98 @@ mod tests {
         let mut msgs = 3;
         assert!(unsafe { xcurl_multi_info_read(h, &mut msgs) }.is_null());
         assert_eq!(msgs, 0);
+    }
+
+    #[test]
+    fn psm_lifecycle_register_notify_and_unregister() {
+        use std::sync::atomic::AtomicU32;
+
+        unsafe extern "system" fn on_event(flag: u8, ctx: *mut c_void) {
+            let counter = unsafe { &*(ctx as *const AtomicU32) };
+            counter.fetch_add(1 + u32::from(flag), Ordering::SeqCst);
+        }
+
+        let hits = AtomicU32::new(0);
+        let mut handle: *mut c_void = std::ptr::null_mut();
+
+        // Invalid args rejected
+        assert_eq!(
+            unsafe { plm_register_app_state(None, std::ptr::null_mut(), &mut handle) },
+            ERROR_INVALID_PARAMETER
+        );
+        assert_eq!(
+            unsafe {
+                plm_register_app_state(Some(on_event), std::ptr::null_mut(), std::ptr::null_mut())
+            },
+            ERROR_INVALID_PARAMETER
+        );
+
+        assert_eq!(
+            unsafe {
+                plm_register_app_constrained(
+                    Some(on_event),
+                    (&hits as *const AtomicU32).cast_mut().cast(),
+                    &mut handle,
+                )
+            },
+            S_OK
+        );
+        assert!(!handle.is_null());
+
+        notify_app_constrained(true);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        unsafe { plm_unregister_app_constrained(handle) };
+        notify_app_constrained(false);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn psm_unregister_waits_for_in_flight_callback_on_other_thread() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        struct Ctx {
+            entered: Barrier,
+            finished: AtomicBool,
+        }
+
+        unsafe extern "system" fn slow_cb(_flag: u8, raw: *mut c_void) {
+            let ctx = unsafe { &*(raw as *const Ctx) };
+            ctx.entered.wait();
+            std::thread::sleep(Duration::from_millis(40));
+            ctx.finished.store(true, Ordering::SeqCst);
+        }
+
+        let list = Arc::new(PsmNotifications::new());
+        let ctx = Arc::new(Ctx {
+            entered: Barrier::new(2),
+            finished: AtomicBool::new(false),
+        });
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            list.register(
+                Some(slow_cb),
+                Arc::as_ptr(&ctx).cast_mut().cast(),
+                &mut handle
+            ),
+            S_OK
+        );
+
+        let list_t = Arc::clone(&list);
+        let notifier = std::thread::spawn(move || {
+            list_t.notify(1);
+        });
+
+        // Wait until the callback is actively running on `notifier`.
+        ctx.entered.wait();
+        // `unregister` must block until `slow_cb` completes.
+        list.unregister(handle);
+        assert!(
+            ctx.finished.load(Ordering::SeqCst),
+            "unregister returned while callback was still in flight"
+        );
+        notifier.join().unwrap();
     }
 }

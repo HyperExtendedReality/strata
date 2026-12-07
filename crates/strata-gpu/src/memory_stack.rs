@@ -808,7 +808,11 @@ impl MemoryPoolTuningConfig {
         };
         Self {
             pool_tightest: read_bool("STRATA_POOL_TIGHTEST", def.pool_tightest),
-            arena_mirror_max_mb: read_u64("STRATA_ARENA_MIRROR_MAX_MB", None, def.arena_mirror_max_mb),
+            arena_mirror_max_mb: read_u64(
+                "STRATA_ARENA_MIRROR_MAX_MB",
+                None,
+                def.arena_mirror_max_mb,
+            ),
             window_tails: read_bool("STRATA_WINDOW_TAILS", def.window_tails),
             window_kb: read_u64("STRATA_WINDOW_KB", Some("WINDOW_KB"), def.window_kb).max(4),
             window_idle_ms: read_u64(
@@ -924,7 +928,12 @@ impl MirrorCache {
         self.entries.insert((entry.console_va, entry.size), entry);
     }
 
-    pub fn lookup(&mut self, console_va: u64, size: u64, min_generation: u64) -> Option<MirrorCacheEntry> {
+    pub fn lookup(
+        &mut self,
+        console_va: u64,
+        size: u64,
+        min_generation: u64,
+    ) -> Option<MirrorCacheEntry> {
         if let Some(&entry) = self.entries.get(&(console_va, size))
             && entry.generation >= min_generation
         {
@@ -983,7 +992,9 @@ pub struct StaticTextureLayoutPattern {
 
 fn build_microtile_axes(bpp_log2: u8) -> [Vec<u32>; 3] {
     let shift = u32::from(bpp_log2.min(4));
-    let x = (0..8u32).map(|i| (i & 1) | ((i & 6) << 1) | (shift << 8)).collect();
+    let x = (0..8u32)
+        .map(|i| (i & 1) | ((i & 6) << 1) | (shift << 8))
+        .collect();
     let y = (0..8u32).map(|i| ((i & 1) << 1) | ((i & 6) << 2)).collect();
     let z = (0..4u32).map(|i| i << 6).collect();
     [x, y, z]
@@ -1073,7 +1084,10 @@ mod tests {
         let mut ev = BindlessFeedbackEvictor::new(10, 500, 200);
         ev.on_write(1, 0x1111, 600, 0);
         // Within 60s grace window -> must not evict.
-        assert!(ev.sweep_with_grace(45, BindlessFeedbackEvictor::DEFAULT_SLOT_EVICT_GRACE_SECS).is_empty());
+        assert!(
+            ev.sweep_with_grace(45, BindlessFeedbackEvictor::DEFAULT_SLOT_EVICT_GRACE_SECS)
+                .is_empty()
+        );
         // Panic during eviction callback must not corrupt resident_bytes.
         let res = ev.evict_slot_panic_safe(1, |_| panic!("simulated driver fault"));
         assert!(res.is_err());
@@ -1149,7 +1163,11 @@ mod tests {
         assert_eq!(cache.invalidate_range(0x1800, 16), 1);
 
         let mut dst = vec![0u8; 16];
-        let copied = read_write_run(&[(0x1000, &[1, 2, 3, 4]), (0x1008, &[9, 8])], &mut dst, 0x1000);
+        let copied = read_write_run(
+            &[(0x1000, &[1, 2, 3, 4]), (0x1008, &[9, 8])],
+            &mut dst,
+            0x1000,
+        );
         assert_eq!(copied, 6);
         assert_eq!(&dst[0..4], &[1, 2, 3, 4]);
         assert_eq!(&dst[8..10], &[9, 8]);
@@ -1221,7 +1239,11 @@ mod hardening_tests {
         assert_eq!(e.resident_bytes(), u64::MAX);
         let r = e.evict_slot_panic_safe(1, |_| panic!("boom"));
         assert!(r.is_err());
-        assert_eq!(e.resident_bytes(), u64::MAX, "panic must not corrupt accounting");
+        assert_eq!(
+            e.resident_bytes(),
+            u64::MAX,
+            "panic must not corrupt accounting"
+        );
         assert_eq!(e.evict_slot_panic_safe(1, |_| {}), Ok(true));
         assert_eq!(e.evict_slot_panic_safe(1, |_| {}), Ok(false));
     }
@@ -1239,7 +1261,11 @@ mod hardening_tests {
 
     #[test]
     fn telemetry_total_saturates() {
-        let t = MemoryTelemetry { vram_textures_bytes: u64::MAX, vram_buffers_bytes: 5, ..Default::default() };
+        let t = MemoryTelemetry {
+            vram_textures_bytes: u64::MAX,
+            vram_buffers_bytes: 5,
+            ..Default::default()
+        };
         assert_eq!(t.total_vram_bytes(), u64::MAX);
     }
 }

@@ -45,7 +45,11 @@ impl NativeMouseConfig {
     /// - positive float (e.g. `"0.003"`) -> enabled with custom sensitivity
     pub fn parse(raw: &str) -> Self {
         let s = raw.trim();
-        if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
+        if s.is_empty()
+            || s == "0"
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("off")
+        {
             return Self::default();
         }
         if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
@@ -127,7 +131,12 @@ impl PauseMapDrag {
 
     /// Updates cursor position and returns `(pan_dx, pan_dy)` in map units
     /// scaled by `map_units_per_pixel` while dragging.
-    pub fn on_move(&mut self, cursor_x: f32, cursor_y: f32, map_units_per_pixel: f32) -> (f32, f32) {
+    pub fn on_move(
+        &mut self,
+        cursor_x: f32,
+        cursor_y: f32,
+        map_units_per_pixel: f32,
+    ) -> (f32, f32) {
         let dx = cursor_x - self.last_x;
         let dy = cursor_y - self.last_y;
         self.last_x = cursor_x;

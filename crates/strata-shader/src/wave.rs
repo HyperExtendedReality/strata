@@ -306,7 +306,11 @@ impl PairedLanePlan {
 
     /// Evaluates whether a local-wave `s_cbranch_execz` early-out should be preserved
     /// while keeping `EXEC` as data across `bank0`/`bank1`.
-    pub const fn execz_early_out(exec_bank0: u32, exec_bank1: u32, preserve_early_out: bool) -> bool {
+    pub const fn execz_early_out(
+        exec_bank0: u32,
+        exec_bank1: u32,
+        preserve_early_out: bool,
+    ) -> bool {
         preserve_early_out && exec_bank0 == 0 && exec_bank1 == 0
     }
 }
@@ -380,9 +384,7 @@ pub fn fold_wave64_program(
     console_wg: [u32; 3],
 ) -> Result<FoldedWave64Program, &'static str> {
     const TEMP_VGPRS: u16 = 2;
-    let host_vgprs = console_vgprs
-        .saturating_mul(2)
-        .saturating_add(TEMP_VGPRS);
+    let host_vgprs = console_vgprs.saturating_mul(2).saturating_add(TEMP_VGPRS);
     if host_vgprs > 256 {
         return Err("folded Wave64 VGPR footprint exceeds 256");
     }
@@ -692,7 +694,10 @@ mod tests {
         assert_eq!(idioms.half_local_votes, 1);
         assert_eq!(idioms.uniform_first_lane_reads, 1);
         assert_eq!(idioms.scalar_const_mask_elisions, 1);
-        assert_eq!(analyze_split_wave64_idioms(&prog, false), SplitWave64Idioms::default());
+        assert_eq!(
+            analyze_split_wave64_idioms(&prog, false),
+            SplitWave64Idioms::default()
+        );
     }
 
     #[test]
@@ -717,7 +722,7 @@ mod tests {
 
 pub use crate::cache::exact64_enabled;
 pub use crate::passes::{
-    analyze_split_wave64_idioms, plan_exact64_lds_fold, Exact64FoldPlan, SplitWave64Idioms,
+    Exact64FoldPlan, SplitWave64Idioms, analyze_split_wave64_idioms, plan_exact64_lds_fold,
 };
 
 /// A batch of independent split-wave64 mask exchanges that can share a single
@@ -787,9 +792,9 @@ pub fn analyze_split_wave64_mask_exchanges(
                     let mut saw_nonlocal = false;
                     for next in &program[idx + 1..] {
                         match &next.inst {
-                            Inst::VCmp { dst: None, .. }
-                            | Inst::VCmpx { .. }
-                            | Inst::SBarrier => break,
+                            Inst::VCmp { dst: None, .. } | Inst::VCmpx { .. } | Inst::SBarrier => {
+                                break;
+                            }
                             Inst::VCndMaskB32 { .. } => saw_cndmask = true,
                             Inst::SCBranchVccz { .. }
                             | Inst::SCBranchVccnz { .. }

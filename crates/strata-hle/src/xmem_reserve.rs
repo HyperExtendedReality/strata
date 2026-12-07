@@ -483,9 +483,9 @@ pub fn reserve_in_range_aligned(
     size: usize,
     alignment: usize,
 ) -> Option<u64> {
-    let base = strata_gpu::uma::os_alloc_host_pages_in_range(
-        lowest, highest, size, alignment, false,
-    ) as u64;
+    let base =
+        strata_gpu::uma::os_alloc_host_pages_in_range(lowest, highest, size, alignment, false)
+            as u64;
     track_reserved(base, size)
 }
 

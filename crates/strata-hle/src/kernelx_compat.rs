@@ -389,7 +389,11 @@ fn wide_to_ascii_lower(ptr: *const u16) -> Option<String> {
         if ch == 0 {
             return Some(out);
         }
-        out.push(char::from_u32(u32::from(ch)).unwrap_or('?').to_ascii_lowercase());
+        out.push(
+            char::from_u32(u32::from(ch))
+                .unwrap_or('?')
+                .to_ascii_lowercase(),
+        );
     }
     Some(out)
 }
@@ -470,8 +474,7 @@ unsafe extern "system" fn reg_query_value_ex_w(
     cb_data: *mut u32,
 ) -> i32 {
     if hkey as usize == OEM_KEY_HANDLE {
-        let is_console_mode =
-            wide_to_ascii_lower(value_name).is_some_and(|n| n == "consolemode");
+        let is_console_mode = wide_to_ascii_lower(value_name).is_some_and(|n| n == "consolemode");
         if !is_console_mode {
             return ERROR_FILE_NOT_FOUND;
         }
@@ -529,13 +532,17 @@ unsafe extern "system" fn reg_close_key(hkey: *mut c_void) -> i32 {
         return ERROR_SUCCESS;
     }
     // SAFETY: advapi32's `RegCloseKey`.
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void) -> i32>(real)(hkey) }
+    unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void) -> i32>(real)(hkey)
+    }
 }
 
 /// Registry overrides for GDK console detection (`HKLM\...\OEM\ConsoleMode`).
 pub fn resolve_registry(dll_lower: &str, func_name: &str) -> Option<usize> {
-    let reg_like = matches!(dll_lower, "advapi32.dll" | "kernelbase.dll" | "kernel32.dll")
-        || dll_lower.starts_with("api-ms-win-core-registry-");
+    let reg_like = matches!(
+        dll_lower,
+        "advapi32.dll" | "kernelbase.dll" | "kernel32.dll"
+    ) || dll_lower.starts_with("api-ms-win-core-registry-");
     if !reg_like {
         return None;
     }

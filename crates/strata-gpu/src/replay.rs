@@ -55,18 +55,27 @@ fn texture_copy_contains(
     let bpe = u64::from(surface.bpe);
     let Some((row_bytes, start)) = (|| {
         let row_bytes = width.checked_mul(bpe)?;
-        let start = surface.va.checked_add(z.checked_mul(surface.slice_pitch)?)?
+        let start = surface
+            .va
+            .checked_add(z.checked_mul(surface.slice_pitch)?)?
             .checked_add(y.checked_mul(surface.row_pitch)?)?
             .checked_add(x.checked_mul(bpe)?)?;
         Some((row_bytes, start))
     })() else {
         return false;
     };
-    let Some(delta) = va.checked_sub(start) else { return false };
-    if row_bytes == 0 || height == 0 || depth == 0
+    let Some(delta) = va.checked_sub(start) else {
+        return false;
+    };
+    if row_bytes == 0
+        || height == 0
+        || depth == 0
         || (height > 1 && surface.row_pitch < row_bytes)
-        || (depth > 1 && (height - 1).saturating_mul(surface.row_pitch)
-            .saturating_add(row_bytes) > surface.slice_pitch)
+        || (depth > 1
+            && (height - 1)
+                .saturating_mul(surface.row_pitch)
+                .saturating_add(row_bytes)
+                > surface.slice_pitch)
     {
         return false;
     }
@@ -112,21 +121,34 @@ impl FrameCapture {
                 .is_some_and(|delta| delta < len)
         };
         for (index, op) in self.ops.iter().enumerate() {
-            let CapturedOp::Command(command) = op else { continue };
+            let CapturedOp::Command(command) = op else {
+                continue;
+            };
             let (read, write) = match **command {
-                ThinCommand::CopyBufferRegion { dst_va, dst_offset, src_va, src_offset, num_bytes } =>
-                    (contains(src_va, src_offset, num_bytes), contains(dst_va, dst_offset, num_bytes)),
-                ThinCommand::CopyMemory { dst, src, len } =>
-                    (contains(src, 0, len), contains(dst, 0, len)),
+                ThinCommand::CopyBufferRegion {
+                    dst_va,
+                    dst_offset,
+                    src_va,
+                    src_offset,
+                    num_bytes,
+                } => (
+                    contains(src_va, src_offset, num_bytes),
+                    contains(dst_va, dst_offset, num_bytes),
+                ),
+                ThinCommand::CopyMemory { dst, src, len } => {
+                    (contains(src, 0, len), contains(dst, 0, len))
+                }
                 ThinCommand::CopyTexture(ref copy) => (
                     texture_copy_contains(copy.src, copy.src_origin, copy.extent, va),
                     texture_copy_contains(copy.dst, copy.dst_origin, copy.extent, va),
                 ),
 
-                ThinCommand::WriteTimestamp { va: dst } | ThinCommand::WriteU64 { va: dst, .. } =>
-                    (false, contains(dst, 0, 8)),
-                ThinCommand::SetPredication { va: src, .. } =>
-                    (src != 0 && contains(src, 0, 8), false),
+                ThinCommand::WriteTimestamp { va: dst } | ThinCommand::WriteU64 { va: dst, .. } => {
+                    (false, contains(dst, 0, 8))
+                }
+                ThinCommand::SetPredication { va: src, .. } => {
+                    (src != 0 && contains(src, 0, 8), false)
+                }
                 _ => (false, false),
             };
             if read && first_read.is_none() {
@@ -416,16 +438,15 @@ impl ExecutableFrame {
             return Err(GpuError::Io("oversized capture provenance".into()));
         }
         let trace = self.trace.encode();
-        let bytes = self
-            .planes
-            .iter()
-            .chain([&self.output])
-            .try_fold(trace.len() + 16 + provenance.len(), |n, s| {
+        let bytes = self.planes.iter().chain([&self.output]).try_fold(
+            trace.len() + 16 + provenance.len(),
+            |n, s| {
                 if SurfaceSnapshot::byte_len(s.width, s.height, s.format) != Some(s.pixels.len()) {
                     return None;
                 }
                 n.checked_add(12)?.checked_add(s.pixels.len())
-            });
+            },
+        );
         let max = bytes
             .filter(|&n| n <= MAX_FRAME_BYTES && (1..=16).contains(&self.planes.len()))
             .ok_or_else(|| GpuError::Io("invalid or oversized frame capture".into()))?;
@@ -939,13 +960,12 @@ impl PixelDrawTracer {
         }
     }
 
-    pub fn record_if_changed(
-        &mut self,
-        draw_index: usize,
-        shader_hash: u64,
-        rgba_after: [u8; 4],
-    ) {
-        if self.events.last().is_none_or(|e| e.rgba_after != rgba_after) {
+    pub fn record_if_changed(&mut self, draw_index: usize, shader_hash: u64, rgba_after: [u8; 4]) {
+        if self
+            .events
+            .last()
+            .is_none_or(|e| e.rgba_after != rgba_after)
+        {
             self.events.push(PixelDrawEvent {
                 draw_index,
                 shader_hash,
@@ -983,7 +1003,9 @@ impl InputReplayLog {
     }
 
     pub fn events_for_frame(&self, frame_index: u64) -> impl Iterator<Item = &InputEventRecord> {
-        self.events.iter().filter(move |e| e.frame_index == frame_index)
+        self.events
+            .iter()
+            .filter(move |e| e.frame_index == frame_index)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1105,12 +1127,23 @@ mod tests {
     #[test]
     fn pitched_texture_copy_accesses_exclude_row_and_slice_padding() {
         use crate::thin_list::{Surface, TextureCopy};
-        let src = Surface { va: 0x1000, row_pitch: 16, slice_pitch: 64, bpe: 4 };
+        let src = Surface {
+            va: 0x1000,
+            row_pitch: 16,
+            slice_pitch: 64,
+            bpe: 4,
+        };
         let dst = Surface { va: 0x2000, ..src };
         let mut capture = FrameCapture::default();
-        capture.record(CapturedOp::Command(Box::new(ThinCommand::CopyTexture(Box::new(
-            TextureCopy { src, dst, src_origin: [1, 1, 0], dst_origin: [0; 3], extent: [2, 2, 2] },
-        )))));
+        capture.record(CapturedOp::Command(Box::new(ThinCommand::CopyTexture(
+            Box::new(TextureCopy {
+                src,
+                dst,
+                src_origin: [1, 1, 0],
+                dst_origin: [0; 3],
+                extent: [2, 2, 2],
+            }),
+        ))));
         assert_eq!(capture.explicit_accesses(0x1054), (None, Some(0)));
         assert_eq!(capture.explicit_accesses(0x105c), (None, None));
         assert_eq!(capture.explicit_accesses(0x2057), (Some(0), None));
@@ -1121,10 +1154,21 @@ mod tests {
     fn capture_access_inspection_survives_roundtrip_and_checks_copy_offsets() {
         let mut list = ThinCommandList::new();
         list.push(ThinCommand::CopyBufferRegion {
-            dst_va: 0x1000, dst_offset: 8, src_va: 0x2000, src_offset: 16, num_bytes: 32,
+            dst_va: 0x1000,
+            dst_offset: 8,
+            src_va: 0x2000,
+            src_offset: 16,
+            num_bytes: 32,
         });
-        list.push(ThinCommand::CopyMemory { dst: 0x3000, src: 0x1008, len: 4 });
-        list.push(ThinCommand::WriteU64 { va: 0x1008, value: 7 });
+        list.push(ThinCommand::CopyMemory {
+            dst: 0x3000,
+            src: 0x1008,
+            len: 4,
+        });
+        list.push(ThinCommand::WriteU64 {
+            va: 0x1008,
+            value: 7,
+        });
         let mut capture = FrameCapture::default();
         capture.record_list(&list);
         let capture = FrameCapture::decode(&capture.encode()).unwrap();
@@ -1191,7 +1235,6 @@ mod tests {
         assert_eq!(diff.max_channel_delta, 5);
     }
 }
-
 
 /// Call-site attribution for a `SetPredication` command recorded during capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1326,11 +1369,10 @@ mod replay_ext_tests {
         assert_eq!(pred.lookup_op(1).unwrap().call_site_pc, 0x1400_5500);
         assert_eq!(pred.sites_for_buffer(0xDEAD_0000).len(), 1);
 
-        let (replayed, report) = replay_with_retranslation(
-            &cap,
-            SkipDrawsConfig { skip_draws: true },
-            |hash| (hash == 0x1111).then_some(0x9999),
-        );
+        let (replayed, report) =
+            replay_with_retranslation(&cap, SkipDrawsConfig { skip_draws: true }, |hash| {
+                (hash == 0x1111).then_some(0x9999)
+            });
         assert_eq!(report.shaders_retranslated, 1);
         assert_eq!(report.shaders_unchanged, 1);
         assert_eq!(report.draws_skipped, 2);
@@ -1506,9 +1548,7 @@ impl SparseSnapshot {
     pub fn read_byte(&self, offset: usize) -> u8 {
         let block_idx = offset / SPARSE_BLOCK_BYTES;
         let in_block = offset % SPARSE_BLOCK_BYTES;
-        self.blocks
-            .get(&block_idx)
-            .map_or(0, |b| b[in_block])
+        self.blocks.get(&block_idx).map_or(0, |b| b[in_block])
     }
 
     pub fn allocated_blocks(&self) -> usize {
@@ -1570,7 +1610,11 @@ pub struct RetranslateProgramIdentity {
 }
 
 impl RetranslateProgramIdentity {
-    pub fn new(program_name: impl Into<String>, shader_hash: u64, is_sample_mask_twin: bool) -> Self {
+    pub fn new(
+        program_name: impl Into<String>,
+        shader_hash: u64,
+        is_sample_mask_twin: bool,
+    ) -> Self {
         Self {
             program_name: program_name.into(),
             shader_hash,

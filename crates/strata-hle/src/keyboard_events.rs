@@ -278,7 +278,9 @@ pub fn apply_english_ime_lock() -> bool {
         unsafe extern "system" {
             fn LoadKeyboardLayoutA(pwsz_klid: *const u8, flags: u32) -> isize;
         }
-        let hkl = unsafe { LoadKeyboardLayoutA(b"00000409\0".as_ptr(), KLF_ACTIVATE | KLF_SETFORPROCESS) };
+        let hkl = unsafe {
+            LoadKeyboardLayoutA(b"00000409\0".as_ptr(), KLF_ACTIVATE | KLF_SETFORPROCESS)
+        };
         hkl != 0
     }
     #[cfg(not(windows))]
@@ -307,8 +309,7 @@ impl FileTriggerAPulse {
     }
 
     pub fn from_env() -> Option<Self> {
-        let path = crate::envx::var("STRATA_A_PULSE_FILE")
-            .ok()?;
+        let path = crate::envx::var("STRATA_A_PULSE_FILE").ok()?;
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return None;
@@ -381,10 +382,8 @@ Y = E
 
     #[test]
     fn file_trigger_a_pulse_consumes_file_and_pulses_a_button() {
-        let path = std::env::temp_dir().join(format!(
-            "strata_a_pulse_test_{}.trig",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("strata_a_pulse_test_{}.trig", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut pulse = FileTriggerAPulse::new(&path, 2);
 

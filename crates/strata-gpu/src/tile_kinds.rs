@@ -80,7 +80,12 @@ impl TileKindCensus {
         for (kind, &tiles) in &self.counts {
             if tiles > 0 {
                 let mib = (tiles * TILE_BYTES) as f64 / (1024.0 * 1024.0);
-                lines.push(format!("  {:14} {:8} tiles ({:7.2} MiB)", kind.name(), tiles, mib));
+                lines.push(format!(
+                    "  {:14} {:8} tiles ({:7.2} MiB)",
+                    kind.name(),
+                    tiles,
+                    mib
+                ));
             }
         }
         lines.join("\n")

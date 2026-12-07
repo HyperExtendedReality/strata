@@ -290,8 +290,10 @@ mod tests {
     #[test]
     fn composite_queue_termination_preserves_source_queues() {
         let mut rt = XAsyncRuntime::new();
-        let src_work = rt.create_queue(TaskQueueDispatchMode::Manual, TaskQueueDispatchMode::Manual);
-        let src_comp = rt.create_queue(TaskQueueDispatchMode::Manual, TaskQueueDispatchMode::Manual);
+        let src_work =
+            rt.create_queue(TaskQueueDispatchMode::Manual, TaskQueueDispatchMode::Manual);
+        let src_comp =
+            rt.create_queue(TaskQueueDispatchMode::Manual, TaskQueueDispatchMode::Manual);
         let comp = rt
             .create_composite_queue(src_work, src_comp)
             .expect("composite queue");
@@ -311,16 +313,18 @@ mod tests {
         assert!(rt.terminate_queue(comp, true));
         assert!(ran.load(Ordering::SeqCst));
         assert!(rt.queue(comp).unwrap().is_terminated());
-        assert!(!rt
-            .queue_mut(comp)
-            .unwrap()
-            .submit(TaskQueuePort::Work, Box::new(|| {})));
+        assert!(
+            !rt.queue_mut(comp)
+                .unwrap()
+                .submit(TaskQueuePort::Work, Box::new(|| {}))
+        );
 
         assert!(!rt.queue(src_work).unwrap().is_terminated());
         assert!(!rt.queue(src_comp).unwrap().is_terminated());
-        assert!(rt
-            .queue_mut(src_work)
-            .unwrap()
-            .submit(TaskQueuePort::Work, Box::new(|| {})));
+        assert!(
+            rt.queue_mut(src_work)
+                .unwrap()
+                .submit(TaskQueuePort::Work, Box::new(|| {}))
+        );
     }
 }

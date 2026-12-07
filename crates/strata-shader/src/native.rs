@@ -145,10 +145,7 @@ pub fn fix_ngg_triangle_prim_export(payload: u32, cfg: NggTriangleConfig) -> Ngg
 
 /// Translates a batch of raw RDNA2 NGG `exp prim` payloads into live triangle
 /// index triples, filtering culled primitives and enforcing vertex bounds.
-pub fn translate_ngg_triangle_draw(
-    prim_payloads: &[u32],
-    cfg: NggTriangleConfig,
-) -> Vec<[u16; 3]> {
+pub fn translate_ngg_triangle_draw(prim_payloads: &[u32], cfg: NggTriangleConfig) -> Vec<[u16; 3]> {
     let limit = cfg.max_prims.min(256) as usize;
     let mut out = Vec::with_capacity(prim_payloads.len().min(limit));
     for &payload in prim_payloads.iter().take(limit) {

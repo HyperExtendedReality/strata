@@ -33,7 +33,10 @@ impl<'a> BitReader<'a> {
     }
 
     fn bits_remaining(&self) -> usize {
-        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+        self.data
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
     }
 
     fn read_bits(&mut self, count: u32) -> Result<u64, DxilError> {
@@ -230,7 +233,9 @@ impl LlvmTy {
             Self::Opaque => "opaque".into(),
             Self::Int(w) => format!("i{w}"),
             Self::Pointer(elem, addrspace) => {
-                let inner = tys.get(*elem).map_or_else(|| "i8".into(), |t| t.fmt_ty(tys));
+                let inner = tys
+                    .get(*elem)
+                    .map_or_else(|| "i8".into(), |t| t.fmt_ty(tys));
                 if *addrspace == 0 {
                     format!("{inner}*")
                 } else {
@@ -238,11 +243,15 @@ impl LlvmTy {
                 }
             }
             Self::Array(count, elem) => {
-                let inner = tys.get(*elem).map_or_else(|| "i8".into(), |t| t.fmt_ty(tys));
+                let inner = tys
+                    .get(*elem)
+                    .map_or_else(|| "i8".into(), |t| t.fmt_ty(tys));
                 format!("[{count} x {inner}]")
             }
             Self::Vector(count, elem) => {
-                let inner = tys.get(*elem).map_or_else(|| "i32".into(), |t| t.fmt_ty(tys));
+                let inner = tys
+                    .get(*elem)
+                    .map_or_else(|| "i32".into(), |t| t.fmt_ty(tys));
                 format!("<{count} x {inner}>")
             }
             Self::Struct(Some(name), _) => format!("%{name}"),
@@ -254,7 +263,9 @@ impl LlvmTy {
                 format!("{{ {} }}", parts.join(", "))
             }
             Self::Function(ret, params) => {
-                let r = tys.get(*ret).map_or_else(|| "void".into(), |t| t.fmt_ty(tys));
+                let r = tys
+                    .get(*ret)
+                    .map_or_else(|| "void".into(), |t| t.fmt_ty(tys));
                 let ps: Vec<_> = params
                     .iter()
                     .map(|&p| tys.get(p).map_or_else(|| "i32".into(), |t| t.fmt_ty(tys)))
@@ -353,7 +364,11 @@ impl ModuleState {
             }
             Some(GlobalVal::ConstInt(ty_idx, v)) => {
                 if matches!(self.types.get(*ty_idx), Some(LlvmTy::Int(1))) {
-                    if *v == 0 { "false".into() } else { "true".into() }
+                    if *v == 0 {
+                        "false".into()
+                    } else {
+                        "true".into()
+                    }
                 } else {
                     v.to_string()
                 }
@@ -397,7 +412,12 @@ pub(crate) fn disassemble_bitcode(bitcode: &[u8], stage: DxilStage) -> Result<St
         let offset = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
         let len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
         bitcode
-            .get(offset..offset.checked_add(len).ok_or(DxilError::BitcodeOutOfBounds)?)
+            .get(
+                offset
+                    ..offset
+                        .checked_add(len)
+                        .ok_or(DxilError::BitcodeOutOfBounds)?,
+            )
             .ok_or(DxilError::BitcodeOutOfBounds)?
     } else {
         bitcode
@@ -442,10 +462,8 @@ fn parse_module_block(
     state: &mut ModuleState,
     next_def_fn_idx: &mut usize,
 ) -> Result<(), DxilError> {
-    let mut local_abbrevs: Vec<Vec<AbbrevOp>> = blockinfo
-        .get(&MODULE_BLOCK_ID)
-        .cloned()
-        .unwrap_or_default();
+    let mut local_abbrevs: Vec<Vec<AbbrevOp>> =
+        blockinfo.get(&MODULE_BLOCK_ID).cloned().unwrap_or_default();
     loop {
         let id = r.read_bits(abbrev_len)? as u32;
         match id {
@@ -606,7 +624,9 @@ fn parse_type_block(
             7 if !ops.is_empty() => state.types.push(LlvmTy::Int(ops[0] as u32)),
             8 if !ops.is_empty() => {
                 let addrspace = ops.get(1).copied().unwrap_or(0) as u32;
-                state.types.push(LlvmTy::Pointer(ops[0] as usize, addrspace));
+                state
+                    .types
+                    .push(LlvmTy::Pointer(ops[0] as usize, addrspace));
             }
             10 => state.types.push(LlvmTy::Half),
             11 if ops.len() >= 2 => {
@@ -1338,10 +1358,8 @@ fn extract_entry_metadata(state: &ModuleState) -> (Option<String>, Option<[u32; 
             Some(MdItem::String(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         });
-    let num_threads = entry_ops
-        .get(4)
-        .and_then(|&o| o)
-        .and_then(|props_idx| match state.metadata.get(props_idx) {
+    let num_threads = entry_ops.get(4).and_then(|&o| o).and_then(|props_idx| {
+        match state.metadata.get(props_idx) {
             Some(MdItem::Node(props)) => {
                 // Properties node is a flat list of (tag, value) pairs; tag 4 = NumThreads.
                 for pair in props.chunks_exact(2) {
@@ -1359,7 +1377,8 @@ fn extract_entry_metadata(state: &ModuleState) -> (Option<String>, Option<[u32; 
                 None
             }
             _ => None,
-        });
+        }
+    });
     (name, num_threads)
 }
 
@@ -1395,7 +1414,11 @@ fn emit_resource_bindings(state: &ModuleState, out: &mut String) {
             let Some(MdItem::Node(fields)) = state.metadata.get(item_idx) else {
                 continue;
             };
-            let Some(id) = fields.first().and_then(|&o| o).and_then(|i| md_const_u32(state, i)) else {
+            let Some(id) = fields
+                .first()
+                .and_then(|&o| o)
+                .and_then(|i| md_const_u32(state, i))
+            else {
                 continue;
             };
             let name = fields
@@ -1659,7 +1682,11 @@ mod tests {
         w.align32();
         let sym_len_pos = w.bytes.len();
         w.write_bits(0, 32);
-        w.write_unabbrev(3, 1, &[0, b'm' as u64, b'a' as u64, b'i' as u64, b'n' as u64]);
+        w.write_unabbrev(
+            3,
+            1,
+            &[0, b'm' as u64, b'a' as u64, b'i' as u64, b'n' as u64],
+        );
         w.write_bits(0, 3);
         w.align32();
         let sym_words = ((w.bytes.len() - sym_len_pos - 4) / 4) as u32;
@@ -1723,15 +1750,16 @@ mod tests {
         let mut w = BitWriter::new();
         w.bytes.extend_from_slice(&BITCODE_MAGIC);
 
-        let enter_block = |w: &mut BitWriter, parent_abbrev: u32, id: u32, abbrev_len: u32| -> usize {
-            w.write_bits(1, parent_abbrev);
-            w.write_vbr(u64::from(id), 8);
-            w.write_vbr(u64::from(abbrev_len), 4);
-            w.align32();
-            let pos = w.bytes.len();
-            w.write_bits(0, 32);
-            pos
-        };
+        let enter_block =
+            |w: &mut BitWriter, parent_abbrev: u32, id: u32, abbrev_len: u32| -> usize {
+                w.write_bits(1, parent_abbrev);
+                w.write_vbr(u64::from(id), 8);
+                w.write_vbr(u64::from(abbrev_len), 4);
+                w.align32();
+                let pos = w.bytes.len();
+                w.write_bits(0, 32);
+                pos
+            };
         let exit_block = |w: &mut BitWriter, abbrev_len: u32, len_pos: usize| {
             w.write_bits(0, abbrev_len);
             w.align32();
@@ -1769,7 +1797,16 @@ mod tests {
         w.write_unabbrev(
             3,
             1,
-            &[1, b'c' as u64, b's' as u64, b'_' as u64, b'm' as u64, b'a' as u64, b'i' as u64, b'n' as u64],
+            &[
+                1,
+                b'c' as u64,
+                b's' as u64,
+                b'_' as u64,
+                b'm' as u64,
+                b'a' as u64,
+                b'i' as u64,
+                b'n' as u64,
+            ],
         );
         exit_block(&mut w, 3, sym_pos);
 
@@ -1784,7 +1821,19 @@ mod tests {
         // md 7: node { null, !0, null, null, !6 } -> entry point
         // named "dx.entryPoints" -> [7]
         let md_pos = enter_block(&mut w, 3, METADATA_BLOCK_ID, 3);
-        w.write_unabbrev(3, 1, &[b'c' as u64, b's' as u64, b'_' as u64, b'm' as u64, b'a' as u64, b'i' as u64, b'n' as u64]);
+        w.write_unabbrev(
+            3,
+            1,
+            &[
+                b'c' as u64,
+                b's' as u64,
+                b'_' as u64,
+                b'm' as u64,
+                b'a' as u64,
+                b'i' as u64,
+                b'n' as u64,
+            ],
+        );
         w.write_unabbrev(3, 2, &[1, 2]);
         w.write_unabbrev(3, 2, &[1, 3]);
         w.write_unabbrev(3, 2, &[1, 4]);

@@ -263,9 +263,9 @@ macro_rules! slot {
 mod console;
 mod dxgi;
 pub use console::{
-    CONSOLE_DEVICE_VTABLE, CONSOLE_LIST_VTABLE, CONSOLE_QUEUE_VTABLE, Edition,
-    CHECKED_VERSION, console_device_made, gxdk_edition_in_image, gxdk_edition_of_xbld,
-    is_console_device, set_title_gxdk_edition, title_edition, xbox_create_device,
+    CHECKED_VERSION, CONSOLE_DEVICE_VTABLE, CONSOLE_LIST_VTABLE, CONSOLE_QUEUE_VTABLE, Edition,
+    console_device_made, gxdk_edition_in_image, gxdk_edition_of_xbld, is_console_device,
+    set_title_gxdk_edition, title_edition, xbox_create_device,
 };
 
 unsafe extern "system" fn stub_ok(_this: *mut c_void) -> i32 {
@@ -420,6 +420,29 @@ unsafe extern "system" fn com_qi(
     if out.is_null() {
         return E_INVALIDARG;
     }
+    if console::is_console_device(this) {
+        if riid.is_null() {
+            // SAFETY: `out` checked non-null above.
+            unsafe { *out = std::ptr::null_mut() };
+            return E_NOINTERFACE;
+        }
+        // SAFETY: the title's IID.
+        let iid = unsafe { riid.cast::<[u8; 16]>().read_unaligned() };
+        if dxgi::is_dxgi_device_iid(&iid) {
+            // SAFETY: `this` is one of our devices; `out` checked above.
+            return unsafe { dxgi::hand_out_dxgi_device(this, out) };
+        }
+        if iid == dxgi::IID_IUNKNOWN || console::is_device_iid(&iid) {
+            unsafe {
+                com_add_ref(this);
+                *out = this;
+            }
+            return S_OK;
+        }
+        // SAFETY: `out` checked non-null above.
+        unsafe { *out = std::ptr::null_mut() };
+        return E_NOINTERFACE;
+    }
     // A device asked for `IDXGIDevice` hands out its DXGI view: answering
     // with the device itself sent the title's `GetAdapter` (slot 7) to
     // `GetNodeCount`, which left the adapter null.
@@ -453,7 +476,8 @@ unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
     let device = b.device;
     let interfaces: Vec<usize> = b
         .meta
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .interfaces
         .values()
         .copied()
@@ -683,7 +707,11 @@ pub fn shader_translation_counts() -> (u64, u64) {
 }
 
 fn record_shader_translation(backend: &Backend, key: PipelineKey) {
-    let translated = backend.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key);
+    let translated = backend
+        .pipelines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key);
     SHADER_TRANSLATIONS[usize::from(translated)].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -765,7 +793,8 @@ impl Backend {
     fn free(&self, b: &Block) {
         if b.owned && b.uma {
             self.uma
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .free_allocation(&self.runner, b.console_va);
         }
     }
@@ -829,7 +858,12 @@ fn host_block(size: u64) -> Option<Block> {
 fn free_host_block(b: &Block) {
     if b.owned && !b.uma && b.host != 0 {
         // SAFETY: allocated by host_block with this layout.
-        unsafe { std::alloc::dealloc(b.host as *mut u8, host_layout(b.size).expect("allocated layout")) };
+        unsafe {
+            std::alloc::dealloc(
+                b.host as *mut u8,
+                host_layout(b.size).expect("allocated layout"),
+            )
+        };
     }
 }
 
@@ -926,8 +960,15 @@ impl FenceEvent {
             let process = GetCurrentProcess();
             let mut handle = std::ptr::null_mut();
             const DUPLICATE_SAME_ACCESS: u32 = 2;
-            if DuplicateHandle(process, event, process, &mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
-                == 0
+            if DuplicateHandle(
+                process,
+                event,
+                process,
+                &mut handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
             {
                 return Err(E_INVALIDARG);
             }
@@ -951,7 +992,9 @@ impl Drop for FenceEvent {
             crate::wait_handles::record_close(self.0);
         }
         #[cfg(windows)]
-        unsafe { CloseHandle(self.0 as *mut c_void) };
+        unsafe {
+            CloseHandle(self.0 as *mut c_void)
+        };
     }
 }
 
@@ -998,7 +1041,11 @@ impl FenceInner {
                 return HRESULT_WAIT_TIMEOUT;
             }
             let interval = (deadline - now).min(std::time::Duration::from_millis(50));
-            g = self.cv.wait_timeout(g, interval).unwrap_or_else(|e| e.into_inner()).0;
+            g = self
+                .cv
+                .wait_timeout(g, interval)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -1108,7 +1155,12 @@ impl Drop for ResourceInner {
             if let Err(error) = backend.runner.release_sparse_resource(self.mem.gpu_va) {
                 crate::crash::log_line(&format!("Sparse resource release: {error}"));
             }
-            backend.uma.lock().unwrap_or_else(|e| e.into_inner()).sparse_pool.release_range(self.mem.gpu_va, self.mem.size);
+            backend
+                .uma
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sparse_pool
+                .release_range(self.mem.gpu_va, self.mem.size);
         }
 
         if !self.heap.is_null() {
@@ -1173,11 +1225,15 @@ unsafe extern "system" fn res_map(
             let device = unsafe { Com::<DeviceInner>::from(resource.base.device) };
             if end > begin as u64
                 && let Some(backend) = &device.inner.backend
-                && let Err(error) = backend.uma.lock().unwrap_or_else(|e| e.into_inner()).readback(
-                    &backend.runner,
-                    r.mem.console_va + start + begin as u64,
-                    end - begin as u64,
-                )
+                && let Err(error) = backend
+                    .uma
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .readback(
+                        &backend.runner,
+                        r.mem.console_va + start + begin as u64,
+                        end - begin as u64,
+                    )
             {
                 crate::crash::log_line(&format!("resource map readback: {error}"));
                 return E_FAIL;
@@ -1487,7 +1543,11 @@ impl PsoDigest {
 
     /// A root signature by its parsed layout (absent: an empty field).
     fn root(&mut self, root: Option<&RootLayout>) {
-        self.field(root.map(|r| format!("{r:?}")).unwrap_or_default().as_bytes());
+        self.field(
+            root.map(|r| format!("{r:?}"))
+                .unwrap_or_default()
+                .as_bytes(),
+        );
     }
 
     /// A NUL-terminated guest string (semantic names), bounded.
@@ -1501,7 +1561,11 @@ impl PsoDigest {
                 len += 1;
             }
         }
-        let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(p, len) } };
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(p, len) }
+        };
         self.field(bytes);
     }
 }
@@ -1642,7 +1706,12 @@ impl Drop for HeapInner {
             && let Some(backend) = &device_inner(self._owned.dev).backend
         {
             backend.runner.release_sparse_heap(self.mem.gpu_va);
-            backend.uma.lock().unwrap_or_else(|e| e.into_inner()).sparse_pool.release_heap(self.mem.gpu_va);
+            backend
+                .uma
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sparse_pool
+                .release_heap(self.mem.gpu_va);
         }
     }
 }
@@ -1678,17 +1747,25 @@ static QUERY_HEAP_VTABLE: [VTableSlot; 8] = base_slots::<8>();
 fn query_heap_stride(heap_type: u32) -> Option<u64> {
     match heap_type {
         0 | 1 | 5 => Some(8), // occlusion and timestamps
-        2 => Some(88),       // pipeline statistics
-        3 => Some(16),       // stream-output statistics
+        2 => Some(88),        // pipeline statistics
+        3 => Some(16),        // stream-output statistics
         _ => None,
     }
 }
 
 fn query_type_matches_heap(heap_type: u32, query_type: u32) -> bool {
-    matches!((heap_type, query_type), (0, 0 | 1) | (1 | 5, 2) | (2, 3) | (3, 4..=7))
+    matches!(
+        (heap_type, query_type),
+        (0, 0 | 1) | (1 | 5, 2) | (2, 3) | (3, 4..=7)
+    )
 }
 
-fn query_range_address(h: &QueryHeapInner, query_type: u32, start: u32, count: u32) -> Option<(u64, u64)> {
+fn query_range_address(
+    h: &QueryHeapInner,
+    query_type: u32,
+    start: u32,
+    count: u32,
+) -> Option<(u64, u64)> {
     if !query_type_matches_heap(h.desc.query_type, query_type)
         || count == 0
         || start.checked_add(count)? > h.desc.count
@@ -1934,7 +2011,8 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             } => {
                 flush_root(this, true);
                 l.thin
-                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .draw_instanced(vertex_count, instance_count, 0, 0);
             }
             Op::DrawIndexed {
@@ -2007,18 +2085,26 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 is_thread_count,
             } => {
                 flush_root(this, false);
-                l.thin
-                    .lock().unwrap_or_else(|e| e.into_inner())
-                    .dispatch(x, y, z, [1, 1, 1], is_thread_count);
+                l.thin.lock().unwrap_or_else(|e| e.into_inner()).dispatch(
+                    x,
+                    y,
+                    z,
+                    [1, 1, 1],
+                    is_thread_count,
+                );
             }
             Op::DispatchIndirect { args_va } => {
                 flush_root(this, false);
-                l.thin.lock().unwrap_or_else(|e| e.into_inner()).dispatch_indirect(args_va);
+                l.thin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .dispatch_indirect(args_va);
             }
             Op::DispatchMesh { x, y, z } => {
                 flush_root(this, true);
                 l.thin
-                    .lock().unwrap_or_else(|e| e.into_inner())
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(ThinCommand::DispatchMesh { x, y, z });
             }
             Op::DispatchMeshIndirectMulti {
@@ -2033,20 +2119,30 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 } else {
                     IndirectArg::DispatchMesh.bytes()
                 };
-                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::ExecuteIndirect {
-                    layout: Arc::new(IndirectLayout {
-                        stride,
-                        args: vec![IndirectArg::DispatchMesh],
-                    }),
-                    max_count,
-                    args_va,
-                    count_va,
-                });
+                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(
+                    ThinCommand::ExecuteIndirect {
+                        layout: Arc::new(IndirectLayout {
+                            stride,
+                            args: vec![IndirectArg::DispatchMesh],
+                        }),
+                        max_count,
+                        args_va,
+                        count_va,
+                    },
+                );
             }
             Op::UserData {
                 offset_dw, values, ..
-            } => l.thin.lock().unwrap_or_else(|e| e.into_inner()).push_sgprs(offset_dw, &values),
-            Op::Topology(t) => l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::SetTopology(t)),
+            } => l
+                .thin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_sgprs(offset_dw, &values),
+            Op::Topology(t) => l
+                .thin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ThinCommand::SetTopology(t)),
             Op::WriteMemory { va, values } => {
                 let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
                 for (k, v) in values.into_iter().enumerate() {
@@ -2058,24 +2154,29 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                     });
                 }
             }
-            Op::CopyMemory { dst, src, bytes } => {
-                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::CopyMemory {
+            Op::CopyMemory { dst, src, bytes } => l
+                .thin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ThinCommand::CopyMemory {
                     dst,
                     src,
                     len: bytes,
-                })
-            }
-            Op::FillMemory { va, bytes, value } => {
-                l.thin.lock().unwrap_or_else(|e| e.into_inner()).push(ThinCommand::FillMemory {
+                }),
+            Op::FillMemory { va, bytes, value } => l
+                .thin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ThinCommand::FillMemory {
                     va,
                     len: bytes,
                     pattern: [value; 4],
                     dwords: 1,
-                })
-            }
+                }),
             Op::Timestamp { va } => l
                 .thin
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .push(ThinCommand::WriteTimestamp { va }),
             Op::RootArg {
                 graphics,
@@ -2096,7 +2197,8 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
             Op::SetPipeline { pso } => unsafe { cl_set_pso(this, pso as usize as *mut c_void) },
             Op::Predication { va, skip_if_zero } => l
                 .thin
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .push(ThinCommand::SetPredication { va, skip_if_zero }),
         }
     }
@@ -2110,7 +2212,11 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
 }
 
 fn record(this: *mut c_void, cmd: ThinCommand) {
-    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+    cl(this)
+        .thin
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(cmd);
 }
 
 /// Before a draw (`graphics`) or dispatch: the engine gets that root's
@@ -2200,7 +2306,11 @@ unsafe extern "system" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
 
 unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vc: u32, ic: u32, sv: u32, si: u32) {
     flush_root(this, true);
-    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).draw_instanced(vc, ic, sv, si);
+    cl(this)
+        .thin
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .draw_instanced(vc, ic, sv, si);
 }
 
 unsafe extern "system" fn cl_draw_indexed_instanced(
@@ -2212,20 +2322,19 @@ unsafe extern "system" fn cl_draw_indexed_instanced(
     si: u32,
 ) {
     flush_root(this, true);
-    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).draw_indexed_instanced(
-        index_count,
-        ic,
-        start_index,
-        base_vertex,
-        si,
-    );
+    cl(this)
+        .thin
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .draw_indexed_instanced(index_count, ic, start_index, base_vertex, si);
 }
 
 unsafe extern "system" fn cl_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     flush_root(this, false);
     cl(this)
         .thin
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .dispatch(x, y, z, [1, 1, 1], false);
 }
 
@@ -2570,7 +2679,11 @@ unsafe extern "system" fn cl_set_pso(this: *mut c_void, pso: *mut c_void) {
         return;
     };
     let key = p.key;
-    cl(this).thin.lock().unwrap_or_else(|e| e.into_inner()).bind_pipeline(key);
+    cl(this)
+        .thin
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bind_pipeline(key);
     let com = unsafe { Com::<CommandListInner>::from(this) };
     com.base.console.set_current_pipeline(pso as u64);
 }
@@ -2595,13 +2708,22 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
     let Some(b) = (unsafe { inner::<CommandListInner>(bundle) }) else {
         return;
     };
-    let cmds: Vec<ThinCommand> = b.thin.lock().unwrap_or_else(|e| e.into_inner()).commands().to_vec();
+    let cmds: Vec<ThinCommand> = b
+        .thin
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .commands()
+        .to_vec();
     let mut t = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
     for c in cmds {
         t.push(c);
     }
     // The bundle's binds may have changed the engine's root.
-    cl(this).state.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+    cl(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dirty = true;
 }
 
 unsafe extern "system" fn cl_set_descriptor_heaps(
@@ -3033,19 +3155,18 @@ unsafe extern "system" fn cl_resolve_query_data(
         return;
     };
     // D3D12 requires 8-byte aligned destination offsets.
-    if dst_offset % 8 != 0 || dst_offset.checked_add(len).is_none_or(|end| end > d.mem.size) {
+    if dst_offset % 8 != 0
+        || dst_offset
+            .checked_add(len)
+            .is_none_or(|end| end > d.mem.size)
+    {
         log_once("ResolveQueryData: destination misaligned or out of bounds");
         return;
     }
-    let Some(dst) = d.mem.gpu_va.checked_add(dst_offset) else { return; };
-    record(
-        this,
-        ThinCommand::CopyMemory {
-            dst,
-            src,
-            len,
-        },
-    );
+    let Some(dst) = d.mem.gpu_va.checked_add(dst_offset) else {
+        return;
+    };
+    record(this, ThinCommand::CopyMemory { dst, src, len });
 }
 
 unsafe extern "system" fn cl_set_predication(
@@ -3105,9 +3226,9 @@ unsafe extern "system" fn cl_execute_indirect(
         let stride = u64::from(s.layout.stride);
         for i in 0..u64::from(clamped_max_count) {
             let off = args_offset.saturating_add(i.saturating_mul(stride));
-            if off
-                .saturating_add(std::mem::size_of::<crate::indirect_guard::DrawIndirectArgs>() as u64)
-                > a.mem.size
+            if off.saturating_add(
+                std::mem::size_of::<crate::indirect_guard::DrawIndirectArgs>() as u64,
+            ) > a.mem.size
             {
                 break;
             }
@@ -3255,7 +3376,13 @@ fn copy_tile_coords(
         }
         let (gx, gy) = (u64::from(grid[0]), u64::from(grid[1]));
         Ok((first..first + u64::from(num_tiles))
-            .map(|i| [(i % gx) as u32, ((i / gx) % gy) as u32, (i / (gx * gy)) as u32])
+            .map(|i| {
+                [
+                    (i % gx) as u32,
+                    ((i / gx) % gy) as u32,
+                    (i / (gx * gy)) as u32,
+                ]
+            })
             .collect())
     }
 }
@@ -3355,9 +3482,21 @@ unsafe extern "system" fn cl_copy_tiles(
             bpe: tl.bytes,
         };
         let copy = if to_tiled {
-            TextureCopy { dst: texture, dst_origin: origin, src: tile, src_origin: [0; 3], extent }
+            TextureCopy {
+                dst: texture,
+                dst_origin: origin,
+                src: tile,
+                src_origin: [0; 3],
+                extent,
+            }
         } else {
-            TextureCopy { dst: tile, dst_origin: [0; 3], src: texture, src_origin: origin, extent }
+            TextureCopy {
+                dst: tile,
+                dst_origin: [0; 3],
+                src: texture,
+                src_origin: origin,
+                extent,
+            }
         };
         record(this, ThinCommand::CopyTexture(Box::new(copy)));
     }
@@ -3980,7 +4119,11 @@ unsafe extern "system" fn q_present_x(
         return DXGI_ERROR_DEVICE_REMOVED;
     }
     let result = unsafe { crate::thunks::present_frame(plane_count, planes) };
-    if device_removed(device) { DXGI_ERROR_DEVICE_REMOVED } else { result }
+    if device_removed(device) {
+        DXGI_ERROR_DEVICE_REMOVED
+    } else {
+        result
+    }
 }
 
 unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
@@ -4006,7 +4149,11 @@ unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u
     let queue = unsafe { Com::<QueueInner>::from(this) };
     // The synchronous path must keep later work on this logical queue behind
     // the dependency. Other logical queues and CPU fence signals can proceed.
-    let _submission = queue.inner.submission.lock().unwrap_or_else(|e| e.into_inner());
+    let _submission = queue
+        .inner
+        .submission
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let status = fence.wait(value, std::time::Duration::from_secs(2), queue.base.device);
     if status == HRESULT_WAIT_TIMEOUT {
         log_once("ID3D12CommandQueue::Wait timed out (fence never signalled)");
@@ -4119,11 +4266,20 @@ unsafe extern "system" fn q_update_tile_mappings(
     };
     let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
     let engine = unsafe { &*e.0 };
-    if num_regions != 1 || (!region_sizes.is_null() && unsafe { *region_sizes.cast::<u32>().add(1) != 0 }) {
+    if num_regions != 1
+        || (!region_sizes.is_null() && unsafe { *region_sizes.cast::<u32>().add(1) != 0 })
+    {
         return;
     }
-    let _replay = engine.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
-    let coords = if region_coords.is_null() { [0; 4] } else { unsafe { region_coords.cast::<[u32; 4]>().read() } };
+    let _replay = engine
+        .replay_guard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let coords = if region_coords.is_null() {
+        [0; 4]
+    } else {
+        unsafe { region_coords.cast::<[u32; 4]>().read() }
+    };
     let Some(first_tile) = tile_range_origin(engine.gpu_runner.as_deref(), &r.desc, coords) else {
         return;
     };
@@ -4138,13 +4294,21 @@ unsafe extern "system" fn q_update_tile_mappings(
     let mut tile_cursor = first_tile;
     let mut validated = Vec::new();
     for i in 0..num_ranges as usize {
-        let flags = if range_flags.is_null() { 0 } else { unsafe { *range_flags.add(i) } };
+        let flags = if range_flags.is_null() {
+            0
+        } else {
+            unsafe { *range_flags.add(i) }
+        };
         let count = if range_tile_counts.is_null() {
-            h.map_or(1, |h| (h.desc.size / 65_536).min(u64::from(u32::MAX)) as u32)
+            h.map_or(1, |h| {
+                (h.desc.size / 65_536).min(u64::from(u32::MAX)) as u32
+            })
         } else {
             unsafe { *range_tile_counts.add(i) }
         };
-        let Some(next) = tile_cursor.checked_add(count) else { return };
+        let Some(next) = tile_cursor.checked_add(count) else {
+            return;
+        };
         if u64::from(next) > region_end.min(r.mem.size.div_ceil(65_536)) {
             return;
         }
@@ -4164,9 +4328,12 @@ unsafe extern "system" fn q_update_tile_mappings(
         };
         let reuse_single = flags == 4;
         let heap_count = if reuse_single { 1 } else { count };
-        if !unbind && h.is_none_or(|h| {
-            heap_va == 0 || u64::from(heap_offset) + u64::from(heap_count) > h.desc.size / 65_536
-        }) {
+        if !unbind
+            && h.is_none_or(|h| {
+                heap_va == 0
+                    || u64::from(heap_offset) + u64::from(heap_count) > h.desc.size / 65_536
+            })
+        {
             return;
         }
         validated.push((start, count, heap_offset, unbind, reuse_single));
@@ -4177,7 +4344,15 @@ unsafe extern "system" fn q_update_tile_mappings(
             && runner.sparse_aliased_images
             && !engine.sparse_mapping_succeeded(
                 "UpdateTileMappings",
-                runner.bind_sparse_heap_range(r.mem.gpu_va, start, count, heap_va, heap_offset, unbind, reuse_single),
+                runner.bind_sparse_heap_range(
+                    r.mem.gpu_va,
+                    start,
+                    count,
+                    heap_va,
+                    heap_offset,
+                    unbind,
+                    reuse_single,
+                ),
             )
         {
             return;
@@ -4186,10 +4361,23 @@ unsafe extern "system" fn q_update_tile_mappings(
             let mut uma = uma.lock().unwrap_or_else(|e| e.into_inner());
             if reuse_single && !unbind {
                 if let Some(base) = r.mem.gpu_va.checked_add(u64::from(start) * 65_536) {
-                    uma.sparse_pool.map_heap_range_with_reuse(base, count, heap_va, heap_offset, true);
+                    uma.sparse_pool.map_heap_range_with_reuse(
+                        base,
+                        count,
+                        heap_va,
+                        heap_offset,
+                        true,
+                    );
                 }
             } else {
-                uma.update_heap_tile_mappings(r.mem.gpu_va, start, count, heap_va, heap_offset, unbind);
+                uma.update_heap_tile_mappings(
+                    r.mem.gpu_va,
+                    start,
+                    count,
+                    heap_va,
+                    heap_offset,
+                    unbind,
+                );
             }
         }
     }
@@ -4215,8 +4403,17 @@ unsafe extern "system" fn q_copy_tile_mappings(
     if !region_size.is_null() && unsafe { *region_size.cast::<u32>().add(1) != 0 } {
         return;
     }
-    let _replay = engine.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
-    let coord = |p: *const c_void| if p.is_null() { [0; 4] } else { unsafe { p.cast::<[u32; 4]>().read() } };
+    let _replay = engine
+        .replay_guard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let coord = |p: *const c_void| {
+        if p.is_null() {
+            [0; 4]
+        } else {
+            unsafe { p.cast::<[u32; 4]>().read() }
+        }
+    };
     let runner = engine.gpu_runner.as_deref();
     let (Some(dst_start), Some(src_start)) = (
         tile_range_origin(runner, &dst.desc, coord(dst_coord)),
@@ -4224,8 +4421,17 @@ unsafe extern "system" fn q_copy_tile_mappings(
     ) else {
         return;
     };
-    let remaining = dst.mem.size.div_ceil(65_536).saturating_sub(u64::from(dst_start))
-        .min(src.mem.size.div_ceil(65_536).saturating_sub(u64::from(src_start)));
+    let remaining = dst
+        .mem
+        .size
+        .div_ceil(65_536)
+        .saturating_sub(u64::from(dst_start))
+        .min(
+            src.mem
+                .size
+                .div_ceil(65_536)
+                .saturating_sub(u64::from(src_start)),
+        );
     let tiles = if region_size.is_null() {
         remaining.min(u64::from(u32::MAX)) as u32
     } else {
@@ -4234,12 +4440,19 @@ unsafe extern "system" fn q_copy_tile_mappings(
     if tiles == 0 || u64::from(tiles) > remaining {
         return;
     }
-    if straight_sparse_rgba8(&dst.desc) && straight_sparse_rgba8(&src.desc)
+    if straight_sparse_rgba8(&dst.desc)
+        && straight_sparse_rgba8(&src.desc)
         && let Some(runner) = runner
         && runner.sparse_aliased_images
         && !engine.sparse_mapping_succeeded(
             "CopyTileMappings",
-            runner.copy_sparse_tile_range(dst.mem.gpu_va, dst_start, src.mem.gpu_va, src_start, tiles),
+            runner.copy_sparse_tile_range(
+                dst.mem.gpu_va,
+                dst_start,
+                src.mem.gpu_va,
+                src_start,
+                tiles,
+            ),
         )
     {
         return;
@@ -4250,7 +4463,9 @@ unsafe extern "system" fn q_copy_tile_mappings(
             src.mem.gpu_va.checked_add(u64::from(src_start) * 65_536),
         )
     {
-        uma.lock().unwrap_or_else(|e| e.into_inner()).copy_tile_mappings(dst, src, tiles);
+        uma.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .copy_tile_mappings(dst, src, tiles);
     }
 }
 unsafe extern "system" fn q_suspend_x(this: *mut c_void, _flags: u32) -> i32 {
@@ -4339,11 +4554,18 @@ unsafe extern "system" fn dev_get_node_count(_this: *mut c_void) -> u32 {
 
 fn device_removed(device: *mut c_void) -> bool {
     !device.is_null()
-        && device_inner(device).backend.as_ref().is_some_and(|backend| backend.runner.is_device_lost())
+        && device_inner(device)
+            .backend
+            .as_ref()
+            .is_some_and(|backend| backend.runner.is_device_lost())
 }
 
 unsafe extern "system" fn dev_get_removed_reason(this: *mut c_void) -> i32 {
-    if device_removed(this) { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
+    if device_removed(this) {
+        DXGI_ERROR_DEVICE_REMOVED
+    } else {
+        S_OK
+    }
 }
 
 unsafe extern "system" fn dev_create_command_queue(
@@ -4567,7 +4789,11 @@ fn precompile_formats(d: &GraphicsPipelineStateDesc) -> Option<Vec<ash::vk::Form
             }
             let format = dxgi_format(format)?;
             let (vk, _, _) = strata_gpu::texture::texel_format(format.gfx10).ok()?;
-            Some(strata_gpu::texture::rgba8_order(vk, format.bgra, format.srgb))
+            Some(strata_gpu::texture::rgba8_order(
+                vk,
+                format.bgra,
+                format.srgb,
+            ))
         })
         .collect()
 }
@@ -4575,7 +4801,10 @@ fn precompile_formats(d: &GraphicsPipelineStateDesc) -> Option<Vec<ash::vk::Form
 /// Translates a graphics PSO into `b`'s pipeline table under `key`.
 fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
     let insert = |e| {
-        b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
+        b.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, e);
     };
     let flags = crate::d3d12x::TranslateFlags {
         early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(&s.ps),
@@ -4626,7 +4855,9 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
             {
                 match translate_dxil_graphics_pso(&s.vs, &s.ps, s.state) {
                     Ok(entry) => insert(entry),
-                    Err(e) => crate::crash::log_line(&format!("DXIL graphics PSO not translated: {e}")),
+                    Err(e) => {
+                        crate::crash::log_line(&format!("DXIL graphics PSO not translated: {e}"))
+                    }
                 }
             }
             _ => log_once("graphics PSO has no usable vertex/pixel programs"),
@@ -4635,7 +4866,11 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
     record_shader_translation(b, key);
     if let Some(worker) = &b.precompiler
         && let Some(formats) = s.formats
-        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && let Some(pipeline) = b
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
     {
         worker.enqueue(Some(key.0), pipeline, formats);
     }
@@ -4695,7 +4930,12 @@ fn make_compute_pso(
             // it is translated now rather than at its first use.
             if program_of(cs).is_none() && cs.starts_with(b"DXBC") {
                 crate::d3d12x::resolve_pipeline(key);
-                if !b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+                if !b
+                    .pipelines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key)
+                {
                     return Err(E_NOTIMPL);
                 }
             }
@@ -4720,21 +4960,33 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
     match program_of(cs) {
         Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
             Ok(e) => {
-                b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, e);
+                b.pipelines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, e);
             }
             Err(e) => crate::crash::log_line(&format!("compute PSO not translated: {e}")),
         },
         None if cs.starts_with(b"DXBC") => match translate_dx_compute(cs, root) {
             Ok(entry) => {
-                b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+                b.pipelines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, entry);
             }
-            Err(error) => crate::crash::log_line(&format!("DX compute PSO not translated: {error}")),
+            Err(error) => {
+                crate::crash::log_line(&format!("DX compute PSO not translated: {error}"))
+            }
         },
         None => log_once("compute PSO has no supported program"),
     }
     record_shader_translation(b, key);
     if let Some(worker) = &b.precompiler
-        && let Some(pipeline) = b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && let Some(pipeline) = b
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
     {
         worker.enqueue(None, pipeline, Vec::new());
     }
@@ -4889,7 +5141,11 @@ impl DeviceCaps {
 
     /// The highest D3D_FEATURE_LEVEL reported.
     fn max_feature_level(self) -> u32 {
-        if self.feature_level_12_2 { 0xc200 } else { 0xc000 }
+        if self.feature_level_12_2 {
+            0xc200
+        } else {
+            0xc000
+        }
     }
 }
 
@@ -4898,15 +5154,15 @@ impl DeviceCaps {
 /// are rejected rather than partly filled.
 fn feature_data_size(feature: u32) -> Option<u32> {
     Some(match feature {
-        0 => 60,  // D3D12_OPTIONS
-        1 => 16,  // ARCHITECTURE
-        2 => 24,  // FEATURE_LEVELS
-        3 => 12,  // FORMAT_SUPPORT
-        4 => 16,  // MULTISAMPLE_QUALITY_LEVELS
-        5 => 8,   // FORMAT_INFO
-        6 => 8,   // GPU_VIRTUAL_ADDRESS_SUPPORT
-        7 => 4,   // SHADER_MODEL
-        12 => 4,  // ROOT_SIGNATURE
+        0 => 60, // D3D12_OPTIONS
+        1 => 16, // ARCHITECTURE
+        2 => 24, // FEATURE_LEVELS
+        3 => 12, // FORMAT_SUPPORT
+        4 => 16, // MULTISAMPLE_QUALITY_LEVELS
+        5 => 8,  // FORMAT_INFO
+        6 => 8,  // GPU_VIRTUAL_ADDRESS_SUPPORT
+        7 => 4,  // SHADER_MODEL
+        12 => 4, // ROOT_SIGNATURE
         _ => return None,
     })
 }
@@ -4916,8 +5172,26 @@ fn feature_data_size(feature: u32) -> Option<u32> {
 fn dxgi_is_integer(f: u32) -> bool {
     matches!(
         f,
-        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59
-            | 62 | 64
+        3 | 4
+            | 7
+            | 8
+            | 12
+            | 14
+            | 17
+            | 18
+            | 25
+            | 30
+            | 32
+            | 36
+            | 38
+            | 42
+            | 43
+            | 50
+            | 52
+            | 57
+            | 59
+            | 62
+            | 64
     )
 }
 
@@ -4925,8 +5199,27 @@ fn dxgi_is_integer(f: u32) -> bool {
 fn dxgi_is_typeless(f: u32) -> bool {
     matches!(
         f,
-        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82
-            | 90 | 92 | 94 | 97
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 23
+            | 27
+            | 33
+            | 39
+            | 44
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 90
+            | 92
+            | 94
+            | 97
     )
 }
 
@@ -5215,7 +5508,10 @@ unsafe extern "system" fn dev_create_cbv(
         // A null view reads zeros: a console device keeps a zeroed buffer
         // for it at `+0x10`, where titles' inlined writes find it too.
         let null_cb = if console::is_console_device(this) {
-            unsafe { Com::<DeviceInner>::from(this) }.base.packet_head.load(Ordering::Acquire)
+            unsafe { Com::<DeviceInner>::from(this) }
+                .base
+                .packet_head
+                .load(Ordering::Acquire)
         } else {
             0
         };
@@ -5828,7 +6124,10 @@ unsafe extern "system" fn dev_create_placed_resource(
     };
     let d = unsafe { *desc };
     let size = resource_size(&d);
-    if offset.checked_add(size).is_none_or(|end| end > h.mem.size || end > h.desc.size) {
+    if offset
+        .checked_add(size)
+        .is_none_or(|end| end > h.mem.size || end > h.desc.size)
+    {
         return E_INVALIDARG;
     }
     let mem = Block {
@@ -5946,8 +6245,12 @@ unsafe extern "system" fn dev_create_query_heap(
         return E_INVALIDARG;
     }
     let d = unsafe { *desc };
-    if d.count == 0 { return E_INVALIDARG; }
-    let Some(stride) = query_heap_stride(d.query_type) else { return E_NOTIMPL; };
+    if d.count == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(stride) = query_heap_stride(d.query_type) else {
+        return E_NOTIMPL;
+    };
     let Some(mem) = alloc_block(this, stride * u64::from(d.count)) else {
         return E_OUTOFMEMORY;
     };
@@ -6084,7 +6387,12 @@ unsafe extern "system" fn dev_get_resource_tiling(
             *count = u32::from(write);
             if write {
                 tilings.write(if tail {
-                    SubresourceTiling { width: 0, height: 0, depth: 0, first_tile: u32::MAX }
+                    SubresourceTiling {
+                        width: 0,
+                        height: 0,
+                        depth: 0,
+                        first_tile: u32::MAX,
+                    }
                 } else {
                     SubresourceTiling {
                         width: 256u32.div_ceil(granularity[0]),
@@ -6190,7 +6498,11 @@ unsafe extern "system" fn plib_store_pipeline(
         return E_INVALIDARG;
     }
     let p = unsafe { &Com::<PipelineStateInner>::from(pso).inner };
-    let kind = if p.compute { PLIB_KIND_COMPUTE } else { PLIB_KIND_GRAPHICS };
+    let kind = if p.compute {
+        PLIB_KIND_COMPUTE
+    } else {
+        PLIB_KIND_GRAPHICS
+    };
     let mut lib = plib_of(this).lock().unwrap_or_else(|e| e.into_inner());
     if lib.load(&key).is_some() {
         return E_INVALIDARG;
@@ -6254,7 +6566,10 @@ unsafe extern "system" fn plib_load_compute(
         return unsafe { plib_fail(out, E_INVALIDARG) };
     }
     let d = unsafe { &*desc };
-    let identity = compute_pso_identity(unsafe { d.cs.bytes() }, root_of(d.root_signature).as_deref());
+    let identity = compute_pso_identity(
+        unsafe { d.cs.bytes() },
+        root_of(d.root_signature).as_deref(),
+    );
     let hr = unsafe { plib_check(this, name, PLIB_KIND_COMPUTE, identity) };
     if hr != S_OK {
         return unsafe { plib_fail(out, hr) };
@@ -6297,7 +6612,11 @@ unsafe extern "system" fn plib_load_stream(
 }
 
 unsafe extern "system" fn plib_get_serialized_size(this: *mut c_void) -> usize {
-    plib_of(this).lock().unwrap_or_else(|e| e.into_inner()).serialize().len()
+    plib_of(this)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .serialize()
+        .len()
 }
 
 unsafe extern "system" fn plib_serialize(
@@ -6308,7 +6627,10 @@ unsafe extern "system" fn plib_serialize(
     if data.is_null() {
         return E_INVALIDARG;
     }
-    let bytes = plib_of(this).lock().unwrap_or_else(|e| e.into_inner()).serialize();
+    let bytes = plib_of(this)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .serialize();
     if size_in_bytes < bytes.len() {
         return E_INVALIDARG;
     }
@@ -6387,8 +6709,8 @@ unsafe extern "system" fn dev_open_existing_heap_from_address(
     let desc = HeapDesc {
         size: 0,
         properties: HeapProperties {
-            heap_type: 4, // D3D12_HEAP_TYPE_CUSTOM
-            cpu_page_property: 3, // D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+            heap_type: 4,              // D3D12_HEAP_TYPE_CUSTOM
+            cpu_page_property: 3,      // D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
             memory_pool_preference: 1, // D3D12_MEMORY_POOL_L0
             creation_node_mask: 1,
             visible_node_mask: 1,
@@ -6437,7 +6759,9 @@ unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
         .as_ref()
         .map(|backend| Arc::downgrade(&backend.runner));
     let done = move || {
-        if runner.as_ref().and_then(std::sync::Weak::upgrade)
+        if runner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
             .is_some_and(|runner| runner.is_device_lost())
         {
             return Err(DXGI_ERROR_DEVICE_REMOVED);
@@ -6486,11 +6810,13 @@ unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
         Ok(false) => {
             let worker = std::thread::Builder::new()
                 .name("strata-fence-event".into())
-                .spawn(move || loop {
-                    match done() {
-                        Ok(true) | Err(DXGI_ERROR_DEVICE_REMOVED) => return event.signal(),
-                        Err(_) => return,
-                        Ok(false) => std::thread::sleep(interval),
+                .spawn(move || {
+                    loop {
+                        match done() {
+                            Ok(true) | Err(DXGI_ERROR_DEVICE_REMOVED) => return event.signal(),
+                            Err(_) => return,
+                            Ok(false) => std::thread::sleep(interval),
+                        }
                     }
                 });
             if worker.is_err() {
@@ -6868,7 +7194,10 @@ unsafe extern "system" fn dev_create_state_object(
                     let bytes = unsafe { bc.bytes() };
                     if let Some(words) = program_of(bytes) {
                         if let Ok(entry) = crate::d3d12x::translate_compute(&words, [8, 8, 1]) {
-                            b.pipelines.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+                            b.pipelines
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(key, entry);
                             compiled = true;
                             break;
                         }
@@ -7184,13 +7513,36 @@ mod tests {
 
     #[test]
     fn query_heap_types_strides_and_bounds_are_checked() {
-        assert_eq!((query_heap_stride(0), query_heap_stride(1), query_heap_stride(2), query_heap_stride(3)),
-                   (Some(8), Some(8), Some(88), Some(16)));
+        assert_eq!(
+            (
+                query_heap_stride(0),
+                query_heap_stride(1),
+                query_heap_stride(2),
+                query_heap_stride(3)
+            ),
+            (Some(8), Some(8), Some(88), Some(16))
+        );
         assert_eq!(query_heap_stride(4), None);
-        let mem = Block { console_va: 0, host: 0, gpu_va: 0x1000, size: 176, owned: false, uma: false };
+        let mem = Block {
+            console_va: 0,
+            host: 0,
+            gpu_va: 0x1000,
+            size: 176,
+            owned: false,
+            uma: false,
+        };
         let h = QueryHeapInner {
-            desc: QueryHeapDesc { query_type: 2, count: 2, node_mask: 0 },
-            mem, stride: 88, _owned: Owned { dev: std::ptr::null_mut(), mem },
+            desc: QueryHeapDesc {
+                query_type: 2,
+                count: 2,
+                node_mask: 0,
+            },
+            mem,
+            stride: 88,
+            _owned: Owned {
+                dev: std::ptr::null_mut(),
+                mem,
+            },
         };
         assert_eq!(query_range_address(&h, 3, 1, 1), Some((0x1058, 88)));
         assert_eq!(query_range_address(&h, 3, 1, 2), None);
@@ -7203,25 +7555,85 @@ mod tests {
     fn pipeline_library_rejects_invalid_blob_and_unsupported_stream() {
         let mut out = std::ptr::dangling_mut::<c_void>();
         let invalid = b"not a library";
-        assert_eq!(unsafe { dev_create_pipeline_library(std::ptr::null_mut(), invalid.as_ptr().cast(), invalid.len(), std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe {
+                dev_create_pipeline_library(
+                    std::ptr::null_mut(),
+                    invalid.as_ptr().cast(),
+                    invalid.len(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
         assert!(out.is_null());
         out = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(unsafe { dev_create_pipeline_library(std::ptr::null_mut(), std::ptr::null(), 1, std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe {
+                dev_create_pipeline_library(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    1,
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
         assert!(out.is_null());
         out = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(unsafe { dev_create_pipeline_library(std::ptr::null_mut(), std::ptr::dangling::<c_void>(), (isize::MAX as usize) + 1, std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe {
+                dev_create_pipeline_library(
+                    std::ptr::null_mut(),
+                    std::ptr::dangling::<c_void>(),
+                    (isize::MAX as usize) + 1,
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
         assert!(out.is_null());
         out = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(unsafe { plib_load_stream(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut out) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe {
+                plib_load_stream(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut out,
+                )
+            },
+            E_INVALIDARG
+        );
         assert!(out.is_null());
-        assert_eq!(unsafe { plib_load_stream(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe {
+                plib_load_stream(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            },
+            E_INVALIDARG
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn multiple_fence_events_wait_for_the_selected_targets() {
         unsafe extern "system" {
-            fn CreateEventW(attributes: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+            fn CreateEventW(
+                attributes: *const c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> *mut c_void;
             fn WaitForSingleObject(event: *mut c_void, milliseconds: u32) -> u32;
         }
         unsafe {
@@ -7231,16 +7643,27 @@ mod tests {
             let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             assert!(!event.is_null());
             let register: unsafe extern "system" fn(
-                *mut c_void, *const *mut c_void, *const u64, u32, u32, *mut c_void,
+                *mut c_void,
+                *const *mut c_void,
+                *const u64,
+                u32,
+                u32,
+                *mut c_void,
             ) -> i32 = f(device, DEVICE_SLOT_SET_EVENT_ON_MULTIPLE_FENCE_COMPLETION);
             let fences = [first, second];
-            assert_eq!(register(device, fences.as_ptr(), [1, 1].as_ptr(), 2, 0, event), S_OK);
+            assert_eq!(
+                register(device, fences.as_ptr(), [1, 1].as_ptr(), 2, 0, event),
+                S_OK
+            );
             assert_eq!(fence_signal(first, 1), S_OK);
             assert_eq!(WaitForSingleObject(event, 20), 0x102);
             assert_eq!(fence_signal(second, 1), S_OK);
             assert_eq!(WaitForSingleObject(event, 1000), 0);
 
-            assert_eq!(register(device, fences.as_ptr(), [2, 2].as_ptr(), 2, 1, event), S_OK);
+            assert_eq!(
+                register(device, fences.as_ptr(), [2, 2].as_ptr(), 2, 1, event),
+                S_OK
+            );
             release(first);
             assert_eq!(fence_signal(second, 2), S_OK);
             release(second);
@@ -7265,15 +7688,28 @@ mod tests {
             sentinel: [u32; 2],
         }
         let mut output = Output {
-            packed: PackedMipInfo { standard_mips: 3, packed_mips: 2, packed_tiles: 1, first_tile: 4 },
+            packed: PackedMipInfo {
+                standard_mips: 3,
+                packed_mips: 2,
+                packed_tiles: 1,
+                first_tile: 4,
+            },
             sentinel: [0xdead_beef, 0xfeed_face],
         };
         assert_eq!(std::mem::size_of::<PackedMipInfo>(), 12);
         assert_eq!(std::mem::size_of::<SubresourceTiling>(), 12);
         let null = std::ptr::null_mut();
         unsafe {
-            dev_get_resource_tiling(null, null, std::ptr::null_mut(), &mut output.packed,
-                std::ptr::null_mut(), std::ptr::null_mut(), 0, std::ptr::null_mut());
+            dev_get_resource_tiling(
+                null,
+                null,
+                std::ptr::null_mut(),
+                &mut output.packed,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            );
         }
         assert_eq!(output.sentinel, [0xdead_beef, 0xfeed_face]);
         assert_eq!(output.packed.standard_mips, 0);
@@ -7470,7 +7906,8 @@ mod tests {
             let cmds = (*(list as *const StandardCommandList))
                 .inner
                 .thin
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .commands()
                 .to_vec();
             assert!(matches!(cmds[0], ThinCommand::SetViewport(_)));
@@ -7576,7 +8013,8 @@ mod tests {
             let cmds = (*(list as *const StandardCommandList))
                 .inner
                 .thin
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .commands()
                 .to_vec();
             let pushed = cmds
@@ -7693,7 +8131,8 @@ mod tests {
             assert!(l.closed.load(Ordering::Acquire));
             let shape: Vec<_> = l
                 .thin
-                .lock().unwrap_or_else(|e| e.into_inner())
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .commands()
                 .iter()
                 .filter_map(|c| match c {
@@ -7735,14 +8174,21 @@ mod tests {
                 S_OK
             );
             assert_eq!(*slot(0x18), start, "Reset rewinds the inline cursor");
-            assert!(l.thin.lock().unwrap_or_else(|e| e.into_inner()).commands().is_empty());
+            assert!(
+                l.thin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .commands()
+                    .is_empty()
+            );
             com_release(list);
         }
     }
 
     #[test]
     fn queue_suspend_and_resume_x() {
-        let q = Com::<QueueInner>::new_boxed(D3D12CommandQueueDesc::default(), std::ptr::null_mut());
+        let q =
+            Com::<QueueInner>::new_boxed(D3D12CommandQueueDesc::default(), std::ptr::null_mut());
         let raw = q as *mut c_void;
         unsafe {
             assert_eq!(QUEUE_SLOT_SUSPEND_X * 8, 0xb8);
@@ -7851,7 +8297,16 @@ mod abi_contract_tests {
         ) -> i32 = unsafe { f(dev, DEVICE_SLOT_CREATE_COMMITTED_RESOURCE) };
         let mut out = std::ptr::null_mut();
         let hr = unsafe {
-            create(dev, &HeapProperties::default(), 0, desc, 0, std::ptr::null(), std::ptr::null(), &mut out)
+            create(
+                dev,
+                &HeapProperties::default(),
+                0,
+                desc,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut out,
+            )
         };
         assert_eq!(hr, S_OK);
         out
@@ -7871,36 +8326,88 @@ mod abi_contract_tests {
     }
 
     fn buffer(bytes: u64) -> ResourceDesc {
-        ResourceDesc { dimension: DIMENSION_BUFFER, width: bytes, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1, ..Default::default() }
+        ResourceDesc {
+            dimension: DIMENSION_BUFFER,
+            width: bytes,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            ..Default::default()
+        }
     }
 
     unsafe fn list(dev: *mut c_void) -> *mut c_void {
         let create: unsafe extern "system" fn(
-            *mut c_void, u32, u32, *mut c_void, *mut c_void, *const c_void, *mut *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut *mut c_void,
         ) -> i32 = unsafe { f(dev, DEVICE_SLOT_CREATE_COMMAND_LIST) };
         let mut l = std::ptr::null_mut();
         let null = std::ptr::null_mut();
-        assert_eq!(unsafe { create(dev, 0, 0, null, null, std::ptr::null(), &mut l) }, S_OK);
+        assert_eq!(
+            unsafe { create(dev, 0, 0, null, null, std::ptr::null(), &mut l) },
+            S_OK
+        );
         l
     }
 
     unsafe fn commands(l: *mut c_void) -> Vec<ThinCommand> {
-        unsafe { &*(l as *const StandardCommandList) }.inner.thin.lock().unwrap_or_else(|e| e.into_inner()).commands().to_vec()
+        unsafe { &*(l as *const StandardCommandList) }
+            .inner
+            .thin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commands()
+            .to_vec()
     }
 
     #[test]
     fn placed_footprints_and_source_boxes_are_bounded() {
         // 4 rows of 64 bytes, pitch 256, 2 slices: the last row needs only its bytes.
-        assert_eq!(placed_footprint_span(64, 256, 4, 2), Some(256 * 4 + 256 * 3 + 64));
-        assert_eq!(placed_footprint_span(300, 256, 1, 1), None, "pitch below row bytes");
+        assert_eq!(
+            placed_footprint_span(64, 256, 4, 2),
+            Some(256 * 4 + 256 * 3 + 64)
+        );
+        assert_eq!(
+            placed_footprint_span(300, 256, 1, 1),
+            None,
+            "pitch below row bytes"
+        );
         assert_eq!(placed_footprint_span(64, 256, 0, 1), None);
-        assert_eq!(placed_footprint_span(64, u64::MAX, 2, u32::MAX), None, "overflow");
+        assert_eq!(
+            placed_footprint_span(64, u64::MAX, 2, u32::MAX),
+            None,
+            "overflow"
+        );
 
-        let b = |l, t, r, bo| Box3 { left: l, top: t, front: 0, right: r, bottom: bo, back: 1 };
+        let b = |l, t, r, bo| Box3 {
+            left: l,
+            top: t,
+            front: 0,
+            right: r,
+            bottom: bo,
+            back: 1,
+        };
         // BC (4x4 blocks) on a 10x10 texture = 3x3 blocks: an edge-ending box is fine.
-        assert_eq!(copy_source_box(b(4, 0, 10, 8), 4, [3, 3, 1]), Some(([1, 0, 0], [2, 2, 1])));
-        assert_eq!(copy_source_box(b(2, 0, 8, 8), 4, [3, 3, 1]), None, "unaligned start");
-        assert_eq!(copy_source_box(b(0, 0, 6, 8), 4, [3, 3, 1]), None, "unaligned interior end");
+        assert_eq!(
+            copy_source_box(b(4, 0, 10, 8), 4, [3, 3, 1]),
+            Some(([1, 0, 0], [2, 2, 1]))
+        );
+        assert_eq!(
+            copy_source_box(b(2, 0, 8, 8), 4, [3, 3, 1]),
+            None,
+            "unaligned start"
+        );
+        assert_eq!(
+            copy_source_box(b(0, 0, 6, 8), 4, [3, 3, 1]),
+            None,
+            "unaligned interior end"
+        );
         assert_eq!(copy_source_box(b(5, 0, 5, 1), 1, [8, 8, 1]), None, "empty");
     }
 
@@ -7912,10 +8419,19 @@ mod abi_contract_tests {
         assert_eq!(standard_tile_shape(12, false), None);
         let grid = [4, 2, 1];
         // Linear regions wrap rows from a nonzero start.
-        assert_eq!(copy_tile_coords([3, 0, 0], false, [0; 3], 3, grid), Ok(vec![[3, 0, 0], [0, 1, 0], [1, 1, 0]]));
-        assert!(copy_tile_coords([3, 1, 0], false, [0; 3], 2, grid).is_err(), "runs past the subresource");
+        assert_eq!(
+            copy_tile_coords([3, 0, 0], false, [0; 3], 3, grid),
+            Ok(vec![[3, 0, 0], [0, 1, 0], [1, 1, 0]])
+        );
+        assert!(
+            copy_tile_coords([3, 1, 0], false, [0; 3], 2, grid).is_err(),
+            "runs past the subresource"
+        );
         // Boxes must hold exactly NumTiles and stay inside.
-        assert_eq!(copy_tile_coords([1, 0, 0], true, [2, 2, 1], 4, grid), Ok(vec![[1, 0, 0], [2, 0, 0], [1, 1, 0], [2, 1, 0]]));
+        assert_eq!(
+            copy_tile_coords([1, 0, 0], true, [2, 2, 1], 4, grid),
+            Ok(vec![[1, 0, 0], [2, 0, 0], [1, 1, 0], [2, 1, 0]])
+        );
         assert!(copy_tile_coords([1, 0, 0], true, [2, 2, 1], 3, grid).is_err());
         assert!(copy_tile_coords([3, 0, 0], true, [2, 1, 1], 2, grid).is_err());
         assert!(copy_tile_coords([4, 0, 0], false, [0; 3], 1, grid).is_err());
@@ -7925,18 +8441,35 @@ mod abi_contract_tests {
     fn resolve_contract_checks_modes_samples_and_subresources() {
         let ms = texture(64, 64, 28, 4);
         let ss = texture(64, 64, 28, 1);
-        assert_eq!(resolve_contract(&ss, 0, &ms, 0, RESOLVE_MODE_AVERAGE), Ok(()));
+        assert_eq!(
+            resolve_contract(&ss, 0, &ms, 0, RESOLVE_MODE_AVERAGE),
+            Ok(())
+        );
         assert!(resolve_contract(&ms, 0, &ms, 0, RESOLVE_MODE_AVERAGE).is_err());
-        assert_eq!(resolve_contract(&ms, 0, &ms, 0, RESOLVE_MODE_DECOMPRESS), Ok(()));
+        assert_eq!(
+            resolve_contract(&ms, 0, &ms, 0, RESOLVE_MODE_DECOMPRESS),
+            Ok(())
+        );
         assert!(resolve_contract(&ss, 0, &ms, 0, RESOLVE_MODE_DECOMPRESS).is_err());
-        assert!(resolve_contract(&ss, 1, &ms, 0, RESOLVE_MODE_AVERAGE).is_err(), "one subresource only");
-        assert!(resolve_contract(&ss, 0, &ms, 0, 4).is_err(), "sampler feedback");
+        assert!(
+            resolve_contract(&ss, 1, &ms, 0, RESOLVE_MODE_AVERAGE).is_err(),
+            "one subresource only"
+        );
+        assert!(
+            resolve_contract(&ss, 0, &ms, 0, 4).is_err(),
+            "sampler feedback"
+        );
         assert!(resolve_contract(&buffer(256), 0, &ms, 0, 3).is_err());
     }
 
     #[test]
     fn viewport_lists_report_unsupported_entries() {
-        let a = Viewport { width: 8.0, height: 8.0, max_depth: 1.0, ..Default::default() };
+        let a = Viewport {
+            width: 8.0,
+            height: 8.0,
+            max_depth: 1.0,
+            ..Default::default()
+        };
         let b = Viewport { x: 8.0, ..a };
         let what = ["bad", "partial"];
         assert_eq!(first_of_list(&[a, a], what), Ok(&a));
@@ -7953,21 +8486,71 @@ mod abi_contract_tests {
             let buf = committed(dev, &buffer(8 * 65_536));
             let l = list(dev);
             let copy_tiles: unsafe extern "system" fn(
-                *mut c_void, *mut c_void, *const c_void, *const u32, *mut c_void, u64, u32,
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+                *const u32,
+                *mut c_void,
+                u64,
+                u32,
             ) = f(l, CMDLIST_SLOT_COPY_TILES);
-            let start = TiledResourceCoordinate { x: 3, y: 0, z: 0, subresource: 0 };
-            let size = TileRegionSize { num_tiles: 2, use_box: 0, width: 0, height: 0, depth: 0 };
-            copy_tiles(l, tex, (&raw const start).cast(), (&raw const size).cast(), buf, 65_536, 4);
+            let start = TiledResourceCoordinate {
+                x: 3,
+                y: 0,
+                z: 0,
+                subresource: 0,
+            };
+            let size = TileRegionSize {
+                num_tiles: 2,
+                use_box: 0,
+                width: 0,
+                height: 0,
+                depth: 0,
+            };
+            copy_tiles(
+                l,
+                tex,
+                (&raw const start).cast(),
+                (&raw const size).cast(),
+                buf,
+                65_536,
+                4,
+            );
             // Out-of-range region and both-direction flags record nothing.
-            let bad = TileRegionSize { num_tiles: 9, ..size };
-            copy_tiles(l, tex, (&raw const start).cast(), (&raw const bad).cast(), buf, 0, 4);
-            copy_tiles(l, tex, (&raw const start).cast(), (&raw const size).cast(), buf, 0, 6);
+            let bad = TileRegionSize {
+                num_tiles: 9,
+                ..size
+            };
+            copy_tiles(
+                l,
+                tex,
+                (&raw const start).cast(),
+                (&raw const bad).cast(),
+                buf,
+                0,
+                4,
+            );
+            copy_tiles(
+                l,
+                tex,
+                (&raw const start).cast(),
+                (&raw const size).cast(),
+                buf,
+                0,
+                6,
+            );
             let cmds = commands(l);
             assert_eq!(cmds.len(), 2);
-            let (tex_va, buf_va) = (resource(tex).unwrap().mem.gpu_va, resource(buf).unwrap().mem.gpu_va);
+            let (tex_va, buf_va) = (
+                resource(tex).unwrap().mem.gpu_va,
+                resource(buf).unwrap().mem.gpu_va,
+            );
             match (&cmds[0], &cmds[1]) {
                 (ThinCommand::CopyTexture(a), ThinCommand::CopyTexture(b)) => {
-                    assert_eq!((a.src.va, a.src_origin, a.extent), (tex_va, [384, 0, 0], [128, 128, 1]));
+                    assert_eq!(
+                        (a.src.va, a.src_origin, a.extent),
+                        (tex_va, [384, 0, 0], [128, 128, 1])
+                    );
                     assert_eq!((a.dst.va, a.dst.row_pitch), (buf_va + 65_536, 512));
                     assert_eq!((b.src_origin, b.dst.va), ([0, 128, 0], buf_va + 2 * 65_536));
                 }
@@ -7978,8 +8561,14 @@ mod abi_contract_tests {
             let ms = committed(dev, &texture(64, 32, 28, 4));
             let ss = committed(dev, &texture(64, 32, 28, 1));
             let l2 = list(dev);
-            let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32) =
-                f(l2, CMDLIST_SLOT_RESOLVE_SUBRESOURCE);
+            let resolve: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                *mut c_void,
+                u32,
+                u32,
+            ) = f(l2, CMDLIST_SLOT_RESOLVE_SUBRESOURCE);
             resolve(l2, ss, 0, ms, 0, 28);
             resolve(l2, ms, 0, ms, 0, 28); // MSAA destination: rejected
             let set_vp: unsafe extern "system" fn(*mut c_void, u32, *const Viewport) =
@@ -8016,7 +8605,11 @@ mod abi_contract_tests {
             assert_eq!(check(dev, 0, opts.as_mut_ptr(), 60), S_OK);
             let at = |o: usize| u32::from_le_bytes(opts[o..o + 4].try_into().unwrap());
             assert_eq!((at(8), at(12), at(16), at(20), at(56)), (0, 0, 3, 0, 2));
-            assert_eq!(&opts[60..], &[0xff; 4], "nothing written past the structure");
+            assert_eq!(
+                &opts[60..],
+                &[0xff; 4],
+                "nothing written past the structure"
+            );
 
             // FORMAT_SUPPORT: integer formats are not blendable; no video bits.
             let mut fmt = [0u8; 12];
@@ -8037,7 +8630,11 @@ mod abi_contract_tests {
 
             let mut info = [0u8; 8];
             info[..4].copy_from_slice(&0xdeadu32.to_le_bytes());
-            assert_eq!(check(dev, 5, info.as_mut_ptr(), 8), E_INVALIDARG, "unknown format");
+            assert_eq!(
+                check(dev, 5, info.as_mut_ptr(), 8),
+                E_INVALIDARG,
+                "unknown format"
+            );
 
             let levels = [0xd000u32];
             let mut fl = [0u8; 24];
@@ -8056,22 +8653,45 @@ mod abi_contract_tests {
             let cs_b = [9u8, 9, 9, 9];
             let desc = |cs: &[u8]| ComputePipelineStateDesc {
                 root_signature: std::ptr::null_mut(),
-                cs: ShaderBytecode { ptr: cs.as_ptr(), len: cs.len() },
+                cs: ShaderBytecode {
+                    ptr: cs.as_ptr(),
+                    len: cs.len(),
+                },
                 node_mask: 0,
-                cached_pso: CachedPipelineState { blob: std::ptr::null(), size: 0 },
+                cached_pso: CachedPipelineState {
+                    blob: std::ptr::null(),
+                    size: 0,
+                },
                 flags: 0,
             };
             let (da, db) = (desc(&cs_a), desc(&cs_b));
             let mut pso = std::ptr::null_mut();
-            assert_eq!(dev_create_compute_pso(dev, &da, std::ptr::null(), &mut pso), S_OK);
+            assert_eq!(
+                dev_create_compute_pso(dev, &da, std::ptr::null(), &mut pso),
+                S_OK
+            );
 
             let mut lib = std::ptr::null_mut();
-            assert_eq!(dev_create_pipeline_library(dev, std::ptr::null(), 0, std::ptr::null(), &mut lib), S_OK);
+            assert_eq!(
+                dev_create_pipeline_library(dev, std::ptr::null(), 0, std::ptr::null(), &mut lib),
+                S_OK
+            );
             let name = wide("blur");
             assert_eq!(plib_store_pipeline(lib, name.as_ptr(), pso), S_OK);
-            assert_eq!(plib_store_pipeline(lib, name.as_ptr(), pso), E_INVALIDARG, "duplicate name");
-            assert_eq!(plib_store_pipeline(lib, wide("").as_ptr(), pso), E_INVALIDARG);
-            assert_eq!(plib_store_pipeline(lib, wide("x").as_ptr(), lib), E_INVALIDARG, "not a PSO");
+            assert_eq!(
+                plib_store_pipeline(lib, name.as_ptr(), pso),
+                E_INVALIDARG,
+                "duplicate name"
+            );
+            assert_eq!(
+                plib_store_pipeline(lib, wide("").as_ptr(), pso),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                plib_store_pipeline(lib, wide("x").as_ptr(), lib),
+                E_INVALIDARG,
+                "not a PSO"
+            );
 
             // Serialize: no process address, and it reloads in a new library.
             let n = plib_get_serialized_size(lib);
@@ -8080,16 +8700,41 @@ mod abi_contract_tests {
             let addr = (pso as usize).to_le_bytes();
             assert!(!blob.windows(addr.len()).any(|w| w == addr));
             let mut lib2 = std::ptr::null_mut();
-            assert_eq!(dev_create_pipeline_library(dev, blob.as_ptr().cast(), n, std::ptr::null(), &mut lib2), S_OK);
+            assert_eq!(
+                dev_create_pipeline_library(
+                    dev,
+                    blob.as_ptr().cast(),
+                    n,
+                    std::ptr::null(),
+                    &mut lib2
+                ),
+                S_OK
+            );
 
             let mut out = std::ptr::null_mut();
-            assert_eq!(plib_load_compute(lib2, name.as_ptr(), &da, std::ptr::null(), &mut out), S_OK);
+            assert_eq!(
+                plib_load_compute(lib2, name.as_ptr(), &da, std::ptr::null(), &mut out),
+                S_OK
+            );
             assert!(!out.is_null());
             release(out);
             out = std::ptr::dangling_mut();
-            assert_eq!(plib_load_compute(lib2, name.as_ptr(), &db, std::ptr::null(), &mut out), E_INVALIDARG, "mismatched descriptor");
+            assert_eq!(
+                plib_load_compute(lib2, name.as_ptr(), &db, std::ptr::null(), &mut out),
+                E_INVALIDARG,
+                "mismatched descriptor"
+            );
             assert!(out.is_null());
-            assert_eq!(plib_load_compute(lib2, wide("missing").as_ptr(), &da, std::ptr::null(), &mut out), E_INVALIDARG);
+            assert_eq!(
+                plib_load_compute(
+                    lib2,
+                    wide("missing").as_ptr(),
+                    &da,
+                    std::ptr::null(),
+                    &mut out
+                ),
+                E_INVALIDARG
+            );
 
             // A well-formed library of another format must be recreated.
             let mut old = strata_gpu::indirect_upload::PipelineLibrary::default();
@@ -8097,7 +8742,13 @@ mod abi_contract_tests {
             let old = old.serialize();
             let mut lib3 = std::ptr::null_mut();
             assert_eq!(
-                dev_create_pipeline_library(dev, old.as_ptr().cast(), old.len(), std::ptr::null(), &mut lib3),
+                dev_create_pipeline_library(
+                    dev,
+                    old.as_ptr().cast(),
+                    old.len(),
+                    std::ptr::null(),
+                    &mut lib3
+                ),
                 D3D12_ERROR_DRIVER_VERSION_MISMATCH
             );
             assert!(lib3.is_null());
@@ -8127,7 +8778,10 @@ mod command_signature_tests {
             (12, 10, IndirectArg::DispatchMesh),
         ];
         for (stride, arg_type, want) in cases {
-            let arg = IndirectArgumentDesc { arg_type, u: [0; 3] };
+            let arg = IndirectArgumentDesc {
+                arg_type,
+                u: [0; 3],
+            };
             let desc = CommandSignatureDesc {
                 byte_stride: stride,
                 num_argument_descs: 1,
@@ -8136,17 +8790,42 @@ mod command_signature_tests {
             };
             let mut sig = std::ptr::null_mut();
             let hr = unsafe {
-                dev_create_command_signature(dev, &desc, std::ptr::null_mut(), std::ptr::null(), &mut sig)
+                dev_create_command_signature(
+                    dev,
+                    &desc,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut sig,
+                )
             };
             assert_eq!(hr, S_OK, "type {arg_type}");
             let layout = unsafe { &Com::<CommandSignatureInner>::from(sig).inner.layout };
-            assert_eq!((layout.stride, layout.args.as_slice()), (stride, [want].as_slice()));
+            assert_eq!(
+                (layout.stride, layout.args.as_slice()),
+                (stride, [want].as_slice())
+            );
             unsafe { com_release(sig) };
         }
-        let bad = IndirectArgumentDesc { arg_type: 99, u: [0; 3] };
-        let desc = CommandSignatureDesc { byte_stride: 12, num_argument_descs: 1, argument_descs: &bad, node_mask: 0 };
+        let bad = IndirectArgumentDesc {
+            arg_type: 99,
+            u: [0; 3],
+        };
+        let desc = CommandSignatureDesc {
+            byte_stride: 12,
+            num_argument_descs: 1,
+            argument_descs: &bad,
+            node_mask: 0,
+        };
         let mut sig = std::ptr::null_mut();
-        let hr = unsafe { dev_create_command_signature(dev, &desc, std::ptr::null_mut(), std::ptr::null(), &mut sig) };
+        let hr = unsafe {
+            dev_create_command_signature(
+                dev,
+                &desc,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut sig,
+            )
+        };
         assert_eq!(hr, E_INVALIDARG);
         unsafe { com_release(dev) };
     }

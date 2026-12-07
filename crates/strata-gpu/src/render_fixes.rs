@@ -662,7 +662,11 @@ impl LutBakeWatch {
 
     /// Returns `true` when a null sampler slot paired with a 3D texture should
     /// be promoted to a linear sampler to prevent colour banding.
-    pub fn should_use_linear_null_sampler(&self, reads_3d_texture: bool, has_sampler: bool) -> bool {
+    pub fn should_use_linear_null_sampler(
+        &self,
+        reads_3d_texture: bool,
+        has_sampler: bool,
+    ) -> bool {
         self.null_3d_linear && reads_3d_texture && !has_sampler
     }
 
@@ -1065,11 +1069,12 @@ pub fn plan_amd_fsr_stack(
     want_frame_gen: bool,
     fsr4_fg_supported: bool,
 ) -> UpscaleFrameGenPlan {
-    let upscale = if want_fsr4 && matches!(gpu, AmdGpuGen::Rdna2 | AmdGpuGen::Rdna3 | AmdGpuGen::Rdna4) {
-        UpscaleBackend::Fsr4
-    } else {
-        UpscaleBackend::Fsr3
-    };
+    let upscale =
+        if want_fsr4 && matches!(gpu, AmdGpuGen::Rdna2 | AmdGpuGen::Rdna3 | AmdGpuGen::Rdna4) {
+            UpscaleBackend::Fsr4
+        } else {
+            UpscaleBackend::Fsr3
+        };
 
     let frame_gen = if !want_frame_gen {
         FrameGenBackend::None
@@ -1095,7 +1100,11 @@ pub struct UltrawideProfile {
 /// extents to 8-pixel boundaries for compute/FG passes.
 pub fn resolve_ultrawide_profile(output: [u32; 2]) -> UltrawideProfile {
     let [w, h] = output;
-    let aspect_ratio = if h > 0 { w as f32 / h as f32 } else { 16.0 / 9.0 };
+    let aspect_ratio = if h > 0 {
+        w as f32 / h as f32
+    } else {
+        16.0 / 9.0
+    };
     let is_ultrawide = aspect_ratio >= 2.2;
     let aligned_output = [w & !7, h & !7];
     UltrawideProfile {
@@ -1338,10 +1347,15 @@ impl AmbientVisualFixesConfig {
 }
 
 /// Bounds ray-less air-probe radiance to eliminate the "day room veil" washout (U4).
-pub fn bound_day_room_air_probe(rgb: [f32; 3], sky_visibility: f32, max_veil_luma: f32) -> [f32; 3] {
+pub fn bound_day_room_air_probe(
+    rgb: [f32; 3],
+    sky_visibility: f32,
+    max_veil_luma: f32,
+) -> [f32; 3] {
     let vis = sky_visibility.clamp(0.0, 1.0);
     let cap = (max_veil_luma * (0.25 + 0.75 * vis)).max(1e-4);
-    let luma = (rgb[0] * LUMA_WEIGHTS[0] + rgb[1] * LUMA_WEIGHTS[1] + rgb[2] * LUMA_WEIGHTS[2]).max(0.0);
+    let luma =
+        (rgb[0] * LUMA_WEIGHTS[0] + rgb[1] * LUMA_WEIGHTS[1] + rgb[2] * LUMA_WEIGHTS[2]).max(0.0);
     if luma > cap {
         let s = cap / luma;
         [rgb[0] * s, rgb[1] * s, rgb[2] * s]
@@ -1484,9 +1498,15 @@ mod tests {
         // World BC7 2048x2048 -> capped to 512 (skip 2 mips) at normal VRAM
         let world = classify_bc_texture(vk::Format::BC7_UNORM_BLOCK, 2048, 2048, false);
         assert_eq!(world, TextureUsageClass::WorldBc);
-        assert_eq!(compute_capped_mip_base(&cfg, world, 2048, 2048, 12, 70.0), 2);
+        assert_eq!(
+            compute_capped_mip_base(&cfg, world, 2048, 2048, 12, 70.0),
+            2
+        );
         // Under >=90% VRAM pressure -> steps down to 256 (skip 3 mips)
-        assert_eq!(compute_capped_mip_base(&cfg, world, 2048, 2048, 12, 92.0), 3);
+        assert_eq!(
+            compute_capped_mip_base(&cfg, world, 2048, 2048, 12, 92.0),
+            3
+        );
 
         // Aux BC5 1024x1024 -> capped to 256 (skip 2 mips), 128 under pressure (skip 3)
         let aux = classify_bc_texture(vk::Format::BC5_UNORM_BLOCK, 1024, 1024, false);
@@ -1501,7 +1521,10 @@ mod tests {
 
         let banner = classify_bc_texture(vk::Format::BC7_UNORM_BLOCK, 1920, 1080, false);
         assert_eq!(banner, TextureUsageClass::NonPowerOfTwoBanner);
-        assert_eq!(compute_capped_mip_base(&cfg, banner, 1920, 1080, 11, 99.0), 0);
+        assert_eq!(
+            compute_capped_mip_base(&cfg, banner, 1920, 1080, 11, 99.0),
+            0
+        );
     }
 
     #[test]
@@ -1552,7 +1575,10 @@ mod tests {
             classify_color_grading_shader("compute", b"CS_LUT3DBlend16"),
             Some(ColorGradingRole::Bake)
         );
-        assert_eq!(classify_color_grading_shader("pixel", b"CS_LUT3DBlend16"), None);
+        assert_eq!(
+            classify_color_grading_shader("pixel", b"CS_LUT3DBlend16"),
+            None
+        );
 
         let mut watch = LutBakeWatch::new(true, true);
         assert!(watch.should_use_linear_null_sampler(true, false));
@@ -1638,8 +1664,12 @@ mod tests {
         assert!(bounded[0] < cfg.rt_off_air_probe_max_luma);
 
         assert!(should_omit_reflection_miss(ReflectionSurfaceKind::Opaque));
-        assert!(should_omit_reflection_miss(ReflectionSurfaceKind::Transparent));
-        assert!(!should_omit_reflection_miss(ReflectionSurfaceKind::WaterOrMirror));
+        assert!(should_omit_reflection_miss(
+            ReflectionSurfaceKind::Transparent
+        ));
+        assert!(!should_omit_reflection_miss(
+            ReflectionSurfaceKind::WaterOrMirror
+        ));
     }
 
     #[test]
@@ -1687,15 +1717,14 @@ mod tests {
     #[test]
     fn file_triggered_frame_target_dump() {
         let dir = std::env::temp_dir();
-        let trigger_path = dir.join(format!("strata_dump_trigger_test_{}.flag", std::process::id()));
+        let trigger_path = dir.join(format!(
+            "strata_dump_trigger_test_{}.flag",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&trigger_path);
 
-        let mut trigger = FrameTargetDumpTrigger::new(
-            Some(trigger_path.clone()),
-            10,
-            2,
-            Duration::from_secs(1),
-        );
+        let mut trigger =
+            FrameTargetDumpTrigger::new(Some(trigger_path.clone()), 10, 2, Duration::from_secs(1));
         trigger.poll_every = 2;
 
         // File absent -> does not dump
@@ -1760,9 +1789,11 @@ mod tests {
 
         assert!(tracker.note_uav_write(0x8000_0000));
         // Non-EQUAL depth pass does not trigger writeback unless forced
-        assert!(tracker
-            .take_plane_pass_writeback(0x8000_0000, false, false)
-            .is_none());
+        assert!(
+            tracker
+                .take_plane_pass_writeback(0x8000_0000, false, false)
+                .is_none()
+        );
         // DepthFunc=EQUAL lighting pass triggers PlanePass writeback
         let op = tracker
             .take_plane_pass_writeback(0x8000_0000, true, false)
@@ -1771,9 +1802,11 @@ mod tests {
         assert_eq!(op.guest_format, 118);
         assert_eq!(op.extent, [1920, 1080]);
         // Second call without another UAV write is a no-op
-        assert!(tracker
-            .take_plane_pass_writeback(0x8000_0000, true, false)
-            .is_none());
+        assert!(
+            tracker
+                .take_plane_pass_writeback(0x8000_0000, true, false)
+                .is_none()
+        );
         assert_eq!(tracker.get(0x8000_0000).unwrap().writeback_count, 1);
     }
 
@@ -1833,7 +1866,10 @@ mod tests {
     fn u4_day_room_veil_glitter_alpha_and_mirror_tie() {
         let bounded = bound_day_room_air_probe([10.0, 10.0, 10.0], 0.0, 2.0);
         assert!(bounded[0] <= 0.51);
-        assert_eq!(sanitize_ambient_alpha([1.0, 1.0, 1.0, 0.02], 0.05), [0.0; 4]);
+        assert_eq!(
+            sanitize_ambient_alpha([1.0, 1.0, 1.0, 0.02], 0.05),
+            [0.0; 4]
+        );
         assert_eq!(
             sanitize_ambient_alpha([1.0, 1.0, 1.0, 0.5], 0.05),
             [1.0, 1.0, 1.0, 0.5]
@@ -1861,13 +1897,18 @@ mod tests {
             height: 2048,
             format: vk::Format::BC7_UNORM_BLOCK,
         });
-        assert!(mods.lookup(0xABCD_1234, vk::Format::BC7_UNORM_BLOCK).is_some());
-        assert!(mods.lookup(0xABCD_1234, vk::Format::BC1_RGBA_UNORM_BLOCK).is_none());
+        assert!(
+            mods.lookup(0xABCD_1234, vk::Format::BC7_UNORM_BLOCK)
+                .is_some()
+        );
+        assert!(
+            mods.lookup(0xABCD_1234, vk::Format::BC1_RGBA_UNORM_BLOCK)
+                .is_none()
+        );
         assert_eq!(mods.hits, 1);
         assert_eq!(mods.misses, 1);
     }
 }
-
 
 /// Safe texture show policy (`STRATA_SAFE_TEXTURE_SHOW`) and partly-mapped
 /// next-frame re-read (`STRATA_PARTIAL_WRITTEN`).
@@ -1905,7 +1946,11 @@ pub struct HostTextureShowState {
 }
 
 impl HostTextureShowState {
-    pub fn should_reread_next_frame(&self, current_frame: u64, policy: SafeTextureShowPolicy) -> bool {
+    pub fn should_reread_next_frame(
+        &self,
+        current_frame: u64,
+        policy: SafeTextureShowPolicy,
+    ) -> bool {
         policy.partial_written_reread
             && self
                 .partial_write_frame

@@ -53,7 +53,12 @@ fn corpus() -> Vec<Class> {
     let mut classes = Vec::new();
     let mut push = |name, cases: Vec<Vec<u32>>| classes.push(Class { name, cases });
 
-    push("sopp", (0..0x80u32).map(|op| with_end(vec![0xbf80_0000 | (op << 16)])).collect());
+    push(
+        "sopp",
+        (0..0x80u32)
+            .map(|op| with_end(vec![0xbf80_0000 | (op << 16)]))
+            .collect(),
+    );
     push(
         "sopc",
         (0..0x80u32)
@@ -122,7 +127,12 @@ fn corpus() -> Vec<Class> {
     push(
         "ds",
         (0..0x100u32)
-            .map(|op| with_end(vec![0xd800_0000 | (op << 18), 2 | (3 << 8) | (4 << 16) | (5 << 24)]))
+            .map(|op| {
+                with_end(vec![
+                    0xd800_0000 | (op << 18),
+                    2 | (3 << 8) | (4 << 16) | (5 << 24),
+                ])
+            })
             .collect(),
     );
     push(
@@ -140,7 +150,12 @@ fn corpus() -> Vec<Class> {
     push(
         "mimg",
         (0..0x80u32)
-            .map(|op| with_end(vec![0xf000_0000 | (op << 18) | (0xf << 8), 2 | (3 << 8) | (4 << 16)]))
+            .map(|op| {
+                with_end(vec![
+                    0xf000_0000 | (op << 18) | (0xf << 8),
+                    2 | (3 << 8) | (4 << 16),
+                ])
+            })
             .collect(),
     );
     push(
@@ -152,7 +167,12 @@ fn corpus() -> Vec<Class> {
     push(
         "exp",
         (0..0x40u32)
-            .map(|tgt| with_end(vec![0xf800_0000 | (tgt << 4) | 0xf, 1 | (2 << 8) | (3 << 16) | (4 << 24)]))
+            .map(|tgt| {
+                with_end(vec![
+                    0xf800_0000 | (tgt << 4) | 0xf,
+                    1 | (2 << 8) | (3 << 16) | (4 << 24),
+                ])
+            })
             .collect(),
     );
     classes
@@ -164,11 +184,16 @@ fn corpus() -> Vec<Class> {
 /// so it is the same on every machine.
 fn reference_validator_accepts(words: &[u32], spirv: &[u32]) -> bool {
     let require = std::env::var_os("STRATA_REQUIRE_SPIRV_VAL").is_some();
-    let digest = words.iter().fold(0u32, |h, w| h.rotate_left(5) ^ w.wrapping_mul(0x9e37_79b1));
+    let digest = words
+        .iter()
+        .fold(0u32, |h, w| h.rotate_left(5) ^ w.wrapping_mul(0x9e37_79b1));
     if !require && digest % 7 != 0 {
         return true;
     }
-    let path = std::env::temp_dir().join(format!("strata-dcg-{}-{digest:08x}.spv", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "strata-dcg-{}-{digest:08x}.spv",
+        std::process::id()
+    ));
     let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
     if std::fs::write(&path, bytes).is_err() {
         return !require;
@@ -181,7 +206,10 @@ fn reference_validator_accepts(words: &[u32], spirv: &[u32]) -> bool {
     match result {
         Ok(out) if out.status.success() => true,
         Ok(out) => {
-            eprintln!("spirv-val rejected {words:08x?}: {}", String::from_utf8_lossy(&out.stderr));
+            eprintln!(
+                "spirv-val rejected {words:08x?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             false
         }
         Err(e) => {
@@ -197,14 +225,18 @@ fn run_case(words: Vec<u32>) -> Outcome {
         .name("corpus-case".into())
         .stack_size(32 << 20)
         .spawn(move || {
-            let r = catch_unwind(AssertUnwindSafe(|| compile_rdna2_to_spirv(&words, [64, 1, 1])));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                compile_rdna2_to_spirv(&words, [64, 1, 1])
+            }));
             let outcome = match r {
                 Err(_) => Outcome::Panicked,
                 Ok(Err(CompileError::Decode(_))) => Outcome::RejectedDecode,
                 Ok(Err(CompileError::Skipped(_))) => Outcome::Skipped,
                 Ok(Err(_)) => Outcome::RejectedLower,
                 Ok(Ok(shader)) => match spirv_check::validate(&shader.spirv) {
-                    Ok(_) if !reference_validator_accepts(&words, &shader.spirv) => Outcome::Invalid,
+                    Ok(_) if !reference_validator_accepts(&words, &shader.spirv) => {
+                        Outcome::Invalid
+                    }
                     Ok(_) => Outcome::Translated,
                     Err(errors) => {
                         eprintln!("invalid SPIR-V for {words:08x?}: {}", errors.join("; "));
@@ -292,23 +324,42 @@ fn synthetic_decoder_corpus_coverage_gate() {
     let mut problems = Vec::new();
     for (name, c) in &table {
         // Never-allowed outcomes: absolute, independent of the baseline.
-        for (what, n) in [("invalid", c.invalid), ("panicked", c.panicked), ("timeout", c.timeout)] {
+        for (what, n) in [
+            ("invalid", c.invalid),
+            ("panicked", c.panicked),
+            ("timeout", c.timeout),
+        ] {
             if n != 0 {
                 problems.push(format!("{name}: {n} case(s) {what}"));
             }
         }
-        let accounted = c.translated + c.rejected_decode + c.rejected_lower + c.skipped + c.invalid + c.panicked + c.timeout;
+        let accounted = c.translated
+            + c.rejected_decode
+            + c.rejected_lower
+            + c.skipped
+            + c.invalid
+            + c.panicked
+            + c.timeout;
         if accounted != c.total {
-            problems.push(format!("{name}: outcome accounting {accounted} != {}", c.total));
+            problems.push(format!(
+                "{name}: outcome accounting {accounted} != {}",
+                c.total
+            ));
         }
         match BASELINE.iter().find(|(n, _, _)| n == name) {
             None => problems.push(format!("{name}: class missing from BASELINE")),
             Some(&(_, total, translated)) => {
                 if c.total != total {
-                    problems.push(format!("{name}: corpus total {} != pinned {total}", c.total));
+                    problems.push(format!(
+                        "{name}: corpus total {} != pinned {total}",
+                        c.total
+                    ));
                 }
                 if c.translated < translated {
-                    problems.push(format!("{name}: translated {} < baseline {translated}", c.translated));
+                    problems.push(format!(
+                        "{name}: translated {} < baseline {translated}",
+                        c.translated
+                    ));
                 }
                 if c.translated > translated {
                     problems.push(format!(
@@ -324,7 +375,11 @@ fn synthetic_decoder_corpus_coverage_gate() {
             problems.push(format!("{name}: pinned class absent from the corpus"));
         }
     }
-    assert!(problems.is_empty(), "decoder corpus gate failed:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "decoder corpus gate failed:\n{}",
+        problems.join("\n")
+    );
 }
 
 /// Malformed input is classified, never propagated as a panic.

@@ -180,8 +180,11 @@ impl HlslDialectModule {
                     offset,
                     val,
                 } => {
-                    let opcode = dxil_bfe_opcode(signed, Some(width))
-                        .unwrap_or(if signed { 51 } else { 52 });
+                    let opcode = dxil_bfe_opcode(signed, Some(width)).unwrap_or(if signed {
+                        51
+                    } else {
+                        52
+                    });
                     bw.emit_unabbrev_record(
                         34,
                         &[
@@ -197,7 +200,10 @@ impl HlslDialectModule {
                     byte_offset,
                 } => {
                     // dx.op.rawBufferLoad (opcode 139)
-                    bw.emit_unabbrev_record(34, &[139, u64::from(srv_slot), u64::from(byte_offset)]);
+                    bw.emit_unabbrev_record(
+                        34,
+                        &[139, u64::from(srv_slot), u64::from(byte_offset)],
+                    );
                 }
                 HlslOp::RawBufferStore {
                     uav_slot,
@@ -374,16 +380,13 @@ fn dxil_program_type(stage: DxilStage) -> u16 {
     }
 }
 
-fn build_dxil_program_chunk(
-    stage: DxilStage,
-    sm: DxilShaderModel,
-    bitcode: &[u8],
-) -> Vec<u8> {
+fn build_dxil_program_chunk(stage: DxilStage, sm: DxilShaderModel, bitcode: &[u8]) -> Vec<u8> {
     let padded_bc_len = (bitcode.len() + 3) & !3;
     let total_bytes = 24 + padded_bc_len;
     let mut out = Vec::with_capacity(total_bytes);
-    let program_version: u32 =
-        (u32::from(dxil_program_type(stage)) << 16) | (u32::from(sm.major) << 4) | u32::from(sm.minor);
+    let program_version: u32 = (u32::from(dxil_program_type(stage)) << 16)
+        | (u32::from(sm.major) << 4)
+        | u32::from(sm.minor);
     let size_in_dwords = (total_bytes / 4) as u32;
     let dxil_version: u32 = (1u32 << 8) | u32::from(sm.minor);
     let bitcode_offset: u32 = 16; // offset from DXIL fourcc to bitcode

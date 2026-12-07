@@ -40,7 +40,10 @@ pub fn check_linux_rlimit_nice_warning() -> Option<&'static str> {
         if let Ok(limits) = std::fs::read_to_string("/proc/self/limits") {
             for line in limits.lines() {
                 if line.starts_with("Max nice priority") {
-                    let soft = line.split_whitespace().nth(3).and_then(|s| s.parse::<u32>().ok());
+                    let soft = line
+                        .split_whitespace()
+                        .nth(3)
+                        .and_then(|s| s.parse::<u32>().ok());
                     if soft.is_some_and(|v| v >= 20) {
                         return None;
                     }
@@ -75,7 +78,15 @@ pub fn order(mut cpus: Vec<HostCpu>) -> Vec<HostCpu> {
         }
     }
     let mut keyed: Vec<(HostCpu, u8)> = cpus.drain(..).zip(rank).collect();
-    keyed.sort_by_key(|(c, r)| (c.l3_cache_index, std::cmp::Reverse(c.efficiency_class), *r, c.core, c.index));
+    keyed.sort_by_key(|(c, r)| {
+        (
+            c.l3_cache_index,
+            std::cmp::Reverse(c.efficiency_class),
+            *r,
+            c.core,
+            c.index,
+        )
+    });
     keyed.into_iter().map(|(c, _)| c).collect()
 }
 
@@ -282,7 +293,8 @@ unsafe extern "system" fn x_set_thread_processor(thread: *mut c_void, processor:
 
 /// kernelx exports remapped onto the host layout.
 pub fn resolve(dll: &str, func: &str) -> Option<usize> {
-    if !dll.eq_ignore_ascii_case("kernelx.dll") || crate::envx::var_os("STRATA_RAW_AFFINITY").is_some()
+    if !dll.eq_ignore_ascii_case("kernelx.dll")
+        || crate::envx::var_os("STRATA_RAW_AFFINITY").is_some()
     {
         return None;
     }
@@ -428,9 +440,8 @@ fn parse_env_u64_hex_or_dec(names: &[&str]) -> Option<u64> {
 /// `STRATA_OWN_CPUS`, and `STRATA_LANE_CORE`
 /// from the environment and builds an [`AffinityPlan`].
 pub fn affinity_plan_from_env() -> AffinityPlan {
-    let report_cores =
-        parse_env_u64_hex_or_dec(&["STRATA_REPORT_CORES", "STRATA_REPORT_CORES"])
-            .map(|v| v as usize);
+    let report_cores = parse_env_u64_hex_or_dec(&["STRATA_REPORT_CORES", "STRATA_REPORT_CORES"])
+        .map(|v| v as usize);
     let own_cpus = parse_env_u64_hex_or_dec(&["STRATA_OWN_CPUS", "STRATA_OWN_CPUS"]);
     let lane_core =
         parse_env_u64_hex_or_dec(&["STRATA_LANE_CORE", "STRATA_LANE_CORE"]).map(|v| v as u8);
@@ -483,10 +494,30 @@ mod tests {
     #[test]
     fn primary_ccd_affinity_mask_groups_vcache_ccd() {
         let dual_ccd = vec![
-            HostCpu { index: 0, core: 0, l3_cache_index: 0, efficiency_class: 1 },
-            HostCpu { index: 1, core: 1, l3_cache_index: 0, efficiency_class: 1 },
-            HostCpu { index: 2, core: 2, l3_cache_index: 1, efficiency_class: 1 },
-            HostCpu { index: 3, core: 3, l3_cache_index: 1, efficiency_class: 1 },
+            HostCpu {
+                index: 0,
+                core: 0,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            },
+            HostCpu {
+                index: 1,
+                core: 1,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            },
+            HostCpu {
+                index: 2,
+                core: 2,
+                l3_cache_index: 1,
+                efficiency_class: 1,
+            },
+            HostCpu {
+                index: 3,
+                core: 3,
+                l3_cache_index: 1,
+                efficiency_class: 1,
+            },
         ];
         assert_eq!(primary_ccd_affinity_mask(&dual_ccd), 0b0011);
     }
@@ -496,8 +527,18 @@ mod tests {
         // 8-core SMT CPU: physical cores 0..8 have logical siblings (0,1), (2,3), ..., (14,15).
         let mut cpus = Vec::new();
         for core in 0..8u8 {
-            cpus.push(HostCpu { index: core * 2, core, l3_cache_index: 0, efficiency_class: 1 });
-            cpus.push(HostCpu { index: core * 2 + 1, core, l3_cache_index: 0, efficiency_class: 1 });
+            cpus.push(HostCpu {
+                index: core * 2,
+                core,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            });
+            cpus.push(HostCpu {
+                index: core * 2 + 1,
+                core,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            });
         }
         let plan = build_affinity_plan(&cpus, Some(8), None, Some(15));
         assert_eq!(plan.reported_cores, 8);
@@ -514,10 +555,20 @@ mod tests {
     fn affinity_plan_respects_own_cpus_mask_for_x3d_ccd() {
         let mut cpus = Vec::new();
         for core in 0..8u8 {
-            cpus.push(HostCpu { index: core, core, l3_cache_index: 0, efficiency_class: 1 });
+            cpus.push(HostCpu {
+                index: core,
+                core,
+                l3_cache_index: 0,
+                efficiency_class: 1,
+            });
         }
         for core in 8..16u8 {
-            cpus.push(HostCpu { index: core, core, l3_cache_index: 1, efficiency_class: 1 });
+            cpus.push(HostCpu {
+                index: core,
+                core,
+                l3_cache_index: 1,
+                efficiency_class: 1,
+            });
         }
         // Pin exclusively to CCD0 (bits 0..8).
         let plan = build_affinity_plan(&cpus, Some(8), Some(0xFF), None);

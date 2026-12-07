@@ -15,8 +15,7 @@ pub fn async_compute_relay_enabled_from<F>(get: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    get("STRATA_ASYNC_COMPUTE_RELAY")
-        .is_none_or(|v| v.trim() != "0")
+    get("STRATA_ASYNC_COMPUTE_RELAY").is_none_or(|v| v.trim() != "0")
 }
 
 pub fn async_compute_relay_enabled() -> bool {

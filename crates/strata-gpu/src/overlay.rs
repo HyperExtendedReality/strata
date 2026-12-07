@@ -481,10 +481,7 @@ impl DrawSkip4Cause {
         (total > 0).then(|| {
             format!(
                 "SKIP4: {total} (untrans={} mem={} compiling={} rt={})",
-                self.untranslatable,
-                self.memory_deferred,
-                self.worker_compiling,
-                self.rt_skipped
+                self.untranslatable, self.memory_deferred, self.worker_compiling, self.rt_skipped
             )
         })
     }
@@ -578,7 +575,6 @@ impl MonitorCsvExporter {
         )
     }
 }
-
 
 /// Live F4 debug menu runtime controller wired into present/runner hot paths (Item 94).
 #[derive(Debug, Default, Clone)]

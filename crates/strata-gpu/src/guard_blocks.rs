@@ -80,7 +80,10 @@ pub fn handler_ready() -> bool {
 
 /// `(write faults taken, blocks re-armed)` since the start.
 pub fn counts() -> (u64, u64) {
-    (FAULTS.load(Ordering::Relaxed), REARMED.load(Ordering::Relaxed))
+    (
+        FAULTS.load(Ordering::Relaxed),
+        REARMED.load(Ordering::Relaxed),
+    )
 }
 
 /// One committed host range tracked by blocks.
@@ -338,7 +341,10 @@ pub(crate) mod test_support {
     use super::*;
 
     unsafe extern "system" {
-        fn AddVectoredExceptionHandler(first: u32, h: unsafe extern "system" fn(*mut Pointers) -> i32) -> *mut std::ffi::c_void;
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            h: unsafe extern "system" fn(*mut Pointers) -> i32,
+        ) -> *mut std::ffi::c_void;
         fn RemoveVectoredExceptionHandler(h: *mut std::ffi::c_void) -> u32;
     }
 
@@ -379,7 +385,10 @@ pub(crate) mod test_support {
         let handle = unsafe { AddVectoredExceptionHandler(1, handler) };
         assert!(!handle.is_null());
         handler_installed(true);
-        Installed { handle, _serial: serial }
+        Installed {
+            handle,
+            _serial: serial,
+        }
     }
 
     impl Drop for Installed {
@@ -394,7 +403,12 @@ mod tests {
     use super::*;
 
     unsafe extern "system" {
-        fn VirtualAlloc(addr: *mut std::ffi::c_void, size: usize, kind: u32, prot: u32) -> *mut std::ffi::c_void;
+        fn VirtualAlloc(
+            addr: *mut std::ffi::c_void,
+            size: usize,
+            kind: u32,
+            prot: u32,
+        ) -> *mut std::ffi::c_void;
         fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, kind: u32) -> i32;
     }
 
@@ -412,14 +426,21 @@ mod tests {
     #[test]
     fn writes_after_arming_are_found_by_block_and_the_rest_stay_armed() {
         with_range(4, |p, range| {
-            assert_eq!(range.take_written(), vec![(0, 4 * BLOCK)], "new memory is all written");
+            assert_eq!(
+                range.take_written(),
+                vec![(0, 4 * BLOCK)],
+                "new memory is all written"
+            );
             assert!(range.take_written().is_empty());
             unsafe {
                 p.add(BLOCK + 7).write_volatile(1);
                 p.add(BLOCK + 9).write_volatile(2);
                 p.add(3 * BLOCK).write_volatile(3);
             }
-            assert_eq!(range.take_written(), vec![(BLOCK, BLOCK), (3 * BLOCK, BLOCK)]);
+            assert_eq!(
+                range.take_written(),
+                vec![(BLOCK, BLOCK), (3 * BLOCK, BLOCK)]
+            );
             assert!(range.take_written().is_empty());
             unsafe { p.add(2 * BLOCK).write_volatile(4) };
             unsafe { p.add(3 * BLOCK).write_volatile(5) };

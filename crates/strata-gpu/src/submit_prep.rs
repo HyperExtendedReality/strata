@@ -333,7 +333,9 @@ impl ConstantRingFillPolicy {
             len: fill_bytes as u64,
             submit_seq: 0,
         };
-        inflight_copy_backs.iter().any(|cb| cb.overlaps(&fill_range))
+        inflight_copy_backs
+            .iter()
+            .any(|cb| cb.overlaps(&fill_range))
     }
 }
 
@@ -364,7 +366,11 @@ impl IdleThinBufferPool {
 
     /// Acquires a reusable buffer of at least `min_capacity` bytes, or allocates a new one.
     pub fn acquire(&mut self, min_capacity: usize) -> Vec<u8> {
-        if let Some(pos) = self.buffers.iter().position(|b| b.capacity() >= min_capacity) {
+        if let Some(pos) = self
+            .buffers
+            .iter()
+            .position(|b| b.capacity() >= min_capacity)
+        {
             let mut buf = self.buffers.remove(pos).unwrap();
             self.retained_bytes = self.retained_bytes.saturating_sub(buf.capacity());
             buf.clear();
@@ -486,7 +492,6 @@ mod tests {
         assert!(b.capacity() >= 2048);
     }
 }
-
 
 // ============================================================================
 // Async Land Recycling (Item 2) & Dedicated Retired-Object Release Thread (Item 3)
@@ -784,9 +789,7 @@ impl BuryAsideThread {
 
 impl Drop for BuryAsideThread {
     fn drop(&mut self) {
-        let pending = std::mem::take(
-            self.pending.get_mut().unwrap_or_else(|e| e.into_inner()),
-        );
+        let pending = std::mem::take(self.pending.get_mut().unwrap_or_else(|e| e.into_inner()));
         if !pending.is_empty() {
             eprintln!(
                 "[strata] bury-aside: leaking {} fence-gated release(s) with no observed GPU completion",
@@ -870,8 +873,10 @@ mod async_land_and_bury_tests {
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&released);
         let bury = BuryAsideThread::spawn(true);
-        bury.bury_after(7, move || flag.store(true, std::sync::atomic::Ordering::SeqCst))
-            .unwrap();
+        bury.bury_after(7, move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap();
         drop(bury);
         assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
     }
@@ -978,7 +983,10 @@ pub fn lean_submit_enabled() -> bool {
 
 pub fn lean_submit_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     match get("STRATA_LEAN_SUBMIT") {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
         None => true,
     }
 }

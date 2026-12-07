@@ -93,7 +93,12 @@ impl WddmPressureGuard {
         }
     }
 
-    fn level_for(usage: u64, budget: u64, elevated_pct: u64, critical_pct: u64) -> MemoryPressureLevel {
+    fn level_for(
+        usage: u64,
+        budget: u64,
+        elevated_pct: u64,
+        critical_pct: u64,
+    ) -> MemoryPressureLevel {
         if budget == 0 {
             return MemoryPressureLevel::Normal;
         }
@@ -279,7 +284,8 @@ impl SubmissionAwareVramEvictor {
     /// Records whether a background eviction pass was undone (<80% of moved bytes
     /// remained evicted). Returns `true` when 3 consecutive undone passes trigger backoff.
     pub fn record_pass_outcome(&mut self, kept_evicted_bytes: u64, moved_bytes: u64) -> bool {
-        let undone = moved_bytes != 0 && kept_evicted_bytes.saturating_mul(5) < moved_bytes.saturating_mul(4);
+        let undone = moved_bytes != 0
+            && kept_evicted_bytes.saturating_mul(5) < moved_bytes.saturating_mul(4);
         if undone {
             self.consecutive_undone_passes = self.consecutive_undone_passes.saturating_add(1);
         } else {
@@ -475,7 +481,12 @@ impl DirectBarCopyPlanner {
         is_sequential_write: bool,
     ) -> CopyRoute {
         let remaining = caps.bar_budget_bytes.saturating_sub(caps.bar_used_bytes);
-        if caps.rebar_enabled && caps.wc_bar_mapped && is_sequential_write && len > 0 && len <= remaining {
+        if caps.rebar_enabled
+            && caps.wc_bar_mapped
+            && is_sequential_write
+            && len > 0
+            && len <= remaining
+        {
             self.direct_bytes = self.direct_bytes.saturating_add(len);
             CopyRoute::DirectBarWrite { len }
         } else {
@@ -855,7 +866,10 @@ impl BindlessFormatMirror {
     }
 
     pub fn register_view(&mut self, view: FormatView) {
-        self.views_by_va.entry(view.console_va).or_default().push(view);
+        self.views_by_va
+            .entry(view.console_va)
+            .or_default()
+            .push(view);
     }
 
     /// Returns all bindless view IDs at `console_va` whose format family is
@@ -1032,15 +1046,27 @@ mod tests {
             shared_usage_bytes: 8 * GIB, // 80%
             ..normal
         };
-        assert_eq!(guard.evaluate(elevated_shared), MemoryPressureLevel::Elevated);
-        assert_eq!(guard.effective_bury_lag(MemoryPressureLevel::Elevated, 3), 0);
+        assert_eq!(
+            guard.evaluate(elevated_shared),
+            MemoryPressureLevel::Elevated
+        );
+        assert_eq!(
+            guard.effective_bury_lag(MemoryPressureLevel::Elevated, 3),
+            0
+        );
 
         let critical_shared = WddmMemorySnapshot {
             shared_usage_bytes: 9 * GIB, // 90% >= 88%
             ..normal
         };
-        assert_eq!(guard.evaluate(critical_shared), MemoryPressureLevel::Critical);
-        assert_eq!(guard.effective_bury_lag(MemoryPressureLevel::Critical, 3), 0);
+        assert_eq!(
+            guard.evaluate(critical_shared),
+            MemoryPressureLevel::Critical
+        );
+        assert_eq!(
+            guard.effective_bury_lag(MemoryPressureLevel::Critical, 3),
+            0
+        );
     }
 
     #[test]
@@ -1203,7 +1229,11 @@ mod tests {
         );
 
         let mut bar = vec![0u8; 64];
-        assert!(DirectBarCopyPlanner::write_direct_bar(&mut bar, 16, &[1, 2, 3, 4]));
+        assert!(DirectBarCopyPlanner::write_direct_bar(
+            &mut bar,
+            16,
+            &[1, 2, 3, 4]
+        ));
         assert_eq!(&bar[16..20], &[1, 2, 3, 4]);
     }
 
@@ -1285,7 +1315,10 @@ mod tests {
         assert_ne!(h2.generation, h1.generation);
         assert_eq!(table.try_evict(h1), SlotEvictOutcome::StaleGeneration);
         assert_eq!(
-            table.try_evict(SlotHandle { index: 99, generation: 1 }),
+            table.try_evict(SlotHandle {
+                index: 99,
+                generation: 1
+            }),
             SlotEvictOutcome::OutOfBounds
         );
     }

@@ -42,7 +42,9 @@ pub const MAX_PROBE_NEUTRAL: f32 = 2.0;
 pub enum AmbientMode {
     Off,
     /// Frame-derived estimate scaled by `share` (e.g. `1.0`).
-    Estimate { share: f32 },
+    Estimate {
+        share: f32,
+    },
     /// Constant fallback irradiance level.
     Constant(f32),
 }
@@ -126,21 +128,19 @@ impl AmbientConfig {
     /// Parses `STRATA_AMBIENT*` (with `SCARLETT_AMBIENT*` / `SCARLETT_PROBE_NEUTRAL` fallbacks).
     pub fn from_env() -> Self {
         let mode = parse_ambient_mode(env_first("STRATA_AMBIENT", "SCARLETT_AMBIENT").as_deref());
-        let rt_band = parse_rt_band(env_first("STRATA_AMBIENT_RT", "SCARLETT_AMBIENT_RT").as_deref());
+        let rt_band =
+            parse_rt_band(env_first("STRATA_AMBIENT_RT", "SCARLETT_AMBIENT_RT").as_deref());
         let probe_neutral = parse_probe_neutral(
             env_first("STRATA_PROBE_NEUTRAL", "SCARLETT_PROBE_NEUTRAL").as_deref(),
         );
-        let air_probe_multiple = env_first(
-            "STRATA_AMBIENT_AIR_PROBES",
-            "SCARLETT_AMBIENT_AIR_PROBES",
-        )
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(DEFAULT_AIR_PROBE_MULTIPLE);
-        let crease = parse_crease(
-            env_first("STRATA_AMBIENT_SHADE", "SCARLETT_AMBIENT_SHADE").as_deref(),
-        )
-        .unwrap_or_default();
+        let air_probe_multiple =
+            env_first("STRATA_AMBIENT_AIR_PROBES", "SCARLETT_AMBIENT_AIR_PROBES")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(DEFAULT_AIR_PROBE_MULTIPLE);
+        let crease =
+            parse_crease(env_first("STRATA_AMBIENT_SHADE", "SCARLETT_AMBIENT_SHADE").as_deref())
+                .unwrap_or_default();
         let specular = parse_specular(
             env_first("STRATA_AMBIENT_SPECULAR", "SCARLETT_AMBIENT_SPECULAR").as_deref(),
         );
@@ -384,8 +384,9 @@ pub fn bound_air_probe_rgb(air: [f32; 3], room_estimate: [f32; 3], multiple: f32
     if !multiple.is_finite() || multiple <= 0.0 {
         return air;
     }
-    let room_luma = (0.2126 * room_estimate[0] + 0.7152 * room_estimate[1] + 0.0722 * room_estimate[2])
-        .max(1e-4);
+    let room_luma =
+        (0.2126 * room_estimate[0] + 0.7152 * room_estimate[1] + 0.0722 * room_estimate[2])
+            .max(1e-4);
     let max_luma = room_luma * multiple;
     let air_luma = 0.2126 * air[0] + 0.7152 * air[1] + 0.0722 * air[2];
     if air_luma <= max_luma || !air_luma.is_finite() {
@@ -494,7 +495,10 @@ mod tests {
             classify_pass_name("CS_ScreenProbes_TemporalResolve_Diffuse"),
             AmbientPassKind::ScreenProbesTemporalResolve
         );
-        assert_eq!(classify_pass_name("CS_ShadeAlpha"), AmbientPassKind::ShadeAlpha);
+        assert_eq!(
+            classify_pass_name("CS_ShadeAlpha"),
+            AmbientPassKind::ShadeAlpha
+        );
         assert_eq!(
             classify_pass_name("CS_GatherAndShadeAlpha_Fallback"),
             AmbientPassKind::GatherAndShadeAlphaFallback
@@ -505,7 +509,6 @@ mod tests {
         );
     }
 }
-
 
 // ============================================================================
 // LDS-Tiled & Fused Ambient GI / Reflection Compute Passes (Item 4)
@@ -582,7 +585,8 @@ mod lds_ambient_tests {
     fn lds_ambient_passes_early_out_outdoors_and_when_off() {
         assert!(plan_lds_ambient_passes(AmbientMode::Off, 1920, 1080, 0.2, 16).is_empty());
 
-        let indoor = plan_lds_ambient_passes(AmbientMode::Estimate { share: 1.0 }, 1920, 1080, 0.2, 12);
+        let indoor =
+            plan_lds_ambient_passes(AmbientMode::Estimate { share: 1.0 }, 1920, 1080, 0.2, 12);
         assert_eq!(indoor.len(), 4);
         assert_eq!(indoor[0].kind, LdsAmbientPassKind::SkyShare);
         assert_eq!(indoor[1].kind, LdsAmbientPassKind::TallyRaw);

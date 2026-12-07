@@ -39,13 +39,10 @@ pub struct SparseAliasSpec {
 }
 
 impl SparseAliasSpec {
-    // The mapping code below binds array layer zero only. Reject unsupported
-    // shapes before passing them to Vulkan rather than creating an image whose
-    // remaining layers can never be mapped.
     fn supported_shape(&self) -> bool {
         self.width != 0
             && self.height != 0
-            && self.array_layers == 1
+            && self.array_layers >= 1
             && self.mip_levels != 0
             && self.mip_levels <= u32::BITS - self.width.max(self.height).leading_zeros()
     }
@@ -68,6 +65,26 @@ impl SparseAliasSpec {
             height: height.max(1),
             mip_levels: mip_levels.max(1),
             array_layers: 1,
+            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        }
+    }
+
+    pub fn color_array(
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_layers: u32,
+    ) -> Self {
+        Self {
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            mip_levels: mip_levels.max(1),
+            array_layers: array_layers.max(1),
             usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
@@ -102,24 +119,28 @@ pub struct SparseImageInfo {
     pub has_metadata: bool,
 }
 
-/// Maps linear 64 KiB tile indices across tiled mip levels (`0..mip_tail_first_lod`)
-/// and multi-tile opaque mip tails (`mip_tail_first_lod..mip_levels`).
+/// Maps linear 64 KiB tile indices across array layers (`0..array_layers`),
+/// tiled mip levels (`0..mip_tail_first_lod`), and multi-tile opaque mip tails
+/// (`mip_tail_first_lod..mip_levels`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparseMipLayout {
     pub extent: vk::Extent3D,
     pub granularity: vk::Extent3D,
     pub mip_levels: u32,
-    /// Number of tiles per tiled mip level (`0..mip_tail_first_lod`).
+    pub array_layers: u32,
+    /// Number of tiles per tiled mip level (`0..mip_tail_first_lod`) for a single array layer.
     pub mip_tile_counts: Vec<u32>,
-    /// Total number of image-bound tiles across all tiled mip levels.
+    /// Number of tiled mip tiles in a single array layer.
+    pub per_layer_tiled_tile_count: u32,
+    /// Total number of image-bound tiles across all array layers and tiled mip levels.
     pub tiled_tile_count: u32,
-    /// Number of 64 KiB tiles in the opaque mip tail (0 if none).
+    /// Number of 64 KiB tiles in the opaque mip tail across all array layers (0 if none).
     pub opaque_tail_tile_count: u32,
 }
 
 impl SparseMipLayout {
-    /// Build a layout from image extent, sparse block granularity, mip count,
-    /// `image_mip_tail_first_lod`, and `image_mip_tail_size`.
+    /// Build a single-layer layout from image extent, sparse block granularity,
+    /// mip count, `image_mip_tail_first_lod`, and `image_mip_tail_size`.
     pub fn new(
         extent: vk::Extent3D,
         granularity: vk::Extent3D,
@@ -127,10 +148,32 @@ impl SparseMipLayout {
         mip_tail_first_lod: u32,
         opaque_tail_size: u64,
     ) -> Self {
+        Self::new_layered(
+            extent,
+            granularity,
+            mip_levels,
+            1,
+            mip_tail_first_lod,
+            opaque_tail_size,
+        )
+    }
+
+    /// Build a multi-layer (texture array / cubemap) layout from image extent,
+    /// sparse block granularity, mip count, array layer count,
+    /// `image_mip_tail_first_lod`, and per-layer `image_mip_tail_size`.
+    pub fn new_layered(
+        extent: vk::Extent3D,
+        granularity: vk::Extent3D,
+        mip_levels: u32,
+        array_layers: u32,
+        mip_tail_first_lod: u32,
+        opaque_tail_size: u64,
+    ) -> Self {
         let mips = mip_levels.max(1);
+        let layers = array_layers.max(1);
         let tiled_mips = mip_tail_first_lod.min(mips);
         let mut mip_tile_counts = Vec::with_capacity(tiled_mips as usize);
-        let mut tiled_tile_count = 0u32;
+        let mut per_layer_tiled_tile_count = 0u32;
         let gw = granularity.width.max(1);
         let gh = granularity.height.max(1);
         for lod in 0..tiled_mips {
@@ -138,10 +181,11 @@ impl SparseMipLayout {
             let mh = (extent.height >> lod).max(1);
             let count = mw.div_ceil(gw).saturating_mul(mh.div_ceil(gh));
             mip_tile_counts.push(count);
-            tiled_tile_count = tiled_tile_count.saturating_add(count);
+            per_layer_tiled_tile_count = per_layer_tiled_tile_count.saturating_add(count);
         }
+        let tiled_tile_count = per_layer_tiled_tile_count.saturating_mul(layers);
         let opaque_tail_tile_count = if mip_tail_first_lod < mips {
-            (opaque_tail_size / TILE_BYTES) as u32
+            ((opaque_tail_size / TILE_BYTES) as u32).saturating_mul(layers)
         } else {
             0
         };
@@ -149,7 +193,9 @@ impl SparseMipLayout {
             extent,
             granularity,
             mip_levels: mips,
+            array_layers: layers,
             mip_tile_counts,
+            per_layer_tiled_tile_count,
             tiled_tile_count,
             opaque_tail_tile_count,
         }
@@ -159,15 +205,19 @@ impl SparseMipLayout {
         (self.tiled_tile_count as usize).saturating_add(self.opaque_tail_tile_count as usize)
     }
 
-    /// Resolve a linear tile index into either a tiled `(mip_level, offset, extent)`
+    /// Resolve a linear tile index into `(array_layer, mip_level, offset, extent)`
     /// or `None` if it falls into the opaque mip tail.
-    pub fn resolve_tiled(&self, tile_index: u32) -> Option<(u32, vk::Offset3D, vk::Extent3D)> {
-        if tile_index >= self.tiled_tile_count {
+    pub fn resolve_tiled_layered(
+        &self,
+        tile_index: u32,
+    ) -> Option<(u32, u32, vk::Offset3D, vk::Extent3D)> {
+        if tile_index >= self.tiled_tile_count || self.per_layer_tiled_tile_count == 0 {
             return None;
         }
+        let array_layer = tile_index / self.per_layer_tiled_tile_count;
+        let mut rem = tile_index % self.per_layer_tiled_tile_count;
         let gw = self.granularity.width.max(1);
         let gh = self.granularity.height.max(1);
-        let mut rem = tile_index;
         for (lod, &count) in self.mip_tile_counts.iter().enumerate() {
             if rem < count {
                 let mw = (self.extent.width >> lod).max(1);
@@ -176,6 +226,7 @@ impl SparseMipLayout {
                 let x = (rem % cols) * gw;
                 let y = (rem / cols) * gh;
                 return Some((
+                    array_layer,
                     lod as u32,
                     vk::Offset3D {
                         x: x as i32,
@@ -192,6 +243,13 @@ impl SparseMipLayout {
             rem -= count;
         }
         None
+    }
+
+    /// Resolve a linear tile index into `(mip_level, offset, extent)` or `None`
+    /// if it falls into the opaque mip tail.
+    pub fn resolve_tiled(&self, tile_index: u32) -> Option<(u32, vk::Offset3D, vk::Extent3D)> {
+        let (_, lod, offset, extent) = self.resolve_tiled_layered(tile_index)?;
+        Some((lod, offset, extent))
     }
 }
 
@@ -286,7 +344,10 @@ pub fn live_reserved_enabled() -> bool {
 
 pub fn live_reserved_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
     match get("STRATA_LIVE_RESERVED").or_else(|| get("XCL_LIVE_RESERVED")) {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
         None => true,
     }
 }
@@ -441,13 +502,20 @@ mod live_reserved_pool_tests {
         assert_eq!(pool.acquire_spare(9), None);
         assert_eq!(pool.spare_count(), 1);
         assert_eq!(pool.acquire_spare(10), Some(0x8000));
-        assert!(LiveReservedTexturePool::new(false).acquire_spare(u64::MAX).is_none());
+        assert!(
+            LiveReservedTexturePool::new(false)
+                .acquire_spare(u64::MAX)
+                .is_none()
+        );
     }
 
     #[test]
     fn failed_mapping_signal_is_reported_not_treated_as_ready() {
         let mut pool = LiveReservedTexturePool::new(true);
-        assert_eq!(pool.required_consumer_wait(0x8000, 0), ConsumerMappingWait::Ready);
+        assert_eq!(
+            pool.required_consumer_wait(0x8000, 0),
+            ConsumerMappingWait::Ready
+        );
         pool.record_tile_mapping_signal(0x8000, 5, false);
         assert_eq!(pool.failed_signals_recovered, 1);
         assert_eq!(
@@ -456,8 +524,14 @@ mod live_reserved_pool_tests {
         );
         // A later successful mapping replaces the failure.
         pool.record_tile_mapping_signal(0x8000, 9, true);
-        assert_eq!(pool.required_consumer_wait(0x8000, 5), ConsumerMappingWait::WaitFor(9));
-        assert_eq!(pool.required_consumer_wait(0x8000, 9), ConsumerMappingWait::Ready);
+        assert_eq!(
+            pool.required_consumer_wait(0x8000, 5),
+            ConsumerMappingWait::WaitFor(9)
+        );
+        assert_eq!(
+            pool.required_consumer_wait(0x8000, 9),
+            ConsumerMappingWait::Ready
+        );
         // Returning the texture forgets its mapping; reuse needs a new mapping.
         pool.release_to_spare_pool(0x8000, 9);
         assert_eq!(pool.mapping_state(0x8000), None);
@@ -532,21 +606,23 @@ impl ComputeRunner {
         }
         self.update_sparse_tiles(resource_va, start_tile, tile_count, |map, _| {
             let heaps = self.sparse_heap_tiles.lock().unwrap();
-            Some((0..tile_count)
-                .map(|tile| {
-                    keys(tile).map(|key| {
-                        let bound = match key {
-                            TileKey::Heap(heap, index) => heaps.get(&(heap, index)).cloned(),
-                            TileKey::Private(..) => map
-                                .values()
-                                .flat_map(|image| image.tiles.iter().flatten())
-                                .find(|tile| tile.key == key)
-                                .cloned(),
-                        };
-                        (key, bound)
+            Some(
+                (0..tile_count)
+                    .map(|tile| {
+                        keys(tile).map(|key| {
+                            let bound = match key {
+                                TileKey::Heap(heap, index) => heaps.get(&(heap, index)).cloned(),
+                                TileKey::Private(..) => map
+                                    .values()
+                                    .flat_map(|image| image.tiles.iter().flatten())
+                                    .find(|tile| tile.key == key)
+                                    .cloned(),
+                            };
+                            (key, bound)
+                        })
                     })
-                })
-                .collect())
+                    .collect(),
+            )
         })
     }
 
@@ -573,10 +649,14 @@ impl ComputeRunner {
         };
         self.update_sparse_tiles(dst_va, dst_tile, tile_count, |map, tiles_per_image| {
             if let Some(source) = map.get(&src_va) {
-                Some(source.tiles.get(src_tile as usize..src_end as usize)?
-                    .iter()
-                    .map(|tile| tile.as_ref().map(|tile| (tile.key, Some(Arc::clone(tile)))))
-                    .collect())
+                Some(
+                    source
+                        .tiles
+                        .get(src_tile as usize..src_end as usize)?
+                        .iter()
+                        .map(|tile| tile.as_ref().map(|tile| (tile.key, Some(Arc::clone(tile)))))
+                        .collect(),
+                )
             } else if src_end as usize <= tiles_per_image {
                 // Unmapped images may have been retired after their last unbind.
                 Some(vec![None; tile_count as usize])
@@ -666,12 +746,14 @@ impl ComputeRunner {
             let mem = tile
                 .as_ref()
                 .map_or(vk::DeviceMemory::null(), |tile| tile.memory);
-            if let Some((mip_level, offset, extent)) = live.mip_layout.resolve_tiled(index) {
+            if let Some((array_layer, mip_level, offset, extent)) =
+                live.mip_layout.resolve_tiled_layered(index)
+            {
                 binds.push(vk::SparseImageMemoryBind {
                     subresource: vk::ImageSubresource {
                         aspect_mask: live.aspect,
                         mip_level,
-                        array_layer: 0,
+                        array_layer,
                     },
                     offset,
                     extent,
@@ -926,7 +1008,14 @@ impl ComputeRunner {
             aspect,
             extent,
             mip_levels,
-            mip_layout: SparseMipLayout::new(extent, vk::Extent3D::default(), mip_levels, 0, 0),
+            mip_layout: SparseMipLayout::new_layered(
+                extent,
+                vk::Extent3D::default(),
+                mip_levels,
+                spec.array_layers,
+                0,
+                0,
+            ),
             memory_type: 0,
             tiles: Vec::new(),
         };
@@ -959,10 +1048,11 @@ impl ComputeRunner {
         if primary.image_mip_tail_first_lod > 0 && (g.depth != 1 || g.width == 0 || g.height == 0) {
             return Ok(None);
         }
-        let mip_layout = SparseMipLayout::new(
+        let mip_layout = SparseMipLayout::new_layered(
             extent,
             g,
             mip_levels,
+            spec.array_layers,
             primary.image_mip_tail_first_lod,
             live.opaque_tail_size,
         );
@@ -1022,7 +1112,8 @@ struct AliasResources<'a> {
 
 impl Drop for AliasResources<'_> {
     fn drop(&mut self) {
-        self.runner.forget_descriptors(&[ash::vk::Handle::as_raw(self.target)]);
+        self.runner
+            .forget_descriptors(&[ash::vk::Handle::as_raw(self.target)]);
         unsafe {
             self.runner.device.destroy_image_view(self.target, None);
             for image in self.images {
@@ -1264,7 +1355,9 @@ mod tests {
         assert!(!spec.supported_shape());
         spec.mip_levels = 1;
         spec.array_layers = 2;
-        assert!(!spec.supported_shape());
+        assert!(spec.supported_shape());
+        spec.array_layers = 6; // cubemap
+        assert!(spec.supported_shape());
         spec.array_layers = 0;
         assert!(!spec.supported_shape());
         spec.array_layers = 1;
@@ -1296,7 +1389,11 @@ mod tests {
         }
         assert!(runner.copy_sparse_tile_range(c, 0, b, 1, 1).unwrap());
         let invalid_source = runner.sparse_images.lock().unwrap()[&b].tiles.len() as u32;
-        assert!(!runner.copy_sparse_tile_range(c, 0, b, invalid_source, 1).unwrap());
+        assert!(
+            !runner
+                .copy_sparse_tile_range(c, 0, b, invalid_source, 1)
+                .unwrap()
+        );
         assert!(runner.bind_sparse_tiles(a, 0, 1, true).unwrap());
         {
             let map = runner.sparse_images.lock().unwrap();
@@ -1332,7 +1429,10 @@ mod tests {
     #[test]
     fn sparse_copy_checks_the_source_layout_not_the_destination_layout() {
         let unavailable = |reason: &str| {
-            assert!(!crate::context::require_gpu_from_env(), "sparse test unavailable: {reason}");
+            assert!(
+                !crate::context::require_gpu_from_env(),
+                "sparse test unavailable: {reason}"
+            );
             eprintln!("SKIPPED sparse copy test: {reason}");
         };
         let runner = match ComputeRunner::new() {
@@ -1366,8 +1466,16 @@ mod tests {
             return;
         }
         let source_tile = dest_count as u32;
-        assert!(runner.bind_sparse_tiles(src, source_tile, 1, false).unwrap());
-        assert!(runner.copy_sparse_tile_range(dst, 0, src, source_tile, 1).unwrap());
+        assert!(
+            runner
+                .bind_sparse_tiles(src, source_tile, 1, false)
+                .unwrap()
+        );
+        assert!(
+            runner
+                .copy_sparse_tile_range(dst, 0, src, source_tile, 1)
+                .unwrap()
+        );
         let original = {
             let map = runner.sparse_images.lock().unwrap();
             let original = Arc::clone(map[&src].tiles[source_tile as usize].as_ref().unwrap());
@@ -1376,9 +1484,16 @@ mod tests {
         };
         // The same offset is outside the smaller source, even though it is
         // valid in the larger destination. Rejection must preserve its tile.
-        assert!(!runner.copy_sparse_tile_range(src, source_tile, dst, source_tile, 1).unwrap());
+        assert!(
+            !runner
+                .copy_sparse_tile_range(src, source_tile, dst, source_tile, 1)
+                .unwrap()
+        );
         let map = runner.sparse_images.lock().unwrap();
-        assert!(Arc::ptr_eq(&original, map[&src].tiles[source_tile as usize].as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &original,
+            map[&src].tiles[source_tile as usize].as_ref().unwrap()
+        ));
     }
 
     #[test]
@@ -1449,9 +1564,10 @@ mod tests {
         assert_eq!(binds[2].memory, meta);
 
         let ds = SparseAliasSpec::depth_stencil(vk::Format::D32_SFLOAT, 512, 512);
-        assert!(ds
-            .usage
-            .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
+        assert!(
+            ds.usage
+                .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        );
 
         let rt = SparseAliasSpec::color_rt(vk::Format::R16G16B16A16_SFLOAT, 512, 512, 4);
         assert!(rt.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
@@ -1478,9 +1594,67 @@ mod tests {
         assert_eq!(layout.opaque_tail_tile_count, 2);
         assert_eq!(layout.total_tiles(), 22);
         let (lod0, off0, ext0) = layout.resolve_tiled(5).unwrap();
-        assert_eq!((lod0, off0.x, off0.y, ext0.width, ext0.height), (0, 128, 128, 128, 128));
+        assert_eq!(
+            (lod0, off0.x, off0.y, ext0.width, ext0.height),
+            (0, 128, 128, 128, 128)
+        );
         let (lod1, off1, ext1) = layout.resolve_tiled(17).unwrap();
-        assert_eq!((lod1, off1.x, off1.y, ext1.width, ext1.height), (1, 128, 0, 128, 128));
+        assert_eq!(
+            (lod1, off1.x, off1.y, ext1.width, ext1.height),
+            (1, 128, 0, 128, 128)
+        );
         assert!(layout.resolve_tiled(20).is_none());
+    }
+
+    #[test]
+    fn sparse_mip_layout_supports_array_layers_and_cubemaps() {
+        let cube_spec = SparseAliasSpec::color_array(vk::Format::R8G8B8A8_UNORM, 256, 256, 3, 6);
+        assert!(cube_spec.supported_shape());
+        assert_eq!(cube_spec.array_layers, 6);
+
+        // 256x256, 6 layers (cubemap), granularity 128x128:
+        // LOD 0 = 4 tiles/layer, LOD 1 = 1 tile/layer => 5 tiled tiles/layer * 6 = 30 tiled tiles.
+        // Opaque tail = 1 tile/layer * 6 = 6 opaque tail tiles.
+        let layout = SparseMipLayout::new_layered(
+            vk::Extent3D {
+                width: 256,
+                height: 256,
+                depth: 1,
+            },
+            vk::Extent3D {
+                width: 128,
+                height: 128,
+                depth: 1,
+            },
+            3,
+            6,
+            2,
+            TILE_BYTES,
+        );
+        assert_eq!(layout.per_layer_tiled_tile_count, 5);
+        assert_eq!(layout.tiled_tile_count, 30);
+        assert_eq!(layout.opaque_tail_tile_count, 6);
+        assert_eq!(layout.total_tiles(), 36);
+
+        // Layer 0, LOD 0, tile (1, 0)
+        let (layer, lod, off, ext) = layout.resolve_tiled_layered(1).unwrap();
+        assert_eq!(
+            (layer, lod, off.x, off.y, ext.width, ext.height),
+            (0, 0, 128, 0, 128, 128)
+        );
+        // Layer 3, LOD 1, tile (0, 0) => index = 3 * 5 + 4 = 19
+        let (layer, lod, off, ext) = layout.resolve_tiled_layered(19).unwrap();
+        assert_eq!(
+            (layer, lod, off.x, off.y, ext.width, ext.height),
+            (3, 1, 0, 0, 128, 128)
+        );
+        // Layer 5, LOD 0, tile (1, 1) => index = 5 * 5 + 3 = 28
+        let (layer, lod, off, ext) = layout.resolve_tiled_layered(28).unwrap();
+        assert_eq!(
+            (layer, lod, off.x, off.y, ext.width, ext.height),
+            (5, 0, 128, 128, 128, 128)
+        );
+        // Index 30 falls into opaque mip tail.
+        assert!(layout.resolve_tiled_layered(30).is_none());
     }
 }

@@ -78,8 +78,7 @@ pub fn fft_in_place(re: &mut [f32], im: &mut [f32], inverse: bool) {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 and FMA were just verified at runtime; `re` and `im` have length `n`.
             unsafe {
@@ -272,8 +271,7 @@ pub fn complex_mac(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 and FMA were just verified at runtime.
             unsafe {
@@ -475,7 +473,8 @@ impl PartitionedConvolver {
         for i in 0..n {
             output[i] = self.acc_re[i] + self.overlap[i];
         }
-        self.overlap.copy_from_slice(&self.acc_re[self.block_size..self.fft_size]);
+        self.overlap
+            .copy_from_slice(&self.acc_re[self.block_size..self.fft_size]);
         self.fdl_head = (slot + 1) % num_parts;
     }
 
@@ -517,8 +516,7 @@ pub fn convolve_fir(input: &[f32], ir: &[f32], output: &mut [f32]) {
     let max_out = input.len().saturating_sub(ir.len() - 1).min(output.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 and FMA were verified at runtime.
             unsafe {

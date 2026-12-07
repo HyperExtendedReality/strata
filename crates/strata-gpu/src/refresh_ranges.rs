@@ -220,7 +220,10 @@ mod tests {
         rr.insert(0x5000, 0x6000);
         assert_eq!(
             rr.ranges(),
-            &[ByteRange::new(0x1000, 0x3000), ByteRange::new(0x5000, 0x6000)]
+            &[
+                ByteRange::new(0x1000, 0x3000),
+                ByteRange::new(0x5000, 0x6000)
+            ]
         );
 
         rr.record_refreshed_copy(1, 0x1000, 0x2000);

@@ -39,9 +39,7 @@ impl PipelineForecaster {
 
     /// Predict the next PSO hashes likely to be needed after `pso_hash`.
     pub fn predict_next(&self, pso_hash: u64) -> &[u64] {
-        self.transitions
-            .get(&pso_hash)
-            .map_or(&[], Vec::as_slice)
+        self.transitions.get(&pso_hash).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -400,7 +398,9 @@ mod tests {
         let mut seed = 0x1234_5678_u64;
         for _ in 0..500 {
             let mut b = enc.clone();
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let i = (seed >> 33) as usize % b.len();
             b[i] ^= (seed >> 8) as u8 | 1;
             let _ = PsoManifest::decode(&b);
@@ -468,10 +468,8 @@ mod tests {
         assert_eq!(entry.pso_hash, 0xABCD_1234);
         assert_eq!(entry.raw_shader_blobs.len(), 2);
 
-        let dir = std::env::temp_dir().join(format!(
-            "strata_slow_blob_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("strata_slow_blob_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cache = SlowCompileBlobCache::new(dir.clone());
         assert!(!cache.maybe_cache(0x11, 249, vec![9, 9]));

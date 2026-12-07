@@ -139,7 +139,10 @@ where
         None => Some(Duration::from_secs(DEFAULT_FIRST_HOLD_SECS)),
         Some(v) => {
             let trimmed = v.trim();
-            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off") {
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
                 None
             } else if let Ok(secs) = trimmed.parse::<u64>() {
                 Some(Duration::from_secs(secs.min(DEFAULT_FIRST_HOLD_SECS)))
@@ -308,22 +311,37 @@ mod startup_present_hold_tests {
             hold.decide(StartupCompileState::Pending, SHAPE, t0),
             StartupPresentDecision::NoValidHeldFrame
         );
-        hold.record_complete_frame(HeldPresentFrame { frame_id: 7, shape: SHAPE });
+        hold.record_complete_frame(HeldPresentFrame {
+            frame_id: 7,
+            shape: SHAPE,
+        });
         assert_eq!(
             hold.decide(StartupCompileState::Pending, SHAPE, t0),
             StartupPresentDecision::HoldPrevious(7)
         );
         assert_eq!(
-            hold.decide(StartupCompileState::Pending, SHAPE, t0 + Duration::from_secs(1)),
+            hold.decide(
+                StartupCompileState::Pending,
+                SHAPE,
+                t0 + Duration::from_secs(1)
+            ),
             StartupPresentDecision::HoldPrevious(7)
         );
         assert_eq!(
-            hold.decide(StartupCompileState::Pending, SHAPE, t0 + Duration::from_secs(2)),
+            hold.decide(
+                StartupCompileState::Pending,
+                SHAPE,
+                t0 + Duration::from_secs(2)
+            ),
             StartupPresentDecision::HoldTimedOut
         );
         assert_eq!(hold.timeouts, 1);
         assert_eq!(
-            hold.decide(StartupCompileState::Ready, SHAPE, t0 + Duration::from_secs(3)),
+            hold.decide(
+                StartupCompileState::Ready,
+                SHAPE,
+                t0 + Duration::from_secs(3)
+            ),
             StartupPresentDecision::PresentNew
         );
     }
@@ -332,27 +350,48 @@ mod startup_present_hold_tests {
     fn resize_failure_and_disable_do_not_present_stale_frames() {
         let mut hold = StartupPresentHold::new(Some(Duration::from_secs(10)));
         let t0 = Instant::now();
-        hold.record_complete_frame(HeldPresentFrame { frame_id: 3, shape: SHAPE });
-        let resized = PresentTargetShape { width: 1280, height: 720, generation: 2, ..SHAPE };
+        hold.record_complete_frame(HeldPresentFrame {
+            frame_id: 3,
+            shape: SHAPE,
+        });
+        let resized = PresentTargetShape {
+            width: 1280,
+            height: 720,
+            generation: 2,
+            ..SHAPE
+        };
         assert_eq!(
             hold.decide(StartupCompileState::Pending, resized, t0),
             StartupPresentDecision::NoValidHeldFrame
         );
         assert_eq!(hold.held_frame(), None);
         // Recreation with an identical extent is still a different swapchain.
-        hold.record_complete_frame(HeldPresentFrame { frame_id: 4, shape: SHAPE });
-        let recreated = PresentTargetShape { generation: 9, ..SHAPE };
+        hold.record_complete_frame(HeldPresentFrame {
+            frame_id: 4,
+            shape: SHAPE,
+        });
+        let recreated = PresentTargetShape {
+            generation: 9,
+            ..SHAPE
+        };
         assert_eq!(
             hold.decide(StartupCompileState::Pending, recreated, t0),
             StartupPresentDecision::NoValidHeldFrame
         );
-        hold.record_complete_frame(HeldPresentFrame { frame_id: 5, shape: SHAPE });
+        hold.record_complete_frame(HeldPresentFrame {
+            frame_id: 5,
+            shape: SHAPE,
+        });
         assert_eq!(
             hold.decide(StartupCompileState::Failed, SHAPE, t0),
             StartupPresentDecision::CompileFailed
         );
-        let mut disabled = StartupPresentHold::new(first_hold_duration_from(|_| Some("off".into())));
-        disabled.record_complete_frame(HeldPresentFrame { frame_id: 1, shape: SHAPE });
+        let mut disabled =
+            StartupPresentHold::new(first_hold_duration_from(|_| Some("off".into())));
+        disabled.record_complete_frame(HeldPresentFrame {
+            frame_id: 1,
+            shape: SHAPE,
+        });
         assert_eq!(
             disabled.decide(StartupCompileState::Pending, SHAPE, t0),
             StartupPresentDecision::NoValidHeldFrame
@@ -871,7 +910,13 @@ impl PsoCompileScheduler {
         Self::default()
     }
 
-    pub fn enqueue(&mut self, pso_hash: u64, shader_bytes: usize, tier: PsoJobTier, kind: PsoJobKind) {
+    pub fn enqueue(
+        &mut self,
+        pso_hash: u64,
+        shader_bytes: usize,
+        tier: PsoJobTier,
+        kind: PsoJobKind,
+    ) {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.queue.push(PsoCompileJob {
@@ -893,7 +938,12 @@ impl PsoCompileScheduler {
         gs_sibling_bytes: usize,
         base_tier: PsoJobTier,
     ) {
-        self.enqueue(base_pso_hash, base_shader_bytes, base_tier, PsoJobKind::Rectlist);
+        self.enqueue(
+            base_pso_hash,
+            base_shader_bytes,
+            base_tier,
+            PsoJobKind::Rectlist,
+        );
         self.enqueue(
             gs_sibling_hash,
             gs_sibling_bytes,
@@ -978,13 +1028,7 @@ mod tests {
         sched.enqueue(0x1, 32 * 1024, PsoJobTier::Preload, PsoJobKind::Base);
         sched.enqueue(0x2, 4 * 1024, PsoJobTier::Preload, PsoJobKind::Base);
         sched.enqueue(0x3, 24 * 1024, PsoJobTier::Demand, PsoJobKind::Base);
-        sched.enqueue_rectlist_with_gs_sibling(
-            0x4,
-            0x5,
-            6 * 1024,
-            2 * 1024,
-            PsoJobTier::Demand,
-        );
+        sched.enqueue_rectlist_with_gs_sibling(0x4, 0x5, 6 * 1024, 2 * 1024, PsoJobTier::Demand);
 
         // Demand fast jobs first (2 KiB GS sibling, then 6 KiB rectlist), then Demand 24 KiB,
         // then Preload 4 KiB, then Preload 32 KiB.
