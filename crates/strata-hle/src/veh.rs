@@ -359,9 +359,8 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
         let fault_rip = ctx.rip as *mut u8;
         unsafe { run_sse4a(ctx, &i) };
         static PATCH_SSE4A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let patch_sse4a = *PATCH_SSE4A.get_or_init(|| {
-            crate::envx::var("STRATA_PATCH_SSE4A").is_ok_and(|v| v.trim() == "1")
-        });
+        let patch_sse4a = *PATCH_SSE4A
+            .get_or_init(|| crate::envx::var("STRATA_PATCH_SSE4A").is_ok_and(|v| v.trim() == "1"));
         if patch_sse4a && unsafe { crate::sse4a::try_patch_site(fault_rip, &i) } {
             PATCHED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
         }

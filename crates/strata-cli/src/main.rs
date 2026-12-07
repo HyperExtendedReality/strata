@@ -2944,13 +2944,30 @@ fn cmd_run(path: &str) {
         }
     }
     if defaults::defaults_enabled() {
-        let adapter_name = config
+        let mut adapter_name = config
             .gpu_adapter
             .clone()
             .or_else(|| std::env::var("STRATA_GPU_ADAPTER").ok())
             .unwrap_or_default();
+        let probed_caps = if adapter_name.is_empty() || config.vram_budget_gib.is_none() {
+            strata_gpu::context::probe_capabilities().ok()
+        } else {
+            None
+        };
+        if adapter_name.is_empty()
+            && let Some(caps) = probed_caps.as_ref()
+        {
+            adapter_name = caps.device_name.clone();
+        }
         let vendor = defaults::classify_adapter(&adapter_name);
-        let vram_gib = config.vram_budget_gib.unwrap_or(12);
+        let vram_gib = config.vram_budget_gib.unwrap_or_else(|| {
+            probed_caps
+                .as_ref()
+                .and_then(|caps| caps.dedicated_vram_bytes.or(Some(caps.device_local_bytes)))
+                .filter(|&bytes| bytes > 0)
+                .map(defaults::vram_bytes_to_gib)
+                .unwrap_or(12)
+        });
         let console = match config.console.model {
             strata_hle::profile::ConsoleModel::SeriesX => defaults::ConsoleProfile::SeriesX,
             strata_hle::profile::ConsoleModel::SeriesS => defaults::ConsoleProfile::SeriesS,

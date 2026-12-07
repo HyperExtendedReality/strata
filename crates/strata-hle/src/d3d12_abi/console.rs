@@ -1089,13 +1089,24 @@ pub struct HardwareConfiguration {
     pub _pad: u32,
 }
 
-/// What `GetGpuHardwareConfigurationX` reports: Xbox Series S (its clock and
-/// hardware version).
+/// What `GetGpuHardwareConfigurationX` reports for Xbox Series S (Lockhart).
 pub const HARDWARE_CONFIGURATION: HardwareConfiguration = HardwareConfiguration {
     gpu_frequency: 1_565_000_000,
     hardware_version: 4,
     _pad: 0,
 };
+
+/// Returns the `D3D12XBOX_GPU_HARDWARE_CONFIGURATION` for the active console model.
+pub fn hardware_configuration_for(model: crate::profile::ConsoleModel) -> HardwareConfiguration {
+    match model {
+        crate::profile::ConsoleModel::SeriesS => HARDWARE_CONFIGURATION,
+        crate::profile::ConsoleModel::SeriesX => HardwareConfiguration {
+            gpu_frequency: 1_825_000_000,
+            hardware_version: 5,
+            _pad: 0,
+        },
+    }
+}
 
 /// `GetGpuHardwareConfigurationX(out)`.
 unsafe extern "system" fn dev_get_gpu_hardware_configuration_x(
@@ -1103,8 +1114,9 @@ unsafe extern "system" fn dev_get_gpu_hardware_configuration_x(
     out: *mut HardwareConfiguration,
 ) {
     if !out.is_null() {
+        let cfg = hardware_configuration_for(crate::config::runtime().console.model);
         // SAFETY: the title's out structure.
-        unsafe { out.write_unaligned(HARDWARE_CONFIGURATION) };
+        unsafe { out.write_unaligned(cfg) };
     }
 }
 
@@ -1890,12 +1902,7 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe2_x(
 }
 
 /// `Wait32BitValueX(address, comparison, reference)`.
-unsafe extern "system" fn cl_wait32_value_x(
-    this: *mut c_void,
-    va: u64,
-    cmp: u32,
-    reference: u32,
-) {
+unsafe extern "system" fn cl_wait32_value_x(this: *mut c_void, va: u64, cmp: u32, reference: u32) {
     record(
         this,
         ThinCommand::WaitValue {
@@ -1908,12 +1915,7 @@ unsafe extern "system" fn cl_wait32_value_x(
 }
 
 /// `Wait64BitValueX(address, comparison, reference)`.
-unsafe extern "system" fn cl_wait64_value_x(
-    this: *mut c_void,
-    va: u64,
-    cmp: u32,
-    reference: u64,
-) {
+unsafe extern "system" fn cl_wait64_value_x(this: *mut c_void, va: u64, cmp: u32, reference: u64) {
     record(
         this,
         ThinCommand::WaitValue {
@@ -3207,7 +3209,26 @@ mod tests {
             _pad: 0,
         };
         unsafe { dev_get_gpu_hardware_configuration_x(std::ptr::null_mut(), &mut config) };
-        assert_eq!(config, HARDWARE_CONFIGURATION);
+        assert_eq!(
+            config,
+            hardware_configuration_for(crate::config::runtime().console.model)
+        );
+        assert_eq!(
+            hardware_configuration_for(crate::profile::ConsoleModel::SeriesS),
+            HardwareConfiguration {
+                gpu_frequency: 1_565_000_000,
+                hardware_version: 4,
+                _pad: 0,
+            }
+        );
+        assert_eq!(
+            hardware_configuration_for(crate::profile::ConsoleModel::SeriesX),
+            HardwareConfiguration {
+                gpu_frequency: 1_825_000_000,
+                hardware_version: 5,
+                _pad: 0,
+            }
+        );
 
         let mut pipeline_info = std::ptr::without_provenance_mut::<c_void>(1);
         assert_eq!(

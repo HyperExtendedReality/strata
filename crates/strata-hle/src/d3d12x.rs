@@ -425,9 +425,7 @@ pub(crate) fn readable(addr: u64, len: usize) -> bool {
         if info.state != MEM_COMMIT || info.protect & NO_READ != 0 {
             return false;
         }
-        if cached
-            && let Some(c) = MAPPED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
+        if cached && let Some(c) = MAPPED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             c.insert(
                 info.base as u64,
                 info.region_size as u64,
@@ -4284,9 +4282,19 @@ mod deferred_pipeline_tests {
     #[test]
     fn readable_spans_adjacent_committed_regions() {
         unsafe extern "system" {
-            fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+            fn VirtualAlloc(
+                addr: *mut c_void,
+                size: usize,
+                alloc_type: u32,
+                protect: u32,
+            ) -> *mut c_void;
             fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
-            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old: *mut u32) -> i32;
+            fn VirtualProtect(
+                addr: *mut c_void,
+                size: usize,
+                new_protect: u32,
+                old: *mut u32,
+            ) -> i32;
         }
         const MEM_RESERVE: u32 = 0x2000;
         const MEM_COMMIT: u32 = 0x1000;
@@ -4295,7 +4303,8 @@ mod deferred_pipeline_tests {
         const PAGE_READONLY: u32 = 0x02;
         const PAGE_NOACCESS: u32 = 0x01;
         let page = 0x10000usize; // 64 KiB
-        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), page * 3, MEM_RESERVE, PAGE_READWRITE) };
+        let base =
+            unsafe { VirtualAlloc(std::ptr::null_mut(), page * 3, MEM_RESERVE, PAGE_READWRITE) };
         assert!(!base.is_null());
         let p0 = unsafe { VirtualAlloc(base, page, MEM_COMMIT, PAGE_READWRITE) };
         let p1 = unsafe { VirtualAlloc(base.add(page), page, MEM_COMMIT, PAGE_READONLY) };
@@ -4305,7 +4314,10 @@ mod deferred_pipeline_tests {
         assert!(readable(base as u64, page * 3));
         // Making the middle region PAGE_NOACCESS must fail the multi-region check.
         let mut old = 0u32;
-        assert_ne!(unsafe { VirtualProtect(p1, page, PAGE_NOACCESS, &mut old) }, 0);
+        assert_ne!(
+            unsafe { VirtualProtect(p1, page, PAGE_NOACCESS, &mut old) },
+            0
+        );
         assert!(!readable(base as u64, page * 3));
         assert!(readable(base as u64, page));
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };

@@ -641,18 +641,15 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
     if !path.exists() {
         return Err(MapError::Read {
             path: path.to_owned(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "title executable not found",
-            ),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "title executable not found"),
         });
     }
     let package_dir_raw = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let package_dir_abs = std::path::absolute(package_dir_raw)
-        .unwrap_or_else(|_| package_dir_raw.to_path_buf());
+    let package_dir_abs =
+        std::path::absolute(package_dir_raw).unwrap_or_else(|_| package_dir_raw.to_path_buf());
     let package_dir = package_dir_abs.as_path();
     let data = if let Some(root) = &opts.title_data_root {
         let dir = crate::vfs::title_data_dir(root, path).map_err(|source| MapError::Read {

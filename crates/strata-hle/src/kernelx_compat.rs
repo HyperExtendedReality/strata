@@ -115,7 +115,8 @@ pub unsafe extern "system" fn map_title_physical_pages(
         set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    let mapped = unsafe { crate::thunks::xmem_map_physical_pages_abi(address, count, pages.cast()) };
+    let mapped =
+        unsafe { crate::thunks::xmem_map_physical_pages_abi(address, count, pages.cast()) };
     if !mapped.is_null() && (protect & 0xF0 != 0) {
         unsafe {
             crate::thunks::promote_host_execute_readwrite(
@@ -295,7 +296,8 @@ pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -
         return 0;
     }
     let total = crate::config::runtime().console.title_memory_bytes;
-    let used = title_memory_used_bytes(total, 0);
+    let phys_bytes = crate::thunks::active_physical_memory_bytes();
+    let used = title_memory_used_bytes(total, phys_bytes);
     unsafe { out.write_unaligned(fill_memory_status(total, used)) };
     1
 }
@@ -319,9 +321,10 @@ pub(crate) fn apply_title_memory_status(status: &mut MemoryStatusEx, limit: u64,
     let available = limit.saturating_sub(used);
     status.total_phys = limit;
     status.avail_phys = available;
-    status.memory_load = (limit.min(used).saturating_mul(100))
+    let load = (limit.min(used).saturating_mul(100))
         .checked_div(limit)
         .unwrap_or(100) as u32;
+    status.memory_load = if used > 0 { load.max(1) } else { 0 };
     status.total_page_file = status.total_page_file.max(limit);
     // Keep `avail_page_file` as reported by the host: raising it to the title's
     // available memory would promise commit the PC may not have.
@@ -344,7 +347,8 @@ pub unsafe extern "system" fn global_memory_status_ex(status: *mut MemoryStatusE
         }
     }
     let total = crate::config::runtime().console.title_memory_bytes;
-    let used = title_memory_used_bytes(total, 0);
+    let phys_bytes = crate::thunks::active_physical_memory_bytes();
+    let used = title_memory_used_bytes(total, phys_bytes);
     let st = unsafe { &mut *status };
     apply_title_memory_status(st, total, used);
     1
@@ -856,6 +860,12 @@ mod tests {
         assert_eq!(st.memory_load, 20);
         assert_eq!(st.total_page_file, 10 << 30);
         assert_eq!(st.avail_page_file, 3 << 30);
+
+        apply_title_memory_status(&mut st, 13_824_000 * 1024, 115_200 * 1024);
+        assert_eq!(st.memory_load, 1);
+
+        apply_title_memory_status(&mut st, 13_824_000 * 1024, 0);
+        assert_eq!(st.memory_load, 0);
 
         assert!(resolve("kernel32.dll", "GlobalMemoryStatusEx").is_some());
         assert!(resolve("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx").is_some());

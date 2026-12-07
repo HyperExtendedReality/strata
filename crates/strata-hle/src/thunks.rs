@@ -1931,8 +1931,8 @@ unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats
         // Memory handed to the system with XMemTransferMemory is no longer the title's.
         let limit = xmem_title_memory_limit_bytes()
             .saturating_sub(XMEM_TRANSFERRED.load(std::sync::atomic::Ordering::Acquire));
-        let phys_bytes = (g.runtime.phys_pool.active_pages() as u64)
-            .saturating_mul(XMEM_PAGE_BYTES as u64);
+        let phys_bytes =
+            (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64);
         let active_bytes = crate::kernelx_compat::title_memory_used_bytes(limit, phys_bytes);
         // SAFETY: the caller's statistics block, checked non-null; only the
         // first two fields are written (the structure's size varies by GDK).
@@ -1943,6 +1943,16 @@ unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats
         1
     })
     .unwrap_or(0)
+}
+
+/// Returns the number of bytes currently allocated in the physical page pool,
+/// or `0` if HLE is uninitialized or the lock is currently held (deadlock-free).
+pub(crate) fn active_physical_memory_bytes() -> u64 {
+    GLOBAL_HLE
+        .get()
+        .and_then(|m| m.try_lock().ok())
+        .map(|g| (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64))
+        .unwrap_or(0)
 }
 
 /// Active console profile's title memory budget (13.5 GiB Series X / 8 GiB Series S).

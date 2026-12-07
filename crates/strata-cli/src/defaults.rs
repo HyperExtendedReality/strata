@@ -73,6 +73,14 @@ impl VramTier {
     }
 }
 
+/// Converts reported VRAM bytes to the nearest whole GiB (minimum 1 GiB) so
+/// 8 GB GPUs reporting ~7895 MiB classify as 8 GiB (`Balanced8Gb`).
+pub fn vram_bytes_to_gib(bytes: u64) -> u32 {
+    const HALF_GIB: u64 = 512 * 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    ((bytes.saturating_add(HALF_GIB)) / GIB).max(1) as u32
+}
+
 /// Hardware probe inputs for computing measured launch defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareProbe {
@@ -391,5 +399,12 @@ mod tests {
             resolve_upscaler_with_fallback(DefaultUpscaler::Dlss, GpuVendor::Intel),
             DefaultUpscaler::Xess
         );
+    }
+
+    #[test]
+    fn vram_bytes_to_gib_rounds_8gb_card_to_balanced_tier() {
+        let gib = vram_bytes_to_gib(7895 * 1024 * 1024);
+        assert_eq!(gib, 8);
+        assert_eq!(VramTier::from_vram_gib(gib), VramTier::Balanced8Gb);
     }
 }

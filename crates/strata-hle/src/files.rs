@@ -1084,11 +1084,7 @@ unsafe extern "system" fn get_temp_file_name_a(
 /// `HRESULT WerRegisterFile(PCWSTR pwzFile, WER_REGISTER_FILE_TYPE regFileType, DWORD dwFlags)`:
 /// translates virtual console drive paths (`T:\...`) to their backing host path
 /// so Windows Error Reporting / Breakpad crash context attachment succeeds.
-unsafe extern "system" fn wer_register_file(
-    file: *const u16,
-    file_type: u32,
-    flags: u32,
-) -> i32 {
+unsafe extern "system" fn wer_register_file(file: *const u16, file_type: u32, flags: u32) -> i32 {
     type F = unsafe extern "system" fn(*const u16, u32, u32) -> i32;
     let real_addr = crate::loader::host_export("kernelbase.dll", "WerRegisterFile");
     let real_addr = if real_addr != 0 {
@@ -1132,10 +1128,8 @@ unsafe extern "C" fn crt_fiopen_a(path: *const i8, mode: i32, prot: i32) -> Ptr 
             .ok()
             .and_then(|vfs| vfs.rewrite(&guest))
         {
-            let real_w = crate::loader::host_export(
-                "msvcp140.dll",
-                "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
-            );
+            let real_w =
+                crate::loader::host_export("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z");
             if real_w != 0 {
                 let host_w: Vec<u16> = host_path.as_os_str().encode_wide().chain([0]).collect();
                 let f: FW = unsafe { std::mem::transmute(real_w) };
@@ -1153,10 +1147,8 @@ unsafe extern "C" fn crt_fiopen_a(path: *const i8, mode: i32, prot: i32) -> Ptr 
 /// `msvcp140.dll!std::_Fiopen(const wchar_t*, int, int)` (wide C++ fstream open).
 unsafe extern "C" fn crt_fiopen_w(path: *const u16, mode: i32, prot: i32) -> Ptr {
     type FW = unsafe extern "C" fn(*const u16, i32, i32) -> Ptr;
-    let real_w = crate::loader::host_export(
-        "msvcp140.dll",
-        "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
-    );
+    let real_w =
+        crate::loader::host_export("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z");
     if real_w == 0 {
         return std::ptr::null_mut();
     }

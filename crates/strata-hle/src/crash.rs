@@ -227,6 +227,10 @@ pub fn install_panic_hook() {
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect();
+            let unknown_pm4 = crate::console_list::unknown_packets();
+            if !unknown_pm4.is_empty() {
+                log_line(&format!("undecoded inline PM4 packets: {unknown_pm4:?}"));
+            }
             let report = CrashReport {
                 kind: "panic",
                 code: None,
@@ -268,6 +272,10 @@ pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
             diag.last_marker_word
                 .map(|word| format!("marker:{word:#018x}"))
         });
+    let unknown_pm4 = crate::console_list::unknown_packets();
+    if !unknown_pm4.is_empty() {
+        log_line(&format!("undecoded inline PM4 packets: {unknown_pm4:?}"));
+    }
     let report = CrashReport {
         kind: "gpu_device_lost",
         code: Some(0x887A_0005), // DXGI_ERROR_DEVICE_REMOVED
@@ -512,6 +520,35 @@ pub fn walk_stack(ctx: &Context) -> Vec<usize> {
     frames
 }
 
+#[cfg(windows)]
+fn read_register_string(addr: usize) -> Option<String> {
+    if addr < 0x1_0000 {
+        return None;
+    }
+    let bytes = read_process_bytes(addr, 256)?;
+    let ascii_end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if ascii_end >= 6
+        && bytes[..ascii_end]
+            .iter()
+            .all(|&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E))
+    {
+        return String::from_utf8(bytes[..ascii_end].to_vec()).ok();
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.len() >= 6
+        && units
+            .iter()
+            .all(|&u| matches!(u, 0x09 | 0x0A | 0x0D | 0x20..=0x7E))
+    {
+        return String::from_utf16(&units).ok();
+    }
+    None
+}
+
 fn exception_name(code: u32) -> &'static str {
     match code {
         0xC000_0005 => "access violation",
@@ -566,40 +603,38 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         "fault address 0x{:016X}{module}{data}",
         rec.address as usize
     ));
-    if rec.code != 0x8000_0003 {
-        log_line(&format!(
-            "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RBX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} RSI=0x{:016X} RDI=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
-            ctx.reg(0xf8),
-            ctx.reg(0x98),
-            ctx.reg(0xa0),
-            ctx.reg(0x78),
-            ctx.reg(0x90),
-            ctx.reg(0x80),
-            ctx.reg(0x88),
-            ctx.reg(0xa8),
-            ctx.reg(0xb0),
-            ctx.reg(0xb8),
-            ctx.reg(0xc0),
-        ));
-    }
+    log_line(&format!(
+        "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RBX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} RSI=0x{:016X} RDI=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
+        ctx.reg(0xf8),
+        ctx.reg(0x98),
+        ctx.reg(0xa0),
+        ctx.reg(0x78),
+        ctx.reg(0x90),
+        ctx.reg(0x80),
+        ctx.reg(0x88),
+        ctx.reg(0xa8),
+        ctx.reg(0xb0),
+        ctx.reg(0xb8),
+        ctx.reg(0xc0),
+    ));
     if rec.code == 0x8000_0003 {
         log_line(&format!(
             "breakpoint context: thread GetLastError={last_error} (0x{last_error:08X}), flags=0x{:08X}",
             rec.flags
         ));
-        log_line(&format!(
-            "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
-            ctx.reg(0xf8),
-            ctx.reg(0x98),
-            ctx.reg(0xa0),
-            ctx.reg(0x78),
-            ctx.reg(0x80),
-            ctx.reg(0x88),
-            ctx.reg(0xb8),
-            ctx.reg(0xc0),
-        ));
         if let Some(bytes) = breakpoint_instruction_bytes(rec.address as usize) {
             log_line(&format!("bytes at exception address: {bytes}"));
+        }
+        for (name, offset) in [
+            ("RAX", 0x78),
+            ("RCX", 0x80),
+            ("RDX", 0x88),
+            ("R8", 0xb8),
+            ("R9", 0xc0),
+        ] {
+            if let Some(text) = read_register_string(ctx.reg(offset) as usize) {
+                log_line(&format!("register string {name}: {text:?}"));
+            }
         }
         log_line(
             "breakpoint was not handled; its source cannot be inferred from unresolved imports alone",
@@ -622,6 +657,10 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         for path in &missing {
             log_line(&format!("  missing {path}"));
         }
+    }
+    let unknown_pm4 = crate::console_list::unknown_packets();
+    if !unknown_pm4.is_empty() {
+        log_line(&format!("undecoded inline PM4 packets: {unknown_pm4:?}"));
     }
     let report = CrashReport {
         kind: "exception",
@@ -763,6 +802,10 @@ mod tests {
             std::env::temp_dir().join(format!("strata-crash-ipc-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         set_ipc_pipe(Some(tmp.clone()));
+        let unknown_pm4 = crate::console_list::unknown_packets();
+        if !unknown_pm4.is_empty() {
+            log_line(&format!("undecoded inline PM4 packets: {unknown_pm4:?}"));
+        }
         let report = CrashReport {
             kind: "panic",
             code: None,
@@ -811,6 +854,10 @@ mod tests {
 
     #[test]
     fn crash_report_json_redacts_user_names() {
+        let unknown_pm4 = crate::console_list::unknown_packets();
+        if !unknown_pm4.is_empty() {
+            log_line(&format!("undecoded inline PM4 packets: {unknown_pm4:?}"));
+        }
         let report = CrashReport {
             kind: "panic",
             code: Some(0xC0000005),

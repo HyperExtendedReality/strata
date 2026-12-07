@@ -282,6 +282,7 @@ unsafe extern "system" {
     fn FreeLibrary(module: *mut c_void) -> i32;
     fn GetProcAddress(module: *mut c_void, name: *const i8) -> *const c_void;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
     fn VirtualProtect(
         addr: *mut c_void,
         size: usize,
@@ -1863,7 +1864,16 @@ pub fn resolve_without_title(dll: &str, func: &str) -> Resolution {
 
 /// Address of a host export, or 0.
 pub fn host_export(dll: &str, func: &str) -> usize {
-    host_proc(load_host_dll(dll), func) as usize
+    #[cfg(windows)]
+    // SAFETY: reading and restoring the calling thread's last-error code.
+    let saved = unsafe { GetLastError() };
+    let addr = host_proc(load_host_dll(dll), func) as usize;
+    #[cfg(windows)]
+    // SAFETY: restores the caller's last-error code after internal host-DLL probing.
+    unsafe {
+        SetLastError(saved);
+    }
+    addr
 }
 
 /// The stub an unresolved `dll!func` is bound to: its own named stub, or the

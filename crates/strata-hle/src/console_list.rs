@@ -549,6 +549,13 @@ pub enum InlineOp {
     SetPipeline {
         pso: u64,
     },
+    /// Memory wait (`WAIT_REG_MEM` in memory space).
+    WaitValue {
+        va: u64,
+        cmp: u32,
+        reference: u64,
+        wide: bool,
+    },
 }
 
 /// Result of [`decode_pm4`].
@@ -777,7 +784,25 @@ fn decode_packet(
 ) -> bool {
     let n = b.len();
     match opcode {
-        PKT3_NOP | PKT3_CONTEXT_CONTROL | PKT3_PREAMBLE_CNTL => {}
+        PKT3_NOP | PKT3_CONTEXT_CONTROL | PKT3_PREAMBLE_CNTL | PKT3_ACQUIRE_MEM => {}
+        PKT3_WAIT_REG_MEM if n >= 6 && ((b[0] >> 4) & 1 == 1) && b[4] == u32::MAX => {
+            let cmp = match b[0] & 7 {
+                0 => 7, // ALWAYS
+                1 => 1, // LT
+                2 => 3, // LE
+                3 => 2, // EQ
+                4 => 5, // NE
+                5 => 6, // GE
+                6 => 4, // GT
+                _ => return false,
+            };
+            out.ops.push(InlineOp::WaitValue {
+                va: addr48(b[1], b[2]),
+                cmp,
+                reference: u64::from(b[3]),
+                wide: false,
+            });
+        }
         PKT3_CLEAR_STATE => {
             st.clear_state();
             out.ops.push(InlineOp::Predication {
@@ -1118,6 +1143,38 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn decodes_acquire_mem_and_memory_wait_reg_mem() {
+        let words = [
+            pkt3(PKT3_ACQUIRE_MEM, 6),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            pkt3(PKT3_WAIT_REG_MEM, 6),
+            (1 << 4) | 3, // mem_space=1, func=EQ (3 -> D3D12 cmp 2)
+            0x2000_0000,
+            0x0000_0001,
+            42,
+            u32::MAX,
+            10,
+        ];
+        let d = decode_pm4(&words, &mut 1);
+        assert_eq!(d.consumed, words.len());
+        assert_eq!(d.undecoded, 0);
+        assert_eq!(
+            d.ops,
+            [InlineOp::WaitValue {
+                va: 0x0001_2000_0000,
+                cmp: 2,
+                reference: 42,
+                wide: false,
+            }]
+        );
     }
 
     #[test]

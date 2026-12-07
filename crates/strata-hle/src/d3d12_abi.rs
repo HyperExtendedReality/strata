@@ -2423,6 +2423,21 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ThinCommand::SetPredication { va, skip_if_zero }),
+            Op::WaitValue {
+                va,
+                cmp,
+                reference,
+                wide,
+            } => l
+                .thin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ThinCommand::WaitValue {
+                    va,
+                    cmp,
+                    reference,
+                    wide,
+                }),
         }
     }
     if l.inline_buf.overflowed() {
@@ -2432,10 +2447,18 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
     if after != before {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            crate::crash::log_line(&format!(
-                "inline command stream: {} undecoded packet(s) skipped",
-                after.saturating_sub(before)
-            ));
+            let opcodes = crate::console_list::unknown_packets();
+            if opcodes.is_empty() {
+                crate::crash::log_line(&format!(
+                    "inline command stream: {} undecoded packet(s) skipped (non-PM4 stop)",
+                    after.saturating_sub(before)
+                ));
+            } else {
+                crate::crash::log_line(&format!(
+                    "inline command stream: {} undecoded packet(s) skipped (opcodes={opcodes:?})",
+                    after.saturating_sub(before)
+                ));
+            }
         });
     }
     l.inline_draining.store(false, Ordering::Release);
