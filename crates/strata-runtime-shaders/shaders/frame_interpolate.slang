@@ -19,9 +19,10 @@ uint packRgba(float4 color) {
 }
 
 float4 sampleFrame(uint* frame, float2 position) {
-    position = clamp(position, float2(0.0), float2(pc.extent - 1u));
+    uint2 max_coord = max(pc.extent, uint2(1u, 1u)) - 1u;
+    position = clamp(position, float2(0.0), float2(max_coord));
     uint2 lo = uint2(floor(position));
-    uint2 hi = min(lo + 1u, pc.extent - 1u);
+    uint2 hi = min(lo + 1u, max_coord);
     float2 f = position - float2(lo);
     uint row0 = lo.y * pc.extent.x;
     uint row1 = hi.y * pc.extent.x;
@@ -33,23 +34,24 @@ float4 sampleFrame(uint* frame, float2 position) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= pc.extent)) {
+    if (pc.extent.x == 0u || pc.extent.y == 0u || any(id.xy >= pc.extent)) {
         return;
     }
     uint index = id.y * pc.extent.x + id.x;
-    if (pc.phase == 0.0 || pc.phase == 1.0) {
-        pc.output[index] = pc.phase == 0.0 ? pc.previous[index] : pc.current[index];
+    float phase = isfinite(pc.phase) ? clamp(pc.phase, 0.0, 1.0) : 0.0;
+    if (phase == 0.0 || phase == 1.0) {
+        pc.output[index] = phase == 0.0 ? pc.previous[index] : pc.current[index];
         return;
     }
 
     float2 delta = pc.motion[index];
     if (any(!isfinite(delta))) {
         // An invalid vector marks a disocclusion or an unavailable match.
-        pc.output[index] = pc.phase < 0.5 ? pc.previous[index] : pc.current[index];
+        pc.output[index] = phase < 0.5 ? pc.previous[index] : pc.current[index];
         return;
     }
     float2 position = float2(id.xy);
-    float4 a = sampleFrame(pc.previous, position - pc.phase * delta);
-    float4 b = sampleFrame(pc.current, position + (1.0 - pc.phase) * delta);
-    pc.output[index] = packRgba(lerp(a, b, pc.phase));
+    float4 a = sampleFrame(pc.previous, position - phase * delta);
+    float4 b = sampleFrame(pc.current, position + (1.0 - phase) * delta);
+    pc.output[index] = packRgba(lerp(a, b, phase));
 }

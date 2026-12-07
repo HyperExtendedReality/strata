@@ -35,6 +35,38 @@ pub const TYPE_INSTANCE: u32 = 6;
 pub const TYPE_PROCEDURAL: u32 = 7;
 pub const INVALID: u32 = u32::MAX;
 
+/// Valid D3D12 raytracing acceleration structure build flags (`0x3F`).
+pub const VALID_BUILD_FLAGS_MASK: u32 = 0x3F;
+/// Valid D3D12 raytracing geometry flags (`0x3`).
+pub const VALID_GEOMETRY_FLAGS_MASK: u32 = 0x3;
+/// Valid D3D12 raytracing instance flags (`0x0F`); strips console-only bits like `0xC0`.
+pub const VALID_INSTANCE_FLAGS_MASK: u8 = 0x0F;
+/// Mask for `D3D12_RAYTRACING_INSTANCE_DESC` dword 13 (`Contribution[23:0] | Flags[31:24]`):
+/// preserves the 24-bit hit-group contribution and the 4 valid D3D12 instance flag bits.
+pub const INSTANCE_CONTRIB_FLAGS_MASK: u32 = 0x0FFF_FFFF;
+
+/// Sanitizes console acceleration-structure build flags to valid D3D12 bits (`0x3F`).
+pub const fn sanitize_build_flags(flags: u32) -> u32 {
+    flags & VALID_BUILD_FLAGS_MASK
+}
+
+/// Sanitizes console raytracing geometry flags to valid D3D12 bits (`0x3`).
+pub const fn sanitize_geometry_flags(flags: u32) -> u32 {
+    flags & VALID_GEOMETRY_FLAGS_MASK
+}
+
+/// Sanitizes console TLAS instance flags to valid D3D12 bits (`0x0F`), stripping
+/// invalid console bits such as `0xC0`.
+pub const fn sanitize_instance_flags(flags: u8) -> u8 {
+    flags & VALID_INSTANCE_FLAGS_MASK
+}
+
+/// Sanitizes the packed `InstanceContributionToHitGroupIndex[23:0] | Flags[31:24]`
+/// word in a `D3D12_RAYTRACING_INSTANCE_DESC`.
+pub const fn sanitize_instance_contrib_flags(contrib_flags: u32) -> u32 {
+    contrib_flags & INSTANCE_CONTRIB_FLAGS_MASK
+}
+
 /// Byte offset of the build generation in the header (the root box node is at
 /// [`HEADER_BYTES`], so this is `root - 8`).
 pub const BUILD_ID_OFFSET: u64 = HEADER_BYTES - strata_shader::bma::BUILD_ID_BEFORE_ROOT;
@@ -298,7 +330,8 @@ fn leaves_of_instances(
         let d = (mem.read)(va + 64 * i, 64).ok_or("instance descs unreadable")?;
         let xf = f32s(&d[..48]);
         let id_mask = u32::from_le_bytes(d[48..52].try_into().unwrap());
-        let contrib_flags = u32::from_le_bytes(d[52..56].try_into().unwrap());
+        let contrib_flags =
+            sanitize_instance_contrib_flags(u32::from_le_bytes(d[52..56].try_into().unwrap()));
         let blas = u64::from_le_bytes(d[56..64].try_into().unwrap());
         if blas == 0 || id_mask >> 24 == 0 {
             continue; // null or fully masked: never hit
@@ -354,8 +387,16 @@ impl Node {
     }
 }
 
-/// Splits `items` at the median of their centroids along the widest axis.
+/// Number of spatial bins used by the Surface Area Heuristic (SAH) splitter.
+const SAH_BINS: usize = 8;
+
+/// Splits `items` along the longest centroid-bounds axis using an 8-bin Surface
+/// Area Heuristic (SAH), falling back to a median-centroid split on degenerate
+/// or equal centroids.
 fn split(leaves: &[Leaf], items: &mut [usize]) -> usize {
+    if items.len() <= 2 {
+        return items.len() / 2;
+    }
     let mut cb = Aabb::EMPTY;
     for &i in items.iter() {
         cb.grow(leaves[i].bounds.centroid());
@@ -367,6 +408,72 @@ fn split(leaves: &[Leaf], items: &mut [usize]) -> usize {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .unwrap_or(0);
+    let extent = cb.max[axis] - cb.min[axis];
+    if extent.is_finite() && extent > f32::EPSILON {
+        let scale = SAH_BINS as f32 / extent;
+        let bin_of = |leaf_idx: usize| -> usize {
+            let c = leaves[leaf_idx].bounds.centroid()[axis];
+            (((c - cb.min[axis]) * scale).max(0.0) as usize).min(SAH_BINS - 1)
+        };
+        let mut bin_bounds = [Aabb::EMPTY; SAH_BINS];
+        let mut bin_counts = [0usize; SAH_BINS];
+        for &i in items.iter() {
+            let b = bin_of(i);
+            bin_counts[b] += 1;
+            bin_bounds[b] = bin_bounds[b].union(&leaves[i].bounds);
+        }
+        let mut left_area = [0.0f32; SAH_BINS - 1];
+        let mut left_count = [0usize; SAH_BINS - 1];
+        let mut acc_bounds = Aabb::EMPTY;
+        let mut acc_count = 0usize;
+        for s in 0..(SAH_BINS - 1) {
+            if bin_counts[s] > 0 {
+                acc_bounds = acc_bounds.union(&bin_bounds[s]);
+                acc_count += bin_counts[s];
+            }
+            left_count[s] = acc_count;
+            left_area[s] = if acc_count > 0 {
+                acc_bounds.surface_area()
+            } else {
+                0.0
+            };
+        }
+        let mut best_cost = f32::INFINITY;
+        let mut best_split = None;
+        let mut acc_bounds = Aabb::EMPTY;
+        let mut acc_count = 0usize;
+        for s in (0..(SAH_BINS - 1)).rev() {
+            let r = s + 1;
+            if bin_counts[r] > 0 {
+                acc_bounds = acc_bounds.union(&bin_bounds[r]);
+                acc_count += bin_counts[r];
+            }
+            let lc = left_count[s];
+            if lc == 0 || acc_count == 0 {
+                continue;
+            }
+            let cost = left_area[s] * (lc as f32) + acc_bounds.surface_area() * (acc_count as f32);
+            if cost < best_cost {
+                best_cost = cost;
+                best_split = Some(s);
+            }
+        }
+        if let Some(split_bin) = best_split {
+            let mut left = 0usize;
+            let mut right = items.len();
+            while left < right {
+                if bin_of(items[left]) <= split_bin {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    items.swap(left, right);
+                }
+            }
+            if left > 0 && left < items.len() {
+                return left;
+            }
+        }
+    }
     items.sort_by(|&a, &b| {
         leaves[a].bounds.centroid()[axis]
             .partial_cmp(&leaves[b].bounds.centroid()[axis])
@@ -1150,5 +1257,77 @@ mod tests {
             INVALID
         );
         assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn flag_sanitization_masks_invalid_console_bits() {
+        assert_eq!(sanitize_build_flags(0xFFFF_FFFF), 0x3F);
+        assert_eq!(sanitize_build_flags(0xC0 | 0x05), 0x05);
+        assert_eq!(sanitize_geometry_flags(0xFFFF_FFFF), 0x3);
+        assert_eq!(sanitize_geometry_flags(0xFC | 0x02), 0x02);
+        assert_eq!(sanitize_instance_flags(0xCF), 0x0F);
+        assert_eq!(sanitize_instance_flags(0xC0), 0x00);
+        assert_eq!(
+            sanitize_instance_contrib_flags(0xCF12_3456),
+            0x0F12_3456
+        );
+
+        // Verify TLAS instance build strips 0xC0 from the flags byte while keeping contribution.
+        let mem_cells = RefCell::new(HashMap::new());
+        let mut blas_hdr = vec![0u8; HEADER_BYTES as usize];
+        blas_hdr[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        for (i, v) in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0].iter().enumerate() {
+            blas_hdr[32 + 4 * i..36 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        put(&mem_cells, 0x2000, &blas_hdr);
+
+        let mut inst = vec![0u8; 64];
+        for (i, v) in [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ]
+        .iter()
+        .enumerate()
+        {
+            inst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // InstanceID = 0x123456, InstanceMask = 0xFF
+        inst[48..52].copy_from_slice(&0xFF12_3456u32.to_le_bytes());
+        // Contribution = 0x00ABCDEF, Flags = 0xC5 (invalid 0xC0 + valid 0x05)
+        inst[52..56].copy_from_slice(&0xC5AB_CDEFu32.to_le_bytes());
+        inst[56..64].copy_from_slice(&0x2000u64.to_le_bytes());
+        put(&mem_cells, 0x3000, &inst);
+
+        let mem = memory(&mem_cells);
+        let mut leaves = Vec::new();
+        leaves_of_instances(&mem, 0x3000, 1, &mut leaves).unwrap();
+        assert_eq!(leaves.len(), 1);
+        // Instance leaf layout: 8B blas + 48B inv_xf + 48B xf + 4B id_mask + 4B contrib_flags
+        let stored = u32::from_le_bytes(leaves[0].bytes[108..112].try_into().unwrap());
+        assert_eq!(stored, 0x05AB_CDEF);
+    }
+
+    #[test]
+    fn sah_split_separates_spatial_clusters_and_handles_degenerate_centroids() {
+        let make_leaf = |x: f32| Leaf {
+            bounds: Aabb {
+                min: [x, 0.0, 0.0],
+                max: [x + 0.1, 0.1, 0.1],
+            },
+            kind: TYPE_TRIANGLE,
+            bytes: Vec::new(),
+        };
+        // 16 leaves clustered near x=0..1 and 2 leaves far away at x=100..101.
+        let mut leaves: Vec<Leaf> = (0..16).map(|i| make_leaf(i as f32 * 0.05)).collect();
+        leaves.push(make_leaf(100.0));
+        leaves.push(make_leaf(100.5));
+        let mut items: Vec<usize> = (0..leaves.len()).collect();
+        let mid = split(&leaves, &mut items);
+        assert_eq!(mid, 16, "SAH should separate the 16-leaf cluster from the 2 outliers");
+
+        // Degenerate identical centroids must fall back cleanly to median split.
+        let same: Vec<Leaf> = (0..8).map(|_| make_leaf(5.0)).collect();
+        let mut same_items: Vec<usize> = (0..same.len()).collect();
+        let same_mid = split(&same, &mut same_items);
+        assert_eq!(same_mid, 4);
     }
 }

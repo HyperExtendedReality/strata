@@ -56,16 +56,17 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float4 hud = border ? float4(0.35, 0.45, 0.65, 0.9) : float4(0.05, 0.06, 0.09, pc.backdrop_alpha);
 
     // Top 8px bar: VRAM utilization; next 8px bar: RAM utilization
-    if (ly >= 8u && ly < 14u && lx >= 8u && lx + 8u < pc.box_w) {
-        float frac_x = float(lx - 8u) / float(max(pc.box_w - 16u, 1u));
+    if (ly >= 8u && ly < 14u && lx >= 8u && pc.box_w > 16u && lx < pc.box_w - 8u) {
+        float frac_x = float(lx - 8u) / float(pc.box_w - 16u);
         hud = (frac_x <= pc.vram_ratio) ? float4(0.20, 0.85, 0.60, 0.95) : float4(0.15, 0.17, 0.22, 0.85);
-    } else if (ly >= 18u && ly < 24u && lx >= 8u && lx + 8u < pc.box_w) {
-        float frac_x = float(lx - 8u) / float(max(pc.box_w - 16u, 1u));
+    } else if (ly >= 18u && ly < 24u && lx >= 8u && pc.box_w > 16u && lx < pc.box_w - 8u) {
+        float frac_x = float(lx - 8u) / float(pc.box_w - 16u);
         hud = (frac_x <= pc.ram_ratio) ? float4(0.25, 0.60, 0.95, 0.95) : float4(0.15, 0.17, 0.22, 0.85);
-    } else if (pc.sample_count > 0u && ly >= 30u && ly + 6u < pc.box_h && lx >= 8u && lx + 8u < pc.box_w) {
+    } else if (pc.sample_count > 0u && pc.box_w > 16u && pc.box_h > 36u &&
+               ly >= 30u && ly < pc.box_h - 6u && lx >= 8u && lx < pc.box_w - 8u) {
         // Rolling frametime sparkline (0..33.3 ms scale)
-        uint32_t graph_w = max(pc.box_w - 16u, 1u);
-        uint32_t graph_h = max(pc.box_h - 36u, 1u);
+        uint32_t graph_w = pc.box_w - 16u;
+        uint32_t graph_h = pc.box_h - 36u;
         uint32_t s_idx = min(((lx - 8u) * pc.sample_count) / graph_w, pc.sample_count - 1u);
         float *ft = (float *)pc.frametimes_addr;
         float ms = clamp(ft[s_idx], 0.0, 33.33);

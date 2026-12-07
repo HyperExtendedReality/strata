@@ -30,21 +30,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint a = (p >> 24u) & 0xFFu;
         dst32[idx] = r | (g << 8u) | (b << 16u) | (a << 24u);
     } else if (pc.mode == 1u) {
-        // R10G10B10A2_UNORM -> RGBA8_UNORM
+        // R10G10B10A2_UNORM -> RGBA8_UNORM (round-to-nearest)
         uint p = src32[idx];
-        uint r = ((p >> 0u) & 0x3FFu) >> 2u;
-        uint g = ((p >> 10u) & 0x3FFu) >> 2u;
-        uint b = ((p >> 20u) & 0x3FFu) >> 2u;
+        uint r = (((p >> 0u) & 0x3FFu) * 255u + 511u) / 1023u;
+        uint g = (((p >> 10u) & 0x3FFu) * 255u + 511u) / 1023u;
+        uint b = (((p >> 20u) & 0x3FFu) * 255u + 511u) / 1023u;
         uint a = ((p >> 30u) & 0x3u) * 85u;
         dst32[idx] = r | (g << 8u) | (b << 16u) | (a << 24u);
     } else {
-        // R16G16B16A16_UNORM (2 dwords/pixel) -> RGBA8_UNORM
+        // R16G16B16A16_UNORM (2 dwords/pixel) -> RGBA8_UNORM (round-to-nearest)
         uint lo = src32[idx * 2u];
         uint hi = src32[idx * 2u + 1u];
-        uint r = (lo >> 8u) & 0xFFu;
-        uint g = (lo >> 24u) & 0xFFu;
-        uint b = (hi >> 8u) & 0xFFu;
-        uint a = (hi >> 24u) & 0xFFu;
+        uint r = ((lo & 0xFFFFu) * 255u + 32767u) / 65535u;
+        uint g = (((lo >> 16u) & 0xFFFFu) * 255u + 32767u) / 65535u;
+        uint b = ((hi & 0xFFFFu) * 255u + 32767u) / 65535u;
+        uint a = (((hi >> 16u) & 0xFFFFu) * 255u + 32767u) / 65535u;
         dst32[idx] = r | (g << 8u) | (b << 16u) | (a << 24u);
     }
 }

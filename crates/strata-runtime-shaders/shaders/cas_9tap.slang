@@ -13,8 +13,8 @@ struct Cas9TapPush {
 ConstantBuffer<Cas9TapPush> pc;
 
 float3 load_rgb(uint32_t *buf, int x, int y, int w, int h) {
-    int cx = clamp(x, 0, w - 1);
-    int cy = clamp(y, 0, h - 1);
+    int cx = clamp(x, 0, max(w - 1, 0));
+    int cy = clamp(y, 0, max(h - 1, 0));
     uint32_t p = buf[cy * w + cx];
     return float3(
         float(p & 0xffu) / 255.0,
@@ -26,7 +26,7 @@ float3 load_rgb(uint32_t *buf, int x, int y, int w, int h) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= pc.width || dtid.y >= pc.height) {
+    if (pc.width == 0u || pc.height == 0u || dtid.x >= pc.width || dtid.y >= pc.height) {
         return;
     }
     int w = int(pc.width);
@@ -63,15 +63,16 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float3 amp = clamp(min(mn, 2.0 - mx) * rcp_mx, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
     amp = sqrt(amp);
 
-    float peak = -1.0 / lerp(8.0, 5.0, clamp(pc.sharpness, 0.0, 1.0));
+    float sharpness = isfinite(pc.sharpness) ? clamp(pc.sharpness, 0.0, 1.0) : 0.0;
+    float peak = -1.0 / lerp(8.0, 5.0, sharpness);
     float3 w_cas = amp * peak;
-    float3 rcp_w = 1.0 / (1.0 + 4.0 * w_cas);
+    float3 rcp_w = 1.0 / max(1.0 + 4.0 * w_cas, float3(1e-5, 1e-5, 1e-5));
     float3 out_rgb = clamp((b * w_cas + d * w_cas + f * w_cas + h_px * w_cas + e) * rcp_w,
                            float3(0.0, 0.0, 0.0),
                            float3(1.0, 1.0, 1.0));
 
     // Hue-preserving shadow lift clamped strictly below 0.28.
-    float lift = clamp(pc.shadow_lift, 0.0, 0.27);
+    float lift = isfinite(pc.shadow_lift) ? clamp(pc.shadow_lift, 0.0, 0.27) : 0.0;
     if (lift > 0.0) {
         float luma = max(0.2126 * out_rgb.x + 0.7152 * out_rgb.y + 0.0722 * out_rgb.z, 1e-5);
         float target = luma + lift * max(1.0 - luma, 0.0);

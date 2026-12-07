@@ -23,15 +23,31 @@ ConstantBuffer<ScatterUploadPush> pc;
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t idx = dtid.x;
-    if (idx >= pc.count) {
+    if (idx >= pc.count || pc.dst_addr == 0ul) {
         return;
     }
-    uint32_t *dst = (uint32_t *)pc.dst_addr;
     if (pc.mode == 0u) {
-        ScatterEntry *entries = (ScatterEntry *)pc.entries_addr;
-        ScatterEntry e = entries[idx];
-        dst[e.dword_offset] = e.value;
+        if (pc.entries_addr == 0ul) {
+            return;
+        }
+        uint64_t entry_addr = pc.entries_addr + uint64_t(idx) * 8ull;
+        if (entry_addr < pc.entries_addr) {
+            return;
+        }
+        ScatterEntry e = *(ScatterEntry *)entry_addr;
+        if (e.dword_offset == 0xFFFFFFFFu) {
+            return;
+        }
+        uint64_t dst_target = pc.dst_addr + uint64_t(e.dword_offset) * 4ull;
+        if (dst_target < pc.dst_addr) {
+            return;
+        }
+        *(uint32_t *)dst_target = e.value;
     } else {
-        dst[idx] = pc.fill_value;
+        uint64_t dst_target = pc.dst_addr + uint64_t(idx) * 4ull;
+        if (dst_target < pc.dst_addr) {
+            return;
+        }
+        *(uint32_t *)dst_target = pc.fill_value;
     }
 }

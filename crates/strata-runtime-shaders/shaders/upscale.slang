@@ -34,8 +34,8 @@ uint pack(float4 c) {
 }
 
 float4 src_at(int x, int y) {
-    x = clamp(x, 0, int(pc.src_w) - 1);
-    y = clamp(y, 0, int(pc.src_h) - 1);
+    x = clamp(x, 0, max(int(pc.src_w) - 1, 0));
+    y = clamp(y, 0, max(int(pc.src_h) - 1, 0));
     uint *s = (uint *)pc.src;
     return unpack(s[uint(y) * pc.src_w + uint(x)]);
 }
@@ -57,7 +57,8 @@ float cubic(float t) {
 }
 
 void easu_main(uint3 id) {
-    if (id.x >= pc.dst_w || id.y >= pc.dst_h) {
+    if (pc.src_w == 0u || pc.src_h == 0u || pc.dst_w == 0u || pc.dst_h == 0u ||
+        id.x >= pc.dst_w || id.y >= pc.dst_h) {
         return;
     }
     // Output pixel centre in source texel space.
@@ -66,11 +67,17 @@ void easu_main(uint3 id) {
     int2 b = int2(floor(p));
     float2 f = p - float2(b);
 
+    // Fetch nearest 2x2 once; reused for luma gradient, 4x4 filter, and deringing (16 BDA loads/px).
+    float4 c00 = src_at(b.x, b.y);
+    float4 c10 = src_at(b.x + 1, b.y);
+    float4 c01 = src_at(b.x, b.y + 1);
+    float4 c11 = src_at(b.x + 1, b.y + 1);
+
     // Gradient of the nearest 2x2 (Sobel-like on luma).
-    float l00 = luma(src_at(b.x, b.y));
-    float l10 = luma(src_at(b.x + 1, b.y));
-    float l01 = luma(src_at(b.x, b.y + 1));
-    float l11 = luma(src_at(b.x + 1, b.y + 1));
+    float l00 = luma(c00);
+    float l10 = luma(c10);
+    float l01 = luma(c01);
+    float l11 = luma(c11);
     float2 g = float2((l10 - l00) + (l11 - l01), (l01 - l00) + (l11 - l10));
     float glen = length(g);
     // Edge direction (along the edge) and how strong the edge is.
@@ -88,17 +95,25 @@ void easu_main(uint3 id) {
             float da = dot(d, dir) / along;
             float dc = dot(d, float2(-dir.y, dir.x)) / across;
             float w = cubic(da) * cubic(dc);
-            sum += w * src_at(b.x + i, b.y + j);
+            float4 tap;
+            if (j == 0 && i == 0) {
+                tap = c00;
+            } else if (j == 0 && i == 1) {
+                tap = c10;
+            } else if (j == 1 && i == 0) {
+                tap = c01;
+            } else if (j == 1 && i == 1) {
+                tap = c11;
+            } else {
+                tap = src_at(b.x + i, b.y + j);
+            }
+            sum += w * tap;
             wsum += w;
         }
     }
     float4 c = sum / max(wsum, 1e-5);
 
     // Deringing: stay within the nearest 2x2's colours.
-    float4 c00 = src_at(b.x, b.y);
-    float4 c10 = src_at(b.x + 1, b.y);
-    float4 c01 = src_at(b.x, b.y + 1);
-    float4 c11 = src_at(b.x + 1, b.y + 1);
     float4 lo = min(min(c00, c10), min(c01, c11));
     float4 hi = max(max(c00, c10), max(c01, c11));
     c = clamp(c, lo, hi);
@@ -109,7 +124,7 @@ void easu_main(uint3 id) {
 
 void rcas_main(uint3 id) {
     // Operates at the output size: src is `dst_w` x `dst_h` here.
-    if (id.x >= pc.dst_w || id.y >= pc.dst_h) {
+    if (pc.dst_w == 0u || pc.dst_h == 0u || id.x >= pc.dst_w || id.y >= pc.dst_h) {
         return;
     }
     int x = int(id.x);
@@ -130,9 +145,10 @@ void rcas_main(uint3 id) {
     float3 lim_lo = mn / max(4.0 * mx, 1e-5);
     float3 lim_hi = (1.0 - mx) / max(4.0 * (1.0 - mn), 1e-5);
     float3 lim = min(lim_lo, lim_hi);
-    float lobe = -saturate(min(lim.r, min(lim.g, lim.b))) * (0.25 * saturate(pc.sharpness));
+    float sharpness = isfinite(pc.sharpness) ? clamp(pc.sharpness, 0.0, 1.0) : 0.0;
+    float lobe = -saturate(min(lim.r, min(lim.g, lim.b))) * (0.25 * sharpness);
     float3 cross = n.rgb + so.rgb + we.rgb + ea.rgb;
-    float3 c = (e.rgb + lobe * cross) / (1.0 + 4.0 * lobe);
+    float3 c = (e.rgb + lobe * cross) / max(1.0 + 4.0 * lobe, 1e-5);
 
     uint *dst = (uint *)pc.dst;
     dst[id.y * pc.dst_w + id.x] = pack(float4(clamp(c, mn, mx), e.a));

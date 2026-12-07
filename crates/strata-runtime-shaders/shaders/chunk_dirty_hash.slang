@@ -18,10 +18,17 @@ ConstantBuffer<ChunkDirtyHashPush> pc;
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t chunk = dtid.x;
-    if (chunk >= pc.chunk_count) {
+    if (chunk >= pc.chunk_count || pc.src_addr == 0ul || pc.prev_hash_addr == 0ul || pc.dirty_flags_addr == 0ul) {
         return;
     }
-    uint32_t *src = (uint32_t *)(pc.src_addr + uint64_t(chunk) * 64ull);
+    if ((pc.src_addr & 3ul) != 0ul || (pc.prev_hash_addr & 3ul) != 0ul || (pc.dirty_flags_addr & 3ul) != 0ul) {
+        return;
+    }
+    uint64_t chunk_addr = pc.src_addr + uint64_t(chunk) * 64ull;
+    if (chunk_addr < pc.src_addr) {
+        return;
+    }
+    uint32_t *src = (uint32_t *)chunk_addr;
     uint32_t h = 0x811C9DC5u ^ chunk;
     [unroll]
     for (uint32_t i = 0u; i < 16u; ++i) {

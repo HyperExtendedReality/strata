@@ -24,13 +24,17 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         uint32_t packed = ((uint32_t *)pc.src_addr)[idx];
         uint32_t d24 = packed & 0x00FFFFFFu;
         uint32_t s8 = (packed >> 24) & 0xFFu;
+        // IEEE-754 division by D24_MAX is correctly rounded in float32, preserving
+        // exact 24-bit UNORM round-trip for EQUAL depth tests.
         float df = float(d24) / D24_MAX;
         uint32_t *dst = (uint32_t *)pc.dst_addr;
         dst[idx * 2u] = asuint(df);
         dst[idx * 2u + 1u] = s8;
     } else {
         uint32_t *src = (uint32_t *)pc.src_addr;
-        float df = clamp(asfloat(src[idx * 2u]), 0.0, 1.0);
+        float raw_df = asfloat(src[idx * 2u]);
+        // Guard NaN before clamp (SPIR-V FClamp is undefined on NaN).
+        float df = isnan(raw_df) ? 0.0 : clamp(raw_df, 0.0, 1.0);
         uint32_t s8 = src[idx * 2u + 1u] & 0xFFu;
         // Round-to-nearest-even to 24-bit UNORM.
         float scaled = df * D24_MAX;

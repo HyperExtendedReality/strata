@@ -78,12 +78,31 @@ fn spirv_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+fn mapping_spirv_words() -> &'static [u32] {
+    static WORDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| spirv_words(strata_runtime_shaders::BMA_MAPPING_SPV))
+}
+
+fn has_spec_id(words: &[u32], spec_id: u32) -> bool {
+    // OpDecorate (71, 4 words) <target> SpecId(1) <id>
+    words
+        .windows(4)
+        .any(|w| w[0] == (4 << 16) | 71 && w[2] == 1 && w[3] == spec_id)
+}
+
 /// Whether `words` declares the BMA table spec constants.
 pub fn uses_bma_table(words: &[u32]) -> bool {
-    // OpDecorate (71, 4 words) <target> SpecId(1) <id>
-    words.windows(4).any(|w| {
-        w[0] == (4 << 16) | 71 && w[2] == 1 && w[3] == strata_shader::bma::SPEC_ID_TABLE_LO
-    })
+    has_spec_id(words, strata_shader::bma::SPEC_ID_TABLE_LO)
+}
+
+/// Whether `words` declares the BMA child-prior threshold spec constant.
+pub fn uses_bma_prior(words: &[u32]) -> bool {
+    has_spec_id(words, strata_shader::bma::SPEC_ID_PRIOR_THRESHOLD)
+}
+
+/// Child-prior pruning threshold from `STRATA_BVH_BMA_PRIOR` (`0.0` disables).
+pub fn prior_threshold() -> f32 {
+    strata_shader::bma::prior_threshold_from_env()
 }
 
 impl ComputeRunner {
@@ -156,7 +175,7 @@ impl ComputeRunner {
             let Some(cfg) = t.cfg else { return Ok(()) };
             (t.address(), cfg, t.path_dwords(), t.entries())
         };
-        let words = spirv_words(strata_runtime_shaders::BMA_MAPPING_SPV);
+        let words = mapping_spirv_words();
         let flags = strata_shader::bma::FLAG_ENABLED
             | if cfg.primary {
                 strata_shader::bma::FLAG_PRIMARY
@@ -167,12 +186,12 @@ impl ComputeRunner {
             // Mode 0 over a zero sample generation maps nothing but borders,
             // and with empty paths every entry becomes 0.
             let pc = mapping_push(addr, 0, &cfg, 1, flags, paths);
-            self.dispatch_spirv(&words, &pc, [paths.div_ceil(64).max(1), 1, 1])?;
+            self.dispatch_spirv(words, &pc, [paths.div_ceil(64).max(1), 1, 1])?;
             let pc = mapping_push(addr, 0, &cfg, 0, flags, entries);
-            self.dispatch_spirv(&words, &pc, [entries.div_ceil(64).max(1), 1, 1])?;
+            self.dispatch_spirv(words, &pc, [entries.div_ceil(64).max(1), 1, 1])?;
         }
         let pc = mapping_push(addr, new_root, &cfg, 1, flags, paths);
-        self.dispatch_spirv(&words, &pc, [paths.div_ceil(64).max(1), 1, 1])
+        self.dispatch_spirv(words, &pc, [paths.div_ceil(64).max(1), 1, 1])
     }
 
     /// The frame boundary: maps this frame's sampled paths into shortcuts
@@ -187,9 +206,9 @@ impl ComputeRunner {
             let root = std::mem::take(&mut t.pending_root);
             (t.address(), cfg, t.entries(), root)
         };
-        let words = spirv_words(strata_runtime_shaders::BMA_MAPPING_SPV);
+        let words = mapping_spirv_words();
         let pc = mapping_push(addr, 0, &cfg, 0, 0, entries);
-        self.dispatch_spirv(&words, &pc, [entries.div_ceil(64).max(1), 1, 1])?;
+        self.dispatch_spirv(words, &pc, [entries.div_ceil(64).max(1), 1, 1])?;
         self.bma_reset(root, false)
     }
 

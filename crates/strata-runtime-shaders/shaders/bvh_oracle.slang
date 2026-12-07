@@ -35,7 +35,7 @@ void cmpSwap(inout float da, inout float db, inout uint32_t ha, inout uint32_t h
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t idx = dtid.x;
-    if (idx >= pc.count) {
+    if (idx >= pc.count || pc.rays_addr == 0ul || pc.nodes_addr == 0ul || pc.results_addr == 0ul) {
         return;
     }
 
@@ -43,7 +43,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     Box32NodeData node = ((Box32NodeData *)pc.nodes_addr)[idx];
 
     uint32_t hits[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
-    float dists[4] = { 1.0 / 0.0, 1.0 / 0.0, 1.0 / 0.0, 1.0 / 0.0 };
+    float inf = asfloat(0x7F800000u);
+    float dists[4] = { inf, inf, inf, inf };
     float priors[4] = {
         f16tof32(node.meta[2] & 0xFFFFu), f16tof32(node.meta[2] >> 16),
         f16tof32(node.meta[3] & 0xFFFFu), f16tof32(node.meta[3] >> 16)

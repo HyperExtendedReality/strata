@@ -21,12 +21,27 @@ ConstantBuffer<ClampPush> pc;
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t idx = dtid.x;
-    if (idx >= pc.entry_count) {
+    if (idx >= pc.entry_count || pc.entries_addr == 0ul) {
         return;
     }
 
     ClampEntry e = ((ClampEntry *)pc.entries_addr)[idx];
+    if (e.args_addr == 0ul) {
+        return;
+    }
+
     uint32_t *args = (uint32_t *)e.args_addr;
-    args[0] = min(args[0], e.max_count);
-    args[1] = min(args[1], e.max_inst);
+    uint32_t count = min(args[0], e.max_count);
+    uint32_t inst = min(args[1], e.max_inst);
+    if (count == 0u || inst == 0u) {
+        args[0] = 0u;
+        args[1] = 0u;
+        args[2] = 0u;
+        args[3] = 0u;
+    } else {
+        args[0] = count;
+        args[1] = inst;
+        args[2] = min(args[2], e.max_count);
+        args[3] = min(args[3], e.max_inst);
+    }
 }

@@ -22,6 +22,9 @@ ConstantBuffer<MeshIndirectPush> pc;
 
 groupshared TaskPayload g_payload;
 
+static const uint32_t MAX_TOTAL_GROUPS = 1u << 20;
+static const uint32_t WORK_BUDGET = 1u << 27;
+
 [shader("amplification")]
 [numthreads(1, 1, 1)]
 void main(uint3 gid : SV_GroupID) {
@@ -30,7 +33,7 @@ void main(uint3 gid : SV_GroupID) {
     uint32_t gy = 0u;
     uint32_t gz = 0u;
 
-    if (idx < pc.record_count) {
+    if (idx < pc.record_count && pc.records_addr != 0ul) {
         uint32_t *rec = ((uint32_t *)pc.records_addr) + idx * 3u;
         uint32_t cap = (pc.max_groups_per_dim > 0u) ? pc.max_groups_per_dim : 65535u;
         gx = min(rec[0], cap);
@@ -40,10 +43,42 @@ void main(uint3 gid : SV_GroupID) {
             gy = 1u;
             gz = 1u;
         }
-        if (pc.budget_addr != 0ul) {
-            uint32_t total = gx * gy * gz;
+        uint64_t yz = uint64_t(gy) * uint64_t(gz);
+        if (yz == 0ul || gx == 0u) {
+            gx = 0u;
+            gy = 0u;
+            gz = 0u;
+        } else {
+            uint64_t max_x = uint64_t(MAX_TOTAL_GROUPS) / yz;
+            gx = uint32_t(min(uint64_t(gx), max_x));
+            if (gx == 0u) {
+                gy = 0u;
+                gz = 0u;
+            }
+        }
+        uint32_t total = gx * gy * gz;
+        if (pc.budget_addr != 0ul && total > 0u) {
             uint32_t *budget = (uint32_t *)pc.budget_addr;
-            budget[idx] = total;
+            uint32_t cur = budget[0];
+            bool fits = false;
+            for (uint32_t attempt = 0u; attempt < 64u; ++attempt) {
+                if (cur >= WORK_BUDGET || total > WORK_BUDGET - cur) {
+                    fits = false;
+                    break;
+                }
+                uint32_t prev = 0u;
+                InterlockedCompareExchange(budget[0], cur, cur + total, prev);
+                if (prev == cur) {
+                    fits = true;
+                    break;
+                }
+                cur = prev;
+            }
+            if (!fits) {
+                gx = 0u;
+                gy = 0u;
+                gz = 0u;
+            }
         }
     }
 

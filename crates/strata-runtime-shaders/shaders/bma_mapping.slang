@@ -47,6 +47,9 @@ uint32_t hdr(uint32_t off) {
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t idx = dtid.x;
+    if (pc.table_addr == 0ul) {
+        return;
+    }
     uint32_t *t = (uint32_t *)pc.table_addr;
     if (pc.mode == 1u) {
         if (idx == 0u && pc.new_root != 0ull) {
@@ -69,6 +72,9 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t tiles_x = hdr(H_TILES_X);
     uint32_t tiles_y = hdr(H_TILES_Y);
     uint32_t rays = hdr(H_RAYS);
+    if (rays == 0u || tiles_x == 0u || tiles_y == 0u) {
+        return;
+    }
     uint32_t depth = hdr(H_DEPTH);
     uint32_t paths = hdr(H_PATHS_OFFSET) / 4;
     uint32_t r = idx % rays;

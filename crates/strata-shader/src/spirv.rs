@@ -156,6 +156,7 @@ const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 
 const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
 const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_I_ADD: u16 = 234;
@@ -434,6 +435,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             | SsaOp::WaveBallot64Paired(_, _)
             | SsaOp::WaveReadFirstLane(_)
             | SsaOp::WaveShuffle { .. }
+            | SsaOp::WavePermute { .. }
             | SsaOp::WaveAny(_)
             | SsaOp::ImageQuerySize { .. }
             | SsaOp::Alu {
@@ -460,7 +462,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             !i.dead
                 && matches!(
                     &i.op,
-                    SsaOp::ImageQuerySize { .. } | SsaOp::ImageSample { .. }
+                    SsaOp::ImageQuerySize { .. }
+                        | SsaOp::ImageSample { .. }
+                        | SsaOp::ImageSampleDref { .. }
+                        | SsaOp::ImageGather { .. }
                 )
         });
     if uses_image_query {
@@ -1348,6 +1353,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         id
                     });
                 }
+                SsaOp::MemoryBarrier { scope, semantics } => {
+                    for &v in &[*scope, *semantics] {
+                        const_u32.entry(v).or_insert_with(|| {
+                            let id = w.id();
+                            w.inst(OP_CONSTANT, &[t_u32, id, v]);
+                            id
+                        });
+                    }
+                }
                 SsaOp::ConstF32(bits) => {
                     const_f32.entry(*bits).or_insert_with(|| {
                         let id = w.id();
@@ -1752,6 +1766,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     for bi in block_order(module) {
         let block = &module.blocks[bi];
         w.inst(OP_LABEL, &[block_labels[bi]]);
+        let mut block_sampler_cache = crate::compiler_fixes::SamplerHandleCache::default();
 
         // SPIR-V requires Function-storage-class OpVariable declarations at the very
         // start of the entry block (before any other instructions).
@@ -2718,7 +2733,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
-                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let si = sampled_image(
+                        &mut w,
+                        &img_ids,
+                        di,
+                        *slot,
+                        &const_u32,
+                        &mut block_sampler_cache,
+                    );
                     let const_off = ext
                         .const_offset
                         .map(|o| const_offsets[&(const_offset_components(*dim), o)]);
@@ -2732,6 +2754,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         si,
                         ext,
                         lod.map(|l| val_map[&l]),
+                        *implicit,
+                        bias.map(|b| val_map[&b]),
+                        c_fzero,
                         [val_map[u], val_map[v], val_map[wc]],
                         &val_map,
                     );
@@ -2815,7 +2840,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
-                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let si = sampled_image(
+                        &mut w,
+                        &img_ids,
+                        di,
+                        *slot,
+                        &const_u32,
+                        &mut block_sampler_cache,
+                    );
                     let const_off = ext
                         .const_offset
                         .map(|o| const_offsets[&(const_offset_components(*dim), o)]);
@@ -2829,6 +2861,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         si,
                         ext,
                         lod.map(|l| val_map[&l]),
+                        *implicit,
+                        None,
+                        c_fzero,
                         [val_map[u], val_map[v], val_map[wc]],
                         &val_map,
                     );
@@ -2850,7 +2885,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         if let Some(b) = ext.bias {
                             ops.extend([IMG_OP_BIAS, val_map[&b]]);
                         }
-                        image_inst(&mut w, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, &ops, 5, const_off);
+                        image_inst(
+                            &mut w,
+                            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                            &ops,
+                            5,
+                            const_off,
+                        );
                     } else {
                         let base = if *implicit {
                             query_lod(&mut w, &cube_ids, *dim, si, coord, [cu, cv, cw])
@@ -2897,7 +2938,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
-                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let si = sampled_image(
+                        &mut w,
+                        &img_ids,
+                        di,
+                        *slot,
+                        &const_u32,
+                        &mut block_sampler_cache,
+                    );
                     let const_off = ext
                         .const_offset
                         .map(|o| const_offsets[&(const_offset_components(*dim), o)]);
@@ -2911,6 +2959,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         si,
                         ext,
                         None,
+                        false,
+                        None,
+                        c_fzero,
                         [val_map[u], val_map[v], val_map[wc]],
                         &val_map,
                     );
@@ -2986,7 +3037,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     w: wc,
                 } => {
                     let di = dim_index(*dim);
-                    let si = sampled_image(&mut w, &img_ids, di, *slot, &const_u32);
+                    let si = sampled_image(
+                        &mut w,
+                        &img_ids,
+                        di,
+                        *slot,
+                        &const_u32,
+                        &mut block_sampler_cache,
+                    );
                     let coord =
                         sample_coord(&mut w, &cube_ids, *dim, val_map[u], val_map[v], val_map[wc]);
                     let lod2 = w.id();
@@ -3520,6 +3578,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
                     val_map.insert(inst.id, c_zero);
                 }
+                SsaOp::MemoryBarrier { scope, semantics } => {
+                    let c_scope = const_u32[scope];
+                    let c_sem = const_u32[semantics];
+                    w.inst(OP_MEMORY_BARRIER, &[c_scope, c_sem]);
+                    val_map.insert(inst.id, c_zero);
+                }
                 SsaOp::LdsLoadU32 { byte_addr } => {
                     let lds = lds_var.unwrap();
                     let raw_idx = w.id();
@@ -3927,31 +3991,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         }
                         let slab_hit = w.id();
                         w.inst(OP_F_ORD_LESS_THAN_EQUAL, &[t_bool, slab_hit, tmin, tmax]);
-                        let mut hit = w.id();
+                        let hit = w.id();
                         w.inst(OP_LOGICAL_AND, &[t_bool, hit, valid, slab_hit]);
-                        if let (Some(thresh), Some(priors)) = (bma_prior_spec, child_priors) {
-                            let d_pos = w.id();
-                            w.inst(
-                                OP_EXT_INST,
-                                &[t_f32, d_pos, glsl_ext, GLSL_FMAX, tmin, c_fzero],
-                            );
-                            let denom = w.id();
-                            w.inst(OP_F_ADD, &[t_f32, denom, c_fone, d_pos]);
-                            let prob = w.id();
-                            w.inst(OP_F_DIV, &[t_f32, prob, priors[child as usize], denom]);
-                            let disabled = w.id();
-                            w.inst(
-                                OP_F_ORD_LESS_THAN_EQUAL,
-                                &[t_bool, disabled, thresh, c_fzero],
-                            );
-                            let pass = w.id();
-                            w.inst(OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, pass, prob, thresh]);
-                            let keep = w.id();
-                            w.inst(OP_LOGICAL_OR, &[t_bool, keep, disabled, pass]);
-                            let pruned_hit = w.id();
-                            w.inst(OP_LOGICAL_AND, &[t_bool, pruned_hit, hit, keep]);
-                            hit = pruned_hit;
-                        }
                         let res_id = w.id();
                         w.inst(OP_SELECT, &[t_u32, res_id, hit, cid, c_invalid_node]);
                         let res_dist = w.id();
@@ -3959,6 +4000,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         out_ids[child as usize] = res_id;
                         out_dists[child as usize] = res_dist;
                     }
+                    let mut out_priors = child_priors;
                     // 5-comparator sorting network (nearest hit first):
                     // (0,2), (1,3), (0,1), (2,3), (1,2)
                     for (a, b) in [(0usize, 2usize), (1, 3), (0, 1), (2, 3), (1, 2)] {
@@ -3979,6 +4021,42 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         out_dists[b] = max_d;
                         out_ids[a] = min_id;
                         out_ids[b] = max_id;
+                        if let Some(ref mut priors) = out_priors {
+                            let min_p = w.id();
+                            w.inst(OP_SELECT, &[t_f32, min_p, swap, priors[b], priors[a]]);
+                            let max_p = w.id();
+                            w.inst(OP_SELECT, &[t_f32, max_p, swap, priors[a], priors[b]]);
+                            priors[a] = min_p;
+                            priors[b] = max_p;
+                        }
+                    }
+                    if let (Some(thresh), Some(priors)) = (bma_prior_spec, out_priors) {
+                        let disabled = w.id();
+                        w.inst(
+                            OP_F_ORD_LESS_THAN_EQUAL,
+                            &[t_bool, disabled, thresh, c_fzero],
+                        );
+                        for k in 1..4usize {
+                            let d_pos = w.id();
+                            w.inst(
+                                OP_EXT_INST,
+                                &[t_f32, d_pos, glsl_ext, GLSL_FMAX, out_dists[k], c_fzero],
+                            );
+                            let denom = w.id();
+                            w.inst(OP_F_ADD, &[t_f32, denom, c_fone, d_pos]);
+                            let prob = w.id();
+                            w.inst(OP_F_DIV, &[t_f32, prob, priors[k], denom]);
+                            let pass = w.id();
+                            w.inst(OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, pass, prob, thresh]);
+                            let keep = w.id();
+                            w.inst(OP_LOGICAL_OR, &[t_bool, keep, disabled, pass]);
+                            let pruned_id = w.id();
+                            w.inst(
+                                OP_SELECT,
+                                &[t_u32, pruned_id, keep, out_ids[k], c_invalid_node],
+                            );
+                            out_ids[k] = pruned_id;
+                        }
                     }
                     let hit_res = w.id();
                     w.inst(
@@ -4503,12 +4581,15 @@ struct ImgIds {
 }
 
 /// `textures*[slot]` of class `di` combined with `samplers[slot]`.
+/// Deduplicates `OpAccessChain` + `OpLoad` of `samplers[slot]` within the current block
+/// via `SamplerHandleCache`.
 fn sampled_image(
     w: &mut Writer,
     ids: &ImgIds,
     di: usize,
     slot: u32,
     const_u32: &HashMap<u32, u32>,
+    sampler_cache: &mut crate::compiler_fixes::SamplerHandleCache,
 ) -> u32 {
     let pi = w.id();
     w.inst(
@@ -4522,18 +4603,21 @@ fn sampled_image(
     );
     let img = w.id();
     w.inst(OP_LOAD, &[ids.t_img[di], img, pi]);
-    let ps = w.id();
-    w.inst(
-        OP_ACCESS_CHAIN,
-        &[
-            ids.t_ptr_sampler,
-            ps,
-            ids.samp_var.unwrap(),
-            const_u32[&slot],
-        ],
-    );
-    let smp = w.id();
-    w.inst(OP_LOAD, &[ids.t_sampler, smp, ps]);
+    let smp = sampler_cache.get_or_insert_with(&[slot, 0, 0, 0], || {
+        let ps = w.id();
+        w.inst(
+            OP_ACCESS_CHAIN,
+            &[
+                ids.t_ptr_sampler,
+                ps,
+                ids.samp_var.unwrap(),
+                const_u32[&slot],
+            ],
+        );
+        let loaded = w.id();
+        w.inst(OP_LOAD, &[ids.t_sampler, loaded, ps]);
+        loaded
+    });
     let si = w.id();
     w.inst(OP_SAMPLED_IMAGE, &[ids.t_sampled[di], si, img, smp]);
     si
@@ -4591,6 +4675,9 @@ fn sample_ext_coords(
     si: u32,
     ext: &crate::ssa::SampleExt,
     lod: Option<u32>,
+    implicit: bool,
+    bias: Option<u32>,
+    c_fzero: u32,
     mut uvw: [u32; 3],
     val_map: &HashMap<ValueId, u32>,
 ) -> (u32, u32, u32) {
@@ -4600,10 +4687,44 @@ fn sample_ext_coords(
     let off = val_map[&off];
     let img = w.id();
     w.inst(OP_IMAGE, &[ids.t_img[di], img, si]);
-    let level = match lod {
+    let mut eff_lod = if implicit {
+        Some(query_lod(w, c, dim, si, uvw[0], uvw))
+    } else {
+        lod
+    };
+    if let Some(b) = bias.or_else(|| ext.bias.map(|b| val_map[&b])) {
+        eff_lod = Some(match eff_lod {
+            Some(l) => {
+                let sum = w.id();
+                w.inst(OP_F_ADD, &[c.t_f32, sum, l, b]);
+                sum
+            }
+            None => b,
+        });
+    }
+    if let Some(min_lod) = ext.min_lod {
+        let m = val_map[&min_lod];
+        eff_lod = Some(match eff_lod {
+            Some(l) => {
+                let clamped = w.id();
+                w.inst(
+                    OP_EXT_INST,
+                    &[c.t_f32, clamped, e.glsl_ext, GLSL_FMAX, l, m],
+                );
+                clamped
+            }
+            None => m,
+        });
+    }
+    let level = match eff_lod {
         Some(l) => {
+            let non_neg = w.id();
+            w.inst(
+                OP_EXT_INST,
+                &[c.t_f32, non_neg, e.glsl_ext, GLSL_FMAX, l, c_fzero],
+            );
             let u = w.id();
-            w.inst(OP_CONVERT_F_TO_U, &[c.t_u32, u, l]);
+            w.inst(OP_CONVERT_F_TO_U, &[c.t_u32, u, non_neg]);
             u
         }
         None => c.c_u[0],
@@ -4945,6 +5066,11 @@ fn emit_bma_shortcut(w: &mut Writer, t: &BmaTypes<'_>, ids: &BmaIds, node: u32) 
     let r0 = and(w, in_tree, is_sample);
     let r1 = and(w, r0, in_range);
     let rec = and(w, r1, in_d);
+    let rec_lbl = w.id();
+    let rec_merge_lbl = w.id();
+    w.inst(OP_SELECTION_MERGE, &[rec_merge_lbl, 0]);
+    w.inst(OP_BRANCH_CONDITIONAL, &[rec, rec_lbl, rec_merge_lbl]);
+    w.inst(OP_LABEL, &[rec_lbl]);
     let paths_off = ld_hdr(w, tbl, hdr::PATHS_OFFSET);
     let sd = op(w, OP_I_MUL, t.t_u32, &[slot, depth]);
     let sdd = op(w, OP_I_ADD, t.t_u32, &[sd, d]);
@@ -4952,11 +5078,10 @@ fn emit_bma_shortcut(w: &mut Writer, t: &BmaTypes<'_>, ids: &BmaIds, node: u32) 
     let rel = op(w, OP_I_ADD, t.t_u32, &[paths_off, idx]);
     let rel = to64(w, rel);
     let path_at = add64(w, tbl, rel);
-    let path_addr = op(w, OP_SELECT, t.t_u64, &[rec, path_at, sink]);
     let node_rel = op(w, OP_I_SUB, t.t_u64, &[eff, root]);
     let node_rel = op(w, OP_U_CONVERT, t.t_u32, &[node_rel]);
     let node_rel1 = op(w, OP_I_ADD, t.t_u32, &[node_rel, cu(1)]);
-    let pp = field_ptr(w, path_addr);
+    let pp = field_ptr(w, path_at);
     // Device scope, relaxed: the mapping pass runs after a queue barrier.
     // First visit wins (compare against 0).
     op(
@@ -4966,9 +5091,10 @@ fn emit_bma_shortcut(w: &mut Writer, t: &BmaTypes<'_>, ids: &BmaIds, node: u32) 
         &[pp, cu(1), cu(0), cu(0), node_rel1, cu(0)],
     );
     let sb_at = add64(w, tbl, cl(hdr::SAMPLE_BUILD));
-    let sb_addr = op(w, OP_SELECT, t.t_u64, &[rec, sb_at, sink]);
-    let sbp = field_ptr(w, sb_addr);
+    let sbp = field_ptr(w, sb_at);
     w.inst(OP_STORE, &[sbp, cur_build, MEM_ALIGNED, 4]);
+    w.inst(OP_BRANCH, &[rec_merge_lbl]);
+    w.inst(OP_LABEL, &[rec_merge_lbl]);
     eff
 }
 

@@ -12,14 +12,20 @@ struct Rgb9e5PackPush {
 ConstantBuffer<Rgb9e5PackPush> pc;
 
 uint32_t pack_rgb9e5(float3 rgb) {
-    float3 c = clamp(rgb, float3(0.0, 0.0, 0.0), float3(65408.0, 65408.0, 65408.0));
+    // Guard NaN before clamp (SPIR-V FClamp is undefined on NaN); +/-Inf clamp cleanly.
+    float3 safe_rgb = float3(
+        isnan(rgb.x) ? 0.0 : rgb.x,
+        isnan(rgb.y) ? 0.0 : rgb.y,
+        isnan(rgb.z) ? 0.0 : rgb.z
+    );
+    float3 c = clamp(safe_rgb, float3(0.0, 0.0, 0.0), float3(65408.0, 65408.0, 65408.0));
     float max_c = max(c.x, max(c.y, c.z));
     int exp_shared = max(-16, int(floor(log2(max(max_c, 1e-30)))) + 1 + 15);
     exp_shared = clamp(exp_shared, 0, 31);
     float denom = exp2(float(exp_shared - 15 - 9));
     uint32_t max_m = uint32_t(floor(max_c / denom + 0.5));
-    if (max_m == 512u) {
-        exp_shared = min(exp_shared + 1, 31);
+    if (max_m == 512u && exp_shared < 31) {
+        exp_shared += 1;
         denom *= 2.0;
     }
     uint32_t rm = min(uint32_t(floor(c.x / denom + 0.5)), 511u);

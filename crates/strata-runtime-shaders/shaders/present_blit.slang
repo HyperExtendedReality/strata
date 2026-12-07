@@ -29,8 +29,11 @@ VsOut main_vs(uint vid : SV_VertexID) {
 
 [shader("fragment")]
 float4 main_fs(VsOut inp) : SV_Target0 {
-    uint32_t x = min(uint32_t(inp.uv.x * float(pc.width)), pc.width - 1u);
-    uint32_t y = min(uint32_t(inp.uv.y * float(pc.height)), pc.height - 1u);
+    if (pc.width == 0u || pc.height == 0u) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    uint32_t x = min(uint32_t(max(inp.uv.x, 0.0) * float(pc.width)), pc.width - 1u);
+    uint32_t y = min(uint32_t(max(inp.uv.y, 0.0) * float(pc.height)), pc.height - 1u);
     uint32_t packed = ((uint32_t *)pc.src_rgba8_bda)[y * pc.width + x];
 
     float4 rgba = float4(
@@ -39,5 +42,13 @@ float4 main_fs(VsOut inp) : SV_Target0 {
         float((packed >> 16) & 0xFFu) / 255.0,
         float((packed >> 24) & 0xFFu) / 255.0
     );
-    return float4(rgba.rgb * pc.exposure, rgba.a);
+
+    float exposure = isfinite(pc.exposure) ? max(pc.exposure, 0.0) : 1.0;
+    float3 rgb = rgba.rgb;
+    if (exposure != 1.0) {
+        float3 linear_rgb = pow(max(rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+        linear_rgb = saturate(linear_rgb * exposure);
+        rgb = pow(linear_rgb, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    }
+    return float4(saturate(rgb), saturate(rgba.a));
 }

@@ -3311,6 +3311,7 @@ impl ComputeRunner {
         } else {
             None
         };
+        let bma_prior = crate::bma::uses_bma_prior(spirv_words);
         let _cache = self
             .pipeline_cache_lock
             .lock()
@@ -3338,22 +3339,38 @@ impl ComputeRunner {
                 req_sg_info = req_sg_info.required_subgroup_size(req_size);
                 stage = stage.push_next(&mut req_sg_info);
             }
-            let spec_data: [u32; 2] = bma_table.map_or([0, 0], |a| [a as u32, (a >> 32) as u32]);
+            let prior_bits = crate::bma::prior_threshold().to_bits();
+            let spec_data: [u32; 3] = bma_table.map_or([0, 0, prior_bits], |a| {
+                [a as u32, (a >> 32) as u32, prior_bits]
+            });
             let spec_bytes: Vec<u8> = spec_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let spec_entries = [
-                vk::SpecializationMapEntry::default()
-                    .constant_id(strata_shader::bma::SPEC_ID_TABLE_LO)
-                    .offset(0)
-                    .size(4),
-                vk::SpecializationMapEntry::default()
-                    .constant_id(strata_shader::bma::SPEC_ID_TABLE_HI)
-                    .offset(4)
-                    .size(4),
-            ];
+            let mut spec_entries = Vec::with_capacity(3);
+            if bma_table.is_some() {
+                spec_entries.push(
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(strata_shader::bma::SPEC_ID_TABLE_LO)
+                        .offset(0)
+                        .size(4),
+                );
+                spec_entries.push(
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(strata_shader::bma::SPEC_ID_TABLE_HI)
+                        .offset(4)
+                        .size(4),
+                );
+            }
+            if bma_prior {
+                spec_entries.push(
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(strata_shader::bma::SPEC_ID_PRIOR_THRESHOLD)
+                        .offset(8)
+                        .size(4),
+                );
+            }
             let spec_info = vk::SpecializationInfo::default()
                 .map_entries(&spec_entries)
                 .data(&spec_bytes);
-            if bma_table.is_some() {
+            if !spec_entries.is_empty() {
                 stage = stage.specialization_info(&spec_info);
             }
             let pipe_ci = [vk::ComputePipelineCreateInfo::default()
