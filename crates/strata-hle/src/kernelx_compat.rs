@@ -108,14 +108,23 @@ pub unsafe extern "system" fn map_title_physical_pages(
     address: *mut c_void,
     count: usize,
     _page_type: u32,
-    _protect: u32,
+    protect: u32,
     pages: *mut usize,
 ) -> *mut c_void {
     if pages.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    unsafe { crate::thunks::xmem_map_physical_pages_abi(address, count, pages.cast()) }
+    let mapped = unsafe { crate::thunks::xmem_map_physical_pages_abi(address, count, pages.cast()) };
+    if !mapped.is_null() && (protect & 0xF0 != 0) {
+        unsafe {
+            crate::thunks::promote_host_execute_readwrite(
+                mapped as u64,
+                count.saturating_mul(64 * 1024),
+            );
+        }
+    }
+    mapped
 }
 
 /// `UINT GetConsoleType()`: the same device-type value `XSystemGetDeviceType` reports.
@@ -254,6 +263,28 @@ fn private_bytes() -> u64 {
     0
 }
 
+/// Unified title memory accounting used by `TitleMemoryStatus`,
+/// `GlobalMemoryStatusEx`, and `XMemGetWorkingSetStatistics`.
+/// Defaults to title-owned XMem allocations (so host Vulkan/shader commit does
+/// not prematurely saturate the 85% cap); set `STRATA_TITLE_MEMORY=process` to
+/// report raw process `PrivateUsage`.
+pub(crate) fn title_memory_used_bytes(total: u64, phys_bytes: u64) -> u64 {
+    let cap = total.saturating_mul(85) / 100;
+    let use_process = crate::envx::var("STRATA_TITLE_MEMORY")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("process"));
+    let raw = if use_process {
+        private_bytes()
+    } else {
+        let tracked = crate::xmem_reserve::tracked_bytes().saturating_add(phys_bytes);
+        if tracked != 0 {
+            tracked
+        } else {
+            private_bytes()
+        }
+    };
+    raw.min(cap)
+}
+
 /// `BOOL TitleMemoryStatus(TITLEMEMORYSTATUS*)` (and the job-object variant).
 pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -> i32 {
     if out.is_null()
@@ -264,8 +295,7 @@ pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -
         return 0;
     }
     let total = crate::config::runtime().console.title_memory_bytes;
-    let cap = total.saturating_mul(85) / 100;
-    let used = private_bytes().min(cap);
+    let used = title_memory_used_bytes(total, 0);
     unsafe { out.write_unaligned(fill_memory_status(total, used)) };
     1
 }
@@ -314,8 +344,7 @@ pub unsafe extern "system" fn global_memory_status_ex(status: *mut MemoryStatusE
         }
     }
     let total = crate::config::runtime().console.title_memory_bytes;
-    let cap = total.saturating_mul(85) / 100;
-    let used = private_bytes().min(cap);
+    let used = title_memory_used_bytes(total, 0);
     let st = unsafe { &mut *status };
     apply_title_memory_status(st, total, used);
     1

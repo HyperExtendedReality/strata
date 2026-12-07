@@ -415,11 +415,15 @@ impl Below4GiBReservation {
                     fl_allocation_type: u32,
                     fl_protect: u32,
                 ) -> *mut std::ffi::c_void;
+                fn GetLastError() -> u32;
+                fn SetLastError(err: u32);
             }
+            let saved_err = unsafe { GetLastError() };
             // Scan downward from 3.5 GiB in 64 MiB steps so we stay well below 4 GiB.
             let step: usize = 64 * 1024 * 1024;
             let mut candidate: usize =
                 (FOUR_GIB_CEILING as usize).saturating_sub(size) & !(step - 1);
+            let mut found = None;
             while candidate >= 0x1000_0000 {
                 let ptr = unsafe {
                     VirtualAlloc(
@@ -432,14 +436,16 @@ impl Below4GiBReservation {
                 if !ptr.is_null() {
                     let addr = ptr as usize;
                     if (addr as u64) + (size as u64) <= FOUR_GIB_CEILING {
-                        return Some(Self { base: addr, size });
+                        found = Some(Self { base: addr, size });
+                        break;
                     }
                     // Unlikely, but if OS placed it above 4 GiB, release and keep scanning.
                     Self { base: addr, size }.release();
                 }
                 candidate = candidate.saturating_sub(step);
             }
-            None
+            unsafe { SetLastError(saved_err) };
+            found
         }
         #[cfg(not(windows))]
         {

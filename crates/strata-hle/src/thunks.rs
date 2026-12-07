@@ -189,7 +189,7 @@ fn has_execute_protect(protect: u32) -> bool {
 /// Promotes committed host pages to `PAGE_EXECUTE_READWRITE` so CPU execution
 /// succeeds (avoiding DEP `0xC0000005` faults) while keeping host pages
 /// read/write for GPU sync and write-watch.
-unsafe fn promote_host_execute_readwrite(addr: u64, len: usize) {
+pub(crate) unsafe fn promote_host_execute_readwrite(addr: u64, len: usize) {
     #[cfg(windows)]
     {
         const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -387,7 +387,7 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         return std::ptr::null_mut();
     }
     if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
-        return xmem_replace_placeholder(address, size, alloc_type);
+        return xmem_replace_placeholder(address, size, alloc_type, protect);
     }
     let commit = alloc_type & MEM_COMMIT != 0;
     let is_placeholder = (alloc_type & crate::xmem_phys::MEM_RESERVE_PLACEHOLDER != 0)
@@ -651,13 +651,21 @@ fn xmem_reserve_placeholder(
 /// takes mapped physical pages like any reservation. With `MEM_COMMIT` the
 /// piece is committed now, as the host's replace commits it in XSEmu, Darner
 /// and Leila.
-fn xmem_replace_placeholder(address: *mut c_void, size: usize, alloc_type: u32) -> *mut c_void {
+fn xmem_replace_placeholder(
+    address: *mut c_void,
+    size: usize,
+    alloc_type: u32,
+    protect: u32,
+) -> *mut c_void {
     let replaced = placeholders().replace_placeholder(address as usize, size, alloc_type);
     match replaced {
         Ok(_) if alloc_type & MEM_COMMIT != 0 => {
             let len = size.next_multiple_of(XMEM_PAGE_BYTES) as u64;
             let ok = with_hle(|g| materialize_reserved(g, address as u64, len)).flatten();
             if ok == Some(true) {
+                if has_execute_protect(protect) {
+                    unsafe { promote_host_execute_readwrite(address as u64, len as usize) };
+                }
                 address
             } else {
                 crate::crash::log_line(&format!(
@@ -803,7 +811,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
         return xmem_reserve_placeholder(address as u64, size, alloc_type, 0, protect);
     }
     if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
-        return xmem_replace_placeholder(address, size, alloc_type);
+        return xmem_replace_placeholder(address, size, alloc_type, protect);
     }
     let req_va = address as u64;
     if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0
@@ -814,6 +822,9 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
     }
     if alloc_type & MEM_COMMIT != 0 && req_va != 0 && size != 0 {
         if crate::xmem_reserve::alloc_contains(req_va, size as u64) {
+            if has_execute_protect(protect) {
+                unsafe { promote_host_execute_readwrite(address as u64, size) };
+            }
             return address;
         }
         if let Some(ok) = with_hle(|g| materialize_reserved(g, req_va, size as u64)).flatten() {
@@ -822,6 +833,8 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
                     "VirtualAlloc commit ({req_va:#x} + {size:#x}, type {alloc_type:#x}) on XMem reservation failed: {}",
                     std::io::Error::last_os_error()
                 ));
+            } else if has_execute_protect(protect) {
+                unsafe { promote_host_execute_readwrite(address as u64, size) };
             }
             return if ok { address } else { std::ptr::null_mut() };
         }
@@ -906,7 +919,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
             );
         }
         if alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER != 0 {
-            return xmem_replace_placeholder(base_address, size, alloc_type);
+            return xmem_replace_placeholder(base_address, size, alloc_type, page_protection);
         }
         let req_va = base_address as u64;
         if alloc_type & (MEM_RESET | MEM_RESET_UNDO) != 0
@@ -917,6 +930,9 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
         }
         if alloc_type & MEM_COMMIT != 0 && req_va != 0 && size != 0 {
             if crate::xmem_reserve::alloc_contains(req_va, size as u64) {
+                if has_execute_protect(page_protection) {
+                    unsafe { promote_host_execute_readwrite(base_address as u64, size) };
+                }
                 return base_address;
             }
             if let Some(ok) = with_hle(|g| materialize_reserved(g, req_va, size as u64)).flatten() {
@@ -925,6 +941,8 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
                         "VirtualAlloc2 commit ({req_va:#x} + {size:#x}, type {alloc_type:#x}) on XMem reservation failed: {}",
                         std::io::Error::last_os_error()
                     ));
+                } else if has_execute_protect(page_protection) {
+                    unsafe { promote_host_execute_readwrite(base_address as u64, size) };
                 }
                 return if ok {
                     base_address
@@ -1913,10 +1931,9 @@ unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats
         // Memory handed to the system with XMemTransferMemory is no longer the title's.
         let limit = xmem_title_memory_limit_bytes()
             .saturating_sub(XMEM_TRANSFERRED.load(std::sync::atomic::Ordering::Acquire));
-        let cap = limit.saturating_mul(85) / 100;
-        let active_bytes = (g.runtime.phys_pool.active_pages() as u64)
-            .saturating_mul(XMEM_PAGE_BYTES as u64)
-            .min(cap);
+        let phys_bytes = (g.runtime.phys_pool.active_pages() as u64)
+            .saturating_mul(XMEM_PAGE_BYTES as u64);
+        let active_bytes = crate::kernelx_compat::title_memory_used_bytes(limit, phys_bytes);
         // SAFETY: the caller's statistics block, checked non-null; only the
         // first two fields are written (the structure's size varies by GDK).
         unsafe {
@@ -2365,9 +2382,12 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
         .acquire_source_slot(&p.runner)
         .map_err(|e| e.to_string())?;
     let source = &mut p.sources[slot];
+    let _ = p.runner.flush_batch();
     let read = |a: u64, n: usize| -> Option<Vec<u8>> {
         let uma = backend.uma.lock().unwrap();
-        let host = uma.host_ptr_any(a)?;
+        let host = uma
+            .host_ptr_any(a)
+            .map_or(a as *const u8, |p| p as *const u8);
         crate::d3d12x::readable(host as u64, n)
             .then(|| unsafe { std::slice::from_raw_parts(host, n) }.to_vec())
     };
@@ -2389,9 +2409,11 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             0x1688,
         )
         .ok_or("invalid present plane descriptor")?;
-        textures
-            .color_target(&p.runner, words, &read)
-            .map_err(|e| e.to_string())?;
+        if textures.image(&words).is_none() {
+            textures
+                .color_target(&p.runner, words, &read)
+                .map_err(|e| e.to_string())?;
+        }
         descriptors.push(words);
     }
     let planes: Vec<_> = descriptors

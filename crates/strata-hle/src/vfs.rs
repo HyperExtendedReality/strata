@@ -966,7 +966,22 @@ impl Vfs {
         // the suffix from becoming a host drive prefix when joined.
         let sep = std::path::MAIN_SEPARATOR_STR;
         let path = join_guest_path(root, Path::new(&format!(".{sep}{}", parts.join(sep))));
-        contained(root, &path).then_some(path)
+        if !contained(root, &path) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let s = path.to_string_lossy();
+            if !s.starts_with(r"\\?\") && s.encode_utf16().count() >= 248 {
+                let promoted = if let Some(rest) = s.strip_prefix(r"\\") {
+                    PathBuf::from(format!(r"\\?\UNC\{rest}"))
+                } else {
+                    PathBuf::from(format!(r"\\?\{s}"))
+                };
+                return Some(promoted);
+            }
+        }
+        Some(path)
     }
     /// Mount a GDK package root directory (`G:\` and `D:\`) and the
     /// console's writable drives (`S:\` saves, `T:\` temporary files),

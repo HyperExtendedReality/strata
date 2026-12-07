@@ -293,6 +293,13 @@ pub enum ThinCommand {
         va: u64,
         value: u64,
     },
+    /// `Wait32BitValueX` / `Wait64BitValueX(va, comparison, reference)`.
+    WaitValue {
+        va: u64,
+        cmp: u32,
+        reference: u64,
+        wide: bool,
+    },
     /// `SetPredication` (`va` 0: off): later draws and dispatches are
     /// skipped when the u64 at `va` is zero (`skip_if_zero`) or non-zero.
     SetPredication {

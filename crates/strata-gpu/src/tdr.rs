@@ -405,13 +405,13 @@ pub fn default_cache_dir() -> PathBuf {
         }
     }
     #[cfg(windows)]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    if let Ok(local) = crate::envx::var("LOCALAPPDATA") {
         if !local.is_empty() {
             return PathBuf::from(local).join("strata");
         }
     }
     #[cfg(not(windows))]
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+    if let Ok(xdg) = crate::envx::var("XDG_CACHE_HOME") {
         if !xdg.is_empty() {
             return PathBuf::from(xdg).join("strata");
         }

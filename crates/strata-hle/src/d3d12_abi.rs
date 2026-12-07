@@ -2428,8 +2428,15 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
     if l.inline_buf.overflowed() {
         log_once("inline command stream: write cursor overflowed inline buffer");
     }
-    if l.inline_buf.undecoded.load(Ordering::Relaxed) != before {
-        log_once("inline command stream: packets Strata does not decode were skipped");
+    let after = l.inline_buf.undecoded.load(Ordering::Relaxed);
+    if after != before {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::crash::log_line(&format!(
+                "inline command stream: {} undecoded packet(s) skipped",
+                after.saturating_sub(before)
+            ));
+        });
     }
     l.inline_draining.store(false, Ordering::Release);
 }

@@ -1889,21 +1889,40 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe2_x(
     unsafe { cl_write64_bottom_of_pipe_x(this, va, value, 0, flags) }
 }
 
-/// `Wait32BitValueX` / `Wait64BitValueX(address, comparison, reference)`:
-/// the replay is in order, so values written earlier in the stream are
-/// already there; waits on other writers are not modelled.
-unsafe extern "system" fn cl_wait_value_x(
-    _this: *mut c_void,
-    _va: u64,
-    _cmp: u32,
-    _reference: u64,
+/// `Wait32BitValueX(address, comparison, reference)`.
+unsafe extern "system" fn cl_wait32_value_x(
+    this: *mut c_void,
+    va: u64,
+    cmp: u32,
+    reference: u32,
 ) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        crate::crash::log_line(
-            "console command list: Wait*BitValueX recorded as satisfied (in-order replay)",
-        );
-    });
+    record(
+        this,
+        ThinCommand::WaitValue {
+            va,
+            cmp,
+            reference: u64::from(reference),
+            wide: false,
+        },
+    );
+}
+
+/// `Wait64BitValueX(address, comparison, reference)`.
+unsafe extern "system" fn cl_wait64_value_x(
+    this: *mut c_void,
+    va: u64,
+    cmp: u32,
+    reference: u64,
+) {
+    record(
+        this,
+        ThinCommand::WaitValue {
+            va,
+            cmp,
+            reference,
+            wide: true,
+        },
+    );
 }
 
 /// `FillMemoryWith32BitValueX(address, bytes, value, flags)`.
@@ -2040,8 +2059,8 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[70] = pc[CMDLIST_SLOT_OM_SET_DEPTH_BOUNDS]; // OMSetDepthBoundsX
     vt[71] = slot!(cl_write32_bottom_of_pipe_x);
     vt[72] = slot!(cl_write64_bottom_of_pipe_x);
-    vt[73] = slot!(cl_wait_value_x);
-    vt[74] = slot!(cl_wait_value_x);
+    vt[73] = slot!(cl_wait32_value_x);
+    vt[74] = slot!(cl_wait64_value_x);
     vt[75] = slot!(list_noop); // SetPixelShaderDepthForceZOrderX
     vt[80] = pc[CMDLIST_SLOT_DISPATCH]; // DispatchX(x, y, z, flags)
     vt[81] = slot!(list_noop); // SetHiStencilStateX
@@ -2133,7 +2152,7 @@ pub static CONSOLE_DMA_LIST_VTABLE: [VTableSlot; DMA_LIST_VTABLE_LEN] = {
     vt[24] = slot!(cl_copy_memory_to_memory_x);
     vt[25] = slot!(dma_fill32_x);
     vt[26] = slot!(cl_write64_bottom_of_pipe_x);
-    vt[27] = slot!(cl_wait_value_x);
+    vt[27] = slot!(cl_wait64_value_x);
     vt[33] = slot!(list_noop); // KickoffX
     vt
 };

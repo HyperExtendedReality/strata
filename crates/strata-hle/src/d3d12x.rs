@@ -392,6 +392,9 @@ pub(crate) fn readable(addr: u64, len: usize) -> bool {
     if addr == 0 {
         return false;
     }
+    if len == 0 {
+        return true;
+    }
     let cached = IN_SUBMISSION.with(std::cell::Cell::get);
     if cached
         && MAPPED
@@ -402,34 +405,44 @@ pub(crate) fn readable(addr: u64, len: usize) -> bool {
     {
         return true;
     }
-    let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
-    // SAFETY: a query only.
-    let n = unsafe {
-        VirtualQuery(
-            addr as *const c_void,
-            info.as_mut_ptr(),
-            std::mem::size_of::<Mbi>(),
-        )
-    };
-    if n == 0 {
-        return false;
+    let mut cur = addr as usize;
+    let mut rem = len;
+    while rem > 0 {
+        let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+        // SAFETY: a query only.
+        let n = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<Mbi>(),
+            )
+        };
+        if n == 0 {
+            return false;
+        }
+        // SAFETY: filled by VirtualQuery.
+        let info = unsafe { info.assume_init() };
+        if info.state != MEM_COMMIT || info.protect & NO_READ != 0 {
+            return false;
+        }
+        if cached
+            && let Some(c) = MAPPED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            c.insert(
+                info.base as u64,
+                info.region_size as u64,
+                info.protect & WRITABLE != 0,
+            );
+        }
+        let region_end = info.base.saturating_add(info.region_size);
+        if region_end <= cur {
+            return false;
+        }
+        let step = (region_end - cur).min(rem);
+        cur = cur.saturating_add(step);
+        rem -= step;
     }
-    // SAFETY: filled by VirtualQuery.
-    let info = unsafe { info.assume_init() };
-    let ok = info.state == MEM_COMMIT && info.protect & NO_READ == 0;
-    if ok
-        && cached
-        && let Some(c) = MAPPED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        c.insert(
-            info.base as u64,
-            info.region_size as u64,
-            info.protect & WRITABLE != 0,
-        );
-    }
-    ok && (addr as usize)
-        .checked_add(len)
-        .is_some_and(|end| end <= info.base.saturating_add(info.region_size))
+    true
 }
 
 /// Whether `[addr, addr + len)` is committed, writable memory within one
@@ -834,7 +847,12 @@ impl D3D12CommandQueueX {
             {
                 let uma = SharedUma(Arc::clone(uma));
                 t.enable_prefetch(Arc::new(move |a: u64, n: usize| {
-                    let host = uma.get().lock().ok()?.host_ptr_any(a)?;
+                    let host = uma
+                        .get()
+                        .lock()
+                        .ok()?
+                        .host_ptr_any(a)
+                        .map_or(a as *const u8, |p| p as *const u8);
                     // SAFETY: checked readable for `n` bytes just before.
                     readable(host as u64, n)
                         .then(|| unsafe { std::slice::from_raw_parts(host, n) }.to_vec())
@@ -2765,6 +2783,61 @@ impl D3D12CommandQueueX {
                 ThinCommand::WriteU64 { va, value } => {
                     mem.write(*va, &value.to_le_bytes());
                 }
+                ThinCommand::WaitValue {
+                    va,
+                    cmp,
+                    reference,
+                    wide,
+                } => {
+                    let met = |cur: u64| -> bool {
+                        let (a, b) = if *wide {
+                            (cur, *reference)
+                        } else {
+                            (cur & 0xffff_ffff, *reference & 0xffff_ffff)
+                        };
+                        match *cmp {
+                            0 => false, // NEVER
+                            1 => a < b,
+                            2 => a == b,
+                            3 => a <= b,
+                            4 => a > b,
+                            5 => a != b,
+                            6 => a >= b,
+                            _ => true, // ALWAYS
+                        }
+                    };
+                    let read_val = || -> Option<u64> {
+                        if *va == 0 {
+                            return None;
+                        }
+                        if *wide {
+                            let bytes = mem.read(*va, 8)?;
+                            Some(u64::from_le_bytes(bytes.try_into().ok()?))
+                        } else {
+                            let bytes = mem.read(*va, 4)?;
+                            Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+                        }
+                    };
+                    if let Some(v) = read_val()
+                        && !met(v)
+                    {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(50);
+                        let mut satisfied = false;
+                        while std::time::Instant::now() < deadline {
+                            std::thread::yield_now();
+                            if read_val().is_some_and(met) {
+                                satisfied = true;
+                                break;
+                            }
+                        }
+                        if !satisfied {
+                            self.log_once(
+                                "Wait*BitValueX: timed out waiting for memory value; continuing",
+                            );
+                        }
+                    }
+                }
                 ThinCommand::SetPredication { va, skip_if_zero } => {
                     st.predicate = (*va != 0).then_some((*va, *skip_if_zero));
                 }
@@ -4205,6 +4278,37 @@ mod deferred_pipeline_tests {
         resolve_pipeline(key);
         assert!(done.load(Ordering::SeqCst));
         first.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readable_spans_adjacent_committed_regions() {
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+            fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old: *mut u32) -> i32;
+        }
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_NOACCESS: u32 = 0x01;
+        let page = 0x10000usize; // 64 KiB
+        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), page * 3, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let p0 = unsafe { VirtualAlloc(base, page, MEM_COMMIT, PAGE_READWRITE) };
+        let p1 = unsafe { VirtualAlloc(base.add(page), page, MEM_COMMIT, PAGE_READONLY) };
+        let p2 = unsafe { VirtualAlloc(base.add(page * 2), page, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!p0.is_null() && !p1.is_null() && !p2.is_null());
+        // Different protections create distinct VirtualQuery regions; all three are readable.
+        assert!(readable(base as u64, page * 3));
+        // Making the middle region PAGE_NOACCESS must fail the multi-region check.
+        let mut old = 0u32;
+        assert_ne!(unsafe { VirtualProtect(p1, page, PAGE_NOACCESS, &mut old) }, 0);
+        assert!(!readable(base as u64, page * 3));
+        assert!(readable(base as u64, page));
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }
 

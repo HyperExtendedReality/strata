@@ -50,7 +50,10 @@ pub fn classify_dll(dll_name: &str) -> DllClass {
         "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" | "user32.dll" | "advapi32.dll"
         | "bcrypt.dll" | "crypt32.dll" | "ole32.dll" | "rpcrt4.dll" | "shell32.dll"
         | "shlwapi.dll" | "winhttp.dll" | "ws2_32.dll" | "iphlpapi.dll" | "xaudio2_9.dll"
-        | "mfplat.dll" | "mfreadwrite.dll" | "gameinput.dll" => DllClass::HostPassthrough,
+        | "mfplat.dll" | "mfreadwrite.dll" | "gameinput.dll" | "combase.dll" | "dbghelp.dll"
+        | "ncrypt.dll" | "sspicli.dll" | "cabinet.dll" | "avrt.dll" | "msvcp_win.dll" => {
+            DllClass::HostPassthrough
+        }
 
         s if s.starts_with("api-ms-win-")
             || s.starts_with("ext-ms-win-")

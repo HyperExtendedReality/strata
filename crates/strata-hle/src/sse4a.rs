@@ -41,18 +41,35 @@ pub struct Insn {
 /// Decodes an SSE4a instruction at the start of `b`.
 pub fn decode(b: &[u8]) -> Option<Insn> {
     let mut i = 0;
-    let prefix = *b.first()?;
-    if !matches!(prefix, 0x66 | 0xF2 | 0xF3) {
-        return None;
-    }
-    i += 1;
+    let mut has_66 = false;
+    let mut rep: Option<u8> = None;
     let mut rex = 0u8;
-    if let Some(&r) = b.get(i)
-        && r & 0xF0 == 0x40
-    {
-        rex = r;
-        i += 1;
+    // Consume arbitrary legacy prefixes (operand-size, repeat, addr-size,
+    // segment overrides) and optional REX; per AMD64 APM, last F2/F3 overrides 66.
+    while i < b.len().min(15) {
+        match b[i] {
+            0x66 => {
+                has_66 = true;
+                rex = 0;
+                i += 1;
+            }
+            0xF2 | 0xF3 => {
+                rep = Some(b[i]);
+                rex = 0;
+                i += 1;
+            }
+            0x67 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 => {
+                rex = 0;
+                i += 1;
+            }
+            r if r & 0xF0 == 0x40 => {
+                rex = r;
+                i += 1;
+            }
+            _ => break,
+        }
     }
+    let prefix = rep.or(has_66.then_some(0x66))?;
     if *b.get(i)? != 0x0F {
         return None;
     }
@@ -307,12 +324,21 @@ unsafe fn try_patch_field_op(
         return false;
     };
 
-    // Write the stub + return jump into the RWX trampoline slab.
+    // Write the stub + return jump into the RWX trampoline slab and flush I-cache.
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn FlushInstructionCache(
+            process: *mut core::ffi::c_void,
+            base: *const core::ffi::c_void,
+            size: usize,
+        ) -> i32;
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(stub.as_ptr(), stub_ptr, stub.len());
         let jmp_back = stub_ptr.add(stub.len());
         *jmp_back = 0xE9;
         std::ptr::copy_nonoverlapping(back_rel32.to_le_bytes().as_ptr(), jmp_back.add(1), 4);
+        FlushInstructionCache(GetCurrentProcess(), stub_ptr.cast(), stub_total);
     }
 
     let orig = unsafe { std::slice::from_raw_parts(rip, len) };
@@ -348,6 +374,8 @@ fn alloc_nearby_trampoline(
             ty: u32,
             prot: u32,
         ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn SetLastError(err: u32);
     }
 
     let align_need = (need + 15) & !15;
@@ -359,8 +387,10 @@ fn alloc_nearby_trampoline(
         }
     }
 
+    let saved_err = unsafe { GetLastError() };
     let start = near & !0xFFFF;
-    for step in 1usize..512 {
+    let mut found = None;
+    'search: for step in 1usize..512 {
         let off = step * SLAB_SIZE;
         for cand in [start.wrapping_add(off), start.wrapping_sub(off)] {
             if cand < 0x10000 || cand.abs_diff(near) >= MAX_DIST {
@@ -380,11 +410,13 @@ fn alloc_nearby_trampoline(
                     size: SLAB_SIZE,
                     used: align_need,
                 });
-                return Some(p);
+                found = Some(p);
+                break 'search;
             }
         }
     }
-    None
+    unsafe { SetLastError(saved_err) };
+    found
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

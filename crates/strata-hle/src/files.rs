@@ -970,14 +970,18 @@ fn mounted_temp_root() -> Option<PathBuf> {
 }
 
 unsafe extern "system" fn get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
-    if mounted_temp_root().is_some() {
-        const TEMP_W: [u16; 4] = [b'T' as u16, b':' as u16, b'\\' as u16, 0];
-        if buf.is_null() || (len as usize) < TEMP_W.len() {
-            return TEMP_W.len() as u32;
+    if let Some(root) = mounted_temp_root() {
+        let mut s = root.to_string_lossy().into_owned();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            s.push('\\');
         }
-        // SAFETY: `buf` holds at least `TEMP_W.len()` UTF-16 code units.
-        unsafe { std::ptr::copy_nonoverlapping(TEMP_W.as_ptr(), buf, TEMP_W.len()) };
-        return (TEMP_W.len() - 1) as u32;
+        let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
+        if buf.is_null() || (len as usize) < wide.len() {
+            return wide.len() as u32;
+        }
+        // SAFETY: `buf` holds at least `wide.len()` UTF-16 code units.
+        unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len()) };
+        return (wide.len() - 1) as u32;
     }
     type F = unsafe extern "system" fn(u32, *mut u16) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempPathW")) };
@@ -985,14 +989,22 @@ unsafe extern "system" fn get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
 }
 
 unsafe extern "system" fn get_temp_path_a(len: u32, buf: *mut i8) -> u32 {
-    if mounted_temp_root().is_some() {
-        const TEMP_A: [i8; 4] = [b'T' as i8, b':' as i8, b'\\' as i8, 0];
-        if buf.is_null() || (len as usize) < TEMP_A.len() {
-            return TEMP_A.len() as u32;
+    if let Some(root) = mounted_temp_root() {
+        let mut s = root.to_string_lossy().into_owned();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            s.push('\\');
         }
-        // SAFETY: `buf` holds at least `TEMP_A.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(TEMP_A.as_ptr(), buf, TEMP_A.len()) };
-        return (TEMP_A.len() - 1) as u32;
+        if let Ok(c) = CString::new(s) {
+            let bytes = c.as_bytes_with_nul();
+            if buf.is_null() || (len as usize) < bytes.len() {
+                return bytes.len() as u32;
+            }
+            // SAFETY: `buf` holds at least `bytes.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<i8>(), buf, bytes.len());
+            }
+            return (bytes.len() - 1) as u32;
+        }
     }
     type F = unsafe extern "system" fn(u32, *mut i8) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempPathA")) };
@@ -1008,17 +1020,15 @@ unsafe extern "system" fn get_temp_path2_a(len: u32, buf: *mut i8) -> u32 {
 }
 
 /// `UINT GetTempFileNameW(LPCWSTR lpPathName, LPCWSTR lpPrefixString, UINT uUnique,
-/// LPWSTR lpTempFileName)`: translates VFS-mounted directories (such as `T:\`
-/// returned by `GetTempPathW`) to their backing host folder, generates the temp
-/// file there, and writes back `<guest_dir>\<filename>` so Breakpad / crash
-/// context logs can create and attach temp files.
+/// LPWSTR lpTempFileName)`: translates VFS-mounted directories (such as `T:\`)
+/// to their backing host folder, generates the temp file there, and returns the
+/// real host path directly so Breakpad / Crashpad / WER can open and attach it.
 unsafe extern "system" fn get_temp_file_name_w(
     path_name: *const u16,
     prefix: *const u16,
     unique: u32,
     temp_file_name: *mut u16,
 ) -> u32 {
-    const MAX_PATH: usize = 260;
     type F = unsafe extern "system" fn(*const u16, *const u16, u32, *mut u16) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempFileNameW")) };
     if path_name.is_null() || temp_file_name.is_null() {
@@ -1038,39 +1048,7 @@ unsafe extern "system" fn get_temp_file_name_w(
     };
     let _ = std::fs::create_dir_all(&host_dir);
     let host_w: Vec<u16> = host_dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut host_out = [0u16; MAX_PATH];
-    let ret = unsafe { real(host_w.as_ptr(), prefix, unique, host_out.as_mut_ptr()) };
-    if ret == 0 {
-        return 0;
-    }
-    let out_len = host_out
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(host_out.len());
-    let host_file = PathBuf::from(String::from_utf16_lossy(&host_out[..out_len]));
-    let Some(file_name) = host_file.file_name().and_then(|n| n.to_str()) else {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                host_out.as_ptr(),
-                temp_file_name,
-                out_len.min(MAX_PATH - 1),
-            );
-            *temp_file_name.add(out_len.min(MAX_PATH - 1)) = 0;
-        }
-        return ret;
-    };
-    let mut guest_out = guest_dir;
-    if !guest_out.ends_with('\\') && !guest_out.ends_with('/') {
-        guest_out.push('\\');
-    }
-    guest_out.push_str(file_name);
-    let guest_w: Vec<u16> = guest_out.encode_utf16().chain([0]).collect();
-    if guest_w.len() > MAX_PATH {
-        unsafe { set_last_error(ERROR_INVALID_NAME) };
-        return 0;
-    }
-    unsafe { std::ptr::copy_nonoverlapping(guest_w.as_ptr(), temp_file_name, guest_w.len()) };
-    ret
+    unsafe { real(host_w.as_ptr(), prefix, unique, temp_file_name) }
 }
 
 /// Narrow counterpart to [`get_temp_file_name_w`].
@@ -1080,7 +1058,6 @@ unsafe extern "system" fn get_temp_file_name_a(
     unique: u32,
     temp_file_name: *mut i8,
 ) -> u32 {
-    const MAX_PATH: usize = 260;
     type F = unsafe extern "system" fn(*const i8, *const i8, u32, *mut i8) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempFileNameA")) };
     if path_name.is_null() || temp_file_name.is_null() {
@@ -1101,45 +1078,105 @@ unsafe extern "system" fn get_temp_file_name_a(
         unsafe { set_last_error(ERROR_INVALID_NAME) };
         return 0;
     };
-    let mut host_out = [0i8; MAX_PATH];
-    let ret = unsafe { real(host_c.as_ptr(), prefix, unique, host_out.as_mut_ptr()) };
-    if ret == 0 {
+    unsafe { real(host_c.as_ptr(), prefix, unique, temp_file_name) }
+}
+
+/// `HRESULT WerRegisterFile(PCWSTR pwzFile, WER_REGISTER_FILE_TYPE regFileType, DWORD dwFlags)`:
+/// translates virtual console drive paths (`T:\...`) to their backing host path
+/// so Windows Error Reporting / Breakpad crash context attachment succeeds.
+unsafe extern "system" fn wer_register_file(
+    file: *const u16,
+    file_type: u32,
+    flags: u32,
+) -> i32 {
+    type F = unsafe extern "system" fn(*const u16, u32, u32) -> i32;
+    let real_addr = crate::loader::host_export("kernelbase.dll", "WerRegisterFile");
+    let real_addr = if real_addr != 0 {
+        real_addr
+    } else {
+        crate::loader::host_export("kernel32.dll", "WerRegisterFile")
+    };
+    if real_addr == 0 {
         return 0;
     }
-    let host_file = PathBuf::from(
-        unsafe { CStr::from_ptr(host_out.as_ptr()) }
-            .to_string_lossy()
-            .as_ref(),
-    );
-    let Some(file_name) = host_file.file_name().and_then(|n| n.to_str()) else {
-        let len = host_out
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(MAX_PATH - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(host_out.as_ptr(), temp_file_name, len);
-            *temp_file_name.add(len) = 0;
+    let real: F = unsafe { std::mem::transmute(real_addr) };
+    if file.is_null() {
+        return unsafe { real(file, file_type, flags) };
+    }
+    let mut len = 0usize;
+    while len < 32_768 && unsafe { *file.add(len) } != 0 {
+        len += 1;
+    }
+    let guest = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(file, len) });
+    if let Some(host_path) = crate::vfs::global()
+        .read()
+        .ok()
+        .and_then(|vfs| vfs.rewrite(&guest))
+    {
+        let host_w: Vec<u16> = host_path.as_os_str().encode_wide().chain([0]).collect();
+        return unsafe { real(host_w.as_ptr(), file_type, flags) };
+    }
+    unsafe { real(file, file_type, flags) }
+}
+
+/// `msvcp140.dll!std::_Fiopen(const char*, int, int)` (narrow C++ fstream open):
+/// translates console drive paths and forwards to the wide `_Fiopen` twin.
+unsafe extern "C" fn crt_fiopen_a(path: *const i8, mode: i32, prot: i32) -> Ptr {
+    type F = unsafe extern "C" fn(*const i8, i32, i32) -> Ptr;
+    type FW = unsafe extern "C" fn(*const u16, i32, i32) -> Ptr;
+    let real_a = crate::loader::host_export("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z");
+    if !path.is_null() {
+        let guest = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        if let Some(host_path) = crate::vfs::global()
+            .read()
+            .ok()
+            .and_then(|vfs| vfs.rewrite(&guest))
+        {
+            let real_w = crate::loader::host_export(
+                "msvcp140.dll",
+                "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+            );
+            if real_w != 0 {
+                let host_w: Vec<u16> = host_path.as_os_str().encode_wide().chain([0]).collect();
+                let f: FW = unsafe { std::mem::transmute(real_w) };
+                return unsafe { f(host_w.as_ptr(), mode, prot) };
+            }
         }
-        return ret;
-    };
-    let mut guest_out = guest_dir;
-    if !guest_out.ends_with('\\') && !guest_out.ends_with('/') {
-        guest_out.push('\\');
     }
-    guest_out.push_str(file_name);
-    let Ok(guest_c) = CString::new(guest_out) else {
-        unsafe { set_last_error(ERROR_INVALID_NAME) };
-        return 0;
-    };
-    let bytes = guest_c.as_bytes_with_nul();
-    if bytes.len() > MAX_PATH {
-        unsafe { set_last_error(ERROR_INVALID_NAME) };
-        return 0;
+    if real_a == 0 {
+        return std::ptr::null_mut();
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<i8>(), temp_file_name, bytes.len());
+    let f: F = unsafe { std::mem::transmute(real_a) };
+    unsafe { f(path, mode, prot) }
+}
+
+/// `msvcp140.dll!std::_Fiopen(const wchar_t*, int, int)` (wide C++ fstream open).
+unsafe extern "C" fn crt_fiopen_w(path: *const u16, mode: i32, prot: i32) -> Ptr {
+    type FW = unsafe extern "C" fn(*const u16, i32, i32) -> Ptr;
+    let real_w = crate::loader::host_export(
+        "msvcp140.dll",
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+    );
+    if real_w == 0 {
+        return std::ptr::null_mut();
     }
-    ret
+    let f: FW = unsafe { std::mem::transmute(real_w) };
+    if !path.is_null() {
+        let mut len = 0usize;
+        while len < 32_768 && unsafe { *path.add(len) } != 0 {
+            len += 1;
+        }
+        let guest = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) });
+        if let Some(host_path) = crate::vfs::global()
+            .read()
+            .ok()
+            .and_then(|vfs| vfs.rewrite(&guest))
+        {
+            let host_w: Vec<u16> = host_path.as_os_str().encode_wide().chain([0]).collect();
+            return unsafe { f(host_w.as_ptr(), mode, prot) };
+        }
+    }
+    unsafe { f(path, mode, prot) }
 }
 
 /// Whether `dll` is one whose path-taking exports we wrap.
@@ -1150,10 +1187,12 @@ fn wraps_dll(dll: &str) -> bool {
         || d.starts_with("kernelbase")
         || d.starts_with("api-ms-win-core-file-")
         || d.starts_with("api-ms-win-core-processenvironment-")
+        || d.starts_with("api-ms-win-core-windowserrorreporting-")
         || d.starts_with("api-ms-win-crt-stdio-")
         || d.starts_with("api-ms-win-crt-filesystem-")
         || d.starts_with("ucrtbase")
         || d.starts_with("msvcrt")
+        || d.starts_with("msvcp140")
 }
 
 /// The wrapper for `dll!func`, if it is a path-taking import we route.
@@ -1216,6 +1255,9 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
         "GetTempPath2A" => get_temp_path2_a as *const () as usize,
         "GetTempFileNameW" => get_temp_file_name_w as *const () as usize,
         "GetTempFileNameA" => get_temp_file_name_a as *const () as usize,
+        "WerRegisterFile" => wer_register_file as *const () as usize,
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z" => crt_fiopen_a as *const () as usize,
+        "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z" => crt_fiopen_w as *const () as usize,
         "fopen" => crt_fopen as *const () as usize,
         "_wfopen" => crt_wfopen as *const () as usize,
         "_wfsopen" => crt_wfsopen as *const () as usize,

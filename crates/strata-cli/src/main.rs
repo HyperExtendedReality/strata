@@ -816,9 +816,14 @@ fn main() {
             }
         }
         "preflight" => {
+            let cli_args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&cli_args) {
+                eprintln!("Usage: strata-cli preflight [path] [--json]");
+                return;
+            }
             let mut target = None;
             let mut json = false;
-            for arg in std::env::args().skip(2) {
+            for arg in cli_args {
                 if arg == "--json" {
                     json = true;
                 } else if target.is_none() {
@@ -895,8 +900,13 @@ fn main() {
 
 fn cmd_dx_compute() -> Result<(), String> {
     use strata_shader::dxil::{RawBuffer, RootBuffer, compile_dx_compute};
-    let mut args = std::env::args().skip(2);
+    let cli_args: Vec<String> = std::env::args().skip(2).collect();
     let usage = "Usage: strata-cli dx-compute <shader.dxil|shader.dxbc> <output.spv> [tN[:space]=SGPR|uN[:space]=SGPR]...";
+    if has_help_flag(&cli_args) {
+        eprintln!("{usage}");
+        return Ok(());
+    }
+    let mut args = cli_args.into_iter();
     let input = args.next().ok_or(usage)?;
     let output = args.next().ok_or(usage)?;
     let mut roots = Vec::new();

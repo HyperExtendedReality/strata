@@ -2707,18 +2707,16 @@ pub fn build_ssa_with(
                 Err(e) => return Err(e),
             };
         module.require_full_quads = opts.require_full_quads && stage == Stage::Pixel;
-        if !stage.has_workgroup()
-            && (module.uses_lds
-                || module.uses_wave64_ballot
-                || module
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|i| i.op == SsaOp::WorkgroupBarrier))
-        {
+        let has_disallowed_barrier = stage != Stage::TessControl
+            && module
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.op == SsaOp::WorkgroupBarrier);
+        if !stage.has_workgroup() && (module.uses_lds || has_disallowed_barrier) {
             return Err(LowerError::Unsupported {
                 pc: 0,
-                desc: "LDS / barriers / 64-lane ballots in a graphics stage",
+                desc: "LDS / workgroup barriers in a graphics stage",
             });
         }
         let mut grew = false;
