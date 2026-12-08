@@ -1126,14 +1126,15 @@ mod tests {
         ];
         let d = decode_pm4(&words, &mut 1);
         assert_eq!(d.consumed, words.len());
-        assert_eq!(d.undecoded, 2);
+        // Register-space PKT3_WAIT_REG_MEM is decoded as a no-op; only PKT3_EVENT_WRITE remains undecoded.
+        assert_eq!(d.undecoded, 1);
         assert_eq!(
             d.unknown_opcodes
                 .iter()
                 .copied()
                 .map(packet_effect)
                 .collect::<Vec<_>>(),
-            ["synchronization", "event"]
+            ["event"]
         );
         assert!(matches!(
             d.ops.as_slice(),

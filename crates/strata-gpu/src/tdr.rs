@@ -72,6 +72,16 @@ impl AftermathBridge {
     }
 }
 
+/// Sign-extends a 48-bit canonical GPU virtual address when a driver (e.g. Intel)
+/// reports high-canonical addresses with bits 48..63 zeroed.
+pub const fn sign_extend_48bit_va(addr: u64) -> u64 {
+    if (addr & 0x0000_8000_0000_0000) != 0 && (addr & 0xffff_0000_0000_0000) == 0 {
+        addr | 0xffff_0000_0000_0000
+    } else {
+        addr
+    }
+}
+
 /// Extracted `VK_EXT_device_fault` address & vendor diagnostic record (D1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtDeviceFaultReport {
@@ -115,7 +125,10 @@ pub unsafe fn query_ext_device_fault_info(
     let description = unsafe { std::ffi::CStr::from_ptr(info.description.as_ptr()) }
         .to_string_lossy()
         .into_owned();
-    let fault_addresses = addrs.iter().map(|a| a.reported_address).collect();
+    let fault_addresses = addrs
+        .iter()
+        .map(|a| sign_extend_48bit_va(a.reported_address))
+        .collect();
     let vendor_info_names = vendors
         .iter()
         .map(|v| {
@@ -1025,5 +1038,22 @@ mod tests {
             }
             other => panic!("expected DangerousTdrLevel(1), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sign_extend_48bit_va_handles_truncated_high_canonical() {
+        assert_eq!(sign_extend_48bit_va(0), 0);
+        assert_eq!(
+            sign_extend_48bit_va(0x0000_7fff_1234_0000),
+            0x0000_7fff_1234_0000
+        );
+        assert_eq!(
+            sign_extend_48bit_va(0x0000_b802_1004_0000),
+            0xffff_b802_1004_0000
+        );
+        assert_eq!(
+            sign_extend_48bit_va(0xffff_b802_1004_0000),
+            0xffff_b802_1004_0000
+        );
     }
 }

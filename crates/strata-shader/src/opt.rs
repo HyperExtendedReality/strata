@@ -51,9 +51,11 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     // Pass 0: Collapse RDNA2 sampler waterfall loops (`v_readfirstlane_b32` +
     // `s_and_saveexec_b64` + `s_cbranch_execnz`) into straight-line NonUniformEXT
     // indexing before constant folding, CSE, and DCE.
-    let collapsed_waterfalls = crate::sampler::rewrite_sampler_waterfalls(module)
-        .rewritten_loops
-        .len();
+    let waterfall_report = crate::sampler::rewrite_sampler_waterfalls(module);
+    for tag in &waterfall_report.non_uniform_tags {
+        module.non_uniform_values.insert(tag.index_value);
+    }
+    let collapsed_waterfalls = waterfall_report.rewritten_loops.len();
 
     let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
     let mut folded_consts = 0usize;

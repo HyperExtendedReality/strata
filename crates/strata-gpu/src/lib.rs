@@ -41,6 +41,7 @@ pub mod overlay;
 pub mod passes;
 pub mod perf;
 pub mod pipeline_forecast;
+pub mod pipeline_in_flight;
 pub mod pipeline_refused;
 pub mod pipeline_usage;
 pub mod placed_copy;

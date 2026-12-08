@@ -306,13 +306,13 @@ mod tests {
     fn fake_api() -> AlsaApi {
         AlsaApi::from_lookup(|name| {
             Some(match name {
-                "snd_pcm_open" => open as usize,
-                "snd_pcm_set_params" => set_params as usize,
-                "snd_pcm_writei" => writei as usize,
-                "snd_pcm_avail_update" => avail as usize,
-                "snd_pcm_recover" => recover as usize,
-                "snd_pcm_close" => close as usize,
-                "snd_pcm_get_params" => get_params as usize,
+                "snd_pcm_open" => open as *const () as usize,
+                "snd_pcm_set_params" => set_params as *const () as usize,
+                "snd_pcm_writei" => writei as *const () as usize,
+                "snd_pcm_avail_update" => avail as *const () as usize,
+                "snd_pcm_recover" => recover as *const () as usize,
+                "snd_pcm_close" => close as *const () as usize,
+                "snd_pcm_get_params" => get_params as *const () as usize,
                 _ => return None,
             })
         })
@@ -364,7 +364,8 @@ mod tests {
     #[test]
     fn missing_symbols_or_library_report_unavailable() {
         assert!(
-            AlsaApi::from_lookup(|n| (n != "snd_pcm_close").then_some(open as usize)).is_none()
+            AlsaApi::from_lookup(|n| (n != "snd_pcm_close").then_some(open as *const () as usize))
+                .is_none()
         );
         if !cfg!(unix) {
             assert!(AlsaApi::load().is_none());

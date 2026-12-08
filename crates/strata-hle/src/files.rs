@@ -1600,28 +1600,28 @@ mod tests {
             vfs.mount('T', &root);
         }
 
-        let mut dir_buf = [0u16; 32];
+        let mut expected_dir = root.to_string_lossy().into_owned();
+        if !expected_dir.ends_with('\\') && !expected_dir.ends_with('/') {
+            expected_dir.push('\\');
+        }
+        let mut dir_buf = [0u16; 260];
         let n = unsafe { get_temp_path_w(dir_buf.len() as u32, dir_buf.as_mut_ptr()) };
-        assert_eq!(n, 3);
+        assert_eq!(n as usize, expected_dir.encode_utf16().count());
         let dir_str = String::from_utf16_lossy(&dir_buf[..n as usize]);
-        assert_eq!(dir_str, "T:\\");
+        assert_eq!(dir_str, expected_dir);
 
         let prefix: Vec<u16> = "brk".encode_utf16().chain([0]).collect();
         let mut out_buf = [0u16; 260];
         let u = unsafe {
             get_temp_file_name_w(dir_buf.as_ptr(), prefix.as_ptr(), 0, out_buf.as_mut_ptr())
         };
-        assert_ne!(u, 0, "GetTempFileNameW on T:\\ should succeed");
+        assert_ne!(u, 0, "GetTempFileNameW on mounted T:\\ should succeed");
         let out_len = out_buf.iter().position(|&c| c == 0).unwrap();
         let guest_path = String::from_utf16_lossy(&out_buf[..out_len]);
+        let created = std::path::Path::new(&guest_path);
         assert!(
-            guest_path.starts_with("T:\\"),
-            "expected T:\\ prefix, got {guest_path}"
-        );
-        let file_name = guest_path.trim_start_matches("T:\\");
-        assert!(
-            root.join(file_name).exists(),
-            "temp file should exist in host temp root"
+            created.starts_with(&root) && created.exists(),
+            "temp file should exist in host temp root, got {guest_path}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

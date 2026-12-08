@@ -1475,6 +1475,16 @@ impl ComputeRunner {
         Err(last_error)
     }
 
+    /// Enqueues a fence-gated host destruction job on `submission_runtime.bury_aside`.
+    pub fn retire_after(&self, fence: u64, job: Box<dyn FnOnce() + Send>) -> bool {
+        self.submission_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bury_aside
+            .bury_after(fence, job)
+            .is_ok()
+    }
+
     /// Live frame-boundary hook wired to [`GpuSubmissionRuntime::on_frame_begin`] (Item 1.1).
     pub fn on_frame_begin(&self, frame_num: u64, completed_fence: u64) {
         self.submission_runtime
@@ -2905,6 +2915,12 @@ impl ComputeRunner {
                 .color_blend_state(&blend)
                 .layout(self.pipe_layout)
                 .push_next(&mut dyn_info)];
+            let _in_flight = crate::pipeline_in_flight::PipelineInFlightGuard::enter(
+                crate::pipeline_in_flight::PipelineKind::Graphics,
+                stages.len() as u32,
+                0,
+                0,
+            );
             let pipeline = self
                 .device
                 .create_graphics_pipelines(self.pipeline_cache, &pipe_ci, None)
@@ -3589,6 +3605,12 @@ impl ComputeRunner {
                 .layout(self.pipe_layout)];
             let _compile_token =
                 crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
+            let _in_flight = crate::pipeline_in_flight::PipelineInFlightGuard::enter(
+                crate::pipeline_in_flight::PipelineKind::Compute,
+                1,
+                key.0,
+                key.1 as u64,
+            );
             let created = self
                 .device
                 .create_compute_pipelines(self.pipeline_cache, &pipe_ci, None)
@@ -3805,10 +3827,27 @@ impl ComputeRunner {
         })
     }
 
+    /// Returns `true` when the Vulkan physical device supports depth bounds testing.
+    pub fn depth_bounds_supported(&self) -> bool {
+        self.depth_bounds
+    }
+
+    /// Returns `true` when the Vulkan physical device supports GPU timestamp queries.
+    pub fn timestamp_supported(&self) -> bool {
+        let props = unsafe { self.instance.get_physical_device_properties(self.pdev) };
+        props.limits.timestamp_period > 0.0
+    }
+
     /// Reads a real calibrated GPU timestamp in nanoseconds using a Vulkan
     /// `QueryType::TIMESTAMP` query pool and `vkCmdWriteTimestamp`.
     pub fn query_gpu_timestamp_ns(&self) -> Result<u64, GpuError> {
         unsafe {
+            let props = self.instance.get_physical_device_properties(self.pdev);
+            if props.limits.timestamp_period <= 0.0 {
+                return Err(GpuError::Unsupported(
+                    "Vulkan physical device does not support timestamp queries (timestampPeriod <= 0)",
+                ));
+            }
             let pool = self.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
@@ -3832,8 +3871,7 @@ impl ComputeRunner {
             });
             self.device.destroy_query_pool(pool, None);
             query_res?;
-            let props = self.instance.get_physical_device_properties(self.pdev);
-            let period_ns = f64::from(props.limits.timestamp_period.max(1.0));
+            let period_ns = f64::from(props.limits.timestamp_period);
             Ok((ticks[0] as f64 * period_ns) as u64)
         }
     }
@@ -5019,6 +5057,7 @@ pub struct GpuSubmissionRuntime {
     pub bvh_quarantine: crate::raytracing::BvhQuarantineTable,
     pub ray_telemetry: crate::raytracing::RayIntersectionTelemetry,
     pub lost_work: crate::lost::LostWorkTracker,
+    pub retained_views: crate::descriptors::RetainedTextureViews,
 }
 
 impl Default for GpuSubmissionRuntime {
@@ -5088,6 +5127,7 @@ impl GpuSubmissionRuntime {
             bvh_quarantine: crate::raytracing::BvhQuarantineTable::from_env(),
             ray_telemetry: crate::raytracing::RayIntersectionTelemetry::from_env(),
             lost_work: crate::lost::LostWorkTracker::default(),
+            retained_views: crate::descriptors::RetainedTextureViews::default(),
         }
     }
 
@@ -5105,6 +5145,7 @@ impl GpuSubmissionRuntime {
         self.flash_recorder.check_capture_timeout();
         self.land_recycler.recycle_completed(completed_fence);
         self.bury_aside.release_completed(completed_fence);
+        let _ = self.retained_views.retire_completed(completed_fence);
         for alert in self
             .lost_work
             .poll_non_recoveries(std::time::Instant::now())

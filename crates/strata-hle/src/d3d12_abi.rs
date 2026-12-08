@@ -1972,6 +1972,7 @@ fn query_heap_stride(heap_type: u32) -> Option<u64> {
         0 | 1 | 5 => Some(8), // occlusion and timestamps
         2 => Some(88),        // pipeline statistics
         3 => Some(16),        // stream-output statistics
+        8 => Some(112),       // pipeline statistics1 (mesh/amplification shader counters)
         _ => None,
     }
 }
@@ -1979,7 +1980,7 @@ fn query_heap_stride(heap_type: u32) -> Option<u64> {
 fn query_type_matches_heap(heap_type: u32, query_type: u32) -> bool {
     matches!(
         (heap_type, query_type),
-        (0, 0 | 1) | (1 | 5, 2) | (2, 3) | (3, 4..=7)
+        (0, 0 | 1) | (1 | 5, 2) | (2, 3) | (3, 4..=7) | (8, 10)
     )
 }
 
@@ -2636,6 +2637,10 @@ fn placed_footprint_span(row_bytes: u64, pitch: u64, rows: u32, depth: u32) -> O
 /// whose subresource or footprint does not lie inside its resource.
 fn copy_surface(loc: &TextureCopyLocation) -> Option<(Surface, [u32; 3], u32)> {
     let r = unsafe { resource(loc.resource) }?;
+    if loc.copy_type > 1 {
+        log_once("CopyTextureRegion: unknown texture copy location type");
+        return None;
+    }
     if loc.copy_type == 1 {
         // Placed footprint: offset, then format, width, height, depth, row pitch.
         if r.desc.dimension != DIMENSION_BUFFER {
@@ -2746,8 +2751,8 @@ unsafe extern "system" fn cl_copy_texture_region(
         log_once("CopyTextureRegion: buffer-to-buffer or unknown resource location");
         return;
     };
-    if ds.bpe == 0 || ds.bpe != ss.bpe {
-        log_once("CopyTextureRegion: incompatible source/destination element size");
+    if ds.bpe == 0 || ds.bpe != ss.bpe || dblk != sblk {
+        log_once("CopyTextureRegion: incompatible source/destination element or block size");
         return;
     }
     if dblk > 1 && (dx % dblk != 0 || dy % dblk != 0) {
@@ -2852,45 +2857,27 @@ unsafe extern "system" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
 const MAX_VIEWPORTS: u32 = 16;
 
 /// How many of `items` a draw sees: Strata's draw state holds one viewport
-/// and one scissor, so a list whose later entries differ from the first
-/// (selected by `SV_ViewportArrayIndex`) cannot be honoured. `Err` names why
-/// the call is rejected or only partly applied.
-fn first_of_list<'a, T: PartialEq>(
-    items: &'a [T],
-    what: [&'static str; 2],
-) -> Result<&'a T, &'static str> {
-    let first = items.first().ok_or(what[0])?;
-    if items.len() > MAX_VIEWPORTS as usize {
-        return Err(what[0]);
-    }
-    if items[1..].iter().any(|i| i != first) {
-        // Applied below anyway: viewport 0 is what most draws index.
-        log_once(what[1]);
-    }
-    Ok(first)
-}
-
 unsafe extern "system" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *const Viewport) {
     if n == 0 || vps.is_null() || n > MAX_VIEWPORTS {
         log_once("RSSetViewports: empty, null or over-long viewport list ignored");
         return;
     }
     let list = unsafe { std::slice::from_raw_parts(vps, n as usize) };
-    let Ok(&v) = first_of_list(
-        list,
-        [
-            "RSSetViewports: invalid viewport list",
-            "RSSetViewports: distinct viewports past index 0 are not supported; only viewport 0 is applied",
-        ],
-    ) else {
-        return;
-    };
-    record(
-        this,
-        ThinCommand::SetViewport(
-            [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits),
-        ),
-    );
+    if list.len() == 1 {
+        let v = list[0];
+        record(
+            this,
+            ThinCommand::SetViewport(
+                [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits),
+            ),
+        );
+    } else {
+        let packed: Vec<[u32; 6]> = list
+            .iter()
+            .map(|v| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits))
+            .collect();
+        record(this, ThinCommand::SetViewports(packed.into_boxed_slice()));
+    }
 }
 
 unsafe extern "system" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rects: *const Rect) {
@@ -2899,19 +2886,19 @@ unsafe extern "system" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rec
         return;
     }
     let list = unsafe { std::slice::from_raw_parts(rects, n as usize) };
-    let Ok(&r) = first_of_list(
-        list,
-        [
-            "RSSetScissorRects: invalid rect list",
-            "RSSetScissorRects: distinct scissors past index 0 are not supported; only rect 0 is applied",
-        ],
-    ) else {
-        return;
-    };
-    record(
-        this,
-        ThinCommand::SetScissor([r.left, r.top, r.right, r.bottom]),
-    );
+    if list.len() == 1 {
+        let r = list[0];
+        record(
+            this,
+            ThinCommand::SetScissor([r.left, r.top, r.right, r.bottom]),
+        );
+    } else {
+        let packed: Vec<[i32; 4]> = list
+            .iter()
+            .map(|r| [r.left, r.top, r.right, r.bottom])
+            .collect();
+        record(this, ThinCommand::SetScissors(packed.into_boxed_slice()));
+    }
 }
 
 unsafe extern "system" fn cl_om_set_blend_factor(this: *mut c_void, f: *const f32) {
@@ -3664,8 +3651,12 @@ unsafe extern "system" fn cl_copy_tiles(
     }
     // D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE = 2,
     // ..._SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER = 4.
-    if flags & 6 == 6 {
-        log_once("CopyTiles: both copy directions requested");
+    if flags & 6 == 0 || flags & 6 == 6 {
+        log_once("CopyTiles: exactly one copy direction flag must be set");
+        return;
+    }
+    if buf.desc.dimension != DIMENSION_BUFFER {
+        log_once("CopyTiles: linear source/destination must be a buffer resource");
         return;
     }
     let to_tiled = flags & 2 != 0;
@@ -3776,6 +3767,11 @@ fn resolve_contract(
     };
     if !in_range(dst, dst_sub) || !in_range(src, src_sub) {
         return Err("ResolveSubresource: subresource index out of range");
+    }
+    let (dst_bpe, _) = dxgi_bytes(dst.format);
+    let (src_bpe, _) = dxgi_bytes(src.format);
+    if dst_bpe != 0 && src_bpe != 0 && dst_bpe != src_bpe {
+        return Err("ResolveSubresource: incompatible source/destination element size");
     }
     let (ds, ss) = (dst.sample_count.max(1), src.sample_count.max(1));
     match mode {
@@ -4367,11 +4363,20 @@ unsafe extern "system" fn q_present_x(
     planes: *const c_void,
     _params: *const c_void,
 ) -> i32 {
-    let device = unsafe { Com::<QueueInner>::from(this).base.device };
+    static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+    let queue = unsafe { Com::<QueueInner>::from(this) };
+    let device = queue.base.device;
     if device_removed(device) {
         return DXGI_ERROR_DEVICE_REMOVED;
     }
     let result = unsafe { crate::thunks::present_frame(plane_count, planes) };
+    if result >= 0
+        && !device.is_null()
+        && let Some(backend) = device_inner(device).backend.as_ref()
+    {
+        let frame_num = FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        backend.runner.on_frame_begin(frame_num, frame_num);
+    }
     if device_removed(device) {
         DXGI_ERROR_DEVICE_REMOVED
     } else {
@@ -4414,9 +4419,16 @@ unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u
     status
 }
 
-unsafe extern "system" fn q_get_timestamp_frequency(_this: *mut c_void, out: *mut u64) -> i32 {
+unsafe extern "system" fn q_get_timestamp_frequency(this: *mut c_void, out: *mut u64) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
+    }
+    let device = unsafe { Com::<QueueInner>::from(this).base.device };
+    if !device.is_null()
+        && let Some(backend) = device_inner(device).backend.as_ref()
+        && !backend.runner.timestamp_supported()
+    {
+        return E_FAIL;
     }
     unsafe { *out = 1_000_000_000 };
     S_OK
@@ -5369,6 +5381,11 @@ struct DeviceCaps {
     sparse: bool,
     conservative_raster: bool,
     feature_level_12_2: bool,
+    ray_query: bool,
+    fragment_shading_rate: bool,
+    mesh_shader: bool,
+    depth_bounds: bool,
+    subgroup_size: u32,
 }
 
 impl DeviceCaps {
@@ -5383,11 +5400,21 @@ impl DeviceCaps {
                 // 12_2 needs mesh shaders, DXR 1.1 (inline ray queries) and
                 // variable-rate shading on top of 12_1.
                 feature_level_12_2: r.mesh_shader && r.ray_query && r.fragment_shading_rate,
+                ray_query: r.ray_query,
+                fragment_shading_rate: r.fragment_shading_rate,
+                mesh_shader: r.mesh_shader,
+                depth_bounds: r.depth_bounds_supported(),
+                subgroup_size: r.subgroup_size.max(4),
             },
             None => Self {
                 sparse: false,
                 conservative_raster: false,
                 feature_level_12_2: true,
+                ray_query: true,
+                fragment_shading_rate: true,
+                mesh_shader: true,
+                depth_bounds: true,
+                subgroup_size: 32,
             },
         }
     }
@@ -5570,7 +5597,7 @@ unsafe extern "system" fn dev_check_feature_support(
     let Some(need) = feature_data_size(feature) else {
         return E_INVALIDARG;
     };
-    if size < need {
+    if size != need && !(feature == 0 && size == 64) {
         return E_INVALIDARG;
     }
     let caps = DeviceCaps::of(this);
@@ -5584,22 +5611,22 @@ unsafe extern "system" fn dev_check_feature_support(
                 // to index 15 (offset 60) (matching larp/crates/larp-gpu/src/device.rs).
                 unsafe { std::ptr::write_bytes(data, 0, 64) };
                 let options: [u32; 16] = [
-                    1,                               // DoublePrecisionFloatShaderOps
-                    1,                               // OutputMergerLogicOp
-                    2,                               // MinPrecisionSupport (16-bit)
-                    if caps.sparse { 3 } else { 2 }, // TiledResourcesTier
-                    3,                               // ResourceBindingTier
-                    1,                               // PSSpecifiedStencilRefSupported
-                    1,                               // TypedUAVLoadAdditionalFormats
-                    1,                               // ROVsSupported
-                    3,                               // ConservativeRasterizationTier
-                    40,                              // MaxGPUVirtualAddressBitsPerResource
-                    0,                               // StandardSwizzle64KBSupported
-                    0,                               // console-only field
-                    0,                               // CrossNodeSharingTier
-                    0,                               // CrossAdapterRowMajorTextureSupported
-                    1, // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer
-                    2, // ResourceHeapTier (offset 60)
+                    1,                                            // DoublePrecisionFloatShaderOps
+                    1,                                            // OutputMergerLogicOp
+                    2,                                            // MinPrecisionSupport (16-bit)
+                    if caps.sparse { 3 } else { 2 },              // TiledResourcesTier
+                    3,                                            // ResourceBindingTier
+                    1,                                            // PSSpecifiedStencilRefSupported
+                    1,                                            // TypedUAVLoadAdditionalFormats
+                    1,                                            // ROVsSupported
+                    if caps.conservative_raster { 3 } else { 0 }, // ConservativeRasterizationTier
+                    40, // MaxGPUVirtualAddressBitsPerResource
+                    0,  // StandardSwizzle64KBSupported
+                    0,  // console-only field
+                    0,  // CrossNodeSharingTier
+                    0,  // CrossAdapterRowMajorTextureSupported
+                    1,  // VPAndRTArrayIndexFromAnyShaderFeedingRasterizer
+                    2,  // ResourceHeapTier (offset 60)
                 ];
                 for (i, v) in options.into_iter().enumerate() {
                     w32(i * 4, v);
@@ -5687,8 +5714,8 @@ unsafe extern "system" fn dev_check_feature_support(
             // D3D12_OPTIONS1: WaveOps, WaveLaneCountMin, WaveLaneCountMax,
             // TotalLaneCount (52 CUs * 64), ExpandedComputeResourceStates, Int64ShaderOps.
             w32(0, 1);
-            w32(4, 32);
-            w32(8, 64);
+            w32(4, caps.subgroup_size);
+            w32(8, caps.subgroup_size.max(64));
             w32(12, 52 * 64);
             w32(16, 1);
             w32(20, 1);
@@ -5714,7 +5741,7 @@ unsafe extern "system" fn dev_check_feature_support(
         }
         18 => {
             // D3D12_OPTIONS2: DepthBoundsTestSupported, ProgrammableSamplePositionsTier.
-            w32(0, 1);
+            w32(0, u32::from(caps.depth_bounds));
             w32(4, 2);
         }
         19 => {
@@ -5749,26 +5776,26 @@ unsafe extern "system" fn dev_check_feature_support(
         }
         27 => {
             // D3D12_OPTIONS5: SRVOnlyTiledResourceTier3, RenderPassesTier,
-            // RaytracingTier (11 = TIER_1_1).
+            // RaytracingTier (11 = TIER_1_1 when VK_KHR_ray_query is available).
             w32(0, 1);
             w32(4, 0);
-            w32(8, 11);
+            w32(8, if caps.ray_query { 11 } else { 0 });
         }
         30 => {
             // D3D12_OPTIONS6: AdditionalShadingRatesSupported,
             // PerPrimitiveShadingRateSupportedWithViewportIndexing,
-            // VariableShadingRateTier (2), ShadingRateImageTileSize (8),
-            // BackgroundProcessingSupported (0).
+            // VariableShadingRateTier (2 when VK_KHR_fragment_shading_rate is available),
+            // ShadingRateImageTileSize (8), BackgroundProcessingSupported (0).
             w32(0, 0);
-            w32(4, 1);
-            w32(8, 2);
+            w32(4, u32::from(caps.fragment_shading_rate));
+            w32(8, if caps.fragment_shading_rate { 2 } else { 0 });
             w32(12, 8);
             w32(16, 0);
         }
         32 => {
-            // D3D12_OPTIONS7: MeshShaderTier (10 = TIER_1),
+            // D3D12_OPTIONS7: MeshShaderTier (10 = TIER_1 when VK_EXT_mesh_shader is available),
             // SamplerFeedbackTier (100 = TIER_1_0).
-            w32(0, 10);
+            w32(0, if caps.mesh_shader { 10 } else { 0 });
             w32(4, 100);
         }
         _ => return E_INVALIDARG,
@@ -5935,6 +5962,43 @@ fn default_kind(r: &ResourceInner) -> ImageKind {
     }
 }
 
+/// Computes checked `(base_va, records, byte_len)` for a buffer SRV/UAV view,
+/// preventing `u64` offset overflow and `u32` `num_elements * stride` wraparound.
+/// Returns `None` when the view is empty, out of resource bounds, or overflows.
+fn compute_buffer_view_bounds(
+    gpu_va: u64,
+    resource_width: u64,
+    first_element: u64,
+    num_elements: u32,
+    stride: u32,
+    structured: bool,
+) -> Option<(u64, u32, u64)> {
+    if stride == 0 || num_elements == 0 {
+        return None;
+    }
+    let stride_u64 = u64::from(stride);
+    let offset_bytes = first_element.checked_mul(stride_u64)?;
+    if resource_width > 0 && offset_bytes >= resource_width {
+        return None;
+    }
+    let base_va = gpu_va.checked_add(offset_bytes)?;
+    let requested_bytes = u64::from(num_elements).saturating_mul(stride_u64);
+    let byte_len = if resource_width > 0 {
+        requested_bytes.min(resource_width - offset_bytes)
+    } else {
+        requested_bytes
+    };
+    let records = if structured {
+        (byte_len / stride_u64).min(u64::from(u32::MAX)) as u32
+    } else {
+        byte_len.min(u64::from(u32::MAX)) as u32
+    };
+    if records == 0 {
+        return None;
+    }
+    Some((base_va, records, byte_len))
+}
+
 unsafe extern "system" fn dev_create_srv(
     _this: *mut c_void,
     res: *mut c_void,
@@ -5948,6 +6012,11 @@ unsafe extern "system" fn dev_create_srv(
         (None, _) => write_descriptor(handle, [0; 8]),
         (Some(r), Some(d)) if d.dimension == 1 => {
             // BUFFER: FirstElement, NumElements, StructureByteStride, Flags (bit 0 RAW).
+            // A view the title made with NumElements == 0 reads zeros; leave it null without warning.
+            if d.u[2] == 0 {
+                write_descriptor(handle, [0; 8]);
+                return;
+            }
             let raw = d.u[4] & 1 != 0;
             let (stride, fmt) = if d.u[3] != 0 {
                 (d.u[3], 0)
@@ -5957,8 +6026,17 @@ unsafe extern "system" fn dev_create_srv(
                 let f = dxgi_format(d.format);
                 (f.map_or(4, |f| f.bytes), f.map_or(0, |f| f.gfx10))
             };
-            let base = r.mem.gpu_va + d.first_element() * u64::from(stride);
-            let records = if d.u[3] != 0 { d.u[2] } else { d.u[2] * stride };
+            let Some((base, records, byte_len)) = compute_buffer_view_bounds(
+                r.mem.gpu_va,
+                r.desc.width,
+                d.first_element(),
+                d.u[2],
+                stride,
+                d.u[3] != 0,
+            ) else {
+                write_descriptor(handle, [0; 8]);
+                return;
+            };
             write_descriptor(
                 handle,
                 buffer_view(
@@ -5966,7 +6044,7 @@ unsafe extern "system" fn dev_create_srv(
                     if d.u[3] != 0 { stride } else { 0 },
                     records,
                     fmt,
-                    u64::from(d.u[2]) * u64::from(stride),
+                    byte_len,
                 ),
             );
         }
@@ -6037,6 +6115,14 @@ unsafe extern "system" fn dev_create_uav(
     };
     let d = (!desc.is_null()).then(|| unsafe { *desc });
     if r.desc.dimension == DIMENSION_BUFFER || d.is_some_and(|d| d.dimension == 1) {
+        // Explicit UnorderedAccessViewDesc with NumElements == 0 reads zeros and
+        // drops writes; leave it null without turning it into a full-buffer view.
+        if let Some(explicit) = d {
+            if explicit.u[2] == 0 {
+                write_descriptor(handle, [0; 8]);
+                return;
+            }
+        }
         let d = d.unwrap_or_default();
         // BUFFER: FirstElement (u64), NumElements, StructureByteStride,
         // CounterOffsetInBytes (u64), Flags (bit 0 RAW).
@@ -6054,8 +6140,17 @@ unsafe extern "system" fn dev_create_uav(
         } else {
             d.u[2]
         };
-        let base = r.mem.gpu_va + d.first_element() * u64::from(stride);
-        let records = if d.u[3] != 0 { n } else { n * stride };
+        let Some((base, records, byte_len)) = compute_buffer_view_bounds(
+            r.mem.gpu_va,
+            r.desc.width,
+            d.first_element(),
+            n,
+            stride,
+            d.u[3] != 0,
+        ) else {
+            write_descriptor(handle, [0; 8]);
+            return;
+        };
         write_descriptor(
             handle,
             buffer_view(
@@ -6063,7 +6158,7 @@ unsafe extern "system" fn dev_create_uav(
                 if d.u[3] != 0 { stride } else { 0 },
                 records,
                 fmt,
-                u64::from(n) * u64::from(stride),
+                byte_len,
             ),
         );
         return;
@@ -8956,7 +9051,8 @@ mod abi_contract_tests {
     }
 
     #[test]
-    fn viewport_lists_report_unsupported_entries() {
+    fn viewport_lists_record_multi_viewport_entries() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
         let a = Viewport {
             width: 8.0,
             height: 8.0,
@@ -8964,11 +9060,21 @@ mod abi_contract_tests {
             ..Default::default()
         };
         let b = Viewport { x: 8.0, ..a };
-        let what = ["bad", "partial"];
-        assert_eq!(first_of_list(&[a, a], what), Ok(&a));
-        assert_eq!(first_of_list(&[a, b], what), Ok(&a), "applied, but logged");
-        assert_eq!(first_of_list::<Viewport>(&[], what), Err("bad"));
-        assert_eq!(first_of_list(&[a; 17], what), Err("bad"));
+        unsafe {
+            let list = Com::<CommandListInner>::new_boxed(0, dev) as *mut c_void;
+            cl_rs_set_viewports(list, 2, [a, b].as_ptr());
+            let cmds = Com::<CommandListInner>::from(list)
+                .inner
+                .thin
+                .lock()
+                .unwrap();
+            assert!(
+                matches!(cmds.commands().last(), Some(ThinCommand::SetViewports(vs)) if vs.len() == 2)
+            );
+            drop(cmds);
+            com_release(list);
+            com_release(dev);
+        }
     }
 
     #[test]
@@ -9543,6 +9649,123 @@ mod command_signature_tests {
         assert_eq!(
             LAST_FREE_ATTRS.load(Ordering::SeqCst),
             LAST_ALLOC_ATTRS.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn zero_element_buffer_srv_and_uav_leave_null_descriptor_while_null_uav_desc_uses_full_width() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let desc = ResourceDesc {
+            dimension: DIMENSION_BUFFER,
+            alignment: 0,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0x4, // ALLOW_UNORDERED_ACCESS
+        };
+        let hp = HeapProperties {
+            heap_type: 1,
+            ..Default::default()
+        };
+        let mut res = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                dev_create_committed_resource(
+                    dev,
+                    &hp,
+                    0,
+                    &desc,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut res,
+                ),
+                S_OK
+            );
+        }
+
+        // 1. Explicit buffer SRV with NumElements == 0 writes a null descriptor [0; 8].
+        let mut srv_slot = [0xDEAD_BEEFu32; 8];
+        let srv_desc = ShaderResourceViewDesc {
+            format: 39, // DXGI_FORMAT_R32_TYPELESS
+            dimension: 1,
+            component_mapping: 0x1688,
+            _pad: 0,
+            u: [16, 0, 0, 0, 1, 0], // FirstElement=16, NumElements=0, RAW
+        };
+        unsafe {
+            dev_create_srv(dev, res, &srv_desc, srv_slot.as_mut_ptr() as u64);
+        }
+        assert_eq!(srv_slot, [0; 8]);
+
+        // 2. Explicit buffer UAV with NumElements == 0 writes a null descriptor [0; 8].
+        let mut uav_slot = [0xDEAD_BEEFu32; 8];
+        let uav_desc = UnorderedAccessViewDesc {
+            format: 39, // DXGI_FORMAT_R32_TYPELESS
+            dimension: 1,
+            u: [64, 0, 0, 0, 0, 0, 1, 0], // FirstElement=64, NumElements=0, RAW
+        };
+        unsafe {
+            dev_create_uav(
+                dev,
+                res,
+                std::ptr::null_mut(),
+                &uav_desc,
+                uav_slot.as_mut_ptr() as u64,
+            );
+        }
+        assert_eq!(uav_slot, [0; 8]);
+
+        // 3. Null-desc buffer UAV still defaults to the full buffer width.
+        let mut default_uav_slot = [0u32; 8];
+        unsafe {
+            dev_create_uav(
+                dev,
+                res,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                default_uav_slot.as_mut_ptr() as u64,
+            );
+        }
+        assert_ne!(default_uav_slot, [0; 8]);
+
+        unsafe {
+            com_release(res);
+            com_release(dev);
+        }
+    }
+
+    #[test]
+    fn buffer_view_bounds_checked_and_saturated() {
+        // Normal raw buffer view within resource width.
+        assert_eq!(
+            compute_buffer_view_bounds(0x1000_0000, 4096, 4, 16, 4, false),
+            Some((0x1000_0010, 64, 64))
+        );
+        // Structured buffer view returns element count for `records`.
+        assert_eq!(
+            compute_buffer_view_bounds(0x2000_0000, 1024, 2, 10, 32, true),
+            Some((0x2000_0040, 10, 320))
+        );
+        // u32 `num_elements * stride` overflow saturates cleanly instead of wrapping.
+        assert_eq!(
+            compute_buffer_view_bounds(0x3000_0000, 0, 0, u32::MAX, 16, false),
+            Some((0x3000_0000, u32::MAX, u64::from(u32::MAX) * 16))
+        );
+        // `first_element * stride` overflow returns None (null descriptor).
+        assert_eq!(
+            compute_buffer_view_bounds(0x3000_0000, 0, u64::MAX, 4, 16, false),
+            None
+        );
+        // `first_element` past resource width returns None (null descriptor).
+        assert_eq!(
+            compute_buffer_view_bounds(0x3000_0000, 256, 64, 4, 4, false),
+            None
         );
     }
 }

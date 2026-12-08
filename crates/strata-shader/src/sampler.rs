@@ -655,6 +655,33 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_waterfall_emits_shader_non_uniform_cap_and_decoration() {
+        let (mut m, idx, _first_lane) = build_waterfall_module();
+        let stats = crate::opt::optimize(&mut m);
+        assert_eq!(stats.collapsed_waterfalls, 1);
+        assert!(m.non_uniform_values.contains(&idx));
+        let spv = crate::spirv::emit_spirv(&m);
+        let mut has_cap = false;
+        let mut has_dec = false;
+        let mut i = 5usize;
+        while i < spv.len() {
+            let w = spv[i];
+            let len = (w >> 16) as usize;
+            let op = (w & 0xFFFF) as u16;
+            assert!(len > 0 && i + len <= spv.len());
+            if op == 17 && len == 2 && spv[i + 1] == SPV_CAP_SHADER_NON_UNIFORM {
+                has_cap = true;
+            }
+            if op == 71 && len == 3 && spv[i + 2] == SPV_DEC_NON_UNIFORM {
+                has_dec = true;
+            }
+            i += len;
+        }
+        assert!(has_cap, "expected OpCapability ShaderNonUniform (5301)");
+        assert!(has_dec, "expected OpDecorate <id> NonUniform (5300)");
+    }
+
+    #[test]
     fn straight_line_readfirstlane_without_loop_is_not_a_waterfall() {
         use crate::ssa::Ty;
         let mut m = SsaModule::new([64, 1, 1]);

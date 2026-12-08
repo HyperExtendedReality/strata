@@ -776,6 +776,45 @@ pub fn active_bridge() -> Option<NativeUpscalerBridge> {
     })
 }
 
+/// Resolves a vendor upscaler/FG DLL name to an absolute path under explicit
+/// `STRATA_*_DIR` overrides or `<STRATA_HOME|LOCALAPPDATA/Strata>/sdk/<vendor>`,
+/// falling back to the bare `dll_name` (System32 search) if not found.
+pub fn resolve_sdk_dll_path(provider: UpscalerProviderKind, dll_name: &str) -> String {
+    let (env_key, vendor_subdir) = match provider {
+        UpscalerProviderKind::Fsr4 | UpscalerProviderKind::Fsr31 => {
+            ("STRATA_FIDELITYFX_DIR", "amd")
+        }
+        UpscalerProviderKind::StreamlineDlss => ("STRATA_STREAMLINE_DIR", "nvidia"),
+        UpscalerProviderKind::XeSS => ("STRATA_XESS_DIR", "intel"),
+        UpscalerProviderKind::SlangEasuRcas => return dll_name.to_string(),
+    };
+    if let Ok(dir) = crate::envx::var(env_key) {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = std::path::Path::new(trimmed).join(dll_name);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let home_root = crate::envx::var("STRATA_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|base| std::path::PathBuf::from(base).join("Strata"))
+        });
+    if let Some(root) = home_root {
+        let candidate = root.join("sdk").join(vendor_subdir).join(dll_name);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    dll_name.to_string()
+}
+
 impl NativeUpscalerBridge {
     /// Attempts to dynamically load the host SDK DLL and required FFI symbols for `provider`.
     /// Returns `None` if the DLL or any required export is missing, triggering automatic
@@ -784,26 +823,29 @@ impl NativeUpscalerBridge {
         let dll = UpscalerContract::provider_dll_name(provider)?;
         match provider {
             UpscalerProviderKind::StreamlineDlss => {
-                let sl_init = crate::loader::host_export(dll, "slInit");
-                let sl_shutdown = crate::loader::host_export(dll, "slShutdown");
+                let dll_path = resolve_sdk_dll_path(provider, dll);
+                let sl_init = crate::loader::host_export(&dll_path, "slInit");
+                let sl_shutdown = crate::loader::host_export(&dll_path, "slShutdown");
                 let sl_is_feature_supported =
-                    crate::loader::host_export(dll, "slIsFeatureSupported");
-                let sl_evaluate_feature = crate::loader::host_export(dll, "slEvaluateFeature");
+                    crate::loader::host_export(&dll_path, "slIsFeatureSupported");
+                let sl_evaluate_feature =
+                    crate::loader::host_export(&dll_path, "slEvaluateFeature");
                 if sl_init != 0
                     && sl_shutdown != 0
                     && sl_is_feature_supported != 0
                     && sl_evaluate_feature != 0
                 {
                     let sl_upgrade_interface =
-                        crate::loader::host_export(dll, "slUpgradeInterface");
-                    let sl_set_tag = crate::loader::host_export(dll, "slSetTag");
-                    let sl_set_constants = crate::loader::host_export(dll, "slSetConstants");
+                        crate::loader::host_export(&dll_path, "slUpgradeInterface");
+                    let sl_set_tag = crate::loader::host_export(&dll_path, "slSetTag");
+                    let sl_set_constants = crate::loader::host_export(&dll_path, "slSetConstants");
                     let sl_get_new_frame_token =
-                        crate::loader::host_export(dll, "slGetNewFrameToken");
+                        crate::loader::host_export(&dll_path, "slGetNewFrameToken");
                     let sl_reflex_set_options =
-                        crate::loader::host_export(dll, "slReflexSetOptions");
-                    let sl_reflex_sleep = crate::loader::host_export(dll, "slReflexSleep");
-                    let sl_reflex_set_marker = crate::loader::host_export(dll, "slReflexSetMarker");
+                        crate::loader::host_export(&dll_path, "slReflexSetOptions");
+                    let sl_reflex_sleep = crate::loader::host_export(&dll_path, "slReflexSleep");
+                    let sl_reflex_set_marker =
+                        crate::loader::host_export(&dll_path, "slReflexSetMarker");
                     Some(Self::Streamline(StreamlineFfi {
                         sl_init,
                         sl_shutdown,
@@ -823,18 +865,20 @@ impl NativeUpscalerBridge {
             }
             UpscalerProviderKind::Fsr31 | UpscalerProviderKind::Fsr4 => {
                 for candidate in ["amd_fidelityfx_loader_dx12.dll", dll] {
+                    let cand_path = resolve_sdk_dll_path(provider, candidate);
                     let ffx_create_context =
-                        crate::loader::host_export(candidate, "ffxCreateContext");
+                        crate::loader::host_export(&cand_path, "ffxCreateContext");
                     let ffx_destroy_context =
-                        crate::loader::host_export(candidate, "ffxDestroyContext");
-                    let ffx_configure = crate::loader::host_export(candidate, "ffxConfigure");
-                    let ffx_query = crate::loader::host_export(candidate, "ffxQuery");
-                    let ffx_dispatch = crate::loader::host_export(candidate, "ffxDispatch");
+                        crate::loader::host_export(&cand_path, "ffxDestroyContext");
+                    let ffx_configure = crate::loader::host_export(&cand_path, "ffxConfigure");
+                    let ffx_query = crate::loader::host_export(&cand_path, "ffxQuery");
+                    let ffx_dispatch = crate::loader::host_export(&cand_path, "ffxDispatch");
                     if ffx_create_context != 0 && ffx_destroy_context != 0 && ffx_dispatch != 0 {
+                        let antilag_path = resolve_sdk_dll_path(provider, "amd_antilag2.dll");
                         let antilag2_initialize =
-                            crate::loader::host_export("amd_antilag2.dll", "amdAntiLag2Initialize");
+                            crate::loader::host_export(&antilag_path, "amdAntiLag2Initialize");
                         let antilag2_update =
-                            crate::loader::host_export("amd_antilag2.dll", "amdAntiLag2Update");
+                            crate::loader::host_export(&antilag_path, "amdAntiLag2Update");
                         return Some(Self::Ffx {
                             provider,
                             ffi: FfxHostFfi {
@@ -852,19 +896,25 @@ impl NativeUpscalerBridge {
                 None
             }
             UpscalerProviderKind::XeSS => {
-                let xess_vk_create_context = crate::loader::host_export(dll, "xessVKCreateContext");
-                let xess_destroy_context = crate::loader::host_export(dll, "xessDestroyContext");
-                let xess_vk_execute = crate::loader::host_export(dll, "xessVKExecute");
-                let xess_set_jitter_scale = crate::loader::host_export(dll, "xessSetJitterScale");
+                let dll_path = resolve_sdk_dll_path(provider, dll);
+                let xess_vk_create_context =
+                    crate::loader::host_export(&dll_path, "xessVKCreateContext");
+                let xess_destroy_context =
+                    crate::loader::host_export(&dll_path, "xessDestroyContext");
+                let xess_vk_execute = crate::loader::host_export(&dll_path, "xessVKExecute");
+                let xess_set_jitter_scale =
+                    crate::loader::host_export(&dll_path, "xessSetJitterScale");
                 if xess_vk_create_context != 0 && xess_destroy_context != 0 && xess_vk_execute != 0
                 {
-                    let xell_sleep = crate::loader::host_export("libxell.dll", "xellSleep");
+                    let xell_path = resolve_sdk_dll_path(provider, "libxell.dll");
+                    let xell_sleep = crate::loader::host_export(&xell_path, "xellSleep");
+                    let xess_fg_path = resolve_sdk_dll_path(provider, "libxess_fg.dll");
                     let xess_fg_create_context =
-                        crate::loader::host_export("libxess_fg.dll", "xessFGCreateContext");
+                        crate::loader::host_export(&xess_fg_path, "xessFGCreateContext");
                     let xess_fg_destroy_context =
-                        crate::loader::host_export("libxess_fg.dll", "xessFGDestroyContext");
+                        crate::loader::host_export(&xess_fg_path, "xessFGDestroyContext");
                     let xess_fg_execute =
-                        crate::loader::host_export("libxess_fg.dll", "xessFGExecute");
+                        crate::loader::host_export(&xess_fg_path, "xessFGExecute");
                     Some(Self::XeSS(XeSSFfi {
                         xess_vk_create_context,
                         xess_destroy_context,

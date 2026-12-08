@@ -94,17 +94,130 @@ impl BoundedRunLog {
     }
 }
 
-/// Scrubs Windows (`C:\Users\<name>\`) and Unix (`/home/<name>/`) usernames
-/// from crash/report logs before bundling.
-pub fn scrub_sensitive_paths(input: &str) -> String {
+fn profile_components(profile: &str) -> Option<Vec<&str>> {
+    let parts: Vec<&str> = profile
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    (parts.len() >= 2).then_some(parts)
+}
+
+fn component_end(text: &str, component: &str) -> Option<usize> {
+    let mut rest = text.char_indices();
+    let mut end = 0;
+    for wanted in component.chars() {
+        let (at, found) = rest.next()?;
+        if !found.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+        end = at + found.len_utf8();
+    }
+    Some(end)
+}
+
+fn ends_profile_component(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some('.') => chars.next().is_none_or(char::is_whitespace),
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | '"'
+                        | '\''
+                        | '\0'
+                        | ':'
+                        | ','
+                        | ';'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '|'
+                        | '?'
+                        | '*'
+                )
+        }
+    }
+}
+
+fn redact_profile_path(input: &str, profile: &str) -> String {
+    let Some(parts) = profile_components(profile) else {
+        return input.to_owned();
+    };
+    let sep = ['/', '\\'];
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let mut copied = 0;
+    for (start, _) in input.char_indices() {
+        if start < copied {
+            continue;
+        }
+        if input[..start].ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        let mut at = start;
+        let mut name_start = start;
+        let mut matched = true;
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                let after = input[at..].trim_start_matches(sep);
+                if after.len() == input.len() - at {
+                    matched = false;
+                    break;
+                }
+                at = input.len() - after.len();
+            }
+            name_start = at;
+            match component_end(&input[at..], part) {
+                Some(len) => at += len,
+                None => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if !matched || !ends_profile_component(&input[at..]) {
+            continue;
+        }
+        out.push_str(&input[copied..name_start]);
+        out.push_str("<USER>");
+        copied = at;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+fn own_profile_dir() -> Option<&'static str> {
+    static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| std::env::var("HOME").ok().filter(|p| !p.trim().is_empty()))
+        })
+        .as_deref()
+}
+
+/// Scrubs the user's exact `profile` directory (if supplied) as well as common
+/// Windows (`C:\Users\<name>\`, JSON-escaped `\\Users\\<name>\\`) and Unix
+/// (`/Users/<name>/`, `/home/<name>/`) usernames from crash/report logs.
+pub fn scrub_sensitive_paths_with_profile(input: &str, profile: Option<&str>) -> String {
+    let stage1 = match profile {
+        Some(p) => redact_profile_path(input, p),
+        None => input.to_owned(),
+    };
+    let mut out = String::with_capacity(stage1.len());
+    let mut rest = stage1.as_str();
     while !rest.is_empty() {
-        let next = ["\\Users\\", "/Users/", "/home/"]
+        let next = ["\\\\Users\\\\", "\\Users\\", "/Users/", "/home/"]
             .iter()
             .filter_map(|marker| {
                 let pos = rest.as_bytes().windows(marker.len()).position(|part| {
-                    if *marker == "\\Users\\" {
+                    if *marker == "\\Users\\" || *marker == "\\\\Users\\\\" {
                         part.eq_ignore_ascii_case(marker.as_bytes())
                     } else {
                         part == marker.as_bytes()
@@ -126,6 +239,12 @@ pub fn scrub_sensitive_paths(input: &str) -> String {
         rest = &after[end..];
     }
     out
+}
+
+/// Scrubs Windows (`C:\Users\<name>\`, custom `USERPROFILE`) and Unix
+/// (`/home/<name>/`) usernames from crash/report logs before bundling.
+pub fn scrub_sensitive_paths(input: &str) -> String {
+    scrub_sensitive_paths_with_profile(input, own_profile_dir())
 }
 
 /// Optional interval (seconds) for aggregating dropped GPU work in local debug
@@ -446,5 +565,70 @@ mod tests {
         assert!(!scrubbed.contains("alice"));
         let result: serde_json::Value = serde_json::from_str(&scrubbed).unwrap();
         assert_eq!(result["exe"], r"C:\uSeRs\<USER>\Games\title.exe");
+    }
+
+    #[test]
+    fn custom_profile_and_escaped_paths_are_redacted_with_boundary_checks() {
+        let profile = r"D:\Profiles\Alice";
+        for (input, expected) in [
+            (
+                r"cache D:\Profiles\Alice\AppData\Local\strata",
+                r"cache D:\Profiles\<USER>\AppData\Local\strata",
+            ),
+            (r"d:/profiles/ALICE/x", r"d:/profiles/<USER>/x"),
+            (
+                r#"{"path":"D:\\Profiles\\Alice\\file"}"#,
+                r#"{"path":"D:\\Profiles\\<USER>\\file"}"#,
+            ),
+            (
+                r"D:\Profiles\Alice: access denied",
+                r"D:\Profiles\<USER>: access denied",
+            ),
+            (r"D:\Profiles\Alice", r"D:\Profiles\<USER>"),
+            (r"left D:\Profiles\Alice.", r"left D:\Profiles\<USER>."),
+        ] {
+            let out = scrub_sensitive_paths_with_profile(input, Some(profile));
+            assert_eq!(out, expected);
+            // Idempotent on already-redacted text.
+            assert_eq!(
+                scrub_sensitive_paths_with_profile(&out, Some(profile)),
+                expected
+            );
+        }
+
+        for untouched in [
+            r"D:\Profiles\Alice2\file",
+            r"D:\Profiles\Alice.bak\file",
+            r"D:\Profiles\Alice_old",
+            r"XD:\Profiles\Alice\file",
+            r"D:\Profiles2\Alice\file",
+            r"D:\Profiles",
+        ] {
+            assert_eq!(
+                scrub_sensitive_paths_with_profile(untouched, Some(profile)),
+                untouched
+            );
+        }
+
+        // Unicode profile names and root-only profiles.
+        assert_eq!(
+            scrub_sensitive_paths_with_profile(
+                r"x:\хранилище\ЖЕНЯ\play.log",
+                Some(r"X:\Хранилище\Женя")
+            ),
+            r"x:\хранилище\<USER>\play.log"
+        );
+        for root_only in ["", "Alice", r"D:\", "/"] {
+            assert_eq!(
+                scrub_sensitive_paths_with_profile(r"D:\ Alice D:\Alice", Some(root_only)),
+                r"D:\ Alice D:\Alice"
+            );
+        }
+
+        // JSON-escaped \Users\ without prior JSON parsing.
+        assert_eq!(
+            scrub_sensitive_paths_with_profile(r#"{"p":"C:\\Users\\Bob\\log"}"#, None),
+            r#"{"p":"C:\\Users\\<USER>\\log"}"#
+        );
     }
 }

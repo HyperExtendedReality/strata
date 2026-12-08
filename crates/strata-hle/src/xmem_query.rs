@@ -32,12 +32,22 @@ pub struct XmemBasicInformation {
 
 const MEM_COMMIT: u32 = 0x1000;
 /// Memory attribute reported for committed pages (bit 0 = CPU, bit 1 = GPU).
-pub const FLAG_GRAPHICS: u64 = 3;
+pub const FLAG_CPU: u64 = 1;
+pub const FLAG_GPU: u64 = 2;
+pub const FLAG_GRAPHICS: u64 = FLAG_CPU | FLAG_GPU;
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_GUARD: u32 = 0x100;
 
 /// Fills the XMem fields from a host query result.
 pub fn finish_query(info: &mut XmemBasicInformation) {
     info.flags = if info.state == MEM_COMMIT {
-        FLAG_GRAPHICS
+        let cpu_readable =
+            (info.protect & PAGE_GUARD) == 0 && (info.protect & 0xFF) != PAGE_NOACCESS;
+        if cpu_readable {
+            FLAG_GRAPHICS
+        } else {
+            FLAG_GPU
+        }
     } else {
         0
     };
@@ -56,6 +66,7 @@ mod host {
             len: usize,
         ) -> usize;
         pub fn GetProcessHeap() -> *mut c_void;
+        pub fn SetLastError(code: u32);
     }
 }
 
@@ -66,6 +77,10 @@ pub unsafe extern "system" fn xmem_virtual_query(
     out: *mut XmemBasicInformation,
 ) -> i32 {
     if out.is_null() {
+        #[cfg(windows)]
+        unsafe {
+            host::SetLastError(87); // ERROR_INVALID_PARAMETER
+        }
         return 0;
     }
     #[cfg(windows)]
@@ -182,5 +197,24 @@ mod tests {
     fn names_resolve_through_the_xmem_table() {
         assert!(crate::thunks::resolve_hle("xmem.dll", "XMemVirtualQuery").is_some());
         assert!(crate::thunks::resolve_hle("xmem.dll", "XMemGetTitleHeap").is_some());
+    }
+
+    #[test]
+    fn finish_query_clears_cpu_flag_for_noaccess_and_guard_pages() {
+        let mut info = XmemBasicInformation {
+            state: MEM_COMMIT,
+            protect: PAGE_NOACCESS,
+            ..Default::default()
+        };
+        finish_query(&mut info);
+        assert_eq!(info.flags, FLAG_GPU);
+
+        info.protect = 0x04 | PAGE_GUARD;
+        finish_query(&mut info);
+        assert_eq!(info.flags, FLAG_GPU);
+
+        info.protect = 0x04; // PAGE_READWRITE
+        finish_query(&mut info);
+        assert_eq!(info.flags, FLAG_GRAPHICS);
     }
 }

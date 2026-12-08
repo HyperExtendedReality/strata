@@ -161,16 +161,16 @@ unsafe extern "system" fn xs_qi<const KIND: u8>(
 // Files and status arrays
 // ============================================================================
 
-/// `HANDLE GetHandle()`: the open file's OS handle (null once closed).
+/// `HANDLE GetHandle()`: returns a duplicated OS handle (caller owns and closes it; null once closed).
 unsafe extern "system" fn xfile_get_handle(this: *mut c_void) -> *mut c_void {
     let f = &unsafe { com::<Arc<FileInner>>(this) }.inner;
     let guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        guard
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |file| file.as_raw_handle())
+        guard.as_ref().map_or(std::ptr::null_mut(), |file| {
+            os::duplicate_handle(file.as_raw_handle())
+        })
     }
     #[cfg(not(windows))]
     {
@@ -179,13 +179,26 @@ unsafe extern "system" fn xfile_get_handle(this: *mut c_void) -> *mut c_void {
     }
 }
 
+/// `UINT64 GetId()` (slot 7): stable per-file identifier.
+unsafe extern "system" fn xfile_get_id(this: *mut c_void) -> u64 {
+    let f = &unsafe { com::<Arc<FileInner>>(this) }.inner;
+    Arc::as_ptr(f) as u64
+}
+
+unsafe extern "system" fn xfile_unimpl_slot() -> i32 {
+    E_NOTIMPL
+}
+
 static XS_FILE_VTABLE: [Slot; 12] = guarded_vtable!(1, [
     Slot(xs_qi::<FAMILY_FILE> as *const ()),
     Slot(add_ref as *const ()),
     Slot(release::<Arc<FileInner>> as *const ()),
     Slot(file_close as *const ()),
     Slot(xfile_get_handle as *const ()),
-], guards: [5, 6, 7, 8, 9, 10, 11]);
+    Slot(xfile_unimpl_slot as *const ()),
+    Slot(xfile_unimpl_slot as *const ()),
+    Slot(xfile_get_id as *const ()),
+], guards: [8, 9, 10, 11]);
 
 static XS_STATUS_VTABLE: [Slot; 12] = guarded_vtable!(2, [
     Slot(xs_qi::<FAMILY_STATUS> as *const ()),
@@ -418,11 +431,43 @@ mod os {
             name: *const u16,
         ) -> *mut c_void;
         fn CloseHandle(h: *mut c_void) -> i32;
+        fn ResetEvent(h: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn DuplicateHandle(
+            src_proc: *mut c_void,
+            src_handle: *mut c_void,
+            dst_proc: *mut c_void,
+            dst_handle: *mut *mut c_void,
+            desired_access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
     }
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
     /// A manual-reset event that starts unsignalled.
     pub fn new_event() -> usize {
         // SAFETY: anonymous event with default security.
         unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) as usize }
+    }
+    pub fn duplicate_handle(h: *mut c_void) -> *mut c_void {
+        if h.is_null() {
+            return std::ptr::null_mut();
+        }
+        let mut dup = std::ptr::null_mut();
+        // SAFETY: current process handle is always valid; dup receives the duplicated handle.
+        let ok = unsafe {
+            let proc = GetCurrentProcess();
+            DuplicateHandle(proc, h, proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        if ok != 0 { dup } else { std::ptr::null_mut() }
+    }
+    pub fn reset_event(h: usize) {
+        if h != 0 {
+            // SAFETY: `h` was returned by `CreateEventW`.
+            unsafe {
+                ResetEvent(h as *mut c_void);
+            }
+        }
     }
     pub fn close_event(h: usize) {
         if h != 0 {
@@ -434,10 +479,15 @@ mod os {
 
 #[cfg(not(windows))]
 mod os {
+    use std::ffi::c_void;
     pub fn new_event() -> usize {
         0
     }
     pub fn close_event(_h: usize) {}
+    pub fn duplicate_handle(h: *mut c_void) -> *mut c_void {
+        h
+    }
+    pub fn reset_event(_h: usize) {}
 }
 
 fn xqueue<'a>(this: *mut c_void) -> &'a XsQueue {
@@ -492,18 +542,31 @@ unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const Requ
 }
 
 unsafe extern "system" fn xq_get_error_event(this: *mut c_void) -> *mut c_void {
-    xqueue(this).error_event as *mut c_void
+    os::duplicate_handle(xqueue(this).error_event as *mut c_void)
+}
+
+unsafe extern "system" fn xq_retrieve_error_record(this: *mut c_void, out: *mut u32) {
+    unsafe { q_retrieve_error_record(this, out) };
+    os::reset_event(xqueue(this).error_event);
 }
 
 /// Writes the queue description (`bytes` of it), then the empty-slot and
-/// until-auto-submit counts. Requests never wait for slots here, so both
-/// read as the full capacity.
+/// until-auto-submit counts reflecting pending enqueued operations.
 unsafe fn write_info(q: &XsQueue, out: *mut u8, bytes: usize) {
     let capacity = (q.desc1[1] & 0xFFFF) as u16;
+    let pending = q
+        .base
+        .batch
+        .lock()
+        .map(|b| b.len().min(usize::from(u16::MAX)) as u16)
+        .unwrap_or(0);
+    let empty = capacity.saturating_sub(pending);
+    let auto_submit_disabled = (q.desc1[3] & 1) != 0;
+    let until_auto_submit = if auto_submit_disabled { 0 } else { empty };
     unsafe {
         std::ptr::copy_nonoverlapping(q.desc1.as_ptr() as *const u8, out, bytes);
-        (out.add(bytes) as *mut u16).write_unaligned(capacity);
-        (out.add(bytes + 2) as *mut u16).write_unaligned(capacity);
+        (out.add(bytes) as *mut u16).write_unaligned(empty);
+        (out.add(bytes + 2) as *mut u16).write_unaligned(until_auto_submit);
     }
 }
 
@@ -532,7 +595,7 @@ static XS_QUEUE_VTABLE: [Slot; 20] = guarded_vtable!(3, [
     Slot(q_cancel as *const ()),
     Slot(q_close as *const ()),
     Slot(xq_get_error_event as *const ()),
-    Slot(q_retrieve_error_record as *const ()),
+    Slot(xq_retrieve_error_record as *const ()),
     Slot(xq_query as *const ()),
     Slot(q_enqueue_set_event as *const ()),
     Slot(xq_query1 as *const ()),

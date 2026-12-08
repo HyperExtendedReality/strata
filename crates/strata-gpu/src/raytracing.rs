@@ -6,6 +6,54 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
+/// Canonical Vulkan 1.3 `VK_KHR_synchronization2` pre-build barrier for in-place
+/// `VK_KHR_acceleration_structure` BLAS/TLAS builds and refits.
+///
+/// Orders prior shader ray-query reads (WAR) and prior AS builds/writes (WAW)
+/// before overwriting an acceleration structure in place.
+pub fn as_build_pre_barrier() -> ash::vk::MemoryBarrier2<'static> {
+    use ash::vk::{AccessFlags2, MemoryBarrier2, PipelineStageFlags2};
+    MemoryBarrier2::default()
+        .src_stage_mask(
+            PipelineStageFlags2::COMPUTE_SHADER
+                | PipelineStageFlags2::ALL_GRAPHICS
+                | PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+        )
+        .src_access_mask(
+            AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                | AccessFlags2::SHADER_READ
+                | AccessFlags2::SHADER_WRITE,
+        )
+        .dst_stage_mask(PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        .dst_access_mask(
+            AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                | AccessFlags2::SHADER_READ,
+        )
+}
+
+/// Canonical Vulkan 1.3 `VK_KHR_synchronization2` post-build barrier for
+/// `VK_KHR_acceleration_structure` BLAS/TLAS builds and refits.
+///
+/// Makes newly built AS data visible to subsequent AS builds (e.g. TLAS reading
+/// BLAS) and compute/graphics ray-query shaders.
+pub fn as_build_post_barrier() -> ash::vk::MemoryBarrier2<'static> {
+    use ash::vk::{AccessFlags2, MemoryBarrier2, PipelineStageFlags2};
+    MemoryBarrier2::default()
+        .src_stage_mask(PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        .src_access_mask(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .dst_stage_mask(
+            PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | PipelineStageFlags2::COMPUTE_SHADER
+                | PipelineStageFlags2::ALL_GRAPHICS,
+        )
+        .dst_access_mask(
+            AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+        )
+}
+
 /// Default acceleration-structure slab size (64 MiB).
 pub const AS_SLAB_BYTES: u64 = 64 * 1024 * 1024;
 /// Reclaimable tiered acceleration-structure slab size (8 MiB, `R1`).
@@ -384,6 +432,10 @@ pub struct AccelStructManager {
     /// Last observed frame index (used for retiring slices during compaction).
     current_frame: u64,
     tlas_bda: u64,
+    /// Staged TLAS BDAs keyed by recording command-list ID, promoted to `tlas_bda`
+    /// only when the building command list is submitted so parallel lists never
+    /// traverse unbuilt `VK_KHR_acceleration_structure` memory.
+    pending_tlas_by_list: HashMap<u64, u64>,
     stats: RtStats,
     /// Round-2 resident BLAS compaction/eviction tracker (`rt_diff`).
     pub round2: crate::rt_diff::ResidentBlasRound2,
@@ -423,6 +475,7 @@ impl AccelStructManager {
             next_reclaim_frame: 0,
             current_frame: 0,
             tlas_bda: 0,
+            pending_tlas_by_list: HashMap::new(),
             stats: RtStats::default(),
             round2: crate::rt_diff::ResidentBlasRound2::new(
                 (max_bvh_pages() as u64).saturating_mul(BVH_DIR_PAGE_BYTES),
@@ -506,8 +559,31 @@ impl AccelStructManager {
         self.tlas_bda
     }
 
+    /// Returns the currently published (submitted) TLAS BDA safe for ray traversal.
+    pub fn shown_tlas_bda(&self) -> u64 {
+        self.tlas_bda
+    }
+
     pub fn set_tlas_bda(&mut self, bda: u64) {
         self.tlas_bda = bda;
+    }
+
+    /// Stages a TLAS BDA built by command list `list_id` without publishing it
+    /// to concurrent readers until [`Self::publish_tlas_for_submit`] is called.
+    pub fn stage_tlas_bda(&mut self, list_id: u64, bda: u64) {
+        self.pending_tlas_by_list.insert(list_id, bda);
+    }
+
+    /// Publishes any TLAS BDA staged by `list_id` upon command-list submission.
+    pub fn publish_tlas_for_submit(&mut self, list_id: u64) -> Option<u64> {
+        let bda = self.pending_tlas_by_list.remove(&list_id)?;
+        self.tlas_bda = bda;
+        Some(bda)
+    }
+
+    /// Drops a staged TLAS BDA if its recording command list is reset or discarded.
+    pub fn discard_staged_tlas(&mut self, list_id: u64) {
+        self.pending_tlas_by_list.remove(&list_id);
     }
 
     /// Synchronous compacted-size query answer for a tracked BLAS (0 if unknown).
@@ -1391,10 +1467,43 @@ pub struct ObbMatrix3x3 {
     pub rows: [[f32; 3]; 3],
 }
 
+/// Maximum finite magnitude accepted for guest 3x4 / 3x3 BVH instance transforms.
+pub const MAX_GUEST_TRANSFORM_ABS: f32 = 1.0e10;
+
+/// Returns `true` when every element of a guest 3x4 instance transform matrix is
+/// finite and within `[-1e10, 1e10]`, preventing degenerate TLAS AABBs / TDRs.
+pub fn is_valid_guest_transform_3x4(m: &[[f32; 4]; 3]) -> bool {
+    m.iter()
+        .flatten()
+        .all(|v| v.is_finite() && v.abs() <= MAX_GUEST_TRANSFORM_ABS)
+}
+
 impl ObbMatrix3x3 {
     pub const IDENTITY: Self = Self {
         rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
     };
+
+    /// Returns `true` when all 9 matrix elements are finite and within `[-1e10, 1e10]`.
+    pub fn is_valid(&self) -> bool {
+        self.rows
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() <= MAX_GUEST_TRANSFORM_ABS)
+    }
+
+    /// Transforms an OBB-local AABB `(min, max)` into a conservative world-space AABB,
+    /// returning `None` if the matrix or input bounds contain NaN/Inf/extreme values.
+    pub fn try_transform_aabb(&self, min: [f32; 3], max: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+        if !self.is_valid()
+            || !min
+                .iter()
+                .chain(max.iter())
+                .all(|v| v.is_finite() && v.abs() <= MAX_GUEST_TRANSFORM_ABS)
+        {
+            return None;
+        }
+        Some(self.transform_aabb(min, max))
+    }
 
     /// Transforms a 3D point by `self` (row-vector * matrix or matrix * column-vector).
     pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
@@ -2501,6 +2610,113 @@ mod rt_skip_and_bvh64_barrier_tests {
         assert_eq!(
             guard.ensure_memory_ready_for_bvh64_read(0x7000_0000),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn deferred_tlas_publication_and_transform_sanity_check() {
+        let mut mgr = AccelStructManager::new();
+        mgr.set_tlas_bda(0x1000);
+        mgr.stage_tlas_bda(42, 0x2000);
+        // Concurrent readers still see the previously published TLAS until submit.
+        assert_eq!(mgr.shown_tlas_bda(), 0x1000);
+        assert_eq!(mgr.publish_tlas_for_submit(42), Some(0x2000));
+        assert_eq!(mgr.shown_tlas_bda(), 0x2000);
+        assert_eq!(mgr.publish_tlas_for_submit(42), None);
+
+        let good = [
+            [1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, -5.0],
+            [0.0, 0.0, 1.0, 2.5],
+        ];
+        assert!(is_valid_guest_transform_3x4(&good));
+        let mut bad_nan = good;
+        bad_nan[1][2] = f32::NAN;
+        assert!(!is_valid_guest_transform_3x4(&bad_nan));
+        let mut bad_huge = good;
+        bad_huge[0][3] = 1.0e11;
+        assert!(!is_valid_guest_transform_3x4(&bad_huge));
+
+        assert!(
+            ObbMatrix3x3::IDENTITY
+                .try_transform_aabb([-1.0; 3], [1.0; 3])
+                .is_some()
+        );
+        let bad_obb = ObbMatrix3x3 {
+            rows: [[f32::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        assert!(bad_obb.try_transform_aabb([-1.0; 3], [1.0; 3]).is_none());
+    }
+
+    #[test]
+    fn as_build_pre_and_post_barriers_cover_war_waw_and_raw_hazards() {
+        use ash::vk::{AccessFlags2, PipelineStageFlags2};
+
+        let pre = as_build_pre_barrier();
+        assert!(
+            pre.src_stage_mask
+                .contains(PipelineStageFlags2::COMPUTE_SHADER)
+        );
+        assert!(
+            pre.src_stage_mask
+                .contains(PipelineStageFlags2::ALL_GRAPHICS)
+        );
+        assert!(
+            pre.src_stage_mask
+                .contains(PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        );
+        assert!(
+            pre.src_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)
+        );
+        assert!(
+            pre.src_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        );
+        assert!(pre.src_access_mask.contains(AccessFlags2::SHADER_READ));
+        assert!(pre.src_access_mask.contains(AccessFlags2::SHADER_WRITE));
+        assert_eq!(
+            pre.dst_stage_mask,
+            PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+        );
+        assert!(
+            pre.dst_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)
+        );
+        assert!(
+            pre.dst_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        );
+        assert!(pre.dst_access_mask.contains(AccessFlags2::SHADER_READ));
+
+        let post = as_build_post_barrier();
+        assert_eq!(
+            post.src_stage_mask,
+            PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+        );
+        assert_eq!(
+            post.src_access_mask,
+            AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+        );
+        assert!(
+            post.dst_stage_mask
+                .contains(PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        );
+        assert!(
+            post.dst_stage_mask
+                .contains(PipelineStageFlags2::COMPUTE_SHADER)
+        );
+        assert!(
+            post.dst_stage_mask
+                .contains(PipelineStageFlags2::ALL_GRAPHICS)
+        );
+        assert!(
+            post.dst_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)
+        );
+        assert!(
+            post.dst_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
         );
     }
 }

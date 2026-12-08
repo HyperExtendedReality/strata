@@ -26,6 +26,7 @@ unsafe extern "system" {
         filter: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
     ) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, addr: *const u16, module: *mut *mut c_void) -> i32;
+    fn FreeLibrary(module: *mut c_void) -> i32;
     fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
     fn RtlLookupFunctionEntry(pc: u64, image_base: *mut u64, history: *mut c_void) -> *mut c_void;
     fn RtlVirtualUnwind(
@@ -267,11 +268,15 @@ pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
     log_line(&format!("gpu device lost: {}", diag.to_json_line()));
     let location = diag
         .fault_address
+        .map(strata_gpu::tdr::sign_extend_48bit_va)
         .map(|addr| format!("gpu:{addr:#018x}"))
         .or_else(|| {
             diag.last_marker_word
                 .map(|word| format!("marker:{word:#018x}"))
         });
+    if let Some(in_flight) = strata_gpu::pipeline_in_flight::format_in_flight_summary() {
+        log_line(&in_flight);
+    }
     let unknown_pm4 = crate::console_list::unknown_packets();
     if !unknown_pm4.is_empty() {
         log_line(&format!("undecoded inline PM4 packets: {unknown_pm4:?}"));
@@ -468,6 +473,21 @@ pub fn log_current_stack(headline: &str) {
     log_line(headline);
 }
 
+#[cfg(windows)]
+struct PinnedModule(*mut c_void);
+
+#[cfg(windows)]
+impl Drop for PinnedModule {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle was acquired with `GetModuleHandleExW` without `UNCHANGED_REFCOUNT`.
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
 /// Return addresses of the stack `ctx` describes, innermost first.
 #[cfg(windows)]
 pub fn walk_stack(ctx: &Context) -> Vec<usize> {
@@ -479,6 +499,27 @@ pub fn walk_stack(ctx: &Context) -> Vec<usize> {
             break;
         }
         frames.push(pc as usize);
+        // Pin host DLLs across `RtlLookupFunctionEntry`/`RtlVirtualUnwind` so a
+        // concurrently unloading DLL cannot unmap its `.pdata` mid-unwind.
+        let _pin = if crate::title::title_module_at(pc as usize).is_none()
+            && crate::stubs::site_of(pc as usize).is_none()
+        {
+            let mut module = std::ptr::null_mut();
+            // SAFETY: `FROM_ADDRESS` pins the module containing `pc` until `FreeLibrary`.
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    pc as *const u16,
+                    &mut module,
+                )
+            };
+            if ok == 0 || module.is_null() {
+                break;
+            }
+            Some(PinnedModule(module))
+        } else {
+            None
+        };
         let mut image_base = 0u64;
         // SAFETY: lookup only.
         let entry = unsafe { RtlLookupFunctionEntry(pc, &mut image_base, std::ptr::null_mut()) };
@@ -639,6 +680,9 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         log_line(
             "breakpoint was not handled; its source cannot be inferred from unresolved imports alone",
         );
+    }
+    if let Some(in_flight) = strata_gpu::pipeline_in_flight::format_in_flight_summary() {
+        log_line(&in_flight);
     }
     let mut backtrace = Vec::new();
     for (i, pc) in walk_stack(ctx).into_iter().enumerate() {

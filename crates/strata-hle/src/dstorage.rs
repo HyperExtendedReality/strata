@@ -19,13 +19,13 @@
 //! `UncompressedSize`, and its destination must hold all of it; anything else
 //! fails its status instead of landing truncated or partial bytes.
 //!
-//! ABI variants: only the public PC layout above is implemented. The console
-//! (`xcrdapi.dll`) interfaces are not public and are known to differ (extra
-//! factory and queue methods, unpublished interface ids), so they are not
-//! inferred from any sibling implementation. `QueryInterface` accepts only
-//! `IUnknown` and the id an object was created for, and every vtable ends in
-//! guard slots: a call past the slots implemented here logs the interface and
-//! slot and returns `E_NOTIMPL` instead of jumping through a missing entry.
+//! ABI variants: `dstorage.dll` uses the public PC layout above, while
+//! `xcrdapi.dll` is handled by [`xs`] (`IDStorageFactoryX*`, `IDStorageQueueX*`,
+//! `IDStorageFileX`, `IDStorageStatusArrayX`). `QueryInterface` accepts only
+//! `IUnknown` and the interface family an object was created for, and every
+//! vtable ends in guard slots: a call past the slots implemented here logs the
+//! interface and slot and returns `E_NOTIMPL` instead of jumping through a
+//! missing entry.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
@@ -1842,11 +1842,17 @@ fn push_request(
     });
 }
 
-/// `RetrieveErrorRecord(DSTORAGE_ERROR_RECORD*)`: failures are reported per
-/// request through status arrays, so the record says none were kept.
+/// `RetrieveErrorRecord(DSTORAGE_ERROR_RECORD*)`: zeroes the `0x290`-byte
+/// error record and sets `FirstFailure.CommandType = 0xFFFF_FFFF` (none).
 unsafe extern "system" fn q_retrieve_error_record(_this: *mut c_void, out: *mut u32) {
     if !out.is_null() {
-        unsafe { out.write_unaligned(0) };
+        const DSTORAGE_ERROR_RECORD_BYTES: usize = 0x290;
+        // SAFETY: caller provides a writable `DSTORAGE_ERROR_RECORD` buffer.
+        unsafe {
+            std::ptr::write_bytes(out as *mut u8, 0, DSTORAGE_ERROR_RECORD_BYTES);
+            // Offset 8 = `FirstFailure.CommandType` (`DSTORAGE_COMMAND_TYPE_NONE = -1`).
+            out.add(2).write_unaligned(u32::MAX);
+        }
     }
 }
 

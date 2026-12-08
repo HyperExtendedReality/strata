@@ -250,6 +250,170 @@ pub unsafe extern "system" fn xthread_assert_not_time_sensitive() {
 // XDisplay
 // ============================================================================
 
+/// DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 (HDR10 PQ).
+pub const DXGI_COLOR_SPACE_HDR10: u32 = 12;
+
+/// Probed luminance capabilities for a single host display output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayLuminanceInfo {
+    pub color_space: u32,
+    pub min_luminance: f32,
+    pub max_luminance: f32,
+    pub max_full_frame_luminance: f32,
+}
+
+/// Selects the best display across all adapters/outputs: prefers an active
+/// HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) output with the
+/// highest `max_luminance`, falling back to the highest-luminance output if no
+/// HDR output is active (so an iGPU 400-nit panel on adapter 0 does not
+/// override a dGPU HDR monitor on adapter 1).
+pub fn select_best_hdr_display(outputs: &[DisplayLuminanceInfo]) -> Option<DisplayLuminanceInfo> {
+    outputs
+        .iter()
+        .copied()
+        .filter(|o| o.max_luminance.is_finite() && o.max_luminance > 0.0)
+        .max_by(|a, b| {
+            let a_hdr = a.color_space == DXGI_COLOR_SPACE_HDR10;
+            let b_hdr = b.color_space == DXGI_COLOR_SPACE_HDR10;
+            a_hdr.cmp(&b_hdr).then_with(|| {
+                a.max_luminance
+                    .partial_cmp(&b.max_luminance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+}
+
+/// Probes all host DXGI adapters and outputs via `IDXGIOutput6::GetDesc1` on
+/// Windows, returning `[min, max, max_full_frame]` nits for the best display.
+#[cfg(windows)]
+fn probe_host_hdr_luminance() -> Option<[f32; 3]> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[repr(C)]
+        struct Guid(u32, u16, u16, [u8; 8]);
+        const IID_IDXGIFACTORY1: Guid = Guid(
+            0x770a_ae78,
+            0xf26f,
+            0x4dba,
+            [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+        );
+        const IID_IDXGIOUTPUT6: Guid = Guid(
+            0x0683_46e8,
+            0xaaec,
+            0x4b84,
+            [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1],
+        );
+        #[repr(C)]
+        struct DxgiOutputDesc1 {
+            device_name: [u16; 32],
+            desktop_coords: [i32; 4],
+            attached: i32,
+            rotation: u32,
+            monitor: *mut c_void,
+            bits_per_color: u32,
+            color_space: u32,
+            red_primary: [f32; 2],
+            green_primary: [f32; 2],
+            blue_primary: [f32; 2],
+            white_point: [f32; 2],
+            min_luminance: f32,
+            max_luminance: f32,
+            max_full_frame_luminance: f32,
+        }
+
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const i8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const i8) -> *const c_void;
+        }
+        let dxgi = unsafe { LoadLibraryA(c"dxgi.dll".as_ptr()) };
+        if dxgi.is_null() {
+            return None;
+        }
+        let create_ptr = unsafe { GetProcAddress(dxgi, c"CreateDXGIFactory1".as_ptr()) };
+        if create_ptr.is_null() {
+            return None;
+        }
+        type CreateFactoryFn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+        let create_factory: CreateFactoryFn = unsafe { std::mem::transmute(create_ptr) };
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        if unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory) } < 0 || factory.is_null() {
+            return None;
+        }
+
+        type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        type QiFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type EnumOutputsFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc1) -> i32;
+
+        let mut outputs = Vec::new();
+        unsafe {
+            let f_vtbl = *(factory as *const *const *const c_void);
+            let enum_adapters1: EnumAdapters1Fn = std::mem::transmute(*f_vtbl.add(12));
+            let f_release: ReleaseFn = std::mem::transmute(*f_vtbl.add(2));
+
+            for ai in 0..16u32 {
+                let mut adapter: *mut c_void = std::ptr::null_mut();
+                if enum_adapters1(factory, ai, &mut adapter) < 0 || adapter.is_null() {
+                    break;
+                }
+                let a_vtbl = *(adapter as *const *const *const c_void);
+                let enum_outputs: EnumOutputsFn = std::mem::transmute(*a_vtbl.add(7));
+                let a_release: ReleaseFn = std::mem::transmute(*a_vtbl.add(2));
+
+                for oi in 0..16u32 {
+                    let mut output: *mut c_void = std::ptr::null_mut();
+                    if enum_outputs(adapter, oi, &mut output) < 0 || output.is_null() {
+                        break;
+                    }
+                    let o_vtbl = *(output as *const *const *const c_void);
+                    let o_qi: QiFn = std::mem::transmute(*o_vtbl.add(0));
+                    let o_release: ReleaseFn = std::mem::transmute(*o_vtbl.add(2));
+                    let mut out6: *mut c_void = std::ptr::null_mut();
+                    if o_qi(output, &IID_IDXGIOUTPUT6, &mut out6) >= 0 && !out6.is_null() {
+                        let o6_vtbl = *(out6 as *const *const *const c_void);
+                        let get_desc1: GetDesc1Fn = std::mem::transmute(*o6_vtbl.add(24));
+                        let o6_release: ReleaseFn = std::mem::transmute(*o6_vtbl.add(2));
+                        let mut desc: DxgiOutputDesc1 = std::mem::zeroed();
+                        if get_desc1(out6, &mut desc) >= 0 && desc.attached != 0 {
+                            outputs.push(DisplayLuminanceInfo {
+                                color_space: desc.color_space,
+                                min_luminance: desc.min_luminance,
+                                max_luminance: desc.max_luminance,
+                                max_full_frame_luminance: desc.max_full_frame_luminance,
+                            });
+                        }
+                        o6_release(out6);
+                    }
+                    o_release(output);
+                }
+                a_release(adapter);
+            }
+            f_release(factory);
+        }
+
+        select_best_hdr_display(&outputs).map(|best| {
+            [
+                best.min_luminance.max(0.0),
+                best.max_luminance,
+                if best.max_full_frame_luminance > 0.0 {
+                    best.max_full_frame_luminance
+                } else {
+                    best.max_luminance
+                },
+            ]
+        })
+    })
+}
+
+#[cfg(not(windows))]
+fn probe_host_hdr_luminance() -> Option<[f32; 3]> {
+    None
+}
+
 /// `XDisplayTryEnableHdrMode(preference, XDisplayHdrModeInfo*)`: enabled
 /// when the window's swapchain can show HDR and the title prefers it
 /// (preference 0: PreferHdr, 1: PreferRefreshRate, 2: PreferResolution;
@@ -262,7 +426,7 @@ pub unsafe extern "system" fn xdisplay_try_enable_hdr_mode(
     if !info.is_null() {
         unsafe {
             *info = if hdr {
-                [0.0, 1000.0, 600.0] // min, max, max full-frame tone-map nits
+                probe_host_hdr_luminance().unwrap_or([0.001, 1000.0, 600.0])
             } else {
                 [0.0, 80.0, 80.0]
             }
@@ -408,5 +572,37 @@ mod tests {
         );
         assert_eq!(&buf[..7], b"RETAIL\0");
         assert_eq!(console_id().len(), 33);
+    }
+
+    #[test]
+    fn select_best_hdr_display_prefers_hdr_dgpu_over_sdr_igpu_adapter_0() {
+        let igpu_sdr = DisplayLuminanceInfo {
+            color_space: 0, // SDR
+            min_luminance: 0.5,
+            max_luminance: 400.0,
+            max_full_frame_luminance: 400.0,
+        };
+        let dgpu_hdr = DisplayLuminanceInfo {
+            color_space: DXGI_COLOR_SPACE_HDR10,
+            min_luminance: 0.001,
+            max_luminance: 1000.0,
+            max_full_frame_luminance: 600.0,
+        };
+        let dgpu_hdr_bright = DisplayLuminanceInfo {
+            color_space: DXGI_COLOR_SPACE_HDR10,
+            min_luminance: 0.0005,
+            max_luminance: 1400.0,
+            max_full_frame_luminance: 800.0,
+        };
+        assert_eq!(
+            select_best_hdr_display(&[igpu_sdr, dgpu_hdr]),
+            Some(dgpu_hdr)
+        );
+        assert_eq!(
+            select_best_hdr_display(&[igpu_sdr, dgpu_hdr, dgpu_hdr_bright]),
+            Some(dgpu_hdr_bright)
+        );
+        assert_eq!(select_best_hdr_display(&[igpu_sdr]), Some(igpu_sdr));
+        assert_eq!(select_best_hdr_display(&[]), None);
     }
 }

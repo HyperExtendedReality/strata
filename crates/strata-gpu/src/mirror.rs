@@ -280,6 +280,59 @@ impl CoherentSetTracker {
         }
         runs
     }
+
+    /// Streams changed `(dword_offset, value)` pairs directly into `out` for
+    /// `scatter_upload.slang`, updating `mirror_shadow` in place without
+    /// intermediate run/map allocations. Returns the number of entries pushed.
+    pub fn diff_to_scatter_entries(
+        &self,
+        block_va: u64,
+        base_dword_offset: u32,
+        guest_cpu: &[u8],
+        mirror_shadow: &mut [u8],
+        out: &mut Vec<(u32, u32)>,
+        stats: &mut CoherentSyncStats,
+    ) -> usize {
+        if !self.config.enabled {
+            return 0;
+        }
+        if self.config.narrow_blocks && !self.observed_blocks.contains(&block_va) {
+            return 0;
+        }
+        let len = guest_cpu.len().min(mirror_shadow.len());
+        let dwords = len / 4;
+        if dwords == 0 {
+            return 0;
+        }
+        stats.blocks_scanned += 1;
+        stats.bytes_compared += (dwords * 4) as u64;
+
+        let before = out.len();
+        if !self.config.diff_only {
+            mirror_shadow[..dwords * 4].copy_from_slice(&guest_cpu[..dwords * 4]);
+            out.reserve(dwords);
+            for i in 0..dwords {
+                let off = i * 4;
+                let val = u32::from_le_bytes(guest_cpu[off..off + 4].try_into().unwrap());
+                out.push((base_dword_offset.wrapping_add(i as u32), val));
+            }
+            stats.dwords_changed += dwords as u64;
+            stats.bytes_pushed += (dwords * 4) as u64;
+            return out.len() - before;
+        }
+
+        for i in 0..dwords {
+            let off = i * 4;
+            if guest_cpu[off..off + 4] != mirror_shadow[off..off + 4] {
+                mirror_shadow[off..off + 4].copy_from_slice(&guest_cpu[off..off + 4]);
+                let val = u32::from_le_bytes(guest_cpu[off..off + 4].try_into().unwrap());
+                out.push((base_dword_offset.wrapping_add(i as u32), val));
+                stats.dwords_changed += 1;
+                stats.bytes_pushed += 4;
+            }
+        }
+        out.len() - before
+    }
 }
 
 #[cfg(test)]
@@ -357,5 +410,66 @@ mod tests {
         assert_eq!(stats.dwords_changed, 2);
         assert_eq!(stats.bytes_pushed, 8);
         assert_eq!(shadow, guest2);
+    }
+
+    #[test]
+    fn coherent_set_streams_directly_to_scatter_entries() {
+        let mut tracker = CoherentSetTracker::new(CoherentPoolConfig::default());
+        tracker.declare_shader_writable(0x2000_0000, 128 * 1024);
+        assert_eq!(tracker.observe_cpu_write(0x2001_0008, 12), 1);
+
+        let mut guest = vec![0u8; 32];
+        guest[8..12].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        guest[24..28].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        let mut shadow = vec![0u8; 32];
+        let mut out = Vec::new();
+        let mut stats = CoherentSyncStats::default();
+
+        // Unobserved block emits nothing.
+        assert_eq!(
+            tracker.diff_to_scatter_entries(
+                0x2000_0000,
+                100,
+                &guest,
+                &mut shadow,
+                &mut out,
+                &mut stats
+            ),
+            0
+        );
+        assert!(out.is_empty());
+
+        // Observed block streams only changed `(dword_offset, value)` pairs.
+        assert_eq!(
+            tracker.diff_to_scatter_entries(
+                0x2001_0000,
+                100,
+                &guest,
+                &mut shadow,
+                &mut out,
+                &mut stats
+            ),
+            2
+        );
+        assert_eq!(out, vec![(102, 0x1122_3344), (106, 0x5566_7788)]);
+        assert_eq!(stats.blocks_scanned, 1);
+        assert_eq!(stats.dwords_changed, 2);
+        assert_eq!(stats.bytes_pushed, 8);
+        assert_eq!(shadow, guest);
+
+        // Second pass with no new CPU writes emits 0 entries.
+        out.clear();
+        assert_eq!(
+            tracker.diff_to_scatter_entries(
+                0x2001_0000,
+                100,
+                &guest,
+                &mut shadow,
+                &mut out,
+                &mut stats
+            ),
+            0
+        );
+        assert!(out.is_empty());
     }
 }

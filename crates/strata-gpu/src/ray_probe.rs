@@ -116,16 +116,11 @@ impl QueryScene<'_> {
             });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         self.runner.one_shot(|dev, cmd| unsafe {
+            let pre = [crate::raytracing::as_build_pre_barrier()];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&pre));
             self.api
                 .cmd_build_acceleration_structures(cmd, &[info], &[&range]);
-            let visibility = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-                .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                )
-                .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)];
+            let visibility = [crate::raytracing::as_build_post_barrier()];
             dev.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default().memory_barriers(&visibility),

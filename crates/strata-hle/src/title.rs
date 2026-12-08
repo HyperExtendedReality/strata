@@ -936,6 +936,13 @@ impl Title {
             .unwrap_or_else(|e| e.into_inner()) = None;
         let _veh = crate::veh::VehGuard::install();
         crate::stacks::schedule_from_env();
+        struct WatchdogStopGuard;
+        impl Drop for WatchdogStopGuard {
+            fn drop(&mut self) {
+                crate::stacks::stop_watchdogs();
+            }
+        }
+        let _watchdog_stop = WatchdogStopGuard;
         let mut tid = 0u32;
         // SAFETY: `guest_main` takes the leaked module; the stack is the
         // header's reservation (8 MiB at least, like the console). Keep it
@@ -1183,7 +1190,7 @@ impl Drop for Start {
 
 fn boxed_start(proc_: usize, param: *mut c_void, void_ret: bool) -> Option<*mut c_void> {
     GUEST_WORKERS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
             (state < DETACH_STARTED - 1).then_some(state + 1)
         })
         .ok()?;

@@ -3,7 +3,12 @@ use std::path::{Path, PathBuf};
 
 fn env_truthy(key: &str) -> bool {
     std::env::var(key)
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES"))
+        .map(|v| {
+            matches!(
+                v.trim(),
+                "1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -47,7 +52,8 @@ fn resolve_strata_appdata_root() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share").join("Strata"))
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local").join("share").join("Strata"))
     }
 }
 

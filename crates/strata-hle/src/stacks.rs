@@ -64,10 +64,15 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
+static DUMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Captures the instruction pointer of every other thread in the current
-/// process and formats each as `module+rva` when it lands in a mapped title image.
+/// process and formats each as `module+rva` when it lands in a mapped image.
 pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
-    let mut out = Vec::new();
+    let Ok(_guard) = DUMP_LOCK.try_lock() else {
+        return Vec::new();
+    };
+    let mut raw: Vec<(u32, u64)> = Vec::new();
     #[cfg(all(windows, target_arch = "x86_64"))]
     unsafe {
         const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
@@ -79,7 +84,7 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
         let self_tid = GetCurrentThreadId();
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap.is_null() || snap as isize == -1 {
-            return out;
+            return Vec::new();
         }
         let mut entry: ThreadEntry32 = std::mem::zeroed();
         entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
@@ -92,22 +97,19 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
                         entry.th32_thread_id,
                     );
                     if !h.is_null() {
+                        let mut captured_rip = None;
                         if SuspendThread(h) != u32::MAX {
                             let mut ctx: ContextAmd64 = std::mem::zeroed();
                             ctx.context_flags = CONTEXT_CONTROL;
                             if GetThreadContext(h, &mut ctx) != 0 {
-                                let loc = crate::title::title_module_at(ctx.rip as usize)
-                                    .map(|(m, rva)| format!("{m}+0x{rva:x}"))
-                                    .unwrap_or_else(|| format!("0x{:016x}", ctx.rip));
-                                out.push(ThreadStackSummary {
-                                    tid: entry.th32_thread_id,
-                                    rip: ctx.rip,
-                                    location: loc,
-                                });
+                                captured_rip = Some(ctx.rip);
                             }
                             ResumeThread(h);
                         }
                         CloseHandle(h);
+                        if let Some(rip) = captured_rip {
+                            raw.push((entry.th32_thread_id, rip));
+                        }
                     }
                 }
                 if Thread32Next(snap, &mut entry) == 0 {
@@ -117,12 +119,53 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
         }
         CloseHandle(snap);
     }
-    out
+    raw.into_iter()
+        .map(|(tid, rip)| {
+            #[cfg(windows)]
+            let location = crate::crash::describe_address(rip as usize);
+            #[cfg(not(windows))]
+            let location = format!("0x{rip:016x}");
+            ThreadStackSummary { tid, rip, location }
+        })
+        .collect()
+}
+
+fn watchdog_gate() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
+    static GATE: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()))
+}
+
+fn reset_watchdogs() {
+    let (lock, _) = watchdog_gate();
+    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *stopped = false;
+}
+
+/// Signals all background stack-dump and hang-watch threads to exit quietly
+/// without dumping stacks during or after title teardown.
+pub fn stop_watchdogs() {
+    let (lock, cv) = watchdog_gate();
+    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *stopped = true;
+    cv.notify_all();
+}
+
+/// Sleeps for `dur` unless [`stop_watchdogs`] is signaled. Returns `true` if
+/// stopped early and the caller should exit quietly.
+fn wait_or_stopped(dur: Duration) -> bool {
+    let (lock, cv) = watchdog_gate();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cv
+        .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
 }
 
 /// Parses `STRATA_STACKS=<sec>[,<sec>...]` and spawns a background watchdog
 /// thread that logs all thread locations at each requested offset.
 pub fn schedule_from_env() {
+    reset_watchdogs();
     let mut secs: Vec<u64> = crate::envx::var("STRATA_STACKS")
         .ok()
         .map(|raw| {
@@ -143,7 +186,9 @@ pub fn schedule_from_env() {
                 let mut elapsed = 0u64;
                 for target in secs {
                     if target > elapsed {
-                        std::thread::sleep(Duration::from_secs(target - elapsed));
+                        if wait_or_stopped(Duration::from_secs(target - elapsed)) {
+                            break;
+                        }
                         elapsed = target;
                     }
                     let threads = dump_all_thread_stacks();
@@ -163,9 +208,16 @@ pub fn schedule_from_env() {
             .spawn(move || {
                 let mut last_beat = FRAME_HEARTBEAT.load(std::sync::atomic::Ordering::Relaxed);
                 loop {
-                    std::thread::sleep(Duration::from_secs(watch_s));
+                    if wait_or_stopped(Duration::from_secs(watch_s)) {
+                        break;
+                    }
                     let now_beat = FRAME_HEARTBEAT.load(std::sync::atomic::Ordering::Relaxed);
                     if now_beat == last_beat {
+                        if let Some(in_flight) =
+                            strata_gpu::pipeline_in_flight::format_in_flight_summary()
+                        {
+                            crate::crash::log_line(&in_flight);
+                        }
                         let threads = dump_all_thread_stacks();
                         crate::crash::log_line(&format!(
                             "STRATA_HANG_WATCH_S stalled for {watch_s}s at frame {now_beat} ({} threads):",
@@ -202,5 +254,36 @@ mod tests {
         let _stacks = dump_all_thread_stacks();
         let _ = tx.send(());
         let _ = h.join();
+    }
+
+    #[test]
+    fn concurrent_thread_dumps_do_not_deadlock() {
+        let a = std::thread::spawn(|| {
+            for _ in 0..20 {
+                let _ = dump_all_thread_stacks();
+            }
+        });
+        let b = std::thread::spawn(|| {
+            for _ in 0..20 {
+                let _ = dump_all_thread_stacks();
+            }
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+    }
+
+    #[test]
+    fn stop_watchdogs_interrupts_wait_promptly() {
+        reset_watchdogs();
+        let started = std::time::Instant::now();
+        let h = std::thread::spawn(|| wait_or_stopped(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(15));
+        stop_watchdogs();
+        let stopped = h.join().unwrap();
+        assert!(stopped, "wait_or_stopped should report early stop");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop_watchdogs should wake waiter promptly"
+        );
     }
 }

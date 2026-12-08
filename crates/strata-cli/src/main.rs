@@ -88,7 +88,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
 ];
 
 fn print_top_level_help() {
-    let commands = "probe|smoke|selftest|gpu-test|uma-test|warm|translate|dx-compute|isa-coverage|census|replay|preflight|bus-bench|bench|bench-compare|report|verify|monitor|clear-cache|prepare|upscaler-check|depth-uav-probe|shader-fingerprint|get-mfg|pads";
+    let commands = "probe|smoke|selftest|gpu-test|uma-test|warm|translate|dx-compute|isa-coverage|census|replay|preflight|bus-bench|bench|bench-compare|report|verify|monitor|clear-cache|prepare|upscaler-check|depth-uav-probe|shader-fingerprint|get-sdks|get-mfg|pads";
     #[cfg(windows)]
     let commands = format!(
         "{commands}|inspect|bind-check|map-test|run|gdk-coverage|shaders|config|save|data-path"
@@ -292,6 +292,10 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        "get-sdks" => {
+            let target = std::env::args().nth(2);
+            cmd_get_sdks(target.as_deref());
         }
         "get-mfg" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -2619,6 +2623,158 @@ fn cmd_bind_check(path: &str) {
 /// Applies resolved bare-launch hardware defaults (and Shift safe-start overrides)
 /// to `config` and process environment variables without clobbering explicit user
 /// flags or environment overrides.
+/// Maps a detected GPU vendor to its `(sdk_subdir, sentinel_dll, env_dir_key, script_action)`.
+fn sdk_spec_for_vendor(
+    vendor: defaults::GpuVendor,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match vendor {
+        defaults::GpuVendor::NvidiaRtx => (
+            "nvidia",
+            "sl.interposer.dll",
+            "STRATA_STREAMLINE_DIR",
+            "get-dlss",
+        ),
+        defaults::GpuVendor::Intel => ("intel", "libxess.dll", "STRATA_XESS_DIR", "get-xess"),
+        defaults::GpuVendor::AmdRdna4
+        | defaults::GpuVendor::AmdRdna2Or3
+        | defaults::GpuVendor::AmdLegacy
+        | defaults::GpuVendor::NvidiaLegacy
+        | defaults::GpuVendor::Unknown => (
+            "amd",
+            "amd_fidelityfx_loader_dx12.dll",
+            "STRATA_FIDELITYFX_DIR",
+            "get-fsr",
+        ),
+    }
+}
+
+fn find_vendor_sdk_script() -> Option<std::path::PathBuf> {
+    let cwd_script = std::path::PathBuf::from("scripts/get-vendor-sdks.ps1");
+    if cwd_script.is_file() {
+        return Some(cwd_script);
+    }
+    let manifest_script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/get-vendor-sdks.ps1");
+    manifest_script.is_file().then_some(manifest_script)
+}
+
+fn run_vendor_sdk_fetch(action: &str, dest_dir: &std::path::Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = (action, dest_dir);
+        false
+    }
+    #[cfg(windows)]
+    {
+        let Some(script) = find_vendor_sdk_script() else {
+            return false;
+        };
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script.to_string_lossy(),
+                "-Action",
+                action,
+                "-DestDir",
+                &dest_dir.to_string_lossy(),
+            ])
+            .status();
+        matches!(status, Ok(s) if s.success())
+    }
+}
+
+/// Ensures the matching GPU-vendor upscaler/FG SDK DLLs exist under
+/// `%LOCALAPPDATA%\Strata\sdk\<vendor>`, auto-fetching them once when online
+/// unless `STRATA_NO_AUTO_SDK=1` or `--offline` is active.
+fn ensure_vendor_sdk(
+    vendor: defaults::GpuVendor,
+    home: &runtime_env::StrataHomeLayout,
+    offline: bool,
+) {
+    let (subdir, sentinel, env_key, action) = sdk_spec_for_vendor(vendor);
+    if let Ok(existing_dir) = std::env::var(env_key) {
+        if std::path::Path::new(existing_dir.trim())
+            .join(sentinel)
+            .is_file()
+        {
+            return;
+        }
+    }
+    let dest_dir = home.vendor_sdk_dir(subdir);
+    if dest_dir.join(sentinel).is_file() {
+        if std::env::var_os(env_key).is_none() {
+            // SAFETY: CLI startup runs single-threaded before worker/title threads start.
+            unsafe { std::env::set_var(env_key, &dest_dir) };
+        }
+        return;
+    }
+    let no_auto = std::env::var("STRATA_NO_AUTO_SDK")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+        .unwrap_or(false);
+    if offline || no_auto {
+        return;
+    }
+    eprintln!(
+        "[strata] sdk: {sentinel} not found; auto-installing {action} into {}",
+        dest_dir.display()
+    );
+    if run_vendor_sdk_fetch(action, &dest_dir) && dest_dir.join(sentinel).is_file() {
+        if std::env::var_os(env_key).is_none() {
+            // SAFETY: CLI startup runs single-threaded before worker/title threads start.
+            unsafe { std::env::set_var(env_key, &dest_dir) };
+        }
+        eprintln!(
+            "[strata] sdk: installed {action} into {}",
+            dest_dir.display()
+        );
+    } else {
+        eprintln!(
+            "[strata] sdk: auto-install for {action} skipped/failed; using built-in Slang fallback"
+        );
+    }
+}
+
+fn cmd_get_sdks(target: Option<&str>) {
+    let home = runtime_env::StrataHomeLayout::resolve();
+    let specs: Vec<(&str, &str)> = match target.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("amd" | "fsr") => vec![("amd", "get-fsr")],
+        Some("nvidia" | "dlss") => vec![("nvidia", "get-dlss")],
+        Some("intel" | "xess") => vec![("intel", "get-xess")],
+        Some("all") => vec![
+            ("amd", "get-fsr"),
+            ("nvidia", "get-dlss"),
+            ("intel", "get-xess"),
+        ],
+        None | Some("auto") => {
+            let vendor = strata_gpu::context::probe_capabilities()
+                .ok()
+                .map(|caps| defaults::classify_adapter(&caps.device_name))
+                .unwrap_or(defaults::GpuVendor::Unknown);
+            let (subdir, _, _, action) = sdk_spec_for_vendor(vendor);
+            vec![(subdir, action)]
+        }
+        Some(other) => {
+            eprintln!("Usage: strata-cli get-sdks [auto|amd|nvidia|intel|all] (got '{other}')");
+            std::process::exit(2);
+        }
+    };
+    for (subdir, action) in specs {
+        let dest = home.vendor_sdk_dir(subdir);
+        if run_vendor_sdk_fetch(action, &dest) {
+            println!("[OK] {action} ready in {}", dest.display());
+        } else {
+            eprintln!(
+                "[FAIL] could not fetch {action} into {} (run scripts/get-vendor-sdks.ps1 -Action {action})",
+                dest.display()
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn apply_launch_defaults<H, S>(
     config: &mut strata_hle::config::StrataConfig,
     resolved: &defaults::LaunchDefaults,
@@ -3074,6 +3230,14 @@ fn cmd_run(path: &str) {
             resolved.vram_tier,
             resolved.reason
         );
+        if !safe_start {
+            let offline = args.iter().any(|a| a == "--offline")
+                || std::env::var("STRATA_OFFLINE")
+                    .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+                    .unwrap_or(false);
+            let sdk_home = runtime_env::StrataHomeLayout::resolve();
+            ensure_vendor_sdk(vendor, &sdk_home, offline);
+        }
     }
     config::configure_runtime(config).unwrap_or_else(|error| invalid(error));
     if !use_cache && cache_seed.is_some() {
@@ -3868,6 +4032,41 @@ mod cli_unit_tests {
     }
 
     #[test]
+    fn sdk_spec_maps_gpu_vendors_to_expected_sdks() {
+        assert_eq!(
+            sdk_spec_for_vendor(defaults::GpuVendor::AmdRdna4),
+            (
+                "amd",
+                "amd_fidelityfx_loader_dx12.dll",
+                "STRATA_FIDELITYFX_DIR",
+                "get-fsr"
+            )
+        );
+        assert_eq!(
+            sdk_spec_for_vendor(defaults::GpuVendor::AmdRdna2Or3),
+            (
+                "amd",
+                "amd_fidelityfx_loader_dx12.dll",
+                "STRATA_FIDELITYFX_DIR",
+                "get-fsr"
+            )
+        );
+        assert_eq!(
+            sdk_spec_for_vendor(defaults::GpuVendor::NvidiaRtx),
+            (
+                "nvidia",
+                "sl.interposer.dll",
+                "STRATA_STREAMLINE_DIR",
+                "get-dlss"
+            )
+        );
+        assert_eq!(
+            sdk_spec_for_vendor(defaults::GpuVendor::Intel),
+            ("intel", "libxess.dll", "STRATA_XESS_DIR", "get-xess")
+        );
+    }
+
+    #[test]
     fn apply_launch_defaults_wires_upscaler_fg_vram_and_respects_overrides() {
         use std::collections::HashMap;
         use strata_hle::config::{MemoryProfile, StrataConfig};
@@ -3903,10 +4102,7 @@ mod cli_unit_tests {
             env_out.get("STRATA_FSR4_PRECISION").map(String::as_str),
             Some("int8")
         );
-        assert_eq!(
-            env_out.get("STRATA_FSR_PC").map(String::as_str),
-            Some("1")
-        );
+        assert_eq!(env_out.get("STRATA_FSR_PC").map(String::as_str), Some("1"));
         assert_eq!(
             env_out.get("STRATA_FRAMEGEN").map(String::as_str),
             Some("fsr3")

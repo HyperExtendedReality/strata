@@ -26,6 +26,12 @@ pub const GIB: u64 = 1024 * MIB;
 pub const SHARED_ELEVATED_PCT: u64 = 80;
 /// Default WDDM `SHARED` memory critical pressure threshold (88%).
 pub const SHARED_CRITICAL_PCT: u64 = 88;
+/// Hard ceiling for WDDM `SHARED` memory that always overrides futile-reclaim backoff (95%).
+pub const SHARED_HARD_CEILING_PCT: u64 = 95;
+/// Minimum shared bytes a reclaim must free to avoid entering futile-reclaim backoff (16 MiB).
+pub const SHARED_FUTILE_RECLAIM_MIN_BYTES: u64 = 16 * MIB;
+/// Duration (seconds) to soften shared `Critical` -> `Elevated` after a futile reclaim.
+pub const SHARED_BACKOFF_SECS: u64 = 10;
 /// Default local VRAM elevated pressure threshold (85%).
 pub const LOCAL_ELEVATED_PCT: u64 = 85;
 /// Default local VRAM critical pressure threshold (92%).
@@ -110,6 +116,71 @@ impl WddmPressureGuard {
         } else {
             MemoryPressureLevel::Normal
         }
+    }
+}
+
+/// Stateful WDDM pressure tracker that softens futile shared-memory `Critical`
+/// trim storms into `Elevated` for [`SHARED_BACKOFF_SECS`] while preserving
+/// the 95% hard ceiling and local-VRAM critical urgency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WddmPressureTracker {
+    pub guard: WddmPressureGuard,
+    pub hard_ceiling_pct: u64,
+    pub futile_reclaim_min_bytes: u64,
+    pub backoff_ms: u64,
+    backoff_until_ms: u64,
+}
+
+impl Default for WddmPressureTracker {
+    fn default() -> Self {
+        Self {
+            guard: WddmPressureGuard::default(),
+            hard_ceiling_pct: SHARED_HARD_CEILING_PCT,
+            futile_reclaim_min_bytes: SHARED_FUTILE_RECLAIM_MIN_BYTES,
+            backoff_ms: SHARED_BACKOFF_SECS * 1000,
+            backoff_until_ms: 0,
+        }
+    }
+}
+
+impl WddmPressureTracker {
+    pub fn evaluate_at(&mut self, snap: WddmMemorySnapshot, now_ms: u64) -> MemoryPressureLevel {
+        let local_lvl = WddmPressureGuard::level_for(
+            snap.local_usage_bytes,
+            snap.local_budget_bytes,
+            self.guard.local_elevated_pct,
+            self.guard.local_critical_pct,
+        );
+        let shared_lvl = WddmPressureGuard::level_for(
+            snap.shared_usage_bytes,
+            snap.shared_budget_bytes,
+            self.guard.shared_elevated_pct,
+            self.guard.shared_critical_pct,
+        );
+        let shared_pct = if snap.shared_budget_bytes == 0 {
+            0
+        } else {
+            snap.shared_usage_bytes.saturating_mul(100) / snap.shared_budget_bytes
+        };
+        if shared_pct >= self.hard_ceiling_pct || local_lvl == MemoryPressureLevel::Critical {
+            return MemoryPressureLevel::Critical;
+        }
+        if shared_lvl == MemoryPressureLevel::Critical && now_ms < self.backoff_until_ms {
+            return local_lvl.max(MemoryPressureLevel::Elevated);
+        }
+        local_lvl.max(shared_lvl)
+    }
+
+    pub fn record_reclaim_outcome(&mut self, freed_shared_bytes: u64, now_ms: u64) {
+        if freed_shared_bytes < self.futile_reclaim_min_bytes {
+            self.backoff_until_ms = now_ms.saturating_add(self.backoff_ms);
+        } else {
+            self.backoff_until_ms = 0;
+        }
+    }
+
+    pub fn in_backoff(&self, now_ms: u64) -> bool {
+        now_ms < self.backoff_until_ms
     }
 }
 
@@ -1817,5 +1888,53 @@ mod driver_cache_trimmer_tests {
             MEM_MAPPED,
             PAGE_READWRITE
         ));
+    }
+
+    #[test]
+    fn wddm_futile_reclaim_backoff_softens_plateau_but_respects_hard_ceiling_and_local() {
+        let mut tracker = WddmPressureTracker::default();
+        let plateau = WddmMemorySnapshot {
+            local_usage_bytes: 4 * GIB,
+            local_budget_bytes: 8 * GIB,
+            shared_usage_bytes: 90 * MIB,
+            shared_budget_bytes: 100 * MIB,
+        };
+        // Initially 90% shared is Critical.
+        assert_eq!(
+            tracker.evaluate_at(plateau, 1_000),
+            MemoryPressureLevel::Critical
+        );
+        // Futile reclaim (<16 MiB freed) enters 10s backoff -> softens to Elevated.
+        tracker.record_reclaim_outcome(2 * MIB, 1_000);
+        assert!(tracker.in_backoff(5_000));
+        assert_eq!(
+            tracker.evaluate_at(plateau, 5_000),
+            MemoryPressureLevel::Elevated
+        );
+        // Hard ceiling (>=95% shared) bypasses backoff.
+        let hard = WddmMemorySnapshot {
+            shared_usage_bytes: 95 * MIB,
+            ..plateau
+        };
+        assert_eq!(
+            tracker.evaluate_at(hard, 5_000),
+            MemoryPressureLevel::Critical
+        );
+        // Local VRAM critical (>=92%) bypasses shared backoff.
+        let local_crit = WddmMemorySnapshot {
+            local_usage_bytes: 93 * MIB,
+            local_budget_bytes: 100 * MIB,
+            ..plateau
+        };
+        assert_eq!(
+            tracker.evaluate_at(local_crit, 5_000),
+            MemoryPressureLevel::Critical
+        );
+        // After 10s backoff expires, plateau is Critical again.
+        assert!(!tracker.in_backoff(11_000));
+        assert_eq!(
+            tracker.evaluate_at(plateau, 11_000),
+            MemoryPressureLevel::Critical
+        );
     }
 }

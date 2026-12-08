@@ -52,10 +52,14 @@ pub struct GraphicsPsoState {
     pub blend_attachments: Vec<vk::PipelineColorBlendAttachmentState>,
     /// Dynamic state (not part of the pipeline): the title's scissor.
     pub scissor: Option<vk::Rect2D>,
+    /// Additional scissors (indices 1..16) for multi-viewport rendering.
+    pub extra_scissors: Vec<vk::Rect2D>,
     /// Dynamic: the title's D3D viewport `[x, y, width, height, min_z,
     /// max_z]` (`None`: the whole target). Flipped to Vulkan's convention
     /// when recorded (D3D's +y is up in clip space).
     pub viewport: Option<[f32; 6]>,
+    /// Additional D3D viewports (indices 1..16) for multi-viewport rendering.
+    pub extra_viewports: Vec<[f32; 6]>,
     /// Dynamic: `OMSetStencilRef`.
     pub stencil_reference: u32,
     /// Dynamic: `OMSetBlendFactor`.
@@ -184,7 +188,9 @@ impl Default for GraphicsPsoState {
             depth_format: None,
             blend_attachments: Vec::new(),
             scissor: None,
+            extra_scissors: Vec::new(),
             viewport: None,
+            extra_viewports: Vec::new(),
             stencil_reference: 0,
             blend_constants: [0.0; 4],
             depth_bounds_test_enable: false,
@@ -706,6 +712,16 @@ impl ComputeRunner {
             let ci = [gpci];
             let _compile_token =
                 crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
+            let _in_flight = crate::pipeline_in_flight::PipelineInFlightGuard::enter(
+                if is_mesh {
+                    crate::pipeline_in_flight::PipelineKind::Mesh
+                } else {
+                    crate::pipeline_in_flight::PipelineKind::Graphics
+                },
+                modules.len() as u32,
+                key.0,
+                key.1,
+            );
             let pipeline =
                 match self
                     .device
@@ -1045,10 +1061,7 @@ impl ComputeRunner {
             if !push.is_empty() {
                 dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push);
             }
-            let [vx, vy, vw, vh, zmin, zmax] = state
-                .viewport
-                .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
-            let vp = vk::Viewport {
+            let to_vk_vp = |[vx, vy, vw, vh, zmin, zmax]: [f32; 6]| vk::Viewport {
                 x: vx,
                 y: vy + vh,
                 width: vw,
@@ -1056,8 +1069,27 @@ impl ComputeRunner {
                 min_depth: zmin,
                 max_depth: zmax,
             };
-            dev.cmd_set_viewport(cmd, 0, &[vp]);
-            dev.cmd_set_scissor(cmd, 0, &[state.scissor.unwrap_or(area)]);
+            let first_vp = state
+                .viewport
+                .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
+            let mut vps = Vec::with_capacity(1 + state.extra_viewports.len());
+            vps.push(to_vk_vp(first_vp));
+            for &extra in &state.extra_viewports {
+                if vps.len() >= 16 {
+                    break;
+                }
+                vps.push(to_vk_vp(extra));
+            }
+            let mut scissors = Vec::with_capacity(1 + state.extra_scissors.len());
+            scissors.push(state.scissor.unwrap_or(area));
+            for &extra in &state.extra_scissors {
+                if scissors.len() >= 16 {
+                    break;
+                }
+                scissors.push(extra);
+            }
+            dev.cmd_set_viewport(cmd, 0, &vps);
+            dev.cmd_set_scissor(cmd, 0, &scissors);
             dev.cmd_set_stencil_reference(
                 cmd,
                 vk::StencilFaceFlags::FRONT_AND_BACK,
@@ -1282,6 +1314,12 @@ impl ComputeRunner {
         let pipe = unsafe {
             let _compile_token =
                 crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
+            let _in_flight = crate::pipeline_in_flight::PipelineInFlightGuard::enter(
+                crate::pipeline_in_flight::PipelineKind::Graphics,
+                0,
+                0,
+                0,
+            );
             let _lock = self
                 .pipeline_cache_lock
                 .lock()
@@ -1491,9 +1529,131 @@ impl DepthLayerRenderPassFallback {
     }
 }
 
+/// Per-command-buffer dynamic fixed-function state cache to deduplicate
+/// redundant Vulkan `cmd_set_*` FFI calls across consecutive draws.
+#[derive(Debug, Default, Clone)]
+pub struct DynamicStateCache {
+    last_viewports: Option<Vec<[u32; 6]>>,
+    last_scissors: Option<Vec<[i32; 4]>>,
+    last_stencil_ref: Option<u32>,
+    last_blend_constants: Option<[u32; 4]>,
+    last_depth_bounds: Option<[u32; 2]>,
+    last_shading_rate: Option<([u32; 2], [u32; 2])>,
+}
+
+impl DynamicStateCache {
+    pub fn reset(&mut self) {
+        self.last_viewports = None;
+        self.last_scissors = None;
+        self.last_stencil_ref = None;
+        self.last_blend_constants = None;
+        self.last_depth_bounds = None;
+        self.last_shading_rate = None;
+    }
+
+    pub fn should_set_viewports(&mut self, vps: &[vk::Viewport]) -> bool {
+        let key: Vec<[u32; 6]> = vps
+            .iter()
+            .map(|v| {
+                [
+                    v.x.to_bits(),
+                    v.y.to_bits(),
+                    v.width.to_bits(),
+                    v.height.to_bits(),
+                    v.min_depth.to_bits(),
+                    v.max_depth.to_bits(),
+                ]
+            })
+            .collect();
+        if self.last_viewports.as_deref() == Some(key.as_slice()) {
+            return false;
+        }
+        self.last_viewports = Some(key);
+        true
+    }
+
+    pub fn should_set_scissors(&mut self, rects: &[vk::Rect2D]) -> bool {
+        let key: Vec<[i32; 4]> = rects
+            .iter()
+            .map(|r| {
+                [
+                    r.offset.x,
+                    r.offset.y,
+                    r.extent.width as i32,
+                    r.extent.height as i32,
+                ]
+            })
+            .collect();
+        if self.last_scissors.as_deref() == Some(key.as_slice()) {
+            return false;
+        }
+        self.last_scissors = Some(key);
+        true
+    }
+
+    pub fn should_set_stencil_ref(&mut self, r: u32) -> bool {
+        if self.last_stencil_ref == Some(r) {
+            return false;
+        }
+        self.last_stencil_ref = Some(r);
+        true
+    }
+
+    pub fn should_set_blend_constants(&mut self, c: [f32; 4]) -> bool {
+        let key = c.map(f32::to_bits);
+        if self.last_blend_constants == Some(key) {
+            return false;
+        }
+        self.last_blend_constants = Some(key);
+        true
+    }
+
+    pub fn should_set_depth_bounds(&mut self, min_d: f32, max_d: f32) -> bool {
+        let key = [min_d.to_bits(), max_d.to_bits()];
+        if self.last_depth_bounds == Some(key) {
+            return false;
+        }
+        self.last_depth_bounds = Some(key);
+        true
+    }
+
+    pub fn should_set_shading_rate(&mut self, rate: [u32; 2], combiners: [u32; 2]) -> bool {
+        let key = (rate, combiners);
+        if self.last_shading_rate == Some(key) {
+            return false;
+        }
+        self.last_shading_rate = Some(key);
+        true
+    }
+}
+
 #[cfg(test)]
 mod state_identity_tests {
     use super::*;
+
+    #[test]
+    fn dynamic_state_cache_deduplicates_and_resets() {
+        let mut cache = DynamicStateCache::default();
+        let vp = vk::Viewport {
+            x: 0.0,
+            y: 720.0,
+            width: 1280.0,
+            height: -720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        assert!(cache.should_set_viewports(&[vp]));
+        assert!(!cache.should_set_viewports(&[vp]));
+        assert!(cache.should_set_blend_constants([0.0, 0.0, 0.0, 1.0]));
+        assert!(!cache.should_set_blend_constants([0.0, 0.0, 0.0, 1.0]));
+        // Bitwise equality distinguishes -0.0 from +0.0.
+        assert!(cache.should_set_blend_constants([-0.0, 0.0, 0.0, 1.0]));
+        assert!(cache.should_set_stencil_ref(0xFF));
+        assert!(!cache.should_set_stencil_ref(0xFF));
+        cache.reset();
+        assert!(cache.should_set_viewports(&[vp]));
+        assert!(cache.should_set_stencil_ref(0xFF));
+    }
 
     #[test]
     fn inactive_depth_stencil_and_bias_do_not_split_pipeline_identity() {

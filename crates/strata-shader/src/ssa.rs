@@ -45,7 +45,7 @@ pub enum LowerError {
 }
 
 /// SSA value identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValueId(pub u32);
 
 /// Value type in Strata's SSA IR.
@@ -586,6 +586,8 @@ pub struct SsaModule {
     pub(crate) const_u32: HashMap<ValueId, u32>,
     /// O(1) lookup table for `SsaOp::ConstF32` bit patterns emitted into this module.
     pub(crate) const_f32: HashMap<ValueId, u32>,
+    /// SSA values tagged as divergent (`NonUniformEXT`) when collapsing sampler waterfall loops.
+    pub non_uniform_values: BTreeSet<ValueId>,
 }
 
 /// What [`crate::spirv::emit_spirv`] needs beyond the body for the
@@ -808,6 +810,7 @@ impl SsaModule {
             float_mode: crate::alu::hwreg::MODE_DEFAULT,
             const_u32: HashMap::new(),
             const_f32: HashMap::new(),
+            non_uniform_values: BTreeSet::new(),
         }
     }
 

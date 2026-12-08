@@ -1511,6 +1511,19 @@ pub enum PendingVoiceOp {
         index: usize,
         data: Vec<u8>,
     },
+    Start {
+        voice_id: u32,
+    },
+    Stop {
+        voice_id: u32,
+    },
+    ExitLoop {
+        voice_id: u32,
+    },
+    SetFrequencyRatio {
+        voice_id: u32,
+        ratio: f32,
+    },
 }
 
 /// XAudio2 engine state managing mastering, submix, and source voices.
@@ -1669,6 +1682,26 @@ impl XAudio2Engine {
             } => {
                 if let Some(fx) = self.effect_mut(voice_id, index) {
                     fx.set_parameters(&data);
+                }
+            }
+            PendingVoiceOp::Start { voice_id } => {
+                if let Some(v) = self.sources.get_mut(&voice_id) {
+                    v.playing = true;
+                }
+            }
+            PendingVoiceOp::Stop { voice_id } => {
+                if let Some(v) = self.sources.get_mut(&voice_id) {
+                    v.playing = false;
+                }
+            }
+            PendingVoiceOp::ExitLoop { voice_id } => {
+                if let Some(v) = self.sources.get_mut(&voice_id) {
+                    v.exit_loop();
+                }
+            }
+            PendingVoiceOp::SetFrequencyRatio { voice_id, ratio } => {
+                if let Some(v) = self.sources.get_mut(&voice_id) {
+                    v.pitch_ratio = ratio.clamp(1.0 / 1024.0, 1024.0);
                 }
             }
             PendingVoiceOp::SetOutputFilter {

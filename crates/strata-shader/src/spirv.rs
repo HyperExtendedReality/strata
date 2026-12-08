@@ -120,6 +120,7 @@ const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_READ_CLOCK_KHR: u16 = 5056;
 const CAP_SHADER_CLOCK_KHR: u32 = 5055;
+const CAP_DRAW_PARAMETERS: u32 = 4427;
 const GLSL_TRUNC: u32 = 3;
 const GLSL_FABS: u32 = 4;
 const GLSL_CEIL: u32 = 9;
@@ -200,6 +201,7 @@ const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_QUAD_CONTROL_KHR: u32 = 5087;
+const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 
 // Storage classes
 const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -220,6 +222,7 @@ const DEC_LOCATION: u32 = 30;
 const DEC_FLAT: u32 = 14;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_NON_UNIFORM: u32 = 5300;
 
 // BuiltIns
 const BUILTIN_POSITION: u32 = 0;
@@ -229,6 +232,8 @@ const BUILTIN_SAMPLE_ID: u32 = 18;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
+const BUILTIN_BASE_VERTEX: u32 = 4424;
+const BUILTIN_BASE_INSTANCE: u32 = 4425;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -530,6 +535,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if uses_storage {
         w.inst(OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
+    if !module.non_uniform_values.is_empty() {
+        w.inst(OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
+    }
     match module.stage {
         Stage::Geometry => w.inst(OP_CAPABILITY, &[CAP_GEOMETRY]),
         Stage::TessControl | Stage::TessEval => w.inst(OP_CAPABILITY, &[CAP_TESSELLATION]),
@@ -556,6 +564,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     exports.dedup();
     let uses_vid = live().any(|i| i.op == SsaOp::StageInput(StageInput::VertexIndex));
     let uses_iid = live().any(|i| i.op == SsaOp::StageInput(StageInput::InstanceIndex));
+    if uses_vid || uses_iid {
+        w.inst(OP_CAPABILITY, &[CAP_DRAW_PARAMETERS]);
+    }
     let uses_frag_coord =
         live().any(|i| matches!(i.op, SsaOp::StageInput(StageInput::FragCoord(_))));
     let uses_front_facing = live().any(|i| i.op == SsaOp::StageInput(StageInput::FrontFacing));
@@ -710,7 +721,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         .map(|(&loc, &flat)| (loc, flat, w.id()))
         .collect();
     let vid_var = uses_vid.then(|| w.id());
+    let base_vid_var = uses_vid.then(|| w.id());
     let iid_var = uses_iid.then(|| w.id());
+    let base_iid_var = uses_iid.then(|| w.id());
     let frag_coord_var = uses_frag_coord.then(|| w.id());
     let front_facing_var = uses_front_facing.then(|| w.id());
     let sample_id_var = uses_sample_id.then(|| w.id());
@@ -744,7 +757,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     ep.extend(compute_id_vars.iter().filter_map(|&(var, _)| var));
     ep.extend(prim.interface());
     ep.extend(attr_vars.iter().map(|a| a.2));
-    ep.extend(vid_var.iter().chain(iid_var.iter()).copied());
+    ep.extend(
+        vid_var
+            .iter()
+            .chain(base_vid_var.iter())
+            .chain(iid_var.iter())
+            .chain(base_iid_var.iter())
+            .copied(),
+    );
     ep.extend(
         frag_coord_var
             .iter()
@@ -930,8 +950,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if let Some(v) = vid_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_VERTEX_INDEX]);
     }
+    if let Some(v) = base_vid_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_BASE_VERTEX]);
+    }
     if let Some(v) = iid_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_INSTANCE_INDEX]);
+    }
+    if let Some(v) = base_iid_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_BASE_INSTANCE]);
     }
     if let Some(v) = frag_coord_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_FRAG_COORD]);
@@ -1041,6 +1067,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             w.inst(OP_DECORATE, &[v, DEC_BINDING, binding]);
         }
     }
+    let annotations_insert_pos = w.body.len();
 
     // Type definitions
     w.inst(OP_TYPE_VOID, &[t_void]);
@@ -1655,7 +1682,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     for &(_, _, var) in &attr_vars {
         w.inst(OP_VARIABLE, &[t_ptr_in_v4f, var, SC_INPUT]);
     }
-    for v in vid_var.iter().chain(iid_var.iter()) {
+    for v in vid_var
+        .iter()
+        .chain(base_vid_var.iter())
+        .chain(iid_var.iter())
+        .chain(base_iid_var.iter())
+    {
         w.inst(OP_VARIABLE, &[t_ptr_in_i32, *v, SC_INPUT]);
     }
     if let Some(v) = frag_coord_var {
@@ -2421,14 +2453,21 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let res = w.id();
                     match *input {
                         StageInput::VertexIndex | StageInput::InstanceIndex => {
-                            let var = if *input == StageInput::VertexIndex {
-                                vid_var
+                            // Console RDNA2 v0/v3 are 0-based (excluding firstVertex/firstInstance);
+                            // Vulkan BuiltIn VertexIndex/InstanceIndex include the base offsets,
+                            // so subtract BaseVertex/BaseInstance to avoid double-counting.
+                            let (var, base_var) = if *input == StageInput::VertexIndex {
+                                (vid_var, base_vid_var)
                             } else {
-                                iid_var
+                                (iid_var, base_iid_var)
                             };
                             let i = w.id();
+                            let base = w.id();
+                            let rel = w.id();
                             w.inst(OP_LOAD, &[t_i32, i, var.unwrap()]);
-                            w.inst(OP_BITCAST, &[t_u32, res, i]);
+                            w.inst(OP_LOAD, &[t_i32, base, base_var.unwrap()]);
+                            w.inst(OP_I_SUB, &[t_i32, rel, i, base]);
+                            w.inst(OP_BITCAST, &[t_u32, res, rel]);
                         }
                         StageInput::FragCoord(chan) => {
                             let v4 = w.id();
@@ -4478,6 +4517,29 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         w.body[word] = val_map[&val_id];
     }
 
+    if !module.non_uniform_values.is_empty() {
+        let mut decorated_ids = std::collections::BTreeSet::new();
+        for &val_id in &module.non_uniform_values {
+            if module.const_u32.contains_key(&val_id) || module.const_f32.contains_key(&val_id) {
+                continue;
+            }
+            if let Some(&spv_id) = val_map.get(&val_id) {
+                decorated_ids.insert(spv_id);
+            }
+        }
+        if !decorated_ids.is_empty() {
+            let mut extra_decs = Vec::with_capacity(decorated_ids.len() * 3);
+            let op_word = (3u32 << 16) | u32::from(OP_DECORATE);
+            for spv_id in decorated_ids {
+                extra_decs.push(op_word);
+                extra_decs.push(spv_id);
+                extra_decs.push(DEC_NON_UNIFORM);
+            }
+            w.body
+                .splice(annotations_insert_pos..annotations_insert_pos, extra_decs);
+        }
+    }
+
     w.inst(OP_FUNCTION_END, &[]);
 
     if let (Some((fn_type, func)), Some(t_as), Some(t_ptr_rq)) =
@@ -5545,5 +5607,43 @@ mod stage_guard_tests {
         let words = emit_spirv(&module);
         assert!(words.len() >= 5);
         assert_eq!(words[0], 0x0723_0203);
+    }
+
+    #[test]
+    fn vertex_shader_subtracts_base_vertex_and_base_instance() {
+        let mut module = SsaModule::new([1, 1, 1]);
+        module.stage = Stage::Vertex;
+        module.blocks.push(SsaBlock {
+            id: 0,
+            insts: vec![
+                SsaInst {
+                    id: ValueId(0),
+                    ty: Ty::U32,
+                    op: SsaOp::StageInput(StageInput::VertexIndex),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(1),
+                    ty: Ty::U32,
+                    op: SsaOp::StageInput(StageInput::InstanceIndex),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(2),
+                    ty: Ty::U32,
+                    op: SsaOp::Export {
+                        target: ExportTarget::Position,
+                        values: [ValueId(0), ValueId(1), ValueId(0), ValueId(1)],
+                    },
+                    dead: false,
+                },
+            ],
+            term: Terminator::Return,
+        });
+        let words = emit_spirv(&module);
+        assert!(words.contains(&CAP_DRAW_PARAMETERS));
+        assert!(words.contains(&BUILTIN_BASE_VERTEX));
+        assert!(words.contains(&BUILTIN_BASE_INSTANCE));
+        assert!(words.iter().any(|&w| (w & 0xFFFF) as u16 == OP_I_SUB));
     }
 }

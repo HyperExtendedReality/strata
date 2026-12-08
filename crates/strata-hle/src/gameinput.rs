@@ -547,6 +547,8 @@ pub struct GameInputManager {
     history: VecDeque<InputReading>,
     max_history: usize,
     reading_callbacks: Vec<ReadingCallbackEntry>,
+    defer_callbacks: bool,
+    pending_callbacks: Vec<(ReadingCallback, InputReading)>,
     current_gamepad: GamepadState,
     current_mouse: MouseState,
     #[cfg(windows)]
@@ -814,6 +816,8 @@ impl GameInputManager {
             history: VecDeque::with_capacity(64),
             max_history: 64,
             reading_callbacks: Vec::new(),
+            defer_callbacks: false,
+            pending_callbacks: Vec::new(),
             current_gamepad: GamepadState::default(),
             current_mouse: MouseState::default(),
             #[cfg(windows)]
@@ -1198,6 +1202,16 @@ impl GameInputManager {
         token
     }
 
+    /// Polls host input while deferring any matching reading callbacks so the
+    /// caller can invoke guest callbacks after releasing the `GDK` mutex.
+    pub fn poll_host_deferred(&mut self) -> Vec<(ReadingCallback, InputReading)> {
+        let prev = self.defer_callbacks;
+        self.defer_callbacks = true;
+        self.poll_host();
+        self.defer_callbacks = prev;
+        std::mem::take(&mut self.pending_callbacks)
+    }
+
     /// Unregisters a previously registered reading callback by token.
     pub fn unregister_reading_callback(&mut self, token: u64) -> bool {
         let before = self.reading_callbacks.len();
@@ -1227,8 +1241,14 @@ impl GameInputManager {
             .map(|e| std::sync::Arc::clone(&e.callback))
             .collect();
         self.history.push_back(reading.clone());
-        for cb in matching {
-            cb(&reading);
+        if self.defer_callbacks {
+            for cb in matching {
+                self.pending_callbacks.push((cb, reading.clone()));
+            }
+        } else {
+            for cb in matching {
+                cb(&reading);
+            }
         }
         id
     }

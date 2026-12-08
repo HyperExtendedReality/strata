@@ -399,7 +399,29 @@ pub struct Below4GiBReservation {
     size: usize,
 }
 
+/// Returns the descending fallback reservation sizes (`preferred`, 384 MiB, 256 MiB)
+/// used when ASLR fragmentation prevents a single large contiguous low-4 GiB hole.
+pub fn below_4gib_fallback_sizes(preferred: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(3);
+    for candidate in [preferred, 384 * 1024 * 1024, 256 * 1024 * 1024] {
+        if candidate > 0 && candidate <= preferred && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 impl Below4GiBReservation {
+    /// Attempts [`Self::reserve`] with a size fallback cascade (`preferred -> 384 MiB -> 256 MiB`).
+    pub fn reserve_with_fallback(preferred_size: usize) -> Option<Self> {
+        for size in below_4gib_fallback_sizes(preferred_size) {
+            if let Some(res) = Self::reserve(size) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
     /// Reserves `size` bytes below `0x1_0000_0000` (4 GiB) using `VirtualAlloc(MEM_RESERVE)`.
     pub fn reserve(size: usize) -> Option<Self> {
         if size == 0 || (size as u64) >= FOUR_GIB_CEILING {
@@ -511,7 +533,7 @@ pub fn reserve_low_4gib_before_icd() -> Option<(u64, usize)> {
         .filter(|&mb| mb > 0 && mb <= 3072)
         .map(|mb| mb * 1024 * 1024)
         .unwrap_or(BELOW_4GIB_RESERVE_BYTES);
-    let res = Below4GiBReservation::reserve(size)?;
+    let res = Below4GiBReservation::reserve_with_fallback(size)?;
     let range = (res.base(), res.size());
     *guard = Some(res);
     Some(range)

@@ -571,6 +571,26 @@ impl SparseCopyTimelineGate {
     }
 }
 
+/// Orders queue synchronization around a sparse tile bind submission:
+/// when `has_unmaps` is true, in-flight copy-queue and async-compute work must
+/// be ordered before `submit_bind` so unmapped tiles are never freed under live
+/// transfers; pure fresh maps only mark the sparse bind before submitting.
+pub fn order_sparse_tile_submit(
+    has_unmaps: bool,
+    wait_for_copies: impl FnOnce(),
+    order_graphics_after_compute: impl FnOnce(),
+    mark_sparse_bind: impl FnOnce(),
+    submit_bind: impl FnOnce(),
+) {
+    if has_unmaps {
+        wait_for_copies();
+        order_graphics_after_compute();
+    } else {
+        mark_sparse_bind();
+    }
+    submit_bind();
+}
+
 #[cfg(test)]
 mod sparse_copy_timeline_gate_tests {
     use super::*;
@@ -593,6 +613,31 @@ mod sparse_copy_timeline_gate_tests {
             gate.drain_due_unmaps(100 + crate::vram::SPARSE_UNMAP_IDLE_US),
             vec![0x5000_0000]
         );
+    }
+
+    #[test]
+    fn sparse_tile_submit_orders_copy_and_compute_only_before_unmaps() {
+        let run = |has_unmaps| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let record = |step| calls.borrow_mut().push(step);
+            order_sparse_tile_submit(
+                has_unmaps,
+                || record("wait_for_copies"),
+                || record("order_graphics_after_compute"),
+                || record("mark_sparse_bind"),
+                || record("submit_bind"),
+            );
+            calls.into_inner()
+        };
+        assert_eq!(
+            run(true),
+            [
+                "wait_for_copies",
+                "order_graphics_after_compute",
+                "submit_bind"
+            ]
+        );
+        assert_eq!(run(false), ["mark_sparse_bind", "submit_bind"]);
     }
 }
 

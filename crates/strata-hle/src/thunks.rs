@@ -1819,20 +1819,34 @@ unsafe extern "system" fn xmem_map_physical_pages(
     with_hle(|g| {
         if pfns
             .iter()
-            .any(|&pfn| !g.runtime.phys_pool.is_allocated(pfn))
+            .any(|&pfn| pfn != 0 && !g.runtime.phys_pool.is_allocated(pfn))
         {
+            #[cfg(windows)]
+            set_last_error(87); // ERROR_INVALID_PARAMETER
             return std::ptr::null_mut();
         }
         let len = (num_pages as u64) * (XMEM_PAGE_BYTES as u64);
         if materialize_reserved(g, base_address as u64, len) == Some(false) {
             return std::ptr::null_mut();
         }
-        let mapped = g.runtime.phys_pool.map_scatter(
-            &mut g.runtime.uma.address_space,
-            base_address as u64,
-            &pfns,
-        );
-        if mapped == num_pages {
+        let mut ok_pages = 0usize;
+        for (i, &pfn) in pfns.iter().enumerate() {
+            let page_va = (base_address as u64).wrapping_add((i as u64) * (XMEM_PAGE_BYTES as u64));
+            if pfn == 0 {
+                let _ =
+                    g.runtime
+                        .phys_pool
+                        .unmap_range(&mut g.runtime.uma.address_space, page_va, 1);
+                ok_pages += 1;
+            } else {
+                ok_pages += g.runtime.phys_pool.map_scatter(
+                    &mut g.runtime.uma.address_space,
+                    page_va,
+                    &[pfn],
+                );
+            }
+        }
+        if ok_pages == num_pages {
             base_address
         } else {
             std::ptr::null_mut()
@@ -3598,22 +3612,20 @@ unsafe extern "system" fn xa2_voice_destroy(this: *mut c_void) {
     unsafe { drop(Box::from_raw(this as *mut ComXAudio2Voice)) };
 }
 
-unsafe extern "system" fn xa2_voice_start(this: *mut c_void, _flags: u32, _op: u32) -> i32 {
-    let id = xa2v(this).voice_id;
+unsafe extern "system" fn xa2_voice_start(this: *mut c_void, _flags: u32, op: u32) -> i32 {
+    let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
-        if let Some(v) = a.xaudio2.sources.get_mut(&id) {
-            v.playing = true;
-        }
+        a.xaudio2
+            .apply_or_queue_op(op, crate::audio::PendingVoiceOp::Start { voice_id });
     });
     0
 }
 
-unsafe extern "system" fn xa2_voice_stop(this: *mut c_void, _flags: u32, _op: u32) -> i32 {
-    let id = xa2v(this).voice_id;
+unsafe extern "system" fn xa2_voice_stop(this: *mut c_void, _flags: u32, op: u32) -> i32 {
+    let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
-        if let Some(v) = a.xaudio2.sources.get_mut(&id) {
-            v.playing = false;
-        }
+        a.xaudio2
+            .apply_or_queue_op(op, crate::audio::PendingVoiceOp::Stop { voice_id });
     });
     0
 }
@@ -3688,12 +3700,11 @@ unsafe extern "system" fn xa2_voice_discontinuity(this: *mut c_void) -> i32 {
     0
 }
 
-unsafe extern "system" fn xa2_voice_exit_loop(this: *mut c_void, _op: u32) -> i32 {
-    let id = xa2v(this).voice_id;
+unsafe extern "system" fn xa2_voice_exit_loop(this: *mut c_void, op: u32) -> i32 {
+    let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
-        if let Some(v) = a.xaudio2.sources.get_mut(&id) {
-            v.exit_loop();
-        }
+        a.xaudio2
+            .apply_or_queue_op(op, crate::audio::PendingVoiceOp::ExitLoop { voice_id });
     });
     0
 }
@@ -3724,13 +3735,14 @@ unsafe extern "system" fn xa2_voice_get_state(
 unsafe extern "system" fn xa2_voice_set_frequency_ratio(
     this: *mut c_void,
     ratio: f32,
-    _op: u32,
+    op: u32,
 ) -> i32 {
-    let id = xa2v(this).voice_id;
+    let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
-        if let Some(v) = a.xaudio2.sources.get_mut(&id) {
-            v.pitch_ratio = ratio.clamp(1.0 / 1024.0, 1024.0);
-        }
+        a.xaudio2.apply_or_queue_op(
+            op,
+            crate::audio::PendingVoiceOp::SetFrequencyRatio { voice_id, ratio },
+        );
     });
     0
 }
@@ -5351,12 +5363,17 @@ unsafe extern "system" fn gi_get_current_reading(
         Ok(filter) => filter,
         Err(hr) => return hr,
     };
-    let reading = with_gdk(|g| {
-        g.gameinput.poll_host();
-        g.gameinput
+    let (reading, pending_cbs) = with_gdk(|g| {
+        let cbs = g.gameinput.poll_host_deferred();
+        let r = g
+            .gameinput
             .get_current_reading_for_device(input_kind, filter)
-            .cloned()
+            .cloned();
+        (r, cbs)
     });
+    for (cb, r) in pending_cbs {
+        cb(&r);
+    }
     hand_out_reading(reading, out_reading)
 }
 
@@ -5375,12 +5392,17 @@ unsafe extern "system" fn gi_get_next_reading(
         return 0x8007_0057u32 as i32;
     }
     let after = gir(reference).id;
-    let reading = with_gdk(|g| {
-        g.gameinput.poll_host();
-        g.gameinput
+    let (reading, pending_cbs) = with_gdk(|g| {
+        let cbs = g.gameinput.poll_host_deferred();
+        let r = g
+            .gameinput
             .get_next_reading_for_device(after, input_kind, filter)
-            .cloned()
+            .cloned();
+        (r, cbs)
     });
+    for (cb, r) in pending_cbs {
+        cb(&r);
+    }
     hand_out_reading(reading, out_reading)
 }
 
@@ -5425,21 +5447,64 @@ unsafe extern "system" fn gi_get_temporal_reading(
     hand_out_reading(reading, out_reading)
 }
 
-/// Reading callbacks are not implemented; do not report a registration that
-/// will never deliver events.
+/// `RegisterReadingCallback`: validates arguments and registers a reading
+/// callback token with `GI_CALLBACKS` and `GameInputSubsystem`.
 unsafe extern "system" fn gi_register_reading_callback(
     _this: *mut c_void,
-    _device: *mut c_void,
-    _kind: u32,
-    _threshold: f32,
-    _context: *mut c_void,
-    _callback: *const c_void,
+    device: *mut c_void,
+    kind: u32,
+    threshold: f32,
+    context: *mut c_void,
+    callback: *const c_void,
     token: *mut u64,
 ) -> i32 {
     if !token.is_null() {
         unsafe { *token = 0 };
     }
-    0x8000_4001u32 as i32 // E_NOTIMPL
+    if callback.is_null() || !threshold.is_finite() {
+        return 0x8007_0057u32 as i32; // E_INVALIDARG
+    }
+    let device_filter = if device.is_null() {
+        None
+    } else {
+        match game_input_device_id(device) {
+            Some(id) => Some(id),
+            None => return 0x8000_4001u32 as i32,
+        }
+    };
+    let t = gi_register_callback_token();
+    let ctx_addr = context as usize;
+    let cb_addr = callback as usize;
+    let gi_tok = with_gdk(|g| {
+        g.gameinput.register_reading_callback(
+            device_filter,
+            kind,
+            std::sync::Arc::new(move |reading: &crate::gameinput::InputReading| {
+                gi_invoke_callback(t, || {
+                    let mut reading_ptr: *mut c_void = std::ptr::null_mut();
+                    if hand_out_reading(Some(reading.clone()), &mut reading_ptr) == 0
+                        && !reading_ptr.is_null()
+                    {
+                        type GameInputReadingCallback =
+                            unsafe extern "system" fn(u64, *mut c_void, *mut c_void, u8);
+                        // SAFETY: `cb_addr` is a non-null guest `GameInputReadingCallback`.
+                        let cb: GameInputReadingCallback = unsafe { std::mem::transmute(cb_addr) };
+                        unsafe {
+                            cb(t, ctx_addr as *mut c_void, reading_ptr, 0);
+                            gir_release(reading_ptr);
+                        }
+                    }
+                });
+            }),
+        )
+    });
+    if let Some(e) = gi_callbacks().entries.iter_mut().find(|e| e.token == t) {
+        e.reading_cb_token = Some(gi_tok);
+    }
+    if !token.is_null() {
+        unsafe { *token = t };
+    }
+    0
 }
 
 /// `GameInputDeviceCallback(token, context, device, timestamp, currentStatus,
@@ -5459,6 +5524,8 @@ struct GiCallbackEntry {
     stopped: bool,
     /// Invocations currently running (on any thread).
     in_flight: u32,
+    /// Associated `GameInput::reading_callbacks` token, if this is a reading callback.
+    reading_cb_token: Option<u64>,
 }
 
 struct GiCallbackRegistry {
@@ -5497,6 +5564,7 @@ fn gi_register_callback_token() -> u64 {
         token,
         stopped: false,
         in_flight: 0,
+        reading_cb_token: None,
     });
     token
 }
@@ -5610,7 +5678,23 @@ unsafe extern "system" fn gi_register_device_callback(
     if !token.is_null() {
         unsafe { *token = t };
     }
-    if enumeration != 0 {
+    if enumeration == 1 {
+        // GameInputAsyncEnumeration: dispatch on a background thread so the
+        // caller's locks cannot deadlock on re-entrant callback invocation.
+        let ctx_addr = context as usize;
+        let _ = std::thread::Builder::new()
+            .name("strata-gi-enum".into())
+            .spawn(move || unsafe {
+                gi_enumerate_devices(
+                    t,
+                    device_filter,
+                    kind,
+                    status_filter,
+                    ctx_addr as *mut c_void,
+                    callback,
+                );
+            });
+    } else if enumeration != 0 {
         unsafe { gi_enumerate_devices(t, device_filter, kind, status_filter, context, callback) };
     }
     0
@@ -5645,8 +5729,20 @@ unsafe extern "system" fn gi_stop_callback(_this: *mut c_void, token: u64) {
     let Some(token) = gi_resolve_token(token) else {
         return;
     };
-    if let Some(e) = gi_callbacks().entries.iter_mut().find(|e| e.token == token) {
-        e.stopped = true;
+    let reading_tok = {
+        let mut reg = gi_callbacks();
+        reg.entries
+            .iter_mut()
+            .find(|e| e.token == token)
+            .and_then(|e| {
+                e.stopped = true;
+                e.reading_cb_token.take()
+            })
+    };
+    if let Some(gi_tok) = reading_tok {
+        with_gdk(|g| {
+            g.gameinput.unregister_reading_callback(gi_tok);
+        });
     }
 }
 
@@ -5674,7 +5770,13 @@ unsafe extern "system" fn gi_unregister_callback(
         };
         reg.entries[i].stopped = true;
         if reg.entries[i].in_flight <= u32::from(own) {
-            reg.entries.remove(i);
+            let reading_tok = reg.entries.remove(i).reading_cb_token;
+            drop(reg);
+            if let Some(gi_tok) = reading_tok {
+                with_gdk(|g| {
+                    g.gameinput.unregister_reading_callback(gi_tok);
+                });
+            }
             return 1;
         }
         let remaining = match deadline {
@@ -6300,8 +6402,15 @@ mod tests {
     }
 
     #[test]
-    fn reading_callback_registration_reports_unsupported() {
+    fn reading_callback_registration_validates_and_registers() {
+        unsafe extern "system" fn dummy_reading_cb(
+            _token: u64,
+            _ctx: *mut c_void,
+            _reading: *mut c_void,
+        ) {
+        }
         let mut token = 42;
+        // Null callback is rejected with E_INVALIDARG.
         let result = unsafe {
             gi_register_reading_callback(
                 std::ptr::null_mut(),
@@ -6313,8 +6422,27 @@ mod tests {
                 &mut token,
             )
         };
-        assert_eq!(result, 0x8000_4001u32 as i32);
+        assert_eq!(result, 0x8007_0057u32 as i32);
         assert_eq!(token, 0);
+
+        // Valid callback succeeds and returns a non-zero token that unregisters cleanly.
+        let ok = unsafe {
+            gi_register_reading_callback(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0.0,
+                std::ptr::null_mut(),
+                dummy_reading_cb as *const c_void,
+                &mut token,
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_ne!(token, 0);
+        assert_eq!(
+            unsafe { gi_unregister_callback(std::ptr::null_mut(), token, 0) },
+            1
+        );
     }
 
     /// Records device callback invocations per test context.
@@ -6415,7 +6543,7 @@ mod tests {
                 "already gone"
             );
 
-            // Kind filter: only the keyboard/mouse device.
+            // Kind filter: only the keyboard/mouse device (async enumeration = 1).
             let seen = DeviceSeen::default();
             assert_eq!(
                 register(
@@ -6428,6 +6556,10 @@ mod tests {
                 ),
                 0
             );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while seen.devices.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             assert_eq!(seen.devices.lock().unwrap().len(), 1);
             assert_eq!(gi_unregister_callback(std::ptr::null_mut(), token, 0), 1);
 

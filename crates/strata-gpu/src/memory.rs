@@ -219,6 +219,43 @@ impl AddressSpace {
         self.virtual_pages.get(&view_va).copied()
     }
 
+    /// Expand `[va, va + len)` into the original range plus exact intra-page
+    /// subranges for every other virtual view aliasing the same physical page(s).
+    ///
+    /// Used so streamed or CPU writes through one VA view invalidate placed
+    /// textures cached under an aliased VA view without disturbing unrelated
+    /// neighbors on the same 64 KiB page.
+    pub fn aliased_subranges(&self, va: u64, len: u64) -> Vec<(u64, u64)> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![(va, len)];
+        if self.virtual_pages.is_empty() {
+            return out;
+        }
+        let page_mask = Self::PAGE_SIZE - 1;
+        let end = va.saturating_add(len);
+        let mut cur = va;
+        while cur < end {
+            let page = cur & !page_mask;
+            let off = cur - page;
+            let page_end = page.saturating_add(Self::PAGE_SIZE);
+            let chunk = end.min(page_end) - cur;
+            if let Some(phys) = self.virtual_pages.get(&page).copied() {
+                for &other_page in self.views_of_physical_page(phys) {
+                    if other_page != page {
+                        out.push((other_page.saturating_add(off), chunk));
+                    }
+                }
+            }
+            if page_end <= cur {
+                break;
+            }
+            cur = page_end;
+        }
+        out
+    }
+
     /// Translate a console GPU/UMA address to its host 64-bit `VkDeviceAddress`.
     pub fn translate(&self, console_va: u64) -> Option<u64> {
         let (&base, reg) = self.regions.range(..=console_va).next_back()?;
@@ -1308,6 +1345,30 @@ mod tier_select_tests {
             HeapTopology::new(vk::PhysicalDeviceMemoryProperties::default(), false)
                 .select(MemoryTier::VramMirror, all_bits())
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn aliased_subranges_fan_out_exact_intrapage_writes_without_disturbing_neighbors() {
+        let mut space = AddressSpace::new();
+        let view_a = 0x1000_0000u64;
+        let view_b = 0x2000_0000u64;
+        let phys = 0x0001_0000u64;
+        space.map_physical_view(phys, view_a);
+        space.map_physical_view(phys, view_b);
+
+        // Write 512 bytes at offset 0x1000 in view_a.
+        let ranges = space.aliased_subranges(view_a + 0x1000, 512);
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.contains(&(view_a + 0x1000, 512)));
+        assert!(ranges.contains(&(view_b + 0x1000, 512)));
+        // Neighbor at offset 0x4000 in view_b is untouched.
+        let neighbor_start = view_b + 0x4000;
+        let neighbor_end = neighbor_start + 512;
+        assert!(
+            !ranges
+                .iter()
+                .any(|&(s, l)| s < neighbor_end && s + l > neighbor_start)
         );
     }
 }

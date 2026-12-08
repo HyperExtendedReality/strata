@@ -1265,7 +1265,7 @@ impl UmaManager {
             }
             for &(off, len) in &ranges {
                 let va = alloc.console_va + off as u64;
-                crate::dirty_log::note(va, len as u64);
+                self.note_dirty_with_aliases(va, len as u64);
                 if let Ok(mut heat) = self.heat_tracker.lock() {
                     heat.mark_touched(va, len as u64);
                 }
@@ -1364,7 +1364,7 @@ impl UmaManager {
                     return Err(e);
                 }
             }
-            crate::dirty_log::note(start, bytes);
+            self.note_dirty_with_aliases(start, bytes);
             self.lazy_readback
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1441,13 +1441,22 @@ impl UmaManager {
         self.sync_wait_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if moved > 0 {
-            crate::dirty_log::note(console_va, len);
+            self.note_dirty_with_aliases(console_va, len);
         }
         self.readback_requested_bytes
             .fetch_add(len, Ordering::Relaxed);
         self.readback_bytes.fetch_add(moved, Ordering::Relaxed);
         crate::perf::readback_bytes(moved);
         Ok(moved)
+    }
+
+    /// Notify `dirty_log` for `[va, va + len)` and exact intra-page subranges
+    /// of any other virtual views aliasing the same physical page(s), so placed
+    /// textures cached under an aliased VA are invalidated.
+    pub fn note_dirty_with_aliases(&self, va: u64, len: u64) {
+        for (range_va, range_len) in self.address_space.aliased_subranges(va, len) {
+            crate::dirty_log::note(range_va, range_len);
+        }
     }
 
     /// Tier 3 (Aliased Render Target / UAV -> 64 KiB Sparse Tiles):

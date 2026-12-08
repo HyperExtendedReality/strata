@@ -1876,7 +1876,9 @@ fn bind_images(
 struct DrawState {
     topology: Option<i32>,
     viewport: Option<[f32; 6]>,
+    extra_viewports: Vec<[f32; 6]>,
     scissor: Option<[i32; 4]>,
+    extra_scissors: Vec<[i32; 4]>,
     stencil_ref: u32,
     blend_factor: [f32; 4],
     depth_bounds: Option<(f32, f32)>,
@@ -2232,6 +2234,7 @@ impl D3D12CommandQueueX {
             None => {}
         }
         state.viewport = st.viewport;
+        state.extra_viewports = st.extra_viewports.clone();
         state.scissor = st.scissor.map(|[l, t, r, b]| ash::vk::Rect2D {
             offset: ash::vk::Offset2D {
                 x: l.max(0),
@@ -2242,6 +2245,20 @@ impl D3D12CommandQueueX {
                 height: (b - t.max(0)).max(0) as u32,
             },
         });
+        state.extra_scissors = st
+            .extra_scissors
+            .iter()
+            .map(|&[l, t, r, b]| ash::vk::Rect2D {
+                offset: ash::vk::Offset2D {
+                    x: l.max(0),
+                    y: t.max(0),
+                },
+                extent: ash::vk::Extent2D {
+                    width: (r - l.max(0)).max(0) as u32,
+                    height: (b - t.max(0)).max(0) as u32,
+                },
+            })
+            .collect();
         state.stencil_reference = st.stencil_ref;
         state.blend_constants = st.blend_factor;
         if let Some((min_d, max_d)) = st.depth_bounds {
@@ -2417,6 +2434,7 @@ impl D3D12CommandQueueX {
         }
         let mut state = entry.gfx.clone().unwrap_or_default();
         state.viewport = st.viewport;
+        state.extra_viewports = st.extra_viewports.clone();
         state.scissor = st.scissor.map(|[l, t, r, b]| ash::vk::Rect2D {
             offset: ash::vk::Offset2D {
                 x: l.max(0),
@@ -2427,6 +2445,20 @@ impl D3D12CommandQueueX {
                 height: (b - t.max(0)).max(0) as u32,
             },
         });
+        state.extra_scissors = st
+            .extra_scissors
+            .iter()
+            .map(|&[l, t, r, b]| ash::vk::Rect2D {
+                offset: ash::vk::Offset2D {
+                    x: l.max(0),
+                    y: t.max(0),
+                },
+                extent: ash::vk::Extent2D {
+                    width: (r - l.max(0)).max(0) as u32,
+                    height: (b - t.max(0)).max(0) as u32,
+                },
+            })
+            .collect();
         state.stencil_reference = st.stencil_ref;
         state.blend_constants = st.blend_factor;
         if let Some((min_d, max_d)) = st.depth_bounds {
@@ -2701,8 +2733,26 @@ impl D3D12CommandQueueX {
                         self.readback_bytes.fetch_add(n, Ordering::Relaxed);
                     }
                 }
-                ThinCommand::SetViewport(v) => st.viewport = Some(v.map(f32::from_bits)),
-                ThinCommand::SetScissor(r) => st.scissor = Some(*r),
+                ThinCommand::SetViewport(v) => {
+                    st.viewport = Some(v.map(f32::from_bits));
+                    st.extra_viewports.clear();
+                }
+                ThinCommand::SetViewports(vs) => {
+                    st.viewport = vs.first().map(|v| v.map(f32::from_bits));
+                    st.extra_viewports = vs
+                        .iter()
+                        .skip(1)
+                        .map(|v| v.map(f32::from_bits))
+                        .collect();
+                }
+                ThinCommand::SetScissor(r) => {
+                    st.scissor = Some(*r);
+                    st.extra_scissors.clear();
+                }
+                ThinCommand::SetScissors(rs) => {
+                    st.scissor = rs.first().copied();
+                    st.extra_scissors = rs.iter().skip(1).copied().collect();
+                }
                 ThinCommand::SetStencilRef(r) => st.stencil_ref = *r,
                 ThinCommand::SetBlendFactor(b) => st.blend_factor = b.map(f32::from_bits),
                 ThinCommand::SetTopology(t) => st.topology = Some(*t),
@@ -3367,6 +3417,13 @@ impl D3D12CommandQueueX {
         groups: [u32; 3],
     ) {
         if self.predicated(mem, runner, st) {
+            return;
+        }
+        let (gx, gy, gz) = strata_gpu::indirect_upload::normalize_dispatch_mesh_1d(
+            groups[0], groups[1], groups[2], true,
+        );
+        let groups = [gx, gy, gz];
+        if groups[0] == 0 || groups[1] == 0 || groups[2] == 0 {
             return;
         }
         let Some(sgprs) = self.push_sgprs(runner, shadow, st) else {
@@ -4342,7 +4399,9 @@ fn stays_on_gpu(cmd: &ThinCommand) -> bool {
             | ThinCommand::SetRenderTargets(_)
             | ThinCommand::BindTargets { .. }
             | ThinCommand::SetViewport(_)
+            | ThinCommand::SetViewports(_)
             | ThinCommand::SetScissor(_)
+            | ThinCommand::SetScissors(_)
             | ThinCommand::SetStencilRef(_)
             | ThinCommand::SetBlendFactor(_)
             | ThinCommand::SetTopology(_)

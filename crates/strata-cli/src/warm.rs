@@ -919,14 +919,8 @@ mod autoclean_tests {
             b"save1"
         );
         assert_eq!(fs::read(root.join("saves/profile.sav")).unwrap(), b"save2");
-        assert_eq!(
-            fs::read(root.join("Launcher/titles.json")).unwrap(),
-            b"{}"
-        );
-        assert_eq!(
-            fs::read(root.join("presets/custom.toml")).unwrap(),
-            b"x=1"
-        );
+        assert_eq!(fs::read(root.join("Launcher/titles.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(root.join("presets/custom.toml")).unwrap(), b"x=1");
 
         // Second run with same fingerprint is a no-op.
         let r2 = autoclean_stale_appdata(&root, "0.1.0-debug-abc123", false).unwrap();

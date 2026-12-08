@@ -417,6 +417,8 @@ pub struct ResidencyManager {
     /// Outstanding [`ResidencyReservation`]s by id, counted against the budget.
     reservations: HashMap<u64, u64>,
     reserved_bytes: u64,
+    /// Persistent scan cursor for time-capped eviction sweeps so tail entries are never starved.
+    evict_cursor: usize,
 }
 
 /// Budget held for an allocation that has not been registered yet.
@@ -464,6 +466,7 @@ impl ResidencyManager {
             objects: HashMap::new(),
             reservations: HashMap::new(),
             reserved_bytes: 0,
+            evict_cursor: 0,
         }
     }
 
@@ -627,6 +630,77 @@ impl ResidencyManager {
             });
         }
         plan
+    }
+
+    /// Time- and count-capped 4-class eviction sweep with a persistent resume cursor.
+    /// Bounds submit-thread latency under VRAM pressure while preventing starvation of
+    /// entries at the tail of the map across consecutive ticks.
+    pub fn evict_by_4class_capped(
+        &mut self,
+        budget_bytes: u64,
+        current_frame: u64,
+        min_idle_frames: u64,
+        max_duration: std::time::Duration,
+        max_evictions: usize,
+    ) -> Vec<EvictionPlanEntry> {
+        let target = budget_bytes.saturating_sub(card_budget_safety_margin(budget_bytes));
+        if self.resident_bytes.saturating_add(self.reserved_bytes) <= target || max_evictions == 0 {
+            return Vec::new();
+        }
+        let _ = self.snapshot_pool.excess_snapshots(true);
+
+        let mut candidates: Vec<(EvictionClass, u64, u64, u64)> = self
+            .objects
+            .values()
+            .filter(|o| {
+                o.residency_count > 0
+                    && o.eviction_class != EvictionClass::Required
+                    && current_frame.saturating_sub(o.last_used_frame) >= min_idle_frames
+            })
+            .map(|o| (o.eviction_class, o.last_used_frame, o.id, o.size_bytes))
+            .collect();
+        if candidates.is_empty() {
+            self.evict_cursor = 0;
+            return Vec::new();
+        }
+        candidates.sort_by_key(|&(class, frame, id, _)| (class, frame, id));
+
+        let len = candidates.len();
+        let start_idx = self.evict_cursor % len;
+        let start_time = std::time::Instant::now();
+        let mut plan = Vec::new();
+        let mut visited = 0usize;
+
+        while visited < len {
+            if self.resident_bytes.saturating_add(self.reserved_bytes) <= target
+                || plan.len() >= max_evictions
+                || (!plan.is_empty() && start_time.elapsed() >= max_duration)
+            {
+                break;
+            }
+            let idx = (start_idx + visited) % len;
+            visited += 1;
+            let (class, _, id, size_bytes) = candidates[idx];
+            let old = self.accounting_snapshot(id);
+            let Some(obj) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            obj.residency_count = 0;
+            self.resident_bytes = self.resident_bytes.saturating_sub(obj.size_bytes);
+            self.reconcile_accounting(old, None);
+            plan.push(EvictionPlanEntry {
+                id,
+                class,
+                size_bytes,
+                demote_tier2_to_tier1: class == EvictionClass::Placeable,
+            });
+        }
+        self.evict_cursor = (start_idx + visited) % len;
+        plan
+    }
+
+    pub fn evict_cursor(&self) -> usize {
+        self.evict_cursor
     }
 
     /// Returns whether a speculative allocation of `request_bytes` is allowed by
@@ -2506,5 +2580,23 @@ mod duplicate_residency_and_prospective_budget_tests {
         mgr.register_classified(5, EvictionClass::TitleDemand, 800 << 20, 10);
         assert!(mgr.over_budget());
         assert!(!mgr.give_back_snapshot(100, 1024));
+    }
+
+    #[test]
+    fn capped_eviction_sweep_respects_max_evictions_and_advances_cursor() {
+        let gib = 1024 * 1024 * 1024;
+        let mut mgr = ResidencyManager::new(gib);
+        for id in 1..=6u64 {
+            mgr.register_classified(id, EvictionClass::Cache, 256 << 20, 0);
+        }
+        // Budget = 1 GiB, margin = 256 MiB -> target = 768 MiB. Resident = 1536 MiB.
+        // Cap to 2 evictions per tick.
+        let p1 = mgr.evict_by_4class_capped(gib, 10, 1, std::time::Duration::from_millis(50), 2);
+        assert_eq!(p1.len(), 2);
+        assert!(mgr.evict_cursor() > 0);
+        // Second tick continues and reaches target (1536 - 512 - 256 = 768 MiB).
+        let p2 = mgr.evict_by_4class_capped(gib, 10, 1, std::time::Duration::from_millis(50), 2);
+        assert_eq!(p2.len(), 1);
+        assert!(mgr.resident_bytes <= gib - card_budget_safety_margin(gib));
     }
 }

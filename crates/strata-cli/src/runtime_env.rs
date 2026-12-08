@@ -22,6 +22,7 @@ pub struct StrataHomeLayout {
     pub saves_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub presets_dir: PathBuf,
+    pub sdk_dir: PathBuf,
 }
 
 impl StrataHomeLayout {
@@ -33,8 +34,13 @@ impl StrataHomeLayout {
             saves_dir: root.join("saves"),
             logs_dir: root.join("logs"),
             presets_dir: root.join("presets"),
+            sdk_dir: root.join("sdk"),
             root,
         }
+    }
+
+    pub fn vendor_sdk_dir(&self, vendor: &str) -> PathBuf {
+        self.sdk_dir.join(vendor)
     }
 
     /// Resolves `STRATA_HOME` if set, otherwise falls back to OS user data directory.

@@ -585,3 +585,5 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FSR4_PRECISION`: Select FSR 4 inference precision (`auto|fp8|int8`; auto-set to `int8` on RDNA 2/3 and `fp8` on RDNA 4).
 - `STRATA_NO_BUILD_CLEAN`: Disable automatic stale AppData cache/overlay cleanup on build and startup (`1`).
 - `STRATA_FORCE_BUILD_CLEAN`: Force stale AppData cache/overlay cleanup even when `.build-stamp` matches (`1`).
+- `STRATA_XESS_DIR`: Optional Intel XeSS SDK DLL folder (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`); defaults to `%LOCALAPPDATA%\Strata\sdk\intel`.
+- `STRATA_NO_AUTO_SDK`: Disable automatic on-demand download of missing GPU-vendor upscaler/FG SDK DLLs on startup (`1`).

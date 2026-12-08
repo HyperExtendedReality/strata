@@ -991,19 +991,19 @@ mod tests {
         static V: OnceLock<[usize; 13]> = OnceLock::new();
         V.get_or_init(|| {
             [
-                qi as usize,
-                add_ref as usize,
-                release as usize,
-                get_reg as usize,
-                nop as usize,
-                nop as usize,
-                nop as usize,
-                nop as usize,
-                lock as usize,
-                unlock as usize,
-                process as usize,
-                nop as usize,
-                nop as usize,
+                qi as *const () as usize,
+                add_ref as *const () as usize,
+                release as *const () as usize,
+                get_reg as *const () as usize,
+                nop as *const () as usize,
+                nop as *const () as usize,
+                nop as *const () as usize,
+                nop as *const () as usize,
+                lock as *const () as usize,
+                unlock as *const () as usize,
+                process as *const () as usize,
+                nop as *const () as usize,
+                nop as *const () as usize,
             ]
         })
     }
@@ -1027,11 +1027,11 @@ mod tests {
         static V: OnceLock<[usize; 5]> = OnceLock::new();
         V.get_or_init(|| {
             [
-                qi as usize,
-                add_ref as usize,
-                release as usize,
-                set_params as usize,
-                get_params as usize,
+                qi as *const () as usize,
+                add_ref as *const () as usize,
+                release as *const () as usize,
+                set_params as *const () as usize,
+                get_params as *const () as usize,
             ]
         })
     }

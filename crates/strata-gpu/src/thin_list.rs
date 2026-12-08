@@ -220,8 +220,12 @@ pub enum ThinCommand {
     // --- D3D12 fixed-function state (recorded as data, applied per draw) ---
     /// `RSSetViewports` (first viewport), as f32 bits: x, y, w, h, min z, max z.
     SetViewport([u32; 6]),
+    /// `RSSetViewports` (multi-viewport, 2..=16 entries), as f32 bits.
+    SetViewports(Box<[[u32; 6]]>),
     /// `RSSetScissorRects` (first rect): left, top, right, bottom.
     SetScissor([i32; 4]),
+    /// `RSSetScissorRects` (multi-scissor, 2..=16 entries): left, top, right, bottom.
+    SetScissors(Box<[[i32; 4]]>),
     SetStencilRef(u32),
     /// `OMSetBlendFactor`, as f32 bits.
     SetBlendFactor([u32; 4]),
