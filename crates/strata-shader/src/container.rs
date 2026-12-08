@@ -509,7 +509,8 @@ pub struct FspxContainer<'a> {
 pub struct FspxResource {
     /// Resource kind: 0 = SRV, 1 = Sampler, 2 = CBV, 3 = UAV.
     pub resource_type: u8,
-    /// Root binding type: 0 = Constants, 1 = Table, 2 = Descriptor, 3 = ImmediateSampler.
+    /// Root binding type: 0 = Constants, 1 = Table, 2 = Descriptor,
+    /// 3 = ImmediateSampler, 5 = ResourceHeap, 6 = SamplerHeap.
     pub root_type: u8,
     pub table_offset_dwords: u32,
     pub lower_bound: u32,
@@ -633,15 +634,44 @@ pub fn parse_fspx_program(bytes: &[u8]) -> Result<FspxProgram<'_>, ContainerErro
         .chunks_exact(RECORD_SIZE)
     {
         match rec[0] {
-            0x41 => resources.push(FspxResource {
-                resource_type: rec[4],
-                root_type: rec[5],
-                table_offset_dwords: u32::from_le_bytes(rec[8..12].try_into().unwrap()),
-                lower_bound: u32::from_le_bytes(rec[12..16].try_into().unwrap()),
-                dwords: rec[20],
-                user_data: rec[21],
-                slot: rec[22],
-            }),
+            0x41 => {
+                let root_type = rec[5];
+                let user_data = rec[21];
+                let raw_dwords = rec[20];
+                let dwords = match root_type {
+                    0 => {
+                        if user_data >= 32 {
+                            return Err(ContainerError::OutOfBounds {
+                                offset: user_data as usize,
+                            });
+                        }
+                        raw_dwords.min(32 - user_data)
+                    }
+                    1 | 2 | 3 => raw_dwords,
+                    5 | 6 => {
+                        if user_data >= 32 {
+                            return Err(ContainerError::OutOfBounds {
+                                offset: user_data as usize,
+                            });
+                        }
+                        if raw_dwords == 0 {
+                            1
+                        } else {
+                            raw_dwords.min(32 - user_data)
+                        }
+                    }
+                    _ => return Err(ContainerError::BadMagic),
+                };
+                resources.push(FspxResource {
+                    resource_type: rec[4],
+                    root_type,
+                    table_offset_dwords: u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+                    lower_bound: u32::from_le_bytes(rec[12..16].try_into().unwrap()),
+                    dwords,
+                    user_data,
+                    slot: rec[22],
+                });
+            }
             0x42 => continue,
             0x43 => break,
             _ => return Err(ContainerError::BadMagic),

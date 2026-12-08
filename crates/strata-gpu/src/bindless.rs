@@ -63,8 +63,9 @@ pub struct BindlessManager {
     /// elapsed and their in-flight `retire_fence` has completed.
     deferred_frees: VecDeque<DeferredSlotFree>,
     cache: HashMap<HardwareDesc, SlotRecord>,
-    /// Slots waiting on an async copy-queue fence before becoming visible.
-    pending_uploads: Vec<(HardwareDesc, u64)>,
+    /// Slots waiting on an async copy-queue fence before becoming visible:
+    /// `(descriptor, upload_fence, enqueued_frame)`.
+    pending_uploads: Vec<(HardwareDesc, u64, u64)>,
     /// Slots pinned by active in-place / Raw Twin views (never evicted by LRU).
     inplace_active: std::collections::BTreeSet<u32>,
     /// Relaxed-format-cast mirrors: maps an aliased view descriptor to the
@@ -143,8 +144,15 @@ impl BindlessManager {
     }
 
     /// Invalidates all persistent bindless slots and relaxed-cast mirrors
-    /// referencing `target_va` when a host-written target is created or destroyed.
-    pub fn invalidate_placed_target_va(&mut self, target_va: u64) -> Vec<BindlessSlot> {
+    /// referencing `target_va` when a host-written target is created or destroyed,
+    /// routing the retired slots through [`deferred_frees`] with `current_frame`
+    /// and `retire_fence` so in-flight command buffers never observe slot reuse.
+    pub fn invalidate_placed_target_va_deferred(
+        &mut self,
+        target_va: u64,
+        current_frame: u64,
+        retire_fence: u64,
+    ) -> Vec<BindlessSlot> {
         let Some(slots) = self.placed_target_slots.remove(&target_va) else {
             return Vec::new();
         };
@@ -157,7 +165,20 @@ impl BindlessManager {
         self.cache.retain(|d, _| !removed_descs.contains(d));
         self.relaxed_mirrors
             .retain(|k, v| !removed_descs.contains(k) && !removed_descs.contains(v));
+        for &slot in &slots {
+            self.deferred_frees.push_back(DeferredSlotFree {
+                slot,
+                freed_frame: current_frame,
+                retire_fence,
+            });
+        }
         slots
+    }
+
+    /// Invalidates all persistent bindless slots and relaxed-cast mirrors
+    /// referencing `target_va` when a host-written target is created or destroyed.
+    pub fn invalidate_placed_target_va(&mut self, target_va: u64) -> Vec<BindlessSlot> {
+        self.invalidate_placed_target_va_deferred(target_va, 0, 0)
     }
 
     /// Purges any placed-target tracking entries whose VA falls inside a
@@ -228,11 +249,27 @@ impl BindlessManager {
             },
         );
         if upload_fence > completed_copy_fence {
-            self.pending_uploads.push((desc, upload_fence));
+            self.pending_uploads.push((desc, upload_fence, frame));
             FALLBACK_SLOT
         } else {
             slot
         }
+    }
+
+    /// Default frame age after which stalled or orphaned pending uploads are trimmed.
+    pub const DEFAULT_STALE_UPLOAD_MAX_AGE_FRAMES: u64 = 1800;
+
+    /// Trims pending uploads that have aged past `max_age_frames` without
+    /// completing or whose descriptor was already evicted from `cache`.
+    pub fn trim_stale_pending_uploads(&mut self, current_frame: u64, max_age_frames: u64) -> usize {
+        let before = self.pending_uploads.len();
+        let cache = &self.cache;
+        self.pending_uploads
+            .retain(|&(desc, _fence, enqueued_frame)| {
+                cache.contains_key(&desc)
+                    && current_frame.saturating_sub(enqueued_frame) < max_age_frames
+            });
+        before.saturating_sub(self.pending_uploads.len())
     }
 
     /// Advance the completed copy-queue fence and return all descriptors that
@@ -242,16 +279,17 @@ impl BindlessManager {
         completed_copy_fence: u64,
     ) -> Vec<(HardwareDesc, BindlessSlot)> {
         let mut ready = Vec::new();
-        self.pending_uploads.retain(|&(desc, fence)| {
-            if completed_copy_fence >= fence {
-                if let Some(rec) = self.cache.get(&desc) {
-                    ready.push((desc, rec.slot));
+        self.pending_uploads
+            .retain(|&(desc, fence, _enqueued_frame)| {
+                if completed_copy_fence >= fence {
+                    if let Some(rec) = self.cache.get(&desc) {
+                        ready.push((desc, rec.slot));
+                    }
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
-            }
-        });
+            });
         ready
     }
 
@@ -278,7 +316,7 @@ impl BindlessManager {
             .map(|(&k, &v)| (k, v.slot));
         if let Some((k, s)) = oldest {
             self.cache.remove(&k);
-            self.pending_uploads.retain(|&(desc, _)| desc != k);
+            self.pending_uploads.retain(|&(desc, _, _)| desc != k);
             self.relaxed_mirrors.retain(|_, canonical| *canonical != k);
             return s;
         }
@@ -300,7 +338,7 @@ impl BindlessManager {
     ) -> Option<BindlessSlot> {
         let desc = desc.normalized();
         let rec = self.cache.remove(&desc)?;
-        self.pending_uploads.retain(|&(d, _)| d != desc);
+        self.pending_uploads.retain(|&(d, _, _)| d != desc);
         self.relaxed_mirrors
             .retain(|&alias, canonical| alias != desc && *canonical != desc);
         self.inplace_active.remove(&rec.slot.0);

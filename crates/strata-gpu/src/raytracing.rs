@@ -414,11 +414,17 @@ pub struct RtStats {
     pub total_allocated_bytes: u64,
 }
 
+/// Maximum cached `(as_type, num_descs) -> max_bytes` prebuild size entries.
+pub const MAX_PREBUILD_CACHE_ENTRIES: usize = 8192;
+
 /// Vendor-agnostic `VK_KHR_acceleration_structure` BLAS/TLAS slab & hash-table manager.
 pub struct AccelStructManager {
     slabs: Vec<AsSlab>,
     scratch_slabs: Vec<AsSlab>,
-    blas_by_guest: HashMap<u64, BlasEntry>,
+    blas_by_guest: std::collections::BTreeMap<u64, BlasEntry>,
+    /// 1 MiB VA bucket occupancy counts (`guest_va >> 20 -> count`) for O(1)
+    /// empty-bucket fast-path on [`Self::invalidate_guest_range`].
+    va_buckets: HashMap<u64, u32>,
     hash_table: Vec<BlasHashBucket>,
     dirty_buckets: Vec<usize>,
     prebuild_cache: HashMap<(u32, u32), u64>,
@@ -432,7 +438,7 @@ pub struct AccelStructManager {
     /// Free reusable slices that have cleared quarantine.
     reusable_slices: Vec<AsSlabSlice>,
     /// Saved recipes of reclaimed BLASes for fast rehydration.
-    rehydrate_recipes: HashMap<u64, RehydrateRecipe>,
+    rehydrate_recipes: std::collections::BTreeMap<u64, RehydrateRecipe>,
     /// Next frame on which an emergency reclaim scan is allowed (thrash backoff).
     next_reclaim_frame: u64,
     /// Last observed frame index (used for retiring slices during compaction).
@@ -468,7 +474,8 @@ impl AccelStructManager {
         Self {
             slabs: Vec::new(),
             scratch_slabs: Vec::new(),
-            blas_by_guest: HashMap::new(),
+            blas_by_guest: std::collections::BTreeMap::new(),
+            va_buckets: HashMap::new(),
             hash_table: vec![BlasHashBucket::default(); BLAS_HASH_BUCKETS],
             dirty_buckets: Vec::new(),
             prebuild_cache: HashMap::new(),
@@ -477,7 +484,7 @@ impl AccelStructManager {
             deferred_size_copies: Vec::new(),
             retired_slices: VecDeque::new(),
             reusable_slices: Vec::new(),
-            rehydrate_recipes: HashMap::new(),
+            rehydrate_recipes: std::collections::BTreeMap::new(),
             next_reclaim_frame: 0,
             current_frame: 0,
             tlas_bda: 0,
@@ -1042,8 +1049,71 @@ impl AccelStructManager {
     }
 
     /// Caches a prebuild max-size answer keyed by `(as_type, num_descs)`.
+    /// Bounded to [`MAX_PREBUILD_CACHE_ENTRIES`] to prevent unbounded growth.
     pub fn cache_prebuild_size(&mut self, as_type: u32, num_descs: u32, max_bytes: u64) {
+        if self.prebuild_cache.len() >= MAX_PREBUILD_CACHE_ENTRIES
+            && !self.prebuild_cache.contains_key(&(as_type, num_descs))
+        {
+            self.prebuild_cache.clear();
+        }
         self.prebuild_cache.insert((as_type, num_descs), max_bytes);
+    }
+
+    /// O(1) BLAS eviction on heap/guest VA free: removes `guest_va` from the
+    /// active BLAS map, rehydration recipes, hash table, and retires its slice.
+    pub fn evict_blas(&mut self, guest_va: u64) -> bool {
+        self.rehydrate_recipes.remove(&guest_va);
+        let Some(entry) = self.blas_by_guest.remove(&guest_va) else {
+            return false;
+        };
+        let bucket = guest_va >> 20;
+        if let Some(count) = self.va_buckets.get_mut(&bucket) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.va_buckets.remove(&bucket);
+            }
+        }
+        self.remove_hash(guest_va);
+        self.retired_slices.push_back(RetiredAsSlice {
+            slice: entry.slice,
+            retired_frame: self.current_frame,
+        });
+        self.stats.blas_count = self.blas_by_guest.len();
+        true
+    }
+
+    /// Range-invalidates all BLASes in `[lo, hi)` with an O(1) 1 MiB bucket
+    /// fast-path when no resident BLASes overlap the freed range.
+    pub fn invalidate_guest_range(&mut self, lo: u64, hi: u64) -> usize {
+        if lo >= hi || self.blas_by_guest.is_empty() {
+            return 0;
+        }
+        let first_bucket = lo >> 20;
+        let last_bucket = hi.saturating_sub(1) >> 20;
+        if !self.va_buckets.is_empty() {
+            let mut any_occupied = false;
+            for b in first_bucket..=last_bucket {
+                if self.va_buckets.contains_key(&b) {
+                    any_occupied = true;
+                    break;
+                }
+            }
+            if !any_occupied {
+                return 0;
+            }
+        }
+        let vas: Vec<u64> = self
+            .blas_by_guest
+            .range(lo..hi)
+            .map(|(&va, _)| va)
+            .collect();
+        let mut evicted = 0usize;
+        for va in vas {
+            if self.evict_blas(va) {
+                evicted += 1;
+            }
+        }
+        evicted
     }
 
     /// Looks up a previously cached prebuild max-size answer.

@@ -268,6 +268,7 @@ pub fn stub_for(dll: &str, symbol: &str) -> Option<usize> {
         if page.is_null() {
             return None;
         }
+        record_code_arena(page as usize, ARENA_BYTES);
         reg.arena = Some(Arena {
             page: page as usize,
             used: 0,
@@ -295,6 +296,32 @@ pub fn stub_for(dll: &str, symbol: &str) -> Option<usize> {
     }
     reg.stubs.push((addr, site));
     Some(addr)
+}
+
+/// Dedicated list of every allocated RWX stub code arena `(base, len)`.
+/// Kept separate from `registry()` so crash stack walks can query it with
+/// `try_lock()` without deadlocking against a faulting stub registration.
+fn code_arenas() -> &'static Mutex<Vec<(usize, usize)>> {
+    static ARENAS: OnceLock<Mutex<Vec<(usize, usize)>>> = OnceLock::new();
+    ARENAS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(windows)]
+fn record_code_arena(base: usize, len: usize) {
+    if let Ok(mut arenas) = code_arenas().lock() {
+        arenas.push((base, len));
+    }
+}
+
+/// Returns `true` if `addr` lies anywhere inside a generated stub code arena
+/// (including mid-stub PCs). Uses `try_lock` so crash unwinders never deadlock.
+pub fn in_code_arena(addr: usize) -> bool {
+    let Ok(arenas) = code_arenas().try_lock() else {
+        return false;
+    };
+    arenas
+        .iter()
+        .any(|&(base, len)| addr >= base && addr < base.saturating_add(len))
 }
 
 /// The site behind a stub address, if it is one.

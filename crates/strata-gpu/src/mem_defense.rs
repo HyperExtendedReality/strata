@@ -179,6 +179,30 @@ impl WddmPressureTracker {
         }
     }
 
+    /// Records a reclaim pass outcome along with the post-reclaim shared memory
+    /// reading: only enters futile-reclaim backoff when `< futile_reclaim_min_bytes`
+    /// were freed *and* shared usage remains at or above `shared_critical_pct`.
+    pub fn record_reclaim_outcome_with_usage(
+        &mut self,
+        freed_shared_bytes: u64,
+        post_shared_usage_bytes: u64,
+        shared_budget_bytes: u64,
+        now_ms: u64,
+    ) {
+        let post_pct = if shared_budget_bytes == 0 {
+            0
+        } else {
+            post_shared_usage_bytes.saturating_mul(100) / shared_budget_bytes
+        };
+        if freed_shared_bytes < self.futile_reclaim_min_bytes
+            && post_pct >= self.guard.shared_critical_pct
+        {
+            self.backoff_until_ms = now_ms.saturating_add(self.backoff_ms);
+        } else {
+            self.backoff_until_ms = 0;
+        }
+    }
+
     pub fn in_backoff(&self, now_ms: u64) -> bool {
         now_ms < self.backoff_until_ms
     }

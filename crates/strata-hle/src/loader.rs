@@ -240,8 +240,9 @@ pub fn validate_pe_section_bounds(
     image_size: u32,
     file_len: usize,
 ) -> Result<(), &'static str> {
+    let mapped_size = if virt_size == 0 { raw_size } else { virt_size };
     let end_rva = rva
-        .checked_add(virt_size.max(raw_size))
+        .checked_add(mapped_size)
         .ok_or("PE section RVA + size overflow")?;
     if end_rva > image_size {
         return Err("PE section exceeds SizeOfImage");

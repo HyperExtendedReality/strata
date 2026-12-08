@@ -506,7 +506,7 @@ pub fn walk_stack(ctx: &Context) -> Vec<usize> {
         // Pin host DLLs across `RtlLookupFunctionEntry`/`RtlVirtualUnwind` so a
         // concurrently unloading DLL cannot unmap its `.pdata` mid-unwind.
         let _pin = if crate::title::title_module_at(pc as usize).is_none()
-            && crate::stubs::site_of(pc as usize).is_none()
+            && !crate::stubs::in_code_arena(pc as usize)
         {
             let mut module = std::ptr::null_mut();
             // SAFETY: `FROM_ADDRESS` pins the module containing `pc` until `FreeLibrary`.

@@ -248,6 +248,7 @@ pub struct RebarDirectMapping {
     pub wc_mapped: bool,
     pub last_touch_frame: u64,
     pub pinned: bool,
+    pub gpu_written: bool,
 }
 
 /// ReBAR direct-mapped `DEVICE_LOCAL | HOST_VISIBLE` write-combined (WC) buffer
@@ -300,6 +301,14 @@ impl RebarWcTier {
         }
     }
 
+    /// Marks whether the direct BAR mapping at `console_va` holds authoritative
+    /// GPU-written state that must not be cold-evicted while mapped.
+    pub fn mark_direct_gpu_written(&mut self, console_va: u64, gpu_written: bool) {
+        if let Some(m) = self.direct_mappings.get_mut(&console_va) {
+            m.gpu_written = gpu_written;
+        }
+    }
+
     /// Evicts oldest unpinned direct mappings whose age is at least
     /// [`COLD_FAULT_AGE_FRAMES`] until at least `needed_bytes` have been freed.
     pub fn evict_cold_direct_buffers(&mut self, needed_bytes: u64) -> u64 {
@@ -311,6 +320,7 @@ impl RebarWcTier {
             .values()
             .filter(|m| {
                 !m.pinned
+                    && !m.gpu_written
                     && self.current_frame.saturating_sub(m.last_touch_frame)
                         >= COLD_FAULT_AGE_FRAMES
             })
@@ -405,6 +415,7 @@ impl RebarWcTier {
             wc_mapped: true,
             last_touch_frame: self.current_frame,
             pinned: false,
+            gpu_written: false,
         };
         self.direct_mappings.insert(console_va, mapping);
         Some(mapping)

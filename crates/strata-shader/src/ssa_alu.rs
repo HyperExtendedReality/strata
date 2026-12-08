@@ -175,7 +175,7 @@ pub(super) fn needs_ext(b: &Builder, inst: &Inst) -> bool {
 }
 
 fn is_mask_dst(dst: u8) -> bool {
-    dst == 106 || dst == 126
+    matches!(dst, 106 | 107 | 126 | 127)
 }
 
 /// Compares `SsaOp::Cmp` emits directly.

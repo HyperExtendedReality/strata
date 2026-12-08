@@ -2392,7 +2392,119 @@ mod wasapi_ffi {
 }
 
 impl WasapiSink {
-    /// Opens the default render endpoint for float stereo at `sample_rate`.
+    /// Ranks Windows `EndpointFormFactor` values so physical headphones/headsets
+    /// and speakers are preferred over line/digital or unknown/virtual endpoints.
+    pub const fn endpoint_form_factor_rank(form_factor: u32) -> u8 {
+        match form_factor {
+            3 | 5 => 0,         // Headphones, Headset
+            1 => 1,             // Speakers
+            2 | 6 | 7 | 8 => 2, // LineLevel, HDMI/DigitalAudioDisplayDevice, SPDIF, Digital
+            _ => 3,             // Unknown / virtual router
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe fn try_open_device(
+        device: *mut std::ffi::c_void,
+        sample_rate: u32,
+    ) -> Result<Self, (&'static str, i32)> {
+        use std::ffi::c_void;
+        use wasapi_ffi::*;
+        let activate: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32 = slot(device, 3);
+        let mut client = std::ptr::null_mut();
+        let hr = activate(
+            device,
+            &IID_IAUDIO_CLIENT,
+            0x17,
+            std::ptr::null_mut(),
+            &mut client,
+        );
+        if hr < 0 {
+            return Err(("IMMDevice::Activate(IAudioClient)", hr));
+        }
+        let fmt = WaveFormatExtensible {
+            tag: 0xFFFE,
+            channels: 2,
+            rate: sample_rate,
+            avg_bytes: sample_rate * 8,
+            block_align: 8,
+            bits: 32,
+            cb_size: 22,
+            valid_bits: 32,
+            channel_mask: 3, // front left | front right
+            sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        let initialize: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            i64,
+            i64,
+            *const WaveFormatExtensible,
+            *const Guid,
+        ) -> i32 = slot(client, 3);
+        const AUTOCONVERTPCM: u32 = 0x8000_0000;
+        const SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
+        let hr = initialize(
+            client,
+            0, // AUDCLNT_SHAREMODE_SHARED
+            AUTOCONVERTPCM | SRC_DEFAULT_QUALITY,
+            1_000_000, // 100 ms, in 100 ns units
+            0,
+            &fmt,
+            std::ptr::null(),
+        );
+        if hr < 0 {
+            release(client);
+            return Err(("IAudioClient::Initialize", hr));
+        }
+        let get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = slot(client, 4);
+        let mut buffer_frames = 0u32;
+        let hr = get_size(client, &mut buffer_frames);
+        if hr < 0 || buffer_frames == 0 {
+            release(client);
+            return Err((
+                "IAudioClient::GetBufferSize",
+                if hr < 0 { hr } else { 0x8000_4005u32 as i32 },
+            ));
+        }
+        let get_service: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32 = slot(client, 14);
+        let mut render = std::ptr::null_mut();
+        let hr = get_service(client, &IID_IAUDIO_RENDER_CLIENT, &mut render);
+        if hr < 0 {
+            release(client);
+            return Err(("IAudioClient::GetService(IAudioRenderClient)", hr));
+        }
+        let start: unsafe extern "system" fn(*mut c_void) -> i32 = slot(client, 10);
+        let hr = start(client);
+        if hr < 0 {
+            release(render);
+            release(client);
+            return Err(("IAudioClient::Start", hr));
+        }
+        Ok(Self {
+            client,
+            render,
+            buffer_frames,
+            sample_rate,
+            frames_written: 0,
+            #[cfg(not(windows))]
+            alsa: None,
+        })
+    }
+
+    /// Opens the default render endpoint for float stereo at `sample_rate`,
+    /// falling back across active render endpoints if the default endpoint fails.
     #[cfg(windows)]
     pub fn open(sample_rate: u32) -> Result<Self, i32> {
         use std::ffi::c_void;
@@ -2416,6 +2528,10 @@ impl WasapiSink {
                 }
             });
             if hr < 0 {
+                eprintln!(
+                    "[strata-audio] WASAPI CoInitializeEx failed: 0x{:08X}",
+                    hr as u32
+                );
                 return Err(hr);
             }
             let mut enumerator = std::ptr::null_mut();
@@ -2427,6 +2543,10 @@ impl WasapiSink {
                 &mut enumerator,
             );
             if hr < 0 {
+                eprintln!(
+                    "[strata-audio] WASAPI CoCreateInstance(MMDeviceEnumerator) failed: 0x{:08X}",
+                    hr as u32
+                );
                 return Err(hr);
             }
             let get_default: unsafe extern "system" fn(
@@ -2436,105 +2556,77 @@ impl WasapiSink {
                 *mut *mut c_void,
             ) -> i32 = slot(enumerator, 4);
             let mut device = std::ptr::null_mut();
-            let hr = get_default(
+            let mut last_hr = get_default(
                 enumerator,
                 0, /* eRender */
                 0, /* eConsole */
                 &mut device,
             );
+            if last_hr >= 0 && !device.is_null() {
+                let res = Self::try_open_device(device, sample_rate);
+                release(device);
+                match res {
+                    Ok(sink) => {
+                        release(enumerator);
+                        return Ok(sink);
+                    }
+                    Err((step, hr)) => {
+                        eprintln!(
+                            "[strata-audio] WASAPI default endpoint failed at {step}: 0x{:08X}; trying active render endpoints",
+                            hr as u32
+                        );
+                        last_hr = hr;
+                    }
+                }
+            } else {
+                eprintln!(
+                    "[strata-audio] WASAPI GetDefaultAudioEndpoint failed: 0x{:08X}; trying active render endpoints",
+                    last_hr as u32
+                );
+            }
+
+            // Fallback: enumerate all active render endpoints (eRender = 0, DEVICE_STATE_ACTIVE = 1).
+            let enum_endpoints: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32 = slot(enumerator, 3);
+            let mut collection = std::ptr::null_mut();
+            let hr = enum_endpoints(enumerator, 0, 1, &mut collection);
+            if hr >= 0 && !collection.is_null() {
+                let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                    slot(collection, 3);
+                let item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                    slot(collection, 4);
+                let mut count = 0u32;
+                if get_count(collection, &mut count) >= 0 {
+                    for idx in 0..count {
+                        let mut alt = std::ptr::null_mut();
+                        if item(collection, idx, &mut alt) >= 0 && !alt.is_null() {
+                            let res = Self::try_open_device(alt, sample_rate);
+                            release(alt);
+                            match res {
+                                Ok(sink) => {
+                                    release(collection);
+                                    release(enumerator);
+                                    return Ok(sink);
+                                }
+                                Err((step, hr)) => {
+                                    eprintln!(
+                                        "[strata-audio] WASAPI fallback endpoint #{idx} failed at {step}: 0x{:08X}",
+                                        hr as u32
+                                    );
+                                    last_hr = hr;
+                                }
+                            }
+                        }
+                    }
+                }
+                release(collection);
+            }
             release(enumerator);
-            if hr < 0 {
-                return Err(hr);
-            }
-            let activate: unsafe extern "system" fn(
-                *mut c_void,
-                *const Guid,
-                u32,
-                *mut c_void,
-                *mut *mut c_void,
-            ) -> i32 = slot(device, 3);
-            let mut client = std::ptr::null_mut();
-            let hr = activate(
-                device,
-                &IID_IAUDIO_CLIENT,
-                0x17,
-                std::ptr::null_mut(),
-                &mut client,
-            );
-            release(device);
-            if hr < 0 {
-                return Err(hr);
-            }
-            let fmt = WaveFormatExtensible {
-                tag: 0xFFFE,
-                channels: 2,
-                rate: sample_rate,
-                avg_bytes: sample_rate * 8,
-                block_align: 8,
-                bits: 32,
-                cb_size: 22,
-                valid_bits: 32,
-                channel_mask: 3, // front left | front right
-                sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-            };
-            let initialize: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                i64,
-                i64,
-                *const WaveFormatExtensible,
-                *const Guid,
-            ) -> i32 = slot(client, 3);
-            const AUTOCONVERTPCM: u32 = 0x8000_0000;
-            const SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
-            let hr = initialize(
-                client,
-                0, // AUDCLNT_SHAREMODE_SHARED
-                AUTOCONVERTPCM | SRC_DEFAULT_QUALITY,
-                1_000_000, // 100 ms, in 100 ns units
-                0,
-                &fmt,
-                std::ptr::null(),
-            );
-            if hr < 0 {
-                release(client);
-                return Err(hr);
-            }
-            let get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = slot(client, 4);
-            let mut buffer_frames = 0u32;
-            let hr = get_size(client, &mut buffer_frames);
-            if hr < 0 || buffer_frames == 0 {
-                release(client);
-                return Err(if hr < 0 { hr } else { 0x8000_4005u32 as i32 });
-            }
-            let get_service: unsafe extern "system" fn(
-                *mut c_void,
-                *const Guid,
-                *mut *mut c_void,
-            ) -> i32 = slot(client, 14);
-            let mut render = std::ptr::null_mut();
-            let hr = get_service(client, &IID_IAUDIO_RENDER_CLIENT, &mut render);
-            if hr < 0 {
-                release(client);
-                return Err(hr);
-            }
-            let start: unsafe extern "system" fn(*mut c_void) -> i32 = slot(client, 10);
-            let hr = start(client);
-            if hr < 0 {
-                release(render);
-                release(client);
-                return Err(hr);
-            }
-            Ok(Self {
-                client,
-                render,
-                buffer_frames,
-                sample_rate,
-                frames_written: 0,
-                #[cfg(not(windows))]
-                alsa: None,
-            })
+            Err(last_hr)
         }
     }
 

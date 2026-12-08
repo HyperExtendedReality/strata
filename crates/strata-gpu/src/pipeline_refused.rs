@@ -409,12 +409,17 @@ pub const fn is_first_64k_access_violation(fault_addr: usize) -> bool {
 
 /// Lock-free / try_lock + condvar coordinator for surviving driver compiler crashes
 /// on pipeline worker threads without deadlocking secondary waiters (Item 1.4).
+/// Maximum number of worker-thread driver AV respawns before [`CompilerCrashGuard`]
+/// stops recovering and lets a runaway fault loop abort cleanly.
+pub const MAX_COMPILER_CRASH_RESPAWNS: u64 = 32;
+
 #[derive(Debug)]
 pub struct CompilerCrashGuard {
     state: std::sync::Mutex<CompilerGuardInner>,
     cv: std::sync::Condvar,
     pub guard_enabled: bool,
     pub warm_bad_enabled: bool,
+    pub max_respawns: u64,
 }
 
 #[derive(Debug, Default)]
@@ -437,6 +442,7 @@ impl CompilerCrashGuard {
             cv: std::sync::Condvar::new(),
             guard_enabled,
             warm_bad_enabled,
+            max_respawns: MAX_COMPILER_CRASH_RESPAWNS,
         }
     }
 
@@ -475,6 +481,16 @@ impl CompilerCrashGuard {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return false,
         };
+        if g.respawn_count >= self.max_respawns {
+            let id = g.in_flight.remove(&pipeline_hash);
+            g.crashed_hashes.insert(pipeline_hash);
+            self.cv.notify_all();
+            drop(g);
+            if let (Some(id), Some(cm)) = (id, compile_mem) {
+                cm.abandon(id);
+            }
+            return false;
+        }
         let permit_id = {
             let id = g.in_flight.remove(&pipeline_hash);
             g.crashed_hashes.insert(pipeline_hash);

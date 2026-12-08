@@ -271,6 +271,11 @@ pub struct ResidentObject {
     pub priority: u8,
     /// 4-class eviction tier (`Cache` -> `Placeable` -> `TitleDemand` -> `Required`).
     pub eviction_class: EvictionClass,
+    /// Whether the GPU has written authoritative state to this resident object
+    /// without a CPU readback; mapped GPU-written objects are spared from idle eviction.
+    pub gpu_written: bool,
+    /// Whether the guest VA backing this object has been unmapped.
+    pub unmapped: bool,
     owner: Option<crate::vram_ledger::VramOwner>,
 }
 
@@ -427,12 +432,17 @@ impl OrphanedPlacedTextureTracker {
     /// Returns `(id, bytes)` for all orphaned placed textures whose 5 s grace
     /// window has elapsed as of `now_sec`.
     pub fn drain_due(&mut self, now_sec: u64) -> Vec<(u64, u64)> {
+        self.drain_due_with_grace(now_sec, ORPHAN_PLACED_TEXTURE_EVICT_SECS)
+    }
+
+    /// Returns `(id, bytes)` for all orphaned placed textures whose `grace_secs`
+    /// window has elapsed as of `now_sec`. Pass `grace_secs = 0` under VRAM
+    /// pressure to reclaim orphaned placed textures immediately.
+    pub fn drain_due_with_grace(&mut self, now_sec: u64, grace_secs: u64) -> Vec<(u64, u64)> {
         let due: Vec<(u64, u64)> = self
             .orphans
             .iter()
-            .filter(|&(_, &(since, _))| {
-                now_sec.saturating_sub(since) >= ORPHAN_PLACED_TEXTURE_EVICT_SECS
-            })
+            .filter(|&(_, &(since, _))| now_sec.saturating_sub(since) >= grace_secs)
             .map(|(&id, &(_, bytes))| (id, bytes))
             .collect();
         for &(id, bytes) in &due {
@@ -650,6 +660,7 @@ impl ResidencyManager {
             .filter(|o| {
                 o.residency_count > 0
                     && o.eviction_class != EvictionClass::Required
+                    && !(o.gpu_written && !o.unmapped)
                     && current_frame.saturating_sub(o.last_used_frame) >= min_idle_frames
             })
             .map(|o| (o.eviction_class, o.last_used_frame, o.id, o.size_bytes))
@@ -701,6 +712,7 @@ impl ResidencyManager {
             .filter(|o| {
                 o.residency_count > 0
                     && o.eviction_class != EvictionClass::Required
+                    && !(o.gpu_written && !o.unmapped)
                     && current_frame.saturating_sub(o.last_used_frame) >= min_idle_frames
             })
             .map(|o| (o.eviction_class, o.last_used_frame, o.id, o.size_bytes))
@@ -957,6 +969,20 @@ impl ResidencyManager {
     /// Re-registering an already-resident `id` updates its priority, frame, and size
     /// delta without double-counting `resident_bytes`. Re-registering an evicted `id`
     /// restores its residency count to 1 and adds `size_bytes`.
+    /// Marks whether `id` holds authoritative GPU-written state without a CPU readback.
+    pub fn mark_gpu_written(&mut self, id: u64, gpu_written: bool) {
+        if let Some(obj) = self.objects.get_mut(&id) {
+            obj.gpu_written = gpu_written;
+        }
+    }
+
+    /// Marks whether the guest VA backing `id` has been unmapped.
+    pub fn mark_unmapped(&mut self, id: u64, unmapped: bool) {
+        if let Some(obj) = self.objects.get_mut(&id) {
+            obj.unmapped = unmapped;
+        }
+    }
+
     pub fn register_with_priority(&mut self, id: u64, size_bytes: u64, frame: u64, priority: u8) {
         let old = self.accounting_snapshot(id);
         use std::collections::hash_map::Entry;
@@ -969,6 +995,8 @@ impl ResidencyManager {
                     last_used_frame: frame,
                     priority,
                     eviction_class: EvictionClass::TitleDemand,
+                    gpu_written: false,
+                    unmapped: false,
                     owner: None,
                 });
                 self.resident_bytes = self.resident_bytes.saturating_add(size_bytes);

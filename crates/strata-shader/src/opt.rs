@@ -1635,10 +1635,33 @@ pub struct SmemUniformAnalysis {
 
 /// Analyzes decoded RDNA2 instructions to identify wave-uniform `s_load_dword*`
 /// operations (scalar base registers not fed by divergent per-lane operations).
+///
+/// `v_readfirstlane_b32` uniformity is scoped to the current straight-line
+/// basic block and invalidated across branch boundaries, branch targets, or
+/// `EXEC` mask changes so divergent loop/waterfall values cannot leak as
+/// wave-uniform after reconvergence.
 pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemUniformAnalysis {
     use crate::rdna2::{Inst, Operand};
     let mut out = SmemUniformAnalysis::default();
     let mut divergent_sgprs: HashSet<u8> = HashSet::new();
+    let mut readfirstlane_only_sgprs: HashSet<u8> = HashSet::new();
+
+    // Collect branch target PCs so we detect control-flow join/loop headers.
+    let mut branch_targets: HashSet<usize> = HashSet::new();
+    for di in program {
+        let target = match &di.inst {
+            Inst::SBranch { target_dw }
+            | Inst::SCBranchScc { target_dw, .. }
+            | Inst::SCBranchVccz { target_dw }
+            | Inst::SCBranchVccnz { target_dw }
+            | Inst::SCBranchExecz { target_dw }
+            | Inst::SCBranchExecnz { target_dw } => Some(*target_dw),
+            _ => None,
+        };
+        if let Some(target_dw) = target {
+            branch_targets.insert(target_dw);
+        }
+    }
 
     let op_divergent = |s: &Operand, div: &HashSet<u8>| -> bool {
         match *s {
@@ -1648,34 +1671,77 @@ pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemU
         }
     };
 
+    let flush_readfirstlane = |rfl: &mut HashSet<u8>, div: &mut HashSet<u8>| {
+        for r in rfl.drain() {
+            div.insert(r);
+        }
+    };
+
     for di in program {
+        if branch_targets.contains(&di.pc) {
+            flush_readfirstlane(&mut readfirstlane_only_sgprs, &mut divergent_sgprs);
+        }
         match &di.inst {
             Inst::VReadFirstLaneB32 { dst, .. } => {
                 divergent_sgprs.remove(dst);
+                readfirstlane_only_sgprs.insert(*dst);
             }
             Inst::SMovB32 { dst, src0 } => {
                 if op_divergent(src0, &divergent_sgprs) {
                     divergent_sgprs.insert(*dst);
+                    readfirstlane_only_sgprs.remove(dst);
                 } else {
                     divergent_sgprs.remove(dst);
+                    if matches!(src0, Operand::Sgpr(s) if readfirstlane_only_sgprs.contains(s)) {
+                        readfirstlane_only_sgprs.insert(*dst);
+                    } else {
+                        readfirstlane_only_sgprs.remove(dst);
+                    }
+                }
+                if matches!(*dst, 126 | 127) {
+                    flush_readfirstlane(&mut readfirstlane_only_sgprs, &mut divergent_sgprs);
                 }
             }
             Inst::SMovkI32 { dst, .. } => {
                 divergent_sgprs.remove(dst);
+                readfirstlane_only_sgprs.remove(dst);
+                if matches!(*dst, 126 | 127) {
+                    flush_readfirstlane(&mut readfirstlane_only_sgprs, &mut divergent_sgprs);
+                }
             }
             Inst::Valu {
                 sdst: Some(dst), ..
             } => {
                 divergent_sgprs.insert(*dst);
+                readfirstlane_only_sgprs.remove(dst);
             }
             Inst::Salu {
                 dst, src0, src1, ..
             } => {
                 if op_divergent(src0, &divergent_sgprs) || op_divergent(src1, &divergent_sgprs) {
                     divergent_sgprs.insert(*dst);
+                    readfirstlane_only_sgprs.remove(dst);
                 } else {
                     divergent_sgprs.remove(dst);
+                    let from_rfl = matches!(src0, Operand::Sgpr(s) if readfirstlane_only_sgprs.contains(s))
+                        || matches!(src1, Operand::Sgpr(s) if readfirstlane_only_sgprs.contains(s));
+                    if from_rfl {
+                        readfirstlane_only_sgprs.insert(*dst);
+                    } else {
+                        readfirstlane_only_sgprs.remove(dst);
+                    }
                 }
+            }
+            Inst::SAndSaveExecB64 { .. }
+            | Inst::SOrSaveExecB64 { .. }
+            | Inst::SMovB64 { dst: 126, .. }
+            | Inst::SBranch { .. }
+            | Inst::SCBranchScc { .. }
+            | Inst::SCBranchVccz { .. }
+            | Inst::SCBranchVccnz { .. }
+            | Inst::SCBranchExecz { .. }
+            | Inst::SCBranchExecnz { .. } => {
+                flush_readfirstlane(&mut readfirstlane_only_sgprs, &mut divergent_sgprs);
             }
             Inst::SLoadDword { sbase, .. } => {
                 let s0 = *sbase;

@@ -142,13 +142,32 @@ fn reset_watchdogs() {
     *stopped = false;
 }
 
+fn watchdog_handles() -> &'static std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> {
+    static HANDLES: std::sync::OnceLock<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>> =
+        std::sync::OnceLock::new();
+    HANDLES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 /// Signals all background stack-dump and hang-watch threads to exit quietly
-/// without dumping stacks during or after title teardown.
+/// without dumping stacks during or after title teardown, and joins them so
+/// no watchdog can still be walking stacks while title images unload.
 pub fn stop_watchdogs() {
-    let (lock, cv) = watchdog_gate();
-    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-    *stopped = true;
-    cv.notify_all();
+    {
+        let (lock, cv) = watchdog_gate();
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cv.notify_all();
+    }
+    let handles: Vec<_> = {
+        let mut guard = watchdog_handles().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    let me = std::thread::current().id();
+    for handle in handles {
+        if handle.thread().id() != me {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Sleeps for `dur` unless [`stop_watchdogs`] is signaled. Returns `true` if
@@ -180,7 +199,7 @@ pub fn schedule_from_env() {
     if !secs.is_empty() {
         secs.sort_unstable();
         secs.dedup();
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("strata-stacks".into())
             .spawn(move || {
                 let mut elapsed = 0u64;
@@ -200,10 +219,16 @@ pub fn schedule_from_env() {
                         crate::crash::log_line(&format!("  tid={} rip={}", t.tid, t.location));
                     }
                 }
-            });
+            })
+        {
+            watchdog_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle);
+        }
     }
     if let Some(watch_s) = hang_watch_secs_from_env() {
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("strata-hang-watch".into())
             .spawn(move || {
                 let mut last_beat = FRAME_HEARTBEAT.load(std::sync::atomic::Ordering::Relaxed);
@@ -230,7 +255,13 @@ pub fn schedule_from_env() {
                     }
                     last_beat = now_beat;
                 }
-            });
+            })
+        {
+            watchdog_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(handle);
+        }
     }
 }
 

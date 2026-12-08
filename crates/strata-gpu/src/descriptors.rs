@@ -438,6 +438,21 @@ impl DynamicSlots {
     pub fn allocated(&self) -> usize {
         self.allocated
     }
+
+    /// Collects free slot indices within `[start, start + count)` so callers
+    /// can asynchronously unpin idle dynamic slots in [`DescriptorKeepRefTable`].
+    pub fn collect_free_slots_in(&self, start: usize, count: usize) -> Vec<u32> {
+        let end = start.saturating_add(count).min(self.capacity);
+        let mut free = Vec::new();
+        for slot in start..end {
+            let idx2 = slot / 64;
+            let b2 = slot % 64;
+            if (self.l2[idx2] & (1u64 << b2)) != 0 {
+                free.push(slot as u32);
+            }
+        }
+        free
+    }
 }
 
 /// Integer vs. float sampler border color tagging & 4,000-slot custom border cache (Item 7).
@@ -583,7 +598,7 @@ impl DescriptorHeap {
         let base_hi = u64::from(desc.words[1] & 0xFFFF);
         let gpu_va = base_lo | (base_hi << 32);
         let byte_size = u64::from(desc.words[2]);
-        if gpu_va == 0 && byte_size == 0 {
+        if gpu_va == 0 || byte_size == 0 {
             return None;
         }
         Some(UnalignedBufferView {
@@ -1168,7 +1183,10 @@ pub fn normalize_placed_view_words(desc: &mut [u32; 8], is_srv: bool, active_uni
     if is_srv {
         desc[3] = 0;
     }
-    let keep = (3 + active_union_words).min(desc.len());
+    // SRV union starts at word 4 (Format, ViewDimension, Shader4ComponentMapping, pad);
+    // UAV union starts at word 2 (Format, ViewDimension).
+    let base = if is_srv { 4 } else { 2 };
+    let keep = (base + active_union_words).min(desc.len());
     for word in &mut desc[keep..] {
         *word = 0;
     }
@@ -1207,19 +1225,29 @@ impl DescriptorKeepRefTable {
     /// Binds `resource_va` into `slot_index` with `keep_ref` retention.
     /// Releases any previously retained resource on that slot.
     pub fn bind_keep_ref(&mut self, slot_index: usize, resource_va: u64) {
-        if let Some(prev) = self.retained.insert(slot_index, resource_va)
-            && prev != resource_va
-        {
-            self.decrement(prev);
-            *self.ref_counts.entry(resource_va).or_insert(0) += 1;
-        } else if !self.ref_counts.contains_key(&resource_va)
-            || self.retained.get(&slot_index) == Some(&resource_va)
-        {
-            // Fresh insert when slot was previously empty.
-            if self.ref_counts.get(&resource_va).copied().unwrap_or(0) == 0 {
-                self.ref_counts.insert(resource_va, 1);
+        match self.retained.insert(slot_index, resource_va) {
+            Some(prev) if prev == resource_va => {}
+            Some(prev) => {
+                self.decrement(prev);
+                *self.ref_counts.entry(resource_va).or_insert(0) += 1;
+            }
+            None => {
+                *self.ref_counts.entry(resource_va).or_insert(0) += 1;
             }
         }
+    }
+
+    /// Clears a batch of free dynamic slots and returns how many retained
+    /// entries were unpinned.
+    pub fn unpin_slots(&mut self, slots: &[u32]) -> usize {
+        let mut unpinned = 0usize;
+        for &slot in slots {
+            if let Some(prev) = self.retained.remove(&(slot as usize)) {
+                self.decrement(prev);
+                unpinned += 1;
+            }
+        }
+        unpinned
     }
 
     /// Copies a descriptor slot without bumping refcounts when `zero_refcount_listed`
@@ -1275,11 +1303,54 @@ mod extra_descriptor_tests {
         assert_eq!(res[0], 0xDEAD_BEEF);
 
         let mut srv = [1, 2, 3, 0xFFFF_FFFF, 5, 6, 0xAAAA_AAAA, 0xBBBB_BBBB];
-        normalize_placed_view_words(&mut srv, true, 3);
+        normalize_placed_view_words(&mut srv, true, 2);
         assert_eq!(srv[3], 0);
+        assert_eq!(srv[4], 5);
+        assert_eq!(srv[5], 6);
         assert_eq!(srv[6], 0);
         assert_eq!(srv[7], 0);
-        assert_eq!(srv[4], 5);
+
+        // UAV union starts at word 2 (Format, ViewDimension).
+        let mut uav = [
+            1,
+            2,
+            3,
+            4,
+            0xAAAA_AAAA,
+            0xBBBB_BBBB,
+            0xCCCC_CCCC,
+            0xDDDD_DDDD,
+        ];
+        normalize_placed_view_words(&mut uav, false, 2);
+        assert_eq!(uav[2], 3);
+        assert_eq!(uav[3], 4);
+        assert_eq!(uav[4], 0);
+        assert_eq!(uav[7], 0);
+    }
+
+    #[test]
+    fn keep_ref_multi_slot_refcount_and_unpin_slots() {
+        let mut tbl = DescriptorKeepRefTable::new(false);
+        tbl.bind_keep_ref(1, 0x1000);
+        tbl.bind_keep_ref(2, 0x1000);
+        assert!(tbl.is_retained(0x1000));
+        tbl.clear_slot(1);
+        assert!(tbl.is_retained(0x1000));
+        assert_eq!(tbl.unpin_slots(&[2, 99]), 1);
+        assert!(!tbl.is_retained(0x1000));
+
+        let mut dyn_slots = DynamicSlots::new(128);
+        let s0 = dyn_slots.alloc().unwrap();
+        let _s1 = dyn_slots.alloc().unwrap();
+        dyn_slots.release_many(&[s0]);
+        let free = dyn_slots.collect_free_slots_in(0, 4);
+        assert!(free.contains(&s0));
+
+        let mut retirer =
+            SequenceGatedDescriptorRetirer::with_grace(DEFAULT_RECORDING_GRACE_SUBMISSIONS);
+        retirer.retire(7, 10);
+        assert!(retirer.collect_ready(73).is_empty());
+        assert_eq!(retirer.collect_ready(74), vec![7]);
     }
 
     #[test]
@@ -2367,10 +2438,15 @@ mod missing_descriptor_improvements_tests {
 
 /// Fence/sequence-gated descriptor view retirement tracker ensuring replaced or
 /// destroyed descriptor views remain alive until all in-flight GPU submissions
+/// Default submission grace margin for parallel command-list recording threads
+/// before a retired descriptor view handle is destroyed.
+pub const DEFAULT_RECORDING_GRACE_SUBMISSIONS: u64 = 64;
+
 /// referencing them have completed.
 #[derive(Debug, Default)]
 pub struct SequenceGatedDescriptorRetirer {
     pending: Vec<(u64, u64)>, // (view_handle_id, retire_after_seq)
+    grace_submissions: u64,
 }
 
 impl SequenceGatedDescriptorRetirer {
@@ -2378,9 +2454,21 @@ impl SequenceGatedDescriptorRetirer {
         Self::default()
     }
 
-    /// Schedule `view_id` for destruction once `completed_seq >= last_used_seq`.
+    /// Creates a retirer that holds views for `grace_submissions` additional
+    /// submissions past `last_used_seq` to cover parallel recording threads.
+    pub fn with_grace(grace_submissions: u64) -> Self {
+        Self {
+            pending: Vec::new(),
+            grace_submissions,
+        }
+    }
+
+    /// Schedule `view_id` for destruction once `completed_seq >= last_used_seq + grace_submissions`.
     pub fn retire(&mut self, view_id: u64, last_used_seq: u64) {
-        self.pending.push((view_id, last_used_seq));
+        self.pending.push((
+            view_id,
+            last_used_seq.saturating_add(self.grace_submissions),
+        ));
     }
 
     /// Collect all views whose `last_used_seq <= completed_seq`.
@@ -2439,11 +2527,13 @@ mod shader_heap_and_sequence_retire_tests {
 
         let mut res = [0x1111_2222u32; 16];
         let mut view = [1, 2, 3, 0xDEAD_BEEF, 5, 6, 0xAAAA_AAAA, 0xBBBB_BBBB];
-        let written = ds.create_placed_view_descriptor(handle, &mut res, &mut view, true, 3);
+        let written = ds.create_placed_view_descriptor(handle, &mut res, &mut view, true, 2);
         assert_eq!(written, Some((heap_id, 2)));
         assert_eq!(res[1], 0);
         assert_eq!(res[13], 0);
         assert_eq!(view[3], 0);
+        assert_eq!(view[4], 5);
+        assert_eq!(view[5], 6);
         assert_eq!(view[6], 0);
         assert_eq!(view[7], 0);
         assert_eq!(ds.heaps[&heap_id].read(2).unwrap().words, view);
@@ -2478,7 +2568,9 @@ mod shader_heap_and_sequence_retire_tests {
         );
         assert_eq!(res2[1], 0);
         assert_eq!(view2[3], 0);
-        assert_eq!(view2[5], 0);
+        assert_eq!(view2[5], 6);
+        assert_eq!(view2[6], 0);
+        assert_eq!(view2[7], 0);
 
         set_placed_normal_override_for_tests(None);
     }

@@ -4555,10 +4555,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         for (ty, id) in params {
             w.inst(OP_FUNCTION_PARAMETER, &[ty, id]);
         }
-        let [entry, header, step, next, exit, hit, result] = [0; 7].map(|_| w.id());
+        let [entry, valid, header, step, next, exit, hit, result, done] = [0; 9].map(|_| w.id());
         w.inst(OP_LABEL, &[entry]);
         let query = w.id();
         w.inst(OP_VARIABLE, &[t_ptr_rq, query, SC_FUNCTION]);
+        let zero_u64 = w.id();
+        w.inst(OP_U_CONVERT, &[t_u64, zero_u64, c_zero]);
+        let is_null = w.id();
+        w.inst(OP_I_EQUAL, &[t_bool, is_null, scene, zero_u64]);
+        w.inst(OP_SELECTION_MERGE, &[done, 0]);
+        w.inst(OP_BRANCH_CONDITIONAL, &[is_null, done, valid]);
+        w.inst(OP_LABEL, &[valid]);
         let tlas = w.id();
         w.inst(
             OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR,
@@ -4601,7 +4608,11 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         w.inst(OP_LABEL, &[result]);
         let t = w.id();
         w.inst(OP_PHI, &[t_f32, t, t_max, exit, distance, hit]);
-        w.inst(OP_RETURN_VALUE, &[t]);
+        w.inst(OP_BRANCH, &[done]);
+        w.inst(OP_LABEL, &[done]);
+        let out_t = w.id();
+        w.inst(OP_PHI, &[t_f32, out_t, t_max, entry, t, result]);
+        w.inst(OP_RETURN_VALUE, &[out_t]);
         w.inst(OP_FUNCTION_END, &[]);
     }
     ext.functions(&mut w, c_two);

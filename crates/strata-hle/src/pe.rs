@@ -278,10 +278,14 @@ pub fn parse_pe64(bytes: &[u8]) -> Result<Pe64Info, PeError> {
             raw_offset: u32_at(bytes, off + 20),
             characteristics: u32_at(bytes, off + 36),
         };
-        let span = u64::from(section.virtual_size.max(section.raw_size));
-        let image_end = u64::from(section.virtual_addr) + span;
+        let mapped_size = if section.virtual_size == 0 {
+            u64::from(section.raw_size)
+        } else {
+            u64::from(section.virtual_size)
+        };
+        let image_end = u64::from(section.virtual_addr) + mapped_size;
         let raw_end = u64::from(section.raw_offset) + u64::from(section.raw_size);
-        if (span != 0 && image_end > u64::from(size_of_image))
+        if image_end > u64::from(size_of_image)
             || (section.raw_size != 0 && raw_end > bytes.len() as u64)
         {
             return Err(PeError::BadSectionRange { name: section.name });

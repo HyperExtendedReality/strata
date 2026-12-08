@@ -1556,6 +1556,84 @@ impl Builder {
         }
     }
 
+    /// Updates the lower (`106`/`126`) or upper (`107`/`127`) 32-lane half of
+    /// `VCC` or `EXEC` from a 32-bit scalar bitmask `val_u32`.
+    pub(super) fn write_mask_half_u32(&mut self, dst: u8, val_u32: ValueId) {
+        let is_exec = dst == 126 || dst == 127;
+        let is_hi = dst == 107 || dst == 127;
+        let b = self.cur_block;
+        let old_lane = if is_exec {
+            self.exec_lane
+        } else {
+            self.vcc_lane
+        };
+        let new_lane = if self.m.stage.has_workgroup() {
+            let local_idx = self.m.emit(b, Ty::U32, SsaOp::LocalThreadIndex);
+            let c63 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(63));
+            let c31 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(31));
+            let c32 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(32));
+            let c1 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(1));
+            let c0 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+            let lane_id = self.m.emit(b, Ty::U32, SsaOp::AndU32(local_idx, c63));
+            let bit_pos = self.m.emit(b, Ty::U32, SsaOp::AndU32(lane_id, c31));
+            let shifted = self.m.emit(b, Ty::U32, SsaOp::LshrU32(val_u32, bit_pos));
+            let bit = self.m.emit(b, Ty::U32, SsaOp::AndU32(shifted, c1));
+            let bit_bool = self.m.emit(
+                b,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: CmpOp::Ne,
+                    ty: CmpType::U32,
+                    a: bit,
+                    b: c0,
+                },
+            );
+            let hi_flag = self.m.emit(b, Ty::U32, SsaOp::AndU32(lane_id, c32));
+            let in_half = self.m.emit(
+                b,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: if is_hi { CmpOp::Ne } else { CmpOp::Eq },
+                    ty: CmpType::U32,
+                    a: hi_flag,
+                    b: c0,
+                },
+            );
+            let not_in_half = self.m.emit(b, Ty::Bool, SsaOp::LogicalNot(in_half));
+            let take_new = self
+                .m
+                .emit(b, Ty::Bool, SsaOp::LogicalAnd(in_half, bit_bool));
+            let keep_old = self
+                .m
+                .emit(b, Ty::Bool, SsaOp::LogicalAnd(not_in_half, old_lane));
+            self.m
+                .emit(b, Ty::Bool, SsaOp::LogicalOr(take_new, keep_old))
+        } else if !is_hi {
+            let c0 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+            self.m.emit(
+                b,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: CmpOp::Ne,
+                    ty: CmpType::U32,
+                    a: val_u32,
+                    b: c0,
+                },
+            )
+        } else {
+            // Wave32 graphics stages only have lanes 0..31; writing the upper
+            // 32-bit half leaves those lanes unchanged.
+            old_lane
+        };
+        if is_exec {
+            self.exec_lane = new_lane;
+            self.exec_is_all_true = false;
+        } else {
+            self.vcc_lane = new_lane;
+            self.vcc_ballot64 = None;
+        }
+    }
+
     fn build_bda_addr(&mut self, vaddr: u8, saddr: Option<u8>) -> ValueId {
         let b = self.cur_block;
         let v_lo = self.read_vgpr(vaddr);
@@ -3230,11 +3308,17 @@ impl Builder {
             Inst::SMovB32 { dst, src0 } => {
                 let v = b.read_op_u32(*src0);
                 b.sgpr.insert(*dst, v);
+                if matches!(*dst, 106 | 107 | 126 | 127) {
+                    b.write_mask_half_u32(*dst, v);
+                }
             }
             Inst::SMovkI32 { dst, simm16 } => {
                 let v =
                     b.m.emit(blk, Ty::U32, SsaOp::ConstU32(*simm16 as i32 as u32));
                 b.sgpr.insert(*dst, v);
+                if matches!(*dst, 106 | 107 | 126 | 127) {
+                    b.write_mask_half_u32(*dst, v);
+                }
             }
             Inst::SAddkI32 { dst, simm16 } => {
                 let a = b.read_sgpr(*dst);
