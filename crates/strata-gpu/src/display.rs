@@ -236,6 +236,18 @@ impl FramePacer {
         std::time::Duration::from_secs_f64(1.0 / f64::from(hz))
     }
 
+    /// Dynamic anchor wait cap for multi-frame generation (`2x`/`3x`/`4x`),
+    /// preventing pacing sleeps from overshooting the next generated sub-frame slot.
+    pub fn anchor_wait_cap(interval: std::time::Duration, multiplier: u32) -> std::time::Duration {
+        let m = multiplier.max(1);
+        if m <= 1 {
+            return interval;
+        }
+        // Cap anchor wait to `(m - 1) / m` of the base interval so generated
+        // sub-frames retain at least one sub-slot of scheduling headroom.
+        interval.mul_f64(f64::from(m - 1) / f64::from(m))
+    }
+
     /// Sleeps the remaining frame budget from `frame_start`, decoupling
     /// presentation cadence (`60`/`120` Hz) from `1.00x` simulation delta.
     pub fn pace_sleep(&self, frame_start: std::time::Instant) {

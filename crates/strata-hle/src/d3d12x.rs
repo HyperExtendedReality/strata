@@ -2835,13 +2835,16 @@ impl D3D12CommandQueueX {
                     va,
                     cmp,
                     reference,
+                    mask,
                     wide,
                 } => {
                     let met = |cur: u64| -> bool {
                         let (a, b) = if *wide {
-                            (cur, *reference)
+                            (cur & *mask, *reference)
                         } else {
-                            (cur & 0xffff_ffff, *reference & 0xffff_ffff)
+                            let m = *mask & 0xffff_ffff;
+                            let eff_mask = if m == 0 { 0xffff_ffff } else { m };
+                            ((cur & 0xffff_ffff) & eff_mask, *reference & 0xffff_ffff)
                         };
                         match *cmp {
                             0 => false, // NEVER

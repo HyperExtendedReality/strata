@@ -1953,12 +1953,89 @@ pub struct XmaHardwareContext {
     pub output_ring: VecDeque<f32>,
 }
 
+/// Maximum cumulative bytes pinned in the process working set by
+/// `STRATA_AUDIO_LOCK=1` (1 GiB cap).
+pub const MAX_AUDIO_LOCK_BYTES: usize = 1024 * 1024 * 1024;
+
+static AUDIO_LOCKED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns `true` when opt-in audio heap working-set pinning (`STRATA_AUDIO_LOCK=1`)
+/// is enabled.
+pub fn audio_lock_enabled() -> bool {
+    crate::envx::var("STRATA_AUDIO_LOCK").ok().is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
+}
+
+#[cfg(windows)]
+fn try_virtual_lock_audio(ptr: *const u8, len: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    if !audio_lock_enabled() || len == 0 {
+        return false;
+    }
+    let prev = AUDIO_LOCKED_BYTES.fetch_add(len, Ordering::AcqRel);
+    if prev.saturating_add(len) > MAX_AUDIO_LOCK_BYTES {
+        AUDIO_LOCKED_BYTES.fetch_sub(len, Ordering::AcqRel);
+        return false;
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessWorkingSetSize(
+            process: *mut std::ffi::c_void,
+            min_size: *mut usize,
+            max_size: *mut usize,
+        ) -> i32;
+        fn SetProcessWorkingSetSize(
+            process: *mut std::ffi::c_void,
+            min_size: usize,
+            max_size: usize,
+        ) -> i32;
+        fn VirtualLock(addr: *const std::ffi::c_void, size: usize) -> i32;
+    }
+    // SAFETY: `ptr` points to `len` valid committed bytes owned by `Vec<u8>`.
+    unsafe {
+        if VirtualLock(ptr.cast(), len) != 0 {
+            return true;
+        }
+        let proc = GetCurrentProcess();
+        let (mut min_ws, mut max_ws) = (0usize, 0usize);
+        if GetProcessWorkingSetSize(proc, &mut min_ws, &mut max_ws) != 0 {
+            let grow = len.saturating_add(4 * 1024 * 1024);
+            let _ = SetProcessWorkingSetSize(
+                proc,
+                min_ws.saturating_add(grow),
+                max_ws.saturating_add(grow),
+            );
+            if VirtualLock(ptr.cast(), len) != 0 {
+                return true;
+            }
+        }
+    }
+    AUDIO_LOCKED_BYTES.fetch_sub(len, Ordering::AcqRel);
+    false
+}
+
+#[cfg(windows)]
+fn virtual_unlock_audio(ptr: *const u8, len: usize) {
+    use std::sync::atomic::Ordering;
+    unsafe extern "system" {
+        fn VirtualUnlock(addr: *const std::ffi::c_void, size: usize) -> i32;
+    }
+    // SAFETY: `ptr`/`len` was previously locked by `try_virtual_lock_audio`.
+    unsafe {
+        let _ = VirtualUnlock(ptr.cast(), len);
+    }
+    AUDIO_LOCKED_BYTES.fetch_sub(len, Ordering::AcqRel);
+}
+
 /// XAPU / AcpHal hardware audio processor manager.
 #[derive(Debug, Default)]
 pub struct XapuHal {
     next_ctx: u32,
     pub contexts: HashMap<u32, XmaHardwareContext>,
     pub apu_allocations: HashMap<usize, Vec<u8>>,
+    locked_ptrs: std::collections::HashSet<usize>,
 }
 
 impl XapuHal {
@@ -1969,14 +2046,43 @@ impl XapuHal {
     pub fn apu_alloc(&mut self, size: usize) -> usize {
         let mut buf = vec![0u8; size.max(64)];
         let ptr = buf.as_mut_ptr() as usize;
+        #[cfg(windows)]
+        if try_virtual_lock_audio(buf.as_ptr(), buf.len()) {
+            self.locked_ptrs.insert(ptr);
+        }
         self.apu_allocations.insert(ptr, buf);
         ptr
     }
 
     pub fn apu_free(&mut self, ptr: usize) -> bool {
-        self.apu_allocations.remove(&ptr).is_some()
+        if let Some(buf) = self.apu_allocations.remove(&ptr) {
+            #[cfg(windows)]
+            if self.locked_ptrs.remove(&ptr) {
+                virtual_unlock_audio(buf.as_ptr(), buf.len());
+            }
+            let _ = buf;
+            true
+        } else {
+            false
+        }
     }
+}
 
+impl Drop for XapuHal {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let locked: Vec<usize> = self.locked_ptrs.drain().collect();
+            for ptr in locked {
+                if let Some(buf) = self.apu_allocations.get(&ptr) {
+                    virtual_unlock_audio(buf.as_ptr(), buf.len());
+                }
+            }
+        }
+    }
+}
+
+impl XapuHal {
     /// Hardware XMA decoder contexts a title may hold at once.
     pub const MAX_XMA_CONTEXTS: usize = 512;
 

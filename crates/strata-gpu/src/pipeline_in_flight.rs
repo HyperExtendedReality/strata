@@ -198,19 +198,190 @@ pub fn snapshot_in_flight() -> Vec<InFlightPipelineEntry> {
 /// Formats a compact human-readable summary of all currently compiling pipelines,
 /// or `None` if no pipeline compilation is in flight.
 pub fn format_in_flight_summary() -> Option<String> {
+    format_in_flight_summary_for_tid(None)
+}
+
+/// Formats a compact human-readable summary of all currently compiling pipelines,
+/// highlighting the thread matching `faulting_tid` when present.
+pub fn format_in_flight_summary_for_tid(faulting_tid: Option<u64>) -> Option<String> {
     let entries = snapshot_in_flight();
     if entries.is_empty() {
         return None;
     }
     let mut s = format!("in-flight Vulkan pipelines ({}):", entries.len());
     for e in entries {
+        let marker = if faulting_tid == Some(e.tid) {
+            " [FAULTING THREAD]"
+        } else {
+            ""
+        };
         s.push_str(&format!(
-            "\n  tid={} kind={} stages={:#x} hash_a={:#018x} hash_b={:#018x} elapsed={}ms",
+            "\n  tid={}{} kind={} stages={:#x} hash_a={:#018x} hash_b={:#018x} elapsed={}ms",
             e.tid,
+            marker,
             e.kind.as_str(),
             e.stage_mask,
             e.hash_a,
             e.hash_b,
+            e.elapsed_ms,
+        ));
+    }
+    Some(s)
+}
+
+/// Kind of host Vulkan call recorded in the lock-free [`HostCallGuard`] table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HostCallKind {
+    CreateGraphicsPipeline = 1,
+    CreateComputePipeline = 2,
+    QueueSubmit = 3,
+    QueuePresent = 4,
+    DeviceWaitIdle = 5,
+    AllocateMemory = 6,
+    BuildAccelStruct = 7,
+    Other = 8,
+}
+
+impl HostCallKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateGraphicsPipeline => "vkCreateGraphicsPipelines",
+            Self::CreateComputePipeline => "vkCreateComputePipelines",
+            Self::QueueSubmit => "vkQueueSubmit",
+            Self::QueuePresent => "vkQueuePresentKHR",
+            Self::DeviceWaitIdle => "vkDeviceWaitIdle",
+            Self::AllocateMemory => "vkAllocateMemory",
+            Self::BuildAccelStruct => "vkCmdBuildAccelerationStructuresKHR",
+            Self::Other => "vulkan_call",
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CreateGraphicsPipeline,
+            2 => Self::CreateComputePipeline,
+            3 => Self::QueueSubmit,
+            4 => Self::QueuePresent,
+            5 => Self::DeviceWaitIdle,
+            6 => Self::AllocateMemory,
+            7 => Self::BuildAccelStruct,
+            _ => Self::Other,
+        }
+    }
+}
+
+const HOST_CALL_SLOTS: usize = 64;
+
+struct HostCallSlot {
+    active_tid: AtomicU64,
+    kind: AtomicU64,
+    tag: AtomicU64,
+    started_ms: AtomicU64,
+}
+
+impl HostCallSlot {
+    const fn empty() -> Self {
+        Self {
+            active_tid: AtomicU64::new(0),
+            kind: AtomicU64::new(0),
+            tag: AtomicU64::new(0),
+            started_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+static HOST_CALL_TABLE: [HostCallSlot; HOST_CALL_SLOTS] =
+    [const { HostCallSlot::empty() }; HOST_CALL_SLOTS];
+
+/// Snapshot of an active host Vulkan call across threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveHostCall {
+    pub tid: u64,
+    pub kind: HostCallKind,
+    pub tag: u64,
+    pub elapsed_ms: u64,
+}
+
+/// RAII guard recording an active host Vulkan call in the lock-free 64-slot table.
+pub struct HostCallGuard {
+    slot: Option<usize>,
+}
+
+impl HostCallGuard {
+    pub fn enter(kind: HostCallKind, tag: u64) -> Self {
+        let tid = current_tid();
+        let now_ms = monotonic_ms();
+        let mut chosen = None;
+        for (idx, slot) in HOST_CALL_TABLE.iter().enumerate() {
+            if slot
+                .active_tid
+                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.kind.store(kind as u64, Ordering::Relaxed);
+                slot.tag.store(tag, Ordering::Relaxed);
+                slot.started_ms.store(now_ms, Ordering::Release);
+                chosen = Some(idx);
+                break;
+            }
+        }
+        Self { slot: chosen }
+    }
+}
+
+impl Drop for HostCallGuard {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot {
+            HOST_CALL_TABLE[idx].active_tid.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Lock-free snapshot of all active host Vulkan calls (safe in crash handlers).
+pub fn snapshot_host_calls() -> Vec<ActiveHostCall> {
+    let now_ms = monotonic_ms();
+    let mut out = Vec::new();
+    for slot in &HOST_CALL_TABLE {
+        let tid = slot.active_tid.load(Ordering::Acquire);
+        if tid == 0 {
+            continue;
+        }
+        let started_ms = slot.started_ms.load(Ordering::Acquire);
+        let kind = HostCallKind::from_u8(slot.kind.load(Ordering::Relaxed) as u8);
+        let tag = slot.tag.load(Ordering::Relaxed);
+        if slot.active_tid.load(Ordering::Acquire) != tid {
+            continue;
+        }
+        out.push(ActiveHostCall {
+            tid,
+            kind,
+            tag,
+            elapsed_ms: now_ms.saturating_sub(started_ms),
+        });
+    }
+    out
+}
+
+/// Formats active host Vulkan calls for crash/hang reports, highlighting `faulting_tid`.
+pub fn format_active_host_calls(faulting_tid: Option<u64>) -> Option<String> {
+    let entries = snapshot_host_calls();
+    if entries.is_empty() {
+        return None;
+    }
+    let mut s = format!("active host Vulkan calls ({}):", entries.len());
+    for e in entries {
+        let marker = if faulting_tid == Some(e.tid) {
+            " [FAULTING THREAD]"
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            "\n  tid={}{} call={} tag={:#018x} elapsed={}ms",
+            e.tid,
+            marker,
+            e.kind.as_str(),
+            e.tag,
             e.elapsed_ms,
         ));
     }
@@ -235,6 +406,14 @@ mod tests {
         let summary = format_in_flight_summary().expect("summary present while guard held");
         assert!(summary.contains("kind=compute"));
         assert!(summary.contains("0x00000000deadbeef"));
+        let tid = current_tid();
+        let highlighted = format_in_flight_summary_for_tid(Some(tid)).unwrap();
+        assert!(highlighted.contains("[FAULTING THREAD]"));
+        let hc = HostCallGuard::enter(HostCallKind::QueueSubmit, 0x1234);
+        let calls = format_active_host_calls(Some(tid)).unwrap();
+        assert!(calls.contains("vkQueueSubmit"));
+        assert!(calls.contains("[FAULTING THREAD]"));
+        drop(hc);
         drop(g);
         let after = snapshot_in_flight();
         assert!(

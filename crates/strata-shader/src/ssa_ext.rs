@@ -123,6 +123,7 @@ impl Builder {
                 chan,
                 last,
                 high,
+                mods,
             } => {
                 if self.m.stage != Stage::Pixel {
                     return Err(LowerError::Unsupported {
@@ -146,6 +147,7 @@ impl Builder {
                 );
                 if last {
                     let f = self.u2f(v);
+                    let f = self.out_mods(f, mods);
                     let h = self.half_bits(f);
                     self.write_half(dst, h, high);
                 } else {

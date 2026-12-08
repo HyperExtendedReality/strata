@@ -587,3 +587,6 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FORCE_BUILD_CLEAN`: Force stale AppData cache/overlay cleanup even when `.build-stamp` matches (`1`).
 - `STRATA_XESS_DIR`: Optional Intel XeSS SDK DLL folder (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`); defaults to `%LOCALAPPDATA%\Strata\sdk\intel`.
 - `STRATA_NO_AUTO_SDK`: Disable automatic on-demand download of missing GPU-vendor upscaler/FG SDK DLLs on startup (`1`).
+- `STRATA_AMD_COMPILE_WORKERS`: Override the default AMD concurrent pipeline-compile worker cap (`8`).
+- `STRATA_AUDIO_LOCK`: Enable opt-in `VirtualLock` working-set pinning for XAPU audio heap allocations (1 GiB cap; `1`/`true`).
+- `STRATA_IME_DETACH`: Detach Windows IME via `ImmAssociateContextEx` on title windows (`1` default, `0`/`false` disables).

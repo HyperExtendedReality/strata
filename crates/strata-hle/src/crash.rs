@@ -274,8 +274,12 @@ pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
             diag.last_marker_word
                 .map(|word| format!("marker:{word:#018x}"))
         });
-    if let Some(in_flight) = strata_gpu::pipeline_in_flight::format_in_flight_summary() {
+    if let Some(in_flight) = strata_gpu::pipeline_in_flight::format_in_flight_summary_for_tid(None)
+    {
         log_line(&in_flight);
+    }
+    if let Some(calls) = strata_gpu::pipeline_in_flight::format_active_host_calls(None) {
+        log_line(&calls);
     }
     let unknown_pm4 = crate::console_list::unknown_packets();
     if !unknown_pm4.is_empty() {
@@ -561,6 +565,24 @@ pub fn walk_stack(ctx: &Context) -> Vec<usize> {
     frames
 }
 
+/// Validates that a frame establisher address `reg - frame_offset` lies within
+/// `[stack_low, stack_high - 16]` and is 8-byte aligned before `RtlVirtualUnwind`.
+#[allow(dead_code)]
+pub(crate) fn establisher_in_bounds(
+    reg: u64,
+    frame_offset: u64,
+    stack_low: u64,
+    stack_high: u64,
+) -> bool {
+    let Some(est) = reg.checked_sub(frame_offset) else {
+        return false;
+    };
+    let Some(limit) = stack_high.checked_sub(16) else {
+        return false;
+    };
+    est >= stack_low && est <= limit && est.is_multiple_of(8)
+}
+
 #[cfg(windows)]
 fn read_register_string(addr: usize) -> Option<String> {
     if addr < 0x1_0000 {
@@ -681,8 +703,22 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
             "breakpoint was not handled; its source cannot be inferred from unresolved imports alone",
         );
     }
-    if let Some(in_flight) = strata_gpu::pipeline_in_flight::format_in_flight_summary() {
+    #[cfg(windows)]
+    let faulting_tid = {
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        Some(u64::from(unsafe { GetCurrentThreadId() }))
+    };
+    #[cfg(not(windows))]
+    let faulting_tid: Option<u64> = None;
+    if let Some(in_flight) =
+        strata_gpu::pipeline_in_flight::format_in_flight_summary_for_tid(faulting_tid)
+    {
         log_line(&in_flight);
+    }
+    if let Some(calls) = strata_gpu::pipeline_in_flight::format_active_host_calls(faulting_tid) {
+        log_line(&calls);
     }
     let mut backtrace = Vec::new();
     for (i, pc) in walk_stack(ctx).into_iter().enumerate() {

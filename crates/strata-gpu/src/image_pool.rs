@@ -138,6 +138,18 @@ pub struct SmallImageSuballocator {
     pub cross_class_reuses: u64,
 }
 
+/// Outcome of a pooled small-image allocation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolAllocOutcome {
+    /// Placed into an existing or newly opened pool page.
+    Placed(PooledImageSlot),
+    /// Image size is not eligible for the small-image suballocator.
+    NotPooled,
+    /// Pool is at capacity under no-grow / VRAM-full mode; caller should defer
+    /// rather than falling back to a dedicated `vkAllocateMemory` storm.
+    Deferred,
+}
+
 impl SmallImageSuballocator {
     pub fn new() -> Self {
         Self::default()
@@ -158,13 +170,30 @@ impl SmallImageSuballocator {
         size > 0 && size <= MAX_POOLED_IMAGE_BYTES
     }
 
-    /// Allocates a slot for an image of `size` bytes with `alignment` on `memory_type_index`.
-    pub fn allocate(
+    /// Attempts to allocate from existing pool pages only (no new `VkDeviceMemory`
+    /// page allocation). Returns [`PoolAllocOutcome::Deferred`] if no hole or
+    /// existing page space fits.
+    pub fn try_allocate_existing_only(
         &mut self,
         size: u64,
         alignment: u64,
         memory_type_index: u32,
-    ) -> PooledImageSlot {
+    ) -> PoolAllocOutcome {
+        self.try_allocate_outcome(size, alignment, memory_type_index, false)
+    }
+
+    /// Allocates a slot with explicit control over whether a new 16 MiB backing
+    /// page may be opened when existing pages are full.
+    pub fn try_allocate_outcome(
+        &mut self,
+        size: u64,
+        alignment: u64,
+        memory_type_index: u32,
+        allow_grow: bool,
+    ) -> PoolAllocOutcome {
+        if !Self::eligible(size) {
+            return PoolAllocOutcome::NotPooled;
+        }
         let class_size = size_class_bytes(size).max(alignment);
         let align = alignment.max(1);
 
@@ -178,19 +207,19 @@ impl SmallImageSuballocator {
                     let offset = list.swap_remove(pos);
                     page.live_allocations += 1;
                     page.live_slots.insert(offset, class_size);
-                    return PooledImageSlot {
+                    return PoolAllocOutcome::Placed(PooledImageSlot {
                         page_id: page.id,
                         offset,
                         size: class_size,
                         memory_type_index,
-                    };
+                    });
                 }
             }
         }
 
-        // 1b. Under VRAM-full pressure, reuse the smallest larger free hole
-        // across size classes in an existing page before bumping or opening a new page.
-        if self.vram_full {
+        // 1b. Under VRAM-full or no-grow pressure, reuse the smallest larger free
+        // hole across size classes in an existing page before bumping.
+        if self.vram_full || !allow_grow {
             let mut best: Option<(usize, u64, usize)> = None;
             for (p_idx, page) in self.pages.iter().enumerate() {
                 if page.memory_type_index != memory_type_index {
@@ -217,12 +246,12 @@ impl SmallImageSuballocator {
                 page.live_allocations += 1;
                 page.live_slots.insert(offset, hole_class);
                 self.cross_class_reuses += 1;
-                return PooledImageSlot {
+                return PoolAllocOutcome::Placed(PooledImageSlot {
                     page_id: page.id,
                     offset,
                     size: hole_class,
                     memory_type_index,
-                };
+                });
             }
         }
 
@@ -236,22 +265,29 @@ impl SmallImageSuballocator {
                 page.cursor = aligned + class_size;
                 page.live_allocations += 1;
                 page.live_slots.insert(aligned, class_size);
-                return PooledImageSlot {
+                return PoolAllocOutcome::Placed(PooledImageSlot {
                     page_id: page.id,
                     offset: aligned,
                     size: class_size,
                     memory_type_index,
-                };
+                });
             }
         }
 
-        // 3. Open a new 16 MiB page.
+        if !allow_grow || self.vram_full {
+            return PoolAllocOutcome::Deferred;
+        }
+
+        PoolAllocOutcome::Placed(self.open_new_page_slot(class_size, memory_type_index))
+    }
+
+    fn open_new_page_slot(&mut self, class_size: u64, memory_type_index: u32) -> PooledImageSlot {
         let id = self.next_page_id;
         self.next_page_id += 1;
         let capacity = DEFAULT_PAGE_BYTES.max(class_size);
         let mut live_slots = HashMap::new();
         live_slots.insert(0, class_size);
-        let mut page = Page {
+        let page = Page {
             id,
             memory_type_index,
             capacity,
@@ -260,15 +296,29 @@ impl SmallImageSuballocator {
             live_slots,
             live_allocations: 1,
         };
-        let slot = PooledImageSlot {
-            page_id: page.id,
+        self.pages.push(page);
+        PooledImageSlot {
+            page_id: id,
             offset: 0,
             size: class_size,
             memory_type_index,
-        };
-        page.live_allocations = 1;
-        self.pages.push(page);
-        slot
+        }
+    }
+
+    /// Allocates a slot for an image of `size` bytes with `alignment` on `memory_type_index`.
+    pub fn allocate(
+        &mut self,
+        size: u64,
+        alignment: u64,
+        memory_type_index: u32,
+    ) -> PooledImageSlot {
+        match self.try_allocate_outcome(size, alignment, memory_type_index, true) {
+            PoolAllocOutcome::Placed(slot) => slot,
+            PoolAllocOutcome::NotPooled | PoolAllocOutcome::Deferred => {
+                let class_size = size_class_bytes(size).max(alignment);
+                self.open_new_page_slot(class_size, memory_type_index)
+            }
+        }
     }
 
     /// Defers retirement of `slot` until GPU fence `retire_fence` completes.

@@ -319,9 +319,11 @@ pub struct ComBase {
     /// buffer; pipeline states hold the rest of their packet there (self,
     /// flags, tail 0); other objects leave them null.
     pub inline: crate::console_list::InlineRecordSlots,
-    /// `+0x38..+0x550`: further fields a title's inlined code reads and
-    /// writes (`+0x140` flags, `+0x344` root parameter headers, `+0x544`
-    /// current pipeline). Nothing Strata keeps lives here.
+    /// `+0x38..+0x960`: further fields a title's inlined code reads and
+    /// writes (`+0x140` flags, `+0x144` graphics root parameter headers,
+    /// `+0x344` compute root parameter headers, `+0x544..+0x564` current
+    /// pipeline shadow, plus forward console-layout padding). Nothing Strata
+    /// keeps lives here.
     pub console: crate::console_list::ConsoleFields,
     /// The `ID3D12Device` that made the object (`GetDevice`).
     pub device: *mut c_void,
@@ -2437,6 +2439,7 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                     va,
                     cmp,
                     reference,
+                    mask: if wide { u64::MAX } else { u64::from(u32::MAX) },
                     wide,
                 }),
         }
@@ -2542,8 +2545,12 @@ unsafe extern "system" fn cl_reset(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .next_recording();
-    l.inline_buf
-        .reset(unsafe { &Com::<CommandListInner>::from(this).base.inline });
+    let slots = unsafe { &Com::<CommandListInner>::from(this).base.inline };
+    if slots.is_attached() {
+        l.inline_buf.reset(slots);
+    } else {
+        l.inline_buf.reset_detached();
+    }
     *l.state.lock().unwrap_or_else(|e| e.into_inner()) = ListState::default();
     if !pso.is_null() {
         unsafe { cl_set_pso(this, pso) };
@@ -2996,7 +3003,11 @@ fn set_root_signature(this: *mut c_void, rs: *mut c_void, graphics: bool) {
     // The headers a title's inlined root-argument writes start from.
     let com = unsafe { Com::<CommandListInner>::from(this) };
     for i in 0..crate::console_list::MAX_ROOT_PARAMS {
-        com.base.console.set_param_header(i);
+        if graphics {
+            com.base.console.set_graphics_param_header(i);
+        } else {
+            com.base.console.set_param_header(i);
+        }
     }
     root.shadow = [0; 256];
     root.sampler_table = r.samplers.map_or(0, |b| b.gpu_va);
@@ -4274,9 +4285,20 @@ impl Com<CommandListInner> {
                 upload: Mutex::new(UploadArena::default()),
             },
         );
-        // The buffer is heap-owned by the list, so the pointers stay valid.
-        unsafe { (*l).base.inline.attach(&(*l).inner.inline_buf) };
+        // Console titles read the list type at `+0x10`, and keep `+0x18..+0x38`
+        // zeroed so inlined D3D12.X fast paths (`cur < end`) route through the
+        // COM vtable instead of emitting undecoded console-private PM4 packets.
+        unsafe {
+            (*l).base
+                .packet_head
+                .store(u64::from(list_type), Ordering::Release);
+        }
         l
+    }
+
+    #[cfg(test)]
+    pub unsafe fn attach_inline_for_test(this: *mut Self) {
+        unsafe { (*this).base.inline.attach(&(*this).inner.inline_buf) };
     }
 }
 
@@ -8673,7 +8695,9 @@ mod tests {
             PKT3_INDEX_BUFFER_SIZE, PKT3_INDEX_TYPE, PKT3_SET_BASE, pkt3,
         };
         unsafe {
-            let list = StandardCommandList::new_boxed(0, std::ptr::null_mut()) as *mut c_void;
+            let list_ptr = StandardCommandList::new_boxed(0, std::ptr::null_mut());
+            StandardCommandList::attach_inline_for_test(list_ptr);
+            let list = list_ptr as *mut c_void;
             let obj = list as *mut u8;
             let slot = |off: usize| obj.add(off) as *mut *mut u32;
             let (start, end) = (*slot(0x28), *slot(0x30));
@@ -8770,6 +8794,64 @@ mod tests {
                     .is_empty()
             );
             com_release(list);
+        }
+    }
+
+    #[test]
+    fn command_list_console_layout_routes_to_vtable_and_protects_com_base() {
+        unsafe {
+            let dev = StandardDevice::new_headless() as *mut c_void;
+            let list_ptr = StandardCommandList::new_boxed(2, dev);
+            let list = list_ptr as *mut c_void;
+            let obj = list as *mut u8;
+
+            assert_eq!(
+                *(obj.add(0x10) as *const u32),
+                2,
+                "+0x10 must hold D3D12_COMMAND_LIST_TYPE"
+            );
+            for off in [0x18usize, 0x20, 0x28, 0x30] {
+                assert_eq!(
+                    *(obj.add(off) as *const u64),
+                    0,
+                    "inline put/limit slot +{off:#x} must stay zero so inlined code routes to vtable"
+                );
+            }
+
+            let reset: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+                f(list, CMDLIST_SLOT_RESET);
+            assert_eq!(
+                reset(list, std::ptr::null_mut(), std::ptr::null_mut()),
+                S_OK
+            );
+            for off in [0x18usize, 0x20, 0x28, 0x30] {
+                assert_eq!(
+                    *(obj.add(off) as *const u64),
+                    0,
+                    "Reset must keep inline put/limit slot +{off:#x} zero"
+                );
+            }
+
+            // Simulate the title's inlined SetPipelineState copying 32 bytes to +0x544..+0x564.
+            let shadow = [0xDEAD_BEEFu32; 8];
+            std::ptr::copy_nonoverlapping(
+                shadow.as_ptr() as *const u8,
+                obj.add(crate::console_list::CURRENT_PIPELINE),
+                32,
+            );
+            assert_eq!(
+                (*list_ptr).base.device,
+                dev,
+                "32-byte pipeline shadow at +0x544..+0x564 must not corrupt ComBase.device"
+            );
+
+            // ComBase.meta must remain uncorrupted and usable.
+            let set_name: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 = f(list, 6);
+            let wide: Vec<u16> = "compute_list\0".encode_utf16().collect();
+            assert_eq!(set_name(list, wide.as_ptr()), S_OK);
+
+            com_release(list);
+            com_release(dev);
         }
     }
 

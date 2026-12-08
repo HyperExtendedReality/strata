@@ -353,10 +353,14 @@ fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
 }
 
 /// Reserves VA-only address space in `[lowest, highest]` with `align`,
-/// releasing `HleRuntime::spare_va` and retrying once if a >= 4 GiB request fails.
+/// releasing the targeted `< 4 GiB` startup cushion or `>= 4 GiB` `spare_va`
+/// and retrying once if the initial reservation fails.
 fn reserve_in_range_with_spare(lowest: u64, highest: u64, len: usize, align: usize) -> Option<u64> {
     if let Some(base) = crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align) {
         return Some(base);
+    }
+    if highest <= u64::from(u32::MAX) && crate::xmem_phys::release_low_4gib_reservation() {
+        return crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align);
     }
     if lowest >= (1u64 << 32) && with_hle(|g| g.runtime.spare_va.release()).unwrap_or(false) {
         return crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align);

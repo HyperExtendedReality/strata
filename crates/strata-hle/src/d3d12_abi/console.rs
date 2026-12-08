@@ -1901,27 +1901,42 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe2_x(
     unsafe { cl_write64_bottom_of_pipe_x(this, va, value, 0, flags) }
 }
 
-/// `Wait32BitValueX(address, comparison, reference)`.
-unsafe extern "system" fn cl_wait32_value_x(this: *mut c_void, va: u64, cmp: u32, reference: u32) {
+/// `Wait32BitValueX(address, comparison, reference, mask, flags)`.
+unsafe extern "system" fn cl_wait32_value_x(
+    this: *mut c_void,
+    va: u64,
+    cmp: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
     record(
         this,
         ThinCommand::WaitValue {
             va,
             cmp,
             reference: u64::from(reference),
+            mask: u64::from(mask),
             wide: false,
         },
     );
 }
 
-/// `Wait64BitValueX(address, comparison, reference)`.
-unsafe extern "system" fn cl_wait64_value_x(this: *mut c_void, va: u64, cmp: u32, reference: u64) {
+/// `Wait64BitValueX(address, comparison, reference, flags)`.
+unsafe extern "system" fn cl_wait64_value_x(
+    this: *mut c_void,
+    va: u64,
+    cmp: u32,
+    reference: u64,
+    _flags: u32,
+) {
     record(
         this,
         ThinCommand::WaitValue {
             va,
             cmp,
             reference,
+            mask: u64::MAX,
             wide: true,
         },
     );

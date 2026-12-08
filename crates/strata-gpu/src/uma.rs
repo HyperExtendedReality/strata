@@ -235,6 +235,10 @@ impl MirrorAdmissionPolicy {
 pub const WC_NO_BACK_MIN_KB: u64 = 4;
 pub const WC_NO_BACK_MIN_BYTES: u64 = WC_NO_BACK_MIN_KB * 1024;
 
+/// Minimum age in frames before an unpinned ReBAR WC mapping may be evicted
+/// as cold to make room for new hot direct-mapped buffers.
+pub const COLD_FAULT_AGE_FRAMES: u64 = 32;
+
 /// Direct-mapped ReBAR / `GPU_UPLOAD` WC buffer entry (M6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RebarDirectMapping {
@@ -242,6 +246,8 @@ pub struct RebarDirectMapping {
     pub size: u64,
     pub bar_offset: u64,
     pub wc_mapped: bool,
+    pub last_touch_frame: u64,
+    pub pinned: bool,
 }
 
 /// ReBAR direct-mapped `DEVICE_LOCAL | HOST_VISIBLE` write-combined (WC) buffer
@@ -258,6 +264,8 @@ pub struct RebarWcTier {
     /// Freed, coalesced `start -> len` BAR ranges below the high-water mark.
     free_ranges: std::collections::BTreeMap<u64, u64>,
     pub direct_allocs: u64,
+    pub cold_evictions: u64,
+    current_frame: u64,
     direct_mappings: HashMap<u64, RebarDirectMapping>,
 }
 
@@ -270,8 +278,57 @@ impl RebarWcTier {
             next_bar_offset: 0,
             free_ranges: std::collections::BTreeMap::new(),
             direct_allocs: 0,
+            cold_evictions: 0,
+            current_frame: 0,
             direct_mappings: HashMap::new(),
         }
+    }
+
+    pub fn advance_frame(&mut self, frame: u64) {
+        self.current_frame = frame;
+    }
+
+    pub fn touch_direct_buffer(&mut self, console_va: u64) {
+        if let Some(m) = self.direct_mappings.get_mut(&console_va) {
+            m.last_touch_frame = self.current_frame;
+        }
+    }
+
+    pub fn set_direct_buffer_pinned(&mut self, console_va: u64, pinned: bool) {
+        if let Some(m) = self.direct_mappings.get_mut(&console_va) {
+            m.pinned = pinned;
+        }
+    }
+
+    /// Evicts oldest unpinned direct mappings whose age is at least
+    /// [`COLD_FAULT_AGE_FRAMES`] until at least `needed_bytes` have been freed.
+    pub fn evict_cold_direct_buffers(&mut self, needed_bytes: u64) -> u64 {
+        if needed_bytes == 0 {
+            return 0;
+        }
+        let mut candidates: Vec<(u64, u64)> = self
+            .direct_mappings
+            .values()
+            .filter(|m| {
+                !m.pinned
+                    && self.current_frame.saturating_sub(m.last_touch_frame)
+                        >= COLD_FAULT_AGE_FRAMES
+            })
+            .map(|m| (m.last_touch_frame, m.console_va))
+            .collect();
+        candidates.sort_unstable_by_key(|&(frame, va)| (frame, va));
+        let mut freed = 0u64;
+        for (_, va) in candidates {
+            if freed >= needed_bytes {
+                break;
+            }
+            let size = self.direct_mappings.get(&va).map_or(0, |m| m.size);
+            if self.unmap_direct_buffer(va) {
+                freed = freed.saturating_add(size);
+                self.cold_evictions = self.cold_evictions.saturating_add(1);
+            }
+        }
+        freed
     }
 
     /// Constructs a `RebarWcTier` honoring `STRATA_WC_BAR`, `STRATA_WC_BAR`,
@@ -327,7 +384,11 @@ impl RebarWcTier {
             .saturating_sub(replaced.map_or(0, |m| m.size))
             .checked_add(logical_bytes)?;
         if used_after > self.budget_bytes {
-            return None;
+            let deficit = used_after - self.budget_bytes;
+            let freed = self.evict_cold_direct_buffers(deficit);
+            if used_after.saturating_sub(freed) > self.budget_bytes {
+                return None;
+            }
         }
         if let Some(old) = replaced {
             self.unmap_direct_buffer(old.console_va);
@@ -342,6 +403,8 @@ impl RebarWcTier {
             size: logical_bytes,
             bar_offset,
             wc_mapped: true,
+            last_touch_frame: self.current_frame,
+            pinned: false,
         };
         self.direct_mappings.insert(console_va, mapping);
         Some(mapping)

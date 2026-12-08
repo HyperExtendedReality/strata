@@ -4313,16 +4313,13 @@ impl Builder {
                     b.as_f32(v_raw)
                 };
                 let w = match class {
-                    ImageDim::D3 | ImageDim::Cube | ImageDim::D2Array => {
-                        let idx = if ImageDim::mimg_is_1d_array(*dim) {
-                            *addr_vgpr + 1
-                        } else {
-                            *addr_vgpr + 2
-                        };
-                        let w_raw = b.read_vgpr(idx);
+                    ImageDim::D3 | ImageDim::Cube => {
+                        let w_raw = b.read_vgpr(*addr_vgpr + 2);
                         b.as_f32(w_raw)
                     }
-                    ImageDim::D2 => b.konst_f(0.0),
+                    // RDNA2 `image_get_lod` takes spatial coordinates only;
+                    // no array-slice VGPR is passed for 1DArray / 2DArray.
+                    ImageDim::D2 | ImageDim::D2Array => b.konst_f(0.0),
                 };
                 let blk = b.cur_block;
                 let lod = b.m.emit(

@@ -33,13 +33,30 @@ pub enum LowLatencyMarker {
     PresentEnd,
 }
 
+/// Default 120 FPS base-cadence pacing floor (`8_333 us`) for low-latency
+/// frame pacing.
+pub const MIN_BASE_FRAME_INTERVAL_US: u64 = 8_333;
+
 /// Unified low-latency controller for Reflex, Anti-Lag 2, and XeLL.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LowLatencyController {
     pub provider: Option<LowLatencyProvider>,
     pub boost_enabled: bool,
     pub markers_emitted: u64,
     pub last_frame_id: u64,
+    pub min_base_interval_us: u64,
+}
+
+impl Default for LowLatencyController {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            boost_enabled: false,
+            markers_emitted: 0,
+            last_frame_id: 0,
+            min_base_interval_us: MIN_BASE_FRAME_INTERVAL_US,
+        }
+    }
 }
 
 impl LowLatencyController {
@@ -49,6 +66,17 @@ impl LowLatencyController {
             boost_enabled,
             markers_emitted: 0,
             last_frame_id: 0,
+            min_base_interval_us: MIN_BASE_FRAME_INTERVAL_US,
+        }
+    }
+
+    /// Clamps a requested base frame interval (in microseconds) to the
+    /// configured latency floor (`min_base_interval_us`, default 120 FPS).
+    pub const fn clamp_base_interval_us(&self, requested_us: u64) -> u64 {
+        if requested_us < self.min_base_interval_us {
+            self.min_base_interval_us
+        } else {
+            requested_us
         }
     }
 

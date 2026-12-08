@@ -55,6 +55,52 @@ impl SparseTileTable {
 // Residency Manager (`MakeResident` / `Evict` / Budget)
 // ============================================================================
 
+/// Commit-starved hot-page yielding policy.
+///
+/// When streamed textures are starved on both VRAM and host-RAM commit, yields
+/// 1 hot-page heap per sweep so textures can become resident. Once headroom
+/// returns, recovers 1/4 heap per sweep (1 heap every 4 sweeps) up to `max_heaps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotPageYieldPolicy {
+    pub held_heaps: usize,
+    pub max_heaps: usize,
+    recovery_quarter_steps: u8,
+}
+
+impl HotPageYieldPolicy {
+    pub const fn new(max_heaps: usize) -> Self {
+        Self {
+            held_heaps: max_heaps,
+            max_heaps,
+            recovery_quarter_steps: 0,
+        }
+    }
+
+    /// Updates `held_heaps` after one residency sweep.
+    /// Returns `-1` when a heap was yielded, `+1` when a heap was recovered, or `0`.
+    pub fn yield_after(&mut self, textures_starved: bool, host_commit_headroom_ok: bool) -> isize {
+        if textures_starved && !host_commit_headroom_ok {
+            self.recovery_quarter_steps = 0;
+            if self.held_heaps > 0 {
+                self.held_heaps -= 1;
+                return -1;
+            }
+            return 0;
+        }
+        if !textures_starved && host_commit_headroom_ok && self.held_heaps < self.max_heaps {
+            self.recovery_quarter_steps = self.recovery_quarter_steps.saturating_add(1);
+            if self.recovery_quarter_steps >= 4 {
+                self.recovery_quarter_steps = 0;
+                self.held_heaps += 1;
+                return 1;
+            }
+        } else {
+            self.recovery_quarter_steps = 0;
+        }
+        0
+    }
+}
+
 /// Strict 4-class eviction order for VRAM pressure management:
 /// `Cache` -> `Placeable` (demotes Tier 2 VRAM mirror -> Tier 1 zero-copy host)
 /// -> `TitleDemand` -> `Required` (pinned / never auto-evicted).

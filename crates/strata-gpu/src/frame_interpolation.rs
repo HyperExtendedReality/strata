@@ -62,6 +62,9 @@ pub struct FrameGenController {
     pub native_presents: u64,
     pub generated_presents: u64,
     pub dropped_presents: u64,
+    pub hysteresis_suspended: bool,
+    below_threshold_since_ms: Option<u64>,
+    above_threshold_since_ms: Option<u64>,
 }
 
 impl Default for FrameGenController {
@@ -78,6 +81,9 @@ impl Default for FrameGenController {
             native_presents: 0,
             generated_presents: 0,
             dropped_presents: 0,
+            hysteresis_suspended: false,
+            below_threshold_since_ms: None,
+            above_threshold_since_ms: None,
         }
     }
 }
@@ -130,8 +136,38 @@ impl FrameGenController {
         }
     }
 
+    /// Updates the 1-second-dip / 2-second-recovery FPS hysteresis guard
+    /// around [`MIN_REAL_FPS_FOR_FG`], preventing rapid FG toggle stutter.
+    /// Returns `true` if frame generation is permitted by hysteresis.
+    pub fn update_fps_hysteresis(&mut self, real_fps: f32, now_ms: u64) -> bool {
+        const DIP_SUSPEND_MS: u64 = 1_000;
+        const RECOVER_RESUME_MS: u64 = 2_000;
+        if real_fps < MIN_REAL_FPS_FOR_FG {
+            self.above_threshold_since_ms = None;
+            let start = *self.below_threshold_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(start) >= DIP_SUSPEND_MS {
+                self.hysteresis_suspended = true;
+                self.history_valid = false;
+            }
+        } else {
+            self.below_threshold_since_ms = None;
+            if self.hysteresis_suspended {
+                let start = *self.above_threshold_since_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(start) >= RECOVER_RESUME_MS {
+                    self.hysteresis_suspended = false;
+                    self.above_threshold_since_ms = None;
+                }
+            }
+        }
+        !self.hysteresis_suspended
+    }
+
     pub fn can_generate_frame(&self) -> bool {
-        self.enabled && !self.movie_gate_suspended && self.hudless_captured && self.history_valid
+        self.enabled
+            && !self.movie_gate_suspended
+            && !self.hysteresis_suspended
+            && self.hudless_captured
+            && self.history_valid
     }
 
     pub fn mark_hudless_captured(&mut self, captured: bool) {

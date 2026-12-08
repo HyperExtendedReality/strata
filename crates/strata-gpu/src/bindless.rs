@@ -70,6 +70,9 @@ pub struct BindlessManager {
     /// Relaxed-format-cast mirrors: maps an aliased view descriptor to the
     /// canonical target descriptor whose resident bindless slot it shares.
     relaxed_mirrors: HashMap<HardwareDesc, HardwareDesc>,
+    /// Reverse index from placed target GPU VA to persistent bindless slots
+    /// so target creation/destruction can immediately invalidate stale views.
+    placed_target_slots: HashMap<u64, Vec<BindlessSlot>>,
 }
 
 impl BindlessManager {
@@ -83,6 +86,7 @@ impl BindlessManager {
             pending_uploads: Vec::new(),
             inplace_active: std::collections::BTreeSet::new(),
             relaxed_mirrors: HashMap::new(),
+            placed_target_slots: HashMap::new(),
         }
     }
 
@@ -97,6 +101,24 @@ impl BindlessManager {
         completed_copy_fence: u64,
         frame: u64,
     ) -> Option<BindlessSlot> {
+        self.mirror_relaxed_cast_with_mips(canonical, aliased_cast, 1, completed_copy_fence, frame)
+    }
+
+    /// Registers a relaxed-format-cast target mirror with an explicit mip-level
+    /// hazard guard: multi-mip targets (`mip_levels != 1`) are refused because
+    /// prefilter passes that read mip N via SRV while writing mip N+1 via UAV
+    /// hazard under whole-resource state tracking.
+    pub fn mirror_relaxed_cast_with_mips(
+        &mut self,
+        canonical: HardwareDesc,
+        aliased_cast: HardwareDesc,
+        mip_levels: u32,
+        completed_copy_fence: u64,
+        frame: u64,
+    ) -> Option<BindlessSlot> {
+        if mip_levels != 1 {
+            return None;
+        }
         let canonical = canonical.normalized();
         let aliased_cast = aliased_cast.normalized();
         let rec = self.cache.get_mut(&canonical)?;
@@ -107,6 +129,56 @@ impl BindlessManager {
         } else {
             Some(FALLBACK_SLOT)
         }
+    }
+
+    /// Associates a persistent bindless `slot` with a placed target at `target_va`.
+    pub fn track_placed_target_slot(&mut self, target_va: u64, slot: BindlessSlot) {
+        if target_va == 0 || slot == FALLBACK_SLOT {
+            return;
+        }
+        let entry = self.placed_target_slots.entry(target_va).or_default();
+        if !entry.contains(&slot) {
+            entry.push(slot);
+        }
+    }
+
+    /// Invalidates all persistent bindless slots and relaxed-cast mirrors
+    /// referencing `target_va` when a host-written target is created or destroyed.
+    pub fn invalidate_placed_target_va(&mut self, target_va: u64) -> Vec<BindlessSlot> {
+        let Some(slots) = self.placed_target_slots.remove(&target_va) else {
+            return Vec::new();
+        };
+        let slot_set: std::collections::HashSet<BindlessSlot> = slots.iter().copied().collect();
+        let removed_descs: std::collections::HashSet<HardwareDesc> = self
+            .cache
+            .iter()
+            .filter_map(|(&d, rec)| slot_set.contains(&rec.slot).then_some(d))
+            .collect();
+        self.cache.retain(|d, _| !removed_descs.contains(d));
+        self.relaxed_mirrors
+            .retain(|k, v| !removed_descs.contains(k) && !removed_descs.contains(v));
+        slots
+    }
+
+    /// Purges any placed-target tracking entries whose VA falls inside a
+    /// destroyed guest descriptor heap `[gpu_va, gpu_va + size)` to prevent
+    /// ABA stale hits when the VA is later reused.
+    pub fn forget_descriptor_heap(&mut self, gpu_va: u64, size: u64) -> usize {
+        if gpu_va == 0 || size == 0 {
+            return 0;
+        }
+        let end = gpu_va.saturating_add(size);
+        let vas: Vec<u64> = self
+            .placed_target_slots
+            .keys()
+            .copied()
+            .filter(|&va| va >= gpu_va && va < end)
+            .collect();
+        let mut removed = 0usize;
+        for va in vas {
+            removed += self.invalidate_placed_target_va(va).len();
+        }
+        removed
     }
 
     pub fn relaxed_mirror_count(&self) -> usize {

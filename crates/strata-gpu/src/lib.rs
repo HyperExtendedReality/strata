@@ -2,6 +2,7 @@
 
 pub mod allocator;
 pub mod ambient_rt;
+pub mod amdgen;
 pub mod async_relay;
 pub mod async_submit;
 pub mod barriers;

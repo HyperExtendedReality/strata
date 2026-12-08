@@ -1612,7 +1612,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                         attr: (w1 & 0x3f) as u8,
                         chan: ((w1 >> 6) & 3) as u8,
                         last: op == 0x35a,
-                        high: (w1 >> 8) & 1 != 0,
+                        high: ((opsel >> 3) & 1) != 0,
+                        mods,
                     }),
                     0x141 | 0x14b => Inst::VFmaF32 {
                         dst,

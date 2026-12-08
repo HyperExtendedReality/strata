@@ -264,6 +264,57 @@ pub fn ime_english_enabled() -> bool {
     parse_ime_english(crate::envx::var("STRATA_IME_ENGLISH").ok().as_deref())
 }
 
+/// Returns `true` when Windows IME detachment (`ImmAssociateContextEx`) is
+/// enabled (`STRATA_IME_DETACH`, default `true`).
+pub fn ime_detach_enabled() -> bool {
+    crate::envx::var("STRATA_IME_DETACH")
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
+
+/// Detaches the Windows IME context from `hwnd` via `imm32.dll`'s
+/// `ImmAssociateContextEx(hwnd, NULL, 0)` so CJK IMEs do not intercept
+/// gameplay keys even when `en-US` (`00000409`) is not installed.
+pub fn detach_ime(hwnd: *mut std::ffi::c_void) -> bool {
+    if !ime_detach_enabled() || hwnd.is_null() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const i8) -> *mut std::ffi::c_void;
+            fn GetProcAddress(
+                module: *mut std::ffi::c_void,
+                proc_name: *const i8,
+            ) -> *const std::ffi::c_void;
+        }
+        type ImmAssociateContextExFn =
+            unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u32) -> i32;
+        // SAFETY: dynamically resolves `ImmAssociateContextEx` from system `imm32.dll`.
+        unsafe {
+            let module = LoadLibraryA(c"imm32.dll".as_ptr());
+            if module.is_null() {
+                return false;
+            }
+            let proc = GetProcAddress(module, c"ImmAssociateContextEx".as_ptr());
+            if proc.is_null() {
+                return false;
+            }
+            let func: ImmAssociateContextExFn = std::mem::transmute(proc);
+            func(hwnd, std::ptr::null_mut(), 0) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 /// Switches the process keyboard layout / IME to US English (`00000409`) when
 /// `STRATA_IME_ENGLISH` is enabled so non-Latin IMEs do not hijack WASD or
 /// hotkey gameplay input. Returns `true` if the English layout was activated.

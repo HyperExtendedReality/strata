@@ -46,12 +46,14 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// Console object fields after the inline slots: `+0x38..+0x550`.
+/// Console object fields after the inline slots: `+0x38..+0x960`.
 pub const CONSOLE_FIELDS_START: usize = 0x38;
-pub const CONSOLE_FIELDS_END: usize = 0x550;
-/// `+0x344 + 4·i`: root parameter `i`'s record header.
+pub const CONSOLE_FIELDS_END: usize = 0x960;
+/// `+0x144 + 4·i`: graphics root parameter `i`'s record header.
+pub const GRAPHICS_PARAM_HEADERS: usize = 0x144;
+/// `+0x344 + 4·i`: compute root parameter `i`'s record header.
 pub const PARAM_HEADERS: usize = 0x344;
-/// `+0x544`: the pipeline state last set.
+/// `+0x544`: the pipeline state last set (32-byte shadow at `+0x544..+0x564`).
 pub const CURRENT_PIPELINE: usize = 0x544;
 pub const MAX_ROOT_PARAMS: usize = 64;
 /// Root-argument record header base (bits 31:30 set).
@@ -62,7 +64,7 @@ pub const PIPE_MARKER: u32 = 0x8C0F_E002;
 pub const DISPATCH_RECORD: u32 = 0x4002_C400;
 pub const DISPATCH_RECORD_ALT: u32 = 0x4002_E800;
 
-/// The console fields `+0x38..+0x550` of a Strata object.
+/// The console fields `+0x38..+0x960` of a Strata object.
 #[repr(C)]
 pub struct ConsoleFields {
     words: [AtomicU32; (CONSOLE_FIELDS_END - CONSOLE_FIELDS_START) / 4],
@@ -80,6 +82,11 @@ impl ConsoleFields {
     /// The dword at object offset `at`.
     pub fn word(&self, at: usize) -> &AtomicU32 {
         &self.words[(at - CONSOLE_FIELDS_START) / 4]
+    }
+
+    pub fn set_graphics_param_header(&self, i: usize) {
+        self.word(GRAPHICS_PARAM_HEADERS + 4 * i)
+            .store(PARAM_BASE | (i as u32) << 10, Ordering::Release);
     }
 
     pub fn set_param_header(&self, i: usize) {
@@ -190,6 +197,11 @@ impl InlineRecordSlots {
         self.buf_end
             .store(start.wrapping_add(buf.len()), Ordering::Release);
         self.write_ptr.store(start, Ordering::Release);
+    }
+
+    /// Whether an inline buffer is currently attached to these slots.
+    pub fn is_attached(&self) -> bool {
+        !self.buf_start.load(Ordering::Acquire).is_null()
     }
 
     /// Dwords the title has written, clamped to the buffer.
@@ -366,9 +378,14 @@ impl InlineBuffer {
         self.words.is_empty()
     }
 
-    /// Forgets everything written (`Reset`).
+    /// Forgets everything written (`Reset`) and rewinds the attached slots.
     pub fn reset(&self, slots: &InlineRecordSlots) {
         slots.attach(self);
+        self.reset_detached();
+    }
+
+    /// Forgets everything written (`Reset`) without attaching inline slots.
+    pub fn reset_detached(&self) {
         self.read.store(0, Ordering::Release);
         self.overflow_bytes.store(0, Ordering::Relaxed);
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Pm4State::new();
@@ -1367,6 +1384,11 @@ mod tests {
     #[test]
     fn console_fields_cover_the_header_table_and_pipeline() {
         let f = ConsoleFields::default();
+        f.set_graphics_param_header(3);
+        assert_eq!(
+            f.word(GRAPHICS_PARAM_HEADERS + 12).load(Ordering::Relaxed),
+            PARAM_BASE | 3 << 10
+        );
         f.set_param_header(5);
         assert_eq!(
             f.word(PARAM_HEADERS + 20).load(Ordering::Relaxed),
@@ -1374,7 +1396,9 @@ mod tests {
         );
         f.set_current_pipeline(0xdead_beef_0000);
         assert_eq!(f.word(CURRENT_PIPELINE + 4).load(Ordering::Relaxed), 0xdead);
+        const { assert!(GRAPHICS_PARAM_HEADERS + 4 * MAX_ROOT_PARAMS <= PARAM_HEADERS) };
         const { assert!(PARAM_HEADERS + 4 * MAX_ROOT_PARAMS <= CURRENT_PIPELINE) };
+        const { assert!(CURRENT_PIPELINE + 32 <= CONSOLE_FIELDS_END) };
     }
 
     #[test]

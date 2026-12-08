@@ -2548,12 +2548,30 @@ impl Builder {
                 let x = fh(self, 0);
                 out_f(self, x)
             }
-            V::CvtRpiI32F32 | V::CvtFlrI32F32 => {
-                let mut x = f(self, 0);
-                if op == V::CvtRpiI32F32 {
-                    let half = self.fk(0.5);
-                    x = self.fadd(x, half);
-                }
+            V::CvtRpiI32F32 => {
+                // Avoid double-rounding `x + 0.5` (which rounds 0.49999997f32 up to 1
+                // and shifts odd integers in [2^23, 2^24) by +1).
+                let x = f(self, 0);
+                let down = self.e(Ty::F32, SsaOp::FloorF32(x));
+                let frac = self.e(Ty::F32, SsaOp::SubF32(x, down));
+                let half = self.fk(0.5);
+                let up = self.e(
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: CmpOp::Ge,
+                        ty: CmpType::F32,
+                        a: frac,
+                        b: half,
+                    },
+                );
+                let one = self.fk(1.0);
+                let next = self.fadd(down, one);
+                let rounded = self.fsel(up, next, down);
+                let r = self.e(Ty::U32, SsaOp::CvtI32F32(rounded));
+                out_u(self, r)
+            }
+            V::CvtFlrI32F32 => {
+                let x = f(self, 0);
                 let fl = self.e(Ty::F32, SsaOp::FloorF32(x));
                 let r = self.e(Ty::U32, SsaOp::CvtI32F32(fl));
                 out_u(self, r)

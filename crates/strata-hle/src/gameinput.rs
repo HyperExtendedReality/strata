@@ -1815,4 +1815,76 @@ mod tests {
         assert!(!gi.apply_camera_spin(&mut gp));
         assert_eq!(gp.right_thumbstick_x, 0.0);
     }
+
+    #[test]
+    fn tap_latch_holds_rising_edge_until_acknowledged_or_expired() {
+        let mut latch = TapLatch::new();
+        // Press bit 0 at t = 1_000 us.
+        assert_eq!(latch.sample(0b0001, 1_000), 0b0001);
+        // Release at t = 17_000 us (within 100 ms): still latched.
+        assert_eq!(latch.sample(0, 17_000), 0b0001);
+        // Acknowledge served bit -> clears immediately.
+        latch.acknowledge(0b0001);
+        assert_eq!(latch.sample(0, 18_000), 0);
+        // Press bit 2 at t = 20_000 us, release, and let it expire past 120_000 us.
+        assert_eq!(latch.sample(0b0100, 20_000), 0b0100);
+        assert_eq!(latch.sample(0, 25_000), 0b0100);
+        assert_eq!(latch.sample(0, 120_000), 0);
+        // Clear wipes pending state.
+        assert_eq!(latch.sample(0b1000, 130_000), 0b1000);
+        latch.clear();
+        assert_eq!(latch.pending_bits(), 0);
+    }
+}
+
+/// Default expiry window (100 ms) for latching brief digital button/trigger taps
+/// between title `GetCurrentReading` polls.
+pub const TAP_LATCH_EXPIRY_US: u64 = 100_000;
+
+/// Per-device short digital tap latch (14 digital gamepad buttons + L/R digital
+/// trigger bits) so brief taps occurring between 30 FPS title polls are not lost.
+#[derive(Debug, Clone, Default)]
+pub struct TapLatch {
+    previous: u16,
+    pending: u16,
+    expires_us: [u64; 16],
+}
+
+impl TapLatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Updates latch state from a newly sampled 16-bit digital button/trigger mask
+    /// at `now_us` and returns `current | pending` (with expired bits cleared).
+    pub fn sample(&mut self, current: u16, now_us: u64) -> u16 {
+        let rising = current & !self.previous;
+        self.previous = current;
+        for bit in 0..16u32 {
+            let mask = 1u16 << bit;
+            if (rising & mask) != 0 {
+                self.pending |= mask;
+                self.expires_us[bit as usize] = now_us.saturating_add(TAP_LATCH_EXPIRY_US);
+            } else if (self.pending & mask) != 0 && now_us >= self.expires_us[bit as usize] {
+                self.pending &= !mask;
+            }
+        }
+        current | self.pending
+    }
+
+    /// Acknowledges latched bits that were observed by `GetCurrentReading`.
+    pub fn acknowledge(&mut self, served_bits: u16) {
+        self.pending &= !served_bits;
+    }
+
+    /// Clears all latched taps (e.g. on focus or capture loss).
+    pub fn clear(&mut self) {
+        self.previous = 0;
+        self.pending = 0;
+        self.expires_us = [0; 16];
+    }
+
+    pub const fn pending_bits(&self) -> u16 {
+        self.pending
+    }
 }

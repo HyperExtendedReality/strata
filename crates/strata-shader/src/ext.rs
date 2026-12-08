@@ -224,6 +224,7 @@ pub enum ExtInst {
         /// The `p2` half, which yields the f16 result.
         last: bool,
         high: bool,
+        mods: crate::rdna2::Vop3Mods,
     },
 }
 

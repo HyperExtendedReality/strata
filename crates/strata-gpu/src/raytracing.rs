@@ -17,7 +17,8 @@ pub fn as_build_pre_barrier() -> ash::vk::MemoryBarrier2<'static> {
         .src_stage_mask(
             PipelineStageFlags2::COMPUTE_SHADER
                 | PipelineStageFlags2::ALL_GRAPHICS
-                | PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                | PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
         )
         .src_access_mask(
             AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
@@ -29,7 +30,8 @@ pub fn as_build_pre_barrier() -> ash::vk::MemoryBarrier2<'static> {
         .dst_access_mask(
             AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
                 | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
-                | AccessFlags2::SHADER_READ,
+                | AccessFlags2::SHADER_READ
+                | AccessFlags2::SHADER_WRITE,
         )
 }
 
@@ -37,20 +39,24 @@ pub fn as_build_pre_barrier() -> ash::vk::MemoryBarrier2<'static> {
 /// `VK_KHR_acceleration_structure` BLAS/TLAS builds and refits.
 ///
 /// Makes newly built AS data visible to subsequent AS builds (e.g. TLAS reading
-/// BLAS) and compute/graphics ray-query shaders.
+/// BLAS), compaction/postbuild copies, and compute/graphics ray-query shaders.
 pub fn as_build_post_barrier() -> ash::vk::MemoryBarrier2<'static> {
     use ash::vk::{AccessFlags2, MemoryBarrier2, PipelineStageFlags2};
     MemoryBarrier2::default()
         .src_stage_mask(PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-        .src_access_mask(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .src_access_mask(
+            AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR | AccessFlags2::SHADER_WRITE,
+        )
         .dst_stage_mask(
             PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                | PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
                 | PipelineStageFlags2::COMPUTE_SHADER
                 | PipelineStageFlags2::ALL_GRAPHICS,
         )
         .dst_access_mask(
             AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+                | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+                | AccessFlags2::SHADER_WRITE,
         )
 }
 
@@ -2694,9 +2700,14 @@ mod rt_skip_and_bvh64_barrier_tests {
             post.src_stage_mask,
             PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
         );
-        assert_eq!(
-            post.src_access_mask,
-            AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+        assert!(
+            post.src_access_mask
+                .contains(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        );
+        assert!(post.src_access_mask.contains(AccessFlags2::SHADER_WRITE));
+        assert!(
+            post.dst_stage_mask
+                .contains(PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR)
         );
         assert!(
             post.dst_stage_mask

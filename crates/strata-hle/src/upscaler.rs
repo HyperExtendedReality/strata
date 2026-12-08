@@ -356,35 +356,76 @@ impl UpscalerContract {
         requested: UpscalerProviderKind,
         provider_verified: bool,
     ) -> UpscalerProviderKind {
+        Self::select_provider_with_fallback_chain(requested, provider_verified, false)
+    }
+
+    /// Uses the requested provider when verified, stepping down `Fsr4 -> Fsr31`
+    /// before falling back to `SlangEasuRcas`.
+    pub fn select_provider_with_fallback_chain(
+        requested: UpscalerProviderKind,
+        provider_verified: bool,
+        fsr31_verified: bool,
+    ) -> UpscalerProviderKind {
         if provider_verified {
             requested
+        } else if requested == UpscalerProviderKind::Fsr4 && fsr31_verified {
+            UpscalerProviderKind::Fsr31
         } else {
             UpscalerProviderKind::SlangEasuRcas
         }
     }
 
+    /// Verifies that an upscaler/Streamline adapter LUID matches Strata's
+    /// selected Vulkan `VkPhysicalDevice` LUID when both are known.
+    pub fn verify_adapter_luid(
+        vulkan_luid: Option<[u8; 8]>,
+        upscaler_luid: Option<[u8; 8]>,
+    ) -> bool {
+        match (vulkan_luid, upscaler_luid) {
+            (Some(vk), Some(up)) if vk != up => {
+                eprintln!(
+                    "strata-hle: warning: upscaler adapter LUID {:02x?} != Vulkan device LUID {:02x?}; disabling host upscaler bridge",
+                    up, vk
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Probes for the requested host SDK DLL (`sl.interposer.dll`, `ffx_fsr3upscaler_x64.dll`,
-    /// or `amd_fidelityfx_vk.dll`) and automatically falls back to `SlangEasuRcas` when unavailable.
+    /// or `amd_fidelityfx_vk.dll`), stepping down `Fsr4 -> Fsr31 -> SlangEasuRcas`
+    /// when unavailable.
     pub fn probe_with_host_bridge(
         requested: UpscalerProviderKind,
     ) -> (Self, Option<NativeUpscalerBridge>) {
         if let Some(bridge) = NativeUpscalerBridge::try_load(requested) {
-            (
+            return (
                 Self {
                     active_provider: requested,
                     dispatches: 0,
                 },
                 Some(bridge),
-            )
-        } else {
-            (
-                Self {
-                    active_provider: UpscalerProviderKind::SlangEasuRcas,
-                    dispatches: 0,
-                },
-                None,
-            )
+            );
         }
+        if requested == UpscalerProviderKind::Fsr4 {
+            if let Some(bridge) = NativeUpscalerBridge::try_load(UpscalerProviderKind::Fsr31) {
+                return (
+                    Self {
+                        active_provider: UpscalerProviderKind::Fsr31,
+                        dispatches: 0,
+                    },
+                    Some(bridge),
+                );
+            }
+        }
+        (
+            Self {
+                active_provider: UpscalerProviderKind::SlangEasuRcas,
+                dispatches: 0,
+            },
+            None,
+        )
     }
 }
 

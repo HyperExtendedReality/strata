@@ -96,7 +96,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
             _ => {}
         }
     }
-    let mut entry_gvn: HashMap<SsaOp, ValueId> = HashMap::new();
+    let mut entry_gvn: HashMap<(SsaOp, bool), ValueId> = HashMap::new();
 
     // Pass 1: Per-block bitcast cancellation, constant folding (FOLD), trivial
     // SelectU32 fold (FACTS), adjacent barrier elimination (BARRIERS),
@@ -116,7 +116,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         }
         let mut bda_stores: HashMap<(ValueId, u32), ValueId> = HashMap::new();
         let mut prev_was_barrier = false;
-        let mut cse: HashMap<SsaOp, ValueId> = HashMap::new();
+        let mut cse: HashMap<(SsaOp, bool), ValueId> = HashMap::new();
 
         for inst in &mut block.insts {
             if inst.dead {
@@ -343,15 +343,20 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
             }
 
             if is_pure(&inst.op) {
-                if let Some(&existing) = cse.get(&inst.op).or_else(|| entry_gvn.get(&inst.op)) {
+                let is_non_uniform = module.non_uniform_values.contains(&inst.id);
+                let key = (inst.op.clone(), is_non_uniform);
+                if let Some(&existing) = cse.get(&key).or_else(|| entry_gvn.get(&key)) {
                     repl.insert(inst.id, existing);
+                    if is_non_uniform {
+                        module.non_uniform_values.insert(existing);
+                    }
                     inst.dead = true;
                     gvn_reused += 1;
                     continue;
                 }
-                cse.insert(inst.op.clone(), inst.id);
+                cse.insert(key.clone(), inst.id);
                 if bi == 0 {
-                    entry_gvn.insert(inst.op.clone(), inst.id);
+                    entry_gvn.insert(key, inst.id);
                 }
             }
         }
@@ -1631,14 +1636,46 @@ pub struct SmemUniformAnalysis {
 /// Analyzes decoded RDNA2 instructions to identify wave-uniform `s_load_dword*`
 /// operations (scalar base registers not fed by divergent per-lane operations).
 pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemUniformAnalysis {
-    use crate::rdna2::Inst;
+    use crate::rdna2::{Inst, Operand};
     let mut out = SmemUniformAnalysis::default();
     let mut divergent_sgprs: HashSet<u8> = HashSet::new();
+
+    let op_divergent = |s: &Operand, div: &HashSet<u8>| -> bool {
+        match *s {
+            Operand::Sgpr(r) => div.contains(&r),
+            Operand::Vgpr(_) => true,
+            _ => false,
+        }
+    };
 
     for di in program {
         match &di.inst {
             Inst::VReadFirstLaneB32 { dst, .. } => {
                 divergent_sgprs.remove(dst);
+            }
+            Inst::SMovB32 { dst, src0 } => {
+                if op_divergent(src0, &divergent_sgprs) {
+                    divergent_sgprs.insert(*dst);
+                } else {
+                    divergent_sgprs.remove(dst);
+                }
+            }
+            Inst::SMovkI32 { dst, .. } => {
+                divergent_sgprs.remove(dst);
+            }
+            Inst::Valu {
+                sdst: Some(dst), ..
+            } => {
+                divergent_sgprs.insert(*dst);
+            }
+            Inst::Salu {
+                dst, src0, src1, ..
+            } => {
+                if op_divergent(src0, &divergent_sgprs) || op_divergent(src1, &divergent_sgprs) {
+                    divergent_sgprs.insert(*dst);
+                } else {
+                    divergent_sgprs.remove(dst);
+                }
             }
             Inst::SLoadDword { sbase, .. } => {
                 let s0 = *sbase;
