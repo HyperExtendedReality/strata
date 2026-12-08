@@ -1474,3 +1474,75 @@ impl BufferIntervalIndex {
         self.visit_matching(node * 2, lo, mid, upper, va, best);
     }
 }
+
+/// Cache-line-aligned seqlock publishing a live `[min, max)` address span so
+/// parallel command-list translation threads can fast-reject out-of-range GPU
+/// addresses without taking an `RwLock` (zero atomic RMWs on readers).
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct SeqlockBounds {
+    seq: std::sync::atomic::AtomicU64,
+    min: std::sync::atomic::AtomicU64,
+    max: std::sync::atomic::AtomicU64,
+}
+
+impl SeqlockBounds {
+    pub const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            min: std::sync::atomic::AtomicU64::new(u64::MAX),
+            max: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Publishes a new `[min, max)` span (use `min >= max` to represent empty).
+    /// Callers must serialize concurrent writers (e.g., under the table write lock).
+    pub fn publish(&self, min: u64, max: u64) {
+        use std::sync::atomic::Ordering;
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.min.store(min, Ordering::Relaxed);
+        self.max.store(max, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Lock-free check returning `false` when `addr` is definitely outside the
+    /// published `[min, max)` span.
+    pub fn might_contain(&self, addr: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let min = self.min.load(Ordering::Relaxed);
+            let max = self.max.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return min < max && addr >= min && addr < max;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod seqlock_bounds_tests {
+    use super::SeqlockBounds;
+
+    #[test]
+    fn seqlock_bounds_fast_rejects_empty_and_out_of_range() {
+        let b = SeqlockBounds::new();
+        assert!(!b.might_contain(0x1000));
+        b.publish(0x1000, 0x5000);
+        assert!(!b.might_contain(0x0FFF));
+        assert!(b.might_contain(0x1000));
+        assert!(b.might_contain(0x4FFF));
+        assert!(!b.might_contain(0x5000));
+        b.publish(u64::MAX, 0);
+        assert!(!b.might_contain(0x2000));
+    }
+}

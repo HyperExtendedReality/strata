@@ -228,6 +228,12 @@ pub fn resolve(name: &str) -> Option<*const c_void> {
     }
 }
 
+fn deferred_skip_handles() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static DEFERRED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    DEFERRED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void {
     let skip = should_skip_bink_with_flags(flags)
         || should_skip_intro()
@@ -238,7 +244,13 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
         let handle = unsafe { f(name, flags) };
         if !handle.is_null() {
             if skip {
-                unsafe { skip_handle_to_end(handle) };
+                // Defer jumping to `frames` until the first `BinkNextFrame`/`BinkGoto`
+                // so frame 1 decodes normally and titles that present once before
+                // checking end-of-movie do not flash an undecoded all-zero YUV buffer.
+                deferred_skip_handles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(handle as usize);
             } else {
                 ACTIVE_MOVIES.fetch_add(1, Ordering::AcqRel);
             }
@@ -256,6 +268,10 @@ unsafe extern "system" fn bink_close(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
+    deferred_skip_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(handle as usize));
     let _ = ACTIVE_MOVIES.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
         Some(n.saturating_sub(1))
     });
@@ -294,6 +310,14 @@ unsafe extern "system" fn bink_do_frame(handle: *mut c_void) -> i32 {
 
 unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
     if handle.is_null() {
+        return;
+    }
+    if deferred_skip_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(handle as usize))
+    {
+        unsafe { skip_handle_to_end(handle) };
         return;
     }
     if is_synthetic_handle(handle) {
@@ -401,6 +425,14 @@ unsafe extern "system" fn bink_copy_to_buffer_rect(
 
 unsafe extern "system" fn bink_goto(handle: *mut c_void, frame: u32, flags: i32) {
     if handle.is_null() {
+        return;
+    }
+    if deferred_skip_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(handle as usize))
+    {
+        unsafe { skip_handle_to_end(handle) };
         return;
     }
     if is_synthetic_handle(handle) {

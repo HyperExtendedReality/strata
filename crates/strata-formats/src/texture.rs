@@ -1429,7 +1429,11 @@ impl SurfaceLayout {
     ) -> Result<(), LayoutError> {
         let m = self.mips.get(mip as usize).ok_or(LayoutError::Invalid)?;
         let bpp = self.desc.element_bytes as usize;
-        let need = (m.width as usize) * (m.height as usize) * (m.depth as usize) * bpp;
+        let need = (m.width as usize)
+            .checked_mul(m.height as usize)
+            .and_then(|v| v.checked_mul(m.depth as usize))
+            .and_then(|v| v.checked_mul(bpp))
+            .ok_or(LayoutError::Invalid)?;
         if linear.len() < need {
             return Err(LayoutError::TooSmall);
         }
@@ -1484,7 +1488,11 @@ impl SurfaceLayout {
     ) -> Result<(), LayoutError> {
         let m = self.mips.get(mip as usize).ok_or(LayoutError::Invalid)?;
         let bpp = self.desc.element_bytes as usize;
-        let need = (m.width as usize) * (m.height as usize) * (m.depth as usize) * bpp;
+        let need = (m.width as usize)
+            .checked_mul(m.height as usize)
+            .and_then(|v| v.checked_mul(m.depth as usize))
+            .and_then(|v| v.checked_mul(bpp))
+            .ok_or(LayoutError::Invalid)?;
         if linear.len() < need {
             return Err(LayoutError::TooSmall);
         }
@@ -1503,6 +1511,42 @@ impl SurfaceLayout {
             }
         }
         Ok(())
+    }
+}
+
+/// Validates pitched 2D/3D volume copy geometry against overflow and
+/// overlapping depth slices (`row_pitch >= row_bytes`, `depth > 1 => depth_pitch >= slice_bytes`).
+/// Returns the total required byte span for the pitched volume buffer.
+pub fn validate_volume_copy_pitches(
+    width: u32,
+    height: u32,
+    depth: u32,
+    bpp: usize,
+    row_pitch: usize,
+    depth_pitch: usize,
+) -> Result<usize, LayoutError> {
+    if width == 0 || height == 0 || depth == 0 || bpp == 0 {
+        return Err(LayoutError::Invalid);
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or(LayoutError::Invalid)?;
+    if row_pitch < row_bytes {
+        return Err(LayoutError::Invalid);
+    }
+    let slice_bytes = row_pitch
+        .checked_mul(height as usize)
+        .ok_or(LayoutError::Invalid)?;
+    if depth > 1 {
+        if depth_pitch < slice_bytes {
+            return Err(LayoutError::Invalid);
+        }
+        depth_pitch
+            .checked_mul((depth - 1) as usize)
+            .and_then(|v| v.checked_add(slice_bytes))
+            .ok_or(LayoutError::Invalid)
+    } else {
+        Ok(slice_bytes)
     }
 }
 
@@ -1646,5 +1690,28 @@ mod tests {
             layout.detile_mip(0, 0, &tiled, &mut linear_dst).unwrap();
             assert_eq!(linear_src, linear_dst);
         }
+    }
+
+    #[test]
+    fn validate_volume_copy_pitches_rejects_overlap_and_overflow() {
+        // Valid 3D volume: 16x8x4 @ 4 bpp -> row_bytes=64, slice_bytes=512
+        assert_eq!(validate_volume_copy_pitches(16, 8, 4, 4, 64, 512), Ok(2048));
+        // Row pitch smaller than row_bytes
+        assert_eq!(
+            validate_volume_copy_pitches(16, 8, 4, 4, 60, 512),
+            Err(LayoutError::Invalid)
+        );
+        // Overlapping depth slices (depth > 1 and depth_pitch < slice_bytes)
+        assert_eq!(
+            validate_volume_copy_pitches(16, 8, 4, 4, 64, 256),
+            Err(LayoutError::Invalid)
+        );
+        // Single slice ignores depth_pitch
+        assert_eq!(validate_volume_copy_pitches(16, 8, 1, 4, 64, 0), Ok(512));
+        // Overflow rejected
+        assert_eq!(
+            validate_volume_copy_pitches(u32::MAX, u32::MAX, 2, 16, usize::MAX, usize::MAX),
+            Err(LayoutError::Invalid)
+        );
     }
 }

@@ -16,8 +16,25 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_BIND_BACKSTOP_MS: u64 = 3000;
 /// Default cumulative per-frame graphics bind stall budget in milliseconds (1000 ms).
 pub const DEFAULT_FRAME_STALL_BUDGET_MS: u64 = 1000;
-/// Default non-screen pass PSO wait budget (`STRATA_PIPELINE_WAIT_MS`, 80 ms).
-pub const DEFAULT_PIPELINE_WAIT_MS: u64 = 80;
+/// Default non-screen pass PSO wait budget (`STRATA_PIPELINE_WAIT_MS`, 4 ms).
+pub const DEFAULT_PIPELINE_WAIT_MS: u64 = 4;
+/// Maximum parallel pipeline compiler workers on AMD Windows unless overridden.
+pub const AMD_WINDOWS_MAX_PIPELINE_WORKERS: usize = 8;
+
+/// Returns the effective pipeline compiler worker count, capping AMD Windows at
+/// [`AMD_WINDOWS_MAX_PIPELINE_WORKERS`] (8) unless explicitly overridden.
+pub fn effective_pipeline_compiler_workers(
+    requested: usize,
+    explicit_override: bool,
+    is_amd_windows: bool,
+) -> usize {
+    let base = requested.max(1);
+    if is_amd_windows && !explicit_override {
+        base.min(AMD_WINDOWS_MAX_PIPELINE_WORKERS)
+    } else {
+        base
+    }
+}
 /// Default screen-pass PSO wait budget (`STRATA_SCREEN_WAIT_MS`, 10,000 ms).
 pub const DEFAULT_SCREEN_WAIT_MS: u64 = 10_000;
 /// Default mesh-shader PSO bind wait budget (`STRATA_PIPELINE_MESH_WAIT_MS` / `VESPER_PIPELINE_MESH_WAIT_MS`, 16 ms, Item 1.5).

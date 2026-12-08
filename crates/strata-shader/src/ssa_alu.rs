@@ -3142,6 +3142,59 @@ impl Builder {
                 self.write_vgpr64(dst, r);
             }
             V::PermB32 => {
+                if let Some(sel) = self.m.const_u32.get(&c).copied() {
+                    // Fold constant-selector v_perm_b32 directly into minimal
+                    // mask/shift/or/sign-extend ops instead of 60+ dynamic ops.
+                    let mut const_mask = 0u32;
+                    let mut acc: Option<ValueId> = None;
+                    let mut combine = |this: &mut Self, term: ValueId| {
+                        acc = Some(match acc {
+                            Some(prev) => this.or(prev, term),
+                            None => term,
+                        });
+                    };
+                    for i in 0..4u32 {
+                        let s = (sel >> (8 * i)) & 0xff;
+                        match s {
+                            0..=7 => {
+                                let src = if s < 4 { b } else { a };
+                                let src_byte = s & 3;
+                                let dst_byte = i;
+                                let shifted = if dst_byte == src_byte {
+                                    src
+                                } else if dst_byte > src_byte {
+                                    self.shlk(src, (dst_byte - src_byte) * 8)
+                                } else {
+                                    self.shrk(src, (src_byte - dst_byte) * 8)
+                                };
+                                let masked = self.andk(shifted, 0xffu32 << (dst_byte * 8));
+                                combine(self, masked);
+                            }
+                            8..=11 => {
+                                let src = if s < 10 { b } else { a };
+                                let sign_bit = if (s & 1) == 0 { 15u32 } else { 31u32 };
+                                let shifted = self.shrk(src, sign_bit);
+                                let bit01 = self.andk(shifted, 1);
+                                let kff = self.k(0xffu32 << (i * 8));
+                                let masked = self.mul(bit01, kff);
+                                combine(self, masked);
+                            }
+                            12 => {}
+                            _ => {
+                                const_mask |= 0xffu32 << (i * 8);
+                            }
+                        }
+                    }
+                    let r = match (acc, const_mask) {
+                        (None, m) => self.k(m),
+                        (Some(v), 0) => v,
+                        (Some(v), m) => {
+                            let km = self.k(m);
+                            self.or(v, km)
+                        }
+                    };
+                    return Ok(out_u(self, r));
+                }
                 let v = self.pack64(b, a);
                 let mut r = self.k(0);
                 for i in 0..4u32 {
@@ -3515,7 +3568,6 @@ fn vop_srcs_of(inst: &Inst) -> Vec<Operand> {
         | Inst::VMulF32 { src0, src1, .. }
         | Inst::VMinF32 { src0, src1, .. }
         | Inst::VMaxF32 { src0, src1, .. }
-        | Inst::VFmacF32 { src0, src1, .. }
         | Inst::VAddU32 { src0, src1, .. }
         | Inst::VAndB32 { src0, src1, .. }
         | Inst::VOrB32 { src0, src1, .. }
@@ -3523,6 +3575,7 @@ fn vop_srcs_of(inst: &Inst) -> Vec<Operand> {
         | Inst::VCndMaskB32 { src0, src1, .. }
         | Inst::VCmp { src0, src1, .. }
         | Inst::VCmpx { src0, src1, .. } => vec![src0, src1],
+        Inst::VFmacF32 { dst, src0, src1 } => vec![src0, src1, Operand::Vgpr(dst)],
         // `v_sub*` / `v_subrev*` keep encoding order in their fields only
         // for `v_sub`; `subrev` swaps them (see `decode_vop2`).
         Inst::VSubF32 { src0, src1, .. } | Inst::VSubU32 { src0, src1, .. } => vec![src0, src1],

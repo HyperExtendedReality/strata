@@ -75,7 +75,28 @@ pub fn map_title_priority(asked: i32, mode: TitlePriorityMode) -> i32 {
     }
 }
 
-/// Win32 `SetThreadPriority` hook applying [`map_title_priority`].
+/// Parses `STRATA_TITLE_PRIORITY_MAX` (`-1..=2`), clamping non-audio title
+/// thread priorities while preserving `THREAD_PRIORITY_TIME_CRITICAL` (+15).
+pub fn parse_title_priority_max(val: Option<&str>) -> Option<i32> {
+    val.and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&v| (-1..=2).contains(&v))
+}
+
+/// Applies an optional `STRATA_TITLE_PRIORITY_MAX` ceiling to `priority`,
+/// leaving `THREAD_PRIORITY_TIME_CRITICAL` (+15) untouched.
+pub fn apply_title_priority_cap(priority: i32, max_cap: Option<i32>) -> i32 {
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    if priority == THREAD_PRIORITY_TIME_CRITICAL {
+        return priority;
+    }
+    match max_cap {
+        Some(cap) if (-1..=2).contains(&priority) => priority.min(cap),
+        _ => priority,
+    }
+}
+
+/// Win32 `SetThreadPriority` hook applying [`map_title_priority`] and
+/// optional `STRATA_TITLE_PRIORITY_MAX` capping.
 #[cfg(windows)]
 pub unsafe extern "system" fn hook_set_thread_priority(
     thread: *mut std::ffi::c_void,
@@ -85,8 +106,16 @@ pub unsafe extern "system" fn hook_set_thread_priority(
         fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
     }
     static MODE: std::sync::OnceLock<TitlePriorityMode> = std::sync::OnceLock::new();
+    static MAX_CAP: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(TitlePriorityMode::from_env);
-    let mapped = map_title_priority(priority, mode);
+    let max_cap = *MAX_CAP.get_or_init(|| {
+        parse_title_priority_max(
+            crate::envx::var("STRATA_TITLE_PRIORITY_MAX")
+                .ok()
+                .as_deref(),
+        )
+    });
+    let mapped = apply_title_priority_cap(map_title_priority(priority, mode), max_cap);
     unsafe { SetThreadPriority(thread, mapped) }
 }
 

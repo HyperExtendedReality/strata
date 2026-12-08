@@ -988,10 +988,16 @@ impl SourceVoice {
                 Some(dec) => dec.decode_packets(&buf.data).unwrap_or_default(),
                 None => Vec::new(),
             },
-            WaveFormat::Opus { .. } => match &mut self.opus {
-                Some(dec) => dec.decode_stream(&buf.data),
-                None => Vec::new(),
-            },
+            WaveFormat::Opus { .. } => {
+                if buf.data.is_empty() {
+                    Vec::new()
+                } else {
+                    match &mut self.opus {
+                        Some(dec) => dec.decode_stream(&buf.data),
+                        None => Vec::new(),
+                    }
+                }
+            }
         };
         let frames = pcm.len() / ch;
         let begin = (buf.play_begin as usize).min(frames);

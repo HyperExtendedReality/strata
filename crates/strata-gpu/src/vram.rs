@@ -1810,13 +1810,31 @@ impl<H> PlacementBlock<H> {
         }
     }
 
+    /// Checked round-up to a non-zero alignment (never panics on `u64::MAX`).
+    fn checked_round_up(value: u64, align: u64) -> Option<u64> {
+        if align <= 1 {
+            return Some(value);
+        }
+        let rem = value % align;
+        if rem == 0 {
+            Some(value)
+        } else {
+            value.checked_add(align - rem)
+        }
+    }
+
     /// Finds the first aligned span that fits `size_bytes`.
     fn find_fit(&self, size_bytes: u64, alignment: u64) -> Option<(usize, u64)> {
         let align = alignment.max(PLACEMENT_GRANULARITY_BYTES);
         for (idx, &(start, len)) in self.free_spans.iter().enumerate() {
-            let aligned = start.next_multiple_of(align);
+            let Some(aligned) = Self::checked_round_up(start, align) else {
+                continue;
+            };
             let pad = aligned.saturating_sub(start);
-            if len >= pad.saturating_add(size_bytes) {
+            let Some(need) = pad.checked_add(size_bytes) else {
+                continue;
+            };
+            if len >= need {
                 return Some((idx, aligned));
             }
         }
@@ -1927,9 +1945,9 @@ impl<H> PlacementPool<H> {
         H: Copy,
         F: FnOnce(u32, u64) -> Result<H, E>,
     {
-        let aligned_size = size_bytes
-            .max(1)
-            .next_multiple_of(PLACEMENT_GRANULARITY_BYTES);
+        let aligned_size =
+            PlacementBlock::<H>::checked_round_up(size_bytes.max(1), PLACEMENT_GRANULARITY_BYTES)
+                .unwrap_or(u64::MAX - PLACEMENT_GRANULARITY_BYTES + 1);
         let align = alignment.max(PLACEMENT_GRANULARITY_BYTES);
 
         let block_size = {

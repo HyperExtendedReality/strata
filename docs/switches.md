@@ -452,7 +452,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_PORT_GUARD`: Enable renderer port patch 4 (guard) (`1`).
 - `STRATA_PORT_JOURNAL`: Enable renderer port patch 5 (journal) (`1`).
 - `STRATA_FIRST_HOLD`: Hold last complete cutscene frame (up to 120s) during first-run pipeline compile (`1`).
-- `STRATA_PIPELINE_WAIT_MS`: Non-screen PSO bind wait budget in milliseconds (default `80`).
+- `STRATA_PIPELINE_WAIT_MS`: Non-screen PSO bind wait budget in milliseconds (default `4`).
+- `STRATA_TITLE_PRIORITY_MAX`: Optional ceiling (`-1..=2`) for non-audio title `SetThreadPriority` calls (preserves `THREAD_PRIORITY_TIME_CRITICAL` = 15).
 - `STRATA_SCREEN_WAIT_MS`: Screen-pass PSO bind wait budget in milliseconds (default `10000`).
 - `STRATA_LEAVE_OUT`: Comma-separated list of expensive/broken pass names or hashes to omit.
 - `STRATA_RECORD_LIMIT_S`: Frame recorder capture timeout in seconds (default `20`).

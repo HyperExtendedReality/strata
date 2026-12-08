@@ -87,8 +87,13 @@ impl PacketBitCursor<'_> {
     }
 }
 
-/// Extract the XMA2 frame starting at `start_bit` across one or more packets.
-pub fn read_frame(data: &[u8], start_bit: usize) -> Option<XmaFrame> {
+/// Extract the XMA2 frame starting at `start_bit` into a caller-supplied
+/// reusable buffer `out`, returning `(bit_len, next_bit)`.
+pub fn read_frame_into(
+    data: &[u8],
+    start_bit: usize,
+    out: &mut Vec<u8>,
+) -> Option<(usize, Option<usize>)> {
     let mut peek = PacketBitCursor {
         data,
         bit_pos: start_bit,
@@ -101,7 +106,8 @@ pub fn read_frame(data: &[u8], start_bit: usize) -> Option<XmaFrame> {
         data,
         bit_pos: start_bit,
     };
-    let mut out = Vec::with_capacity(bit_len.div_ceil(8));
+    out.clear();
+    out.reserve(bit_len.div_ceil(8));
     for _ in 0..(bit_len / 8) {
         out.push(cursor.read_bits(8)? as u8);
     }
@@ -111,6 +117,13 @@ pub fn read_frame(data: &[u8], start_bit: usize) -> Option<XmaFrame> {
     }
     let end_bit = cursor.bit_pos;
     let next_bit = compute_next_frame_bit(data, start_bit, end_bit);
+    Some((bit_len, next_bit))
+}
+
+/// Extract the XMA2 frame starting at `start_bit` across one or more packets.
+pub fn read_frame(data: &[u8], start_bit: usize) -> Option<XmaFrame> {
+    let mut out = Vec::new();
+    let (bit_len, next_bit) = read_frame_into(data, start_bit, &mut out)?;
     Some(XmaFrame {
         data: out,
         bit_len,
@@ -213,6 +226,19 @@ impl<'a> FrameBitReader<'a> {
         if n > 32 || self.remaining() < n {
             return None;
         }
+        let byte_idx = self.bit_pos / 8;
+        let bit_off = self.bit_pos % 8;
+        // Fast path: 1..=24 bits within a 4-byte BE window.
+        if n <= 24 && byte_idx + 4 <= self.data.len() {
+            let word = u32::from_be_bytes([
+                self.data[byte_idx],
+                self.data[byte_idx + 1],
+                self.data[byte_idx + 2],
+                self.data[byte_idx + 3],
+            ]);
+            self.bit_pos += n;
+            return Some((word << bit_off) >> (32 - n));
+        }
         let mut v = 0u32;
         for _ in 0..n {
             let byte = self.data[self.bit_pos / 8];
@@ -242,15 +268,15 @@ fn sine_window(i: usize, n: usize) -> f32 {
     ((std::f32::consts::PI * (i as f32 + 0.5)) / denom).sin()
 }
 
-/// Inverse MDCT from `n` spectral coefficients into `2 * n` windowed time samples.
-fn imdct_windowed(spec: &[f32], out: &mut [f32]) {
+/// Direct O(N^2) inverse MDCT reference (used as fallback for non-power-of-two
+/// sizes and for differential verification of the O(N log N) FFT IMDCT).
+fn imdct_windowed_naive(spec: &[f32], out: &mut [f32]) {
     let n = spec.len();
     let two_n = 2 * n;
     let n_half = n as f32 * 0.5;
     let scale = 2.0 / (n as f32);
     let pi_over_n = std::f32::consts::PI / (n as f32);
 
-    // Fast-path for silent subframes.
     if spec.iter().all(|&x| x == 0.0) {
         out[..two_n].fill(0.0);
         return;
@@ -265,6 +291,117 @@ fn imdct_windowed(spec: &[f32], out: &mut [f32]) {
             }
         }
         out[i] = sum * scale * sine_window(i, n);
+    }
+}
+
+/// In-place iterative radix-2 Cooley-Tukey complex FFT (forward: exp(-2*pi*i*k*m/M)).
+fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
+    let m = re.len();
+    debug_assert!(m.is_power_of_two() && im.len() == m);
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..m {
+        let mut bit = m >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= m {
+        let half = len >> 1;
+        let angle = -2.0 * std::f64::consts::PI / (len as f64);
+        let (w_sin, w_cos) = angle.sin_cos();
+        for start in (0..m).step_by(len) {
+            let mut wr = 1.0f64;
+            let mut wi = 0.0f64;
+            for k in 0..half {
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half] * wr - im[start + k + half] * wi;
+                let v_im = re[start + k + half] * wi + im[start + k + half] * wr;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+                let next_wr = wr * w_cos - wi * w_sin;
+                wi = wr * w_sin + wi * w_cos;
+                wr = next_wr;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Inverse MDCT from `n` spectral coefficients into `2 * n` windowed time samples.
+/// Uses an O(N log N) `N/2`-point complex FFT for power-of-two `n >= 4`, falling
+/// back to `imdct_windowed_naive` for any non-power-of-two size.
+fn imdct_windowed(spec: &[f32], out: &mut [f32]) {
+    let n = spec.len();
+    let two_n = 2 * n;
+
+    // Fast-path for silent subframes.
+    if spec.iter().all(|&x| x == 0.0) {
+        out[..two_n].fill(0.0);
+        return;
+    }
+
+    if n < 4 || !n.is_power_of_two() {
+        imdct_windowed_naive(spec, out);
+        return;
+    }
+
+    // Standard N/2-point FFT-based IMDCT:
+    // Pre-rotate pairs (X[2k], X[N-1-2k]) by exp(-i * 2*pi*(k + 1/8)/N),
+    // run M = N/2 complex FFT, post-rotate by exp(-i * 2*pi*(m + 1/8)/N),
+    // and unpack with odd/even symmetry + sine window.
+    let m = n / 2;
+    let n_f = n as f64;
+    let mut re = vec![0.0f64; m];
+    let mut im = vec![0.0f64; m];
+    for k in 0..m {
+        let xr = f64::from(spec[2 * k]);
+        let xi = f64::from(spec[n - 1 - 2 * k]);
+        let ang = -std::f64::consts::PI * (k as f64 + 0.125) / n_f;
+        let (s, c) = ang.sin_cos();
+        re[k] = xr * c - xi * s;
+        im[k] = xr * s + xi * c;
+    }
+    fft_radix2(&mut re, &mut im);
+
+    let scale = 2.0 / n_f;
+    let mut z_re = vec![0.0f64; m];
+    let mut z_im = vec![0.0f64; m];
+    for k in 0..m {
+        let ang = -std::f64::consts::PI * (k as f64 + 0.125) / n_f;
+        let (s, c) = ang.sin_cos();
+        z_re[k] = (re[k] * c - im[k] * s) * scale;
+        z_im[k] = (re[k] * s + im[k] * c) * scale;
+    }
+
+    // Recover DCT-IV u[0..N] from z[0..N/2]:
+    //   u[2m] = z_re[m],  u[N - 1 - 2m] = -z_im[m].
+    // Then y[i] = u[i + N/2] with u[N + j] = -u[N - 1 - j] and u[2N + j] = -u[j].
+    let mut u = vec![0.0f64; n];
+    for k in 0..m {
+        u[2 * k] = z_re[k];
+        u[n - 1 - 2 * k] = -z_im[k];
+    }
+    for i in 0..m {
+        out[i] = u[i + m] as f32 * sine_window(i, n);
+    }
+    for i in 0..n {
+        let idx = m + i;
+        out[idx] = (-u[n - 1 - i]) as f32 * sine_window(idx, n);
+    }
+    for i in 0..m {
+        let idx = m + n + i;
+        out[idx] = (-u[i]) as f32 * sine_window(idx, n);
     }
 }
 
@@ -1220,5 +1357,39 @@ mod tests {
             compute_next_frame_bit(&pkt, start_bit, start_bit + 32),
             None
         );
+    }
+
+    #[test]
+    fn fft_imdct_matches_naive_reference() {
+        for &n in &[64usize, 128, 256, 512] {
+            let spec: Vec<f32> = (0..n)
+                .map(|k| ((k as f32 * 0.37).sin() * 2.5) + ((k as f32 * 0.13).cos() * 0.75))
+                .collect();
+            let mut fast = vec![0.0f32; 2 * n];
+            let mut naive = vec![0.0f32; 2 * n];
+            imdct_windowed(&spec, &mut fast);
+            imdct_windowed_naive(&spec, &mut naive);
+            let max_err = fast
+                .iter()
+                .zip(naive.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "FFT IMDCT mismatch for n={n}: max_err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_bit_reader_fast_path_matches_bit_stream() {
+        let data = [0xA5u8, 0x3C, 0xF0, 0x99, 0x12, 0x34, 0x56, 0x78];
+        let mut br = FrameBitReader::new(&data, 0, data.len() * 8);
+        assert_eq!(br.read_bits(4), Some(0xA));
+        assert_eq!(br.read_bits(8), Some(0x53));
+        assert_eq!(br.read_bits(12), Some(0xCF0));
+        assert_eq!(br.read_bits(24), Some(0x991234));
+        assert_eq!(br.read_bits(16), Some(0x5678));
+        assert_eq!(br.read_bits(1), None);
     }
 }

@@ -25,6 +25,7 @@ pub mod mesh_expand;
 pub mod native;
 pub mod opcodes;
 pub mod opt;
+pub use opt::{ShaderWrites, classify_shader_writes};
 pub mod paired;
 pub mod passes;
 pub mod pieces;

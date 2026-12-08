@@ -453,6 +453,60 @@ impl DynamicSlots {
         }
         free
     }
+
+    /// Phase 1 of two-phase lock-free-retire batch release: filters `slots` to
+    /// currently-occupied valid slots while keeping them marked allocated so
+    /// concurrent threads cannot reuse them while retained resources unpin.
+    pub fn take_allocated_slots(&self, slots: &[u32]) -> Vec<u32> {
+        let mut taken = Vec::with_capacity(slots.len());
+        for &s in slots {
+            let slot = s as usize;
+            if slot >= self.capacity {
+                continue;
+            }
+            let idx2 = slot / 64;
+            let b2 = slot % 64;
+            if (self.l2[idx2] & (1u64 << b2)) == 0 {
+                taken.push(s);
+            }
+        }
+        taken
+    }
+
+    /// Phase 3 of two-phase lock-free-retire batch release: marks `slots` free
+    /// after their retained resources have been unpinned outside the slot lock.
+    pub fn finish_release_slots(&mut self, slots: &[u32]) -> usize {
+        self.release_many(slots)
+    }
+}
+
+/// Coordinates a two-phase lock-free-retire dynamic descriptor batch release:
+/// 1. Short `slots_lock` hold to record currently-occupied slots (leaving them marked taken).
+/// 2. Unpin retained resources under `keep_refs` with `slots_lock` released.
+/// 3. Short `slots_lock` hold to mark those slots free.
+///
+/// Returns `(unpinned_refs, freed_slots)`.
+pub fn release_slots_two_phase(
+    slots_lock: &std::sync::Mutex<DynamicSlots>,
+    keep_refs: &std::sync::Mutex<DescriptorKeepRefTable>,
+    slots: &[u32],
+) -> (usize, usize) {
+    let taken = {
+        let guard = slots_lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take_allocated_slots(slots)
+    };
+    if taken.is_empty() {
+        return (0, 0);
+    }
+    let unpinned = {
+        let mut guard = keep_refs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unpin_slots(&taken)
+    };
+    let freed = {
+        let mut guard = slots_lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.finish_release_slots(&taken)
+    };
+    (unpinned, freed)
 }
 
 /// Integer vs. float sampler border color tagging & 4,000-slot custom border cache (Item 7).
@@ -672,6 +726,9 @@ pub struct DescriptorState {
     pub port_router: crate::port_descriptors::PortDescriptorRouter,
     /// Title descriptor-copy / heap-write site hook table.
     pub heap_hooks: crate::heap_hooks::HeapWriteHookTable,
+    /// Texture GPU VAs released by the title whose stale descriptor slots
+    /// should be nulled so VRAM is not pinned across resolution/respawn resets.
+    pub released_textures: Vec<u64>,
 }
 
 impl DescriptorState {
@@ -828,6 +885,49 @@ impl DescriptorState {
         self.heaps
             .insert(id, DescriptorHeap::new(id, kind, va, capacity));
         id
+    }
+
+    /// Destroys a descriptor heap and evicts its per-heap deferred/format caches
+    /// so destroyed heaps cannot pin buffers or collide on address/ID reuse.
+    pub fn destroy_heap(&mut self, heap_id: u64) -> bool {
+        let existed = self.heaps.remove(&heap_id).is_some();
+        self.deferred_bindless_cbvs
+            .retain(|&(id, _, _, _)| id != heap_id);
+        self.unknown_view_formats
+            .retain(|&(id, _), _| id != heap_id);
+        existed
+    }
+
+    /// Records a released texture GPU VA so stale descriptor slots pointing to it
+    /// can be nulled by [`Self::null_released_texture_slots`].
+    pub fn mark_texture_released(&mut self, gpu_va: u64) {
+        if gpu_va != 0 {
+            self.released_textures.push(gpu_va);
+        }
+    }
+
+    /// Scans shader-visible CBV/SRV/UAV heaps and nulls any descriptor slot whose
+    /// encoded 48-bit base address matches a released texture VA, then drains
+    /// `released_textures`. Returns the number of nulled slots.
+    pub fn null_released_texture_slots(&mut self) -> usize {
+        if self.released_textures.is_empty() {
+            return 0;
+        }
+        let released: std::collections::HashSet<u64> = self.released_textures.drain(..).collect();
+        let mut nulled = 0usize;
+        for heap in self.heaps.values_mut() {
+            if heap.kind != DescriptorHeapKind::CbvSrvUav {
+                continue;
+            }
+            for slot in &mut heap.slots {
+                let va = u64::from(slot.words[0]) | (u64::from(slot.words[1] & 0xFFFF) << 32);
+                if va != 0 && released.contains(&va) {
+                    *slot = RawDescriptor::default();
+                    nulled += 1;
+                }
+            }
+        }
+        nulled
     }
 
     pub fn create_sampler(&mut self, desc: SamplerDesc) -> u64 {
@@ -2659,5 +2759,61 @@ mod shader_heap_and_sequence_retire_tests {
         assert!(DescriptorKeepRefTable::can_unpin_forgotten(10, 74, 0));
         assert!(!DescriptorKeepRefTable::can_unpin_forgotten(10, 75, 2));
         assert!(DescriptorKeepRefTable::can_unpin_forgotten(10, 76, 2));
+    }
+
+    #[test]
+    fn destroy_heap_evicts_caches_and_null_released_textures_clears_stale_slots() {
+        let mut state = DescriptorState::new();
+        let h1 = state.create_heap(DescriptorHeapKind::CbvSrvUav, 8);
+        let h2 = state.create_heap(DescriptorHeapKind::CbvSrvUav, 8);
+        state.defer_bindless_cbv(h1, 0, 0x1000, 256);
+        state.defer_bindless_cbv(h2, 1, 0x2000, 256);
+        state.preserve_unknown_view_format(h1, 0, 99);
+        state.preserve_unknown_view_format(h2, 1, 100);
+
+        let tex_va = 0x0000_1234_5678_0000u64;
+        let desc = RawDescriptor {
+            words: [
+                tex_va as u32,
+                ((tex_va >> 32) & 0xFFFF) as u32,
+                4096,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        };
+        state.heaps.get_mut(&h2).unwrap().write(2, desc);
+        state.mark_texture_released(tex_va);
+        assert_eq!(state.null_released_texture_slots(), 1);
+        assert_eq!(
+            state.heaps.get(&h2).unwrap().read(2),
+            Some(RawDescriptor::default())
+        );
+
+        assert!(state.destroy_heap(h1));
+        assert!(!state.destroy_heap(h1));
+        assert_eq!(state.deferred_bindless_cbvs.len(), 1);
+        assert_eq!(state.deferred_bindless_cbvs[0].0, h2);
+        assert!(!state.unknown_view_formats.contains_key(&(h1, 0)));
+        assert!(state.unknown_view_formats.contains_key(&(h2, 1)));
+    }
+
+    #[test]
+    fn two_phase_dynamic_slot_release_unpins_and_frees() {
+        let slots = std::sync::Mutex::new(DynamicSlots::new(16));
+        let keep = std::sync::Mutex::new(DescriptorKeepRefTable::new(false));
+        let s0 = slots.lock().unwrap().alloc().unwrap();
+        let s1 = slots.lock().unwrap().alloc().unwrap();
+        keep.lock().unwrap().bind_keep_ref(s0 as usize, 0xAAAA_0000);
+        keep.lock().unwrap().bind_keep_ref(s1 as usize, 0xBBBB_0000);
+
+        let (unpinned, freed) = release_slots_two_phase(&slots, &keep, &[s0, s1, 999]);
+        assert_eq!(unpinned, 2);
+        assert_eq!(freed, 2);
+        assert_eq!(slots.lock().unwrap().allocated(), 0);
+        assert!(!keep.lock().unwrap().is_retained(0xAAAA_0000));
+        assert!(!keep.lock().unwrap().is_retained(0xBBBB_0000));
     }
 }

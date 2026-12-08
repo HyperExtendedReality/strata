@@ -1136,12 +1136,22 @@ unsafe extern "system" fn xasync_get_result(
         return E_PENDING;
     }
     if st.status < 0 {
+        providers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(block as usize));
+        crate::gdk_services::finish(block.cast());
         return st.status;
     }
     if !used.is_null() {
         unsafe { *used = st.required };
     }
     if st.required == 0 {
+        providers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(block as usize));
+        crate::gdk_services::finish(block.cast());
         return st.status;
     }
     if size < st.required || buffer.is_null() {

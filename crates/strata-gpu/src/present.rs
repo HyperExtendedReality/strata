@@ -489,3 +489,53 @@ impl BasePlaneFallbackPresenter {
         self.state.lock().unwrap().fallback_count
     }
 }
+
+/// Clamps a title's swapchain dimensions to fit within the host monitor
+/// `(monitor_w, monitor_h)` while preserving aspect ratio and rounding down
+/// to even dimensions so `IMMEDIATE` VRR tearing stays active.
+pub fn fit_swapchain_to_monitor(
+    title_w: u32,
+    title_h: u32,
+    monitor_w: u32,
+    monitor_h: u32,
+) -> (u32, u32) {
+    if title_w == 0 || title_h == 0 || monitor_w == 0 || monitor_h == 0 {
+        return (title_w, title_h);
+    }
+    if title_w <= monitor_w && title_h <= monitor_h {
+        return (title_w, title_h);
+    }
+    let scale_w = f64::from(monitor_w) / f64::from(title_w);
+    let scale_h = f64::from(monitor_h) / f64::from(title_h);
+    let scale = scale_w.min(scale_h);
+    let fit_w = ((f64::from(title_w) * scale).floor() as u32).min(monitor_w);
+    let fit_h = ((f64::from(title_h) * scale).floor() as u32).min(monitor_h);
+    let even_w = (fit_w & !1).max(2.min(monitor_w));
+    let even_h = (fit_h & !1).max(2.min(monitor_h));
+    (even_w, even_h)
+}
+
+#[cfg(test)]
+mod vrr_fit_tests {
+    use super::fit_swapchain_to_monitor;
+
+    #[test]
+    fn fit_swapchain_to_monitor_preserves_aspect_and_even_dims() {
+        assert_eq!(
+            fit_swapchain_to_monitor(1920, 1080, 2560, 1440),
+            (1920, 1080)
+        );
+        assert_eq!(
+            fit_swapchain_to_monitor(3840, 2160, 2560, 1440),
+            (2560, 1440)
+        );
+        assert_eq!(
+            fit_swapchain_to_monitor(3840, 2160, 1920, 1080),
+            (1920, 1080)
+        );
+        let (w, h) = fit_swapchain_to_monitor(3840, 1600, 1920, 1080);
+        assert_eq!((w, h), (1920, 800));
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+    }
+}

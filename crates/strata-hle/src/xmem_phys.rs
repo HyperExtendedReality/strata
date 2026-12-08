@@ -1008,9 +1008,14 @@ impl PhysicalPagePool {
                     fl_allocation_type: u32,
                     fl_protect: u32,
                 ) -> *mut std::ffi::c_void;
+                fn VirtualUnlock(lp_address: *const std::ffi::c_void, dw_size: usize) -> i32;
             }
             unsafe {
-                let _ = VirtualAlloc(ptr, len, MEM_RESET, PAGE_READWRITE);
+                // Windows rejects `MEM_RESET` on `MapViewOfFile` shared-section
+                // views; fall back to `VirtualUnlock` working-set trimming.
+                if VirtualAlloc(ptr, len, MEM_RESET, PAGE_READWRITE).is_null() {
+                    let _ = VirtualUnlock(ptr.cast_const(), len);
+                }
             }
         }
         #[cfg(not(windows))]

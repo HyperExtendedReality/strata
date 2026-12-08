@@ -328,6 +328,9 @@ pub struct ComBase {
     /// The `ID3D12Device` that made the object (`GetDevice`).
     pub device: *mut c_void,
     pub meta: Mutex<ObjectMeta>,
+    /// Lock-free fast-path flag: `false` until `SetPrivateData`/`SetPrivateDataInterface`
+    /// is called, letting `com_release` and `com_get_private_data` skip locking `meta`.
+    pub has_meta: std::sync::atomic::AtomicBool,
     drop_fn: unsafe fn(*mut c_void),
 }
 
@@ -388,6 +391,7 @@ impl<T> Com<T> {
                 console: Default::default(),
                 device,
                 meta: Mutex::new(ObjectMeta::default()),
+                has_meta: std::sync::atomic::AtomicBool::new(false),
                 drop_fn: drop_com::<T>,
             },
             inner,
@@ -476,14 +480,17 @@ unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
     }
     std::sync::atomic::fence(Ordering::Acquire);
     let device = b.device;
-    let interfaces: Vec<usize> = b
-        .meta
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .interfaces
-        .values()
-        .copied()
-        .collect();
+    let interfaces: Vec<usize> = if b.has_meta.load(Ordering::Acquire) {
+        b.meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interfaces
+            .values()
+            .copied()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let drop_fn = b.drop_fn;
     unsafe {
         drop_fn(this);
@@ -531,6 +538,10 @@ unsafe extern "system" fn com_get_private_data(
         return E_INVALIDARG;
     }
     let b = unsafe { &*(this as *const ComBase) };
+    if !b.has_meta.load(Ordering::Acquire) {
+        unsafe { *data_size = 0 };
+        return DXGI_ERROR_NOT_FOUND;
+    }
     let key = unsafe { *guid };
     let guard = b.meta.lock().unwrap_or_else(|e| e.into_inner());
     let bytes: Vec<u8> = if let Some(bytes) = guard.private_data.get(&key) {
@@ -574,6 +585,7 @@ unsafe extern "system" fn com_set_private_data(
     } else {
         let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), data_size as usize) };
         guard.private_data.insert(key, slice.to_vec());
+        b.has_meta.store(true, Ordering::Release);
     }
     S_OK
 }
@@ -594,6 +606,7 @@ unsafe extern "system" fn com_set_private_data_interface(
             guard.interfaces.remove(&key)
         } else {
             unsafe { add_ref(iface) };
+            b.has_meta.store(true, Ordering::Release);
             guard.interfaces.insert(key, iface as usize)
         }
     };

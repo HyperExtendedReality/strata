@@ -1908,16 +1908,30 @@ impl Builder {
             NumFormat::Unorm | NumFormat::Uscaled => {
                 let mut f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(raw));
                 if fmt.num == NumFormat::Unorm {
-                    let scale = self.konst_f(1.0 / ((1u64 << bits) - 1) as f32);
-                    f = self.m.emit(blk, Ty::F32, SsaOp::MulF32(f, scale));
+                    let denom = self.konst_f(((1u64 << bits) - 1) as f32);
+                    f = self.m.emit(
+                        blk,
+                        Ty::F32,
+                        SsaOp::Alu {
+                            op: crate::alu::AluOp::FDiv,
+                            args: vec![f, denom],
+                        },
+                    );
                 }
                 self.as_u32(f)
             }
             NumFormat::Snorm | NumFormat::Sscaled => {
                 let mut f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32I32(raw));
                 if fmt.num == NumFormat::Snorm {
-                    let scale = self.konst_f(1.0 / ((1u64 << (bits - 1)) - 1) as f32);
-                    f = self.m.emit(blk, Ty::F32, SsaOp::MulF32(f, scale));
+                    let denom = self.konst_f(((1u64 << (bits - 1)) - 1) as f32);
+                    f = self.m.emit(
+                        blk,
+                        Ty::F32,
+                        SsaOp::Alu {
+                            op: crate::alu::AluOp::FDiv,
+                            args: vec![f, denom],
+                        },
+                    );
                     let neg1 = self.konst_f(-1.0);
                     f = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(f, neg1));
                 }

@@ -1735,6 +1735,9 @@ pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemU
             Inst::SAndSaveExecB64 { .. }
             | Inst::SOrSaveExecB64 { .. }
             | Inst::SMovB64 { dst: 126, .. }
+            | Inst::VCmpx { .. }
+            | Inst::SSaveExec { .. }
+            | Inst::SMask2 { .. }
             | Inst::SBranch { .. }
             | Inst::SCBranchScc { .. }
             | Inst::SCBranchVccz { .. }
@@ -2504,4 +2507,143 @@ fn is_uniform_rec(
     };
     visited.remove(&val);
     ok
+}
+
+/// Write-hazard tier of a decoded RDNA2 shader (single-pass classification).
+///
+/// Ordered from lowest to highest hazard so callers can take `.max(...)`:
+/// - `None`: read-only shader (no UAV/buffer/raw-VA writes).
+/// - `Texture`: writes/atomics to images (`MIMG`) only.
+/// - `Buffer`: writes/atomics to structured/raw buffers (`MUBUF`/`MTBUF`).
+/// - `RawAddress`: writes/atomics to raw 64-bit global/flat addresses (`FLAT`/`GLOBAL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ShaderWrites {
+    #[default]
+    None,
+    Texture,
+    Buffer,
+    RawAddress,
+}
+
+/// Classifies the highest write-hazard tier of a decoded RDNA2 instruction stream
+/// in a single linear pass.
+pub fn classify_shader_writes(insts: &[crate::rdna2::DecodedInst]) -> ShaderWrites {
+    use crate::rdna2::Inst;
+    let mut tier = ShaderWrites::None;
+    for di in insts {
+        let inst_tier = match &di.inst {
+            Inst::GlobalStore { .. } | Inst::GlobalStoreSub { .. } | Inst::GlobalAtomic { .. } => {
+                ShaderWrites::RawAddress
+            }
+            Inst::BufferStore { .. } | Inst::BufferAtomic { .. } => ShaderWrites::Buffer,
+            Inst::ImageStore { .. } | Inst::ImageAtomic { .. } => ShaderWrites::Texture,
+            _ => ShaderWrites::None,
+        };
+        if inst_tier > tier {
+            tier = inst_tier;
+            if tier == ShaderWrites::RawAddress {
+                break;
+            }
+        }
+    }
+    tier
+}
+
+#[cfg(test)]
+mod sibling_opt_tests {
+    use super::*;
+    use crate::rdna2::{AtomicOp, CmpOp, CmpType, DecodedInst, Inst, Operand};
+
+    #[test]
+    fn vcmpx_flushes_readfirstlane_uniformity() {
+        let insts = vec![
+            DecodedInst {
+                pc: 0,
+                len_dw: 1,
+                inst: Inst::VReadFirstLaneB32 { dst: 4, src: 0 },
+            },
+            DecodedInst {
+                pc: 4,
+                len_dw: 1,
+                inst: Inst::VCmpx {
+                    op: CmpOp::Lt,
+                    ty: CmpType::F32,
+                    src0: Operand::Vgpr(1),
+                    src1: Operand::InlineInt(0),
+                },
+            },
+            DecodedInst {
+                pc: 8,
+                len_dw: 2,
+                inst: Inst::SLoadDword {
+                    dst: 8,
+                    sbase: 4,
+                    offset: 0,
+                    count: 1,
+                },
+            },
+        ];
+        let analysis = analyze_wave_uniform_smem(&insts);
+        assert!(
+            analysis.nonuniform_smem_pcs.contains(&8),
+            "VCmpx EXEC mutation must flush readfirstlane uniformity"
+        );
+    }
+
+    #[test]
+    fn classify_shader_writes_orders_all_four_tiers() {
+        let read_only = vec![DecodedInst {
+            pc: 0,
+            len_dw: 1,
+            inst: Inst::VMovB32 {
+                dst: 0,
+                src0: Operand::InlineInt(1),
+            },
+        }];
+        assert_eq!(classify_shader_writes(&read_only), ShaderWrites::None);
+
+        let tex = vec![DecodedInst {
+            pc: 0,
+            len_dw: 2,
+            inst: Inst::ImageStore {
+                vdata: 0,
+                addr_vgpr: 4,
+                rsrc_sgpr: 8,
+                dmask: 0xf,
+                dim: 1,
+                mip: false,
+            },
+        }];
+        assert_eq!(classify_shader_writes(&tex), ShaderWrites::Texture);
+
+        let buf = vec![DecodedInst {
+            pc: 0,
+            len_dw: 2,
+            inst: Inst::BufferAtomic {
+                op: AtomicOp::Add,
+                vdata: 0,
+                vaddr: 1,
+                srsrc: 4,
+                soffset: Operand::InlineInt(0),
+                offset: 0,
+                idxen: false,
+                offen: false,
+                dst: None,
+            },
+        }];
+        assert_eq!(classify_shader_writes(&buf), ShaderWrites::Buffer);
+
+        let raw = vec![DecodedInst {
+            pc: 0,
+            len_dw: 2,
+            inst: Inst::GlobalStore {
+                vaddr: 0,
+                vdata: 2,
+                saddr: None,
+                offset: 0,
+                count: 1,
+            },
+        }];
+        assert_eq!(classify_shader_writes(&raw), ShaderWrites::RawAddress);
+    }
 }

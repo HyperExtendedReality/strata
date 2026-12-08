@@ -872,6 +872,75 @@ pub fn jump_rel32(at: usize, to: usize) -> Option<[u8; 5]> {
     Some([0xE9, a, b, c, d])
 }
 
+/// Recognized pointer-register `CLZERO` loop:
+/// `mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, limit; jb -15`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClzeroPtrLoop {
+    pub loop_len: usize,
+    pub ptr_reg: u8,
+    pub limit_reg: u8,
+    pub stride: u64,
+}
+
+/// Recognizes a 15-byte `mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, limit; jb -15`
+/// loop starting at `code[0]`, where `rax` is reloaded from `ptr` each iteration.
+pub fn match_clzero_ptr_loop(code: &[u8]) -> Option<ClzeroPtrLoop> {
+    if code.len() < 15 {
+        return None;
+    }
+    // 1. `mov rax, ptr`: [48|4C] 89 [C0..F8 with rm=0 (rax)]
+    let mov_rex = code[0];
+    if (mov_rex != 0x48 && mov_rex != 0x4C) || code[1] != 0x89 {
+        return None;
+    }
+    let mov_modrm = code[2];
+    if (mov_modrm & 0xC7) != 0xC0 {
+        return None;
+    }
+    let ptr_reg = ((mov_modrm >> 3) & 7) | if mov_rex == 0x4C { 8 } else { 0 };
+    if ptr_reg == 0 {
+        return None;
+    }
+    // 2. `add ptr, 0x40`: [48|49] 83 [C0..C7] 40
+    let add_rex = code[3];
+    let want_add_rex = if ptr_reg >= 8 { 0x49 } else { 0x48 };
+    if add_rex != want_add_rex
+        || code[4] != 0x83
+        || code[5] != (0xC0 | (ptr_reg & 7))
+        || code[6] != 0x40
+    {
+        return None;
+    }
+    // 3. `clzero`: 0F 01 FC
+    if code[7..10] != [0x0F, 0x01, 0xFC] {
+        return None;
+    }
+    // 4. `cmp ptr, limit`: [48|49|4C|4D] 39 modrm (rm = ptr, reg = limit)
+    let cmp_rex = code[10];
+    if !matches!(cmp_rex, 0x48 | 0x49 | 0x4C | 0x4D) || code[11] != 0x39 {
+        return None;
+    }
+    let cmp_modrm = code[12];
+    if (cmp_modrm & 0xC0) != 0xC0 {
+        return None;
+    }
+    let cmp_rm = (cmp_modrm & 7) | if (cmp_rex & 1) != 0 { 8 } else { 0 };
+    if cmp_rm != ptr_reg {
+        return None;
+    }
+    let limit_reg = ((cmp_modrm >> 3) & 7) | if (cmp_rex & 4) != 0 { 8 } else { 0 };
+    // 5. `jb -15`: 72 F1
+    if code[13..15] != [0x72, 0xF1] {
+        return None;
+    }
+    Some(ClzeroPtrLoop {
+        loop_len: 15,
+        ptr_reg,
+        limit_reg,
+        stride: 64,
+    })
+}
+
 /// Recognizes a 12-byte `clzero; add rax, 0x40; cmp rax, reg; jb -12` loop
 /// (`0F 01 FC`, `48 83 C0 40`, `[48|4C] 39 C0..FF` with `reg != rax`, `72 F4`)
 /// and returns the 3-byte `cmp rax, reg` instruction.
