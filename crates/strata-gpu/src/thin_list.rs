@@ -516,6 +516,13 @@ impl ThinCommandList {
         });
     }
 
+    /// Returns `true` if this command list recorded any GPU work (draws,
+    /// dispatches, copies, clears, or hoisted clamps) so untouched empty lists
+    /// can be skipped at queue submission (ref: larp `d964563`).
+    pub fn has_gpu_work(&self) -> bool {
+        !self.commands.is_empty() || !self.hoisted_clamps.is_empty()
+    }
+
     /// Record an indirect dispatch: `[x, y, z]` group counts at `args_va`.
     pub fn dispatch_indirect(&mut self, args_va: u64) {
         self.commands
@@ -881,5 +888,13 @@ mod host_leave_open_tests {
         assert!(!fresh.leave_open());
         assert!(!fresh.begin_or_reuse());
         assert_eq!(fresh.resets_performed, 1);
+    }
+
+    #[test]
+    fn untouched_thin_command_list_reports_no_gpu_work() {
+        let mut list = ThinCommandList::new();
+        assert!(!list.has_gpu_work());
+        list.dispatch(1, 1, 1, [1, 1, 1], false);
+        assert!(list.has_gpu_work());
     }
 }

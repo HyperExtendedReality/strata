@@ -5825,6 +5825,19 @@ unsafe extern "system" fn dev_check_feature_support(
     S_OK
 }
 
+/// Maximum shader-visible sampler descriptors per heap (`D3D12` / Vulkan spec
+/// limit; clamps `SAMPLERS_UNBOUNDED` requests, ref: larp `d165fd6`).
+pub const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048;
+
+/// Returns `true` for opaque sampler-feedback DXGI formats (`189`
+/// `SAMPLER_FEEDBACK_MIN_MIP_OPAQUE`, `190` `SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE`)
+/// which must be rejected cleanly rather than creating malformed textures
+/// (ref: larp `d165fd6`).
+#[inline]
+pub fn is_opaque_sampler_feedback_format(dxgi_format: u32) -> bool {
+    matches!(dxgi_format, 189 | 190)
+}
+
 unsafe extern "system" fn dev_create_descriptor_heap(
     this: *mut c_void,
     desc: *const DescriptorHeapDesc,
@@ -5834,7 +5847,10 @@ unsafe extern "system" fn dev_create_descriptor_heap(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    let d = unsafe { *desc };
+    let mut d = unsafe { *desc };
+    if d.heap_type == 1 && d.num_descriptors > MAX_SHADER_VISIBLE_SAMPLERS {
+        d.num_descriptors = MAX_SHADER_VISIBLE_SAMPLERS;
+    }
     let size = u64::from(d.num_descriptors.max(1)) * u64::from(descriptor_increment(d.heap_type));
     let Some(mem) = alloc_block(this, size) else {
         return E_OUTOFMEMORY;
@@ -6552,12 +6568,16 @@ unsafe extern "system" fn dev_create_committed_resource(
     if desc.is_null() {
         return E_INVALIDARG;
     }
+    let rdesc = unsafe { *desc };
+    if is_opaque_sampler_feedback_format(rdesc.format) {
+        return E_INVALIDARG;
+    }
     let hp = if heap_props.is_null() {
         HeapProperties::default()
     } else {
         unsafe { *heap_props }
     };
-    let r = Com::<ResourceInner>::new_boxed(unsafe { *desc }, hp, this);
+    let r = Com::<ResourceInner>::new_boxed(rdesc, hp, this);
     if r.is_null() {
         return E_OUTOFMEMORY;
     }
@@ -9849,5 +9869,13 @@ mod command_signature_tests {
             compute_buffer_view_bounds(0x3000_0000, 256, 64, 4, 4, false),
             None
         );
+    }
+
+    #[test]
+    fn sampler_heap_clamps_to_2048_and_rejects_opaque_sampler_feedback_formats() {
+        assert_eq!(MAX_SHADER_VISIBLE_SAMPLERS, 2048);
+        assert!(is_opaque_sampler_feedback_format(189));
+        assert!(is_opaque_sampler_feedback_format(190));
+        assert!(!is_opaque_sampler_feedback_format(28));
     }
 }

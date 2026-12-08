@@ -68,11 +68,13 @@ pub const COMPRESSION_ZLIB_BCPACK: u8 = 0x91;
 /// - `STRATA_DSTORAGE_HALF`: halve worker concurrency for low-core / HDD systems
 /// - `STRATA_DSTORAGE_RETRIES`: retry count on transient I/O errors (default 2)
 /// - `STRATA_DSTORAGE_STAGING_MB`: staging buffer budget in MiB (default 64)
+/// - `STRATA_DSTORAGE_FILE_READS`: optional cap on concurrent archive file reads (ref: larp-amd `40a2ad9`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectStorageTuning {
     pub half_concurrency: bool,
     pub retries: u32,
     pub staging_mb: u32,
+    pub max_concurrent_file_reads: Option<usize>,
 }
 
 impl Default for DirectStorageTuning {
@@ -81,6 +83,7 @@ impl Default for DirectStorageTuning {
             half_concurrency: false,
             retries: 2,
             staging_mb: 64,
+            max_concurrent_file_reads: None,
         }
     }
 }
@@ -105,10 +108,15 @@ impl DirectStorageTuning {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(64)
             .clamp(8, 1024);
+        let max_concurrent_file_reads = crate::envx::var("STRATA_DSTORAGE_FILE_READS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
         Self {
             half_concurrency,
             retries,
             staging_mb,
+            max_concurrent_file_reads,
         }
     }
 
@@ -2834,5 +2842,78 @@ mod tests {
         lane.reads
             .push_back(make_read(5, Destination::Memory(0x4000, 64)));
         assert!(lane.front_blocked_by_overlap());
+    }
+
+    #[test]
+    fn file_read_gate_caps_concurrent_archive_reads() {
+        let gate = FileReadGate::new(Some(2));
+        let p1 = gate.try_acquire();
+        let p2 = gate.try_acquire();
+        assert!(p1.is_some());
+        assert!(p2.is_some());
+        assert!(gate.try_acquire().is_none());
+        drop(p1);
+        assert!(gate.try_acquire().is_some());
+
+        let unlimited = FileReadGate::new(None);
+        assert!(unlimited.try_acquire().is_some());
+    }
+}
+
+/// Optional concurrency limiter for DirectStorage archive file reads
+/// (`STRATA_DSTORAGE_FILE_READS`, ref: larp-amd `40a2ad9`).
+pub struct FileReadGate {
+    limit: Option<usize>,
+    in_flight: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub struct FileReadPermit<'a> {
+    gate: Option<&'a FileReadGate>,
+}
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate {
+            let mut n = gate.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_sub(1);
+            gate.cv.notify_one();
+        }
+    }
+}
+
+impl FileReadGate {
+    pub fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit: limit.filter(|&n| n > 0),
+            in_flight: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Acquires a permit, blocking if `limit` concurrent reads are already active.
+    pub fn acquire(&self) -> FileReadPermit<'_> {
+        let Some(limit) = self.limit else {
+            return FileReadPermit { gate: None };
+        };
+        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= limit {
+            n = self.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        FileReadPermit { gate: Some(self) }
+    }
+
+    /// Non-blocking permit acquisition.
+    pub fn try_acquire(&self) -> Option<FileReadPermit<'_>> {
+        let Some(limit) = self.limit else {
+            return Some(FileReadPermit { gate: None });
+        };
+        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(FileReadPermit { gate: Some(self) })
     }
 }

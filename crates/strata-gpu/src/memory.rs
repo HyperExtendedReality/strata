@@ -1371,4 +1371,106 @@ mod tier_select_tests {
                 .any(|&(s, l)| s < neighbor_end && s + l > neighbor_start)
         );
     }
+
+    #[test]
+    fn buffer_interval_index_matches_linear_scan_on_nested_and_disjoint_ranges() {
+        let intervals = vec![
+            (0x1000u64, 0x5000u64),
+            (0x1000, 0x2000),
+            (0x2000, 0x3000),
+            (0x6000, 0x7000),
+        ];
+        let idx = BufferIntervalIndex::build(intervals.iter().copied());
+        for va in [
+            0x0fff, 0x1000, 0x1500, 0x1fff, 0x2000, 0x2800, 0x3000, 0x4fff, 0x5000, 0x6000, 0x6fff,
+            0x7000,
+        ] {
+            let expected = intervals
+                .iter()
+                .copied()
+                .filter(|&(b, e)| b <= va && va < e)
+                .min_by_key(|&(b, e)| (e - b, b));
+            assert_eq!(idx.lookup(va), expected, "mismatch at va={va:#x}");
+        }
+    }
+}
+
+/// O(log n) augmented max-end segment tree for nested/overlapping buffer VA
+/// lookups (ref: JustCity `a9e2214`).
+#[derive(Debug, Default, Clone)]
+pub struct BufferIntervalIndex {
+    /// Sorted by `(base, end)` with `base < end`.
+    intervals: Vec<(u64, u64)>,
+    /// Power-of-two leaf count.
+    leaf_base: usize,
+    /// Segment tree storing the maximum `end` in each subtree.
+    max_end: Vec<u64>,
+}
+
+impl BufferIntervalIndex {
+    pub fn build(iter: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        let mut intervals: Vec<(u64, u64)> = iter.into_iter().filter(|&(b, e)| b < e).collect();
+        if intervals.is_empty() {
+            return Self::default();
+        }
+        intervals.sort_unstable();
+        let leaf_base = intervals.len().next_power_of_two();
+        let mut max_end = vec![0u64; leaf_base * 2];
+        for (i, &(_, end)) in intervals.iter().enumerate() {
+            max_end[leaf_base + i] = end;
+        }
+        for i in (1..leaf_base).rev() {
+            max_end[i] = max_end[i * 2].max(max_end[i * 2 + 1]);
+        }
+        Self {
+            intervals,
+            leaf_base,
+            max_end,
+        }
+    }
+
+    /// Returns the smallest (innermost) interval `(base, end)` containing `va`
+    /// (`base <= va && va < end`), or `None` if no interval covers `va`.
+    pub fn lookup(&self, va: u64) -> Option<(u64, u64)> {
+        if self.intervals.is_empty() {
+            return None;
+        }
+        let upper = self.intervals.partition_point(|&(b, _)| b <= va);
+        if upper == 0 {
+            return None;
+        }
+        let mut best: Option<(u64, u64)> = None;
+        self.visit_matching(1, 0, self.leaf_base, upper, va, &mut best);
+        best
+    }
+
+    fn visit_matching(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        upper: usize,
+        va: u64,
+        best: &mut Option<(u64, u64)>,
+    ) {
+        if lo >= upper || self.max_end[node] <= va {
+            return;
+        }
+        if node >= self.leaf_base {
+            let idx = node - self.leaf_base;
+            if idx < self.intervals.len() {
+                let cand = self.intervals[idx];
+                if cand.0 <= va && va < cand.1 {
+                    let cand_len = cand.1 - cand.0;
+                    if best.is_none_or(|b| (cand_len, cand.0) < (b.1 - b.0, b.0)) {
+                        *best = Some(cand);
+                    }
+                }
+            }
+            return;
+        }
+        let mid = (lo + hi) / 2;
+        self.visit_matching(node * 2 + 1, mid, hi, upper, va, best);
+        self.visit_matching(node * 2, lo, mid, upper, va, best);
+    }
 }

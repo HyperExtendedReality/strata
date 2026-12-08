@@ -1242,4 +1242,33 @@ mod split_chain_and_mesh_1d_tests {
         assert_eq!(normalize_dispatch_mesh_1d(0, 0, 0, true), (0, 0, 0));
         assert_eq!(normalize_dispatch_mesh_1d(128, 0, 0, false), (128, 0, 0));
     }
+
+    #[test]
+    fn indirect_window_fit_zero_does_not_read_past_buffer_end() {
+        assert_eq!(indirect_window_record_count(12, 16, 8), (0, 16));
+        assert_eq!(indirect_window_record_count(0, 16, 8), (0, 16));
+        assert_eq!(indirect_window_record_count(48, 16, 8), (3, 16));
+        assert_eq!(indirect_window_record_count(256, 16, 4), (4, 16));
+        assert_eq!(indirect_window_record_count(64, 0, 4), (0, 0));
+    }
+}
+
+/// Computes `(record_count, stride)` for a walked indirect argument window
+/// without reading past the end of the buffer (ref: JustCity `0090ed5`).
+///
+/// When fewer than one full `arg_stride` bytes remain (`fit == 0`), returns
+/// `(0, arg_stride)` rather than clamping `fit` to `1`.
+pub fn indirect_window_record_count(
+    buf_remaining_bytes: u64,
+    arg_stride: u64,
+    requested_max: u32,
+) -> (u32, u64) {
+    if arg_stride == 0 {
+        return (0, 0);
+    }
+    let fit = buf_remaining_bytes / arg_stride;
+    if fit == 0 {
+        return (0, arg_stride);
+    }
+    (fit.min(u64::from(requested_max)) as u32, arg_stride)
 }

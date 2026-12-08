@@ -127,7 +127,7 @@ fn compute_next_frame_bit(data: &[u8], start_bit: usize, end_bit: usize) -> Opti
     while pos < start_bit {
         let mut c = PacketBitCursor { data, bit_pos: pos };
         let len = c.read_bits(LENGTH_BITS)? as usize;
-        if len <= LENGTH_BITS as usize {
+        if len <= LENGTH_BITS as usize || len == 0x7FFF {
             return None;
         }
         pos += len;
@@ -1204,6 +1204,21 @@ mod tests {
         assert_eq!(
             parse_xma1_waveformat(&xma1_header(&[(48_000, 2); 9])),
             Err(XmaFormatError::TotalChannels(18))
+        );
+    }
+
+    #[test]
+    fn compute_next_frame_bit_stops_on_0x7fff_end_of_packet_sentinel() {
+        let mut pkt = vec![0u8; PACKET_BYTES];
+        // Valid packet header: frame_count = 2, first_frame_bit_offset = 0.
+        pkt[0] = 2 << 2;
+        // Write 15-bit 0x7FFF end-of-packet sentinel right after the 32-bit header.
+        pkt[4] = 0xFF;
+        pkt[5] = 0xFE;
+        let start_bit = HEADER_BITS + 64;
+        assert_eq!(
+            compute_next_frame_bit(&pkt, start_bit, start_bit + 32),
+            None
         );
     }
 }

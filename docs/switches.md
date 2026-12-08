@@ -351,6 +351,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_DSTORAGE_HALF`: Use half-rate DirectStorage queue batching.
 - `STRATA_DSTORAGE_RETRIES`: Maximum DirectStorage I/O retry count.
 - `STRATA_DSTORAGE_STAGING_MB`: DirectStorage staging buffer size in MiB.
+- `STRATA_DSTORAGE_FILE_READS`: Optional cap on concurrent DirectStorage archive file reads to avoid I/O thrashing.
 - `STRATA_FFX_SCALE`: Override FidelityFX internal render scale factor.
 - `STRATA_FRAMEGEN_VERSION`: Select FidelityFX Frame Generation API version (`3` or `4`).
 - `STRATA_FSR_PC`: Enable PC FSR 4.1.2 at title sizes (`1`).

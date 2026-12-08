@@ -1434,9 +1434,23 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             let op = (w >> 9) & 0xff;
             let dst = ((w >> 17) & 0xff) as u8;
             let s0 = (w & 0x1ff) as u16;
-            let (src0, lane_mod) = vop_src0(words, pc, s0, &mut len)?;
-            let inner = decode_vop1(op, dst, src0, src0_raw(src0, s0), w, pc)?;
-            wrap_lane_mod(inner, lane_mod)
+            // Operandless VOP1 ops (`v_nop`, `v_pipeflush`, `v_clrexcp`) ignore
+            // SRC0, so their length stays 1 dword even when `s0` matches a
+            // literal/SDWA/DPP sentinel (ref: larp-amd 4385d73).
+            if matches!(op, 0x00 | 0x1b | 0x41) {
+                Inst::Valu {
+                    op: ValuOp::Nop,
+                    dst,
+                    sdst: None,
+                    src: [Operand::InlineInt(0); 3],
+                    mods: Vop3Mods::default(),
+                    opsel: 0,
+                }
+            } else {
+                let (src0, lane_mod) = vop_src0(words, pc, s0, &mut len)?;
+                let inner = decode_vop1(op, dst, src0, src0_raw(src0, s0), w, pc)?;
+                wrap_lane_mod(inner, lane_mod)
+            }
         } else if (w >> 25) == 0b0111_110 {
             // VOPC
             let op = (w >> 17) & 0xff;
@@ -3388,5 +3402,26 @@ mod tests {
             }
         ));
         assert!(matches!(decoded[7].inst, Inst::SEndpgm));
+    }
+
+    #[test]
+    fn operandless_vop1_ignores_literal_and_dpp_src0_sentinels() {
+        for &op in &[0x00u32, 0x1b, 0x41] {
+            for &s0 in &[255u32, 250, 249] {
+                let vop1 = (0b0111_111u32 << 25) | (op << 9) | s0;
+                let words = [vop1, encode::s_endpgm()];
+                let decoded = decode_program(&words).expect("operandless VOP1 must stay 1 dword");
+                assert_eq!(decoded.len(), 2);
+                assert_eq!(decoded[0].len_dw, 1);
+                assert!(matches!(
+                    decoded[0].inst,
+                    Inst::Valu {
+                        op: ValuOp::Nop,
+                        ..
+                    }
+                ));
+                assert!(matches!(decoded[1].inst, Inst::SEndpgm));
+            }
+        }
     }
 }

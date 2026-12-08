@@ -491,6 +491,9 @@ pub struct DescriptorHeap {
     pub base_va: u64,
     pub stride: u64,
     pub slots: Vec<RawDescriptor>,
+    /// Count of stray sampler records nulled out when written to a view heap
+    /// (ref: Vilocity `de1900e`, victory-xiaohu `db6518f`).
+    stray_sampler_nulls: u64,
 }
 
 impl DescriptorHeap {
@@ -501,7 +504,32 @@ impl DescriptorHeap {
             base_va,
             stride: 32,
             slots: vec![RawDescriptor::default(); capacity],
+            stray_sampler_nulls: 0,
         }
+    }
+
+    /// Number of stray sampler records nulled instead of corrupting a view heap.
+    pub fn stray_sampler_nulls(&self) -> u64 {
+        self.stray_sampler_nulls
+    }
+
+    /// Writes a descriptor slot into a view heap, substituting a null view if a
+    /// stray sampler record arrives in a `CbvSrvUav` heap (ref: Vilocity `de1900e`).
+    pub fn write_view_checked(
+        &mut self,
+        index: usize,
+        desc: RawDescriptor,
+        is_sampler_record: bool,
+    ) -> bool {
+        if self.kind == DescriptorHeapKind::CbvSrvUav && is_sampler_record {
+            if let Some(slot) = self.slots.get_mut(index) {
+                *slot = RawDescriptor::default();
+                self.stray_sampler_nulls = self.stray_sampler_nulls.saturating_add(1);
+                return true;
+            }
+            return false;
+        }
+        self.write(index, desc)
     }
 
     pub fn byte_len(&self) -> u64 {
@@ -1215,11 +1243,47 @@ pub struct DescriptorKeepRefTable {
 }
 
 impl DescriptorKeepRefTable {
+    /// Extra submission grace margin before unpinning/freeing forgotten live
+    /// shader-visible descriptor slots so concurrent worker threads recording
+    /// thin lists cannot observe a use-after-free (ref: ReVIctory `4b86299`).
+    pub const FORGOTTEN_UNPIN_GRACE_SUBMISSIONS: u64 = 64;
+
     pub fn new(zero_refcount_listed: bool) -> Self {
         Self {
             zero_refcount_listed,
             ..Default::default()
         }
+    }
+
+    /// Returns `true` when a forgotten descriptor slot has cleared the
+    /// `submitted + queued + 64` unpin grace window (ref: ReVIctory `4b86299`).
+    pub fn can_unpin_forgotten(
+        forgotten_at_submit: u64,
+        completed_submit: u64,
+        queued_submits: u64,
+    ) -> bool {
+        completed_submit
+            >= forgotten_at_submit
+                .saturating_add(queued_submits)
+                .saturating_add(Self::FORGOTTEN_UNPIN_GRACE_SUBMISSIONS)
+    }
+
+    /// Removes every live slot referencing `resource_va` and returns their
+    /// sorted slot indices so the caller can immediately null out those host
+    /// descriptor slots on resource destruction (ref: larp-amd `88c323f`).
+    pub fn release_resource(&mut self, resource_va: u64) -> Vec<usize> {
+        let mut cleared = Vec::new();
+        self.retained.retain(|&slot, &mut va| {
+            if va == resource_va {
+                cleared.push(slot);
+                false
+            } else {
+                true
+            }
+        });
+        self.ref_counts.remove(&resource_va);
+        cleared.sort_unstable();
+        cleared
     }
 
     /// Binds `resource_va` into `slot_index` with `keep_ref` retention.
@@ -2573,5 +2637,27 @@ mod shader_heap_and_sequence_retire_tests {
         assert_eq!(view2[7], 0);
 
         set_placed_normal_override_for_tests(None);
+    }
+
+    #[test]
+    fn stray_sampler_in_view_heap_resource_release_and_unpin_grace() {
+        let mut heap = DescriptorHeap::new(1, DescriptorHeapKind::CbvSrvUav, 0x1000_0000, 16);
+        let non_zero = RawDescriptor { words: [0xAB; 8] };
+        assert!(heap.write_view_checked(3, non_zero, true));
+        assert_eq!(heap.read(3), Some(RawDescriptor::default()));
+        assert_eq!(heap.stray_sampler_nulls(), 1);
+
+        let mut keep = DescriptorKeepRefTable::new(false);
+        keep.bind_keep_ref(2, 0xDEAD_0000);
+        keep.bind_keep_ref(7, 0xDEAD_0000);
+        keep.bind_keep_ref(9, 0xBEEF_0000);
+        assert_eq!(keep.release_resource(0xDEAD_0000), vec![2, 7]);
+        assert!(!keep.is_retained(0xDEAD_0000));
+        assert!(keep.is_retained(0xBEEF_0000));
+
+        assert!(!DescriptorKeepRefTable::can_unpin_forgotten(10, 73, 0));
+        assert!(DescriptorKeepRefTable::can_unpin_forgotten(10, 74, 0));
+        assert!(!DescriptorKeepRefTable::can_unpin_forgotten(10, 75, 2));
+        assert!(DescriptorKeepRefTable::can_unpin_forgotten(10, 76, 2));
     }
 }

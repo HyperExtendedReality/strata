@@ -1888,3 +1888,75 @@ impl TapLatch {
         self.pending
     }
 }
+
+/// Minimum analog stick deflection (>50%) required for a gamepad to take active
+/// input focus away from keyboard/mouse, preventing stick drift from stealing
+/// focus (ref: DropItLikeItsHot `48e671ee`).
+pub const GAMEPAD_TAKEOVER_STICK_THRESHOLD: f32 = 0.50;
+
+/// Currently active input device for last-device-wins arbitration.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveInputDevice {
+    #[default]
+    KeyboardMouse,
+    Gamepad,
+}
+
+/// Last-device-wins input arbiter requiring >50% stick deflection (or any button
+/// press) for a gamepad to take over from keyboard/mouse.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InputDeviceArbiter {
+    active: ActiveInputDevice,
+}
+
+impl InputDeviceArbiter {
+    pub const fn new() -> Self {
+        Self {
+            active: ActiveInputDevice::KeyboardMouse,
+        }
+    }
+
+    pub const fn active(&self) -> ActiveInputDevice {
+        self.active
+    }
+
+    pub fn update(
+        &mut self,
+        kbm_active: bool,
+        gamepad_buttons: u32,
+        max_stick_abs: f32,
+    ) -> ActiveInputDevice {
+        let pad_takeover = gamepad_buttons != 0 || max_stick_abs > GAMEPAD_TAKEOVER_STICK_THRESHOLD;
+        if pad_takeover {
+            self.active = ActiveInputDevice::Gamepad;
+        } else if kbm_active {
+            self.active = ActiveInputDevice::KeyboardMouse;
+        }
+        self.active
+    }
+}
+
+#[cfg(test)]
+mod input_arbiter_tests {
+    use super::*;
+
+    #[test]
+    fn gamepad_stick_drift_below_threshold_never_steals_kbm_focus() {
+        let mut arbiter = InputDeviceArbiter::new();
+        assert_eq!(arbiter.active(), ActiveInputDevice::KeyboardMouse);
+        assert_eq!(
+            arbiter.update(false, 0, 0.35),
+            ActiveInputDevice::KeyboardMouse
+        );
+        assert_eq!(
+            arbiter.update(false, 0, 0.50),
+            ActiveInputDevice::KeyboardMouse
+        );
+        assert_eq!(arbiter.update(false, 0, 0.55), ActiveInputDevice::Gamepad);
+        assert_eq!(
+            arbiter.update(true, 0, 0.10),
+            ActiveInputDevice::KeyboardMouse
+        );
+        assert_eq!(arbiter.update(false, 1, 0.0), ActiveInputDevice::Gamepad);
+    }
+}

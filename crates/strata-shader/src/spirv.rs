@@ -5657,4 +5657,41 @@ mod stage_guard_tests {
         assert!(words.contains(&BUILTIN_BASE_INSTANCE));
         assert!(words.iter().any(|&w| (w & 0xFFFF) as u16 == OP_I_SUB));
     }
+
+    #[test]
+    fn buffer_and_atomic_offset_clamping_bounds_below_2gib() {
+        assert_eq!(clamp_raw_buffer_offset(0xFFFF_FFFF), RAW_BUFFER_OFFSET_MASK);
+        assert_eq!(clamp_raw_buffer_offset(0x1000), 0x1000);
+        assert_eq!(
+            clamp_atomic_dword_offset(0xFFFF_FFFF),
+            ATOMIC_DWORD_OFFSET_MASK
+        );
+        assert_eq!(clamp_atomic_dword_offset(0x1234), 0x1234);
+    }
+}
+
+/// Mask clamping raw/typed buffer byte offsets below 2 GiB (64-byte aligned) to
+/// prevent GPU MMU faults and TDR hangs on out-of-bounds guest offsets
+/// (ref: Darner `docs/larp-translator.md`).
+pub const RAW_BUFFER_OFFSET_MASK: u32 = 0x7fff_ffc0;
+
+/// Mask clamping dword-indexed atomic buffer offsets below 512 MiB (ref: Darner).
+pub const ATOMIC_DWORD_OFFSET_MASK: u32 = 0x07ff_ffff;
+
+/// SPIR-V `OpCapability DemoteToHelperInvocation` (Vulkan 1.3 core).
+pub const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5395;
+
+/// SPIR-V `OpDemoteToHelperInvocation` (preserves helper lanes for quad ops).
+pub const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+
+/// Clamps a raw/typed buffer byte offset below 2 GiB.
+#[inline]
+pub fn clamp_raw_buffer_offset(byte_offset: u32) -> u32 {
+    byte_offset & RAW_BUFFER_OFFSET_MASK
+}
+
+/// Clamps a dword-indexed atomic buffer offset.
+#[inline]
+pub fn clamp_atomic_dword_offset(dword_offset: u32) -> u32 {
+    dword_offset & ATOMIC_DWORD_OFFSET_MASK
 }

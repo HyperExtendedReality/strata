@@ -2380,4 +2380,128 @@ mod bounded_tests {
         assert_eq!(fma_square_floor_lower_bound(-1.5), Some(-2.0));
         assert_eq!(fma_square_floor_lower_bound(f32::NAN), None);
     }
+
+    #[test]
+    fn global_wave_uniformity_guards_select_div_and_lane_ops() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let b0 = m.new_block();
+        let c1 = m.emit(b0, Ty::U32, SsaOp::ConstU32(1));
+        let c2 = m.emit(b0, Ty::U32, SsaOp::ConstU32(2));
+        let pc = m.emit(b0, Ty::U32, SsaOp::PushConstSgpr(0));
+        let cond = m.emit(b0, Ty::Bool, SsaOp::ConstBool(true));
+        let uniform_sel = m.emit(b0, Ty::U32, SsaOp::SelectU32 { cond, t: c1, f: c2 });
+        let lane = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::Alu {
+                op: crate::alu::AluOp::SubgroupLane,
+                args: vec![],
+            },
+        );
+        let div_sel = m.emit(
+            b0,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond,
+                t: lane,
+                f: c2,
+            },
+        );
+        let fdiv = m.emit(
+            b0,
+            Ty::F32,
+            SsaOp::Alu {
+                op: crate::alu::AluOp::FDiv,
+                args: vec![pc, c2],
+            },
+        );
+        m.blocks[b0].term = Terminator::Return;
+
+        assert!(is_globally_wave_uniform(&m, c1));
+        assert!(is_globally_wave_uniform(&m, pc));
+        assert!(can_hoist_descriptor_handle(&m, uniform_sel));
+        assert!(!is_globally_wave_uniform(&m, lane));
+        assert!(!can_hoist_descriptor_handle(&m, div_sel));
+        assert!(!can_hoist_descriptor_handle(&m, fdiv));
+    }
+}
+
+/// Returns `true` when `val` is provably wave-uniform across all control paths
+/// and safe to hoist out of loops or divergent branches (ref: ReVIctory `0a66c95`).
+///
+/// Division/remainder (`SDiv`/`UDiv`/`URem`/`FDiv`) and lane/quad/memory ops
+/// are conservatively treated as non-uniform; `Select` requires its condition
+/// and both arms to be uniform.
+pub fn is_globally_wave_uniform(module: &SsaModule, val: ValueId) -> bool {
+    let mut defs: HashMap<ValueId, &SsaOp> = HashMap::new();
+    for block in &module.blocks {
+        for inst in &block.insts {
+            if !inst.dead {
+                defs.insert(inst.id, &inst.op);
+            }
+        }
+    }
+    let mut visited = HashSet::new();
+    is_uniform_rec(&defs, val, &mut visited)
+}
+
+/// Returns `true` when a descriptor/heap handle index is globally wave-uniform
+/// and therefore safe to hoist out of loops or divergent branches.
+pub fn can_hoist_descriptor_handle(module: &SsaModule, val: ValueId) -> bool {
+    is_globally_wave_uniform(module, val)
+}
+
+fn is_uniform_rec(
+    defs: &HashMap<ValueId, &SsaOp>,
+    val: ValueId,
+    visited: &mut HashSet<ValueId>,
+) -> bool {
+    if !visited.insert(val) {
+        return false;
+    }
+    let Some(&op) = defs.get(&val) else {
+        return false;
+    };
+    let ok = match op {
+        SsaOp::ConstU32(_) | SsaOp::ConstF32(_) | SsaOp::ConstBool(_) | SsaOp::PushConstSgpr(_) => {
+            true
+        }
+        SsaOp::SelectU32 { cond, t, f } => {
+            is_uniform_rec(defs, *cond, visited)
+                && is_uniform_rec(defs, *t, visited)
+                && is_uniform_rec(defs, *f, visited)
+        }
+        SsaOp::Phi { incoming } => {
+            !incoming.is_empty()
+                && incoming
+                    .iter()
+                    .all(|&(_, v)| is_uniform_rec(defs, v, visited))
+        }
+        SsaOp::AddU32(a, b)
+        | SsaOp::SubU32(a, b)
+        | SsaOp::MulU32(a, b)
+        | SsaOp::AndU32(a, b)
+        | SsaOp::OrU32(a, b)
+        | SsaOp::XorU32(a, b)
+        | SsaOp::ShlU32(a, b) => {
+            is_uniform_rec(defs, *a, visited) && is_uniform_rec(defs, *b, visited)
+        }
+        SsaOp::BitcastF32ToU32(a)
+        | SsaOp::BitcastU32ToF32(a)
+        | SsaOp::CvtF32I32(a)
+        | SsaOp::CvtF32U32(a)
+        | SsaOp::CvtU32F32(a)
+        | SsaOp::CvtI32F32(a) => is_uniform_rec(defs, *a, visited),
+        SsaOp::Alu { op, args } => {
+            use crate::alu::AluOp;
+            let blocked = matches!(
+                op,
+                AluOp::FDiv | AluOp::SubgroupLane | AluOp::LaneId64 | AluOp::Rmw { .. }
+            );
+            !blocked && op.is_pure() && args.iter().all(|&a| is_uniform_rec(defs, a, visited))
+        }
+        _ => false,
+    };
+    visited.remove(&val);
+    ok
 }

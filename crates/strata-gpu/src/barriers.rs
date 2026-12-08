@@ -942,4 +942,48 @@ mod tests {
         assert_eq!(c.image_barriers.len(), 1);
         assert_eq!(c.image_barriers[0].new_layout, L::GENERAL);
     }
+
+    #[test]
+    fn enhanced_barrier_scope_normalization_enforces_sync_invariants() {
+        // SYNC_ALL must stand alone (never OR'd with other sync bits).
+        assert_eq!(
+            normalize_enhanced_barrier_scope(ENHANCED_SYNC_ALL | 0x4, 0x2),
+            (ENHANCED_SYNC_ALL, 0x2)
+        );
+        // SYNC_NONE is valid with NO_ACCESS or 0.
+        assert_eq!(
+            normalize_enhanced_barrier_scope(ENHANCED_SYNC_NONE, ENHANCED_ACCESS_NO_ACCESS),
+            (ENHANCED_SYNC_NONE, ENHANCED_ACCESS_NO_ACCESS)
+        );
+        // SYNC_NONE with real access bits widens conservatively to SYNC_ALL.
+        assert_eq!(
+            normalize_enhanced_barrier_scope(ENHANCED_SYNC_NONE, 0x10),
+            (ENHANCED_SYNC_ALL, 0x10)
+        );
+        // Normal non-empty sync/access passes through unchanged.
+        assert_eq!(normalize_enhanced_barrier_scope(0x8, 0x20), (0x8, 0x20));
+    }
+}
+
+/// D3D12 Enhanced Barrier `SYNC_NONE` (no stage synchronization).
+pub const ENHANCED_SYNC_NONE: u32 = 0x0;
+/// D3D12 Enhanced Barrier `SYNC_ALL` (all pipeline stages; must stand alone).
+pub const ENHANCED_SYNC_ALL: u32 = 0x1;
+/// D3D12 Enhanced Barrier `ACCESS_NO_ACCESS`.
+pub const ENHANCED_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+/// Normalizes invalid Enhanced Barrier `(sync, access)` scopes before Vulkan
+/// `synchronization2` translation (ref: larp `365b248`):
+/// - `SYNC_ALL` must stand alone (strip any OR'd extra sync bits).
+/// - `SYNC_NONE` is only valid with `ACCESS_NO_ACCESS` (or `0`); otherwise
+///   conservatively widen `sync` to `SYNC_ALL`.
+pub fn normalize_enhanced_barrier_scope(sync: u32, access: u32) -> (u32, u32) {
+    let norm_sync = if (sync & ENHANCED_SYNC_ALL) != 0 {
+        ENHANCED_SYNC_ALL
+    } else if sync == ENHANCED_SYNC_NONE && access != 0 && access != ENHANCED_ACCESS_NO_ACCESS {
+        ENHANCED_SYNC_ALL
+    } else {
+        sync
+    };
+    (norm_sync, access)
 }

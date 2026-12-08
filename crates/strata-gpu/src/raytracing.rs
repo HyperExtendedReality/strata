@@ -425,6 +425,10 @@ pub struct AccelStructManager {
     /// 1 MiB VA bucket occupancy counts (`guest_va >> 20 -> count`) for O(1)
     /// empty-bucket fast-path on [`Self::invalidate_guest_range`].
     va_buckets: HashMap<u64, u32>,
+    /// Lock-free 16 KiB L1-resident `4096 x AtomicU32` 1 MiB VA bucket filter
+    /// so memory-free callers can skip locking `AccelStructManager` on the
+    /// common miss path (ref: ReVIctory `4b86299`).
+    atomic_va_buckets: std::sync::Arc<AtomicVaBuckets>,
     hash_table: Vec<BlasHashBucket>,
     dirty_buckets: Vec<usize>,
     prebuild_cache: HashMap<(u32, u32), u64>,
@@ -476,6 +480,7 @@ impl AccelStructManager {
             scratch_slabs: Vec::new(),
             blas_by_guest: std::collections::BTreeMap::new(),
             va_buckets: HashMap::new(),
+            atomic_va_buckets: std::sync::Arc::new(AtomicVaBuckets::new()),
             hash_table: vec![BlasHashBucket::default(); BLAS_HASH_BUCKETS],
             dirty_buckets: Vec::new(),
             prebuild_cache: HashMap::new(),
@@ -615,6 +620,8 @@ impl AccelStructManager {
             self.insert_hash(new_dest, entry.slice.device_address);
             if let Some(replaced) = self.blas_by_guest.insert(new_dest, entry) {
                 self.retire_slice(replaced.slice, self.current_frame);
+            } else {
+                self.atomic_va_buckets.inc_va(new_dest);
             }
             self.stats.blas_count = self.blas_by_guest.len();
             true
@@ -967,6 +974,8 @@ impl AccelStructManager {
         };
         if let Some(old_entry) = self.blas_by_guest.insert(guest_va, entry) {
             self.retire_slice(old_entry.slice, frame);
+        } else {
+            self.atomic_va_buckets.inc_va(guest_va);
         }
         self.insert_hash(guest_va, slice.device_address);
         self.stats.blas_count = self.blas_by_guest.len();
@@ -1073,6 +1082,7 @@ impl AccelStructManager {
                 self.va_buckets.remove(&bucket);
             }
         }
+        self.atomic_va_buckets.dec_va(guest_va);
         self.remove_hash(guest_va);
         self.retired_slices.push_back(RetiredAsSlice {
             slice: entry.slice,
@@ -1085,7 +1095,8 @@ impl AccelStructManager {
     /// Range-invalidates all BLASes in `[lo, hi)` with an O(1) 1 MiB bucket
     /// fast-path when no resident BLASes overlap the freed range.
     pub fn invalidate_guest_range(&mut self, lo: u64, hi: u64) -> usize {
-        if lo >= hi || self.blas_by_guest.is_empty() {
+        if lo >= hi || self.blas_by_guest.is_empty() || !self.atomic_va_buckets.may_overlap(lo, hi)
+        {
             return 0;
         }
         let first_bucket = lo >> 20;
@@ -1114,6 +1125,11 @@ impl AccelStructManager {
             }
         }
         evicted
+    }
+
+    /// Returns a lock-free handle to the 16 KiB `AtomicVaBuckets` filter.
+    pub fn va_buckets(&self) -> std::sync::Arc<AtomicVaBuckets> {
+        std::sync::Arc::clone(&self.atomic_va_buckets)
     }
 
     /// Looks up a previously cached prebuild max-size answer.
@@ -1171,7 +1187,9 @@ impl AccelStructManager {
         let mut entry = self.blas_by_guest.get(&src_guest_va).copied()?;
         entry.guest_va = dst_guest_va;
         entry.last_used_frame = frame;
-        self.blas_by_guest.insert(dst_guest_va, entry);
+        if self.blas_by_guest.insert(dst_guest_va, entry).is_none() {
+            self.atomic_va_buckets.inc_va(dst_guest_va);
+        }
         self.insert_hash(dst_guest_va, entry.slice.device_address);
         Some(entry)
     }
@@ -2799,5 +2817,135 @@ mod rt_skip_and_bvh64_barrier_tests {
             post.dst_access_mask
                 .contains(AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
         );
+    }
+
+    #[test]
+    fn atomic_va_buckets_and_amd_whole_rt_as_policy() {
+        let buckets = AtomicVaBuckets::new();
+        assert!(!buckets.may_overlap(0x1000_0000, 0x1010_0000));
+        buckets.inc_range(0x1000_0000, 0x1020_0000);
+        assert!(buckets.may_overlap(0x1000_0000, 0x1000_1000));
+        assert!(buckets.may_overlap(0x1010_0000, 0x1010_1000));
+        assert!(!buckets.may_overlap(0x1020_0000, 0x1030_0000));
+        buckets.dec_range(0x1000_0000, 0x1020_0000);
+        assert!(!buckets.may_overlap(0x1000_0000, 0x1020_0000));
+
+        assert!(prefer_whole_rt_as_backing(AMD_VENDOR_ID));
+        assert!(!prefer_whole_rt_as_backing(0x10DE));
+        assert!(!prefer_whole_rt_as_backing(0x8086));
+    }
+}
+
+/// PCI vendor ID for AMD GPUs.
+pub const AMD_VENDOR_ID: u32 = 0x1002;
+
+/// Maximum decoded index-buffer entries retained in RT caches (ref: ReVIctory `4b86299`).
+pub const MAX_DECODED_IBS: usize = 8_192;
+
+/// Maximum validated index-buffer entries retained in RT caches (ref: ReVIctory `4b86299`).
+pub const MAX_VALIDATED_IBS: usize = 16_384;
+
+/// Returns `true` when ray-tracing acceleration structure buffers should use
+/// whole (non-sparse) committed memory instead of sparse residency to avoid
+/// AMD RDNA `DEVICE_HUNG` faults at world entry (ref: port-gellhorn `72d457c`).
+pub fn prefer_whole_rt_as_backing(vendor_id: u32) -> bool {
+    vendor_id == AMD_VENDOR_ID
+}
+
+/// Lock-free 16 KiB L1-resident `4096 × AtomicU32` 1 MiB VA bucket filter
+/// (ref: ReVIctory `4b86299`).
+pub struct AtomicVaBuckets {
+    buckets: Box<[std::sync::atomic::AtomicU32; 4096]>,
+}
+
+impl std::fmt::Debug for AtomicVaBuckets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicVaBuckets")
+            .field("buckets", &4096usize)
+            .finish()
+    }
+}
+
+impl Default for AtomicVaBuckets {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicVaBuckets {
+    pub fn new() -> Self {
+        let v: Vec<std::sync::atomic::AtomicU32> = (0..4096)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
+        let boxed: Box<[std::sync::atomic::AtomicU32; 4096]> = v
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self { buckets: boxed }
+    }
+
+    #[inline]
+    fn idx(va: u64) -> usize {
+        ((va >> 20) & 0xfff) as usize
+    }
+
+    pub fn inc_va(&self, va: u64) {
+        self.buckets[Self::idx(va)].fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn dec_va(&self, va: u64) {
+        let slot = &self.buckets[Self::idx(va)];
+        let _ = slot.try_update(
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+            |v| Some(v.saturating_sub(1)),
+        );
+    }
+
+    pub fn inc_range(&self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let first = lo >> 20;
+        let last = hi.saturating_sub(1) >> 20;
+        let span = last.saturating_sub(first).min(4095);
+        for off in 0..=span {
+            let idx = ((first.wrapping_add(off)) & 0xfff) as usize;
+            self.buckets[idx].fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn dec_range(&self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let first = lo >> 20;
+        let last = hi.saturating_sub(1) >> 20;
+        let span = last.saturating_sub(first).min(4095);
+        for off in 0..=span {
+            let idx = ((first.wrapping_add(off)) & 0xfff) as usize;
+            let _ = self.buckets[idx].try_update(
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+                |v| Some(v.saturating_sub(1)),
+            );
+        }
+    }
+
+    pub fn may_overlap(&self, lo: u64, hi: u64) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        let first = lo >> 20;
+        let last = hi.saturating_sub(1) >> 20;
+        if last.saturating_sub(first) >= 4096 {
+            return true;
+        }
+        for b in first..=last {
+            if self.buckets[(b & 0xfff) as usize].load(std::sync::atomic::Ordering::Acquire) != 0 {
+                return true;
+            }
+        }
+        false
     }
 }
