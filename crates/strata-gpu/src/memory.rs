@@ -191,6 +191,22 @@ impl AddressSpace {
         true
     }
 
+    /// Remove every view inside `[va, va + len)`: the address range was
+    /// released, so a write naming those physical pages must not land there.
+    pub fn unmap_views_in(&mut self, va: u64, len: u64) -> usize {
+        let end = va.saturating_add(len);
+        let start = va & !(Self::PAGE_SIZE - 1);
+        let gone: Vec<u64> = self
+            .virtual_pages
+            .range(start..end)
+            .map(|(&v, _)| v)
+            .collect();
+        for v in &gone {
+            self.unmap_physical_view(*v);
+        }
+        gone.len()
+    }
+
     /// Remove the views of a released PFN. Outstanding write epochs still
     /// belong to GPU completion and are retained until explicitly retired.
     pub fn unmap_physical_page(&mut self, phys_page: u64) {
@@ -217,6 +233,22 @@ impl AddressSpace {
     pub fn physical_page_at(&self, view_va: u64) -> Option<u64> {
         let view_va = view_va & !(Self::PAGE_SIZE - 1);
         self.virtual_pages.get(&view_va).copied()
+    }
+
+    /// Does the range contain a secondary mapping? Search only mapped pages,
+    /// avoiding a UMA lookup for each 64 KiB of an unaliased texture.
+    pub fn has_secondary_view(&self, va: u64, len: u64) -> bool {
+        if len == 0 || self.virtual_pages.is_empty() {
+            return false;
+        }
+        let page = va & !(Self::PAGE_SIZE - 1);
+        self.virtual_pages
+            .range(page..va.saturating_add(len))
+            .any(|(&view, &pfn)| {
+                self.views_of_physical_page(pfn)
+                    .first()
+                    .is_some_and(|&first| first != view)
+            })
     }
 
     /// Expand `[va, va + len)` into the original range plus exact intra-page
@@ -258,13 +290,20 @@ impl AddressSpace {
 
     /// Translate a console GPU/UMA address to its host 64-bit `VkDeviceAddress`.
     pub fn translate(&self, console_va: u64) -> Option<u64> {
-        let (&base, reg) = self.regions.range(..=console_va).next_back()?;
-        let off = console_va - base;
-        if off < reg.size {
-            reg.host_bda.checked_add(off)
-        } else {
-            None
+        let found = self
+            .regions
+            .range(..=console_va)
+            .next_back()
+            .and_then(|(&base, reg)| {
+                let off = console_va - base;
+                (off < reg.size)
+                    .then(|| reg.host_bda.checked_add(off))
+                    .flatten()
+            });
+        if found.is_none() {
+            crate::pin_demand::missed(console_va);
         }
+        found
     }
 
     /// Record that submission `epoch` may write to `console_va`, propagating
@@ -550,6 +589,19 @@ mod address_space_alias_hazard_tests {
             kind: BackingKind::VramMirror,
             last_gpu_write_epoch: 0,
         }
+    }
+
+    #[test]
+    fn secondary_view_lookup_handles_partial_pages_and_removal() {
+        let mut space = AddressSpace::new();
+        space.map_physical_view(7, 0x10000);
+        space.map_physical_view(7, 0x30000);
+        assert!(!space.has_secondary_view(0x10001, 0x1ffff));
+        assert!(space.has_secondary_view(0x2ffff, 2));
+        assert!(space.has_secondary_view(0x30001, 1));
+        assert!(!space.has_secondary_view(0x30001, 0));
+        space.unmap_physical_view(0x10000);
+        assert!(!space.has_secondary_view(0x30001, 1));
     }
 
     #[test]

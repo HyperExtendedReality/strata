@@ -192,6 +192,20 @@ fn reflect_signatures(
     })
 }
 
+/// The elements of a container's signature part `fourcc` (`ISG1`, `OSG1`),
+/// read directly (console containers carry stripped bitcode).
+pub fn signature_part(bytes: &[u8], fourcc: [u8; 4]) -> Vec<DxSignatureElement> {
+    let Ok(container) = parse_dxbc(bytes) else {
+        return Vec::new();
+    };
+    container
+        .chunks
+        .iter()
+        .find(|c| c.fourcc == fourcc)
+        .and_then(|c| parse_signature(c.data, c.fourcc).ok())
+        .unwrap_or_default()
+}
+
 fn parse_signature(bytes: &[u8], fourcc: [u8; 4]) -> Result<Vec<DxSignatureElement>, DxilError> {
     const BAD_SIGNATURE: DxilError = DxilError::InvalidProgram("malformed shader signature");
     let word = |offset| {

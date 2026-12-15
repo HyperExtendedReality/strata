@@ -295,7 +295,7 @@ pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let total = crate::config::runtime().console.title_memory_bytes;
+    let total = crate::title_fixes::title_memory_bytes();
     let phys_bytes = crate::thunks::active_physical_memory_bytes();
     let used = title_memory_used_bytes(total, phys_bytes);
     unsafe { out.write_unaligned(fill_memory_status(total, used)) };
@@ -346,7 +346,7 @@ pub unsafe extern "system" fn global_memory_status_ex(status: *mut MemoryStatusE
             return 0;
         }
     }
-    let total = crate::config::runtime().console.title_memory_bytes;
+    let total = crate::title_fixes::title_memory_bytes();
     let phys_bytes = crate::thunks::active_physical_memory_bytes();
     let used = title_memory_used_bytes(total, phys_bytes);
     let st = unsafe { &mut *status };
@@ -415,10 +415,26 @@ type ReadFileFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
 type ReadFileExFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
+type WriteFileFn =
+    unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *mut c_void) -> i32;
 
-/// `ReadFile` with guarded mirrors on: the kernel does not fault on a
-/// read-only block, so the blocks it writes are opened first (and held while
-/// an overlapped read may still be writing).
+fn prepare_kernel_io_buffer(ptr: u64, len: u64, async_io: bool, write: bool) {
+    if ptr == 0 || len == 0 {
+        return;
+    }
+    if crate::xmem_reserve::range_tracked(ptr, len) {
+        let _ = crate::thunks::ensure_xmem_reserved_committed(ptr, len);
+    }
+    if write && strata_gpu::guard_blocks::enabled() {
+        strata_gpu::guard_blocks::open_for_kernel(ptr as usize, len as usize, async_io);
+    }
+    if write {
+        crate::tex_watch::open(ptr, len, async_io);
+    }
+}
+
+/// `ReadFile` wrapper: commits demand-commit reservations and opens guarded
+/// mirrors before the OS kernel writes directly to the title buffer.
 unsafe extern "system" fn read_file_guarded(
     file: *mut c_void,
     buf: *mut c_void,
@@ -426,10 +442,20 @@ unsafe extern "system" fn read_file_guarded(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    strata_gpu::guard_blocks::open_for_kernel(buf as usize, len as usize, !overlapped.is_null());
+    prepare_kernel_io_buffer(buf as u64, u64::from(len), !overlapped.is_null(), true);
     if !read.is_null() {
-        strata_gpu::guard_blocks::open_for_kernel(read as usize, 4, false);
+        prepare_kernel_io_buffer(read as u64, 4, false, true);
     }
+    // The kernel's write into a slot that is changing (briefly unmapped)
+    // fails the read, or lands in part, with no fault a handler could wait
+    // out: no slot under these bytes changes while it reads (MiniXS
+    // `files.rs` `ReadFile`, `title_memory_reading`). A read that completes
+    // later (overlapped) is not held, as there.
+    let _held = if overlapped.is_null() {
+        crate::phys_section::reading(buf as u64, u64::from(len))
+    } else {
+        None
+    };
     // SAFETY: kernel32's `ReadFile`, with the title's arguments.
     match unsafe { host_kernel32::<ReadFileFn>("ReadFile") } {
         Some(real) => unsafe { real(file, buf, len, read, overlapped) },
@@ -437,7 +463,7 @@ unsafe extern "system" fn read_file_guarded(
     }
 }
 
-/// `ReadFileEx` with guarded mirrors on: always asynchronous.
+/// `ReadFileEx` wrapper: always asynchronous.
 unsafe extern "system" fn read_file_ex_guarded(
     file: *mut c_void,
     buf: *mut c_void,
@@ -445,10 +471,30 @@ unsafe extern "system" fn read_file_ex_guarded(
     overlapped: *mut c_void,
     completion: *mut c_void,
 ) -> i32 {
-    strata_gpu::guard_blocks::open_for_kernel(buf as usize, len as usize, true);
+    prepare_kernel_io_buffer(buf as u64, u64::from(len), true, true);
     // SAFETY: kernel32's `ReadFileEx`, with the title's arguments.
     match unsafe { host_kernel32::<ReadFileExFn>("ReadFileEx") } {
         Some(real) => unsafe { real(file, buf, len, overlapped, completion) },
+        None => 0,
+    }
+}
+
+/// `WriteFile` wrapper: commits demand-commit reservations before the OS kernel
+/// reads `buf` or writes `*written`.
+unsafe extern "system" fn write_file_guarded(
+    file: *mut c_void,
+    buf: *const c_void,
+    len: u32,
+    written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    prepare_kernel_io_buffer(buf as u64, u64::from(len), !overlapped.is_null(), false);
+    if !written.is_null() {
+        prepare_kernel_io_buffer(written as u64, 4, false, true);
+    }
+    // SAFETY: kernel32's `WriteFile`, with the title's arguments.
+    match unsafe { host_kernel32::<WriteFileFn>("WriteFile") } {
+        Some(real) => unsafe { real(file, buf, len, written, overlapped) },
         None => 0,
     }
 }
@@ -460,12 +506,11 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
     if !kernel_like {
         return None;
     }
-    if strata_gpu::guard_blocks::enabled() {
-        match func_name {
-            "ReadFile" => return Some(read_file_guarded as *const () as usize),
-            "ReadFileEx" => return Some(read_file_ex_guarded as *const () as usize),
-            _ => {}
-        }
+    match func_name {
+        "ReadFile" => return Some(read_file_guarded as *const () as usize),
+        "ReadFileEx" => return Some(read_file_ex_guarded as *const () as usize),
+        "WriteFile" => return Some(write_file_guarded as *const () as usize),
+        _ => {}
     }
     Some(match func_name {
         "AllocateTitlePhysicalPages" => allocate_title_physical_pages as *const () as usize,
@@ -499,6 +544,16 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
 }
 
 const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+
+/// Whether `hkey` is `HKEY_LOCAL_MACHINE`. The predefined key is a
+/// sign-extended `LONG`: titles pass `0xffffffff80000002` (MiniXS
+/// `xsystem.rs` `LOCAL_MACHINE`), which a plain compare with `0x80000002`
+/// missed, so the title's device check read the PC's registry, found no
+/// console mode and never ran as a Series S (run 221: Series X UI pool).
+fn is_local_machine(hkey: *mut c_void) -> bool {
+    let h = hkey as usize;
+    h == HKEY_LOCAL_MACHINE || h == 0xffff_ffff_0000_0000 | HKEY_LOCAL_MACHINE
+}
 /// Sentinel HKEY returned when a title opens `HKLM\...\OEM` to query `ConsoleMode`.
 const OEM_KEY_HANDLE: usize = 0x5354_4F45;
 const ERROR_SUCCESS: i32 = 0;
@@ -544,7 +599,7 @@ unsafe extern "system" fn reg_open_key_w(
     subkey: *const u16,
     out: *mut *mut c_void,
 ) -> i32 {
-    if hkey as usize == HKEY_LOCAL_MACHINE && is_oem_subkey(subkey) {
+    if is_local_machine(hkey) && is_oem_subkey(subkey) {
         if out.is_null() {
             return ERROR_INVALID_PARAMETER as i32;
         }
@@ -572,7 +627,7 @@ unsafe extern "system" fn reg_open_key_ex_w(
     sam: u32,
     out: *mut *mut c_void,
 ) -> i32 {
-    if hkey as usize == HKEY_LOCAL_MACHINE && is_oem_subkey(subkey) {
+    if is_local_machine(hkey) && is_oem_subkey(subkey) {
         if out.is_null() {
             return ERROR_INVALID_PARAMETER as i32;
         }
@@ -629,6 +684,13 @@ unsafe extern "system" fn reg_query_value_ex_w(
         }
         // SAFETY: caller's buffer is at least 4 bytes.
         unsafe { data.cast::<u32>().write_unaligned(console_mode_dword()) };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::crash::log_line(&format!(
+                "console mode: the title read OEM ConsoleMode {:#x}",
+                console_mode_dword()
+            ));
+        });
         return ERROR_SUCCESS;
     }
     let real = crate::loader::host_export("advapi32.dll", "RegQueryValueExW");
@@ -776,6 +838,15 @@ mod tests {
         assert!(resolve("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemOSVersion").is_some());
         assert!(resolve("user32.dll", "GetConsoleType").is_none());
         assert!(resolve("kernel32.dll", "CreateFileW").is_none());
+    }
+
+    #[test]
+    fn local_machine_matches_its_sign_extended_handle() {
+        assert!(is_local_machine(
+            0xffff_ffff_8000_0002u64 as usize as *mut c_void
+        ));
+        assert!(is_local_machine(0x8000_0002usize as *mut c_void));
+        assert!(!is_local_machine(0x1_8000_0002u64 as usize as *mut c_void));
     }
 
     #[test]

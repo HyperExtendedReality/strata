@@ -23,6 +23,101 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Strips `//` line comments, nested `/* ... */` block comments, and collapses
+/// ASCII whitespace outside string/char literals so comment/formatting edits
+/// never invalidate the on-disk SPIR-V cache.
+fn hash_source_normalized(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut norm = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut block_depth = 0usize;
+    let mut last_ws = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !last_ws {
+                    norm.push(b' ');
+                    last_ws = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !last_ws {
+                norm.push(b' ');
+                last_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\''
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'')
+        {
+            in_char = true;
+        }
+        norm.push(b);
+        last_ws = false;
+        i += 1;
+    }
+    while norm.last() == Some(&b' ') {
+        norm.pop();
+    }
+    hash = fnv1a_update(hash, &(norm.len() as u64).to_le_bytes());
+    fnv1a_update(hash, &norm)
+}
+
 fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
     let src_dir = Path::new(&manifest_dir).join("src");
@@ -42,7 +137,7 @@ fn main() {
             hash = fnv1a_update(hash, &[0]);
         }
         if let Ok(contents) = fs::read(path) {
-            hash = fnv1a_update(hash, &contents);
+            hash = hash_source_normalized(hash, &contents);
             hash = fnv1a_update(hash, &[0xff]);
         }
     }

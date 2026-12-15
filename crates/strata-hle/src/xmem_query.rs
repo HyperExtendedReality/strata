@@ -91,6 +91,10 @@ pub unsafe extern "system" fn xmem_virtual_query(
             if host::VirtualQueryEx(process, address, out.cast(), 0x30) == 0 {
                 return 0;
             }
+            // A block the texture watch left read-only reads as it was.
+            if let Some(p) = crate::tex_watch::armed_protection((*out).base_address as u64) {
+                (*out).protect = p;
+            }
             finish_query(&mut *out);
         }
         1

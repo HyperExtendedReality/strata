@@ -25,6 +25,13 @@ struct Reservation {
     generation: u64,
     len: u64,
     chunk: u64,
+    /// Commit chunks lazily on first access instead of upfront.
+    demand_commit: bool,
+    /// The title only reserved it (`XMemVirtualAlloc` without a commit):
+    /// what it commits there it commits itself, so a chunk made ready for a
+    /// GPU import shows unmapped slots as the filler page
+    /// (`crate::phys_section::fill`) instead of committing them.
+    reserve_only: bool,
     /// Chunk bases already committed and imported as Tier 1.
     materialized: BTreeSet<u64>,
     /// Chunk bases claimed by a materializer that has not finished yet.
@@ -102,11 +109,73 @@ impl ReservationTable {
                 generation: self.next_generation,
                 len,
                 chunk: chunk.max(1),
+                demand_commit: false,
+                reserve_only: false,
                 materialized: BTreeSet::new(),
                 in_flight: BTreeSet::new(),
             },
         );
         true
+    }
+
+    /// Marks the reservation at `base` as demand-committed.
+    pub fn mark_reserve_only(&mut self, base: u64) {
+        if let Some(r) = self.by_base.get_mut(&base) {
+            r.reserve_only = true;
+        }
+    }
+
+    /// Whether `va` lies in a reserve-only reservation.
+    pub fn is_reserve_only(&self, va: u64) -> bool {
+        self.by_base
+            .range(..=va)
+            .next_back()
+            .is_some_and(|(&b, r)| va < b + r.len && r.reserve_only)
+    }
+
+    pub fn mark_demand_commit(&mut self, base: u64) {
+        if let Some(r) = self.by_base.get_mut(&base) {
+            r.demand_commit = true;
+        }
+    }
+
+    /// Whether `va` lies inside a demand-committed reservation.
+    pub fn is_demand_commit(&self, va: u64) -> bool {
+        self.is_demand_commit_range(va, 1)
+    }
+
+    /// Whether `[va, va + len)` lies inside one demand-committed reservation.
+    pub fn is_demand_commit_range(&self, va: u64, len: u64) -> bool {
+        let Some(base) = self.containing(va, len) else {
+            return false;
+        };
+        self.by_base.get(&base).is_some_and(|r| r.demand_commit)
+    }
+
+    /// Returns `(chunk_base, chunk_len)` covering `va` if inside a demand-committed reservation.
+    pub fn demand_chunk_at(&self, va: u64) -> Option<(u64, u64)> {
+        let base = self.containing(va, 1)?;
+        let r = self.by_base.get(&base)?;
+        if !r.demand_commit {
+            return None;
+        }
+        let chunk_idx = (va - base) / r.chunk;
+        let chunk_base = base + chunk_idx * r.chunk;
+        let chunk_len = (base + r.len - chunk_base).min(r.chunk);
+        Some((chunk_base, chunk_len))
+    }
+
+    /// The chunk of a reservation holding `va` when it is not imported for
+    /// the GPU (committed for the CPU only, or not at all) and no
+    /// materializer is working on it.
+    pub fn unpinned_chunk_at(&self, va: u64) -> Option<(u64, u64)> {
+        let base = self.containing(va, 1)?;
+        let r = self.by_base.get(&base)?;
+        let chunk_base = base + (va - base) / r.chunk * r.chunk;
+        if r.materialized.contains(&chunk_base) || r.in_flight.contains(&chunk_base) {
+            return None;
+        }
+        Some((chunk_base, (base + r.len - chunk_base).min(r.chunk)))
     }
 
     /// The reservation base containing all of `[va, va + len)`, if any.
@@ -200,6 +269,19 @@ impl ReservationTable {
         }
     }
 
+    /// Marks `chunk_base` as no longer materialized (e.g. after reclaiming an
+    /// idle 16 MiB chunk), returning `true` if it was materialized and not
+    /// currently in flight.
+    pub fn unmaterialize_chunk(&mut self, chunk_base: u64) -> bool {
+        if let Some(base) = self.containing(chunk_base, 1)
+            && let Some(r) = self.by_base.get_mut(&base)
+            && !r.in_flight.contains(&chunk_base)
+        {
+            return r.materialized.remove(&chunk_base);
+        }
+        false
+    }
+
     /// Forgets the reservation at exactly `base`, returning its length and the
     /// materialized chunk bases whose Tier 1 imports must be freed. Unconditional:
     /// prefer [`Self::try_remove`] when materialization can run concurrently.
@@ -229,6 +311,26 @@ impl ReservationTable {
         self.by_base.contains_key(&base)
     }
 
+    /// The `n` reservations with the most materialized bytes: (base, len,
+    /// chunk, materialized bytes, demand-committed).
+    pub fn largest(&self, n: usize) -> Vec<(u64, u64, u64, u64, bool)> {
+        let mut v: Vec<_> = self
+            .by_base
+            .iter()
+            .map(|(&base, r)| {
+                let m = r
+                    .materialized
+                    .iter()
+                    .map(|&c| (base + r.len - c).min(r.chunk))
+                    .sum();
+                (base, r.len, r.chunk, m, r.demand_commit)
+            })
+            .collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.3));
+        v.truncate(n);
+        v
+    }
+
     pub fn stats(&self) -> ReservationStats {
         let mut st = ReservationStats::default();
         for (&base, r) in &self.by_base {
@@ -249,6 +351,49 @@ pub static RESERVATIONS: Mutex<ReservationTable> = Mutex::new(ReservationTable::
 
 pub fn with_table<R>(f: impl FnOnce(&mut ReservationTable) -> R) -> R {
     f(&mut RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Marks the reservation at `base` as demand-committed.
+pub fn mark_demand_commit(base: u64) {
+    with_table(|t| t.mark_demand_commit(base));
+}
+
+/// Whether `va` lies inside a demand-committed reservation.
+pub fn is_demand_commit(va: u64) -> bool {
+    with_table(|t| t.is_demand_commit(va))
+}
+
+/// Whether `[va, va + len)` lies inside one demand-committed reservation.
+pub fn is_demand_commit_range(va: u64, len: u64) -> bool {
+    with_table(|t| t.is_demand_commit_range(va, len))
+}
+
+/// Returns `(chunk_base, chunk_len)` covering `va` if inside a demand-committed reservation.
+pub fn demand_chunk_at(va: u64) -> Option<(u64, u64)> {
+    with_table(|t| t.demand_chunk_at(va))
+}
+
+/// Whether all of `[va, va + len)` lies inside one reservation.
+pub fn is_reserved_range(va: u64, len: u64) -> bool {
+    with_table(|t| t.containing(va, len).is_some())
+}
+
+/// Commits `[va, va + len)` for the CPU only (no GPU import), when it lies
+/// inside one reservation; `None` when it does not.
+pub fn commit_for_cpu(va: u64, len: u64) -> Option<bool> {
+    if !is_reserved_range(va, len) {
+        return None;
+    }
+    let start = va & !(0xFFFF);
+    let end = (va + len).next_multiple_of(0x1_0000);
+    // The CPU touches it: real memory, never the filler.
+    Some(os::commit(start, (end - start) as usize))
+}
+
+/// See [`ReservationTable::unpinned_chunk_at`]. Never waits: a lookup on a
+/// thread that holds the table (or one waiting for it) answers `None`.
+pub fn unpinned_chunk_at(va: u64) -> Option<(u64, u64)> {
+    RESERVATIONS.try_lock().ok()?.unpinned_chunk_at(va)
 }
 
 /// `PAGE_READWRITE`: what every XMem allocation starts out as.
@@ -373,6 +518,7 @@ fn protections() -> std::sync::MutexGuard<'static, ProtectionMap> {
 
 /// Records a freshly allocated Tier 1 range.
 pub fn track_alloc(base: u64, len: u64) {
+    crate::tex_watch::allocated(base, len);
     allocs().insert(base, len);
     protections().clear(base, base.saturating_add(len));
 }
@@ -392,6 +538,7 @@ pub fn alloc_contains(va: u64, len: u64) -> bool {
 /// Forgets the allocation at `base` and its protections.
 pub fn untrack_alloc(base: u64) {
     if let Some(len) = allocs().remove(base) {
+        crate::tex_watch::freed(base);
         protections().clear(base, base.saturating_add(len));
     }
 }
@@ -429,17 +576,28 @@ mod os {
         fn VirtualFree(addr: *mut c_void, size: usize, ty: u32) -> i32;
     }
 
+    // With physical pages as sections, a reservation is a placeholder whose
+    // 64 KiB slots become views or private pages (`crate::phys_section`).
     pub fn reserve(addr: u64, size: usize) -> u64 {
+        if crate::phys_section::enabled() {
+            return crate::phys_section::reserve(addr, size as u64);
+        }
         // SAFETY: reserves address space only; nothing is accessible yet.
         unsafe { VirtualAlloc(addr as *mut c_void, size, MEM_RESERVE, PAGE_NOACCESS) as u64 }
     }
 
     pub fn commit(addr: u64, size: usize) -> bool {
+        if crate::phys_section::enabled() && crate::phys_section::managed(addr) {
+            return crate::phys_section::commit(addr, size as u64);
+        }
         // SAFETY: `addr..addr + size` lies inside a reservation this module owns.
         unsafe { !VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null() }
     }
 
     pub fn release(base: u64) {
+        if crate::phys_section::enabled() && crate::phys_section::release(base) {
+            return;
+        }
         // SAFETY: `base` is a reservation base this module created.
         unsafe {
             VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
@@ -483,17 +641,40 @@ pub fn reserve_in_range_aligned(
     size: usize,
     alignment: usize,
 ) -> Option<u64> {
-    let base =
+    let chunk = crate::xmem_phys::section_split_bytes_from_env() as u64;
+    reserve_in_range_aligned_chunk(lowest, highest, size, alignment, chunk)
+}
+
+/// Like [`reserve_in_range_aligned`], with an explicit materialization `chunk` size.
+pub fn reserve_in_range_aligned_chunk(
+    lowest: u64,
+    highest: u64,
+    size: usize,
+    alignment: usize,
+    chunk: u64,
+) -> Option<u64> {
+    let base = if crate::phys_section::enabled() {
+        let base =
+            strata_gpu::uma::os_reserve_placeholder_in_range(lowest, highest, size, alignment)
+                as u64;
+        crate::phys_section::adopt(base, size as u64);
+        base
+    } else {
         strata_gpu::uma::os_alloc_host_pages_in_range(lowest, highest, size, alignment, false)
-            as u64;
-    track_reserved(base, size)
+            as u64
+    };
+    track_reserved_with_chunk(base, size, chunk)
 }
 
 fn track_reserved(base: u64, size: usize) -> Option<u64> {
+    let chunk = crate::xmem_phys::section_split_bytes_from_env() as u64;
+    track_reserved_with_chunk(base, size, chunk)
+}
+
+fn track_reserved_with_chunk(base: u64, size: usize, chunk: u64) -> Option<u64> {
     if base == 0 {
         return None;
     }
-    let chunk = crate::xmem_phys::section_split_bytes_from_env() as u64;
     if !with_table(|t| t.insert(base, size as u64, chunk)) {
         // Untrackable (overlaps a stale entry): give the address space back
         // instead of leaking an unfreeable reservation.
@@ -505,7 +686,35 @@ fn track_reserved(base: u64, size: usize) -> Option<u64> {
 
 /// Commits one chunk in place. The caller imports it afterwards.
 pub fn commit_chunk(chunk_base: u64, chunk_len: u64) -> bool {
+    let reserve_only = with_table(|t| t.is_reserve_only(chunk_base));
+    if reserve_only
+        && filler_wanted()
+        && crate::phys_section::enabled()
+        && crate::phys_section::managed(chunk_base)
+    {
+        return crate::phys_section::fill(chunk_base, chunk_len);
+    }
     os::commit(chunk_base, chunk_len as usize)
+}
+
+/// Commits exactly `[va, va + len)` (64 KiB slots): the title's own commit
+/// inside a reserve-only reservation, before its chunks are made ready.
+pub fn commit_exact(va: u64, len: u64) -> bool {
+    let start = va & !0xFFFF;
+    let end = (va + len).next_multiple_of(0x1_0000);
+    os::commit(start, (end - start) as usize)
+}
+
+/// Marks the reservation at `base` as reserve-only.
+pub fn mark_reserve_only(base: u64) {
+    with_table(|t| t.mark_reserve_only(base));
+}
+
+/// Whether reserve-only reservations take the filler page
+/// (`STRATA_SECTION_FILLER=0`: private pages, as before).
+pub fn filler_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var("STRATA_SECTION_FILLER").map_or(true, |v| v != "0"))
 }
 
 /// Releases the address space of a reservation already removed from the table.
@@ -679,6 +888,26 @@ mod tests {
         assert_eq!(c.chunks, vec![(base + 64 * MIB, 36 * MIB)]);
         assert!(t.complete_chunk(c.base, c.generation, base + 64 * MIB));
         assert_eq!(t.stats().materialized_bytes, 100 * MIB);
+    }
+
+    #[test]
+    fn demand_commit_tracks_ranges_and_chunk_bounds() {
+        let mut t = ReservationTable::new();
+        let base = 0x80_0000_0000;
+        assert!(t.insert(base, 40 * MIB, 16 * MIB));
+        assert!(!t.is_demand_commit(base));
+        assert!(!t.is_demand_commit_range(base, 32 * MIB));
+        assert!(t.demand_chunk_at(base).is_none());
+
+        t.mark_demand_commit(base);
+        assert!(t.is_demand_commit(base + MIB));
+        assert!(t.is_demand_commit_range(base + MIB, 32 * MIB));
+        assert!(!t.is_demand_commit_range(base + 30 * MIB, 16 * MIB));
+        assert_eq!(t.demand_chunk_at(base + MIB), Some((base, 16 * MIB)));
+        assert_eq!(
+            t.demand_chunk_at(base + 35 * MIB),
+            Some((base + 32 * MIB, 8 * MIB))
+        );
     }
 
     #[cfg(windows)]

@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_BIND_BACKSTOP_MS: u64 = 3000;
 /// Default cumulative per-frame graphics bind stall budget in milliseconds (1000 ms).
 pub const DEFAULT_FRAME_STALL_BUDGET_MS: u64 = 1000;
-/// Default non-screen pass PSO wait budget (`STRATA_PIPELINE_WAIT_MS`, 4 ms).
-pub const DEFAULT_PIPELINE_WAIT_MS: u64 = 4;
+/// Default non-screen pass PSO wait budget (`STRATA_PIPELINE_WAIT_MS`, 40 ms).
+pub const DEFAULT_PIPELINE_WAIT_MS: u64 = 40;
 /// Maximum parallel pipeline compiler workers on AMD Windows unless overridden.
 pub const AMD_WINDOWS_MAX_PIPELINE_WORKERS: usize = 8;
 

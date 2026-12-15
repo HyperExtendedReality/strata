@@ -113,6 +113,58 @@ pub fn streaming_stats() -> strata_gpu::texture::StreamingStats {
     total
 }
 
+/// Starts the cache's writer thread once (from the present loop, which
+/// used to write the whole cache itself every 120 frames: 72 MB of
+/// `driver.bin` and its recipes, seconds of a frame each time, run 233).
+///
+/// Ported from MiniXS (`crates/larp-gpu/src/pipeline/blobs.rs`): entries are
+/// written by one writer thread below normal priority, never by a thread
+/// that draws or compiles, and only what changed: at once when a long build
+/// asks for it (`save_driver_cache_now`), else at most every 20 s while the
+/// cache holds pipelines its last save did not. The run's end still saves
+/// on its own thread ([`flush`]).
+pub fn start_writer() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("strata-pipeline-cache".into())
+            .spawn(|| {
+                below_normal_priority();
+                const EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+                let mut last = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let now = strata_gpu::pipeline_usage::take_save_now();
+                    if now
+                        || (last.elapsed() >= EVERY && strata_gpu::pipeline_usage::cache_changed())
+                    {
+                        flush();
+                        last = std::time::Instant::now();
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            crate::crash::log_line(&format!(
+                "pipeline cache: no writer thread ({e}); saved at the end only"
+            ));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn below_normal_priority() {
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    // THREAD_PRIORITY_BELOW_NORMAL.
+    // SAFETY: the calling thread's pseudo-handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), -1) };
+}
+
+#[cfg(not(windows))]
+fn below_normal_priority() {}
+
 pub fn flush() {
     let devices: Vec<_> = RUN
         .lock()

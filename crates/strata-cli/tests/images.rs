@@ -306,17 +306,34 @@ fn image_instructions_read_and_write_title_memory_textures() {
         eprintln!("no VK_EXT_external_memory_host: skipped");
         return;
     };
-    let (mort_va, mort) = alloc(8 * 8 * 4).unwrap();
+    // 64KB_S: one 64 KiB block, as the console lays it out.
+    let (mort_va, mort) = alloc(64 << 10).unwrap();
     let (dst_va, dst) = alloc(8 * 256).unwrap();
 
-    // Linear (pitch 256) and Morton copies of the same texels.
+    // Linear (pitch 256) and 64KB_S copies of the same texels: the tiled
+    // one where the console's layout (what XG reports) puts them.
     let tight: Vec<u8> = (0..64).flat_map(|i| texel(i % 8, i / 8)).collect();
-    for (ptr, mode) in [(lin, 0u8), (mort, 9u8)] {
-        let d = t_sharp(0, mode, XYZW);
+    {
+        let d = t_sharp(0, 0, XYZW);
         let (tiling, footprint) = source_layout(&d, 4).unwrap();
-        let mem = unsafe { std::slice::from_raw_parts_mut(ptr, footprint) };
+        let mem = unsafe { std::slice::from_raw_parts_mut(lin, footprint) };
         retile(&d, 4, tiling, &tight, mem);
-        assert!(mode != 0 || tiling == Tiling::Linear { pitch: 256 });
+        assert!(tiling == Tiling::Linear { pitch: 256 });
+        use strata_formats::texture::{Dimension, SurfaceDesc, SurfaceLayout, Swizzle};
+        let layout = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex2d,
+            width: 8,
+            height: 8,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block_dim: 1,
+            samples: 1,
+            swizzle: Swizzle(9),
+        })
+        .unwrap();
+        let mem = unsafe { std::slice::from_raw_parts_mut(mort, layout.total_size as usize) };
+        layout.retile_mip(0, 0, &tight, mem).unwrap();
     }
 
     let check_fetch = |got: &[u32], swap_rb: bool, what: &str| {

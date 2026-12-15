@@ -240,7 +240,9 @@ pub struct GpuImage {
     pub view: vk::ImageView,
     pub(crate) depth_stencil_attachment_view: Option<vk::ImageView>,
     /// Additional views: `[2D (layer 0), 2D array (all layers)]`, where the
-    /// image allows them (not 3D).
+    /// image allows them (not 3D). A 2D array that is its own array view
+    /// keeps a cube (array) view in the second slot when
+    /// [`cube_viewable`] (the title binds such arrays as cubes).
     pub alt_views: [Option<vk::ImageView>; 2],
     pub format: vk::Format,
     pub width: u32,
@@ -251,6 +253,14 @@ pub struct GpuImage {
     pub storage: bool,
     /// Optional suballocator slot tracked by [`crate::image_pool::SmallImageSuballocator`].
     pub pooled_slot: Option<crate::image_pool::PooledImageSlot>,
+    /// The swizzle of the sampled views.
+    pub components: vk::ComponentMapping,
+    /// The other encoding of the same texels ([`srgb_twin_format`]) the
+    /// image may be viewed as (created `MUTABLE_FORMAT`).
+    pub twin_format: Option<vk::Format>,
+    /// Sampled views in [`Self::twin_format`], made on first need: the
+    /// same image and memory (owned by this one), only the views its own.
+    pub twin: Option<Box<GpuImage>>,
 }
 
 impl GpuImage {
@@ -259,8 +269,11 @@ impl GpuImage {
     pub fn view_for(&self, dim: ImageDim) -> Option<vk::ImageView> {
         match (self.shape, dim) {
             (ImageShape::D3 { .. }, ImageDim::D3) => Some(self.view),
+            (ImageShape::D3 { .. }, ImageDim::D2) => self.alt_views[0],
+            (ImageShape::D3 { .. }, ImageDim::D2Array) => self.alt_views[1],
             (ImageShape::D3 { .. }, _) => None,
             (ImageShape::Cube { .. }, ImageDim::Cube) => Some(self.view),
+            (ImageShape::D2 { layers }, ImageDim::Cube) if layers > 1 => self.alt_views[1],
             (_, ImageDim::Cube) => None,
             (_, ImageDim::D3) => None,
             (ImageShape::D2 { layers }, ImageDim::D2) if layers <= 1 => Some(self.view),
@@ -289,6 +302,21 @@ impl GpuImage {
             ImageShape::D3 { depth } => depth.checked_shr(m).unwrap_or(0).max(1),
             s => s.layers(),
         }
+    }
+}
+
+/// Whether a 2D array of `layers` can also be bound as a cube (array): square,
+/// six faces per cube. Such images are made `CUBE_COMPATIBLE`; D3D12 lets a
+/// title view any such Texture2DArray as a TextureCube.
+pub fn cube_viewable(width: u32, height: u32, layers: u32) -> bool {
+    width == height && layers >= 6 && layers % 6 == 0
+}
+
+fn cube_view_type(layers: u32) -> vk::ImageViewType {
+    if layers > 6 {
+        vk::ImageViewType::CUBE_ARRAY
+    } else {
+        vk::ImageViewType::CUBE
     }
 }
 
@@ -540,12 +568,31 @@ impl ComputeRunner {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT; // render targets are textures too
         }
         let (image_type, flags) = match spec.shape {
+            ImageShape::D3 { depth } if !is_depth && depth <= self.image_limits[3] => (
+                vk::ImageType::TYPE_3D,
+                vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE,
+            ),
             ImageShape::D3 { .. } => (vk::ImageType::TYPE_3D, vk::ImageCreateFlags::empty()),
             ImageShape::Cube { .. } => (
                 vk::ImageType::TYPE_2D,
                 vk::ImageCreateFlags::CUBE_COMPATIBLE,
             ),
+            ImageShape::D2 { layers } if cube_viewable(spec.width, spec.height, layers) => (
+                vk::ImageType::TYPE_2D,
+                vk::ImageCreateFlags::CUBE_COMPATIBLE,
+            ),
             ImageShape::D2 { .. } => (vk::ImageType::TYPE_2D, vk::ImageCreateFlags::empty()),
+        };
+        let twin_format = if is_depth {
+            None
+        } else {
+            alias_twin_format(format)
+                .filter(|&t| self.format_supports(t, vk::FormatFeatureFlags::SAMPLED_IMAGE))
+        };
+        let flags = if twin_format.is_some() {
+            flags | vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
+        } else {
+            flags
         };
         let max_mips = 32
             - spec
@@ -562,6 +609,9 @@ impl ComputeRunner {
         };
         // SAFETY: plain object creation on our device.
         unsafe {
+            let view_formats = [format, twin_format.unwrap_or(format)];
+            let mut format_list =
+                vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
             let ci = vk::ImageCreateInfo::default()
                 .flags(flags)
                 .image_type(image_type)
@@ -578,6 +628,11 @@ impl ComputeRunner {
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
+            let ci = if twin_format.is_some() {
+                ci.push_next(&mut format_list)
+            } else {
+                ci
+            };
             let image = self.device.create_image(&ci, None)?;
             let req = self.device.get_image_memory_requirements(image);
             let mem_type = match self.device_local_type(req.memory_type_bits) {
@@ -618,10 +673,11 @@ impl ComputeRunner {
             let view_aspect = data_aspect(format);
             let depth = spec.shape.depth();
             let mut created_views: Vec<vk::ImageView> = Vec::with_capacity(4);
-            let mut make_aspect_view = |ty: vk::ImageViewType,
-                                        layer_count: u32,
-                                        aspect: vk::ImageAspectFlags,
-                                        levels: u32|
+            let mut make_aspect_view_opts = |ty: vk::ImageViewType,
+                                             layer_count: u32,
+                                             aspect: vk::ImageAspectFlags,
+                                             levels: u32,
+                                             sampled_only: bool|
              -> Result<vk::ImageView, vk::Result> {
                 let range = vk::ImageSubresourceRange::default()
                     .aspect_mask(aspect)
@@ -632,16 +688,34 @@ impl ComputeRunner {
                 } else {
                     0
                 };
-                validate_image_view_bounds(mips, layers, depth, ty, range, 0, slice_count)?;
-                let view = self.device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(ty)
-                        .format(format)
-                        .components(components)
-                        .subresource_range(range),
-                    None,
+                let effective_layers = if matches!(spec.shape, ImageShape::D3 { .. })
+                    && ty != vk::ImageViewType::TYPE_3D
+                {
+                    depth
+                } else {
+                    layers
+                };
+                validate_image_view_bounds(
+                    mips,
+                    effective_layers,
+                    depth,
+                    ty,
+                    range,
+                    0,
+                    slice_count,
                 )?;
+                let mut view_usage = vk::ImageViewUsageCreateInfo::default()
+                    .usage(usage & !vk::ImageUsageFlags::STORAGE);
+                let mut ci = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(ty)
+                    .format(format)
+                    .components(components)
+                    .subresource_range(range);
+                if sampled_only {
+                    ci = ci.push_next(&mut view_usage);
+                }
+                let view = self.device.create_image_view(&ci, None)?;
                 created_views.push(view);
                 Ok(view)
             };
@@ -654,71 +728,112 @@ impl ComputeRunner {
                 vk::Result,
             > = (|| {
                 let (view, alt_views) = match spec.shape {
-                    ImageShape::D3 { .. } => (
-                        make_aspect_view(vk::ImageViewType::TYPE_3D, 1, view_aspect, mips)?,
-                        [None, None],
-                    ),
+                    ImageShape::D3 { depth } => {
+                        let main = make_aspect_view_opts(
+                            vk::ImageViewType::TYPE_3D,
+                            1,
+                            view_aspect,
+                            mips,
+                            false,
+                        )?;
+                        let alts = if !is_depth && depth <= self.image_limits[3] {
+                            [
+                                Some(make_aspect_view_opts(
+                                    vk::ImageViewType::TYPE_2D,
+                                    1,
+                                    view_aspect,
+                                    1,
+                                    false,
+                                )?),
+                                Some(make_aspect_view_opts(
+                                    vk::ImageViewType::TYPE_2D_ARRAY,
+                                    depth,
+                                    view_aspect,
+                                    1,
+                                    false,
+                                )?),
+                            ]
+                        } else {
+                            [None, None]
+                        };
+                        (main, alts)
+                    }
                     ImageShape::Cube { cubes } => {
                         let ty = if cubes > 1 {
                             vk::ImageViewType::CUBE_ARRAY
                         } else {
                             vk::ImageViewType::CUBE
                         };
-                        // A cube view cannot be a storage view: storage binds the array.
-                        let main = if spec.storage {
-                            make_aspect_view(
-                                vk::ImageViewType::TYPE_2D_ARRAY,
-                                layers,
-                                view_aspect,
-                                mips,
-                            )?
-                        } else {
-                            make_aspect_view(ty, layers, view_aspect, mips)?
-                        };
+                        // A cube view cannot carry STORAGE usage: strip STORAGE
+                        // via ImageViewUsageCreateInfo while alt_views[1] keeps
+                        // the storage-compatible 2D array view.
+                        let main =
+                            make_aspect_view_opts(ty, layers, view_aspect, mips, spec.storage)?;
                         (
                             main,
                             [
-                                Some(make_aspect_view(
+                                Some(make_aspect_view_opts(
                                     vk::ImageViewType::TYPE_2D,
                                     1,
                                     view_aspect,
                                     mips,
+                                    false,
                                 )?),
-                                Some(make_aspect_view(
+                                Some(make_aspect_view_opts(
                                     vk::ImageViewType::TYPE_2D_ARRAY,
                                     layers,
                                     view_aspect,
                                     mips,
+                                    false,
                                 )?),
                             ],
                         )
                     }
                     ImageShape::D2 { layers } if layers > 1 => (
-                        make_aspect_view(
+                        make_aspect_view_opts(
                             vk::ImageViewType::TYPE_2D_ARRAY,
                             layers,
                             view_aspect,
                             mips,
+                            false,
                         )?,
                         [
-                            Some(make_aspect_view(
+                            Some(make_aspect_view_opts(
                                 vk::ImageViewType::TYPE_2D,
                                 1,
                                 view_aspect,
                                 mips,
+                                false,
                             )?),
-                            None,
+                            if cube_viewable(spec.width, spec.height, layers) {
+                                Some(make_aspect_view_opts(
+                                    cube_view_type(layers),
+                                    layers,
+                                    view_aspect,
+                                    mips,
+                                    spec.storage,
+                                )?)
+                            } else {
+                                None
+                            },
                         ],
                     ),
                     ImageShape::D2 { .. } => (
-                        make_aspect_view(vk::ImageViewType::TYPE_2D, 1, view_aspect, mips)?,
+                        make_aspect_view_opts(
+                            vk::ImageViewType::TYPE_2D,
+                            1,
+                            view_aspect,
+                            mips,
+                            false,
+                        )?,
                         [
                             None,
-                            Some(make_aspect_view(
+                            Some(make_aspect_view_opts(
                                 vk::ImageViewType::TYPE_2D_ARRAY,
                                 1,
                                 view_aspect,
                                 mips,
+                                false,
                             )?),
                         ],
                     ),
@@ -732,7 +847,7 @@ impl ComputeRunner {
                     } else {
                         vk::ImageViewType::TYPE_2D
                     };
-                    Some(make_aspect_view(ty, layers, aspect, 1)?)
+                    Some(make_aspect_view_opts(ty, layers, aspect, 1, false)?)
                 } else {
                     None
                 };
@@ -767,8 +882,140 @@ impl ComputeRunner {
                 mips,
                 storage: spec.storage,
                 pooled_slot,
+                components,
+                twin_format,
+                twin: None,
             })
         }
+    }
+
+    /// Sampled views of `img` in its [`GpuImage::twin_format`]: the same
+    /// texels read in the other encoding (sRGB / UNORM), with no copy.
+    pub fn make_twin(&self, img: &GpuImage) -> Result<GpuImage, GpuError> {
+        let format = img
+            .twin_format
+            .ok_or(GpuError::Unsupported("image has no other encoding"))?;
+        let layers = img.shape.layers();
+        let mut created: Vec<vk::ImageView> = Vec::new();
+        let mut make_with_levels = |ty: vk::ImageViewType,
+                                    layer_count: u32,
+                                    level_count: u32|
+         -> Result<vk::ImageView, vk::Result> {
+            let is_srgb = matches!(
+                format,
+                vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
+            );
+            let view_usage = if !is_srgb {
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE
+            } else {
+                vk::ImageUsageFlags::SAMPLED
+            };
+            let mut usage = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
+            let ci = vk::ImageViewCreateInfo::default()
+                .image(img.image)
+                .view_type(ty)
+                .format(format)
+                .components(img.components)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(level_count)
+                        .layer_count(layer_count),
+                )
+                .push_next(&mut usage);
+            // SAFETY: a view of a live image of ours, created MUTABLE_FORMAT
+            // with `format` in its format list.
+            let v = unsafe { self.device.create_image_view(&ci, None)? };
+            created.push(v);
+            Ok(v)
+        };
+        let built: Result<(vk::ImageView, [Option<vk::ImageView>; 2]), vk::Result> = (|| {
+            Ok(match img.shape {
+                ImageShape::D3 { depth } => {
+                    let main = make_with_levels(vk::ImageViewType::TYPE_3D, 1, img.mips)?;
+                    let alts = if depth <= self.image_limits[3] {
+                        [
+                            Some(make_with_levels(vk::ImageViewType::TYPE_2D, 1, 1)?),
+                            Some(make_with_levels(
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                depth,
+                                1,
+                            )?),
+                        ]
+                    } else {
+                        [None, None]
+                    };
+                    (main, alts)
+                }
+                ImageShape::Cube { cubes } => {
+                    let ty = if cubes > 1 {
+                        vk::ImageViewType::CUBE_ARRAY
+                    } else {
+                        vk::ImageViewType::CUBE
+                    };
+                    (
+                        make_with_levels(ty, layers, img.mips)?,
+                        [
+                            Some(make_with_levels(vk::ImageViewType::TYPE_2D, 1, img.mips)?),
+                            Some(make_with_levels(
+                                vk::ImageViewType::TYPE_2D_ARRAY,
+                                layers,
+                                img.mips,
+                            )?),
+                        ],
+                    )
+                }
+                ImageShape::D2 { layers } if layers > 1 => (
+                    make_with_levels(vk::ImageViewType::TYPE_2D_ARRAY, layers, img.mips)?,
+                    [
+                        Some(make_with_levels(vk::ImageViewType::TYPE_2D, 1, img.mips)?),
+                        if cube_viewable(img.width, img.height, layers) {
+                            Some(make_with_levels(cube_view_type(layers), layers, img.mips)?)
+                        } else {
+                            None
+                        },
+                    ],
+                ),
+                ImageShape::D2 { .. } => (
+                    make_with_levels(vk::ImageViewType::TYPE_2D, 1, img.mips)?,
+                    [
+                        None,
+                        Some(make_with_levels(
+                            vk::ImageViewType::TYPE_2D_ARRAY,
+                            1,
+                            img.mips,
+                        )?),
+                    ],
+                ),
+            })
+        })();
+        let (view, alt_views) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                for v in created {
+                    // SAFETY: just created, never used.
+                    unsafe { self.device.destroy_image_view(v, None) };
+                }
+                return Err(e.into());
+            }
+        };
+        Ok(GpuImage {
+            image: img.image,
+            memory: vk::DeviceMemory::null(),
+            view,
+            depth_stencil_attachment_view: None,
+            alt_views,
+            format,
+            width: img.width,
+            height: img.height,
+            shape: img.shape,
+            mips: img.mips,
+            storage: false,
+            pooled_slot: None,
+            components: img.components,
+            twin_format: None,
+            twin: None,
+        })
     }
 
     /// Replaces level 0 of a single-slice image with tightly packed rows
@@ -802,12 +1049,109 @@ impl ComputeRunner {
         let result = self.one_shot(|dev, cmd| {
             record_image_upload(dev, cmd, img, staging.buffer, &regions);
         });
-        self.free_bda_buffer(staging);
+        self.recycle_staging_buffer(staging);
         result
     }
 
+    /// Replaces level 0 of a single-slice linear image from `src` with an
+    /// explicit `row_pitch_texels` (`0` = tightly packed), avoiding `detile.slang`
+    /// and VRAM detile buffer allocations for 256-byte-pitched linear textures
+    /// (such as Bink 3840x2160 / 1920x1080 R8_UNORM video planes).
+    pub fn upload_image_linear_pitched(
+        &self,
+        img: &GpuImage,
+        src: &[u8],
+        row_pitch_texels: u32,
+        block: u32,
+    ) -> Result<(), GpuError> {
+        if packed_stencil_offset(img.format).is_some()
+            || matches!(
+                img.format,
+                vk::Format::D16_UNORM
+                    | vk::Format::D32_SFLOAT
+                    | vk::Format::D24_UNORM_S8_UINT
+                    | vk::Format::D32_SFLOAT_S8_UINT
+            )
+        {
+            return self.upload_image_levels(img, src, block);
+        }
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(row_pitch_texels)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: img.width,
+                height: img.height,
+                depth: 1,
+            });
+        let regions = [region];
+        let staging = self.image_staging(src)?;
+        let result = self.one_shot(|dev, cmd| {
+            record_image_upload(dev, cmd, img, staging.buffer, &regions);
+        });
+        self.recycle_staging_buffer(staging);
+        result
+    }
+
+    /// Acquires a host-visible staging `BdaBuffer` of at least `min_size` bytes
+    /// from the runner's pool, or allocates a new power-of-two buffer.
+    pub(crate) fn acquire_staging_buffer(
+        &self,
+        min_size: u64,
+    ) -> Result<crate::runner::BdaBuffer, GpuError> {
+        let want = min_size.max(4096);
+        let max_acceptable = want.max(64 * 1024).saturating_mul(4);
+        {
+            let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let best = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.0.size >= want && b.0.size <= max_acceptable)
+                .min_by_key(|(_, b)| b.0.size)
+                .map(|(i, _)| i);
+            if let Some(idx) = best {
+                return Ok(pool.swap_remove(idx).0);
+            }
+        }
+        self.alloc_bda_buffer(want.next_power_of_two())
+    }
+
+    /// Returns a host-visible staging `BdaBuffer` to the batch's pending list
+    /// (if a batch is open) or directly to `staging_pool` (up to 32 buffers /
+    /// 64 MiB), avoiding per-upload `vkAllocateMemory`/`vkFreeMemory` stalls.
+    pub(crate) fn recycle_staging_buffer(&self, buf: crate::runner::BdaBuffer) {
+        if let Some(buf) = self.keep_buffer_while_pending(buf) {
+            self.recycle_or_free_staging_buffer(buf);
+        }
+    }
+
+    /// Pushes a completed host-visible staging buffer back into `staging_pool`
+    /// if under budget, otherwise frees it via `free_bda_buffer`.
+    pub(crate) fn recycle_or_free_staging_buffer(&self, buf: crate::runner::BdaBuffer) {
+        const MAX_POOL_BUFFERS: usize = 32;
+        const MAX_POOL_BYTES: u64 = 64 * 1024 * 1024;
+        if buf.is_host_staging() {
+            let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let total_bytes: u64 = pool.iter().map(|b| b.0.size).sum();
+            if pool.len() < MAX_POOL_BUFFERS
+                && total_bytes.saturating_add(buf.size) <= MAX_POOL_BYTES
+            {
+                pool.push(crate::runner::KeptBuffer(buf));
+                return;
+            }
+        }
+        self.free_bda_buffer(buf);
+    }
+
     fn image_staging(&self, tight: &[u8]) -> Result<crate::runner::BdaBuffer, GpuError> {
-        let mut staging = self.alloc_bda_buffer(tight.len().max(4) as u64)?;
+        let mut staging = self.acquire_staging_buffer(tight.len().max(4) as u64)?;
         unsafe { staging.as_mut_slice::<u8>(tight.len()) }.copy_from_slice(tight);
         Ok(staging)
     }
@@ -869,8 +1213,44 @@ impl ComputeRunner {
     ) -> Result<(), GpuError> {
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
-        let pipeline = self.pipeline_for(&detile_words(), None)?;
+        let pipeline = self.pipeline_for_now(&detile_words(), None)?;
         let regions = copy_regions(img, tight_len, block);
+        // The kept pair when not deferred and no other upload holds it: grown to fit, reused.
+        if !crate::batch::in_title_work()
+            && let Ok(mut kept) = self.detile_scratch.try_lock()
+        {
+            let (want_src, want_tight) = (src.len().max(16) as u64, tight_len.max(16) as u64);
+            if kept[0].as_ref().is_none_or(|k| k.0.size < want_src) {
+                if let Some(old) = kept[0].take() {
+                    self.free_bda_buffer(old.0);
+                }
+                // Room to grow into: the next plane is often a little larger.
+                kept[0] = Some(crate::runner::KeptBuffer(
+                    self.alloc_bda_buffer(want_src.next_power_of_two())?,
+                ));
+            }
+            if kept[1].as_ref().is_none_or(|k| k.0.size < want_tight) {
+                if let Some(old) = kept[1].take() {
+                    self.free_bda_buffer(old.0);
+                }
+                kept[1] = Some(crate::runner::KeptBuffer(
+                    self.alloc_vram_bda_buffer(want_tight.next_power_of_two(), &[])?,
+                ));
+            }
+            let [Some(staging), Some(tight)] = &mut *kept else {
+                unreachable!()
+            };
+            // SAFETY: the staging buffer holds at least `src.len()` bytes.
+            unsafe { staging.0.as_mut_slice::<u8>(src.len()).copy_from_slice(src) };
+            let layout = self.pipe_layout;
+            let (src_bda, tight_bda, tight_buf) = (staging.0.bda, tight.0.bda, tight.0.buffer);
+            // `one_shot` waits for the work: the pair is free again after it.
+            return self.one_shot(|dev, cmd| unsafe {
+                record_detile_upload(
+                    dev, cmd, layout, pipeline, img, src_bda, tight_bda, tight_buf, jobs, &regions,
+                );
+            });
+        }
         let mut staging = self.alloc_bda_buffer(src.len().max(16) as u64)?;
         // SAFETY: the staging buffer holds `src.len()` bytes.
         unsafe { staging.as_mut_slice::<u8>(src.len()).copy_from_slice(src) };
@@ -962,11 +1342,11 @@ impl ComputeRunner {
             ));
         }
         let mirror_bda = mirror.bda;
-        let detile = self.pipeline_for(&detile_words(), None)?;
+        let detile = self.pipeline_for_now(&detile_words(), None)?;
         let scatter = if entries.is_empty() {
             None
         } else {
-            Some(self.pipeline_for(
+            Some(self.pipeline_for_now(
                 &crate::passes::spirv_words(strata_runtime_shaders::SCATTER_UPLOAD_SPV),
                 None,
             )?)
@@ -1026,11 +1406,9 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<PendingUpload, GpuError> {
-        // Work batched on this thread goes to the queue first.
-        let _ = self.flush_batch();
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
-        let pipeline = self.pipeline_for(&detile_words(), None)?;
+        let pipeline = self.pipeline_for_now(&detile_words(), None)?;
         let regions = copy_regions(img, tight_len, block);
         let mut staging = self.alloc_bda_buffer(src.len().max(16) as u64)?;
         // SAFETY: the staging buffer holds `src.len()` bytes.
@@ -1198,21 +1576,56 @@ impl ComputeRunner {
         depth: f32,
         stencil: u32,
     ) -> Result<(), GpuError> {
-        let aspect = aspect_of(img.format);
+        self.clear_image_aspects(img, true, true, color, depth, stencil)
+    }
+
+    /// Fills every level and slice of `img` for only the requested depth/stencil
+    /// aspects (or color), preserving any untouched aspect on partial clears.
+    pub fn clear_image_aspects(
+        &self,
+        img: &GpuImage,
+        clear_depth: bool,
+        clear_stencil: bool,
+        color: [u32; 4],
+        depth: f32,
+        stencil: u32,
+    ) -> Result<(), GpuError> {
+        let full_aspect = aspect_of(img.format);
+        let clear_aspect = if full_aspect == vk::ImageAspectFlags::COLOR {
+            full_aspect
+        } else {
+            let mut m = vk::ImageAspectFlags::empty();
+            if clear_depth {
+                m |= vk::ImageAspectFlags::DEPTH;
+            }
+            if clear_stencil {
+                m |= vk::ImageAspectFlags::STENCIL;
+            }
+            m & full_aspect
+        };
+        if clear_aspect.is_empty() {
+            return Ok(());
+        }
+        let partial = clear_aspect != full_aspect;
         let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(aspect)
+            .aspect_mask(clear_aspect)
             .level_count(img.mips)
             .layer_count(img.shape.layers());
         self.one_shot(|dev, cmd| unsafe {
-            // The clear replaces every subresource, including on first use.
+            // Full clears replace every subresource; partial depth-only or
+            // stencil-only clears must preserve the untouched aspect.
             barrier_image(
                 dev,
                 cmd,
                 img,
-                vk::ImageLayout::UNDEFINED,
+                if partial {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
                 vk::ImageLayout::GENERAL,
             );
-            if aspect == vk::ImageAspectFlags::COLOR {
+            if clear_aspect == vk::ImageAspectFlags::COLOR {
                 dev.cmd_clear_color_image(
                     cmd,
                     img.image,
@@ -1239,11 +1652,269 @@ impl ComputeRunner {
         })
     }
 
+    /// Copies mip level 0 of `src` into mip level 0 of `dst` on the GPU.
+    /// Both images must have matching dimensions, format, and layer count.
+    pub fn copy_image_level0(&self, src: &GpuImage, dst: &GpuImage) -> Result<(), GpuError> {
+        self.copy_image_subresource(src, 0, 0, dst, 0, 0, src.shape.layers())
+    }
+
+    /// Copies one mip level and layer range from `src` to `dst` on the GPU.
+    /// Both images must have matching aspect, compatible texel block size, and
+    /// matching mip-level dimensions.
+    pub fn copy_image_subresource(
+        &self,
+        src: &GpuImage,
+        src_mip: u32,
+        src_layer: u32,
+        dst: &GpuImage,
+        dst_mip: u32,
+        dst_layer: u32,
+        layer_count: u32,
+    ) -> Result<(), GpuError> {
+        let src_aspect = aspect_of(src.format);
+        let dst_aspect = aspect_of(dst.format);
+        let sw = (src.width >> src_mip).max(1);
+        let sh = (src.height >> src_mip).max(1);
+        let dw = (dst.width >> dst_mip).max(1);
+        let dh = (dst.height >> dst_mip).max(1);
+        if src_aspect != dst_aspect
+            || sw != dw
+            || sh != dh
+            || layer_count == 0
+            || src_mip >= src.mips
+            || dst_mip >= dst.mips
+            || src_layer.saturating_add(layer_count) > src.shape.layers()
+            || dst_layer.saturating_add(layer_count) > dst.shape.layers()
+            || !formats_copy_compatible(src.format, dst.format)
+        {
+            return Err(GpuError::Unsupported(
+                "copy_image_subresource requires matching dimensions, aspect, compatible formats, and valid subresources",
+            ));
+        }
+        let src_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(src_aspect)
+            .base_mip_level(src_mip)
+            .level_count(1)
+            .base_array_layer(src_layer)
+            .layer_count(layer_count);
+        let dst_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(dst_aspect)
+            .base_mip_level(dst_mip)
+            .level_count(1)
+            .base_array_layer(dst_layer)
+            .layer_count(layer_count);
+        let src_sub = vk::ImageSubresourceLayers::default()
+            .aspect_mask(src_aspect)
+            .mip_level(src_mip)
+            .base_array_layer(src_layer)
+            .layer_count(layer_count);
+        let dst_sub = vk::ImageSubresourceLayers::default()
+            .aspect_mask(dst_aspect)
+            .mip_level(dst_mip)
+            .base_array_layer(dst_layer)
+            .layer_count(layer_count);
+        let region = vk::ImageCopy::default()
+            .src_subresource(src_sub)
+            .dst_subresource(dst_sub)
+            .extent(vk::Extent3D {
+                width: sw,
+                height: sh,
+                depth: match src.shape {
+                    ImageShape::D3 { depth } => (depth >> src_mip).max(1),
+                    _ => 1,
+                },
+            });
+        self.one_shot(|dev, cmd| unsafe {
+            barrier_range(
+                dev,
+                cmd,
+                src.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_range,
+            );
+            barrier_range(
+                dev,
+                cmd,
+                dst.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                dst_range,
+            );
+            dev.cmd_copy_image(
+                cmd,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            barrier_range(
+                dev,
+                cmd,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                src_range,
+            );
+            barrier_range(
+                dev,
+                cmd,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                dst_range,
+            );
+        })
+    }
+
+    /// Deferred GPU-only cross-aspect copy (e.g. `D16_UNORM <-> R16_UNORM`,
+    /// `D32_SFLOAT <-> R32_SFLOAT`) via a pooled staging buffer, avoiding
+    /// synchronous CPU readback/retile stalls.
+    pub fn copy_image_cross_aspect(
+        &self,
+        src: &GpuImage,
+        dst: &GpuImage,
+        layer_count: u32,
+    ) -> Result<(), GpuError> {
+        let Some(bpe) = formats_cross_aspect_compatible(src.format, dst.format) else {
+            return Err(GpuError::Unsupported(
+                "copy_image_cross_aspect: incompatible formats",
+            ));
+        };
+        if src.width != dst.width
+            || src.height != dst.height
+            || layer_count == 0
+            || layer_count > src.shape.layers()
+            || layer_count > dst.shape.layers()
+        {
+            return Err(GpuError::Unsupported(
+                "copy_image_cross_aspect: mismatched dimensions or layers",
+            ));
+        }
+        let total = u64::from(src.width) * u64::from(src.height) * u64::from(layer_count) * bpe;
+        let staging = self.alloc_bda_buffer(total.max(16))?;
+        let src_aspect = aspect_of(src.format);
+        let dst_aspect = aspect_of(dst.format);
+        let src_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(src_aspect)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(layer_count);
+        let dst_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(dst_aspect)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(layer_count);
+        let extent = vk::Extent3D {
+            width: src.width,
+            height: src.height,
+            depth: 1,
+        };
+        let src_copy = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(src_aspect)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(layer_count),
+            )
+            .image_extent(extent);
+        let dst_copy = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(dst_aspect)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(layer_count),
+            )
+            .image_extent(extent);
+        let res = self.one_shot(|dev, cmd| unsafe {
+            barrier_range(
+                dev,
+                cmd,
+                src.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_range,
+            );
+            dev.cmd_copy_image_to_buffer(
+                cmd,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                staging.buffer,
+                &[src_copy],
+            );
+            let buf_barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&buf_barrier),
+            );
+            barrier_range(
+                dev,
+                cmd,
+                dst.image,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                dst_range,
+            );
+            dev.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[dst_copy],
+            );
+            barrier_range(
+                dev,
+                cmd,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                src_range,
+            );
+            barrier_range(
+                dev,
+                cmd,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                dst_range,
+            );
+        });
+        self.free_bda_buffer(staging);
+        res
+    }
+
     pub fn destroy_image(&self, img: GpuImage) {
         // A batched submission may still use it: destroyed when that is done.
-        let Some(img) = self.keep_image_while_pending(img) else {
+        let Some(mut img) = self.keep_image_while_pending(img) else {
             return;
         };
+        // Its other-encoding views go first (the image and memory are this one's).
+        if let Some(twin) = img.twin.take() {
+            let views = std::iter::once(twin.view)
+                .chain(twin.alt_views.iter().copied().flatten())
+                .collect::<Vec<_>>();
+            self.forget_descriptors(
+                &views
+                    .iter()
+                    .map(|&v| ash::vk::Handle::as_raw(v))
+                    .collect::<Vec<_>>(),
+            );
+            for v in views {
+                // SAFETY: no submission uses it (as for the image below).
+                unsafe { self.device.destroy_image_view(v, None) };
+            }
+        }
         let views = [Some(img.view), img.depth_stencil_attachment_view]
             .into_iter()
             .chain(img.alt_views.iter().copied())
@@ -1553,27 +2224,10 @@ impl ComputeRunner {
         wait: Option<vk::Semaphore>,
         f: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), GpuError> {
-        // SAFETY: a command buffer from our pool, submitted and waited on.
+        // SAFETY: a command buffer from our pool, recorded into the open batch
+        // or submitted and waited on.
         let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            let cmd = self.take_main_cmd()?;
-            let record = self
-                .device
-                .begin_command_buffer(
-                    cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .and_then(|()| {
-                    f(&self.device, cmd);
-                    self.device.end_command_buffer(cmd)
-                });
-            if let Err(error) = record {
-                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
-                return Err(error.into());
-            }
-            self.submit_command_buffer_and_wait(cmd, wait)
-        }
+        unsafe { self.record_or_submit(wait, f) }
     }
 }
 
@@ -1905,6 +2559,110 @@ pub fn needs_depth_array_render_pass_fallback(
     is_amd_windows && base_array_layer > 0 && layer_count == 1
 }
 
+/// The same texels in the other encoding (UNORM / sRGB), for an image a
+/// title renders in one and samples in the other.
+pub fn srgb_twin_format(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::R8G8B8A8_UNORM => Some(vk::Format::R8G8B8A8_SRGB),
+        vk::Format::R8G8B8A8_SRGB => Some(vk::Format::R8G8B8A8_UNORM),
+        vk::Format::B8G8R8A8_UNORM => Some(vk::Format::B8G8R8A8_SRGB),
+        vk::Format::B8G8R8A8_SRGB => Some(vk::Format::B8G8R8A8_UNORM),
+        _ => None,
+    }
+}
+
+/// Alternate sampled view format for a `MUTABLE_FORMAT` image: sRGB/UNORM pairs
+/// plus 32-bit `R32_SFLOAT`/`R32_UINT` <-> `E5B9G9R9_UFLOAT_PACK32` light buffers
+/// (ref: `vodka/crates/larp-gpu/src/formatviews.rs`).
+pub fn alias_twin_format(format: vk::Format) -> Option<vk::Format> {
+    if let Some(srgb) = srgb_twin_format(format) {
+        return Some(srgb);
+    }
+    match format {
+        vk::Format::R32_SFLOAT | vk::Format::R32_UINT => Some(vk::Format::E5B9G9R9_UFLOAT_PACK32),
+        vk::Format::E5B9G9R9_UFLOAT_PACK32 => Some(vk::Format::R32_UINT),
+        _ => None,
+    }
+}
+
+/// Whether two images of different aspects (depth vs color) have identical
+/// texel bit layouts (`D16_UNORM <-> R16_UNORM`, `D32_SFLOAT <-> R32_SFLOAT/R32_UINT`).
+pub fn formats_cross_aspect_compatible(a: vk::Format, b: vk::Format) -> Option<u64> {
+    match (a, b) {
+        (vk::Format::D16_UNORM, vk::Format::R16_UNORM | vk::Format::R16_UINT)
+        | (vk::Format::R16_UNORM | vk::Format::R16_UINT, vk::Format::D16_UNORM) => Some(2),
+        (vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT | vk::Format::R32_UINT)
+        | (vk::Format::R32_SFLOAT | vk::Format::R32_UINT, vk::Format::D32_SFLOAT) => Some(4),
+        _ => None,
+    }
+}
+
+/// Whether `vkCmdCopyImage` may copy directly between `a` and `b` (same format
+/// or same texel-size color compatibility class).
+pub fn formats_copy_compatible(a: vk::Format, b: vk::Format) -> bool {
+    if a == b {
+        return true;
+    }
+    let is_16bit_color = |f: vk::Format| {
+        matches!(
+            f,
+            vk::Format::R16_SFLOAT
+                | vk::Format::R16_UNORM
+                | vk::Format::R16_UINT
+                | vk::Format::R16_SINT
+                | vk::Format::R8G8_UNORM
+                | vk::Format::R8G8_UINT
+                | vk::Format::R8G8_SINT
+                | vk::Format::A1R5G5B5_UNORM_PACK16
+                | vk::Format::R5G6B5_UNORM_PACK16
+        )
+    };
+    let is_32bit_color = |f: vk::Format| {
+        matches!(
+            f,
+            vk::Format::R8G8B8A8_UNORM
+                | vk::Format::R8G8B8A8_SRGB
+                | vk::Format::B8G8R8A8_UNORM
+                | vk::Format::B8G8R8A8_SRGB
+                | vk::Format::R32_SFLOAT
+                | vk::Format::R32_UINT
+                | vk::Format::R32_SINT
+                | vk::Format::E5B9G9R9_UFLOAT_PACK32
+                | vk::Format::B10G11R11_UFLOAT_PACK32
+                | vk::Format::A2B10G10R10_UNORM_PACK32
+                | vk::Format::A2R10G10B10_UNORM_PACK32
+                | vk::Format::R16G16_SFLOAT
+                | vk::Format::R16G16_UNORM
+                | vk::Format::R16G16_UINT
+                | vk::Format::R16G16_SINT
+        )
+    };
+    let is_64bit_color = |f: vk::Format| {
+        matches!(
+            f,
+            vk::Format::R16G16B16A16_SFLOAT
+                | vk::Format::R16G16B16A16_UNORM
+                | vk::Format::R16G16B16A16_UINT
+                | vk::Format::R16G16B16A16_SINT
+                | vk::Format::R32G32_SFLOAT
+                | vk::Format::R32G32_UINT
+                | vk::Format::R32G32_SINT
+        )
+    };
+    let is_128bit_color = |f: vk::Format| {
+        matches!(
+            f,
+            vk::Format::R32G32B32A32_SFLOAT
+                | vk::Format::R32G32B32A32_UINT
+                | vk::Format::R32G32B32A32_SINT
+        )
+    };
+    (is_16bit_color(a) && is_16bit_color(b))
+        || (is_32bit_color(a) && is_32bit_color(b))
+        || (is_64bit_color(a) && is_64bit_color(b))
+        || (is_128bit_color(a) && is_128bit_color(b))
+}
+
 /// Returns the `(sampled/attachment, storage)` format pair for `VkImageFormatListCreateInfo`
 /// mutable UAV emulation (`R9G9B9E5`, `B5G5R5A1`, sRGB, Item 6).
 pub fn mutable_uav_format_list(format: vk::Format) -> Option<[vk::Format; 2]> {
@@ -2124,6 +2882,81 @@ pub(crate) unsafe fn barrier_image(
     }
 }
 
+/// GPU-only attachment barrier before `cmd_begin_rendering` (omits `HOST`
+/// stage/access inside deferred batches, since `vkQueueSubmit` already
+/// synchronizes prior host writes and `batch.rs` emits one host-read barrier
+/// at batch end).
+pub(crate) unsafe fn barrier_image_for_attachment(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    img: &GpuImage,
+) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        )
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(img.image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect_of(img.format))
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )];
+    unsafe {
+        dev.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&b),
+        );
+    }
+}
+
+/// GPU-only attachment barrier after `cmd_end_rendering` (omits `HOST`
+/// stage/access inside deferred batches).
+pub(crate) unsafe fn barrier_image_after_attachment(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    img: &GpuImage,
+) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+        )
+        .src_access_mask(
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        )
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(img.image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect_of(img.format))
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )];
+    unsafe {
+        dev.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&b),
+        );
+    }
+}
+
 unsafe fn barrier_range(
     dev: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -2323,8 +3156,6 @@ impl ComputeRunner {
         tight: &[u8],
         block: u32,
     ) -> Result<Option<PendingUpload>, GpuError> {
-        // Work batched on this thread goes to the queue first.
-        let _ = self.flush_batch();
         let Some(t) = &self.transfer else {
             return Ok(None);
         };
@@ -2856,5 +3687,43 @@ mod detile_job_validation_tests {
             validate_image_view_bounds(4, 1, 8, vk::ImageViewType::TYPE_3D, ok_range, 2, 3),
             Err(vk::Result::ERROR_VALIDATION_FAILED_EXT)
         );
+    }
+
+    #[test]
+    fn cube_on_storage_array_and_2d_on_3d_views() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let cube_arr = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::R8G8B8A8_UNORM,
+                width: 16,
+                height: 16,
+                shape: ImageShape::D2 { layers: 6 },
+                mips: 1,
+                storage: true,
+                components: vk::ComponentMapping::default(),
+            })
+            .expect("storage 6-layer 2D array");
+        assert!(cube_arr.view_for(ImageDim::Cube).is_some());
+        assert!(cube_arr.view_for(ImageDim::D2Array).is_some());
+        assert!(cube_arr.view_for(ImageDim::D2).is_some());
+        runner.destroy_image(cube_arr);
+
+        let vol = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::R8G8B8A8_UNORM,
+                width: 16,
+                height: 16,
+                shape: ImageShape::D3 { depth: 17 },
+                mips: 2,
+                storage: false,
+                components: vk::ComponentMapping::default(),
+            })
+            .expect("3D volume with 2D/2DArray views");
+        assert!(vol.view_for(ImageDim::D3).is_some());
+        assert!(vol.view_for(ImageDim::D2).is_some());
+        assert!(vol.view_for(ImageDim::D2Array).is_some());
+        runner.destroy_image(vol);
     }
 }

@@ -300,6 +300,16 @@ fn compute_xg_planes(desc: &XgResourceDesc) -> Option<(Vec<XgPlane>, u32, u64, u
     Some((planes, mips, total_size, alignment))
 }
 
+/// Computes the console texture `(size, alignment)` footprint using `xg` surface layout rules.
+pub(crate) fn resource_footprint(desc: &XgResourceDesc) -> Option<(u64, u64)> {
+    let (_, _, total_size, layout_align) = compute_xg_planes(desc)?;
+    let align = desc.alignment.max(layout_align);
+    if !align.is_power_of_two() {
+        return None;
+    }
+    Some((total_size.checked_next_multiple_of(align)?, align))
+}
+
 /// `HRESULT XGCreateTextureComputer(const D3D12_RESOURCE_DESC* desc,
 /// XGTextureAddressComputer** out_computer)`.
 pub unsafe extern "system" fn xg_create_texture_computer(
@@ -359,11 +369,7 @@ fn mip_out(desc: &XgResourceDesc, l: &SurfaceLayout, i: usize) -> XgMipOut {
     let block = l.desc.block_dim;
     let three_d = desc.dimension == TEXTURE_3D;
     let array = u32::from(desc.depth_or_array).max(1);
-    let depth_pitch = if three_d {
-        m.depth.next_multiple_of(l.block[2].max(1))
-    } else {
-        1
-    };
+    let depth_pitch = if three_d { m.depth_pitch } else { 1 };
     let mut out = XgMipOut {
         pitch_texels: m.pitch * block,
         pitch_bytes: m.pitch * l.desc.element_bytes,
@@ -389,7 +395,7 @@ fn mip_out(desc: &XgResourceDesc, l: &SurfaceLayout, i: usize) -> XgMipOut {
         out.swizzle = tail_swizzle(l.desc.swizzle);
         if l.thick {
             out.slice_size = l.alignment / u64::from(l.block[2].max(1));
-            out.tail_position = m.tail_offset;
+            out.tail_position = m.tail_x | (m.tail_y << 11);
         } else {
             out.offset = u64::from(m.tail_offset);
             out.slice_size = slice;
@@ -817,5 +823,35 @@ mod tests {
             }
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn aligned_resource_size_uses_gfx10_footprint_and_alignment() {
+        use crate::d3d12_abi::aligned_resource_size;
+        use crate::d3d12_types::{DIMENSION_TEXTURE2D, ResourceDesc};
+
+        // SW_4KB_S (0x105) BC7 256x256 single-mip keeps 4 KiB alignment instead of PC 64 KiB.
+        let desc_4kb = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 98, // DXGI_FORMAT_BC7_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0x105, // SWIZZLED | SW_4KB_S
+            flags: 0,
+        };
+        assert_eq!(aligned_resource_size(&desc_4kb), (65_536, 4096));
+
+        // SW_64KB_S (0x109) BC7 256x256 9-mip chain includes tail block + mip 0 = 131072, 64 KiB align.
+        let desc_64kb = ResourceDesc {
+            mip_levels: 9,
+            layout: 0x109, // SWIZZLED | SW_64KB_S
+            ..desc_4kb
+        };
+        assert_eq!(aligned_resource_size(&desc_64kb), (131_072, 65_536));
     }
 }

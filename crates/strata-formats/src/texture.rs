@@ -921,8 +921,16 @@ impl Swizzle {
         })
     }
 
+    pub const fn is_standard(self) -> bool {
+        matches!(self.0, 1 | 5 | 9 | 17 | 21 | 25)
+    }
+
     pub const fn is_display(self) -> bool {
         matches!(self.0, 2 | 6 | 10 | 18 | 22 | 26)
+    }
+
+    pub const fn is_z_order(self) -> bool {
+        self.0 == 24
     }
 
     pub const fn is_xor(self) -> bool {
@@ -967,10 +975,13 @@ pub struct MipLayout {
     pub depth: u32,
     pub pitch: u32,
     pub rows: u32,
+    pub depth_pitch: u32,
     pub offset: u64,
     pub size_bytes: u64,
     pub in_tail: bool,
     pub tail_offset: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1060,6 +1071,16 @@ const MICRO_PATTERNS: [[&[u8; 16]; 5]; 3] = [
 
 const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
 const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4], [2, 2, 4]];
+const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
+
+fn mip_dim(texels: u32, mip: u32, block: u32) -> u32 {
+    texels.checked_shr(mip).unwrap_or(0).max(1).div_ceil(block)
+}
+
+fn padded_mip_dim(texels: u32, mip: u32, block: u32) -> u32 {
+    let div = 1u32.checked_shl(mip).unwrap_or(u32::MAX);
+    texels.max(1).div_ceil(block).div_ceil(div)
+}
 
 fn build_pattern(kind: usize, element_log2: u32, block_log2: u32) -> SwizzlePattern {
     let mut axes: [Vec<u32>; 3] = Default::default();
@@ -1105,6 +1126,8 @@ impl SurfaceLayout {
     pub fn compute(desc: &SurfaceDesc) -> Result<Self, LayoutError> {
         let d = *desc;
         let block_log2 = d.swizzle.block_log2().ok_or(LayoutError::Invalid)?;
+        let elem_log2 = d.element_bytes.trailing_zeros();
+        let samples_log2 = d.samples.trailing_zeros();
         if d.width == 0
             || d.height == 0
             || d.depth == 0
@@ -1118,64 +1141,53 @@ impl SurfaceLayout {
             || !matches!(d.block_dim, 1 | 4)
             || !d.samples.is_power_of_two()
             || d.samples > 8
+            || !(d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
+            || (d.dimension == Dimension::Tex1d && d.height != 1)
+            || (d.dimension == Dimension::Tex3d
+                && !matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27))
+            || (block_log2 != 0 && block_log2 < elem_log2 + samples_log2)
         {
             return Err(LayoutError::Invalid);
         }
 
-        let elem_log2 = d.element_bytes.trailing_zeros();
-        let thick = d.dimension == Dimension::Tex3d && d.swizzle != Swizzle::LINEAR;
+        let bpe = u64::from(d.element_bytes);
+        let three_d = d.dimension == Dimension::Tex3d;
 
         if d.swizzle == Swizzle::LINEAR {
-            let pitch_align = 256u32 / d.element_bytes;
+            let pitch_align = (256u32 / d.element_bytes).max(1);
             let mut mips = Vec::with_capacity(d.mips as usize);
             let mut offset = 0u64;
-            for mip in 0..d.mips {
-                let w = d
-                    .width
-                    .checked_shr(mip)
-                    .unwrap_or(0)
-                    .max(1)
-                    .div_ceil(d.block_dim);
-                let h = d
-                    .height
-                    .checked_shr(mip)
-                    .unwrap_or(0)
-                    .max(1)
-                    .div_ceil(d.block_dim);
-                let z = if d.dimension == Dimension::Tex3d {
-                    d.depth.checked_shr(mip).unwrap_or(0).max(1)
-                } else {
-                    1
-                };
-                let pitch = w.next_multiple_of(pitch_align.max(1));
-                let size_bytes =
-                    u64::from(pitch) * u64::from(h) * u64::from(z) * u64::from(d.element_bytes);
+            for mip in (0..d.mips).rev() {
+                let w = mip_dim(d.width, mip, d.block_dim);
+                let h = padded_mip_dim(d.height, mip, d.block_dim);
+                let pitch = padded_mip_dim(d.width, mip, d.block_dim).next_multiple_of(pitch_align);
+                let z = if three_d { mip_dim(d.depth, mip, 1) } else { 1 };
+                let size_bytes = u64::from(pitch) * u64::from(h) * bpe;
                 mips.push(MipLayout {
                     width: w,
-                    height: h,
+                    height: mip_dim(d.height, mip, d.block_dim),
                     depth: z,
                     pitch,
                     rows: h,
+                    depth_pitch: if three_d { d.depth } else { 1 },
                     offset,
                     size_bytes,
                     in_tail: false,
                     tail_offset: 0,
+                    tail_x: 0,
+                    tail_y: 0,
                 });
-                offset += size_bytes.next_multiple_of(256);
+                offset += size_bytes;
             }
-            let slices = if d.dimension == Dimension::Tex3d {
-                1
-            } else {
-                d.depth
-            };
+            mips.reverse();
             let slice_size = offset.max(256);
             return Ok(Self {
                 desc: d,
-                block: [pitch_align.max(1), 1, 1],
+                block: [pitch_align, 1, 1],
                 thick: false,
-                slices,
+                slices: d.depth,
                 slice_size,
-                total_size: slice_size * u64::from(slices),
+                total_size: slice_size * u64::from(d.depth),
                 alignment: 256,
                 first_tail_mip: d.mips,
                 mips,
@@ -1185,6 +1197,7 @@ impl SurfaceLayout {
         }
 
         let block_bytes = 1u64 << block_log2;
+        let thick = three_d && (d.swizzle.is_standard() || d.swizzle.is_display());
         let kind = if thick {
             2
         } else if d.swizzle.is_display() {
@@ -1195,107 +1208,199 @@ impl SurfaceLayout {
         let pattern = shared_pattern(kind, elem_log2, block_log2);
 
         let block = if thick {
-            let mut b = BLOCK_256_3D[elem_log2 as usize];
-            let extra = block_log2 - 8;
-            let order = [1usize, 0, 2];
-            for i in 0..extra as usize {
-                b[order[i % 3]] *= 2;
+            if block_log2 < 10 {
+                BLOCK_256_3D[elem_log2 as usize]
+            } else {
+                let amp = (block_log2 - 10) / 3;
+                let rest = (block_log2 - 10) % 3;
+                let b = BLOCK_1K_3D[elem_log2 as usize];
+                [
+                    b[0] << amp,
+                    b[1] << (amp + rest / 2),
+                    b[2] << (amp + u32::from(rest != 0)),
+                ]
             }
-            b
         } else {
-            let [mut bx, mut by] = BLOCK_256_2D[elem_log2 as usize];
-            let extra = block_log2 - 8;
-            for i in 0..extra {
-                if i % 2 == 0 {
-                    by *= 2;
-                } else {
-                    bx *= 2;
-                }
-            }
-            [bx, by, 1]
+            let elements_log2 = block_log2 - elem_log2 - samples_log2;
+            let wide = samples_log2 & 1 == 0 || block_log2 & 1 != 0;
+            let w = (elements_log2 + u32::from(wide)) / 2;
+            [1 << w, 1 << (elements_log2 - w), 1]
         };
 
-        let mut mips = Vec::with_capacity(d.mips as usize);
-        let mut offset = 0u64;
-        let mut first_tail_mip = d.mips;
-        let mut tail_cursor = 0u32;
-
-        for mip in 0..d.mips {
-            let w = d
-                .width
-                .checked_shr(mip)
-                .unwrap_or(0)
-                .max(1)
-                .div_ceil(d.block_dim);
-            let h = d
-                .height
-                .checked_shr(mip)
-                .unwrap_or(0)
-                .max(1)
-                .div_ceil(d.block_dim);
-            let z = if d.dimension == Dimension::Tex3d {
-                d.depth.checked_shr(mip).unwrap_or(0).max(1)
+        let slices_padded = d.depth.next_multiple_of(block[2]);
+        let mip_depth = |i: u32| {
+            if thick {
+                padded_mip_dim(d.depth, i, 1)
             } else {
                 1
-            };
-            let in_tail = block_log2 >= 12
-                && mip > 0
-                && w <= block[0] / 2
-                && h <= block[1] / 2
-                && z <= block[2];
-            if in_tail {
-                if first_tail_mip == d.mips {
-                    first_tail_mip = mip;
+            }
+        };
+        let depth_of = |i: u32| if three_d { mip_dim(d.depth, i, 1) } else { 1 };
+
+        let mut mips = Vec::with_capacity(d.mips as usize);
+        let mut first_tail_mip = d.mips;
+        let mut slice_size = 0u64;
+
+        if d.mips == 1 {
+            let w = mip_dim(d.width, 0, d.block_dim);
+            let h = mip_dim(d.height, 0, d.block_dim);
+            let pitch = w.next_multiple_of(block[0]);
+            let rows = h.next_multiple_of(block[1]);
+            slice_size = u64::from(pitch)
+                * u64::from(rows)
+                * if thick { u64::from(slices_padded) } else { 1 }
+                * bpe
+                * u64::from(d.samples);
+            mips.push(MipLayout {
+                width: w,
+                height: h,
+                depth: depth_of(0),
+                pitch,
+                rows,
+                depth_pitch: if three_d { slices_padded } else { 1 },
+                offset: 0,
+                size_bytes: slice_size,
+                in_tail: false,
+                tail_offset: 0,
+                tail_x: 0,
+                tail_y: 0,
+            });
+        } else {
+            // GetMipTailDim
+            let mut tail_max = block;
+            if thick {
+                match block_log2 % 3 {
+                    0 => tail_max[1] >>= 1,
+                    1 => tail_max[0] >>= 1,
+                    _ => tail_max[2] >>= 1,
                 }
-                let sub_bytes =
-                    (u64::from(w) * u64::from(h) * u64::from(z) * u64::from(d.element_bytes))
-                        .next_multiple_of(256);
-                let tail_off = tail_cursor;
-                tail_cursor = tail_cursor.saturating_add(sub_bytes as u32);
-                mips.push(MipLayout {
-                    width: w,
-                    height: h,
-                    depth: z,
-                    pitch: w.next_multiple_of(1),
-                    rows: h,
-                    offset: 0,
-                    size_bytes: sub_bytes,
-                    in_tail: true,
-                    tail_offset: tail_off,
-                });
             } else {
-                let bx = w.div_ceil(block[0]);
-                let by = h.div_ceil(block[1]);
-                let bz = z.div_ceil(block[2]);
-                let size_bytes = u64::from(bx) * u64::from(by) * u64::from(bz) * block_bytes;
+                tail_max[0] >>= 1;
+            }
+            // GetMaxNumMipsInTail; 256-byte blocks have no tail.
+            let effective = if thick {
+                block_log2 - (block_log2 - 8) / 3
+            } else {
+                block_log2
+            };
+            let max_in_tail = match effective {
+                8 => 0,
+                9..=11 => 1 + (1 << (effective - 9)),
+                _ => effective - 4,
+            };
+            // dsMipmapHtileFix
+            let mut fixed = tail_max;
+            if d.swizzle.is_z_order() && elem_log2 <= 1 {
+                let b = BLOCK_256_2D[elem_log2 as usize];
+                fixed[0] /= b[0] / BLOCK_256_2D[2][0];
+                fixed[1] /= b[1] / BLOCK_256_2D[2][1];
+            }
+            let mut sizes = [0u64; 16];
+            for i in 0..d.mips {
+                let pw = padded_mip_dim(d.width, i, d.block_dim);
+                let ph = padded_mip_dim(d.height, i, d.block_dim);
+                if pw <= fixed[0]
+                    && ph <= fixed[1]
+                    && (!thick || mip_depth(i) <= fixed[2])
+                    && d.mips - i <= max_in_tail
+                {
+                    first_tail_mip = i;
+                    slice_size += if thick {
+                        block_bytes
+                    } else {
+                        block_bytes / u64::from(block[2])
+                    };
+                    break;
+                }
+                let pitch = pw.next_multiple_of(block[0]);
+                let rows = ph.next_multiple_of(block[1]);
+                let depth = mip_depth(i).next_multiple_of(block[2]);
+                let one = u64::from(pitch) * u64::from(rows) * bpe;
+                let size = if thick { one * u64::from(depth) } else { one };
+                slice_size += size;
+                sizes[i as usize] = size;
                 mips.push(MipLayout {
-                    width: w,
-                    height: h,
-                    depth: z,
-                    pitch: bx * block[0],
-                    rows: by * block[1],
-                    offset,
-                    size_bytes,
+                    width: mip_dim(d.width, i, d.block_dim),
+                    height: mip_dim(d.height, i, d.block_dim),
+                    depth: depth_of(i),
+                    pitch,
+                    rows,
+                    depth_pitch: if three_d { depth } else { 1 },
+                    offset: 0,
+                    size_bytes: size,
                     in_tail: false,
                     tail_offset: 0,
+                    tail_x: 0,
+                    tail_y: 0,
                 });
-                offset += size_bytes;
             }
-        }
-        if first_tail_mip < d.mips {
-            let tail_block_offset = offset;
-            for m in &mut mips[first_tail_mip as usize..] {
-                m.offset = tail_block_offset;
+            // Place standard mips smallest-up after the tail block at offset 0.
+            let mut off = if first_tail_mip < d.mips {
+                block_bytes
+            } else {
+                0
+            };
+            for i in (0..first_tail_mip as usize).rev() {
+                mips[i].offset = off;
+                off += sizes[i];
             }
-            offset += block_bytes;
+            let micro = if thick {
+                let b = BLOCK_256_3D[elem_log2 as usize];
+                [b[0], b[1]]
+            } else {
+                BLOCK_256_2D[elem_log2 as usize]
+            };
+            let (mut pitch, mut rows) = (tail_max[0], tail_max[1]);
+            for i in first_tail_mip..d.mips {
+                let m = max_in_tail - 1 - (i - first_tail_mip);
+                let tail_byte_off = if m > 6 { 16u32 << m } else { m << 8 };
+                let bits = |from: u32| -> u32 {
+                    (0..6)
+                        .map(|b| ((tail_byte_off >> (from + 2 * b)) & 1) << b)
+                        .sum()
+                };
+                let (mut x, mut y) = (bits(9), bits(8));
+                if block_log2 & 1 != 0 {
+                    std::mem::swap(&mut x, &mut y);
+                    if elem_log2 & 1 != 0 {
+                        y = (y << 1) | (x & 1);
+                        x >>= 1;
+                    }
+                }
+                let tx = x * micro[0];
+                let ty = y * micro[1];
+                let tail_offset = if thick {
+                    pattern[0].get(tx as usize).copied().unwrap_or(0)
+                        | pattern[1].get(ty as usize).copied().unwrap_or(0)
+                        | pattern[2].first().copied().unwrap_or(0)
+                } else {
+                    tail_byte_off
+                };
+                let depth_pitch = if thick {
+                    mip_depth(i).next_multiple_of(BLOCK_256_3D[elem_log2 as usize][2])
+                } else {
+                    1
+                };
+                mips.push(MipLayout {
+                    width: mip_dim(d.width, i, d.block_dim),
+                    height: mip_dim(d.height, i, d.block_dim),
+                    depth: depth_of(i),
+                    pitch,
+                    rows,
+                    depth_pitch,
+                    offset: 0,
+                    size_bytes: u64::from(pitch) * u64::from(rows) * bpe,
+                    in_tail: true,
+                    tail_offset,
+                    tail_x: tx,
+                    tail_y: ty,
+                });
+                pitch = (pitch >> 1).max(micro[0]);
+                rows = (rows >> 1).max(micro[1]);
+            }
         }
 
-        let slices = if d.dimension == Dimension::Tex3d {
-            1
-        } else {
-            d.depth
-        };
-        let slice_size = offset.max(block_bytes);
+        let slices = if thick { 1 } else { slices_padded / block[2] };
         Ok(Self {
             desc: d,
             block,
@@ -1337,57 +1442,71 @@ impl SurfaceLayout {
     /// Compute the byte offset of element `(x, y, z)` in `(mip, slice)`.
     pub fn element_offset(&self, mip: u32, slice: u32, x: u32, y: u32, z: u32) -> Option<u64> {
         let m = self.mips.get(mip as usize)?;
-        if x >= m.width || y >= m.height || z >= m.depth || slice >= self.slices {
+        if x >= m.width || y >= m.height || z >= m.depth {
             return None;
         }
+        let logical_z = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return None;
+            }
+            z
+        } else {
+            if z != 0 {
+                return None;
+            }
+            slice
+        };
+        let (phys_slice, inner_z) = if self.thick {
+            (logical_z / self.block[2], logical_z % self.block[2])
+        } else {
+            if logical_z >= self.slices {
+                return None;
+            }
+            (logical_z, 0)
+        };
         if let Some(config) = self.render_xor {
             return Some(config.offset(x as usize, y as usize) as u64);
         }
-        let slice_base = u64::from(slice) * self.slice_size;
         if self.desc.swizzle == Swizzle::LINEAR {
-            let row_bytes = u64::from(m.pitch) * u64::from(self.desc.element_bytes);
-            let plane_bytes = row_bytes * u64::from(m.rows);
-            return Some(
-                slice_base
-                    + m.offset
-                    + u64::from(z) * plane_bytes
-                    + u64::from(y) * row_bytes
-                    + u64::from(x) * u64::from(self.desc.element_bytes),
-            );
+            let base = u64::from(phys_slice) * self.slice_size + m.offset;
+            let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
+            return Some(base + row * u64::from(self.desc.element_bytes));
         }
-        if m.in_tail {
-            let linear_elem = (u64::from(z) * u64::from(m.height) + u64::from(y))
-                * u64::from(m.width)
-                + u64::from(x);
-            return Some(
-                slice_base
-                    + m.offset
-                    + u64::from(m.tail_offset)
-                    + linear_elem * u64::from(self.desc.element_bytes),
-            );
-        }
-        let bx = x / self.block[0];
-        let by = y / self.block[1];
-        let bz = z / self.block[2];
-        let lx = (x % self.block[0]) as usize;
-        let ly = (y % self.block[1]) as usize;
-        let lz = (z % self.block[2]) as usize;
+        let slab = u64::from(m.pitch)
+            * u64::from(m.rows)
+            * u64::from(self.block[2])
+            * u64::from(self.desc.element_bytes);
+        let base = if self.thick {
+            m.offset + u64::from(phys_slice) * slab
+        } else {
+            u64::from(phys_slice) * self.slice_size + m.offset
+        };
+        let tx = x + m.tail_x;
+        let ty = y + m.tail_y;
+        let bx = tx / self.block[0];
+        let by = ty / self.block[1];
+        let lx = (tx % self.block[0]) as usize;
+        let ly = (ty % self.block[1]) as usize;
+        let lz = inner_z as usize;
         let blocks_x = m.pitch / self.block[0];
         let blocks_y = m.rows / self.block[1];
-        let block_index = (u64::from(bz) * u64::from(blocks_y) + u64::from(by))
-            * u64::from(blocks_x)
-            + u64::from(bx);
+        let block_index = if m.in_tail {
+            0
+        } else {
+            u64::from(by) * u64::from(blocks_x.max(1)) + u64::from(bx)
+        };
+        let _ = blocks_y;
         let mut in_block = self.pattern[0].get(lx).copied().unwrap_or(0)
             | self.pattern[1].get(ly).copied().unwrap_or(0)
             | self.pattern[2].get(lz).copied().unwrap_or(0);
         if self.desc.swizzle.is_xor() && self.alignment >= 4096 {
-            // Apply RDNA2 pipe-bank XOR across macro-tile coordinates within the block.
+            let bz = if self.thick { phys_slice } else { 0 };
             let pipe_bank_xor = ((bx ^ by ^ bz) & 3) << 8;
             if u64::from(in_block ^ pipe_bank_xor) < self.alignment {
                 in_block ^= pipe_bank_xor;
             }
         }
-        Some(slice_base + m.offset + block_index * self.alignment + u64::from(in_block))
+        Some(base + block_index * self.alignment + u64::from(in_block))
     }
 
     /// Coalesced byte-copy run mapping tiled source offsets to tightly packed linear offsets,
@@ -1463,19 +1582,79 @@ impl SurfaceLayout {
         tiled: &[u8],
         linear: &mut [u8],
     ) -> Result<usize, LayoutError> {
-        let runs = self.copy_table(mip, slice)?;
-        let mut copied = 0usize;
-        for (src, dst, len) in runs {
-            let s = src as usize;
-            let d = dst as usize;
-            let n = len as usize;
-            if s.saturating_add(n) > tiled.len() || d.saturating_add(n) > linear.len() {
-                return Err(LayoutError::TooSmall);
-            }
-            safe_copy_blocks(&tiled[s..s + n], &mut linear[d..d + n]);
-            copied += n;
+        let m = self.mips.get(mip as usize).ok_or(LayoutError::Invalid)?;
+        let bpp = self.desc.element_bytes as usize;
+        let row = (m.width as usize)
+            .checked_mul(bpp)
+            .ok_or(LayoutError::Invalid)?;
+        let rows = (m.height as usize)
+            .checked_mul(m.depth as usize)
+            .ok_or(LayoutError::Invalid)?;
+        let bytes = row.checked_mul(rows).ok_or(LayoutError::Invalid)?;
+        if bytes == 0 {
+            return Err(LayoutError::Invalid);
         }
-        Ok(copied)
+        let dst = linear.get_mut(..bytes).ok_or(LayoutError::TooSmall)?;
+        // Like vodka's large mip path, split complete rows among workers.
+        // Coalesce while copying instead of allocating a run table that can
+        // dwarf the image. Each band writes only its own disjoint slice.
+        let copy = |first: usize, band: &mut [u8]| -> Result<(), LayoutError> {
+            for (i, out) in band.chunks_exact_mut(row).enumerate() {
+                let y = ((first + i) % m.height as usize) as u32;
+                let z = ((first + i) / m.height as usize) as u32;
+                let mut start = 0usize;
+                let mut src = 0usize;
+                for x in 0..m.width {
+                    let offset = self
+                        .element_offset(mip, slice, x, y, z)
+                        .ok_or(LayoutError::Invalid)? as usize;
+                    let at = x as usize * bpp;
+                    if x == 0 {
+                        src = offset;
+                    } else if offset.checked_sub(src) != Some(at - start) {
+                        let run = tiled
+                            .get(src..src.saturating_add(at - start))
+                            .ok_or(LayoutError::TooSmall)?;
+                        safe_copy_blocks(run, &mut out[start..at]);
+                        start = at;
+                        src = offset;
+                    }
+                }
+                let run = tiled
+                    .get(src..src.saturating_add(row - start))
+                    .ok_or(LayoutError::TooSmall)?;
+                safe_copy_blocks(run, &mut out[start..]);
+            }
+            Ok(())
+        };
+        let workers = if bytes >= 16 << 20 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(bytes >> 21)
+                .min(rows)
+        } else {
+            1
+        };
+        if workers == 1 {
+            copy(0, dst)?;
+        } else {
+            let band_rows = rows.div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut bands = dst.chunks_mut(band_rows * row);
+                let first = bands.next().ok_or(LayoutError::Invalid)?;
+                let mut pending = Vec::new();
+                for (i, band) in bands.enumerate() {
+                    let offset = (i + 1) * band_rows;
+                    pending.push(scope.spawn(move || copy(offset, band)));
+                }
+                copy(0, first)?;
+                for worker in pending {
+                    worker.join().map_err(|_| LayoutError::Invalid)??;
+                }
+                Ok::<_, LayoutError>(())
+            })?;
+        }
+        Ok(bytes)
     }
 
     /// Retile a single `(mip, slice)` from tightly packed rows into tiled surface bytes.
@@ -1621,6 +1800,38 @@ mod tests {
     }
 
     #[test]
+    fn large_detile_keeps_partial_bands_and_checks_bounds() {
+        let layout = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex2d,
+            width: 2049,
+            height: 2049,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block_dim: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let mut tiled = vec![0; layout.total_size as usize];
+        let src: Vec<u8> = (0..2049 * 2049 * 4)
+            .map(|i| (i ^ (i >> 13)) as u8)
+            .collect();
+        layout.retile_mip(0, 0, &src, &mut tiled).unwrap();
+        let mut dst = vec![0; src.len()];
+        assert_eq!(
+            layout.detile_mip_simd(0, 0, &tiled, &mut dst).unwrap(),
+            src.len()
+        );
+        assert_eq!(src, dst);
+        assert!(
+            layout
+                .detile_mip_simd(0, 0, &tiled[..32], &mut dst)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn tiled_64kb_s_roundtrips_detile_and_retile() {
         let desc = SurfaceDesc {
             dimension: Dimension::Tex2d,
@@ -1713,5 +1924,53 @@ mod tests {
             validate_volume_copy_pitches(u32::MAX, u32::MAX, 2, 16, usize::MAX, usize::MAX),
             Err(LayoutError::Invalid)
         );
+    }
+
+    #[test]
+    fn gfx10_bc7_64kb_s_mip_tail_placement_and_roundtrip() {
+        // 256x256 BC7 (9 mips): mip 0 is standard after the 64 KiB tail block; mips 1..8 fit in tail.
+        let desc = SurfaceDesc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 9,
+            element_bytes: 16,
+            block_dim: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let layout = SurfaceLayout::compute(&desc).unwrap();
+        assert_eq!(layout.first_tail_mip, 1);
+        assert_eq!(layout.mips[0].offset, 65536);
+        assert!(!layout.mips[0].in_tail);
+        assert_eq!(layout.mips[1].offset, 0);
+        assert!(layout.mips[1].in_tail);
+        assert_eq!(layout.total_size, 131072);
+
+        let mut tiled = vec![0u8; layout.total_size as usize];
+        for mip in [0u32, 1, 4, 8] {
+            let m = &layout.mips[mip as usize];
+            let linear_len = (m.width * m.height * desc.element_bytes) as usize;
+            let src: Vec<u8> = (0..linear_len)
+                .map(|i| ((i * 17 + mip as usize * 31) & 0xFF) as u8)
+                .collect();
+            layout.retile_mip(mip, 0, &src, &mut tiled).unwrap();
+            let mut dst = vec![0u8; linear_len];
+            layout.detile_mip(mip, 0, &tiled, &mut dst).unwrap();
+            assert_eq!(src, dst, "roundtrip mismatch at mip {mip}");
+        }
+
+        // 128x128 BC7 (8 mips): entire mip chain fits in the 64 KiB tail block.
+        let small = SurfaceDesc {
+            width: 128,
+            height: 128,
+            mips: 8,
+            ..desc
+        };
+        let small_layout = SurfaceLayout::compute(&small).unwrap();
+        assert_eq!(small_layout.first_tail_mip, 0);
+        assert_eq!(small_layout.total_size, 65536);
+        assert!(small_layout.mips[0].in_tail);
     }
 }

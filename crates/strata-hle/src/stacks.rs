@@ -10,6 +10,56 @@ pub struct ThreadStackSummary {
     pub tid: u32,
     pub rip: u64,
     pub location: String,
+    /// Return-address candidates found on the stack (game and Strata code).
+    pub callers: Vec<String>,
+    /// What the thread waits on, when it sits in a wait system call: the
+    /// handle (first argument, kept in R10 by the syscall stub) and its
+    /// object type.
+    pub waiting_on: Option<String>,
+}
+
+static PRESENT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Records the thread that presents frames, which dumps then mark.
+pub fn note_present_thread() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    PRESENT_TID.store(
+        unsafe { GetCurrentThreadId() },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn present_thread() -> u32 {
+    PRESENT_TID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The object type of `handle` in this process (`Event`, `Semaphore`, ...).
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn handle_type(handle: u64) -> Option<String> {
+    let mut buf = [0u64; 128];
+    let mut len = 0u32;
+    // SAFETY: ObjectTypeInformation (2) writes a PUBLIC_OBJECT_TYPE_INFORMATION
+    // (a UNICODE_STRING then more) into `buf`; a bad handle only fails.
+    let status = unsafe {
+        NtQueryObject(
+            handle as *mut c_void,
+            2,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let bytes = (buf[0] & 0xffff) as usize;
+    let ptr = buf[1] as *const u16;
+    if ptr.is_null() || bytes > 256 {
+        return None;
+    }
+    // SAFETY: the UNICODE_STRING points into `buf`.
+    let name = unsafe { std::slice::from_raw_parts(ptr, bytes / 2) };
+    Some(String::from_utf16_lossy(name))
 }
 
 /// Optional frame-stall hang watchdog timeout in seconds (`STRATA_HANG_WATCH_S`).
@@ -33,7 +83,9 @@ pub fn thread_dump_at_from_env() -> Option<u64> {
 struct ContextAmd64 {
     _pad0: [u8; 0x30],
     context_flags: u32,
-    _pad1: [u8; 0xC4],
+    _pad1: [u8; 0x44],
+    /// Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8-R15.
+    regs: [u64; 16],
     rip: u64,
     _pad2: [u8; 0x3D0],
 }
@@ -62,7 +114,32 @@ unsafe extern "system" {
     fn ResumeThread(thread: *mut c_void) -> u32;
     fn GetThreadContext(thread: *mut c_void, ctx: *mut ContextAmd64) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+
+    fn ReadProcessMemory(
+        process: *mut c_void,
+        base: *const c_void,
+        buf: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryObject(
+        handle: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        ret: *mut u32,
+    ) -> i32;
+}
+
+/// Qwords of each thread's stack copied for return-address scanning.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const STACK_SCAN_QWORDS: usize = 4096;
 
 static DUMP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -72,13 +149,13 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
     let Ok(_guard) = DUMP_LOCK.try_lock() else {
         return Vec::new();
     };
-    let mut raw: Vec<(u32, u64)> = Vec::new();
+    let mut raw: Vec<(u32, u64, Vec<u64>, u64)> = Vec::new();
     #[cfg(all(windows, target_arch = "x86_64"))]
     unsafe {
         const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
         const THREAD_GET_CONTEXT: u32 = 0x0008;
         const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-        const CONTEXT_CONTROL: u32 = 0x0010_0001;
+        const CONTEXT_CONTROL: u32 = 0x0010_0003;
 
         let pid = GetCurrentProcessId();
         let self_tid = GetCurrentThreadId();
@@ -98,17 +175,39 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
                     );
                     if !h.is_null() {
                         let mut captured_rip = None;
+                        let mut r10 = 0u64;
+                        let mut stack = vec![0u64; STACK_SCAN_QWORDS];
+                        let mut got = 0usize;
                         if SuspendThread(h) != u32::MAX {
                             let mut ctx: ContextAmd64 = std::mem::zeroed();
                             ctx.context_flags = CONTEXT_CONTROL;
                             if GetThreadContext(h, &mut ctx) != 0 {
                                 captured_rip = Some(ctx.rip);
+                                r10 = ctx.regs[10];
+                                // Copy what is readable of the stack, in
+                                // shrinking pieces (it ends at its top).
+                                let mut want = STACK_SCAN_QWORDS;
+                                while want >= 64 && got == 0 {
+                                    let mut read = 0usize;
+                                    if ReadProcessMemory(
+                                        GetCurrentProcess(),
+                                        ctx.regs[4] as *const c_void,
+                                        stack.as_mut_ptr().cast(),
+                                        want * 8,
+                                        &mut read,
+                                    ) != 0
+                                    {
+                                        got = read / 8;
+                                    }
+                                    want /= 2;
+                                }
                             }
                             ResumeThread(h);
                         }
                         CloseHandle(h);
                         if let Some(rip) = captured_rip {
-                            raw.push((entry.th32_thread_id, rip));
+                            stack.truncate(got);
+                            raw.push((entry.th32_thread_id, rip, stack, r10));
                         }
                     }
                 }
@@ -120,12 +219,45 @@ pub fn dump_all_thread_stacks() -> Vec<ThreadStackSummary> {
         CloseHandle(snap);
     }
     raw.into_iter()
-        .map(|(tid, rip)| {
+        .map(|(tid, rip, stack, r10)| {
             #[cfg(windows)]
             let location = crate::crash::describe_address(rip as usize);
             #[cfg(not(windows))]
             let location = format!("0x{rip:016x}");
-            ThreadStackSummary { tid, rip, location }
+            let mut callers = Vec::new();
+            #[cfg(windows)]
+            for &q in &stack {
+                if callers.len() >= if tid == present_thread() { 40 } else { 10 } {
+                    break;
+                }
+                if q < 0x10000 || q >> 48 != 0 {
+                    continue;
+                }
+                if let Some((name, base)) = crate::crash::module_at(q as usize) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.starts_with("game_") || lower.starts_with("strata") {
+                        callers.push(format!("{name}+0x{:x}", q as usize - base));
+                    }
+                }
+            }
+            let _ = &stack;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let waiting_on = location
+                .starts_with("ntdll")
+                .then(|| handle_type(r10).map(|t| format!("{t} {r10:#x}")))
+                .flatten();
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let waiting_on = {
+                let _ = r10;
+                None
+            };
+            ThreadStackSummary {
+                tid,
+                rip,
+                location,
+                callers,
+                waiting_on,
+            }
         })
         .collect()
 }
@@ -216,7 +348,18 @@ pub fn schedule_from_env() {
                         threads.len()
                     ));
                     for t in threads {
-                        crate::crash::log_line(&format!("  tid={} rip={}", t.tid, t.location));
+                        crate::crash::log_line(&format!(
+                            "  tid={}{} rip={} [{}] <- {}",
+                            t.tid,
+                            if t.tid == present_thread() {
+                                " (PRESENTS)"
+                            } else {
+                                ""
+                            },
+                            t.location,
+                            t.waiting_on.as_deref().unwrap_or("-"),
+                            t.callers.join(" <- ")
+                        ));
                     }
                 }
             })

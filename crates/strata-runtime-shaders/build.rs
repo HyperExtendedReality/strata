@@ -29,6 +29,12 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
         "main",
         "compute",
     ),
+    (
+        "clamp_dispatch_indirect.slang",
+        "clamp_dispatch_indirect.spv",
+        "main",
+        "compute",
+    ),
     ("tex_convert.slang", "tex_convert.spv", "main", "compute"),
     ("mip_gen.slang", "mip_gen.spv", "main", "compute"),
     ("msaa_resolve.slang", "msaa_resolve.spv", "main", "compute"),

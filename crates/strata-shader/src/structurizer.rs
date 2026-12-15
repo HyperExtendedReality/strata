@@ -40,22 +40,31 @@ pub fn analyze_guard_tail(blocks: &[CfgBlock], entry: usize) -> CfgAnalysis {
 
     // Any block with no path to a return (empty successors) is part of an
     // exitless cycle; its header is the lowest-ID node in the cycle.
+    // Use reverse-edge BFS from reachable exit blocks (O(V + E)) instead of
+    // an O(V^2) forward fixed-point scan, which stalls on large shaders.
+    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut can_exit = BTreeSet::new();
+    let mut worklist = Vec::new();
     for b in blocks {
-        if b.successors.is_empty() && reachable.contains(&b.id) {
-            can_exit.insert(b.id);
+        if !reachable.contains(&b.id) {
+            continue;
+        }
+        if b.successors.is_empty() {
+            if can_exit.insert(b.id) {
+                worklist.push(b.id);
+            }
+        } else {
+            for &s in &b.successors {
+                preds.entry(s).or_default().push(b.id);
+            }
         }
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in blocks {
-            if reachable.contains(&b.id)
-                && !can_exit.contains(&b.id)
-                && b.successors.iter().any(|s| can_exit.contains(s))
-            {
-                can_exit.insert(b.id);
-                changed = true;
+    while let Some(u) = worklist.pop() {
+        if let Some(ps) = preds.get(&u) {
+            for &p in ps {
+                if can_exit.insert(p) {
+                    worklist.push(p);
+                }
             }
         }
     }
@@ -117,81 +126,104 @@ pub const fn preserves_no_merge_boundary(
 
 /// Detect whether a CFG has irreducible cycles (a cycle with more than one entry point).
 pub fn is_irreducible(blocks: &[CfgBlock], entry: usize) -> bool {
-    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for b in blocks {
-        for &s in &b.successors {
-            preds.entry(s).or_default().push(b.id);
+    // Dense indices for the ids.
+    let index: BTreeMap<usize, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let Some(&root) = index.get(&entry) else {
+        return false;
+    };
+    let n = blocks.len();
+    let succs: Vec<Vec<usize>> = blocks
+        .iter()
+        .map(|b| {
+            b.successors
+                .iter()
+                .filter_map(|s| index.get(s).copied())
+                .collect()
+        })
+        .collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, ss) in succs.iter().enumerate() {
+        for &v in ss {
+            preds[v].push(u);
         }
     }
-    // Compute dominators iteratively.
-    let all_ids: BTreeSet<usize> = blocks.iter().map(|b| b.id).collect();
-    let mut dom: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for &id in &all_ids {
-        if id == entry {
-            dom.insert(id, BTreeSet::from([entry]));
-        } else {
-            dom.insert(id, all_ids.clone());
+    // Iterative DFS: post-order, and the back edges (to a block still on
+    // the stack). A large title shader has thousands of blocks, and one
+    // recursion a block overflowed a translator thread's stack.
+    let mut color = vec![0u8; n]; // 0 unvisited, 1 active, 2 done
+    let mut post = Vec::with_capacity(n);
+    let mut back_edges = Vec::new();
+    let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+    color[root] = 1;
+    while let Some(&mut (u, ref mut next)) = stack.last_mut() {
+        let Some(&v) = succs[u].get(*next) else {
+            color[u] = 2;
+            post.push(u);
+            stack.pop();
+            continue;
+        };
+        *next += 1;
+        match color[v] {
+            0 => {
+                color[v] = 1;
+                stack.push((v, 0));
+            }
+            1 => back_edges.push((u, v)),
+            _ => {}
         }
     }
+    // Immediate dominators (Cooper, Harvey and Kennedy).
+    let mut order = vec![usize::MAX; n];
+    for (i, &b) in post.iter().enumerate() {
+        order[b] = i;
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    idom[root] = Some(root);
     let mut changed = true;
     while changed {
         changed = false;
-        for &id in &all_ids {
-            if id == entry {
+        for &b in post.iter().rev() {
+            if b == root {
                 continue;
             }
-            let Some(ps) = preds.get(&id) else { continue };
-            let mut new_dom: Option<BTreeSet<usize>> = None;
-            for p in ps {
-                if let Some(pd) = dom.get(p) {
-                    new_dom = Some(match new_dom {
-                        None => pd.clone(),
-                        Some(cur) => cur.intersection(pd).copied().collect(),
-                    });
+            let mut new: Option<usize> = None;
+            for &p in &preds[b] {
+                if idom[p].is_none() {
+                    continue;
                 }
+                new = Some(match new {
+                    None => p,
+                    Some(mut x) => {
+                        let mut y = p;
+                        while x != y {
+                            while order[x] < order[y] {
+                                x = idom[x].expect("processed");
+                            }
+                            while order[y] < order[x] {
+                                y = idom[y].expect("processed");
+                            }
+                        }
+                        x
+                    }
+                });
             }
-            if let Some(mut nd) = new_dom {
-                nd.insert(id);
-                if dom.get(&id) != Some(&nd) {
-                    dom.insert(id, nd);
-                    changed = true;
-                }
+            if new.is_some() && idom[b] != new {
+                idom[b] = new;
+                changed = true;
             }
         }
     }
-
-    // DFS back-edge check: if an edge u->v goes to an ancestor v in DFS tree,
-    // v must dominate u in a reducible CFG.
-    let mut color: BTreeMap<usize, u8> = BTreeMap::new(); // 0=unvisited, 1=active, 2=done
-    let by_id: BTreeMap<usize, &CfgBlock> = blocks.iter().map(|b| (b.id, b)).collect();
-    fn dfs(
-        u: usize,
-        by_id: &BTreeMap<usize, &CfgBlock>,
-        dom: &BTreeMap<usize, BTreeSet<usize>>,
-        color: &mut BTreeMap<usize, u8>,
-    ) -> bool {
-        color.insert(u, 1);
-        if let Some(b) = by_id.get(&u) {
-            for &v in &b.successors {
-                match color.get(&v).copied().unwrap_or(0) {
-                    1 => {
-                        if !dom.get(&u).is_some_and(|d| d.contains(&v)) {
-                            return true; // Non-dominating back-edge => irreducible!
-                        }
-                    }
-                    0 => {
-                        if dfs(v, by_id, dom, color) {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    let dominates = |d: usize, mut u: usize| loop {
+        if u == d {
+            return true;
         }
-        color.insert(u, 2);
-        false
-    }
-    dfs(entry, &by_id, &dom, &mut color)
+        match idom[u] {
+            Some(p) if p != u => u = p,
+            _ => return false,
+        }
+    };
+    // In a reducible CFG every back edge u -> v has v dominating u.
+    back_edges.into_iter().any(|(u, v)| !dominates(v, u))
 }
 
 /// Structurize an arbitrary CFG into a SPIR-V-legal [`StructuredNode`] tree.

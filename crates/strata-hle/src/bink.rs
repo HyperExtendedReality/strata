@@ -492,6 +492,296 @@ unsafe extern "system" fn bink_set_volume(handle: *mut c_void, track: u32, vol: 
     }
 }
 
+const TRACE_NAMES: [&str; 7] = [
+    "BinkOpenWithOptions",
+    "BinkRegisterFrameBuffers",
+    "BinkStartAsyncThread",
+    "BinkDoFrameAsyncMulti",
+    "BinkDoFrameAsyncWait",
+    "BinkWait",
+    "BinkNextFrame",
+];
+
+type TraceExport = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+
+const TRACE_WRAPPERS: [TraceExport; 7] = [
+    trace_open_with_options,
+    trace_register_frame_buffers,
+    trace_start_async_thread,
+    trace_do_frame_async_multi,
+    trace_do_frame_async_wait,
+    trace_wait,
+    trace_next_frame,
+];
+
+static TRACE_ORIG: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+static TRACE_COUNTS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static REGISTERED_PLANES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Whether `STRATA_TRACE_BINK=1` traces the title's Bink calls.
+pub fn trace_on() -> bool {
+    trace_enabled()
+}
+
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("STRATA_TRACE_BINK").is_some_and(|v| v == "1"))
+}
+
+/// Binds a title import of a Bink DLL export: to [`title_skip`]'s wrapper
+/// when that movie export is wrapped for skipping, else to the opt-in
+/// tracer (`STRATA_TRACE_BINK=1`), else as it is.
+pub fn wrap_title_export(dll: &str, func: &str, addr: usize) -> usize {
+    let skipped = title_skip::wrap(dll, func, addr);
+    if skipped != addr {
+        return skipped;
+    }
+    if !trace_enabled() || addr == 0 {
+        return addr;
+    }
+    let file_name = dll.rsplit(['\\', '/']).next().unwrap_or(dll);
+    let is_bink = file_name
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("bink"));
+    if !is_bink {
+        return addr;
+    }
+    let Some(idx) = TRACE_NAMES.iter().position(|&n| n == func) else {
+        return addr;
+    };
+    let prev = TRACE_ORIG[idx].compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire);
+    if prev.is_err_and(|bound| bound != addr) {
+        return addr;
+    }
+    TRACE_WRAPPERS[idx] as usize
+}
+
+#[inline]
+unsafe fn trace_forward(idx: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    let orig = TRACE_ORIG[idx].load(Ordering::Acquire);
+    let f: TraceExport = unsafe { std::mem::transmute::<usize, TraceExport>(orig) };
+    unsafe { f(a0, a1, a2, a3) }
+}
+
+fn trace_ptr_readable(addr: usize, len: usize) -> bool {
+    #[repr(C)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    unsafe extern "system" {
+        fn VirtualQuery(addr: *const c_void, info: *mut Mbi, len: usize) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    const NO_ACCESS: u32 = 0x01 | 0x100;
+    if addr == 0 {
+        return false;
+    }
+    let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+    let n = unsafe {
+        VirtualQuery(
+            addr as *const c_void,
+            info.as_mut_ptr(),
+            std::mem::size_of::<Mbi>(),
+        )
+    };
+    if n == 0 {
+        return false;
+    }
+    let info = unsafe { info.assume_init() };
+    info.state == MEM_COMMIT
+        && info.protect & READABLE != 0
+        && info.protect & NO_ACCESS == 0
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= info.base.saturating_add(info.region_size))
+}
+
+unsafe fn read_bink_header(hbink: usize) -> Option<BinkHeader> {
+    if !trace_ptr_readable(hbink, std::mem::size_of::<BinkHeader>()) {
+        return None;
+    }
+    Some(unsafe { std::ptr::read_unaligned(hbink as *const BinkHeader) })
+}
+
+unsafe extern "system" fn trace_open_with_options(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> usize {
+    let ret = unsafe { trace_forward(0, a0, a1, a2, a3) };
+    if let Some(hdr) = unsafe { read_bink_header(ret) } {
+        eprintln!(
+            "[TRACE_BINK] BinkOpenWithOptions(a0={a0:#x}, a1={a1:#x}, flags={a2:#x}) -> hbink={ret:#x} \
+             (width={}, height={}, frames={}, frame_num={}, last_frame_num={}, fps={}/{}, read_error={}, open_flags={:#x})",
+            hdr.width,
+            hdr.height,
+            hdr.frames,
+            hdr.frame_num,
+            hdr.last_frame_num,
+            hdr.frame_rate,
+            hdr.frame_rate_div,
+            hdr.read_error,
+            hdr.open_flags
+        );
+    } else {
+        eprintln!(
+            "[TRACE_BINK] BinkOpenWithOptions(a0={a0:#x}, a1={a1:#x}, flags={a2:#x}) -> hbink={ret:#x}"
+        );
+    }
+    ret
+}
+
+unsafe extern "system" fn trace_register_frame_buffers(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> usize {
+    let ret = unsafe { trace_forward(1, a0, a1, a2, a3) };
+    if a1 != 0 && trace_ptr_readable(a1, 40 * std::mem::size_of::<u64>()) {
+        let mut words = [0u64; 40];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = unsafe { std::ptr::read_unaligned((a1 as *const u64).add(i)) };
+        }
+        let formatted: Vec<String> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("[{i}]={w:#x}"))
+            .collect();
+        eprintln!(
+            "[TRACE_BINK] BinkRegisterFrameBuffers(hbink={a0:#x}, set={a1:#x}) -> ret={ret} words: {}",
+            formatted.join(" ")
+        );
+        let mut planes = REGISTERED_PLANES.lock().unwrap_or_else(|e| e.into_inner());
+        for &w in &words {
+            if w >= 0x1_0000_0000
+                && w < 0x0001_0000_0000_0000
+                && w % 64 == 0
+                && planes.len() < 12
+                && !planes.contains(&w)
+            {
+                planes.push(w);
+            }
+        }
+    } else {
+        eprintln!("[TRACE_BINK] BinkRegisterFrameBuffers(hbink={a0:#x}, set={a1:#x}) -> ret={ret}");
+    }
+    ret
+}
+
+unsafe extern "system" fn trace_start_async_thread(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> usize {
+    let ret = unsafe { trace_forward(2, a0, a1, a2, a3) };
+    if TRACE_COUNTS[2].fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!("[TRACE_BINK] BinkStartAsyncThread(thread={a0}, param={a1:#x}) -> ret={ret}");
+    }
+    ret
+}
+
+unsafe extern "system" fn trace_do_frame_async_multi(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> usize {
+    let ret = unsafe { trace_forward(3, a0, a1, a2, a3) };
+    if TRACE_COUNTS[3].fetch_add(1, Ordering::Relaxed) < 12 {
+        eprintln!(
+            "[TRACE_BINK] BinkDoFrameAsyncMulti(hbink={a0:#x}, threads={a1:#x}, count={a2}) -> ret={ret}"
+        );
+    }
+    ret
+}
+
+unsafe extern "system" fn trace_do_frame_async_wait(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> usize {
+    let ret = unsafe { trace_forward(4, a0, a1, a2, a3) };
+    let call_n = TRACE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+    let nz_call_n = if ret != 0 {
+        TRACE_COUNTS[7].fetch_add(1, Ordering::Relaxed)
+    } else {
+        usize::MAX
+    };
+    if call_n < 20 || (ret != 0 && nz_call_n < 20) {
+        if let Some(hdr) = unsafe { read_bink_header(a0) } {
+            eprintln!(
+                "[TRACE_BINK] BinkDoFrameAsyncWait(hbink={a0:#x}, us={a1}) -> ret={ret} (frame_num={}, last_frame_num={}, read_error={})",
+                hdr.frame_num, hdr.last_frame_num, hdr.read_error
+            );
+        } else {
+            eprintln!("[TRACE_BINK] BinkDoFrameAsyncWait(hbink={a0:#x}, us={a1}) -> ret={ret}");
+        }
+    }
+    if ret != 0 && nz_call_n < 5 {
+        let planes = REGISTERED_PLANES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut report = Vec::with_capacity(planes.len());
+        for ptr in planes {
+            let mut nz_bytes = 0usize;
+            let mut readable_chunks = 0usize;
+            for off in (0..1024 * 1024usize).step_by(4096) {
+                let sample_addr = ptr as usize + off;
+                if trace_ptr_readable(sample_addr, 64) {
+                    readable_chunks += 1;
+                    let slice = unsafe { std::slice::from_raw_parts(sample_addr as *const u8, 64) };
+                    nz_bytes += slice.iter().filter(|&&b| b != 0).count();
+                }
+            }
+            report.push(format!(
+                "{ptr:#x}:nz={nz_bytes}/{} ({readable_chunks}chunks)",
+                readable_chunks * 64
+            ));
+        }
+        eprintln!(
+            "[TRACE_BINK] plane samples after Wait!=0 (#{nz_call_n}): {}",
+            report.join(", ")
+        );
+    }
+    ret
+}
+
+unsafe extern "system" fn trace_wait(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    let ret = unsafe { trace_forward(5, a0, a1, a2, a3) };
+    if TRACE_COUNTS[5].fetch_add(1, Ordering::Relaxed) < 12 {
+        eprintln!("[TRACE_BINK] BinkWait(hbink={a0:#x}) -> ret={ret}");
+    }
+    ret
+}
+
+unsafe extern "system" fn trace_next_frame(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    let ret = unsafe { trace_forward(6, a0, a1, a2, a3) };
+    if TRACE_COUNTS[6].fetch_add(1, Ordering::Relaxed) < 12 {
+        if let Some(hdr) = unsafe { read_bink_header(a0) } {
+            eprintln!(
+                "[TRACE_BINK] BinkNextFrame(hbink={a0:#x}) -> frame_num={}",
+                hdr.frame_num
+            );
+        } else {
+            eprintln!("[TRACE_BINK] BinkNextFrame(hbink={a0:#x})");
+        }
+    }
+    ret
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,5 +847,232 @@ mod tests {
 
         assert!(BinkSkipMode::All.should_skip(0));
         assert!(BinkSkipMode::All.should_skip(BINK_FLAG_LOOP));
+    }
+}
+
+/// Skipping the title's own Bink movies (its `Bink2Scarlett.dll`), ported
+/// from MiniXS (`crates/larp-hle/src/modules/bink.rs`, `LARP_SKIP_BINK` /
+/// `LARP_SKIP_INTRO`). The DLL stays loaded and opens every movie, but a
+/// skipped movie is put on its last frame before its first is shown and no
+/// frame of it is decoded, so the title's own end-of-movie check ends it at
+/// once. Only the exports a player loop calls on an open movie are wrapped
+/// (all take the movie first and at most three more integer arguments).
+///
+/// Off by default: `STRATA_SKIP_INTRO=1` skips only the intro (3840x2160,
+/// 450 frames, the first movie), straight to the menu; `STRATA_SKIP_BINK=1`
+/// skips every movie that does not loop, `all` every movie (menu
+/// backgrounds stay dark).
+pub mod title_skip {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(crate) enum Mode {
+        Off,
+        NotLooping,
+        All,
+        Intro,
+    }
+
+    const INTRO: (u32, u32, u32) = (3840, 2160, 450);
+    static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
+
+    /// The start of the player's movie structure (`HBINK` points at it).
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub(crate) struct Movie {
+        pub width: u32,
+        pub height: u32,
+        pub frames: u32,
+        pub frame_num: u32,
+        pub last_frame_num: u32,
+        pub frame_rate: u32,
+        pub frame_rate_div: u32,
+        pub read_error: u32,
+        pub open_flags: u32,
+    }
+    const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
+    const WILL_LOOP: u32 = 0x80;
+
+    const NAMES: [&str; 9] = [
+        "BinkClose",
+        "BinkWait",
+        "BinkShouldSkip",
+        "BinkDoFrame",
+        "BinkDoFrameAsync",
+        "BinkDoFrameAsyncMulti",
+        "BinkDoFrameAsyncWait",
+        "BinkNextFrame",
+        "BinkGoto",
+    ];
+    const CLOSE: usize = 0;
+    type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
+    const WRAPPERS: [Export; 9] = [
+        close,
+        wait,
+        should_skip,
+        do_frame,
+        do_frame_async,
+        do_frame_async_multi,
+        do_frame_async_wait,
+        next_frame,
+        goto,
+    ];
+    static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+    static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+    static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+
+    pub(crate) fn mode_from(skip_bink: Option<&str>, skip_intro: Option<&str>) -> Mode {
+        match skip_bink.map(str::trim) {
+            Some("1") | Some("once") => return Mode::NotLooping,
+            Some(v) if v.eq_ignore_ascii_case("all") => return Mode::All,
+            _ => {}
+        }
+        if skip_intro.is_some_and(|v| v.trim() == "1") {
+            Mode::Intro
+        } else {
+            Mode::Off
+        }
+    }
+
+    /// The address a title import of `dll!name` found at `address` is bound to.
+    pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+        static FROM_ENV: OnceLock<Mode> = OnceLock::new();
+        let mode = *FROM_ENV.get_or_init(|| {
+            let mode = mode_from(
+                crate::envx::var("STRATA_SKIP_BINK").ok().as_deref(),
+                crate::envx::var("STRATA_SKIP_INTRO").ok().as_deref(),
+            );
+            crate::crash::log_line(&format!("Bink: title movies skipped: {mode:?} (STRATA_SKIP_INTRO=1: the intro; STRATA_SKIP_BINK=1|all)"));
+            mode
+        });
+        wrap_with(mode, dll, name, address)
+    }
+
+    fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
+        let file = dll.rsplit(['\\', '/']).next().unwrap_or(dll);
+        let is_bink = file
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("bink"));
+        if mode == Mode::Off || !is_bink || address == 0 {
+            return address;
+        }
+        let Some(i) = NAMES.iter().position(|&n| n == name) else {
+            return address;
+        };
+        let first = ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
+        if first.is_err_and(|bound| bound != address) {
+            return address;
+        }
+        MODE.store(mode as u8, Ordering::Relaxed);
+        WRAPPERS[i] as usize
+    }
+
+    fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+        // SAFETY: a wrapper is bound only once its original is stored, and
+        // every wrapped export has this shape.
+        let original: Export =
+            unsafe { std::mem::transmute::<usize, Export>(ORIGINALS[i].load(Ordering::Acquire)) };
+        original(movie, a, b, c)
+    }
+
+    fn skipped(movie: *mut Movie) -> bool {
+        if movie.is_null() {
+            return false;
+        }
+        let mut movies = MOVIES.lock().unwrap_or_else(|e| e.into_inner());
+        let movies = movies.get_or_insert_with(HashMap::new);
+        let skip = *movies.entry(movie as usize).or_insert_with(|| {
+            // SAFETY: the handle the DLL opened points at the movie structure.
+            let m = unsafe { &*movie };
+            let looping = m.open_flags & WILL_LOOP != 0;
+            let mode = MODE.load(Ordering::Relaxed);
+            let wanted = if mode == Mode::Intro as u8 {
+                let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
+                first && (m.width, m.height, m.frames) == INTRO
+            } else {
+                !looping || mode == Mode::All as u8
+            };
+            let skip = m.frames > 0 && wanted;
+            crate::crash::log_line(&format!(
+                "Bink movie {}x{}, {} frames, looping {looping}: {}",
+                m.width,
+                m.height,
+                m.frames,
+                if skip { "skipped" } else { "played" }
+            ));
+            skip
+        });
+        if skip {
+            // SAFETY: as above; the DLL no longer runs for this movie.
+            unsafe {
+                let frames = (*movie).frames;
+                (*movie).frame_num = frames;
+                (*movie).last_frame_num = frames;
+            }
+        }
+        skip
+    }
+
+    extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+        if let Some(m) = MOVIES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&(movie as usize));
+        }
+        forward(CLOSE, movie, a, b, c)
+    }
+
+    macro_rules! wrapper {
+        ($name:ident, $i:literal, $skipped:expr) => {
+            extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+                if skipped(movie) {
+                    return $skipped;
+                }
+                forward($i, movie, a, b, c)
+            }
+        };
+    }
+    // No waiting; nothing to skip; decoding done at once; no moving off the
+    // last frame.
+    wrapper!(wait, 1, 0);
+    wrapper!(should_skip, 2, 0);
+    wrapper!(do_frame, 3, 0);
+    wrapper!(do_frame_async, 4, 1);
+    wrapper!(do_frame_async_multi, 5, 1);
+    wrapper!(do_frame_async_wait, 6, 1);
+    wrapper!(next_frame, 7, 0);
+    wrapper!(goto, 8, 0);
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn modes() {
+            assert_eq!(mode_from(None, None), Mode::Off);
+            assert_eq!(mode_from(None, Some("1")), Mode::Intro);
+            assert_eq!(mode_from(Some("1"), Some("0")), Mode::NotLooping);
+            assert_eq!(mode_from(Some(" ALL "), None), Mode::All);
+            assert_eq!(mode_from(Some("0"), Some("1")), Mode::Intro);
+        }
+
+        #[test]
+        fn only_bink_exports_are_wrapped() {
+            extern "system" fn f(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+                0
+            }
+            let a = f as *const () as usize;
+            assert_eq!(wrap_with(Mode::Intro, "kernel32.dll", "BinkWait", a), a);
+            assert_eq!(
+                wrap_with(Mode::Intro, "bink2scarlett.dll", "BinkOpenWithOptions", a),
+                a
+            );
+            assert_eq!(wrap_with(Mode::Off, "bink2scarlett.dll", "BinkWait", a), a);
+            assert_ne!(
+                wrap_with(Mode::Intro, "C:\\x\\Bink2Scarlett.dll", "BinkWait", a),
+                a
+            );
+        }
     }
 }

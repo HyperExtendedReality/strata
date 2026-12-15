@@ -134,6 +134,9 @@ pub struct StrataConfig {
     pub output_override: Option<(u32, u32)>,
     pub fsr_4k_preset: Option<String>,
     pub console: ConsoleProfile,
+    /// The console came from the config file or `STRATA_CONSOLE` (not the
+    /// default), so the launcher does not pick one from the hardware.
+    pub console_chosen: bool,
     pub frame_interval_ms: Option<f64>,
     pub uncapped_present: bool,
     pub offline_network: bool,
@@ -160,6 +163,7 @@ impl Default for StrataConfig {
             output_override: None,
             fsr_4k_preset: None,
             console: ConsoleProfile::series_x(),
+            console_chosen: false,
             frame_interval_ms: None,
             uncapped_present: false,
             offline_network: false,
@@ -283,6 +287,7 @@ fn config_from_values(kv: &HashMap<String, String>) -> StrataConfig {
         && let Some(profile) = ConsoleProfile::from_name(v)
     {
         cfg.console = profile;
+        cfg.console_chosen = true;
     }
     cfg.frame_interval_ms = kv
         .get("runtime.frame_interval_ms")
@@ -484,6 +489,7 @@ impl StrataConfig {
             && let Some(profile) = ConsoleProfile::from_name(&v)
         {
             self.console = profile;
+            self.console_chosen = true;
         }
         if let Ok(v) = crate::envx::var("STRATA_FRAME_INTERVAL_MS")
             && let Some(ms) = parse_frame_interval(&v)

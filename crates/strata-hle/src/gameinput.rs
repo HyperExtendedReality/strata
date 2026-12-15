@@ -952,10 +952,14 @@ impl GameInputManager {
                             || unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 })
                 }
             };
-            if pad.is_none() && hid.is_none() {
-                // No controller: WASD / Space / Enter / Esc / E / Q / Shift;
-                // arrow keys and mouse movement for the right stick.
-                {
+            // The keyboard presses the pad's buttons and moves its left stick
+            // whether or not a controller is connected (as Darner and Larp
+            // do): a virtual or idle controller (a streaming tool's virtual
+            // pad, say) otherwise left the keyboard with no way to press A/X.
+            // The arrows and the mouse drive the right stick only when no
+            // controller is connected.
+            {
+                if pad.is_none() && hid.is_none() {
                     let k = |vk: u8| keys.contains(&vk);
                     if k(0x26) {
                         gp.right_thumbstick_y += 1.0;
@@ -1015,6 +1019,18 @@ impl GameInputManager {
                 if k(0x10) {
                     gp.right_trigger = 1.0;
                 }
+                gp.left_thumbstick_x = gp.left_thumbstick_x.clamp(-1.0, 1.0);
+                gp.left_thumbstick_y = gp.left_thumbstick_y.clamp(-1.0, 1.0);
+            }
+            if pad.is_some() || hid.is_some() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    crate::crash::log_line(&format!(
+                        "input: controller detected (XInput slot {:?}, HID {:?}); the keyboard presses its buttons too",
+                        pad.as_ref().map(|(u, _)| *u),
+                        hid.as_ref().map(|(k, _)| k)
+                    ));
+                });
             }
             if have_cursor || scripted {
                 let mut buttons = 0;

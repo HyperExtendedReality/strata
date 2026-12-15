@@ -167,6 +167,35 @@ pub fn patch_waits_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// `STRATA_PATCH_WRITE_BACKS` (default `true`): rewrites a faulting `clwb` or
+/// `clflushopt` into a NOP of the same length ([`write_back_nop`]).
+pub fn patch_write_backs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_PATCH_WRITE_BACKS")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// `66 [REX] 0f ae /6|/7 m8` (`clwb`/`clflushopt`) as `66 [REX] 0f 1f /0 m8`:
+/// the same prefixes, ModRM addressing, SIB and displacement, so the same
+/// length, and a hinting NOP that touches no memory.
+pub fn write_back_nop(code: &[u8]) -> Option<Vec<u8>> {
+    let at = if code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
+        return None;
+    }
+    let modrm = *code.get(at + 2)?;
+    if modrm >> 6 == 3 || !matches!((modrm >> 3) & 7, 6 | 7) {
+        return None;
+    }
+    let mut nop = code.to_vec();
+    nop[at + 1] = 0x1f;
+    nop[at + 2] = modrm & !0x38;
+    Some(nop)
+}
+
 /// `STRATA_PATCH_CLZERO` (default `true`): patches 12-byte `clzero; add rax, 0x40; cmp rax, reg; jb`
 /// loops in-place with a `jmp rel32` to a plain-store trampoline (`STRATA_PATCH_CLZERO=0` disables).
 pub fn patch_clzero_enabled() -> bool {
@@ -239,6 +268,7 @@ impl VehGuard {
             None
         } else {
             strata_gpu::guard_blocks::handler_installed(true);
+            crate::tex_watch::handler_installed(true);
             Some(Self { handle })
         }
     }
@@ -273,6 +303,7 @@ impl Drop for VehGuard {
         #[cfg(windows)]
         if !self.handle.is_null() {
             strata_gpu::guard_blocks::handler_installed(false);
+            crate::tex_watch::handler_installed(false);
             unsafe { RemoveVectoredExceptionHandler(self.handle) };
         }
     }
@@ -291,6 +322,65 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
         && strata_gpu::guard_blocks::on_write_fault(rec.exception_information[1])
     {
         return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // A write to a block a texture was checked from: noted, run again.
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] == 1
+        && crate::tex_watch::on_write_fault(rec.exception_information[1] as u64)
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // A physical-page slot changing under another thread: run it again.
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] <= 1
+        && crate::phys_section::settle_fault(rec.exception_information[1] as u64)
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // A reserved page of a physical-page section, reached before it was
+    // committed: commit it and run the access again.
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] <= 1
+        && crate::phys_section::commit_fault(rec.exception_information[1] as u64)
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] <= 1
+        && crate::thunks::on_demand_commit_fault(rec.exception_information[1] as u64)
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] == 1
+        && rec.exception_information[1] == 0
+        && crate::loader::should_neutralize_title_hang_watchdog()
+    {
+        let ctx = unsafe { &mut *(*info).context_record };
+        if ctx.rip != 0 {
+            let mut bytes = [0u8; 12];
+            // SAFETY: `ctx.rip` is the faulting instruction pointer that executed the write.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ctx.rip as *const u8, bytes.as_mut_ptr(), 12);
+            }
+            if let Some(skip) = title_watchdog_trap_len(&bytes) {
+                static LOGGED_WATCHDOG: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_WATCHDOG.swap(true, Ordering::Relaxed) {
+                    crate::crash::log_line(&format!(
+                        "neutralized title hang watchdog trap at 0x{:016x} (set STRATA_KEEP_TITLE_WATCHDOG=1 to disable)",
+                        ctx.rip
+                    ));
+                }
+                ctx.rip += skip as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
     }
     if trace_faults_enabled() {
         crate::crash::log_line(&format!(
@@ -386,10 +476,27 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
             std::hint::spin_loop();
             ctx.rip += len as u64;
         }
-        ConsoleInsn::Clwb { len }
-        | ConsoleInsn::Wbnoinvd { len }
+        ConsoleInsn::Clwb { len } | ConsoleInsn::Clflushopt { len } => {
+            // A write-back hint has nothing to do on the PC's coherent memory.
+            // CPUs before Zen 2 and Ice Lake lack `clwb`, and the title runs it
+            // a cache line at a time over whole buffers (every Bink frame
+            // plane, at `+0x532f1b0`): an exception per 64 bytes kept the
+            // pre-legal video at a few frames a second. Darner does each such
+            // loop in one exception (`darner-loader` `crash.rs` `clwb_loop`);
+            // here the site itself becomes `0f 1f /0`, a NOP of the same
+            // length with the same operand, so it faults once, ever.
+            if patch_write_backs_enabled()
+                && let Some(nop) = write_back_nop(&code[..len])
+                && unsafe {
+                    patch_code_atomic(ctx.rip as usize, &code[..len], &nop, ctx.rip as usize)
+                }
+            {
+                PATCHED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            ctx.rip += len as u64;
+        }
+        ConsoleInsn::Wbnoinvd { len }
         | ConsoleInsn::Prefetchw { len }
-        | ConsoleInsn::Clflushopt { len }
         | ConsoleInsn::Mcommit { len } => {
             ctx.rip += len as u64;
         }
@@ -1280,5 +1387,60 @@ mod tests {
             0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4, 0, 0, 0, 0,
         ];
         assert_eq!(lookup_replacement_locked(&table, rip, &orig), None);
+    }
+
+    #[test]
+    fn title_watchdog_trap_len_matches_null_trap_with_or_without_int3() {
+        // mov dword ptr [0], 0x2ef1e94b ; ret
+        let with_ret = [
+            0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x4B, 0xE9, 0xF1, 0x2E, 0xC3,
+        ];
+        assert_eq!(title_watchdog_trap_len(&with_ret), Some(11));
+
+        // mov dword ptr [0], 0 ; int3
+        let with_int3 = [
+            0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xCC,
+        ];
+        assert_eq!(title_watchdog_trap_len(&with_int3), Some(12));
+
+        // Ordinary register-indirect write `mov [rax], eax` must not be neutralized
+        let reg_null = [
+            0x89, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        ];
+        assert_eq!(title_watchdog_trap_len(&reg_null), None);
+    }
+
+    #[test]
+    fn write_backs_become_nops_of_the_same_length() {
+        // clwb [rax] (the title's Bink plane loop).
+        assert_eq!(
+            write_back_nop(&[0x66, 0x0f, 0xae, 0x30]),
+            Some(vec![0x66, 0x0f, 0x1f, 0x00])
+        );
+        // clwb [r9+0x40], with REX.B and a byte displacement.
+        assert_eq!(
+            write_back_nop(&[0x66, 0x41, 0x0f, 0xae, 0x71, 0x40]),
+            Some(vec![0x66, 0x41, 0x0f, 0x1f, 0x41, 0x40])
+        );
+        // clflushopt [rsp+8]: SIB kept.
+        assert_eq!(
+            write_back_nop(&[0x66, 0x0f, 0xae, 0x7c, 0x24, 0x08]),
+            Some(vec![0x66, 0x0f, 0x1f, 0x44, 0x24, 0x08])
+        );
+        // Not a write-back: xsaveopt-class /6 without 66, a register form.
+        assert_eq!(write_back_nop(&[0x0f, 0xae, 0x30]), None);
+        assert_eq!(write_back_nop(&[0x66, 0x0f, 0xae, 0xf0]), None);
+    }
+}
+
+/// Recognizes an intentional null-address trap `mov dword ptr [0], imm32`
+/// (`C7 04 25 00 00 00 00 <imm32>`) emitted by title-internal hang watchdogs,
+/// returning the number of bytes to skip (12 if immediately followed by `int3`
+/// `0xCC`, otherwise 11).
+pub(crate) fn title_watchdog_trap_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 11 && bytes[..7] == [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00] {
+        Some(if bytes.get(11) == Some(&0xCC) { 12 } else { 11 })
+    } else {
+        None
     }
 }

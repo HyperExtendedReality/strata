@@ -554,6 +554,7 @@ mod tests {
             2,
             Ty::U32x4,
             SsaOp::ImageSample {
+                slot_index: None,
                 slot: 0,
                 dim: ImageDim::D2,
                 u,

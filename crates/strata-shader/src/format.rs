@@ -95,8 +95,15 @@ pub fn gfx10_format(code: u16) -> Option<FormatInfo> {
 /// `10_10_10_2`, `2_10_10_10`, `5_9_9_9`, `5_6_5`, `1_5_5_5`, `4_4_4_4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackedFormat {
+    Snorm10_11_11,
+    Uscaled10_11_11,
+    Sscaled10_11_11,
     F10_11_11,
     F11_11_10,
+    Uint10_11_11,
+    Sint10_11_11,
+    Uint11_11_10,
+    Sint11_11_10,
     Unorm10_10_10_2,
     Snorm10_10_10_2,
     Uint10_10_10_2,
@@ -124,7 +131,14 @@ impl PackedFormat {
 /// Decode GFX10 packed format codes (`30..=55` and `79..=82`).
 pub fn gfx10_packed_format(code: u16) -> Option<PackedFormat> {
     match code {
+        31 => Some(PackedFormat::Snorm10_11_11),
+        32 => Some(PackedFormat::Uscaled10_11_11),
+        33 => Some(PackedFormat::Sscaled10_11_11),
+        34 => Some(PackedFormat::Uint10_11_11),
+        35 => Some(PackedFormat::Sint10_11_11),
         36 => Some(PackedFormat::F10_11_11),
+        41 => Some(PackedFormat::Uint11_11_10),
+        42 => Some(PackedFormat::Sint11_11_10),
         43 => Some(PackedFormat::F11_11_10),
         44 => Some(PackedFormat::Unorm10_10_10_2),
         45 => Some(PackedFormat::Snorm10_10_10_2),

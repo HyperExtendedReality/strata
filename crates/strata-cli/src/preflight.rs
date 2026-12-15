@@ -62,6 +62,57 @@ fn depth_uav_capability(adapter_available: bool) -> DepthUavProbe {
     }
 }
 
+/// The console to present as when none was chosen, and why.
+///
+/// Series X keeps 13.5 GiB of title memory and draws its scene at 2560x1440
+/// for a 3840x2160 output; on an 8 GB card that overflows video memory (the
+/// RX 580 runs of 2026-12-11 committed 14+ GiB and lost the device), and
+/// MiniXS's troubleshooting guide asks AMD and low-VRAM cards for
+/// `--series-s`. Series S keeps 8 GiB of title memory and outputs 1920x1080.
+/// A fast CPU or plenty of RAM does not make up for video memory, so
+/// Series X needs more than 8 GB of VRAM, and also the RAM to hold its
+/// title memory beside Strata's own (24 GB) and six cores for its threads.
+pub fn pick_console(
+    vram_bytes: Option<u64>,
+    ram_bytes: u64,
+    physical_cores: usize,
+) -> (&'static str, String) {
+    let gib = |b: u64| b as f64 / GIB as f64;
+    let Some(vram) = vram_bytes else {
+        return ("series-s", "video memory unknown".into());
+    };
+    // An "8 GB" card reports a little under or over 8 GiB.
+    if vram <= 9 * GIB {
+        return (
+            "series-s",
+            format!(
+                "{:.1} GiB of video memory (Series X wants more than 8 GB)",
+                gib(vram)
+            ),
+        );
+    }
+    if ram_bytes > 0 && ram_bytes < 24 * GIB - GIB / 2 {
+        return (
+            "series-s",
+            format!("{:.1} GiB of RAM (Series X wants 24 GB)", gib(ram_bytes)),
+        );
+    }
+    if physical_cores < 6 {
+        return (
+            "series-s",
+            format!("{physical_cores} CPU cores (Series X wants 6)"),
+        );
+    }
+    (
+        "series-x",
+        format!(
+            "{:.1} GiB of video memory, {:.1} GiB of RAM, {physical_cores} cores",
+            gib(vram),
+            gib(ram_bytes)
+        ),
+    )
+}
+
 /// Select tiered VRAM/worker defaults without oversubscribing physical cores.
 pub fn select_auto_defaults(
     vram_bytes: u64,
@@ -93,7 +144,12 @@ pub fn select_auto_defaults(
         AutoDefaults {
             tier: HardwareTier::Tier8Gb,
             preset_name: "Balanced (8 GB)",
-            console_profile: "series-x",
+            // Series X needs more than 8 GB of VRAM ([`pick_console`]).
+            console_profile: if vram_bytes <= 9 * GIB {
+                "series-s"
+            } else {
+                "series-x"
+            },
             vram_budget_gib: 8,
             mirror_budget_gib: 6,
             max_worker_threads: cores.min(8),
@@ -788,6 +844,34 @@ mod tests {
         assert_eq!(t16.mirror_budget_gib, 14);
         assert_eq!(t16.max_worker_threads, 12);
         assert!(!t16.commit_warning);
+    }
+
+    #[test]
+    fn series_x_needs_more_than_8_gb_of_vram_and_the_ram_and_cores_for_it() {
+        // An 8 GB card is Series S whatever the CPU and RAM.
+        assert_eq!(pick_console(Some(8 * GIB), 64 * GIB, 16).0, "series-s");
+        assert_eq!(
+            pick_console(Some(8 * GIB - 200 * (1 << 20)), 32 * GIB, 8).0,
+            "series-s"
+        );
+        assert_eq!(pick_console(None, 64 * GIB, 16).0, "series-s");
+        // A bigger card with the RAM and cores is Series X.
+        assert_eq!(pick_console(Some(12 * GIB), 32 * GIB, 8).0, "series-x");
+        assert_eq!(
+            pick_console(Some(16 * GIB), 24 * GIB - 300 * (1 << 20), 6).0,
+            "series-x"
+        );
+        // Not with 16 GB of RAM or four cores.
+        assert_eq!(pick_console(Some(12 * GIB), 16 * GIB, 8).0, "series-s");
+        assert_eq!(pick_console(Some(12 * GIB), 32 * GIB, 4).0, "series-s");
+        assert_eq!(
+            select_auto_defaults(8 * GIB, true, 8, 32 * GIB).console_profile,
+            "series-s"
+        );
+        assert_eq!(
+            select_auto_defaults(10 * GIB, true, 8, 32 * GIB).console_profile,
+            "series-x"
+        );
     }
 
     #[test]

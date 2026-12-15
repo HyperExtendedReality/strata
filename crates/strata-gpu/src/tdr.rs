@@ -235,8 +235,9 @@ impl GpuMarkerEmitter {
                 return None;
             }
         };
-        ptr.write_volatile(0);
-        ptr.add(1).write_volatile(0);
+        for i in 0..4 {
+            ptr.add(i).write_volatile(0);
+        }
         Some((buf, mem, ptr))
     }
 
@@ -311,6 +312,31 @@ impl GpuMarkerEmitter {
         let (lo, hi) = unsafe { (ptr.read_volatile(), ptr.add(1).read_volatile()) };
         let word = (lo as u64) | ((hi as u64) << 32);
         (word != 0).then_some(word)
+    }
+
+    /// Writes `seq` when the GPU reaches (`done == false`, top of pipe) or
+    /// finishes (`done == true`, bottom of pipe) one draw or dispatch; see
+    /// [`crate::pipeline_refused::work`]. AMD buffer markers only.
+    pub unsafe fn mark_work(&self, cmd: vk::CommandBuffer, seq: u32, done: bool) {
+        if let (Some(amd), Some((buf, _, _))) = (&self.amd_buffer_marker, self.amd_marker_buffer) {
+            let (stage, offset) = if done {
+                (vk::PipelineStageFlags::BOTTOM_OF_PIPE, 12)
+            } else {
+                (vk::PipelineStageFlags::TOP_OF_PIPE, 8)
+            };
+            amd.cmd_write_buffer_marker(cmd, stage, buf, offset, seq);
+        }
+    }
+
+    /// Whether [`Self::mark_work`] writes anything.
+    pub fn marks_work(&self) -> bool {
+        self.amd_buffer_marker.is_some() && self.amd_marker_buffer.is_some()
+    }
+
+    /// `(last reached, last finished)` work sequence numbers.
+    pub fn read_work_marks(&self) -> Option<(u32, u32)> {
+        let (_, _, ptr) = self.amd_marker_buffer?;
+        Some(unsafe { (ptr.add(2).read_volatile(), ptr.add(3).read_volatile()) })
     }
 
     /// Returns the last software-recorded marker word, if any.

@@ -476,6 +476,7 @@ fn try_console_descriptor_heap_range(
     if strata_gpu::guard_blocks::enabled() {
         strata_gpu::guard_blocks::open_for_kernel(address as usize, size as usize, false);
     }
+    crate::tex_watch::open(address, size, false);
     if !writable_range(address, size) {
         return None;
     }
@@ -770,9 +771,10 @@ unsafe extern "system" fn dev_unregister_page_pool_x(_this: *mut c_void, handle:
     }
 }
 
-/// `D3D12_RESOURCE_DESC1`: PC's description, then the sampler feedback mip
-/// region (three u32s), padded to 8 bytes.
-const RESOURCE_DESC1_BYTES: usize = 72;
+/// `D3D12_RESOURCE_DESC1`: `D3D12_RESOURCE_DESC` has 52 bytes of fields + 4 bytes
+/// trailing padding; `D3D12_RESOURCE_DESC1` places `mip_region: [u32; 3]` at
+/// offset 52..64, total 64 bytes.
+const RESOURCE_DESC1_BYTES: usize = 64;
 const _: () = assert!(std::mem::size_of::<ResourceDesc>() == 56);
 
 /// `GetResourceAllocationInfo2(visible mask, count, descs1, each1)`, a
@@ -2030,6 +2032,33 @@ unsafe extern "system" fn cl_reset_x(
     unsafe { cl_reset(this, allocator, pipeline) }
 }
 
+/// `DispatchMeshX(x, flags, indirect_arguments, payload)` (Xbox Series X D3D12X).
+/// Unlike PC `DispatchMesh(x, y, z)`, slot 100 takes `(x, flags, indirect_va, payload_va)`.
+unsafe extern "system" fn cl_dispatch_mesh_x(
+    this: *mut c_void,
+    x: u32,
+    _flags: u64,
+    indirect: u64,
+    _payload: u64,
+) {
+    if indirect != 0 {
+        record(
+            this,
+            ThinCommand::ExecuteIndirect {
+                layout: Arc::new(IndirectLayout {
+                    stride: IndirectArg::DispatchMesh.bytes(),
+                    args: vec![IndirectArg::DispatchMesh],
+                }),
+                max_count: 1,
+                args_va: indirect,
+                count_va: 0,
+            },
+        );
+    } else {
+        record(this, ThinCommand::DispatchMesh { x, y: 1, z: 1 });
+    }
+}
+
 /// `Barrier(group count, groups)` (enhanced barriers): the replay runs in
 /// order with its own synchronisation, as for `ResourceBarrier`.
 unsafe extern "system" fn cl_barrier_groups(_this: *mut c_void, _count: u32, _groups: *const u8) {}
@@ -2094,7 +2123,7 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[104] = slot!(list_noop); // StopCountersX
     vt[85] = pc[CMDLIST_SLOT_COPY_TEXTURE_REGION]; // CopyTextureRegionX(.., flags)
     vt[86] = pc[CMDLIST_SLOT_COPY_RESOURCE]; // CopyResourceX(dst, src, flags)
-    vt[100] = pc[CMDLIST_SLOT_DISPATCH_MESH]; // DispatchMeshX(x, y, z, flags)
+    vt[100] = slot!(cl_dispatch_mesh_x); // DispatchMeshX(x, flags, indirect, payload)
     vt[101] = slot!(cl_driver_hint_x);
     vt[105] = slot!(list_noop); // SetDeferredPrimitiveBatchBinningX
     vt[106] = slot!(list_noop); // DeferredPrimitiveBreakBatchX
@@ -2261,7 +2290,7 @@ unsafe extern "system" fn res_get_desc1(arg0: *mut c_void, arg1: *mut c_void) ->
                 std::mem::size_of::<ResourceDesc>(),
             )
         };
-        bytes[..pc.len()].copy_from_slice(pc);
+        bytes[..52].copy_from_slice(&pc[..52]);
         // SAFETY: the title's `D3D12_RESOURCE_DESC1`.
         unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
     }
@@ -3539,6 +3568,44 @@ mod xsemu_parity_tests {
             );
 
             assert_eq!(com_release(dev), 0);
+        }
+    }
+
+    #[test]
+    fn dispatch_mesh_x_handles_direct_and_indirect() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let list = Com::<CommandListInner>::new_boxed(0, dev).cast::<c_void>();
+        // SAFETY: `list` is a valid Com<CommandListInner>.
+        unsafe {
+            cl_dispatch_mesh_x(list, 64, 0x1234, 0, 0);
+            cl_dispatch_mesh_x(list, 0, 0, 0x8000_1000, 0);
+        }
+        let cmds = unsafe {
+            Com::<CommandListInner>::from(list)
+                .inner
+                .thin
+                .lock()
+                .unwrap()
+                .commands()
+                .to_vec()
+        };
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(
+            cmds[0],
+            ThinCommand::DispatchMesh { x: 64, y: 1, z: 1 }
+        ));
+        assert!(matches!(
+            &cmds[1],
+            ThinCommand::ExecuteIndirect {
+                layout,
+                max_count: 1,
+                args_va: 0x8000_1000,
+                count_va: 0,
+            } if layout.args == [IndirectArg::DispatchMesh]
+        ));
+        unsafe {
+            com_release(list);
+            com_release(dev);
         }
     }
 }

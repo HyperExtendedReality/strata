@@ -143,11 +143,11 @@ fn legacy_rows(class: &Guid, iid: &Guid) -> Option<&'static [(u8, &'static str)]
     }
 }
 
-/// Classes that hold Strata handles (users, saves, packages) or must stay
+/// Classes that hold Strata handles (users, saves, packages, store) or must stay
 /// offline: never answered by the PC runtime.
-const OWN: &[Guid] = &[XUSER, XGAMESAVE, XPACKAGE, XSYSTEM, XGAME, XPLS];
+const OWN: &[Guid] = &[XUSER, XGAMESAVE, XPACKAGE, XSYSTEM, XGAME, XPLS, XSTORE];
 /// Refused offline (the thunk reports "API not available").
-const REFUSED: &[Guid] = &[XSTORE, XAPPBROADCAST, XAPPCAPTURE];
+const REFUSED: &[Guid] = &[XAPPBROADCAST, XAPPCAPTURE];
 
 const SLOTS: usize = 96;
 
@@ -170,7 +170,32 @@ fn rows_for(class: &Guid, iid: &Guid) -> Vec<(usize, &'static str)> {
     of(class)
 }
 
-/// Store access is unavailable offline; do not manufacture a context.
+/// Documented offline store network error (`E_GAMESTORE_NETWORK_ERROR`).
+const XSTORE_NETWORK_ERROR: i32 = 0x8924_5301_u32 as i32;
+static XSTORE_CONTEXT: u8 = 0;
+static XSTORE_QUERY: u8 = 0;
+static XSTORE_VALID_LIC: u8 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XStoreGameLicense {
+    pub sku_store_id: [u8; 18],
+    pub is_active: bool,
+    pub is_trial_owned_by_this_user: bool,
+    pub is_disc_license: bool,
+    pub is_trial: bool,
+    pub trial_seconds_remaining: u32,
+    pub trial_unique_id: [u8; 64],
+    pub expiration: i64,
+}
+
+fn complete_xstore_async(async_block: *mut c_void) -> i32 {
+    crate::gdk_services::begin(async_block);
+    crate::thunks::complete_async(async_block, S_OK, Vec::new());
+    S_OK
+}
+
+/// Offline store context (local owned game license, zero add-ons).
 pub unsafe extern "system" fn xstore_create_context(
     _user: *mut c_void,
     context_out: *mut *mut c_void,
@@ -178,22 +203,150 @@ pub unsafe extern "system" fn xstore_create_context(
     if context_out.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { context_out.write(std::ptr::null_mut()) };
-    crate::os_thunks::STORE_OFFLINE
+    unsafe { context_out.write((&raw const XSTORE_CONTEXT) as *mut c_void) };
+    S_OK
 }
 
-/// Offline-safe `XStore` stub: closes a store context handle.
-pub unsafe extern "system" fn xstore_close_context_handle(_context: *mut c_void) {}
+/// Offline-safe `XStore` close handler (contexts, queries, licenses).
+pub unsafe extern "system" fn xstore_close_handle(_handle: *mut c_void) {}
 
-/// A license cannot be obtained without the store service.
+/// Starts an offline game license query (completed immediately as full active license).
+pub unsafe extern "system" fn xstore_query_game_license_async(
+    _context: *mut c_void,
+    async_block: *mut c_void,
+) -> i32 {
+    complete_xstore_async(async_block)
+}
+
+/// Returns an active, non-trial local game license.
 pub unsafe extern "system" fn xstore_query_game_license_result(
-    _async_block: *mut c_void,
+    async_block: *mut c_void,
     license_out: *mut c_void,
 ) -> i32 {
     if license_out.is_null() {
         return E_INVALIDARG;
     }
-    crate::os_thunks::STORE_OFFLINE
+    let mut sku_store_id = [0u8; 18];
+    let sku = b"9STRATA00000/0010";
+    sku_store_id[..sku.len()].copy_from_slice(sku);
+    let license = XStoreGameLicense {
+        sku_store_id,
+        is_active: true,
+        is_trial_owned_by_this_user: false,
+        is_disc_license: false,
+        is_trial: false,
+        trial_seconds_remaining: 0,
+        trial_unique_id: [0u8; 64],
+        expiration: 0,
+    };
+    unsafe { (license_out as *mut XStoreGameLicense).write(license) };
+    crate::gdk_services::finish(async_block);
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_query_entitled_products_async(
+    _context: *mut c_void,
+    _kinds: u32,
+    _max_items: u32,
+    async_block: *mut c_void,
+) -> i32 {
+    complete_xstore_async(async_block)
+}
+
+pub unsafe extern "system" fn xstore_query_products_result(
+    async_block: *mut c_void,
+    out_query: *mut *mut c_void,
+) -> i32 {
+    if out_query.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out_query.write((&raw const XSTORE_QUERY) as *mut c_void) };
+    crate::gdk_services::finish(async_block);
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_enumerate_products_query(
+    _query: *mut c_void,
+    _context: *mut c_void,
+    _callback: *const c_void,
+) -> i32 {
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_has_more_pages(_query: *mut c_void) -> bool {
+    false
+}
+
+pub unsafe extern "system" fn xstore_query_addon_licenses_async(
+    _context: *mut c_void,
+    async_block: *mut c_void,
+) -> i32 {
+    complete_xstore_async(async_block)
+}
+
+pub unsafe extern "system" fn xstore_query_addon_licenses_result_count(
+    _async_block: *mut c_void,
+    out_count: *mut u32,
+) -> i32 {
+    if out_count.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out_count.write(0) };
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_query_addon_licenses_result(
+    async_block: *mut c_void,
+    _count: u32,
+    _out: *mut c_void,
+) -> i32 {
+    crate::gdk_services::finish(async_block);
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_acquire_license_async(
+    _context: *mut c_void,
+    _id: *const c_void,
+    async_block: *mut c_void,
+) -> i32 {
+    complete_xstore_async(async_block)
+}
+
+pub unsafe extern "system" fn xstore_acquire_license_result(
+    async_block: *mut c_void,
+    out_license: *mut *mut c_void,
+) -> i32 {
+    if out_license.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out_license.write((&raw const XSTORE_VALID_LIC) as *mut c_void) };
+    crate::gdk_services::finish(async_block);
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_is_license_valid(license: *mut c_void) -> bool {
+    !license.is_null()
+}
+
+pub unsafe extern "system" fn xstore_register_event(
+    _context: *mut c_void,
+    _queue: *mut c_void,
+    _cb_context: *mut c_void,
+    _callback: *const c_void,
+    out_token: *mut u64,
+) -> i32 {
+    if !out_token.is_null() {
+        unsafe { out_token.write(1) };
+    }
+    S_OK
+}
+
+pub unsafe extern "system" fn xstore_unregister_event(
+    _context: *mut c_void,
+    _token: u64,
+    _wait: bool,
+) -> bool {
+    true
 }
 
 /// Offline-safe `XStore` stub: availability is not purchasable offline.
@@ -201,6 +354,10 @@ pub unsafe extern "system" fn xstore_is_availability_purchasable(
     _availability: *const c_void,
 ) -> bool {
     false
+}
+
+pub unsafe extern "system" fn xstore_offline_stub() -> i32 {
+    XSTORE_NETWORK_ERROR
 }
 
 /// Strata's implementation of a GDK function by name.
@@ -216,13 +373,57 @@ fn strata_impl(name: &str) -> Option<usize> {
             Some(crate::gdk_services::xsystem_get_app_specific_device_id as *const () as usize)
         }
         "XStoreCreateContext" => Some(xstore_create_context as *const () as usize),
-        "XStoreCloseContextHandle" => Some(xstore_close_context_handle as *const () as usize),
+        "XStoreCloseContextHandle"
+        | "XStoreCloseLicenseHandle"
+        | "XStoreCloseProductsQueryHandle" => Some(xstore_close_handle as *const () as usize),
+        "XStoreQueryGameLicenseAsync" => {
+            Some(xstore_query_game_license_async as *const () as usize)
+        }
         "XStoreQueryGameLicenseResult" => {
             Some(xstore_query_game_license_result as *const () as usize)
+        }
+        "XStoreQueryEntitledProductsAsync" => {
+            Some(xstore_query_entitled_products_async as *const () as usize)
+        }
+        "XStoreQueryEntitledProductsResult"
+        | "XStoreQueryProductsResult"
+        | "XStoreQueryAssociatedProductsResult"
+        | "XStoreQueryAssociatedProductsForStoreIdResult"
+        | "XStoreQueryProductForCurrentGameResult"
+        | "XStoreQueryProductForPackageResult"
+        | "XStoreProductsQueryNextPageResult" => {
+            Some(xstore_query_products_result as *const () as usize)
+        }
+        "XStoreEnumerateProductsQuery" => {
+            Some(xstore_enumerate_products_query as *const () as usize)
+        }
+        "XStoreProductsQueryHasMorePages" => Some(xstore_has_more_pages as *const () as usize),
+        "XStoreQueryAddOnLicensesAsync" => {
+            Some(xstore_query_addon_licenses_async as *const () as usize)
+        }
+        "XStoreQueryAddOnLicensesResultCount" => {
+            Some(xstore_query_addon_licenses_result_count as *const () as usize)
+        }
+        "XStoreQueryAddOnLicensesResult" => {
+            Some(xstore_query_addon_licenses_result as *const () as usize)
+        }
+        "XStoreAcquireLicenseForPackageAsync" | "XStoreAcquireLicenseForDurablesAsync" => {
+            Some(xstore_acquire_license_async as *const () as usize)
+        }
+        "XStoreAcquireLicenseForPackageResult" | "XStoreAcquireLicenseForDurablesResult" => {
+            Some(xstore_acquire_license_result as *const () as usize)
+        }
+        "XStoreIsLicenseValid" => Some(xstore_is_license_valid as *const () as usize),
+        "XStoreRegisterGameLicenseChanged" | "XStoreRegisterPackageLicenseLost" => {
+            Some(xstore_register_event as *const () as usize)
+        }
+        "XStoreUnregisterGameLicenseChanged" | "XStoreUnregisterPackageLicenseLost" => {
+            Some(xstore_unregister_event as *const () as usize)
         }
         "XStoreIsAvailabilityPurchasable" => {
             Some(xstore_is_availability_purchasable as *const () as usize)
         }
+        s if s.starts_with("XStore") => Some(xstore_offline_stub as *const () as usize),
         _ => None,
     };
     if special.is_some() {
@@ -356,11 +557,36 @@ type Target = unsafe extern "system" fn(
     usize,
 ) -> usize;
 
+fn trace_gdk() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var_os("STRATA_TRACE_GDK").is_some_and(|v| v != "0"))
+}
+
 /// Calls slot `slot`'s function with the caller's arguments after `this`
 /// (up to nine; on x64 a callee ignores extra ones).
 unsafe fn call_target(this: *const Obj, slot: usize, a: [usize; 9]) -> usize {
     let f: Target = unsafe { std::mem::transmute((*this).targets[slot]) };
-    unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) }
+    let ret = unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) };
+    if trace_gdk() {
+        static CALL_COUNTS: Mutex<Option<(u32, BTreeMap<(Guid, usize), u32>)>> = Mutex::new(None);
+        let o = unsafe { &*this };
+        if let Ok(mut guard) = CALL_COUNTS.lock() {
+            let state = guard.get_or_insert_with(|| (0, BTreeMap::new()));
+            if state.0 < 200 {
+                let count = state.1.entry((o.class, slot)).or_insert(0);
+                if *count < 2 {
+                    *count += 1;
+                    state.0 += 1;
+                    let name = o.names.get(slot).copied().flatten().unwrap_or("?");
+                    eprintln!(
+                        "[strata] TRACE_GDK call {name} (slot={slot}) -> ret=0x{:08x}",
+                        ret as u32
+                    );
+                }
+            }
+        }
+    }
+    ret
 }
 
 macro_rules! per_slot {
@@ -501,9 +727,19 @@ fn family(class: &Guid) -> &'static str {
 }
 
 fn note(class: &Guid, iid: &Guid, how: &str) {
-    if let Ok(mut m) = ANSWERS.lock() {
+    let inserted = if let Ok(mut m) = ANSWERS.lock() {
+        let is_new = !m.contains_key(&(*class, *iid));
         m.entry((*class, *iid))
             .or_insert_with(|| format!("{}: {how}", family(class)));
+        is_new
+    } else {
+        false
+    };
+    if inserted && trace_gdk() {
+        eprintln!(
+            "[strata] TRACE_GDK QueryApiImpl class={class:02x?} iid={iid:02x?} -> {}: {how}",
+            family(class)
+        );
     }
 }
 
@@ -595,9 +831,9 @@ mod tests {
             let mut used = 0usize;
             assert_eq!(get(obj, buf.len(), buf.as_mut_ptr(), &mut used), S_OK);
             assert!(used > 1);
-            // An XStore query is refused offline.
+            // XAppBroadcast is refused offline.
             assert_eq!(
-                query_api_impl(&XSTORE, &XSTORE, &mut out),
+                query_api_impl(&XAPPBROADCAST, &XAPPBROADCAST, &mut out),
                 REGDB_E_CLASSNOTREG
             );
             assert!(out.is_null());
@@ -612,16 +848,13 @@ mod tests {
     }
 
     #[test]
-    fn store_handlers_do_not_claim_offline_success() {
+    fn store_handlers_answer_offline_license_and_context() {
         unsafe {
             let create: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
                 std::mem::transmute(strata_impl("XStoreCreateContext").unwrap());
-            let mut context = std::ptr::dangling_mut::<c_void>();
-            assert_eq!(
-                create(std::ptr::null_mut(), &mut context),
-                crate::os_thunks::STORE_OFFLINE
-            );
-            assert!(context.is_null());
+            let mut context = std::ptr::null_mut::<c_void>();
+            assert_eq!(create(std::ptr::null_mut(), &mut context), S_OK);
+            assert!(!context.is_null());
             assert_eq!(
                 create(std::ptr::null_mut(), std::ptr::null_mut()),
                 E_INVALIDARG
@@ -629,12 +862,22 @@ mod tests {
 
             let result: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
                 std::mem::transmute(strata_impl("XStoreQueryGameLicenseResult").unwrap());
-            let mut license = [0xabu8; 64];
+            let mut license = XStoreGameLicense {
+                sku_store_id: [0; 18],
+                is_active: false,
+                is_trial_owned_by_this_user: true,
+                is_disc_license: true,
+                is_trial: true,
+                trial_seconds_remaining: 99,
+                trial_unique_id: [0; 64],
+                expiration: 1,
+            };
             assert_eq!(
-                result(std::ptr::null_mut(), license.as_mut_ptr().cast()),
-                crate::os_thunks::STORE_OFFLINE
+                result(std::ptr::null_mut(), (&raw mut license).cast()),
+                S_OK
             );
-            assert_eq!(license, [0xab; 64]);
+            assert!(license.is_active);
+            assert!(!license.is_trial);
             assert_eq!(
                 result(std::ptr::null_mut(), std::ptr::null_mut()),
                 E_INVALIDARG

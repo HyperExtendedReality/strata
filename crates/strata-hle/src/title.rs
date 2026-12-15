@@ -289,6 +289,7 @@ impl ImportResolver for TitleResolver {
                             self.deps.push(name);
                         }
                     }
+                    let addr = crate::bink::wrap_title_export(dll, func, addr);
                     Resolution::Title(addr)
                 }
                 (None, _) if title_dll_file(&module_file_name(dll)).is_some() => {
@@ -675,6 +676,7 @@ pub fn load_title(path: &Path, opts: &LoadOptions) -> Result<Title, MapError> {
                 .or_else(|| data.as_ref().map(|dir| dir.join("logs").join("crash.log"))),
         );
     }
+    crate::watch::install();
     {
         let mut vfs = crate::vfs::global()
             .write()
@@ -1683,6 +1685,18 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
     }
     if let Some(f) = crate::mfplat::resolve(&dll_lower, func) {
         return Some(f);
+    }
+    if matches!(dll_lower.as_str(), "xaudio2_9.dll" | "xaudio2_9redist.dll")
+        && matches!(
+            func,
+            "XAudio2Create"
+                | "ordinal#1"
+                | "#1"
+                | "XAudio2CreateWithVersionInfo"
+                | "XAudio2CreateWithSharedContexts"
+        )
+    {
+        return crate::thunks::resolve_hle("xaudio2_9.dll", "XAudio2Create");
     }
     let f: usize = if is_kernel_family(dll) {
         match func {

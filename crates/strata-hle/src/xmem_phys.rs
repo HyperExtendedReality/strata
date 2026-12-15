@@ -21,6 +21,16 @@ pub const FOUR_GIB_CEILING: u64 = 0x1_0000_0000;
 /// Xbox Series X|S 21-bit PFN ceiling (64 KiB pages -> 128 GiB address space).
 pub const MAX_PFN_21BIT: u64 = (1u64 << 21) - 1;
 
+/// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of 16:
+/// the title keeps them as 21-bit `number >> 4` and rebuilds them with
+/// `<< 4` (MiniXS `xmem.rs` `FRAMES`). Consecutive numbers made sixteen
+/// pages one (pages 0x37f0..0x37ff all came back as 0x37f0), which copied
+/// views hid and views of one memory do not.
+pub const PFN_STRIDE: u64 = 16;
+
+/// The highest page number the title can keep.
+pub const MAX_PFN: u64 = MAX_PFN_21BIT * PFN_STRIDE;
+
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
 pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
@@ -674,7 +684,7 @@ pub fn coalesce_pfn_runs(base_va: u64, pfns: &[u64]) -> Vec<CoalescedPfnRun> {
     for (i, &pfn) in pfns.iter().enumerate() {
         let va = base_va + (i as u64) * (XMEM_PAGE_BYTES as u64);
         if let Some(last) = runs.last_mut()
-            && last.start_pfn + (last.page_count as u64) == pfn
+            && last.start_pfn + (last.page_count as u64) * PFN_STRIDE == pfn
             && last.base_va + (last.page_count as u64) * (XMEM_PAGE_BYTES as u64) == va
         {
             last.page_count += 1;
@@ -749,7 +759,7 @@ pub fn map_pages_held(
 }
 
 pub const fn pfn_within_21bit_ceiling(pfn: u64) -> bool {
-    pfn <= MAX_PFN_21BIT
+    pfn <= MAX_PFN
 }
 
 /// Default bounded lazy `SEC_RESERVE` section size in MiB (`STRATA_SECTION_MB`).
@@ -920,7 +930,7 @@ impl SplitHoleMap {
 impl PhysicalPagePool {
     pub fn new() -> Self {
         Self {
-            next_pfn: 1,
+            next_pfn: PFN_STRIDE,
             free_pfns: Vec::new(),
             allocated: HashMap::new(),
             lazy_commit: LazyCommitPageTable::new(),
@@ -947,7 +957,7 @@ impl PhysicalPagePool {
                 if !pfn_within_21bit_ceiling(id) {
                     break;
                 }
-                self.next_pfn += 1;
+                self.next_pfn += PFN_STRIDE;
                 id
             };
             if !pfn_within_21bit_ceiling(pfn) {
@@ -1078,7 +1088,7 @@ impl PhysicalPagePool {
             let mut mapped = 0usize;
             for run in &runs {
                 for offset in 0..run.page_count {
-                    let pfn = run.start_pfn + offset as u64;
+                    let pfn = run.start_pfn + offset as u64 * PFN_STRIDE;
                     if pfn_within_21bit_ceiling(pfn) && self.allocated.contains_key(&pfn) {
                         let va = run.base_va + (offset as u64) * (XMEM_PAGE_BYTES as u64);
                         address_space.map_physical_view(pfn, va);
@@ -1126,7 +1136,7 @@ impl PhysicalPagePool {
                 stats.coalesced_runs += 1;
                 for offset in 0..len {
                     let va = start_va + (offset as u64) * (XMEM_PAGE_BYTES as u64);
-                    let pfn = start_pfn + offset as u64;
+                    let pfn = start_pfn + offset as u64 * PFN_STRIDE;
                     address_space.map_physical_view(pfn, va);
                     stats.mapped_pages += 1;
                 }
@@ -1159,7 +1169,7 @@ impl PhysicalPagePool {
                 }
                 if run_len > 0
                     && va == run_start_va + (run_len as u64) * (XMEM_PAGE_BYTES as u64)
-                    && pfn == run_start_pfn + run_len as u64
+                    && pfn == run_start_pfn + run_len as u64 * PFN_STRIDE
                 {
                     run_len += 1;
                 } else {
@@ -1275,13 +1285,25 @@ mod tests {
     fn enforces_21bit_pfn_ceiling() {
         let pool = PhysicalPagePool::new();
         let mut space = AddressSpace::new();
-        assert!(pfn_within_21bit_ceiling(MAX_PFN_21BIT));
-        assert!(!pfn_within_21bit_ceiling(MAX_PFN_21BIT + 1));
+        assert!(pfn_within_21bit_ceiling(MAX_PFN));
+        assert!(!pfn_within_21bit_ceiling(MAX_PFN + 1));
         // Out-of-ceiling PFNs must not be mapped.
         assert_eq!(
-            pool.map_scatter(&mut space, 0x3_0000_0000, &[MAX_PFN_21BIT + 1]),
+            pool.map_scatter(&mut space, 0x3_0000_0000, &[MAX_PFN + PFN_STRIDE]),
             0
         );
+    }
+
+    #[test]
+    fn page_numbers_survive_the_titles_21_bit_packing() {
+        let mut pool = PhysicalPagePool::new();
+        let pages = pool.alloc_pages(40);
+        let mut seen = std::collections::HashSet::new();
+        for &p in &pages {
+            assert_eq!((p >> 4) << 4, p, "{p:#x} is not a multiple of 16");
+            assert!((p >> 4) <= MAX_PFN_21BIT);
+            assert!(seen.insert(p));
+        }
     }
 
     #[test]
@@ -1309,7 +1331,7 @@ mod tests {
     fn coalesces_sequential_pfn_runs_and_maps_under_lock() {
         let mut pool = PhysicalPagePool::new();
         let mut space = AddressSpace::new();
-        let pfns = pool.alloc_pages(5); // 1, 2, 3, 4, 5
+        let pfns = pool.alloc_pages(5); // 16, 32, 48, 64, 80
         let scattered = [pfns[0], pfns[1], pfns[2], pfns[4]];
         let runs = coalesce_pfn_runs(0x4_0000_0000, &scattered);
         assert_eq!(runs.len(), 2);

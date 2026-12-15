@@ -776,7 +776,13 @@ pub struct UmaManager {
     pub guarded_store: std::sync::Mutex<GuardedStoreTracker>,
     pub file_physical: FilePhysicalSafeMode,
     pub procmem: std::sync::Mutex<crate::procmem::ProcMemCensus>,
-    allocations: HashMap<u64, UmaAllocation>,
+    /// Live allocations by console VA (ordered: [`Self::locate`] finds the
+    /// one holding an address by range, not by a scan).
+    allocations: std::collections::BTreeMap<u64, UmaAllocation>,
+    /// Console VA of each allocation by its BDA, for addresses already
+    /// translated.
+    by_bda: std::collections::BTreeMap<u64, u64>,
+    shadow_count: usize,
     mirror_diff: bool,
     verify_mirror_diff: bool,
     mirror_unmodified_bytes: AtomicU64,
@@ -833,7 +839,9 @@ impl UmaManager {
             guarded_store: std::sync::Mutex::new(GuardedStoreTracker::from_env()),
             file_physical: FilePhysicalSafeMode::default(),
             procmem: std::sync::Mutex::new(crate::procmem::ProcMemCensus::default()),
-            allocations: HashMap::new(),
+            allocations: std::collections::BTreeMap::new(),
+            by_bda: std::collections::BTreeMap::new(),
+            shadow_count: 0,
             mirror_diff: crate::envx::var("STRATA_GPU_MIRROR_DIFF").is_ok_and(|v| v == "1")
                 || crate::envx::var("STRATA_VERIFY_MIRROR_DIFF").is_ok_and(|v| v == "1"),
             verify_mirror_diff: crate::envx::var("STRATA_VERIFY_MIRROR_DIFF")
@@ -1041,6 +1049,7 @@ impl UmaManager {
                 shadow: None,
             },
         );
+        self.index_bda(console_va);
         Ok(&self.allocations[&console_va])
     }
 
@@ -1128,6 +1137,7 @@ impl UmaManager {
                     shadow: None,
                 },
             );
+            self.index_bda(console_va);
         }
         Ok(&self.allocations[&console_va])
     }
@@ -1166,6 +1176,7 @@ impl UmaManager {
                 shadow: None,
             },
         );
+        self.index_bda(console_va);
         Ok(&self.allocations[&console_va])
     }
 
@@ -1247,6 +1258,8 @@ impl UmaManager {
                 }),
             },
         );
+        self.shadow_count += 1;
+        self.index_bda(console_va);
         Ok(&self.allocations[&console_va])
     }
 
@@ -1429,11 +1442,13 @@ impl UmaManager {
             let offset = start - alloc.console_va;
             let bytes = stop - start;
             let region = [(offset, offset, bytes)];
-            runner.copy_buffer_regions(shadow.host.buffer, alloc.buffer.buffer, &region)?;
+            runner.deferrable(|| {
+                runner.copy_buffer_regions(shadow.host.buffer, alloc.buffer.buffer, &region)
+            })?;
             if let Some(baseline) = &shadow.baseline {
-                if let Err(e) =
+                if let Err(e) = runner.deferrable(|| {
                     runner.copy_buffer_regions(shadow.host.buffer, baseline.buffer, &region)
-                {
+                }) {
                     shadow.retry_upload.store(true, Ordering::Relaxed);
                     return Err(e);
                 }
@@ -1464,6 +1479,11 @@ impl UmaManager {
             .unwrap_or(false)
     }
 
+    /// Whether any live allocation has a Tier-2 VRAM shadow mirror.
+    pub fn has_shadows(&self) -> bool {
+        self.shadow_count > 0
+    }
+
     /// Brings `len` bytes at `console_va`, written by shaders, back to the
     /// memory the title reads. Tier 1 needs nothing (it is the same memory);
     /// a shadowed mirror copies VRAM into its host pages. Returns bytes copied.
@@ -1473,20 +1493,20 @@ impl UmaManager {
         console_va: u64,
         len: u64,
     ) -> Result<u64, GpuError> {
-        let mut pending = self.lazy_readback.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(alloc) = self
-            .allocations
-            .values()
-            .find(|a| console_va >= a.console_va && console_va < a.console_va + a.size)
-        else {
+        if self.shadow_count == 0 {
+            return Ok(0);
+        }
+        let Some((alloc, off)) = self.locate(console_va) else {
             return Ok(0);
         };
-        let off = console_va - alloc.console_va;
         let len = len.min(alloc.size - off);
         let Some(shadow) = &alloc.shadow else {
-            pending.mark_materialized(console_va, len);
+            if let Ok(mut pending) = self.lazy_readback.lock() {
+                pending.mark_materialized(console_va, len);
+            }
             return Ok(0);
         };
+        let mut pending = self.lazy_readback.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             shadow.ownership,
             BufferOwnership::GpuOwned | BufferOwnership::UploadOnly
@@ -1501,6 +1521,7 @@ impl UmaManager {
         let moved = if let Some(baseline) = &shadow.baseline {
             diff_mirror(runner, alloc, shadow, baseline, [(off, len)], false)?
         } else {
+            crate::watch::note("readback copy", console_va, len);
             runner.copy_buffer_regions(
                 alloc.buffer.buffer,
                 shadow.host.buffer,
@@ -1603,21 +1624,71 @@ impl UmaManager {
         if len == 0 {
             return Ok(true);
         }
-        let find = |va: u64| {
-            self.allocations
-                .values()
-                .find(|a| va >= a.console_va && va.saturating_add(len) <= a.console_va + a.size)
-        };
-        let (Some(src), Some(dst)) = (find(src_va), find(dst_va)) else {
+        let Some((src, src_off)) = self.locate(src_va) else {
             return Ok(false);
         };
-        let src_off = src_va - src.console_va;
-        let dst_off = dst_va - dst.console_va;
-        runner.copy_buffer_regions(
-            src.buffer.buffer,
-            dst.buffer.buffer,
-            &[(src_off, dst_off, len)],
-        )?;
+        if src_off.saturating_add(len) > src.size {
+            return Ok(false);
+        }
+        let Some((dst, dst_off)) = self.locate(dst_va) else {
+            return Ok(false);
+        };
+        if dst_off.saturating_add(len) > dst.size {
+            return Ok(false);
+        }
+        runner.deferrable(|| {
+            runner.copy_buffer_regions(
+                src.buffer.buffer,
+                dst.buffer.buffer,
+                &[(src_off, dst_off, len)],
+            )
+        })?;
+        Ok(true)
+    }
+
+    /// Performs a GPU-side `vkCmdFillBuffer` when `dst_va..dst_va+len` falls
+    /// inside a live UMA allocation and is 4-byte aligned.
+    pub fn gpu_fill_buffer(
+        &self,
+        runner: &ComputeRunner,
+        dst_va: u64,
+        len: u64,
+        value: u32,
+    ) -> Result<bool, GpuError> {
+        if len == 0 {
+            return Ok(true);
+        }
+        if dst_va % 4 != 0 || len % 4 != 0 {
+            return Ok(false);
+        }
+        let Some((dst, dst_off)) = self.locate(dst_va) else {
+            return Ok(false);
+        };
+        if dst_off.saturating_add(len) > dst.size {
+            return Ok(false);
+        }
+        runner.deferrable(|| runner.fill_buffer(dst.buffer.buffer, dst_off, len, value))?;
+        Ok(true)
+    }
+
+    /// Performs a GPU-side 8-byte `vkCmdUpdateBuffer` when `dst_va..dst_va+8`
+    /// falls inside a live UMA allocation and is 4-byte aligned.
+    pub fn gpu_write_u64(
+        &self,
+        runner: &ComputeRunner,
+        dst_va: u64,
+        value: u64,
+    ) -> Result<bool, GpuError> {
+        if dst_va % 4 != 0 {
+            return Ok(false);
+        }
+        let Some((dst, dst_off)) = self.locate(dst_va) else {
+            return Ok(false);
+        };
+        if dst_off.saturating_add(8) > dst.size {
+            return Ok(false);
+        }
+        runner.deferrable(|| runner.update_buffer_u64(dst.buffer.buffer, dst_off, value))?;
         Ok(true)
     }
 
@@ -1703,6 +1774,7 @@ impl UmaManager {
                 shadow: None,
             },
         );
+        self.index_bda(console_va);
         Ok(&self.allocations[&console_va])
     }
 
@@ -1748,8 +1820,38 @@ impl UmaManager {
                 shadow: None,
             },
         );
+        self.index_bda(console_va);
         crate::memory_stack::bump_mapping_gen();
         Ok(&self.allocations[&console_va])
+    }
+
+    /// The Tier 1 import (title memory imported in place) covering `va`:
+    /// its base and size.
+    pub fn identity_import_at(&self, va: u64) -> Option<(u64, u64)> {
+        let (&base, a) = self.allocations.range(..=va).next_back()?;
+        (va < base + a.size
+            && a.kind == BackingKind::ZeroCopyHost
+            && !a.owns_host_pages
+            && a.shadow.is_none()
+            && a.raw_host_ptr == Some(base as *mut u8))
+        .then_some((base, a.size))
+    }
+
+    /// Imports the Tier 1 range at `base` again: a page of it now shows other
+    /// memory (a section view replaced what was there), and an import pins
+    /// the memory it found. The old import is freed once GPU work using it
+    /// is done.
+    ///
+    /// # Safety
+    /// `base..base + size` is committed read/write memory that stays
+    /// committed until this allocation is freed.
+    pub unsafe fn reimport_identity(&mut self, runner: &ComputeRunner, base: u64) -> bool {
+        let Some((base, size)) = self.identity_import_at(base) else {
+            return false;
+        };
+        self.free_allocation(runner, base);
+        // SAFETY: the caller's contract.
+        unsafe { self.xmem_import_committed_identity(runner, base as *mut u8, size) }.is_ok()
     }
 
     /// Tier 2 for committed title memory at a fixed address (a chunk of an
@@ -1862,6 +1964,8 @@ impl UmaManager {
                 }),
             },
         );
+        self.shadow_count += 1;
+        self.index_bda(console_va);
         crate::memory_stack::bump_mapping_gen();
         Ok(&self.allocations[&console_va])
     }
@@ -1882,18 +1986,37 @@ impl UmaManager {
     /// `GetGPUVirtualAddress` hands out, and so what descriptors hold);
     /// with the address's offset into it.
     fn locate(&self, addr: u64) -> Option<(&UmaAllocation, u64)> {
-        self.allocations
-            .values()
-            .find_map(|a| {
-                (addr >= a.console_va && addr < a.console_va + a.size)
-                    .then(|| (a, addr - a.console_va))
-            })
-            .or_else(|| {
-                self.allocations.values().find_map(|a| {
-                    (addr >= a.host_bda && addr < a.host_bda + a.size)
-                        .then(|| (a, addr - a.host_bda))
-                })
-            })
+        // A few below, not one: an allocation may sit inside a larger one.
+        const NEAR: usize = 8;
+        let hit = self
+            .allocations
+            .range(..=addr)
+            .rev()
+            .take(NEAR)
+            .find(|(_, a)| addr < a.console_va + a.size)
+            .map(|(_, a)| (a, addr - a.console_va));
+        if hit.is_some() {
+            return hit;
+        }
+        let hit = self
+            .by_bda
+            .range(..=addr)
+            .rev()
+            .take(NEAR)
+            .filter_map(|(_, va)| self.allocations.get(va))
+            .find(|a| addr >= a.host_bda && addr < a.host_bda + a.size)
+            .map(|a| (a, addr - a.host_bda));
+        if hit.is_none() {
+            crate::pin_demand::missed(addr);
+        }
+        hit
+    }
+
+    /// Indexes the allocation at `console_va` by its BDA.
+    fn index_bda(&mut self, console_va: u64) {
+        if let Some(a) = self.allocations.get(&console_va) {
+            self.by_bda.insert(a.host_bda, console_va);
+        }
     }
 
     /// The CPU address of `addr`, a console VA or a GPU BDA.
@@ -1901,6 +2024,15 @@ impl UmaManager {
         let (a, off) = self.locate(addr)?;
         // SAFETY: the offset is inside the allocation.
         a.cpu_ptr().map(|p| unsafe { p.add(off as usize) })
+    }
+
+    /// Resolves both the host CPU pointer and console VA of `addr` in a single
+    /// O(log N) lookup.
+    pub fn locate_host_and_cva(&self, addr: u64) -> Option<(Option<*mut u8>, u64)> {
+        let (a, off) = self.locate(addr)?;
+        // SAFETY: the offset is inside the allocation.
+        let host = a.cpu_ptr().map(|p| unsafe { p.add(off as usize) });
+        Some((host, a.console_va + off))
     }
 
     /// The GPU BDA of `addr`, a console VA or already a BDA.
@@ -1941,10 +2073,12 @@ impl UmaManager {
         if let Some(k) = key
             && let Some(alloc) = self.allocations.remove(&k)
         {
+            self.by_bda.remove(&alloc.host_bda);
             if let Some((logical, charge)) = alloc.shadow.as_ref().and_then(|s| s.admission) {
                 self.mirror_policy.release(logical, charge);
             }
             if alloc.shadow.is_some() {
+                self.shadow_count = self.shadow_count.saturating_sub(1);
                 crate::dirty_log::unwatch(alloc.console_va);
             }
             self.address_space.remove_region(alloc.console_va);
@@ -1961,11 +2095,13 @@ impl UmaManager {
 
     /// Free all tracked Vulkan buffers and host virtual memory blocks cleanly.
     pub fn destroy_all(&mut self, runner: &ComputeRunner) {
-        for (_, alloc) in self.allocations.drain() {
+        self.by_bda.clear();
+        for (_, alloc) in std::mem::take(&mut self.allocations) {
             if let Some((logical, charge)) = alloc.shadow.as_ref().and_then(|s| s.admission) {
                 self.mirror_policy.release(logical, charge);
             }
             if alloc.shadow.is_some() {
+                self.shadow_count = self.shadow_count.saturating_sub(1);
                 crate::dirty_log::unwatch(alloc.console_va);
             }
             alloc.free(runner);
@@ -2022,6 +2158,9 @@ fn diff_mirror(
             Ok(())
         };
         for (offset, len) in ranges {
+            if !upload {
+                crate::watch::note("mirror download", allocation.console_va + offset, len);
+            }
             let mut done = 0;
             while done < len {
                 let start = offset + done;
@@ -2155,11 +2294,35 @@ pub fn os_alloc_host_pages_in_range(
 ) -> *mut u8 {
     #[cfg(windows)]
     {
-        low_va::alloc(lowest, highest, size, alignment, commit)
+        low_va::alloc(lowest, highest, size, alignment, commit, false)
     }
     #[cfg(not(windows))]
     {
         let _ = (lowest, highest, size, alignment, commit);
+        std::ptr::null_mut()
+    }
+}
+
+/// As [`os_alloc_host_pages_in_range`], reserving one placeholder
+/// (`MEM_RESERVE_PLACEHOLDER`) that views can replace piece by piece.
+/// Committed allocations of [`os_alloc_host_pages_in_range`] record the
+/// title's writes (`MEM_WRITE_WATCH`), for the runtime's texture watch.
+pub static WRITE_WATCH_COMMITTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn os_reserve_placeholder_in_range(
+    lowest: u64,
+    highest: u64,
+    size: usize,
+    alignment: usize,
+) -> *mut u8 {
+    #[cfg(windows)]
+    {
+        low_va::alloc(lowest, highest, size, alignment, false, true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (lowest, highest, size, alignment);
         std::ptr::null_mut()
     }
 }
@@ -2280,7 +2443,9 @@ mod low_va {
         size: usize,
         alignment: usize,
         commit: bool,
+        placeholder: bool,
     ) -> *mut u8 {
+        const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESERVE: u32 = 0x2000;
         const PAGE_NOACCESS: u32 = 0x01;
@@ -2301,8 +2466,16 @@ mod low_va {
             type_and_reserved: ADDRESS_REQUIREMENTS,
             pointer: (&raw mut req).cast(),
         };
-        let (kind, protect) = if commit {
-            (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let (kind, protect) = if placeholder {
+            (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS)
+        } else if commit {
+            let watch = if super::WRITE_WATCH_COMMITTED.load(std::sync::atomic::Ordering::Relaxed) {
+                MEM_WRITE_WATCH
+            } else {
+                0
+            };
+            (MEM_RESERVE | MEM_COMMIT | watch, PAGE_READWRITE)
         } else {
             (MEM_RESERVE, PAGE_NOACCESS)
         };
@@ -3014,6 +3187,7 @@ impl UmaManager {
         if !tracker.needs_materialize(va, len) {
             return None;
         }
+        crate::watch::note("lazy readback", va, len);
         let stats =
             crate::readback::land_changed_dwords_against_baseline(gpu_shadow, baseline, title_dst);
         tracker.mark_materialized(va, len);

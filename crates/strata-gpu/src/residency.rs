@@ -1649,6 +1649,11 @@ impl PressureGuard {
 #[derive(Debug, Clone)]
 pub struct OomCircuitBreaker {
     consecutive_ooms: u32,
+    /// When it last tripped: a tripped breaker lets one allocation through
+    /// to the driver every [`Self::PROBE_EVERY`], so memory freed since
+    /// (or a failure that was a passing one) ends it. Without the probe it
+    /// never reset: no allocation was tried, so none could succeed.
+    tripped_at: Option<std::time::Instant>,
     pub max_consecutive: u32,
     pub retry_step: std::time::Duration,
     pub max_retry_total: std::time::Duration,
@@ -1658,6 +1663,7 @@ impl Default for OomCircuitBreaker {
     fn default() -> Self {
         Self {
             consecutive_ooms: 0,
+            tripped_at: None,
             max_consecutive: 32,
             retry_step: std::time::Duration::from_millis(25),
             max_retry_total: std::time::Duration::from_secs(4),
@@ -1666,18 +1672,37 @@ impl Default for OomCircuitBreaker {
 }
 
 impl OomCircuitBreaker {
+    pub const PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
     pub fn record_success(&mut self) {
         self.consecutive_ooms = 0;
+        self.tripped_at = None;
     }
 
     /// Records an OOM failure and returns `true` if the circuit breaker tripped.
     pub fn record_oom(&mut self) -> bool {
         self.consecutive_ooms = self.consecutive_ooms.saturating_add(1);
-        self.is_tripped()
+        let tripped = self.consecutive_ooms >= self.max_consecutive;
+        if tripped {
+            self.tripped_at = Some(std::time::Instant::now());
+        }
+        tripped
     }
 
-    pub fn is_tripped(&self) -> bool {
-        self.consecutive_ooms >= self.max_consecutive
+    /// Whether allocations fail without asking the driver: tripped and no
+    /// probe due ([`Self::PROBE_EVERY`] since it last tripped or probed).
+    pub fn is_tripped(&mut self) -> bool {
+        if self.consecutive_ooms < self.max_consecutive {
+            return false;
+        }
+        match self.tripped_at {
+            Some(at) if at.elapsed() < Self::PROBE_EVERY => true,
+            _ => {
+                // The probe: this one allocation goes to the driver.
+                self.tripped_at = Some(std::time::Instant::now());
+                false
+            }
+        }
     }
 
     pub fn consecutive_ooms(&self) -> u32 {
@@ -2045,6 +2070,15 @@ mod tests {
         assert!(breaker.is_tripped());
         breaker.record_success();
         assert!(!breaker.is_tripped());
+
+        // Tripped, it lets one allocation through once a probe is due.
+        for _ in 0..32 {
+            breaker.record_oom();
+        }
+        assert!(breaker.is_tripped());
+        breaker.tripped_at = Some(std::time::Instant::now() - OomCircuitBreaker::PROBE_EVERY);
+        assert!(!breaker.is_tripped(), "the probe goes to the driver");
+        assert!(breaker.is_tripped(), "then it waits again");
     }
 
     #[test]

@@ -18,9 +18,9 @@
 
 use ash::vk;
 use strata_shader::spirv::{
-    BINDING_SAMPLERS, BINDING_STORAGE_3D, BINDING_STORAGE_ARRAY, BINDING_STORAGE_IMAGES,
-    BINDING_TEXTURES, BINDING_TEXTURES_3D, BINDING_TEXTURES_ARRAY, BINDING_TEXTURES_CUBE,
-    IMAGE_ARRAY_LEN,
+    BINDING_DYN_TABLE, BINDING_SAMPLERS, BINDING_STORAGE_3D, BINDING_STORAGE_ARRAY,
+    BINDING_STORAGE_IMAGES, BINDING_TEXTURES, BINDING_TEXTURES_3D, BINDING_TEXTURES_ARRAY,
+    BINDING_TEXTURES_CUBE, IMAGE_ARRAY_LEN,
 };
 
 pub const PUSH_CONSTANT_BYTES: u32 = 128;
@@ -32,7 +32,7 @@ pub const PUSH_CONSTANT_BYTES: u32 = 128;
 pub const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL;
 
 /// Set 0's bindings, in binding order.
-pub const SET0_BINDINGS: [(u32, vk::DescriptorType); 8] = [
+pub const SET0_BINDINGS: [(u32, vk::DescriptorType); 9] = [
     (BINDING_TEXTURES, vk::DescriptorType::SAMPLED_IMAGE),
     (BINDING_SAMPLERS, vk::DescriptorType::SAMPLER),
     (BINDING_STORAGE_IMAGES, vk::DescriptorType::STORAGE_IMAGE),
@@ -41,7 +41,18 @@ pub const SET0_BINDINGS: [(u32, vk::DescriptorType); 8] = [
     (BINDING_TEXTURES_ARRAY, vk::DescriptorType::SAMPLED_IMAGE),
     (BINDING_STORAGE_3D, vk::DescriptorType::STORAGE_IMAGE),
     (BINDING_STORAGE_ARRAY, vk::DescriptorType::STORAGE_IMAGE),
+    (BINDING_DYN_TABLE, vk::DescriptorType::UNIFORM_BUFFER),
 ];
+
+/// Descriptors of binding type `ty` in one set of `capacity` images: one
+/// uniform buffer (the looked-up table's address), else `capacity`.
+pub fn binding_count(ty: vk::DescriptorType, capacity: u32) -> u32 {
+    if ty == vk::DescriptorType::UNIFORM_BUFFER {
+        1
+    } else {
+        capacity
+    }
+}
 
 pub struct GlobalLayout {
     pub set_layout: vk::DescriptorSetLayout,
@@ -76,7 +87,7 @@ impl GlobalLayout {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(b)
                 .descriptor_type(ty)
-                .descriptor_count(capacity)
+                .descriptor_count(binding_count(ty, capacity))
                 .stage_flags(PUSH_STAGES)
         });
         // SAFETY: forwarded from the caller.

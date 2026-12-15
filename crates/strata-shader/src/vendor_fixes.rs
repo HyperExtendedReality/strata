@@ -502,6 +502,7 @@ mod tests {
             0,
             Ty::U32x4,
             SsaOp::ImageFetch {
+                slot_index: None,
                 dim: crate::resource::ImageDim::D2,
                 slot: 7,
                 x: zero,

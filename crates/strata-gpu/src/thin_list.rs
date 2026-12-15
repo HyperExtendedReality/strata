@@ -254,6 +254,9 @@ pub enum ThinCommand {
         dwords: u32,
         spilled: bool,
         vertex_table_sgpr: u8,
+        param_offsets: Vec<u16>,
+        resource_heap_va: u64,
+        sampler_heap_va: u64,
     },
     /// `OMSetRenderTargets`: colour targets and an optional depth target,
     /// as T#s over title memory (with Strata's trailer).

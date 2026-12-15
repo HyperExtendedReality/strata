@@ -20,6 +20,20 @@ pub struct DrawArgs {
     pub first_instance: u32,
 }
 
+/// GPU-indirect draw parameters (`vkCmdDrawIndirect` / `vkCmdDrawIndexedIndirect`
+/// and their Vulkan 1.2 `*Count` variants).
+#[derive(Debug, Clone, Copy)]
+pub struct IndirectDrawArgs {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    pub draw_count: u32,
+    pub stride: u32,
+    pub count_buffer: Option<(vk::Buffer, u64)>,
+    /// When `true`, dispatch via `vkCmdDrawMeshTasksIndirect[Count]EXT` instead
+    /// of vertex `vkCmdDraw[Indexed]Indirect[Count]`.
+    pub mesh_tasks: bool,
+}
+
 /// Optional index buffer binding for indexed draws (`vkCmdBindIndexBuffer` + `vkCmdDrawIndexed`).
 #[derive(Debug, Clone, Copy)]
 pub struct IndexBufferBinding {
@@ -144,6 +158,10 @@ pub struct DrawQueryResults {
     pub pipeline_stats: [u64; 11],
 }
 
+thread_local! {
+    static PREHASHED_STAGES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Shader stages for a No-API graphics draw (classic vertex or mesh pipeline).
 #[derive(Debug, Clone, Copy)]
 pub enum GraphicsStages<'a> {
@@ -204,6 +222,22 @@ impl Default for GraphicsPsoState {
 }
 
 impl GraphicsPsoState {
+    // A pass with no attachments can still write storage buffers and images.
+    // Use the union of the active viewports for its dynamic rendering area.
+    fn viewport_area(&self, limits: [u32; 2]) -> Option<(u32, u32)> {
+        let mut area = (0, 0);
+        for &[x, y, w, h, _, _] in
+            std::iter::once(self.viewport.as_ref()?).chain(self.extra_viewports.iter().take(15))
+        {
+            if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            area.0 = area.0.max(((x + w).ceil() as u32).min(limits[0]));
+            area.1 = area.1.max(((y + h).ceil() as u32).min(limits[1]));
+        }
+        (area.0 > 0 && area.1 > 0).then_some(area)
+    }
+
     fn state_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mix = |h: &mut u64, v: u64| {
@@ -423,12 +457,27 @@ impl ComputeRunner {
             .map(|_| ())
     }
 
-    pub(crate) fn gfx_pipeline_for_stages(
-        &self,
+    /// Runs `f` with precomputed `(vs_or_mesh_hash, ps_hash)` so [`Self::gfx_key`]
+    /// avoids re-hashing immutable SPIR-V slices on every draw call.
+    pub fn with_stage_hashes<R>(&self, h0: u64, h1: u64, f: impl FnOnce() -> R) -> R {
+        struct Guard((u64, u64));
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                PREHASHED_STAGES.with(|c| c.set(self.0));
+            }
+        }
+        let prev = PREHASHED_STAGES.with(|c| c.replace((h0, h1)));
+        let _guard = Guard(prev);
+        f()
+    }
+
+    /// The key [`Self::gfx_pipeline_for_stages`] keeps a pipeline under.
+    pub(crate) fn gfx_key(
         stages_in: GraphicsStages<'_>,
         formats: &[vk::Format],
         state: &GraphicsPsoState,
-    ) -> Result<vk::Pipeline, GpuError> {
+    ) -> GfxKey {
+        let (ph0, ph1) = PREHASHED_STAGES.with(std::cell::Cell::get);
         let mut fmt_key = vec![formats.len() as i32];
         fmt_key.extend(formats.iter().map(|format| format.as_raw()));
         let sh = state.state_hash();
@@ -443,8 +492,8 @@ impl ComputeRunner {
                     fmt_key.extend([hash as i32, (hash >> 32) as i32]);
                 }
                 (
-                    spirv_hash(vs),
-                    spirv_hash(ps),
+                    if ph0 != 0 { ph0 } else { spirv_hash(vs) },
+                    if ph1 != 0 { ph1 } else { spirv_hash(ps) },
                     false,
                     hs.is_some() && ds.is_some(),
                 )
@@ -455,10 +504,31 @@ impl ComputeRunner {
                 fmt_key.push(i32::from(task.is_some()));
                 fmt_key.push(th as i32);
                 fmt_key.push((th >> 32) as i32);
-                (spirv_hash(mesh), spirv_hash(ps), true, false)
+                (
+                    if ph0 != 0 { ph0 } else { spirv_hash(mesh) },
+                    if ph1 != 0 { ph1 } else { spirv_hash(ps) },
+                    true,
+                    false,
+                )
             }
         };
-        let key: GfxKey = (h0, h1, fmt_key);
+        let _ = (is_mesh, has_tess);
+        (h0, h1, fmt_key)
+    }
+
+    pub(crate) fn gfx_pipeline_for_stages(
+        &self,
+        stages_in: GraphicsStages<'_>,
+        formats: &[vk::Format],
+        state: &GraphicsPsoState,
+    ) -> Result<vk::Pipeline, GpuError> {
+        let entered = std::time::Instant::now();
+        let key: GfxKey = Self::gfx_key(stages_in, formats, state);
+        let (h0, h1) = (key.0, key.1);
+        let (is_mesh, has_tess) = match stages_in {
+            GraphicsStages::Classic { hs, ds, .. } => (false, hs.is_some() && ds.is_some()),
+            GraphicsStages::Mesh { .. } => (true, false),
+        };
         if let Some(&(_, p)) = self
             .gfx_pipelines
             .lock()
@@ -466,6 +536,13 @@ impl ComputeRunner {
             .get(&key)
         {
             return Ok(p);
+        }
+        if crate::pipeline_refused::driver_crash::crashed_before(
+            crate::pipeline_refused::driver_crash::graphics_id(h0, h1),
+        ) {
+            return Err(GpuError::Unsupported(
+                "pipeline crashed the driver or lost the device in an earlier run",
+            ));
         }
         struct SingleflightGuard<'a> {
             sf: &'a PipelineSingleflight<GfxKey>,
@@ -481,6 +558,7 @@ impl ComputeRunner {
         }
         let _wait_cap = self.pipeline_wait_cap(0);
         let is_leader = self.gfx_singleflight.acquire_or_wait(&key);
+        let same_key_done = std::time::Instant::now();
         let _sf_guard = SingleflightGuard {
             sf: &self.gfx_singleflight,
             key: key.clone(),
@@ -497,8 +575,15 @@ impl ComputeRunner {
         }
         let _cache = self
             .pipeline_cache_lock
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
+        LAST_BUILD.with(|b| {
+            b.set([
+                same_key_done.duration_since(entered).as_millis() as u32,
+                same_key_done.elapsed().as_millis() as u32,
+                0,
+            ])
+        });
         if let Some(&(_, p)) = self
             .gfx_pipelines
             .lock()
@@ -526,7 +611,7 @@ impl ComputeRunner {
                 }
             }
         }
-        let start = std::time::Instant::now();
+        let _start = std::time::Instant::now();
         // SAFETY: plain object creation; modules are kept with the pipeline.
         unsafe {
             let mut modules: Vec<vk::ShaderModule> = Vec::new();
@@ -711,7 +796,7 @@ impl ComputeRunner {
             }
             let ci = [gpci];
             let _compile_token =
-                crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
+                crate::compilemem::CompileMemoryGuard::global().try_begin_graphics(true, false);
             let _in_flight = crate::pipeline_in_flight::PipelineInFlightGuard::enter(
                 if is_mesh {
                     crate::pipeline_in_flight::PipelineKind::Mesh
@@ -722,22 +807,30 @@ impl ComputeRunner {
                 key.0,
                 key.1,
             );
-            let pipeline =
-                match self
-                    .device
-                    .create_graphics_pipelines(self.pipeline_cache(), &ci, None)
-                {
-                    Ok(p) => p[0],
-                    Err((_, e)) => {
-                        crate::perf::pipeline_errors(1);
-                        for m in modules {
-                            self.device.destroy_shader_module(m, None);
-                        }
-                        return Err(e.into());
+            let compile_start = std::time::Instant::now();
+            let at_once = compile_stats::begin();
+            crate::pipeline_usage::note_compiled();
+            let created = self
+                .device
+                .create_graphics_pipelines(self.pipeline_cache(), &ci, None);
+            let elapsed = compile_start.elapsed();
+            compile_stats::end(elapsed, at_once);
+            let pipeline = match created {
+                Ok(p) => p[0],
+                Err((_, e)) => {
+                    crate::perf::pipeline_errors(1);
+                    for m in modules {
+                        self.device.destroy_shader_module(m, None);
                     }
-                };
+                    return Err(e.into());
+                }
+            };
             let key_words: Vec<_> = key.2.iter().map(|&word| word as u32).collect();
-            let elapsed = start.elapsed();
+            LAST_BUILD.with(|b| {
+                let mut v = b.get();
+                v[2] = elapsed.as_millis() as u32;
+                b.set(v);
+            });
             crate::perf::pipeline_creation_ns(elapsed.as_nanos() as u64);
             if elapsed >= std::time::Duration::from_millis(50)
                 || crate::envx::var("STRATA_PERSIST_ALL_PSOS").is_ok_and(|v| v == "1")
@@ -754,6 +847,10 @@ impl ComputeRunner {
                     || crate::pipeline_usage::Recipe::graphics(stages_in, formats, state),
                 );
             }
+            crate::pipeline_refused::work::name(
+                vk::Handle::as_raw(pipeline),
+                crate::pipeline_refused::driver_crash::graphics_id(key.0, key.1),
+            );
             self.gfx_pipelines
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -898,13 +995,88 @@ impl ComputeRunner {
         state: &GraphicsPsoState,
         query: Option<&mut DrawQueryResults>,
     ) -> Result<(), GpuError> {
-        let Some(first) = targets.iter().copied().flatten().next().or(depth_target) else {
-            return Ok(());
+        self.draw_attachment_slots_inner(
+            stages,
+            push,
+            args,
+            None,
+            mesh_groups,
+            targets,
+            depth_target,
+            index_buffer,
+            images,
+            state,
+            query,
+        )
+    }
+
+    /// Draws GPU-indirectly (`vkCmdDrawIndirect` / `vkCmdDrawIndexedIndirect`
+    /// or their `*Count` variants) with explicit color attachment slots.
+    pub fn draw_attachment_slots_indirect(
+        &self,
+        stages: GraphicsStages<'_>,
+        push: &[u8],
+        indirect: IndirectDrawArgs,
+        targets: &[Option<&GpuImage>],
+        depth_target: Option<&GpuImage>,
+        index_buffer: Option<IndexBufferBinding>,
+        images: &ImageBindings,
+        state: &GraphicsPsoState,
+        query: Option<&mut DrawQueryResults>,
+    ) -> Result<(), GpuError> {
+        self.draw_attachment_slots_inner(
+            stages,
+            push,
+            None,
+            Some(indirect),
+            None,
+            targets,
+            depth_target,
+            index_buffer,
+            images,
+            state,
+            query,
+        )
+    }
+
+    fn draw_attachment_slots_inner(
+        &self,
+        stages: GraphicsStages<'_>,
+        push: &[u8],
+        args: Option<DrawArgs>,
+        indirect: Option<IndirectDrawArgs>,
+        mesh_groups: Option<[u32; 3]>,
+        targets: &[Option<&GpuImage>],
+        depth_target: Option<&GpuImage>,
+        index_buffer: Option<IndexBufferBinding>,
+        images: &ImageBindings,
+        state: &GraphicsPsoState,
+        query: Option<&mut DrawQueryResults>,
+    ) -> Result<(), GpuError> {
+        let (w, h) = match targets.iter().copied().flatten().next().or(depth_target) {
+            Some(first) => (first.width, first.height),
+            None if targets.is_empty() => {
+                let Some(area) = state.viewport_area(self.framebuffer_limits) else {
+                    return Ok(());
+                };
+                area
+            }
+            None => return Ok(()),
         };
-        let formats: Vec<_> = targets
-            .iter()
-            .map(|slot| slot.map_or(vk::Format::UNDEFINED, |image| image.format))
-            .collect();
+        let mut formats_stack = [vk::Format::UNDEFINED; 8];
+        let formats_heap;
+        let formats: &[vk::Format] = if targets.len() <= 8 {
+            for (slot, dst) in targets.iter().zip(formats_stack.iter_mut()) {
+                *dst = slot.map_or(vk::Format::UNDEFINED, |image| image.format);
+            }
+            &formats_stack[..targets.len()]
+        } else {
+            formats_heap = targets
+                .iter()
+                .map(|slot| slot.map_or(vk::Format::UNDEFINED, |image| image.format))
+                .collect::<Vec<_>>();
+            &formats_heap
+        };
         let mut state_with_depth;
         let state = match depth_target {
             Some(d) if state.depth_format != Some(d.format) => {
@@ -922,10 +1094,13 @@ impl ComputeRunner {
             }
             _ => state,
         };
-        let pipeline = self.gfx_pipeline_for_stages(stages, &formats, state)?;
+        let Some(pipeline) = self.gfx_pipeline_or_build(stages, formats, state)? else {
+            // Still being built: this draw is left out (as DXVK's async
+            // pipelines do) rather than holding the title's frame.
+            return Ok(());
+        };
         // SAFETY: freed after the submission is waited on.
         let set = unsafe { self.image_set(images)? };
-        let (w, h) = (first.width, first.height);
 
         let want_occ = query.as_ref().is_some_and(|q| q.capture_occlusion);
         let want_stats = query
@@ -985,185 +1160,640 @@ impl ComputeRunner {
         // Query results are read right after: this submission waits.
         let _no_defer = (time_pool.is_some() || occ_pool.is_some() || stats_pool.is_some())
             .then(|| self.hold_off_deferral());
-        let result = self.one_shot(|dev, cmd| unsafe {
-            if let Some(p) = time_pool {
-                dev.cmd_reset_query_pool(cmd, p, 0, 2);
-                dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, p, 0);
+
+        let has_stencil = depth_target.is_some_and(|d| {
+            crate::images::aspect_of(d.format).contains(vk::ImageAspectFlags::STENCIL)
+        });
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: w,
+                height: h,
+            },
+        };
+        let to_vk_vp = |[vx, vy, vw, vh, zmin, zmax]: [f32; 6]| vk::Viewport {
+            x: vx,
+            y: vy + vh,
+            width: vw,
+            height: -vh,
+            min_depth: zmin,
+            max_depth: zmax,
+        };
+        let first_vp = state
+            .viewport
+            .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
+        let mut vps_arr = [vk::Viewport::default(); 16];
+        vps_arr[0] = to_vk_vp(first_vp);
+        let mut vps_len = 1usize;
+        for &extra in &state.extra_viewports {
+            if vps_len >= 16 {
+                break;
             }
-            if let Some(p) = occ_pool {
-                dev.cmd_reset_query_pool(cmd, p, 0, 1);
+            vps_arr[vps_len] = to_vk_vp(extra);
+            vps_len += 1;
+        }
+        let mut scissors_arr = [vk::Rect2D::default(); 16];
+        scissors_arr[0] = state.scissor.unwrap_or(area);
+        let mut scissors_len = 1usize;
+        for &extra in &state.extra_scissors {
+            if scissors_len >= 16 {
+                break;
             }
-            if let Some(p) = stats_pool {
-                dev.cmd_reset_query_pool(cmd, p, 0, 1);
+            scissors_arr[scissors_len] = extra;
+            scissors_len += 1;
+        }
+
+        // Fast path: merge consecutive draws targeting the same color/depth
+        // attachments into one open dynamic render pass inside the batch.
+        let mut merged_result: Option<Result<(), GpuError>> = None;
+        if time_pool.is_none()
+            && occ_pool.is_none()
+            && stats_pool.is_none()
+            && targets.len() <= 8
+            && crate::batch::in_title_work()
+        {
+            let mut color_views = [vk::ImageView::null(); 8];
+            let mut rp_attachments = [(vk::Image::null(), vk::ImageAspectFlags::empty()); 9];
+            let mut att_count = 0usize;
+            for (i, slot) in targets.iter().enumerate() {
+                if let Some(t) = slot {
+                    color_views[i] = t.view;
+                    rp_attachments[att_count] = (t.image, crate::images::aspect_of(t.format));
+                    att_count += 1;
+                }
             }
-            for t in targets.iter().copied().flatten().chain(depth_target) {
-                barrier_image(
-                    dev,
-                    cmd,
-                    t,
-                    vk::ImageLayout::GENERAL,
-                    vk::ImageLayout::GENERAL,
-                );
+            let depth_view = depth_target
+                .map(|d| d.depth_stencil_attachment_view.unwrap_or(d.view))
+                .unwrap_or(vk::ImageView::null());
+            if let Some(d) = depth_target {
+                rp_attachments[att_count] = (d.image, crate::images::aspect_of(d.format));
+                att_count += 1;
             }
-            let attachments: Vec<vk::RenderingAttachmentInfo> = targets
-                .iter()
-                .map(|slot| {
-                    slot.map_or_else(vk::RenderingAttachmentInfo::default, |t| {
-                        vk::RenderingAttachmentInfo::default()
-                            .image_view(t.view)
-                            .image_layout(vk::ImageLayout::GENERAL)
-                            .load_op(vk::AttachmentLoadOp::LOAD)
-                            .store_op(vk::AttachmentStoreOp::STORE)
-                    })
-                })
-                .collect();
-            let depth_att = depth_target.map(|d| {
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(d.depth_stencil_attachment_view.unwrap_or(d.view))
-                    .image_layout(vk::ImageLayout::GENERAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-            });
-            let has_stencil = depth_target.is_some_and(|d| {
-                crate::images::aspect_of(d.format).contains(vk::ImageAspectFlags::STENCIL)
-            });
-            let area = vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: vk::Extent2D {
-                    width: w,
-                    height: h,
-                },
+            let rp_key = crate::batch::ActiveRenderPass {
+                color_views,
+                color_count: targets.len() as u8,
+                depth_view,
+                width: w,
+                height: h,
+                attachments: rp_attachments,
+                attachment_count: att_count as u8,
             };
-            let mut render_info = vk::RenderingInfo::default()
-                .render_area(area)
-                .layer_count(1)
-                .color_attachments(&attachments);
-            if let Some(ref da) = depth_att {
-                render_info = render_info.depth_attachment(da);
-                if has_stencil {
-                    render_info = render_info.stencil_attachment(da);
-                }
-            }
-            dev.cmd_begin_rendering(cmd, &render_info);
-            self.last_bound_pipeline.store(
-                vk::Handle::as_raw(pipeline),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            dev.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pipe_layout,
-                0,
-                &[set],
-                &[],
-            );
-            if !push.is_empty() {
-                dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push);
-            }
-            let to_vk_vp = |[vx, vy, vw, vh, zmin, zmax]: [f32; 6]| vk::Viewport {
-                x: vx,
-                y: vy + vh,
-                width: vw,
-                height: -vh,
-                min_depth: zmin,
-                max_depth: zmax,
+            let self_sample = images.textures.iter().flatten().any(|(v, _, _)| {
+                (*v != vk::ImageView::null())
+                    && (color_views[..targets.len()].contains(v)
+                        || (depth_view != vk::ImageView::null() && *v == depth_view))
+            }) || images.storage.iter().flatten().any(|(v, _)| {
+                (*v != vk::ImageView::null())
+                    && (color_views[..targets.len()].contains(v)
+                        || (depth_view != vk::ImageView::null() && *v == depth_view))
+            });
+            let force_new_pass = self_sample;
+            let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = unsafe {
+                self.record_draw_in_batch(
+                    &rp_key,
+                    pipeline,
+                    set,
+                    force_new_pass,
+                    |dev, cmd| {
+                        for t in targets.iter().copied().flatten().chain(depth_target) {
+                            crate::images::barrier_image_for_attachment(dev, cmd, t);
+                        }
+                        let gfx_barrier = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(
+                                vk::PipelineStageFlags2::DRAW_INDIRECT
+                                    | vk::PipelineStageFlags2::INDEX_INPUT
+                                    | vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+                                    | vk::PipelineStageFlags2::ALL_GRAPHICS,
+                            )
+                            .dst_access_mask(
+                                vk::AccessFlags2::INDIRECT_COMMAND_READ
+                                    | vk::AccessFlags2::INDEX_READ
+                                    | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                                    | vk::AccessFlags2::SHADER_READ
+                                    | vk::AccessFlags2::SHADER_WRITE,
+                            )];
+                        dev.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&gfx_barrier),
+                        );
+                        let mut att_arr = [vk::RenderingAttachmentInfo::default(); 8];
+                        for (i, slot) in targets.iter().enumerate() {
+                            if let Some(t) = slot {
+                                att_arr[i] = vk::RenderingAttachmentInfo::default()
+                                    .image_view(t.view)
+                                    .image_layout(vk::ImageLayout::GENERAL)
+                                    .load_op(vk::AttachmentLoadOp::LOAD)
+                                    .store_op(vk::AttachmentStoreOp::STORE);
+                            }
+                        }
+                        let depth_att = depth_target.map(|d| {
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(d.depth_stencil_attachment_view.unwrap_or(d.view))
+                                .image_layout(vk::ImageLayout::GENERAL)
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                        });
+                        let mut render_info = vk::RenderingInfo::default()
+                            .render_area(area)
+                            .layer_count(1)
+                            .color_attachments(&att_arr[..targets.len()]);
+                        if let Some(ref da) = depth_att {
+                            render_info = render_info.depth_attachment(da);
+                            if has_stencil {
+                                render_info = render_info.stencil_attachment(da);
+                            }
+                        }
+                        dev.cmd_begin_rendering(cmd, &render_info);
+                    },
+                    |dev, cmd, already_bound| {
+                        if !already_bound {
+                            self.last_bound_pipeline.store(
+                                vk::Handle::as_raw(pipeline),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                            dev.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.pipe_layout,
+                                0,
+                                &[set],
+                                &[],
+                            );
+                        }
+                        if !push.is_empty() {
+                            dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push);
+                        }
+                        let gfx_state = crate::batch::LastGfxState {
+                            viewport0: first_vp.map(f32::to_bits),
+                            extra_vp_count: (vps_len - 1) as u8,
+                            scissor0: [
+                                scissors_arr[0].offset.x,
+                                scissors_arr[0].offset.y,
+                                scissors_arr[0].extent.width as i32,
+                                scissors_arr[0].extent.height as i32,
+                            ],
+                            extra_sc_count: (scissors_len - 1) as u8,
+                            stencil_ref: state.stencil_reference,
+                            blend_constants: state.blend_constants.map(f32::to_bits),
+                        };
+                        if !self.check_and_update_gfx_state(gfx_state) {
+                            dev.cmd_set_viewport(cmd, 0, &vps_arr[..vps_len]);
+                            dev.cmd_set_scissor(cmd, 0, &scissors_arr[..scissors_len]);
+                            dev.cmd_set_stencil_reference(
+                                cmd,
+                                vk::StencilFaceFlags::FRONT_AND_BACK,
+                                state.stencil_reference,
+                            );
+                            dev.cmd_set_blend_constants(cmd, &state.blend_constants);
+                        }
+                        if state.depth_bounds_test_enable
+                            && self.depth_bounds
+                            && !self.check_and_update_depth_bounds([
+                                state.min_depth_bounds.to_bits(),
+                                state.max_depth_bounds.to_bits(),
+                            ])
+                        {
+                            dev.cmd_set_depth_bounds(
+                                cmd,
+                                state.min_depth_bounds,
+                                state.max_depth_bounds,
+                            );
+                        }
+                        if let Some(vrs) = &self.khr_fragment_shading_rate
+                            && !self.check_and_update_shading_rate((
+                                state.shading_rate,
+                                state.shading_rate_combiners,
+                            ))
+                        {
+                            let frag_size = vk::Extent2D {
+                                width: state.shading_rate[0].max(1),
+                                height: state.shading_rate[1].max(1),
+                            };
+                            let combiners = [
+                                vrs_combiner(state.shading_rate_combiners[0]),
+                                vrs_combiner(state.shading_rate_combiners[1]),
+                            ];
+                            (vrs.fp().cmd_set_fragment_shading_rate_khr)(
+                                cmd, &frag_size, &combiners,
+                            );
+                        }
+                        if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader)
+                        {
+                            mesh_ext.cmd_draw_mesh_tasks(cmd, groups[0], groups[1], groups[2]);
+                            if self.quirks.intel_arc_mesh_rest {
+                                if let Ok(rest_pipe) = self.get_or_create_mesh_rest_pipeline() {
+                                    dev.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        rest_pipe,
+                                    );
+                                }
+                            }
+                        } else if let (Some(ind), Some(mesh_ext)) =
+                            (indirect.filter(|ind| ind.mesh_tasks), &self.ext_mesh_shader)
+                        {
+                            let seq = self.begin_work(cmd, pipeline, "draw_mesh_tasks_indirect");
+                            if let Some((cbuf, coff)) = ind.count_buffer
+                                && self.draw_indirect_count
+                            {
+                                mesh_ext.cmd_draw_mesh_tasks_indirect_count(
+                                    cmd,
+                                    ind.buffer,
+                                    ind.offset,
+                                    cbuf,
+                                    coff,
+                                    ind.draw_count,
+                                    ind.stride,
+                                );
+                            } else {
+                                mesh_ext.cmd_draw_mesh_tasks_indirect(
+                                    cmd,
+                                    ind.buffer,
+                                    ind.offset,
+                                    ind.draw_count,
+                                    ind.stride,
+                                );
+                            }
+                            self.end_work(cmd, seq);
+                        } else if let Some(ind) = indirect {
+                            let seq = self.begin_work(cmd, pipeline, "draw_indirect");
+                            if let Some(ib) = index_buffer {
+                                if !self.check_and_update_index_buffer((
+                                    ib.buffer,
+                                    ib.offset,
+                                    ib.index_type,
+                                )) {
+                                    dev.cmd_bind_index_buffer(
+                                        cmd,
+                                        ib.buffer,
+                                        ib.offset,
+                                        ib.index_type,
+                                    );
+                                }
+                                if let Some((cbuf, coff)) = ind.count_buffer
+                                    && self.draw_indirect_count
+                                {
+                                    dev.cmd_draw_indexed_indirect_count(
+                                        cmd,
+                                        ind.buffer,
+                                        ind.offset,
+                                        cbuf,
+                                        coff,
+                                        ind.draw_count,
+                                        ind.stride,
+                                    );
+                                } else {
+                                    dev.cmd_draw_indexed_indirect(
+                                        cmd,
+                                        ind.buffer,
+                                        ind.offset,
+                                        ind.draw_count,
+                                        ind.stride,
+                                    );
+                                }
+                            } else if let Some((cbuf, coff)) = ind.count_buffer
+                                && self.draw_indirect_count
+                            {
+                                dev.cmd_draw_indirect_count(
+                                    cmd,
+                                    ind.buffer,
+                                    ind.offset,
+                                    cbuf,
+                                    coff,
+                                    ind.draw_count,
+                                    ind.stride,
+                                );
+                            } else {
+                                dev.cmd_draw_indirect(
+                                    cmd,
+                                    ind.buffer,
+                                    ind.offset,
+                                    ind.draw_count,
+                                    ind.stride,
+                                );
+                            }
+                            self.end_work(cmd, seq);
+                        } else if let Some(args) = args {
+                            let seq = self.begin_work(cmd, pipeline, "draw");
+                            if let Some(ib) = index_buffer {
+                                if !self.check_and_update_index_buffer((
+                                    ib.buffer,
+                                    ib.offset,
+                                    ib.index_type,
+                                )) {
+                                    dev.cmd_bind_index_buffer(
+                                        cmd,
+                                        ib.buffer,
+                                        ib.offset,
+                                        ib.index_type,
+                                    );
+                                }
+                                dev.cmd_draw_indexed(
+                                    cmd,
+                                    args.vertex_count,
+                                    args.instance_count,
+                                    args.first_vertex,
+                                    ib.vertex_offset,
+                                    args.first_instance,
+                                );
+                            } else {
+                                dev.cmd_draw(
+                                    cmd,
+                                    args.vertex_count,
+                                    args.instance_count,
+                                    args.first_vertex,
+                                    args.first_instance,
+                                );
+                            }
+                            self.end_work(cmd, seq);
+                        }
+                    },
+                )
             };
-            let first_vp = state
-                .viewport
-                .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
-            let mut vps = Vec::with_capacity(1 + state.extra_viewports.len());
-            vps.push(to_vk_vp(first_vp));
-            for &extra in &state.extra_viewports {
-                if vps.len() >= 16 {
-                    break;
+            match rec {
+                Ok(true) => merged_result = Some(Ok(())),
+                Ok(false) => {}
+                Err(e) => merged_result = Some(Err(e)),
+            }
+        }
+        let result = if let Some(res) = merged_result {
+            res
+        } else {
+            self.one_shot(|dev, cmd| unsafe {
+                if let Some(p) = time_pool {
+                    dev.cmd_reset_query_pool(cmd, p, 0, 2);
+                    dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::TOP_OF_PIPE, p, 0);
                 }
-                vps.push(to_vk_vp(extra));
-            }
-            let mut scissors = Vec::with_capacity(1 + state.extra_scissors.len());
-            scissors.push(state.scissor.unwrap_or(area));
-            for &extra in &state.extra_scissors {
-                if scissors.len() >= 16 {
-                    break;
+                if let Some(p) = occ_pool {
+                    dev.cmd_reset_query_pool(cmd, p, 0, 1);
                 }
-                scissors.push(extra);
-            }
-            dev.cmd_set_viewport(cmd, 0, &vps);
-            dev.cmd_set_scissor(cmd, 0, &scissors);
-            dev.cmd_set_stencil_reference(
-                cmd,
-                vk::StencilFaceFlags::FRONT_AND_BACK,
-                state.stencil_reference,
-            );
-            dev.cmd_set_blend_constants(cmd, &state.blend_constants);
-            if state.depth_bounds_test_enable && self.depth_bounds {
-                dev.cmd_set_depth_bounds(cmd, state.min_depth_bounds, state.max_depth_bounds);
-            }
-            if let Some(ref vrs) = self.khr_fragment_shading_rate {
-                let frag_size = vk::Extent2D {
-                    width: state.shading_rate[0].max(1),
-                    height: state.shading_rate[1].max(1),
-                };
-                let combiners = [
-                    vrs_combiner(state.shading_rate_combiners[0]),
-                    vrs_combiner(state.shading_rate_combiners[1]),
-                ];
-                (vrs.fp().cmd_set_fragment_shading_rate_khr)(cmd, &frag_size, &combiners);
-            }
-            if let Some(p) = occ_pool {
-                dev.cmd_begin_query(cmd, p, 0, vk::QueryControlFlags::PRECISE);
-            }
-            if let Some(p) = stats_pool {
-                dev.cmd_begin_query(cmd, p, 0, vk::QueryControlFlags::empty());
-            }
-            if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader) {
-                mesh_ext.cmd_draw_mesh_tasks(cmd, groups[0], groups[1], groups[2]);
-                if self.quirks.intel_arc_mesh_rest {
-                    if let Ok(rest_pipe) = self.get_or_create_mesh_rest_pipeline() {
-                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, rest_pipe);
+                if let Some(p) = stats_pool {
+                    dev.cmd_reset_query_pool(cmd, p, 0, 1);
+                }
+                let batched = crate::batch::in_title_work();
+                for t in targets.iter().copied().flatten().chain(depth_target) {
+                    if batched {
+                        crate::images::barrier_image_for_attachment(dev, cmd, t);
+                    } else {
+                        barrier_image(
+                            dev,
+                            cmd,
+                            t,
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageLayout::GENERAL,
+                        );
                     }
                 }
-            } else if let Some(args) = args {
-                if let Some(ib) = index_buffer {
-                    dev.cmd_bind_index_buffer(cmd, ib.buffer, ib.offset, ib.index_type);
-                    dev.cmd_draw_indexed(
+                {
+                    let (src_stage, src_access) = if batched {
+                        (
+                            vk::PipelineStageFlags2::ALL_COMMANDS,
+                            vk::AccessFlags2::MEMORY_WRITE,
+                        )
+                    } else {
+                        (
+                            vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                            vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
+                        )
+                    };
+                    let gfx_barrier = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(src_stage)
+                        .src_access_mask(src_access)
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::DRAW_INDIRECT
+                                | vk::PipelineStageFlags2::INDEX_INPUT
+                                | vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+                                | vk::PipelineStageFlags2::ALL_GRAPHICS,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags2::INDIRECT_COMMAND_READ
+                                | vk::AccessFlags2::INDEX_READ
+                                | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                                | vk::AccessFlags2::SHADER_READ
+                                | vk::AccessFlags2::SHADER_WRITE,
+                        )];
+                    dev.cmd_pipeline_barrier2(
                         cmd,
-                        args.vertex_count,
-                        args.instance_count,
-                        args.first_vertex,
-                        ib.vertex_offset,
-                        args.first_instance,
-                    );
-                } else {
-                    dev.cmd_draw(
-                        cmd,
-                        args.vertex_count,
-                        args.instance_count,
-                        args.first_vertex,
-                        args.first_instance,
+                        &vk::DependencyInfo::default().memory_barriers(&gfx_barrier),
                     );
                 }
-            }
-            if let Some(p) = stats_pool {
-                dev.cmd_end_query(cmd, p, 0);
-            }
-            if let Some(p) = occ_pool {
-                dev.cmd_end_query(cmd, p, 0);
-            }
-            dev.cmd_end_rendering(cmd);
-            if let Some(p) = time_pool {
-                dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, p, 1);
-            }
-            for t in targets.iter().copied().flatten().chain(depth_target) {
-                barrier_image(
-                    dev,
-                    cmd,
-                    t,
-                    vk::ImageLayout::GENERAL,
-                    vk::ImageLayout::GENERAL,
+                let attachments: Vec<vk::RenderingAttachmentInfo> = targets
+                    .iter()
+                    .map(|slot| {
+                        slot.map_or_else(vk::RenderingAttachmentInfo::default, |t| {
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(t.view)
+                                .image_layout(vk::ImageLayout::GENERAL)
+                                .load_op(vk::AttachmentLoadOp::LOAD)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                        })
+                    })
+                    .collect();
+                let depth_att = depth_target.map(|d| {
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(d.depth_stencil_attachment_view.unwrap_or(d.view))
+                        .image_layout(vk::ImageLayout::GENERAL)
+                        .load_op(vk::AttachmentLoadOp::LOAD)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                });
+                let has_stencil = depth_target.is_some_and(|d| {
+                    crate::images::aspect_of(d.format).contains(vk::ImageAspectFlags::STENCIL)
+                });
+                let area = vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent: vk::Extent2D {
+                        width: w,
+                        height: h,
+                    },
+                };
+                let mut render_info = vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&attachments);
+                if let Some(ref da) = depth_att {
+                    render_info = render_info.depth_attachment(da);
+                    if has_stencil {
+                        render_info = render_info.stencil_attachment(da);
+                    }
+                }
+                dev.cmd_begin_rendering(cmd, &render_info);
+                self.last_bound_pipeline.store(
+                    vk::Handle::as_raw(pipeline),
+                    std::sync::atomic::Ordering::Relaxed,
                 );
-            }
-        });
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipe_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                if !push.is_empty() {
+                    dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push);
+                }
+                let to_vk_vp = |[vx, vy, vw, vh, zmin, zmax]: [f32; 6]| vk::Viewport {
+                    x: vx,
+                    y: vy + vh,
+                    width: vw,
+                    height: -vh,
+                    min_depth: zmin,
+                    max_depth: zmax,
+                };
+                let first_vp = state
+                    .viewport
+                    .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
+                let mut vps = Vec::with_capacity(1 + state.extra_viewports.len());
+                vps.push(to_vk_vp(first_vp));
+                for &extra in &state.extra_viewports {
+                    if vps.len() >= 16 {
+                        break;
+                    }
+                    vps.push(to_vk_vp(extra));
+                }
+                let mut scissors = Vec::with_capacity(1 + state.extra_scissors.len());
+                scissors.push(state.scissor.unwrap_or(area));
+                for &extra in &state.extra_scissors {
+                    if scissors.len() >= 16 {
+                        break;
+                    }
+                    scissors.push(extra);
+                }
+                dev.cmd_set_viewport(cmd, 0, &vps);
+                dev.cmd_set_scissor(cmd, 0, &scissors);
+                dev.cmd_set_stencil_reference(
+                    cmd,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    state.stencil_reference,
+                );
+                dev.cmd_set_blend_constants(cmd, &state.blend_constants);
+                if state.depth_bounds_test_enable && self.depth_bounds {
+                    dev.cmd_set_depth_bounds(cmd, state.min_depth_bounds, state.max_depth_bounds);
+                }
+                if let Some(ref vrs) = self.khr_fragment_shading_rate {
+                    let frag_size = vk::Extent2D {
+                        width: state.shading_rate[0].max(1),
+                        height: state.shading_rate[1].max(1),
+                    };
+                    let combiners = [
+                        vrs_combiner(state.shading_rate_combiners[0]),
+                        vrs_combiner(state.shading_rate_combiners[1]),
+                    ];
+                    (vrs.fp().cmd_set_fragment_shading_rate_khr)(cmd, &frag_size, &combiners);
+                }
+                if let Some(p) = occ_pool {
+                    dev.cmd_begin_query(cmd, p, 0, vk::QueryControlFlags::PRECISE);
+                }
+                if let Some(p) = stats_pool {
+                    dev.cmd_begin_query(cmd, p, 0, vk::QueryControlFlags::empty());
+                }
+                if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader) {
+                    mesh_ext.cmd_draw_mesh_tasks(cmd, groups[0], groups[1], groups[2]);
+                    if self.quirks.intel_arc_mesh_rest {
+                        if let Ok(rest_pipe) = self.get_or_create_mesh_rest_pipeline() {
+                            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, rest_pipe);
+                        }
+                    }
+                } else if let Some(ind) = indirect {
+                    let seq = self.begin_work(cmd, pipeline, "draw_indirect");
+                    if let Some(ib) = index_buffer {
+                        dev.cmd_bind_index_buffer(cmd, ib.buffer, ib.offset, ib.index_type);
+                        if let Some((cbuf, coff)) = ind.count_buffer
+                            && self.draw_indirect_count
+                        {
+                            dev.cmd_draw_indexed_indirect_count(
+                                cmd,
+                                ind.buffer,
+                                ind.offset,
+                                cbuf,
+                                coff,
+                                ind.draw_count,
+                                ind.stride,
+                            );
+                        } else {
+                            dev.cmd_draw_indexed_indirect(
+                                cmd,
+                                ind.buffer,
+                                ind.offset,
+                                ind.draw_count,
+                                ind.stride,
+                            );
+                        }
+                    } else if let Some((cbuf, coff)) = ind.count_buffer
+                        && self.draw_indirect_count
+                    {
+                        dev.cmd_draw_indirect_count(
+                            cmd,
+                            ind.buffer,
+                            ind.offset,
+                            cbuf,
+                            coff,
+                            ind.draw_count,
+                            ind.stride,
+                        );
+                    } else {
+                        dev.cmd_draw_indirect(
+                            cmd,
+                            ind.buffer,
+                            ind.offset,
+                            ind.draw_count,
+                            ind.stride,
+                        );
+                    }
+                    self.end_work(cmd, seq);
+                } else if let Some(args) = args {
+                    let seq = self.begin_work(cmd, pipeline, "draw");
+                    if let Some(ib) = index_buffer {
+                        dev.cmd_bind_index_buffer(cmd, ib.buffer, ib.offset, ib.index_type);
+                        dev.cmd_draw_indexed(
+                            cmd,
+                            args.vertex_count,
+                            args.instance_count,
+                            args.first_vertex,
+                            ib.vertex_offset,
+                            args.first_instance,
+                        );
+                    } else {
+                        dev.cmd_draw(
+                            cmd,
+                            args.vertex_count,
+                            args.instance_count,
+                            args.first_vertex,
+                            args.first_instance,
+                        );
+                    }
+                    self.end_work(cmd, seq);
+                }
+                if let Some(p) = stats_pool {
+                    dev.cmd_end_query(cmd, p, 0);
+                }
+                if let Some(p) = occ_pool {
+                    dev.cmd_end_query(cmd, p, 0);
+                }
+                dev.cmd_end_rendering(cmd);
+                if let Some(p) = time_pool {
+                    dev.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, p, 1);
+                }
+                for t in targets.iter().copied().flatten().chain(depth_target) {
+                    if batched {
+                        crate::images::barrier_image_after_attachment(dev, cmd, t);
+                    } else {
+                        barrier_image(
+                            dev,
+                            cmd,
+                            t,
+                            vk::ImageLayout::GENERAL,
+                            vk::ImageLayout::GENERAL,
+                        );
+                    }
+                }
+            })
+        };
         if result.is_ok()
             && let Some(q) = query
         {
@@ -1313,7 +1943,7 @@ impl ComputeRunner {
             .push_next(&mut rendering);
         let pipe = unsafe {
             let _compile_token =
-                crate::compilemem::CompileMemoryGuard::global().try_begin(false, false);
+                crate::compilemem::CompileMemoryGuard::global().try_begin_graphics(false, false);
             let _in_flight = crate::pipeline_in_flight::PipelineInFlightGuard::enter(
                 crate::pipeline_in_flight::PipelineKind::Graphics,
                 0,
@@ -1322,8 +1952,9 @@ impl ComputeRunner {
             );
             let _lock = self
                 .pipeline_cache_lock
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner());
+            crate::pipeline_usage::note_compiled();
             self.device
                 .create_graphics_pipelines(self.pipeline_cache(), &[ci], None)
                 .map_err(|(_, e)| GpuError::from(e))?[0]
@@ -1632,6 +2263,20 @@ mod state_identity_tests {
     use super::*;
 
     #[test]
+    fn attachmentless_draw_uses_the_viewports_within_device_limits() {
+        let mut state = GraphicsPsoState::default();
+        assert_eq!(state.viewport_area([2048, 2048]), None);
+        state.viewport = Some([4.5, -1.0, 1280.0, 720.0, 0.0, 1.0]);
+        assert_eq!(state.viewport_area([2048, 2048]), Some((1285, 719)));
+        state
+            .extra_viewports
+            .push([1280.0, 0.0, 1280.0, 720.0, 0.0, 1.0]);
+        assert_eq!(state.viewport_area([2048, 2048]), Some((2048, 720)));
+        state.viewport = Some([f32::NAN; 6]);
+        assert_eq!(state.viewport_area([2048, 2048]), None);
+    }
+
+    #[test]
     fn dynamic_state_cache_deduplicates_and_resets() {
         let mut cache = DynamicStateCache::default();
         let vp = vk::Viewport {
@@ -1678,5 +2323,367 @@ mod state_identity_tests {
         assert!(!DepthLayerRenderPassFallback::should_use(true, 0, 1));
         assert!(!DepthLayerRenderPassFallback::should_use(true, 1, 2));
         assert!(!DepthLayerRenderPassFallback::should_use(false, 1, 1));
+    }
+}
+
+/// Stage code owned by a background pipeline build.
+enum OwnedStages {
+    Classic {
+        vs: Vec<u32>,
+        hs: Option<Vec<u32>>,
+        ds: Option<Vec<u32>>,
+        gs: Option<Vec<u32>>,
+        ps: Vec<u32>,
+    },
+    Mesh {
+        task: Option<Vec<u32>>,
+        mesh: Vec<u32>,
+        ps: Vec<u32>,
+    },
+}
+
+impl OwnedStages {
+    fn of(s: GraphicsStages<'_>) -> Self {
+        let own = |w: Option<&[u32]>| w.map(<[u32]>::to_vec);
+        match s {
+            GraphicsStages::Classic { vs, hs, ds, gs, ps } => Self::Classic {
+                vs: vs.to_vec(),
+                hs: own(hs),
+                ds: own(ds),
+                gs: own(gs),
+                ps: ps.to_vec(),
+            },
+            GraphicsStages::Mesh { task, mesh, ps } => Self::Mesh {
+                task: own(task),
+                mesh: mesh.to_vec(),
+                ps: ps.to_vec(),
+            },
+        }
+    }
+
+    fn stages(&self) -> GraphicsStages<'_> {
+        match self {
+            Self::Classic { vs, hs, ds, gs, ps } => GraphicsStages::Classic {
+                vs,
+                hs: hs.as_deref(),
+                ds: ds.as_deref(),
+                gs: gs.as_deref(),
+                ps,
+            },
+            Self::Mesh { task, mesh, ps } => GraphicsStages::Mesh {
+                task: task.as_deref(),
+                mesh,
+                ps,
+            },
+        }
+    }
+}
+
+/// Pipelines being built in the background, by key.
+pub(crate) struct AsyncBuilds<K> {
+    pub(crate) pending: std::sync::Mutex<std::collections::HashSet<K>>,
+    pub(crate) idle: std::sync::Condvar,
+    /// When a pending build was first waited for: the wait is spent once
+    /// per pipeline, not once per use ([`Self::wait_for`]).
+    first_wait: std::sync::Mutex<std::collections::HashMap<K, std::time::Instant>>,
+}
+
+impl<K> Default for AsyncBuilds<K> {
+    fn default() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(std::collections::HashSet::new()),
+            idle: std::sync::Condvar::new(),
+            first_wait: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> AsyncBuilds<K> {
+    /// Waits while `key` is being built, up to `limit` counted from the
+    /// first wait for it; whether it ended. A pipeline still building after
+    /// that is skipped at once by every later draw or dispatch that uses it:
+    /// waiting `limit` at each use made a frame with dozens of them take
+    /// seconds while the title loaded (run 104: most of the queue thread's
+    /// time was here, and the title's hang watchdog fired).
+    pub(crate) fn wait_for(&self, key: &K, limit: std::time::Duration) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.contains(key) {
+            return true;
+        }
+        let deadline = {
+            let mut first = self.first_wait.lock().unwrap_or_else(|e| e.into_inner());
+            *first
+                .entry(key.clone())
+                .or_insert_with(std::time::Instant::now)
+                + limit
+        };
+        while pending.contains(key) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            pending = self
+                .idle
+                .wait_timeout(pending, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    pub(crate) fn finish(&self, key: &K) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.first_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.idle.notify_all();
+    }
+
+    /// Waits (up to `limit`) for every background build to end: they use
+    /// the runner, which is about to go.
+    pub(crate) fn drain(&self, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while !p.is_empty() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            p = self
+                .idle
+                .wait_timeout(p, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+/// `STRATA_ASYNC_PIPELINES=0` builds every graphics pipeline on the
+/// drawing thread, as before.
+pub(crate) fn async_pipelines() -> bool {
+    // Unit tests check what their draws and dispatches produce: built in line.
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_ASYNC_PIPELINES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether compute may spend the remaining frame budget on its first use.
+/// `STRATA_COMPUTE_SKIP=1` applies the shorter graphics limit as well.
+pub fn compute_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_COMPUTE_SKIP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Graphics compiles by time, logged every 10 s.
+mod compile_stats {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    static MOST: AtomicU64 = AtomicU64::new(0);
+    static BUCKETS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+    pub(super) fn begin() -> u64 {
+        let n = NOW.fetch_add(1, Relaxed) + 1;
+        MOST.fetch_max(n, Relaxed);
+        n
+    }
+
+    pub(super) fn end(took: std::time::Duration, _at_once: u64) {
+        NOW.fetch_sub(1, Relaxed);
+        let ms = took.as_millis();
+        let i = match ms {
+            0..10 => 0,
+            10..50 => 1,
+            50..200 => 2,
+            200..900 => 3,
+            900..1100 => 4,
+            _ => 5,
+        };
+        BUCKETS[i].fetch_add(1, Relaxed);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+            *last = Some(now);
+            let b: Vec<u64> = BUCKETS.iter().map(|b| b.swap(0, Relaxed)).collect();
+            let commit = crate::compilemem::system_memory_figures()
+                .map_or(-1, |f| (f.free_commit >> 20) as i64);
+            eprintln!(
+                "[strata-gpu] graphics compiles, last 10 s: <10 ms {}, <50 {}, <200 {}, <900 {}, ~1 s {}, longer {}; at most {} at once; free commit {} MiB, this process {} MiB{}",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                MOST.swap(0, Relaxed),
+                commit,
+                crate::compilemem::process_private_bytes().map_or(0, |b| b >> 20),
+                crate::compilemem::MEMORY_NOTE
+                    .get()
+                    .map(|f| f())
+                    .unwrap_or_default()
+                    + &crate::compilemem::heap_budget_note()
+            );
+        }
+    }
+}
+
+thread_local! {
+    /// The last graphics build on this thread: ms waiting for the same
+    /// key's build, for the driver cache's lock, and compiling.
+    static LAST_BUILD: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// How long a draw waits for its pipeline before it is left out.
+pub(crate) const ASYNC_PIPELINE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl ComputeRunner {
+    /// The pipeline for a draw, or `None` while it is still being built.
+    /// A missing pipeline is built on its own thread; the draw waits a
+    /// little for it (most build in milliseconds) and is otherwise left
+    /// out, so one that takes seconds (a title's largest shaders, on a
+    /// driver without pipeline libraries) does not stop the frame.
+    fn gfx_pipeline_or_build(
+        &self,
+        stages: GraphicsStages<'_>,
+        formats: &[vk::Format],
+        state: &GraphicsPsoState,
+    ) -> Result<Option<vk::Pipeline>, GpuError> {
+        if !async_pipelines() || !crate::batch::in_title_work() {
+            return self
+                .gfx_pipeline_for_stages(stages, formats, state)
+                .map(Some);
+        }
+        let key = Self::gfx_key(stages, formats, state);
+        let ready = |r: &Self| {
+            r.gfx_pipelines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|&(_, p)| p)
+        };
+        if let Some(p) = ready(self) {
+            return Ok(Some(p));
+        }
+        let started = {
+            let mut pending = self
+                .gfx_async
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.insert(key.clone())
+        };
+        if started {
+            let owned = OwnedStages::of(stages);
+            let formats_owned = formats.to_vec();
+            let state_owned = state.clone();
+            let me = self as *const Self as usize;
+            let key2 = key.clone();
+            let spawned = gfx_pso_pool_send(Box::new(move || {
+                // SAFETY: the runner waits for `pending` to empty
+                // before it is dropped (`GfxAsync::drain`).
+                let runner = unsafe { &*(me as *const Self) };
+                let started = std::time::Instant::now();
+                LAST_BUILD.with(|b| b.set([0; 3]));
+                if let Err(e) =
+                    runner.gfx_pipeline_for_stages(owned.stages(), &formats_owned, &state_owned)
+                {
+                    eprintln!("[strata-gpu] background graphics pipeline failed: {e}");
+                } else if started.elapsed() > std::time::Duration::from_secs(1) {
+                    let [same, cache, compile] = LAST_BUILD.with(std::cell::Cell::get);
+                    eprintln!(
+                        "[strata-gpu] background graphics pipeline built in {:.1}s (draws left out meanwhile): waited {same} ms for the same build, {cache} ms for the driver cache, compiled in {compile} ms",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                runner.gfx_async.finish(&key2);
+            }));
+            if !spawned {
+                self.gfx_async
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                return self
+                    .gfx_pipeline_for_stages(stages, formats, state)
+                    .map(Some);
+            }
+        }
+        // Wait a little: most pipelines are ready by then.
+        let (limit, began) = self.title_build_wait.begin_wait(ASYNC_PIPELINE_WAIT);
+        let complete = self.gfx_async.wait_for(&key, limit);
+        self.title_build_wait.end_wait(began);
+        if !complete {
+            return Ok(None);
+        }
+        // Built (or failed: then build here, which reports the error).
+        match ready(self) {
+            Some(p) => Ok(Some(p)),
+            None => self
+                .gfx_pipeline_for_stages(stages, formats, state)
+                .map(Some),
+        }
+    }
+}
+
+type PsoJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn gfx_pso_pool_send(job: PsoJob) -> bool {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<PsoJob>> = std::sync::OnceLock::new();
+    let tx = POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PsoJob>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let workers = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
+        for i in 0..workers {
+            let rx = std::sync::Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("strata-gfx-pso-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(f) => f(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        tx
+    });
+    tx.send(job).is_ok()
+}
+
+#[cfg(test)]
+mod async_build_wait_tests {
+    use super::AsyncBuilds;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_pending_build_is_waited_for_once() {
+        let builds = AsyncBuilds::<u32>::default();
+        builds.pending.lock().unwrap().insert(7);
+        let t = Instant::now();
+        assert!(!builds.wait_for(&7, Duration::from_millis(40)));
+        assert!(t.elapsed() >= Duration::from_millis(35));
+        // Every later use goes on at once.
+        let t = Instant::now();
+        for _ in 0..20 {
+            assert!(!builds.wait_for(&7, Duration::from_millis(40)));
+        }
+        assert!(t.elapsed() < Duration::from_millis(30));
+        builds.finish(&7);
+        assert!(builds.wait_for(&7, Duration::from_millis(40)));
     }
 }

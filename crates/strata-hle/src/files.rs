@@ -1172,6 +1172,68 @@ unsafe extern "C" fn crt_fiopen_w(path: *const u16, mode: i32, prot: i32) -> Ptr
 }
 
 /// Whether `dll` is one whose path-taking exports we wrap.
+/// `fread`, ported from MiniXS (`files.rs` `fread`). The host CRT reads a
+/// large request straight into the caller's buffer through the kernel, whose
+/// write fails on a watched (read-only) block or a slot that is changing,
+/// instead of faulting where Strata's handlers could open or settle it; and
+/// `fread`, unlike the title's `ReadFile` loop, has no retry, so the caller
+/// gets short data. So the bytes are read beside, a chunk at a time (a
+/// caller may ask for far more than the file holds), and copied in from
+/// user mode, where such a block faults into the handlers like the title's
+/// own writes. Returns the items read, as the CRT does; the bytes of a
+/// partial last item are copied too, as the CRT leaves them.
+unsafe extern "C" fn crt_fread(buffer: *mut u8, size: usize, count: usize, stream: Ptr) -> usize {
+    type F = unsafe extern "C" fn(*mut u8, usize, usize, Ptr) -> usize;
+    // SAFETY: the host export has exactly this signature.
+    let at = host_fn!("ucrtbase.dll", "fread");
+    if at == 0 {
+        return 0;
+    }
+    let read: F = unsafe { std::mem::transmute(at) };
+    let total = size.saturating_mul(count);
+    if buffer.is_null() || total == 0 {
+        // The CRT's own checks and answer (EINVAL, or nothing to read).
+        return unsafe { read(buffer, size, count, stream) };
+    }
+    const CHUNK: usize = 1 << 20;
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let cap = total.min(CHUNK);
+    let read_into = |beside: &mut Vec<u8>| {
+        if beside.len() < cap {
+            beside.resize(cap, 0);
+        }
+        let mut done = 0;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            // SAFETY: `beside` holds at least `want` bytes.
+            let n = unsafe { read(beside.as_mut_ptr(), 1, want, stream) };
+            if n > 0 {
+                crate::tex_watch::open((buffer as usize + done) as u64, n as u64, false);
+                // SAFETY: the caller's buffer holds `size * count` bytes, and
+                // `done + n` is at most that.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        if beside.capacity() > CHUNK {
+            beside.clear();
+            beside.shrink_to(CHUNK);
+        }
+        done / size
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut beside) => read_into(&mut beside),
+            Err(_) => read_into(&mut vec![0u8; cap]),
+        })
+        .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
+}
+
 fn wraps_dll(dll: &str) -> bool {
     let d = dll.to_ascii_lowercase();
     d.starts_with("kernel32")
@@ -1251,6 +1313,15 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
         "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z" => crt_fiopen_a as *const () as usize,
         "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z" => crt_fiopen_w as *const () as usize,
         "fopen" => crt_fopen as *const () as usize,
+        // UCRT's `FILE` only: an `msvcrt.dll` stream is another runtime's.
+        "fread"
+            if dll
+                .to_ascii_lowercase()
+                .starts_with("api-ms-win-crt-stdio-")
+                || dll.to_ascii_lowercase().starts_with("ucrtbase") =>
+        {
+            crt_fread as *const () as usize
+        }
         "_wfopen" => crt_wfopen as *const () as usize,
         "_wfsopen" => crt_wfsopen as *const () as usize,
         "fopen_s" => crt_fopen_s as *const () as usize,

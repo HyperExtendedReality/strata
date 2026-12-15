@@ -82,6 +82,27 @@ pub fn parse_title_priority_max(val: Option<&str>) -> Option<i32> {
         .filter(|&v| (-1..=2).contains(&v))
 }
 
+/// `STRATA_TITLE_HIGHEST=<-2..1>`: the priority a title thread that asks for
+/// "highest" gets (default -1, below normal; `2` keeps highest). Ported from
+/// victory-rx580 (`VICTORY_TITLE_HIGHEST`, kernel.rs): six or seven of the
+/// title's job threads ask for highest and keep polling for jobs, so the
+/// threads a frame waits for got a processor only every few seconds (on an
+/// RX 580 PC, 22 frozen log lines of 32 before, 0 of about 300 at -1).
+pub fn parse_title_highest(val: Option<&str>) -> i32 {
+    val.and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|v| (-2..=2).contains(v))
+        .unwrap_or(THREAD_PRIORITY_BELOW_NORMAL)
+}
+
+/// A title thread asking for "highest" gets `most` instead.
+pub fn apply_title_highest(asked: i32, most: i32) -> i32 {
+    if asked == THREAD_PRIORITY_HIGHEST {
+        most
+    } else {
+        asked
+    }
+}
+
 /// Applies an optional `STRATA_TITLE_PRIORITY_MAX` ceiling to `priority`,
 /// leaving `THREAD_PRIORITY_TIME_CRITICAL` (+15) untouched.
 pub fn apply_title_priority_cap(priority: i32, max_cap: Option<i32>) -> i32 {
@@ -115,7 +136,16 @@ pub unsafe extern "system" fn hook_set_thread_priority(
                 .as_deref(),
         )
     });
-    let mapped = apply_title_priority_cap(map_title_priority(priority, mode), max_cap);
+    static HIGHEST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let highest = *HIGHEST.get_or_init(|| {
+        parse_title_highest(crate::envx::var("STRATA_TITLE_HIGHEST").ok().as_deref())
+    });
+    let asked = if mode == TitlePriorityMode::Raw {
+        priority
+    } else {
+        apply_title_highest(priority, highest)
+    };
+    let mapped = apply_title_priority_cap(map_title_priority(asked, mode), max_cap);
     unsafe { SetThreadPriority(thread, mapped) }
 }
 
@@ -230,6 +260,16 @@ impl ThreadManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_highest_threads_run_below_normal_by_default() {
+        let most = super::parse_title_highest(None);
+        assert_eq!(super::apply_title_highest(2, most), -1);
+        assert_eq!(super::apply_title_highest(1, most), 1);
+        assert_eq!(super::apply_title_highest(15, most), 15);
+        assert_eq!(super::parse_title_highest(Some("2")), 2);
+        assert_eq!(super::parse_title_highest(Some("9")), -1);
+    }
+
     use super::*;
 
     #[test]

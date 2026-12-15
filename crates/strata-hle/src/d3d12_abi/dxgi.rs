@@ -35,7 +35,7 @@ fn active_display_mode() -> (u32, u32, u32) {
 
 /// Active title shared memory budget from the configured console profile.
 fn active_shared_memory() -> u64 {
-    crate::config::runtime().console.title_memory_bytes
+    crate::title_fixes::title_memory_bytes()
 }
 
 const DXGI_ERROR_INVALID_CALL: i32 = 0x887A_0001u32 as i32;

@@ -829,11 +829,11 @@ impl ComputeRunner {
             usize,
         ) -> Option<Vec<Option<(TileKey, Option<Arc<SparseTile>>)>>>,
     ) -> Result<bool, GpuError> {
-        // Work batched on this thread goes to the queue first.
-        self.flush_batch()?;
         if !self.sparse_aliased_images || tile_count == 0 {
             return Ok(false);
         }
+        // Work batched on this thread goes to the queue first.
+        self.flush_batch()?;
         let Some(end_tile) = start_tile.checked_add(tile_count) else {
             return Ok(false);
         };

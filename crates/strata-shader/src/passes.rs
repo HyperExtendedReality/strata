@@ -641,6 +641,7 @@ mod tests {
             b,
             Ty::U32,
             SsaOp::ImageStore {
+                slot_index: None,
                 slot: 7,
                 dim: crate::ssa::ImageDim::D2,
                 x: zero,

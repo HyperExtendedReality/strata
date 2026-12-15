@@ -15,9 +15,9 @@
 //!   when its own EXEC bit says so, which is what masking it off for the
 //!   remaining iterations amounts to. Breaks out of the middle of a body,
 //!   `continue`s and irreducible flow fall back to a per-lane state machine
-//!   (`OpLoopMerge` + `OpSwitch` over basic blocks); that fallback returns
-//!   `Unsupported` when a barrier or cross-lane operation is reachable after a
-//!   per-lane EXEC branch, where lanes may no longer execute it together.
+//!   (`OpLoopMerge` + `OpSwitch` over basic blocks). Its EXEC branches test
+//!   the whole subgroup, as the console's do, so lanes stay in one state and
+//!   barriers and cross-lane operations keep running together.
 //! - Any unsupported instruction returns `Err(LowerError::Unsupported)` instead
 //!   of being silently discarded.
 
@@ -30,7 +30,7 @@ use crate::rdna2::{
     AtomicOp, CmpOp, CmpType, DecodedInst, Inst, InterpOp, Operand, SampleMode, Vop3Mods,
 };
 pub use crate::resource::ImageDim;
-use crate::resource::MAX_IMAGE_SLOTS;
+use crate::resource::{DYN_BASE, DYN_SLOTS, MAX_IMAGE_SLOTS, Origin, TABLE_SLOTS};
 use crate::wave::WaveAnalysis;
 
 #[path = "ssa_alu.rs"]
@@ -144,8 +144,12 @@ impl Terminator {
                 default, targets, ..
             } => {
                 let mut out = vec![*default];
+                // A state machine's switch has thousands of cases: dedupe
+                // with a set rather than a scan of the list.
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                seen.insert(*default);
                 for &(_, b) in targets {
-                    if !out.contains(&b) {
+                    if seen.insert(b) {
                         out.push(b);
                     }
                 }
@@ -204,6 +208,10 @@ pub enum SsaOp {
     ConstBool(bool),
     /// Load a console User SGPR directly from Push Constants (`s[idx]`).
     PushConstSgpr(u8),
+    /// Word `0` (low) or `1` (high) of the looked-up descriptor table's
+    /// device address ([`crate::resource::dynamic`]): a spec constant the
+    /// host sets as it creates the pipeline.
+    DynTableWord(u8),
     /// Compute shader `gl_GlobalInvocationID.x`.
     ThreadId(u8),
     GroupId(u8),
@@ -403,6 +411,9 @@ pub enum SsaOp {
     /// shaders); otherwise `lod` (0 when `None`), plus `bias` if given.
     ImageSample {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         /// Which `textures*` array (`dim` class) the slot indexes.
         dim: ImageDim,
         u: ValueId,
@@ -418,6 +429,9 @@ pub enum SsaOp {
     /// Depth/shadow comparison sample (`image_sample_c*`); returns `Ty::F32` comparison result.
     ImageSampleDref {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         u: ValueId,
         v: ValueId,
@@ -430,6 +444,9 @@ pub enum SsaOp {
     /// 4-texel gather (`image_gather4*`); returns `Ty::U32x4`.
     ImageGather {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         u: ValueId,
         v: ValueId,
@@ -442,12 +459,18 @@ pub enum SsaOp {
     /// Texture dimensions query (`image_get_resinfo`); returns `Ty::U32x4`.
     ImageQuerySize {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         lod: ValueId,
     },
     /// Mip LOD query (`image_get_lod`); returns `Ty::U32x4` (`[clamped, unclamped, 0, 0]`).
     ImageQueryLod {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         u: ValueId,
         v: ValueId,
@@ -457,6 +480,9 @@ pub enum SsaOp {
     ImageAtomic {
         op: AtomicOp,
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         x: ValueId,
         y: ValueId,
@@ -484,6 +510,9 @@ pub enum SsaOp {
     /// bits (`Ty::U32x4`); `z` is the 3D slice or array layer.
     ImageFetch {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         x: ValueId,
         y: ValueId,
@@ -493,6 +522,9 @@ pub enum SsaOp {
     /// Writes four component bit patterns to `storage_images*[slot]` at `(x, y, z)`.
     ImageStore {
         slot: u32,
+        /// Added to `slot` at run time (an image picked from a descriptor
+        /// table by an offset known only as the shader runs).
+        slot_index: Option<ValueId>,
         dim: ImageDim,
         x: ValueId,
         y: ValueId,
@@ -547,6 +579,38 @@ pub struct SsaBlock {
 }
 
 /// Complete SSA module ready for optimization and SPIR-V emission.
+impl SsaOp {
+    /// The run-time slot offset of an image operation ([`SsaOp::ImageSample`]
+    /// and the other image ops' `slot_index`).
+    pub fn slot_index(&self) -> Option<ValueId> {
+        match self {
+            SsaOp::ImageSample { slot_index, .. }
+            | SsaOp::ImageSampleDref { slot_index, .. }
+            | SsaOp::ImageGather { slot_index, .. }
+            | SsaOp::ImageQuerySize { slot_index, .. }
+            | SsaOp::ImageQueryLod { slot_index, .. }
+            | SsaOp::ImageAtomic { slot_index, .. }
+            | SsaOp::ImageFetch { slot_index, .. }
+            | SsaOp::ImageStore { slot_index, .. } => *slot_index,
+            _ => None,
+        }
+    }
+
+    pub fn slot_index_mut(&mut self) -> Option<&mut ValueId> {
+        match self {
+            SsaOp::ImageSample { slot_index, .. }
+            | SsaOp::ImageSampleDref { slot_index, .. }
+            | SsaOp::ImageGather { slot_index, .. }
+            | SsaOp::ImageQuerySize { slot_index, .. }
+            | SsaOp::ImageQueryLod { slot_index, .. }
+            | SsaOp::ImageAtomic { slot_index, .. }
+            | SsaOp::ImageFetch { slot_index, .. }
+            | SsaOp::ImageStore { slot_index, .. } => slot_index.as_mut(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SsaModule {
     pub blocks: Vec<SsaBlock>,
@@ -607,6 +671,8 @@ pub struct StageConfig {
     pub tess_control: Option<TessControlLayout>,
     /// Pixel shader `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` → `EarlyFragmentTests`.
     pub early_fragment_tests: bool,
+    /// Pixel shader `CB_SHADER_MASK` (`0` = direct `Mrt(n) -> Location(n)`).
+    pub ps_cb_shader_mask: u32,
     /// AMD RDNA4 workaround: isolate `getDimensions` descriptor handle via
     /// `OpGroupNonUniformBroadcastFirst`.
     pub amd_rdna4_get_dimensions_split: bool,
@@ -702,6 +768,23 @@ pub enum ExportTarget {
     TessFactor(u8),
 }
 
+/// D3D12 input-layout element description for synthesized RDNA2 VS fetch shaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VertexInputElement {
+    pub dxgi_format: u32,
+    pub input_slot: u32,
+    pub byte_offset: u32,
+    pub per_instance: bool,
+    pub instance_step_rate: u32,
+    /// The VGPR the program reads this element's channel 0 from (channel k
+    /// in `vgpr + k`), from the console stage data by the element's
+    /// semantic (MiniXS `VsInput`); `None`: `v[4 + 4 * index]`, the
+    /// element's place in the layout.
+    pub vgpr: Option<u8>,
+    /// The program reads no input with this element's semantic: not fetched.
+    pub unused: bool,
+}
+
 /// Options for building a module beyond its stage.
 #[derive(Debug, Clone, Default)]
 pub struct BuildOptions {
@@ -722,6 +805,8 @@ pub struct BuildOptions {
     pub tess_factor_srsrc: Option<u8>,
     /// Pixel shader `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` → `EarlyFragmentTests`.
     pub early_fragment_tests: bool,
+    /// Pixel shader `CB_SHADER_MASK` (`0` = direct `Mrt(n) -> Location(n)`).
+    pub ps_cb_shader_mask: u32,
     /// AMD RDNA4 workaround: isolate `getDimensions` descriptor handle via
     /// `OpGroupNonUniformBroadcastFirst`.
     pub amd_rdna4_get_dimensions_split: bool,
@@ -755,6 +840,11 @@ pub struct BuildOptions {
     pub mesh_expand_fallback: Option<crate::mesh_expand::MeshExpandConfig>,
     /// RDNA1 `ResourceHeap` per-slot scalar buffer stride table (empty = disabled).
     pub rdna1_stride_table: Vec<u32>,
+    /// Vertex input elements from `D3D12_INPUT_LAYOUT_DESC` for fetch-shader synthesis on `s_swappc_b64`.
+    pub vertex_inputs: Vec<VertexInputElement>,
+    /// Non-sequential image address registers by instruction dword offset
+    /// ([`crate::rdna2::nsa_addresses`]).
+    pub nsa_addresses: std::collections::HashMap<usize, Vec<u8>>,
 }
 
 /// The pipeline stage a module is built for.
@@ -1037,6 +1127,14 @@ struct OpenRegion {
     merge_block: usize,
     pre_vgpr: HashMap<u8, ValueId>,
     pre_sgpr: HashMap<u8, ValueId>,
+    /// Lane masks, EXEC, VCC and SCC on entry: a skipped body leaves them as
+    /// they were, so each one the body changes needs a phi too.
+    pre_mask: HashMap<u8, ValueId>,
+    pre_exec: ValueId,
+    pre_vcc: ValueId,
+    pre_vcc_ballot64: Option<ValueId>,
+    pre_scc: ValueId,
+    pre_exec_all_true: bool,
 }
 
 /// A register a loop header may need a phi for.
@@ -1164,7 +1262,14 @@ struct Builder {
     extra_phis: HashMap<usize, BTreeSet<LoopReg>>,
     missing: HashMap<usize, BTreeSet<LoopReg>>,
     spill_frame: crate::spill::SpillFrame,
-    image_slots: HashMap<usize, u32>,
+    image_slots: HashMap<usize, SlotPlan>,
+    /// The run-time slot offset the image instruction being lowered adds
+    /// to its slot (set by `image_slot`).
+    pending_slot_index: Option<ValueId>,
+    /// Lookups of T#s by their words ([`Self::dyn_pick`]), by the words'
+    /// values and bank: the block after each, its entry and whether it
+    /// missed, for later accesses in that block with the same words.
+    dyn_lookups: HashMap<(Vec<ValueId>, u32), (usize, ValueId, ValueId)>,
     /// Operand reads replaced by a modified value (DPP / SDWA sources).
     src_override: Vec<(Operand, ValueId)>,
     /// VOP3 source modifiers applied to the next reads, by read order.
@@ -1177,6 +1282,14 @@ struct Builder {
     /// First pc past the entry prefix where constant `MODE` changes apply
     /// shader-wide ([`alu_lower::mode_prefix_end`]); 0 disables them.
     mode_prefix_end: usize,
+}
+
+/// The 32-bit scalar logic ops [`Builder::logic_mask_b32`] keeps as masks.
+#[derive(Clone, Copy)]
+enum SsaOpKind {
+    And,
+    Or,
+    Xor,
 }
 
 impl Builder {
@@ -1556,6 +1669,108 @@ impl Builder {
         }
     }
 
+    /// Whether `op` holds a lane mask as the per-lane booleans: `VCC`, `EXEC`,
+    /// or an SGPR a mask was last written to.
+    fn holds_mask(&self, op: Operand) -> bool {
+        match op {
+            Operand::VccLo | Operand::ExecLo => true,
+            Operand::Sgpr(s) => self.mask_lanes.contains_key(&s),
+            _ => false,
+        }
+    }
+
+    /// This lane's bit of the 32-bit scalar `val_u32` (bit `lane & 31`), as
+    /// [`Self::write_mask_half_u32`] reads the low half.
+    fn own_bit_u32(&mut self, val_u32: ValueId) -> ValueId {
+        let b = self.cur_block;
+        let c0 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+        let bit = if self.m.stage.has_workgroup() {
+            let local_idx = self.m.emit(b, Ty::U32, SsaOp::LocalThreadIndex);
+            let c31 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(31));
+            let c1 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(1));
+            let bit_pos = self.m.emit(b, Ty::U32, SsaOp::AndU32(local_idx, c31));
+            let shifted = self.m.emit(b, Ty::U32, SsaOp::LshrU32(val_u32, bit_pos));
+            self.m.emit(b, Ty::U32, SsaOp::AndU32(shifted, c1))
+        } else {
+            val_u32
+        };
+        self.m.emit(
+            b,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Ne,
+                ty: CmpType::U32,
+                a: bit,
+                b: c0,
+            },
+        )
+    }
+
+    /// An operand of a 32-bit scalar logic op as this lane's boolean: a mask
+    /// as it is, anything else as the lane's own bit of its value.
+    fn lane_of_operand(&mut self, op: Operand) -> ValueId {
+        if self.holds_mask(op) {
+            return self.read_mask_lane(op);
+        }
+        let b = self.cur_block;
+        match op {
+            Operand::InlineInt(-1) | Operand::Literal(u32::MAX) => {
+                self.m.emit(b, Ty::Bool, SsaOp::ConstBool(true))
+            }
+            Operand::InlineInt(0) | Operand::Literal(0) => {
+                self.m.emit(b, Ty::Bool, SsaOp::ConstBool(false))
+            }
+            _ => {
+                let v = self.read_op_u32_raw(op);
+                self.own_bit_u32(v)
+            }
+        }
+    }
+
+    /// A 32-bit scalar logic op (`s_and_b32`, `s_or_b32`, `s_xor_b32`) or move
+    /// whose operands hold lane masks, or whose destination did: the result
+    /// is the lane mask too, so a later `s_and_saveexec` (which reads masks)
+    /// sees this write and not an older compare. The console keeps one value
+    /// per SGPR; MiniXS lowers every SGPR as that number
+    /// (`larp-shader/src/emit/lower.rs`), which this keeps in step with.
+    fn logic_mask_b32(
+        &mut self,
+        dst: u8,
+        op: Option<SsaOpKind>,
+        src0: Operand,
+        src1: Option<Operand>,
+    ) {
+        if matches!(dst, 106 | 107 | 126 | 127) {
+            return;
+        }
+        let involved = self.holds_mask(src0)
+            || src1.is_some_and(|o| self.holds_mask(o))
+            || self.mask_lanes.contains_key(&dst);
+        if !involved {
+            return;
+        }
+        let a = self.lane_of_operand(src0);
+        let b = self.cur_block;
+        let v = match (op, src1) {
+            (Some(kind), Some(o1)) => {
+                let c = self.lane_of_operand(o1);
+                match kind {
+                    SsaOpKind::And => self.m.emit(b, Ty::Bool, SsaOp::LogicalAnd(a, c)),
+                    SsaOpKind::Or => self.m.emit(b, Ty::Bool, SsaOp::LogicalOr(a, c)),
+                    SsaOpKind::Xor => {
+                        let na = self.m.emit(b, Ty::Bool, SsaOp::LogicalNot(a));
+                        let nc = self.m.emit(b, Ty::Bool, SsaOp::LogicalNot(c));
+                        let x = self.m.emit(b, Ty::Bool, SsaOp::LogicalAnd(a, nc));
+                        let y = self.m.emit(b, Ty::Bool, SsaOp::LogicalAnd(na, c));
+                        self.m.emit(b, Ty::Bool, SsaOp::LogicalOr(x, y))
+                    }
+                }
+            }
+            _ => a,
+        };
+        self.mask_lanes.insert(dst, v);
+    }
+
     /// Updates the lower (`106`/`126`) or upper (`107`/`127`) 32-lane half of
     /// `VCC` or `EXEC` from a 32-bit scalar bitmask `val_u32`.
     pub(super) fn write_mask_half_u32(&mut self, dst: u8, val_u32: ValueId) {
@@ -1791,6 +2006,16 @@ impl Builder {
         self.m.emit(blk, Ty::U32, SsaOp::ConstU32(v))
     }
 
+    fn is_const_zero(&self, id: ValueId) -> bool {
+        self.m
+            .blocks
+            .iter()
+            .rev()
+            .flat_map(|b| b.insts.iter())
+            .find(|i| i.id == id)
+            .is_some_and(|i| matches!(i.op, SsaOp::ConstU32(0)))
+    }
+
     fn konst_f(&mut self, v: f32) -> ValueId {
         let blk = self.cur_block;
         self.m.emit(blk, Ty::F32, SsaOp::ConstF32(v.to_bits()))
@@ -1828,6 +2053,159 @@ impl Builder {
         let end = self.cur_block;
         self.m.blocks[end].term = Terminator::Branch(merge);
         self.cur_block = merge;
+    }
+
+    /// `cond` and the lane's EXEC bit (`None`: always true).
+    fn exec_and(&mut self, cond: Option<ValueId>) -> Option<ValueId> {
+        let exec = (!self.exec_is_all_true).then_some(self.exec_lane);
+        match (exec, cond) {
+            (Some(e), Some(c)) => {
+                let blk = self.cur_block;
+                Some(self.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(e, c)))
+            }
+            (e, c) => e.or(c),
+        }
+    }
+
+    /// Runs the loads `body` emits only in lanes that are active and where
+    /// `in_range` holds; other lanes read 0, as the console's buffer reads
+    /// past a V#'s range (and through a null V#) do. Loading anyway in those
+    /// lanes dereferences whatever address they hold: a page fault, and a
+    /// lost device on AMD (vodka's `larp-shader` `emit/shader.rs` bounds
+    /// raw buffer offsets for the same fault on its hosts).
+    fn load_where(
+        &mut self,
+        in_range: Option<ValueId>,
+        body: impl FnOnce(&mut Self) -> Vec<ValueId>,
+    ) -> Vec<ValueId> {
+        let Some(cond) = self.exec_and(in_range) else {
+            return body(self);
+        };
+        let head = self.cur_block;
+        let zero = self.konst(0);
+        let then = self.m.new_block();
+        let merge = self.m.new_block();
+        self.m.blocks[head].term = Terminator::BranchCond {
+            cond,
+            true_block: then,
+            false_block: merge,
+            merge_block: merge,
+        };
+        self.cur_block = then;
+        let vals = body(self);
+        let end = self.cur_block;
+        self.m.blocks[end].term = Terminator::Branch(merge);
+        self.cur_block = merge;
+        vals.into_iter()
+            .map(|v| {
+                self.m.emit(
+                    merge,
+                    Ty::U32,
+                    SsaOp::Phi {
+                        incoming: vec![(head, zero), (end, v)],
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// As [`Self::guarded`], also skipping lanes where `in_range` is false
+    /// (the console drops buffer writes past a V#'s range).
+    fn store_where(&mut self, in_range: Option<ValueId>, body: impl FnOnce(&mut Self)) {
+        let Some(cond) = self.exec_and(in_range) else {
+            body(self);
+            return;
+        };
+        let head = self.cur_block;
+        let then = self.m.new_block();
+        let merge = self.m.new_block();
+        self.m.blocks[head].term = Terminator::BranchCond {
+            cond,
+            true_block: then,
+            false_block: merge,
+            merge_block: merge,
+        };
+        self.cur_block = then;
+        body(self);
+        let end = self.cur_block;
+        self.m.blocks[end].term = Terminator::Branch(merge);
+        self.cur_block = merge;
+    }
+
+    /// Whether a MUBUF access lies in its V#'s range, as the hardware checks
+    /// it: never through a null V# (`num_records` 0); by record index when
+    /// the access is indexed and the V# has a stride; by byte offset (the
+    /// VGPR offset plus the immediate, not `soffset`) for a raw V#. Other
+    /// forms (a strided V# read by offset alone, `OOB_SELECT` 2) only check
+    /// for the null V#, so no read the title expects to land is zeroed.
+    fn mubuf_in_range(
+        &mut self,
+        srsrc: u8,
+        vaddr: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+    ) -> ValueId {
+        let r1 = self.read_sgpr(srsrc + 1);
+        let records = self.read_sgpr(srsrc + 2);
+        let r3 = self.read_sgpr(srsrc + 3);
+        let zero = self.konst(0);
+        let sixteen = self.konst(16);
+        let stride_mask = self.konst(0x3fff);
+        let oob_shift = self.konst(28);
+        let three = self.konst(3);
+        let two = self.konst(2);
+        let blk = self.cur_block;
+        let cmp = |b: &mut Self, op: CmpOp, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op,
+                    ty: CmpType::U32,
+                    a: x,
+                    b: y,
+                },
+            )
+        };
+        let stride = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(r1, sixteen));
+        let stride = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::AndU32(stride, stride_mask));
+        let oob = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(r3, oob_shift));
+        let oob = self.m.emit(blk, Ty::U32, SsaOp::AndU32(oob, three));
+        let not_null = cmp(self, CmpOp::Ne, records, zero);
+        let unchecked = cmp(self, CmpOp::Eq, oob, two);
+        let has_stride = cmp(self, CmpOp::Ne, stride, zero);
+        // The check of the access's own form; true where it does not apply.
+        let check = if idxen {
+            let index = self.read_vgpr(vaddr);
+            let below = cmp(self, CmpOp::Lt, index, records);
+            let no_stride = cmp(self, CmpOp::Eq, stride, zero);
+            let blk = self.cur_block;
+            self.m
+                .emit(blk, Ty::Bool, SsaOp::LogicalOr(below, no_stride))
+        } else {
+            let imm = self.konst(u32::from(offset));
+            let bytes = if offen {
+                let v = self.read_vgpr(vaddr);
+                let blk = self.cur_block;
+                self.m.emit(blk, Ty::U32, SsaOp::AddU32(v, imm))
+            } else {
+                imm
+            };
+            let below = cmp(self, CmpOp::Lt, bytes, records);
+            let blk = self.cur_block;
+            self.m
+                .emit(blk, Ty::Bool, SsaOp::LogicalOr(below, has_stride))
+        };
+        let blk = self.cur_block;
+        let check = self
+            .m
+            .emit(blk, Ty::Bool, SsaOp::LogicalOr(check, unchecked));
+        self.m
+            .emit(blk, Ty::Bool, SsaOp::LogicalAnd(not_null, check))
     }
 
     /// One component of a typed buffer element at `addr` (a byte address),
@@ -2294,6 +2672,15 @@ impl Builder {
             PackedFormat::Snorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true, true),
             PackedFormat::Uint10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], false, false),
             PackedFormat::Sint10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true, false),
+            PackedFormat::Snorm10_11_11 => ([0, 11, 22, 0], [11, 11, 10, 0], true, true),
+            PackedFormat::Uscaled10_11_11 | PackedFormat::Uint10_11_11 => {
+                ([0, 11, 22, 0], [11, 11, 10, 0], false, false)
+            }
+            PackedFormat::Sscaled10_11_11 | PackedFormat::Sint10_11_11 => {
+                ([0, 11, 22, 0], [11, 11, 10, 0], true, false)
+            }
+            PackedFormat::Uint11_11_10 => ([0, 10, 21, 0], [10, 11, 11, 0], false, false),
+            PackedFormat::Sint11_11_10 => ([0, 10, 21, 0], [10, 11, 11, 0], true, false),
             PackedFormat::Unorm5_6_5 => ([0, 5, 11, 16], [5, 6, 5, 1], false, true),
             PackedFormat::Unorm1_5_5_5 => ([0, 5, 10, 15], [5, 5, 5, 1], false, true),
             PackedFormat::Unorm4_4_4_4 => ([0, 4, 8, 12], [4, 4, 4, 4], false, true),
@@ -2387,6 +2774,16 @@ impl Builder {
             PackedFormat::Unorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true),
             PackedFormat::Uint10_10_10_2 | PackedFormat::Sint10_10_10_2 => {
                 ([0, 2, 12, 22], [2, 10, 10, 10], false)
+            }
+            PackedFormat::Snorm10_11_11 => {
+                return Some(self.typed_store_snorm(vals, [(0, 11), (11, 11), (22, 10), (0, 0)]));
+            }
+            PackedFormat::Uint10_11_11
+            | PackedFormat::Sint10_11_11
+            | PackedFormat::Uscaled10_11_11
+            | PackedFormat::Sscaled10_11_11 => ([0, 11, 22, 0], [11, 11, 10, 0], false),
+            PackedFormat::Uint11_11_10 | PackedFormat::Sint11_11_10 => {
+                ([0, 10, 21, 0], [10, 11, 11, 0], false)
             }
             PackedFormat::Unorm5_6_5 => ([0, 5, 11, 16], [5, 6, 5, 1], true),
             PackedFormat::Unorm1_5_5_5 => ([0, 5, 10, 15], [5, 5, 5, 1], true),
@@ -2654,41 +3051,8 @@ impl Builder {
         Some(out)
     }
 
-    /// Float sample coordinates from consecutive VGPRs at `first` for MIMG
-    /// `dim`: `(u, v, w, registers used)`. Missing components are 0.
-    fn float_coords(&mut self, first: u8, dim: u8) -> (ValueId, ValueId, ValueId, u8) {
-        let a = self.read_vgpr(first);
-        let u = self.as_f32(a);
-        match dim & 7 {
-            0 => {
-                let z = self.konst_f(0.0);
-                (u, z, z, 1)
-            }
-            1 | 6 => {
-                let b = self.read_vgpr(first + 1);
-                let v = self.as_f32(b);
-                let z = self.konst_f(0.0);
-                (u, v, z, 2)
-            }
-            4 => {
-                // 1D array: (x, layer).
-                let b = self.read_vgpr(first + 1);
-                let layer = self.as_f32(b);
-                let z = self.konst_f(0.0);
-                (u, z, layer, 2)
-            }
-            _ => {
-                let b = self.read_vgpr(first + 1);
-                let c = self.read_vgpr(first + 2);
-                let v = self.as_f32(b);
-                let w = self.as_f32(c);
-                (u, v, w, 3)
-            }
-        }
-    }
-
     /// Integer texel coordinates (`image_load` / `image_store`), as
-    /// [`Self::float_coords`] for raw dwords.
+    /// the float sample coordinates for raw dwords.
     fn int_coords(&mut self, first: u8, dim: u8) -> (ValueId, ValueId, ValueId, u8) {
         let x = self.read_vgpr(first);
         match dim & 7 {
@@ -2714,9 +3078,105 @@ impl Builder {
         }
     }
 
+    fn unpack_u16_pair(&mut self, vgpr: u8) -> (ValueId, ValueId) {
+        let v = self.read_vgpr(vgpr);
+        let blk = self.cur_block;
+        let mask = self.konst(0xffff);
+        let sixteen = self.konst(16);
+        let lo = self.m.emit(blk, Ty::U32, SsaOp::AndU32(v, mask));
+        let hi = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(v, sixteen));
+        (lo, hi)
+    }
+
+    /// A sample's address, one dword per component, from `first`: the
+    /// offset, bias and z-compare dwords, `grad_n` derivatives per direction,
+    /// then `tail_n` coordinate / LOD / clamp components. With `a16` (GFX10)
+    /// the offset and z-compare stay whole dwords, the bias is a half in its
+    /// own dword, each direction's derivatives are packed halves (an odd
+    /// count padded), and the coordinates, LOD and clamp are halves packed
+    /// back to back; halves are returned widened to float bits.
+    fn sample_address(
+        &mut self,
+        first: u8,
+        a16: bool,
+        offset: usize,
+        bias: usize,
+        compare: usize,
+        grad_n: usize,
+        tail_n: usize,
+    ) -> Vec<ValueId> {
+        let mut out = Vec::new();
+        let mut reg = first;
+        if !a16 {
+            let n = offset + bias + compare + 2 * grad_n + tail_n;
+            for k in 0..n {
+                out.push(self.read_vgpr(first + k as u8));
+            }
+            return out;
+        }
+        let blk = self.cur_block;
+        let half = |this: &mut Self, v: ValueId| {
+            let f = this.m.emit(blk, Ty::F32, SsaOp::HalfToF32(v));
+            this.as_u32(f)
+        };
+        for _ in 0..offset {
+            out.push(self.read_vgpr(reg));
+            reg += 1;
+        }
+        for _ in 0..bias {
+            let v = self.read_vgpr(reg);
+            out.push(half(self, v));
+            reg += 1;
+        }
+        for _ in 0..compare {
+            out.push(self.read_vgpr(reg));
+            reg += 1;
+        }
+        let packed = |this: &mut Self, reg: &mut u8, n: usize, out: &mut Vec<ValueId>| {
+            for k in 0..n {
+                let (lo, hi) = this.unpack_u16_pair(*reg + (k / 2) as u8);
+                out.push(half(this, if k % 2 == 0 { lo } else { hi }));
+            }
+            *reg += n.div_ceil(2) as u8;
+        };
+        if grad_n > 0 {
+            packed(self, &mut reg, grad_n, &mut out);
+            packed(self, &mut reg, grad_n, &mut out);
+        }
+        packed(self, &mut reg, tail_n, &mut out);
+        out
+    }
+
+    /// Packed 16-bit integer texel coordinates (`a16`) for `image_load` / `image_store`.
+    fn int_coords_a16(
+        &mut self,
+        first: u8,
+        dim: u8,
+        mip: bool,
+    ) -> (ValueId, ValueId, ValueId, Option<ValueId>) {
+        let (v0_lo, v0_hi) = self.unpack_u16_pair(first);
+        let zero = self.konst(0);
+        match dim & 7 {
+            0 => (v0_lo, zero, zero, mip.then_some(v0_hi)),
+            1 | 6 => {
+                let lod = mip.then(|| self.unpack_u16_pair(first + 1).0);
+                (v0_lo, v0_hi, zero, lod)
+            }
+            4 => {
+                let lod = mip.then(|| self.unpack_u16_pair(first + 1).0);
+                (v0_lo, zero, v0_hi, lod)
+            }
+            _ => {
+                let (v1_lo, v1_hi) = self.unpack_u16_pair(first + 1);
+                (v0_lo, v0_hi, v1_lo, mip.then_some(v1_hi))
+            }
+        }
+    }
+
     fn image_slot(&mut self, pc: usize, storage: bool) -> Result<u32, LowerError> {
-        let slot = self.image_slots[&pc];
-        if slot >= MAX_IMAGE_SLOTS {
+        let (slot, table, looked_up) = self.image_slots[&pc].clone();
+        let span = if table.is_some() { TABLE_SLOTS + 1 } else { 1 };
+        if slot + span > MAX_IMAGE_SLOTS {
             return Err(LowerError::Unsupported {
                 pc,
                 desc: "image descriptor slot limit exceeded",
@@ -2727,8 +3187,408 @@ impl Builder {
         } else {
             &mut self.m.texture_slots
         };
-        *count = (*count).max(slot + 1);
+        *count = (*count).max(slot + span);
+        if let Some(first) = looked_up {
+            *count = (*count).max(DYN_BASE + DYN_SLOTS);
+            self.pending_slot_index = Some(self.dyn_pick(first, slot, storage));
+            return Ok(slot);
+        }
+        self.pending_slot_index = match table {
+            Some(t) => Some(self.table_pick(&t).ok_or(LowerError::Unsupported {
+                pc,
+                desc: "descriptor table address not traceable",
+            })?),
+            None => None,
+        };
         Ok(slot)
+    }
+
+    /// A user SGPR-based 32-bit value, as at the shader's entry.
+    fn origin_word(&mut self, o: &Origin) -> Option<ValueId> {
+        match o {
+            Origin::User(n) => Some(self.m.emit(0, Ty::U32, SsaOp::PushConstSgpr(*n))),
+            Origin::Const(c) => Some(self.konst(*c)),
+            Origin::Add { base, delta } => {
+                let b = self.origin_word(base)?;
+                let d = self.konst(*delta as u32);
+                let blk = self.cur_block;
+                Some(self.m.emit(blk, Ty::U32, SsaOp::AddU32(b, d)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The 64-bit address a static table base names ([`Origin`] of a pair).
+    fn origin_address(&mut self, o: &Origin) -> Option<ValueId> {
+        let (lo, hi) = match o {
+            Origin::User(n) => (
+                self.m.emit(0, Ty::U32, SsaOp::PushConstSgpr(*n)),
+                self.m.emit(0, Ty::U32, SsaOp::PushConstSgpr(n + 1)),
+            ),
+            Origin::Pair { lo, hi } => (self.origin_word(lo)?, self.origin_word(hi)?),
+            Origin::Add { base, delta } => {
+                let b = self.origin_address(base)?;
+                let lo = self.konst(*delta as u32);
+                let hi = self.konst((*delta >> 32) as u32);
+                let blk = self.cur_block;
+                let d = self.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
+                return Some(self.m.emit(blk, Ty::U64, SsaOp::AddU64(b, d)));
+            }
+            _ => return None,
+        };
+        let blk = self.cur_block;
+        Some(self.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi }))
+    }
+
+    /// The run-time slot offset (from `slot`) of the T# in SGPRs from
+    /// `first`, looked up by its words in the table the host mirrors them
+    /// into (XSEmu `translate/dynamic.rs` `position`): `DYN_BASE + p - slot`
+    /// where a bucket the hash probes holds them with position `p`, else 0
+    /// (`slot` itself, the default image). A miss asks the host for the
+    /// words once per hash until its next take ([`Self::dyn_request`]).
+    fn dyn_pick(&mut self, first: u8, slot: u32, storage: bool) -> ValueId {
+        use crate::resource::dynamic::{
+            PROBES, RESOURCE_BUCKET, RESOURCE_BUCKETS, STORAGE, TEXTURES, buckets_of,
+        };
+        let bank = if storage { STORAGE } else { TEXTURES };
+        let words: Vec<ValueId> = (0..8).map(|i| self.read_sgpr(first + i)).collect();
+        if let Some(&(blk, found, missed)) = self.dyn_lookups.get(&(words.clone(), bank))
+            && blk == self.cur_block
+        {
+            return self.dyn_offset(found, missed, slot);
+        }
+        let lo = self.m.emit(0, Ty::U32, SsaOp::DynTableWord(0));
+        let hi = self.m.emit(0, Ty::U32, SsaOp::DynTableWord(1));
+        let blk = self.cur_block;
+        let table = self.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
+        let hash = self.dyn_hash(&words);
+        let zero = self.konst(0);
+        let mut found = zero;
+        for probe in 0..PROBES {
+            let k = self.konst(probe);
+            let mask = self.konst(RESOURCE_BUCKETS - 1);
+            let size = self.konst(RESOURCE_BUCKET);
+            let base = self.konst(buckets_of(bank));
+            let blk = self.cur_block;
+            let at = self.m.emit(blk, Ty::U32, SsaOp::AddU32(hash, k));
+            let at = self.m.emit(blk, Ty::U32, SsaOp::AndU32(at, mask));
+            let at = self.m.emit(blk, Ty::U32, SsaOp::MulU32(at, size));
+            let at = self.m.emit(blk, Ty::U32, SsaOp::AddU32(at, base));
+            let addr = self.dyn_address(table, at);
+            let mut held: Option<ValueId> = None;
+            for (i, &w) in words.iter().enumerate() {
+                let blk = self.cur_block;
+                let got = self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BdaLoad {
+                        addr,
+                        byte_offset: 4 * i as u32,
+                        count: 1,
+                    },
+                );
+                let same = self.m.emit(
+                    blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: crate::rdna2::CmpOp::Eq,
+                        ty: crate::rdna2::CmpType::U32,
+                        a: got,
+                        b: w,
+                    },
+                );
+                held = Some(match held {
+                    Some(h) => self.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(h, same)),
+                    None => same,
+                });
+            }
+            let blk = self.cur_block;
+            let entry = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr,
+                    byte_offset: 32,
+                    count: 1,
+                },
+            );
+            let filled = self.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: crate::rdna2::CmpOp::Ne,
+                    ty: crate::rdna2::CmpType::U32,
+                    a: entry,
+                    b: zero,
+                },
+            );
+            let hit = self.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::LogicalAnd(held.expect("eight words"), filled),
+            );
+            found = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::SelectU32 {
+                    cond: hit,
+                    t: entry,
+                    f: found,
+                },
+            );
+        }
+        let blk = self.cur_block;
+        let missed = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: crate::rdna2::CmpOp::Eq,
+                ty: crate::rdna2::CmpType::U32,
+                a: found,
+                b: zero,
+            },
+        );
+        let pick = self.dyn_offset(found, missed, slot);
+        // Only a miss asks: the request runs in a block of its own, so hits
+        // (every access once the host has mirrored the words) cost no atomics.
+        let head = self.cur_block;
+        let then = self.m.new_block();
+        let merge = self.m.new_block();
+        self.m.blocks[head].term = Terminator::BranchCond {
+            cond: missed,
+            true_block: then,
+            false_block: merge,
+            merge_block: merge,
+        };
+        self.cur_block = then;
+        self.dyn_request(table, hash, bank, &words);
+        let end = self.cur_block;
+        self.m.blocks[end].term = Terminator::Branch(merge);
+        self.cur_block = merge;
+        self.dyn_lookups
+            .insert((words, bank), (merge, found, missed));
+        pick
+    }
+
+    /// The slot offset from `slot` of looked-up entry `found` (`p + 1` is
+    /// slot `DYN_BASE + p`, offset `DYN_BASE - 1 - slot`), or 0 where
+    /// `missed`.
+    fn dyn_offset(&mut self, found: ValueId, missed: ValueId, slot: u32) -> ValueId {
+        let zero = self.konst(0);
+        let shift = self.konst((DYN_BASE - 1).wrapping_sub(slot));
+        let blk = self.cur_block;
+        let offset = self.m.emit(blk, Ty::U32, SsaOp::AddU32(found, shift));
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: missed,
+                t: zero,
+                f: offset,
+            },
+        )
+    }
+
+    /// `table + at` (`at` a byte offset into the looked-up table).
+    fn dyn_address(&mut self, table: ValueId, at: ValueId) -> ValueId {
+        let zero = self.konst(0);
+        let blk = self.cur_block;
+        let at = self
+            .m
+            .emit(blk, Ty::U64, SsaOp::PackU64 { lo: at, hi: zero });
+        self.m.emit(blk, Ty::U64, SsaOp::AddU64(table, at))
+    }
+
+    /// [`crate::resource::dynamic::hash`] of `words`.
+    fn dyn_hash(&mut self, words: &[ValueId]) -> ValueId {
+        let prime = self.konst(0x0100_0193);
+        let mut h = self.konst(0x811C_9DC5);
+        for &w in words {
+            let blk = self.cur_block;
+            h = self.m.emit(blk, Ty::U32, SsaOp::XorU32(h, w));
+            h = self.m.emit(blk, Ty::U32, SsaOp::MulU32(h, prime));
+        }
+        let k = self.konst(15);
+        let blk = self.cur_block;
+        let high = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(h, k));
+        self.m.emit(blk, Ty::U32, SsaOp::XorU32(h, high))
+    }
+
+    /// Writes a request for `words` (missed) where the invocation is the
+    /// one whose atomic set its hash's bit (XSEmu `translate/dynamic.rs`
+    /// `request`): the count, the shape and words, a device memory barrier,
+    /// then dword 0, so the host never sees dword 0 before the words. Every
+    /// other invocation's atomics and stores go to the sink, which nothing
+    /// reads (the translation's stores carry no condition).
+    fn dyn_request(&mut self, table: ValueId, hash: ValueId, bank: u32, words: &[ValueId]) {
+        use crate::rdna2::AtomicOp;
+        use crate::resource::dynamic::{
+            HEADER, MAX_REQUESTS, RECORD, REQUESTED, REQUESTED_BITS, REQUESTS, SINK,
+        };
+        let sink = self.konst(SINK);
+        let zero = self.konst(0);
+        let one = self.konst(1);
+        let k5 = self.konst(5);
+        let k31 = self.konst(31);
+        let word_mask = self.konst(REQUESTED_BITS / 32 - 1);
+        let four = self.konst(4);
+        let requested = self.konst(REQUESTED);
+        let blk = self.cur_block;
+        let word = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(hash, k5));
+        let word = self.m.emit(blk, Ty::U32, SsaOp::AndU32(word, word_mask));
+        let word = self.m.emit(blk, Ty::U32, SsaOp::MulU32(word, four));
+        let word = self.m.emit(blk, Ty::U32, SsaOp::AddU32(word, requested));
+        let shift = self.m.emit(blk, Ty::U32, SsaOp::AndU32(hash, k31));
+        let bit = self.m.emit(blk, Ty::U32, SsaOp::ShlU32(one, shift));
+        let bit_addr = self.dyn_address(table, word);
+        let blk = self.cur_block;
+        let before = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BdaAtomic {
+                op: AtomicOp::Or,
+                addr: bit_addr,
+                val: bit,
+                cmp: None,
+            },
+        );
+        let set = self.m.emit(blk, Ty::U32, SsaOp::AndU32(before, bit));
+        let unset = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: crate::rdna2::CmpOp::Eq,
+                ty: crate::rdna2::CmpType::U32,
+                a: set,
+                b: zero,
+            },
+        );
+        let fresh = unset;
+        let header = self.konst(HEADER);
+        let count_at = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: fresh,
+                t: header,
+                f: sink,
+            },
+        );
+        let count_addr = self.dyn_address(table, count_at);
+        let blk = self.cur_block;
+        let n = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BdaAtomic {
+                op: AtomicOp::Add,
+                addr: count_addr,
+                val: one,
+                cmp: None,
+            },
+        );
+        let ring = self.konst(MAX_REQUESTS - 1);
+        let size = self.konst(RECORD);
+        let base = self.konst(REQUESTS);
+        let slot = self.m.emit(blk, Ty::U32, SsaOp::AndU32(n, ring));
+        let at = self.m.emit(blk, Ty::U32, SsaOp::MulU32(slot, size));
+        let at = self.m.emit(blk, Ty::U32, SsaOp::AddU32(at, base));
+        let record_at = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: fresh,
+                t: at,
+                f: sink,
+            },
+        );
+        let record = self.dyn_address(table, record_at);
+        let shape = self.konst(bank | (words.len() as u32) << 8);
+        let rest: Vec<ValueId> = std::iter::once(shape)
+            .chain(words.iter().copied())
+            .collect();
+        let blk = self.cur_block;
+        for (k, &v) in rest.iter().enumerate() {
+            self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaStore {
+                    addr: record,
+                    byte_offset: 4 + 4 * k as u32,
+                    values: vec![v],
+                },
+            );
+        }
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::MemoryBarrier {
+                scope: 1,
+                semantics: 0x848,
+            },
+        );
+        let tag = self.m.emit(blk, Ty::U32, SsaOp::AddU32(n, one));
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr: record,
+                byte_offset: 0,
+                values: vec![tag],
+            },
+        );
+    }
+
+    /// Which of a table's first [`TABLE_SLOTS`] descriptors the one in
+    /// SGPRs is (the first whose dwords 0-3 equal its own), or
+    /// `TABLE_SLOTS` (the zero image) if none: the run-time slot offset of
+    /// an image the shader picks from a table ([`Origin::Table`]).
+    fn table_pick(&mut self, t: &TablePick) -> Option<ValueId> {
+        let base = self.origin_address(&t.base)?;
+        let words: Vec<ValueId> = (0..4).map(|i| self.read_sgpr(t.first_sgpr + i)).collect();
+        let mut pick = self.konst(TABLE_SLOTS);
+        for k in (0..TABLE_SLOTS).rev() {
+            let at = i64::from(t.offset) + 32 * i64::from(k);
+            let at = u32::try_from(at).ok()?;
+            let mut all: Option<ValueId> = None;
+            for (i, &w) in words.iter().enumerate() {
+                let blk = self.cur_block;
+                let entry = self.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BdaLoad {
+                        addr: base,
+                        byte_offset: at + 4 * i as u32,
+                        count: 1,
+                    },
+                );
+                let eq = self.m.emit(
+                    blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: crate::rdna2::CmpOp::Eq,
+                        ty: crate::rdna2::CmpType::U32,
+                        a: entry,
+                        b: w,
+                    },
+                );
+                all = Some(match all {
+                    Some(a) => self.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(a, eq)),
+                    None => eq,
+                });
+            }
+            let kv = self.konst(k);
+            let blk = self.cur_block;
+            pick = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::SelectU32 {
+                    cond: all?,
+                    t: kv,
+                    f: pick,
+                },
+            );
+        }
+        Some(pick)
     }
 
     /// Writes the components `dmask` selects from a `U32x4` result to
@@ -2742,6 +3602,29 @@ impl Builder {
                 self.write_vgpr(reg, lane);
                 reg += 1;
             }
+        }
+    }
+
+    /// Writes `dmask` components from `texel` packed two fp16 halves per VGPR (`d16`).
+    fn write_dmask_d16(&mut self, dst: u8, dmask: u8, texel: ValueId) {
+        let blk = self.cur_block;
+        let mut f32_lanes = Vec::new();
+        for comp in 0..4u8 {
+            if dmask & (1 << comp) != 0 {
+                let lane = self.m.emit(blk, Ty::U32, SsaOp::ExtractLane(texel, comp));
+                f32_lanes.push(self.as_f32(lane));
+            }
+        }
+        let mut reg = dst;
+        for pair in f32_lanes.chunks(2) {
+            let lo = pair[0];
+            let hi = match pair.get(1) {
+                Some(&v) => v,
+                None => self.konst_f(0.0),
+            };
+            let packed = self.m.emit(blk, Ty::U32, SsaOp::PackHalf2x16(lo, hi));
+            self.write_vgpr(reg, packed);
+            reg += 1;
         }
     }
 }
@@ -2784,19 +3667,52 @@ pub fn build_ssa_with(
     opts: &BuildOptions,
 ) -> Result<SsaModule, LowerError> {
     let stage = opts.stage;
+    let timing = crate::envx::var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1");
+    let t0 = std::time::Instant::now();
     let loops = match find_loops(program) {
-        Ok(loops) => loops,
+        Ok(loops) => {
+            if timing {
+                eprintln!(
+                    "[shader-timing]   ssa:find_loops: {:.2}s ({} loops)",
+                    t0.elapsed().as_secs_f64(),
+                    loops.len()
+                );
+            }
+            loops
+        }
         Err(LowerError::UnsupportedBranch { .. }) => {
+            if timing {
+                eprintln!(
+                    "[shader-timing]   ssa:find_loops -> state_machine: {:.2}s",
+                    t0.elapsed().as_secs_f64()
+                );
+            }
             return build_ssa_state_machine(program, wave, workgroup_size, opts);
         }
         Err(e) => return Err(e),
     };
     let mut extra: HashMap<usize, BTreeSet<LoopReg>> = HashMap::new();
-    for _ in 0..6 {
+    for pass in 0..6 {
+        let tp = std::time::Instant::now();
         let (mut module, missing) =
             match build_ssa_once(program, wave, workgroup_size, opts, &loops, &extra) {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    if timing {
+                        eprintln!(
+                            "[shader-timing]   ssa:once[{pass}]: {:.2}s (missing={})",
+                            tp.elapsed().as_secs_f64(),
+                            pair.1.len()
+                        );
+                    }
+                    pair
+                }
                 Err(LowerError::UnsupportedBranch { .. }) => {
+                    if timing {
+                        eprintln!(
+                            "[shader-timing]   ssa:once[{pass}] -> state_machine: {:.2}s",
+                            tp.elapsed().as_secs_f64()
+                        );
+                    }
                     return build_ssa_state_machine(program, wave, workgroup_size, opts);
                 }
                 Err(e) => return Err(e),
@@ -2831,9 +3747,61 @@ pub fn build_ssa_with(
     })
 }
 
-fn plan_image_slots(program: &[DecodedInst], opts: &BuildOptions) -> HashMap<usize, u32> {
+/// Where an image the shader picks from a table at run time is looked up:
+/// the table's base (static origin), the first entry's byte offset, and
+/// the SGPRs holding the picked descriptor.
+#[derive(Debug, Clone)]
+struct TablePick {
+    base: Origin,
+    offset: i32,
+    first_sgpr: u8,
+}
+
+/// An image instruction's first slot, and its table when it picks one.
+/// An image instruction's first slot, its table when it picks one, and the
+/// first SGPR of its T# when it looks the T# up by its words
+/// ([`crate::resource::dynamic`]).
+type SlotPlan = (u32, Option<TablePick>, Option<u8>);
+
+fn plan_image_slots(program: &[DecodedInst], opts: &BuildOptions) -> HashMap<usize, SlotPlan> {
     use crate::resource::{ImageBinding, planned_image_bindings, trace_descriptors};
     let uses = trace_descriptors(program);
+    if std::env::var_os("STRATA_TRACE_ORIGINS").is_some() {
+        let plan = planned_image_bindings(
+            program,
+            &uses,
+            opts.texture_slot_base,
+            opts.storage_slot_base,
+        );
+        let top = plan
+            .iter()
+            .flatten()
+            .map(|b| match *b {
+                ImageBinding::Sampled(s) | ImageBinding::Fetched(s) | ImageBinding::Storage(s) => s,
+            })
+            .max()
+            .unwrap_or(0);
+        if top + TABLE_SLOTS >= MAX_IMAGE_SLOTS {
+            let mut list = String::new();
+            for (u, b) in uses.iter().zip(&plan) {
+                if b.is_some() {
+                    list.push_str(&format!(
+                        "\n    pc {} {:?} {} sampler {:?} words {:x?} {:?} cmp {} contiguous {} -> {:?}",
+                        u.pc,
+                        u.kind,
+                        u.resource,
+                        u.sampler.as_ref().map(ToString::to_string),
+                        u.sampler_words,
+                        u.dim,
+                        u.compare,
+                        u.contiguous,
+                        b
+                    ));
+                }
+            }
+            eprintln!("[strata] image slots near the limit:{list}");
+        }
+    }
     uses.iter()
         .zip(planned_image_bindings(
             program,
@@ -2847,7 +3815,15 @@ fn plan_image_slots(program: &[DecodedInst], opts: &BuildOptions) -> HashMap<usi
                 | ImageBinding::Fetched(slot)
                 | ImageBinding::Storage(slot) => slot,
             };
-            Some((u.pc, slot))
+            let table = match (&u.resource, u.from_table()) {
+                (Origin::Table { base, offset }, true) => Some(TablePick {
+                    base: (**base).clone(),
+                    offset: *offset,
+                    first_sgpr: u.first_sgpr,
+                }),
+                _ => None,
+            };
+            Some((u.pc, (slot, table, u.looked_up().then_some(u.first_sgpr))))
         })
         .collect()
 }
@@ -2869,7 +3845,8 @@ fn build_ssa_once(
     // v0 = vertex id, v3 = instance id; pixel shaders' barycentric VGPRs
     // are not modelled (v_interp reads interpolated inputs instead).
     let initial: Vec<(u8, SsaOp)> = match stage {
-        Stage::Compute | Stage::Task | Stage::Mesh => vec![(0, SsaOp::ThreadId(0))],
+        Stage::Compute | Stage::Task => vec![(0, SsaOp::ThreadId(0))],
+        Stage::Mesh => vec![(0, SsaOp::LocalThreadIndex), (5, SsaOp::GroupId(0))],
         Stage::Vertex => vec![
             (0, SsaOp::StageInput(StageInput::VertexIndex)),
             (3, SsaOp::StageInput(StageInput::InstanceIndex)),
@@ -2932,6 +3909,8 @@ fn build_ssa_once(
         loops: loops.clone(),
         open_loops: Vec::new(),
         image_slots: plan_image_slots(program, opts),
+        pending_slot_index: None,
+        dyn_lookups: HashMap::new(),
         extra_phis: extra.clone(),
         missing: HashMap::new(),
         spill_frame: crate::spill::SpillFrame::default(),
@@ -2991,26 +3970,55 @@ fn build_ssa_once(
                         b.vgpr.insert(vreg, phi);
                     }
                 }
+                // SGPRs (one first written in the body reads 0 when the body
+                // is skipped, as an unwritten one reads), lane masks (`true`,
+                // as `reg_value` reads an unwritten one), EXEC, VCC and SCC:
+                // a value made only in the body does not dominate the merge.
+                let mut changed: Vec<(LoopReg, ValueId)> = Vec::new();
                 let mut modified_sgprs: Vec<u8> = b.sgpr.keys().copied().collect();
                 modified_sgprs.sort_unstable();
                 for sreg in modified_sgprs {
-                    let after_val = b.sgpr[&sreg];
-                    if let Some(&before_val) = region.pre_sgpr.get(&sreg) {
-                        if after_val != before_val {
-                            let phi = b.m.emit(
-                                region.merge_block,
-                                Ty::U32,
-                                SsaOp::Phi {
-                                    incoming: vec![
-                                        (then_end_block, after_val),
-                                        (region.header_block, before_val),
-                                    ],
-                                },
-                            );
-                            b.sgpr.insert(sreg, phi);
-                        }
+                    let before = region
+                        .pre_sgpr
+                        .get(&sreg)
+                        .copied()
+                        .unwrap_or_else(|| b.m.emit(0, Ty::U32, SsaOp::ConstU32(0)));
+                    changed.push((LoopReg::S(sreg), before));
+                }
+                let mut masks: Vec<u8> = b.mask_lanes.keys().copied().collect();
+                masks.sort_unstable();
+                for m in masks {
+                    let before = region
+                        .pre_mask
+                        .get(&m)
+                        .copied()
+                        .unwrap_or_else(|| b.m.emit(0, Ty::Bool, SsaOp::ConstBool(true)));
+                    changed.push((LoopReg::Mask(m), before));
+                }
+                changed.push((LoopReg::Exec, region.pre_exec));
+                changed.push((LoopReg::Vcc, region.pre_vcc));
+                changed.push((LoopReg::Scc, region.pre_scc));
+                let vcc_kept = b.vcc_lane == region.pre_vcc;
+                for (r, before_val) in changed {
+                    let after_val = b.reg_value(r);
+                    if after_val != before_val {
+                        let phi = b.m.emit(
+                            region.merge_block,
+                            Builder::reg_ty(r),
+                            SsaOp::Phi {
+                                incoming: vec![
+                                    (then_end_block, after_val),
+                                    (region.header_block, before_val),
+                                ],
+                            },
+                        );
+                        b.set_reg(r, phi);
                     }
                 }
+                if vcc_kept {
+                    b.vcc_ballot64 = region.pre_vcc_ballot64;
+                }
+                b.exec_is_all_true = region.pre_exec_all_true;
             } else {
                 break;
             }
@@ -3093,6 +4101,12 @@ fn build_ssa_once(
                     merge_block,
                     pre_vgpr: b.vgpr.clone(),
                     pre_sgpr: b.sgpr.clone(),
+                    pre_mask: b.mask_lanes.clone(),
+                    pre_exec: b.exec_lane,
+                    pre_vcc: b.vcc_lane,
+                    pre_vcc_ballot64: b.vcc_ballot64,
+                    pre_scc: b.scc,
+                    pre_exec_all_true: b.exec_is_all_true,
                 });
                 b.cur_block = body_block;
                 // Inside a structured `SCBranchExecz` body, only active lanes reach this block.
@@ -3147,7 +4161,7 @@ impl Builder {
         opts: &BuildOptions,
         loops: HashMap<usize, LoopInfo>,
         extra_phis: HashMap<usize, BTreeSet<LoopReg>>,
-        image_slots: HashMap<usize, u32>,
+        image_slots: HashMap<usize, SlotPlan>,
     ) -> Self {
         let stage = opts.stage;
         let mut m = SsaModule::new(workgroup_size);
@@ -3159,7 +4173,8 @@ impl Builder {
         m.stage_config.sig_registers = opts.sig_registers.clone();
         m.stage_config.bindless_feedback = opts.bindless_feedback;
         let initial: Vec<(u8, SsaOp)> = match stage {
-            Stage::Compute | Stage::Task | Stage::Mesh => vec![(0, SsaOp::ThreadId(0))],
+            Stage::Compute | Stage::Task => vec![(0, SsaOp::ThreadId(0))],
+            Stage::Mesh => vec![(0, SsaOp::LocalThreadIndex), (5, SsaOp::GroupId(0))],
             Stage::Vertex => vec![
                 (0, SsaOp::StageInput(StageInput::VertexIndex)),
                 (3, SsaOp::StageInput(StageInput::InstanceIndex)),
@@ -3216,6 +4231,8 @@ impl Builder {
             open_loops: Vec::new(),
             extra_phis,
             image_slots,
+            pending_slot_index: None,
+            dyn_lookups: HashMap::new(),
             missing: HashMap::new(),
             spill_frame: crate::spill::SpillFrame::default(),
             src_override: Vec::new(),
@@ -3231,7 +4248,48 @@ impl Builder {
         b
     }
 
+    /// Lowers one instruction; a non-sequential-address image instruction
+    /// sees its address registers as consecutive from its first one for
+    /// the length of the instruction (the registers it does not write are
+    /// put back afterwards).
     fn lower_non_branch_inst(
+        &mut self,
+        di: &DecodedInst,
+        wave: &WaveAnalysis,
+        opts: &BuildOptions,
+    ) -> Result<(), LowerError> {
+        let Some(regs) = opts.nsa_addresses.get(&di.pc) else {
+            return self.lower_one_inst(di, wave, opts);
+        };
+        let first = regs[0];
+        let mut saved = Vec::new();
+        for (k, &reg) in regs.iter().enumerate().skip(1) {
+            let Some(slot) = first.checked_add(k as u8) else {
+                break;
+            };
+            let value = self.read_vgpr(reg);
+            saved.push((slot, self.vgpr.get(&slot).copied(), value));
+        }
+        for &(slot, _, value) in &saved {
+            self.vgpr.insert(slot, value);
+        }
+        let result = self.lower_one_inst(di, wave, opts);
+        for (slot, old, value) in saved {
+            if self.vgpr.get(&slot) == Some(&value) {
+                match old {
+                    Some(v) => {
+                        self.vgpr.insert(slot, v);
+                    }
+                    None => {
+                        self.vgpr.remove(&slot);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn lower_one_inst(
         &mut self,
         di: &DecodedInst,
         wave: &WaveAnalysis,
@@ -3321,6 +4379,7 @@ impl Builder {
             }
             Inst::SMovB32 { dst, src0 } => {
                 let v = b.read_op_u32(*src0);
+                b.logic_mask_b32(*dst, None, *src0, None);
                 b.sgpr.insert(*dst, v);
                 if matches!(*dst, 106 | 107 | 126 | 127) {
                     b.write_mask_half_u32(*dst, v);
@@ -3370,18 +4429,21 @@ impl Builder {
                 let x = b.read_op_u32(*src0);
                 let y = b.read_op_u32(*src1);
                 let r = b.m.emit(blk, Ty::U32, SsaOp::AndU32(x, y));
+                b.logic_mask_b32(*dst, Some(SsaOpKind::And), *src0, Some(*src1));
                 b.sgpr.insert(*dst, r);
             }
             Inst::SOrB32 { dst, src0, src1 } => {
                 let x = b.read_op_u32(*src0);
                 let y = b.read_op_u32(*src1);
                 let r = b.m.emit(blk, Ty::U32, SsaOp::OrU32(x, y));
+                b.logic_mask_b32(*dst, Some(SsaOpKind::Or), *src0, Some(*src1));
                 b.sgpr.insert(*dst, r);
             }
             Inst::SXorB32 { dst, src0, src1 } => {
                 let x = b.read_op_u32(*src0);
                 let y = b.read_op_u32(*src1);
                 let r = b.m.emit(blk, Ty::U32, SsaOp::XorU32(x, y));
+                b.logic_mask_b32(*dst, Some(SsaOpKind::Xor), *src0, Some(*src1));
                 b.sgpr.insert(*dst, r);
             }
             Inst::SLshlB32 { dst, src0, shift } => {
@@ -3969,23 +5031,33 @@ impl Builder {
                 saddr,
                 offset,
             } => {
+                let _ = blk;
                 let base_addr = b.build_bda_addr(*vaddr, *saddr);
-                let loaded = b.m.emit(
-                    blk,
-                    if *count == 4 { Ty::U32x4 } else { Ty::U32 },
-                    SsaOp::BdaLoad {
-                        addr: base_addr,
-                        byte_offset: (*offset).max(0) as u32,
-                        count: *count,
-                    },
-                );
-                if *count == 1 {
-                    b.write_vgpr(*dst, loaded);
-                } else {
-                    for k in 0..*count {
-                        let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
-                        b.write_vgpr(*dst + k, lane);
+                let count = *count;
+                let byte_offset = (*offset).max(0) as u32;
+                // Only lanes EXEC has on: an inactive lane's address may be
+                // anything, and the GPU faults on a load from it.
+                let vals = b.load_where(None, |b| {
+                    let blk = b.cur_block;
+                    let loaded = b.m.emit(
+                        blk,
+                        if count == 4 { Ty::U32x4 } else { Ty::U32 },
+                        SsaOp::BdaLoad {
+                            addr: base_addr,
+                            byte_offset,
+                            count,
+                        },
+                    );
+                    if count == 1 {
+                        vec![loaded]
+                    } else {
+                        (0..count)
+                            .map(|k| b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k)))
+                            .collect()
                     }
+                });
+                for (k, v) in vals.into_iter().enumerate() {
+                    b.write_vgpr(*dst + k as u8, v);
                 }
             }
             Inst::GlobalStore {
@@ -4026,18 +5098,34 @@ impl Builder {
                 typed_format: Some(fmt),
             } => {
                 let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
-                let vals = if let Some(info) = gfx10_format(u16::from(*fmt)) {
-                    b.typed_load(addr, info, *count)
-                } else if let Some(packed) = gfx10_packed_format(u16::from(*fmt))
-                    && let Some(vals) = b.typed_load_packed(addr, packed, *count)
-                {
-                    vals
-                } else {
+                let info = gfx10_format(u16::from(*fmt));
+                let packed = gfx10_packed_format(u16::from(*fmt));
+                if info.is_none() && packed.is_none() {
                     return Err(LowerError::Unsupported {
                         pc: di.pc,
                         desc: "tbuffer format (packed / unknown)",
                     });
-                };
+                }
+                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let mut supported = true;
+                let vals = b.load_where(Some(in_range), |b| {
+                    if let Some(info) = info {
+                        b.typed_load(addr, info, *count)
+                    } else if let Some(vals) =
+                        packed.and_then(|p| b.typed_load_packed(addr, p, *count))
+                    {
+                        vals
+                    } else {
+                        supported = false;
+                        Vec::new()
+                    }
+                });
+                if !supported {
+                    return Err(LowerError::Unsupported {
+                        pc: di.pc,
+                        desc: "tbuffer format (packed / unknown)",
+                    });
+                }
                 for (k, v) in vals.into_iter().enumerate() {
                     b.write_vgpr(*dst + k as u8, v);
                 }
@@ -4055,7 +5143,12 @@ impl Builder {
             } => {
                 let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let vals: Vec<ValueId> = (0..*count).map(|k| b.read_vgpr(*vdata + k)).collect();
-                if !b.write_typed_values(addr, *fmt, &vals) {
+                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let mut written = true;
+                b.store_where(Some(in_range), |b| {
+                    written = b.write_typed_values(addr, *fmt, &vals)
+                });
+                if !written {
                     return Err(LowerError::Unsupported {
                         pc: di.pc,
                         desc: "tbuffer format (packed / unknown)",
@@ -4074,23 +5167,31 @@ impl Builder {
                 idxen,
                 ..
             } => {
+                let _ = blk;
                 let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
-                let loaded = b.m.emit(
-                    blk,
-                    if *count == 4 { Ty::U32x4 } else { Ty::U32 },
-                    SsaOp::BdaLoad {
-                        addr,
-                        byte_offset: 0,
-                        count: *count,
-                    },
-                );
-                if *count == 1 {
-                    b.write_vgpr(*dst, loaded);
-                } else {
-                    for k in 0..*count {
-                        let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
-                        b.write_vgpr(*dst + k, lane);
+                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let count = *count;
+                let vals = b.load_where(Some(in_range), |b| {
+                    let blk = b.cur_block;
+                    let loaded = b.m.emit(
+                        blk,
+                        if count == 4 { Ty::U32x4 } else { Ty::U32 },
+                        SsaOp::BdaLoad {
+                            addr,
+                            byte_offset: 0,
+                            count,
+                        },
+                    );
+                    if count == 1 {
+                        vec![loaded]
+                    } else {
+                        (0..count)
+                            .map(|k| b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k)))
+                            .collect()
                     }
+                });
+                for (k, v) in vals.into_iter().enumerate() {
+                    b.write_vgpr(*dst + k as u8, v);
                 }
             }
             Inst::BufferStore {
@@ -4109,7 +5210,8 @@ impl Builder {
                 for k in 0..*count {
                     vals.push(b.read_vgpr(*vdata + k));
                 }
-                b.guarded(|b| {
+                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                b.store_where(Some(in_range), |b| {
                     let blk = b.cur_block;
                     b.m.emit(
                         blk,
@@ -4127,10 +5229,34 @@ impl Builder {
                 count,
                 sbase,
                 offset,
+                soffset,
             } => {
                 let lo = b.read_sgpr(*sbase);
-                let hi = b.read_sgpr(*sbase + 1);
-                let addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
+                let mut hi = b.read_sgpr(*sbase + 1);
+                if b.is_const_zero(hi) {
+                    // The address's high half as the shader was entered with it:
+                    // s31 is an ordinary register too, and a program may load
+                    // descriptors over it (s_load_dwordx8 s[28:35]) before
+                    // this load (the movie player's YUV pixel shader does).
+                    hi = b.m.emit(0, Ty::U32, SsaOp::PushConstSgpr(31));
+                }
+                let mut addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
+                if let Some(reg) = *soffset {
+                    // address = base + SGPR[soffset] (zero-extended) + imm.
+                    // VCC and EXEC as their 32-bit halves (XSEmu `isa/decode.rs`
+                    // takes any scalar register here).
+                    let s_off = b.read_op_u32_raw(Operand::from_src9(u16::from(reg), None));
+                    let zero = b.m.emit(blk, Ty::U32, SsaOp::ConstU32(0));
+                    let s_off64 = b.m.emit(
+                        blk,
+                        Ty::U64,
+                        SsaOp::PackU64 {
+                            lo: s_off,
+                            hi: zero,
+                        },
+                    );
+                    addr = b.m.emit(blk, Ty::U64, SsaOp::AddU64(addr, s_off64));
+                }
                 if *count <= 4 {
                     let loaded = b.m.emit(
                         blk,
@@ -4226,16 +5352,45 @@ impl Builder {
                 mode,
                 offset,
                 clamp,
+                a16,
+                d16,
                 ..
             } => {
                 let slot = b.image_slot(di.pc, false)?;
                 let class = ImageDim::from_mimg(*dim);
-                let mut cur = *addr_vgpr;
                 // GFX10 address order: offset, bias, z-compare, derivatives,
-                // coordinates, then LOD or clamp.
+                // coordinates, then LOD or clamp. `addr` holds one dword per
+                // component (halves of an `a16` address widened to floats).
+                let grad_n = if matches!(mode, SampleMode::Grad | SampleMode::CompareGrad) {
+                    // Per direction: 1D 1, 2D / arrays / cube (face s, t) 2,
+                    // 3D 3 (LLVM's AMDGPU gradient argument counts).
+                    match *dim & 7 {
+                        0 | 4 => 1usize,
+                        2 => 3,
+                        _ => 2,
+                    }
+                } else {
+                    0
+                };
+                let coord_n = match *dim & 7 {
+                    0 => 1usize,
+                    1 | 6 | 4 => 2,
+                    _ => 3,
+                };
+                let tail_n = coord_n + usize::from(mode.has_lod() || *clamp);
+                let addr = b.sample_address(
+                    *addr_vgpr,
+                    *a16,
+                    usize::from(*offset),
+                    usize::from(mode.has_bias()),
+                    usize::from(mode.is_compare()),
+                    grad_n,
+                    tail_n,
+                );
+                let mut cur = 0usize;
                 let mut ext = SampleExt::default();
                 if *offset {
-                    let packed = b.read_vgpr(cur);
+                    let packed = addr[cur];
                     // 1D images have no y offset: keep only x so a stale
                     // y field cannot reach the 1-texel-high 2D view.
                     let packed = if (*dim & 7) == 0 || ImageDim::mimg_is_1d_array(*dim) {
@@ -4248,9 +5403,8 @@ impl Builder {
                     ext.offset = Some(packed);
                     cur += 1;
                 }
-                let any_bias = mode.has_bias();
-                let bias_val = if any_bias {
-                    let v = b.read_vgpr(cur);
+                let bias_val = if mode.has_bias() {
+                    let v = addr[cur];
                     cur += 1;
                     Some(b.as_f32(v))
                 } else {
@@ -4259,44 +5413,39 @@ impl Builder {
                 let bias = bias_val.filter(|_| matches!(mode, SampleMode::Bias));
                 ext.bias = bias_val.filter(|_| matches!(mode, SampleMode::CompareBias));
                 let dref = if mode.is_compare() {
-                    let v = b.read_vgpr(cur);
+                    let v = addr[cur];
                     cur += 1;
                     Some(b.as_f32(v))
                 } else {
                     None
                 };
-                if matches!(mode, SampleMode::Grad | SampleMode::CompareGrad) {
-                    // Per direction: 1D 1, 2D / arrays / cube (face s, t) 2,
-                    // 3D 3 (LLVM's AMDGPU gradient argument counts).
-                    let n = match *dim & 7 {
-                        0 | 4 => 1usize,
-                        2 => 3,
-                        _ => 2,
-                    };
+                if grad_n > 0 {
                     let zero = b.konst_f(0.0);
                     let mut dx = [zero; 3];
                     let mut dy = [zero; 3];
-                    for (k, d) in dx.iter_mut().enumerate().take(n) {
-                        let r = b.read_vgpr(cur + k as u8);
-                        *d = b.as_f32(r);
+                    for k in 0..grad_n {
+                        dx[k] = b.as_f32(addr[cur + k]);
+                        dy[k] = b.as_f32(addr[cur + grad_n + k]);
                     }
-                    for (k, d) in dy.iter_mut().enumerate().take(n) {
-                        let r = b.read_vgpr(cur + (n + k) as u8);
-                        *d = b.as_f32(r);
-                    }
-                    cur += (2 * n) as u8;
+                    cur += 2 * grad_n;
                     ext.grad = Some((dx, dy));
                 }
-                let (u, v, w, coord_regs) = b.float_coords(cur, *dim);
+                let first = b.as_f32(addr[cur]);
+                let zero = b.konst_f(0.0);
+                let (u, v, w) = match *dim & 7 {
+                    0 => (first, zero, zero),
+                    1 | 6 => (first, b.as_f32(addr[cur + 1]), zero),
+                    // 1D array: (x, layer).
+                    4 => (first, zero, b.as_f32(addr[cur + 1])),
+                    _ => (first, b.as_f32(addr[cur + 1]), b.as_f32(addr[cur + 2])),
+                };
                 let lod = if mode.has_lod() && !mode.is_gather() {
-                    let l = b.read_vgpr(cur + coord_regs);
-                    Some(b.as_f32(l))
+                    Some(b.as_f32(addr[cur + coord_n]))
                 } else {
                     None
                 };
                 if *clamp {
-                    let c = b.read_vgpr(cur + coord_regs);
-                    ext.min_lod = Some(b.as_f32(c));
+                    ext.min_lod = Some(b.as_f32(addr[cur + coord_n]));
                 }
                 let implicit = matches!(
                     mode,
@@ -4324,6 +5473,7 @@ impl Builder {
                         blk,
                         Ty::U32x4,
                         SsaOp::ImageGather {
+                            slot_index: b.pending_slot_index,
                             slot,
                             dim: class,
                             u,
@@ -4334,12 +5484,17 @@ impl Builder {
                             ext,
                         },
                     );
-                    b.write_dmask(*dst, 0xf, texel);
+                    if *d16 {
+                        b.write_dmask_d16(*dst, 0xf, texel);
+                    } else {
+                        b.write_dmask(*dst, 0xf, texel);
+                    }
                 } else if let Some(dref_val) = dref {
                     let res_f = b.m.emit(
                         blk,
                         Ty::F32,
                         SsaOp::ImageSampleDref {
+                            slot_index: b.pending_slot_index,
                             slot,
                             dim: class,
                             u,
@@ -4351,13 +5506,20 @@ impl Builder {
                             ext,
                         },
                     );
-                    let res_u = b.as_u32(res_f);
+                    let res_u = if *d16 {
+                        let zero = b.konst_f(0.0);
+                        let blk = b.cur_block;
+                        b.m.emit(blk, Ty::U32, SsaOp::PackHalf2x16(res_f, zero))
+                    } else {
+                        b.as_u32(res_f)
+                    };
                     b.write_vgpr(*dst, res_u);
                 } else {
                     let texel = b.m.emit(
                         blk,
                         Ty::U32x4,
                         SsaOp::ImageSample {
+                            slot_index: b.pending_slot_index,
                             slot,
                             dim: class,
                             u,
@@ -4369,7 +5531,11 @@ impl Builder {
                             ext,
                         },
                     );
-                    b.write_dmask(*dst, *dmask, texel);
+                    if *d16 {
+                        b.write_dmask_d16(*dst, *dmask, texel);
+                    } else {
+                        b.write_dmask(*dst, *dmask, texel);
+                    }
                 }
             }
             Inst::ImageGetResInfo {
@@ -4386,6 +5552,7 @@ impl Builder {
                     blk,
                     Ty::U32x4,
                     SsaOp::ImageQuerySize {
+                        slot_index: b.pending_slot_index,
                         slot,
                         dim: ImageDim::from_mimg(*dim).for_storage(),
                         lod,
@@ -4424,6 +5591,7 @@ impl Builder {
                     blk,
                     Ty::U32x4,
                     SsaOp::ImageQueryLod {
+                        slot_index: b.pending_slot_index,
                         slot,
                         dim: class,
                         u,
@@ -4455,6 +5623,7 @@ impl Builder {
                     blk,
                     Ty::U32,
                     SsaOp::ImageAtomic {
+                        slot_index: b.pending_slot_index,
                         op: *op,
                         slot,
                         dim: class,
@@ -4615,16 +5784,24 @@ impl Builder {
                 dmask,
                 dim,
                 mip,
+                a16,
+                d16,
                 ..
             } => {
                 let slot = b.image_slot(di.pc, false)?;
-                let (x, y, z, coord_regs) = b.int_coords(*addr_vgpr, *dim);
-                let lod = mip.then(|| b.read_vgpr(*addr_vgpr + coord_regs));
+                let (x, y, z, lod) = if *a16 {
+                    b.int_coords_a16(*addr_vgpr, *dim, *mip)
+                } else {
+                    let (x, y, z, coord_regs) = b.int_coords(*addr_vgpr, *dim);
+                    let lod = mip.then(|| b.read_vgpr(*addr_vgpr + coord_regs));
+                    (x, y, z, lod)
+                };
                 let blk = b.cur_block;
                 let texel = b.m.emit(
                     blk,
                     Ty::U32x4,
                     SsaOp::ImageFetch {
+                        slot_index: b.pending_slot_index,
                         slot,
                         dim: ImageDim::from_mimg(*dim).for_storage(),
                         x,
@@ -4633,27 +5810,65 @@ impl Builder {
                         lod,
                     },
                 );
-                b.write_dmask(*dst, *dmask, texel);
+                if *d16 {
+                    b.write_dmask_d16(*dst, *dmask, texel);
+                } else {
+                    b.write_dmask(*dst, *dmask, texel);
+                }
             }
             Inst::ImageStore {
                 vdata,
                 addr_vgpr,
                 dmask,
                 dim,
+                mip,
+                a16,
+                d16,
                 ..
             } => {
                 let slot = b.image_slot(di.pc, true)?;
-                let (x, y, z, _) = b.int_coords(*addr_vgpr, *dim);
+                let (x, y, z, _) = if *a16 {
+                    b.int_coords_a16(*addr_vgpr, *dim, *mip)
+                } else {
+                    let (x, y, z, _) = b.int_coords(*addr_vgpr, *dim);
+                    (x, y, z, None)
+                };
                 let class = ImageDim::from_mimg(*dim).for_storage();
                 let mut values = [ValueId(0); 4];
-                let mut reg = *vdata;
-                for (comp, value) in values.iter_mut().enumerate() {
-                    *value = if *dmask & (1 << comp) != 0 {
-                        reg += 1;
-                        b.read_vgpr(reg - 1)
-                    } else {
-                        b.konst(0)
-                    };
+                if *d16 {
+                    let mut enabled = [false; 4];
+                    let mut idx = 0usize;
+                    let mut pair = (ValueId(0), ValueId(0));
+                    for (comp, slot_val) in values.iter_mut().enumerate() {
+                        if *dmask & (1 << comp) != 0 {
+                            enabled[comp] = true;
+                            if idx.is_multiple_of(2) {
+                                pair = b.unpack_u16_pair(*vdata + (idx / 2) as u8);
+                            }
+                            let half = if idx.is_multiple_of(2) {
+                                pair.0
+                            } else {
+                                pair.1
+                            };
+                            let blk = b.cur_block;
+                            let f = b.m.emit(blk, Ty::F32, SsaOp::HalfToF32(half));
+                            *slot_val = b.as_u32(f);
+                            idx += 1;
+                        } else {
+                            *slot_val = b.konst(0);
+                        }
+                    }
+                    let _ = enabled;
+                } else {
+                    let mut reg = *vdata;
+                    for (comp, value) in values.iter_mut().enumerate() {
+                        *value = if *dmask & (1 << comp) != 0 {
+                            reg += 1;
+                            b.read_vgpr(reg - 1)
+                        } else {
+                            b.konst(0)
+                        };
+                    }
                 }
                 let values = [
                     b.nan_to_zero_bits(values[0]),
@@ -4667,6 +5882,7 @@ impl Builder {
                         blk,
                         Ty::U32,
                         SsaOp::ImageStore {
+                            slot_index: b.pending_slot_index,
                             slot,
                             dim: class,
                             x,
@@ -4683,6 +5899,7 @@ impl Builder {
                 count,
                 srsrc,
                 offset,
+                soffset,
             } => {
                 let r0 = b.read_sgpr(*srsrc);
                 let r1 = b.read_sgpr(*srsrc + 1);
@@ -4690,18 +5907,106 @@ impl Builder {
                 let blk = b.cur_block;
                 let r1_hi = b.m.emit(blk, Ty::U32, SsaOp::AndU32(r1, mask16));
                 let addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: r0, hi: r1_hi });
-                let byte_off = (*offset).max(0) as u32;
-                for i in 0..*count {
-                    let val = b.m.emit(
+                if let Some(reg) = *soffset {
+                    // A run-time offset (SGPR + immediate, in bytes): as in
+                    // XSEmu (`translate/memory.rs` `smem`), each dword is
+                    // checked against the V#'s range (`num_records` bytes,
+                    // times the stride when it has one) and reads 0 outside
+                    // it. Out of range, the load reads the buffer's first
+                    // dword instead, so it never touches memory past it.
+                    // VCC and EXEC as their 32-bit halves (XSEmu `isa/decode.rs`
+                    // takes any scalar register here).
+                    let s_off = b.read_op_u32_raw(Operand::from_src9(u16::from(reg), None));
+                    let r2 = b.read_sgpr(*srsrc + 2);
+                    let imm = b.konst((*offset).max(0) as u32);
+                    let zero = b.konst(0);
+                    let sixteen = b.konst(16);
+                    let stride_mask = b.konst(0x3fff);
+                    let blk = b.cur_block;
+                    let base_off = b.m.emit(blk, Ty::U32, SsaOp::AddU32(s_off, imm));
+                    let stride = b.m.emit(blk, Ty::U32, SsaOp::LshrU32(r1, sixteen));
+                    let stride = b.m.emit(blk, Ty::U32, SsaOp::AndU32(stride, stride_mask));
+                    let scaled = b.m.emit(blk, Ty::U32, SsaOp::MulU32(r2, stride));
+                    let raw = b.m.emit(
                         blk,
-                        Ty::U32,
-                        SsaOp::BdaLoad {
-                            addr,
-                            byte_offset: byte_off + u32::from(i) * 4,
-                            count: 1,
+                        Ty::Bool,
+                        SsaOp::Cmp {
+                            op: CmpOp::Eq,
+                            ty: CmpType::U32,
+                            a: stride,
+                            b: zero,
                         },
                     );
-                    b.sgpr.insert(*dst + i, val);
+                    let bytes = b.m.emit(
+                        blk,
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: raw,
+                            t: r2,
+                            f: scaled,
+                        },
+                    );
+                    for i in 0..*count {
+                        let k = b.konst(u32::from(i) * 4);
+                        let blk = b.cur_block;
+                        let at = b.m.emit(blk, Ty::U32, SsaOp::AddU32(base_off, k));
+                        let inside = b.m.emit(
+                            blk,
+                            Ty::Bool,
+                            SsaOp::Cmp {
+                                op: CmpOp::Lt,
+                                ty: CmpType::U32,
+                                a: at,
+                                b: bytes,
+                            },
+                        );
+                        let safe = b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: inside,
+                                t: at,
+                                f: zero,
+                            },
+                        );
+                        let safe64 =
+                            b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: safe, hi: zero });
+                        let at_addr = b.m.emit(blk, Ty::U64, SsaOp::AddU64(addr, safe64));
+                        let loaded = b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BdaLoad {
+                                addr: at_addr,
+                                byte_offset: 0,
+                                count: 1,
+                            },
+                        );
+                        let val = b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: inside,
+                                t: loaded,
+                                f: zero,
+                            },
+                        );
+                        b.sgpr.insert(*dst + i, val);
+                    }
+                } else {
+                    let blk = b.cur_block;
+                    let byte_off = (*offset).max(0) as u32;
+                    for i in 0..*count {
+                        let val = b.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BdaLoad {
+                                addr,
+                                byte_offset: byte_off + u32::from(i) * 4,
+                                count: 1,
+                            },
+                        );
+                        b.sgpr.insert(*dst + i, val);
+                    }
                 }
             }
             Inst::VPermlane16 {
@@ -4806,9 +6111,10 @@ impl Builder {
                 let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let val = b.read_vgpr(*vdata);
                 let cmp = matches!(op, AtomicOp::CmpSwap).then(|| b.read_vgpr(*vdata + 1));
-                let prev = b.guarded_value(|b| {
+                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let prev = b.load_where(Some(in_range), |b| {
                     let blk = b.cur_block;
-                    b.m.emit(
+                    vec![b.m.emit(
                         blk,
                         Ty::U32,
                         SsaOp::BdaAtomic {
@@ -4817,8 +6123,8 @@ impl Builder {
                             val,
                             cmp,
                         },
-                    )
-                });
+                    )]
+                })[0];
                 if let Some(d) = dst {
                     b.write_vgpr(*d, prev);
                 }
@@ -4947,53 +6253,6 @@ impl Builder {
     }
 }
 
-/// Whether `op` reads other lanes or synchronizes the workgroup, so it is only
-/// defined when every lane reaches it together (implicit-LOD samples need
-/// their quad's derivatives).
-fn is_cross_lane_op(op: &SsaOp) -> bool {
-    match op {
-        SsaOp::WaveReadFirstLane(_)
-        | SsaOp::WaveBallot64(_)
-        | SsaOp::WaveBallot64Paired(..)
-        | SsaOp::WaveAny(_)
-        | SsaOp::QuadSwap { .. }
-        | SsaOp::QuadBroadcast { .. }
-        | SsaOp::WorkgroupBarrier
-        | SsaOp::WaveShuffle { .. }
-        | SsaOp::WavePermute { .. }
-        | SsaOp::ImageQueryLod { .. } => true,
-        SsaOp::ImageSample { implicit, .. } | SsaOp::ImageSampleDref { implicit, .. } => *implicit,
-        _ => false,
-    }
-}
-
-/// State indices reachable from the targets of a per-lane EXEC branch.
-fn states_after_exec_branches(
-    bb_insts: &[Vec<&DecodedInst>],
-    cfg: &[crate::structurizer::CfgBlock],
-) -> BTreeSet<usize> {
-    let mut seen = BTreeSet::new();
-    let mut work: Vec<usize> = bb_insts
-        .iter()
-        .enumerate()
-        .filter(|(_, insts)| {
-            insts.last().is_some_and(|d| {
-                matches!(
-                    d.inst,
-                    Inst::SCBranchExecz { .. } | Inst::SCBranchExecnz { .. }
-                )
-            })
-        })
-        .flat_map(|(s, _)| cfg[s].successors.iter().copied())
-        .collect();
-    while let Some(s) = work.pop() {
-        if seen.insert(s) {
-            work.extend(cfg[s].successors.iter().copied());
-        }
-    }
-    seen
-}
-
 /// State-machine CFG fallback wired to [`crate::structurizer`] for irreducible
 /// multi-entry cycles or multi-back-edge loops that cannot be lowered as single-header
 /// natural loops. Emits a SPIR-V 1.6-legal `OpLoopMerge` + `OpSwitch` state dispatcher
@@ -5004,7 +6263,7 @@ fn build_ssa_state_machine(
     workgroup_size: [u32; 3],
     opts: &BuildOptions,
 ) -> Result<SsaModule, LowerError> {
-    use crate::structurizer::{CfgBlock, structurize};
+    use crate::structurizer::CfgBlock;
 
     if program.is_empty() {
         return Ok(SsaModule::new(workgroup_size));
@@ -5075,17 +6334,9 @@ fn build_ssa_state_machine(
         });
     }
 
-    // Each lane runs this state machine independently, so after a per-lane
-    // EXEC branch (`s_cbranch_execz/execnz` lower to the lane's own EXEC bit)
-    // lanes can sit in different states or iterations. Barriers and
-    // cross-lane operations there would execute in non-uniform control flow
-    // (undefined in SPIR-V, unlike RDNA's masked lockstep), so states
-    // reachable from such a branch must not contain them.
-    let divergent_states = states_after_exec_branches(&bb_insts, &cfg_blocks);
-
-    // Run the structurizer + guard-tail analysis to classify the CFG and
-    // preserve post-loop epilogue blocks when exitless loops exist.
-    let _tree = structurize(&cfg_blocks, 0);
+    // Guard-tail analysis preserves post-loop epilogue blocks when exitless
+    // loops exist. (The structured tree itself is not used here: on a
+    // title's largest shaders building it took seconds.)
     let guard_analysis = crate::structurizer::analyze_guard_tail(&cfg_blocks, 0);
     let guard_tail_entry = guard_analysis.guard_tail.first().copied();
     let guard_limit: u32 = crate::envx::var("STRATA_LOOP_GUARD_LIMIT")
@@ -5095,18 +6346,32 @@ fn build_ssa_state_machine(
 
     // 3. Emit a SPIR-V 1.6 structured state-machine loop with fixed-point register phi discovery:
     //    entry(0) -> header -> switch(state) -> state_blocks -> switch_merge -> latch -> header / exit
+    let timing = crate::envx::var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1");
+    let t_plan = std::time::Instant::now();
+    let image_slots = plan_image_slots(program, opts);
+    let const_words = alu_lower::const_words(program);
+    let mode_prefix_end = alu_lower::mode_prefix_end(program);
+    if timing {
+        eprintln!(
+            "[shader-timing]   ssa:sm_plan: {:.2}s (blocks={})",
+            t_plan.elapsed().as_secs_f64(),
+            leader_pcs.len()
+        );
+    }
     let mut extra_regs: BTreeSet<LoopReg> = BTreeSet::new();
-    for _pass in 0..6 {
+    for pass in 0..6 {
+        let t_pass = std::time::Instant::now();
         let mut b = Builder::new_for_stage(
             workgroup_size,
             opts,
             HashMap::new(),
             HashMap::new(),
-            plan_image_slots(program, opts),
+            image_slots.clone(),
         );
         b.m.require_full_quads = opts.require_full_quads && opts.stage == Stage::Pixel;
-        b.const_words = alu_lower::const_words(program);
-        b.mode_prefix_end = alu_lower::mode_prefix_end(program);
+        b.const_words = const_words.clone();
+        b.mode_prefix_end = mode_prefix_end;
+        let _ = (timing, pass, t_pass);
 
         let exit_sentinel = leader_pcs.len() as u32;
         let c_init_state = b.m.emit(0, Ty::U32, SsaOp::ConstU32(0));
@@ -5208,9 +6473,25 @@ fn build_ssa_state_machine(
                     };
                     let c_taken = b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(taken_s));
                     let c_fall = b.m.emit(end_blk, Ty::U32, SsaOp::ConstU32(fall_s));
-                    let fall_cond = b
-                        .fallthrough_cond(other)
-                        .unwrap_or_else(|| b.m.emit(end_blk, Ty::Bool, SsaOp::ConstBool(true)));
+                    // The console takes an EXEC branch for the whole wave
+                    // (no lane left in EXEC). Testing that here, rather than
+                    // the lane's own bit, keeps every lane of the subgroup in
+                    // one state: instructions are already masked by EXEC, so
+                    // lanes outside it change nothing, and barriers and
+                    // cross-lane operations stay in uniform control flow.
+                    let fall_cond = match other {
+                        Inst::SCBranchExecz { .. } | Inst::SCBranchExecnz { .. } => {
+                            let any = b.m.emit(end_blk, Ty::Bool, SsaOp::WaveAny(b.exec_lane));
+                            if matches!(other, Inst::SCBranchExecz { .. }) {
+                                any
+                            } else {
+                                b.m.emit(end_blk, Ty::Bool, SsaOp::LogicalNot(any))
+                            }
+                        }
+                        _ => b
+                            .fallthrough_cond(other)
+                            .unwrap_or_else(|| b.m.emit(end_blk, Ty::Bool, SsaOp::ConstBool(true))),
+                    };
                     b.m.emit(
                         end_blk,
                         Ty::U32,
@@ -5231,18 +6512,6 @@ fn build_ssa_state_machine(
                 }
             };
 
-            if divergent_states.contains(&s)
-                && b.m.blocks[sblk..]
-                    .iter()
-                    .flat_map(|blk| &blk.insts)
-                    .any(|i| is_cross_lane_op(&i.op))
-            {
-                return Err(LowerError::Unsupported {
-                    pc: insts.first().map_or(0, |d| d.pc),
-                    desc: "barrier or cross-lane operation reachable after a per-lane EXEC branch                            in unstructured (state-machine) control flow",
-                });
-            }
-
             let final_blk = b.cur_block;
             b.m.blocks[final_blk].term = Terminator::Branch(switch_merge_blk);
             merge_state_incomings.push((final_blk, next_state));
@@ -5250,11 +6519,29 @@ fn build_ssa_state_machine(
                 let val = b.reg_value(r);
                 merge_reg_incomings[idx].push((final_blk, val));
             }
-            for r in b.known_regs() {
-                if !regs.contains(&r) {
-                    newly_discovered.insert(r);
+            // `mask_lanes` can have entries removed when an SGPR is overwritten
+            // by a non-mask value, so record any newly-seen mask lanes per block
+            // (tiny map, zero allocation). `sgpr`/`vgpr` only grow, so they are
+            // harvested once after the loop.
+            for &r in b.mask_lanes.keys() {
+                let reg = LoopReg::Mask(r);
+                if !regs.contains(&reg) {
+                    newly_discovered.insert(reg);
                 }
             }
+        }
+        for r in b.known_regs() {
+            if !regs.contains(&r) {
+                newly_discovered.insert(r);
+            }
+        }
+        if timing {
+            eprintln!(
+                "[shader-timing]   ssa:sm_pass[{pass}]: {:.2}s (phis={}, new={})",
+                t_pass.elapsed().as_secs_f64(),
+                header_phis.len(),
+                newly_discovered.len()
+            );
         }
 
         b.m.blocks[switch_blk].term = Terminator::Switch {
@@ -5410,5 +6697,130 @@ mod halves_only_tests {
         let _ = m.emit(0, Ty::U32, SsaOp::AddU32(phi1, c_one));
 
         assert_eq!(analyze_halves_only(&m), vec![0]);
+    }
+}
+
+#[cfg(test)]
+mod region_merge_tests {
+    use crate::rdna2::encode::*;
+
+    /// SCC written only inside a skipped body and read after it: the merge
+    /// needs a phi, or the SPIR-V uses a value that does not dominate the use
+    /// (amdvlk crashed compiling such a module from a retail title).
+    #[test]
+    fn scc_written_in_a_skipped_body_is_merged() {
+        let mut prog = vec![
+            s_cmp_eq_u32(0, 1),
+            s_cbranch_scc0(1),
+            s_cmp_lt_u32(2, 3),
+            s_cbranch_scc1(2),
+        ];
+        prog.extend_from_slice(&buffer_store_dword(1, 0, 4, 0));
+        prog.push(s_endpgm());
+        let compiled = crate::compile_rdna2_to_spirv(&prog, [64, 1, 1]).expect("translates");
+        let path =
+            std::env::temp_dir().join(format!("strata-region-merge-{}.spv", std::process::id()));
+        let bytes: Vec<u8> = compiled
+            .spirv
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        std::fs::write(&path, bytes).unwrap();
+        let Ok(out) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&path)
+            .output()
+        else {
+            return; // no validator on this machine
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "spirv-val: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
+mod mask_b32_tests {
+    use super::*;
+    use crate::rdna2::{DecodedInst, Inst, Operand};
+
+    fn at(pc: usize, inst: Inst) -> DecodedInst {
+        DecodedInst {
+            pc,
+            len_dw: 1,
+            inst,
+        }
+    }
+
+    /// `s_or_b32 s0, vcc_lo, s0` and `s_xor_b32 s0, s0, -1` between a compare
+    /// into `s0` and `s_and_saveexec_b32 s3, s0` (the title's AO blur, shader
+    /// 3811b0734e389cd6, which hung the card): the saved-exec AND must see the
+    /// OR and the NOT, not the compare alone.
+    #[test]
+    fn saveexec_sees_scalar_logic_on_a_mask() {
+        let prog = vec![
+            at(
+                0,
+                Inst::VCmp {
+                    op: CmpOp::Lt,
+                    ty: CmpType::U32,
+                    dst: Some(0),
+                    src0: Operand::InlineInt(1),
+                    src1: Operand::Vgpr(0),
+                },
+            ),
+            at(
+                1,
+                Inst::VCmp {
+                    op: CmpOp::Eq,
+                    ty: CmpType::U32,
+                    dst: None,
+                    src0: Operand::InlineInt(0),
+                    src1: Operand::Vgpr(0),
+                },
+            ),
+            at(
+                2,
+                Inst::SOrB32 {
+                    dst: 0,
+                    src0: Operand::VccLo,
+                    src1: Operand::Sgpr(0),
+                },
+            ),
+            at(
+                3,
+                Inst::SXorB32 {
+                    dst: 0,
+                    src0: Operand::Sgpr(0),
+                    src1: Operand::InlineInt(-1),
+                },
+            ),
+            at(
+                4,
+                Inst::SAndSaveExecB64 {
+                    dst: 3,
+                    src0: Operand::Sgpr(0),
+                },
+            ),
+            at(5, Inst::SEndpgm),
+        ];
+        let wave = crate::wave::analyze_wave_liveness(&prog);
+        let m = build_ssa(&prog, &wave, [64, 1, 1]).expect("builds");
+        let ops: Vec<&SsaOp> = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|i| &i.op))
+            .collect();
+        assert!(
+            ops.iter().any(|o| matches!(o, SsaOp::LogicalOr(..))),
+            "the OR of the masks is kept"
+        );
+        assert!(
+            ops.iter().any(|o| matches!(o, SsaOp::LogicalNot(..))),
+            "the NOT (xor -1) is kept"
+        );
     }
 }

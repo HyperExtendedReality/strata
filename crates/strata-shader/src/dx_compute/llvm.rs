@@ -1743,6 +1743,7 @@ fn call(
             let texel = lower.emit(
                 Ty::U32x4,
                 SsaOp::ImageSample {
+                    slot_index: None,
                     slot,
                     dim,
                     u,
@@ -1774,6 +1775,7 @@ fn call(
             let cmp_val = lower.emit(
                 Ty::F32,
                 SsaOp::ImageSampleDref {
+                    slot_index: None,
                     slot,
                     dim,
                     u,
@@ -1811,6 +1813,7 @@ fn call(
             let texel = lower.emit(
                 Ty::U32x4,
                 SsaOp::ImageSample {
+                    slot_index: None,
                     slot,
                     dim,
                     u,

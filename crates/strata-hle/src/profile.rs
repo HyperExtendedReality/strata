@@ -12,8 +12,10 @@ impl ConsoleModel {
     /// Numeric `XSystemDeviceType` enum value.
     pub const fn xsystem_device_type(self) -> u32 {
         match self {
-            Self::SeriesS => 5, // XboxScarlettLockhart
-            Self::SeriesX => 6, // XboxScarlettAnaconda
+            // XSEmu `memory/src/profile.rs`, xcl `xgameruntime` (5 is an
+            // Xbox One X devkit).
+            Self::SeriesS => 6, // XboxScarlettLockhart
+            Self::SeriesX => 7, // XboxScarlettAnaconda
         }
     }
 }
@@ -46,8 +48,8 @@ impl ConsoleProfile {
     pub const fn series_s() -> Self {
         Self {
             model: ConsoleModel::SeriesS,
-            output_width: 1280,
-            output_height: 720,
+            output_width: 1920,
+            output_height: 1080,
             target_fps: 60,
             title_memory_bytes: 8_000 * 1024 * 1024, // 8 GiB
             gpu_compute_units: 20,
@@ -90,8 +92,8 @@ mod tests {
     fn series_s_and_x_profiles_have_distinct_budgets() {
         let sx = ConsoleProfile::from_name("series-x").unwrap();
         let ss = ConsoleProfile::from_name("series-s").unwrap();
-        assert_eq!(sx.model.xsystem_device_type(), 6);
-        assert_eq!(ss.model.xsystem_device_type(), 5);
+        assert_eq!(sx.model.xsystem_device_type(), 7);
+        assert_eq!(ss.model.xsystem_device_type(), 6);
         assert!(sx.title_memory_bytes > ss.title_memory_bytes);
         assert_eq!(
             ss.with_resolution(1920, 1080)

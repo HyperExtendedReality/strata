@@ -757,6 +757,7 @@ impl Backend {
     fn pipeline_key(
         &self,
         wide: u128,
+        compute: bool,
         job: impl FnOnce(PipelineKey) -> crate::d3d12x::PipelineJob,
     ) -> PipelineKey {
         let key = {
@@ -772,6 +773,7 @@ impl Backend {
             keys.insert(wide, key);
             key
         };
+        crate::d3d12x::pipeline_created(key, wide, compute);
         if eager_pipelines() {
             crate::d3d12x::resolve_pipeline(key);
         }
@@ -831,6 +833,11 @@ impl Drop for Backend {
     }
 }
 
+fn trace_xres() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_TRACE_XRES").is_some())
+}
+
 /// Memory an object owns, freed through its device (or the title's
 /// `__XMemAllocationHooks__` when `xmem_attrs` is `Some`) when the object goes.
 pub struct Owned {
@@ -864,6 +871,12 @@ unsafe impl Sync for Owned {}
 impl Drop for Owned {
     fn drop(&mut self) {
         if let Some(attrs) = self.xmem_attrs {
+            if trace_xres() {
+                crate::crash::log_line(&format!(
+                    "XRES free {:#x}+{:#x}",
+                    self.mem.host, self.mem.size
+                ));
+            }
             // SAFETY: allocated through the title's `__XMemAllocationHooks__` with `attrs`.
             unsafe {
                 let _ = crate::thunks::xmem_title_hook_free(self.mem.host as *mut c_void, attrs);
@@ -1235,11 +1248,62 @@ unsafe extern "system" fn fence_set_event_on_completion(
     let mut waiters = f.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if f.progress.value.load(Ordering::Acquire) < value {
         waiters.push((value, event));
+        watch_fence_wait(this as usize, &f.progress, value);
     } else {
         drop(waiters);
         event.signal();
     }
     S_OK
+}
+
+/// Fence waits a title armed with `SetEventOnCompletion` and not yet reached.
+static FENCE_WAITS: Mutex<
+    Vec<(
+        usize,
+        std::sync::Weak<FenceProgress>,
+        u64,
+        std::time::Instant,
+        bool,
+    )>,
+> = Mutex::new(Vec::new());
+
+/// Logs (once each) fence waits still unmet after 15 s: a title blocked on
+/// a fence its GPU work never reaches stops presenting with no other sign.
+fn watch_fence_wait(fence: usize, progress: &Arc<FenceProgress>, value: u64) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("strata-fence-watch".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let mut waits = FENCE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                waits.retain(|(_, p, target, _, _)| {
+                    p.upgrade().is_some_and(|p| {
+                        !p.released.load(Ordering::Acquire) && p.value.load(Ordering::Acquire) < *target
+                    })
+                });
+                for (fence, p, target, since, logged) in waits.iter_mut() {
+                    if !*logged && since.elapsed() > std::time::Duration::from_secs(15) {
+                        *logged = true;
+                        let now = p.upgrade().map_or(0, |p| p.value.load(Ordering::Acquire));
+                        crate::crash::log_line(&format!(
+                            "fence {fence:#x} still at {now} after {:.0}s; a title event waits for {target}",
+                            since.elapsed().as_secs_f64()
+                        ));
+                    }
+                }
+            });
+    });
+    let mut waits = FENCE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    if waits.len() < 4096 {
+        waits.push((
+            fence,
+            Arc::downgrade(progress),
+            value,
+            std::time::Instant::now(),
+            false,
+        ));
+    }
 }
 
 unsafe extern "system" fn fence_signal(this: *mut c_void, val: u64) -> i32 {
@@ -1592,6 +1656,24 @@ pub(super) fn resource_alignment(desc: &ResourceDesc) -> u64 {
 
 /// Resource byte size rounded up to its effective alignment.
 pub(super) fn aligned_resource_size(desc: &ResourceDesc) -> (u64, u64) {
+    if desc.dimension != DIMENSION_BUFFER {
+        let xg_desc = crate::xg::XgResourceDesc {
+            dimension: desc.dimension,
+            alignment: desc.alignment,
+            width: desc.width,
+            height: desc.height,
+            depth_or_array: desc.depth_or_array_size,
+            mips: desc.mip_levels,
+            format: desc.format,
+            samples: desc.sample_count,
+            quality: desc.sample_quality,
+            layout: desc.layout,
+            flags: desc.flags,
+        };
+        if let Some(footprint) = crate::xg::resource_footprint(&xg_desc) {
+            return footprint;
+        }
+    }
     let align = resource_alignment(desc);
     let size = resource_size(desc)
         .checked_next_multiple_of(align)
@@ -1622,6 +1704,19 @@ impl Com<ResourceInner> {
                 }
                 if strata_gpu::guard_blocks::enabled() {
                     strata_gpu::guard_blocks::open_for_kernel(addr as usize, size as usize, false);
+                }
+                crate::tex_watch::open(addr, size, false);
+                if trace_xres() {
+                    crate::crash::log_line(&format!(
+                        "XRES alloc {addr:#x}+{size:#x} dim={} {}x{}x{} fmt={} flags={:#x} heap={}",
+                        desc.dimension,
+                        desc.width,
+                        desc.height,
+                        desc.depth_or_array_size,
+                        desc.format,
+                        desc.flags,
+                        heap_props.heap_type
+                    ));
                 }
                 // SAFETY: the title's hook handed out `size` writable bytes.
                 unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize) };
@@ -2059,6 +2154,8 @@ struct ListState {
     dirty: bool,
     /// Ending-access resolves recorded in `BeginRenderPass`, flushed by `EndRenderPass`.
     render_pass_resolves: Vec<ThinCommand>,
+    resource_heap_va: u64,
+    sampler_heap_va: u64,
 }
 
 pub struct CommandListInner {
@@ -2498,15 +2595,26 @@ fn flush_root(this: *mut c_void, graphics: bool) {
         return;
     }
     let root = if graphics { &st.graphics } else { &st.compute };
-    let (dwords, spilled, vt) = root.layout.as_ref().map_or((32, false, 30), |r| {
-        (r.dwords.max(32), r.spilled, r.vertex_table_sgpr)
-    });
+    let (dwords, spilled, vt, param_offsets) =
+        root.layout
+            .as_ref()
+            .map_or((32, false, 30, Vec::new()), |r| {
+                (
+                    r.dwords.max(32),
+                    r.spilled,
+                    r.vertex_table_sgpr,
+                    r.params.iter().map(|p| p.sgpr() as u16).collect(),
+                )
+            });
     let values = root.shadow[..dwords.min(256) as usize].to_vec();
     let mut thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
     thin.push(ThinCommand::SetRootLayout {
         dwords,
         spilled,
         vertex_table_sgpr: vt,
+        param_offsets,
+        resource_heap_va: st.resource_heap_va,
+        sampler_heap_va: st.sampler_heap_va,
     });
     thin.push_sgprs(0, &values);
     st.pushed = Some(graphics);
@@ -2671,6 +2779,14 @@ fn copy_surface(loc: &TextureCopyLocation) -> Option<(Surface, [u32; 3], u32)> {
         let (fmt, w, h, d, pitch) = (loc.u[2], loc.u[3], loc.u[4], loc.u[5], loc.u[6]);
         if dxgi_format(fmt).is_none() {
             log_once("CopyTextureRegion: placed footprint has an unknown format");
+            static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&fmt) && seen.len() < 32 {
+                seen.push(fmt);
+                crate::crash::log_line(&format!(
+                    "CopyTextureRegion: footprint DXGI format {fmt} ({w}x{h}x{d}, pitch {pitch}) unknown"
+                ));
+            }
             return None;
         }
         let (bytes, block) = dxgi_bytes(fmt);
@@ -2771,8 +2887,43 @@ unsafe extern "system" fn cl_copy_texture_region(
         log_once("CopyTextureRegion: buffer-to-buffer or unknown resource location");
         return;
     };
-    if ds.bpe == 0 || ds.bpe != ss.bpe || dblk != sblk {
+    // Elements copy one to one: D3D12 lets a block-compressed texture and
+    // an uncompressed one whose texel is the size of a block (BC1 and
+    // R32G32_UINT, BC3 and R32G32B32A32_UINT) copy to each other, a block
+    // per texel. Box and origins are in each side's own elements.
+    // The depth plane of a 64-bit depth-stencil texture (D32_FLOAT_S8X24 and
+    // its typeless forms) copies to a 32-bit texture or footprint: D3D12
+    // addresses plane 0 as R32. The executor takes each element's low dword.
+    let depth_plane = ds.bpe == 4 && ss.bpe == 8 && sblk == 1 && dblk == 1 && {
+        let s = unsafe { &*src };
+        s.copy_type == 0
+            && unsafe { resource(s.resource) }.is_some_and(|r| (19..=22).contains(&r.desc.format))
+    };
+    if ds.bpe == 0 || (ds.bpe != ss.bpe && !depth_plane) {
         log_once("CopyTextureRegion: incompatible source/destination element or block size");
+        static SEEN: std::sync::Mutex<Vec<(u32, u32, u32, u32)>> =
+            std::sync::Mutex::new(Vec::new());
+        let k = (ds.bpe, ss.bpe, dblk, sblk);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&k) && seen.len() < 32 {
+            seen.push(k);
+            let fmt = |l: &TextureCopyLocation| -> (u32, u32) {
+                if l.copy_type == 1 {
+                    (l.u[2], u32::MAX)
+                } else {
+                    (
+                        unsafe { resource(l.resource) }.map_or(0, |r| r.desc.format),
+                        l.u[0],
+                    )
+                }
+            };
+            let (df, dsub) = fmt(unsafe { &*dst });
+            let (sf, ssub) = fmt(unsafe { &*src });
+            crate::crash::log_line(&format!(
+                "CopyTextureRegion: element bytes dst {} src {}, blocks dst {dblk} src {sblk}; formats dst {df} (sub {dsub:#x}) src {sf} (sub {ssub:#x}), extents dst {dext:?} src {sext:?}",
+                ds.bpe, ss.bpe
+            ));
+        }
         return;
     }
     if dblk > 1 && (dx % dblk != 0 || dy % dblk != 0) {
@@ -2987,11 +3138,26 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
 }
 
 unsafe extern "system" fn cl_set_descriptor_heaps(
-    _this: *mut c_void,
-    _n: u32,
-    _heaps: *const *mut c_void,
+    this: *mut c_void,
+    n: u32,
+    heaps: *const *mut c_void,
 ) {
-    // Descriptor handles are absolute addresses: nothing to bind.
+    if heaps.is_null() || n == 0 {
+        return;
+    }
+    let mut st = cl(this).state.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..n.min(4) as usize {
+        // SAFETY: `heaps` points to at least `n` pointers from the title.
+        let ptr = unsafe { *heaps.add(i) };
+        if let Some(h) = unsafe { inner::<DescriptorHeapInner>(ptr) } {
+            match h.desc.heap_type {
+                0 => st.resource_heap_va = h.mem.gpu_va,
+                1 => st.sampler_heap_va = h.mem.gpu_va,
+                _ => {}
+            }
+            st.dirty = true;
+        }
+    }
 }
 
 fn set_root_signature(this: *mut c_void, rs: *mut c_void, graphics: bool) {
@@ -3041,8 +3207,17 @@ unsafe extern "system" fn cl_set_graphics_root_signature(this: *mut c_void, rs: 
 }
 
 fn root_address(this: *mut c_void, graphics: bool, idx: u32, va: u64) {
+    let gpu_va = if va == 0 {
+        0
+    } else {
+        let dev = unsafe { Com::<CommandListInner>::from(this).base.device };
+        let uma = (!dev.is_null())
+            .then(|| device_inner(dev).backend.as_ref().map(|b| b.uma.as_ref()))
+            .flatten();
+        crate::d3d12x::translate_gpu_va(uma, va)
+    };
     match param_sgpr(this, graphics, idx) {
-        Some((s, _)) => set_root(this, graphics, s, &[va as u32, (va >> 32) as u32]),
+        Some((s, _)) => set_root(this, graphics, s, &[gpu_va as u32, (gpu_va >> 32) as u32]),
         None => log_once("root parameter set without a root signature"),
     }
 }
@@ -3482,32 +3657,8 @@ unsafe extern "system" fn cl_execute_indirect(
     flush_root(this, graphics);
     let limits = crate::indirect_guard::IndirectGuardLimits::default();
     let clamped_max_count = max_count.min(limits.max_command_count);
-    if a.mem.host != 0
-        && s.layout.args.len() == 1
-        && matches!(s.layout.args[0], IndirectArg::Draw)
-        && s.layout.stride >= std::mem::size_of::<crate::indirect_guard::DrawIndirectArgs>() as u32
-    {
-        let stride = u64::from(s.layout.stride);
-        for i in 0..u64::from(clamped_max_count) {
-            let off = args_offset.saturating_add(i.saturating_mul(stride));
-            if off.saturating_add(
-                std::mem::size_of::<crate::indirect_guard::DrawIndirectArgs>() as u64,
-            ) > a.mem.size
-            {
-                break;
-            }
-            let ptr = (a.mem.host as usize + off as usize)
-                as *mut crate::indirect_guard::DrawIndirectArgs;
-            unsafe {
-                let mut draw_args = std::ptr::read_unaligned(ptr);
-                if crate::indirect_guard::guard_draw_args(&mut draw_args, &limits)
-                    == crate::indirect_guard::GuardAction::ZeroedOutOfRange
-                {
-                    std::ptr::write_unaligned(ptr, draw_args);
-                }
-            }
-        }
-    }
+    // Arguments can be produced by earlier GPU work. Read and validate them
+    // during replay, after that work has completed, without modifying the buffer.
     let count_va = unsafe { resource(count) }.map_or(0, |c| c.mem.gpu_va + count_offset);
     record(
         this,
@@ -4428,6 +4579,12 @@ unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value:
             if device_removed(queue.base.device) {
                 return DXGI_ERROR_DEVICE_REMOVED;
             }
+            if let Some(e) = &q.engine
+                && let Some(runner) = unsafe { (*e.0).gpu_runner.as_ref() }
+                && runner.has_in_flight()
+            {
+                let _ = runner.wait_in_flight();
+            }
             f.signal(value);
             S_OK
         }
@@ -5004,19 +5161,152 @@ fn translate_dxil_graphics_pso(
     state: GraphicsPsoState,
 ) -> Result<crate::d3d12x::PipelineEntry, strata_shader::dxil::DxilError> {
     let (vertex, pixel) = strata_shader::dxil::compile_dxil_graphics_pair(vertex, pixel)?;
+    let spirv_hash = strata_gpu::runner::spirv_hash(&pixel);
+    let vertex_hash = strata_gpu::runner::spirv_hash(&vertex);
     Ok(crate::d3d12x::PipelineEntry {
         spirv: pixel,
+        spirv_hash,
         vertex: Some(vertex),
+        vertex_hash,
         hull: None,
         domain: None,
         geometry: None,
         task: None,
         mesh: None,
+        mesh_emu: None,
         images: Vec::new(),
         gfx: Some(state),
         half_views: Vec::new(),
+        user_data_remap: Vec::new(),
         raw_memory_access: Default::default(),
+        stored_buffers: None,
     })
+}
+
+/// Byte size of common `DXGI_FORMAT` vertex attributes (for `D3D12_APPEND_ALIGNED_ELEMENT`).
+fn dxgi_format_byte_size(fmt: u32) -> u32 {
+    match fmt {
+        1..=4 => 16,
+        5..=8 => 12,
+        9..=18 => 8,
+        23..=43 | 87 | 88 | 90 | 91 => 4,
+        48..=59 => 2,
+        60..=64 => 1,
+        _ => 4,
+    }
+}
+
+/// Parses `D3D12_INPUT_LAYOUT_DESC` (`D3D12_INPUT_ELEMENT_DESC`, 32 bytes each).
+unsafe fn parse_vertex_inputs(il: &InputLayoutDesc) -> Vec<strata_shader::VertexInputElement> {
+    if il.elements.is_null() || il.num_elements == 0 {
+        return Vec::new();
+    }
+    let count = (il.num_elements as usize).min(MAX_INPUT_ELEMENTS as usize);
+    let mut slot_offsets = [0u32; 32];
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let e = unsafe { il.elements.add(32 * i) };
+        let read_u32 = |off: usize| unsafe { (e.add(off) as *const u32).read_unaligned() };
+        let dxgi_format = read_u32(12);
+        let input_slot = read_u32(16);
+        let aligned_offset = read_u32(20);
+        let slot_idx = (input_slot as usize).min(slot_offsets.len() - 1);
+        let byte_offset = if aligned_offset == 0xFFFF_FFFF {
+            slot_offsets[slot_idx]
+        } else {
+            aligned_offset
+        };
+        slot_offsets[slot_idx] = byte_offset.saturating_add(dxgi_format_byte_size(dxgi_format));
+        out.push(strata_shader::VertexInputElement {
+            dxgi_format,
+            input_slot,
+            byte_offset,
+            per_instance: read_u32(24) != 0,
+            instance_step_rate: read_u32(28),
+            vgpr: None,
+            unused: false,
+        });
+    }
+    out
+}
+
+/// The semantic (name, index) of each input-layout element.
+///
+/// # Safety
+/// `il` is the title's input layout, valid for the call.
+unsafe fn parse_vertex_semantics(il: &InputLayoutDesc) -> Vec<(String, u32)> {
+    if il.elements.is_null() || il.num_elements == 0 {
+        return Vec::new();
+    }
+    let count = (il.num_elements as usize).min(MAX_INPUT_ELEMENTS as usize);
+    (0..count)
+        .map(|i| {
+            // SAFETY: element `i` of the title's array (32 bytes each).
+            let e = unsafe { il.elements.add(32 * i) };
+            let name_ptr = unsafe { (e as *const *const std::ffi::c_char).read_unaligned() };
+            let index = unsafe { (e.add(8) as *const u32).read_unaligned() };
+            let name = if name_ptr.is_null() {
+                String::new()
+            } else {
+                // SAFETY: a NUL-terminated semantic name the title passed.
+                unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            (name, index)
+        })
+        .collect()
+}
+
+/// Gives each input-layout element the VGPR the vertex shader reads it
+/// from, as the console links them (MiniXS `VsInput`): the element's
+/// semantic names a row of the shader's input signature (`ISG1`), and the
+/// stage data names that row's VGPR. Elements the shader has no row for
+/// are not fetched. Left as they are (layout order) when the shader carries
+/// no such metadata.
+fn link_vertex_inputs(
+    vs: &[u8],
+    semantics: &[(String, u32)],
+    inputs: &mut [strata_shader::VertexInputElement],
+) {
+    use strata_shader::container::{fssm_blocks, fssm_stage_io};
+    let Some(fssm) = fssm_blocks(vs).into_iter().next() else {
+        return;
+    };
+    let rows = fssm_stage_io(&fssm).vs_inputs;
+    let isg = strata_shader::dxil::signature_part(vs, *b"ISG1");
+    if rows.is_empty() || isg.is_empty() || semantics.len() != inputs.len() {
+        return;
+    }
+    let mut moved = Vec::new();
+    for (i, (elem, (name, index))) in inputs.iter_mut().zip(semantics).enumerate() {
+        let row = isg
+            .iter()
+            .find(|e| {
+                e.system_value == 0
+                    && e.semantic_index == *index
+                    && e.semantic_name.eq_ignore_ascii_case(name)
+            })
+            .map(|e| e.register);
+        match row.and_then(|r| rows.iter().find(|&&(row, _)| u32::from(row) == r)) {
+            Some(&(_, vgpr)) => {
+                if usize::from(vgpr) != 4 + 4 * i {
+                    moved.push(format!("{name}{index}->v{vgpr}"));
+                }
+                elem.vgpr = Some(vgpr);
+            }
+            None => elem.unused = true,
+        }
+    }
+    if !moved.is_empty() {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::crash::log_line(&format!(
+                "vertex inputs fetched into the shader's own registers by semantic: {}",
+                moved.join(", ")
+            ));
+        }
+    }
 }
 
 /// A graphics PSO's inputs to translation, kept until it is first bound.
@@ -5031,6 +5321,8 @@ struct GraphicsSource {
     state: GraphicsPsoState,
     /// Render-target formats for the background precompiler, when known.
     formats: Option<Vec<ash::vk::Format>>,
+    /// Input-layout elements for VS fetch-shader synthesis (`s_swappc_b64`).
+    vertex_inputs: Vec<strata_shader::VertexInputElement>,
 }
 
 /// Registers a graphics PSO; its translation runs when a submission first
@@ -5046,7 +5338,7 @@ fn make_graphics_pso(
 ) -> *mut Com<PipelineStateInner> {
     let digest = unsafe { graphics_pso_digest(d, as_bytes, ms) };
     let key = match &device_inner(dev).backend {
-        Some(b) => b.pipeline_key(digest.wide(), |key| {
+        Some(b) => b.pipeline_key(digest.wide(), false, |key| {
             let source = GraphicsSource {
                 vs: b.keep_shader(unsafe { d.vs.bytes() }),
                 ps: b.keep_shader(unsafe { d.ps.bytes() }),
@@ -5057,6 +5349,12 @@ fn make_graphics_pso(
                 mesh: ms.map(|s| b.keep_shader(s)),
                 state: pso_state(d),
                 formats: precompile_formats(d),
+                vertex_inputs: {
+                    let mut inputs = unsafe { parse_vertex_inputs(&d.input_layout) };
+                    let semantics = unsafe { parse_vertex_semantics(&d.input_layout) };
+                    link_vertex_inputs(unsafe { d.vs.bytes() }, &semantics, &mut inputs);
+                    inputs
+                },
             };
             let backend = Arc::downgrade(b);
             Box::new(move || {
@@ -5067,6 +5365,19 @@ fn make_graphics_pso(
         }),
         None => next_pso_key(),
     };
+    // SAFETY: the title's descriptor, valid for this call.
+    let stages = unsafe {
+        [
+            ("vertex", d.vs.bytes()),
+            ("pixel", d.ps.bytes()),
+            ("hull", d.hs.bytes()),
+            ("domain", d.ds.bytes()),
+            ("geometry", d.gs.bytes()),
+            ("amplification", as_bytes.unwrap_or(&[])),
+            ("mesh", ms.unwrap_or(&[])),
+        ]
+    };
+    crate::hang_guard::pipeline_made(key.0, &stages, !DeviceCaps::of(dev).ray_query);
     pso_boxed(
         dev,
         PipelineStateInner {
@@ -5106,9 +5417,33 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, e);
     };
+    let traced_inputs = crate::d3d12x::trace_draws_enabled().then(|| s.vertex_inputs.clone());
+    let ps_cb_shader_mask = strata_shader::container::fssm_blocks(&s.ps)
+        .into_iter()
+        .find_map(|block| strata_shader::container::fssm_stage_io(&block).ps_cb_shader_mask)
+        .unwrap_or(0);
+    let mesh_desc = s.mesh.as_deref().and_then(|ms_raw| {
+        strata_shader::container::fssm_blocks(ms_raw)
+            .into_iter()
+            .find_map(|block| strata_shader::container::fssm_stage_io(&block).ms_info)
+            .map(|info| strata_shader::geometry::MeshShaderDesc {
+                workgroup_size: [info.threads.clamp(1, 1024), 1, 1],
+                max_vertices: info.max_vertices.clamp(1, 256),
+                max_primitives: info.max_primitives.clamp(1, 256),
+                output_topology: match info.topology {
+                    1 => strata_shader::geometry::GsOutputPrimitive::LineStrip,
+                    _ => strata_shader::geometry::GsOutputPrimitive::TriangleStrip,
+                },
+            })
+    });
     let flags = crate::d3d12x::TranslateFlags {
         early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(&s.ps),
+        ps_cb_shader_mask,
+        emulate_mesh: !b.runner.mesh_shader,
+        mesh_desc,
         amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
+        vertex_inputs: s.vertex_inputs,
+        ps_links: crate::d3d12x::ps_linkage(s.mesh.as_deref().unwrap_or(&s.vs), &s.ps),
     };
     if let Some(ms_raw) = &s.mesh {
         let ms_prog = program_of(ms_raw);
@@ -5123,7 +5458,14 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
                 Some(s.state),
                 flags,
             ) {
-                Ok(e) => insert(e),
+                Ok(mut e) => {
+                    let task_bytes: &[&[u8]] = match s.task.as_deref() {
+                        Some(t) => &[&s.ps, ms_raw, t],
+                        None => &[&s.ps, ms_raw],
+                    };
+                    e.user_data_remap = crate::d3d12x::build_user_data_remap(task_bytes);
+                    insert(e);
+                }
                 Err(e) => crate::crash::log_line(&format!("mesh PSO not translated: {e}")),
             }
         } else {
@@ -5144,8 +5486,55 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
                 Some(s.state),
                 flags,
             ) {
-                Ok(e) => insert(e),
+                Ok(mut e) => {
+                    e.user_data_remap = crate::d3d12x::build_user_data_remap(&[&s.ps, &s.vs]);
+                    if crate::d3d12x::trace_draws_enabled() {
+                        static PSO_TRACE_COUNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let n = PSO_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 20 {
+                            let vs_layout =
+                                strata_shader::container::extract_fssm_root_layout(&s.vs);
+                            let ps_layout =
+                                strata_shader::container::extract_fssm_root_layout(&s.ps);
+                            let imgs: Vec<String> = e
+                                .images
+                                .iter()
+                                .map(|(u, bind)| {
+                                    format!(
+                                        "pc={}:bind={:?}:res={}:samp={:?}:contig={}",
+                                        u.pc, bind, u.resource, u.sampler, u.contiguous
+                                    )
+                                })
+                                .collect();
+                            crate::crash::log_line(&format!(
+                                "TRACE_PSO[{n}] key={:#x} vs_layout={vs_layout:?} ps_layout={ps_layout:?} remap={:?} inputs={:?} images=[{}]",
+                                key.0,
+                                e.user_data_remap,
+                                traced_inputs.as_deref().unwrap_or(&[]),
+                                imgs.join("; ")
+                            ));
+                        }
+                    }
+                    insert(e);
+                }
                 Err(e) => crate::crash::log_line(&format!("graphics PSO not translated: {e}")),
+            },
+            (Some(vs), None) => match crate::d3d12x::translate_graphics_depth_only_with_flags(
+                &vs,
+                hs.as_deref(),
+                ds.as_deref(),
+                gs.as_deref(),
+                Some(s.state),
+                flags,
+            ) {
+                Ok(mut e) => {
+                    e.user_data_remap = crate::d3d12x::build_user_data_remap(&[&s.vs]);
+                    insert(e);
+                }
+                Err(e) => {
+                    crate::crash::log_line(&format!("depth-only graphics PSO not translated: {e}"))
+                }
             },
             _ if s.vs.starts_with(b"DXBC")
                 && s.ps.starts_with(b"DXBC")
@@ -5216,7 +5605,7 @@ fn make_compute_pso(
     let digest = compute_pso_digest(cs, root.as_deref());
     let key = match &device_inner(dev).backend {
         Some(b) => {
-            let key = b.pipeline_key(digest.wide(), |key| {
+            let key = b.pipeline_key(digest.wide(), true, |key| {
                 let cs = b.keep_shader(cs);
                 let root = root.clone();
                 let backend = Arc::downgrade(b);
@@ -5243,6 +5632,7 @@ fn make_compute_pso(
         }
         None => next_pso_key(),
     };
+    crate::hang_guard::pipeline_made(key.0, &[("compute", cs)], !DeviceCaps::of(dev).ray_query);
     Ok(pso_boxed(
         dev,
         PipelineStateInner {
@@ -5259,7 +5649,8 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
     let wg = workgroup_size_of(cs);
     match program_of(cs) {
         Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
-            Ok(e) => {
+            Ok(mut e) => {
+                e.user_data_remap = crate::d3d12x::build_user_data_remap(&[cs]);
                 b.pipelines
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -5324,18 +5715,25 @@ fn translate_dx_compute(
             Some(RootBuffer { resource, sgpr })
         })
         .collect();
+    let spirv = compile_dx_compute(bytes, &bindings)?;
+    let spirv_hash = strata_gpu::runner::spirv_hash(&spirv);
     Ok(crate::d3d12x::PipelineEntry {
-        spirv: compile_dx_compute(bytes, &bindings)?,
+        spirv,
+        spirv_hash,
         vertex: None,
+        vertex_hash: 0,
         hull: None,
         domain: None,
         geometry: None,
         task: None,
         mesh: None,
+        mesh_emu: None,
         images: Vec::new(),
         gfx: None,
         half_views: Vec::new(),
+        user_data_remap: Vec::new(),
         raw_memory_access: Default::default(),
+        stored_buffers: None,
     })
 }
 
@@ -5726,7 +6124,7 @@ unsafe extern "system" fn dev_check_feature_support(
             let planes = match fmt {
                 19..=22 | 44..=47 | 103..=106 | 110 | 118..=120 | 130 => 2,
                 _ => match f.depth {
-                    Some(VK_D24_UNORM_S8_UINT) | Some(VK_D32_SFLOAT_S8_UINT) => 2,
+                    Some(VK_D16_UNORM_S8_UINT | VK_D24_UNORM_S8_UINT | VK_D32_SFLOAT_S8_UINT) => 2,
                     _ => 1,
                 },
             };
@@ -5957,6 +6355,24 @@ fn buffer_view(base: u64, stride: u32, records: u32, format: u16, bytes: u64) ->
     ]
 }
 
+fn device_translate_gpu_va(device: *mut c_void, va: u64) -> u64 {
+    if va == 0 || device.is_null() {
+        return va;
+    }
+    let uma = device_inner(device)
+        .backend
+        .as_ref()
+        .map(|b| b.uma.as_ref());
+    crate::d3d12x::translate_gpu_va(uma, va)
+}
+
+/// Constant buffer `V#`: 16-byte (`float4` row) stride, record count in rows,
+/// and GFX10 format `77` (`32_32_32_32_FLOAT`) so dynamic `buffer_load_* idxen`
+/// indexes `base + 16 * row`.
+fn cbv_view(base: u64, size: u32) -> [u32; 8] {
+    buffer_view(base, 16, size.div_ceil(16), 77, u64::from(size))
+}
+
 unsafe extern "system" fn dev_create_cbv(
     this: *mut c_void,
     desc: *const ConstantBufferViewDesc,
@@ -5974,16 +6390,15 @@ unsafe extern "system" fn dev_create_cbv(
             0
         };
         if null_cb != 0 && handle != 0 {
-            let size = console::NULL_CONSTANT_BUFFER_BYTES;
-            write_descriptor(handle, buffer_view(null_cb, 0, size as u32, 0, size));
+            let size = console::NULL_CONSTANT_BUFFER_BYTES as u32;
+            let gpu_va = device_translate_gpu_va(this, null_cb);
+            write_descriptor(handle, cbv_view(gpu_va, size));
         }
         return;
     }
     let d = unsafe { *desc };
-    write_descriptor(
-        handle,
-        buffer_view(d.location, 0, d.size, 0, u64::from(d.size)),
-    );
+    let gpu_va = device_translate_gpu_va(this, d.location);
+    write_descriptor(handle, cbv_view(gpu_va, d.size));
 }
 
 /// The image kind of an SRV/UAV/RTV dimension and its mip/slice selection.
@@ -6051,7 +6466,7 @@ fn compute_buffer_view_bounds(
 }
 
 unsafe extern "system" fn dev_create_srv(
-    _this: *mut c_void,
+    this: *mut c_void,
     res: *mut c_void,
     desc: *const ShaderResourceViewDesc,
     handle: u64,
@@ -6088,10 +6503,11 @@ unsafe extern "system" fn dev_create_srv(
                 write_descriptor(handle, [0; 8]);
                 return;
             };
+            let gpu_base = device_translate_gpu_va(this, base);
             write_descriptor(
                 handle,
                 buffer_view(
-                    base,
+                    gpu_base,
                     if d.u[3] != 0 { stride } else { 0 },
                     records,
                     fmt,
@@ -6101,7 +6517,7 @@ unsafe extern "system" fn dev_create_srv(
         }
         (Some(r), Some(d)) if d.dimension == 11 => {
             // RAYTRACING_ACCELERATION_STRUCTURE: its address as a raw buffer.
-            let va = d.first_element();
+            let va = device_translate_gpu_va(this, d.first_element());
             write_descriptor(handle, buffer_view(va, 0, u32::MAX, 0, 0));
             let _ = r;
         }
@@ -6154,7 +6570,7 @@ unsafe extern "system" fn dev_create_srv(
 }
 
 unsafe extern "system" fn dev_create_uav(
-    _this: *mut c_void,
+    this: *mut c_void,
     res: *mut c_void,
     _counter: *mut c_void,
     desc: *const UnorderedAccessViewDesc,
@@ -6202,10 +6618,11 @@ unsafe extern "system" fn dev_create_uav(
             write_descriptor(handle, [0; 8]);
             return;
         };
+        let gpu_base = device_translate_gpu_va(this, base);
         write_descriptor(
             handle,
             buffer_view(
-                base,
+                gpu_base,
                 if d.u[3] != 0 { stride } else { 0 },
                 records,
                 fmt,
@@ -7446,7 +7863,9 @@ fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
         let ty = u32::from_le_bytes(rd(o, 4)?.try_into().ok()?);
         let (align, size) = match ty {
             0 => (8, 8),
-            1..=6 | 24 | 25 => (8, 16),
+            // Xbox Series X (D3D12.X) subobject IDs: 23 = AS (amplification),
+            // 24 = MS (mesh) — see vodka `larp-gpu/src/pipeline.rs:1212-1224`.
+            1..=6 | 23 | 24 => (8, 16),
             7 => (8, 32),
             8 => (4, 328),
             9 | 13 | 14 | 16 | 18 | 20 => (4, 4),
@@ -7478,8 +7897,8 @@ fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
             4 => copy_into(&mut d.hs as *mut ShaderBytecode as *mut u8, v),
             5 => copy_into(&mut d.gs as *mut ShaderBytecode as *mut u8, v),
             6 => cs = Some(bytecode(v)),
-            24 => as_b = Some(bytecode(v)),
-            25 => ms = Some(bytecode(v)),
+            23 => as_b = Some(bytecode(v)),
+            24 => ms = Some(bytecode(v)),
             8 => copy_into(&mut d.blend as *mut BlendDesc as *mut u8, v),
             9 => d.sample_mask = u32::from_le_bytes(v.try_into().ok()?),
             10 => copy_into(&mut d.rasterizer as *mut RasterizerDesc as *mut u8, v),
@@ -7487,6 +7906,7 @@ fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
                 &mut d.depth_stencil as *mut DepthStencilDesc as *mut u8,
                 &v[..52],
             ),
+            12 => copy_into(&mut d.input_layout as *mut InputLayoutDesc as *mut u8, v),
             14 => d.primitive_topology_type = u32::from_le_bytes(v.try_into().ok()?),
             15 => {
                 for i in 0..8 {
@@ -7989,39 +8409,42 @@ impl Com<DeviceInner> {
     fn default_backend() -> Option<Arc<Backend>> {
         crate::crash::install_gpu_fault_callback();
         let config = crate::config::runtime();
-        ComputeRunner::new_on(config.gpu_adapter.as_deref())
-            .ok()
-            .map(|runner| {
-                let runner = Arc::new(runner);
-                let budget = runner_budget(&runner);
-                let mut textures = TextureCache::new();
-                let residency_budget = if let Some(preset) = config.vram_budget_gib {
-                    let total = (u64::from(preset) << 30).min(budget);
-                    let texture_budget = total / 4 * 3;
-                    textures.configure_eviction(30, texture_budget, texture_budget / 4 * 3);
-                    total
-                } else {
-                    budget
-                };
-                let precompiler = crate::pipeline_cache::background_warmup_enabled()
-                    .then(|| crate::pipeline_warm::Precompiler::spawn(&runner))
-                    .flatten();
-                let backend = Arc::new(Backend {
-                    runner,
-                    uma: Arc::new(Mutex::new(UmaManager::new())),
-                    pipelines: Arc::new(Mutex::new(HashMap::new())),
-                    textures: Arc::new(Mutex::new(textures)),
-                    replay_guard: Arc::new(Mutex::new(())),
-                    residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(
-                        residency_budget,
-                    ))),
-                    precompiler,
-                    pipeline_keys: Mutex::new(HashMap::new()),
-                    shader_bytes: Mutex::new(HashMap::new()),
-                });
-                crate::pipeline_cache::register(&backend);
-                backend
-            })
+        crate::thunks::shared_gpu_and_uma().map(|(runner, uma)| {
+            // Untranslatable game addresses go here, not to the GPU raw.
+            if runner.ensure_null_buffer().is_none() {
+                crate::crash::log_line(
+                    "null buffer could not be made: bad addresses reach the GPU raw",
+                );
+            }
+            let budget = runner_budget(&runner);
+            let mut textures = TextureCache::new();
+            let residency_budget = if let Some(preset) = config.vram_budget_gib {
+                let total = (u64::from(preset) << 30).min(budget);
+                let texture_budget = total / 4 * 3;
+                textures.configure_eviction(30, texture_budget, texture_budget / 4 * 3);
+                total
+            } else {
+                budget
+            };
+            let precompiler = crate::pipeline_cache::background_warmup_enabled()
+                .then(|| crate::pipeline_warm::Precompiler::spawn(&runner))
+                .flatten();
+            let backend = Arc::new(Backend {
+                runner,
+                uma,
+                pipelines: Arc::new(Mutex::new(HashMap::new())),
+                textures: Arc::new(Mutex::new(textures)),
+                replay_guard: Arc::new(Mutex::new(())),
+                residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(
+                    residency_budget,
+                ))),
+                precompiler,
+                pipeline_keys: Mutex::new(HashMap::new()),
+                shader_bytes: Mutex::new(HashMap::new()),
+            });
+            crate::pipeline_cache::register(&backend);
+            backend
+        })
     }
 
     /// A device without a GPU: objects work, lists record, nothing executes.
@@ -9070,6 +9493,50 @@ mod abi_contract_tests {
     }
 
     #[test]
+    fn execute_indirect_recording_does_not_modify_draw_arguments() {
+        let dev = StandardDevice::new_headless() as *mut c_void;
+        unsafe {
+            let buf = committed(dev, &buffer(32));
+            let l = list(dev);
+            let arg = IndirectArgumentDesc {
+                arg_type: 0,
+                u: [0; 3],
+            };
+            let desc = CommandSignatureDesc {
+                byte_stride: 16,
+                num_argument_descs: 1,
+                argument_descs: &arg,
+                node_mask: 0,
+            };
+            let mut sig = std::ptr::null_mut();
+            assert_eq!(
+                dev_create_command_signature(
+                    dev,
+                    &desc,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut sig,
+                ),
+                S_OK
+            );
+            let mem = &resource(buf).unwrap().mem;
+            let ptr = (mem.host + 16) as *mut u32;
+            let original = [u32::MAX, 1, 2, 3];
+            std::ptr::copy_nonoverlapping(original.as_ptr(), ptr, original.len());
+            cl_execute_indirect(l, sig, 1, buf, 16, std::ptr::null_mut(), 0);
+            assert_eq!(std::slice::from_raw_parts(ptr, 4), original);
+            assert!(commands(l).iter().any(|cmd| matches!(
+                cmd,
+                ThinCommand::ExecuteIndirect { args_va, max_count: 1, .. }
+                    if *args_va == mem.gpu_va + 16
+            )));
+            for o in [sig, l, buf, dev] {
+                com_release(o);
+            }
+        }
+    }
+
+    #[test]
     fn placed_footprints_and_source_boxes_are_bounded() {
         // 4 rows of 64 bytes, pitch 256, 2 slices: the last row needs only its bytes.
         assert_eq!(
@@ -9742,7 +10209,8 @@ mod command_signature_tests {
         }
 
         let used = POOL_USED.load(Ordering::SeqCst);
-        assert_eq!(LAST_ALLOC_SIZE.load(Ordering::SeqCst), 33_226_752);
+        // 3840x2160 RGBA8 ALLOW_RENDER_TARGET (SW_64KB_R_X, 128x128 tiles -> 30x17 tiles = 33,423,360 bytes).
+        assert_eq!(LAST_ALLOC_SIZE.load(Ordering::SeqCst), 33_423_360);
         assert_eq!((LAST_ALLOC_ATTRS.load(Ordering::SeqCst) >> 14) & 3, 2);
         // Two 3840x2160 RGBA8 back buffers fit in 64 MiB with <= 2 MiB remaining.
         assert!(
@@ -9890,5 +10358,18 @@ mod command_signature_tests {
         assert!(is_opaque_sampler_feedback_format(189));
         assert!(is_opaque_sampler_feedback_format(190));
         assert!(!is_opaque_sampler_feedback_format(28));
+    }
+
+    #[test]
+    fn cbv_view_encodes_float4_row_stride_and_record_count() {
+        let w = cbv_view(0x3_0e85_dc00, 0x600);
+        assert_eq!(w[0], 0x0e85_dc00);
+        assert_eq!(w[1] & 0xFFFF, 3);
+        assert_eq!((w[1] >> 16) & 0x3FFF, 16);
+        assert_eq!(w[2], 0x60);
+        assert_eq!((w[3] >> 12) & 0x7F, 77);
+        assert_eq!(w[5], BUFFER_VIEW_MAGIC);
+        assert_eq!(w[6], 0x600);
+        assert_eq!(cbv_view(0x1000, 0x608)[2], 0x61);
     }
 }

@@ -454,6 +454,10 @@ pub enum Inst {
         count: u8,
         sbase: u8,
         offset: i32,
+        /// SGPR (or M0) whose value is added to the address (`SOFFSET`);
+        /// `None` for the null register. Inline integer constants are folded
+        /// into `offset` at decode time.
+        soffset: Option<u8>,
     },
     /// `s_buffer_load_dword{,x2,x4,x8}` using a 4-SGPR `V#` buffer descriptor.
     SBufferLoadDword {
@@ -461,6 +465,10 @@ pub enum Inst {
         count: u8,
         srsrc: u8,
         offset: i32,
+        /// SGPR (or M0) added to the byte offset at run time (`SOFFSET`);
+        /// `None` for the null register. Inline constants are folded into
+        /// `offset` at decode time.
+        soffset: Option<u8>,
     },
 
     // --- Vector ALU (VOP1 / VOP2 / VOPC / VOP3) ---
@@ -722,6 +730,11 @@ pub enum Inst {
         offset: bool,
         /// `_cl`: an LOD clamp VGPR follows the coordinates.
         clamp: bool,
+        /// Address components (derivatives, coordinates, LOD, clamp, bias)
+        /// are halves, packed two per VGPR.
+        a16: bool,
+        /// The texel comes back as halves, packed two per VGPR.
+        d16: bool,
     },
     /// `image_load` / `image_load_mip` (`mip`: the level follows the coordinates).
     ImageLoad {
@@ -731,6 +744,8 @@ pub enum Inst {
         dmask: u8,
         dim: u8,
         mip: bool,
+        a16: bool,
+        d16: bool,
     },
     /// `image_store` / `image_store_mip`.
     ImageStore {
@@ -740,6 +755,8 @@ pub enum Inst {
         dmask: u8,
         dim: u8,
         mip: bool,
+        a16: bool,
+        d16: bool,
     },
     /// `image_bvh64_intersect_ray` — hardware ray/box or ray/triangle node test.
     ImageBvh64IntersectRay {
@@ -1060,6 +1077,31 @@ pub struct DecodedInst {
     pub pc: usize,
     pub len_dw: usize,
     pub inst: Inst,
+}
+
+/// The address registers of each non-sequential-address (NSA) image
+/// instruction, by its dword offset: the first from word 1's `VADDR`, the
+/// rest from the extra address dwords (one register per byte). The decoded
+/// instruction names only the first; its lowering reads address component
+/// `k` from `addr_vgpr + k`, which for NSA is entry `k` here.
+pub fn nsa_addresses(
+    words: &[u32],
+    decoded: &[DecodedInst],
+) -> std::collections::HashMap<usize, Vec<u8>> {
+    let mut out = std::collections::HashMap::new();
+    for di in decoded {
+        let Some(&w) = words.get(di.pc) else { continue };
+        if (w >> 26) != 0b1111_00 || di.len_dw <= 2 {
+            continue;
+        }
+        let Some(extra) = words.get(di.pc + 2..di.pc + di.len_dw) else {
+            continue;
+        };
+        let mut regs = vec![(words[di.pc + 1] & 0xff) as u8];
+        regs.extend(extra.iter().flat_map(|w| w.to_le_bytes()));
+        out.insert(di.pc, regs);
+    }
+    out
 }
 
 /// Decode a stream of little-endian RDNA2 dwords.
@@ -2290,7 +2332,6 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             let rsrc_sgpr = (((w1 >> 16) & 0x1f) << 2) as u8;
             let samp_sgpr = (((w1 >> 21) & 0x1f) << 2) as u8;
             match op {
-                _ if a16 || d16 => unlowered(Encoding::Mimg, op, w, pc)?,
                 0x00 | 0x02 | 0x03 | 0x42 | 0x43 | 0x70 | 0x71 | 0x80 => Inst::ImageLoad {
                     dst,
                     addr_vgpr,
@@ -2298,6 +2339,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     dmask,
                     dim,
                     mip: false,
+                    a16,
+                    d16,
                 },
                 0x01 | 0x04 | 0x05 | 0x4a | 0x4b | 0x73 | 0x74 => Inst::ImageLoad {
                     dst,
@@ -2306,6 +2349,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     dmask,
                     dim,
                     mip: true,
+                    a16,
+                    d16,
                 },
                 0x08 | 0x0a | 0x52 | 0x53 | 0x76 | 0x77 => Inst::ImageStore {
                     vdata: dst,
@@ -2314,6 +2359,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     dmask,
                     dim,
                     mip: false,
+                    a16,
+                    d16,
                 },
                 0x09 | 0x0b | 0x5a | 0x5b | 0x79 | 0x7a => Inst::ImageStore {
                     vdata: dst,
@@ -2322,7 +2369,12 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     dmask,
                     dim,
                     mip: true,
+                    a16,
+                    d16,
                 },
+                _ if (a16 || d16) && sample_variant(op).is_none() => {
+                    unlowered(Encoding::Mimg, op, w, pc)?
+                }
                 0x0e => Inst::ImageGetResInfo {
                     dst,
                     addr_vgpr,
@@ -2456,6 +2508,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                         mode,
                         offset,
                         clamp,
+                        a16,
+                        d16,
                     }
                 }
                 0x60 => Inst::ImageGetLod {
@@ -2483,47 +2537,72 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             let sbase = ((w & 0x3f) << 1) as u8;
             let dst = ((w >> 6) & 0x7f) as u8;
             // Signed 21-bit immediate; SOFFSET (word 1 bits 31:25) must be null.
-            let offset = (((w1 & 0x1f_ffff) << 11) as i32) >> 11;
+            let mut offset = (((w1 & 0x1f_ffff) << 11) as i32) >> 11;
             let soffset = (w1 >> 25) & 0x7f;
+            // SOFFSET: null (0x7d, or 0x7f as older encoders wrote it), an
+            // SGPR or M0 added at run time, or an inline integer folded into
+            // the immediate. `s_load_*` and `s_buffer_load_*` take all of
+            // them.
+            let soff_reg = match soffset {
+                0x7d | 0x7f => None,
+                // SGPRs, VCC (106/107), M0 and EXEC_LO: any scalar register,
+                // as in XSEmu (`isa/decode.rs` `smem`); `0x7f` stays null.
+                0..=107 | 0x7c | 0x7e => Some(soffset as u8),
+                _ => None,
+            };
+            let soff_inline = match soffset {
+                0x80..=0xc0 => Some(soffset as i32 - 0x80),
+                0xc1..=0xd0 => Some(0xc0 - soffset as i32),
+                _ => None,
+            };
+            let soff_ok = matches!(soffset, 0x7d | 0x7f)
+                || (op <= 0x0c && (soff_reg.is_some() || soff_inline.is_some()));
+            if let Some(k) = soff_inline {
+                offset = offset.wrapping_add(k);
+            }
             match op {
-                0x00..=0x0c if soffset != 0x7d && soffset != 0x7f => {
-                    unlowered(Encoding::Smem, op, w, pc)?
-                }
+                0x00..=0x0c if !soff_ok => unlowered(Encoding::Smem, op, w, pc)?,
                 0x00 => Inst::SLoadDword {
                     dst,
                     count: 1,
                     sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x01 => Inst::SLoadDword {
                     dst,
                     count: 2,
                     sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x02 => Inst::SLoadDword {
                     dst,
                     count: 4,
                     sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x03 => Inst::SLoadDword {
                     dst,
                     count: 8,
                     sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x04 => Inst::SLoadDword {
                     dst,
                     count: 16,
                     sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x0c => Inst::SBufferLoadDword {
                     dst,
                     count: 16,
                     srsrc: sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x24 | 0x25 => Inst::SMemTime {
                     dst,
@@ -2538,24 +2617,28 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     count: 1,
                     srsrc: sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x09 => Inst::SBufferLoadDword {
                     dst,
                     count: 2,
                     srsrc: sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x0a => Inst::SBufferLoadDword {
                     dst,
                     count: 4,
                     srsrc: sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 0x0b => Inst::SBufferLoadDword {
                     dst,
                     count: 8,
                     srsrc: sbase,
                     offset,
+                    soffset: soff_reg,
                 },
                 _ => unlowered(Encoding::Smem, op, w, pc)?,
             }
@@ -3310,6 +3393,54 @@ pub mod encode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s_buffer_load_takes_an_sgpr_soffset() {
+        let smem = |op: u32, dst: u32, sbase: u32, soffset: u32, offset: u32| {
+            [
+                (0b11_1101 << 26) | (op << 18) | (dst << 6) | (sbase >> 1),
+                (soffset << 25) | offset,
+            ]
+        };
+        let insts = decode_program(&smem(0x08, 4, 8, 12, 0x10)).unwrap();
+        assert_eq!(
+            insts[0].inst,
+            Inst::SBufferLoadDword {
+                dst: 4,
+                count: 1,
+                srsrc: 8,
+                offset: 0x10,
+                soffset: Some(12)
+            }
+        );
+        // The null register adds nothing.
+        let insts = decode_program(&smem(0x09, 4, 8, 0x7d, 0x10)).unwrap();
+        assert_eq!(
+            insts[0].inst,
+            Inst::SBufferLoadDword {
+                dst: 4,
+                count: 2,
+                srsrc: 8,
+                offset: 0x10,
+                soffset: None
+            }
+        );
+        // VCC_LO and EXEC_LO as the offset (the title's s_buffer_load_dwordx4
+        // that was left untranslated in runs 97-103).
+        for reg in [106u32, 107, 0x7e] {
+            let insts = decode_program(&smem(0x0a, 4, 8, reg, 0)).unwrap();
+            assert_eq!(
+                insts[0].inst,
+                Inst::SBufferLoadDword {
+                    dst: 4,
+                    count: 4,
+                    srsrc: 8,
+                    offset: 0,
+                    soffset: Some(reg as u8)
+                }
+            );
+        }
+    }
 
     #[test]
     fn decodes_gfx10_1_mac_and_mad_legacy() {

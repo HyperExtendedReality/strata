@@ -17,7 +17,30 @@ use crate::context::GpuError;
 
 /// Image descriptor sets the pool holds at once: every draw or dispatch
 /// still pending in a batch keeps one.
-const IMAGE_SETS: u32 = 256;
+const IMAGE_SETS: u32 = 4096;
+
+/// Debounces background driver-cache saves to at most once every 20 seconds so
+/// bursts of cold compute compiles don't serialize `driver.bin` on every build.
+fn should_save_bg_driver_cache() -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let prev = LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < 20_000 {
+        return false;
+    }
+    LAST_MS
+        .compare_exchange(
+            prev,
+            now_ms.max(1),
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+}
 
 pub struct BdaBuffer {
     pub buffer: vk::Buffer,
@@ -31,6 +54,11 @@ pub struct BdaBuffer {
 }
 
 impl BdaBuffer {
+    #[inline]
+    pub(crate) fn is_host_staging(&self) -> bool {
+        !self.ptr.is_null() && !self.imported_host
+    }
+
     pub unsafe fn as_slice<T: Copy>(&self, count: usize) -> &[T] {
         debug_assert!(count * std::mem::size_of::<T>() <= self.size as usize);
         unsafe { std::slice::from_raw_parts(self.ptr as *const T, count) }
@@ -237,7 +265,19 @@ where
     }
 }
 
+/// A buffer kept between uses on one runner (`ComputeRunner::detile_scratch`).
+pub(crate) struct KeptBuffer(pub(crate) BdaBuffer);
+// SAFETY: only reached under the runner's mutex; the mapping it points at
+// lives as long as the buffer.
+unsafe impl Send for KeptBuffer {}
+
 pub struct ComputeRunner {
+    /// The GPU detile upload's staging and packed buffers, kept and grown
+    /// (`upload_image_detiled_gpu`): each upload allocated and freed both,
+    /// two `vkAllocateMemory` calls (milliseconds for a 4K plane) per
+    /// texture, every frame of a movie.
+    pub(crate) detile_scratch: Mutex<[Option<KeptBuffer>; 2]>,
+    pub(crate) staging_pool: Mutex<Vec<KeptBuffer>>,
     pub(crate) _entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     pub(crate) pdev: vk::PhysicalDevice,
@@ -249,12 +289,14 @@ pub struct ComputeRunner {
     pub(crate) queue_lock: Mutex<()>,
     device_lost: AtomicBool,
     in_flight_submissions: Mutex<std::collections::VecDeque<InFlightSubmission>>,
-    next_submission_id: std::sync::atomic::AtomicU64,
+    pub(crate) next_submission_id: std::sync::atomic::AtomicU64,
     gpu_markers: crate::tdr::GpuMarkerEmitter,
     aftermath: Mutex<crate::tdr::AftermathBridge>,
     pub(crate) cmd_pool: vk::CommandPool,
     pub(crate) cmd_pool_lock: Mutex<()>,
-    idle_fences: Mutex<Vec<vk::Fence>>,
+    pub(crate) idle_fences: Mutex<Vec<vk::Fence>>,
+    pub(crate) async_batches: Mutex<std::collections::VecDeque<crate::batch::AsyncBatch>>,
+    pub(crate) async_in_flight_count: std::sync::atomic::AtomicUsize,
     /// Command buffers of completed batches, freed under `cmd_pool_lock`.
     pub(crate) retired_cmds: Mutex<Vec<vk::CommandBuffer>>,
     idle_recording: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
@@ -271,6 +313,7 @@ pub struct ComputeRunner {
     pub(crate) default_3d: Option<crate::images::GpuImage>,
     pub(crate) default_cube: Option<crate::images::GpuImage>,
     default_cube_view: vk::ImageView,
+    empty_image_set: vk::DescriptorSet,
     default_sampler: vk::Sampler,
     pub(crate) sampler_mirror_clamp_to_edge: bool,
     pub(crate) sampler_anisotropy_limit: f32,
@@ -279,6 +322,7 @@ pub struct ComputeRunner {
     pub(crate) depth_clamp: bool,
     /// `depthBounds` is enabled (D3D12 `OMSetDepthBounds`).
     pub(crate) depth_bounds: bool,
+    timestamp_calibration: Mutex<Option<(u64, std::time::Instant)>>,
     /// `tessellationShader` is enabled (Hull / Domain shaders).
     pub tessellation_shader: bool,
     /// `geometryShader` is enabled (Geometry shaders).
@@ -289,9 +333,14 @@ pub struct ComputeRunner {
     pub(crate) ext_mesh_shader: Option<ash::ext::mesh_shader::Device>,
     pub mesh_shader: bool,
     pub mesh_output_limits: Option<[u32; 2]>,
+    /// Per-axis and total workgroup limits for mesh-only and task-led draws.
+    pub mesh_group_limits: [([u32; 3], u32); 2],
     pub task_shader: bool,
     /// `VK_KHR_fragment_shading_rate` device loader + feature flag.
     pub(crate) khr_fragment_shading_rate: Option<ash::khr::fragment_shading_rate::Device>,
+    /// `VK_EXT_conditional_rendering` device loader + feature flag.
+    pub(crate) ext_conditional_rendering: Option<ash::ext::conditional_rendering::Device>,
+    pub conditional_rendering: bool,
     pub fragment_shading_rate: bool,
     /// `VK_EXT_transform_feedback` device loader + feature flag.
     #[allow(dead_code)]
@@ -323,6 +372,7 @@ pub struct ComputeRunner {
     pub image_slots: u32,
     pub shader_float64: bool,
     pub buffer_int64_atomics: bool,
+    pub draw_indirect_count: bool,
     float_controls_32: [bool; 4],
     pub(crate) timestamp_period: f32,
     pub(crate) timestamp_bits: u32,
@@ -334,8 +384,16 @@ pub struct ComputeRunner {
     pub subgroup_size_control: bool,
     /// Per-axis `maxComputeWorkGroupCount` of the selected adapter.
     pub max_workgroup_count: [u32; 3],
+    /// Maximum 2D, 3D, cube dimensions and array layers.
+    pub(crate) image_limits: [u32; 4],
+    pub(crate) framebuffer_limits: [u32; 2],
     pipeline_cache: vk::PipelineCache,
-    pub(crate) pipeline_cache_lock: Mutex<()>,
+    /// Shared by pipeline creation and cache reads (the driver synchronizes
+    /// those itself), exclusive for `vkMergePipelineCaches`, the one cache
+    /// call Vulkan requires the caller to synchronize. A shared lock lets
+    /// pipelines compile side by side: one slow compile (a pre-warm of a
+    /// title's largest shader) held every draw's new pipeline before.
+    pub(crate) pipeline_cache_lock: std::sync::RwLock<()>,
     pub(crate) pipeline_usage: Mutex<crate::pipeline_usage::Usage>,
     /// `(FNV-1a of the SPIR-V, required subgroup size or 0)` -> pipeline.
     pipelines: Mutex<HashMap<(u64, u32), (vk::ShaderModule, vk::Pipeline)>>,
@@ -343,6 +401,11 @@ pub struct ComputeRunner {
         Mutex<HashMap<crate::graphics::GfxKey, (Vec<vk::ShaderModule>, vk::Pipeline)>>,
     /// Per-key singleflight deduplicator for concurrent graphics PSO compiles.
     pub(crate) gfx_singleflight: crate::graphics::PipelineSingleflight<crate::graphics::GfxKey>,
+    /// Graphics pipelines being built in the background (draws skip them).
+    pub(crate) gfx_async: crate::graphics::AsyncBuilds<crate::graphics::GfxKey>,
+    /// Compute pipelines being built in the background (dispatches skip them).
+    pub(crate) cs_async: crate::graphics::AsyncBuilds<(u64, u32)>,
+    pub(crate) title_build_wait: crate::pso_async::SharedPipelineWaitBudget,
     /// Non-blocking missing-pipeline frame wait cap (80 ms warmup -> 8 ms steady).
     pub(crate) pipeline_wait_budget: Mutex<crate::graphics::PipelineWaitBudget>,
     /// Intel Arc (`0x8086`) dummy vertex "rest" pipeline bound after mesh draws.
@@ -353,6 +416,10 @@ pub struct ComputeRunner {
     pub(crate) oom_breaker: Mutex<crate::residency::OomCircuitBreaker>,
     /// BMA traversal-shortcut table (created on first instrumented pipeline).
     pub(crate) bma: Mutex<Option<crate::bma::BmaTable>>,
+    /// The looked-up descriptor table (`crate::dyn_table`), made on first use
+    /// and kept for the device's life: shaders hold its address.
+    pub(crate) dyn_table: std::sync::OnceLock<crate::dyn_table::DynTable>,
+    dyn_table_init: Mutex<()>,
     /// Dedicated transfer queue for asynchronous uploads, if the device has one.
     pub(crate) transfer: Option<crate::images::TransferQueue>,
     /// Dedicated async compute queue (`COMPUTE && !GRAPHICS`), if the device has one.
@@ -414,6 +481,8 @@ pub struct ComputeRunner {
     pub(crate) frame_counter: AtomicU64,
     /// Most recently bound Vulkan pipeline handle (raw `u64`) for 10s hang dumps.
     pub(crate) last_bound_pipeline: AtomicU64,
+    /// Most recently bound shader hash for slow-wait diagnostics.
+    pub last_bound_shader_hash: AtomicU64,
     /// Fast-path flag avoiding `submission_runtime` lock on completion when no misses exist.
     has_lost_work_misses: AtomicBool,
 }
@@ -713,6 +782,7 @@ impl ComputeRunner {
                 let memory_budget = has_ext(ash::ext::memory_budget::NAME);
                 let has_mesh_ext = has_ext(ash::ext::mesh_shader::NAME);
                 let has_vrs_ext = has_ext(ash::khr::fragment_shading_rate::NAME);
+                let has_cr_ext = has_ext(ash::ext::conditional_rendering::NAME);
                 let has_xfb_ext = has_ext(ash::ext::transform_feedback::NAME);
                 let has_as_ext = has_ext(ash::khr::acceleration_structure::NAME)
                     && has_ext(ash::khr::deferred_host_operations::NAME);
@@ -742,6 +812,7 @@ impl ComputeRunner {
                 let mut avail_quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
                 let mut avail_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
                 let mut avail_vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+                let mut avail_cr = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
                 let mut avail_xfb = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
                 let mut avail_rt = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
                 let mut avail_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
@@ -760,6 +831,9 @@ impl ComputeRunner {
                 }
                 if has_vrs_ext {
                     avail_feats2 = avail_feats2.push_next(&mut avail_vrs);
+                }
+                if has_cr_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_cr);
                 }
                 if has_xfb_ext {
                     avail_feats2 = avail_feats2.push_next(&mut avail_xfb);
@@ -866,11 +940,22 @@ impl ComputeRunner {
                     has_quad_ext && has_reconv_ext && avail_quad.shader_quad_control == vk::TRUE;
                 let mesh_shader = has_mesh_ext && avail_mesh.mesh_shader == vk::TRUE;
                 let task_shader = mesh_shader && avail_mesh.task_shader == vk::TRUE;
+                let mut mesh_group_limits = [([0; 3], 0); 2];
                 let mesh_output_limits = mesh_shader.then(|| {
                     let mut limits = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
                     let mut properties =
                         vk::PhysicalDeviceProperties2::default().push_next(&mut limits);
                     instance.get_physical_device_properties2(pdev, &mut properties);
+                    mesh_group_limits = [
+                        (
+                            limits.max_mesh_work_group_count,
+                            limits.max_mesh_work_group_total_count,
+                        ),
+                        (
+                            limits.max_task_work_group_count,
+                            limits.max_task_work_group_total_count,
+                        ),
+                    ];
                     [
                         limits.max_mesh_output_vertices,
                         limits.max_mesh_output_primitives,
@@ -878,6 +963,10 @@ impl ComputeRunner {
                 });
                 let fragment_shading_rate =
                     has_vrs_ext && avail_vrs.pipeline_fragment_shading_rate == vk::TRUE;
+                let conditional_rendering =
+                    has_cr_ext && avail_cr.conditional_rendering == vk::TRUE;
+                let mut cr_feats = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default()
+                    .conditional_rendering(conditional_rendering);
                 let transform_feedback = has_xfb_ext && avail_xfb.transform_feedback == vk::TRUE;
                 let can_build_as = avail_as.acceleration_structure == vk::TRUE;
                 let ray_tracing_pipeline =
@@ -928,6 +1017,9 @@ impl ComputeRunner {
                 if fragment_shading_rate {
                     enabled_exts.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
                 }
+                if conditional_rendering {
+                    enabled_exts.push(ash::ext::conditional_rendering::NAME.as_ptr());
+                }
                 let mut xfb_feats = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default()
                     .transform_feedback(true);
                 if transform_feedback {
@@ -958,6 +1050,7 @@ impl ComputeRunner {
                     .storage_buffer16_bit_access(avail_f11.storage_buffer16_bit_access == vk::TRUE);
                 let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                     .buffer_device_address(true)
+                    .draw_indirect_count(avail_f12.draw_indirect_count == vk::TRUE)
                     .shader_buffer_int64_atomics(avail_f12.shader_buffer_int64_atomics == vk::TRUE)
                     .shader_shared_int64_atomics(avail_f12.shader_shared_int64_atomics == vk::TRUE)
                     .scalar_block_layout(true)
@@ -1008,7 +1101,20 @@ impl ComputeRunner {
                     ))
                     .shader_storage_image_read_without_format(on(
                         av.shader_storage_image_read_without_format
-                    ));
+                    ))
+                    // Images picked from a descriptor table at run time
+                    // (`strata_shader::resource::Origin::Table`).
+                    .shader_sampled_image_array_dynamic_indexing(on(
+                        av.shader_sampled_image_array_dynamic_indexing
+                    ))
+                    .shader_storage_image_array_dynamic_indexing(on(
+                        av.shader_storage_image_array_dynamic_indexing
+                    ))
+                    // Pixel and vertex-pipeline shaders write memory: the
+                    // title's UAVs, and the requests of T#s looked up by
+                    // their words (`strata_shader::resource::dynamic`).
+                    .fragment_stores_and_atomics(on(av.fragment_stores_and_atomics))
+                    .vertex_pipeline_stores_and_atomics(on(av.vertex_pipeline_stores_and_atomics));
 
                 let o = optional;
                 let mut on_clock = vk::PhysicalDeviceShaderClockFeaturesKHR::default()
@@ -1161,6 +1267,9 @@ impl ComputeRunner {
                 if optional.swapchain_maintenance1 {
                     dev_ci = dev_ci.push_next(&mut on_scm1);
                 }
+                if conditional_rendering {
+                    dev_ci = dev_ci.push_next(&mut cr_feats);
+                }
 
                 let device = match instance.create_device(pdev, &dev_ci, None) {
                     Ok(device) => device,
@@ -1174,12 +1283,15 @@ impl ComputeRunner {
                         continue;
                     }
                 };
+                let _ = crate::compilemem::BUDGET_DEVICE.set((instance.clone(), pdev));
                 let ext_host_mem = has_ext_host
                     .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
                 let ext_mesh_shader =
                     mesh_shader.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
                 let khr_fragment_shading_rate = fragment_shading_rate
                     .then(|| ash::khr::fragment_shading_rate::Device::new(&instance, &device));
+                let ext_conditional_rendering = conditional_rendering
+                    .then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
                 let ext_transform_feedback = transform_feedback
                     .then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
                 let khr_ray_tracing_pipeline = ray_tracing_pipeline
@@ -1254,7 +1366,7 @@ impl ComputeRunner {
                 let pool_sizes =
                     crate::layout::SET0_BINDINGS.map(|(_, ty)| vk::DescriptorPoolSize {
                         ty,
-                        descriptor_count: n * IMAGE_SETS,
+                        descriptor_count: crate::layout::binding_count(ty, n) * IMAGE_SETS,
                     });
                 let desc_pool = step!(
                     device.create_descriptor_pool(
@@ -1288,6 +1400,10 @@ impl ComputeRunner {
                     vk::ShaderStageFlags::empty()
                 };
                 let max_workgroup_count = props.limits.max_compute_work_group_count;
+                // Translated modules size their LDS to what this device allows.
+                strata_shader::spirv::set_host_shared_memory_bytes(
+                    props.limits.max_compute_shared_memory_size,
+                );
                 let pipeline_cache = step!(
                     device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
                 );
@@ -1313,6 +1429,8 @@ impl ComputeRunner {
                     cmd_pool,
                     cmd_pool_lock: Mutex::new(()),
                     idle_fences: Mutex::default(),
+                    async_batches: Mutex::default(),
+                    async_in_flight_count: std::sync::atomic::AtomicUsize::new(0),
                     retired_cmds: Mutex::default(),
                     idle_recording: Mutex::default(),
                     queue_lock: Mutex::new(()),
@@ -1345,6 +1463,7 @@ impl ComputeRunner {
                     default_3d: None,
                     default_cube: None,
                     default_cube_view: vk::ImageView::null(),
+                    empty_image_set: vk::DescriptorSet::null(),
                     default_sampler: vk::Sampler::null(),
                     sampler_mirror_clamp_to_edge,
                     sampler_anisotropy_limit: if core_feats.sampler_anisotropy == vk::TRUE {
@@ -1355,14 +1474,18 @@ impl ComputeRunner {
                     sampler_lod_bias_limit: props.limits.max_sampler_lod_bias,
                     depth_clamp,
                     depth_bounds,
+                    timestamp_calibration: Mutex::new(None),
                     tessellation_shader,
                     geometry_shader,
                     pipeline_statistics_query,
                     ext_mesh_shader,
                     mesh_shader,
                     mesh_output_limits,
+                    mesh_group_limits,
                     task_shader,
                     khr_fragment_shading_rate,
+                    ext_conditional_rendering,
+                    conditional_rendering,
                     fragment_shading_rate,
                     ext_transform_feedback,
                     transform_feedback,
@@ -1395,6 +1518,7 @@ impl ComputeRunner {
                         floats.shader_rounding_mode_rtz_float32,
                     ]
                     .map(on),
+                    draw_indirect_count: avail_f12.draw_indirect_count == vk::TRUE,
                     timestamp_period: props.limits.timestamp_period,
                     timestamp_bits: qprops[qfamily as usize].timestamp_valid_bits,
                     subgroup_size,
@@ -1404,17 +1528,38 @@ impl ComputeRunner {
                     native_wave64_stages,
                     subgroup_size_control,
                     max_workgroup_count,
+                    framebuffer_limits: [
+                        props.limits.max_framebuffer_width,
+                        props.limits.max_framebuffer_height,
+                    ],
+                    image_limits: [
+                        props.limits.max_image_dimension2_d,
+                        props.limits.max_image_dimension3_d,
+                        props.limits.max_image_dimension_cube,
+                        props.limits.max_image_array_layers,
+                    ],
                     pipeline_cache,
-                    pipeline_cache_lock: Mutex::new(()),
+                    pipeline_cache_lock: std::sync::RwLock::new(()),
                     pipeline_usage: Mutex::default(),
                     mesh_rest_pipeline: Mutex::new(None),
                     pressure_guard: Mutex::new(crate::residency::PressureGuard::default()),
                     oom_breaker: Mutex::new(crate::residency::OomCircuitBreaker::default()),
+                    detile_scratch: Mutex::new([None, None]),
+                    staging_pool: Mutex::new(Vec::new()),
                     pipelines: Mutex::new(HashMap::new()),
                     gfx_pipelines: Mutex::new(HashMap::new()),
                     gfx_singleflight: crate::graphics::PipelineSingleflight::default(),
+                    gfx_async: crate::graphics::AsyncBuilds::default(),
+                    cs_async: crate::graphics::AsyncBuilds::default(),
+                    // vodka pipeline/make.rs: one shared allowance per present.
+                    title_build_wait: crate::pso_async::SharedPipelineWaitBudget::new(
+                        std::time::Duration::from_millis(500),
+                        std::time::Duration::ZERO,
+                    ),
                     pipeline_wait_budget: Mutex::new(crate::graphics::PipelineWaitBudget::default()),
                     bma: Mutex::new(None),
+                    dyn_table: std::sync::OnceLock::new(),
+                    dyn_table_init: Mutex::new(()),
                     image_pool: Mutex::new(crate::image_pool::SmallImageSuballocator::new()),
                     shm_stats: Mutex::new(crate::shm_stats::ShmStatsRing::new_boxed()),
                     placed_copies: Mutex::new(crate::port_rt::PlacedCopyForwarder::new()),
@@ -1450,6 +1595,7 @@ impl ComputeRunner {
                     )),
                     frame_counter: AtomicU64::new(0),
                     last_bound_pipeline: AtomicU64::new(0),
+                    last_bound_shader_hash: AtomicU64::new(0),
                     has_lost_work_misses: AtomicBool::new(false),
                 };
                 runner.init_defaults()?;
@@ -1808,6 +1954,7 @@ impl ComputeRunner {
     /// checkpoints `driver.bin` via `maybe_checkpoint_pipeline_cache`.
     pub fn on_frame_boundary(&self) {
         let frame = self.frame_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        self.title_build_wait.reset_frame_monotonic(frame);
         let tier = self.poll_pressure();
         let under_pressure = tier != crate::residency::PressureTier::Normal;
         if under_pressure {
@@ -2013,8 +2160,27 @@ impl ComputeRunner {
                     return Ok(mem);
                 }
                 Err(
-                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                    e @ (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    | vk::Result::ERROR_OUT_OF_HOST_MEMORY),
                 ) => {
+                    {
+                        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+                        static SAID: AtomicU32 = AtomicU32::new(0);
+                        if SAID.fetch_add(1, Relaxed) < 12 {
+                            let import = !info.p_next.is_null();
+                            eprintln!(
+                                "[strata-gpu] memory allocation refused: {e}; {} MiB, type {}, {}{}",
+                                info.allocation_size >> 20,
+                                info.memory_type_index,
+                                if import {
+                                    "with extensions (import or dedicated)"
+                                } else {
+                                    "plain"
+                                },
+                                crate::compilemem::heap_budget_note()
+                            );
+                        }
+                    }
                     let tripped = self
                         .oom_breaker
                         .lock()
@@ -2100,6 +2266,10 @@ impl ComputeRunner {
         self.default_sampler = self.create_sampler(
             &strata_shader::descriptor::SamplerDescriptor::decode([0; 4]),
         )?;
+        // Pre-allocate a persistent descriptor set for image-less dispatches
+        // and draws so they bypass descriptor-cache hashing, locking, and
+        // pool traffic.
+        self.empty_image_set = unsafe { self.image_set(&crate::images::ImageBindings::default())? };
         Ok(())
     }
 
@@ -2111,6 +2281,12 @@ impl ComputeRunner {
         &self,
         b: &crate::images::ImageBindings,
     ) -> Result<vk::DescriptorSet, GpuError> {
+        if b.textures.is_empty()
+            && b.storage.is_empty()
+            && self.empty_image_set != vk::DescriptorSet::null()
+        {
+            return Ok(self.empty_image_set);
+        }
         use strata_shader::resource::ImageDim;
         use strata_shader::spirv::{storage_binding, texture_binding};
         let d2 = self.default_image.as_ref().expect("defaults initialised");
@@ -2142,55 +2318,6 @@ impl ComputeRunner {
                 .image_view(view)
                 .image_layout(vk::ImageLayout::GENERAL)
         };
-        let tex: Vec<(u32, Vec<vk::DescriptorImageInfo>)> = strata_shader::spirv::IMAGE_DIMS
-            .iter()
-            .map(|&dim| {
-                let infos = (0..n)
-                    .map(|i| {
-                        let view = b
-                            .textures
-                            .get(i)
-                            .copied()
-                            .flatten()
-                            .filter(|t| t.2 == dim)
-                            .map_or(default_view(dim, false), |t| t.0);
-                        info(view)
-                    })
-                    .collect();
-                (texture_binding(dim), infos)
-            })
-            .collect();
-        let samp: Vec<vk::DescriptorImageInfo> = (0..n)
-            .map(|i| {
-                let s = b
-                    .textures
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .and_then(|t| t.1)
-                    .unwrap_or(self.default_sampler);
-                vk::DescriptorImageInfo::default().sampler(s)
-            })
-            .collect();
-        let stor: Vec<(u32, Vec<vk::DescriptorImageInfo>)> =
-            [ImageDim::D2, ImageDim::D3, ImageDim::D2Array]
-                .iter()
-                .map(|&dim| {
-                    let infos = (0..n)
-                        .map(|i| {
-                            let view = b
-                                .storage
-                                .get(i)
-                                .copied()
-                                .flatten()
-                                .filter(|t| t.1 == dim)
-                                .map_or(default_view(dim, true), |t| t.0);
-                            info(view)
-                        })
-                        .collect();
-                    (storage_binding(dim), infos)
-                })
-                .collect();
         let layouts = [self.set_layout];
         let allocate = || {
             let pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2210,47 +2337,115 @@ impl ComputeRunner {
             )
         };
         let mut got = allocate();
-        // Cached sets nothing uses make room first, then sets batched work
-        // still holds come back once it is done.
-        if exhausted(&got) && self.evict_unused_sets() {
-            got = allocate();
+        // Reap any completed async batches first so their descriptor sets can
+        // be recycled without blocking the CPU.
+        if exhausted(&got) {
+            self.reap_completed_async_batches();
+            if self.evict_unused_sets() {
+                got = allocate();
+            }
         }
-        if exhausted(&got) && self.batch_pending() {
+        if exhausted(&got) && (self.batch_pending() || self.has_in_flight()) {
             self.flush_batch()?;
             self.evict_unused_sets();
             got = allocate();
         }
         let set = got?[0];
+        let dyn_address = [vk::DescriptorBufferInfo::default()
+            .buffer(self.dyn_table()?.address_buffer())
+            .offset(0)
+            .range(8)];
         let _pool = self.desc_pool.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: forwarded from the caller; the pool lock serialises its use.
-        unsafe {
-            let mut writes = vec![
+        std::thread_local! {
+            static DESC_SCRATCH: std::cell::RefCell<(
+                Vec<Vec<vk::DescriptorImageInfo>>,
+                Vec<vk::DescriptorImageInfo>,
+                Vec<Vec<vk::DescriptorImageInfo>>,
+                Vec<vk::WriteDescriptorSet<'static>>,
+            )> = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+        DESC_SCRATCH.with(|cell| {
+            let (tex_bufs, samp_buf, stor_bufs, _) = &mut *cell.borrow_mut();
+            let tex_dims = strata_shader::spirv::IMAGE_DIMS;
+            if tex_bufs.len() != tex_dims.len() {
+                tex_bufs.resize_with(tex_dims.len(), || Vec::with_capacity(n));
+            }
+            for (slot, &dim) in tex_dims.iter().enumerate() {
+                let buf = &mut tex_bufs[slot];
+                buf.clear();
+                let def = info(default_view(dim, false));
+                buf.resize(n, def);
+                for (i, t) in b.textures.iter().enumerate().take(n) {
+                    if let Some(t) = *t
+                        && t.2 == dim
+                    {
+                        buf[i] = info(t.0);
+                    }
+                }
+            }
+            samp_buf.clear();
+            let def_samp = vk::DescriptorImageInfo::default().sampler(self.default_sampler);
+            samp_buf.resize(n, def_samp);
+            for (i, t) in b.textures.iter().enumerate().take(n) {
+                if let Some(s) = t.and_then(|t| t.1) {
+                    samp_buf[i] = vk::DescriptorImageInfo::default().sampler(s);
+                }
+            }
+            let stor_dims = [ImageDim::D2, ImageDim::D3, ImageDim::D2Array];
+            if stor_bufs.len() != stor_dims.len() {
+                stor_bufs.resize_with(stor_dims.len(), || Vec::with_capacity(n));
+            }
+            for (slot, &dim) in stor_dims.iter().enumerate() {
+                let buf = &mut stor_bufs[slot];
+                buf.clear();
+                let def = info(default_view(dim, true));
+                buf.resize(n, def);
+                for (i, t) in b.storage.iter().enumerate().take(n) {
+                    if let Some(t) = *t
+                        && t.1 == dim
+                    {
+                        buf[i] = info(t.0);
+                    }
+                }
+            }
+            let mut writes = Vec::with_capacity(2 + tex_dims.len() + stor_dims.len());
+            writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(strata_shader::spirv::BINDING_SAMPLERS)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&samp),
-            ];
-            for (binding, infos) in &tex {
+                    .image_info(samp_buf),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(strata_shader::spirv::BINDING_DYN_TABLE)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&dyn_address),
+            );
+            for (slot, &dim) in tex_dims.iter().enumerate() {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(*binding)
+                        .dst_binding(texture_binding(dim))
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(infos),
+                        .image_info(&tex_bufs[slot]),
                 );
             }
-            for (binding, infos) in &stor {
+            for (slot, &dim) in stor_dims.iter().enumerate() {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(set)
-                        .dst_binding(*binding)
+                        .dst_binding(storage_binding(dim))
                         .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(infos),
+                        .image_info(&stor_bufs[slot]),
                 );
             }
-            self.device.update_descriptor_sets(&writes, &[]);
-        }
+            // SAFETY: forwarded from the caller; the pool lock serialises its use.
+            unsafe {
+                self.device.update_descriptor_sets(&writes, &[]);
+            }
+        });
         drop(_pool);
         if let (Some(key), Some(epoch)) = (key, cache_epoch) {
             let mut evicted = Vec::new();
@@ -2312,6 +2507,9 @@ impl ComputeRunner {
     /// # Safety
     /// No submission still uses `set`.
     pub(crate) unsafe fn free_image_set(&self, set: vk::DescriptorSet) {
+        if set == self.empty_image_set {
+            return;
+        }
         // A batched submission may still use it: freed when that is done.
         let Some(set) = self.keep_set_while_pending(set) else {
             return;
@@ -2339,7 +2537,62 @@ impl ComputeRunner {
         unsafe { self.free_sets_now(&free) };
     }
 
+    /// The device address of a zero-filled scratch buffer ([`NULL_BUFFER_BYTES`])
+    /// that game addresses Strata cannot translate are pointed at, made on the
+    /// first call. A raw console address handed to the GPU is no device
+    /// address: on AMD a shader reading it page-faults and the device is lost
+    /// (runs 101, 104, 105). The larp family reads a null descriptor slot past
+    /// any out-of-range view index for the same reason (vodka, MiniXS
+    /// `larp-shader` `emit/shader.rs` `VIEW_LIMIT`); this is that slot for
+    /// raw addresses. Writes land there harmlessly.
+    pub fn ensure_null_buffer(&self) -> Option<u64> {
+        if let Some(&bda) = NULL_BUFFER_BDA.get() {
+            return Some(bda);
+        }
+        let buf = self.alloc_bda_buffer(NULL_BUFFER_BYTES).ok()?;
+        // SAFETY: host-visible, mapped for `size` bytes by `alloc_bda_buffer`.
+        unsafe { std::ptr::write_bytes(buf.ptr, 0, buf.size as usize) };
+        let bda = buf.bda;
+        // Kept for the process's life: shaders may hold its address.
+        std::mem::forget(buf);
+        Some(*NULL_BUFFER_BDA.get_or_init(|| bda))
+    }
+
+    /// The looked-up descriptor table, made on first use.
+    pub fn dyn_table(&self) -> Result<&crate::dyn_table::DynTable, GpuError> {
+        if let Some(t) = self.dyn_table.get() {
+            return Ok(t);
+        }
+        let _init = self
+            .dyn_table_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = self.dyn_table.get() {
+            return Ok(t);
+        }
+        let buf = self.alloc_bda_buffer(u64::from(strata_shader::resource::dynamic::BYTES))?;
+        let address_buf =
+            self.alloc_bda_buffer_with_usage(256, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        Ok(self
+            .dyn_table
+            .get_or_init(|| crate::dyn_table::DynTable::new(buf, address_buf)))
+    }
+
     pub fn alloc_bda_buffer(&self, size: u64) -> Result<BdaBuffer, GpuError> {
+        const MAX_POOLED_SIZE: u64 = 32 * 1024 * 1024;
+        if size <= MAX_POOLED_SIZE {
+            self.reap_completed_async_batches();
+            let max_fit = size.saturating_mul(2).max(256 * 1024);
+            let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((idx, _)) = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.0.size >= size && b.0.size <= max_fit)
+                .min_by_key(|(_, b)| b.0.size)
+            {
+                return Ok(pool.swap_remove(idx).0);
+            }
+        }
         self.alloc_bda_buffer_with_usage(size, vk::BufferUsageFlags::empty())
     }
 
@@ -2442,6 +2695,11 @@ impl ComputeRunner {
         size: u64,
     ) -> Result<BdaBuffer, GpuError> {
         let ext = self.ext_host_mem.as_ref().ok_or(GpuError::NoDevice)?;
+        // Pages left read-only by a watch are opened first: a driver may
+        // refuse to pin them for the GPU's writes.
+        if let Some(open) = BEFORE_HOST_IMPORT.get() {
+            open(host_ptr as u64, size);
+        }
         let align = self.min_host_pointer_alignment.max(1);
         if !valid_host_import_range(host_ptr as usize, size, align, 0) {
             return Err(GpuError::HostMemory);
@@ -2921,6 +3179,7 @@ impl ComputeRunner {
                 0,
                 0,
             );
+            crate::pipeline_usage::note_compiled();
             let pipeline = self
                 .device
                 .create_graphics_pipelines(self.pipeline_cache, &pipe_ci, None)
@@ -3057,8 +3316,23 @@ impl ComputeRunner {
         let Some(buf) = self.keep_buffer_while_pending(buf) else {
             return;
         };
+        const MAX_POOLED_SIZE: u64 = 32 * 1024 * 1024;
+        const MAX_POOL_COUNT: usize = 16;
+        const MAX_POOL_BYTES: u64 = 64 * 1024 * 1024;
+        if !buf.imported_host && !buf.ptr.is_null() && buf.size <= MAX_POOLED_SIZE {
+            let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
+            let total: u64 = pool.iter().map(|b| b.0.size).sum();
+            if pool.len() < MAX_POOL_COUNT && total + buf.size <= MAX_POOL_BYTES {
+                pool.push(KeptBuffer(buf));
+                return;
+            }
+        }
+        self.destroy_bda_buffer_now(buf);
+    }
+
+    fn destroy_bda_buffer_now(&self, buf: BdaBuffer) {
         unsafe {
-            if !buf.imported_host {
+            if !buf.imported_host && !buf.ptr.is_null() {
                 self.device.unmap_memory(buf.memory);
             }
             self.device.destroy_buffer(buf.buffer, None);
@@ -3178,8 +3452,13 @@ impl ComputeRunner {
                         );
                     }
                     if !groups.contains(&0) {
+                        let seq = self.begin_work(cmd, pipeline, "dispatch");
+                        if let Some(q) = seq {
+                            crate::pipeline_refused::work::note_groups(q, groups);
+                        }
                         self.device
                             .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                        self.end_work(cmd, seq);
                     }
                     let next_dispatch = [vk::MemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -3422,7 +3701,12 @@ impl ComputeRunner {
                     dev.cmd_push_constants(cmd, layout, PUSH_STAGES, 0, push);
                 }
                 if !groups.contains(&0) {
+                    let seq = self.begin_work(cmd, pipeline, "dispatch");
+                    if let Some(q) = seq {
+                        crate::pipeline_refused::work::note_groups(q, groups);
+                    }
                     dev.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                    self.end_work(cmd, seq);
                 }
             }
             let host_read = [vk::MemoryBarrier2::default()
@@ -3451,70 +3735,529 @@ impl ComputeRunner {
         dispatches: impl IntoIterator<Item = (&'a [u8], [u32; 3])>,
     ) -> Result<(), GpuError> {
         let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dispatches = Some(dispatches);
+        let recorded = unsafe {
+            self.record_compute_in_batch(
+                pipeline,
+                set,
+                |dev, cmd, already_bound, prev_was_compute, need_barrier| {
+                    if need_barrier {
+                        let (src_stage, src_access) = if prev_was_compute {
+                            (
+                                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                vk::AccessFlags2::SHADER_WRITE,
+                            )
+                        } else {
+                            (
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_WRITE,
+                            )
+                        };
+                        let prior_writes = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(src_stage)
+                            .src_access_mask(src_access)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                            .dst_access_mask(
+                                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                            )];
+                        dev.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&prior_writes),
+                        );
+                    }
+                    if !already_bound {
+                        self.last_bound_pipeline
+                            .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        dev.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipe_layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                    }
+                    for (push_bytes, groups) in dispatches.take().unwrap() {
+                        if !push_bytes.is_empty() {
+                            dev.cmd_push_constants(
+                                cmd,
+                                self.pipe_layout,
+                                PUSH_STAGES,
+                                0,
+                                push_bytes,
+                            );
+                        }
+                        if !groups.contains(&0) {
+                            let seq = self.begin_work(cmd, pipeline, "dispatch");
+                            if let Some(q) = seq {
+                                crate::pipeline_refused::work::note_groups(q, groups);
+                            }
+                            dev.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                            self.end_work(cmd, seq);
+                        }
+                    }
+                },
+            )?
+        };
+        if recorded {
+            return Ok(());
+        }
+        let dispatches = dispatches.unwrap();
         unsafe {
-            let cmd = self.take_main_cmd()?;
-
-            self.device.begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            let prior_writes = [vk::MemoryBarrier2::default()
-                .src_stage_mask(
-                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
-                )
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
-            self.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&prior_writes),
-            );
-            self.last_bound_pipeline
-                .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipe_layout,
-                0,
-                &[set],
-                &[],
-            );
-            for (push_bytes, groups) in dispatches {
-                if !push_bytes.is_empty() {
-                    self.device.cmd_push_constants(
+            self.record_or_submit(None, |dev, cmd| {
+                let batched = crate::batch::in_title_work();
+                let (src_stage, src_access) = if batched {
+                    (
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::MEMORY_WRITE,
+                    )
+                } else {
+                    (
+                        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                        vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
+                    )
+                };
+                let prior_writes = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                    )];
+                dev.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&prior_writes),
+                );
+                self.last_bound_pipeline
+                    .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                dev.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipe_layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                for (push_bytes, groups) in dispatches {
+                    if !push_bytes.is_empty() {
+                        dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push_bytes);
+                    }
+                    if !groups.contains(&0) {
+                        let seq = self.begin_work(cmd, pipeline, "dispatch");
+                        if let Some(q) = seq {
+                            crate::pipeline_refused::work::note_groups(q, groups);
+                        }
+                        dev.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                        self.end_work(cmd, seq);
+                    }
+                }
+                if !crate::batch::in_title_work() {
+                    let host_read = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ,
+                        )];
+                    dev.cmd_pipeline_barrier2(
                         cmd,
-                        self.pipe_layout,
-                        PUSH_STAGES,
-                        0,
-                        push_bytes,
+                        &vk::DependencyInfo::default().memory_barriers(&host_read),
                     );
                 }
-                if !groups.contains(&0) {
-                    self.device
-                        .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
-                }
-            }
-            let host_read = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
-                )
-                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
-            self.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&host_read),
-            );
-            self.device.end_command_buffer(cmd)?;
-            self.submit_and_wait(cmd)
+            })
         }
     }
 
     /// The compute pipeline for `spirv_words`, created once and kept.
+    ///
+    /// One the driver has not built yet is built on its own thread; the
+    /// caller waits a little for it (most take milliseconds) and otherwise
+    /// gets an error and skips its dispatch, so one that takes minutes (a
+    /// title's largest shaders) does not stop the frame. Pre-warming builds
+    /// on its own thread already and waits ([`Self::warm`]).
+    /// Dispatches a batch of `(push_constants, groups)` under one pre-hashed
+    /// compute pipeline, one descriptor set, and one pre/post barrier pair.
+    /// Dispatches one of Strata's own internal BDA-only compute passes,
+    /// building its pipeline synchronously on this thread so it is never
+    /// skipped by the background compilation queue.
+    pub fn dispatch_internal_spirv(
+        &self,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        self.validate_dispatch_groups(groups)?;
+        let pipeline = self.pipeline_for_now(spirv_words, None)?;
+        // SAFETY: `empty_image_set` is permanently owned by `self` and valid for
+        // the lifetime of the runner (no per-dispatch descriptor-set alloc/free).
+        unsafe { self.dispatch_recorded(pipeline, self.empty_image_set, [(push_bytes, groups)]) }
+    }
+
+    pub fn dispatch_spirv_bound_batch(
+        &self,
+        hash: u64,
+        spirv_words: &[u32],
+        dispatches: &[(&[u8], [u32; 3])],
+        bindings: &crate::images::ImageBindings,
+    ) -> Result<(), GpuError> {
+        if dispatches.is_empty() {
+            return Ok(());
+        }
+        for &(_, groups) in dispatches {
+            self.validate_dispatch_groups(groups)?;
+        }
+        self.last_bound_shader_hash.store(hash, Ordering::Relaxed);
+        let pipeline = self.pipeline_for_hashed(hash, spirv_words, None)?;
+        // SAFETY: freed below (or held by the open batch until completion).
+        let set = unsafe { self.image_set(bindings)? };
+        let res = unsafe { self.dispatch_recorded(pipeline, set, dispatches.iter().copied()) };
+        unsafe { self.free_image_set(set) };
+        res
+    }
+
+    /// Dispatches `count` GPU-indirect compute commands (`vkCmdDispatchIndirect`)
+    /// from `indirect_buffer` starting at `indirect_offset` with byte stride
+    /// `stride`, sharing one compute pipeline and descriptor set without CPU
+    /// readback of the indirect arguments.
+    pub fn dispatch_spirv_indirect_bound(
+        &self,
+        hash: u64,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        bindings: &crate::images::ImageBindings,
+        indirect_buffer: vk::Buffer,
+        indirect_offset: u64,
+        count: u32,
+        stride: u64,
+    ) -> Result<(), GpuError> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.last_bound_shader_hash.store(hash, Ordering::Relaxed);
+        let pipeline = self.pipeline_for_hashed(hash, spirv_words, None)?;
+        // SAFETY: freed below (or held by the open batch until completion).
+        let set = unsafe { self.image_set(bindings)? };
+        let res = {
+            let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let recorded = unsafe {
+                self.record_compute_in_batch(
+                    pipeline,
+                    set,
+                    |dev, cmd, already_bound, prev_was_compute, need_barrier| {
+                        if need_barrier {
+                            let (src_stage, src_access) = if prev_was_compute {
+                                (
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                                    vk::AccessFlags2::SHADER_WRITE,
+                                )
+                            } else {
+                                (
+                                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                                    vk::AccessFlags2::MEMORY_WRITE,
+                                )
+                            };
+                            let prior_writes = [vk::MemoryBarrier2::default()
+                                .src_stage_mask(src_stage)
+                                .src_access_mask(src_access)
+                                .dst_stage_mask(
+                                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                                        | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                                )
+                                .dst_access_mask(
+                                    vk::AccessFlags2::SHADER_READ
+                                        | vk::AccessFlags2::SHADER_WRITE
+                                        | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                                )];
+                            dev.cmd_pipeline_barrier2(
+                                cmd,
+                                &vk::DependencyInfo::default().memory_barriers(&prior_writes),
+                            );
+                        }
+                        if !already_bound {
+                            self.last_bound_pipeline
+                                .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
+                            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                            dev.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::COMPUTE,
+                                self.pipe_layout,
+                                0,
+                                &[set],
+                                &[],
+                            );
+                        }
+                        if !push_bytes.is_empty() {
+                            dev.cmd_push_constants(
+                                cmd,
+                                self.pipe_layout,
+                                PUSH_STAGES,
+                                0,
+                                push_bytes,
+                            );
+                        }
+                        for i in 0..u64::from(count) {
+                            let seq = self.begin_work(cmd, pipeline, "dispatch_indirect");
+                            dev.cmd_dispatch_indirect(
+                                cmd,
+                                indirect_buffer,
+                                indirect_offset + i * stride,
+                            );
+                            self.end_work(cmd, seq);
+                        }
+                    },
+                )
+            };
+            match recorded {
+                Ok(true) => Ok(()),
+                Err(e) => Err(e),
+                Ok(false) => unsafe {
+                    self.record_or_submit(None, |dev, cmd| {
+                        let batched = crate::batch::in_title_work();
+                        let (src_stage, src_access) = if batched {
+                            (
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_WRITE,
+                            )
+                        } else {
+                            (
+                                vk::PipelineStageFlags2::ALL_COMMANDS
+                                    | vk::PipelineStageFlags2::HOST,
+                                vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
+                            )
+                        };
+                        let prior_writes = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(src_stage)
+                            .src_access_mask(src_access)
+                            .dst_stage_mask(
+                                vk::PipelineStageFlags2::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                            )
+                            .dst_access_mask(
+                                vk::AccessFlags2::SHADER_READ
+                                    | vk::AccessFlags2::SHADER_WRITE
+                                    | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                            )];
+                        dev.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&prior_writes),
+                        );
+                        self.last_bound_pipeline
+                            .store(vk::Handle::as_raw(pipeline), Ordering::Relaxed);
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        dev.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipe_layout,
+                            0,
+                            &[set],
+                            &[],
+                        );
+                        if !push_bytes.is_empty() {
+                            dev.cmd_push_constants(
+                                cmd,
+                                self.pipe_layout,
+                                PUSH_STAGES,
+                                0,
+                                push_bytes,
+                            );
+                        }
+                        for i in 0..u64::from(count) {
+                            let seq = self.begin_work(cmd, pipeline, "dispatch_indirect");
+                            dev.cmd_dispatch_indirect(
+                                cmd,
+                                indirect_buffer,
+                                indirect_offset + i * stride,
+                            );
+                            self.end_work(cmd, seq);
+                        }
+                        if !crate::batch::in_title_work() {
+                            let host_read = [vk::MemoryBarrier2::default()
+                                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                                .dst_stage_mask(
+                                    vk::PipelineStageFlags2::HOST
+                                        | vk::PipelineStageFlags2::ALL_COMMANDS,
+                                )
+                                .dst_access_mask(
+                                    vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ,
+                                )];
+                            dev.cmd_pipeline_barrier2(
+                                cmd,
+                                &vk::DependencyInfo::default().memory_barriers(&host_read),
+                            );
+                        }
+                    })
+                },
+            }
+        };
+        unsafe { self.free_image_set(set) };
+        res
+    }
+
+    /// Returns `true` when live-dispatched compute pipelines are currently
+    /// compiling in the background (so eager warmup workers can yield).
+    pub fn has_live_compiles(&self) -> bool {
+        !self
+            .cs_async
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub fn pipeline_for(
+        &self,
+        spirv_words: &[u32],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<vk::Pipeline, GpuError> {
+        self.pipeline_for_hashed(spirv_hash(spirv_words), spirv_words, required_subgroup_size)
+    }
+
+    pub fn pipeline_for_hashed(
+        &self,
+        hash: u64,
+        spirv_words: &[u32],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<vk::Pipeline, GpuError> {
+        thread_local! {
+            static SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let size = required_subgroup_size.filter(|&s| {
+            self.subgroup_size_control && s >= self.min_subgroup_size && s <= self.max_subgroup_size
+        });
+        let key = (hash, size.unwrap_or(0));
+        if let Some(&(_, p)) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(p);
+        }
+        if !crate::graphics::async_pipelines()
+            || !crate::batch::in_title_work()
+            || SYNC.with(std::cell::Cell::get)
+        {
+            return self.pipeline_for_now(spirv_words, required_subgroup_size);
+        }
+        let started = self
+            .cs_async
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+        if started {
+            let words = spirv_words.to_vec();
+            let me = self as *const Self as usize;
+            let max_concurrent = crate::pso_async::effective_pipeline_compiler_workers(
+                4,
+                false,
+                cfg!(windows) && self.vendor_id == 0x1002,
+            );
+            let spawned = std::thread::Builder::new()
+                .name("strata-cs-pso".into())
+                .spawn(move || {
+                    static CS_SEM: std::sync::OnceLock<(
+                        std::sync::Mutex<usize>,
+                        std::sync::Condvar,
+                    )> = std::sync::OnceLock::new();
+                    let (sem_lock, sem_cv) = CS_SEM.get_or_init(|| {
+                        (std::sync::Mutex::new(0), std::sync::Condvar::new())
+                    });
+                    {
+                        let mut active = sem_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while *active >= max_concurrent {
+                            active = sem_cv.wait(active).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *active += 1;
+                    }
+                    struct SemGuard<'a>(&'a std::sync::Mutex<usize>, &'a std::sync::Condvar);
+                    impl Drop for SemGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                            *active = active.saturating_sub(1);
+                            self.1.notify_one();
+                        }
+                    }
+                    let _sem_guard = SemGuard(sem_lock, sem_cv);
+                    SYNC.with(|s| s.set(true));
+                    // SAFETY: the runner waits for `cs_async` to empty
+                    // before it is dropped.
+                    let runner = unsafe { &*(me as *const Self) };
+                    let t = std::time::Instant::now();
+                    // A precompile worker building the same pipeline holds
+                    // it: wait for that build rather than end this one
+                    // empty, which would drop the dispatch waiting on it.
+                    let mut made = runner.pipeline_for_now(&words, required_subgroup_size);
+                    while matches!(&made, Err(GpuError::Unsupported(m)) if m.contains("still being built"))
+                        && t.elapsed() < std::time::Duration::from_secs(300)
+                    {
+                        made = runner.pipeline_for_now(&words, required_subgroup_size);
+                    }
+                    match made {
+                        Err(e) => eprintln!("[strata-gpu] background compute pipeline failed: {e}"),
+                        Ok(_) if t.elapsed() > std::time::Duration::from_secs(1) => {
+                            eprintln!(
+                                "[strata-gpu] background compute pipeline {:016x} built in {:.1}s (dispatches skipped meanwhile)",
+                                key.0,
+                                t.elapsed().as_secs_f64()
+                            );
+                            // Debounce driver-cache writes to at most once every 20 s
+                            // so bursts of cold compute builds don't serialize driver.bin
+                            // 170+ times in a row.
+                            if should_save_bg_driver_cache()
+                                && let Err(e) = runner.save_driver_cache_now()
+                            {
+                                eprintln!("[strata-gpu] driver cache: {e}");
+                            }
+                        }
+                        Ok(_) => {}
+                    }
+                    runner.cs_async.finish(&key);
+                });
+            if spawned.is_err() {
+                self.cs_async.finish(&key);
+                return self.pipeline_for_now(spirv_words, required_subgroup_size);
+            }
+        }
+        // Give fast/cached compute pipelines a short synchronous window without
+        // freezing the frame loop on cold multi-second AMD driver compiles.
+        let requested = if crate::graphics::compute_waits() {
+            std::time::Duration::from_millis(150)
+        } else {
+            crate::graphics::ASYNC_PIPELINE_WAIT
+        };
+        let (limit, began) = self.title_build_wait.begin_wait(requested);
+        let ready = self.cs_async.wait_for(&key, limit);
+        self.title_build_wait.end_wait(began);
+        if !ready {
+            return Err(GpuError::Unsupported("compute pipeline still being built"));
+        }
+        // The guard must be gone before building here: a guard made in the
+        // `match` itself lived through its arms, and `pipeline_for_now` locks
+        // `pipelines` again (a thread deadlocked on itself in run 102 when a
+        // background build had failed).
+        let built = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|&(_, p)| p);
+        match built {
+            Some(p) => Ok(p),
+            // The background build failed (it said why): not tried again on
+            // the title's queue, where a refused or hung pipeline would stop it.
+            None => Err(GpuError::Unsupported("compute pipeline could not be built")),
+        }
+    }
+
+    /// [`Self::pipeline_for`], built on this thread (Strata's own passes,
+    /// which must never be skipped).
+    pub(crate) fn pipeline_for_now(
         &self,
         spirv_words: &[u32],
         required_subgroup_size: Option<u32>,
@@ -3541,7 +4284,7 @@ impl ComputeRunner {
         let bma_prior = crate::bma::uses_bma_prior(spirv_words);
         let _cache = self
             .pipeline_cache_lock
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, p)) = self
             .pipelines
@@ -3552,6 +4295,34 @@ impl ComputeRunner {
             return Ok(p);
         }
         self.check_shader_requirements(spirv_words)?;
+        if crate::pipeline_refused::driver_crash::crashed_before(key.0) {
+            return Err(GpuError::Unsupported(
+                "pipeline crashed the driver's compiler in an earlier run",
+            ));
+        }
+        // One compile per pipeline: a second asker waits a little for the
+        // first (a pipeline the driver takes minutes over was compiled twice
+        // at once in run 101), then reports it still being built.
+        let Some(_single) = ComputeBuilding::enter(key, || {
+            self.pipelines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|&(_, p)| p)
+        })?
+        else {
+            return Err(GpuError::Unsupported("compute pipeline still being built"));
+        };
+        if let Some(&(_, p)) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(p);
+        }
+        crate::pipeline_refused::driver_crash::watch_hung_compiles();
+        let _compiling = crate::pipeline_refused::driver_crash::compiling_words(key.0, spirv_words);
         let start = std::time::Instant::now();
         unsafe {
             let sm_ci = vk::ShaderModuleCreateInfo::default().code(spirv_words);
@@ -3611,6 +4382,7 @@ impl ComputeRunner {
                 key.0,
                 key.1 as u64,
             );
+            crate::pipeline_usage::note_compiled();
             let created = self
                 .device
                 .create_compute_pipelines(self.pipeline_cache, &pipe_ci, None)
@@ -3623,10 +4395,18 @@ impl ComputeRunner {
                     return Err(e.into());
                 }
             };
-            self.pipelines
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (module, pipeline));
+            {
+                let mut pipes = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&(_, p)) = pipes.get(&key) {
+                    // Another thread made it meanwhile: keep that one.
+                    drop(pipes);
+                    self.device.destroy_pipeline(pipeline, None);
+                    self.device.destroy_shader_module(module, None);
+                    return Ok(p);
+                }
+                pipes.insert(key, (module, pipeline));
+            }
+            crate::pipeline_refused::work::name(vk::Handle::as_raw(pipeline), key.0);
             crate::perf::pipeline_creation_ns(start.elapsed().as_nanos() as u64);
             self.record_pipeline(
                 format!("cs-{:016x}-{}", key.0, key.1),
@@ -3647,7 +4427,7 @@ impl ComputeRunner {
     pub fn warm<'a>(&self, shaders: impl IntoIterator<Item = &'a [u32]>) -> usize {
         shaders
             .into_iter()
-            .filter(|s| self.pipeline_for(s, None).is_ok())
+            .filter(|s| self.pipeline_for_now(s, None).is_ok())
             .count()
     }
 
@@ -3734,22 +4514,34 @@ impl ComputeRunner {
     /// Merges a `VkPipelineCache` blob saved by [`Self::save_pipeline_cache`].
     /// A blob from another driver or device is rejected and ignored.
     pub fn load_pipeline_cache(&self, path: &Path) -> Result<bool, GpuError> {
-        if !path
-            .metadata()
-            .is_ok_and(|m| (32..=64 * 1024 * 1024).contains(&m.len()))
-        {
-            return Ok(false);
-        }
-        let Ok(data) = std::fs::read(path) else {
+        use std::io::Read;
+        // A warmed RX 580 cache crossed 64 MiB in run 252. Read from the
+        // same handle we sized, even if the writer replaces the file.
+        let Ok(mut file) = std::fs::File::open(path) else {
             return Ok(false);
         };
+        let Ok(meta) = file.metadata() else {
+            return Ok(false);
+        };
+        if !driver_cache_size_ok(meta.len()) {
+            return Ok(false);
+        }
+        let len = meta.len() as usize;
+        let mut data = Vec::new();
+        if data.try_reserve_exact(len).is_err() {
+            return Ok(false);
+        }
+        data.resize(len, 0);
+        if file.read_exact(&mut data).is_err() {
+            return Ok(false);
+        }
         let props = unsafe { self.instance.get_physical_device_properties(self.pdev) };
         if !compatible_pipeline_cache_header(&data, &props) {
             return Ok(false);
         }
         let _cache = self
             .pipeline_cache_lock
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let ci = vk::PipelineCacheCreateInfo::default().initial_data(&data);
@@ -3770,7 +4562,7 @@ impl ComputeRunner {
         let data = {
             let _cache = self
                 .pipeline_cache_lock
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner());
             unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache)? }
         };
@@ -3799,6 +4591,16 @@ impl ComputeRunner {
                     .size(n)
             })
             .collect();
+        {
+            let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if unsafe {
+                self.record_transfer_in_batch(|dev, cmd| {
+                    dev.cmd_copy_buffer(cmd, src, dst, &copies);
+                })
+            }? {
+                return Ok(());
+            }
+        }
         self.one_shot(|_, cmd| unsafe {
             // Earlier shader and host writes before the copy; host reads after.
             let before = [vk::MemoryBarrier2::default()
@@ -3827,6 +4629,107 @@ impl ComputeRunner {
         })
     }
 
+    /// Fills `[offset, offset + size)` of `dst` with repeating 32-bit `value`
+    /// on the GPU (`vkCmdFillBuffer`). `offset` and `size` must be 4-byte aligned.
+    pub fn fill_buffer(
+        &self,
+        dst: vk::Buffer,
+        offset: u64,
+        size: u64,
+        value: u32,
+    ) -> Result<(), GpuError> {
+        if size == 0 {
+            return Ok(());
+        }
+        if offset % 4 != 0 || size % 4 != 0 {
+            return Err(GpuError::Unsupported(
+                "fill_buffer requires 4-byte aligned offset and size",
+            ));
+        }
+        {
+            let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if unsafe {
+                self.record_transfer_in_batch(|dev, cmd| {
+                    dev.cmd_fill_buffer(cmd, dst, offset, size, value);
+                })
+            }? {
+                return Ok(());
+            }
+        }
+        self.one_shot(|_, cmd| unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&before),
+            );
+            self.device.cmd_fill_buffer(cmd, dst, offset, size, value);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                )
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+            self.device
+                .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
+        })
+    }
+
+    /// Writes an 8-byte little-endian `value` at `offset` of `dst` on the GPU
+    /// (`vkCmdUpdateBuffer`). `offset` must be 4-byte aligned.
+    pub fn update_buffer_u64(
+        &self,
+        dst: vk::Buffer,
+        offset: u64,
+        value: u64,
+    ) -> Result<(), GpuError> {
+        if offset % 4 != 0 {
+            return Err(GpuError::Unsupported(
+                "update_buffer_u64 requires 4-byte aligned offset",
+            ));
+        }
+        let bytes = value.to_le_bytes();
+        {
+            let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if unsafe {
+                self.record_transfer_in_batch(|dev, cmd| {
+                    dev.cmd_update_buffer(cmd, dst, offset, &bytes);
+                })
+            }? {
+                return Ok(());
+            }
+        }
+        self.one_shot(|_, cmd| unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&before),
+            );
+            self.device.cmd_update_buffer(cmd, dst, offset, &bytes);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS,
+                )
+                .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+            self.device
+                .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
+        })
+    }
+
     /// Returns `true` when the Vulkan physical device supports depth bounds testing.
     pub fn depth_bounds_supported(&self) -> bool {
         self.depth_bounds
@@ -3840,7 +4743,25 @@ impl ComputeRunner {
 
     /// Reads a real calibrated GPU timestamp in nanoseconds using a Vulkan
     /// `QueryType::TIMESTAMP` query pool and `vkCmdWriteTimestamp`.
+    ///
+    /// Calibrates once against the GPU clock and interpolates subsequent calls
+    /// from the monotonic host clock to avoid draining the GPU pipeline on
+    /// every title profiler timestamp query (set `STRATA_EXACT_TIMESTAMPS=1`
+    /// to query the GPU every time).
     pub fn query_gpu_timestamp_ns(&self) -> Result<u64, GpuError> {
+        static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let exact = cfg!(test)
+            || *EXACT.get_or_init(|| {
+                crate::envx::var("STRATA_EXACT_TIMESTAMPS").is_ok_and(|v| v.trim() == "1")
+            });
+        if !exact
+            && let Some((gpu_ns, origin)) = *self
+                .timestamp_calibration
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            return Ok(gpu_ns.saturating_add(origin.elapsed().as_nanos() as u64));
+        }
         unsafe {
             let props = self.instance.get_physical_device_properties(self.pdev);
             if props.limits.timestamp_period <= 0.0 {
@@ -3872,7 +4793,14 @@ impl ComputeRunner {
             self.device.destroy_query_pool(pool, None);
             query_res?;
             let period_ns = f64::from(props.limits.timestamp_period);
-            Ok((ticks[0] as f64 * period_ns) as u64)
+            let ns = (ticks[0] as f64 * period_ns) as u64;
+            if !exact {
+                *self
+                    .timestamp_calibration
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((ns, std::time::Instant::now()));
+            }
+            Ok(ns)
         }
     }
 
@@ -3934,9 +4862,11 @@ impl ComputeRunner {
             None => cmds,
         };
         let result = if all.is_empty() {
-            Ok(())
+            self.wait_in_flight().map_err(ParallelDispatchError::from)
         } else {
-            unsafe { self.submit_now_and_wait(all, wait) }
+            let r = unsafe { self.submit_now_and_wait(all, wait) };
+            let _ = self.wait_in_flight();
+            r
         };
         if let Some(p) = pending {
             self.release_pending(p);
@@ -4067,7 +4997,7 @@ impl ComputeRunner {
             return Ok(());
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let per_worker = jobs.len().div_ceil(threads.min(4));
+        let per_worker = jobs.len().div_ceil(threads);
         let mut buffers = Vec::new();
         let record_group = |group: &[T], cmd| unsafe {
             self.device.begin_command_buffer(
@@ -4320,7 +5250,7 @@ impl ComputeRunner {
         }
     }
 
-    fn record_in_flight_submission(
+    pub(crate) fn record_in_flight_submission(
         &self,
         submission_id: u64,
         cmd_count: usize,
@@ -4341,7 +5271,7 @@ impl ComputeRunner {
         });
     }
 
-    fn finish_in_flight_submission(&self, submission_id: u64) {
+    pub(crate) fn finish_in_flight_submission(&self, submission_id: u64) {
         let mut flights = self
             .in_flight_submissions
             .lock()
@@ -4358,6 +5288,38 @@ impl ComputeRunner {
     /// waits). After 10 s, logs unfinished in-flight submissions/pipelines and
     /// checks `collect_device_fault_diagnostic()`.
     pub(crate) unsafe fn wait_fence_sliced(&self, fence: vk::Fence) -> Result<(), vk::Result> {
+        let started = std::time::Instant::now();
+        let marks_before = self.gpu_markers.read_work_marks();
+        let result = unsafe { self.wait_fence_sliced_inner(fence) };
+        // As larp's host submission check: Windows resets a GPU whose work
+        // runs for about 2 s, so work that takes a large part of that is
+        // named while it still finishes.
+        let took = started.elapsed();
+        if took >= std::time::Duration::from_millis(250) {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+                let hint = self.last_bound_pipeline.load(Ordering::Relaxed);
+                let sh = self.last_bound_shader_hash.load(Ordering::Relaxed);
+                let marks_after = self.gpu_markers.read_work_marks();
+                let blame = |m: Option<(u32, u32)>| {
+                    m.map(|(reached, _)| reached)
+                        .and_then(crate::pipeline_refused::work::pipeline_of)
+                        .map(|(id, kind)| format!("{kind} {id:016x}"))
+                        .unwrap_or_else(|| "-".into())
+                };
+                eprintln!(
+                    "[strata] slow GPU wait: {} ms (work reached/finished {:?} -> {:?}, last work {}, last bound pipeline {hint:#x}, shader {sh:#018x})",
+                    took.as_millis(),
+                    marks_before,
+                    marks_after,
+                    blame(marks_after),
+                );
+            }
+        }
+        result
+    }
+
+    unsafe fn wait_fence_sliced_inner(&self, fence: vk::Fence) -> Result<(), vk::Result> {
         let _stall =
             crate::stall::enter_wait(crate::stall::WaitKind::FenceWait, vk::Handle::as_raw(fence));
         wait_fence_sliced_driver(
@@ -4530,6 +5492,76 @@ impl ComputeRunner {
             .emit_marker(cmd, submission, list, command, kind)
     }
 
+    /// Marks the start of one draw or dispatch with `pipeline` (when work
+    /// markers are on); pass the result to [`Self::end_work`] after it.
+    pub(crate) unsafe fn begin_work(
+        &self,
+        cmd: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
+        kind: &'static str,
+    ) -> Option<u32> {
+        if !self.gpu_markers.marks_work() {
+            return None;
+        }
+        let id = crate::pipeline_refused::work::id_of(vk::Handle::as_raw(pipeline));
+        let seq = crate::pipeline_refused::work::next(id, kind);
+        self.gpu_markers.mark_work(cmd, seq, false);
+        Some(seq)
+    }
+
+    pub(crate) unsafe fn end_work(&self, cmd: vk::CommandBuffer, seq: Option<u32>) {
+        if let Some(seq) = seq {
+            self.gpu_markers.mark_work(cmd, seq, true);
+        }
+    }
+
+    /// After a device loss: names the pipelines of work the GPU reached but
+    /// did not finish. None is refused for it (MiniXS `tdr.rs`: a device
+    /// removal is reported, never held against a pipeline): with Windows'
+    /// default `TdrDelay` of 2 s a slow but correct job is reset the same
+    /// way as a hung one, and refusing it skips work the title needs. Runs
+    /// 222-235 refused 28 pipelines so (47 dispatches skipped in run 235,
+    /// whose objects the title then read unfilled). Pipelines whose
+    /// compile crashed the driver are still refused (`driver_crash`).
+    /// `STRATA_REFUSE_ON_DEVICE_LOSS=1` refuses the first one, as before.
+    fn blame_lost_work(&self) {
+        let Some((reached, finished)) = self.gpu_markers.read_work_marks() else {
+            return;
+        };
+        eprintln!("[strata] device lost: last work reached #{reached}, last finished #{finished}");
+        let mut culprit = None;
+        for seq in finished.wrapping_add(1)..=reached.max(finished.wrapping_add(1)) {
+            if seq > finished.wrapping_add(32) {
+                break;
+            }
+            if let Some((id, kind)) = crate::pipeline_refused::work::pipeline_of(seq) {
+                match crate::pipeline_refused::work::groups_of(seq) {
+                    Some(g) => eprintln!(
+                        "[strata]   unfinished #{seq}: {kind} pipeline {id:016x}, groups {g:?}"
+                    ),
+                    None => eprintln!("[strata]   unfinished #{seq}: {kind} pipeline {id:016x}"),
+                }
+                if culprit.is_none() && id != 0 {
+                    culprit = Some(id);
+                }
+            }
+        }
+        let Some(id) = culprit else { return };
+        if crate::envx::var("STRATA_REFUSE_ON_DEVICE_LOSS").is_ok_and(|v| v.trim() == "1") {
+            crate::pipeline_refused::driver_crash::record(id);
+            eprintln!(
+                "[strata] pipeline {id:016x} was running when the device was lost: it is refused from the next run on (STRATA_REFUSE_ON_DEVICE_LOSS=1)"
+            );
+            return;
+        }
+        let delay = crate::tdr::read_windows_tdr_registry()
+            .tdr_delay_secs
+            .map_or_else(|| "not set (2 s)".to_string(), |d| format!("{d} s"));
+        eprintln!(
+            "[strata] pipeline {id:016x} was running when the device was lost; not refused (a GPU reset can be a slow job past TdrDelay, here {delay})"
+        );
+    }
+
     /// Returns the highest-fidelity fault diagnostic backend active on this device.
     pub fn active_fault_backend(&self) -> crate::tdr::FaultMarkerBackend {
         if self.optional.device_fault {
@@ -4580,6 +5612,7 @@ impl ComputeRunner {
         }
         let diag = self.collect_device_fault_diagnostic();
         eprintln!("[strata] {}", diag.description);
+        self.blame_lost_work();
         if let Some((sub, list, cmd, kind)) = diag.decoded_marker {
             eprintln!(
                 "[strata] last GPU marker: submission={sub} list={list} command={cmd} kind={kind}"
@@ -4647,38 +5680,22 @@ impl ComputeRunner {
             .stats()
     }
 
-    /// Flush all pending coalesced barriers via a single `vkCmdPipelineBarrier2`
-    /// and advance the `Graphics` queue timeline in [`TimelineScheduler`].
+    /// Flush all pending coalesced barriers via a single `vkCmdPipelineBarrier2`.
+    /// When a persistent batch command buffer is open on this thread, records
+    /// the barrier inline with zero queue submission or CPU fence wait.
     pub fn flush_barriers(&self) -> Result<bool, GpuError> {
         let mut coalescer = self.barriers.lock().unwrap_or_else(|e| e.into_inner());
         if coalescer.is_empty() {
             return Ok(false);
         }
-        let (pool, cmd) = self.take_recording_buffer()?;
-        let result = unsafe {
-            (|| -> Result<(), GpuError> {
-                self.device.begin_command_buffer(
-                    cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )?;
-                coalescer.flush(&self.device, cmd);
-                self.device.end_command_buffer(cmd)?;
-                drop(coalescer);
-                // The buffer lives in its own transient pool, so it is borrowed
-                // for the wait and recycled below rather than freed from `cmd_pool`.
-                self.submit_buffers_and_wait(&[cmd], None)
-            })()
-        };
-        self.recycle_recording_buffer(pool, cmd);
-        result?;
-        let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
-        let plan = sched.plan_submit(
-            crate::queues::QueueKind::Graphics,
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-        );
-        sched.observe_completed(crate::queues::QueueKind::Graphics, plan.signal.value);
-        Ok(true)
+        if self.record_barriers_in_batch(&mut coalescer)? {
+            return Ok(true);
+        }
+        // No open batch command buffer on this thread: there is no unsubmitted
+        // GPU work in flight on this command stream to separate, so discard
+        // stale barriers instead of forcing a synchronous `submit_buffers_and_wait`.
+        let _ = coalescer.take_counts();
+        Ok(false)
     }
 
     /// Advance and observe a submission on `queue` in [`TimelineScheduler`].
@@ -4717,8 +5734,29 @@ pub const TRIM_WINDOW_FRAMES: u64 = 1800;
 
 impl Drop for ComputeRunner {
     fn drop(&mut self) {
+        // Background pipeline builds use `self`: let them end first.
+        self.gfx_async.drain(std::time::Duration::from_secs(60));
+        self.cs_async.drain(std::time::Duration::from_secs(60));
+        let _ = self.wait_in_flight();
         unsafe {
             let _ = self.device.device_wait_idle();
+            let kept = std::mem::take(
+                &mut *self
+                    .detile_scratch
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for k in kept.into_iter().flatten() {
+                self.destroy_bda_buffer_now(k.0);
+            }
+            let pooled = std::mem::take(
+                self.staging_pool
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for k in pooled {
+                self.destroy_bda_buffer_now(k.0);
+            }
             // The device is idle or lost, so every deferred release may run now.
             // Both retire threads must finish before the device is destroyed
             // below; their jobs may still reference it.
@@ -4896,6 +5934,10 @@ pub struct OptionalFeatures {
     pub swapchain_maintenance1: bool,
 }
 
+fn driver_cache_size_ok(len: u64) -> bool {
+    (32..=512 * 1024 * 1024).contains(&len)
+}
+
 fn compatible_pipeline_cache_header(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
     let Some(header) = data.get(..32) else {
         return false;
@@ -4909,6 +5951,10 @@ fn compatible_pipeline_cache_header(data: &[u8], props: &vk::PhysicalDevicePrope
 }
 
 // The allocation passed to Vulkan must fit within the caller-owned host range.
+/// Called with a host range before it is imported for the GPU (the
+/// runtime's texture watch opens read-only blocks there).
+pub static BEFORE_HOST_IMPORT: std::sync::OnceLock<fn(u64, u64)> = std::sync::OnceLock::new();
+
 fn valid_host_import_range(ptr: usize, size: u64, align: u64, required: u64) -> bool {
     ptr != 0
         && size != 0
@@ -4945,6 +5991,25 @@ mod host_import_range_tests {
 #[cfg(test)]
 mod driver_cache_tests {
     use super::*;
+
+    #[test]
+    fn driver_cache_size_accepts_warm_rx580_cache() {
+        assert!(driver_cache_size_ok(68_779_992));
+        assert!(!driver_cache_size_ok(31));
+        assert!(!driver_cache_size_ok(u64::MAX));
+    }
+
+    #[test]
+    #[ignore = "requires a compatible local Vulkan driver cache"]
+    fn load_existing_driver_cache() {
+        let file = std::env::var_os("STRATA_TEST_DRIVER_CACHE").expect("cache path");
+        let runner = ComputeRunner::new().expect("Vulkan device");
+        assert!(
+            runner
+                .load_pipeline_cache(std::path::Path::new(&file))
+                .unwrap()
+        );
+    }
 
     #[test]
     fn driver_cache_header_rejects_incompatible_identity_and_truncation() {
@@ -5695,5 +6760,187 @@ mod tier_pick_tests {
         assert_eq!(rt.lost_work.totals(), (1, 0, 0));
         assert_eq!(rt.lost_work.record_recovery(0x1234_5678, t0), 1);
         rt.on_frame_begin(1, 0);
+    }
+}
+
+/// Compute pipelines being compiled now, by key, for [`ComputeBuilding::enter`].
+static COMPUTE_BUILDING: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+static COMPUTE_BUILT: std::sync::Condvar = std::sync::Condvar::new();
+
+/// This thread's claim on compiling one compute pipeline.
+struct ComputeBuilding((u64, u32));
+
+impl ComputeBuilding {
+    /// How long a second asker waits for the compile already under way.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Claims `key`. `Ok(None)` when another thread is still compiling it
+    /// after [`Self::WAIT`]; `Err` carries nothing new (kept for `?` use).
+    /// `built` says whether the pipeline was finished meanwhile.
+    fn enter(
+        key: (u64, u32),
+        built: impl Fn() -> Option<vk::Pipeline>,
+    ) -> Result<Option<Self>, GpuError> {
+        let deadline = std::time::Instant::now() + Self::WAIT;
+        let mut building = COMPUTE_BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+        while building.contains(&key) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            building = COMPUTE_BUILT
+                .wait_timeout(building, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            if !building.contains(&key) && built().is_some() {
+                break;
+            }
+        }
+        building.push(key);
+        Ok(Some(Self(key)))
+    }
+}
+
+impl Drop for ComputeBuilding {
+    fn drop(&mut self) {
+        let mut building = COMPUTE_BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = building.iter().position(|k| *k == self.0) {
+            building.swap_remove(at);
+        }
+        COMPUTE_BUILT.notify_all();
+    }
+}
+
+/// Bytes of the null buffer: room for a large offset from a bad base.
+pub const NULL_BUFFER_BYTES: u64 = 16 << 20;
+static NULL_BUFFER_BDA: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// The null buffer's device address, once [`ComputeRunner::ensure_null_buffer`] made it.
+pub fn null_buffer_address() -> Option<u64> {
+    NULL_BUFFER_BDA.get().copied()
+}
+
+#[cfg(all(test, windows))]
+mod section_import_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[link(name = "kernelbase", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn VirtualAlloc2(
+            p: *mut c_void,
+            a: *mut c_void,
+            n: usize,
+            t: u32,
+            pr: u32,
+            x: *mut c_void,
+            c: u32,
+        ) -> *mut c_void;
+        fn MapViewOfFile3(
+            h: *mut c_void,
+            p: *mut c_void,
+            a: *mut c_void,
+            off: u64,
+            n: usize,
+            t: u32,
+            pr: u32,
+            x: *mut c_void,
+            c: u32,
+        ) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            f: *mut c_void,
+            s: *mut c_void,
+            p: u32,
+            hi: u32,
+            lo: u32,
+            n: *const u16,
+        ) -> *mut c_void;
+        fn VirtualFree(a: *mut c_void, n: usize, t: u32) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    const PAGE: usize = 0x10000;
+
+    /// Whether the driver imports title memory made of section views (one
+    /// section page shown at two addresses), and a GPU write through one
+    /// view is seen through the other.
+    #[test]
+    fn the_gpu_reads_and_writes_section_views_it_imported() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("section import test: no Vulkan device, skipped");
+            return;
+        };
+        unsafe {
+            let section = CreateFileMappingW(
+                -1isize as *mut c_void,
+                std::ptr::null_mut(),
+                0x04,
+                0,
+                (2 * PAGE) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            // MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
+            let base = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                3 * PAGE,
+                0x2000 | 0x40000,
+                1,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(base, 0);
+            // Split into three placeholders (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER).
+            assert_ne!(VirtualFree(base as *mut c_void, PAGE, 0x8000 | 0x2), 0);
+            assert_ne!(
+                VirtualFree((base + PAGE) as *mut c_void, PAGE, 0x8000 | 0x2),
+                0
+            );
+            // Page 0 at slots 0 and 1, page 1 at slot 2 (MEM_REPLACE_PLACEHOLDER).
+            for (slot, off) in [(0usize, 0u64), (1, 0), (2, PAGE as u64)] {
+                let v = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (base + slot * PAGE) as *mut c_void,
+                    off,
+                    PAGE,
+                    0x4000,
+                    0x04,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(v as usize, base + slot * PAGE, "map slot {slot}");
+            }
+            let a = std::slice::from_raw_parts_mut(base as *mut u8, 3 * PAGE);
+            a[..16].copy_from_slice(b"through view one");
+            assert_eq!(&a[PAGE..PAGE + 16], b"through view one");
+            let imported = runner.import_host_bda_buffer(base as *mut u8, (3 * PAGE) as u64);
+            let imported = match imported {
+                Ok(b) => b,
+                Err(e) => panic!("the driver refused section views: {e:?}"),
+            };
+            // GPU: slot 1 (page 0) -> slot 2 (page 1).
+            runner
+                .copy_buffer_regions(
+                    imported.buffer,
+                    imported.buffer,
+                    &[(PAGE as u64, 2 * PAGE as u64, 16)],
+                )
+                .unwrap();
+            assert_eq!(&a[2 * PAGE..2 * PAGE + 16], b"through view one");
+            // GPU: slot 2 -> slot 0 at +64: seen through slot 1.
+            runner
+                .copy_buffer_regions(
+                    imported.buffer,
+                    imported.buffer,
+                    &[(2 * PAGE as u64, 64, 16)],
+                )
+                .unwrap();
+            assert_eq!(&a[PAGE + 64..PAGE + 80], b"through view one");
+            eprintln!("section import test: imported and aliased on the GPU");
+        }
     }
 }

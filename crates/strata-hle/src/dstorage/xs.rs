@@ -255,6 +255,58 @@ mod opt {
     pub const RESERVED: u64 = !((1 << 24) - 1);
 }
 
+/// `STRATA_TRACE_PAGES=1`: physical-page arrays as read at enqueue and again
+/// at submit.
+pub(super) fn trace_pages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var("STRATA_TRACE_PAGES").is_ok_and(|v| v == "1"))
+}
+
+static PENDING_ARRAYS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Logs the page array at `ptr` (`count` entries) and, at enqueue, keeps it
+/// to be logged again at submit.
+pub(super) fn trace_pages(when: &str, ptr: usize, count: usize) {
+    if !trace_pages_on() {
+        return;
+    }
+    // SAFETY: the title's page array, `count` entries.
+    let pfns = unsafe { std::slice::from_raw_parts(ptr as *const u64, count.min(8)) };
+    if when == "enqueue" && !pfns.contains(&0) {
+        return;
+    }
+    let named: Vec<String> = pfns
+        .iter()
+        .map(|&p| {
+            format!(
+                "{p:#x}@{}",
+                crate::thunks::xmem_pfn_view(p).map_or("-".into(), |v| format!("{v:#x}"))
+            )
+        })
+        .collect();
+    eprintln!(
+        "[strata-pages] {when} {ptr:#x} n={count} [{}]",
+        named.join(" ")
+    );
+    if when == "enqueue" {
+        PENDING_ARRAYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((ptr, count));
+    }
+}
+
+/// At submit: every array enqueued since, as it reads now.
+pub(super) fn trace_pages_submit() {
+    if !trace_pages_on() {
+        return;
+    }
+    let all = std::mem::take(&mut *PENDING_ARRAYS.lock().unwrap_or_else(|e| e.into_inner()));
+    for (ptr, count) in all {
+        trace_pages("submit", ptr, count);
+    }
+}
+
 /// 64 KiB physical pages (`XMemAllocatePhysicalPages`).
 const PAGE_BYTES: u64 = 64 * 1024;
 
@@ -357,6 +409,7 @@ unsafe fn decode_mode(
             return Err(E_INVALIDARG);
         }
         let count = (first + u64::from(size)).div_ceil(PAGE_BYTES) as usize;
+        trace_pages("enqueue", r.destination as usize, count);
         if mode == PageListReadMode::AtSubmit {
             let list = PageDestinationList::Pfns {
                 list_ptr: r.destination as usize,
@@ -375,16 +428,28 @@ unsafe fn decode_mode(
         }
         // SAFETY: the caller's page array names every page the bytes reach.
         let pfns = unsafe { std::slice::from_raw_parts(r.destination as *const u64, count) };
-        let mut rows = Vec::with_capacity(count);
-        let mut left = u64::from(size);
-        for (i, &pfn) in pfns.iter().enumerate() {
-            let offset = if i == 0 { first } else { 0 };
-            let base = pfn_view(pfn).ok_or(error::ACCESS_VIOLATION)?;
-            let len = (PAGE_BYTES - offset).min(left);
-            rows.push(((base + offset) as usize, len as usize));
-            left -= len;
+        match super::pfn_rows(pfns, first, size, &pfn_view, |_| Vec::new()) {
+            Some(d) => d,
+            None => {
+                static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    let named: Vec<String> = pfns
+                        .iter()
+                        .map(|&p| {
+                            format!(
+                                "{p:#x}:{}",
+                                pfn_view(p).map_or("-".into(), |v| format!("{v:#x}"))
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "[strata-dstorage] page destination unresolved: first={first:#x} size={size:#x} pages=[{}]",
+                        named.join(" ")
+                    );
+                }
+                return Err(error::ACCESS_VIOLATION);
+            }
         }
-        Destination::Rows(rows)
     } else {
         if r.destination == 0 {
             return Err(E_INVALIDARG);
@@ -509,25 +574,43 @@ unsafe extern "system" fn xq_enqueue_request(this: *mut c_void, req: *const Requ
         // SAFETY: a non-null source word of a file request is an `IDStorageFileX`.
         (p != 0).then(|| Arc::clone(&unsafe { com::<Arc<FileInner>>(p as *mut c_void) }.inner))
     };
-    match unsafe {
-        decode_mode(
-            &r,
-            file,
-            crate::thunks::xmem_pfn_view,
-            page_list_read_mode(),
-        )
-    } {
-        Ok(d) => push_request(
-            q,
-            d.source,
-            d.format,
-            d.uncompressed,
-            d.intermediate,
-            d.destination,
-            r.cancellation_tag,
-        ),
+    let mode = page_list_read_mode();
+    match unsafe { decode_mode(&r, file, crate::thunks::xmem_pfn_view, mode) } {
+        Ok(d) => {
+            let aliases = if mode == PageListReadMode::AtEnqueue
+                && r.options & opt::DESTINATION_PAGES != 0
+            {
+                let first = r.destination_page_offset & 0xffff;
+                let count = (first + u64::from(r.destination_size)).div_ceil(PAGE_BYTES) as usize;
+                let list = PageDestinationList::Pfns {
+                    list_ptr: r.destination as usize,
+                    count,
+                    first,
+                    size: r.destination_size,
+                    view: crate::thunks::xmem_pfn_view,
+                };
+                // SAFETY: decode has validated this array while it remains valid at enqueue.
+                unsafe { list.snapshot_pfns() }
+                    .map_or_else(|_| Vec::new(), |owned| super::pfn_aliases(&owned))
+            } else {
+                Vec::new()
+            };
+            push_request(
+                q,
+                d.source,
+                d.format,
+                d.uncompressed,
+                d.intermediate,
+                d.destination,
+                r.cancellation_tag,
+                aliases,
+            )
+        }
         Err(hr) => {
-            if failure_details_enabled() {
+            static REJECTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if failure_details_enabled()
+                || REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32
+            {
                 eprintln!(
                     "[strata-dstorage] console request rejected: options=0x{:x} hr=0x{:08x}",
                     r.options, hr as u32

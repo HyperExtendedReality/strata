@@ -45,15 +45,14 @@ pub fn classify_dll(dll_name: &str) -> DllClass {
         | "xcurl.dll"
         | "chad.dll"
         | "xboxbvhbuilder.dll"
-        | "pixevt.dll" => DllClass::StrataHle,
+        | "pixevt.dll"
+        | "gameinput.dll" => DllClass::StrataHle,
 
         "kernel32.dll" | "kernelbase.dll" | "ntdll.dll" | "user32.dll" | "advapi32.dll"
         | "bcrypt.dll" | "crypt32.dll" | "ole32.dll" | "rpcrt4.dll" | "shell32.dll"
         | "shlwapi.dll" | "winhttp.dll" | "ws2_32.dll" | "iphlpapi.dll" | "xaudio2_9.dll"
-        | "mfplat.dll" | "mfreadwrite.dll" | "gameinput.dll" | "combase.dll" | "dbghelp.dll"
-        | "ncrypt.dll" | "sspicli.dll" | "cabinet.dll" | "avrt.dll" | "msvcp_win.dll" => {
-            DllClass::HostPassthrough
-        }
+        | "mfplat.dll" | "mfreadwrite.dll" | "combase.dll" | "dbghelp.dll" | "ncrypt.dll"
+        | "sspicli.dll" | "cabinet.dll" | "avrt.dll" | "msvcp_win.dll" => DllClass::HostPassthrough,
 
         s if s.starts_with("api-ms-win-")
             || s.starts_with("ext-ms-win-")
@@ -89,7 +88,7 @@ fn dir_has_file(dir: &std::path::Path, name: &str) -> bool {
 /// Runtime HLE state bridging `kernelx` (`XMem*`) and `d3d12_xs` calls onto
 /// Strata's 3-tier hybrid UMA + No-API Vulkan thin command lists.
 pub struct HleRuntime {
-    pub uma: UmaManager,
+    pub uma: std::sync::Arc<std::sync::Mutex<UmaManager>>,
     pub phys_pool: PhysicalPagePool,
     pub active_list: ThinCommandList,
     pub spare_va: strata_gpu::uma::SpareVaWindow,
@@ -117,8 +116,53 @@ impl HleRuntime {
         } else {
             None
         };
+        let uma = std::sync::Arc::new(std::sync::Mutex::new(UmaManager::new()));
+        if !cfg!(test) {
+            let _ = strata_gpu::runner::BEFORE_HOST_IMPORT
+                .set(|va, len| crate::tex_watch::open(va, len, false));
+            if crate::tex_watch::wanted() {
+                strata_gpu::uma::WRITE_WATCH_COMMITTED
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            strata_gpu::texture::set_watch(strata_gpu::texture::WatchFns {
+                arm: crate::tex_watch::arm,
+                token: crate::tex_watch::token,
+            });
+            let _ = strata_gpu::compilemem::MEMORY_NOTE.set(|| {
+                let (allocated, committed) = crate::phys_section::stats::now();
+                let slots = crate::phys_section::stats::slots().unwrap_or_default();
+                let (r, largest) = crate::xmem_reserve::RESERVATIONS
+                    .try_lock()
+                    .map(|t| (t.stats(), t.largest(8)))
+                    .unwrap_or_default();
+                static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                if !largest.is_empty() && last.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+                    *last = Some(std::time::Instant::now());
+                    let list: Vec<String> = largest
+                        .iter()
+                        .map(|(b, l, c, m, d)| {
+                            format!("{b:#x}+{}M chunk {}M: {}M{}", l >> 20, c >> 20, m >> 20, if *d { " demand" } else { "" })
+                        })
+                        .collect();
+                    crate::crash::log_line(&format!("memory: largest reservations: {}", list.join(", ")));
+                }
+                format!(
+                    "; title XMem allocations {} MiB, reservations {} MiB ({} MiB materialized, {} MiB committed for the CPU), physical pages {} MiB ({} MiB committed), slots: views {} MiB, private {} MiB, filler {} MiB",
+                    crate::xmem_reserve::tracked_bytes() >> 20,
+                    r.reserved_bytes >> 20,
+                    r.materialized_bytes >> 20,
+                    crate::pin_demand::cpu_only_bytes() >> 20,
+                    allocated >> 20,
+                    committed >> 20,
+                    slots.0 >> 20,
+                    slots.1 >> 20,
+                    slots.2 >> 20
+                )
+            });
+        }
         Self {
-            uma: UmaManager::new(),
+            uma,
             phys_pool: PhysicalPagePool::new(),
             active_list: ThinCommandList::new(),
             spare_va,
@@ -194,16 +238,17 @@ impl HleRuntime {
         requested_va: u64,
         size: u64,
     ) -> Result<(u64, u64), GpuError> {
-        let alloc_res = self.uma.xmem_alloc_identity(runner, requested_va, size);
-        let alloc = match alloc_res {
-            Ok(a) => a,
+        let mut uma = self.uma.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = match uma.xmem_alloc_identity(runner, requested_va, size) {
+            Ok(a) => (a.console_va, a.size, a.host_bda),
             Err(_) if self.spare_va.release() => {
-                self.uma.xmem_alloc_identity(runner, requested_va, size)?
+                let a = uma.xmem_alloc_identity(runner, requested_va, size)?;
+                (a.console_va, a.size, a.host_bda)
             }
             Err(e) => return Err(e),
         };
-        self.next_console_va = self.next_console_va.max(alloc.console_va + alloc.size);
-        Ok((alloc.console_va, alloc.host_bda))
+        self.next_console_va = self.next_console_va.max(alloc.0 + alloc.1);
+        Ok((alloc.0, alloc.2))
     }
 
     /// Like [`Self::xmem_virtual_alloc`], constrained to `[lowest, highest]` with
@@ -217,18 +262,19 @@ impl HleRuntime {
         size: u64,
         alignment: usize,
     ) -> Result<(u64, u64), GpuError> {
-        let alloc_res = self
-            .uma
-            .xmem_alloc_identity_in_range(runner, lowest, highest, size, alignment);
-        let alloc = match alloc_res {
-            Ok(a) => a,
-            Err(_) if lowest >= (1u64 << 32) && self.spare_va.release() => self
-                .uma
-                .xmem_alloc_identity_in_range(runner, lowest, highest, size, alignment)?,
+        let mut uma = self.uma.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = match uma.xmem_alloc_identity_in_range(runner, lowest, highest, size, alignment)
+        {
+            Ok(a) => (a.console_va, a.size, a.host_bda),
+            Err(_) if lowest >= (1u64 << 32) && self.spare_va.release() => {
+                let a =
+                    uma.xmem_alloc_identity_in_range(runner, lowest, highest, size, alignment)?;
+                (a.console_va, a.size, a.host_bda)
+            }
             Err(e) => return Err(e),
         };
-        self.next_console_va = self.next_console_va.max(alloc.console_va + alloc.size);
-        Ok((alloc.console_va, alloc.host_bda))
+        self.next_console_va = self.next_console_va.max(alloc.0 + alloc.1);
+        Ok((alloc.0, alloc.2))
     }
 
     /// Promotes a private CPU constant-buffer 64 KiB page written after submission
@@ -238,14 +284,14 @@ impl HleRuntime {
             return None;
         }
         let page_va = addr & !(strata_gpu::uma::LateCbvPromoter::PAGE_BYTES - 1);
-        self.uma
-            .xmem_alloc_identity(
-                runner,
-                page_va,
-                strata_gpu::uma::LateCbvPromoter::PAGE_BYTES,
-            )
-            .ok()
-            .map(|a| a.host_bda)
+        let mut uma = self.uma.lock().unwrap_or_else(|e| e.into_inner());
+        uma.xmem_alloc_identity(
+            runner,
+            page_va,
+            strata_gpu::uma::LateCbvPromoter::PAGE_BYTES,
+        )
+        .ok()
+        .map(|a| a.host_bda)
     }
 
     /// Auto-triggers `promote_late_cbv()` on post-submit VEH or write-watch faults.
@@ -256,11 +302,17 @@ impl HleRuntime {
     /// Emulates `xmem!XMemFree` / `XMemFreeDefault`, releasing both the Vulkan BDA
     /// buffer and the underlying host allocation.
     pub fn xmem_free(&mut self, runner: &ComputeRunner, addr: u64) -> bool {
-        self.uma.free_allocation(runner, addr)
+        self.uma
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free_allocation(runner, addr)
     }
 
     pub fn shutdown(&mut self, runner: &ComputeRunner) {
-        self.uma.destroy_all(runner);
+        self.uma
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .destroy_all(runner);
     }
 }
 
@@ -278,6 +330,7 @@ mod tests {
     fn classifies_console_vs_host_dlls() {
         assert_eq!(classify_dll("d3d12_xs.dll"), DllClass::StrataHle);
         assert_eq!(classify_dll("KERNELX.DLL"), DllClass::StrataHle);
+        assert_eq!(classify_dll("gameinput.dll"), DllClass::StrataHle);
         assert_eq!(classify_dll("kernelbase.dll"), DllClass::HostPassthrough);
         assert_eq!(
             classify_dll("api-ms-win-core-synch-l1-2-0.dll"),

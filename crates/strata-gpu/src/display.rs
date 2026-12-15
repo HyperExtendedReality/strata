@@ -16,6 +16,47 @@ use crate::images::{GpuImage, ImageBindings, aspect_of, barrier_image};
 use crate::runner::ComputeRunner;
 use crate::swapchain::SurfaceHandle;
 
+/// Converts a premultiplied SDR sRGB RGBA pixel (`[0.0, 1.0]`) to premultiplied
+/// HDR10 ST.2084 PQ in Rec.2020 primaries at `paper_white_nits` (matching
+/// `vodka/crates/larp-gpu/src/planes.rs`).
+pub fn sdr_to_hdr10_pq_rgba(rgba: [f32; 4], paper_white_nits: f32) -> [f32; 4] {
+    let a = rgba[3].clamp(0.0, 1.0);
+    if a <= 1e-6 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let srgb_to_linear = |c: f32| -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let r = srgb_to_linear(rgba[0] / a);
+    let g = srgb_to_linear(rgba[1] / a);
+    let b = srgb_to_linear(rgba[2] / a);
+    // ITU-R BT.709 -> BT.2020 linear matrix.
+    let r2020 = 0.627404 * r + 0.329283 * g + 0.043313 * b;
+    let g2020 = 0.069097 * r + 0.919540 * g + 0.011362 * b;
+    let b2020 = 0.016391 * r + 0.088013 * g + 0.895595 * b;
+    let scale = (paper_white_nits.max(1.0) / 10_000.0).clamp(0.0, 1.0);
+    let linear_to_pq = |v: f32| -> f32 {
+        const M1: f32 = 2610.0 / 16384.0;
+        const M2: f32 = 2523.0 / 32.0;
+        const C1: f32 = 3424.0 / 4096.0;
+        const C2: f32 = 2413.0 / 128.0;
+        const C3: f32 = 2392.0 / 128.0;
+        let y = (v * scale).clamp(0.0, 1.0).powf(M1);
+        ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
+    };
+    [
+        linear_to_pq(r2020) * a,
+        linear_to_pq(g2020) * a,
+        linear_to_pq(b2020) * a,
+        a,
+    ]
+}
+
 /// Renders display planes in submission order into a distinct colour image.
 /// The base is opaque and subsequent planes use premultiplied alpha.
 pub fn compose_planes(
@@ -674,11 +715,11 @@ pub fn upscale_image(
             "upscale: 8-bit RGBA / BGRA images only",
         ));
     }
-    let easu = runner.pipeline_for(
+    let easu = runner.pipeline_for_now(
         &crate::passes::spirv_words(strata_runtime_shaders::UPSCALE_EASU_SPV),
         None,
     )?;
-    let rcas = runner.pipeline_for(
+    let rcas = runner.pipeline_for_now(
         &crate::passes::spirv_words(strata_runtime_shaders::UPSCALE_RCAS_SPV),
         None,
     )?;
@@ -805,7 +846,7 @@ fn region_pass(
     push: impl FnOnce(u64) -> Vec<u8>,
 ) -> Result<(), GpuError> {
     let [x, y, w, h] = rect;
-    let pipeline = runner.pipeline_for(&crate::passes::spirv_words(spv), None)?;
+    let pipeline = runner.pipeline_for_now(&crate::passes::spirv_words(spv), None)?;
     let buf = runner.alloc_vram_bda_buffer(u64::from(w) * u64::from(h) * bpp, &[])?;
     let pc = push(buf.bda);
     let layout = runner.pipe_layout;
@@ -1065,7 +1106,7 @@ impl SdrFallback {
         for word in [hdr.width, hdr.height, source_format, u32::from(encode_srgb)] {
             push.extend(word.to_le_bytes());
         }
-        let pipeline = runner.pipeline_for(
+        let pipeline = runner.pipeline_for_now(
             &crate::passes::spirv_words(strata_runtime_shaders::HDR_TO_SDR_SPV),
             None,
         )?;

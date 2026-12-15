@@ -16,7 +16,7 @@ use crate::xmem_phys::XMEM_PAGE_BYTES;
 
 /// Global HLE runtime state accessed by `extern "system"` console thunks.
 struct GlobalHle {
-    runner: ComputeRunner,
+    runner: std::sync::Arc<ComputeRunner>,
     runtime: HleRuntime,
 }
 
@@ -42,7 +42,7 @@ struct GlobalGdk {
 // SAFETY: GlobalHle is exclusively accessed behind a Mutex.
 unsafe impl Send for GlobalHle {}
 
-static GLOBAL_HLE: OnceLock<Mutex<GlobalHle>> = OnceLock::new();
+static GLOBAL_HLE: OnceLock<Option<Mutex<GlobalHle>>> = OnceLock::new();
 static GLOBAL_AUDIO: OnceLock<Mutex<GlobalAudio>> = OnceLock::new();
 static GLOBAL_GDK: OnceLock<Mutex<GlobalGdk>> = OnceLock::new();
 static AUDIO_STUB_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -72,15 +72,51 @@ fn with_audio<R>(f: impl FnOnce(&mut GlobalAudio) -> R) -> R {
     f(&mut lock.lock().unwrap())
 }
 
-fn with_hle<R>(f: impl FnOnce(&mut GlobalHle) -> R) -> Option<R> {
-    let lock = GLOBAL_HLE.get_or_init(|| {
-        let runner = ComputeRunner::new().expect("Vulkan 1.3 BDA runner required for HLE");
-        Mutex::new(GlobalHle {
-            runner,
-            runtime: HleRuntime::new(),
+thread_local! {
+    static IN_HLE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn global_hle() -> Option<&'static Mutex<GlobalHle>> {
+    GLOBAL_HLE
+        .get_or_init(|| {
+            let adapter = crate::config::runtime().gpu_adapter.clone();
+            let runner = ComputeRunner::new_on(adapter.as_deref())
+                .or_else(|_| ComputeRunner::new())
+                .ok()?;
+            Some(Mutex::new(GlobalHle {
+                runner: std::sync::Arc::new(runner),
+                runtime: HleRuntime::new(),
+            }))
         })
-    });
-    Some(f(&mut lock.lock().unwrap()))
+        .as_ref()
+}
+
+fn with_hle<R>(f: impl FnOnce(&mut GlobalHle) -> R) -> Option<R> {
+    let lock = global_hle()?;
+    struct HleLockDepthGuard(bool);
+    impl Drop for HleLockDepthGuard {
+        fn drop(&mut self) {
+            IN_HLE_LOCK.with(|c| c.set(self.0));
+        }
+    }
+    let mut guard = lock.lock().unwrap();
+    let prev = IN_HLE_LOCK.with(|c| c.replace(true));
+    let _depth = HleLockDepthGuard(prev);
+    Some(f(&mut guard))
+}
+
+/// Returns the shared Vulkan runner and UMA manager used by HLE XMem thunks so
+/// the D3D12 device runs on the exact same `VkDevice` and GPUVM mappings.
+pub(crate) fn shared_gpu_and_uma() -> Option<(
+    std::sync::Arc<ComputeRunner>,
+    std::sync::Arc<std::sync::Mutex<strata_gpu::uma::UmaManager>>,
+)> {
+    with_hle(|g| {
+        (
+            std::sync::Arc::clone(&g.runner),
+            std::sync::Arc::clone(&g.runtime.uma),
+        )
+    })
 }
 
 pub fn audio_stub_call_count() -> u64 {
@@ -196,6 +232,11 @@ pub(crate) unsafe fn promote_host_execute_readwrite(addr: u64, len: usize) {
         if addr == 0 || len == 0 {
             return;
         }
+        // Slots of a placeholder reservation are separate allocations.
+        if crate::phys_section::enabled() && crate::phys_section::managed(addr) {
+            crate::phys_section::protect(addr, len as u64, PAGE_EXECUTE_READWRITE);
+            return;
+        }
         let real = crate::loader::host_export("kernel32.dll", "VirtualProtect");
         if real == 0 {
             return;
@@ -295,7 +336,57 @@ fn xmem_page_aligned(base: u64) -> bool {
 /// VA-only `XMemVirtualAlloc` reservation: each untouched chunk is committed
 /// in place and imported into a BDA, so the console address stays the host
 /// pointer. `None` when the range is not inside a reservation.
+/// Backs a physical-page mapping at `[va, va + len)`: committed for the CPU
+/// only, imported for the GPU when a GPU path asks for it
+/// ([`crate::pin_demand`]). The title maps its whole console budget this
+/// way, its own heaps included, and pinning all of it at map time pinned
+/// some 9 GB a GPU never read.
+#[track_caller]
+fn map_commit(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
+    if crate::pin_demand::eager() {
+        return materialize_reserved_at(g, va, len, std::panic::Location::caller());
+    }
+    // Chunks already imported stay as they are; the rest is committed.
+    let ok = crate::xmem_reserve::commit_for_cpu(va, len)?;
+    if ok {
+        crate::pin_demand::note_cpu_only(len);
+    }
+    Some(ok)
+}
+
+/// Bytes imported per call site of [`materialize_reserved`] (diagnostics).
+static PIN_SITES: Mutex<std::collections::BTreeMap<String, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn note_pin_site(site: &std::panic::Location<'static>, bytes: u64) {
+    let mut m = PIN_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let before: u64 = m.values().sum();
+    *m.entry(format!(
+        "{}:{}",
+        site.file().rsplit(['/', '\\']).next().unwrap_or(""),
+        site.line()
+    ))
+    .or_default() += bytes;
+    if (before + bytes) >> 30 != before >> 30 {
+        let list: Vec<String> = m
+            .iter()
+            .map(|(l, b)| format!("{l}={:.2}G", *b as f64 / (1u64 << 30) as f64))
+            .collect();
+        crate::crash::log_line(&format!("UMA pinned by site: {}", list.join(" ")));
+    }
+}
+
+#[track_caller]
 fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
+    materialize_reserved_at(g, va, len, std::panic::Location::caller())
+}
+
+fn materialize_reserved_at(
+    g: &mut GlobalHle,
+    va: u64,
+    len: u64,
+    site: &'static std::panic::Location<'static>,
+) -> Option<bool> {
     // Another thread may be materializing an overlapping chunk: wait (bounded)
     // for it instead of reporting success before the pages are backed.
     for _ in 0..5000 {
@@ -307,33 +398,69 @@ fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
                 crate::xmem_reserve::with_table(|t| t.abort_chunk(base, generation, chunk_base));
                 continue;
             }
-            let ok = crate::xmem_reserve::commit_chunk(chunk_base, chunk_len) && {
+            let committed = crate::xmem_reserve::commit_chunk(chunk_base, chunk_len);
+            if !committed {
+                crate::crash::log_line(&format!(
+                    "materialize_reserved: commit_chunk({chunk_base:#x}, {chunk_len:#x}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let ok = if !committed {
+                Some(false)
+            } else {
+                let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
                 // SAFETY: committed read/write just above; it stays committed
                 // until the reservation is released, after this import is freed.
                 let guarded = strata_gpu::guard_blocks::enabled()
                     && unsafe {
-                        g.runtime.uma.xmem_import_committed_guarded(
+                        uma.xmem_import_committed_guarded(
                             &g.runner,
                             chunk_base as *mut u8,
                             chunk_len,
                         )
                     }
                     .is_ok();
-                guarded
-                    || unsafe {
-                        g.runtime.uma.xmem_import_committed_identity(
+                if guarded {
+                    Some(true)
+                } else {
+                    match unsafe {
+                        uma.xmem_import_committed_identity(
                             &g.runner,
                             chunk_base as *mut u8,
                             chunk_len,
                         )
+                    } {
+                        Ok(_) => Some(true),
+                        Err(e) => {
+                            // The driver pins no more host memory (some 15 GB
+                            // on a 32 GB PC with an RX 580): leave the chunk
+                            // unmaterialized (abort_chunk) so future GPU VA
+                            // lookups can retry after reclamation, while
+                            // keeping the CPU pages committed.
+                            static LOGGED: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                                crate::crash::log_line(&format!(
+                                    "materialize_reserved: xmem_import_committed_identity({chunk_base:#x}, {chunk_len:#x}) failed: {e:?}; kept for the CPU only"
+                                ));
+                            }
+                            crate::xmem_reserve::with_table(|t| {
+                                t.abort_chunk(base, generation, chunk_base)
+                            });
+                            None
+                        }
                     }
-                    .is_ok()
+                }
+            };
+            let Some(ok) = ok else {
+                continue;
             };
             if !ok {
                 failed = true;
                 crate::xmem_reserve::with_table(|t| t.abort_chunk(base, generation, chunk_base));
                 continue;
             }
+            note_pin_site(site, chunk_len);
             let live =
                 crate::xmem_reserve::with_table(|t| t.complete_chunk(base, generation, chunk_base));
             if !live {
@@ -356,22 +483,64 @@ fn materialize_reserved(g: &mut GlobalHle, va: u64, len: u64) -> Option<bool> {
 /// releasing the targeted `< 4 GiB` startup cushion or `>= 4 GiB` `spare_va`
 /// and retrying once if the initial reservation fails.
 fn reserve_in_range_with_spare(lowest: u64, highest: u64, len: usize, align: usize) -> Option<u64> {
-    if let Some(base) = crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align) {
+    let mut chunk = crate::xmem_phys::section_split_bytes_from_env() as u64;
+    let explicit_section = crate::envx::var("STRATA_SECTION_MB").is_ok()
+        || crate::envx::var("VESPER_SECTION_MB").is_ok();
+    if !explicit_section && len > 64 * 1024 * 1024 {
+        chunk = chunk.min(16 * 1024 * 1024);
+    }
+    reserve_in_range_with_spare_chunk(lowest, highest, len, align, chunk)
+}
+
+fn reserve_in_range_with_spare_chunk(
+    lowest: u64,
+    highest: u64,
+    len: usize,
+    align: usize,
+    chunk: u64,
+) -> Option<u64> {
+    if let Some(base) =
+        crate::xmem_reserve::reserve_in_range_aligned_chunk(lowest, highest, len, align, chunk)
+    {
         return Some(base);
     }
     if highest <= u64::from(u32::MAX) && crate::xmem_phys::release_low_4gib_reservation() {
-        return crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align);
+        return crate::xmem_reserve::reserve_in_range_aligned_chunk(
+            lowest, highest, len, align, chunk,
+        );
     }
     if lowest >= (1u64 << 32) && with_hle(|g| g.runtime.spare_va.release()).unwrap_or(false) {
-        return crate::xmem_reserve::reserve_in_range_aligned(lowest, highest, len, align);
+        return crate::xmem_reserve::reserve_in_range_aligned_chunk(
+            lowest, highest, len, align, chunk,
+        );
     }
     None
 }
 
+/// Commits and imports the covering chunk when an access violation hits an
+/// uncommitted demand-commit XMem reservation.
+pub(crate) fn on_demand_commit_fault(fault_va: u64) -> bool {
+    let Some((chunk_base, chunk_len)) = crate::xmem_reserve::demand_chunk_at(fault_va) else {
+        return false;
+    };
+    if IN_HLE_LOCK.with(|c| c.get()) || !crate::pin_demand::eager() {
+        // The CPU touched it first: committed for the CPU only, pinned for
+        // the GPU when a GPU path asks for it (`crate::pin_demand`).
+        let ok = crate::xmem_reserve::commit_chunk(chunk_base, chunk_len);
+        if ok {
+            crate::pin_demand::note_cpu_only(chunk_len);
+        }
+        return ok;
+    }
+    with_hle(|g| materialize_reserved(g, fault_va, 1)).flatten() == Some(true)
+}
+
 /// Ensures any lazy VA-only `xmem_reserve` chunks overlapping `[va, va + len)`
 /// are committed and imported before a D3D12 console placement checks writability.
+#[track_caller]
 pub(crate) fn ensure_xmem_reserved_committed(va: u64, len: u64) -> bool {
-    with_hle(|g| materialize_reserved(g, va, len))
+    let site = std::panic::Location::caller();
+    with_hle(|g| materialize_reserved_at(g, va, len, site))
         .flatten()
         .unwrap_or(false)
 }
@@ -439,6 +608,28 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     // address when the low address space is exhausted.
     let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
     // Committing inside an existing VA-only reservation makes it Tier 1 in place.
+    // In a reserve-only one the asked range is committed first, exactly: the
+    // rest of its chunks may be the filler page (`xmem_reserve::commit_chunk`).
+    if commit && req_va != 0 && crate::xmem_reserve::with_table(|t| t.is_reserve_only(req_va)) {
+        if !crate::xmem_reserve::commit_exact(req_va, aligned_size as u64) {
+            crate::crash::log_line(&format!(
+                "XMemVirtualAlloc commit in a reservation ({req_va:#x} + {aligned_size:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+            return std::ptr::null_mut();
+        }
+        if !crate::pin_demand::eager() {
+            if has_execute_protect(protect) {
+                unsafe { promote_host_execute_readwrite(req_va, aligned_size) };
+                crate::xmem_reserve::set_protection(
+                    req_va,
+                    req_va.saturating_add(aligned_size as u64),
+                    protect,
+                );
+            }
+            return address;
+        }
+    }
     if commit
         && req_va != 0
         && let Some(ok) =
@@ -468,11 +659,30 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
             let chunk_bytes = crate::xmem_phys::section_split_bytes_from_env();
             if aligned_size > chunk_bytes {
                 // Large committed heaps (e.g. 2.2 GiB WC heap, 6.2 GiB streaming heap)
-                // are reserved in the console VA window and materialized in 64 MiB chunks
-                // so Vulkan host-pointer imports stay well under maxMemoryAllocationSize.
+                // are reserved in the console VA window. Non-executable heaps are
+                // demand-committed in 16 MiB chunks on first fault / GPU placement so
+                // multi-GiB address space does not exhaust host commit or GTT upfront.
                 let Some(len) = aligned_size.checked_next_multiple_of(XMEM_PAGE_BYTES) else {
                     return std::ptr::null_mut();
                 };
+                if !has_execute_protect(protect) {
+                    let demand_chunk = (chunk_bytes.min(16 * 1024 * 1024)) as u64;
+                    let Some(base) = reserve_in_range_with_spare_chunk(
+                        lowest,
+                        highest,
+                        len,
+                        align,
+                        demand_chunk,
+                    ) else {
+                        crate::crash::log_line(&format!(
+                            "XMemVirtualAlloc demand-reserve ({len:#x} bytes, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                        return std::ptr::null_mut();
+                    };
+                    crate::xmem_reserve::mark_demand_commit(base);
+                    return base as *mut c_void;
+                }
                 let Some(base) = reserve_in_range_with_spare(lowest, highest, len, align) else {
                     crate::crash::log_line(&format!(
                         "XMemVirtualAlloc commit-reserve ({len:#x} bytes, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
@@ -482,14 +692,12 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
                 };
                 let ok = with_hle(|g| materialize_reserved(g, base, len as u64)).flatten();
                 if ok == Some(true) {
-                    if has_execute_protect(protect) {
-                        unsafe { promote_host_execute_readwrite(base, len) };
-                        crate::xmem_reserve::set_protection(
-                            base,
-                            base.saturating_add(len as u64),
-                            protect,
-                        );
-                    }
+                    unsafe { promote_host_execute_readwrite(base, len) };
+                    crate::xmem_reserve::set_protection(
+                        base,
+                        base.saturating_add(len as u64),
+                        protect,
+                    );
                     return base as *mut c_void;
                 }
                 // SAFETY: `base` was just reserved above.
@@ -556,11 +764,16 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
         return std::ptr::null_mut();
     };
     let align = xmem_va_alignment(alloc_type, attributes);
+    let reserve_chunk =
+        (crate::xmem_phys::section_split_bytes_from_env().min(16 * 1024 * 1024)) as u64;
     let base = if let Some((lowest, highest)) = xmem_va_range(req_va, attributes) {
-        reserve_in_range_with_spare(lowest, highest, len, align)
+        reserve_in_range_with_spare_chunk(lowest, highest, len, align, reserve_chunk)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
+    if let Some(b) = base {
+        crate::xmem_reserve::mark_reserve_only(b);
+    }
     if base.is_none() {
         crate::crash::log_line(&format!(
             "XMemVirtualAlloc reserve ({len:#x} bytes, type {alloc_type:#x}, attr {attributes:#x}, low={low}) failed: {}",
@@ -571,6 +784,39 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
 }
 
 const MEM_DECOMMIT: u32 = 0x4000;
+
+/// Reclaims an idle 16 MiB-aligned chunk from a `reserve_only` reservation:
+/// flushes GPU work, frees its Vulkan UMA import, marks it unmaterialized in
+/// `xmem_reserve`, and decommits its OS pages while keeping the VA reservation.
+// TODO: wire into pager/mips chunk release once individual chunk reclamation is tracked.
+#[allow(dead_code)]
+pub(crate) fn try_reclaim_chunk(chunk_base: u64, chunk_len: u64) -> bool {
+    const CHUNK_ALIGN: u64 = 16 * 1024 * 1024;
+    if chunk_base == 0 || chunk_len < CHUNK_ALIGN || !chunk_base.is_multiple_of(CHUNK_ALIGN) {
+        return false;
+    }
+    let freed = with_hle(|g| {
+        if !crate::xmem_reserve::with_table(|t| t.unmaterialize_chunk(chunk_base)) {
+            return false;
+        }
+        let _ = g.runner.flush_batch();
+        g.runtime.xmem_free(&g.runner, chunk_base);
+        true
+    });
+    if freed != Some(true) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+        }
+        // SAFETY: `chunk_base..chunk_base+chunk_len` is a decommittable chunk
+        // inside a `reserve_only` reservation whose GPU import was just freed.
+        let _ = unsafe { VirtualFree(chunk_base as *mut c_void, chunk_len as usize, MEM_DECOMMIT) };
+    }
+    true
+}
 
 /// Placeholder reservations `XMemVirtualAlloc` handed out
 /// (`MEM_RESERVE_PLACEHOLDER`), as the title splits (`VirtualFree` with
@@ -626,8 +872,10 @@ fn xmem_reserve_placeholder(
     };
     let low = req_va == 0 && attributes & XMEM_VA_ATTR_32BIT != 0;
     let align = xmem_va_alignment(alloc_type, attributes);
+    let reserve_chunk =
+        (crate::xmem_phys::section_split_bytes_from_env().min(16 * 1024 * 1024)) as u64;
     let base = if let Some((lowest, highest)) = xmem_va_range(req_va, attributes) {
-        reserve_in_range_with_spare(lowest, highest, len, align)
+        reserve_in_range_with_spare_chunk(lowest, highest, len, align, reserve_chunk)
     } else {
         crate::xmem_reserve::reserve(req_va, len)
     };
@@ -638,6 +886,7 @@ fn xmem_reserve_placeholder(
         ));
         return std::ptr::null_mut();
     };
+    crate::xmem_reserve::mark_reserve_only(base);
     let placeholder_flags = alloc_type | crate::xmem_phys::MEM_RESERVE_PLACEHOLDER;
     match placeholders().reserve_placeholder(base as usize, len, placeholder_flags, PAGE_NOACCESS) {
         Ok(_) => base as *mut c_void,
@@ -699,11 +948,90 @@ fn xmem_replace_placeholder(
 /// placeholder splits, coalescing and releases of placeholders
 /// `XMemVirtualAlloc` handed out are done here; anything else goes to
 /// Windows.
+/// The extent `VirtualFree(address, size, free_type)` gives up: `size` bytes,
+/// or for a whole-allocation `MEM_RELEASE` (size 0) every region of the
+/// allocation `address` starts.
+fn freed_extent(address: u64, size: usize, free_type: u32) -> u64 {
+    if size != 0 || free_type & MEM_RELEASE == 0 {
+        return size as u64;
+    }
+    #[repr(C)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    unsafe extern "system" {
+        fn VirtualQuery(addr: *const c_void, info: *mut Mbi, len: usize) -> usize;
+    }
+    let mut cur = address as usize;
+    loop {
+        let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+        // SAFETY: a query only.
+        let n = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<Mbi>(),
+            )
+        };
+        if n == 0 {
+            break;
+        }
+        // SAFETY: filled by VirtualQuery.
+        let info = unsafe { info.assume_init() };
+        if info.alloc_base != address as usize || info.region_size == 0 {
+            break;
+        }
+        cur = info.base + info.region_size;
+    }
+    (cur as u64).saturating_sub(address)
+}
+
+/// Forgets the physical-page views inside a range being released or
+/// decommitted: the pages a DirectStorage request names by number must
+/// never land in whatever is allocated there next.
+pub(crate) fn forget_views_in(address: u64, len: u64) {
+    if address == 0 || len == 0 {
+        return;
+    }
+    if crate::envx::var("STRATA_KEEP_VIEWS").is_ok_and(|v| v == "1") {
+        return;
+    }
+    strata_gpu::watch::note("views forgotten", address, len);
+    let gone = with_hle(|g| {
+        let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+        let page = XMEM_PAGE_BYTES as u64;
+        let mut va = address & !(page - 1);
+        while va < address.saturating_add(len) {
+            crate::phys_home::before_unmap(&uma.address_space, va);
+            va += page;
+        }
+        crate::xmem_phys::with_page_map_lock(|| uma.address_space.unmap_views_in(address, len))
+    })
+    .unwrap_or(0);
+    if gone > 0 {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::crash::log_line(&format!(
+                "released {address:#x}+{len:#x}: forgot {gone} physical-page views"
+            ));
+        }
+    }
+}
+
 pub(crate) unsafe extern "system" fn kernel_virtual_free(
     address: *mut c_void,
     size: usize,
     free_type: u32,
 ) -> i32 {
+    // Readability answers cached across submissions no longer hold.
+    crate::d3d12x::invalidate_mapped_ranges();
     let (outcome, released) = {
         let mut table = placeholders();
         let outcome = table.free_placeholder(address as usize, size, free_type);
@@ -746,6 +1074,11 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free(
     if real == 0 {
         return 0;
     }
+    // Windows takes this memory back: views recorded in it are gone.
+    forget_views_in(
+        address as u64,
+        freed_extent(address as u64, size, free_type),
+    );
     // SAFETY: kernel32's `VirtualFree`, with the title's arguments.
     unsafe {
         std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, usize, u32) -> i32>(
@@ -1048,6 +1381,8 @@ pub(crate) unsafe extern "system" fn kernel_virtual_protect(
     new_protect: u32,
     old_protect: *mut u32,
 ) -> i32 {
+    // Readability answers cached across submissions no longer hold.
+    crate::d3d12x::invalidate_mapped_ranges();
     if !address.is_null() && size != 0 && xmem_range_owned(address as u64, size as u64) {
         // SAFETY: range is owned by XMem, handled by `xmem_virtual_protect`.
         return unsafe { xmem_virtual_protect(address, size, new_protect, old_protect) };
@@ -1120,7 +1455,8 @@ fn xmem_range_owned(address: u64, size: u64) -> bool {
         return false;
     };
     with_hle(|g| {
-        g.runtime.uma.host_ptr(address).is_some() && g.runtime.uma.host_ptr(last).is_some()
+        let uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+        uma.host_ptr(address).is_some() && uma.host_ptr(last).is_some()
     })
     .unwrap_or(false)
 }
@@ -1162,6 +1498,7 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
         materialized: chunks,
     } = outcome
     {
+        forget_views_in(address as u64, len);
         // Free the Tier 1 imports before their pages go away.
         let _ = with_hle(|g| {
             for chunk in chunks {
@@ -1278,31 +1615,97 @@ fn plan_remap(
 /// cannot be mapped is logged once.
 pub(crate) fn remap_pages(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pages: u32) -> i32 {
     let page = XMEM_PAGE_BYTES;
+    let started = std::time::Instant::now();
     let (plan, mut ok) = plan_remap(batches, pool, pool_pages);
     if plan.is_empty() {
         return crate::d3d12_abi::S_OK;
     }
     crate::d3d12x::invalidate_mapped_ranges();
+    if std::env::var_os("STRATA_TRACE_REMAP").is_some() {
+        let mut ranges = String::new();
+        for (dst, rs) in batches.iter().take(8) {
+            ranges.push_str(&format!(" dst={dst:#x}:{:?}", &rs[..rs.len().min(4)]));
+        }
+        crate::crash::log_line(&format!(
+            "TRACE_REMAP pool={pool:#x}+{pool_pages}p pages={} batches={}{ranges}",
+            plan.len(),
+            batches.len()
+        ));
+    }
     // Read the sources first: a fault in title memory may wait for a
-    // mapping call that holds the runtime's lock.
-    let sources: Vec<Option<Vec<u8>>> = plan
+    // mapping call that holds the runtime's lock. Each distinct pool page is
+    // read once: a `Repeat` range shows one page at many destinations, and
+    // snapshotting it per destination cost 64 KiB per page (gigabytes for a
+    // tiled heap filled with one constant page).
+    let mut snapshots: std::collections::HashMap<u64, Option<std::sync::Arc<[u8]>>> =
+        std::collections::HashMap::new();
+    let mut regions = crate::d3d12x::RegionCache::default();
+    let sources: Vec<Option<std::sync::Arc<[u8]>>> = plan
         .iter()
         .map(|&(_, action)| match action {
-            PageAction::Show(src) if crate::d3d12x::readable(src, page) => {
-                // SAFETY: checked readable.
-                Some(unsafe { std::slice::from_raw_parts(src as *const u8, page) }.to_vec())
-            }
-            _ => None,
+            // A section view's page is read where it is if it must be copied.
+            PageAction::Show(src) if crate::phys_section::is_view(src) => None,
+            PageAction::Show(src) => snapshots
+                .entry(src)
+                .or_insert_with(|| {
+                    regions.readable(src, page).then(|| {
+                        // SAFETY: checked readable.
+                        std::sync::Arc::from(unsafe {
+                            std::slice::from_raw_parts(src as *const u8, page)
+                        })
+                    })
+                })
+                .clone(),
+            PageAction::Unmap => None,
         })
         .collect();
+    drop(snapshots);
+    // An unmapped page reads zero. A destination that was never committed
+    // already reads zero once it is materialized on demand, so it is neither
+    // committed (a 64 MiB chunk each, imported into the GPU) nor cleared now.
+    let committed: Vec<bool> = plan
+        .iter()
+        .map(|&(to, action)| match action {
+            PageAction::Unmap => regions.writable(to, page),
+            PageAction::Show(_) => true,
+        })
+        .collect();
+    // Destinations shown as section views (nothing to copy).
+    let mut viewed = vec![false; plan.len()];
     let books = with_hle(|g| {
         let mut all = true;
-        for &(to, action) in &plan {
-            if materialize_reserved(g, to, page as u64) == Some(false) {
+        for (i, (&(to, action), &live)) in plan.iter().zip(&committed).enumerate() {
+            if let PageAction::Show(src) = action {
+                let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+                let space = &mut uma.address_space;
+                if let Some(pfn) = space.physical_page_at(src)
+                    && section_can_show(to, &[pfn])
+                {
+                    if space.physical_page_at(to) != Some(pfn) {
+                        crate::phys_home::before_unmap(space, to);
+                    }
+                    if section_show(to, pfn) {
+                        g.runtime.phys_pool.map_scatter(space, to, &[pfn]);
+                        viewed[i] = true;
+                        continue;
+                    }
+                }
+            }
+            if live && map_commit(g, to, page as u64) == Some(false) {
                 all = false;
                 continue;
             }
-            let space = &mut g.runtime.uma.address_space;
+            let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+            let space = &mut uma.address_space;
+            // The page shown at `to` until now keeps its bytes if this was
+            // its last view (the new bytes are copied in below).
+            let incoming = match action {
+                PageAction::Show(src) => space.physical_page_at(src),
+                PageAction::Unmap => None,
+            };
+            if space.physical_page_at(to) != incoming || incoming.is_none() {
+                crate::phys_home::before_unmap(space, to);
+            }
             match action {
                 PageAction::Show(src) => match space.physical_page_at(src) {
                     Some(pfn) => {
@@ -1316,19 +1719,48 @@ pub(crate) fn remap_pages(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pag
                     g.runtime.phys_pool.unmap_range(space, to, 1);
                 }
             }
+            // A view no more: a private page, which the copy below fills.
+            if live && crate::phys_section::is_view(to) {
+                section_unshow(to);
+            }
         }
+        renew_imports(g);
         all
     });
     ok &= books != Some(false);
-    for (&(to, action), bytes) in plan.iter().zip(&sources) {
-        if !crate::d3d12x::writable(to, page) {
+    // Materializing changed the regions: query them afresh.
+    let mut regions = crate::d3d12x::RegionCache::default();
+    for (((&(to, action), bytes), &live), &as_view) in
+        plan.iter().zip(&sources).zip(&committed).zip(&viewed)
+    {
+        if as_view {
+            continue;
+        }
+        if !live {
+            // Never committed: reads zero when materialized.
+            continue;
+        }
+        if !regions.writable(to, page) {
             ok = false;
             continue;
         }
+        strata_gpu::watch::note(
+            if matches!(action, PageAction::Unmap) {
+                "remap clear"
+            } else {
+                "remap copy"
+            },
+            to,
+            page as u64,
+        );
         // SAFETY: checked writable; `page` bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, page) };
         match (action, bytes) {
             (PageAction::Show(_), Some(b)) => dst.copy_from_slice(b),
+            (PageAction::Show(src), None) if crate::phys_section::is_view(src) => {
+                // SAFETY: a section view stays committed; distinct pages.
+                dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src as *const u8, page) })
+            }
             (PageAction::Show(_), None) => ok = false,
             (PageAction::Unmap, _) => dst.fill(0),
         }
@@ -1340,6 +1772,17 @@ pub(crate) fn remap_pages(batches: &[(u64, Vec<PageRemap>)], pool: u64, pool_pag
                 "CopyPageMappings*X: some pages were not mapped (pool {pool:#x}, {pool_pages} pages)"
             ));
         });
+    }
+    let took = started.elapsed();
+    if took.as_millis() >= 100 {
+        static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::crash::log_line(&format!(
+                "CopyPageMappings*X: slow remap: {} pages in {} ms",
+                plan.len(),
+                took.as_millis()
+            ));
+        }
     }
     crate::d3d12_abi::S_OK
 }
@@ -1414,11 +1857,18 @@ unsafe extern "system" fn xmem_unmap_physical_pages(
     }
     crate::d3d12x::invalidate_mapped_ranges();
     with_hle(|g| {
-        let unmapped = g.runtime.phys_pool.unmap_range(
-            &mut g.runtime.uma.address_space,
-            base_address as u64,
-            num_pages,
-        );
+        let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+        for i in 0..num_pages as u64 {
+            let va = base_address as u64 + i * XMEM_PAGE_BYTES as u64;
+            crate::phys_home::before_unmap(&uma.address_space, va);
+            section_unshow(va);
+        }
+        let unmapped =
+            g.runtime
+                .phys_pool
+                .unmap_range(&mut uma.address_space, base_address as u64, num_pages);
+        drop(uma);
+        renew_imports(g);
         i32::from(unmapped > 0)
     })
     .unwrap_or(0)
@@ -1743,6 +2193,14 @@ unsafe extern "system" fn xmem_allocate_physical_pages(
             );
             return 0;
         }
+        // One section for the batch: its pages are the same memory wherever
+        // they are shown. Refused, they are copied between views as before.
+        if crate::phys_section::enabled() && !crate::phys_section::alloc(&pfns) {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::crash::log_line("physical pages: falling back to copied views for a batch");
+            }
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(pfns.as_ptr(), page_array, pfns.len());
             *num_pages_ptr = pfns.len();
@@ -1764,10 +2222,15 @@ unsafe extern "system" fn xmem_free_physical_pages(
     }
     let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
     crate::d3d12x::invalidate_mapped_ranges();
+    for &pfn in pfns {
+        crate::phys_home::free(pfn);
+        crate::phys_section::free(pfn);
+    }
     with_hle(|g| {
+        let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
         g.runtime
             .phys_pool
-            .release_local_physical_pages(&mut g.runtime.uma.address_space, pfns);
+            .release_local_physical_pages(&mut uma.address_space, pfns);
         1
     })
     .unwrap_or(0)
@@ -1776,15 +2239,121 @@ unsafe extern "system" fn xmem_free_physical_pages(
 /// The address one virtual view of 64 KiB physical page `pfn` is mapped at
 /// (`XMemMapPhysicalPages`), for writes that name physical pages.
 pub(crate) fn xmem_pfn_view(pfn: u64) -> Option<u64> {
+    // A section's page: its home is every view of it.
+    if let Some(home) = crate::phys_section::home(pfn) {
+        return Some(home);
+    }
+    with_hle(|g| {
+        let uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+        match uma.address_space.views_of_physical_page(pfn).first() {
+            Some(&va) => Some(va),
+            // Shown nowhere: the page's bytes go to its home.
+            None => g
+                .runtime
+                .phys_pool
+                .is_allocated(pfn)
+                .then(|| crate::phys_home::home_of(pfn)),
+        }
+    })
+    .flatten()
+}
+
+/// Every virtual view of 64 KiB physical page `pfn` (each is a copy of the
+/// page: a write naming the page lands in all of them).
+pub(crate) fn xmem_pfn_views(pfn: u64) -> Vec<u64> {
     with_hle(|g| {
         g.runtime
             .uma
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .address_space
             .views_of_physical_page(pfn)
-            .first()
-            .copied()
+            .to_vec()
     })
-    .flatten()
+    .unwrap_or_default()
+}
+
+/// Shows page `pfn` at `va` as a view of its section (`crate::phys_section`):
+/// the same memory as every other view of it. False when it cannot be (the
+/// copy path runs then).
+fn section_show(va: u64, pfn: u64) -> bool {
+    crate::phys_section::enabled() && pfn != 0 && crate::phys_section::show(va, pfn)
+}
+
+/// The slot at `va` shows no page: a private page of its own (zero when it
+/// was a view). False when `va` is not in a placeholder reservation.
+fn section_unshow(va: u64) -> bool {
+    crate::phys_section::enabled()
+        && crate::phys_section::managed(va)
+        && crate::phys_section::private(va)
+}
+
+/// Whether every page of `pfns` can be shown as a section view at `va`
+/// (no slot needs committing first).
+fn section_can_show(va: u64, pfns: &[u64]) -> bool {
+    static COMMIT_FIRST: OnceLock<bool> = OnceLock::new();
+    if *COMMIT_FIRST
+        .get_or_init(|| crate::envx::var("STRATA_SECTIONS_COMMIT_FIRST").is_ok_and(|v| v == "1"))
+    {
+        return false;
+    }
+    crate::phys_section::enabled()
+        && crate::phys_section::managed(va)
+        && pfns
+            .iter()
+            .all(|&p| p == 0 || crate::phys_section::backs(p))
+}
+
+/// Coalesced renewal of GPU imports over physical-section slots that changed.
+/// Called before GPU command submission instead of synchronously inside every
+/// `XMemMapPhysicalPages` call, coalescing bursts of remaps in the same 16 MiB
+/// chunk into a single re-import.
+pub(crate) fn flush_phys_section_imports() {
+    let _ = with_hle(|g| renew_imports_now(g));
+}
+
+/// Deferred to [`flush_phys_section_imports`] at command-list replay start so
+/// bursts of physical-page remaps coalesce into a single 16 MiB re-import.
+fn renew_imports(_g: &mut GlobalHle) {}
+
+/// A GPU import pins the memory it found: imports over slots that changed
+/// are made again.
+fn renew_imports_now(g: &mut GlobalHle) {
+    if !crate::phys_section::enabled() {
+        return;
+    }
+    let changed = crate::phys_section::take_changed();
+    if changed.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+    let bases: std::collections::BTreeSet<u64> = changed
+        .iter()
+        .filter_map(|&at| uma.identity_import_at(at).map(|(b, _)| b))
+        .collect();
+    for base in bases {
+        // SAFETY: an import of committed title memory; the slots stay
+        // committed (views or private pages) until the reservation goes.
+        if !unsafe { uma.reimport_identity(&g.runner, base) } {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::crash::log_line(&format!(
+                    "physical pages: the GPU import at {base:#x} could not be made again"
+                ));
+            }
+        }
+    }
+    let took = started.elapsed();
+    if took.as_millis() >= 20 {
+        static SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::crash::log_line(&format!(
+                "physical pages: GPU imports renewed after a remap in {} ms",
+                took.as_millis()
+            ));
+        }
+    }
 }
 
 /// `PVOID XMemMapPhysicalPages(PVOID base_address, SIZE_T num_pages, const ULONG64* page_array)`
@@ -1801,6 +2370,9 @@ unsafe extern "system" fn xmem_map_physical_pages(
         || !xmem_page_aligned(base_address as u64)
         || !xmem_page_run_valid(base_address as u64, num_pages)
     {
+        crate::crash::log_line(&format!(
+            "XMemMapPhysicalPages({base_address:p}, {num_pages}) rejected invalid args"
+        ));
         return std::ptr::null_mut();
     }
     // Read the caller's page numbers before any lock is taken: a fault in
@@ -1811,11 +2383,20 @@ unsafe extern "system" fn xmem_map_physical_pages(
     crate::d3d12x::invalidate_mapped_ranges();
     let Some(pfns) = pfns else {
         return with_hle(|g| {
-            let _ = g.runtime.phys_pool.unmap_range(
-                &mut g.runtime.uma.address_space,
-                base_address as u64,
-                num_pages,
-            );
+            {
+                let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+                for i in 0..num_pages as u64 {
+                    let va = base_address as u64 + i * XMEM_PAGE_BYTES as u64;
+                    crate::phys_home::before_unmap(&uma.address_space, va);
+                    section_unshow(va);
+                }
+                let _ = g.runtime.phys_pool.unmap_range(
+                    &mut uma.address_space,
+                    base_address as u64,
+                    num_pages,
+                );
+            }
+            renew_imports(g);
             base_address
         })
         .unwrap_or(std::ptr::null_mut());
@@ -1825,34 +2406,64 @@ unsafe extern "system" fn xmem_map_physical_pages(
             .iter()
             .any(|&pfn| pfn != 0 && !g.runtime.phys_pool.is_allocated(pfn))
         {
+            crate::crash::log_line(&format!(
+                "XMemMapPhysicalPages({base_address:p}, {num_pages}) failed: unallocated PFN"
+            ));
             #[cfg(windows)]
             set_last_error(87); // ERROR_INVALID_PARAMETER
             return std::ptr::null_mut();
         }
         let len = (num_pages as u64) * (XMEM_PAGE_BYTES as u64);
-        if materialize_reserved(g, base_address as u64, len) == Some(false) {
+        strata_gpu::watch::note("xm map", base_address as u64, len);
+        let as_views = section_can_show(base_address as u64, &pfns);
+        if !as_views && map_commit(g, base_address as u64, len) == Some(false) {
+            crate::crash::log_line(&format!(
+                "XMemMapPhysicalPages({base_address:p}, {num_pages}) failed: materialize_reserved returned false"
+            ));
             return std::ptr::null_mut();
         }
+        strata_gpu::watch::note("xmem map view", base_address as u64, len);
+        let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
         let mut ok_pages = 0usize;
         for (i, &pfn) in pfns.iter().enumerate() {
             let page_va = (base_address as u64).wrapping_add((i as u64) * (XMEM_PAGE_BYTES as u64));
+            let shown = uma.address_space.physical_page_at(page_va);
+            if shown != Some(pfn) {
+                crate::phys_home::before_unmap(&uma.address_space, page_va);
+            }
             if pfn == 0 {
-                let _ =
-                    g.runtime
-                        .phys_pool
-                        .unmap_range(&mut g.runtime.uma.address_space, page_va, 1);
+                section_unshow(page_va);
+                let _ = g
+                    .runtime
+                    .phys_pool
+                    .unmap_range(&mut uma.address_space, page_va, 1);
                 ok_pages += 1;
+            } else if section_show(page_va, pfn) {
+                ok_pages += g
+                    .runtime
+                    .phys_pool
+                    .map_scatter(&mut uma.address_space, page_va, &[pfn]);
             } else {
-                ok_pages += g.runtime.phys_pool.map_scatter(
-                    &mut g.runtime.uma.address_space,
-                    page_va,
-                    &[pfn],
-                );
+                if as_views && !section_unshow(page_va) {
+                    continue;
+                }
+                ok_pages += g
+                    .runtime
+                    .phys_pool
+                    .map_scatter(&mut uma.address_space, page_va, &[pfn]);
+                if shown != Some(pfn) {
+                    crate::phys_home::after_map(&uma.address_space, pfn, page_va);
+                }
             }
         }
+        drop(uma);
+        renew_imports(g);
         if ok_pages == num_pages {
             base_address
         } else {
+            crate::crash::log_line(&format!(
+                "XMemMapPhysicalPages({base_address:p}, {num_pages}) failed: map_scatter mapped {ok_pages}/{num_pages}"
+            ));
             std::ptr::null_mut()
         }
     })
@@ -1915,14 +2526,17 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
             if pfn == 0 {
                 continue;
             }
-            match materialize_reserved(g, base, run.len() as u64 * page_bytes) {
+            if run.iter().all(|&(va, p)| section_can_show(va, &[p])) {
+                continue;
+            }
+            match map_commit(g, base, run.len() as u64 * page_bytes) {
                 Some(false) => return 0,
                 // A run can cross between reservations. Resolve those pages
                 // individually while leaving the existing views intact.
                 None if run.len() > 1 => {
                     if run
                         .iter()
-                        .any(|&(va, _)| materialize_reserved(g, va, page_bytes) == Some(false))
+                        .any(|&(va, _)| map_commit(g, va, page_bytes) == Some(false))
                     {
                         return 0;
                     }
@@ -1930,9 +2544,34 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
                 _ => {}
             }
         }
+        strata_gpu::watch::note("xm scatter", wanted[0].0, wanted.len() as u64);
+        let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+        let changed: Vec<(u64, u64)> = wanted
+            .iter()
+            .copied()
+            .filter(|&(va, pfn)| uma.address_space.physical_page_at(va) != Some(pfn))
+            .collect();
+        for &(va, _) in &changed {
+            crate::phys_home::before_unmap(&uma.address_space, va);
+        }
+        for &(va, pfn) in &changed {
+            if pfn == 0 {
+                section_unshow(va);
+            } else if !section_show(va, pfn) && section_can_show(va, &[pfn]) {
+                // Not shown as a view after all: a committed slot for the copy.
+                section_unshow(va);
+            }
+        }
         g.runtime
             .phys_pool
-            .apply_guest_scatter(&mut g.runtime.uma.address_space, &wanted);
+            .apply_guest_scatter(&mut uma.address_space, &wanted);
+        for &(va, pfn) in &changed {
+            if pfn != 0 && uma.address_space.physical_page_at(va) == Some(pfn) {
+                crate::phys_home::after_map(&uma.address_space, pfn, va);
+            }
+        }
+        drop(uma);
+        renew_imports(g);
         1
     })
     .unwrap_or(0)
@@ -1968,6 +2607,7 @@ unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats
 pub(crate) fn active_physical_memory_bytes() -> u64 {
     GLOBAL_HLE
         .get()
+        .and_then(|o| o.as_ref())
         .and_then(|m| m.try_lock().ok())
         .map(|g| (g.runtime.phys_pool.active_pages() as u64).saturating_mul(XMEM_PAGE_BYTES as u64))
         .unwrap_or(0)
@@ -1975,7 +2615,7 @@ pub(crate) fn active_physical_memory_bytes() -> u64 {
 
 /// Active console profile's title memory budget (13.5 GiB Series X / 8 GiB Series S).
 fn xmem_title_memory_limit_bytes() -> u64 {
-    crate::config::runtime().console.title_memory_bytes
+    crate::title_fixes::title_memory_bytes()
 }
 /// `XMemTransferMemory` moves whole 2 MiB pages.
 const XMEM_TRANSFER_UNIT: u64 = 2 * 1024 * 1024;
@@ -2296,17 +2936,226 @@ unsafe fn presented_resources(count: u32, planes: *const c_void) -> Vec<*mut c_v
     };
 
     let mut resources = Vec::new();
+    let mut spaces = Vec::new();
     for index in 0..count.min(16) {
         let base = planes.cast::<u8>().wrapping_add(index as usize * 72);
         let resource =
             find(base, 8, 16).or_else(|| (index == 0).then(|| find(base, 4, 8)).flatten());
         if let Some(resource) = resource {
             resources.push(resource);
+            // The plane's colour space, +40 (vodka `larp-gpu` `queue.rs` `Plane`).
+            spaces.push(if readable(base as u64 + 40, 4) {
+                unsafe { base.add(40).cast::<u32>().read_unaligned() }
+            } else {
+                u32::MAX
+            });
         } else if index == 0 {
             break;
         }
     }
+    let at = scene_plane(&resources, &spaces);
+    if at != 0 {
+        resources.swap(0, at);
+        spaces.swap(0, at);
+        // The interface goes over the scene in the order the title gave.
+        let rest = resources.remove(at);
+        resources.insert(1, rest);
+        let rest = spaces.remove(at);
+        spaces.insert(1, rest);
+    }
+    log_planes(&resources, &spaces);
     resources
+}
+
+/// The plane that is the scene, laid first (opaque) with the others over it.
+/// On a Series S the title presents two planes, its interface first: vodka
+/// (`larp-gpu` `queue.rs` `present`) takes the plane in the HDR10 colour
+/// space (12) as the base. In SDR the scene is the plane at the output size,
+/// under the interface plane, which is always 3840x2160 (vodka
+/// `larp-game` `settings.rs` `ui_plane`). Strata showed the interface plane
+/// as the opaque base, black where no menu was drawn (run 222).
+fn scene_plane(resources: &[*mut c_void], spaces: &[u32]) -> usize {
+    const HDR10_COLOUR_SPACE: u32 = 12;
+    if resources.len() < 2 {
+        return 0;
+    }
+    if let Some(i) = spaces.iter().position(|&c| c == HDR10_COLOUR_SPACE) {
+        return i;
+    }
+    let size = |r: *mut c_void| {
+        // SAFETY: presented_resources checked each is a Strata resource.
+        let r = unsafe { &*r.cast::<crate::d3d12_abi::Com<crate::d3d12_abi::ResourceInner>>() };
+        (r.inner.desc.width as u32, r.inner.desc.height)
+    };
+    let output = crate::title_fixes::title_output();
+    if size(resources[0]) != output
+        && let Some(i) = resources.iter().position(|&r| size(r) == output)
+    {
+        return i;
+    }
+    0
+}
+
+/// Diagnostics: what the planes and the composed frame hold, read back from
+/// the card (32-bit formats only): the share of pixels with any colour, with
+/// any alpha, and the brightest channel. Tells a plane the title never drew
+/// from one the composition lost.
+// A frame-count trigger alone misses the expensive first scene frames.
+fn scene_probe_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        crate::envx::var("STRATA_SCENE_PROBE")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+    })
+    .as_deref()
+}
+
+fn sample_scene() -> bool {
+    if scene_probe_dir().is_none() {
+        return false;
+    }
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed().as_secs() < 12) {
+        return false;
+    }
+    *last = Some(std::time::Instant::now());
+    true
+}
+
+fn log_plane_pixels(
+    runner: &strata_gpu::runner::ComputeRunner,
+    planes: &[&strata_gpu::images::GpuImage],
+    frame: &strata_gpu::images::GpuImage,
+    frame_index: u64,
+) {
+    let mut text = Vec::new();
+    for (i, img) in planes
+        .iter()
+        .copied()
+        .chain(std::iter::once(frame))
+        .enumerate()
+    {
+        let name = if i == planes.len() {
+            "frame".to_owned()
+        } else {
+            format!("plane {i}")
+        };
+        let bytes = img.width as usize * img.height as usize * 4;
+        let four = matches!(
+            img.format,
+            ash::vk::Format::R8G8B8A8_UNORM
+                | ash::vk::Format::R8G8B8A8_SRGB
+                | ash::vk::Format::B8G8R8A8_UNORM
+                | ash::vk::Format::B8G8R8A8_SRGB
+                | ash::vk::Format::A2B10G10R10_UNORM_PACK32
+        );
+        if !four {
+            text.push(format!(
+                "{name} {}x{} {:?} not read",
+                img.width, img.height, img.format
+            ));
+            continue;
+        }
+        match runner.read_image(img, bytes) {
+            Ok(px) => {
+                if let Some(dir) = scene_probe_dir() {
+                    let step = img.width.div_ceil(480).max(1);
+                    let mut rgb = format!(
+                        "P6\n{} {}\n255\n",
+                        img.width.div_ceil(step),
+                        img.height.div_ceil(step)
+                    )
+                    .into_bytes();
+                    for row in px
+                        .chunks_exact(img.width as usize * 4)
+                        .step_by(step as usize)
+                    {
+                        for p in row.chunks_exact(4).step_by(step as usize) {
+                            match img.format {
+                                ash::vk::Format::B8G8R8A8_UNORM
+                                | ash::vk::Format::B8G8R8A8_SRGB => {
+                                    rgb.extend_from_slice(&[p[2], p[1], p[0]])
+                                }
+                                ash::vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                                    let v = u32::from_le_bytes(p.try_into().unwrap());
+                                    rgb.extend_from_slice(&[
+                                        (v >> 2) as u8,
+                                        (v >> 12) as u8,
+                                        (v >> 22) as u8,
+                                    ]);
+                                }
+                                _ => rgb.extend_from_slice(&p[..3]),
+                            }
+                        }
+                    }
+                    if let Err(e) =
+                        std::fs::write(dir.join(format!("{frame_index:08}-{i}.ppm")), rgb)
+                    {
+                        crate::crash::log_line(&format!("scene probe: {e}"));
+                    }
+                }
+                let n = (px.len() / 4).max(1);
+                let (mut colour, mut alpha, mut top) = (0usize, 0usize, 0u8);
+                for t in px.chunks_exact(4) {
+                    colour += usize::from(t[0] | t[1] | t[2] != 0);
+                    alpha += usize::from(t[3] != 0);
+                    top = top.max(t[0]).max(t[1]).max(t[2]);
+                }
+                text.push(format!(
+                    "{name} {}x{} {:?}: colour {:.1}%, alpha {:.1}%, brightest {top}",
+                    img.width,
+                    img.height,
+                    img.format,
+                    colour as f64 * 100.0 / n as f64,
+                    alpha as f64 * 100.0 / n as f64
+                ));
+            }
+            Err(e) => text.push(format!("{name}: not read ({e})")),
+        }
+    }
+    crate::crash::log_line(&format!(
+        "plane pixels at present #{frame_index}: {}",
+        text.join("; ")
+    ));
+}
+
+/// Logs the planes (address, size, format, colour space) when they change.
+fn log_planes(resources: &[*mut c_void], spaces: &[u32]) {
+    static LAST: Mutex<Vec<(u64, u64, u32, u32, u32)>> = Mutex::new(Vec::new());
+    let now: Vec<_> = resources
+        .iter()
+        .zip(spaces)
+        .map(|(&r, &c)| {
+            // SAFETY: presented_resources checked each is a Strata resource.
+            let r = unsafe { &*r.cast::<crate::d3d12_abi::Com<crate::d3d12_abi::ResourceInner>>() };
+            (
+                r.inner.mem.console_va,
+                r.inner.desc.width,
+                r.inner.desc.height,
+                r.inner.desc.format,
+                c,
+            )
+        })
+        .collect();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // Bases alternate between buffers: compare sizes, formats and spaces.
+    let shape = |v: &[(u64, u64, u32, u32, u32)]| {
+        v.iter().map(|p| (p.1, p.2, p.3, p.4)).collect::<Vec<_>>()
+    };
+    if shape(&last) != shape(&now) {
+        let text: Vec<String> = now
+            .iter()
+            .map(|(va, w, h, f, c)| format!("{va:#x} {w}x{h} format {f} colour space {c}"))
+            .collect();
+        crate::crash::log_line(&format!(
+            "present planes (scene first): {}",
+            text.join("; ")
+        ));
+        *last = now;
+    }
 }
 
 /// Resolve presented colour surfaces through the device's existing texture cache.
@@ -2340,15 +3189,24 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             ));
         }
         let config = crate::config::runtime();
+        // The window is sized for the title's output (not its first frame,
+        // a 1280x720 legal screen), fitted to the desktop by the window.
         let (w, h) = config.output_override.unwrap_or_else(|| {
-            if config.console.model == crate::profile::ConsoleModel::SeriesS {
-                (config.console.output_width, config.console.output_height)
+            let (ow, oh) = crate::title_fixes::title_output();
+            if ow >= 64 && oh >= 64 {
+                (ow, oh)
             } else {
                 (r.inner.desc.width as u32, r.inner.desc.height)
             }
         });
+        let (mon_w, mon_h) = strata_gpu::window::primary_monitor_size();
         let window = strata_gpu::window::Win32Window::create("Strata", w.max(64), h.max(64))
             .ok_or("cannot create a window")?;
+        let (win_w, win_h) = window.client_size();
+        crate::crash::log_line(&format!(
+            "present window: backbuffer={}x{} monitor={}x{} window={}x{}",
+            w, h, mon_w, mon_h, win_w, win_h
+        ));
         let mut overlay = strata_gpu::overlay::HudOverlayController::default();
         overlay.menu.stats_visible = hud_enabled();
         *guard = Some(Presenter {
@@ -2358,7 +3216,7 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             runner: std::sync::Arc::clone(&backend.runner),
             frame_gen: strata_gpu::frame_interpolation::FrameGenController::from_env(),
             overlay,
-            last_size: (w.max(64), h.max(64)),
+            last_size: (win_w.max(64), win_h.max(64)),
             last_native_present: None,
             last_title_update: None,
         });
@@ -2405,23 +3263,49 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             .map_err(|e| e.to_string())?,
         );
     }
+    let trace_show = crate::d3d12x::trace_draws_enabled()
+        .then(|| {
+            static SHOW_TRACE_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            static LAST_SHOW_END: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            let n = SHOW_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 15 {
+                let now = std::time::Instant::now();
+                let gap_ms = LAST_SHOW_END
+                    .lock()
+                    .unwrap()
+                    .replace(now)
+                    .map_or(0.0, |prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+                Some((n, now, gap_ms, &LAST_SHOW_END))
+            } else {
+                None
+            }
+        })
+        .flatten();
     let display = p.display.as_mut().unwrap();
+    let t_acq = std::time::Instant::now();
     let slot = display
         .acquire_source_slot(&p.runner)
         .map_err(|e| e.to_string())?;
+    let acq_ms = t_acq.elapsed().as_secs_f64() * 1000.0;
     let source = &mut p.sources[slot];
+    let t_flush = std::time::Instant::now();
     let _ = p.runner.flush_batch();
+    let flush_ms = t_flush.elapsed().as_secs_f64() * 1000.0;
     let read = |a: u64, n: usize| -> Option<Vec<u8>> {
-        let uma = backend.uma.lock().unwrap();
-        let host = uma
-            .host_ptr_any(a)
-            .map_or(a as *const u8, |p| p as *const u8);
-        crate::d3d12x::readable(host as u64, n)
+        let host = {
+            let uma = backend.uma.lock().unwrap();
+            uma.host_ptr_any(a)
+                .map_or(a as *const u8, |p| p as *const u8)
+        };
+        crate::d3d12x::ensure_readable(host as u64, n)
             .then(|| unsafe { std::slice::from_raw_parts(host, n) }.to_vec())
     };
+    let t_res = std::time::Instant::now();
     let mut textures = backend.textures.lock().unwrap();
     let mut descriptors = Vec::with_capacity(resources.len());
-    for &resource in resources {
+    for (plane, &resource) in resources.iter().enumerate() {
         let resource = unsafe { &*resource.cast::<Com<ResourceInner>>() };
         if resource.base.device != r.base.device {
             return Err("present planes span multiple devices".into());
@@ -2437,18 +3321,23 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             0x1688,
         )
         .ok_or("invalid present plane descriptor")?;
-        if textures.image(&words).is_none() {
-            textures
-                .color_target(&p.runner, words, &read)
-                .map_err(|e| e.to_string())?;
+        // The diagnostics follow the scene (the base plane), not the
+        // interface laid over it.
+        if plane == 0 {
+            crate::d3d12x::present_target::set_base(&words);
         }
+        let words = textures
+            .resolve_present_words(&p.runner, words, &read)
+            .map_err(|e| e.to_string())?;
         descriptors.push(words);
     }
+    let resolve_ms = t_res.elapsed().as_secs_f64() * 1000.0;
     let planes: Vec<_> = descriptors
         .iter()
         .map(|words| textures.image(words).expect("present plane was uploaded"))
         .collect();
     let base = planes[0];
+    let t_post = std::time::Instant::now();
     let post = post_passes(&p.runner, &p.overlay);
     // Post passes write the frame: never into a borrowed title surface.
     let composed = planes.len() > 1 || post.applies_to(base.format);
@@ -2476,6 +3365,18 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
         target
     };
     crate::frame_capture::finish(&p.runner, &planes, frame, frame_index);
+    let sample = sample_scene();
+    if sample {
+        let counts = strata_gpu::batch::counts();
+        let draws = crate::d3d12x::present_target::take();
+        crate::crash::log_line(&format!(
+            "scene #{frame_index} submissions/deferred {counts:?} draws {draws:?} {}",
+            crate::d3d12x::present_target::summary()
+        ));
+    }
+    if sample || frame_index.is_multiple_of(1200) {
+        log_plane_pixels(&p.runner, &planes, frame, frame_index);
+    }
     if composed && post.applies_to(frame.format) {
         strata_gpu::display::apply_post_passes(&p.runner, frame, &post)
             .map_err(|e| e.to_string())?;
@@ -2486,13 +3387,24 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
     // A frame smaller than the window goes through Strata's edge-adaptive
     // upscaler (`upscale.slang`) instead of the blit's bilinear stretch.
     let upscaled = upscale_to_window(&mut source.upscaled, &p.runner, frame, w, h);
+    let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
     let frame = if upscaled {
         source.upscaled.as_ref().expect("upscaled")
     } else {
         frame
     };
     let present_started = p.overlay.menu.advisor_visible.then(std::time::Instant::now);
+    let t_pres = std::time::Instant::now();
     let shown = display.present(&p.runner, frame, w, h);
+    let pres_ms = t_pres.elapsed().as_secs_f64() * 1000.0;
+    if let Some((n, t0, gap_ms, last_end)) = trace_show {
+        let now = std::time::Instant::now();
+        *last_end.lock().unwrap() = Some(now);
+        crate::crash::log_line(&format!(
+            "TRACE_SHOW[{n}] gap_ms={gap_ms:.2} show_ms={:.2} acq_ms={acq_ms:.2} flush_ms={flush_ms:.2} resolve_ms={resolve_ms:.2} post_ms={post_ms:.2} pres_ms={pres_ms:.2}",
+            now.duration_since(t0).as_secs_f64() * 1000.0
+        ));
+    }
     // Capture queue acceptance before any host wait for the source slot.
     let accepted_at = matches!(shown, Ok(true)).then(std::time::Instant::now);
     if let Some(now) = accepted_at {
@@ -2716,6 +3628,7 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
         }
         *last = Some(std::time::Instant::now());
     }
+    crate::stacks::note_present_thread();
     let frame_idx = with_frame_clock(|c| {
         c.presented_frames += 1;
         c.current_tick += 1;
@@ -2750,8 +3663,46 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
     {
         cb(frame_idx);
     }
-    if frame_idx == 1 || frame_idx.is_multiple_of(120) {
-        crate::pipeline_cache::flush();
+    // The pipeline cache is saved by its own writer thread, not here
+    // (`pipeline_cache::start_writer`).
+    if frame_idx == 1 {
+        crate::pipeline_cache::start_writer();
+    }
+    if frame_idx.is_multiple_of(600)
+        && let Some(line) = crate::pager::report()
+    {
+        crate::crash::log_line(&line);
+    }
+    {
+        // The frame rate every 15 s: "present #" lines come every 600
+        // frames, which hides a game that slowed to a few frames a second.
+        static RATE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+        let mut rate = RATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        match *rate {
+            None => *rate = Some((now, frame_idx)),
+            Some((since, first)) if now.duration_since(since).as_secs() >= 15 => {
+                let secs = now.duration_since(since).as_secs_f64();
+                crate::crash::log_line(&format!(
+                    "frames: {} in {secs:.0} s ({:.1}/s), now #{frame_idx}; {}; {}",
+                    frame_idx - first,
+                    (frame_idx - first) as f64 / secs,
+                    crate::d3d12x::list_timing::take(),
+                    strata_gpu::texture::bind_stats::take()
+                ));
+                *rate = Some((now, frame_idx));
+            }
+            Some(_) => {}
+        }
+    }
+    if frame_idx.is_power_of_two() || frame_idx.is_multiple_of(600) {
+        let (run, failed, no_pso, other) = crate::d3d12x::present_target::take();
+        crate::crash::log_line(&format!(
+            "present #{frame_idx}: {plane_count} plane(s), {} not shown, {} errors; draws to it since last: {run} run, {failed} failed, {no_pso} no pipeline; {other} elsewhere; {}",
+            NO_NATIVE_PRESENT.load(Ordering::Relaxed),
+            PRESENT_ERRORS.load(Ordering::Relaxed),
+            crate::d3d12x::present_target::summary(),
+        ));
     }
     0
 }
@@ -4216,7 +5167,12 @@ fn start_audio_thread() {
                                     continue;
                                 }
                             };
-                            if free < device_pass {
+                            // Keep a steady 30 ms lead-ahead in WASAPI instead of burst-draining
+                            // the full 100 ms ring buffer (which starves Bink2's XAudio2 queue and
+                            // causes intro audio crackling / A/V stutter).
+                            let max_queued = (pass * 3).min(s.buffer_frames as usize);
+                            let queued = (s.buffer_frames as usize).saturating_sub(free);
+                            if queued >= max_queued || free < device_pass {
                                 std::thread::sleep(std::time::Duration::from_millis(2));
                                 continue;
                             }
@@ -4265,7 +5221,7 @@ pub fn host_xaudio2_passthrough_enabled() -> bool {
                 "1" | "true" | "yes" | "on"
             )
         })
-        .unwrap_or(false)
+        .unwrap_or(cfg!(windows) && !cfg!(test))
 }
 
 #[cfg(windows)]
@@ -4277,23 +5233,43 @@ unsafe fn try_host_xaudio2_create(
     use std::ffi::CString;
     use std::sync::OnceLock;
     type Xa2CreateFn = unsafe extern "system" fn(*mut *mut c_void, u32, u32) -> i32;
+    type CoInitExFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
     unsafe extern "system" {
         fn LoadLibraryA(name: *const i8) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const i8) -> *const c_void;
     }
-    static HOST_FN: OnceLock<Option<usize>> = OnceLock::new();
-    let ptr = (*HOST_FN.get_or_init(|| {
-        let dll = CString::new("xaudio2_9.dll").ok()?;
+    static CO_INIT: OnceLock<Option<usize>> = OnceLock::new();
+    if let Some(ptr) = *CO_INIT.get_or_init(|| {
+        let dll = CString::new("ole32.dll").ok()?;
         let h = unsafe { LoadLibraryA(dll.as_ptr()) };
         if h.is_null() {
             return None;
         }
-        let sym = CString::new("XAudio2Create").ok()?;
+        let sym = CString::new("CoInitializeEx").ok()?;
         let f = unsafe { GetProcAddress(h, sym.as_ptr()) };
+        (!f.is_null()).then_some(f as usize)
+    }) {
+        let co_init: CoInitExFn = unsafe { std::mem::transmute(ptr) };
+        // Ensure COM is initialized on Bink / title worker threads before host XAudio2Create.
+        let _ = unsafe { co_init(std::ptr::null_mut(), 0) };
+    }
+    static HOST_FN: OnceLock<Option<usize>> = OnceLock::new();
+    let ptr = (*HOST_FN.get_or_init(|| {
+        let h = crate::loader::load_system32_dll("xaudio2_9.dll")? as *mut c_void;
+        let sym = CString::new("XAudio2Create").ok()?;
+        let mut f = unsafe { GetProcAddress(h, sym.as_ptr()) };
+        if f.is_null() {
+            f = unsafe { GetProcAddress(h, 1usize as *const i8) };
+        }
         (!f.is_null()).then_some(f as usize)
     }))?;
     let f: Xa2CreateFn = unsafe { std::mem::transmute(ptr) };
-    Some(unsafe { f(out_engine, flags, processor) })
+    let hr = unsafe { f(out_engine, flags, processor) };
+    if hr < 0 {
+        // Retry with default PC flags and XAUDIO2_DEFAULT_PROCESSOR if Xbox-only flags failed.
+        return Some(unsafe { f(out_engine, 0, 0xFFFF_FFFF) });
+    }
+    Some(hr)
 }
 
 /// Real HLE `XAudio2Create` / `XAPUCreate` returning a valid COM `IXAudio2*`.
@@ -4307,11 +5283,23 @@ unsafe extern "system" fn xaudio2_create(
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
     #[cfg(windows)]
-    if host_xaudio2_passthrough_enabled()
-        && let Some(hr) = unsafe { try_host_xaudio2_create(out_engine, flags, processor) }
-    {
-        return hr;
+    if host_xaudio2_passthrough_enabled() {
+        if let Some(hr) = unsafe { try_host_xaudio2_create(out_engine, flags, processor) } {
+            static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            LOGGED.get_or_init(|| {
+                crate::crash::log_line(&format!(
+                    "audio: host xaudio2_9.dll XAudio2Create(flags={flags:#x}, proc={processor:#x}) -> hr={hr:#x}"
+                ));
+            });
+            if hr >= 0 {
+                return hr;
+            }
+        }
     }
+    static LOGGED_HLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOGGED_HLE.get_or_init(|| {
+        crate::crash::log_line("audio: using HLE ComXAudio2 fallback");
+    });
     let _ = (flags, processor);
     with_audio(|a| {
         let _ = &a.xaudio2;
@@ -4788,8 +5776,8 @@ unsafe extern "system" fn xuser_add_result(
     out_user: *mut *mut c_void,
 ) -> i32 {
     if !out_user.is_null() {
-        let h = with_gdk(|g| g.users.add_default_user());
-        unsafe { *out_user = h as usize as *mut c_void };
+        let h = with_gdk(|g| g.users.get(1).map_or(1, |u| u.handle));
+        unsafe { *out_user = std::ptr::without_provenance_mut::<c_void>(h as usize) };
     }
     0
 }
@@ -5357,6 +6345,67 @@ unsafe fn validate_reading_filter(
         .ok_or(0x8000_4001u32 as i32)
 }
 
+fn trace_gi() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var_os("STRATA_TRACE_GDK").is_some_and(|v| v != "0"))
+}
+
+fn trace_gi_reading(
+    api: &str,
+    input_kind: u32,
+    filter: Option<u32>,
+    reading: Option<&crate::gameinput::InputReading>,
+) {
+    if !trace_gi() {
+        return;
+    }
+    static INITIAL_LOGS: AtomicU32 = AtomicU32::new(0);
+    static ACTIVE_LOGS: AtomicU32 = AtomicU32::new(0);
+    let active = reading.is_some_and(|r| r.gamepad.buttons != 0 || !r.keys_down.is_empty());
+    // A gamepad's button mask changing is always worth a line (the keyboard
+    // readings would otherwise use up the active budget first).
+    static CALLS_PAD: AtomicU32 = AtomicU32::new(0);
+    static CALLS_OTHER: AtomicU32 = AtomicU32::new(0);
+    let n = if input_kind & 0x4_0000 != 0 {
+        &CALLS_PAD
+    } else {
+        &CALLS_OTHER
+    }
+    .fetch_add(1, Ordering::Relaxed)
+        + 1;
+    if n % 600 == 0 {
+        eprintln!(
+            "[strata] TRACE_GI counts {api} kind=0x{input_kind:x}: {n} calls (pad {} / other {})",
+            CALLS_PAD.load(Ordering::Relaxed),
+            CALLS_OTHER.load(Ordering::Relaxed)
+        );
+    }
+    static LAST_PAD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+    let pad_change = input_kind & 0x4_0000 != 0
+        && reading.is_some_and(|r| {
+            LAST_PAD_BUTTONS.swap(r.gamepad.buttons, Ordering::Relaxed) != r.gamepad.buttons
+        });
+    let should_log = if pad_change {
+        true
+    } else if active {
+        ACTIVE_LOGS.fetch_add(1, Ordering::Relaxed) < 20
+    } else {
+        INITIAL_LOGS.fetch_add(1, Ordering::Relaxed) < 5
+    };
+    if should_log {
+        let frame = frame_counts().0;
+        match reading {
+            Some(r) => eprintln!(
+                "[strata] TRACE_GI {api} frame={frame} kind=0x{input_kind:x} filter={filter:?} id={} dev={} btns=0x{:x} keys={:?}",
+                r.id, r.device_id, r.gamepad.buttons, r.keys_down
+            ),
+            None => eprintln!(
+                "[strata] TRACE_GI {api} frame={frame} kind=0x{input_kind:x} filter={filter:?} -> READING_NOT_FOUND"
+            ),
+        }
+    }
+}
+
 unsafe extern "system" fn gi_get_current_reading(
     _this: *mut c_void,
     input_kind: u32,
@@ -5378,6 +6427,7 @@ unsafe extern "system" fn gi_get_current_reading(
     for (cb, r) in pending_cbs {
         cb(&r);
     }
+    trace_gi_reading("GetCurrentReading", input_kind, filter, reading.as_ref());
     hand_out_reading(reading, out_reading)
 }
 
@@ -5407,6 +6457,7 @@ unsafe extern "system" fn gi_get_next_reading(
     for (cb, r) in pending_cbs {
         cb(&r);
     }
+    trace_gi_reading("GetNextReading", input_kind, filter, reading.as_ref());
     hand_out_reading(reading, out_reading)
 }
 
@@ -5678,6 +6729,11 @@ unsafe extern "system" fn gi_register_device_callback(
     };
     // SAFETY: the guest passed a `GameInputDeviceCallback`.
     let callback: GameInputDeviceCallback = unsafe { std::mem::transmute(callback) };
+    if trace_gi() {
+        eprintln!(
+            "[strata] TRACE_GI RegisterDeviceCallback kind=0x{kind:x} status=0x{status_filter:x} enum={enumeration}"
+        );
+    }
     let t = gi_register_callback_token();
     if !token.is_null() {
         unsafe { *token = t };
@@ -5985,42 +7041,11 @@ unsafe extern "system" fn game_input_create(out_game_input: *mut *mut c_void) ->
     if out_game_input.is_null() {
         return 0x8007_0057u32 as i32;
     }
+    if trace_gi() {
+        eprintln!("[strata] TRACE_GI GameInputCreate");
+    }
     unsafe { *out_game_input = ComGameInput::new_boxed() as *mut c_void };
     0
-}
-
-/// Real HLE `AcpHalAllocateShapeContexts` allocating hardware XMA2 decoder contexts in `XapuHal`.
-unsafe extern "system" fn acphal_allocate_shape_contexts(count: u32, out_ids: *mut u32) -> i32 {
-    if count == 0 || out_ids.is_null() {
-        return 0x8007_0057u32 as i32; // E_INVALIDARG
-    }
-    with_audio(
-        |a| match a.xapu.allocate_xma_contexts(count as usize, 2, 48_000) {
-            Some(ids) => {
-                for (i, id) in ids.into_iter().enumerate() {
-                    // SAFETY: the caller's array holds `count` entries.
-                    unsafe { out_ids.add(i).write_unaligned(id) };
-                }
-                0 // S_OK
-            }
-            // All-or-nothing: nothing was granted, so no id is handed out.
-            None => 0x8007_000Eu32 as i32, // E_OUTOFMEMORY
-        },
-    )
-}
-
-/// Real HLE `AcpHalReleaseShapeContexts` releasing allocated XMA2 contexts in `XapuHal`.
-unsafe extern "system" fn acphal_release_shape_contexts(count: u32, ids: *const u32) -> i32 {
-    if count == 0 || ids.is_null() {
-        return 0;
-    }
-    with_audio(|a| {
-        for i in 0..count as usize {
-            let id = unsafe { *ids.add(i) };
-            a.xapu.contexts.remove(&id);
-        }
-    });
-    0 // S_OK
 }
 
 /// Logged fallback stub for unimplemented console functions.
@@ -6254,6 +7279,8 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
         }),
         "xaudio2_9.dll" | "xaudio2_9redist.dll" => Some(match func_name {
             "XAudio2Create"
+            | "ordinal#1"
+            | "#1"
             | "XAudio2CreateWithVersionInfo"
             | "XAudio2CreateWithSharedContexts" => xaudio2_create as *const () as usize,
             // Built-in XAPO factories.
@@ -6267,13 +7294,32 @@ pub fn resolve_hle(dll_name: &str, func_name: &str) -> Option<usize> {
         }),
         "xapu.dll" | "acphal.dll" => Some(match func_name {
             "AcpHalCreate" => crate::acp_channel::create as *const () as usize,
+            "AcpHalAllocateShapeContexts" => {
+                crate::acp_channel::allocate_shape_contexts as *const () as usize
+            }
+            "AcpHalReleaseShapeContexts" => {
+                crate::acp_channel::release_shape_contexts as *const () as usize
+            }
+            "ApuCreateHeap" => crate::acp_channel::apu_create_heap as *const () as usize,
+            "ApuAlloc" => crate::acp_channel::apu_alloc as *const () as usize,
+            "ApuFree" => crate::acp_channel::apu_free as *const () as usize,
+            "ApuMapVirtualAddress" => {
+                crate::acp_channel::apu_map_virtual_address as *const () as usize
+            }
+            "ApuMapApuAddress" => crate::acp_channel::apu_map_apu_address as *const () as usize,
+            "ApuIsVirtualAddressValid" => {
+                crate::acp_channel::apu_is_virtual_address_valid as *const () as usize
+            }
+            "XApuConnect" => crate::acp_channel::xapu_connect as *const () as usize,
+            "XApuDisconnect" => crate::acp_channel::xapu_disconnect as *const () as usize,
+            "XApuEnqueueCommand" => crate::acp_channel::xapu_enqueue_command as *const () as usize,
+            "XApuDequeueResult" => crate::acp_channel::xapu_dequeue_result as *const () as usize,
+            "XApuGetResultCount" => crate::acp_channel::xapu_get_result_count as *const () as usize,
             "XAPUCreate" => legacy_xapu_create as *const () as usize,
-            "AcpHalAllocateShapeContexts" => acphal_allocate_shape_contexts as *const () as usize,
-            "AcpHalReleaseShapeContexts" => acphal_release_shape_contexts as *const () as usize,
             _ => audio_stub_silent as *const () as usize,
         }),
         "gameinput.dll" => Some(match func_name {
-            "GameInputCreate" => game_input_create as *const () as usize,
+            "GameInputCreate" | "ordinal#1" | "#1" => game_input_create as *const () as usize,
             _ => logged_unimplemented_stub as *const () as usize,
         }),
         "libhttpclient.gdk.dll" | "xnetworking.dll" => {
@@ -7000,6 +8046,7 @@ mod tests {
         assert!(resolve_hle("xaudio2_9.dll", "CreateAudioReverb").is_some());
         assert!(resolve_hle("xaudio2_9.dll", "CreateAudioVolumeMeter").is_some());
         assert!(resolve_hle("xaudio2_9.dll", "XAudio2CreateWithSharedContexts").is_some());
+        assert!(resolve_hle("xaudio2_9.dll", "ordinal#1").is_some());
         unsafe {
             let release_com = |obj: *mut c_void| -> u32 {
                 let vtbl = *(obj as *const *const usize);
@@ -7441,7 +8488,10 @@ mod tests {
             let mut q_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(xtask_queue_create(2, 2, &mut q_ptr), 0);
             assert!(!q_ptr.is_null());
-            assert_eq!(xsystem_get_device_type(), 6);
+            assert_eq!(
+                xsystem_get_device_type(),
+                crate::config::runtime().console.model.xsystem_device_type()
+            );
 
             // DStorageGetFactory inherits global Vfs mounts
             crate::vfs::global()
@@ -7475,6 +8525,29 @@ mod tests {
     }
 
     #[test]
+    fn xuser_add_result_returns_handle_accepted_by_gdk_misc() {
+        unsafe {
+            let mut user = std::ptr::null_mut();
+            assert_eq!(xuser_add_result(std::ptr::null_mut(), &mut user), 0);
+            assert_eq!(user as usize, 1);
+
+            let get_local_id: unsafe extern "system" fn(*mut c_void, *mut u64) -> i32 =
+                std::mem::transmute(resolve_hle("xgameruntime.dll", "XUserGetLocalId").unwrap());
+            let mut local_id = 0u64;
+            assert_eq!(get_local_id(user, &mut local_id), 0);
+            assert_eq!(local_id, 1);
+
+            let dup: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(
+                    resolve_hle("xgameruntime.dll", "XUserDuplicateHandle").unwrap(),
+                );
+            let mut dup_user = std::ptr::null_mut();
+            assert_eq!(dup(user, &mut dup_user), 0);
+            assert_eq!(dup_user as usize, 1);
+        }
+    }
+
+    #[test]
     fn resolves_all_core_console_imports_and_populates_com_out_params() {
         for (dll, func) in [
             ("xmem.dll", "XMemVirtualAlloc"),
@@ -7490,6 +8563,10 @@ mod tests {
                 "missing HLE thunk for {dll}!{func}"
             );
         }
+        assert_eq!(
+            resolve_hle("gameinput.dll", "ordinal#1"),
+            Some(game_input_create as *const () as usize)
+        );
 
         // Verify D3D12SerializeVersionedRootSignature actually fills out a valid ID3DBlob
         unsafe {
@@ -7574,6 +8651,9 @@ mod tests {
 
     #[test]
     fn resolves_xmem_extended_and_real_audio_thunks() {
+        let _guard = crate::acp_channel::TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (dll, func) in [
             ("xmem.dll", "XMemVirtualFree"),
             ("xmem.dll", "XMemVirtualProtect"),
@@ -7583,24 +8663,47 @@ mod tests {
             ("acphal.dll", "AcpHalCreate"),
             ("acphal.dll", "AcpHalAllocateShapeContexts"),
             ("acphal.dll", "AcpHalReleaseShapeContexts"),
+            ("acphal.dll", "ApuCreateHeap"),
+            ("acphal.dll", "ApuAlloc"),
+            ("acphal.dll", "ApuFree"),
+            ("acphal.dll", "ApuMapVirtualAddress"),
+            ("acphal.dll", "ApuMapApuAddress"),
+            ("acphal.dll", "ApuIsVirtualAddressValid"),
+            ("xapu.dll", "XApuConnect"),
+            ("xapu.dll", "XApuDisconnect"),
+            ("xapu.dll", "XApuEnqueueCommand"),
+            ("xapu.dll", "XApuDequeueResult"),
+            ("xapu.dll", "XApuGetResultCount"),
         ] {
             assert!(
                 resolve_hle(dll, func).is_some(),
                 "missing HLE thunk for {dll}!{func}"
             );
         }
+        assert_eq!(
+            resolve_hle("gameinput.dll", "ordinal#1"),
+            Some(game_input_create as *const () as usize)
+        );
 
         unsafe {
             let mut engine_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(xaudio2_create(&mut engine_ptr, 0, 0), 0);
             assert!(!engine_ptr.is_null());
 
-            let mut ctx_ids = [u32::MAX; 2];
-            assert_eq!(acphal_allocate_shape_contexts(2, ctx_ids.as_mut_ptr()), 0);
-            assert_ne!(ctx_ids[0], u32::MAX);
-            assert_ne!(ctx_ids[1], u32::MAX);
-            assert_ne!(ctx_ids[0], ctx_ids[1]);
-            assert_eq!(acphal_release_shape_contexts(2, ctx_ids.as_ptr()), 0);
+            let mut shape_ctx = crate::acp_channel::ShapeContexts {
+                counts: [2, 0, 0, 0, 2, 0],
+                arrays: [std::ptr::null_mut(); 6],
+                apu: [0; 6],
+            };
+            assert_eq!(
+                crate::acp_channel::allocate_shape_contexts(&mut shape_ctx),
+                0
+            );
+            let arrays = std::ptr::addr_of!(shape_ctx.arrays).read_unaligned();
+            let apus = std::ptr::addr_of!(shape_ctx.apu).read_unaligned();
+            assert!(!arrays[0].is_null() && apus[0] != 0);
+            assert!(!arrays[4].is_null() && apus[4] != 0);
+            assert_eq!(crate::acp_channel::release_shape_contexts(), 0);
 
             let mut old_prot = 0u32;
             // Memory this layer never handed out cannot be re-protected.
@@ -7726,7 +8829,11 @@ mod tests {
             );
             assert!(xmem_map_physical_pages(base, 2, invalid.as_ptr()).is_null());
             assert_eq!(xmem_pfn_view(pages[0]), Some(base as u64));
-            assert_eq!(xmem_pfn_view(pages[1]), None);
+            // Shown nowhere: an allocated page's bytes go to its home.
+            assert_eq!(
+                xmem_pfn_view(pages[1]),
+                Some(crate::phys_home::home_of(pages[1]))
+            );
 
             assert_eq!(
                 xmem_map_physical_pages_scatter(slots.as_ptr(), 1, std::ptr::null()),

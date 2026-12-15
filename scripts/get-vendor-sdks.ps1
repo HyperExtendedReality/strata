@@ -56,6 +56,19 @@ function Download-File {
     Move-Item -LiteralPath $part -Destination $OutPath -Force
 }
 
+function Get-Sha256Hex {
+    param([string]$FilePath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Test-ArtifactIntegrity {
     param(
         [string]$Label,
@@ -67,7 +80,7 @@ function Test-ArtifactIntegrity {
     if (-not (Test-Path -LiteralPath $FilePath)) {
         throw "[$Label] Artifact not found: $FilePath"
     }
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $FilePath).Hash.ToLowerInvariant()
+    $hash = Get-Sha256Hex -FilePath $FilePath
     Write-Host "[$Label] $(Split-Path -Leaf $FilePath) SHA-256: $hash"
 
     if ($Sha256 -and ($hash -ne $Sha256.ToLowerInvariant())) {
@@ -138,7 +151,7 @@ if ($Action -eq "get-fsr") {
     foreach ($name in $files.Keys) {
         $target = Join-Path $outDir $name
         $expected = if ($ExpectedSha256) { $ExpectedSha256 } else { $files[$name] }
-        if ((Test-Path -LiteralPath $target) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant() -eq $expected.ToLowerInvariant())) {
+        if ((Test-Path -LiteralPath $target) -and ((Get-Sha256Hex -FilePath $target) -eq $expected.ToLowerInvariant())) {
             Write-Host "[fsr] $name already installed and verified"
             continue
         }

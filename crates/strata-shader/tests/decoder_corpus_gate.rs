@@ -292,7 +292,7 @@ const BASELINE: &[(&str, usize, usize)] = &[
     ("vop1", 256, 81),
     ("vopc", 256, 190),
     ("vop3", 1024, 427),
-    ("smem", 64, 4),
+    ("smem", 64, 14),
     ("ds", 256, 123),
     ("mubuf", 128, 67),
     ("mtbuf", 16, 0),

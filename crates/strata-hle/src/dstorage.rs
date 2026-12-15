@@ -660,21 +660,29 @@ enum Source {
 }
 
 /// Controls when a DirectStorage page-destination's page list is read
-/// (`STRATA_PAGE_LIST` = `enqueue` | `submit`).
+/// (`STRATA_PAGE_LIST` = `enqueue` | `submit`; `submit` by default).
+///
+/// A retail title (GTA VI) gives each request a slot of a table it reuses
+/// and writes the slot's page number between `EnqueueRequest` and `Submit`:
+/// read at enqueue, the slot still holds zero or the page of its last use,
+/// which by then can be mapped under the title's frame allocator, whose
+/// blocks the bytes then overwrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageListReadMode {
     /// Snapshot the page list during `EnqueueRequest`.
     AtEnqueue,
-    /// Defer reading the page list until `Submit` / execution to avoid
-    /// stale-mapping races when the title updates page tables before submit.
+    /// Read the page list at `Submit` (the queue's submit resolves it), as
+    /// the console does: the title fills it between enqueue and submit.
     AtSubmit,
 }
 
 /// Parses a `STRATA_PAGE_LIST` value into a [`PageListReadMode`].
 pub fn parse_page_list_read_mode(val: Option<&str>) -> PageListReadMode {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("submit" | "at_submit" | "at-submit" | "1" | "late") => PageListReadMode::AtSubmit,
-        _ => PageListReadMode::AtEnqueue,
+        Some("enqueue" | "at_enqueue" | "at-enqueue" | "0" | "early") => {
+            PageListReadMode::AtEnqueue
+        }
+        _ => PageListReadMode::AtSubmit,
     }
 }
 
@@ -702,6 +710,13 @@ pub enum PageDestinationList {
     Pfns {
         list_ptr: usize,
         count: usize,
+        first: u64,
+        size: u32,
+        view: fn(u64) -> Option<u64>,
+    },
+    /// PFNs copied at submit, retained if their views cannot yet be resolved.
+    OwnedPfns {
+        pages: Vec<u64>,
         first: u64,
         size: u32,
         view: fn(u64) -> Option<u64>,
@@ -745,6 +760,77 @@ impl PageDestinationList {
         Ok(rows)
     }
 
+    /// Resolves a [`Self::Pfns`] list now, every view of each page included.
+    ///
+    /// # Safety
+    /// `list_ptr` must still point to `count` readable PFNs.
+    unsafe fn resolve_destination(&self) -> Result<Destination, i32> {
+        const PAGE: u64 = 64 * 1024;
+        let (pfns, first, size, view) = match self {
+            Self::Pfns {
+                list_ptr,
+                count,
+                first,
+                size,
+                view,
+            } => {
+                if *list_ptr == 0 || *first >= PAGE {
+                    return Err(E_INVALIDARG);
+                }
+                let need = (*first + u64::from(*size)).div_ceil(PAGE) as usize;
+                if *count < need {
+                    return Err(E_INVALIDARG);
+                }
+                (
+                    unsafe { std::slice::from_raw_parts(*list_ptr as *const u64, need) },
+                    first,
+                    size,
+                    view,
+                )
+            }
+            Self::OwnedPfns {
+                pages,
+                first,
+                size,
+                view,
+            } => (pages.as_slice(), first, size, view),
+            _ => return Err(E_INVALIDARG),
+        };
+        if *first >= PAGE || pfns.len() < (*first + u64::from(*size)).div_ceil(PAGE) as usize {
+            return Err(E_INVALIDARG);
+        }
+        pfn_rows(pfns, *first, *size, view, |_| Vec::new()).ok_or(E_INVALIDARG)
+    }
+
+    /// Copies the title-owned PFN array while it is still valid at submit.
+    unsafe fn snapshot_pfns(&self) -> Result<Self, i32> {
+        let Self::Pfns {
+            list_ptr,
+            count,
+            first,
+            size,
+            view,
+        } = self
+        else {
+            return Err(E_INVALIDARG);
+        };
+        const PAGE: u64 = 64 * 1024;
+        if *list_ptr == 0 || *first >= PAGE {
+            return Err(E_INVALIDARG);
+        }
+        let need = (*first + u64::from(*size)).div_ceil(PAGE) as usize;
+        if *count < need {
+            return Err(E_INVALIDARG);
+        }
+        let pages = unsafe { std::slice::from_raw_parts(*list_ptr as *const u64, need) }.to_vec();
+        Ok(Self::OwnedPfns {
+            pages,
+            first: *first,
+            size: *size,
+            view: *view,
+        })
+    }
+
     /// Captures a page list from `(list_ptr, count)` according to `mode`.
     ///
     /// # Safety
@@ -782,7 +868,7 @@ impl PageDestinationList {
     pub unsafe fn resolve_pages(&self) -> (Vec<usize>, usize) {
         match self {
             Self::Snapshot { pages, page_size } => (pages.clone(), *page_size),
-            Self::Pfns { .. } => (Vec::new(), 0),
+            Self::Pfns { .. } | Self::OwnedPfns { .. } => (Vec::new(), 0),
             Self::Deferred {
                 list_ptr,
                 count,
@@ -809,14 +895,138 @@ enum Destination {
     Rows(Vec<(usize, usize)>),
     /// Page-destination scatter list (snapshotted at enqueue or read at submit).
     PageList(PageDestinationList),
+    /// Rows of physical pages, plus the same bytes again at each other view
+    /// of those pages: `(host address, offset into the output, bytes)`. A
+    /// view here is a copy of the page, not an alias, so every view is
+    /// written.
+    Mirrored(Vec<(usize, usize)>, Vec<(usize, usize, usize)>),
+}
+
+impl Destination {
+    /// Known raw virtual ranges; deferred page lists have no stable address yet.
+    fn known_ranges(&self) -> Vec<(usize, usize)> {
+        let ranges = match self {
+            Self::Memory(p, n) => vec![(*p, *n as usize)],
+            Self::Host(p, n) => vec![(*p, usize::try_from(*n).unwrap_or(usize::MAX))],
+            Self::Rows(rows) => rows.clone(),
+            Self::Mirrored(rows, mirrors) => rows
+                .iter()
+                .copied()
+                .chain(mirrors.iter().map(|&(p, _, n)| (p, n)))
+                .collect(),
+            Self::PageList(PageDestinationList::Snapshot { pages, page_size }) => {
+                pages.iter().map(|&p| (p, *page_size)).collect()
+            }
+            Self::PageList(_) => Vec::new(),
+        };
+        ranges
+            .into_iter()
+            .filter(|&(p, n)| p != 0 && n != 0)
+            .collect()
+    }
+}
+
+/// The rows a physical-page destination lands in: each page at the address
+/// `primary` gives, and every other view of it ([`crate::thunks::xmem_pfn_views`])
+/// as a mirror.
+fn pfn_rows(
+    pfns: &[u64],
+    first: u64,
+    size: u32,
+    primary: impl Fn(u64) -> Option<u64>,
+    others: impl Fn(u64) -> Vec<u64>,
+) -> Option<Destination> {
+    const PAGE: u64 = 64 * 1024;
+    let mut rows = Vec::with_capacity(pfns.len());
+    let mut mirrors = Vec::new();
+    let mut left = u64::from(size);
+    let mut at = 0usize;
+    for (i, &pfn) in pfns.iter().enumerate() {
+        if left == 0 {
+            break;
+        }
+        let offset = if i == 0 { first } else { 0 };
+        let base = primary(pfn)?;
+        let len = (PAGE - offset).min(left);
+        rows.push(((base + offset) as usize, len as usize));
+        for view in others(pfn) {
+            if view != base {
+                mirrors.push(((view + offset) as usize, at, len as usize));
+            }
+        }
+        at += len as usize;
+        left -= len;
+    }
+    Some(if mirrors.is_empty() {
+        Destination::Rows(rows)
+    } else {
+        Destination::Mirrored(rows, mirrors)
+    })
 }
 
 struct RequestCancellation {
     tag: u64,
     cancelled: AtomicBool,
+    /// The title memory the read writes by address, indexed from its
+    /// enqueue until the request is done or dropped (MiniXS
+    /// `destination_in_flight`): the request's last strong reference ends
+    /// with its execution, after its bytes landed.
+    dest: Mutex<Vec<(usize, usize)>>,
+}
+
+impl Drop for RequestCancellation {
+    fn drop(&mut self) {
+        let dest = self.dest.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut index = in_flight_index();
+        for &range in dest.iter() {
+            index.remove(Some(range));
+        }
+    }
+}
+
+mod destinations;
+
+static IN_FLIGHT: Mutex<Option<destinations::Destinations>> = Mutex::new(None);
+
+struct InFlightIndex(std::sync::MutexGuard<'static, Option<destinations::Destinations>>);
+
+impl InFlightIndex {
+    fn remove(&mut self, dest: Option<(usize, usize)>) {
+        if let Some(d) = self.0.as_mut() {
+            d.remove(dest);
+        }
+    }
+    fn add(&mut self, dest: Option<(usize, usize)>) {
+        self.0.get_or_insert_with(Default::default).add(dest);
+    }
+}
+
+fn in_flight_index() -> InFlightIndex {
+    InFlightIndex(IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Whether a read enqueued and not finished or dropped writes title memory
+/// in `[at, at + len)` by address: the streaming allocator's question before
+/// it hands a released block out again (`crate::pager`, MiniXS
+/// `larp_gpu::pager` `install`).
+pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|d| d.meets(at, len))
 }
 
 impl RequestCancellation {
+    fn register_ranges(&self, ranges: Vec<(usize, usize)>) {
+        let mut dest = self.dest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = in_flight_index();
+        for &range in &ranges {
+            index.add(Some(range));
+        }
+        dest.extend(ranges);
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -913,7 +1123,7 @@ impl RequestData {
                     DestOverlap::Empty
                 }
             }
-            Destination::PageList(_) => DestOverlap::Conservative,
+            Destination::PageList(_) | Destination::Mirrored(_, _) => DestOverlap::Conservative,
             Destination::Memory(_, _) | Destination::Host(_, _) => DestOverlap::Empty,
         }
     }
@@ -1035,6 +1245,7 @@ impl Lane {
                     }
                 }
                 BarrierOp::Status(status, index) => {
+                    strata_gpu::watch::event("ds status", seq, u64::from(index));
                     let later = self.failures.split_off(&seq);
                     let first = std::mem::replace(&mut self.failures, later)
                         .into_values()
@@ -1058,6 +1269,7 @@ fn run_deferred_barriers(deferred: Vec<BarrierOp>) {
     for op in deferred {
         match op {
             BarrierOp::Signal(fence, value) => {
+                strata_gpu::watch::event("ds signal", fence.0 as u64, value);
                 unsafe {
                     (*(fence.0 as *const crate::d3d12_abi::Com<FenceInner>))
                         .inner
@@ -1404,7 +1616,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
             .get(&key)
             .map(|s| s.to_vec());
         if let Some(hit) = hit {
-            return land_request(destination, &hit);
+            return land_tracked(destination, &hit, &cancellation);
         }
     }
     if let Some((ref fid, ref store_key)) = disk_lookup
@@ -1413,7 +1625,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         if cancellation.is_cancelled() {
             return E_ABORT;
         }
-        return land_request(destination, &hit);
+        return land_tracked(destination, &hit, &cancellation);
     }
     let raw = match source {
         Source::File(f, off, size) => match file_read(&f, off, size) {
@@ -1452,7 +1664,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
     if cancellation.is_cancelled() {
         return E_ABORT;
     }
-    let res = land_request(destination, &out);
+    let res = land_tracked(destination, &out, &cancellation);
     if res != S_OK && failure_details_enabled() {
         eprintln!(
             "[strata-dstorage] land_request failed: bytes={} hr=0x{:08x}",
@@ -1477,6 +1689,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
 /// Copies `src` into `dst`, temporarily lifting read-only page protection on
 /// Windows when a title targets a `PAGE_READONLY` / `PAGE_EXECUTE_READ` page.
 unsafe fn copy_with_ro_fallback(src: *const u8, dst: *mut u8, len: usize) {
+    strata_gpu::watch::note("ds land", dst as u64, len as u64);
     if len == 0 {
         return;
     }
@@ -1613,6 +1826,26 @@ pub fn failure_details_enabled() -> bool {
         .get_or_init(|| crate::envx::var("STRATA_DSTORAGE_FAILURE_DETAILS").is_ok_and(|v| v == "1"))
 }
 
+fn land_tracked(
+    mut destination: Destination,
+    out: &[u8],
+    cancellation: &RequestCancellation,
+) -> i32 {
+    if let Destination::PageList(list @ PageDestinationList::OwnedPfns { .. }) = &destination {
+        let aliases = pfn_aliases(list);
+        // SAFETY: OwnedPfns has no borrowed title array.
+        match unsafe { list.resolve_destination() } {
+            Ok(resolved) => {
+                cancellation.register_ranges(aliases);
+                cancellation.register_ranges(resolved.known_ranges());
+                destination = resolved;
+            }
+            Err(hr) => return hr,
+        }
+    }
+    land_request(destination, out)
+}
+
 fn land_request(destination: Destination, out: &[u8]) -> i32 {
     unsafe {
         match destination {
@@ -1634,17 +1867,39 @@ fn land_request(destination: Destination, out: &[u8]) -> i32 {
                     if at + len > out.len() {
                         return E_FAIL;
                     }
-                    copy_with_ro_fallback(out.as_ptr().add(at), dst as *mut u8, len);
+                    for to in crate::phys_home::redirect(dst, len, |p| {
+                        crate::thunks::xmem_pfn_views(p)
+                            .into_iter()
+                            .take(1)
+                            .collect()
+                    }) {
+                        copy_with_ro_fallback(out.as_ptr().add(at), to as *mut u8, len);
+                    }
                     at += len;
                 }
             }
+            Destination::Mirrored(rows, mirrors) => {
+                let hr = land_request(Destination::Rows(rows), out);
+                if hr != S_OK {
+                    return hr;
+                }
+                for (dst, at, len) in mirrors {
+                    if at + len > out.len() {
+                        return E_FAIL;
+                    }
+                    copy_with_ro_fallback(out.as_ptr().add(at), dst as *mut u8, len);
+                }
+            }
             Destination::PageList(list) => {
-                if matches!(list, PageDestinationList::Pfns { .. }) {
-                    let rows = match list.resolve_rows() {
-                        Ok(r) => r,
+                if matches!(
+                    list,
+                    PageDestinationList::Pfns { .. } | PageDestinationList::OwnedPfns { .. }
+                ) {
+                    let dest = match list.resolve_destination() {
+                        Ok(d) => d,
                         Err(hr) => return hr,
                     };
-                    return land_request(Destination::Rows(rows), out);
+                    return land_request(dest, out);
                 }
                 let (pages, page_size) = list.resolve_pages();
                 if page_size == 0 {
@@ -1819,6 +2074,7 @@ unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Reque
         0,
         destination,
         r.cancellation_tag,
+        Vec::new(),
     );
 }
 
@@ -1831,11 +2087,23 @@ fn push_request(
     intermediate: u32,
     destination: Destination,
     tag: u64,
+    aliases: Vec<(usize, usize)>,
 ) {
+    let dest = destination.known_ranges();
     let cancellation = Arc::new(RequestCancellation {
         tag,
         cancelled: AtomicBool::new(false),
+        dest: Mutex::new(Vec::new()),
     });
+    cancellation.register_ranges(dest);
+    cancellation.register_ranges(aliases);
+    match &destination {
+        Destination::Memory(p, n) => {
+            strata_gpu::watch::note("ds enqueue", *p as u64, u64::from(*n))
+        }
+        Destination::Host(p, n) => strata_gpu::watch::note("ds enqueue", *p as u64, *n),
+        _ => {}
+    }
     let mut batch = q.batch.lock().unwrap_or_else(|e| e.into_inner());
     let mut requests = q.requests.lock().unwrap_or_else(|e| e.into_inner());
     requests.retain(|request| request.strong_count() != 0);
@@ -1907,6 +2175,8 @@ unsafe extern "system" fn q_submit(this: *mut c_void) {
     }
     let ops = std::mem::take(&mut *batch);
     drop(batch);
+    strata_gpu::watch::event("ds submit", q.lane_id, ops.len() as u64);
+    xs::trace_pages_submit();
     if q.closed.load(Ordering::Acquire) {
         abort_batch(ops);
         return;
@@ -1914,7 +2184,36 @@ unsafe extern "system" fn q_submit(this: *mut c_void) {
     submit_to_scheduler(q, ops);
 }
 
-fn submit_to_scheduler(q: &QueueInner, ops: Vec<Op>) {
+fn submit_to_scheduler(q: &QueueInner, mut ops: Vec<Op>) {
+    // Physical-page arrays are read now: the title writes them between
+    // enqueue and submit, and may reuse them before the request lands.
+    for op in &mut ops {
+        if let Op::Request {
+            destination,
+            cancellation,
+            uncompressed,
+            source,
+            ..
+        } = op
+        {
+            // SAFETY: title-owned arrays are valid through submit.
+            let bytes = if *uncompressed == 0 {
+                match source {
+                    Source::File(_, _, n) | Source::Memory(_, n) => *n,
+                }
+            } else {
+                *uncompressed
+            };
+            match unsafe { snapshot_submit_destination(destination, bytes) } {
+                Ok(Some(aliases)) => {
+                    cancellation.register_ranges(aliases);
+                    cancellation.register_ranges(destination.known_ranges());
+                }
+                Ok(None) => {}
+                Err(hr) => *op = Op::Error(hr),
+            }
+        }
+    }
     let sched = scheduler();
     let mut deferred = Vec::new();
     let added_reads = {
@@ -1927,6 +2226,86 @@ fn submit_to_scheduler(q: &QueueInner, ops: Vec<Op>) {
     if !deferred.is_empty() {
         run_deferred_barriers(deferred);
     }
+}
+
+/// Snapshot deferred title-owned arrays before submit returns. Unresolved PFNs
+/// retain their values and remain conservative scheduler destinations.
+unsafe fn snapshot_submit_destination(
+    destination: &mut Destination,
+    bytes: u32,
+) -> Result<Option<Vec<(usize, usize)>>, i32> {
+    let Destination::PageList(list) = destination else {
+        return Ok(None);
+    };
+    match list {
+        PageDestinationList::Pfns { .. } => {
+            let owned = unsafe { list.snapshot_pfns()? };
+            let aliases = pfn_aliases(&owned);
+            *destination = match unsafe { owned.resolve_destination() } {
+                Ok(resolved) => resolved,
+                Err(_) => Destination::PageList(owned),
+            };
+            Ok(Some(aliases))
+        }
+        PageDestinationList::Deferred {
+            list_ptr,
+            count,
+            page_size,
+        } => {
+            if *list_ptr == 0 || *page_size == 0 {
+                return Err(E_INVALIDARG);
+            }
+            let need = (bytes as usize).div_ceil(*page_size);
+            // Bound guest-controlled arrays, including malformed tiny page sizes.
+            if need > *count || need > (1 << 20) {
+                return Err(E_INVALIDARG);
+            }
+            let pages =
+                unsafe { std::slice::from_raw_parts(*list_ptr as *const usize, need) }.to_vec();
+            *list = PageDestinationList::Snapshot {
+                pages,
+                page_size: *page_size,
+            };
+            Ok(Some(Vec::new()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Snapshot currently mapped guest aliases without copying to shared mappings.
+fn pfn_aliases(list: &PageDestinationList) -> Vec<(usize, usize)> {
+    pfn_aliases_with(list, crate::thunks::xmem_pfn_views)
+}
+
+fn pfn_aliases_with(
+    list: &PageDestinationList,
+    views: impl Fn(u64) -> Vec<u64>,
+) -> Vec<(usize, usize)> {
+    let PageDestinationList::OwnedPfns {
+        pages, first, size, ..
+    } = list
+    else {
+        return Vec::new();
+    };
+    if *first >= 65536 {
+        return Vec::new();
+    }
+    let mut left = u64::from(*size);
+    let mut ranges = Vec::new();
+    for (i, &pfn) in pages.iter().enumerate() {
+        if left == 0 {
+            break;
+        }
+        let offset = if i == 0 { *first } else { 0 };
+        let len = (65536 - offset).min(left);
+        ranges.extend(
+            views(pfn)
+                .into_iter()
+                .map(|v| ((v + offset) as usize, len as usize)),
+        );
+        left -= len;
+    }
+    ranges
 }
 
 unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
@@ -2439,7 +2818,7 @@ mod tests {
 
     #[test]
     fn page_list_read_mode_enqueue_vs_submit() {
-        assert_eq!(parse_page_list_read_mode(None), PageListReadMode::AtEnqueue);
+        assert_eq!(parse_page_list_read_mode(None), PageListReadMode::AtSubmit);
         assert_eq!(
             parse_page_list_read_mode(Some("enqueue")),
             PageListReadMode::AtEnqueue
@@ -2788,6 +3167,104 @@ mod tests {
     }
 
     #[test]
+    fn known_destination_ranges_are_scattered_and_released_on_drop() {
+        let base = 0x6abc_0000_0000usize;
+        let destinations = [
+            Destination::Memory(base, 16),
+            Destination::Host(base + 0x100, 32),
+            Destination::Rows(vec![(base + 0x200, 16), (base + 0x300, 16)]),
+            Destination::Mirrored(vec![(base + 0x400, 16)], vec![(base + 0x500, 0, 16)]),
+            Destination::PageList(PageDestinationList::Snapshot {
+                pages: vec![base + 0x600, base + 0x700],
+                page_size: 16,
+            }),
+        ];
+        let request = Arc::new(RequestCancellation {
+            tag: 0,
+            cancelled: AtomicBool::new(false),
+            dest: Mutex::new(Vec::new()),
+        });
+        for dest in &destinations {
+            request.register_ranges(dest.known_ranges());
+        }
+        let clone = Arc::clone(&request);
+        for offset in [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700] {
+            assert!(destination_in_flight(base + offset, 1));
+            assert!(!destination_in_flight(base + offset + 0x80, 1));
+        }
+        drop(request);
+        assert!(destination_in_flight(base, 1));
+        drop(clone);
+        for offset in [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700] {
+            assert!(!destination_in_flight(base + offset, 1));
+        }
+        let deferred = Destination::PageList(PageDestinationList::Deferred {
+            list_ptr: base,
+            count: 2,
+            page_size: 16,
+        });
+        assert!(deferred.known_ranges().is_empty());
+    }
+
+    #[test]
+    fn submit_snapshots_unresolved_pfns_and_deferred_addresses() {
+        fn late_view(pfn: u64) -> Option<u64> {
+            (pfn == 7).then_some(0x1234_0000)
+        }
+        fn no_view(_: u64) -> Option<u64> {
+            None
+        }
+        let mut pfns = [7u64];
+        let mut dest = Destination::PageList(PageDestinationList::Pfns {
+            list_ptr: pfns.as_ptr() as usize,
+            count: 1,
+            first: 0x100,
+            size: 0x200,
+            view: no_view,
+        });
+        unsafe { snapshot_submit_destination(&mut dest, 0x200).unwrap() };
+        pfns[0] = 99;
+        let Destination::PageList(PageDestinationList::OwnedPfns {
+            pages,
+            first,
+            size,
+            view,
+        }) = dest
+        else {
+            panic!("unresolved PFNs must remain owned and conservative");
+        };
+        assert_eq!(pages, vec![7]);
+        let owned = PageDestinationList::OwnedPfns {
+            pages,
+            first,
+            size,
+            view: late_view,
+        };
+        assert_eq!(
+            pfn_aliases_with(&owned, |_| vec![0x2000_0000, 0x3000_0000]),
+            vec![(0x2000_0100, 0x200), (0x3000_0100, 0x200)]
+        );
+        assert!(
+            matches!(unsafe { owned.resolve_destination() }, Ok(Destination::Rows(ref rows)) if rows == &[(0x1234_0100, 0x200)])
+        );
+        assert_eq!(view(7), None);
+        assert_eq!(pfns[0], 99);
+
+        let mut addresses = [0x1234usize];
+        let mut dest = Destination::PageList(PageDestinationList::Deferred {
+            list_ptr: addresses.as_ptr() as usize,
+            count: 1,
+            page_size: 4096,
+        });
+        unsafe { snapshot_submit_destination(&mut dest, 1).unwrap() };
+        addresses[0] = 0x5678;
+        assert!(
+            matches!(dest, Destination::PageList(PageDestinationList::Snapshot { ref pages, .. }) if pages == &[0x1234])
+        );
+        assert_eq!(addresses[0], 0x5678);
+    }
+
+    #[test]
     fn rows_and_page_list_destinations_serialize_overlaps() {
         let make_read = |seq: u64, destination: Destination| {
             let req = RequestData {
@@ -2799,6 +3276,7 @@ mod tests {
                 cancellation: Arc::new(RequestCancellation {
                     tag: 0,
                     cancelled: AtomicBool::new(false),
+                    dest: Mutex::new(Vec::new()),
                 }),
             };
             let dest_overlap = req.dest_overlap();

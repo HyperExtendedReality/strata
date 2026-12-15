@@ -205,9 +205,37 @@ const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 
 // Storage classes
 const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_UNIFORM: u32 = 2;
 const SC_INPUT: u32 = 1;
 const SC_OUTPUT: u32 = 3;
 const SC_WORKGROUP: u32 = 4;
+static HOST_SHARED_MEMORY_BYTES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(32 * 1024);
+
+/// The host device's `maxComputeSharedMemorySize`: translated modules
+/// declare no more workgroup memory than this. 32 KiB until set.
+pub fn set_host_shared_memory_bytes(bytes: u32) {
+    HOST_SHARED_MEMORY_BYTES.store(bytes.max(1024), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn host_shared_memory_bytes() -> u32 {
+    HOST_SHARED_MEMORY_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Loop iterations one invocation may take, over all its loops (state
+/// machine steps included), before the watchdog ends them (see
+/// `loop_guard`), by stage. Darner (`darner-shader` `lower.rs`
+/// `loop_cap`) found a million iterations a pixel hung the GPU for seconds
+/// a draw and settled on 128 a pixel loop, 256 a vertex or mesh loop and
+/// 4,096 a compute loop, per entry; this counts every loop together, so
+/// it allows a little more.
+fn loop_watchdog(stage: Stage) -> u32 {
+    match stage {
+        Stage::Pixel => 1 << 10,
+        Stage::Compute | Stage::Task => 1 << 13,
+        _ => 1 << 11,
+    }
+}
 const SC_FUNCTION: u32 = 7;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
@@ -261,6 +289,9 @@ pub const BINDING_TEXTURES_CUBE: u32 = 4;
 pub const BINDING_TEXTURES_ARRAY: u32 = 5;
 pub const BINDING_STORAGE_3D: u32 = 6;
 pub const BINDING_STORAGE_ARRAY: u32 = 7;
+/// A uniform block holding the looked-up descriptor table's address
+/// (`crate::resource::dynamic`): low word, then high.
+pub const BINDING_DYN_TABLE: u32 = 8;
 
 /// The sampled-image binding of an image class.
 pub fn texture_binding(dim: ImageDim) -> u32 {
@@ -308,7 +339,7 @@ fn spirv_dim(d: ImageDim) -> (u32, u32) {
     }
 }
 /// Array length of each binding.
-pub const IMAGE_ARRAY_LEN: u32 = crate::resource::MAX_IMAGE_SLOTS;
+pub const IMAGE_ARRAY_LEN: u32 = crate::resource::DYN_BASE + crate::resource::DYN_SLOTS;
 
 const OP_MODULE_PROCESSED: u16 = 330;
 const IMAGE_SLOTS_TAG: &str = "strata-image-slots=";
@@ -538,6 +569,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if !module.non_uniform_values.is_empty() {
         w.inst(OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
     }
+    // Images picked from a descriptor table at run time index their arrays.
+    if module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| !i.dead && i.op.slot_index().is_some())
+    {
+        w.inst(OP_CAPABILITY, &[29]); // SampledImageArrayDynamicIndexing
+        w.inst(OP_CAPABILITY, &[31]); // StorageImageArrayDynamicIndexing
+    }
     match module.stage {
         Stage::Geometry => w.inst(OP_CAPABILITY, &[CAP_GEOMETRY]),
         Stage::TessControl | Stage::TessEval => w.inst(OP_CAPABILITY, &[CAP_TESSELLATION]),
@@ -654,6 +695,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         ),
     ];
     let push_var = w.id();
+    // The looked-up descriptor table's address (`crate::resource::dynamic`),
+    // read at run time from a uniform block at set 0 binding
+    // `BINDING_DYN_TABLE`: a constant baked into the code changed with each
+    // run's allocation, so the driver's pipeline cache never matched it
+    // again (runs 215/216 compiled the same compute pipelines anew).
+    // (variable, block type, block pointer type, member pointer type)
+    let dyn_ubo = live()
+        .any(|i| matches!(i.op, SsaOp::DynTableWord(_)))
+        .then(|| (w.id(), w.id(), w.id(), w.id()));
     let uses_sg_local_id = live().any(|i| matches!(i.op, SsaOp::WavePermute { .. }));
     let alu_uses = |pred: fn(AluOp) -> bool| {
         live().any(|i| matches!(&i.op, SsaOp::Alu { op, .. } if pred(*op)))
@@ -774,6 +824,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     );
     ep.extend(out_vars.iter().map(|o| o.1));
     ep.push(push_var);
+    if let Some((v, ..)) = dyn_ubo {
+        ep.push(v);
+    }
     if let Some(v) = local_idx_var {
         ep.push(v);
     }
@@ -896,7 +949,19 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let bma_prior_spec = uses_bma_prior.then(|| w.id());
     let bvh_page_dir_spec = use_bvh_residency_guard.then(|| (w.id(), w.id()));
     let c_lds_max_idx = (module.uses_lds && !module.stage_config.exempt_lds_bounds).then(|| w.id());
-    let t_ptr_func_u32 = (uses_spill || uses_bma).then(|| w.id());
+    // Loop watchdog: every conditional loop test counts one iteration on a
+    // per-invocation counter and leaves the loop once it passes
+    // `loop_watchdog`. A translated loop that never ends (a mistranslated
+    // exit, a state machine stuck in one state) otherwise hangs the GPU and
+    // loses the device; capped, the shader ends with a wrong result instead.
+    let loop_guard = module.blocks.iter().any(|b| {
+        matches!(
+            b.term,
+            Terminator::Loop { cond: Some(_), .. } | Terminator::BackEdge { cond: Some(_), .. }
+        )
+    });
+    let t_ptr_func_u32 = (uses_spill || uses_bma || loop_guard).then(|| w.id());
+    let loop_guard_var = loop_guard.then(|| w.id());
     let spill_var = uses_spill.then(|| w.id());
     // (table address low, high spec constants, per-invocation ray counter)
     let bma_ids = uses_bma.then(|| (w.id(), w.id(), w.id()));
@@ -968,10 +1033,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if let Some(v) = sample_id_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_SAMPLE_ID]);
     }
+    let mrt_locations = mrt_location_map(stage, module.stage_config.ps_cb_shader_mask, &exports);
     for &(t, var) in &out_vars {
         match t {
-            ExportTarget::Mrt(n) | ExportTarget::Param(n) => {
-                w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(n)])
+            ExportTarget::Mrt(n) => {
+                let loc = mrt_locations[usize::from(n.min(7))];
+                w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(loc)]);
+            }
+            ExportTarget::Param(n) => {
+                w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(n)]);
             }
             // Mesh vertices' Position is a member of the per-vertex block.
             ExportTarget::Position if stage == Stage::Mesh => {}
@@ -996,6 +1066,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             OP_DECORATE,
             &[v, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
         );
+    }
+    if let Some((var, block, _, _)) = dyn_ubo {
+        w.inst(OP_DECORATE, &[block, DEC_BLOCK]);
+        w.inst(OP_MEMBER_DECORATE, &[block, 0, DEC_OFFSET, 0]);
+        w.inst(OP_MEMBER_DECORATE, &[block, 1, DEC_OFFSET, 4]);
+        w.inst(OP_DECORATE, &[var, DEC_DESCRIPTOR_SET, 0]);
+        w.inst(OP_DECORATE, &[var, DEC_BINDING, BINDING_DYN_TABLE]);
     }
     if let Some((lo, hi, _)) = bma_ids {
         w.inst(
@@ -1117,7 +1194,18 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     );
     w.inst(OP_TYPE_POINTER, &[t_ptr_wg_u32, SC_WORKGROUP, t_u32]);
 
-    const MAX_LDS_DWORDS: u32 = 16384;
+    // The console's 64 KiB LDS, cut to what the host lets one workgroup
+    // declare beside this module's other workgroup arrays: amdvlk on an
+    // RX 580 allows 32 KiB and crashed compiling a module that declared
+    // more (XSEmu sizes LDS to the same 32 KiB, `translate/lds.rs`).
+    // Indexes stay clamped to the array (`c_lds_max_idx`).
+    let other_wg_dwords =
+        if shared_ballots { ballot_dwords } else { 0 } + if uses_wave_lds { 64 } else { 0 };
+    let max_lds_dwords: u32 = (host_shared_memory_bytes() / 4)
+        .saturating_sub(other_wg_dwords)
+        .clamp(1, 16384);
+    #[allow(non_snake_case)]
+    let MAX_LDS_DWORDS = max_lds_dwords;
     let lds_dwords = if module.uses_lds {
         let constants: HashMap<_, _> = live()
             .filter_map(|inst| match inst.op {
@@ -1319,6 +1407,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         0x7fff_ffff,
         0x8000_0000,
         0xffff_ffff,
+        loop_watchdog(stage),
     ] {
         const_u32.entry(val).or_insert_with(|| {
             let id = w.id();
@@ -1441,7 +1530,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 | SsaOp::ImageSampleDref { slot, .. }
                 | SsaOp::ImageQuerySize { slot, .. }
                 | SsaOp::ImageFetch { slot, .. }
-                | SsaOp::ImageStore { slot, .. } => {
+                | SsaOp::ImageStore { slot, .. }
+                | SsaOp::ImageAtomic { slot, .. } => {
                     const_u32.entry(*slot).or_insert_with(|| {
                         let id = w.id();
                         w.inst(OP_CONSTANT, &[t_u32, id, *slot]);
@@ -1552,6 +1642,11 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             w.inst(OP_CONSTANT, &[t_f32, id, val.to_bits()]);
             id
         });
+    }
+    if let Some((_, block, ptr_block, ptr_u32)) = dyn_ubo {
+        w.inst(OP_TYPE_STRUCT, &[block, t_u32, t_u32]);
+        w.inst(OP_TYPE_POINTER, &[ptr_block, SC_UNIFORM, block]);
+        w.inst(OP_TYPE_POINTER, &[ptr_u32, SC_UNIFORM, t_u32]);
     }
     if let Some((lo, hi, _)) = bma_ids {
         w.inst(OP_SPEC_CONSTANT, &[t_u32, lo, 0]);
@@ -1712,6 +1807,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         OP_VARIABLE,
         &[t_ptr_push_struct, push_var, SC_PUSH_CONSTANT],
     );
+    if let Some((var, _, ptr_block, _)) = dyn_ubo {
+        w.inst(OP_VARIABLE, &[ptr_block, var, SC_UNIFORM]);
+    }
     if let Some(v) = local_idx_var {
         w.inst(OP_VARIABLE, &[t_ptr_in_u32, v, SC_INPUT]);
     }
@@ -1795,6 +1893,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     // Phi operands defined later (loop back edges): `(word index, value)`.
     let mut phi_patches: Vec<(usize, ValueId)> = Vec::new();
 
+    let c_loop_limit = const_u32[&loop_watchdog(stage)];
+    // `cond && ++iterations < loop_watchdog(stage)` (only when guarded).
+    let guard_loop_cond = |w: &mut Writer, cond: u32| -> u32 {
+        let (Some(var), true) = (loop_guard_var, loop_guard) else {
+            return cond;
+        };
+        let n = w.id();
+        w.inst(OP_LOAD, &[t_u32, n, var]);
+        let n1 = w.id();
+        w.inst(OP_I_ADD, &[t_u32, n1, n, c_one]);
+        w.inst(OP_STORE, &[var, n1]);
+        let ok = w.id();
+        w.inst(OP_U_LESS_THAN, &[t_bool, ok, n1, c_loop_limit]);
+        let out = w.id();
+        w.inst(OP_LOGICAL_AND, &[t_bool, out, cond, ok]);
+        out
+    };
     for bi in block_order(module) {
         let block = &module.blocks[bi];
         w.inst(OP_LABEL, &[block_labels[bi]]);
@@ -1811,6 +1926,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             }
             if let (Some(pa), Some(t_ptr)) = (partial_active_var, t_ptr_func_bool) {
                 w.inst(OP_VARIABLE, &[t_ptr, pa, SC_FUNCTION]);
+            }
+            if let (Some(var), Some(t_ptr)) = (loop_guard_var, t_ptr_func_u32) {
+                w.inst(OP_VARIABLE, &[t_ptr, var, SC_FUNCTION, c_zero]);
             }
             prim.prologue(&mut w, &prim_types, c_zero);
             if let Some(t_ptr_dt) = t_ptr_push_uvec3 {
@@ -1901,6 +2019,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 }
                 SsaOp::ConstBool(b) => {
                     val_map.insert(inst.id, if *b { c_true } else { c_false });
+                }
+                SsaOp::DynTableWord(k) => {
+                    let (var, _, _, ptr_u32) = dyn_ubo.expect("declared where used");
+                    let ptr = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[ptr_u32, ptr, var, const_u32[&u32::from(*k)]],
+                    );
+                    let res = w.id();
+                    w.inst(OP_LOAD, &[t_u32, res, ptr]);
+                    val_map.insert(inst.id, res);
                 }
                 SsaOp::PushConstSgpr(idx) => {
                     let ptr = w.id();
@@ -2764,6 +2893,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageSample {
+                    slot_index,
                     slot,
                     dim,
                     u,
@@ -2775,11 +2905,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
+                    let dyn_slot = slot_index.map(|ix| {
+                        let r = w.id();
+                        w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        r
+                    });
                     let si = sampled_image(
                         &mut w,
                         &img_ids,
                         di,
                         *slot,
+                        dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
                     );
@@ -2871,6 +3007,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageSampleDref {
+                    slot_index,
                     slot,
                     dim,
                     u,
@@ -2882,11 +3019,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
+                    let dyn_slot = slot_index.map(|ix| {
+                        let r = w.id();
+                        w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        r
+                    });
                     let si = sampled_image(
                         &mut w,
                         &img_ids,
                         di,
                         *slot,
+                        dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
                     );
@@ -2970,6 +3113,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageGather {
+                    slot_index,
                     slot,
                     dim,
                     u,
@@ -2980,11 +3124,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
+                    let dyn_slot = slot_index.map(|ix| {
+                        let r = w.id();
+                        w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        r
+                    });
                     let si = sampled_image(
                         &mut w,
                         &img_ids,
                         di,
                         *slot,
+                        dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
                     );
@@ -3029,7 +3179,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     w.inst(OP_BITCAST, &[t_uvec4, res, texel]);
                     val_map.insert(inst.id, res);
                 }
-                SsaOp::ImageQuerySize { slot, dim, lod } => {
+                SsaOp::ImageQuerySize {
+                    slot_index,
+                    slot,
+                    dim,
+                    lod,
+                } => {
                     let di = dim_index(*dim);
                     let slot_idx = if module.stage_config.amd_rdna4_get_dimensions_split {
                         let b = w.id();
@@ -3038,6 +3193,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             &[t_u32, b, c_scope_subgroup, const_u32[slot]],
                         );
                         b
+                    } else if let Some(ix) = slot_index {
+                        let r = w.id();
+                        w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                        r
                     } else {
                         const_u32[slot]
                     };
@@ -3072,6 +3231,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageQueryLod {
+                    slot_index,
                     slot,
                     dim,
                     u,
@@ -3079,11 +3239,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     w: wc,
                 } => {
                     let di = dim_index(*dim);
+                    let dyn_slot = slot_index.map(|ix| {
+                        let r = w.id();
+                        w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        r
+                    });
                     let si = sampled_image(
                         &mut w,
                         &img_ids,
                         di,
                         *slot,
+                        dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
                     );
@@ -3107,6 +3273,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageAtomic {
+                    slot_index,
                     op,
                     slot,
                     dim,
@@ -3117,10 +3284,18 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     cmp,
                 } => {
                     let di = dim_index(dim.for_storage());
+                    let slot_id = match slot_index {
+                        Some(ix) => {
+                            let r = w.id();
+                            w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                            r
+                        }
+                        None => const_u32[slot],
+                    };
                     let pi = w.id();
                     w.inst(
                         OP_ACCESS_CHAIN,
-                        &[t_ptr_aimg[di], pi, aimg_vars[di].unwrap(), const_u32[slot]],
+                        &[t_ptr_aimg[di], pi, aimg_vars[di].unwrap(), slot_id],
                     );
                     let coord = if matches!(dim.for_storage(), ImageDim::D3 | ImageDim::D2Array) {
                         let c = w.id();
@@ -3251,6 +3426,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageFetch {
+                    slot_index,
                     slot,
                     dim,
                     x,
@@ -3259,10 +3435,18 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     lod,
                 } => {
                     let di = dim_index(*dim);
+                    let slot_id = match slot_index {
+                        Some(ix) => {
+                            let r = w.id();
+                            w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                            r
+                        }
+                        None => const_u32[slot],
+                    };
                     let pi = w.id();
                     w.inst(
                         OP_ACCESS_CHAIN,
-                        &[t_ptr_img[di], pi, tex_vars[di].unwrap(), const_u32[slot]],
+                        &[t_ptr_img[di], pi, tex_vars[di].unwrap(), slot_id],
                     );
                     let img = w.id();
                     w.inst(OP_LOAD, &[t_img[di], img, pi]);
@@ -3283,6 +3467,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::ImageStore {
+                    slot_index,
                     slot,
                     dim,
                     x,
@@ -3291,10 +3476,18 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     values,
                 } => {
                     let di = dim_index(dim.for_storage());
+                    let slot_id = match slot_index {
+                        Some(ix) => {
+                            let r = w.id();
+                            w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                            r
+                        }
+                        None => const_u32[slot],
+                    };
                     let pi = w.id();
                     w.inst(
                         OP_ACCESS_CHAIN,
-                        &[t_ptr_simg[di], pi, simg_vars[di].unwrap(), const_u32[slot]],
+                        &[t_ptr_simg[di], pi, simg_vars[di].unwrap(), slot_id],
                     );
                     let img = w.id();
                     w.inst(OP_LOAD, &[t_simg[di], img, pi]);
@@ -4475,23 +4668,27 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 merge,
                 continue_block,
             } => {
+                let guarded = cond.map(|c| guard_loop_cond(&mut w, val_map[&c]));
                 w.inst(
                     OP_LOOP_MERGE,
                     &[block_labels[*merge], block_labels[*continue_block], 0],
                 );
-                match cond {
+                match guarded {
                     Some(c) => w.inst(
                         OP_BRANCH_CONDITIONAL,
-                        &[val_map[c], block_labels[*body], block_labels[*merge]],
+                        &[c, block_labels[*body], block_labels[*merge]],
                     ),
                     None => w.inst(OP_BRANCH, &[block_labels[*body]]),
                 }
             }
             Terminator::BackEdge { cond, header, exit } => match cond {
-                Some(c) => w.inst(
-                    OP_BRANCH_CONDITIONAL,
-                    &[val_map[c], block_labels[*header], block_labels[*exit]],
-                ),
+                Some(c) => {
+                    let c = guard_loop_cond(&mut w, val_map[c]);
+                    w.inst(
+                        OP_BRANCH_CONDITIONAL,
+                        &[c, block_labels[*header], block_labels[*exit]],
+                    )
+                }
                 None => w.inst(OP_BRANCH, &[block_labels[*header]]),
             },
             Terminator::Switch {
@@ -4626,11 +4823,13 @@ fn block_order(module: &SsaModule) -> Vec<usize> {
     let n = module.blocks.len();
     let mut seen = vec![false; n];
     let mut post = Vec::with_capacity(n);
+    // Each block's successors once: a state machine's switch has thousands
+    // of cases, and rebuilding its list per edge was quadratic.
+    let succs: Vec<Vec<usize>> = module.blocks.iter().map(|b| b.term.successors()).collect();
     let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
     seen[0] = true;
     while let Some((b, i)) = stack.pop() {
-        let succ = module.blocks[b].term.successors();
-        if let Some(&next) = succ.get(i) {
+        if let Some(&next) = succs[b].get(i) {
             stack.push((b, i + 1));
             if !seen[next] {
                 seen[next] = true;
@@ -4664,36 +4863,33 @@ fn sampled_image(
     ids: &ImgIds,
     di: usize,
     slot: u32,
+    dyn_slot: Option<u32>,
     const_u32: &HashMap<u32, u32>,
     sampler_cache: &mut crate::compiler_fixes::SamplerHandleCache,
 ) -> u32 {
+    let index = dyn_slot.unwrap_or(const_u32[&slot]);
     let pi = w.id();
     w.inst(
         OP_ACCESS_CHAIN,
-        &[
-            ids.t_ptr_img[di],
-            pi,
-            ids.tex_vars[di].unwrap(),
-            const_u32[&slot],
-        ],
+        &[ids.t_ptr_img[di], pi, ids.tex_vars[di].unwrap(), index],
     );
     let img = w.id();
     w.inst(OP_LOAD, &[ids.t_img[di], img, pi]);
-    let smp = sampler_cache.get_or_insert_with(&[slot, 0, 0, 0], || {
+    let load_sampler = |w: &mut Writer| {
         let ps = w.id();
         w.inst(
             OP_ACCESS_CHAIN,
-            &[
-                ids.t_ptr_sampler,
-                ps,
-                ids.samp_var.unwrap(),
-                const_u32[&slot],
-            ],
+            &[ids.t_ptr_sampler, ps, ids.samp_var.unwrap(), index],
         );
         let loaded = w.id();
         w.inst(OP_LOAD, &[ids.t_sampler, loaded, ps]);
         loaded
-    });
+    };
+    // A run-time slot's sampler is loaded each time (the cache keys slots).
+    let smp = match dyn_slot {
+        Some(_) => load_sampler(w),
+        None => sampler_cache.get_or_insert_with(&[slot, 0, 0, 0], || load_sampler(w)),
+    };
     let si = w.id();
     w.inst(OP_SAMPLED_IMAGE, &[ids.t_sampled[di], si, img, smp]);
     si
@@ -5694,4 +5890,92 @@ pub fn clamp_raw_buffer_offset(byte_offset: u32) -> u32 {
 #[inline]
 pub fn clamp_atomic_dword_offset(dword_offset: u32) -> u32 {
     dword_offset & ATOMIC_DWORD_OFFSET_MASK
+}
+
+#[cfg(test)]
+mod lds_budget_tests {
+    use crate::rdna2::encode::*;
+
+    /// An LDS address read from a register: the console's 64 KiB cannot be
+    /// narrowed, but the module still declares no more workgroup memory than
+    /// the host allows (amdvlk on an RX 580 crashed on a 64 KiB array).
+    #[test]
+    fn dynamic_lds_fits_the_host_limit() {
+        let mut prog = Vec::new();
+        prog.extend_from_slice(&ds_write_b32(0, 1, 0));
+        prog.extend_from_slice(&ds_read_b32(2, 0, 4));
+        prog.push(s_endpgm());
+        let spirv = crate::compile_rdna2_to_spirv(&prog, [64, 1, 1])
+            .expect("translates")
+            .spirv;
+        // OpConstant (opcode 43) lengths of OpTypeArray (28) declarations.
+        let mut consts = std::collections::HashMap::new();
+        let mut arrays = Vec::new();
+        let mut i = 5;
+        while i < spirv.len() {
+            let (len, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+            if op == 43 && len == 4 {
+                consts.insert(spirv[i + 2], spirv[i + 3]);
+            }
+            if op == 28 {
+                arrays.push(spirv[i + 3]);
+            }
+            i += len.max(1);
+        }
+        let largest = arrays
+            .iter()
+            .filter_map(|id| consts.get(id))
+            .max()
+            .copied()
+            .unwrap_or(0);
+        assert!(largest > 0, "an LDS array is declared");
+        assert!(
+            largest * 4 <= super::host_shared_memory_bytes(),
+            "LDS of {largest} dwords"
+        );
+    }
+
+    #[test]
+    fn cb_shader_mask_routes_compact_mrt_exports_to_enabled_rows() {
+        use crate::ssa::{ExportTarget, Stage};
+        let exports = [ExportTarget::Mrt(0), ExportTarget::Mrt(1)];
+        // RT1 and RT3 enabled (0x0000_f0f0) with compact mrt0..mrt1 -> Location 1 and 3.
+        let map = super::mrt_location_map(Stage::Pixel, 0x0000_f0f0, &exports);
+        assert_eq!(map[0], 1);
+        assert_eq!(map[1], 3);
+        // Non-compact (sparse mrt2 only) keeps direct mapping.
+        let sparse = [ExportTarget::Mrt(2)];
+        let direct = super::mrt_location_map(Stage::Pixel, 0x0000_f0f0, &sparse);
+        assert_eq!(direct[2], 2);
+    }
+}
+
+/// Maps hardware pixel-shader `ExportTarget::Mrt(n)` slots to SPIR-V output
+/// `Location`s using `CB_SHADER_MASK` (matching `vodka`'s `color_outputs`).
+fn mrt_location_map(stage: Stage, cb_shader_mask: u32, exports: &[ExportTarget]) -> [u8; 8] {
+    let mut map = [0, 1, 2, 3, 4, 5, 6, 7];
+    if stage != Stage::Pixel || cb_shader_mask == 0 {
+        return map;
+    }
+    let mut enabled_rows = Vec::with_capacity(8);
+    for row in 0u8..8 {
+        if ((cb_shader_mask >> (4 * row)) & 0xf) != 0 {
+            enabled_rows.push(row);
+        }
+    }
+    if enabled_rows.is_empty() {
+        return map;
+    }
+    let mut slots = 0u16;
+    for &t in exports {
+        if let ExportTarget::Mrt(n @ 0..=7) = t {
+            slots |= 1u16 << n;
+        }
+    }
+    if slots == ((1u16 << enabled_rows.len()) - 1) {
+        for (i, &row) in enabled_rows.iter().enumerate() {
+            map[i] = row;
+        }
+    }
+    map
 }

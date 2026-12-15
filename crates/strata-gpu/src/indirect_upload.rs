@@ -13,6 +13,7 @@ pub enum IndirectArgKind {
     Draw,
     DrawIndexed,
     Dispatch,
+    DispatchMesh,
     VertexBufferView {
         slot: u32,
     },
@@ -56,6 +57,11 @@ pub enum DecodedIndirectCommand {
         start_instance: u32,
     },
     Dispatch {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    DispatchMesh {
         x: u32,
         y: u32,
         z: u32,
@@ -110,6 +116,13 @@ impl CommandSignature {
                             z: read_u32(&mut off),
                         });
                     }
+                    IndirectArgKind::DispatchMesh => {
+                        out.push(DecodedIndirectCommand::DispatchMesh {
+                            x: read_u32(&mut off),
+                            y: read_u32(&mut off),
+                            z: read_u32(&mut off),
+                        });
+                    }
                     IndirectArgKind::VertexBufferView { .. } | IndirectArgKind::IndexBufferView => {
                         off += 16
                     }
@@ -154,7 +167,8 @@ pub fn merge_consecutive_indirect(
         let kind = match cmd {
             DecodedIndirectCommand::Draw { .. } => IndirectBatchKind::Draw,
             DecodedIndirectCommand::DrawIndexed { .. } => IndirectBatchKind::DrawIndexed,
-            DecodedIndirectCommand::Dispatch { .. } => IndirectBatchKind::Dispatch,
+            DecodedIndirectCommand::Dispatch { .. }
+            | DecodedIndirectCommand::DispatchMesh { .. } => IndirectBatchKind::Dispatch,
         };
         if let Some(last) = out.last_mut() {
             let expected = last

@@ -113,19 +113,32 @@ struct Queue {
 
 static RDNA2_MESH_PSO_LOCK: Mutex<()> = Mutex::new(());
 
-/// Maximum number of queued background PSO warm-up jobs.
-const MAX_PENDING_JOBS: usize = 256;
+/// Maximum number of queued background PSO warm-up jobs. Every compute
+/// pipeline the title creates is made here before its first dispatch
+/// (MiniXS `pipeline/make.rs` queues them all): at 256 the rest were
+/// dropped, and with translations read from disk at creation nearly all of
+/// the world's ~1,500 overflowed, so each was built at its first dispatch
+/// while the frame waited (runs 213/214, 20 s apiece).
+const MAX_PENDING_JOBS: usize = 4096;
 
-fn pso_worker_count() -> usize {
+fn pso_worker_count(is_amd_windows: bool) -> usize {
     if let Ok(raw) = crate::envx::var("STRATA_PSO_WORKERS")
         && let Ok(n) = raw.trim().parse::<usize>()
     {
-        return n.clamp(1, 32);
+        return strata_gpu::pso_async::effective_pipeline_compiler_workers(
+            n.clamp(1, 32),
+            true,
+            is_amd_windows,
+        );
     }
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (cpus / 2).clamp(2, 16)
+    strata_gpu::pso_async::effective_pipeline_compiler_workers(
+        (cpus / 2).clamp(2, 16),
+        false,
+        is_amd_windows,
+    )
 }
 
 pub(crate) struct Precompiler {
@@ -136,7 +149,8 @@ pub(crate) struct Precompiler {
 impl Precompiler {
     pub(crate) fn spawn(runner: &Arc<ComputeRunner>) -> Option<Self> {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-        let count = pso_worker_count();
+        let is_amd_windows = cfg!(windows) && runner.vendor_id == 0x1002;
+        let count = pso_worker_count(is_amd_windows);
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
             let runner = Arc::downgrade(runner);
@@ -149,6 +163,12 @@ impl Precompiler {
                     crate::cores::apply_helper_priority_for_current_thread();
                     let (lock, ready) = &*worker_queue;
                     loop {
+                        if let Some(live_runner) = runner.upgrade()
+                            && live_runner.has_live_compiles()
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            continue;
+                        }
                         let work = {
                             let mut queue = ready
                                 .wait_while(
@@ -253,7 +273,14 @@ impl Precompiler {
                         };
 
                         let started = Instant::now();
-                        let result = compile_once();
+                        // Another thread building the same compute pipeline
+                        // (`ComputeRunner::pipeline_for_now`'s single flight)
+                        // finishes it: nothing failed here.
+                        let building = |e: &String| e.contains("still being built");
+                        let result = match compile_once() {
+                            Err(e) if building(&e) => Ok(()),
+                            r => r,
+                        };
                         let elapsed = started.elapsed();
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if q.policy.is_stuck(elapsed) {
@@ -266,7 +293,9 @@ impl Precompiler {
                             if q.policy.record_failure_should_retry(hash) {
                                 drop(q);
                                 // Isolated single-pipeline retry before blacklisting.
-                                if let Err(retry_err) = compile_once() {
+                                if let Err(retry_err) = compile_once().or_else(|e| {
+                                    if building(&e) { Ok(()) } else { Err(e) }
+                                }) {
                                     let mut q2 = lock.lock().unwrap_or_else(|e| e.into_inner());
                                     q2.policy.record_failure_should_retry(hash);
                                     crate::crash::log_line(&format!(

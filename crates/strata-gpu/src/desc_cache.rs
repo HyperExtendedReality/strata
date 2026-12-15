@@ -23,7 +23,7 @@ use ash::vk;
 use ash::vk::Handle;
 
 /// Cached sets at most; the rest of the pool serves uncached sets.
-pub(crate) const CAPACITY: usize = 192;
+pub(crate) const CAPACITY: usize = 2048;
 
 /// Key words per bound slot: texture view, sampler, both image classes,
 /// storage view. The class word is never compared with a handle.

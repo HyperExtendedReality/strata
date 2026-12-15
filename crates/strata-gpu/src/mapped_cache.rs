@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 pub struct MappedRange {
     pub base: u64,
     pub len: u64,
+    pub readable: bool,
     pub writable: bool,
     pub generation: u64,
 }
@@ -53,28 +54,67 @@ impl MappedRangeCache {
             MappedRange {
                 base,
                 len,
+                readable: true,
                 writable,
                 generation: self.generation,
             },
         );
     }
 
-    /// Check whether `[addr, addr + size)` is covered by a cached live range.
-    pub fn contains(&mut self, addr: u64, size: u64, need_write: bool) -> bool {
+    /// Record a verified unmapped / unreadable VA span so repeated probes do not
+    /// re-invoke `VirtualQuery`.
+    pub fn insert_unmapped(&mut self, base: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        self.ranges.insert(
+            base,
+            MappedRange {
+                base,
+                len,
+                readable: false,
+                writable: false,
+                generation: self.generation,
+            },
+        );
+    }
+
+    /// Query whether `[addr, addr + size)` is cached as readable (`Some(true)`),
+    /// cached as unmapped/unreadable (`Some(false)`), or a cache miss (`None`).
+    pub fn query(&mut self, addr: u64, size: u64, need_write: bool) -> Option<bool> {
         let Some(end) = addr.checked_add(size) else {
             self.misses += 1;
-            return false;
+            return None;
         };
-        if let Some((_, r)) = self.ranges.range(..=addr).next_back()
-            && r.generation == self.generation
-            && r.base.saturating_add(r.len) >= end
-            && (!need_write || r.writable)
-        {
-            self.hits += 1;
-            return true;
+        let mut cur = addr;
+        loop {
+            let Some((_, r)) = self.ranges.range(..=cur).next_back() else {
+                break;
+            };
+            let r_end = r.base.saturating_add(r.len);
+            if r.generation != self.generation || r_end <= cur {
+                break;
+            }
+            if !r.readable {
+                self.hits += 1;
+                return Some(false);
+            }
+            if need_write && !r.writable {
+                break;
+            }
+            if r_end >= end {
+                self.hits += 1;
+                return Some(true);
+            }
+            cur = r_end;
         }
         self.misses += 1;
-        false
+        None
+    }
+
+    /// Check whether `[addr, addr + size)` is covered by a cached live range.
+    pub fn contains(&mut self, addr: u64, size: u64, need_write: bool) -> bool {
+        self.query(addr, size, need_write) == Some(true)
     }
 }
 
@@ -200,6 +240,18 @@ mod tests {
         assert_eq!(c.misses, 1);
         c.bump_generation();
         assert!(!c.contains(0x1000_1000, 0x1000, false));
+    }
+
+    #[test]
+    fn mapped_range_cache_caches_unmapped_ranges_until_generation_bump() {
+        let mut c = MappedRangeCache::new();
+        c.insert_unmapped(0x2000_0000, 0x1_0000);
+        assert_eq!(c.query(0x2000_1000, 0x100, false), Some(false));
+        assert_eq!(c.hits, 1);
+        assert_eq!(c.query(0x3000_0000, 0x100, false), None);
+        assert_eq!(c.misses, 1);
+        c.bump_generation();
+        assert_eq!(c.query(0x2000_1000, 0x100, false), None);
     }
 
     #[test]

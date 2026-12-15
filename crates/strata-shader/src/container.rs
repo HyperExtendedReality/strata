@@ -277,6 +277,124 @@ pub struct FssmSigRegister {
     pub component: u32,
 }
 
+/// Native FSSM mesh-shader stage parameters (`MS_INFO` at stage_data + `0x448`,
+/// matching `vodka/crates/larp-shader/src/native.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FssmMeshInfo {
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// `1` = lines, `2` = triangles.
+    pub topology: u8,
+}
+
+/// A stage's interpolated I/O as the console compiler's stage data names it
+/// (MiniXS `crates/larp-shader/src/native.rs`): pixel inputs as
+/// `(v_interp attr, input signature row)`, vertex or mesh outputs as
+/// `(exp param, output signature row)`. Rows are registers of the
+/// container's `ISG1`/`OSG1` parts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FssmStageIo {
+    pub ps_inputs: Vec<(u8, u8)>,
+    pub outputs: Vec<(u8, u8)>,
+    /// Vertex shader inputs as `(input signature row, VGPR of channel 0)`.
+    pub vs_inputs: Vec<(u8, u8)>,
+    /// Pixel shader `CB_SHADER_MASK` (`stage_data(0x30) + 0x13c`): 4 channel bits per logical MRT.
+    pub ps_cb_shader_mask: Option<u32>,
+    /// Mesh shader thread/vertex/primitive counts and topology (`stage_data(0x48) + 0x448`).
+    pub ms_info: Option<FssmMeshInfo>,
+}
+
+/// Reads [`FssmStageIo`] from an unpacked `FSSM` block: the PS record's
+/// stage data (32 inputs of 8 bytes from +0x24, count at +0x124) and the
+/// VS or MS record's (32 outputs of 6 bytes from +0xc8, count at +0x188),
+/// the VS record's inputs (32 of 5 bytes from +0x24, count at +0xc4);
+/// stage data follows each 0x54-byte record.
+pub fn fssm_stage_io(fssm: &[u8]) -> FssmStageIo {
+    const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+    const HEADER_SIZE: usize = 0x10;
+    const RECORD_SIZE: usize = 0x54;
+    let mut io = FssmStageIo::default();
+    if fssm.len() < 0x78 || &fssm[0..4] != b"FSSM" {
+        return io;
+    }
+    let payload = &fssm[HEADER_SIZE..];
+    let le32 = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+    };
+    let stage_data = |slot: usize| -> Option<&[u8]> {
+        let start = u64::from_le_bytes(payload.get(slot..slot + 8)?.try_into().ok()?);
+        if start == ABSENT {
+            return None;
+        }
+        payload.get(usize::try_from(start).ok()?.checked_add(RECORD_SIZE)?..)
+    };
+    if let Some(d) = stage_data(0x30) {
+        if let Some(n) = le32(d, 0x124).filter(|&n| n <= 32)
+            && let Some(e) = d.get(0x24..0x24 + 8 * n as usize)
+        {
+            io.ps_inputs = e.chunks_exact(8).map(|e| (e[3], e[1])).collect();
+        }
+        io.ps_cb_shader_mask = le32(d, 0x13c);
+    }
+    if let Some(d) = stage_data(0x48)
+        && let Some(info) = d.get(0x448..0x450)
+    {
+        let threads = u32::from(u16::from_le_bytes([info[0], info[1]]));
+        let max_vertices = u32::from(u16::from_le_bytes([info[2], info[3]]));
+        let max_primitives = u32::from(u16::from_le_bytes([info[4], info[5]]));
+        if threads > 0 && max_vertices > 0 && max_primitives > 0 {
+            io.ms_info = Some(FssmMeshInfo {
+                threads,
+                max_vertices,
+                max_primitives,
+                topology: info[7],
+            });
+        }
+    }
+    if let Some(d) = stage_data(0x28)
+        && let Some(n) = le32(d, 0xc4).filter(|&n| n <= 32)
+        && let Some(e) = d.get(0x24..0x24 + 5 * n as usize)
+    {
+        io.vs_inputs = e.chunks_exact(5).map(|e| (e[1], e[3])).collect();
+    }
+    for slot in [0x28, 0x48] {
+        if let Some(d) = stage_data(slot)
+            && let Some(n) = le32(d, 0x188).filter(|&n| n <= 32)
+            && let Some(e) = d.get(0xc8..0xc8 + 6 * n as usize)
+        {
+            io.outputs = e.chunks_exact(6).map(|e| (e[2] & 0x7f, e[1])).collect();
+            break;
+        }
+    }
+    io
+}
+
+/// The unpacked `FSSM` blocks in a shader's bytes (`XBCH`-packed or plain),
+/// in order.
+pub fn fssm_blocks(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let find_all = |needle: &[u8; 4]| -> Vec<usize> {
+        bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| w == needle)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let mut out: Vec<Vec<u8>> = find_all(b"XBCH")
+        .into_iter()
+        .filter_map(|off| unpack_xbch(&bytes[off..]).ok())
+        .collect();
+    if out.is_empty() {
+        out = find_all(b"FSSM")
+            .into_iter()
+            .map(|off| bytes[off..].to_vec())
+            .collect();
+    }
+    out
+}
+
 /// Parses an FSSM v5/v6 signature register table (4 bytes per entry:
 /// `[param_idx, location, component, flags]`).
 pub fn parse_fssm_signature_registers(table: &[u8]) -> Vec<FssmSigRegister> {
@@ -288,6 +406,138 @@ pub fn parse_fssm_signature_registers(table: &[u8]) -> Vec<FssmSigRegister> {
             component: u32::from(c[2] & 3),
         })
         .collect()
+}
+
+/// Root parameter entry parsed from an `FSSM` stage's `RECORD_LAYOUT` metadata table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FssmRootParam {
+    pub root_type: u32,
+    pub table_offset_dwords: u32,
+    pub sgprs: u32,
+    pub base_register: u32,
+    /// Hardware user SGPR index (already `+8` for merged stages `Ls`/`Hs`/`Es`/`Gs`/`Ms`).
+    pub user_sgpr: u8,
+    /// Root signature parameter index (`Set*Root*` slot).
+    pub slot: u8,
+}
+
+/// Parses `RECORD_LAYOUT` root-parameter entries from an unpacked `FSSM` block.
+pub fn parse_fssm_root_layout(fssm: &[u8]) -> Vec<FssmRootParam> {
+    const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+    const HEADER_SIZE: usize = 0x10;
+    const RECORD_SIZE: usize = 0x54;
+    const ENTRY_SIZE: usize = 20;
+    const SLOTS: [(usize, bool); 8] = [
+        (0x08, true),  // Ls
+        (0x10, true),  // Hs
+        (0x18, true),  // Es
+        (0x20, true),  // Gs
+        (0x28, false), // Vs
+        (0x30, false), // Ps
+        (0x48, true),  // Ms
+        (0x60, false), // Cs
+    ];
+
+    if fssm.len() < 0x78 || &fssm[0..4] != b"FSSM" {
+        return Vec::new();
+    }
+    let payload = &fssm[HEADER_SIZE..];
+    let mut out = Vec::new();
+    for &(slot_off, is_merged) in &SLOTS {
+        if slot_off + 8 > payload.len() {
+            continue;
+        }
+        let start = u64::from_le_bytes(payload[slot_off..slot_off + 8].try_into().unwrap());
+        if start == ABSENT {
+            continue;
+        }
+        let Ok(start) = usize::try_from(start) else {
+            continue;
+        };
+        let Some(record_end) = start.checked_add(RECORD_SIZE) else {
+            continue;
+        };
+        if record_end > payload.len() {
+            continue;
+        }
+        let record = &payload[start..record_end];
+        let layout_off_u64 = u64::from_le_bytes(record[0x28..0x30].try_into().unwrap());
+        let layout_count = u32::from_le_bytes(record[0x38..0x3c].try_into().unwrap()) as usize;
+        if layout_count == 0 {
+            continue;
+        }
+        let Ok(layout_off) = usize::try_from(layout_off_u64) else {
+            continue;
+        };
+        let Some(layout_bytes) = layout_count.checked_mul(ENTRY_SIZE) else {
+            continue;
+        };
+        let Some(layout_end) = layout_off.checked_add(layout_bytes) else {
+            continue;
+        };
+        if layout_end > payload.len() {
+            continue;
+        }
+        for e in payload[layout_off..layout_end].chunks_exact(ENTRY_SIZE) {
+            let root_type = u32::from_le_bytes(e[0..4].try_into().unwrap());
+            let table_offset_dwords = u32::from_le_bytes(e[4..8].try_into().unwrap());
+            let sgprs = u32::from_le_bytes(e[8..12].try_into().unwrap());
+            let base_register = u32::from_le_bytes(e[12..16].try_into().unwrap());
+            let user_data = e[16];
+            let slot = e[17];
+            let user_sgpr = if is_merged {
+                user_data.saturating_add(8)
+            } else {
+                user_data
+            };
+            out.push(FssmRootParam {
+                root_type,
+                table_offset_dwords,
+                sgprs,
+                base_register,
+                user_sgpr,
+                slot,
+            });
+        }
+    }
+    out
+}
+
+/// Extracts `FSSM` `RECORD_LAYOUT` root-parameter entries from raw `FSSM`,
+/// `XBCH`, or `DXBC` shader containers.
+pub fn extract_fssm_root_layout(bytes: &[u8]) -> Vec<FssmRootParam> {
+    if bytes.starts_with(b"FSSM") {
+        return parse_fssm_root_layout(bytes);
+    }
+    if bytes.starts_with(b"XBCH") {
+        return unpack_xbch(bytes)
+            .map(|fssm| parse_fssm_root_layout(&fssm))
+            .unwrap_or_default();
+    }
+    if bytes.starts_with(b"DXBC") {
+        let mut out = Vec::new();
+        for (i, win) in bytes.windows(4).enumerate() {
+            if win == b"XBCH"
+                && let Ok(fssm) = unpack_xbch(&bytes[i..])
+            {
+                let params = parse_fssm_root_layout(&fssm);
+                if !params.is_empty() {
+                    out.extend(params);
+                    return out;
+                }
+            }
+        }
+        for (i, win) in bytes.windows(4).enumerate() {
+            if win == b"FSSM" {
+                let params = parse_fssm_root_layout(&bytes[i..]);
+                if !params.is_empty() {
+                    out.extend(params);
+                    return out;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -490,6 +740,50 @@ mod tests {
             parse_fspx_program(&bad),
             Err(ContainerError::InvalidSize { .. })
         ));
+    }
+
+    #[test]
+    fn parse_fssm_root_layout_handles_non_merged_and_merged_stages() {
+        let mut fssm = vec![0u8; 0x300];
+        fssm[0..4].copy_from_slice(b"FSSM");
+        let payload = &mut fssm[0x10..];
+        // Fill all 8 stage slot pointers with ABSENT first.
+        for slot_off in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[slot_off..slot_off + 8]
+                .copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        // Merged Gs at payload+0x20 -> record at 0x80, layout at 0x140
+        // Non-merged Ps at payload+0x30 -> record at 0xe0, layout at 0x160
+        payload[0x20..0x28].copy_from_slice(&0x80u64.to_le_bytes());
+        payload[0x30..0x38].copy_from_slice(&0xe0u64.to_le_bytes());
+
+        // Gs record at 0x80
+        payload[0x80 + 0x28..0x80 + 0x30].copy_from_slice(&0x140u64.to_le_bytes());
+        payload[0x80 + 0x38..0x80 + 0x3c].copy_from_slice(&1u32.to_le_bytes());
+        // Ps record at 0xe0
+        payload[0xe0 + 0x28..0xe0 + 0x30].copy_from_slice(&0x160u64.to_le_bytes());
+        payload[0xe0 + 0x38..0xe0 + 0x3c].copy_from_slice(&1u32.to_le_bytes());
+
+        // Gs entry: root_type=0 (Constants), sgprs=2, user_data=0 -> user_sgpr=8, slot=1
+        payload[0x140..0x144].copy_from_slice(&0u32.to_le_bytes());
+        payload[0x148..0x14c].copy_from_slice(&2u32.to_le_bytes());
+        payload[0x140 + 16] = 0;
+        payload[0x140 + 17] = 1;
+
+        // Ps entry: root_type=3 (Table), sgprs=1, user_data=8 -> user_sgpr=8, slot=0
+        payload[0x160..0x164].copy_from_slice(&3u32.to_le_bytes());
+        payload[0x168..0x16c].copy_from_slice(&1u32.to_le_bytes());
+        payload[0x160 + 16] = 8;
+        payload[0x160 + 17] = 0;
+
+        let params = parse_fssm_root_layout(&fssm);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].root_type, 0);
+        assert_eq!(params[0].user_sgpr, 8);
+        assert_eq!(params[0].slot, 1);
+        assert_eq!(params[1].root_type, 3);
+        assert_eq!(params[1].user_sgpr, 8);
+        assert_eq!(params[1].slot, 0);
     }
 }
 

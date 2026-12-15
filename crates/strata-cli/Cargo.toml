@@ -17,3 +17,6 @@ strata-hle = { path = "../strata-hle" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+strata-formats = { path = "../strata-formats" }

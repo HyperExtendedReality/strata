@@ -933,7 +933,11 @@ impl SourceVoice {
                 sample_rate,
             } => {
                 #[cfg(windows)]
-                let decoder = crate::opus_host::decoder(channels, sample_rate);
+                let decoder = {
+                    static OPUS_REG: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    OPUS_REG.get_or_init(crate::opus_host::register);
+                    crate::opus_host::decoder(channels, sample_rate)
+                };
                 #[cfg(not(windows))]
                 let decoder = OpusDecoder::new(channels, sample_rate);
                 Some(decoder)

@@ -312,6 +312,9 @@ pub struct ResourceBarrier {
 pub struct TextureCopyLocation {
     pub resource: *mut core::ffi::c_void,
     pub copy_type: u32,
+    /// The union is 8-aligned (its footprint starts with a u64 offset), so
+    /// it starts at byte 16.
+    pub _pad: u32,
     /// `PlacedFootprint` (offset u64, format, width, height, depth,
     /// row pitch) or `SubresourceIndex` (dword 0).
     pub u: [u32; 8],
@@ -485,6 +488,7 @@ const _: () = {
     assert!(size_of::<SamplerDesc>() == 52);
     assert!(size_of::<ResourceBarrier>() == 32);
     assert!(size_of::<TextureCopyLocation>() == 48);
+    assert!(std::mem::offset_of!(TextureCopyLocation, u) == 16);
     assert!(size_of::<CommandSignatureDesc>() == 24);
     assert!(size_of::<IndirectArgumentDesc>() == 16);
     assert!(size_of::<HeapDesc>() == 48);
@@ -527,6 +531,7 @@ const A8: [Select; 4] = [Select::Zero, Select::Zero, Select::Zero, Select::X];
 /// Vulkan raw values of the depth formats Strata renders.
 pub const VK_D16_UNORM: i32 = 124;
 pub const VK_D32_SFLOAT: i32 = 126;
+pub const VK_D16_UNORM_S8_UINT: i32 = 128;
 pub const VK_D24_UNORM_S8_UINT: i32 = 129;
 pub const VK_D32_SFLOAT_S8_UINT: i32 = 130;
 
@@ -598,7 +603,9 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         40 => depth(22, 4, VK_D32_SFLOAT),
         42 => m(20, 4, X001),
         43 => m(21, 4, X001),
-        44..=47 => depth(22, 4, VK_D24_UNORM_S8_UINT),
+        // The console renders D24 as a 32-bit float depth plane (GFX10 has
+        // no 24-bit depth), which a D32S8 host image holds as it is.
+        44..=47 => depth(22, 4, VK_D32_SFLOAT_S8_UINT),
         48 | 49 => m(14, 2, XY01),
         50 => m(18, 2, XY01),
         51 => m(15, 2, XY01),
@@ -655,12 +662,14 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         115 => m(82, 2, XYZW),                  // B4G4R4A4_UNORM
         // Console-only DXGI formats (Xbox Series X|S / GDK).
         116 | 117 => m(50, 4, XYZW), // R10G10B10_7E3_A2_FLOAT / R10G10B10_6E4_A2_FLOAT
-        118 => depth(30, 4, VK_D24_UNORM_S8_UINT), // D16_UNORM_S8_UINT (2-plane depth+stencil)
-        119 => depth(30, 4, VK_D24_UNORM_S8_UINT), // R16_UNORM_X8_TYPELESS
+        // A 16-bit UNORM depth plane with stencil after it (XSEmu
+        // `xg_layout/depth.rs`); the host image is D32S8 (strata-gpu `model`).
+        118 => depth(7, 2, VK_D16_UNORM_S8_UINT), // D16_UNORM_S8_UINT
+        119 => depth(7, 2, VK_D16_UNORM_S8_UINT), // R16_UNORM_X8_TYPELESS
         120 => depth(30, 4, VK_D24_UNORM_S8_UINT), // X16_TYPELESS_G8_UINT
-        189 => m(50, 4, XYZW),       // R10G10B10_SNORM_A2_UNORM
-        190 => m(1, 1, XY01),        // R4G4_UNORM
-        191 => m(30, 4, XY01),       // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
+        189 => m(50, 4, XYZW),                    // R10G10B10_SNORM_A2_UNORM
+        190 => m(1, 1, XY01),                     // R4G4_UNORM
+        191 => m(30, 4, XY01),                    // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
         _ => return None,
     })
 }
@@ -935,6 +944,14 @@ pub fn image_descriptor(
         ImageKind::Tex1D | ImageKind::Tex2D | ImageKind::Tex2DMsaa => 1,
         _ => depth.max(1),
     };
+    const GPU_WRITE_FLAGS: u32 = 1 | 2 | 4; // ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+    let console_sw = if res.desc.layout >= 0x100 && (res.desc.flags & GPU_WRITE_FLAGS) == 0 {
+        let sw = (res.desc.layout & 0x1f) as u8;
+        matches!(sw, 1 | 2 | 5 | 6 | 9 | 10).then_some(sw)
+    } else {
+        None
+    };
+    let sw_mode = console_sw.unwrap_or(0);
     let select = component_mapping(mapping, f.select);
     let d = ImageDescriptor {
         base_address: base,
@@ -943,7 +960,7 @@ pub fn image_descriptor(
         height,
         depth,
         kind,
-        sw_mode: 0,
+        sw_mode,
         select: if f.bgra { XYZW } else { select },
         base_level: base_level as u8,
         last_level: last_level as u8,
@@ -959,6 +976,10 @@ pub fn image_descriptor(
     }
     if f.depth.is_some() {
         flags |= TRAILER_DEPTH;
+    }
+    if console_sw.is_some() {
+        flags |= strata_gpu::texture::TRAILER_CONSOLE_SWIZZLE
+            | ((t.mips.saturating_sub(1).min(15)) << 4);
     }
     w[5] = TRAILER_MAGIC | flags;
     w[6] = f.depth.unwrap_or(0) as u32;

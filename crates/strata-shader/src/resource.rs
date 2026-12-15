@@ -26,8 +26,26 @@ pub enum Origin {
     /// A dword at `base + offset`, `base` being the 64-bit address the SGPR
     /// pair it was loaded through holds.
     Load { base: Box<Origin>, offset: i32 },
+    /// A dword at `base + offset + soff`, `soff` being an SGPR value known
+    /// only at run time (an SMEM load with an SOFFSET register).
+    LoadDyn {
+        base: Box<Origin>,
+        offset: i32,
+        soff: Box<Origin>,
+    },
+    /// A 64-bit address composed from two distinct 32-bit origins (`lo` and `hi`).
+    Pair { lo: Box<Origin>, hi: Box<Origin> },
+    /// An origin adjusted by a signed constant offset.
+    Add { base: Box<Origin>, delta: i64 },
+    /// An origin shifted left by a constant (`s_lshl_b32`): table indices.
+    Shl { base: Box<Origin>, shift: u8 },
     /// A 32-bit immediate.
     Const(u32),
+    /// A dword at `base + offset + soff`, `soff` an SGPR the shader computes
+    /// (a table index): its value is known only as the shader runs, so the
+    /// binder binds the table's first [`TABLE_SLOTS`] descriptors and the
+    /// shader picks the one equal to what it loaded.
+    Table { base: Box<Origin>, offset: i32 },
     /// Read from a VGPR's first active lane: a per-lane (non-uniform) descriptor.
     Waterfall,
     /// Computed or otherwise untraceable.
@@ -39,6 +57,19 @@ impl fmt::Display for Origin {
         match self {
             Origin::User(n) => write!(f, "s{n}"),
             Origin::Load { base, offset } => write!(f, "[{base}]+0x{offset:x}"),
+            Origin::LoadDyn { base, offset, soff } => {
+                write!(f, "[{base}]+{soff}+0x{offset:x}")
+            }
+            Origin::Pair { lo, hi } => write!(f, "({lo}:{hi})"),
+            Origin::Add { base, delta } => {
+                if *delta >= 0 {
+                    write!(f, "{base}+0x{delta:x}")
+                } else {
+                    write!(f, "{base}-0x{:x}", delta.unsigned_abs())
+                }
+            }
+            Origin::Shl { base, shift } => write!(f, "({base}<<{shift})"),
+            Origin::Table { base, offset } => write!(f, "[{base}]+?+0x{offset:x}"),
             Origin::Const(v) => write!(f, "#0x{v:x}"),
             Origin::Waterfall => f.write_str("readfirstlane"),
             Origin::Unknown => f.write_str("?"),
@@ -123,12 +154,41 @@ pub struct DescriptorUse {
     /// Whether all its dwords come from one place, consecutively.
     pub contiguous: bool,
     pub sampler: Option<Origin>,
+    pub sampler_words: Option<[u32; 4]>,
     sampler_contiguous: bool,
     /// The image class the instruction addresses (`D2` for non-images).
     pub dim: ImageDim,
     /// A depth-comparison sample (`image_sample_c*`): Vulkan needs a
     /// comparison sampler for it.
     pub compare: bool,
+    /// With `STRATA_TRACE_ORIGINS` set: for a descriptor whose dwords are
+    /// not traceable, each dword's origin and the instruction that last
+    /// wrote it (diagnostics only).
+    pub why: Option<String>,
+    /// The first SGPR of the descriptor at the instruction.
+    pub first_sgpr: u8,
+}
+
+impl DescriptorUse {
+    /// Whether the shader picks this descriptor from a table at run time
+    /// ([`Origin::Table`]): its binding spans [`TABLE_SLOTS`] + 1 slots.
+    pub fn from_table(&self) -> bool {
+        self.contiguous
+            && matches!(&self.resource, Origin::Table { base, .. } if !has_unknown(base))
+    }
+
+    /// Whether the shader looks this image's T# up by its words as it runs
+    /// ([`dynamic`]): its dwords come from nowhere a host binding can read.
+    /// Its own slot holds the default image, which a miss reads.
+    pub fn looked_up(&self) -> bool {
+        lookup_enabled()
+            && matches!(
+                self.kind,
+                ResourceKind::SampledImage | ResourceKind::LoadedImage | ResourceKind::StorageImage
+            )
+            && !self.from_table()
+            && (!self.contiguous || has_unknown(&self.resource))
+    }
 }
 
 impl DescriptorUse {
@@ -157,7 +217,85 @@ pub enum ImageBinding {
 }
 
 /// Shaders bind at most this many images of each kind.
-pub const MAX_IMAGE_SLOTS: u32 = 32;
+pub const MAX_IMAGE_SLOTS: u32 = 384;
+
+/// Entries of a descriptor table bound for an image the shader picks from
+/// it at run time ([`Origin::Table`]); one more slot after them holds the
+/// zero image a T# matching none of them reads.
+pub const TABLE_SLOTS: u32 = 16;
+
+/// Slots past [`MAX_IMAGE_SLOTS`] in every image array kept for T#s looked
+/// up by their words ([`dynamic`]): looked-up position `p` is slot
+/// `DYN_BASE + p` in the array of the T#'s own class.
+pub const DYN_SLOTS: u32 = 128;
+pub const DYN_BASE: u32 = MAX_IMAGE_SLOTS;
+
+/// The table shaders look up, by their words, the T#s whose dwords reach
+/// them from nowhere a host binding can read (loaded from an address the
+/// program works out, built by scalar ALU, chosen between definitions):
+/// XSEmu `xsemu_shader::binding::dynamic` and `gpu/src/xs/heaps/dynamic.rs`.
+/// The console reads whatever the SGPRs hold, so the shader hashes those
+/// words, takes the slot the host mirrored them into, and on a miss reads
+/// the image bound at its own slot (the default, zeros) and asks the host
+/// for them through a ring. Byte offsets into one host-visible buffer whose
+/// address reaches the shader as spec constants [`dynamic::SPEC_ID_LO`]/`HI`.
+/// `STRATA_DYN_LOOKUP=0` turns [`DescriptorUse::looked_up`] off: such
+/// images then keep the default image and the binder skips their work.
+pub fn lookup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_DYN_LOOKUP").map_or(true, |v| v.trim() != "0"))
+}
+
+pub mod dynamic {
+    /// Dword 0 counts every request ever written ([`REQUESTS`]), wrapping.
+    pub const HEADER: u32 = 0;
+    /// One bit per hash value modulo `REQUESTED_BITS`: set by the first
+    /// request of words with that hash, all cleared by the host at each take
+    /// that found requests, so one invocation asks for words once.
+    pub const REQUESTED: u32 = 16;
+    pub const REQUESTED_BITS: u32 = 8192;
+    /// The requests, a ring of [`MAX_REQUESTS`] records of [`RECORD`] bytes,
+    /// request `n` at record `n % MAX_REQUESTS`: dword 0 is `n + 1`, written
+    /// last behind a device memory barrier; dword 1 the bank ([`TEXTURES`]
+    /// 0, a T# sampled or fetched; [`STORAGE`] 1, a T# written) and the
+    /// number of words above bit 8; then the words.
+    pub const REQUESTS: u32 = REQUESTED + REQUESTED_BITS / 8;
+    pub const RECORD: u32 = 48;
+    pub const MAX_REQUESTS: u32 = 128;
+    /// The T# entries of each bank, [`RESOURCE_BUCKET`] bytes each: eight
+    /// words, then one more than the looked-up position mirroring them (0:
+    /// an empty bucket). Each bank has its own [`super::DYN_SLOTS`]
+    /// positions, in its own arrays (textures, storage images).
+    pub const RESOURCES: u32 = REQUESTS + MAX_REQUESTS * RECORD;
+    pub const RESOURCE_BUCKETS: u32 = 4 * super::DYN_SLOTS;
+    pub const RESOURCE_BUCKET: u32 = 48;
+    pub const TEXTURES: u32 = 0;
+    pub const STORAGE: u32 = 1;
+    pub const BANKS: u32 = 2;
+    /// The first bucket of `bank`.
+    pub const fn buckets_of(bank: u32) -> u32 {
+        RESOURCES + bank * RESOURCE_BUCKETS * RESOURCE_BUCKET
+    }
+    /// Where invocations that do not ask write instead (their atomics and
+    /// record stores land here, which nothing reads): stores carry no
+    /// condition in the translation, so they go to an address nothing reads.
+    pub const SINK: u32 = RESOURCES + BANKS * RESOURCE_BUCKETS * RESOURCE_BUCKET;
+    pub const SINK_BYTES: u32 = 64;
+    pub const BYTES: u32 = SINK + SINK_BYTES;
+    /// Buckets a lookup tries: the hash's, then the next ones, wrapping.
+    pub const PROBES: u32 = 4;
+    /// Spec constants holding the buffer's device address.
+    pub const SPEC_ID_LO: u32 = 0x5349;
+    pub const SPEC_ID_HI: u32 = 0x534A;
+
+    /// The hash words are found by: FNV-1a over the words, folded.
+    pub fn hash(words: &[u32]) -> u32 {
+        let h = words
+            .iter()
+            .fold(0x811C_9DC5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
+        h ^ h >> 15
+    }
+}
 
 /// Plan host bindings and shader slots together. Only reuse contiguous,
 /// statically traced descriptors when a linear SGPR trace is sufficient.
@@ -193,36 +331,54 @@ fn allocate_image_slots(
     linear: bool,
 ) -> Vec<Option<ImageBinding>> {
     let stable = |origin: &Origin| match origin {
-        Origin::User(_) => true,
-        Origin::Load { base, .. } => matches!(**base, Origin::User(_)),
+        Origin::User(_) | Origin::Const(_) => true,
+        Origin::Load { base, .. } => is_static_base(base),
         _ => false,
     };
     let mut shared = HashMap::new();
     let (mut textures, mut storage) = (texture_base, storage_base);
     uses.iter()
         .map(|u| {
-            let key = (u.kind, &u.resource, &u.sampler, u.dim, u.compare);
-            let reuse = linear
-                && u.contiguous
-                && stable(&u.resource)
-                && u.sampler
+            let key = (
+                u.kind,
+                &u.resource,
+                &u.sampler,
+                u.sampler_words,
+                u.dim,
+                u.compare,
+            );
+            // A sampler built in registers binds as its words (part of the
+            // key), however they were traced.
+            let sampler_stable = u.sampler_words.is_some()
+                || u.sampler
                     .as_ref()
                     .is_none_or(|s| u.sampler_contiguous && stable(s));
+            // Uses of one table share its slots whatever the control flow:
+            // each picks its entry at run time.
+            // A static origin names the same memory on every path, so its
+            // uses share a slot even in branching programs (each slot a
+            // use took for itself counted against the 64 a shader has).
+            let _ = linear;
+            // Uses with one key get one binding from the binder (it reads
+            // the same origins), so any traceable use can share.
+            let _ = (&stable, sampler_stable);
+            let reuse = u.from_table() || (u.contiguous && !has_unknown(&u.resource));
             if reuse && let Some(&binding) = shared.get(&key) {
                 return Some(binding);
             }
+            let span = if u.from_table() { TABLE_SLOTS + 1 } else { 1 };
             let binding = match u.kind {
                 ResourceKind::SampledImage => {
-                    textures += 1;
-                    ImageBinding::Sampled(textures - 1)
+                    textures += span;
+                    ImageBinding::Sampled(textures - span)
                 }
                 ResourceKind::LoadedImage => {
-                    textures += 1;
-                    ImageBinding::Fetched(textures - 1)
+                    textures += span;
+                    ImageBinding::Fetched(textures - span)
                 }
                 ResourceKind::StorageImage => {
-                    storage += 1;
-                    ImageBinding::Storage(storage - 1)
+                    storage += span;
+                    ImageBinding::Storage(storage - span)
                 }
                 ResourceKind::Buffer | ResourceKind::Bvh => return None,
             };
@@ -247,16 +403,40 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
             _ => Origin::Unknown,
         }
     };
+    let mut last_add_dst: Option<u8> = None;
+    let explain = std::env::var_os("STRATA_TRACE_ORIGINS").is_some();
+    let mut writer: HashMap<u8, usize> = HashMap::new();
+    // SGPRs the program spilled to VGPR lanes (`v_writelane_b32`), by VGPR
+    // and lane, for the `v_readlane_b32` that brings them back (XSEmu
+    // `translate/descriptors.rs` follows descriptors through spill lanes).
+    let mut lanes: HashMap<(u8, u32), Origin> = HashMap::new();
+    // Uniform/SGPR-copied VGPRs (`v_mov_b32`) for `v_readfirstlane_b32`.
+    let mut vgpr: HashMap<u8, Origin> = HashMap::new();
+    let mut traced = 0usize;
 
-    for di in program {
+    for (at, di) in program.iter().enumerate() {
+        let mut next_add_dst = None;
         match &di.inst {
             // --- writes that keep or create a traceable origin ---
+            Inst::SMovB32 {
+                dst,
+                src0: Operand::ExecLo | Operand::ExecHi | Operand::VccLo | Operand::VccHi,
+            } => {
+                put_mask(&mut sgpr, &mut writer, explain, at, *dst);
+            }
             Inst::SMovB32 { dst, src0 } => {
                 let o = origin_of(&sgpr, src0);
-                sgpr.insert(*dst, o);
+                put(&mut sgpr, &mut writer, explain, at, *dst, o);
             }
             Inst::SMovkI32 { dst, simm16 } => {
-                sgpr.insert(*dst, Origin::Const(*simm16 as i32 as u32));
+                put(
+                    &mut sgpr,
+                    &mut writer,
+                    explain,
+                    at,
+                    *dst,
+                    Origin::Const(*simm16 as i32 as u32),
+                );
             }
             Inst::SMovB64 { dst, src0 } => {
                 let (lo, hi) = match src0 {
@@ -264,44 +444,222 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
                         sgpr.get(s).cloned().unwrap_or(Origin::Unknown),
                         sgpr.get(&(s + 1)).cloned().unwrap_or(Origin::Unknown),
                     ),
+                    Operand::InlineInt(i) => (
+                        Origin::Const(*i as u32),
+                        Origin::Const(if *i < 0 { u32::MAX } else { 0 }),
+                    ),
                     _ => (Origin::Unknown, Origin::Unknown),
                 };
-                sgpr.insert(*dst, lo);
-                sgpr.insert(dst + 1, hi);
+                put(&mut sgpr, &mut writer, explain, at, *dst, lo);
+                put(&mut sgpr, &mut writer, explain, at, dst + 1, hi);
             }
             Inst::SLoadDword {
                 dst,
                 count,
                 sbase,
                 offset,
+                soffset,
             } => {
                 let base = pair_origin(&sgpr, *sbase);
+                // Read before the load writes: its destination may cover
+                // the offset register (`s_load_dwordx8 s[8:15], s[6:7], s8`).
+                let soff_origin = soffset.map(|r| sgpr.get(&r).cloned().unwrap_or(Origin::Unknown));
                 for k in 0..*count {
-                    sgpr.insert(
-                        dst + k,
-                        Origin::Load {
+                    let origin = match soff_origin.clone() {
+                        // Offset known only at run time: keep the SGPR's
+                        // origin so the binder can add its value.
+                        Some(soff_origin) => match soff_origin {
+                            // (A `v_readfirstlane` offset is uniform by
+                            // the load, as any SGPR offset is.)
+                            Origin::Unknown | Origin::Waterfall if is_static_base(&base) => {
+                                Origin::Table {
+                                    base: Box::new(base.clone()),
+                                    offset: offset + 4 * k as i32,
+                                }
+                            }
+                            Origin::Unknown | Origin::Waterfall => Origin::Unknown,
+                            Origin::Const(c) => Origin::Load {
+                                base: Box::new(base.clone()),
+                                offset: offset.wrapping_add(c as i32) + 4 * k as i32,
+                            },
+                            soff => Origin::LoadDyn {
+                                base: Box::new(base.clone()),
+                                offset: offset + 4 * k as i32,
+                                soff: Box::new(soff),
+                            },
+                        },
+                        None => Origin::Load {
                             base: Box::new(base.clone()),
                             offset: offset + 4 * k as i32,
                         },
-                    );
+                    };
+                    put(&mut sgpr, &mut writer, explain, at, dst + k, origin);
                 }
             }
-            Inst::VReadFirstLaneB32 { dst, .. } => {
-                sgpr.insert(*dst, Origin::Waterfall);
+            Inst::VMovB32 { dst, src0 } => {
+                let origin = match src0 {
+                    Operand::Vgpr(v) => vgpr.get(v).cloned(),
+                    Operand::Sgpr(_)
+                    | Operand::InlineInt(_)
+                    | Operand::Literal(_)
+                    | Operand::InlineFloat(_) => {
+                        let o = origin_of(&sgpr, src0);
+                        (!matches!(o, Origin::Unknown)).then_some(o)
+                    }
+                    _ => None,
+                };
+                match origin {
+                    Some(o) => {
+                        vgpr.insert(*dst, o);
+                    }
+                    None => {
+                        vgpr.remove(dst);
+                    }
+                }
+            }
+            Inst::VReadFirstLaneB32 { dst, src } => {
+                let origin = vgpr.get(src).cloned().unwrap_or(Origin::Waterfall);
+                put(&mut sgpr, &mut writer, explain, at, *dst, origin);
+            }
+            Inst::SAddU32 { dst, src0, src1 } => {
+                let a = origin_of(&sgpr, src0);
+                let b = origin_of(&sgpr, src1);
+                let out = add_const_origins(a, b);
+                if matches!(out, Origin::Add { .. }) {
+                    next_add_dst = Some(*dst);
+                }
+                put(&mut sgpr, &mut writer, explain, at, *dst, out);
+            }
+            Inst::SAddkI32 { dst, simm16 } => {
+                let cur = sgpr.get(dst).cloned().unwrap_or(Origin::Unknown);
+                let out = add_delta_origin(cur, i64::from(*simm16));
+                if matches!(out, Origin::Add { .. }) {
+                    next_add_dst = Some(*dst);
+                }
+                put(&mut sgpr, &mut writer, explain, at, *dst, out);
+            }
+            Inst::Salu {
+                op,
+                dst,
+                src0,
+                src1,
+            } => {
+                use crate::alu::SaluOp;
+                match op {
+                    SaluOp::AddI32 => {
+                        let a = origin_of(&sgpr, src0);
+                        let b = origin_of(&sgpr, src1);
+                        let out = add_const_origins(a, b);
+                        if matches!(out, Origin::Add { .. }) {
+                            next_add_dst = Some(*dst);
+                        }
+                        put(&mut sgpr, &mut writer, explain, at, *dst, out);
+                    }
+                    SaluOp::AddcU32 => {
+                        let a = origin_of(&sgpr, src0);
+                        let b = origin_of(&sgpr, src1);
+                        let out = match (a, b) {
+                            (o, Origin::Const(0)) | (Origin::Const(0), o)
+                                if !matches!(o, Origin::Unknown | Origin::Waterfall) =>
+                            {
+                                let _ = last_add_dst;
+                                o
+                            }
+                            _ => Origin::Unknown,
+                        };
+                        put(&mut sgpr, &mut writer, explain, at, *dst, out);
+                    }
+                    SaluOp::LshlAddU32(shift) => {
+                        let a = origin_of(&sgpr, src0);
+                        let b = origin_of(&sgpr, src1);
+                        let out = match (a, b) {
+                            (Origin::Const(v), o) => {
+                                add_delta_origin(o, i64::from(v.wrapping_shl(u32::from(*shift))))
+                            }
+                            _ => Origin::Unknown,
+                        };
+                        put(&mut sgpr, &mut writer, explain, at, *dst, out);
+                    }
+                    _ => {
+                        put(&mut sgpr, &mut writer, explain, at, *dst, Origin::Unknown);
+                        if op.writes_64() {
+                            put(
+                                &mut sgpr,
+                                &mut writer,
+                                explain,
+                                at,
+                                dst + 1,
+                                Origin::Unknown,
+                            );
+                        }
+                    }
+                }
             }
 
-            // --- other scalar writes: the result is computed ---
-            Inst::SAddU32 { dst, .. }
-            | Inst::SSubU32 { dst, .. }
-            | Inst::SMulI32 { dst, .. }
-            | Inst::SAndB32 { dst, .. }
-            | Inst::SOrB32 { dst, .. }
-            | Inst::SXorB32 { dst, .. }
-            | Inst::SLshlB32 { dst, .. }
-            | Inst::SLshrB32 { dst, .. }
-            | Inst::SAddkI32 { dst, .. }
-            | Inst::SMulkI32 { dst, .. } => {
-                sgpr.insert(*dst, Origin::Unknown);
+            Inst::SLshlB32 { dst, src0, shift } => {
+                let a = origin_of(&sgpr, src0);
+                let out = match (a, shift) {
+                    (Origin::Const(v), Operand::InlineInt(k)) if (0..32).contains(k) => {
+                        Origin::Const(v << *k)
+                    }
+                    (Origin::Unknown | Origin::Waterfall, _) => Origin::Unknown,
+                    (o, Operand::InlineInt(k)) if (0..32).contains(k) => Origin::Shl {
+                        base: Box::new(o),
+                        shift: *k as u8,
+                    },
+                    _ => Origin::Unknown,
+                };
+                put(&mut sgpr, &mut writer, explain, at, *dst, out);
+            }
+
+            // --- other scalar writes: folded when every input is constant
+            // (titles build S# words in registers this way), else computed ---
+            Inst::SSubU32 { dst, src0, src1 }
+            | Inst::SMulI32 { dst, src0, src1 }
+            | Inst::SAndB32 { dst, src0, src1 }
+            | Inst::SOrB32 { dst, src0, src1 }
+            | Inst::SXorB32 { dst, src0, src1 }
+            | Inst::SLshrB32 {
+                dst,
+                src0,
+                shift: src1,
+            } => {
+                let out = match (origin_of(&sgpr, src0), origin_of(&sgpr, src1)) {
+                    (Origin::Const(a), Origin::Const(b)) => Origin::Const(match &di.inst {
+                        Inst::SSubU32 { .. } => a.wrapping_sub(b),
+                        Inst::SMulI32 { .. } => a.wrapping_mul(b),
+                        Inst::SAndB32 { .. } => a & b,
+                        Inst::SOrB32 { .. } => a | b,
+                        Inst::SXorB32 { .. } => a ^ b,
+                        _ => a.wrapping_shr(b & 31),
+                    }),
+                    _ => Origin::Unknown,
+                };
+                put(&mut sgpr, &mut writer, explain, at, *dst, out);
+            }
+            Inst::SMulkI32 { dst, .. } => {
+                put(&mut sgpr, &mut writer, explain, at, *dst, Origin::Unknown);
+            }
+            // `s_or_b64 s[d:d+1], mask, s[d:d+1]` over descriptor dwords: a
+            // title nulls a descriptor it loaded by OR-ing a uniform compare
+            // into its first two dwords (all ones: format 511, read as zeros)
+            // when a flag in its constants is set. The dwords stay the
+            // loaded ones as far as binding goes: a table's run-time pick
+            // finds no match for the nulled words and reads the zero image,
+            // as the console does.
+            // The loaded words may sit in the shadow of a mask written on
+            // another path (the trace is linear): restore them.
+            Inst::SOrB64 { dst, src0, src1 }
+                if (*src0 == Operand::Sgpr(*dst) || *src1 == Operand::Sgpr(*dst))
+                    && [*dst, dst + 1]
+                        .iter()
+                        .all(|&r| loaded_or_shadowed(&sgpr, r).is_some()) =>
+            {
+                for r in [*dst, dst + 1] {
+                    if let Some(o) = loaded_or_shadowed(&sgpr, r) {
+                        put(&mut sgpr, &mut writer, explain, at, r, o);
+                    }
+                }
             }
             Inst::SAndB64 { dst, .. }
             | Inst::SOrB64 { dst, .. }
@@ -310,41 +668,62 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
             | Inst::SOrN2B64 { dst, .. }
             | Inst::SNotB64 { dst, .. }
             | Inst::SAndSaveExecB64 { dst, .. }
-            | Inst::SOrSaveExecB64 { dst, .. } => {
-                sgpr.insert(*dst, Origin::Unknown);
-                sgpr.insert(dst + 1, Origin::Unknown);
+            | Inst::SOrSaveExecB64 { dst, .. }
+            | Inst::SSaveExec { dst, .. }
+            | Inst::SMask2 { dst, .. } => {
+                put_mask(&mut sgpr, &mut writer, explain, at, *dst);
+                put_mask(&mut sgpr, &mut writer, explain, at, dst + 1);
             }
             Inst::VCmp { dst: Some(d), .. } => {
-                sgpr.insert(*d, Origin::Unknown);
-                sgpr.insert(d + 1, Origin::Unknown);
+                put_mask(&mut sgpr, &mut writer, explain, at, *d);
+                put_mask(&mut sgpr, &mut writer, explain, at, d + 1);
             }
-            Inst::Salu { op, dst, .. } => {
-                sgpr.insert(*dst, Origin::Unknown);
-                if op.writes_64() {
-                    sgpr.insert(dst + 1, Origin::Unknown);
-                }
+            Inst::SGetPc { dst, .. } | Inst::SMemTime { dst, .. } => {
+                put(&mut sgpr, &mut writer, explain, at, *dst, Origin::Unknown);
+                put(
+                    &mut sgpr,
+                    &mut writer,
+                    explain,
+                    at,
+                    dst + 1,
+                    Origin::Unknown,
+                );
             }
-            Inst::SSaveExec { dst, .. }
-            | Inst::SMask2 { dst, .. }
-            | Inst::SGetPc { dst, .. }
-            | Inst::SMemTime { dst, .. } => {
-                sgpr.insert(*dst, Origin::Unknown);
-                sgpr.insert(dst + 1, Origin::Unknown);
-            }
-            Inst::SGetReg { dst, .. }
-            | Inst::Valu {
-                op: crate::alu::ValuOp::ReadlaneB32,
+            Inst::Valu {
+                op: crate::alu::ValuOp::WritelaneB32,
                 dst,
+                src,
                 ..
             } => {
-                sgpr.insert(*dst, Origin::Unknown);
+                if let Origin::Const(lane) = origin_of(&sgpr, &src[1]) {
+                    lanes.insert((*dst, lane), origin_of(&sgpr, &src[0]));
+                } else {
+                    // Some lane of the VGPR changed: forget them all.
+                    lanes.retain(|&(v, _), _| v != *dst);
+                }
+            }
+            Inst::Valu {
+                op: crate::alu::ValuOp::ReadlaneB32,
+                dst,
+                src,
+                ..
+            } => {
+                let out = match (&src[0], origin_of(&sgpr, &src[1])) {
+                    (Operand::Vgpr(v), Origin::Const(lane)) => {
+                        lanes.get(&(*v, lane)).cloned().unwrap_or(Origin::Unknown)
+                    }
+                    _ => Origin::Unknown,
+                };
+                put(&mut sgpr, &mut writer, explain, at, *dst, out);
+            }
+            Inst::SGetReg { dst, .. } => {
+                put(&mut sgpr, &mut writer, explain, at, *dst, Origin::Unknown);
             }
 
             // --- resource uses ---
             Inst::BufferLoad { srsrc, .. }
             | Inst::BufferStore { srsrc, .. }
-            | Inst::BufferAtomic { srsrc, .. }
-            | Inst::SBufferLoadDword { srsrc, .. } => {
+            | Inst::BufferAtomic { srsrc, .. } => {
                 uses.push(describe(
                     &sgpr,
                     di.pc,
@@ -353,6 +732,36 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
                     4,
                     None,
                 ));
+            }
+            Inst::SBufferLoadDword {
+                dst, count, srsrc, ..
+            } => {
+                uses.push(describe(
+                    &sgpr,
+                    di.pc,
+                    ResourceKind::Buffer,
+                    *srsrc,
+                    4,
+                    None,
+                ));
+                for k in 0..*count {
+                    put(
+                        &mut sgpr,
+                        &mut writer,
+                        explain,
+                        at,
+                        dst + k,
+                        Origin::Unknown,
+                    );
+                }
+            }
+            Inst::Valu { sdst: Some(d), .. } => {
+                put_mask(&mut sgpr, &mut writer, explain, at, *d);
+                put_mask(&mut sgpr, &mut writer, explain, at, d + 1);
+            }
+            Inst::SSetPc { link: Some(d), .. } => {
+                put(&mut sgpr, &mut writer, explain, at, *d, Origin::Unknown);
+                put(&mut sgpr, &mut writer, explain, at, d + 1, Origin::Unknown);
             }
             Inst::ImageSample {
                 rsrc_sgpr,
@@ -421,15 +830,209 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
             }
             _ => {}
         }
+        last_add_dst = next_add_dst;
+        if explain {
+            for u in &mut uses[traced..] {
+                if (!u.contiguous || has_unknown(&u.resource)) && u.why.is_none() {
+                    u.why = Some(explain_words(program, &sgpr, &writer, &di.inst));
+                }
+            }
+        }
+        traced = uses.len();
     }
     uses
 }
 
+fn put(
+    sgpr: &mut HashMap<u8, Origin>,
+    writer: &mut HashMap<u8, usize>,
+    explain: bool,
+    at: usize,
+    r: u8,
+    o: Origin,
+) {
+    if explain {
+        writer.insert(r, at);
+    }
+    sgpr.remove(&(r | SHADOW));
+    sgpr.insert(r, o);
+}
+
+/// Where a lane mask's write keeps what its register held before
+/// (`sgpr[r | SHADOW]`): see [`put_mask`].
+const SHADOW: u8 = 0x80;
+
+/// A lane-mask write (compares, EXEC saves and 64-bit mask logic) to `r`.
+/// A mask is never a table address, so a descriptor load whose base
+/// register a mask overwrote ran on a path the mask's write was not on
+/// (the trace is linear): [`pair_origin`] reads the register's value from
+/// before the mask instead.
+fn put_mask(
+    sgpr: &mut HashMap<u8, Origin>,
+    writer: &mut HashMap<u8, usize>,
+    explain: bool,
+    at: usize,
+    r: u8,
+) {
+    let shadow = match sgpr.get(&r) {
+        Some(o) if !matches!(o, Origin::Unknown | Origin::Waterfall) => Some(o.clone()),
+        _ => sgpr.get(&(r | SHADOW)).cloned(),
+    };
+    put(sgpr, writer, explain, at, r, Origin::Unknown);
+    if let Some(o) = shadow
+        && r < SHADOW
+    {
+        sgpr.insert(r | SHADOW, o);
+    }
+}
+
+/// Whether `o` has an untraceable part.
+fn has_unknown(o: &Origin) -> bool {
+    match o {
+        // A table's index is computed by the shader. Its base can be
+        // traceable while the selected value still cannot be read by the host.
+        Origin::Unknown | Origin::Waterfall | Origin::Table { .. } => true,
+        Origin::Load { base, .. } => has_unknown(base),
+        Origin::LoadDyn { base, soff, .. } => has_unknown(base) || has_unknown(soff),
+        Origin::Pair { lo, hi } => has_unknown(lo) || has_unknown(hi),
+        Origin::Add { base, .. } | Origin::Shl { base, .. } => has_unknown(base),
+        Origin::User(_) | Origin::Const(_) => false,
+    }
+}
+
+/// Each SGPR the resource instruction `inst` names (its first 8, from its
+/// debug form) with its origin and last writer: why a descriptor is
+/// untraceable.
+fn explain_words(
+    program: &[DecodedInst],
+    sgpr: &HashMap<u8, Origin>,
+    writer: &HashMap<u8, usize>,
+    inst: &Inst,
+) -> String {
+    let first = match inst {
+        Inst::ImageSample { rsrc_sgpr, .. }
+        | Inst::ImageGetLod { rsrc_sgpr, .. }
+        | Inst::ImageLoad { rsrc_sgpr, .. }
+        | Inst::ImageGetResInfo { rsrc_sgpr, .. }
+        | Inst::ImageStore { rsrc_sgpr, .. }
+        | Inst::ImageAtomic { rsrc_sgpr, .. }
+        | Inst::ImageBvh64IntersectRay { rsrc_sgpr, .. } => *rsrc_sgpr,
+        Inst::BufferLoad { srsrc, .. }
+        | Inst::BufferStore { srsrc, .. }
+        | Inst::BufferAtomic { srsrc, .. }
+        | Inst::SBufferLoadDword { srsrc, .. } => *srsrc,
+        _ => return String::new(),
+    };
+    let mut out = String::new();
+    let mut seen_writers = std::collections::HashSet::new();
+    let mut queue: Vec<(u8, usize)> = (first..first.saturating_add(8)).map(|r| (r, 0)).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((r, depth)) = (!queue.is_empty()).then(|| queue.remove(0)) {
+        if !seen.insert(r) || seen.len() > 40 {
+            continue;
+        }
+        let o = sgpr.get(&r).cloned().unwrap_or(Origin::Unknown);
+        let Some(&i) = writer.get(&r) else {
+            out.push_str(&format!("\n    s{r} = {o} <- entry"));
+            continue;
+        };
+        let text = format!("{:?}", program[i].inst);
+        out.push_str(&format!("\n    s{r} = {o} <- pc {} {text}", program[i].pc));
+        // Follow the SGPRs the writer reads (from its debug form).
+        if depth < 4 && seen_writers.insert(i) {
+            for key in ["Sgpr(", "sbase: ", "soffset: Some(", "srsrc: "] {
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find(key) {
+                    rest = &rest[at + key.len()..];
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if let Ok(n) = digits.parse::<u8>() {
+                        queue.push((n, depth + 1));
+                        if key == "sbase: " {
+                            queue.push((n.saturating_add(1), depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_static_base(origin: &Origin) -> bool {
+    match origin {
+        Origin::User(_) | Origin::Const(_) => true,
+        Origin::Pair { lo, hi } => is_static_base(lo) && is_static_base(hi),
+        Origin::Add { base, .. } => is_static_base(base),
+        _ => false,
+    }
+}
+
+fn add_delta_origin(o: Origin, delta: i64) -> Origin {
+    match o {
+        Origin::Const(v) => Origin::Const((v as i64).wrapping_add(delta) as u32),
+        Origin::Add { base, delta: d } => {
+            let sum = d.wrapping_add(delta);
+            if sum == 0 {
+                *base
+            } else {
+                Origin::Add { base, delta: sum }
+            }
+        }
+        Origin::Unknown | Origin::Waterfall => Origin::Unknown,
+        other => {
+            if delta == 0 {
+                other
+            } else {
+                Origin::Add {
+                    base: Box::new(other),
+                    delta,
+                }
+            }
+        }
+    }
+}
+
+fn add_const_origins(a: Origin, b: Origin) -> Origin {
+    match (a, b) {
+        (Origin::Const(x), Origin::Const(y)) => Origin::Const(x.wrapping_add(y)),
+        (o, Origin::Const(c)) | (Origin::Const(c), o) => add_delta_origin(o, i64::from(c)),
+        _ => Origin::Unknown,
+    }
+}
+
 /// The 64-bit address an SGPR pair holds, as an origin: a user pair names
 /// its low register; a pair loaded from one table entry names that entry.
+/// The memory origin `r` holds, or held before a lane mask overwrote it.
+fn loaded_or_shadowed(sgpr: &HashMap<u8, Origin>, r: u8) -> Option<Origin> {
+    let loaded = |o: &Origin| {
+        matches!(
+            o,
+            Origin::Load { .. } | Origin::LoadDyn { .. } | Origin::Table { .. }
+        )
+    };
+    match sgpr.get(&r) {
+        Some(o) if loaded(o) => Some(o.clone()),
+        Some(Origin::Unknown) | None if r < SHADOW => {
+            sgpr.get(&(r | SHADOW)).filter(|o| loaded(o)).cloned()
+        }
+        _ => None,
+    }
+}
+
 fn pair_origin(sgpr: &HashMap<u8, Origin>, base: u8) -> Origin {
-    let lo = sgpr.get(&base).cloned().unwrap_or(Origin::Unknown);
-    let hi = sgpr.get(&(base + 1)).cloned().unwrap_or(Origin::Unknown);
+    let get = |r: u8| {
+        match sgpr.get(&r) {
+            Some(Origin::Unknown) | None if r < SHADOW => sgpr.get(&(r | SHADOW)).cloned(),
+            o => o.cloned(),
+        }
+        .unwrap_or(Origin::Unknown)
+    };
+    let lo = get(base);
+    let hi = get(base + 1);
+    pair_from_origins(lo, hi)
+}
+
+fn pair_from_origins(lo: Origin, hi: Origin) -> Origin {
     match (&lo, &hi) {
         (Origin::User(a), Origin::User(b)) if *b == a + 1 => lo,
         (
@@ -442,6 +1045,44 @@ fn pair_origin(sgpr: &HashMap<u8, Origin>, base: u8) -> Origin {
                 offset: o1,
             },
         ) if b0 == b1 && *o1 == o0 + 4 => lo,
+        (
+            Origin::LoadDyn {
+                base: b0,
+                offset: o0,
+                soff: s0,
+            },
+            Origin::LoadDyn {
+                base: b1,
+                offset: o1,
+                soff: s1,
+            },
+        ) if b0 == b1 && s0 == s1 && *o1 == o0 + 4 => lo,
+        (
+            Origin::Add {
+                base: lo_base,
+                delta,
+            },
+            hi_o,
+        ) if !matches!(hi_o, Origin::Unknown | Origin::Waterfall) => {
+            let folded = pair_from_origins(lo_base.as_ref().clone(), hi_o.clone());
+            if matches!(folded, Origin::Unknown) {
+                Origin::Unknown
+            } else {
+                Origin::Add {
+                    base: Box::new(folded),
+                    delta: *delta,
+                }
+            }
+        }
+        (lo_o, hi_o)
+            if !matches!(lo_o, Origin::Unknown | Origin::Waterfall)
+                && !matches!(hi_o, Origin::Unknown | Origin::Waterfall) =>
+        {
+            Origin::Pair {
+                lo: Box::new(lo),
+                hi: Box::new(hi),
+            }
+        }
         _ => Origin::Unknown,
     }
 }
@@ -467,19 +1108,56 @@ fn describe(
                     offset: next_offset,
                 },
             ) => *base == next && next_offset == offset + 4 * i32::from(k),
+            (
+                Origin::LoadDyn { base, offset, soff },
+                Origin::LoadDyn {
+                    base: next,
+                    offset: next_offset,
+                    soff: next_soff,
+                },
+            ) => *base == next && *soff == next_soff && next_offset == offset + 4 * i32::from(k),
             (Origin::Waterfall, Origin::Waterfall) => true,
+            (Origin::Const(_), Origin::Const(_)) => true,
+            (
+                Origin::Table { base, offset },
+                Origin::Table {
+                    base: next,
+                    offset: next_offset,
+                },
+            ) => *base == next && next_offset == offset + 4 * i32::from(k),
             _ => false,
         })
     };
+    let sampler_words = sampler.and_then(|r| {
+        let words = [get(r), get(r + 1), get(r + 2), get(r + 3)];
+        // A sampler built in registers: its first word is a constant and no
+        // word comes from memory or user data. Words computed some other way
+        // read as 0 (point filtering, no LOD bias, no border colour), which
+        // samples close to right instead of dropping the whole dispatch.
+        if !matches!(words[0], Origin::Const(_))
+            || words
+                .iter()
+                .any(|w| !matches!(w, Origin::Const(_) | Origin::Unknown))
+        {
+            return None;
+        }
+        Some(words.map(|w| match w {
+            Origin::Const(v) => v,
+            _ => 0,
+        }))
+    });
     DescriptorUse {
         pc,
         kind,
         resource,
         contiguous: consecutive(first, dwords),
         sampler: sampler.map(get),
+        sampler_words,
         sampler_contiguous: sampler.is_some_and(|r| consecutive(r, 4)),
         dim: ImageDim::D2,
         compare: false,
+        why: None,
+        first_sgpr: first,
     }
 }
 
@@ -488,6 +1166,50 @@ mod tests {
     use super::*;
     use crate::rdna2::decode_program;
     use crate::rdna2::encode::*;
+
+    #[test]
+    fn nested_runtime_table_requires_descriptor_lookup() {
+        let table = Origin::Table {
+            base: Box::new(Origin::User(10)),
+            offset: 8,
+        };
+        let mut use_ = DescriptorUse {
+            pc: 567,
+            kind: ResourceKind::SampledImage,
+            resource: Origin::LoadDyn {
+                base: Box::new(Origin::User(10)),
+                offset: 0,
+                soff: Box::new(Origin::Shl {
+                    base: Box::new(table.clone()),
+                    shift: 5,
+                }),
+            },
+            contiguous: true,
+            sampler: None,
+            sampler_words: None,
+            sampler_contiguous: true,
+            dim: ImageDim::D2,
+            compare: false,
+            why: None,
+            first_sgpr: 0,
+        };
+        assert!(has_unknown(&use_.resource));
+        assert!(!use_.from_table());
+        if lookup_enabled() {
+            assert!(use_.looked_up());
+        }
+        use_.resource = table.clone();
+        assert!(use_.from_table());
+        assert!(!use_.looked_up());
+        use_.resource = Origin::Table {
+            base: Box::new(table),
+            offset: 0,
+        };
+        assert!(!use_.from_table());
+        if lookup_enabled() {
+            assert!(use_.looked_up());
+        }
+    }
 
     #[test]
     fn buffer_descriptor_loaded_from_a_user_table() {
@@ -529,6 +1251,112 @@ mod tests {
     }
 
     #[test]
+    fn a_descriptor_nulled_by_or_keeps_its_table_origin() {
+        // s_load_dwordx4 s[8:11], s[4:5], 0x40 ; s_or_b64 s[8:9], s[22:23], s[8:9]
+        // (the title's conditional null) ; buffer_load_dword v1, v0, s[8:11]
+        let s_or_b64 = |dst: u8, a: u8, b: u8| -> u32 {
+            (0b10 << 30)
+                | (0x11 << 23)
+                | (u32::from(dst) << 16)
+                | (u32::from(b) << 8)
+                | u32::from(a)
+        };
+        let mut prog = Vec::new();
+        prog.extend_from_slice(&s_load_dwordx4(8, 4, 0x40));
+        prog.push(s_or_b64(8, 22, 8));
+        prog.extend_from_slice(&buffer_load_dword(1, 0, 8, 0));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert_eq!(uses[0].resource.to_string(), "[s4]+0x40");
+        assert!(uses[0].contiguous);
+
+        // A compare that wrote s[8:9] on another path leaves the loaded
+        // words in its shadow.
+        let v_cmp_ne_u64_e64 = |sdst: u8, a: u8| -> [u32; 2] {
+            // VOP3 v_cmp_ne_u64 (0xe5), src1 inline 0.
+            [
+                (0b110101 << 26) | (0xe5 << 16) | u32::from(sdst),
+                u32::from(a) | (128 << 9),
+            ]
+        };
+        let mut prog = Vec::new();
+        prog.extend_from_slice(&s_load_dwordx4(8, 4, 0x40));
+        prog.extend_from_slice(&v_cmp_ne_u64_e64(8, 20));
+        prog.push(s_or_b64(8, 22, 8));
+        prog.extend_from_slice(&buffer_load_dword(1, 0, 8, 0));
+        prog.push(s_endpgm());
+        let decoded = decode_program(&prog).unwrap();
+        assert!(
+            decoded
+                .iter()
+                .any(|d| matches!(d.inst, crate::rdna2::Inst::VCmp { dst: Some(8), .. })),
+            "{decoded:?}"
+        );
+        let uses = trace_descriptors(&decoded);
+        assert_eq!(uses[0].resource.to_string(), "[s4]+0x40");
+        assert!(uses[0].contiguous);
+
+        // An OR of two other registers is still computed.
+        let mut prog = Vec::new();
+        prog.extend_from_slice(&s_load_dwordx4(8, 4, 0x40));
+        prog.push(s_or_b64(8, 22, 24));
+        prog.extend_from_slice(&buffer_load_dword(1, 0, 8, 0));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert!(!uses[0].contiguous);
+    }
+
+    #[test]
+    fn a_descriptor_spilled_to_vgpr_lanes_keeps_its_origin() {
+        use crate::alu::ValuOp;
+        use crate::rdna2::{Inst, Vop3Mods};
+        let lane_op = |op: ValuOp, dst: u8, a: Operand, lane: u32| DecodedInst {
+            pc: 0,
+            len_dw: 2,
+            inst: Inst::Valu {
+                op,
+                dst,
+                sdst: None,
+                src: [a, Operand::InlineInt(lane as i32), Operand::InlineInt(0)],
+                mods: Vop3Mods::default(),
+                opsel: 0,
+            },
+        };
+        let mut head = s_load_dwordx4(8, 4, 0x40).to_vec();
+        head.push(s_endpgm());
+        let mut prog = decode_program(&head).unwrap();
+        prog.pop();
+        for k in 0..4u8 {
+            prog.push(lane_op(
+                ValuOp::WritelaneB32,
+                48,
+                Operand::Sgpr(8 + k),
+                u32::from(k) + 28,
+            ));
+        }
+        // The registers are reused, then the descriptor comes back.
+        let mut clobber = vec![s_add_u32(8, 0, 1), s_add_u32(9, 0, 1)];
+        clobber.push(s_endpgm());
+        let mut c = decode_program(&clobber).unwrap();
+        c.pop();
+        prog.extend(c);
+        for k in 0..4u8 {
+            prog.push(lane_op(
+                ValuOp::ReadlaneB32,
+                20 + k,
+                Operand::Vgpr(48),
+                u32::from(k) + 28,
+            ));
+        }
+        let mut tail = buffer_load_dword(1, 0, 20, 0).to_vec();
+        tail.push(s_endpgm());
+        prog.extend(decode_program(&tail).unwrap());
+        let uses = trace_descriptors(&prog);
+        assert_eq!(uses[0].resource.to_string(), "[s4]+0x40");
+        assert!(uses[0].contiguous);
+    }
+
+    #[test]
     fn a_computed_descriptor_is_unknown() {
         let mut prog = vec![s_add_u32(8, 0, 1)];
         prog.extend_from_slice(&buffer_load_dword(1, 0, 8, 0));
@@ -536,5 +1364,110 @@ mod tests {
         let uses = trace_descriptors(&decode_program(&prog).unwrap());
         assert_eq!(uses[0].resource, Origin::Unknown);
         assert!(!uses[0].contiguous);
+    }
+
+    #[test]
+    fn user_sgpr_with_const_high_word_pairs_for_table_load() {
+        // s_mov_b32 s4, s2 ; s_mov_b32 s5, 0 ; s_load_dwordx8 s[8:15], s[4:5], 0x20
+        // image_sample_l v[0:3], v[0:1], s[8:15], s[16:19]
+        let mut prog = vec![
+            s_mov_b32(4, 2),
+            s_mov_b32(5, 128), // inline 0
+        ];
+        prog.extend_from_slice(&s_load_dwordx8(8, 4, 0x20));
+        prog.extend_from_slice(&image_sample_l_2d(0, 0, 8, 16, 0xf));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].resource.to_string(), "[(s2:#0x0)]+0x20");
+        assert!(uses[0].contiguous);
+    }
+
+    #[test]
+    fn sadd_and_saddc_offset_user_pair_for_table_load() {
+        // s_add_u32 s4, s0, 0x40 (inline int 128+64 = 192)
+        // s_addc_u32 s5, s1, 0
+        // s_load_dwordx8 s[8:15], s[4:5], 0x20
+        // image_sample_l v[0:3], v[0:1], s[8:15], s[16:19]
+        let s_addc_u32 = (0b10u32 << 30) | (0x04 << 23) | (5 << 16) | (128 << 8) | 1;
+        let mut prog = vec![s_add_u32(4, 0, 128 + 64), s_addc_u32];
+        prog.extend_from_slice(&s_load_dwordx8(8, 4, 0x20));
+        prog.extend_from_slice(&image_sample_l_2d(0, 0, 8, 16, 0xf));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].resource.to_string(), "[s0+0x40]+0x20");
+        assert!(uses[0].contiguous);
+    }
+
+    #[test]
+    fn inline_constant_sampler_captures_all_four_words() {
+        let s_movk_i32 = |dst: u8, simm16: i16| -> u32 {
+            (0b1011u32 << 28) | ((dst as u32) << 16) | (simm16 as u16 as u32)
+        };
+        let mut prog = vec![
+            s_movk_i32(16, 0x400),
+            s_mov_b32(17, 128 + 1),
+            s_movk_i32(18, 0x1234),
+            s_mov_b32(19, 128),
+        ];
+        prog.extend_from_slice(&s_load_dwordx8(8, 0, 0x20));
+        prog.extend_from_slice(&image_sample_l_2d(0, 0, 8, 16, 0xf));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].sampler, Some(Origin::Const(0x400)));
+        assert_eq!(uses[0].sampler_words, Some([0x400, 1, 0x1234, 0]));
+        assert!(uses[0].contiguous);
+    }
+
+    #[test]
+    fn sampler_words_fold_scalar_ops_and_unknown_words_read_as_zero() {
+        let s_movk_i32 = |dst: u8, simm16: i16| -> u32 {
+            (0b1011u32 << 28) | ((dst as u32) << 16) | (simm16 as u16 as u32)
+        };
+        // s_or_b32 dst, ssrc0, ssrc1 (SOP2 opcode 0x10).
+        let s_or_b32 = |dst: u8, a: u8, b: u8| -> u32 {
+            (0b10u32 << 30) | (0x10 << 23) | ((dst as u32) << 16) | ((b as u32) << 8) | a as u32
+        };
+        let mut prog = vec![
+            s_movk_i32(16, 0x90),
+            s_or_b32(16, 16, 128 + 2),
+            // s17 comes from VCC (unknown): it reads as 0.
+            s_mov_b32(17, 106),
+            s_movk_i32(18, 0x1234),
+            s_mov_b32(19, 128),
+        ];
+        prog.extend_from_slice(&s_load_dwordx8(8, 0, 0x20));
+        prog.extend_from_slice(&image_sample_l_2d(0, 0, 8, 16, 0xf));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert_eq!(uses[0].sampler, Some(Origin::Const(0x92)));
+        assert_eq!(uses[0].sampler_words, Some([0x92, 0, 0x1234, 0]));
+    }
+
+    #[test]
+    fn readfirstlane_propagates_traceable_vgpr_origin_and_keeps_waterfall_for_untraced() {
+        // v_mov_b32 v0, s4 (VOP1 opcode 0x01, src0 = 4)
+        let v_mov_b32_s = |vdst: u8, ssrc: u8| -> u32 {
+            (0b0111_111u32 << 25) | ((vdst as u32) << 17) | (0x01 << 9) | ssrc as u32
+        };
+        // v_readfirstlane_b32 sdst, vsrc (VOP1 opcode 0x02, src0 = 256 + vsrc)
+        let v_readfirstlane = |sdst: u8, vsrc: u8| -> u32 {
+            (0b0111_111u32 << 25) | ((sdst as u32) << 17) | (0x02 << 9) | (256 + vsrc as u32)
+        };
+        let mut prog = vec![
+            v_mov_b32_s(0, 4),
+            v_readfirstlane(16, 0),
+            v_readfirstlane(20, 1),
+        ];
+        prog.extend_from_slice(&s_load_dwordx8(8, 0, 0x20));
+        prog.extend_from_slice(&image_sample_l_2d(0, 0, 8, 16, 0xf));
+        prog.extend_from_slice(&image_sample_l_2d(0, 0, 8, 20, 0xf));
+        prog.push(s_endpgm());
+        let uses = trace_descriptors(&decode_program(&prog).unwrap());
+        assert_eq!(uses.len(), 2);
+        assert_eq!(uses[0].sampler, Some(Origin::User(4)));
+        assert_eq!(uses[1].sampler, Some(Origin::Waterfall));
     }
 }

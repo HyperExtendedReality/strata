@@ -166,7 +166,7 @@ fn main() {
         }
         #[cfg(windows)]
         "run" => {
-            let usage = "Usage: strata-cli run <path-to-exe> [--window] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
+            let usage = "Usage: strata-cli run <path-to-exe> [--window|--headless] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
             let args: Vec<String> = std::env::args().skip(2).collect();
             if has_help_flag(&args) {
                 println!("{usage}");
@@ -1126,7 +1126,7 @@ fn replay_command() -> Result<(), String> {
                 );
             }
 
-            for (i, op) in cap.ops.iter().take(40).enumerate() {
+            for (i, op) in cap.ops.iter().take(200).enumerate() {
                 println!("  [{i:>4}] {op:?}");
             }
         }
@@ -1767,24 +1767,41 @@ fn cmd_gpu_test() {
     // 5. NO-API DYNAMIC RENDERING + SLANG VERTEX-LESS PRESENT BLIT TEST:
     //    ZERO VkRenderPass, ZERO VkFramebuffer, ZERO vertex buffers!
     let mut fb = runner.alloc_bda_buffer(16 * 16 * 4).unwrap();
-    unsafe {
-        // Fill 16x16 source image with RGBA(64, 100, 50, 255) -> exposure 2.0 => RGBA(128, 200, 100, 255)
-        let packed = u32::from_le_bytes([64, 100, 50, 255]);
-        fb.as_mut_slice::<u32>(16 * 16).fill(packed);
-    }
     let vs_words = bytes_to_u32_vec(PRESENT_BLIT_VS_SPV);
     let fs_words = bytes_to_u32_vec(PRESENT_BLIT_FS_SPV);
-    let px = runner
-        .render_no_api_present_blit(&vs_words, &fs_words, fb.bda, 16, 16, 2.0)
-        .expect("No-API dynamic rendering present_blit failed");
-    assert_eq!(
-        px,
-        [128, 200, 100, 255],
-        "unexpected rendered pixel: {px:?}"
-    );
-    println!(
-        "[PASS] No-API VK_KHR_dynamic_rendering + Slang present_blit.slang (0 RenderPasses, 0 VertexBuffers): pixel={px:?}"
-    );
+    for (input, exposure) in [
+        ([64, 100, 50, 255], 2.0_f32),
+        ([17, 89, 230, 123], 1.0),
+        ([255, 192, 0, 77], 2.0),
+    ] {
+        // SAFETY: the previous blit completed before returning its pixel.
+        unsafe {
+            fb.as_mut_slice::<u32>(16 * 16)
+                .fill(u32::from_le_bytes(input))
+        };
+        let px = runner
+            .render_no_api_present_blit(&vs_words, &fs_words, fb.bda, 16, 16, exposure)
+            .expect("No-API dynamic rendering present_blit failed");
+        // Slang applies exposure in linear light. In encoded space the
+        // equivalent multiplier is exposure raised to the inverse gamma.
+        let gain = f64::from(exposure).powf(1.0 / 2.2);
+        let mut expected = input;
+        for channel in &mut expected[..3] {
+            *channel = (f64::from(*channel) * gain).min(255.0).round() as u8;
+        }
+        // Driver pow approximations can straddle an 8-bit rounding boundary.
+        // Identity, clipped channels and alpha must still be exact.
+        for (i, (&got, &want)) in px.iter().zip(&expected).enumerate() {
+            let tolerance = u8::from(i < 3 && exposure != 1.0 && !matches!(want, 0 | 255));
+            assert!(
+                got.abs_diff(want) <= tolerance,
+                "present_blit input={input:?} exposure={exposure} got={px:?} expected={expected:?}"
+            );
+        }
+        println!(
+            "[PASS] No-API VK_KHR_dynamic_rendering + Slang present_blit.slang exposure={exposure} pixel={px:?}"
+        );
+    }
     runner.free_bda_buffer(fb);
 
     // 6. SLANG `detile.slang` (64KB_S Morton -> Linear BDA) LIVE GPU TEST:
@@ -2233,7 +2250,11 @@ fn test_gpu_bvh_oracle_parity(runner: &ComputeRunner) {
             last_level: 3,
             base_array: 0,
         };
-        let model = TextureCache::model(&d.encode(), None).unwrap();
+        // This synthetic Morton chain uses Strata's own layout. A console
+        // descriptor selects addrlib mip tails, which need the CPU detiler.
+        let mut words = d.encode();
+        words[5] = strata_gpu::texture::TRAILER_MAGIC;
+        let model = TextureCache::model(&words, None).unwrap();
         let src: Vec<u8> = (0..model.footprint().unwrap())
             .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8)
             .collect();
@@ -2967,7 +2988,7 @@ fn cmd_run(path: &str) {
         crash_reporter: Some(None),
         ..Default::default()
     };
-    let mut enable_window = false;
+    let mut enable_window = cfg!(windows);
     let mut console_explicit = false;
     let mut prewarm = true;
     let mut use_cache = true;
@@ -2984,6 +3005,11 @@ fn cmd_run(path: &str) {
     while i < args.len() {
         if args[i] == "--window" {
             enable_window = true;
+            i += 1;
+            continue;
+        }
+        if args[i] == "--headless" {
+            enable_window = false;
             i += 1;
             continue;
         }
@@ -3187,6 +3213,23 @@ fn cmd_run(path: &str) {
                 .map(defaults::vram_bytes_to_gib)
                 .unwrap_or(12)
         });
+        if !console_explicit && !config.console_chosen {
+            let logical = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let vram = probed_caps
+                .as_ref()
+                .and_then(|caps| caps.dedicated_vram_bytes.or(Some(caps.device_local_bytes)))
+                .filter(|&bytes| bytes > 0);
+            let ram = preflight::query_host_memory_status().total_phys_bytes;
+            let (name, why) = preflight::pick_console(vram, ram, (logical / 2).max(1));
+            if let Some(profile) = strata_hle::profile::ConsoleProfile::from_name(name) {
+                config.console = profile;
+            }
+            eprintln!(
+                "[strata] console: {name} ({why}; --console or STRATA_CONSOLE picks another)"
+            );
+        }
         let console = match config.console.model {
             strata_hle::profile::ConsoleModel::SeriesX => defaults::ConsoleProfile::SeriesX,
             strata_hle::profile::ConsoleModel::SeriesS => defaults::ConsoleProfile::SeriesS,
@@ -3230,7 +3273,9 @@ fn cmd_run(path: &str) {
             resolved.vram_tier,
             resolved.reason
         );
-        if !safe_start {
+        let needs_vendor_sdk = !matches!(resolved.upscaler, defaults::DefaultUpscaler::Disabled)
+            || !matches!(resolved.frame_gen, defaults::DefaultFrameGen::Off);
+        if !safe_start && needs_vendor_sdk {
             let offline = args.iter().any(|a| a == "--offline")
                 || std::env::var("STRATA_OFFLINE")
                     .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
@@ -3427,6 +3472,7 @@ fn cmd_run(path: &str) {
             println!("[WARN]   unresolved {missing}");
         }
     }
+    strata_hle::title_fixes::apply(title.main.base(), title.main.image.size);
     println!(
         "[INFO] Running {} (unimplemented imports: {:?})...",
         title.main.name, opts.unimplemented

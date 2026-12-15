@@ -10,6 +10,7 @@ thiserror.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 strata-shader = { path = "../strata-shader" }
+strata-formats = { path = "../strata-formats" }
 strata-runtime-shaders = { path = "../strata-runtime-shaders" }
 
 [features]

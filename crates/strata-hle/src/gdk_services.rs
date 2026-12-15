@@ -197,7 +197,10 @@ pub unsafe extern "system" fn xsystem_get_runtime_info(out: *mut [u16; 8]) -> *m
 }
 
 /// `XSystemGetAnalyticsInfo()`: OS and hosting OS versions, then the
-/// family ("Gaming") and form ("Xbox Series X") strings, 64 bytes each.
+/// family ("Xbox") and form (the console's name) strings, 64 bytes each, as
+/// MiniXS answers (`larp-hle` `xsystem.rs` `analytics_info`). A fixed
+/// "Xbox Series X" form had the title run as a Series X on the Series S
+/// profile (its crash report's `device.model`, run 220).
 pub unsafe extern "system" fn xsystem_get_analytics_info(out: *mut u8) -> *mut u8 {
     if out.is_null() {
         return out;
@@ -206,7 +209,11 @@ pub unsafe extern "system" fn xsystem_get_analytics_info(out: *mut u8) -> *mut u
         std::ptr::write_bytes(out, 0, 16 + 128);
         let v: [u16; 8] = [10, 0, 25398, 4908, 10, 0, 25398, 4908];
         std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, out, 16);
-        for (i, s) in ["Gaming", "Xbox Series X"].iter().enumerate() {
+        let form = match crate::config::runtime().console.model {
+            crate::profile::ConsoleModel::SeriesS => "Xbox Series S",
+            crate::profile::ConsoleModel::SeriesX => "Xbox Series X",
+        };
+        for (i, s) in ["Xbox", form].iter().enumerate() {
             std::ptr::copy_nonoverlapping(s.as_ptr(), out.add(16 + 64 * i), s.len());
         }
     }

@@ -9,7 +9,23 @@
 //! writes the write-watch scan actually sees — can be trusted to be clean
 //! when nothing was logged; everything else must still be verified.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+/// GPU work that may have stored to title memory through raw pointers, which
+/// no page protection or write watch sees: counted, so a cache that found
+/// memory clean knows whether the GPU may have written it since.
+static GPU_RAW_STORES: AtomicU64 = AtomicU64::new(0);
+
+/// A draw or dispatch that may store through raw pointers is run.
+pub fn gpu_raw_store() {
+    GPU_RAW_STORES.fetch_add(1, Ordering::AcqRel);
+}
+
+/// How many [`gpu_raw_store`] runs there have been.
+pub fn gpu_raw_stores() -> u64 {
+    GPU_RAW_STORES.load(Ordering::Acquire)
+}
 
 /// Pending ranges before a subscriber collapses to "everything dirty".
 const MAX_PENDING: usize = 1 << 16;
@@ -17,6 +33,7 @@ const MAX_PENDING: usize = 1 << 16;
 /// One subscriber's pending ranges.
 #[derive(Debug, Default)]
 pub struct DirtyQueue {
+    non_empty: std::sync::atomic::AtomicBool,
     pending: Mutex<Pending>,
 }
 
@@ -35,7 +52,15 @@ pub struct Drained {
 }
 
 impl DirtyQueue {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.non_empty.load(Ordering::Acquire)
+    }
+
     pub fn drain(&self) -> Drained {
+        if !self.non_empty.swap(false, Ordering::AcqRel) {
+            return Drained::default();
+        }
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut ranges = std::mem::take(&mut p.ranges);
         if ranges.len() > 1 {
@@ -50,6 +75,15 @@ impl DirtyQueue {
 
 static SHARDED: std::sync::LazyLock<ShardedDirtyJournal> =
     std::sync::LazyLock::new(ShardedDirtyJournal::new);
+
+/// Monotonic generation bumped on every [`note`] into `SHARDED`, letting
+/// callers skip draining all 64 shards when no writes have been logged.
+static SHARDED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Current generation of the sharded dirty journal.
+pub fn sharded_generation() -> u64 {
+    SHARDED_GEN.load(Ordering::Acquire)
+}
 
 /// Drains all ranges recorded into the 64-way sharded dirty journal, sorted and coalesced.
 pub fn drain_sharded() -> Vec<(u64, u64)> {
@@ -151,6 +185,7 @@ pub fn note(addr: u64, len: u64) {
         return;
     }
     SHARDED.note(addr, len);
+    SHARDED_GEN.fetch_add(1, Ordering::Release);
     if !HAS_SUBSCRIBERS.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
@@ -168,6 +203,7 @@ pub fn note(addr: u64, len: u64) {
         } else {
             p.ranges.push((addr, len));
         }
+        s.non_empty.store(true, Ordering::Release);
     }
     if live == 0 {
         HAS_SUBSCRIBERS.store(false, std::sync::atomic::Ordering::Release);
@@ -235,6 +271,7 @@ pub fn compact_ranges(ranges: &mut Vec<(u64, u64)>) {
 pub struct ShardedDirtyJournal {
     shards: [Mutex<Vec<(u64, u64)>>; 64],
     any_protected: std::sync::atomic::AtomicBool,
+    has_entries: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ShardedDirtyJournal {
@@ -250,6 +287,7 @@ impl ShardedDirtyJournal {
         Self {
             shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
             any_protected: std::sync::atomic::AtomicBool::new(false),
+            has_entries: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -295,9 +333,17 @@ impl ShardedDirtyJournal {
             }
         }
         shard.push((addr, len));
+        self.has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn drain_all(&self) -> Vec<(u64, u64)> {
+        if !self
+            .has_entries
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for s in &self.shards {
             let mut shard = s.lock().unwrap_or_else(|e| e.into_inner());
@@ -704,5 +750,14 @@ mod tests {
         assert!(watched.note_cpu_read(0x3000, 0x1000).is_empty());
         assert!(watched.unregister(10));
         assert!(watched.note_cpu_read(0x1800, 0x100).is_empty());
+    }
+
+    #[test]
+    fn sharded_generation_advances_on_note() {
+        let before = sharded_generation();
+        note(0x9000_0000, 0x1000);
+        let after = sharded_generation();
+        assert!(after > before);
+        let _ = drain_sharded();
     }
 }

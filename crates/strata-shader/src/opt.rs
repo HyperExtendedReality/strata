@@ -47,11 +47,24 @@ pub(crate) fn optimize_dword_aligned(module: &mut SsaModule) -> OptStats {
 
 fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     let before = module.live_inst_count();
+    let __timing = crate::envx::var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1");
+    let __last = std::cell::Cell::new(std::time::Instant::now());
+    let __phase = |name: &str| {
+        if __timing {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[shader-timing]   {name}: {:.2}s",
+                (now - __last.get()).as_secs_f64()
+            );
+            __last.set(now);
+        }
+    };
 
     // Pass 0: Collapse RDNA2 sampler waterfall loops (`v_readfirstlane_b32` +
     // `s_and_saveexec_b64` + `s_cbranch_execnz`) into straight-line NonUniformEXT
     // indexing before constant folding, CSE, and DCE.
     let waterfall_report = crate::sampler::rewrite_sampler_waterfalls(module);
+    __phase("opt:waterfalls");
     for tag in &waterfall_report.non_uniform_tags {
         module.non_uniform_values.insert(tag.index_value);
     }
@@ -98,6 +111,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     }
     let mut entry_gvn: HashMap<(SsaOp, bool), ValueId> = HashMap::new();
 
+    __phase("opt:facts");
     // Pass 1: Per-block bitcast cancellation, constant folding (FOLD), trivial
     // SelectU32 fold (FACTS), adjacent barrier elimination (BARRIERS),
     // intra-block BDA store->load forwarding (LOADS), entry-dominator GVN (REUSE),
@@ -320,7 +334,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
                 SsaOp::ConstBool(b) => {
                     const_bool.insert(inst.id, b);
                 }
-                SsaOp::PushConstSgpr(_) => {
+                SsaOp::PushConstSgpr(_) | SsaOp::DynTableWord(_) => {
                     uniform_vals.insert(inst.id);
                 }
                 SsaOp::BitcastU32ToF32(src) => {
@@ -379,6 +393,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         }
     }
 
+    __phase("opt:pass1");
     // Pass 1b (LICM): hoist pure loop-invariant constants/push-constants out of
     // non-entry loop bodies into entry block 0 so loop bodies stay lean.
     if module.blocks.len() > 1 {
@@ -392,7 +407,10 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
                     if !inst.dead
                         && matches!(
                             inst.op,
-                            SsaOp::ConstU32(_) | SsaOp::ConstF32(_) | SsaOp::PushConstSgpr(_)
+                            SsaOp::ConstU32(_)
+                                | SsaOp::ConstF32(_)
+                                | SsaOp::PushConstSgpr(_)
+                                | SsaOp::DynTableWord(_)
                         )
                     {
                         hoisted.push(inst.clone());
@@ -407,6 +425,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         }
     }
 
+    __phase("opt:licm");
     // Pass 2: 128-bit BDA load coalescing (4 consecutive 4-byte loads -> 1x 16-byte load)
     let coalesced_loads = if vector_alignment {
         coalesce_bda_loads(module)
@@ -414,6 +433,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         0
     };
 
+    __phase("opt:coalesce");
     // Pass 3: Dead Code Elimination across all blocks, terminators, and Phis
     let mut used: HashSet<ValueId> = HashSet::new();
     let mut worklist: Vec<ValueId> = Vec::new();
@@ -451,13 +471,16 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         }
     }
 
+    __phase("opt:dce");
     let dominated_srv_reused = reuse_dominated_raw_srv_loads(module);
     let cross_branch_srv_reused = if crate::cache::cross_branch_raw_srv_reuse_enabled() {
         run_cross_branch_raw_srv_reuse(module)
     } else {
         0
     };
+    __phase("opt:dominated_srv");
     let global_load_clusters = find_same_base_global_load_clusters(module).len();
+    __phase("opt:load_clusters");
 
     let after = module.live_inst_count();
     OptStats {
@@ -555,6 +578,7 @@ pub fn run_cross_branch_raw_srv_reuse(module: &mut SsaModule) -> usize {
 
 fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
     let mut coalesced = 0usize;
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
 
     for block_idx in 0..module.blocks.len() {
         let mut by_addr: HashMap<ValueId, HashMap<u32, (usize, ValueId)>> = HashMap::new();
@@ -595,55 +619,71 @@ fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
             continue;
         }
 
-        let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
-        for (addr, base_off, ids) in merges {
-            let first_pos = module.blocks[block_idx]
-                .insts
+        // Each group's vector load goes where its first member was; the
+        // members die. One pass over the block (was: three scans and a splice
+        // per group, and a rewrite of the whole module per block, quadratic
+        // in the large shaders that took seconds to translate).
+        let members: std::collections::HashSet<ValueId> = merges
+            .iter()
+            .flat_map(|(_, _, ids)| ids.iter().copied())
+            .collect();
+        // The earliest member of each group, by position.
+        let mut group_at: HashMap<ValueId, usize> = HashMap::new();
+        {
+            let mut seen = vec![false; merges.len()];
+            let group_of: HashMap<ValueId, usize> = merges
                 .iter()
-                .position(|ins| ids.contains(&ins.id))
-                .unwrap();
-
-            let vec_id = ValueId(module.next_id);
-            module.next_id += 1;
-            let mut lanes = [ValueId(0); 4];
-            for k in 0..4u8 {
-                let lid = ValueId(module.next_id);
-                module.next_id += 1;
-                lanes[k as usize] = lid;
-                repl.insert(ids[k as usize], lid);
-            }
-
-            for ins in &mut module.blocks[block_idx].insts {
-                if ids.contains(&ins.id) {
-                    ins.dead = true;
+                .enumerate()
+                .flat_map(|(g, (_, _, ids))| ids.iter().map(move |id| (*id, g)))
+                .collect();
+            for ins in &module.blocks[block_idx].insts {
+                if let Some(&g) = group_of.get(&ins.id)
+                    && !seen[g]
+                {
+                    seen[g] = true;
+                    group_at.insert(ins.id, g);
                 }
             }
-
-            let mut replacement_insts = Vec::with_capacity(5);
-            replacement_insts.push(crate::ssa::SsaInst {
-                id: vec_id,
-                ty: Ty::U32x4,
-                op: SsaOp::BdaLoad {
-                    addr,
-                    byte_offset: base_off,
-                    count: 4,
-                },
-                dead: false,
-            });
-            for k in 0..4u8 {
-                replacement_insts.push(crate::ssa::SsaInst {
-                    id: lanes[k as usize],
-                    ty: Ty::U32,
-                    op: SsaOp::ExtractLane(vec_id, k),
+        }
+        let old = std::mem::take(&mut module.blocks[block_idx].insts);
+        let mut out = Vec::with_capacity(old.len() + merges.len());
+        for mut ins in old {
+            if let Some(&g) = group_at.get(&ins.id) {
+                let (addr, base_off, ids) = merges[g];
+                let vec_id = ValueId(module.next_id);
+                module.next_id += 1;
+                out.push(crate::ssa::SsaInst {
+                    id: vec_id,
+                    ty: Ty::U32x4,
+                    op: SsaOp::BdaLoad {
+                        addr,
+                        byte_offset: base_off,
+                        count: 4,
+                    },
                     dead: false,
                 });
+                for k in 0..4u8 {
+                    let lid = ValueId(module.next_id);
+                    module.next_id += 1;
+                    repl.insert(ids[k as usize], lid);
+                    out.push(crate::ssa::SsaInst {
+                        id: lid,
+                        ty: Ty::U32,
+                        op: SsaOp::ExtractLane(vec_id, k),
+                        dead: false,
+                    });
+                }
+                coalesced += 1;
             }
-            module.blocks[block_idx]
-                .insts
-                .splice(first_pos..first_pos, replacement_insts);
-            coalesced += 1;
+            if members.contains(&ins.id) {
+                ins.dead = true;
+            }
+            out.push(ins);
         }
+        module.blocks[block_idx].insts = out;
+    }
 
+    if !repl.is_empty() {
         for blk in &mut module.blocks {
             for ins in &mut blk.insts {
                 if !ins.dead {
@@ -663,6 +703,7 @@ pub(crate) fn is_pure(op: &SsaOp) -> bool {
             | SsaOp::ConstF32(_)
             | SsaOp::ConstBool(_)
             | SsaOp::PushConstSgpr(_)
+            | SsaOp::DynTableWord(_)
             | SsaOp::ThreadId(_)
             | SsaOp::GroupId(_)
             | SsaOp::LocalThreadId(_)
@@ -753,11 +794,15 @@ pub(crate) fn resolve(map: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueI
 
 pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>) {
     let f = |v: &mut ValueId| *v = resolve(repl, *v);
+    if let Some(ix) = op.slot_index_mut() {
+        f(ix);
+    }
     match op {
         SsaOp::ConstU32(_)
         | SsaOp::ConstF32(_)
         | SsaOp::ConstBool(_)
         | SsaOp::PushConstSgpr(_)
+        | SsaOp::DynTableWord(_)
         | SsaOp::ThreadId(_)
         | SsaOp::GroupId(_)
         | SsaOp::LocalThreadId(_)
@@ -1031,11 +1076,15 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
 }
 
 pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
+    if let Some(ix) = op.slot_index() {
+        f(ix);
+    }
     match op {
         SsaOp::ConstU32(_)
         | SsaOp::ConstF32(_)
         | SsaOp::ConstBool(_)
         | SsaOp::PushConstSgpr(_)
+        | SsaOp::DynTableWord(_)
         | SsaOp::ThreadId(_)
         | SsaOp::GroupId(_)
         | SsaOp::LocalThreadId(_)
@@ -1519,6 +1568,7 @@ mod tests {
                     sbase: 0,
                     offset: 0,
                     count: 4,
+                    soffset: None,
                 },
             },
             DecodedInst {
@@ -1529,6 +1579,7 @@ mod tests {
                     sbase: 4,
                     offset: 16,
                     count: 1,
+                    soffset: None,
                 },
             },
         ];
@@ -1746,10 +1797,13 @@ pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemU
             | Inst::SCBranchExecnz { .. } => {
                 flush_readfirstlane(&mut readfirstlane_only_sgprs, &mut divergent_sgprs);
             }
-            Inst::SLoadDword { sbase, .. } => {
+            Inst::SLoadDword { sbase, soffset, .. } => {
                 let s0 = *sbase;
                 let s1 = sbase.saturating_add(1);
-                if divergent_sgprs.contains(&s0) || divergent_sgprs.contains(&s1) {
+                if divergent_sgprs.contains(&s0)
+                    || divergent_sgprs.contains(&s1)
+                    || soffset.is_some_and(|r| divergent_sgprs.contains(&r))
+                {
                     out.nonuniform_smem_pcs.insert(di.pc);
                 } else {
                     out.uniform_smem_pcs.insert(di.pc);
@@ -1772,110 +1826,187 @@ pub fn reuse_dominated_raw_srv_loads(module: &mut SsaModule) -> usize {
         return 0;
     }
 
-    // Build predecessor lists from block terminators.
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (bi, blk) in module.blocks.iter().enumerate() {
-        for succ in blk.term.successors() {
-            if succ < n {
-                preds[succ].push(bi);
-            }
+    // A load in a dominating block is reused only when nothing in the
+    // shader writes memory: a write on some path between the two (in a
+    // block that dominates neither) would otherwise be missed. With writes,
+    // loads are reused within a block, up to the next write.
+    let writes = module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| !i.dead && is_mem_write_or_barrier(&i.op));
+
+    let idom = if writes {
+        None
+    } else {
+        Some(immediate_dominators(module))
+    };
+    // Children in the dominator tree, walked depth first with a scoped
+    // table: what a block adds is taken back when its subtree is done.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for b in 0..n {
+        match idom.as_ref().and_then(|d| d[b]) {
+            Some(d) => children[d].push(b),
+            _ => roots.push(b),
         }
     }
 
-    // Compute immediate dominators (Cooper-Harvey-Kennedy iterative dataflow).
-    let mut dom: Vec<HashSet<usize>> = (0..n)
-        .map(|i| {
-            if i == 0 {
-                let mut s = HashSet::new();
-                s.insert(0);
-                s
-            } else {
-                (0..n).collect()
-            }
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for b in 1..n {
-            if preds[b].is_empty() {
-                continue;
-            }
-            let mut new_dom: Option<HashSet<usize>> = None;
-            for &p in &preds[b] {
-                new_dom = Some(match new_dom {
-                    None => dom[p].clone(),
-                    Some(cur) => cur.intersection(&dom[p]).copied().collect(),
-                });
-            }
-            let mut set = new_dom.unwrap_or_default();
-            set.insert(b);
-            if set != dom[b] {
-                dom[b] = set;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Check if any block has a memory-invalidating side effect (store/atomic/barrier).
-    let mut block_has_mem_write = vec![false; n];
-    for (bi, blk) in module.blocks.iter().enumerate() {
-        for inst in &blk.insts {
-            if !inst.dead && is_mem_write_or_barrier(&inst.op) {
-                block_has_mem_write[bi] = true;
-                break;
-            }
-        }
-    }
-
-    // Record first (addr, byte_offset, count) -> ValueId in each clean block.
-    let mut block_loads: Vec<HashMap<(ValueId, u32, u8), ValueId>> = vec![HashMap::new(); n];
+    type Key = (ValueId, u32, u8);
+    let mut available: HashMap<Key, ValueId> = HashMap::new();
+    let mut undo: Vec<(Key, Option<ValueId>)> = Vec::new();
     let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
     let mut reused = 0usize;
 
-    for bi in 0..n {
-        let mut available: HashMap<(ValueId, u32, u8), ValueId> = HashMap::new();
-        // Inherit from strict dominators that have no memory writes.
-        for &d in &dom[bi] {
-            if d != bi && !block_has_mem_write[d] {
-                for (&k, &v) in &block_loads[d] {
-                    available.entry(k).or_insert(v);
+    for root in roots.into_iter().rev() {
+        // (block, undo mark, entered)
+        let mut stack: Vec<(usize, usize, bool)> = vec![(root, 0, false)];
+        while let Some((bi, mark, entered)) = stack.pop() {
+            if entered {
+                while undo.len() > mark {
+                    let (k, prev) = undo.pop().expect("undo entry");
+                    match prev {
+                        Some(v) => available.insert(k, v),
+                        None => available.remove(&k),
+                    };
                 }
-            }
-        }
-        for inst in &mut module.blocks[bi].insts {
-            if inst.dead {
                 continue;
             }
-            if is_mem_write_or_barrier(&inst.op) {
+            let mark = undo.len();
+            stack.push((bi, mark, true));
+            for inst in &mut module.blocks[bi].insts {
+                if inst.dead {
+                    continue;
+                }
+                if is_mem_write_or_barrier(&inst.op) {
+                    // Only reached when `writes`: no block inherits.
+                    for (k, _) in available.drain() {
+                        undo.push((k, None));
+                    }
+                    continue;
+                }
+                if let SsaOp::BdaLoad {
+                    addr,
+                    byte_offset,
+                    count,
+                } = inst.op
+                {
+                    let key = (addr, byte_offset, count);
+                    if let Some(&prev) = available.get(&key) {
+                        replacements.insert(inst.id, prev);
+                        inst.dead = true;
+                        reused += 1;
+                    } else {
+                        let before = available.insert(key, inst.id);
+                        undo.push((key, before));
+                    }
+                }
+            }
+            if writes {
+                // Every block is its own root: start the next one empty.
                 available.clear();
-                continue;
+                undo.truncate(mark);
             }
-            if let SsaOp::BdaLoad {
-                addr,
-                byte_offset,
-                count,
-            } = inst.op
-            {
-                let key = (addr, byte_offset, count);
-                if let Some(&prev) = available.get(&key) {
-                    replacements.insert(inst.id, prev);
-                    inst.dead = true;
-                    reused += 1;
-                } else {
-                    available.insert(key, inst.id);
-                    block_loads[bi].entry(key).or_insert(inst.id);
-                }
+            for &c in children[bi].iter().rev() {
+                stack.push((c, 0, false));
             }
         }
+        available.clear();
+        undo.clear();
     }
 
     if !replacements.is_empty() {
         rewrite_all_uses(module, &replacements);
     }
     reused
+}
+
+/// Each block's immediate dominator, `None` for a root: the entry, and the
+/// first block (in index order) of each region the entry does not reach.
+/// Cooper, Harvey and Kennedy's iteration over reverse post-order, from a
+/// virtual root above all of them.
+fn immediate_dominators(module: &SsaModule) -> Vec<Option<usize>> {
+    let n = module.blocks.len();
+    let virt = n;
+    let mut succs: Vec<Vec<usize>> = module
+        .blocks
+        .iter()
+        .map(|b| b.term.successors().into_iter().filter(|&s| s < n).collect())
+        .collect();
+    succs.push(Vec::new());
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    // Post-order from each root in turn (the entry first); each root hangs
+    // under the virtual root.
+    let mut seen = vec![false; n + 1];
+    let mut post = Vec::with_capacity(n + 1);
+    for r in 0..n {
+        if seen[r] {
+            continue;
+        }
+        preds[r].push(virt);
+        succs[virt].push(r);
+        seen[r] = true;
+        let mut stack: Vec<(usize, usize)> = vec![(r, 0)];
+        while let Some((b, i)) = stack.pop() {
+            if let Some(&s) = succs[b].get(i) {
+                stack.push((b, i + 1));
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+            }
+        }
+    }
+    post.push(virt);
+    let mut order = vec![0usize; n + 1];
+    for (i, &b) in post.iter().enumerate() {
+        order[b] = i;
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; n + 1];
+    idom[virt] = Some(virt);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in post.iter().rev() {
+            if b == virt {
+                continue;
+            }
+            let mut new: Option<usize> = None;
+            for &p in &preds[b] {
+                if idom[p].is_none() {
+                    continue;
+                }
+                new = Some(match new {
+                    None => p,
+                    Some(mut x) => {
+                        let mut y = p;
+                        while x != y {
+                            while order[x] < order[y] {
+                                x = idom[x].expect("processed");
+                            }
+                            while order[y] < order[x] {
+                                y = idom[y].expect("processed");
+                            }
+                        }
+                        x
+                    }
+                });
+            }
+            if new.is_some() && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    idom.truncate(n);
+    idom.into_iter().map(|d| d.filter(|&d| d != virt)).collect()
 }
 
 fn is_mem_write_or_barrier(op: &SsaOp) -> bool {
@@ -2002,6 +2133,62 @@ mod s5_s6_tests {
         // Verify l1 was marked dead and sum now uses (l0, l0).
         let sum_inst = m.blocks[b1].insts.iter().find(|i| i.id == sum).unwrap();
         assert_eq!(sum_inst.op, SsaOp::AddU32(l0, l0));
+    }
+
+    /// A store on one path between two loads (in a block that dominates
+    /// neither) keeps the second load: it may read what the store wrote.
+    #[test]
+    fn load_after_a_store_on_a_side_path_is_not_reused() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let side = m.new_block();
+        let join = m.new_block();
+        let addr = m.emit(0, Ty::U64, SsaOp::ConstU32(0x1000));
+        let cond = m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+        let l0 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 16,
+                count: 1,
+            },
+        );
+        m.blocks[0].term = Terminator::BranchCond {
+            cond,
+            true_block: side,
+            false_block: join,
+            merge_block: join,
+        };
+        m.emit(
+            side,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 16,
+                values: vec![l0],
+            },
+        );
+        m.blocks[side].term = Terminator::Branch(join);
+        let l1 = m.emit(
+            join,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 16,
+                count: 1,
+            },
+        );
+        m.blocks[join].term = Terminator::Return;
+
+        assert_eq!(reuse_dominated_raw_srv_loads(&mut m), 0);
+        assert!(
+            !m.blocks[join]
+                .insts
+                .iter()
+                .find(|i| i.id == l1)
+                .unwrap()
+                .dead
+        );
     }
 
     #[test]
@@ -2466,9 +2653,11 @@ fn is_uniform_rec(
         return false;
     };
     let ok = match op {
-        SsaOp::ConstU32(_) | SsaOp::ConstF32(_) | SsaOp::ConstBool(_) | SsaOp::PushConstSgpr(_) => {
-            true
-        }
+        SsaOp::ConstU32(_)
+        | SsaOp::ConstF32(_)
+        | SsaOp::ConstBool(_)
+        | SsaOp::PushConstSgpr(_)
+        | SsaOp::DynTableWord(_) => true,
         SsaOp::SelectU32 { cond, t, f } => {
             is_uniform_rec(defs, *cond, visited)
                 && is_uniform_rec(defs, *t, visited)
@@ -2580,6 +2769,7 @@ mod sibling_opt_tests {
                     sbase: 4,
                     offset: 0,
                     count: 1,
+                    soffset: None,
                 },
             },
         ];
@@ -2612,6 +2802,8 @@ mod sibling_opt_tests {
                 dmask: 0xf,
                 dim: 1,
                 mip: false,
+                a16: false,
+                d16: false,
             },
         }];
         assert_eq!(classify_shader_writes(&tex), ShaderWrites::Texture);

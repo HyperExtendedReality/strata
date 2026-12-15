@@ -82,32 +82,41 @@ fn clean_stale_appdata(root: &Path, fingerprint: &str, force: bool) {
         }
     };
 
-    for cache_name in ["Cache", "cache"] {
-        let cache_root = root.join(cache_name);
-        if !cache_root.is_dir() {
-            continue;
+    if force {
+        for cache_name in ["Cache", "cache"] {
+            let cache_root = root.join(cache_name);
+            if !cache_root.is_dir() {
+                continue;
+            }
+            for sub in [
+                "shaders",
+                "pipelines",
+                "prepared",
+                "images",
+                "dxil",
+                "warm",
+                "dstorage",
+            ] {
+                remove_dir(&cache_root.join(sub), &mut failed);
+            }
+            for marker in [
+                "last-build.txt",
+                "translator-version.txt",
+                "prebuild-inflight.txt",
+            ] {
+                remove_file(&cache_root.join(marker), &mut failed);
+            }
         }
-        for sub in [
-            "shaders",
-            "pipelines",
-            "prepared",
-            "images",
-            "dxil",
-            "warm",
-            "dstorage",
-        ] {
-            remove_dir(&cache_root.join(sub), &mut failed);
-        }
-        for marker in [
-            "last-build.txt",
-            "translator-version.txt",
-            "prebuild-inflight.txt",
-        ] {
-            remove_file(&cache_root.join(marker), &mut failed);
+        remove_dir(&root.join("driver-cache"), &mut failed);
+    } else {
+        for cache_name in ["Cache", "cache"] {
+            remove_file(
+                &root.join(cache_name).join("prebuild-inflight.txt"),
+                &mut failed,
+            );
         }
     }
 
-    remove_dir(&root.join("driver-cache"), &mut failed);
     remove_dir(&root.join("Overlay"), &mut failed);
 
     // Clean only per-title T: temp scratch; never touch Data/*/saves, saves/, Launcher/, or presets/.

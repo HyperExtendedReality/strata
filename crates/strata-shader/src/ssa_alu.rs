@@ -35,6 +35,16 @@ fn apply_mode_write(mode: u32, offset: u8, size: u8, value: Option<u32>) -> Opti
     value.map(|v| (mode & !mask) | ((v << offset) & mask))
 }
 
+/// The fp16/fp64 rounding field of `MODE` (bits 2-3).
+const FP16_64_ROUND: u32 = 0xc;
+
+/// Whether a constant `MODE` write after the prologue, leaving `mode`, can
+/// be taken under a shader entered in `entry` (XSEmu `translate/hwreg.rs`):
+/// only the fp16/fp64 rounding may differ.
+fn mid_shader_mode_accepted(entry: u32, mode: u32) -> bool {
+    (mode & !FP16_64_ROUND) == (entry & !FP16_64_ROUND)
+}
+
 /// Whether `mode` can be expressed by SPIR-V entry-point float controls
 /// (`spirv::float_control_modes`): round-to-nearest-even or toward-zero and
 /// flush-all or preserve-all denormals for each width, with every bit above
@@ -50,9 +60,13 @@ fn entry_mode_representable(mode: u32) -> bool {
 
 /// The pc of the first instruction after the entry prefix in which a
 /// constant `MODE` change applies to the whole shader: the leading run of
-/// mode writes and scalar moves / no-ops (no floating-point work, no
-/// branches) that no branch targets, so it executes exactly once before any
-/// instruction the mode affects.
+/// scalar instructions (no floating-point work, no branches, no `exec`
+/// writes) that no branch targets, so it executes exactly once before any
+/// instruction the mode affects. XSEmu's prologue (`translate/hwreg.rs`:
+/// the entry block "up to its first non-scalar instruction"): the title's
+/// shaders load their constants (`s_load`, `s_and`) before they set the
+/// mode, and a shorter prefix left 14 of their pipelines untranslated
+/// (run 219).
 pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
     let targets: BTreeSet<usize> = program.iter().filter_map(|d| is_branch(&d.inst)).collect();
     program
@@ -69,7 +83,24 @@ pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
                         | Inst::SWaitcnt
                         | Inst::SHint { .. }
                         | Inst::SMovB32 { .. }
+                        | Inst::SMovB64 { .. }
                         | Inst::SMovkI32 { .. }
+                        | Inst::SAddkI32 { .. }
+                        | Inst::SMulkI32 { .. }
+                        | Inst::SAddU32 { .. }
+                        | Inst::SSubU32 { .. }
+                        | Inst::SMulI32 { .. }
+                        | Inst::SAndB32 { .. }
+                        | Inst::SOrB32 { .. }
+                        | Inst::SXorB32 { .. }
+                        | Inst::SLshlB32 { .. }
+                        | Inst::SLshrB32 { .. }
+                        | Inst::SCmp { .. }
+                        | Inst::Salu { .. }
+                        | Inst::SGetPc { .. }
+                        | Inst::SGetReg { .. }
+                        | Inst::SLoadDword { .. }
+                        | Inst::SBufferLoadDword { .. }
                 )
         })
         .map_or(usize::MAX, |d| d.pc)
@@ -77,6 +108,17 @@ pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
 
 #[cfg(test)]
 mod mode_write_tests {
+    #[test]
+    fn mid_shader_writes_may_change_only_the_fp16_rounding() {
+        let entry = MODE_DEFAULT;
+        // fp16/fp64 round toward zero: taken (XSEmu).
+        assert!(super::mid_shader_mode_accepted(entry, entry | 0xc));
+        // fp32 rounding, denormals or upper bits: refused.
+        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x3));
+        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x30));
+        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x200));
+    }
+
     use super::{apply_mode_write, entry_mode_representable, unchanged_mode_write};
     use crate::alu::hwreg::MODE_DEFAULT;
 
@@ -1023,6 +1065,9 @@ impl Builder {
                     self.write_sgpr(dst, lo);
                     self.write_sgpr(dst.wrapping_add(1), hi);
                     self.pc_rel.insert(dst, next_byte);
+                    if self.m.stage == Stage::Vertex && !opts.vertex_inputs.is_empty() {
+                        self.emit_vertex_fetch(&opts.vertex_inputs);
+                    }
                 }
             }
             Inst::Salu {
@@ -1145,7 +1190,11 @@ impl Builder {
                 count,
                 sbase,
                 offset,
+                soffset,
             } if self.pc_rel.contains_key(sbase) => {
+                if soffset.is_some() {
+                    return unsupported("s_getpc-relative load with an SGPR offset");
+                }
                 let base = self.pc_rel[sbase].wrapping_add(*offset as u32);
                 for k in 0..*count {
                     let dw = base / 4 + u32::from(k);
@@ -1163,10 +1212,16 @@ impl Builder {
                 count,
                 sbase,
                 offset,
+                soffset,
             } => {
                 let lo = self.read_sgpr(*sbase);
                 let hi = self.read_sgpr(*sbase + 1);
-                let addr = self.pack64(lo, hi);
+                let mut addr = self.pack64(lo, hi);
+                if let Some(reg) = *soffset {
+                    let s_off = self.read_sgpr(reg);
+                    let s_off64 = self.zext64(s_off);
+                    addr = self.e(Ty::U64, SsaOp::AddU64(addr, s_off64));
+                }
                 let (addr, off) = self.offset_addr(addr, *offset);
                 let vals = self.bda_load_n(addr, off, *count);
                 for (k, v) in vals.into_iter().enumerate() {
@@ -1597,6 +1652,17 @@ impl Builder {
             Some(m) if pc < self.mode_prefix_end && entry_mode_representable(m) => {
                 self.float_mode = m;
                 self.m.float_mode = m;
+                Ok(())
+            }
+            // XSEmu (`translate/hwreg.rs`): rounding may be written anywhere,
+            // denormals only in the prologue (later writes keep them), fp32
+            // rounding stays the host's nearest-even. A constant mid-shader
+            // write that changes only the fp16/fp64 rounding (bits 2-3) of
+            // the entry mode is taken: fp16 results here round to nearest
+            // (XSEmu narrows them by the mode, `f16.rs`), at most a last-bit
+            // difference, where refusing it left the pipeline out.
+            Some(m) if mid_shader_mode_accepted(self.m.float_mode, m) => {
+                self.float_mode = m;
                 Ok(())
             }
             _ => Err(()),
@@ -3540,6 +3606,300 @@ impl Builder {
         };
         let r = self.fsel(y_major, yc, xc);
         self.fsel(z_major, zc, r)
+    }
+
+    /// Synthesizes RDNA2 vertex-attribute loads into `v4..` at a vertex
+    /// shader's `s_swappc_b64` fetch-shader boundary using `s[28:29]` as the
+    /// vertex-buffer `V#` table BDA.
+    fn emit_vertex_fetch(&mut self, inputs: &[VertexInputElement]) {
+        let blk = self.cur_block;
+        let tbl_lo = self.read_sgpr(28);
+        let tbl_hi = self.read_sgpr(29);
+        let tbl_addr = self.m.emit(
+            blk,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: tbl_lo,
+                hi: tbl_hi,
+            },
+        );
+        let zero = self.k(0);
+        let one_f_bits = self.k(1.0f32.to_bits());
+        let w8 = self.k(8);
+        let w10 = self.k(10);
+        let w2 = self.k(2);
+        let w16 = self.k(16);
+
+        for (idx, elem) in inputs.iter().enumerate() {
+            if idx >= 32 {
+                break;
+            }
+            if elem.unused {
+                continue;
+            }
+            let dst_base = elem.vgpr.unwrap_or(4u8 + (idx as u8) * 4);
+            let slot_off = elem.input_slot.saturating_mul(16);
+            let w0 = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr: tbl_addr,
+                    byte_offset: slot_off,
+                    count: 1,
+                },
+            );
+            let w1 = self.m.emit(
+                blk,
+                Ty::U32,
+                SsaOp::BdaLoad {
+                    addr: tbl_addr,
+                    byte_offset: slot_off + 4,
+                    count: 1,
+                },
+            );
+            let base_hi = self.andk(w1, 0xFFFF);
+            let vb_base = self.m.emit(
+                blk,
+                Ty::U64,
+                SsaOp::PackU64 {
+                    lo: w0,
+                    hi: base_hi,
+                },
+            );
+            let w1_hi = self.shr(w1, w16);
+            let stride = self.andk(w1_hi, 0x3FFF);
+            let vidx = if elem.per_instance {
+                let raw = self.read_vgpr(3);
+                if elem.instance_step_rate == 0 {
+                    zero
+                } else if elem.instance_step_rate == 1 {
+                    raw
+                } else if elem.instance_step_rate.is_power_of_two() {
+                    let s = self.k(elem.instance_step_rate.trailing_zeros());
+                    self.shr(raw, s)
+                } else {
+                    let raw_f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(raw));
+                    let rate_f = self.fk(elem.instance_step_rate as f32);
+                    let q_f = self.m.emit(
+                        blk,
+                        Ty::F32,
+                        SsaOp::Alu {
+                            op: AluOp::FDiv,
+                            args: vec![raw_f, rate_f],
+                        },
+                    );
+                    let q_floor = self.m.emit(blk, Ty::F32, SsaOp::FloorF32(q_f));
+                    self.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(q_floor))
+                }
+            } else {
+                self.read_vgpr(0)
+            };
+            let stride_off = self.m.emit(blk, Ty::U32, SsaOp::MulU32(vidx, stride));
+            let boff = self.k(elem.byte_offset);
+            let elem_off = self.add(stride_off, boff);
+            let off64 = self.m.emit(
+                blk,
+                Ty::U64,
+                SsaOp::PackU64 {
+                    lo: elem_off,
+                    hi: zero,
+                },
+            );
+            let elem_addr = self.m.emit(blk, Ty::U64, SsaOp::AddU64(vb_base, off64));
+            let load_dw = |s: &mut Self, dw: u32| -> ValueId {
+                s.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BdaLoad {
+                        addr: elem_addr,
+                        byte_offset: dw * 4,
+                        count: 1,
+                    },
+                )
+            };
+            let f_to_bits = |s: &mut Self, f: ValueId| -> ValueId {
+                s.m.emit(blk, Ty::U32, SsaOp::BitcastF32ToU32(f))
+            };
+            let comps: [ValueId; 4] = match elem.dxgi_format {
+                // R32G32B32A32_TYPELESS / FLOAT / UINT / SINT
+                1..=4 => [
+                    load_dw(self, 0),
+                    load_dw(self, 1),
+                    load_dw(self, 2),
+                    load_dw(self, 3),
+                ],
+                // R32G32B32_TYPELESS / FLOAT / UINT / SINT
+                5..=8 => [
+                    load_dw(self, 0),
+                    load_dw(self, 1),
+                    load_dw(self, 2),
+                    one_f_bits,
+                ],
+                // R32G32_TYPELESS / FLOAT / UINT / SINT
+                15..=18 => [load_dw(self, 0), load_dw(self, 1), zero, one_f_bits],
+                // R32_TYPELESS / FLOAT / UINT / SINT
+                39..=43 => [load_dw(self, 0), zero, zero, one_f_bits],
+                // R8G8B8A8_UNORM / UNORM_SRGB / B8G8R8A8_UNORM / UNORM_SRGB
+                28 | 29 | 87 | 91 => {
+                    let word = load_dw(self, 0);
+                    let scale = self.fk(1.0 / 255.0);
+                    let order = if matches!(elem.dxgi_format, 87 | 91) {
+                        [2u32, 1, 0, 3]
+                    } else {
+                        [0u32, 1, 2, 3]
+                    };
+                    order.map(|c| {
+                        let off = self.k(c * 8);
+                        let b = self.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeU32 {
+                                src: word,
+                                offset: off,
+                                width: w8,
+                            },
+                        );
+                        let f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(b));
+                        let s = self.fmul(f, scale);
+                        f_to_bits(self, s)
+                    })
+                }
+                // R8G8B8A8_UINT
+                30 => {
+                    let word = load_dw(self, 0);
+                    [0u32, 1, 2, 3].map(|c| {
+                        let off = self.k(c * 8);
+                        self.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeU32 {
+                                src: word,
+                                offset: off,
+                                width: w8,
+                            },
+                        )
+                    })
+                }
+                // R8G8B8A8_SNORM
+                31 => {
+                    let word = load_dw(self, 0);
+                    let scale = self.fk(1.0 / 127.0);
+                    let neg1 = self.fk(-1.0);
+                    let pos1 = self.fk(1.0);
+                    [0u32, 1, 2, 3].map(|c| {
+                        let off = self.k(c * 8);
+                        let b = self.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeI32 {
+                                src: word,
+                                offset: off,
+                                width: w8,
+                            },
+                        );
+                        let f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32I32(b));
+                        let s = self.fmul(f, scale);
+                        let floored = self.fmax(s, neg1);
+                        let clamped = self.fmin(floored, pos1);
+                        f_to_bits(self, clamped)
+                    })
+                }
+                // R8G8B8A8_SINT
+                32 => {
+                    let word = load_dw(self, 0);
+                    [0u32, 1, 2, 3].map(|c| {
+                        let off = self.k(c * 8);
+                        self.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeI32 {
+                                src: word,
+                                offset: off,
+                                width: w8,
+                            },
+                        )
+                    })
+                }
+                // R16G16B16A16_FLOAT
+                10 => {
+                    let dw0 = load_dw(self, 0);
+                    let dw1 = load_dw(self, 1);
+                    let dw0_hi = self.shr(dw0, w16);
+                    let dw1_hi = self.shr(dw1, w16);
+                    [dw0, dw0_hi, dw1, dw1_hi].map(|h| {
+                        let f = self.m.emit(blk, Ty::F32, SsaOp::HalfToF32(h));
+                        f_to_bits(self, f)
+                    })
+                }
+                // R16G16B16A16_UNORM
+                11 => {
+                    let dw0 = load_dw(self, 0);
+                    let dw1 = load_dw(self, 1);
+                    let scale = self.fk(1.0 / 65535.0);
+                    let dw0_hi = self.shr(dw0, w16);
+                    let dw1_hi = self.shr(dw1, w16);
+                    [dw0, dw0_hi, dw1, dw1_hi].map(|raw| {
+                        let u = self.andk(raw, 0xFFFF);
+                        let f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(u));
+                        let s = self.fmul(f, scale);
+                        f_to_bits(self, s)
+                    })
+                }
+                // R16G16_FLOAT
+                34 => {
+                    let dw0 = load_dw(self, 0);
+                    let dw0_hi = self.shr(dw0, w16);
+                    let f0 = self.m.emit(blk, Ty::F32, SsaOp::HalfToF32(dw0));
+                    let f1 = self.m.emit(blk, Ty::F32, SsaOp::HalfToF32(dw0_hi));
+                    [f_to_bits(self, f0), f_to_bits(self, f1), zero, one_f_bits]
+                }
+                // R16G16_UNORM
+                35 => {
+                    let dw0 = load_dw(self, 0);
+                    let scale = self.fk(1.0 / 65535.0);
+                    let u0 = self.andk(dw0, 0xFFFF);
+                    let u1 = self.shr(dw0, w16);
+                    let c0 = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(u0));
+                    let f0 = self.fmul(c0, scale);
+                    let c1 = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(u1));
+                    let f1 = self.fmul(c1, scale);
+                    [f_to_bits(self, f0), f_to_bits(self, f1), zero, one_f_bits]
+                }
+                // R10G10B10A2_UNORM
+                24 => {
+                    let word = load_dw(self, 0);
+                    let scale_rgb = self.fk(1.0 / 1023.0);
+                    let scale_a = self.fk(1.0 / 3.0);
+                    let o0 = self.k(0);
+                    let o20 = self.k(20);
+                    let o30 = self.k(30);
+                    [
+                        (o0, w10, scale_rgb),
+                        (w10, w10, scale_rgb),
+                        (o20, w10, scale_rgb),
+                        (o30, w2, scale_a),
+                    ]
+                    .map(|(off, width, scale)| {
+                        let u = self.m.emit(
+                            blk,
+                            Ty::U32,
+                            SsaOp::BfeU32 {
+                                src: word,
+                                offset: off,
+                                width,
+                            },
+                        );
+                        let f = self.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(u));
+                        let s = self.fmul(f, scale);
+                        f_to_bits(self, s)
+                    })
+                }
+                _ => [load_dw(self, 0), zero, zero, one_f_bits],
+            };
+            for (c, val) in comps.into_iter().enumerate() {
+                self.write_vgpr(dst_base + c as u8, val);
+            }
+        }
     }
 }
 

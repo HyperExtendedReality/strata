@@ -828,26 +828,39 @@ pub fn autoclean_stale_appdata(
     }
 
     let mut removed_entries = 0usize;
-    for cache_name in ["Cache", "cache"] {
-        let cache_root = appdata_root.join(cache_name);
-        if cache_root.is_dir() {
-            removed_entries += clear_all_runtime_caches(&cache_root)?;
-            for marker in [LAST_BUILD_FILE, COMPILER_VERSION_FILE, INFLIGHT_MARKER_FILE] {
-                let p = cache_root.join(marker);
-                if p.is_file() {
-                    fs::remove_file(&p)?;
-                    removed_entries += 1;
+    if force {
+        for cache_name in ["Cache", "cache"] {
+            let cache_root = appdata_root.join(cache_name);
+            if cache_root.is_dir() {
+                removed_entries += clear_all_runtime_caches(&cache_root)?;
+                for marker in [LAST_BUILD_FILE, COMPILER_VERSION_FILE, INFLIGHT_MARKER_FILE] {
+                    let p = cache_root.join(marker);
+                    if p.is_file() {
+                        fs::remove_file(&p)?;
+                        removed_entries += 1;
+                    }
                 }
+            }
+        }
+        let driver_cache = appdata_root.join("driver-cache");
+        if driver_cache.is_dir() {
+            fs::remove_dir_all(&driver_cache)?;
+            removed_entries += 1;
+        }
+    } else {
+        for cache_name in ["Cache", "cache"] {
+            let inflight = appdata_root.join(cache_name).join(INFLIGHT_MARKER_FILE);
+            if inflight.is_file() {
+                fs::remove_file(&inflight)?;
+                removed_entries += 1;
             }
         }
     }
 
-    for stale_dir in ["driver-cache", "Overlay"] {
-        let dir = appdata_root.join(stale_dir);
-        if dir.is_dir() {
-            fs::remove_dir_all(&dir)?;
-            removed_entries += 1;
-        }
+    let overlay_dir = appdata_root.join("Overlay");
+    if overlay_dir.is_dir() {
+        fs::remove_dir_all(&overlay_dir)?;
+        removed_entries += 1;
     }
 
     let data_root = appdata_root.join("Data");
@@ -906,10 +919,12 @@ mod autoclean_tests {
 
         let r1 = autoclean_stale_appdata(&root, "0.1.0-debug-abc123", false).unwrap();
         assert!(r1.cleaned);
-        assert!(r1.removed_entries >= 4);
-        assert!(!root.join("Cache/shaders").exists());
-        assert!(!root.join("cache/pipelines").exists());
-        assert!(!root.join("driver-cache").exists());
+        assert!(r1.removed_entries >= 2);
+        // Normal build-fingerprint changes preserve shader/pipeline/driver caches
+        // so rebuilds don't trigger a cold-compile black screen.
+        assert!(root.join("Cache/shaders").exists());
+        assert!(root.join("cache/pipelines").exists());
+        assert!(root.join("driver-cache").exists());
         assert!(!root.join("Overlay").exists());
         assert!(!root.join("Data/title-01/temp").exists());
 
@@ -926,6 +941,17 @@ mod autoclean_tests {
         let r2 = autoclean_stale_appdata(&root, "0.1.0-debug-abc123", false).unwrap();
         assert!(!r2.cleaned);
         assert_eq!(r2.removed_entries, 0);
+
+        // Explicit force=true wipes runtime and driver caches while preserving saves.
+        let r3 = autoclean_stale_appdata(&root, "0.1.0-debug-abc123", true).unwrap();
+        assert!(r3.cleaned);
+        assert!(!root.join("Cache/shaders").exists());
+        assert!(!root.join("cache/pipelines").exists());
+        assert!(!root.join("driver-cache").exists());
+        assert_eq!(
+            fs::read(root.join("Data/title-01/saves/slot0.sav")).unwrap(),
+            b"save1"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const COMPILER_VERSION: u32 = 12;
+pub const COMPILER_VERSION: u32 = 29;
 
 /// Deterministic FNV-1a 64-bit hash of all `crates/strata-shader/src/**/*.rs` files,
 /// computed at build time by `build.rs` from `CARGO_MANIFEST_DIR` (Item 2.15).
@@ -500,6 +500,64 @@ pub fn hash_rdna2_for_stage(stage: crate::ssa::Stage, words: &[u32]) -> u64 {
     )
 }
 
+fn hash_mesh_key(
+    tag: u64,
+    words: &[u32],
+    desc: &crate::geometry::MeshShaderDesc,
+    pixel_read_attrs: &[u8],
+) -> u64 {
+    let seed = 0xcbf2_9ce4_8422_2325u64
+        ^ u64::from(COMPILER_VERSION)
+        ^ compiler_source_hash_u64()
+        ^ (tag << 32)
+        ^ semantic_flags_seed();
+    let h = hash_words(seed, words.iter().copied());
+    hash_words(
+        h,
+        [
+            words.len() as u32,
+            desc.workgroup_size[0],
+            desc.workgroup_size[1],
+            desc.workgroup_size[2],
+            desc.max_vertices,
+            desc.max_primitives,
+            desc.output_topology as u32,
+            pixel_read_attrs.len() as u32,
+        ]
+        .into_iter()
+        .chain(pixel_read_attrs.iter().copied().map(u32::from)),
+    )
+}
+
+/// Content hash for an emulated mesh shader `(compute, vertex)` SPIR-V bundle.
+pub fn hash_emulated_mesh(
+    words: &[u32],
+    desc: &crate::geometry::MeshShaderDesc,
+    pixel_read_attrs: &[u8],
+) -> u64 {
+    hash_mesh_key(0x454d_5348, words, desc, pixel_read_attrs)
+}
+
+/// Content hash for a native `VK_EXT_mesh_shader` SPIR-V linked to `pixel_read_attrs`.
+pub fn hash_mesh_for_pixel(
+    words: &[u32],
+    desc: &crate::geometry::MeshShaderDesc,
+    pixel_read_attrs: &[u8],
+) -> u64 {
+    hash_mesh_key(0x4e4d_5348, words, desc, pixel_read_attrs)
+}
+
+/// Content hash for a task/amplification shader SPIR-V.
+pub fn hash_task(words: &[u32], desc: &crate::geometry::TaskShaderDesc) -> u64 {
+    let seed = 0xcbf2_9ce4_8422_2325u64
+        ^ u64::from(COMPILER_VERSION)
+        ^ compiler_source_hash_u64()
+        ^ (0x5441_534bu64 << 32)
+        ^ semantic_flags_seed();
+    let h = hash_words(seed, words.iter().copied());
+    hash_words(h, desc.workgroup_size)
+}
+
 pub(crate) fn hash_words(mut h: u64, words: impl IntoIterator<Item = u32>) -> u64 {
     for w in words {
         for b in w.to_le_bytes() {
@@ -521,6 +579,105 @@ impl ShaderDiskCache {
 
     fn entry_path(&self, key: u64) -> PathBuf {
         self.dir.join(format!("v{COMPILER_VERSION}_{key:016x}.spv"))
+    }
+
+    fn emulated_mesh_entry_path(&self, key: u64) -> PathBuf {
+        self.dir
+            .join(format!("v{COMPILER_VERSION}_emumesh_{key:016x}.bin"))
+    }
+
+    pub fn load_emulated_mesh(
+        &self,
+        words: &[u32],
+        desc: &crate::geometry::MeshShaderDesc,
+        pixel_read_attrs: &[u8],
+    ) -> Option<crate::geometry::EmulatedMeshSpirv> {
+        let key = hash_emulated_mesh(words, desc, pixel_read_attrs);
+        let bytes = std::fs::read(self.emulated_mesh_entry_path(key)).ok()?;
+        decode_emulated_mesh(&bytes, key)
+    }
+
+    pub fn store_emulated_mesh(
+        &self,
+        words: &[u32],
+        desc: &crate::geometry::MeshShaderDesc,
+        pixel_read_attrs: &[u8],
+        emu: &crate::geometry::EmulatedMeshSpirv,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(&self.dir)?;
+        let key = hash_emulated_mesh(words, desc, pixel_read_attrs);
+        let path = self.emulated_mesh_entry_path(key);
+        let (tmp, mut file) = loop {
+            let tmp = path.with_extension(format!(
+                "bin.{}.{}.tmp",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let bytes = encode_emulated_mesh(key, emu);
+        let result = file.write_all(&bytes);
+        drop(file);
+        match result.and_then(|()| std::fs::rename(&tmp, &path)) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) && std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| decode_emulated_mesh(&b, key))
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn load_mesh_for_pixel(
+        &self,
+        words: &[u32],
+        desc: &crate::geometry::MeshShaderDesc,
+        pixel_read_attrs: &[u8],
+    ) -> Option<Vec<u32>> {
+        self.load_key(hash_mesh_for_pixel(words, desc, pixel_read_attrs))
+    }
+
+    pub fn store_mesh_for_pixel(
+        &self,
+        words: &[u32],
+        desc: &crate::geometry::MeshShaderDesc,
+        pixel_read_attrs: &[u8],
+        spirv: &[u32],
+    ) -> std::io::Result<()> {
+        self.store_key(hash_mesh_for_pixel(words, desc, pixel_read_attrs), spirv)
+    }
+
+    pub fn load_task(
+        &self,
+        words: &[u32],
+        desc: &crate::geometry::TaskShaderDesc,
+    ) -> Option<Vec<u32>> {
+        self.load_key(hash_task(words, desc))
+    }
+
+    pub fn store_task(
+        &self,
+        words: &[u32],
+        desc: &crate::geometry::TaskShaderDesc,
+        spirv: &[u32],
+    ) -> std::io::Result<()> {
+        self.store_key(hash_task(words, desc), spirv)
     }
 
     pub fn load(&self, rdna2_words: &[u32]) -> Option<Vec<u32>> {
@@ -935,6 +1092,101 @@ impl Drop for AsyncPipelineCacheWriter {
     }
 }
 
+fn is_valid_spirv_words(words: &[u32]) -> bool {
+    let [0x0723_0203, _, _, bound, 0, instructions @ ..] = words else {
+        return false;
+    };
+    let mut instructions = instructions;
+    if *bound == 0 || instructions.is_empty() {
+        return false;
+    }
+    while let Some(&instruction) = instructions.first() {
+        let count = (instruction >> 16) as usize;
+        if count == 0 {
+            return false;
+        }
+        let Some(rest) = instructions.get(count..) else {
+            return false;
+        };
+        instructions = rest;
+    }
+    true
+}
+
+const EMU_MESH_MAGIC: u32 = 0x454d_5348; // "EMSH"
+const EMU_MESH_VERSION: u32 = 1;
+
+fn encode_emulated_mesh(key: u64, emu: &crate::geometry::EmulatedMeshSpirv) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        36 + (emu.compute.len() + emu.vertex.len()) * 4 + emu.param_locations.len(),
+    );
+    out.extend_from_slice(&EMU_MESH_MAGIC.to_le_bytes());
+    out.extend_from_slice(&EMU_MESH_VERSION.to_le_bytes());
+    out.extend_from_slice(&key.to_le_bytes());
+    for v in [
+        emu.max_vertices,
+        emu.max_primitives,
+        emu.compute.len() as u32,
+        emu.vertex.len() as u32,
+        emu.param_locations.len() as u32,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &w in emu.compute.iter().chain(&emu.vertex) {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(&emu.param_locations);
+    out
+}
+
+fn decode_emulated_mesh(
+    bytes: &[u8],
+    expected_key: u64,
+) -> Option<crate::geometry::EmulatedMeshSpirv> {
+    let u32_at = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?))
+    };
+    if u32_at(0)? != EMU_MESH_MAGIC || u32_at(4)? != EMU_MESH_VERSION {
+        return None;
+    }
+    if u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) != expected_key {
+        return None;
+    }
+    let max_vertices = u32_at(16)?;
+    let max_primitives = u32_at(20)?;
+    let compute_len = u32_at(24)? as usize;
+    let vertex_len = u32_at(28)? as usize;
+    let param_len = u32_at(32)? as usize;
+    let mut at = 36usize;
+    let mut take_words = |n: usize| -> Option<Vec<u32>> {
+        let byte_len = n.checked_mul(4)?;
+        let slice = bytes.get(at..at.checked_add(byte_len)?)?;
+        at += byte_len;
+        Some(
+            slice
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
+    };
+    let compute = take_words(compute_len)?;
+    let vertex = take_words(vertex_len)?;
+    let param_locations = bytes.get(at..at.checked_add(param_len)?)?.to_vec();
+    if at + param_len != bytes.len()
+        || !is_valid_spirv_words(&compute)
+        || !is_valid_spirv_words(&vertex)
+    {
+        return None;
+    }
+    Some(crate::geometry::EmulatedMeshSpirv {
+        compute,
+        vertex,
+        param_locations,
+        max_vertices,
+        max_primitives,
+    })
+}
+
 fn read_spirv(path: &Path) -> Option<Vec<u32>> {
     let bytes = std::fs::read(path).ok()?;
     let (words, remainder) = bytes.as_chunks::<4>();
@@ -942,21 +1194,7 @@ fn read_spirv(path: &Path) -> Option<Vec<u32>> {
         return None;
     }
     let words: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
-    let [0x0723_0203, _, _, bound, 0, instructions @ ..] = words.as_slice() else {
-        return None;
-    };
-    let mut instructions = instructions;
-    if *bound == 0 || instructions.is_empty() {
-        return None;
-    }
-    while let Some(&instruction) = instructions.first() {
-        let count = (instruction >> 16) as usize;
-        if count == 0 {
-            return None;
-        }
-        instructions = instructions.get(count..)?;
-    }
-    Some(words)
+    is_valid_spirv_words(&words).then_some(words)
 }
 
 #[cfg(test)]
@@ -1146,5 +1384,63 @@ mod tests {
         assert_eq!(compiler_source_hash_u64(), compiler_source_hash_u64());
         // Calling reset_env_cache_for_tests() succeeds cleanly.
         reset_env_cache_for_tests();
+    }
+
+    #[test]
+    fn roundtrips_emulated_mesh_through_atomic_disk_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("strata_emu_mesh_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ShaderDiskCache::new(&dir);
+        let words = [0xbf81_0000u32, 0x1122_3344];
+        let desc = crate::geometry::MeshShaderDesc::default();
+        let attrs = [0u8, 2, 5];
+        let emu = crate::geometry::EmulatedMeshSpirv {
+            compute: vec![0x0723_0203u32, 0x0001_0600, 0, 10, 0, 0x0002_0011, 1],
+            vertex: vec![0x0723_0203u32, 0x0001_0600, 0, 11, 0, 0x0002_0011, 1],
+            param_locations: vec![0, 2],
+            max_vertices: 64,
+            max_primitives: 64,
+        };
+
+        cache
+            .store_emulated_mesh(&words, &desc, &attrs, &emu)
+            .unwrap();
+        let loaded = cache
+            .load_emulated_mesh(&words, &desc, &attrs)
+            .expect("loads emulated mesh");
+        assert_eq!(loaded.compute, emu.compute);
+        assert_eq!(loaded.vertex, emu.vertex);
+        assert_eq!(loaded.param_locations, emu.param_locations);
+        assert_eq!(loaded.max_vertices, emu.max_vertices);
+        assert_eq!(loaded.max_primitives, emu.max_primitives);
+        // `.bin` entries must not be mistaken for `.spv` in `entries()`.
+        assert!(cache.entries().is_empty());
+
+        // Truncated/corrupted entry is rejected cleanly.
+        let key = hash_emulated_mesh(&words, &desc, &attrs);
+        let path = cache.emulated_mesh_entry_path(key);
+        let raw = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+        assert!(cache.load_emulated_mesh(&words, &desc, &attrs).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emulated_mesh_cache_keys_differ_by_desc_and_pixel_attrs() {
+        let words = [0xbf81_0000u32, 0xdead_beef];
+        let desc_a = crate::geometry::MeshShaderDesc::default();
+        let mut desc_b = desc_a;
+        desc_b.max_vertices = 128;
+
+        let k_a = hash_emulated_mesh(&words, &desc_a, &[0, 1]);
+        let k_b = hash_emulated_mesh(&words, &desc_b, &[0, 1]);
+        let k_c = hash_emulated_mesh(&words, &desc_a, &[0, 2]);
+        let k_native = hash_mesh_for_pixel(&words, &desc_a, &[0, 1]);
+
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_a, k_c);
+        assert_ne!(k_a, k_native);
     }
 }

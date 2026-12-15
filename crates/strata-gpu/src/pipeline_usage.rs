@@ -639,6 +639,7 @@ impl ComputeRunner {
         }
         stats.creation_ms += elapsed.as_secs_f64() * 1000.0;
         usage.checkpoint.record_compiled();
+        COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if usage.directory.is_some() && usage.pending.len() < MAX_RECIPES {
             let interval = usage.present_interval;
             usage
@@ -648,7 +649,40 @@ impl ComputeRunner {
         }
     }
 
+    /// Asks for `driver.bin` to be written soon, whatever the checkpoint
+    /// policy says: after a build that took seconds, which a stalled frame
+    /// loop would not save before the run ends (runs 213/214 built the same
+    /// 20 s compute pipelines at every boot). The cache's writer thread
+    /// (`strata_hle::pipeline_cache`) writes it, not the caller: writing the
+    /// whole cache (72 MB by run 233) here held the dispatch waiting for
+    /// this build (MiniXS `pipeline/blobs.rs`: written by one writer
+    /// thread, never over a disk call of a creating thread).
+    pub fn save_driver_cache_now(&self) -> Result<bool, crate::context::GpuError> {
+        COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SAVE_NOW.store(true, std::sync::atomic::Ordering::Release);
+        Ok(true)
+    }
+
+    /// Writes `driver.bin` at once (the writer thread, and the run's end).
+    pub fn write_driver_cache(&self) -> Result<bool, crate::context::GpuError> {
+        let directory = {
+            let usage = self
+                .pipeline_usage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match usage.directory.clone() {
+                Some(d) => d,
+                None => return Ok(false),
+            }
+        };
+        let io = |e: std::io::Error| crate::context::GpuError::Io(e.to_string());
+        std::fs::create_dir_all(&directory).map_err(io)?;
+        self.save_pipeline_cache(&directory.join("driver.bin"))?;
+        Ok(true)
+    }
+
     pub fn flush_pipeline_cache(&self) -> Result<(), crate::context::GpuError> {
+        let compiled = COMPILED.load(std::sync::atomic::Ordering::Relaxed);
         let (directory, pending, mut priorities) = {
             let mut usage = self
                 .pipeline_usage
@@ -657,6 +691,14 @@ impl ComputeRunner {
             let Some(directory) = usage.directory.clone() else {
                 return Ok(());
             };
+            // Nothing compiled since the last save and no recipe waiting:
+            // the cache on disk is the one in memory (MiniXS: "nothing
+            // written is written again").
+            if usage.pending.is_empty()
+                && compiled == SAVED.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(());
+            }
             (
                 directory,
                 std::mem::take(&mut usage.pending),
@@ -744,9 +786,33 @@ impl ComputeRunner {
             }
         } else {
             usage.first_created_before_present = priorities;
+            SAVED.fetch_max(compiled, std::sync::atomic::Ordering::Relaxed);
         }
         result
     }
+}
+
+/// Pipelines compiled in this process, and how many of them the last save
+/// of the cache held.
+static COMPILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A save was asked for at once ([`ComputeRunner::save_driver_cache_now`]).
+static SAVE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A pipeline was created through the driver's cache.
+pub(crate) fn note_compiled() {
+    COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the cache in memory holds pipelines its last save did not.
+pub fn cache_changed() -> bool {
+    COMPILED.load(std::sync::atomic::Ordering::Relaxed)
+        != SAVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Takes a request for a save at once.
+pub fn take_save_now() -> bool {
+    SAVE_NOW.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 /// Identify a captured mesh PSO without creating a Vulkan device.

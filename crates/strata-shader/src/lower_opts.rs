@@ -782,6 +782,7 @@ mod tests {
                     id: ValueId(2),
                     ty: Ty::U32,
                     op: SsaOp::ImageStore {
+                        slot_index: None,
                         slot: 0,
                         dim: crate::ssa::ImageDim::D2,
                         x: ValueId(0),

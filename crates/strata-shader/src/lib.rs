@@ -39,6 +39,7 @@ pub mod spill;
 pub mod spirv;
 pub mod spirv_check;
 pub mod ssa;
+pub use ssa::VertexInputElement;
 mod static_stage;
 pub mod store;
 pub mod structurizer;
@@ -64,6 +65,10 @@ pub enum CompileError {
         "sampled image offset form (cube, or dynamic/out-of-range offset with a non-level-0 LOD) is not supported by the SPIR-V translator"
     )]
     UnsupportedSampleOffset,
+    /// The translator panicked on this program (a translator bug): the
+    /// pipeline is skipped instead of taking the title down with it.
+    #[error("translator panicked: {0}")]
+    Panicked(String),
 }
 
 /// Decides how each sampled-image texel offset is lowered, or rejects it.
@@ -273,8 +278,35 @@ pub fn compile_rdna2_with_decoded(
         return Err(CompileError::Skipped(shader_digest));
     }
     let (_has_wait_flags, _wait_flags_map) = lower_opts::wait_flags_by_offset(active_words);
+    let __t0 = std::time::Instant::now();
+    let __timing = crate::envx::var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1");
+    let __last = std::cell::Cell::new(__t0);
+    let __phase = |name: &str| {
+        if __timing {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[shader-timing] {name}: {:.2}s (total {:.2}s)",
+                (now - __last.get()).as_secs_f64(),
+                (now - __t0).as_secs_f64()
+            );
+            __last.set(now);
+        }
+    };
     let decoded = rdna2::decode_program(active_words)?;
+    __phase("decode");
+    let nsa = rdna2::nsa_addresses(active_words, &decoded);
+    let with_nsa;
+    let opts = if nsa.is_empty() {
+        opts
+    } else {
+        with_nsa = ssa::BuildOptions {
+            nsa_addresses: nsa,
+            ..opts.clone()
+        };
+        &with_nsa
+    };
     let wave = wave::analyze_wave_liveness(&decoded);
+    __phase("wave");
     let wave64 = wave.is_wave64;
     let wave_size: u32 = if wave64 { 64 } else { 32 };
     let wave_local_check = lower_opts::wave_local_checked(&decoded, wave64);
@@ -315,16 +347,20 @@ pub fn compile_rdna2_with_decoded(
             }
             Err(err) => return Err(err.into()),
         };
+    __phase("build_ssa");
     if fold_cfg.guard_liveness {
         let _ = fold::elide_dead_guard_selects(&mut module);
     }
     // Item 2.5: D16 IMAGE_STORE SINT sign-extension pass wired with actual SINT image store slots.
     let d16_sint_slots = passes::collect_d16_sint_image_store_slots(&module);
+    __phase("d16_slots");
     let _ = compiler_fixes::rewrite_d16_image_store_sint(&mut module, &d16_sint_slots);
     // Item 2.6: Wire all 7 `compiler_fixes.rs` helpers into production lowering.
     let compiler_fixes_report = passes::run_compiler_fixes_lowering(&mut module, wave_size);
+    __phase("compiler_fixes");
     // Item 2.3: Raw twin liveness invariant analysis.
     let raw_twin_report = lower_opts::analyze_raw_twins_with_liveness(&module);
+    __phase("raw_twins");
     // Item 2.7: Geometry & PS half-wave helpers.
     let mesh_link_enabled = geometry::mesh_link_enabled();
     let ps_halves_enabled = ps_masks::ps_halves_enabled();
@@ -383,19 +419,10 @@ pub fn compile_rdna2_with_decoded(
     let loops_wave_enabled = cache::loops_wave_enabled();
     let lds_first_init_enabled = cache::lds_first_init_enabled();
 
-    // Item 2.4: Deduplicated open-addressing BDD unique-table wired into CFG structurization
-    // and entry-block immediate sampler handle cache wired to actual module sampler ops.
-    let cfg_blocks: Vec<structurizer::CfgBlock> = module
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(id, blk)| structurizer::CfgBlock {
-            id,
-            successors: blk.term.successors(),
-        })
-        .collect();
-    let mut bdd_table = structurizer::BddUniqueTable::with_capacity(cfg_blocks.len().max(16));
-    let _ = structurizer::structurize_with_bdd(&cfg_blocks, 0, &mut bdd_table);
+    // The structurizer's BDD form is not used by the emitter, and on a
+    // title's largest shaders (tens of thousands of blocks) it took most of
+    // a translation's time: it is not built here.
+    __phase("structurize");
     let mut sampler_cache = compiler_fixes::SamplerHandleCache::default();
     for blk in &module.blocks {
         for inst in &blk.insts {
@@ -412,6 +439,7 @@ pub fn compile_rdna2_with_decoded(
 
     module.stage_config.early_fragment_tests =
         opts.early_fragment_tests && cache::early_depth_enabled();
+    module.stage_config.ps_cb_shader_mask = opts.ps_cb_shader_mask;
     module.stage_config.amd_rdna4_get_dimensions_split = opts.amd_rdna4_get_dimensions_split;
     module.stage_config.wave_strategy = wave.strategy;
     module.stage_config.group_pack_factor = if opts.group_pack_factor > 0 {
@@ -530,7 +558,9 @@ pub fn compile_rdna2_with_decoded(
     });
 
     let opt_stats = opt::optimize(&mut module);
+    __phase("optimize");
     let half_views = ssa::analyze_halves_only(&module);
+    __phase("halves");
     if rayquery::lifting_enabled() {
         // Proves (or refuses) each traversal loop; see `lift_ray_loops`.
         module.ray_query_verdicts = rayquery::lift_ray_loops(&module);
@@ -575,6 +605,7 @@ pub fn compile_rdna2_with_decoded(
     // Item 2.13: Compute & two-pass mesh dispatch-chain shader splitting plan.
     let dispatch_chain_plan = passes::plan_dispatch_chain_split(&module, wave64, 64);
     // Item 2.16: Strict mesh-shader output validation & allocation counts.
+    __phase("pre_emit");
     let mesh_output_validation = passes::validate_mesh_outputs(
         &module,
         cache::mesh_output_strict_enabled(),
@@ -585,6 +616,7 @@ pub fn compile_rdna2_with_decoded(
 
     resolve_sample_offsets(&mut module)?;
     let spirv = spirv::emit_spirv(&module);
+    __phase("emit_spirv");
     let mesh_expansion = opts
         .mesh_expand_fallback
         .as_ref()
@@ -687,6 +719,7 @@ mod tests {
             ..Default::default()
         };
         let sample = |dim, lod, bias, implicit, ext| ssa::SsaOp::ImageSample {
+            slot_index: None,
             slot: 0,
             dim,
             u: v,
@@ -722,6 +755,7 @@ mod tests {
             ),
             (
                 ssa::SsaOp::ImageSampleDref {
+                    slot_index: None,
                     slot: 0,
                     dim: ssa::ImageDim::D3,
                     u: v,
@@ -751,6 +785,7 @@ mod tests {
         // Cube offsets: never, even constant ones.
         reject(
             ssa::SsaOp::ImageGather {
+                slot_index: None,
                 slot: 0,
                 dim: ssa::ImageDim::Cube,
                 u: v,
@@ -781,6 +816,7 @@ mod tests {
         for op in [
             sample(ssa::ImageDim::D2, None, None, false, ext(dynamic)),
             ssa::SsaOp::ImageGather {
+                slot_index: None,
                 slot: 0,
                 dim: ssa::ImageDim::D2,
                 u: v,
@@ -831,6 +867,7 @@ mod tests {
         let v = ValueId(99);
         let mut m = offset_module(
             SsaOp::ImageSample {
+                slot_index: None,
                 slot: 0,
                 dim: ImageDim::D2,
                 u: v,
@@ -1246,6 +1283,135 @@ mod tests {
     }
 
     #[test]
+    fn image_load_and_store_a16_d16_compile_to_valid_spirv() {
+        use rdna2::encode::*;
+        for (a16, d16) in [(true, false), (false, true), (true, true)] {
+            let mut prog = Vec::new();
+            let [l0, mut l1] = image_load_2d(4, 0, 8, 0xf);
+            let [s0, mut s1] = image_store_2d(4, 0, 16, 0xf);
+            if a16 {
+                l1 |= 1 << 30;
+                s1 |= 1 << 30;
+            }
+            if d16 {
+                l1 |= 1 << 31;
+                s1 |= 1 << 31;
+            }
+            prog.extend_from_slice(&[l0, l1, s0, s1]);
+            prog.push(s_endpgm());
+            let decoded = rdna2::decode_program(&prog).expect("decode a16/d16 mimg");
+            assert!(matches!(
+                decoded[0].inst,
+                rdna2::Inst::ImageLoad {
+                    a16: dec_a16,
+                    d16: dec_d16,
+                    ..
+                } if dec_a16 == a16 && dec_d16 == d16
+            ));
+            let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1])
+                .unwrap_or_else(|e| panic!("a16={a16} d16={d16}: {e}"));
+            assert_spirv_valid(&compiled.spirv, &format!("mimg_a16_{a16}_d16_{d16}"));
+        }
+    }
+
+    /// A T# loaded from a user-SGPR table at an offset the shader computes
+    /// (`s_load_dwordx8 s[12:19], s[0:1], s20`) is picked from the table at
+    /// run time: its binding spans the table's slots, and the shader indexes
+    /// the image array with the entry equal to what it loaded.
+    #[test]
+    fn a_table_indexed_image_picks_its_slot_at_run_time() {
+        use rdna2::encode::*;
+        let mut prog = vec![s_add_u32(20, 2, 3)]; // computed offset
+        let [w0, w1] = s_load_dwordx8(12, 0, 0);
+        prog.extend_from_slice(&[w0, (w1 & !(0x7f << 25)) | (20 << 25)]);
+        prog.extend_from_slice(&image_load_2d(4, 0, 12, 0xf));
+        prog.extend_from_slice(&image_store_2d(4, 0, 24, 0xf));
+        prog.push(s_endpgm());
+        let decoded = rdna2::decode_program(&prog).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        assert_eq!(uses[0].resource.to_string(), "[s0]+?+0x0");
+        assert!(uses[0].from_table());
+        let slots = resource::planned_image_bindings(&decoded, &uses, 0, 0);
+        assert_eq!(slots[0], Some(resource::ImageBinding::Fetched(0)));
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).unwrap();
+        assert_spirv_valid(&compiled.spirv, "table_indexed_image");
+
+        // A second pick from the same table shares its slots.
+        let mut two = prog[..prog.len() - 1].to_vec();
+        two.push(s_add_u32(21, 4, 5));
+        let [w0, w1] = s_load_dwordx8(32, 0, 0);
+        two.extend_from_slice(&[w0, (w1 & !(0x7f << 25)) | (21 << 25)]);
+        two.extend_from_slice(&image_load_2d(8, 0, 32, 0xf));
+        two.push(s_endpgm());
+        let decoded = rdna2::decode_program(&two).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        let slots = resource::planned_image_bindings(&decoded, &uses, 0, 0);
+        assert_eq!(slots[2], Some(resource::ImageBinding::Fetched(0)));
+        // The image array is indexed at run time: OpCapability
+        // SampledImageArrayDynamicIndexing.
+        assert!(compiled.spirv.windows(2).any(|w| w == [(2 << 16) | 17, 29]));
+    }
+
+    /// A T# whose dwords reach the shader from no one place (its first
+    /// dword computed by scalar ALU) is looked up by its words as the shader
+    /// runs (XSEmu `translate/dynamic.rs`): the image arrays cover the
+    /// looked-up slots, the table's address comes in as spec constants, and
+    /// the module still validates with the request branch and atomics in it.
+    #[test]
+    fn an_untraceable_image_is_looked_up_by_its_words() {
+        use rdna2::encode::*;
+        let mut prog = vec![s_add_u32(12, 2, 3)];
+        prog.extend_from_slice(&image_load_2d(4, 0, 12, 0xf));
+        prog.extend_from_slice(&image_store_2d(4, 0, 24, 0xf));
+        prog.push(s_endpgm());
+        let decoded = rdna2::decode_program(&prog).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        assert!(uses[0].looked_up(), "{}", uses[0].resource);
+        assert!(!uses[1].looked_up());
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).unwrap();
+        assert_spirv_valid(&compiled.spirv, "looked_up_image");
+        // The table's address is read from a uniform block (OpDecorate
+        // Binding BINDING_DYN_TABLE), not baked in: no spec constants.
+        let decorated = |dec: u32, value: u32| {
+            compiled
+                .spirv
+                .windows(4)
+                .any(|w| w[0] == (4 << 16) | 71 && w[2] == dec && w[3] == value)
+        };
+        assert!(decorated(33, spirv::BINDING_DYN_TABLE));
+        assert!(!decorated(1, resource::dynamic::SPEC_ID_LO));
+        assert_eq!(
+            spirv::required_image_slots(&compiled.spirv),
+            Some(resource::DYN_BASE + resource::DYN_SLOTS)
+        );
+        // The arrays are indexed at run time.
+        assert!(compiled.spirv.windows(2).any(|w| w == [(2 << 16) | 17, 29]));
+    }
+
+    #[test]
+    fn sload_with_const_zero_high_sgpr_uses_s31_bda_base() {
+        use rdna2::encode::*;
+        // s_mov_b32 s9, 0 (inline int 0 = 0x80)
+        // s_load_dwordx4 s[4:7], s[8:9], 0x20
+        let mut prog = vec![s_mov_b32(9, 0x80)];
+        prog.extend_from_slice(&s_load_dwordx4(4, 8, 0x20));
+        prog.push(s_endpgm());
+        let decoded = rdna2::decode_program(&prog).expect("decode sload");
+        let wave = wave::analyze_wave_liveness(&decoded);
+        let ssa_mod = ssa::build_ssa(&decoded, &wave, [64, 1, 1]).expect("build_ssa");
+        let uses_s31 = ssa_mod.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, ssa::SsaOp::PushConstSgpr(31)));
+        assert!(
+            uses_s31,
+            "expected PushConstSgpr(31) for ConstU32(0) high word"
+        );
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).expect("compile");
+        assert_spirv_valid(&compiled.spirv, "sload_s31_hi");
+    }
+
+    #[test]
     fn image_slots_match_between_compiler_and_descriptor_trace() {
         use resource::{ImageBinding, planned_image_bindings, trace_descriptors};
         let mut prog = image_fetch_8x8();
@@ -1582,6 +1748,7 @@ mod tests {
             0,
             ssa::Ty::U32,
             ssa::SsaOp::ImageStore {
+                slot_index: None,
                 slot: 0,
                 dim: ssa::ImageDim::D2,
                 x: zero,
@@ -1637,5 +1804,53 @@ mod tests {
         assert_eq!(single_vs.spirv, legacy_vs.spirv);
         assert_eq!(decoded_vs.len(), expected_decoded.len());
         assert_eq!(format!("{decoded_vs:?}"), format!("{expected_decoded:?}"));
+    }
+
+    #[test]
+    fn vertex_fetch_on_ssetpc_compiles_to_valid_spirv() {
+        let swappc = (0b1011_1110_1u32 << 23) | (4 << 16) | (0x21 << 8) | 4;
+        let mut words = vec![swappc];
+        words.extend_from_slice(&rdna2::encode::exp(12, 0xf, [4, 5, 6, 7], true, false));
+        words.extend_from_slice(&rdna2::encode::exp(32, 0xf, [8, 9, 10, 11], false, false));
+        words.extend_from_slice(&rdna2::encode::exp(33, 0xf, [12, 13, 14, 15], false, false));
+        words.push(rdna2::encode::s_endpgm());
+        let opts = ssa::BuildOptions {
+            stage: ssa::Stage::Vertex,
+            vertex_inputs: vec![
+                VertexInputElement {
+                    dxgi_format: 6, // R32G32B32_FLOAT
+                    input_slot: 0,
+                    byte_offset: 0,
+                    per_instance: false,
+                    instance_step_rate: 0,
+                    vgpr: None,
+                    unused: false,
+                },
+                VertexInputElement {
+                    dxgi_format: 28, // R8G8B8A8_UNORM
+                    input_slot: 0,
+                    byte_offset: 12,
+                    per_instance: false,
+                    instance_step_rate: 0,
+                    vgpr: None,
+                    unused: false,
+                },
+                VertexInputElement {
+                    dxgi_format: 16, // R32G32_FLOAT
+                    input_slot: 0,
+                    byte_offset: 16,
+                    per_instance: false,
+                    instance_step_rate: 0,
+                    vgpr: None,
+                    unused: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let compiled = compile_rdna2_with(&words, [1, 1, 1], &opts).unwrap();
+        assert_spirv_valid(
+            &compiled.spirv,
+            "vertex_fetch_on_ssetpc_compiles_to_valid_spirv",
+        );
     }
 }

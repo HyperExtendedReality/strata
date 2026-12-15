@@ -21,6 +21,8 @@ pub const RAY_PROBE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ray_p
 pub const BMA_MAPPING_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bma_mapping.spv"));
 pub const CLAMP_INDIRECT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/clamp_indirect.spv"));
+pub const CLAMP_DISPATCH_INDIRECT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/clamp_dispatch_indirect.spv"));
 pub const TEX_CONVERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tex_convert.spv"));
 pub const MIP_GEN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mip_gen.spv"));
 pub const MSAA_RESOLVE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/msaa_resolve.spv"));
@@ -309,7 +311,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            29
+            30
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(

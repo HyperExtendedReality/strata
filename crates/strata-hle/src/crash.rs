@@ -266,6 +266,7 @@ pub fn install_gpu_fault_callback() {
 /// the launcher IPC pipe, and wakes parked multi-fence waiters.
 pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
     log_line(&format!("gpu device lost: {}", diag.to_json_line()));
+    crate::hang_guard::device_lost();
     let location = diag
         .fault_address
         .map(strata_gpu::tdr::sign_extend_48bit_va)
@@ -301,8 +302,13 @@ pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
 /// clobbering the calling thread's Win32 `GetLastError()` value.
 pub fn log_line(text: &str) {
     crate::envx::keep_last_error(|| {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64();
         let clean = strata_gpu::perf::scrub_sensitive_paths(text);
-        eprintln!("[strata] {clean}");
+        eprintln!("[strata {t:7.1}s] {clean}");
         let path = log_path().lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -449,6 +455,48 @@ pub(crate) fn read_process_bytes(address: usize, length: usize) -> Option<Vec<u8
 }
 
 #[cfg(windows)]
+/// The Windows region holding `addr`: its allocation base, size, state,
+/// protection and type (private, mapped or image).
+#[cfg(windows)]
+fn describe_region(addr: usize) -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    unsafe extern "system" {
+        fn VirtualQuery(addr: *const std::ffi::c_void, info: *mut Mbi, len: usize) -> usize;
+    }
+    let mut m = Mbi::default();
+    // SAFETY: VirtualQuery only writes the out-structure of the given size.
+    let n = unsafe { VirtualQuery(addr as *const _, &mut m, std::mem::size_of::<Mbi>()) };
+    if n == 0 {
+        return "no region".into();
+    }
+    let kind = match m.kind {
+        0x20000 => "private",
+        0x40000 => "mapped",
+        0x1000000 => "image",
+        _ => "free",
+    };
+    format!(
+        "region {:#x}+{:#x} of allocation {:#x}, state {:#x}, protect {:#x}, {kind}",
+        m.base, m.region_size, m.alloc_base, m.state, m.protect
+    )
+}
+
+#[cfg(not(windows))]
+fn describe_region(_addr: usize) -> String {
+    String::new()
+}
+
 fn breakpoint_instruction_bytes(address: usize) -> Option<String> {
     // Read from the exception address itself. A read across a page boundary
     // may fail, so retry the first byte for a minimally useful diagnostic.
@@ -636,6 +684,11 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
     // SAFETY: the OS hands us valid pointers for the faulting thread.
     let (rec, ctx) = unsafe { (&*(*info).record, &*(*info).context) };
     let at = describe_address(rec.address as usize);
+    if let Some(hash) = strata_gpu::pipeline_refused::driver_crash::on_crash() {
+        log_line(&format!(
+            "the driver crashed compiling pipeline {hash:016x}: it is refused from the next run on"
+        ));
+    }
     let mut detail = String::new();
     if rec.code == 0xC000_0005 && rec.parameter_count >= 2 {
         let op = match rec.information[0] {
@@ -667,7 +720,7 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         rec.address as usize
     ));
     log_line(&format!(
-        "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RBX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} RSI=0x{:016X} RDI=0x{:016X} R8=0x{:016X} R9=0x{:016X}",
+        "registers: RIP=0x{:016X} RSP=0x{:016X} RBP=0x{:016X} RAX=0x{:016X} RBX=0x{:016X} RCX=0x{:016X} RDX=0x{:016X} RSI=0x{:016X} RDI=0x{:016X} R8=0x{:016X} R9=0x{:016X} R10=0x{:016X} R11=0x{:016X} R12=0x{:016X} R13=0x{:016X} R14=0x{:016X} R15=0x{:016X}",
         ctx.reg(0xf8),
         ctx.reg(0x98),
         ctx.reg(0xa0),
@@ -679,7 +732,77 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         ctx.reg(0xb0),
         ctx.reg(0xb8),
         ctx.reg(0xc0),
+        ctx.reg(0xc8),
+        ctx.reg(0xd0),
+        ctx.reg(0xd8),
+        ctx.reg(0xe0),
+        ctx.reg(0xe8),
+        ctx.reg(0xf0),
     ));
+    for off in [
+        0x78usize, 0x80, 0x88, 0x90, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0,
+    ] {
+        let v = ctx.reg(off) as u64;
+        if v > 0x10000 {
+            for line in strata_gpu::watch::near(v, 0x20000) {
+                log_line(&format!("near reg+{off:#x}={v:#x}: {line}"));
+            }
+        }
+    }
+    for line in strata_gpu::watch::recent("sec ", 60) {
+        log_line(&line);
+    }
+    for line in strata_gpu::watch::recent("xm ", 30) {
+        log_line(&line);
+    }
+    for line in strata_gpu::watch::recent("ds ", 80) {
+        log_line(&line);
+    }
+    // The memory the registers point at: a title heap check that
+    // breaks on a bad block header leaves the block in a register, and
+    // what overwrote the header often names the writer.
+    // `RBX+RDI`: a table's base and a scaled index, as the title's resource
+    // stores keep them (the Archive store's slot at its `int3`, run 231).
+    let slot = (ctx.reg(0x90) as usize).wrapping_add(ctx.reg(0xb0) as usize);
+    let regs = [
+        ("RCX", ctx.reg(0x80) as usize),
+        ("RDX", ctx.reg(0x88) as usize),
+        ("RBX", ctx.reg(0x90) as usize),
+        ("RSI", ctx.reg(0xa8) as usize),
+        ("RDI", ctx.reg(0xb0) as usize),
+        ("R14", ctx.reg(0xe8) as usize),
+        ("R15", ctx.reg(0xf0) as usize),
+        ("RBX+RDI", slot),
+    ];
+    if let Some(bytes) = read_process_bytes(slot, 0x60) {
+        for (i, q) in bytes.chunks_exact(8).enumerate() {
+            let p = u64::from_le_bytes(q.try_into().unwrap_or_default()) as usize;
+            if let Some(text) = read_register_string(p) {
+                log_line(&format!("string at [RBX+RDI+{:#x}]: {text:?}", i * 8));
+            }
+        }
+    }
+    for (name, at) in regs {
+        if at < 0x1_0000 {
+            continue;
+        }
+        let start = at.saturating_sub(0x40) & !0xf;
+        // The next page may be unmapped: fall back to this page's rest.
+        let page_rest = 0x1000 - (start & 0xfff);
+        if let Some(bytes) = read_process_bytes(start, 0x100)
+            .or_else(|| read_process_bytes(start, page_rest.min(0x100)))
+        {
+            log_line(&format!(
+                "memory at {name}={at:#x} ({}, title reserve: {}):",
+                describe_region(at),
+                crate::xmem_reserve::is_reserved_range(at as u64, 1)
+            ));
+            for (i, row) in bytes.chunks(16).enumerate() {
+                let hex: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
+                log_line(&format!("  {:#014x}: {}", start + i * 16, hex.join(" ")));
+            }
+        }
+    }
     if rec.code == 0x8000_0003 {
         log_line(&format!(
             "breakpoint context: thread GetLastError={last_error} (0x{last_error:08X}), flags=0x{:08X}",

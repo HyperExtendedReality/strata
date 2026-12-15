@@ -777,3 +777,225 @@ mod missing_improvements_pipeline_tests {
         assert_eq!(stats.dirty_list_flushes, 1);
     }
 }
+
+/// Pipelines whose compile crashed the driver in an earlier run, kept in
+/// `driver-crash-pipelines.txt` in the cache directory (one hex hash a
+/// line). amdvlk on an RX 580 crashes inside its compiler on some of a
+/// retail title's compute pipelines, every time: once one has, it is refused
+/// instead of compiled. Delete the file to try them again.
+pub mod driver_crash {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    thread_local! {
+        static COMPILING: Cell<u64> = const { Cell::new(0) };
+        /// The SPIR-V being compiled (valid while the guard lives).
+        static WORDS: Cell<(*const u32, usize)> = const { Cell::new((std::ptr::null(), 0)) };
+    }
+
+    fn path() -> PathBuf {
+        crate::tdr::default_cache_dir().join("driver-crash-pipelines.txt")
+    }
+
+    fn known() -> &'static Mutex<HashSet<u64>> {
+        static KNOWN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+        KNOWN.get_or_init(|| {
+            let set = std::fs::read_to_string(path())
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+                .collect();
+            Mutex::new(set)
+        })
+    }
+
+    /// Whether compiling `hash` crashed the driver before.
+    pub fn crashed_before(hash: u64) -> bool {
+        known()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hash)
+    }
+
+    /// Adds `id` to the list now (this run refuses it too) and on disk.
+    pub fn record(id: u64) {
+        if !known().lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
+            return;
+        }
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(crate::tdr::default_cache_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path())
+        {
+            let _ = writeln!(f, "{id:016x}");
+        }
+    }
+
+    /// A compute compile still running after this long is taken for a hung
+    /// driver compiler (run 101: amdvlk sat on `0x79824a49c6ea0ffe` for over
+    /// three minutes, twice at once, while the title waited on its work).
+    pub const HUNG_COMPILE: std::time::Duration = std::time::Duration::from_secs(90);
+
+    /// Starts (once) a thread that records every compute compile in flight
+    /// for longer than [`HUNG_COMPILE`] in the list: the thread stuck in the
+    /// driver cannot be stopped, but this run builds it no second time and
+    /// later runs refuse it at once ([`crashed_before`]).
+    pub fn watch_hung_compiles() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("strata-compile-watch".into())
+                .spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        for e in crate::pipeline_in_flight::snapshot_in_flight() {
+                            if e.kind == crate::pipeline_in_flight::PipelineKind::Compute
+                                && e.elapsed_ms >= HUNG_COMPILE.as_millis() as u64
+                                && !crashed_before(e.hash_a)
+                            {
+                                eprintln!(
+                                    "[strata-gpu] compute pipeline {:016x} has been compiling for {} s on thread {}: \
+                                     taken for a hung driver compiler and refused from now on ({})",
+                                    e.hash_a,
+                                    e.elapsed_ms / 1000,
+                                    e.tid,
+                                    path().display()
+                                );
+                                record(e.hash_a);
+                            }
+                        }
+                    }
+                });
+        });
+    }
+
+    /// The id of a graphics pipeline built from shaders `a` and `b`.
+    pub fn graphics_id(a: u64, b: u64) -> u64 {
+        a ^ b.rotate_left(17) ^ 0x6772_6170_6869_6373
+    }
+
+    /// Marks `hash` as compiling on this thread until the guard drops.
+    pub fn compiling(hash: u64) -> Compiling {
+        let _ = known();
+        COMPILING.with(|c| c.set(hash));
+        Compiling(())
+    }
+
+    /// Like [`compiling`], also keeping `words` so a crash can save them.
+    pub fn compiling_words(hash: u64, words: &[u32]) -> Compiling {
+        WORDS.with(|w| w.set((words.as_ptr(), words.len())));
+        compiling(hash)
+    }
+
+    pub struct Compiling(());
+
+    impl Drop for Compiling {
+        fn drop(&mut self) {
+            COMPILING.with(|c| c.set(0));
+            WORDS.with(|w| w.set((std::ptr::null(), 0)));
+        }
+    }
+
+    /// From the crash handler, on the faulting thread: when it was compiling
+    /// a pipeline, records it (no allocation-heavy work: a crash may come
+    /// from an exhausted heap) and returns its hash.
+    pub fn on_crash() -> Option<u64> {
+        let hash = COMPILING.with(Cell::get);
+        if hash == 0 {
+            return None;
+        }
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(crate::tdr::default_cache_dir());
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path())
+            .ok()?;
+        let _ = writeln!(f, "{hash:016x}");
+        let (ptr, len) = WORDS.with(Cell::get);
+        if !ptr.is_null() && len > 0 {
+            // SAFETY: set from a live slice by `compiling_words`; the guard
+            // that clears it has not dropped (the crash is inside its scope).
+            let words = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(
+                crate::tdr::default_cache_dir().join(format!("driver-crash-{hash:016x}.spv")),
+                bytes,
+            );
+        }
+        Some(hash)
+    }
+}
+
+/// Which pipeline each recorded draw or dispatch used, by a sequence number
+/// the GPU writes into a marker buffer as it reaches and finishes each one
+/// (`STRATA_FAULT_MARKERS=1`, or the run after a device loss). After a
+/// device loss, the work reached but not finished is what hung or faulted.
+pub mod work {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    const RING: usize = 1 << 16;
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    static LOG: Mutex<Vec<(u32, u64, &'static str)>> = Mutex::new(Vec::new());
+
+    /// Notes one draw or dispatch of pipeline `id`; returns its number.
+    pub fn next(id: u64, kind: &'static str) -> u32 {
+        let seq = SEQ.fetch_add(1, Relaxed).wrapping_add(1);
+        let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if log.len() < RING {
+            log.resize(RING, (0, 0, ""));
+        }
+        log[seq as usize % RING] = (seq, id, kind);
+        seq
+    }
+
+    static GROUPS: Mutex<Vec<(u32, [u32; 3])>> = Mutex::new(Vec::new());
+
+    /// Notes the workgroup counts of dispatch `seq`, for the device-loss report.
+    pub fn note_groups(seq: u32, groups: [u32; 3]) {
+        let mut g = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() < RING {
+            g.resize(RING, (0, [0; 3]));
+        }
+        g[seq as usize % RING] = (seq, groups);
+    }
+
+    /// The workgroup counts of dispatch `seq`, if still remembered.
+    pub fn groups_of(seq: u32) -> Option<[u32; 3]> {
+        let g = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(seq as usize % RING)
+            .filter(|e| e.0 == seq)
+            .map(|e| e.1)
+    }
+
+    static IDS: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+
+    /// Names Vulkan pipeline `raw` by its refusable id.
+    pub fn name(raw: u64, id: u64) {
+        IDS.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(raw, id);
+    }
+
+    /// The refusable id of Vulkan pipeline `raw` (0 when unnamed).
+    pub fn id_of(raw: u64) -> u64 {
+        IDS.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&raw).copied())
+            .unwrap_or(0)
+    }
+
+    /// The pipeline of work `seq`, if still remembered.
+    pub fn pipeline_of(seq: u32) -> Option<(u64, &'static str)> {
+        let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let &(s, id, kind) = log.get(seq as usize % RING)?;
+        (s == seq && seq != 0).then_some((id, kind))
+    }
+}

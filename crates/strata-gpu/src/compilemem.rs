@@ -373,7 +373,19 @@ impl CompileMemoryGuard {
     /// [`WAIT_OTHER`] if memory is tight. Returns `None` if deferred.
     pub fn try_begin(&self, is_worker: bool, just_failed: bool) -> Option<CompileGuardToken> {
         let timeout = if is_worker { WAIT_WORKER } else { WAIT_OTHER };
-        self.try_begin_with(timeout, just_failed, system_memory_figures)
+        self.try_begin_with_kind(timeout, just_failed, false, system_memory_figures)
+    }
+
+    /// Attempts to admit a fast graphics pipeline compile. Under soft physical
+    /// `Throttle`, graphics compiles are not serialized behind slow compute
+    /// compiles; hard `Commit` floor deferral is still strictly enforced.
+    pub fn try_begin_graphics(
+        &self,
+        is_worker: bool,
+        just_failed: bool,
+    ) -> Option<CompileGuardToken> {
+        let timeout = if is_worker { WAIT_WORKER } else { WAIT_OTHER };
+        self.try_begin_with_kind(timeout, just_failed, true, system_memory_figures)
     }
 
     /// Testable admission entry point with injectable memory figures and timeout.
@@ -381,6 +393,20 @@ impl CompileMemoryGuard {
         &self,
         timeout: Duration,
         just_failed: bool,
+        read_figures: F,
+    ) -> Option<CompileGuardToken>
+    where
+        F: FnMut() -> Option<MemoryFigures>,
+    {
+        self.try_begin_with_kind(timeout, just_failed, false, read_figures)
+    }
+
+    /// Testable admission entry point distinguishing fast graphics compiles.
+    pub fn try_begin_with_kind<F>(
+        &self,
+        timeout: Duration,
+        just_failed: bool,
+        is_graphics: bool,
         mut read_figures: F,
     ) -> Option<CompileGuardToken>
     where
@@ -398,8 +424,16 @@ impl CompileMemoryGuard {
                 let verdict = admit(read_figures(), self.floors, running, expected, just_failed);
                 let blocked = match verdict {
                     CompileVerdict::Allow => false,
-                    CompileVerdict::Throttle => running > 0,
-                    CompileVerdict::Commit => true,
+                    // Fast graphics pipelines (0-20 ms from driver cache) bypass
+                    // soft physical throttle so they never stall 4-13 s behind
+                    // slow compute compiles; compute compiles cap at 2.
+                    CompileVerdict::Throttle => !is_graphics && running >= 2,
+                    // Every caller compiles when the wait ends, admitted or
+                    // not: with none running, waiting only delayed it (run
+                    // 151: each compile after the menu waited the full 1 s,
+                    // one at a time, while free commit was under the floor).
+                    // Below the floor compiles run one at a time.
+                    CompileVerdict::Commit => running > 0,
                 };
                 if blocked {
                     let now = Instant::now();
@@ -534,12 +568,18 @@ mod tests {
                 free_commit: 2 << 30,
             })
         };
+        // Under the commit floor compiles run one at a time: the first at
+        // once, a second waits.
+        let only = guard
+            .try_begin_with(Duration::from_millis(10), false, low_commit)
+            .expect("one compile runs under the commit floor");
         assert!(
             guard
                 .try_begin_with(Duration::from_millis(10), false, low_commit)
                 .is_none()
         );
         assert_eq!(guard.deferred_count(), 1);
+        drop(only);
 
         let low_phys = || {
             Some(MemoryFigures {
@@ -552,13 +592,59 @@ mod tests {
             .try_begin_with(Duration::from_millis(20), false, low_phys)
             .expect("first compile allowed under soft throttle");
         assert_eq!(guard.running_count(), 1);
+        let second = guard
+            .try_begin_with(Duration::from_millis(20), false, low_phys)
+            .expect("second compile allowed under soft throttle so fast graphics don't stall behind compute");
+        assert_eq!(guard.running_count(), 2);
         assert!(
             guard
                 .try_begin_with(Duration::from_millis(10), false, low_phys)
                 .is_none(),
-            "second compile serialized under soft throttle"
+            "third compute compile serialized under soft throttle"
         );
+        let gfx = guard
+            .try_begin_with_kind(Duration::from_millis(10), false, true, low_phys)
+            .expect("graphics compile bypasses soft throttle behind compute");
+        assert_eq!(guard.running_count(), 3);
+        drop(gfx);
+        drop(second);
         drop(first);
         assert_eq!(guard.running_count(), 0);
     }
+}
+
+/// More of where memory went, appended to the 10 s compile line (the
+/// runtime sets it: the title's allocations, its physical pages).
+pub static MEMORY_NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// The device's instance and physical device, for [`heap_budget_note`].
+pub static BUDGET_DEVICE: std::sync::OnceLock<(ash::Instance, ash::vk::PhysicalDevice)> =
+    std::sync::OnceLock::new();
+
+/// "; VRAM used/budget MiB, system heap used/budget MiB" from
+/// `VK_EXT_memory_budget` (empty before the device exists).
+pub fn heap_budget_note() -> String {
+    use ash::vk;
+    let Some((instance, pdev)) = BUDGET_DEVICE.get() else {
+        return String::new();
+    };
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: a valid physical device of a live instance; plain queries.
+    unsafe { instance.get_physical_device_memory_properties2(*pdev, &mut props) };
+    let heaps = props.memory_properties.memory_heaps_as_slice().to_vec();
+    let mut s = String::new();
+    for (i, h) in heaps.iter().enumerate() {
+        let kind = if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            "VRAM"
+        } else {
+            "system"
+        };
+        s.push_str(&format!(
+            "; heap {i} {kind} {}/{} MiB",
+            budget.heap_usage[i] >> 20,
+            budget.heap_budget[i] >> 20
+        ));
+    }
+    s
 }
