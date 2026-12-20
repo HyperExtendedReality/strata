@@ -1041,6 +1041,58 @@ impl RenderPipeConfig {
     }
 }
 
+/// `SW_64KB_R_X` address terms of X and Y coordinate bits 0..9 and the
+/// packed-tail level origins (Series X, non-v4), per element size: TuxBox
+/// `runtime/xg-layout/src/element.rs` (Apache-2.0).
+type RxTerms = (&'static [u64; 10], &'static [u64; 10], &'static [u64]);
+
+fn r_x_terms(element_bytes: u32) -> Option<RxTerms> {
+    Some(match element_bytes {
+        1 => (
+            &[1, 2, 4, 8, 0x200, 0x800, 0x1400, 0x4100, 0x9000, 0],
+            &[
+                0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2800, 0x8100, 0x1000, 0,
+            ],
+            &[
+                0x4100, 0x8100, 0x1400, 0x2800, 0x800, 0x600, 0x700, 0x400, 0x100,
+            ],
+        ),
+        2 => (
+            &[2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000, 0],
+            &[
+                0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000, 0,
+            ],
+            &[0x8100, 0x4800, 0x1400, 0x400, 0x800, 0x100, 0x2300, 0x300],
+        ),
+        4 => (
+            &[4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000, 0],
+            &[
+                0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000, 0,
+            ],
+            &[0x1400, 0x8800, 0x800, 0x400, 0x200, 0x2300, 0x4300, 0x300],
+        ),
+        8 => (
+            &[
+                8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000, 0,
+            ],
+            &[
+                0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000, 0,
+            ],
+            &[0x1400, 0x400, 0x800, 0x300, 0x200, 0xc000, 0xa000],
+        ),
+        16 => (
+            &[
+                0x10, 0x40, 0x2000, 0x1000, 0x200, 0x800, 0x8400, 0x100, 0x1000, 0,
+            ],
+            &[
+                0x20, 0x80, 0x4000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000, 0,
+            ],
+            &[0x800, 0x400, 0x200, 0x300, 0x1000, 0xa000, 0xc000],
+        ),
+        _ => return None,
+    })
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -1437,6 +1489,66 @@ impl SurfaceLayout {
         self.desc.swizzle == Swizzle::LINEAR
             || (!self.desc.swizzle.is_xor() && !self.pattern[0].is_empty())
             || self.render_xor.is_some()
+            || self.exact_64k_xor()
+    }
+
+    /// `SW_64KB_S_T`, `SW_64KB_D_T` and `SW_64KB_R_X` thin single-sample
+    /// surfaces, which [`Self::element_offset`] addresses with the console's
+    /// own equations ([`Self::offset_64k_xor`]).
+    fn exact_64k_xor(&self) -> bool {
+        matches!(self.desc.swizzle.0, 17 | 18 | 27)
+            && !self.thick
+            && self.desc.dimension != Dimension::Tex3d
+            && self.desc.samples == 1
+            && !self.pattern[0].is_empty()
+    }
+
+    /// Byte offset of `(x, y)` in a [`Self::exact_64k_xor`] surface, from
+    /// TuxBox `runtime/xg-layout/src/element.rs` (Apache-2.0, as XSEmu's
+    /// `xg_layout` carries it) with the Series X (non-v4) bank tables:
+    /// - S_T/D_T body levels: the 64 KiB S/D pattern with the three upper
+    ///   address bits folded into the bank bits;
+    /// - R_X body levels: each X/Y coordinate bit XORs a fixed address term
+    ///   (pipe/bank bits included), plus the array slice's bank terms;
+    /// - every packed-tail level (S_T/D_T/R_X): the R_X terms of the
+    ///   level-local coordinates, XORed onto the level's tail origin.
+    fn offset_64k_xor(&self, m: &MipLayout, mip: u32, slice: u32, x: u32, y: u32) -> Option<u64> {
+        let slice_base = u64::from(slice) * self.slice_size;
+        if self.desc.swizzle.0 != 27 && !m.in_tail {
+            let lx = (x % self.block[0]) as usize;
+            let ly = (y % self.block[1]) as usize;
+            let mut inner = self.pattern[0].get(lx).copied()? | self.pattern[1].get(ly).copied()?;
+            inner ^= ((inner & 0x2000) >> 1) | ((inner & 0x4000) >> 3) | ((inner & 0x8000) >> 5);
+            let tile = u64::from(y / self.block[1]) * u64::from((m.pitch / self.block[0]).max(1))
+                + u64::from(x / self.block[0]);
+            return Some(slice_base + m.offset + tile * 65536 + u64::from(inner));
+        }
+        let (x_terms, y_terms, tail_origins) = r_x_terms(self.desc.element_bytes)?;
+        let mut inner = 0u64;
+        for i in 0..10 {
+            if x & (1 << i) != 0 {
+                inner ^= x_terms[i];
+            }
+            if y & (1 << i) != 0 {
+                inner ^= y_terms[i];
+            }
+        }
+        if slice & 1 != 0 {
+            inner ^= 0x800;
+        }
+        if slice & 2 != 0 {
+            inner ^= 0x400;
+        }
+        if slice & 4 != 0 {
+            inner ^= 0x200;
+        }
+        if m.in_tail {
+            let origin = tail_origins.get(mip.checked_sub(self.first_tail_mip)? as usize)?;
+            return Some(slice_base + (origin ^ inner));
+        }
+        let tile = u64::from(y / self.block[1]) * u64::from((m.pitch / self.block[0]).max(1))
+            + u64::from(x / self.block[0]);
+        Some(slice_base + m.offset + tile * 65536 + inner)
     }
 
     /// Compute the byte offset of element `(x, y, z)` in `(mip, slice)`.
@@ -1466,6 +1578,9 @@ impl SurfaceLayout {
         };
         if let Some(config) = self.render_xor {
             return Some(config.offset(x as usize, y as usize) as u64);
+        }
+        if self.exact_64k_xor() {
+            return self.offset_64k_xor(m, mip, phys_slice, x, y);
         }
         if self.desc.swizzle == Swizzle::LINEAR {
             let base = u64::from(phys_slice) * self.slice_size + m.offset;
@@ -1500,6 +1615,8 @@ impl SurfaceLayout {
             | self.pattern[1].get(ly).copied().unwrap_or(0)
             | self.pattern[2].get(lz).copied().unwrap_or(0);
         if self.desc.swizzle.is_xor() && self.alignment >= 4096 {
+            // Not the console's equation (17/18/27 have theirs above): an
+            // approximation kept for the X modes no title use has pinned.
             let bz = if self.thick { phys_slice } else { 0 };
             let pipe_bank_xor = ((bx ^ by ^ bz) & 3) << 8;
             if u64::from(in_block ^ pipe_bank_xor) < self.alignment {
@@ -1872,7 +1989,9 @@ mod tests {
             RenderPipeConfig::Pipes32Packers8,
         ] {
             let mut layout = SurfaceLayout::compute(&desc).unwrap();
-            assert!(!layout.addressable());
+            // Series X (non-v4) R_X equation by default; a configured pipe
+            // config takes over from it.
+            assert!(layout.addressable());
             layout.configure_render_xor(config);
             assert!(layout.addressable());
             assert_eq!(layout.total_size, 256 * 256 * 4);

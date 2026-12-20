@@ -1157,8 +1157,12 @@ pub fn mesh_one_dim_enabled() -> bool {
 /// Normalizes terrain tessellation `DISPATCH_MESH_X` indirect records `(n, 0, 0)`
 /// to `(n, 1, 1)` so they do not execute zero groups (fixes black sand, Item 1.20).
 #[inline]
+/// A console mesh dispatch has one dimension: the hardware runs `x` groups
+/// whatever `y` and `z` hold (DarlingLucia / clancy-larp
+/// `emit/by_hash/code.rs`: the title writes `(x, 0, 0, 0)` records and its
+/// direct calls are `(x, 1, 1)`), so a non-empty one becomes `(x, 1, 1)`.
 pub const fn normalize_dispatch_mesh_1d(x: u32, y: u32, z: u32, enabled: bool) -> (u32, u32, u32) {
-    if enabled && x > 0 && y == 0 && z == 0 {
+    if enabled && x > 0 {
         (x, 1, 1)
     } else {
         (x, y, z)
@@ -1253,6 +1257,8 @@ mod split_chain_and_mesh_1d_tests {
             |k| (k == "STRATA_MESH_ONE_DIM").then(|| "0".into())
         ));
         assert_eq!(normalize_dispatch_mesh_1d(128, 0, 0, true), (128, 1, 1));
+        assert_eq!(normalize_dispatch_mesh_1d(128, 7, 0, true), (128, 1, 1));
+        assert_eq!(normalize_dispatch_mesh_1d(128, 2, 3, true), (128, 1, 1));
         assert_eq!(normalize_dispatch_mesh_1d(0, 0, 0, true), (0, 0, 0));
         assert_eq!(normalize_dispatch_mesh_1d(128, 0, 0, false), (128, 0, 0));
     }

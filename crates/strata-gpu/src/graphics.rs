@@ -47,6 +47,7 @@ pub struct IndexBufferBinding {
 #[derive(Debug, Clone)]
 pub struct GraphicsPsoState {
     pub topology: vk::PrimitiveTopology,
+    pub is_rectlist: bool,
     pub polygon_mode: vk::PolygonMode,
     pub cull_mode: vk::CullModeFlags,
     pub front_face: vk::FrontFace,
@@ -74,8 +75,11 @@ pub struct GraphicsPsoState {
     pub viewport: Option<[f32; 6]>,
     /// Additional D3D viewports (indices 1..16) for multi-viewport rendering.
     pub extra_viewports: Vec<[f32; 6]>,
-    /// Dynamic: `OMSetStencilRef`.
+    /// Dynamic: `OMSetStencilRef` (both faces, or the front one).
     pub stencil_reference: u32,
+    /// Dynamic: `OMSetFrontAndBackStencilRef`'s back reference (`None`:
+    /// the back face takes [`Self::stencil_reference`]).
+    pub stencil_reference_back: Option<u32>,
     /// Dynamic: `OMSetBlendFactor`.
     pub blend_constants: [f32; 4],
     /// `OMSetDepthBounds`: enable depth bounds test when supported by hardware.
@@ -89,6 +93,37 @@ pub struct GraphicsPsoState {
     pub shading_rate: [u32; 2],
     /// Dynamic: `RSSetShadingRate` combiner ops (`D3D12_SHADING_RATE_COMBINER`).
     pub shading_rate_combiners: [u32; 2],
+    /// The pipeline's own `DepthBoundsTestEnable` (`None`: not known, the
+    /// list's `OMSetDepthBounds` alone decides). D3D12 tests depth bounds
+    /// only for a pipeline that enables it.
+    pub pso_depth_bounds: Option<bool>,
+    /// The console depth-stencil options' stencil reference bytes (test
+    /// and operation, front and back) when any is non-zero; applied only
+    /// under `STRATA_PSO_STENCIL_REF=1` until their meaning is confirmed.
+    pub pso_stencil_refs: Option<[u8; 4]>,
+}
+
+/// Records the stencil references of `state`: one for both faces, or the
+/// front and back ones of `OMSetFrontAndBackStencilRef`.
+fn set_stencil_references(dev: &ash::Device, cmd: vk::CommandBuffer, state: &GraphicsPsoState) {
+    // SAFETY: `cmd` is recording, with a pipeline whose stencil reference is dynamic.
+    unsafe {
+        match state.stencil_reference_back {
+            Some(back) if back != state.stencil_reference => {
+                dev.cmd_set_stencil_reference(
+                    cmd,
+                    vk::StencilFaceFlags::FRONT,
+                    state.stencil_reference,
+                );
+                dev.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::BACK, back);
+            }
+            _ => dev.cmd_set_stencil_reference(
+                cmd,
+                vk::StencilFaceFlags::FRONT_AND_BACK,
+                state.stencil_reference,
+            ),
+        }
+    }
 }
 
 /// Rewrites PSO blend factors when `B8G8R8X8` is backed by `B8G8R8A8` (Item 6).
@@ -156,7 +191,15 @@ pub struct DrawQueryResults {
     pub samples_passed: u64,
     /// `D3D12_QUERY_DATA_PIPELINE_STATISTICS` (11 u64 counters in D3D12 order).
     pub pipeline_stats: [u64; 11],
+    /// The draw was left out because its pipeline was still being built in
+    /// the background: no query ran, so the counters above say nothing.
+    pub left_out: bool,
 }
+
+/// Graphics draws left out because their pipeline was still being built.
+static DRAWS_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Graphics draws recorded with a built pipeline.
+static DRAWS_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     static PREHASHED_STAGES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
@@ -183,6 +226,7 @@ impl Default for GraphicsPsoState {
     fn default() -> Self {
         Self {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            is_rectlist: false,
             polygon_mode: vk::PolygonMode::FILL,
             cull_mode: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::CLOCKWISE,
@@ -210,6 +254,7 @@ impl Default for GraphicsPsoState {
             viewport: None,
             extra_viewports: Vec::new(),
             stencil_reference: 0,
+            stencil_reference_back: None,
             blend_constants: [0.0; 4],
             depth_bounds_test_enable: false,
             min_depth_bounds: 0.0,
@@ -217,6 +262,8 @@ impl Default for GraphicsPsoState {
             patch_control_points: 0,
             shading_rate: [1, 1],
             shading_rate_combiners: [0, 0],
+            pso_depth_bounds: None,
+            pso_stencil_refs: None,
         }
     }
 }
@@ -740,7 +787,7 @@ impl ComputeRunner {
             let ms = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1)
                 .alpha_to_coverage_enable(state.alpha_to_coverage);
-            let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> =
+            let mut blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> =
                 if state.blend_attachments.len() == formats.len() {
                     state.blend_attachments.clone()
                 } else {
@@ -752,6 +799,36 @@ impl ComputeRunner {
                         })
                         .collect()
                 };
+            // Blending on integer render targets is invalid in Vulkan (matches vodka-rdna).
+            for (att, &fmt) in blend_attachments.iter_mut().zip(formats.iter()) {
+                if matches!(
+                    fmt,
+                    vk::Format::R8_UINT
+                        | vk::Format::R8_SINT
+                        | vk::Format::R8G8_UINT
+                        | vk::Format::R8G8_SINT
+                        | vk::Format::R8G8B8A8_UINT
+                        | vk::Format::R8G8B8A8_SINT
+                        | vk::Format::R16_UINT
+                        | vk::Format::R16_SINT
+                        | vk::Format::R16G16_UINT
+                        | vk::Format::R16G16_SINT
+                        | vk::Format::R16G16B16A16_UINT
+                        | vk::Format::R16G16B16A16_SINT
+                        | vk::Format::R32_UINT
+                        | vk::Format::R32_SINT
+                        | vk::Format::R32G32_UINT
+                        | vk::Format::R32G32_SINT
+                        | vk::Format::R32G32B32A32_UINT
+                        | vk::Format::R32G32B32A32_SINT
+                        | vk::Format::A2B10G10R10_UINT_PACK32
+                        | vk::Format::A2B10G10R10_SINT_PACK32
+                        | vk::Format::A2R10G10B10_UINT_PACK32
+                        | vk::Format::A2R10G10B10_SINT_PACK32
+                ) {
+                    att.blend_enable = vk::FALSE;
+                }
+            }
             let blend =
                 vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
             let mut dynamic_states = vec![
@@ -810,9 +887,23 @@ impl ComputeRunner {
             let compile_start = std::time::Instant::now();
             let at_once = compile_stats::begin();
             crate::pipeline_usage::note_compiled();
-            let created = self
-                .device
-                .create_graphics_pipelines(self.pipeline_cache(), &ci, None);
+            // Vodka `pipeline/blobs.rs`: this pipeline's own cache on disk.
+            let blob = crate::pipeline_blobs::open(
+                &self.device,
+                crate::pipeline_blobs::key_of(
+                    [1, key.0, key.1]
+                        .into_iter()
+                        .chain(key.2.iter().map(|&w| u64::from(w as u32))),
+                ),
+            );
+            let created = self.device.create_graphics_pipelines(
+                blob.as_ref().map_or_else(|| self.pipeline_cache(), |b| b.cache),
+                &ci,
+                None,
+            );
+            if let Some(b) = blob {
+                b.finish(&self.device, created.is_ok());
+            }
             let elapsed = compile_start.elapsed();
             compile_stats::end(elapsed, at_once);
             let pipeline = match created {
@@ -1097,10 +1188,31 @@ impl ComputeRunner {
         let Some(pipeline) = self.gfx_pipeline_or_build(stages, formats, state)? else {
             // Still being built: this draw is left out (as DXVK's async
             // pipelines do) rather than holding the title's frame.
+            if let Some(q) = query {
+                q.left_out = true;
+            }
+            let n = DRAWS_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                eprintln!(
+                    "[strata-gpu] draws left out while their pipeline is built: {n} (drawn meanwhile: {})",
+                    DRAWS_RECORDED.load(std::sync::atomic::Ordering::Relaxed)
+                );
+            }
             return Ok(());
         };
+        let n = DRAWS_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 1024 {
+            eprintln!(
+                "[strata-gpu] draws recorded: {n} (left out while their pipeline was built: {})",
+                DRAWS_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
         // SAFETY: freed after the submission is waited on.
         let set = unsafe { self.image_set(images)? };
+        let mut query = query;
+        if let Some(q) = query.as_deref_mut() {
+            q.left_out = false;
+        }
 
         let want_occ = query.as_ref().is_some_and(|q| q.capture_occlusion);
         let want_stats = query
@@ -1338,16 +1450,15 @@ impl ComputeRunner {
                             ],
                             extra_sc_count: (scissors_len - 1) as u8,
                             stencil_ref: state.stencil_reference,
+                            stencil_ref_back: state
+                                .stencil_reference_back
+                                .unwrap_or(state.stencil_reference),
                             blend_constants: state.blend_constants.map(f32::to_bits),
                         };
                         if !self.check_and_update_gfx_state(gfx_state) {
                             dev.cmd_set_viewport(cmd, 0, &vps_arr[..vps_len]);
                             dev.cmd_set_scissor(cmd, 0, &scissors_arr[..scissors_len]);
-                            dev.cmd_set_stencil_reference(
-                                cmd,
-                                vk::StencilFaceFlags::FRONT_AND_BACK,
-                                state.stencil_reference,
-                            );
+                            set_stencil_references(dev, cmd, &state);
                             dev.cmd_set_blend_constants(cmd, &state.blend_constants);
                         }
                         if state.depth_bounds_test_enable
@@ -1363,23 +1474,29 @@ impl ComputeRunner {
                                 state.max_depth_bounds,
                             );
                         }
-                        if let Some(vrs) = &self.khr_fragment_shading_rate
-                            && !self.check_and_update_shading_rate((
-                                state.shading_rate,
+                        if let Some(vrs) = &self.khr_fragment_shading_rate {
+                            let effective_rate =
+                                if targets.iter().all(|t| t.is_none()) || depth_target.is_none() {
+                                    [1, 1]
+                                } else {
+                                    state.shading_rate
+                                };
+                            if !self.check_and_update_shading_rate((
+                                effective_rate,
                                 state.shading_rate_combiners,
-                            ))
-                        {
-                            let frag_size = vk::Extent2D {
-                                width: state.shading_rate[0].max(1),
-                                height: state.shading_rate[1].max(1),
-                            };
-                            let combiners = [
-                                vrs_combiner(state.shading_rate_combiners[0]),
-                                vrs_combiner(state.shading_rate_combiners[1]),
-                            ];
-                            (vrs.fp().cmd_set_fragment_shading_rate_khr)(
-                                cmd, &frag_size, &combiners,
-                            );
+                            )) {
+                                let frag_size = vk::Extent2D {
+                                    width: effective_rate[0].max(1),
+                                    height: effective_rate[1].max(1),
+                                };
+                                let combiners = [
+                                    vrs_combiner(state.shading_rate_combiners[0]),
+                                    vrs_combiner(state.shading_rate_combiners[1]),
+                                ];
+                                (vrs.fp().cmd_set_fragment_shading_rate_khr)(
+                                    cmd, &frag_size, &combiners,
+                                );
+                            }
                         }
                         if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader)
                         {
@@ -1666,19 +1783,21 @@ impl ComputeRunner {
                 }
                 dev.cmd_set_viewport(cmd, 0, &vps);
                 dev.cmd_set_scissor(cmd, 0, &scissors);
-                dev.cmd_set_stencil_reference(
-                    cmd,
-                    vk::StencilFaceFlags::FRONT_AND_BACK,
-                    state.stencil_reference,
-                );
+                set_stencil_references(dev, cmd, &state);
                 dev.cmd_set_blend_constants(cmd, &state.blend_constants);
                 if state.depth_bounds_test_enable && self.depth_bounds {
                     dev.cmd_set_depth_bounds(cmd, state.min_depth_bounds, state.max_depth_bounds);
                 }
                 if let Some(ref vrs) = self.khr_fragment_shading_rate {
+                    let effective_rate =
+                        if targets.iter().all(|t| t.is_none()) || depth_target.is_none() {
+                            [1, 1]
+                        } else {
+                            state.shading_rate
+                        };
                     let frag_size = vk::Extent2D {
-                        width: state.shading_rate[0].max(1),
-                        height: state.shading_rate[1].max(1),
+                        width: effective_rate[0].max(1),
+                        height: effective_rate[1].max(1),
                     };
                     let combiners = [
                         vrs_combiner(state.shading_rate_combiners[0]),
@@ -2480,6 +2599,19 @@ pub fn compute_waits() -> bool {
     *ON.get_or_init(|| !crate::envx::var("STRATA_COMPUTE_SKIP").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Longest a compute dispatch waits for its pipeline
+/// (`STRATA_COMPUTE_WAIT_S`, default 120 s, 1..=600).
+pub fn compute_wait_cap() -> std::time::Duration {
+    static CAP: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let s = crate::envx::var("STRATA_COMPUTE_WAIT_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(120, |v| v.clamp(1, 600));
+        std::time::Duration::from_secs(s)
+    })
+}
+
 /// Graphics compiles by time, logged every 10 s.
 mod compile_stats {
     use std::sync::Mutex;
@@ -2571,6 +2703,16 @@ impl ComputeRunner {
         };
         if let Some(p) = ready(self) {
             return Ok(Some(p));
+        }
+        // A culling-chain pixel program (the depth pyramid's downsample) is
+        // built here, however long it takes (`crate::cull_first`).
+        let ps = match stages {
+            GraphicsStages::Classic { ps, .. } | GraphicsStages::Mesh { ps, .. } => ps,
+        };
+        if crate::cull_first::on() && crate::cull_first::waits(crate::runner::spirv_hash(ps)) {
+            return self
+                .gfx_pipeline_for_stages(stages, formats, state)
+                .map(Some);
         }
         let started = {
             let mut pending = self

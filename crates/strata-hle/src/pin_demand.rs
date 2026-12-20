@@ -54,6 +54,13 @@ fn on_miss(addr: u64) {
     if addr < 0x1_0000 {
         return;
     }
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if (0xf_0000_0000..0x10_0000_0000).contains(&addr) && LOGGED.fetch_add(1, Relaxed) < 8 {
+        crate::crash::log_line(&format!(
+            "UMA: GPU miss at {addr:#x}: chunk {:?}",
+            crate::xmem_reserve::unpinned_chunk_at(addr)
+        ));
+    }
     if let Some((chunk, len)) = crate::xmem_reserve::unpinned_chunk_at(addr)
         && let Ok(mut q) = QUEUE.try_lock()
     {
@@ -72,8 +79,16 @@ pub fn drain() {
         std::mem::take(&mut *q)
     };
     for (chunk, len) in chunks {
-        if crate::thunks::ensure_xmem_reserved_committed(chunk, len) {
+        let ok = crate::thunks::ensure_xmem_reserved_committed(chunk, len);
+        if ok {
             PINNED_LATE.fetch_add(len, Relaxed);
+        }
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if LOGGED.fetch_add(1, Relaxed) < 16 {
+            crate::crash::log_line(&format!(
+                "UMA: GPU missed chunk {chunk:#x}+{len:#x}: {}",
+                if ok { "imported" } else { "not imported" }
+            ));
         }
     }
 }

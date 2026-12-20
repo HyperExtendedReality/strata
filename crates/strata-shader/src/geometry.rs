@@ -50,6 +50,26 @@ pub struct MeshShaderDesc {
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub output_topology: GsOutputPrimitive,
+    /// The console wave size from the container (32, 64; 0 unknown):
+    /// [`crate::ssa::StageConfig::console_wave`].
+    pub console_wave: u32,
+}
+
+impl MeshShaderDesc {
+    /// What the console multiplies a mesh group's id by:
+    /// `max(threads, max vertices, max primitives)` (vodka `mesh_stride`).
+    /// `STRATA_MESH_GROUP_STRIDE=0` passes the raw group id (A/B check).
+    pub fn mesh_group_stride(&self) -> u32 {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| {
+            std::env::var("STRATA_MESH_GROUP_STRIDE").is_ok_and(|v| v.trim() == "0")
+        }) {
+            return 0;
+        }
+        self.workgroup_size[0]
+            .max(self.max_vertices)
+            .max(self.max_primitives)
+    }
 }
 
 impl Default for MeshShaderDesc {
@@ -59,6 +79,7 @@ impl Default for MeshShaderDesc {
             max_vertices: 64,
             max_primitives: 64,
             output_topology: GsOutputPrimitive::TriangleStrip,
+            console_wave: 0,
         }
     }
 }
@@ -673,6 +694,15 @@ pub fn translate_geometry_rdna2(
     words: &[u32],
     desc: &GeometryShaderDesc,
 ) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
+    translate_geometry_rdna2_slots(words, desc, (0, 0))
+}
+
+/// [`translate_geometry_rdna2`] with its images in slots from `slots`.
+pub fn translate_geometry_rdna2_slots(
+    words: &[u32],
+    desc: &GeometryShaderDesc,
+    slots: (u32, u32),
+) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
     use crate::rdna2::Inst;
     use crate::static_stage::{Registers, full_position, unsupported};
 
@@ -725,7 +755,7 @@ pub fn translate_geometry_rdna2(
         }
     }
     if needs_dynamic_ssa {
-        return translate_geometry_dynamic_ssa(&program, desc, words);
+        return translate_geometry_dynamic_ssa(&program, desc, words, slots);
     }
     Ok(emit_geometry_spirv(desc, &actions))
 }
@@ -739,9 +769,12 @@ fn translate_geometry_dynamic_ssa(
     program: &[crate::rdna2::DecodedInst],
     desc: &GeometryShaderDesc,
     words: &[u32],
+    slots: (u32, u32),
 ) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
     let opts = crate::ssa::BuildOptions {
         stage: crate::ssa::Stage::Geometry,
+        texture_slot_base: slots.0,
+        storage_slot_base: slots.1,
         ..Default::default()
     };
     let wave = crate::wave::analyze_wave_liveness(program);
@@ -1083,6 +1116,8 @@ fn translate_mesh_program(
         // primitive i.
         let opts = crate::ssa::BuildOptions {
             stage: crate::ssa::Stage::Mesh,
+            console_wave: desc.console_wave,
+            mesh_group_stride: desc.mesh_group_stride(),
             ..Default::default()
         };
         let wave = crate::wave::analyze_wave_liveness(program);
@@ -1155,6 +1190,31 @@ pub struct EmulatedMeshSpirv {
     pub max_primitives: u32,
 }
 
+/// Push-block words of the mesh emulation, past the title's 32 user SGPRs
+/// (victory-rx580 gives its emulation root slots of its own): the vertex
+/// scratch pointer, the index scratch pointer and the groups in a row.
+/// Words 26..=30 before G137, which the pixel shader sharing the block
+/// read as its own user data (`PS_Textured_Eight` reads all of 26..=31).
+pub const EMU_PUSH_VERT_LO: u8 = 32;
+pub const EMU_PUSH_VERT_HI: u8 = 33;
+pub const EMU_PUSH_IDX_LO: u8 = 34;
+pub const EMU_PUSH_IDX_HI: u8 = 35;
+pub const EMU_PUSH_GROUPS_X: u8 = 36;
+/// Where threads past the declared vertices or primitives store (a slot
+/// after the vertex region that no draw reads).
+pub const EMU_PUSH_DUMP_LO: u8 = 37;
+pub const EMU_PUSH_DUMP_HI: u8 = 38;
+/// Bytes the host reserves for that slot: a vertex with every parameter.
+pub const EMU_DUMP_BYTES: u64 = 1024;
+/// The groups in a column: with the groups in a row, a `DispatchMesh(x, y,
+/// z)` group's slot is `x + gx * (y + gy * z)` (before v42 z was dropped,
+/// and the z slices overwrote one another).
+pub const EMU_PUSH_GROUPS_Y: u8 = 39;
+/// Push-block words the translator writes: the title's 32 SGPRs and the
+/// emulation's eight. The host moves the emulation's into title words its
+/// programs leave free (128 bytes on the RX 580).
+pub const PUSH_WORDS_WIDE: u32 = 40;
+
 /// Translates an RDNA2 mesh shader into a `(compute, vertex)` SPIR-V pair that
 /// requires only `PhysicalStorageBuffer64` (no `SPV_EXT_mesh_shader`).
 pub fn translate_mesh_emulated_for_pixel(
@@ -1191,6 +1251,8 @@ pub fn translate_mesh_emulated_for_pixel(
     let plan = mesh_link_plan(desc, &attributes, pixel_read_attrs);
     let opts = crate::ssa::BuildOptions {
         stage: Stage::Mesh,
+        mesh_group_stride: desc.mesh_group_stride(),
+        console_wave: desc.console_wave,
         ..Default::default()
     };
     let wave = crate::wave::analyze_wave_liveness(&program);
@@ -1271,18 +1333,55 @@ pub fn translate_mesh_emulated_for_pixel(
                 } => {
                     let wg_x = alloc(Ty::U32, SsaOp::GroupId(0), &mut new_insts);
                     let wg_y = alloc(Ty::U32, SsaOp::GroupId(1), &mut new_insts);
-                    let num_x = alloc(Ty::U32, SsaOp::PushConstSgpr(30), &mut new_insts);
-                    let y_off = alloc(Ty::U32, SsaOp::MulU32(wg_y, num_x), &mut new_insts);
+                    let wg_z = alloc(Ty::U32, SsaOp::GroupId(2), &mut new_insts);
+                    let num_x = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_GROUPS_X),
+                        &mut new_insts,
+                    );
+                    let num_y = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_GROUPS_Y),
+                        &mut new_insts,
+                    );
+                    // x + gx * (y + gy * z)
+                    let z_off = alloc(Ty::U32, SsaOp::MulU32(wg_z, num_y), &mut new_insts);
+                    let row = alloc(Ty::U32, SsaOp::AddU32(wg_y, z_off), &mut new_insts);
+                    let y_off = alloc(Ty::U32, SsaOp::MulU32(row, num_x), &mut new_insts);
                     let g = alloc(Ty::U32, SsaOp::AddU32(wg_x, y_off), &mut new_insts);
                     let lane = alloc(Ty::U32, SsaOp::LocalThreadIndex, &mut new_insts);
                     let c_max_v = alloc(Ty::U32, SsaOp::ConstU32(max_vertices), &mut new_insts);
+                    let c_max_v_m1 = alloc(
+                        Ty::U32,
+                        SsaOp::ConstU32(max_vertices.saturating_sub(1)),
+                        &mut new_insts,
+                    );
+                    let lane_ok = alloc(
+                        Ty::Bool,
+                        SsaOp::Cmp {
+                            op: CmpOp::Lt,
+                            ty: CmpType::U32,
+                            a: lane,
+                            b: c_max_v,
+                        },
+                        &mut new_insts,
+                    );
+                    let safe_lane = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: lane_ok,
+                            t: lane,
+                            f: c_max_v_m1,
+                        },
+                        &mut new_insts,
+                    );
                     let v_base = alloc(Ty::U32, SsaOp::MulU32(g, c_max_v), &mut new_insts);
-                    let v_idx = alloc(Ty::U32, SsaOp::AddU32(v_base, lane), &mut new_insts);
+                    let v_idx = alloc(Ty::U32, SsaOp::AddU32(v_base, safe_lane), &mut new_insts);
                     let c_stride =
                         alloc(Ty::U32, SsaOp::ConstU32(vert_stride_bytes), &mut new_insts);
                     let off_lo = alloc(Ty::U32, SsaOp::MulU32(v_idx, c_stride), &mut new_insts);
                     let c_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
-                    let off64 = alloc(
+                    let _off64 = alloc(
                         Ty::U64,
                         SsaOp::PackU64 {
                             lo: off_lo,
@@ -1290,9 +1389,17 @@ pub fn translate_mesh_emulated_for_pixel(
                         },
                         &mut new_insts,
                     );
-                    let vb_lo = alloc(Ty::U32, SsaOp::PushConstSgpr(26), &mut new_insts);
-                    let vb_hi = alloc(Ty::U32, SsaOp::PushConstSgpr(27), &mut new_insts);
-                    let vbase64 = alloc(
+                    let vb_lo = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_VERT_LO),
+                        &mut new_insts,
+                    );
+                    let vb_hi = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_VERT_HI),
+                        &mut new_insts,
+                    );
+                    let _vbase64 = alloc(
                         Ty::U64,
                         SsaOp::PackU64 {
                             lo: vb_lo,
@@ -1300,7 +1407,61 @@ pub fn translate_mesh_emulated_for_pixel(
                         },
                         &mut new_insts,
                     );
-                    let addr = alloc(Ty::U64, SsaOp::AddU64(vbase64, off64), &mut new_insts);
+                    // A thread past the declared outputs stores into the dump slot
+                    // (victory-rx580 `emit_indices` skips it: `flat < max_primitives`)
+                    // rather than over the last real one, as the clamp did.
+                    let g_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
+                    let d_lo = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_DUMP_LO),
+                        &mut new_insts,
+                    );
+                    let d_hi = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_DUMP_HI),
+                        &mut new_insts,
+                    );
+                    let b_lo = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: lane_ok,
+                            t: vb_lo,
+                            f: d_lo,
+                        },
+                        &mut new_insts,
+                    );
+                    let b_hi = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: lane_ok,
+                            t: vb_hi,
+                            f: d_hi,
+                        },
+                        &mut new_insts,
+                    );
+                    let o_lo = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: lane_ok,
+                            t: off_lo,
+                            f: g_zero,
+                        },
+                        &mut new_insts,
+                    );
+                    let g_base = alloc(
+                        Ty::U64,
+                        SsaOp::PackU64 { lo: b_lo, hi: b_hi },
+                        &mut new_insts,
+                    );
+                    let g_off = alloc(
+                        Ty::U64,
+                        SsaOp::PackU64 {
+                            lo: o_lo,
+                            hi: g_zero,
+                        },
+                        &mut new_insts,
+                    );
+                    let addr = alloc(Ty::U64, SsaOp::AddU64(g_base, g_off), &mut new_insts);
                     new_insts.push(SsaInst {
                         id: inst.id,
                         ty: Ty::U32,
@@ -1319,18 +1480,56 @@ pub fn translate_mesh_emulated_for_pixel(
                     if let Some(slot_idx) = param_locations.iter().position(|&l| l == loc) {
                         let wg_x = alloc(Ty::U32, SsaOp::GroupId(0), &mut new_insts);
                         let wg_y = alloc(Ty::U32, SsaOp::GroupId(1), &mut new_insts);
-                        let num_x = alloc(Ty::U32, SsaOp::PushConstSgpr(30), &mut new_insts);
-                        let y_off = alloc(Ty::U32, SsaOp::MulU32(wg_y, num_x), &mut new_insts);
+                        let wg_z = alloc(Ty::U32, SsaOp::GroupId(2), &mut new_insts);
+                        let num_x = alloc(
+                            Ty::U32,
+                            SsaOp::PushConstSgpr(EMU_PUSH_GROUPS_X),
+                            &mut new_insts,
+                        );
+                        let num_y = alloc(
+                            Ty::U32,
+                            SsaOp::PushConstSgpr(EMU_PUSH_GROUPS_Y),
+                            &mut new_insts,
+                        );
+                        // x + gx * (y + gy * z)
+                        let z_off = alloc(Ty::U32, SsaOp::MulU32(wg_z, num_y), &mut new_insts);
+                        let row = alloc(Ty::U32, SsaOp::AddU32(wg_y, z_off), &mut new_insts);
+                        let y_off = alloc(Ty::U32, SsaOp::MulU32(row, num_x), &mut new_insts);
                         let g = alloc(Ty::U32, SsaOp::AddU32(wg_x, y_off), &mut new_insts);
                         let lane = alloc(Ty::U32, SsaOp::LocalThreadIndex, &mut new_insts);
                         let c_max_v = alloc(Ty::U32, SsaOp::ConstU32(max_vertices), &mut new_insts);
+                        let c_max_v_m1 = alloc(
+                            Ty::U32,
+                            SsaOp::ConstU32(max_vertices.saturating_sub(1)),
+                            &mut new_insts,
+                        );
+                        let lane_ok = alloc(
+                            Ty::Bool,
+                            SsaOp::Cmp {
+                                op: CmpOp::Lt,
+                                ty: CmpType::U32,
+                                a: lane,
+                                b: c_max_v,
+                            },
+                            &mut new_insts,
+                        );
+                        let safe_lane = alloc(
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: lane_ok,
+                                t: lane,
+                                f: c_max_v_m1,
+                            },
+                            &mut new_insts,
+                        );
                         let v_base = alloc(Ty::U32, SsaOp::MulU32(g, c_max_v), &mut new_insts);
-                        let v_idx = alloc(Ty::U32, SsaOp::AddU32(v_base, lane), &mut new_insts);
+                        let v_idx =
+                            alloc(Ty::U32, SsaOp::AddU32(v_base, safe_lane), &mut new_insts);
                         let c_stride =
                             alloc(Ty::U32, SsaOp::ConstU32(vert_stride_bytes), &mut new_insts);
                         let off_lo = alloc(Ty::U32, SsaOp::MulU32(v_idx, c_stride), &mut new_insts);
                         let c_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
-                        let off64 = alloc(
+                        let _off64 = alloc(
                             Ty::U64,
                             SsaOp::PackU64 {
                                 lo: off_lo,
@@ -1338,9 +1537,17 @@ pub fn translate_mesh_emulated_for_pixel(
                             },
                             &mut new_insts,
                         );
-                        let vb_lo = alloc(Ty::U32, SsaOp::PushConstSgpr(26), &mut new_insts);
-                        let vb_hi = alloc(Ty::U32, SsaOp::PushConstSgpr(27), &mut new_insts);
-                        let vbase64 = alloc(
+                        let vb_lo = alloc(
+                            Ty::U32,
+                            SsaOp::PushConstSgpr(EMU_PUSH_VERT_LO),
+                            &mut new_insts,
+                        );
+                        let vb_hi = alloc(
+                            Ty::U32,
+                            SsaOp::PushConstSgpr(EMU_PUSH_VERT_HI),
+                            &mut new_insts,
+                        );
+                        let _vbase64 = alloc(
                             Ty::U64,
                             SsaOp::PackU64 {
                                 lo: vb_lo,
@@ -1348,7 +1555,61 @@ pub fn translate_mesh_emulated_for_pixel(
                             },
                             &mut new_insts,
                         );
-                        let addr = alloc(Ty::U64, SsaOp::AddU64(vbase64, off64), &mut new_insts);
+                        // A thread past the declared outputs stores into the dump slot
+                        // (victory-rx580 `emit_indices` skips it: `flat < max_primitives`)
+                        // rather than over the last real one, as the clamp did.
+                        let g_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
+                        let d_lo = alloc(
+                            Ty::U32,
+                            SsaOp::PushConstSgpr(EMU_PUSH_DUMP_LO),
+                            &mut new_insts,
+                        );
+                        let d_hi = alloc(
+                            Ty::U32,
+                            SsaOp::PushConstSgpr(EMU_PUSH_DUMP_HI),
+                            &mut new_insts,
+                        );
+                        let b_lo = alloc(
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: lane_ok,
+                                t: vb_lo,
+                                f: d_lo,
+                            },
+                            &mut new_insts,
+                        );
+                        let b_hi = alloc(
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: lane_ok,
+                                t: vb_hi,
+                                f: d_hi,
+                            },
+                            &mut new_insts,
+                        );
+                        let o_lo = alloc(
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: lane_ok,
+                                t: off_lo,
+                                f: g_zero,
+                            },
+                            &mut new_insts,
+                        );
+                        let g_base = alloc(
+                            Ty::U64,
+                            SsaOp::PackU64 { lo: b_lo, hi: b_hi },
+                            &mut new_insts,
+                        );
+                        let g_off = alloc(
+                            Ty::U64,
+                            SsaOp::PackU64 {
+                                lo: o_lo,
+                                hi: g_zero,
+                            },
+                            &mut new_insts,
+                        );
+                        let addr = alloc(Ty::U64, SsaOp::AddU64(g_base, g_off), &mut new_insts);
                         new_insts.push(SsaInst {
                             id: inst.id,
                             ty: Ty::U32,
@@ -1375,8 +1636,21 @@ pub fn translate_mesh_emulated_for_pixel(
                     let packed = values[0];
                     let wg_x = alloc(Ty::U32, SsaOp::GroupId(0), &mut new_insts);
                     let wg_y = alloc(Ty::U32, SsaOp::GroupId(1), &mut new_insts);
-                    let num_x = alloc(Ty::U32, SsaOp::PushConstSgpr(30), &mut new_insts);
-                    let y_off = alloc(Ty::U32, SsaOp::MulU32(wg_y, num_x), &mut new_insts);
+                    let wg_z = alloc(Ty::U32, SsaOp::GroupId(2), &mut new_insts);
+                    let num_x = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_GROUPS_X),
+                        &mut new_insts,
+                    );
+                    let num_y = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_GROUPS_Y),
+                        &mut new_insts,
+                    );
+                    // x + gx * (y + gy * z)
+                    let z_off = alloc(Ty::U32, SsaOp::MulU32(wg_z, num_y), &mut new_insts);
+                    let row = alloc(Ty::U32, SsaOp::AddU32(wg_y, z_off), &mut new_insts);
+                    let y_off = alloc(Ty::U32, SsaOp::MulU32(row, num_x), &mut new_insts);
                     let g = alloc(Ty::U32, SsaOp::AddU32(wg_x, y_off), &mut new_insts);
                     let lane = alloc(Ty::U32, SsaOp::LocalThreadIndex, &mut new_insts);
                     let c_max_v = alloc(Ty::U32, SsaOp::ConstU32(max_vertices), &mut new_insts);
@@ -1408,8 +1682,27 @@ pub fn translate_mesh_emulated_for_pixel(
                         };
                         let local_v =
                             alloc(Ty::U32, SsaOp::AndU32(shifted, c_mask), &mut new_insts);
+                        let lv_ok = alloc(
+                            Ty::Bool,
+                            SsaOp::Cmp {
+                                op: CmpOp::Lt,
+                                ty: CmpType::U32,
+                                a: local_v,
+                                b: c_max_v,
+                            },
+                            &mut new_insts,
+                        );
+                        let safe_local_v = alloc(
+                            Ty::U32,
+                            SsaOp::SelectU32 {
+                                cond: lv_ok,
+                                t: local_v,
+                                f: c_zero,
+                            },
+                            &mut new_insts,
+                        );
                         let global_v =
-                            alloc(Ty::U32, SsaOp::AddU32(v_base, local_v), &mut new_insts);
+                            alloc(Ty::U32, SsaOp::AddU32(v_base, safe_local_v), &mut new_insts);
                         let final_v = alloc(
                             Ty::U32,
                             SsaOp::SelectU32 {
@@ -1423,11 +1716,35 @@ pub fn translate_mesh_emulated_for_pixel(
                     }
 
                     let c_max_p = alloc(Ty::U32, SsaOp::ConstU32(max_primitives), &mut new_insts);
+                    let c_max_p_m1 = alloc(
+                        Ty::U32,
+                        SsaOp::ConstU32(max_primitives.saturating_sub(1)),
+                        &mut new_insts,
+                    );
+                    let p_lane_ok = alloc(
+                        Ty::Bool,
+                        SsaOp::Cmp {
+                            op: CmpOp::Lt,
+                            ty: CmpType::U32,
+                            a: lane,
+                            b: c_max_p,
+                        },
+                        &mut new_insts,
+                    );
+                    let safe_p_lane = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: p_lane_ok,
+                            t: lane,
+                            f: c_max_p_m1,
+                        },
+                        &mut new_insts,
+                    );
                     let p_base = alloc(Ty::U32, SsaOp::MulU32(g, c_max_p), &mut new_insts);
-                    let p_idx = alloc(Ty::U32, SsaOp::AddU32(p_base, lane), &mut new_insts);
+                    let p_idx = alloc(Ty::U32, SsaOp::AddU32(p_base, safe_p_lane), &mut new_insts);
                     let c_12 = alloc(Ty::U32, SsaOp::ConstU32(12), &mut new_insts);
                     let off_lo = alloc(Ty::U32, SsaOp::MulU32(p_idx, c_12), &mut new_insts);
-                    let off64 = alloc(
+                    let _off64 = alloc(
                         Ty::U64,
                         SsaOp::PackU64 {
                             lo: off_lo,
@@ -1435,9 +1752,17 @@ pub fn translate_mesh_emulated_for_pixel(
                         },
                         &mut new_insts,
                     );
-                    let ib_lo = alloc(Ty::U32, SsaOp::PushConstSgpr(28), &mut new_insts);
-                    let ib_hi = alloc(Ty::U32, SsaOp::PushConstSgpr(29), &mut new_insts);
-                    let ibase64 = alloc(
+                    let ib_lo = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_IDX_LO),
+                        &mut new_insts,
+                    );
+                    let ib_hi = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_IDX_HI),
+                        &mut new_insts,
+                    );
+                    let _ibase64 = alloc(
                         Ty::U64,
                         SsaOp::PackU64 {
                             lo: ib_lo,
@@ -1445,7 +1770,61 @@ pub fn translate_mesh_emulated_for_pixel(
                         },
                         &mut new_insts,
                     );
-                    let addr = alloc(Ty::U64, SsaOp::AddU64(ibase64, off64), &mut new_insts);
+                    // A thread past the declared outputs stores into the dump slot
+                    // (victory-rx580 `emit_indices` skips it: `flat < max_primitives`)
+                    // rather than over the last real one, as the clamp did.
+                    let g_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
+                    let d_lo = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_DUMP_LO),
+                        &mut new_insts,
+                    );
+                    let d_hi = alloc(
+                        Ty::U32,
+                        SsaOp::PushConstSgpr(EMU_PUSH_DUMP_HI),
+                        &mut new_insts,
+                    );
+                    let b_lo = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: p_lane_ok,
+                            t: ib_lo,
+                            f: d_lo,
+                        },
+                        &mut new_insts,
+                    );
+                    let b_hi = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: p_lane_ok,
+                            t: ib_hi,
+                            f: d_hi,
+                        },
+                        &mut new_insts,
+                    );
+                    let o_lo = alloc(
+                        Ty::U32,
+                        SsaOp::SelectU32 {
+                            cond: p_lane_ok,
+                            t: off_lo,
+                            f: g_zero,
+                        },
+                        &mut new_insts,
+                    );
+                    let g_base = alloc(
+                        Ty::U64,
+                        SsaOp::PackU64 { lo: b_lo, hi: b_hi },
+                        &mut new_insts,
+                    );
+                    let g_off = alloc(
+                        Ty::U64,
+                        SsaOp::PackU64 {
+                            lo: o_lo,
+                            hi: g_zero,
+                        },
+                        &mut new_insts,
+                    );
+                    let addr = alloc(Ty::U64, SsaOp::AddU64(g_base, g_off), &mut new_insts);
                     new_insts.push(SsaInst {
                         id: inst.id,
                         ty: Ty::U32,
@@ -1515,8 +1894,8 @@ pub fn emit_mesh_emu_vs_spirv(param_locations: &[u8]) -> Vec<u32> {
             hi: c_zero,
         },
     );
-    let vb_lo = push(Ty::U32, SsaOp::PushConstSgpr(26));
-    let vb_hi = push(Ty::U32, SsaOp::PushConstSgpr(27));
+    let vb_lo = push(Ty::U32, SsaOp::PushConstSgpr(EMU_PUSH_VERT_LO));
+    let vb_hi = push(Ty::U32, SsaOp::PushConstSgpr(EMU_PUSH_VERT_HI));
     let vbase64 = push(
         Ty::U64,
         SsaOp::PackU64 {
@@ -1654,6 +2033,7 @@ mod tests {
             max_vertices: 3,
             max_primitives: 1,
             output_topology: GsOutputPrimitive::TriangleStrip,
+            console_wave: 0,
         };
         let tmp = std::env::temp_dir().join("strata_test_mesh.spv");
         for topology in [
@@ -1748,6 +2128,54 @@ mod tests {
         assert!(spv.len() > 20 && spv[0] == 0x0723_0203);
     }
 
+    /// A console wave32 mesh program (its container's flag) takes its wave
+    /// index as `tid >> 5` and counts lanes in its own 32-lane half; the
+    /// guess (`s_cbranch_execz` and the like made it "wave64") gave
+    /// `tid >> 6` with a 64-lane `v_mbcnt`, so thread ids of lanes 32+
+    /// collapsed and their vertices and primitives landed in wrong slots.
+    #[test]
+    fn a_wave32_mesh_program_numbers_its_threads_by_halves() {
+        use crate::rdna2::encode::*;
+        let mut words = Vec::new();
+        // v_mbcnt_lo_u32_b32 v3, exec_lo, 0; v4 = s3 (merged wave info)
+        words.extend([(0b11_0101 << 26) | (0x365 << 16) | 3, 126 | (128 << 9)]);
+        words.push(v_mov_b32_sgpr(4, 3));
+        words.extend(v_mov_b32_literal(0, 1.0f32.to_bits()));
+        words.extend(exp(12, 15, [3, 4, 0, 0], false, false)); // pos0
+        words.extend(v_mov_b32_literal(2, (2 << 20) | (1 << 10)));
+        words.extend(exp(20, 1, [2, 2, 2, 2], true, false)); // prim
+        words.push(s_endpgm());
+        let emu = |console_wave| {
+            let desc = MeshShaderDesc {
+                workgroup_size: [128, 1, 1],
+                max_vertices: 128,
+                max_primitives: 128,
+                output_topology: GsOutputPrimitive::TriangleStrip,
+                console_wave,
+            };
+            translate_mesh_emulated_for_pixel(&words, &desc, &[]).expect("emulates")
+        };
+        let (w32, w64) = (emu(32), emu(64));
+        assert_ne!(w32.compute, w64.compute);
+        for (name, spv) in [("w32", &w32.compute), ("w64", &w64.compute)] {
+            let tmp = std::env::temp_dir().join(format!("strata_test_mesh_wave_{name}.spv"));
+            let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&tmp, &bytes).unwrap();
+            if let Ok(out) = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3"])
+                .arg(&tmp)
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "spirv-val failed for {name}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
     #[test]
     fn emulated_mesh_compute_and_vs_emit_valid_spirv_without_mesh_ext() {
         use crate::rdna2::encode::*;
@@ -1757,6 +2185,7 @@ mod tests {
             max_vertices: 64,
             max_primitives: 64,
             output_topology: GsOutputPrimitive::TriangleStrip,
+            console_wave: 0,
         };
         let mut words = Vec::new();
         words.extend(v_mov_b32_literal(0, 1.0f32.to_bits()));

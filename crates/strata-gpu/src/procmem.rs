@@ -512,7 +512,7 @@ impl PeriodicMemAttribution {
             }
         }
         format!(
-            "mem-census: procmem={} wc={} desc={} scache={} | uma[T0_rebar={} T1_host={} T2_vram={} T3_sparse={}]",
+            "mem-census: procmem={} wc={} desc={} scache={} | uma[T0_rebar={} T1_host={} T2_vram={} T3_sparse={}] vk allocations {} (peak {})",
             fmt_mib(cur.procmem_total_bytes, prev.map(|p| p.procmem_total_bytes)),
             fmt_mib(cur.upload_wc_bytes, prev.map(|p| p.upload_wc_bytes)),
             fmt_mib(cur.descriptor_bytes, prev.map(|p| p.descriptor_bytes)),
@@ -533,6 +533,8 @@ impl PeriodicMemAttribution {
                 cur.uma.tier3_sparse_bytes,
                 prev.map(|p| p.uma.tier3_sparse_bytes)
             ),
+            crate::memcount::live().0,
+            crate::memcount::live().1
         )
     }
 

@@ -98,7 +98,26 @@ fn print_top_level_help() {
     println!("Run `strata-cli <command> --help` for subcommand usage.");
 }
 
+/// Whether this CPU runs a build made for x86-64-v3 (`.cargo/config.toml`).
+/// Checked before anything else, so a CPU without AVX2 gets a message, not
+/// an illegal-instruction crash later (vodka's launcher checks the same).
+#[cfg(target_arch = "x86_64")]
+fn cpu_baseline_ok() -> bool {
+    !cfg!(target_feature = "avx2")
+        || (std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("f16c"))
+}
+
 fn main() {
+    #[cfg(target_arch = "x86_64")]
+    if !cpu_baseline_ok() {
+        eprintln!(
+            "[strata] this build needs an x86-64-v3 CPU (AVX2, FMA, BMI2, F16C); rebuild without `target-cpu=x86-64-v3` in .cargo/config.toml for this one"
+        );
+        std::process::exit(1);
+    }
     if let Some(warn) = strata_hle::cpu_topology::check_linux_rlimit_nice_warning() {
         eprintln!("[strata] warning: {warn}");
     }
@@ -178,6 +197,8 @@ fn main() {
             };
             strata_gpu::uma::reserve_low_va_spare();
             strata_hle::loader::reserve_title_pe_range_from_file(std::path::Path::new(path));
+            // Millisecond waits for the title's mixer and movie pacing.
+            strata_hle::console_timers::use_console_timers();
             cmd_run(path);
         }
         #[cfg(not(windows))]

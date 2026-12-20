@@ -315,6 +315,16 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let rec = unsafe { &*(*info).exception_record };
+    // A dead-object guard's own load faulted (a canonical pointer to nothing):
+    // the guard's skip path instead.
+    if rec.exception_code == STATUS_ACCESS_VIOLATION && !unsafe { (*info).context_record }.is_null()
+    {
+        let ctx = unsafe { &mut *(*info).context_record };
+        if let Some(resume) = crate::dead_objects::probe_resume(ctx.rip) {
+            ctx.rip = resume;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     // A write to an armed block of a guarded mirror: reopened, run again.
     if rec.exception_code == STATUS_ACCESS_VIOLATION
         && rec.number_parameters >= 2
@@ -357,6 +367,13 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     }
     if rec.exception_code == STATUS_ACCESS_VIOLATION
         && rec.number_parameters >= 2
+        && rec.exception_information[0] <= 1
+        && crate::pager::commit_fault(rec.exception_information[1] as usize)
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
         && rec.exception_information[0] == 1
         && rec.exception_information[1] == 0
         && crate::loader::should_neutralize_title_hang_watchdog()
@@ -378,6 +395,37 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
                     ));
                 }
                 ctx.rip += skip as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
+    const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+    if rec.exception_code == STATUS_BREAKPOINT
+        && crate::loader::should_neutralize_title_hang_watchdog()
+    {
+        let ctx = unsafe { &mut *(*info).context_record };
+        if ctx.rip != 0 {
+            let mut b = [0u8; 2];
+            // SAFETY: `ctx.rip` is the faulting `int3` instruction.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ctx.rip as *const u8, b.as_mut_ptr(), 2);
+            }
+            // Only step past a single `__debugbreak()` (`0xcc`) followed by real code
+            // (not `0xcc 0xcc` inter-function padding).
+            if b[0] == 0xcc && b[1] != 0xcc {
+                static LOGGED_BP: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if LOGGED_BP.fetch_add(1, Ordering::Relaxed) < 16 {
+                    crate::crash::log_line(&format!(
+                        "neutralized title __debugbreak() at 0x{:016x} (next byte 0x{:02x})",
+                        ctx.rip, b[1]
+                    ));
+                }
+                // SAFETY: the exception's CONTEXT record.
+                crate::crash::log_break(&*unsafe {
+                    crate::crash::Context::from_raw((*info).context_record.cast::<u8>())
+                });
+                ctx.rip += 1;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }

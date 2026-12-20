@@ -30,6 +30,7 @@ pub mod paired;
 pub mod passes;
 pub mod pieces;
 pub mod ps_masks;
+pub mod push_scan;
 pub mod rayquery;
 pub mod rdna2;
 pub mod rect;
@@ -909,6 +910,32 @@ mod tests {
         assert_eq!(resolved_ext(&m).offset, None);
     }
 
+    /// A console wave32 compute program on 64-lane host waves: `v_mbcnt_lo`
+    /// over a VCC ballot keeps to the lane's own 32-lane half (lane `& 31`,
+    /// the ballot's own word), and the SPIR-V is valid either way.
+    #[test]
+    fn a_wave32_program_counts_lanes_in_its_own_half() {
+        use rdna2::encode::*;
+        let mut prog = vec![v_cmp_lt_u32_imm(0, 10)];
+        // v_mbcnt_lo_u32_b32 v1, vcc_lo, 0 (VOP3 0x365)
+        prog.extend_from_slice(&[(0b11_0101 << 26) | (0x365 << 16) | 1, 106 | (128 << 9)]);
+        prog.extend_from_slice(&global_store_dword(0, 1, 2, 0));
+        prog.push(s_endpgm());
+        let build = |console_wave| {
+            let opts = ssa::BuildOptions {
+                stage: ssa::Stage::Compute,
+                console_wave,
+                ..Default::default()
+            };
+            compile_rdna2_with(&prog, [64, 1, 1], &opts).unwrap().spirv
+        };
+        let (guessed, wave32, wave64) = (build(0), build(32), build(64));
+        assert_spirv_valid(&wave32, "wave32_halves");
+        assert_spirv_valid(&wave64, "wave64_lanes");
+        assert_ne!(guessed, wave32, "wave32 lowering left the 64-lane form");
+        assert_eq!(guessed, wave64);
+    }
+
     fn assert_spirv_valid(words: &[u32], tag: &str) {
         let tmp = std::env::temp_dir().join(format!("strata_test_{tag}.spv"));
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1182,6 +1209,8 @@ mod tests {
                                 ssa::SsaOp::ImageSample { .. }
                                     | ssa::SsaOp::ImageSampleDref { .. }
                                     | ssa::SsaOp::ImageGather { .. }
+                                    // image_gather4_l: fetches at its level.
+                                    | ssa::SsaOp::ImageFetch { .. }
                             )),
                         "op {op:#x}: sample optimized away"
                     );
@@ -1350,6 +1379,38 @@ mod tests {
         // The image array is indexed at run time: OpCapability
         // SampledImageArrayDynamicIndexing.
         assert!(compiled.spirv.windows(2).any(|w| w == [(2 << 16) | 17, 29]));
+    }
+
+    /// A table pick past the table's first `TABLE_SLOTS` entries looks the
+    /// T# up by its words (XSEmu: any table index reaches its entry) rather
+    /// than reading the zero image: the use asks the binder for the
+    /// looked-up slots, and the module validates with the request in it.
+    #[test]
+    fn a_table_pick_that_misses_looks_the_t_up_by_its_words() {
+        use rdna2::encode::*;
+        let mut prog = vec![s_add_u32(20, 2, 3)];
+        let [w0, w1] = s_load_dwordx8(12, 0, 0);
+        prog.extend_from_slice(&[w0, (w1 & !(0x7f << 25)) | (20 << 25)]);
+        prog.extend_from_slice(&image_load_2d(4, 0, 12, 0xf));
+        prog.push(s_endpgm());
+        let decoded = rdna2::decode_program(&prog).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        assert!(uses[0].from_table() && uses[0].table_looks_up());
+        assert!(!uses[0].looked_up());
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).unwrap();
+        assert_spirv_valid(&compiled.spirv, "table_pick_falls_back");
+        // It reads the looked-up table, and its arrays cover the
+        // looked-up slots.
+        assert!(
+            compiled
+                .spirv
+                .windows(4)
+                .any(|w| w[0] == (4 << 16) | 71 && w[2] == 33 && w[3] == spirv::BINDING_DYN_TABLE)
+        );
+        assert_eq!(
+            spirv::required_image_slots(&compiled.spirv),
+            Some(resource::DYN_BASE + resource::DYN_SLOTS)
+        );
     }
 
     /// A T# whose dwords reach the shader from no one place (its first

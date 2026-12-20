@@ -31,6 +31,20 @@ fn words_of(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// Notes a compute or mesh program's console wave size
+/// ([`crate::wave::note_console_wave`]) from its container record.
+fn note_wave(fssm: &[u8], stage: ShaderStage, code: &[u8]) {
+    let io = crate::container::fssm_stage_io(fssm);
+    let wave64 = match stage {
+        ShaderStage::Compute => io.cs_wave64,
+        ShaderStage::Mesh => io.ms_wave64,
+        _ => None,
+    };
+    if let Some(w) = wave64 {
+        crate::wave::note_console_wave(&words_of(code), w);
+    }
+}
+
 fn find_all(hay: &[u8], needle: &[u8; 4]) -> Vec<usize> {
     hay.windows(4)
         .enumerate()
@@ -48,6 +62,7 @@ pub fn extract_programs(name: &str, bytes: &[u8]) -> Vec<Program> {
         if let Ok(fssm) = unpack_xbch(&bytes[off..])
             && let Ok(p) = parse_fssm(&fssm)
         {
+            note_wave(&fssm, p.stage, p.code_dwords);
             out.push(Program {
                 source: format!("{name}@0x{off:x} (XBCH)"),
                 stage: Some(p.stage),
@@ -58,6 +73,7 @@ pub fn extract_programs(name: &str, bytes: &[u8]) -> Vec<Program> {
     }
     for off in find_all(bytes, b"FSSM") {
         if let Ok(p) = parse_fssm(&bytes[off..]) {
+            note_wave(&bytes[off..], p.stage, p.code_dwords);
             out.push(Program {
                 source: format!("{name}@0x{off:x} (FSSM)"),
                 stage: Some(p.stage),

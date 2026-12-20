@@ -255,60 +255,73 @@ pub fn compile_task(
     Ok(spv)
 }
 
-/// `strata_shader::tessellation::translate_hull_rdna2`, persisted to disk.
+/// `strata_shader::tessellation::translate_hull_rdna2` with its images in slots from `slots`
+/// (`(texture, storage)` bases), persisted to disk.
 pub fn compile_hull(
     words: &[u32],
     desc: &strata_shader::tessellation::HullShaderDesc,
+    slots: (u32, u32),
 ) -> Result<Vec<u32>, strata_shader::rdna2::DecodeError> {
     let Some(dir) = dir() else {
-        return strata_shader::tessellation::translate_hull_rdna2(words, desc);
+        return strata_shader::tessellation::translate_hull_rdna2_slots(words, desc, slots);
     };
+    let salt = (u64::from(slots.0) << 32) | u64::from(slots.1);
     let cache = strata_shader::cache::ShaderDiskCache::new(dir);
-    if let Some(hit) = cache.load_for_stage(strata_shader::ssa::Stage::TessControl, words) {
+    if let Some(hit) =
+        cache.load_for_stage_salted(strata_shader::ssa::Stage::TessControl, words, salt)
+    {
         record_hit();
         return Ok(hit);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    let spv = strata_shader::tessellation::translate_hull_rdna2(words, desc)?;
-    let _ = cache.store_for_stage(strata_shader::ssa::Stage::TessControl, words, &spv);
+    let spv = strata_shader::tessellation::translate_hull_rdna2_slots(words, desc, slots)?;
+    let _ = cache.store_for_stage_salted(strata_shader::ssa::Stage::TessControl, words, salt, &spv);
     Ok(spv)
 }
 
-/// `strata_shader::tessellation::translate_domain_rdna2`, persisted to disk.
+/// `strata_shader::tessellation::translate_domain_rdna2` with its images in slots from `slots`
+/// (`(texture, storage)` bases), persisted to disk.
 pub fn compile_domain(
     words: &[u32],
     desc: &strata_shader::tessellation::DomainShaderDesc,
+    slots: (u32, u32),
 ) -> Result<Vec<u32>, strata_shader::rdna2::DecodeError> {
     let Some(dir) = dir() else {
-        return strata_shader::tessellation::translate_domain_rdna2(words, desc);
+        return strata_shader::tessellation::translate_domain_rdna2_slots(words, desc, slots);
     };
+    let salt = (u64::from(slots.0) << 32) | u64::from(slots.1);
     let cache = strata_shader::cache::ShaderDiskCache::new(dir);
-    if let Some(hit) = cache.load_for_stage(strata_shader::ssa::Stage::TessEval, words) {
+    if let Some(hit) = cache.load_for_stage_salted(strata_shader::ssa::Stage::TessEval, words, salt)
+    {
         record_hit();
         return Ok(hit);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    let spv = strata_shader::tessellation::translate_domain_rdna2(words, desc)?;
-    let _ = cache.store_for_stage(strata_shader::ssa::Stage::TessEval, words, &spv);
+    let spv = strata_shader::tessellation::translate_domain_rdna2_slots(words, desc, slots)?;
+    let _ = cache.store_for_stage_salted(strata_shader::ssa::Stage::TessEval, words, salt, &spv);
     Ok(spv)
 }
 
-/// `strata_shader::geometry::translate_geometry_rdna2`, persisted to disk.
+/// `strata_shader::geometry::translate_geometry_rdna2` with its images in slots from `slots`
+/// (`(texture, storage)` bases), persisted to disk.
 pub fn compile_geometry(
     words: &[u32],
     desc: &strata_shader::geometry::GeometryShaderDesc,
+    slots: (u32, u32),
 ) -> Result<Vec<u32>, strata_shader::rdna2::DecodeError> {
     let Some(dir) = dir() else {
-        return strata_shader::geometry::translate_geometry_rdna2(words, desc);
+        return strata_shader::geometry::translate_geometry_rdna2_slots(words, desc, slots);
     };
+    let salt = (u64::from(slots.0) << 32) | u64::from(slots.1);
     let cache = strata_shader::cache::ShaderDiskCache::new(dir);
-    if let Some(hit) = cache.load_for_stage(strata_shader::ssa::Stage::Geometry, words) {
+    if let Some(hit) = cache.load_for_stage_salted(strata_shader::ssa::Stage::Geometry, words, salt)
+    {
         record_hit();
         return Ok(hit);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    let spv = strata_shader::geometry::translate_geometry_rdna2(words, desc)?;
-    let _ = cache.store_for_stage(strata_shader::ssa::Stage::Geometry, words, &spv);
+    let spv = strata_shader::geometry::translate_geometry_rdna2_slots(words, desc, slots)?;
+    let _ = cache.store_for_stage_salted(strata_shader::ssa::Stage::Geometry, words, salt, &spv);
     Ok(spv)
 }
 

@@ -313,6 +313,14 @@ impl ReservationTable {
 
     /// The `n` reservations with the most materialized bytes: (base, len,
     /// chunk, materialized bytes, demand-committed).
+    /// Every reservation as `(base, len)`.
+    pub fn ranges(&self) -> Vec<(u64, u64)> {
+        self.by_base
+            .iter()
+            .map(|(&base, r)| (base, r.len))
+            .collect()
+    }
+
     pub fn largest(&self, n: usize) -> Vec<(u64, u64, u64, u64, bool)> {
         let mut v: Vec<_> = self
             .by_base
@@ -590,8 +598,12 @@ mod os {
         if crate::phys_section::enabled() && crate::phys_section::managed(addr) {
             return crate::phys_section::commit(addr, size as u64);
         }
-        // SAFETY: `addr..addr + size` lies inside a reservation this module owns.
-        unsafe { !VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null() }
+        crate::commit_retry::commit("reservation", || {
+            // SAFETY: `addr..addr + size` lies inside a reservation this module owns.
+            unsafe {
+                !VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null()
+            }
+        })
     }
 
     pub fn release(base: u64) {

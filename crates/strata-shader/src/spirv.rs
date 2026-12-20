@@ -228,12 +228,16 @@ fn host_shared_memory_bytes() -> u32 {
 /// `loop_cap`) found a million iterations a pixel hung the GPU for seconds
 /// a draw and settled on 128 a pixel loop, 256 a vertex or mesh loop and
 /// 4,096 a compute loop, per entry; this counts every loop together, so
-/// it allows a little more.
+/// it allows a little more. Darner reached those after its earlier
+/// 1,024 / 4,096 / 65,536 lost the card in the opening cutscene; Strata's
+/// 1,024 / 8,192 / 2,048 lost the RX 580 after the legal screen each run
+/// (runs G3, G4: a different shader every time), so they are now within
+/// 2x of Darner's.
 fn loop_watchdog(stage: Stage) -> u32 {
     match stage {
-        Stage::Pixel => 1 << 10,
-        Stage::Compute | Stage::Task => 1 << 13,
-        _ => 1 << 11,
+        Stage::Pixel => 1 << 8,
+        Stage::Compute | Stage::Task => 1 << 12,
+        _ => 1 << 9,
     }
 }
 const SC_FUNCTION: u32 = 7;
@@ -704,7 +708,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let dyn_ubo = live()
         .any(|i| matches!(i.op, SsaOp::DynTableWord(_)))
         .then(|| (w.id(), w.id(), w.id(), w.id()));
-    let uses_sg_local_id = live().any(|i| matches!(i.op, SsaOp::WavePermute { .. }));
+    // A console wave32 program in a workgroup stage: each 64-lane host wave
+    // runs two console waves, so lane ids, ballots and lane reads stay in
+    // the lane's own 32-lane half (`StageConfig::console_wave`).
+    let wave32_halves = module.stage_config.console_wave == 32 && stage.has_workgroup();
+    let uses_permute = live().any(|i| matches!(i.op, SsaOp::WavePermute { .. }));
+    let uses_sg_local_id = uses_permute
+        || (wave32_halves && live().any(|i| matches!(i.op, SsaOp::WaveShuffle { .. })));
     let alu_uses = |pred: fn(AluOp) -> bool| {
         live().any(|i| matches!(&i.op, SsaOp::Alu { op, .. } if pred(*op)))
     };
@@ -712,7 +722,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let uses_sg_lane =
         alu_uses(|o| matches!(o, AluOp::SubgroupLane)) || (uses_lane64 && !stage.has_workgroup());
 
-    let uses_wave_lds = stage == Stage::Compute && uses_sg_local_id;
+    let uses_wave_lds = stage == Stage::Compute && uses_permute;
     let uses_bda_scratch = module.spill_dwords > 0
         && matches!(
             module.spill_backing,
@@ -738,6 +748,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         || live().any(|i| matches!(i.op, SsaOp::LocalThreadIndex))
         || stage == Stage::Mesh
         || (uses_lane64 && stage.has_workgroup())
+        || (wave32_halves && (has_unpaired_ballot || uses_permute))
     {
         Some(w.id())
     } else {
@@ -1114,7 +1125,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     w.inst(OP_DECORATE, &[t_push_struct, DEC_BLOCK]);
     w.inst(OP_MEMBER_DECORATE, &[t_push_struct, 0, DEC_OFFSET, 0]);
     if use_thread_dims {
-        w.inst(OP_MEMBER_DECORATE, &[t_push_struct, 1, DEC_OFFSET, 128]);
+        w.inst(
+            OP_MEMBER_DECORATE,
+            &[
+                t_push_struct,
+                1,
+                DEC_OFFSET,
+                crate::geometry::PUSH_WORDS_WIDE * 4,
+            ],
+        );
     }
     w.inst(OP_DECORATE, &[t_bda_u32_struct, DEC_BLOCK]);
     w.inst(OP_MEMBER_DECORATE, &[t_bda_u32_struct, 0, DEC_OFFSET, 0]);
@@ -1157,7 +1176,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     w.inst(OP_TYPE_FUNCTION, &[t_fn, t_void]);
 
     w.inst(OP_CONSTANT, &[t_u32, c_32, 32]);
-    w.inst(OP_TYPE_ARRAY, &[t_sgpr_arr, t_u32, c_32]);
+    // Modules reading the mesh emulation's words (past the title's 32
+    // SGPRs) declare the wide block; every other one keeps 32 words.
+    let wide_push = module.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| !i.dead && matches!(i.op, SsaOp::PushConstSgpr(n) if n >= 32))
+    });
+    if wide_push {
+        let c_wide = w.id();
+        w.inst(
+            OP_CONSTANT,
+            &[t_u32, c_wide, crate::geometry::PUSH_WORDS_WIDE],
+        );
+        w.inst(OP_TYPE_ARRAY, &[t_sgpr_arr, t_u32, c_wide]);
+    } else {
+        w.inst(OP_TYPE_ARRAY, &[t_sgpr_arr, t_u32, c_32]);
+    }
     if use_thread_dims {
         w.inst(OP_TYPE_STRUCT, &[t_push_struct, t_sgpr_arr, t_uvec3]);
     } else {
@@ -1543,7 +1578,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let mut needed: Vec<u32> = Vec::new();
                     match *op {
                         LanePermuteOp::ReadLane { lane } | LanePermuteOp::WriteLane { lane } => {
-                            needed.push(lane);
+                            needed.extend_from_slice(&[lane, lane & 31]);
                         }
                         LanePermuteOp::DsSwizzle { offset16 } => {
                             if (offset16 & 0x8000) != 0 {
@@ -2552,7 +2587,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         w.inst(OP_LOAD, &[t_u32, lo, p_lo]);
                         w.inst(OP_LOAD, &[t_u32, hi, p_hi]);
                         w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
-                        (lo, hi)
+                        if wave32_halves {
+                            // A console wave32 ballot is the lane's own word.
+                            let odd = w.id();
+                            w.inst(OP_I_NOT_EQUAL, &[t_bool, odd, high_bit, c_zero]);
+                            let own = w.id();
+                            w.inst(OP_SELECT, &[t_u32, own, odd, hi, lo]);
+                            (own, c_zero)
+                        } else {
+                            (lo, hi)
+                        }
                     } else {
                         // Hardware subgroup semantics are required for an
                         // unproven workgroup path. This emits no unsafe barrier
@@ -2566,7 +2610,19 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         let hi = w.id();
                         w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot, 0]);
                         w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot, 1]);
-                        (lo, hi)
+                        if let (true, Some(lvar)) = (wave32_halves, local_idx_var) {
+                            let li = w.id();
+                            w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                            let half = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, half, li, const_u32[&32]]);
+                            let odd = w.id();
+                            w.inst(OP_I_NOT_EQUAL, &[t_bool, odd, half, c_zero]);
+                            let own = w.id();
+                            w.inst(OP_SELECT, &[t_u32, own, odd, hi, lo]);
+                            (own, c_zero)
+                        } else {
+                            (lo, hi)
+                        }
                     };
                     let lo64 = w.id();
                     let hi64 = w.id();
@@ -3419,9 +3475,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 }
                 SsaOp::WaveShuffle { val, lane } => {
                     let res = w.id();
+                    let src = if let (true, Some(lid_var)) = (wave32_halves, sg_local_id_var) {
+                        // Console lane `lane & 31` of the reader's own half.
+                        let lid = w.id();
+                        w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
+                        let half = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
+                        let l = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, l, val_map[lane], const_u32[&31]]);
+                        let src = w.id();
+                        w.inst(OP_BITWISE_OR, &[t_u32, src, half, l]);
+                        src
+                    } else {
+                        val_map[lane]
+                    };
                     w.inst(
                         OP_GROUP_NON_UNIFORM_SHUFFLE,
-                        &[t_u32, res, c_scope_subgroup, val_map[val], val_map[lane]],
+                        &[t_u32, res, c_scope_subgroup, val_map[val], src],
                     );
                     val_map.insert(inst.id, res);
                 }
@@ -3562,7 +3632,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         if let (true, Some(lvar)) = (stage.has_workgroup(), local_idx_var) {
                             let t = w.id();
                             w.inst(OP_LOAD, &[t_u32, t, lvar]);
-                            w.inst(OP_BITWISE_AND, &[t_u32, li, t, const_u32[&63]]);
+                            let lanes = if wave32_halves { 31 } else { 63 };
+                            w.inst(OP_BITWISE_AND, &[t_u32, li, t, const_u32[&lanes]]);
                         } else {
                             w.inst(OP_LOAD, &[t_u32, li, sg_local_id_var.unwrap()]);
                         }
@@ -4333,10 +4404,49 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let v = val_map[value];
                     let res = w.id();
                     match op {
+                        LanePermuteOp::ReadFirstLane if wave32_halves => {
+                            // The first active lane of the reader's own half.
+                            let lid = w.id();
+                            w.inst(OP_LOAD, &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")]);
+                            let half = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
+                            let odd = w.id();
+                            w.inst(OP_I_NOT_EQUAL, &[t_bool, odd, half, c_zero]);
+                            let ballot = w.id();
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_BALLOT,
+                                &[t_uvec4, ballot, c_scope_subgroup, c_true],
+                            );
+                            let (lo, hi) = (w.id(), w.id());
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot, 0]);
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot, 1]);
+                            let own = w.id();
+                            w.inst(OP_SELECT, &[t_u32, own, odd, hi, lo]);
+                            let first = w.id();
+                            w.inst(OP_EXT_INST, &[t_u32, first, glsl_ext, GLSL_FIND_ILSB, own]);
+                            let src = w.id();
+                            w.inst(OP_BITWISE_OR, &[t_u32, src, half, first]);
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                &[t_u32, res, c_scope_subgroup, v, src],
+                            );
+                        }
                         LanePermuteOp::ReadFirstLane => {
                             w.inst(
                                 OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
                                 &[t_u32, res, c_scope_subgroup, v],
+                            );
+                        }
+                        LanePermuteOp::ReadLane { lane } if wave32_halves => {
+                            let lid = w.id();
+                            w.inst(OP_LOAD, &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")]);
+                            let half = w.id();
+                            w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
+                            let src = w.id();
+                            w.inst(OP_BITWISE_OR, &[t_u32, src, half, const_u32[&(lane & 31)]]);
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                &[t_u32, res, c_scope_subgroup, v, src],
                             );
                         }
                         LanePermuteOp::ReadLane { lane } => {
@@ -4352,7 +4462,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             let lid = w.id();
                             w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
                             let is_target = w.id();
-                            w.inst(OP_I_EQUAL, &[t_bool, is_target, lid, const_u32[lane]]);
+                            if wave32_halves {
+                                let l = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, l, lid, const_u32[&31]]);
+                                w.inst(OP_I_EQUAL, &[t_bool, is_target, l, const_u32[&(lane & 31)]]);
+                            } else {
+                                w.inst(OP_I_EQUAL, &[t_bool, is_target, lid, const_u32[lane]]);
+                            }
                             let scalar = aux.map_or(c_zero, |a| val_map[&a]);
                             w.inst(OP_SELECT, &[t_u32, res, is_target, scalar, v]);
                         }
@@ -4429,6 +4545,21 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                                 OP_SHIFT_RIGHT_LOGICAL,
                                 &[t_u32, lane_idx, addr_bytes, const_u32[&2]],
                             );
+                            // Console wave32: lane `& 31` of the reader's own half.
+                            let lane_idx = match (wave32_halves, local_idx_var) {
+                                (true, Some(lvar)) => {
+                                    let li = w.id();
+                                    w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                                    let half = w.id();
+                                    w.inst(OP_BITWISE_AND, &[t_u32, half, li, const_u32[&32]]);
+                                    let l = w.id();
+                                    w.inst(OP_BITWISE_AND, &[t_u32, l, lane_idx, const_u32[&31]]);
+                                    let src = w.id();
+                                    w.inst(OP_BITWISE_OR, &[t_u32, src, half, l]);
+                                    src
+                                }
+                                _ => lane_idx,
+                            };
                             if let (Some(wlds), Some(lvar)) = (wave_lds_var, local_idx_var) {
                                 // Wave64-on-Wave32 LDS cross-half bridge
                                 let li = w.id();

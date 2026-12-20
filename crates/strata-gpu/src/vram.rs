@@ -6,6 +6,8 @@
 //! each 64 KiB console page maps to exactly one 64 KiB VRAM tile shared by
 //! every target covering that address—keeping VRAM ~3 GB instead of 15+ GB.
 
+#[allow(unused_imports)]
+use crate::memcount::Counted as _;
 use std::collections::HashMap;
 
 pub const TILE_BYTES: u64 = 64 * 1024;
@@ -2083,7 +2085,7 @@ impl VkPlacementPool {
                 .allocation_size(block_bytes)
                 .memory_type_index(mt);
             // SAFETY: Plain Vulkan memory allocation; pool mutex is NOT held.
-            unsafe { device.allocate_memory(&ci, None) }
+            unsafe { device.allocate_memory_counted(&ci, None) }
         })
     }
 
@@ -2091,7 +2093,7 @@ impl VkPlacementPool {
     pub fn reclaim_vk(&self, device: &ash::Device, completed_fence: u64) -> usize {
         self.reclaim_completed(completed_fence, |mem| {
             // SAFETY: Block is empty and all GPU fences have completed; pool mutex is NOT held.
-            unsafe { device.free_memory(mem, None) };
+            unsafe { device.free_memory_counted(mem, None) };
         })
     }
 }

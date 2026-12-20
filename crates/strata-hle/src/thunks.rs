@@ -554,6 +554,30 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     attributes: u64,
     protect: u32,
 ) -> *mut c_void {
+    let got = unsafe { xmem_virtual_alloc_inner(address, size, alloc_type, attributes, protect) };
+    // A new range (one Strata placed, or a reservation at an asked
+    // address) is claimed; a commit inside one already handed out is not.
+    if crate::owner_check::enabled()
+        && !got.is_null()
+        && (address.is_null() || alloc_type & MEM_RESERVE != 0)
+        && alloc_type & crate::xmem_phys::MEM_REPLACE_PLACEHOLDER == 0
+    {
+        crate::owner_check::claim(
+            "XMemVirtualAlloc",
+            got as u64,
+            (size as u64).next_multiple_of(0x1_0000),
+        );
+    }
+    got
+}
+
+unsafe fn xmem_virtual_alloc_inner(
+    address: *mut c_void,
+    size: usize,
+    alloc_type: u32,
+    attributes: u64,
+    protect: u32,
+) -> *mut c_void {
     // `VirtualAlloc` fails an empty request; so does this.
     if size == 0 {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -1000,6 +1024,8 @@ pub(crate) fn forget_views_in(address: u64, len: u64) {
     if address == 0 || len == 0 {
         return;
     }
+    // Owed render-target bytes must not land here any more.
+    strata_gpu::dirty_log::note_freed(address, len);
     if crate::envx::var("STRATA_KEEP_VIEWS").is_ok_and(|v| v == "1") {
         return;
     }
@@ -1461,6 +1487,70 @@ fn xmem_range_owned(address: u64, size: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// Zeroes the writable committed pages of `[at, at + len)` (rounded out to
+/// pages), as a decommit followed by a commit would leave them.
+fn zero_decommitted(at: usize, len: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    #[repr(C)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        region: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    unsafe extern "system" {
+        fn VirtualQuery(addr: *const c_void, info: *mut Mbi, len: usize) -> usize;
+    }
+    const COMMIT: u32 = 0x1000;
+    const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80; // RW, WC, XRW, XWC
+    let start = at & !0xfff;
+    let end = (at + len + 0xfff) & !0xfff;
+    let mut cur = start;
+    let mut zeroed = 0u64;
+    while cur < end {
+        let mut m = std::mem::MaybeUninit::<Mbi>::zeroed();
+        // SAFETY: plain query of this process's address space.
+        if unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                m.as_mut_ptr(),
+                std::mem::size_of::<Mbi>(),
+            )
+        } == 0
+        {
+            break;
+        }
+        // SAFETY: filled by VirtualQuery.
+        let m = unsafe { m.assume_init() };
+        let r_end = (m.base + m.region).min(end);
+        if r_end <= cur {
+            break;
+        }
+        if m.state == COMMIT && m.protect & WRITABLE != 0 && m.protect & 0x100 == 0 {
+            // SAFETY: committed writable pages of a range the title owns
+            // and has just given up.
+            unsafe { std::ptr::write_bytes(cur as *mut u8, 0, r_end - cur) };
+            crate::tex_watch::gpu_wrote(cur as u64, (r_end - cur) as u64);
+            zeroed += (r_end - cur) as u64;
+        }
+        cur = r_end;
+    }
+    let n = CALLS.fetch_add(1, Relaxed) + 1;
+    let total = BYTES.fetch_add(zeroed, Relaxed) + zeroed;
+    if n <= 8 || n.is_power_of_two() {
+        crate::crash::log_line(&format!(
+            "XMem decommit #{n}: {at:#x}+{len:#x}, {zeroed:#x} bytes zeroed ({} MiB so far)",
+            total >> 20
+        ));
+    }
+}
+
 pub(crate) unsafe extern "system" fn xmem_virtual_free(
     address: *mut c_void,
     size: usize,
@@ -1475,11 +1565,30 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
     if release == decommit {
         return 0;
     }
+    if release {
+        crate::owner_check::release("XMemVirtualFree", address as u64);
+    }
+    strata_gpu::watch::note(
+        if release { "xm free" } else { "xm decommit" },
+        address as u64,
+        size as u64,
+    );
     if decommit {
         // MEM_DECOMMIT keeps the virtual reservation alive (and a
         // reservation's Tier 1 chunks stay committed while their GPU import
         // exists); only memory this layer handed out can be decommitted.
-        return i32::from(xmem_range_owned(address as u64, size.max(1) as u64));
+        let owned = xmem_range_owned(address as u64, size.max(1) as u64);
+        if owned && size != 0 {
+            // The pages stay committed here, so the next commit
+            // (`kernel_virtual_alloc`, which returns at once for a tracked
+            // range) must find what Windows and the console give a fresh
+            // commit: zeros. Left as they were, the title's allocator handed
+            // out blocks holding the last owner's data (world-load crashes
+            // on repeated 16-byte records, runs G2/G10/G36). vodka and
+            // MiniXS pass the decommit to Windows.
+            zero_decommitted(address as usize, size);
+        }
+        return i32::from(owned);
     }
     crate::d3d12x::invalidate_mapped_ranges();
     let mut outcome = crate::xmem_reserve::RemoveOutcome::Unknown;
@@ -1499,6 +1608,7 @@ pub(crate) unsafe extern "system" fn xmem_virtual_free(
     } = outcome
     {
         forget_views_in(address as u64, len);
+        strata_gpu::watch::event("xm free released", address as u64, len);
         // Free the Tier 1 imports before their pages go away.
         let _ = with_hle(|g| {
             for chunk in chunks {
@@ -2223,6 +2333,9 @@ unsafe extern "system" fn xmem_free_physical_pages(
     let pfns = unsafe { std::slice::from_raw_parts(page_array, num_pages) };
     crate::d3d12x::invalidate_mapped_ranges();
     for &pfn in pfns {
+        if crate::owner_check::enabled() {
+            crate::owner_check::page_freed_while_shown(pfn, &crate::phys_section::shown_at(pfn));
+        }
         crate::phys_home::free(pfn);
         crate::phys_section::free(pfn);
     }
@@ -2876,6 +2989,13 @@ fn hud_enabled() -> bool {
     *HUD.get_or_init(|| crate::envx::var("STRATA_HUD").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// The compile screen over the picture while pipelines are made
+/// (`STRATA_COMPILE_SCREEN=0` hides it).
+fn compile_screen_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_COMPILE_SCREEN").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// The frame's post passes: the HUD with `STRATA_HUD=1`, the ambient clamp
 /// with `STRATA_AMBIENT_CLAMP=<floor>,<max>`.
 fn post_passes(
@@ -2898,6 +3018,14 @@ fn post_passes(
     strata_gpu::display::PostPasses {
         hud,
         ambient: *AMBIENT.get_or_init(strata_gpu::display::AmbientClamp::from_env),
+        banner: compile_screen_on()
+            .then(crate::phase_hold::banner)
+            .flatten()
+            .map(|(headline, made, of)| strata_gpu::banner::CompileBanner {
+                headline: headline.into(),
+                made,
+                of,
+            }),
     }
 }
 static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
@@ -2964,8 +3092,16 @@ unsafe fn presented_resources(count: u32, planes: *const c_void) -> Vec<*mut c_v
         spaces.insert(1, rest);
     }
     log_planes(&resources, &spaces);
+    SCENE_COLOUR_SPACE.store(
+        spaces.first().copied().unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     resources
 }
+
+/// The DXGI colour space of the last present's scene plane (`u32::MAX`:
+/// not read), which decides SDR or HDR output (`Display::mode_for_space`).
+static SCENE_COLOUR_SPACE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// The plane that is the scene, laid first (opaque) with the others over it.
 /// On a Series S the title presents two planes, its interface first: vodka
@@ -3226,6 +3362,7 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
         drop(guard.take());
         drop(guard);
         crate::pipeline_cache::flush();
+        crate::crash::flush_log(std::time::Duration::from_secs(2));
         std::process::exit(0);
     }
     let hotkeys_changed = p.overlay.poll_hotkeys();
@@ -3326,21 +3463,32 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
         if plane == 0 {
             crate::d3d12x::present_target::set_base(&words);
         }
-        let words = textures
+        let resolved = textures
             .resolve_present_words(&p.runner, words, &read)
             .map_err(|e| e.to_string())?;
-        descriptors.push(words);
+        // Read the plane's bytes in the format it was presented in, not the
+        // writer's (sRGB) encoding (vodka `planes.rs`).
+        let view = textures.prepare_present_view(&p.runner, &resolved, &words);
+        descriptors.push((resolved, view));
     }
     let resolve_ms = t_res.elapsed().as_secs_f64() * 1000.0;
     let planes: Vec<_> = descriptors
         .iter()
-        .map(|words| textures.image(words).expect("present plane was uploaded"))
+        .map(|(words, view)| {
+            textures
+                .present_plane_image(words, *view)
+                .expect("present plane was uploaded")
+        })
         .collect();
     let base = planes[0];
     let t_post = std::time::Instant::now();
     let post = post_passes(&p.runner, &p.overlay);
-    // Post passes write the frame: never into a borrowed title surface.
-    let composed = planes.len() > 1 || post.applies_to(base.format);
+    // Post passes write the frame: never into a borrowed title surface. A
+    // plane read in its other encoding is drawn (through the view) too: a
+    // blit reads the image in the format it was made in.
+    let composed = planes.len() > 1
+        || post.applies_to(base.format)
+        || descriptors[0].1.is_some();
     let frame = if !composed {
         base
     } else {
@@ -3365,7 +3513,18 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
         target
     };
     crate::frame_capture::finish(&p.runner, &planes, frame, frame_index);
-    let sample = sample_scene();
+    // Every 30 s as well: the world runs at about a frame a second, so the
+    // frame-count samples never came after it loaded (runs G42-G45).
+    let timed = {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| t.elapsed().as_secs() >= 30);
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
+    };
+    let sample = sample_scene() || timed;
     if sample {
         let counts = strata_gpu::batch::counts();
         let draws = crate::d3d12x::present_target::take();
@@ -3373,6 +3532,9 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
             "scene #{frame_index} submissions/deferred {counts:?} draws {draws:?} {}",
             crate::d3d12x::present_target::summary()
         ));
+        if let Some(dir) = scene_probe_dir() {
+            crate::d3d12x::present_target::request_probe(dir, frame_index);
+        }
     }
     if sample || frame_index.is_multiple_of(1200) {
         log_plane_pixels(&p.runner, &planes, frame, frame_index);
@@ -3395,6 +3557,10 @@ fn show(resources: &[*mut c_void], frame_index: u64) -> Result<bool, String> {
     };
     let present_started = p.overlay.menu.advisor_visible.then(std::time::Instant::now);
     let t_pres = std::time::Instant::now();
+    display.set_source_colour_space(
+        Some(SCENE_COLOUR_SPACE.load(std::sync::atomic::Ordering::Relaxed))
+            .filter(|&c| c != u32::MAX),
+    );
     let shown = display.present(&p.runner, frame, w, h);
     let pres_ms = t_pres.elapsed().as_secs_f64() * 1000.0;
     if let Some((n, t0, gap_ms, last_end)) = trace_show {
@@ -3690,6 +3856,9 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
                     crate::d3d12x::list_timing::take(),
                     strata_gpu::texture::bind_stats::take()
                 ));
+                if let Some(line) = strata_gpu::gpu_times::report() {
+                    crate::crash::log_line(&line);
+                }
                 *rate = Some((now, frame_idx));
             }
             Some(_) => {}
@@ -5754,6 +5923,7 @@ unsafe extern "system" fn xlaunch_new_game(exe: *const u8, args: *const u8, _use
         crate::gdk_services::c_string(exe),
         crate::gdk_services::c_string(args)
     ));
+    crate::crash::flush_log(std::time::Duration::from_secs(2));
     std::process::exit(0);
 }
 

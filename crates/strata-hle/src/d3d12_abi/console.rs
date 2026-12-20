@@ -2008,13 +2008,13 @@ unsafe extern "system" fn cl_write64_x(this: *mut c_void, va: u64, value: u64) {
     record(this, ThinCommand::WriteU64 { va, value });
 }
 
-/// `OMSetFrontAndBackStencilRef(front, back)`: one reference for both faces.
+/// `OMSetFrontAndBackStencilRef(front, back)`: a reference per face.
 unsafe extern "system" fn cl_om_set_front_and_back_stencil_ref(
     this: *mut c_void,
     front: u32,
-    _back: u32,
+    back: u32,
 ) {
-    record(this, ThinCommand::SetStencilRef(front));
+    record(this, ThinCommand::SetFrontAndBackStencilRef(front, back));
 }
 
 /// `DriverHintX(feature, value)`: no hints are taken.
@@ -2061,7 +2061,25 @@ unsafe extern "system" fn cl_dispatch_mesh_x(
 
 /// `Barrier(group count, groups)` (enhanced barriers): the replay runs in
 /// order with its own synchronisation, as for `ResourceBarrier`.
-unsafe extern "system" fn cl_barrier_groups(_this: *mut c_void, _count: u32, _groups: *const u8) {}
+unsafe extern "system" fn cl_barrier_groups(this: *mut c_void, count: u32, _groups: *const u8) {
+    if count != 0 {
+        unsafe { cl_sync_full(this) };
+    }
+}
+
+/// The title's wait for earlier work or cache action (`SyncBottomOfPipeX`
+/// vt+0x420, `SyncTopOfPipeX` vt+0x418, `FlushPipelineX`, an enhanced
+/// `Barrier`): one full barrier in the replay, ALL to ALL, which also makes
+/// the next compute dispatch wait for the ones before it (vodka
+/// `barriers.rs` `sync_wait`). The batched replay leaves barriers out
+/// between compute dispatches otherwise: dispatches writing indirect
+/// arguments ran alongside the clamp that read them, and every emulated
+/// mesh draw read zero groups (run G74).
+unsafe extern "system" fn cl_sync_full(this: *mut c_void) {
+    const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
+    let mut thin = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
+    thin.resource_barrier(0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0);
+}
 
 /// The marked console graphics command list table.
 pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
@@ -2101,7 +2119,7 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[66] = slot!(list_noop); // SetOcclusionQueryControlX
     vt[67] = slot!(list_noop); // SetPerfectOcclusionQueriesX
     vt[68] = slot!(list_noop); // SetHiStencilControlX
-    vt[69] = slot!(list_noop); // FlushPipelineX
+    vt[69] = slot!(cl_sync_full); // FlushPipelineX
     vt[70] = pc[CMDLIST_SLOT_OM_SET_DEPTH_BOUNDS]; // OMSetDepthBoundsX
     vt[71] = slot!(cl_write32_bottom_of_pipe_x);
     vt[72] = slot!(cl_write64_bottom_of_pipe_x);
@@ -2139,8 +2157,8 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[127] = pc[CMDLIST_SLOT_RS_SET_SHADING_RATE_IMAGE];
     vt[129] = pc[CMDLIST_SLOT_DISPATCH_MESH];
     vt[128] = slot!(list_noop); // RSSetShadingRateX: every pixel shaded
-    vt[131] = slot!(list_noop); // SyncTopOfPipeX
-    vt[132] = slot!(list_noop); // SyncBottomOfPipeX
+    vt[131] = slot!(cl_sync_full); // SyncTopOfPipeX (vt+0x418)
+    vt[132] = slot!(cl_sync_full); // SyncBottomOfPipeX (vt+0x420)
     vt[137] = slot!(cl_write32_bottom_of_pipe2_x);
     vt[138] = slot!(cl_write64_bottom_of_pipe2_x);
     vt[139] = slot!(cl_reset_x);

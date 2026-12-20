@@ -7,7 +7,7 @@
 //! pipeline without taking any locks.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Number of concurrent pipeline-compilation slots tracked lock-free.
@@ -111,6 +111,7 @@ pub struct PipelineInFlightGuard {
     kind: PipelineKind,
     hash_a: u64,
     hash_b: u64,
+    _driver_job: DriverJob,
 }
 
 impl PipelineInFlightGuard {
@@ -118,6 +119,7 @@ impl PipelineInFlightGuard {
     /// pipeline creation call. Best-effort: if all 64 slots are busy, returns a
     /// no-op guard without blocking.
     pub fn enter(kind: PipelineKind, stage_mask: u32, hash_a: u64, hash_b: u64) -> Self {
+        let driver_job = DriverJob::acquire();
         let tid = current_tid();
         let now_ms = monotonic_ms();
         let packed = (u64::from(kind as u8) << 32) | u64::from(stage_mask);
@@ -142,6 +144,55 @@ impl PipelineInFlightGuard {
             kind,
             hash_a,
             hash_b,
+            _driver_job: driver_job,
+        }
+    }
+}
+
+/// Driver pipeline compiles allowed in flight across every pool (0: no
+/// limit). AMD's Windows driver compiler can crash with more than eight
+/// jobs at once (vodka `pipeline/make.rs`, larp #208); Strata's precompile
+/// workers (8), draw-time graphics builds (4) and compute builds (4) each
+/// capped only themselves, up to 16 together.
+static DRIVER_JOB_CAP: AtomicUsize = AtomicUsize::new(0);
+static DRIVER_JOBS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static DRIVER_JOB_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Sets the process-wide driver compile job cap (`STRATA_DRIVER_JOBS`
+/// overrides `default`; 0 lifts it).
+pub fn set_driver_job_cap(default: usize) {
+    let cap = crate::envx::var("STRATA_DRIVER_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default);
+    DRIVER_JOB_CAP.store(cap, Ordering::Relaxed);
+}
+
+struct DriverJob(bool);
+
+impl DriverJob {
+    fn acquire() -> Self {
+        let cap = DRIVER_JOB_CAP.load(Ordering::Relaxed);
+        if cap == 0 {
+            return Self(false);
+        }
+        let mut jobs = DRIVER_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        while *jobs >= cap {
+            jobs = DRIVER_JOB_FREED
+                .wait(jobs)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *jobs += 1;
+        Self(true)
+    }
+}
+
+impl Drop for DriverJob {
+    fn drop(&mut self) {
+        if self.0 {
+            let mut jobs = DRIVER_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            *jobs = jobs.saturating_sub(1);
+            DRIVER_JOB_FREED.notify_one();
         }
     }
 }

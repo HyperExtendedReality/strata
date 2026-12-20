@@ -20,8 +20,36 @@ struct ClampIndirectPush {
     uint mode;
     uint param0;
     uint param1;
-    uint _pad;
+    // Work all the records of one submission may run (MiniXS indirect.rs
+    // BUDGET: threads, a dispatch group counted as 64, a mesh group as 128,
+    // a draw as vertices x instances); 0 = no budget.
+    uint budget_limit;
+    // A u32 the clamps of one submission share (zeroed before the first).
+    uint64_t budget_bda;
 };
+
+// Charges `cost` to the submission's budget. A record that does not fit
+// whole runs empty (MiniXS: thousands of records each under the per-record
+// bounds still ran for seconds and the host reset the GPU).
+bool charge(uint cost) {
+    if (cost == 0u || pc.budget_bda == 0ul || pc.budget_limit == 0u) {
+        return true;
+    }
+    uint *budget = (uint *)pc.budget_bda;
+    uint cur = budget[0];
+    for (uint attempt = 0u; attempt < 64u; ++attempt) {
+        if (cur >= pc.budget_limit || cost > pc.budget_limit - cur) {
+            return false;
+        }
+        uint prev = 0u;
+        InterlockedCompareExchange(budget[0], cur, cur + cost, prev);
+        if (prev == cur) {
+            return true;
+        }
+        cur = prev;
+    }
+    return false;
+}
 
 [[vk::push_constant]]
 ConstantBuffer<ClampIndirectPush> pc;
@@ -51,7 +79,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint gy = src[1];
         uint gz = src[2];
         uint64_t total = uint64_t(gx) * uint64_t(gy) * uint64_t(gz);
-        bool ok = (gx > 0 && gy > 0 && gz > 0 && gx <= 65535 && gy <= 65535 && gz <= 65535 && total <= 4194304);
+        bool ok = (gx > 0 && gy > 0 && gz > 0 && gx <= 65535 && gy <= 65535 && gz <= 65535 && total <= 1048576);
+        ok = ok && charge(uint(total) * 64u);
         dst[0] = ok ? gx : 0;
         dst[1] = ok ? gy : 0;
         dst[2] = ok ? gz : 0;
@@ -63,7 +92,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
         uint v = src[0];
         uint inst = src[1];
-        bool ok = (v > 0 && inst > 0 && v <= 16777216 && inst <= 65536);
+        uint64_t total_v = uint64_t(v) * uint64_t(inst);
+        bool ok = (v > 0 && inst > 0 && v <= 8388608 && inst <= 65536 && total_v <= 67108864);
+        ok = ok && charge(uint(total_v));
         dst[0] = ok ? v : 0;
         dst[1] = ok ? inst : 0;
         dst[2] = ok ? src[2] : 0;
@@ -78,14 +109,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
         uint gx = src[0];
         uint gy = src[1];
         uint gz = src[2];
-        // Normalize 1D mesh dispatches (matching normalize_dispatch_mesh_1d).
-        if (gx > 0 && (gy == 0 || gz == 0)) {
+        // A console mesh dispatch has one dimension: the hardware runs x
+        // groups whatever the record's second and third dwords hold (the
+        // title's tessellation cull writes (x, 0, 0, 0); DarlingLucia /
+        // clancy-larp `emit/by_hash/code.rs`, CalcChunkOffsets). Matches
+        // normalize_dispatch_mesh_1d.
+        if (gx > 0) {
             gy = 1;
             gz = 1;
         }
         uint cap = pc.param0 > 0 ? min(pc.param0, 65535u) : 65535u;
         bool ok = (gx > 0 && gy == 1 && gz == 1 && gx <= 65535u);
         uint clamped_x = ok ? min(gx, cap) : 0;
+        if (clamped_x > 0u && !charge(clamped_x * 128u)) {
+            clamped_x = 0u;
+        }
         dst[0] = clamped_x;
         dst[1] = clamped_x > 0 ? 1 : 0;
         dst[2] = clamped_x > 0 ? 1 : 0;
@@ -103,7 +141,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
         }
         uint v = src[0];
         uint inst = src[1];
-        bool ok = (v > 0 && inst > 0 && v <= 16777216 && inst <= 65536);
+        uint64_t total_v = uint64_t(v) * uint64_t(inst);
+        bool ok = (v > 0 && inst > 0 && v <= 8388608 && inst <= 65536 && total_v <= 67108864);
+        ok = ok && charge(uint(total_v));
         dst[0] = ok ? v : 0;
         dst[1] = ok ? inst : 0;
         dst[2] = ok ? src[2] : 0;

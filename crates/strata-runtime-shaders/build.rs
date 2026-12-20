@@ -20,6 +20,7 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
     ("dirty_hash.slang", "dirty_hash.spv", "main", "compute"),
     ("mirror_diff.slang", "mirror_diff.spv", "main", "compute"),
     ("detile.slang", "detile.spv", "main", "compute"),
+    ("table_retile.slang", "table_retile.spv", "main", "compute"),
     ("bvh_oracle.slang", "bvh_oracle.spv", "main", "compute"),
     ("ray_probe.slang", "ray_probe.spv", "main", "compute"),
     ("bma_mapping.slang", "bma_mapping.spv", "main", "compute"),

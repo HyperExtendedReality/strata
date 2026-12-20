@@ -188,6 +188,35 @@ pub fn analyze_wave_liveness(program: &[DecodedInst]) -> WaveAnalysis {
     result
 }
 
+/// The console wave size of programs whose container said it (record flags
+/// bit 5, [`crate::container::FSSM_RECORD_WAVE32`]), by their code words.
+/// [`analyze_wave_liveness`] can only guess it: `s_cbranch_execz` alone made
+/// a wave32 program "wave64", so a wave32 mesh program took its wave index
+/// as `tid >> 6` and counted `v_mbcnt` over a 64-lane host wave (vodka
+/// reads the flag: `larp-shader/src/native.rs`, `lane_index`).
+static CONSOLE_WAVE: std::sync::RwLock<Option<std::collections::HashMap<u64, u32>>> =
+    std::sync::RwLock::new(None);
+
+/// Records `words`' console wave size (32 or 64).
+pub fn note_console_wave(words: &[u32], wave64: bool) {
+    let key = crate::cache::hash_rdna2(words);
+    let mut g = CONSOLE_WAVE.write().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default)
+        .insert(key, if wave64 { 64 } else { 32 });
+}
+
+/// `words`' console wave size as its container gave it: 32, 64, or 0 when
+/// no container was seen.
+pub fn console_wave(words: &[u32]) -> u32 {
+    let key = crate::cache::hash_rdna2(words);
+    CONSOLE_WAVE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key).copied())
+        .unwrap_or(0)
+}
+
 /// Strategy for lowering console Wave64 shaders onto 32-lane host GPUs (or
 /// Wave32 shaders onto 64-lane AMD GPUs).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

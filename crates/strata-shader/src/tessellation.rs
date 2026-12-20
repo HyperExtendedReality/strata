@@ -626,6 +626,16 @@ pub fn translate_hull_rdna2(
     words: &[u32],
     base_desc: &HullShaderDesc,
 ) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
+    translate_hull_rdna2_slots(words, base_desc, (0, 0))
+}
+
+/// [`translate_hull_rdna2`] with its images in texture and storage slots
+/// from `slots` (`(texture, storage)` bases: after the other stages').
+pub fn translate_hull_rdna2_slots(
+    words: &[u32],
+    base_desc: &HullShaderDesc,
+    slots: (u32, u32),
+) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
     let mut registers = Registers::new();
     let mut factors = [None; 6];
     let mut descriptor = None;
@@ -673,7 +683,7 @@ pub fn translate_hull_rdna2(
         }
     }
     if needs_dynamic_ssa {
-        return translate_hull_dynamic(&program, base_desc, words);
+        return translate_hull_dynamic(&program, base_desc, words, slots);
     }
     let mut desc = *base_desc;
     if descriptor.is_some() {
@@ -700,6 +710,7 @@ fn translate_hull_dynamic(
     program: &[crate::rdna2::DecodedInst],
     desc: &HullShaderDesc,
     words: &[u32],
+    slots: (u32, u32),
 ) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
     let factor_srsrc = program.iter().find_map(|di| match di.inst {
         Inst::BufferStore {
@@ -715,6 +726,8 @@ fn translate_hull_dynamic(
     let opts = crate::ssa::BuildOptions {
         stage: crate::ssa::Stage::TessControl,
         tess_factor_srsrc: factor_srsrc,
+        texture_slot_base: slots.0,
+        storage_slot_base: slots.1,
         ..Default::default()
     };
     let wave = crate::wave::analyze_wave_liveness(program);
@@ -757,6 +770,15 @@ pub fn translate_domain_rdna2(
     words: &[u32],
     desc: &DomainShaderDesc,
 ) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
+    translate_domain_rdna2_slots(words, desc, (0, 0))
+}
+
+/// [`translate_domain_rdna2`] with its images in slots from `slots`.
+pub fn translate_domain_rdna2_slots(
+    words: &[u32],
+    desc: &DomainShaderDesc,
+    slots: (u32, u32),
+) -> Result<Vec<u32>, crate::rdna2::DecodeError> {
     let mut registers = Registers::new();
     let mut position = [None; 4];
     let mut export = None;
@@ -790,6 +812,8 @@ pub fn translate_domain_rdna2(
         // v3; control points come from memory through the body's loads.
         let opts = crate::ssa::BuildOptions {
             stage: crate::ssa::Stage::TessEval,
+            texture_slot_base: slots.0,
+            storage_slot_base: slots.1,
             ..Default::default()
         };
         let wave = crate::wave::analyze_wave_liveness(&program);

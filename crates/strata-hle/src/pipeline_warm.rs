@@ -113,6 +113,55 @@ struct Queue {
 
 static RDNA2_MESH_PSO_LOCK: Mutex<()> = Mutex::new(());
 
+/// Jobs and recipes ever queued (for the compile screen's "made / of").
+static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The live precompiler's queue, for [`status`].
+static LIVE: Mutex<Option<std::sync::Weak<(Mutex<Queue>, Condvar)>>> = Mutex::new(None);
+
+/// `(queued ever, still to make)`: jobs queued or being made plus recipes
+/// not yet taken. `(0, 0)` without a precompiler.
+pub(crate) fn status() -> (u64, u64) {
+    let Some(queue) = LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+    else {
+        return (0, 0);
+    };
+    let q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        ENQUEUED.load(std::sync::atomic::Ordering::Relaxed),
+        (q.pending.len() + q.recipes.len()) as u64,
+    )
+}
+
+/// Whether workers pause while the title's own thread builds a compute
+/// pipeline (`STRATA_PSO_YIELD=1`; off by default). Pausing left the whole
+/// pool idle through each 20-40 s compile a dispatch waited for (run G42:
+/// eight in a row); vodka's pool keeps building.
+fn yield_to_live_compiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var("STRATA_PSO_YIELD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Precompile workers that keep taking jobs once the world runs
+/// (`STRATA_IN_WORLD_PSO_WORKERS`; unset: all of them). Vodka defaults to
+/// `(logical / 6).clamp(1, 3)` so the title's threads keep their cores;
+/// here that would slow the compiles the world still waits for.
+fn in_world_cap() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = crate::envx::var("STRATA_IN_WORLD_PSO_WORKERS").ok()?;
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("vodka") {
+            let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+            return Some((logical / 6).clamp(1, 3));
+        }
+        raw.parse::<usize>().ok().map(|n| n.max(1))
+    })
+}
+
 /// Maximum number of queued background PSO warm-up jobs. Every compute
 /// pipeline the title creates is made here before its first dispatch
 /// (MiniXS `pipeline/make.rs` queues them all): at 256 the rest were
@@ -141,6 +190,28 @@ fn pso_worker_count(is_amd_windows: bool) -> usize {
     )
 }
 
+/// Moves the calling worker between normal and helper priority.
+fn set_boosted(boosted: &mut bool, want: bool) {
+    if *boosted == want {
+        return;
+    }
+    *boosted = want;
+    if want {
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            unsafe extern "system" {
+                fn GetCurrentThread() -> *mut c_void;
+                fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+            }
+            // SAFETY: the calling thread's pseudo-handle; 0 is NORMAL.
+            unsafe { SetThreadPriority(GetCurrentThread(), 0) };
+        }
+    } else {
+        crate::cores::apply_helper_priority_for_current_thread();
+    }
+}
+
 pub(crate) struct Precompiler {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
@@ -161,9 +232,21 @@ impl Precompiler {
                     // Leave PSO compile threads unbound from the primary CCD at
                     // below-normal priority so they never starve title threads.
                     crate::cores::apply_helper_priority_for_current_thread();
+                    let mut boosted = false;
                     let (lock, ready) = &*worker_queue;
                     loop {
-                        if let Some(live_runner) = runner.upgrade()
+                        // Vodka `in_world_worker_cap` (opt-in here): past the
+                        // cap, a worker takes nothing once the world runs,
+                        // unless a dispatch waits on a compile.
+                        if in_world_cap().is_some_and(|cap| idx >= cap)
+                            && crate::phase_hold::in_world()
+                            && !runner.upgrade().is_some_and(|r| r.has_live_compiles())
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+                        if yield_to_live_compiles()
+                            && let Some(live_runner) = runner.upgrade()
                             && live_runner.has_live_compiles()
                         {
                             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -187,7 +270,13 @@ impl Precompiler {
                                 let next = queue
                                     .jobs
                                     .iter()
-                                    .position(|job| matches!(job.key, Key::Compute(_)))
+                                    // Compute first: a dispatch whose pipeline is
+                                    // not made holds the frame for it, as an
+                                    // emulated mesh PSO's expansion pass does.
+                                    .position(|job| {
+                                        matches!(job.key, Key::Compute(_))
+                                            || job.pipeline.mesh_emu.is_some()
+                                    })
                                     .unwrap_or(0);
                                 let job = queue.jobs.remove(next).unwrap();
                                 WorkItem::Pipeline(
@@ -201,6 +290,13 @@ impl Precompiler {
                         let Some(runner) = runner.upgrade() else {
                             return;
                         };
+                        // Vodka `boost_pipeline_owner`: at normal priority while
+                        // the title waits for the queue (the render-phase hold)
+                        // or a dispatch waits on a compile, else below normal.
+                        set_boosted(
+                            &mut boosted,
+                            crate::phase_hold::holding() || runner.has_live_compiles(),
+                        );
                         let (job, serialize_mesh) = match work {
                             WorkItem::Recipe(path) => {
                                 if runner.warm_recipe_file(&path)
@@ -234,6 +330,35 @@ impl Precompiler {
                                     .pipeline_for(&pipeline.spirv, None)
                                     .map(|_| ())
                                     .map_err(|e| e.to_string())
+                            } else if let Some(emu) = &pipeline.mesh_emu {
+                                // An emulated mesh PSO (no VK_EXT_mesh_shader):
+                                // its compute expansion and the VS + PS pipeline
+                                // the draw uses. Before G141 neither was made
+                                // here (`mesh` and `vertex` are None), so each
+                                // compute pass held the frame at its first
+                                // dispatch (G140: 10-40 s apiece) and each
+                                // draw was left out until its pipeline was
+                                // built (vodka `pipeline/make.rs` queues every
+                                // pipeline the title creates).
+                                runner
+                                    .pipeline_for(&emu.compute, None)
+                                    .map_err(|e| e.to_string())?;
+                                let mut state = pipeline.gfx.clone().unwrap_or_default();
+                                state.topology = vk::PrimitiveTopology::TRIANGLE_LIST;
+                                runner.with_stage_hashes(emu.vertex_hash, pipeline.spirv_hash, || {
+                                    runner.precompile_graphics(
+                                        GraphicsStages::Classic {
+                                            vs: &emu.vertex,
+                                            hs: None,
+                                            ds: None,
+                                            gs: None,
+                                            ps: &pipeline.spirv,
+                                        },
+                                        &job.formats,
+                                        &state,
+                                    )
+                                })
+                                .map_err(|e| e.to_string())
                             } else if let Some(mesh) = &pipeline.mesh {
                                 let _mesh_guard = serialize_mesh.then(|| {
                                     RDNA2_MESH_PSO_LOCK
@@ -337,6 +462,7 @@ impl Precompiler {
         if workers.is_empty() {
             return None;
         }
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&queue));
         Some(Self { queue, workers })
     }
 
@@ -346,6 +472,7 @@ impl Precompiler {
         }
         let (lock, ready) = &*self.queue;
         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        ENQUEUED.fetch_add(recipes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         queue.recipes.extend(recipes);
         ready.notify_all();
     }
@@ -364,6 +491,8 @@ impl Precompiler {
             pipeline.geometry.as_deref(),
             pipeline.task.as_deref(),
             pipeline.mesh.as_deref(),
+            pipeline.mesh_emu.as_ref().map(|e| e.compute.as_slice()),
+            pipeline.mesh_emu.as_ref().map(|e| e.vertex.as_slice()),
         ]
         .into_iter()
         .flatten()
@@ -380,6 +509,7 @@ impl Precompiler {
             return;
         }
         if queue.pending.len() < MAX_PENDING_JOBS && queue.pending.insert(key) {
+            ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             queue.jobs.push_back(Job {
                 key,
                 pipeline: pipeline.clone(),

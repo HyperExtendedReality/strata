@@ -215,6 +215,16 @@ pub fn alloc(pfns: &[u64]) -> bool {
     true
 }
 
+/// The slots showing page `pfn` now (empty if no section backs it).
+pub fn shown_at(pfn: u64) -> Vec<u64> {
+    with(|s| {
+        s.pages
+            .get(&pfn)
+            .and_then(|b| s.views.get(&b.key()).cloned())
+            .unwrap_or_default()
+    })
+}
+
 /// Page `pfn` was freed. Views of it stay until their slots change (the
 /// section lives while any view does).
 pub fn free(pfn: u64) {
@@ -841,10 +851,12 @@ mod os {
 
     /// Commits `[at, at + len)` of a view of a reserved section.
     pub fn commit(at: u64, len: u64) -> bool {
-        // SAFETY: a view of one of our reserved sections.
-        unsafe {
-            !VirtualAlloc(at as *mut c_void, len as usize, MEM_COMMIT, PAGE_READWRITE).is_null()
-        }
+        crate::commit_retry::commit("section pages", || {
+            // SAFETY: a view of one of our reserved sections.
+            unsafe {
+                !VirtualAlloc(at as *mut c_void, len as usize, MEM_COMMIT, PAGE_READWRITE).is_null()
+            }
+        })
     }
 
     /// Whether the page at `va` is a reserved page of a mapped view.
@@ -921,19 +933,21 @@ mod os {
     }
 
     pub fn replace_private(at: u64) -> bool {
-        // SAFETY: `at` is a placeholder of exactly one page.
-        unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                at as *mut c_void,
-                PAGE as usize,
-                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
-            ) as u64
-                == at
-        }
+        crate::commit_retry::commit("a private page", || {
+            // SAFETY: `at` is a placeholder of exactly one page.
+            unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    at as *mut c_void,
+                    PAGE as usize,
+                    MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                ) as u64
+                    == at
+            }
+        })
     }
 
     pub fn free_keep_placeholder(at: u64) -> bool {

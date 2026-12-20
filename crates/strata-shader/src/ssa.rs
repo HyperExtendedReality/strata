@@ -680,6 +680,11 @@ pub struct StageConfig {
     pub use_thread_dimensions: bool,
     /// Emit opt-in non-atomic bindless feedback store `feedback_bda[slot] = 1u`.
     pub bindless_feedback: bool,
+    /// The console wave size from the program's container (32 or 64; 0 =
+    /// unknown, guessed). A wave32 program in a workgroup stage runs on
+    /// 64-lane host waves as two console waves: lanes, ballots and lane
+    /// reads stay within each 32-lane half ([`crate::wave::console_wave`]).
+    pub console_wave: u32,
     /// Selected Wave64-on-Wave32 / Wave32-on-Wave64 lowering strategy.
     pub wave_strategy: crate::wave::WaveLoweringStrategy,
     /// Pixel shader requests `SV_SampleIndex` (`BuiltIn SampleId` / `Capability SampleRateShading`).
@@ -814,6 +819,11 @@ pub struct BuildOptions {
     pub use_thread_dimensions: bool,
     /// Emit opt-in non-atomic bindless feedback store `feedback_bda[slot] = 1u`.
     pub bindless_feedback: bool,
+    /// The console wave size from the program's container (32 or 64; 0 =
+    /// unknown, guessed). A wave32 program in a workgroup stage runs on
+    /// 64-lane host waves as two console waves: lanes, ballots and lane
+    /// reads stay within each 32-lane half ([`crate::wave::console_wave`]).
+    pub console_wave: u32,
     /// Selected Wave64-on-Wave32 / Wave32-on-Wave64 lowering strategy.
     pub wave_strategy: crate::wave::WaveLoweringStrategy,
     /// Pixel shader requests `SV_SampleIndex` (`BuiltIn SampleId` / `Capability SampleRateShading`).
@@ -845,6 +855,11 @@ pub struct BuildOptions {
     /// Non-sequential image address registers by instruction dword offset
     /// ([`crate::rdna2::nsa_addresses`]).
     pub nsa_addresses: std::collections::HashMap<usize, Vec<u8>>,
+    /// Mesh: what the group id in `v5` arrives multiplied by on console,
+    /// `max(threads, max vertices, max primitives)`; the program divides
+    /// by it (vodka `larp-shader` `emit/mod.rs` `mesh_stride`,
+    /// `Input::MeshGroup`). `0`: the raw group id.
+    pub mesh_group_stride: u32,
 }
 
 /// The pipeline stage a module is built for.
@@ -1524,6 +1539,25 @@ impl Builder {
         Ok(())
     }
 
+    /// A mesh (NGG) program's merged wave info in `s3`: the wave's index
+    /// in its thread group at bits 24-27 (vodka `larp-shader` `io.rs`,
+    /// `Input::MergedWaveInfo`; the lane counts it also holds on console
+    /// are read by no program). Unset, `s3` read as push constant 3: every
+    /// wave of a group computed wave 0's vertices and primitives.
+    fn seed_mesh_wave_info(&mut self, wave64: bool) {
+        if self.m.stage != Stage::Mesh {
+            return;
+        }
+        let tid = self.m.emit(0, Ty::U32, SsaOp::LocalThreadIndex);
+        let shift = self
+            .m
+            .emit(0, Ty::U32, SsaOp::ConstU32(if wave64 { 6 } else { 5 }));
+        let wave = self.m.emit(0, Ty::U32, SsaOp::LshrU32(tid, shift));
+        let k24 = self.m.emit(0, Ty::U32, SsaOp::ConstU32(24));
+        let info = self.m.emit(0, Ty::U32, SsaOp::ShlU32(wave, k24));
+        self.sgpr.insert(3, info);
+    }
+
     fn read_sgpr(&mut self, idx: u8) -> ValueId {
         if let Some(&v) = self.sgpr.get(&idx) {
             return v;
@@ -1782,7 +1816,31 @@ impl Builder {
         } else {
             self.vcc_lane
         };
-        let new_lane = if self.m.stage.has_workgroup() {
+        let console_wave32 = self.m.stage_config.console_wave == 32;
+        let new_lane = if self.m.stage.has_workgroup() && console_wave32 && is_hi {
+            // A wave32 program has no upper half: lanes keep their bit.
+            old_lane
+        } else if self.m.stage.has_workgroup() && console_wave32 {
+            // Each console wave is 32 lanes of the host wave: the low word
+            // holds every lane's bit (lane = thread index & 31).
+            let local_idx = self.m.emit(b, Ty::U32, SsaOp::LocalThreadIndex);
+            let c31 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(31));
+            let c1 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(1));
+            let c0 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+            let bit_pos = self.m.emit(b, Ty::U32, SsaOp::AndU32(local_idx, c31));
+            let shifted = self.m.emit(b, Ty::U32, SsaOp::LshrU32(val_u32, bit_pos));
+            let bit = self.m.emit(b, Ty::U32, SsaOp::AndU32(shifted, c1));
+            self.m.emit(
+                b,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: CmpOp::Ne,
+                    ty: CmpType::U32,
+                    a: bit,
+                    b: c0,
+                },
+            )
+        } else if self.m.stage.has_workgroup() {
             let local_idx = self.m.emit(b, Ty::U32, SsaOp::LocalThreadIndex);
             let c63 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(63));
             let c31 = self.m.emit(b, Ty::U32, SsaOp::ConstU32(31));
@@ -2206,6 +2264,240 @@ impl Builder {
             .emit(blk, Ty::Bool, SsaOp::LogicalOr(check, unchecked));
         self.m
             .emit(blk, Ty::Bool, SsaOp::LogicalAnd(not_null, check))
+    }
+
+    /// Whether a MUBUF store or atomic lies in its V#'s range, by the V#'s
+    /// `OOB_SELECT`, as XSEmu measured RDNA2 (`translate/memory.rs`
+    /// `BufferAt::holds`; [`store_in_range`] is the same rule on the CPU):
+    /// 0 index below `num_records` and the dword's end within the stride,
+    /// 1 index below `num_records`, 2 `num_records` not 0, 3 (raw) the
+    /// dword's end, from VGPR + immediate + **SGPR** offset, within
+    /// `num_records`; a raw buffer does not check `stride * index`.
+    ///
+    /// The console drops what fails; titles rely on it (culled items
+    /// written past a list's end, runs G36/G40). The rule before G130
+    /// counted `stride * index` and left out `soffset` in raw mode, and
+    /// measured bytes against `num_records` for a stride of 0 in modes 0
+    /// and 1, so it dropped stores the console makes (the culling chain's
+    /// counts stayed 0: G129, 53 of 61 indirect mesh draws empty) and kept
+    /// ones it drops. Only the access's first dword is measured.
+    fn mubuf_store_in_range(
+        &mut self,
+        srsrc: u8,
+        vaddr: u8,
+        soffset: Operand,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+    ) -> ValueId {
+        if !crate::cache::MEASURED_STORE_RANGE {
+            return self.mubuf_store_in_range_g41(srsrc, vaddr, offset, offen, idxen);
+        }
+        let r1 = self.read_sgpr(srsrc + 1);
+        let records = self.read_sgpr(srsrc + 2);
+        let r3 = self.read_sgpr(srsrc + 3);
+        let s_off = self.read_op_u32(soffset);
+        let blk = self.cur_block;
+        let zero = self.konst(0);
+        let four = self.konst(4);
+        let sixteen = self.konst(16);
+        let stride_mask = self.konst(0x3fff);
+        let oob_shift = self.konst(28);
+        let three = self.konst(3);
+        let one = self.konst(1);
+        let two = self.konst(2);
+        let cmp = |b: &mut Self, op: CmpOp, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op,
+                    ty: CmpType::U32,
+                    a: x,
+                    b: y,
+                },
+            )
+        };
+        let and = |b: &mut Self, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(x, y))
+        };
+        let or = |b: &mut Self, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(x, y))
+        };
+        // `at + 4 <= limit` without wrapping: `limit >= 4 && at <= limit - 4`.
+        let dword_within = |b: &mut Self, at: ValueId, limit: ValueId| {
+            let room = cmp(b, CmpOp::Ge, limit, four);
+            let blk = b.cur_block;
+            let last = b.m.emit(blk, Ty::U32, SsaOp::SubU32(limit, four));
+            let fits = cmp(b, CmpOp::Le, at, last);
+            and(b, room, fits)
+        };
+        let stride = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(r1, sixteen));
+        let stride = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::AndU32(stride, stride_mask));
+        let oob = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(r3, oob_shift));
+        let oob = self.m.emit(blk, Ty::U32, SsaOp::AndU32(oob, three));
+        let index = if idxen { self.read_vgpr(vaddr) } else { zero };
+        let imm = self.konst(u32::from(offset));
+        let bytes = if offen {
+            let v = self.read_vgpr(if idxen { vaddr + 1 } else { vaddr });
+            let blk = self.cur_block;
+            self.m.emit(blk, Ty::U32, SsaOp::AddU32(v, imm))
+        } else {
+            imm
+        };
+        let blk = self.cur_block;
+        let raw_at = self.m.emit(blk, Ty::U32, SsaOp::AddU32(bytes, s_off));
+        let index_in = cmp(self, CmpOp::Lt, index, records);
+        let in_stride = dword_within(self, bytes, stride);
+        let structured = and(self, index_in, in_stride);
+        let raw = dword_within(self, raw_at, records);
+        let not_null = cmp(self, CmpOp::Ne, records, zero);
+        let is0 = cmp(self, CmpOp::Eq, oob, zero);
+        let is1 = cmp(self, CmpOp::Eq, oob, one);
+        let is2 = cmp(self, CmpOp::Eq, oob, two);
+        let is3 = cmp(self, CmpOp::Eq, oob, three);
+        let ok = and(self, is0, structured);
+        let one_ok = and(self, is1, index_in);
+        let ok = or(self, ok, one_ok);
+        let two_ok = and(self, is2, not_null);
+        let ok = or(self, ok, two_ok);
+        let three_ok = and(self, is3, raw);
+        let measured = or(self, ok, three_ok);
+        // Containment (Strata's own, not the console's): the dword must
+        // also lie inside the V#'s buffer. The D3D12 siblings (vodka,
+        // MiniXS, Darner) store through host views whose size the API
+        // enforces, so no index reaches past one; Strata stores to the
+        // address itself, and the measured rule lets a raw buffer's
+        // `stride * index` and a stride-0 view's offset run past the end.
+        // With an index Strata got wrong (an input it cannot emulate yet),
+        // that store landed in title heap: G132, a fence list overwritten
+        // (+0x4e9b54a). Structured: the element below `num_records` and the
+        // offset's dword within the stride. Raw or stride 0: the whole byte
+        // position (`stride * index` + offsets) within `num_records`.
+        let has_stride = cmp(self, CmpOp::Ne, stride, zero);
+        let not_raw = cmp(self, CmpOp::Ne, oob, three);
+        let structured_view = and(self, has_stride, not_raw);
+        let in_element = dword_within(self, bytes, stride);
+        let structured_in = and(self, index_in, in_element);
+        // `stride * index` cannot wrap: stride < 2^14, index < 2^18.
+        let limit = self.konst(1 << 18);
+        let index_small = cmp(self, CmpOp::Lt, index, limit);
+        let blk = self.cur_block;
+        let scaled = self.m.emit(blk, Ty::U32, SsaOp::MulU32(index, stride));
+        let pos = self.m.emit(blk, Ty::U32, SsaOp::AddU32(scaled, raw_at));
+        let no_wrap = cmp(self, CmpOp::Ge, pos, scaled);
+        let pos_in = dword_within(self, pos, records);
+        let flat_in = and(self, index_small, no_wrap);
+        let flat_in = and(self, flat_in, pos_in);
+        let blk = self.cur_block;
+        let not_structured = self
+            .m
+            .emit(blk, Ty::Bool, SsaOp::LogicalNot(structured_view));
+        let a = and(self, structured_view, structured_in);
+        let b = and(self, not_structured, flat_in);
+        let contained = or(self, a, b);
+        and(self, measured, contained)
+    }
+
+    /// The store range rule from run G41 to G129 (COMPILER_VERSION 35),
+    /// kept while the measured rule above is suspected of the G132 crash:
+    /// structured modes measure bytes against `num_records` for a stride of
+    /// 0, raw counts `stride * index` and leaves out `soffset`, and only the
+    /// access's start is checked. Its SPIR-V matches the v35 caches.
+    fn mubuf_store_in_range_g41(
+        &mut self,
+        srsrc: u8,
+        vaddr: u8,
+        offset: u16,
+        offen: bool,
+        idxen: bool,
+    ) -> ValueId {
+        let r1 = self.read_sgpr(srsrc + 1);
+        let records = self.read_sgpr(srsrc + 2);
+        let r3 = self.read_sgpr(srsrc + 3);
+        let blk = self.cur_block;
+        let zero = self.konst(0);
+        let sixteen = self.konst(16);
+        let stride_mask = self.konst(0x3fff);
+        let oob_shift = self.konst(28);
+        let three = self.konst(3);
+        let one = self.konst(1);
+        let two = self.konst(2);
+        let cmp = |b: &mut Self, op: CmpOp, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op,
+                    ty: CmpType::U32,
+                    a: x,
+                    b: y,
+                },
+            )
+        };
+        let and = |b: &mut Self, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(x, y))
+        };
+        let or = |b: &mut Self, x: ValueId, y: ValueId| {
+            let blk = b.cur_block;
+            b.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(x, y))
+        };
+        let stride = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(r1, sixteen));
+        let stride = self
+            .m
+            .emit(blk, Ty::U32, SsaOp::AndU32(stride, stride_mask));
+        let oob = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(r3, oob_shift));
+        let oob = self.m.emit(blk, Ty::U32, SsaOp::AndU32(oob, three));
+        let index = if idxen { self.read_vgpr(vaddr) } else { zero };
+        let imm = self.konst(u32::from(offset));
+        let bytes = if offen {
+            let v = self.read_vgpr(if idxen { vaddr + 1 } else { vaddr });
+            let blk = self.cur_block;
+            self.m.emit(blk, Ty::U32, SsaOp::AddU32(v, imm))
+        } else {
+            imm
+        };
+        let blk = self.cur_block;
+        let scaled = self.m.emit(blk, Ty::U32, SsaOp::MulU32(index, stride));
+        let full = self.m.emit(blk, Ty::U32, SsaOp::AddU32(scaled, bytes));
+        let no_stride = cmp(self, CmpOp::Eq, stride, zero);
+        let bytes_in = cmp(self, CmpOp::Lt, bytes, records);
+        let index_in = cmp(self, CmpOp::Lt, index, records);
+        let offset_in_stride = cmp(self, CmpOp::Lt, bytes, stride);
+        let full_in = cmp(self, CmpOp::Lt, full, records);
+        // Without a stride, every form measures bytes against num_records.
+        let structured = {
+            let has = cmp(self, CmpOp::Ne, stride, zero);
+            let both = and(self, index_in, offset_in_stride);
+            let s = and(self, has, both);
+            let n = and(self, no_stride, bytes_in);
+            or(self, s, n)
+        };
+        let index_only = {
+            let has = cmp(self, CmpOp::Ne, stride, zero);
+            let s = and(self, has, index_in);
+            let n = and(self, no_stride, bytes_in);
+            or(self, s, n)
+        };
+        let is0 = cmp(self, CmpOp::Eq, oob, zero);
+        let is1 = cmp(self, CmpOp::Eq, oob, one);
+        let is2 = cmp(self, CmpOp::Eq, oob, two);
+        let is3 = cmp(self, CmpOp::Eq, oob, three);
+        let ok = and(self, is0, structured);
+        let one_ok = and(self, is1, index_only);
+        let ok = or(self, ok, one_ok);
+        let ok = or(self, ok, is2);
+        let three_ok = and(self, is3, full_in);
+        let ok = or(self, ok, three_ok);
+        let not_null = cmp(self, CmpOp::Ne, records, zero);
+        and(self, not_null, ok)
     }
 
     /// One component of a typed buffer element at `addr` (a byte address),
@@ -2666,12 +2958,20 @@ impl Builder {
         let (shifts, widths, is_signed, is_norm) = match fmt {
             PackedFormat::Unorm2_10_10_10 => ([0u32, 10, 20, 30], [10u32, 10, 10, 2], false, true),
             PackedFormat::Snorm2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], true, true),
-            PackedFormat::Uint2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], false, false),
-            PackedFormat::Sint2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], true, false),
+            PackedFormat::Uscaled2_10_10_10 | PackedFormat::Uint2_10_10_10 => {
+                ([0, 10, 20, 30], [10, 10, 10, 2], false, false)
+            }
+            PackedFormat::Sscaled2_10_10_10 | PackedFormat::Sint2_10_10_10 => {
+                ([0, 10, 20, 30], [10, 10, 10, 2], true, false)
+            }
             PackedFormat::Unorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], false, true),
             PackedFormat::Snorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true, true),
-            PackedFormat::Uint10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], false, false),
-            PackedFormat::Sint10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true, false),
+            PackedFormat::Uscaled10_10_10_2 | PackedFormat::Uint10_10_10_2 => {
+                ([0, 2, 12, 22], [2, 10, 10, 10], false, false)
+            }
+            PackedFormat::Sscaled10_10_10_2 | PackedFormat::Sint10_10_10_2 => {
+                ([0, 2, 12, 22], [2, 10, 10, 10], true, false)
+            }
             PackedFormat::Snorm10_11_11 => ([0, 11, 22, 0], [11, 11, 10, 0], true, true),
             PackedFormat::Uscaled10_11_11 | PackedFormat::Uint10_11_11 => {
                 ([0, 11, 22, 0], [11, 11, 10, 0], false, false)
@@ -2679,8 +2979,13 @@ impl Builder {
             PackedFormat::Sscaled10_11_11 | PackedFormat::Sint10_11_11 => {
                 ([0, 11, 22, 0], [11, 11, 10, 0], true, false)
             }
-            PackedFormat::Uint11_11_10 => ([0, 10, 21, 0], [10, 11, 11, 0], false, false),
-            PackedFormat::Sint11_11_10 => ([0, 10, 21, 0], [10, 11, 11, 0], true, false),
+            PackedFormat::Snorm11_11_10 => ([0, 10, 21, 0], [10, 11, 11, 0], true, true),
+            PackedFormat::Uscaled11_11_10 | PackedFormat::Uint11_11_10 => {
+                ([0, 10, 21, 0], [10, 11, 11, 0], false, false)
+            }
+            PackedFormat::Sscaled11_11_10 | PackedFormat::Sint11_11_10 => {
+                ([0, 10, 21, 0], [10, 11, 11, 0], true, false)
+            }
             PackedFormat::Unorm5_6_5 => ([0, 5, 11, 16], [5, 6, 5, 1], false, true),
             PackedFormat::Unorm1_5_5_5 => ([0, 5, 10, 15], [5, 5, 5, 1], false, true),
             PackedFormat::Unorm4_4_4_4 => ([0, 4, 8, 12], [4, 4, 4, 4], false, true),
@@ -2768,23 +3073,29 @@ impl Builder {
     fn typed_store_packed(&mut self, vals: &[ValueId], fmt: PackedFormat) -> Option<ValueId> {
         let (shifts, widths, is_norm) = match fmt {
             PackedFormat::Unorm2_10_10_10 => ([0u32, 10, 20, 30], [10u32, 10, 10, 2], true),
-            PackedFormat::Uint2_10_10_10 | PackedFormat::Sint2_10_10_10 => {
-                ([0, 10, 20, 30], [10, 10, 10, 2], false)
-            }
+            PackedFormat::Uint2_10_10_10
+            | PackedFormat::Sint2_10_10_10
+            | PackedFormat::Uscaled2_10_10_10
+            | PackedFormat::Sscaled2_10_10_10 => ([0, 10, 20, 30], [10, 10, 10, 2], false),
             PackedFormat::Unorm10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], true),
-            PackedFormat::Uint10_10_10_2 | PackedFormat::Sint10_10_10_2 => {
-                ([0, 2, 12, 22], [2, 10, 10, 10], false)
-            }
+            PackedFormat::Uint10_10_10_2
+            | PackedFormat::Sint10_10_10_2
+            | PackedFormat::Uscaled10_10_10_2
+            | PackedFormat::Sscaled10_10_10_2 => ([0, 2, 12, 22], [2, 10, 10, 10], false),
             PackedFormat::Snorm10_11_11 => {
                 return Some(self.typed_store_snorm(vals, [(0, 11), (11, 11), (22, 10), (0, 0)]));
+            }
+            PackedFormat::Snorm11_11_10 => {
+                return Some(self.typed_store_snorm(vals, [(0, 10), (10, 11), (21, 11), (0, 0)]));
             }
             PackedFormat::Uint10_11_11
             | PackedFormat::Sint10_11_11
             | PackedFormat::Uscaled10_11_11
             | PackedFormat::Sscaled10_11_11 => ([0, 11, 22, 0], [11, 11, 10, 0], false),
-            PackedFormat::Uint11_11_10 | PackedFormat::Sint11_11_10 => {
-                ([0, 10, 21, 0], [10, 11, 11, 0], false)
-            }
+            PackedFormat::Uint11_11_10
+            | PackedFormat::Sint11_11_10
+            | PackedFormat::Uscaled11_11_10
+            | PackedFormat::Sscaled11_11_10 => ([0, 10, 21, 0], [10, 11, 11, 0], false),
             PackedFormat::Unorm5_6_5 => ([0, 5, 11, 16], [5, 6, 5, 1], true),
             PackedFormat::Unorm1_5_5_5 => ([0, 5, 10, 15], [5, 5, 5, 1], true),
             PackedFormat::Unorm4_4_4_4 => ([0, 4, 8, 12], [4, 4, 4, 4], true),
@@ -3174,6 +3485,13 @@ impl Builder {
     }
 
     fn image_slot(&mut self, pc: usize, storage: bool) -> Result<u32, LowerError> {
+        fn count_of(m: &mut SsaModule, storage: bool) -> &mut u32 {
+            if storage {
+                &mut m.storage_slots
+            } else {
+                &mut m.texture_slots
+            }
+        }
         let (slot, table, looked_up) = self.image_slots[&pc].clone();
         let span = if table.is_some() { TABLE_SLOTS + 1 } else { 1 };
         if slot + span > MAX_IMAGE_SLOTS {
@@ -3194,13 +3512,84 @@ impl Builder {
             return Ok(slot);
         }
         self.pending_slot_index = match table {
-            Some(t) => Some(self.table_pick(&t).ok_or(LowerError::Unsupported {
-                pc,
-                desc: "descriptor table address not traceable",
-            })?),
+            Some(t) => {
+                let pick = self.table_pick(&t).ok_or(LowerError::Unsupported {
+                    pc,
+                    desc: "descriptor table address not traceable",
+                })?;
+                Some(if crate::resource::lookup_enabled() {
+                    *count_of(&mut self.m, storage) =
+                        (*count_of(&mut self.m, storage)).max(DYN_BASE + DYN_SLOTS);
+                    self.table_or_looked_up(&t, pick, slot, storage)
+                } else {
+                    pick
+                })
+            }
             None => None,
         };
         Ok(slot)
+    }
+
+    /// A table pick that found none of the table's first [`TABLE_SLOTS`]
+    /// entries looks the T# up by its words instead (XSEmu `binding.rs`: a
+    /// descriptor a table cannot place is looked up by its words, and any
+    /// index of a table reaches its entry). Without this a T# past entry
+    /// 15 read the zero image: a UI texture table indexed past its 16th
+    /// entry drew the font page holding the x-height glyphs (a, c, e, m,
+    /// n, o, r, s, u, v, w, x) as solid blocks. Missing both, it still
+    /// reads the zero image (offset `TABLE_SLOTS`).
+    fn table_or_looked_up(
+        &mut self,
+        t: &TablePick,
+        pick: ValueId,
+        slot: u32,
+        storage: bool,
+    ) -> ValueId {
+        let blk = self.cur_block;
+        let none = self.konst(TABLE_SLOTS);
+        let table_missed = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: crate::rdna2::CmpOp::Eq,
+                ty: crate::rdna2::CmpType::U32,
+                a: pick,
+                b: none,
+            },
+        );
+        let looked = self.dyn_pick_gated(t.first_sgpr, slot, storage, Some(table_missed));
+        let blk = self.cur_block;
+        let zero = self.konst(0);
+        let none = self.konst(TABLE_SLOTS);
+        // A by-words miss is offset 0, the table's entry 0: the zero image.
+        let looked_missed = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: crate::rdna2::CmpOp::Eq,
+                ty: crate::rdna2::CmpType::U32,
+                a: looked,
+                b: zero,
+            },
+        );
+        let looked = self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: looked_missed,
+                t: none,
+                f: looked,
+            },
+        );
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: table_missed,
+                t: looked,
+                f: pick,
+            },
+        )
     }
 
     /// A user SGPR-based 32-bit value, as at the shader's entry.
@@ -3247,6 +3636,19 @@ impl Builder {
     /// (`slot` itself, the default image). A miss asks the host for the
     /// words once per hash until its next take ([`Self::dyn_request`]).
     fn dyn_pick(&mut self, first: u8, slot: u32, storage: bool) -> ValueId {
+        self.dyn_pick_gated(first, slot, storage, None)
+    }
+
+    /// [`Self::dyn_pick`], asking the host on a miss only where `ask_if`
+    /// also holds (a table use asks only when its table missed too, so T#s
+    /// the table holds take none of the looked-up positions).
+    fn dyn_pick_gated(
+        &mut self,
+        first: u8,
+        slot: u32,
+        storage: bool,
+        ask_if: Option<ValueId>,
+    ) -> ValueId {
         use crate::resource::dynamic::{
             PROBES, RESOURCE_BUCKET, RESOURCE_BUCKETS, STORAGE, TEXTURES, buckets_of,
         };
@@ -3352,10 +3754,14 @@ impl Builder {
         // Only a miss asks: the request runs in a block of its own, so hits
         // (every access once the host has mirrored the words) cost no atomics.
         let head = self.cur_block;
+        let ask = match ask_if {
+            Some(c) => self.m.emit(head, Ty::Bool, SsaOp::LogicalAnd(missed, c)),
+            None => missed,
+        };
         let then = self.m.new_block();
         let merge = self.m.new_block();
         self.m.blocks[head].term = Terminator::BranchCond {
-            cond: missed,
+            cond: ask,
             true_block: then,
             false_block: merge,
             merge_block: merge,
@@ -3365,8 +3771,10 @@ impl Builder {
         let end = self.cur_block;
         self.m.blocks[end].term = Terminator::Branch(merge);
         self.cur_block = merge;
-        self.dyn_lookups
-            .insert((words, bank), (merge, found, missed));
+        if ask_if.is_none() {
+            self.dyn_lookups
+                .insert((words, bank), (merge, found, missed));
+        }
         pick
     }
 
@@ -3593,6 +4001,231 @@ impl Builder {
 
     /// Writes the components `dmask` selects from a `U32x4` result to
     /// consecutive VGPRs from `dst`.
+    /// `image_gather4_l` (and `_l_o`) at the level it names, as four texel
+    /// fetches in the gather's order (u0,v1) (u1,v1) (u1,v0) (u0,v0):
+    /// Vulkan's core gather has no level and read level 0 (ported from
+    /// DarlingLucia `emit/lower.rs`: the title's meshlet culling gathers a
+    /// 4x4 block of its depth pyramid at a level, and tested against level
+    /// 0 it culled most of the world, so the indirect mesh counts stayed 0).
+    /// The level is rounded to a whole one and coordinates past the edge
+    /// are clamped, whatever the sampler says (DarlingLucia's shortcut).
+    /// `offset` is the packed VGPR offset (6-bit signed x at bit 0, y at 8).
+    fn gather_at_level(
+        &mut self,
+        slot: u32,
+        dim: ImageDim,
+        [u, v, layer]: [ValueId; 3],
+        lod: ValueId,
+        offset: Option<ValueId>,
+        comp: u8,
+        compare: Option<(ValueId, u8)>,
+    ) -> [ValueId; 4] {
+        let slot_index = self.pending_slot_index;
+        let blk = self.cur_block;
+        let zero_f = self.konst_f(0.0);
+        let half = self.konst_f(0.5);
+        let zero = self.konst(0);
+        let one = self.konst(1);
+        let lod = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(lod, zero_f));
+        let lod = self.m.emit(blk, Ty::F32, SsaOp::RoundEvenF32(lod));
+        let level = self.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(lod));
+        let size = self.m.emit(
+            blk,
+            Ty::U32x4,
+            SsaOp::ImageQuerySize {
+                slot,
+                slot_index,
+                dim,
+                lod: level,
+            },
+        );
+        let z = if dim == ImageDim::D2Array {
+            let l = self.m.emit(blk, Ty::F32, SsaOp::RoundEvenF32(layer));
+            let l = self.m.emit(blk, Ty::F32, SsaOp::MaxF32(l, zero_f));
+            self.m.emit(blk, Ty::U32, SsaOp::CvtU32F32(l))
+        } else {
+            zero
+        };
+        // The first texel on each axis: floor(coord * size - 0.5) + offset,
+        // and the one after it, both clamped to [0, size - 1].
+        let axis = |b: &mut Self, coord: ValueId, lane: u8, shift: u32| -> [ValueId; 2] {
+            let blk = b.cur_block;
+            let n = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(size, lane));
+            let nf = b.m.emit(blk, Ty::F32, SsaOp::CvtF32U32(n));
+            let t = b.m.emit(blk, Ty::F32, SsaOp::MulF32(coord, nf));
+            let t = b.m.emit(blk, Ty::F32, SsaOp::SubF32(t, half));
+            let t = b.m.emit(blk, Ty::F32, SsaOp::FloorF32(t));
+            let mut first = b.m.emit(blk, Ty::U32, SsaOp::CvtI32F32(t));
+            if let Some(packed) = offset {
+                let at = b.konst(shift);
+                let width = b.konst(6);
+                let by = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::BfeI32 {
+                        src: packed,
+                        offset: at,
+                        width,
+                    },
+                );
+                first = b.m.emit(blk, Ty::U32, SsaOp::AddU32(first, by));
+            }
+            let next = b.m.emit(blk, Ty::U32, SsaOp::AddU32(first, one));
+            let last = b.m.emit(blk, Ty::U32, SsaOp::SubU32(n, one));
+            [first, next].map(|x| {
+                let blk = b.cur_block;
+                let below = b.m.emit(
+                    blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: CmpOp::Lt,
+                        ty: CmpType::I32,
+                        a: x,
+                        b: zero,
+                    },
+                );
+                let x = b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::SelectU32 {
+                        cond: below,
+                        t: zero,
+                        f: x,
+                    },
+                );
+                let past = b.m.emit(
+                    blk,
+                    Ty::Bool,
+                    SsaOp::Cmp {
+                        op: CmpOp::Gt,
+                        ty: CmpType::U32,
+                        a: x,
+                        b: last,
+                    },
+                );
+                b.m.emit(
+                    blk,
+                    Ty::U32,
+                    SsaOp::SelectU32 {
+                        cond: past,
+                        t: last,
+                        f: x,
+                    },
+                )
+            })
+        };
+        let [x0, x1] = axis(self, u, 0, 0);
+        let [y0, y1] = axis(self, v, 1, 8);
+        [(x0, y1), (x1, y1), (x1, y0), (x0, y0)].map(|(x, y)| {
+            let blk = self.cur_block;
+            let texel = self.m.emit(
+                blk,
+                Ty::U32x4,
+                SsaOp::ImageFetch {
+                    slot,
+                    slot_index,
+                    dim,
+                    x,
+                    y,
+                    z,
+                    lod: Some(level),
+                },
+            );
+            let bits = self.m.emit(blk, Ty::U32, SsaOp::ExtractLane(texel, comp));
+            match compare {
+                Some((dref, samp)) => self.depth_compare(dref, bits, samp),
+                None => bits,
+            }
+        })
+    }
+
+    /// A comparison gather's texel: 1.0 where `ref <func> texel` holds, by
+    /// the S#'s DEPTH_COMPARE_FUNC (word 0 bits 12-14: never, less, equal,
+    /// less-equal, greater, not-equal, greater-equal, always), else 0.0.
+    fn depth_compare(&mut self, dref: ValueId, texel_bits: ValueId, samp: u8) -> ValueId {
+        let w0 = self.read_sgpr(samp);
+        let blk = self.cur_block;
+        let twelve = self.konst(12);
+        let seven = self.konst(7);
+        let func = self.m.emit(blk, Ty::U32, SsaOp::LshrU32(w0, twelve));
+        let func = self.m.emit(blk, Ty::U32, SsaOp::AndU32(func, seven));
+        let texel = self.as_f32(texel_bits);
+        let fcmp = |b: &mut Self, op: CmpOp| {
+            let blk = b.cur_block;
+            b.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op,
+                    ty: CmpType::F32,
+                    a: dref,
+                    b: texel,
+                },
+            )
+        };
+        let less = fcmp(self, CmpOp::Lt);
+        let equal = fcmp(self, CmpOp::Eq);
+        let greater = fcmp(self, CmpOp::Gt);
+        let blk = self.cur_block;
+        let less_eq = self.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(less, equal));
+        let greater_eq = self.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(greater, equal));
+        let not_eq = self.m.emit(blk, Ty::Bool, SsaOp::LogicalNot(equal));
+        let mut pass = None;
+        for (code, holds) in [
+            (1u32, less),
+            (2, equal),
+            (3, less_eq),
+            (4, greater),
+            (5, not_eq),
+            (6, greater_eq),
+        ] {
+            let k = self.konst(code);
+            let blk = self.cur_block;
+            let is = self.m.emit(
+                blk,
+                Ty::Bool,
+                SsaOp::Cmp {
+                    op: CmpOp::Eq,
+                    ty: CmpType::U32,
+                    a: func,
+                    b: k,
+                },
+            );
+            let term = self.m.emit(blk, Ty::Bool, SsaOp::LogicalAnd(is, holds));
+            pass = Some(match pass {
+                Some(p) => self.m.emit(blk, Ty::Bool, SsaOp::LogicalOr(p, term)),
+                None => term,
+            });
+        }
+        let blk = self.cur_block;
+        let always = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Eq,
+                ty: CmpType::U32,
+                a: func,
+                b: seven,
+            },
+        );
+        let pass = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::LogicalOr(pass.expect("terms"), always),
+        );
+        let one = self.konst(1.0f32.to_bits());
+        let zero = self.konst(0);
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: pass,
+                t: one,
+                f: zero,
+            },
+        )
+    }
+
     fn write_dmask(&mut self, dst: u8, dmask: u8, texel: ValueId) {
         let blk = self.cur_block;
         let mut reg = dst;
@@ -3828,6 +4461,30 @@ fn plan_image_slots(program: &[DecodedInst], opts: &BuildOptions) -> HashMap<usi
         .collect()
 }
 
+/// A mesh program's group input `v5` as the console delivers it: the group
+/// id times `stride` (see [`BuildOptions::mesh_group_stride`]).
+fn scale_mesh_group(
+    m: &mut SsaModule,
+    initial: Vec<(u8, ValueId)>,
+    stage: Stage,
+    stride: u32,
+) -> Vec<(u8, ValueId)> {
+    if stage != Stage::Mesh || stride <= 1 {
+        return initial;
+    }
+    initial
+        .into_iter()
+        .map(|(r, v)| {
+            if r == 5 {
+                let k = m.emit(0, Ty::U32, SsaOp::ConstU32(stride));
+                (r, m.emit(0, Ty::U32, SsaOp::MulU32(v, k)))
+            } else {
+                (r, v)
+            }
+        })
+        .collect()
+}
+
 fn build_ssa_once(
     program: &[DecodedInst],
     wave: &WaveAnalysis,
@@ -3891,6 +4548,8 @@ fn build_ssa_once(
         .into_iter()
         .map(|(r, op)| (r, m.emit(0, Ty::U32, op)))
         .collect();
+    m.stage_config.console_wave = opts.console_wave;
+    let initial = scale_mesh_group(&mut m, initial, stage, opts.mesh_group_stride);
     let vcc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
     let exec_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
     let scc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
@@ -3924,6 +4583,11 @@ fn build_ssa_once(
     for (r, v) in initial {
         b.vgpr.insert(r, v);
     }
+    b.seed_mesh_wave_info(match b.m.stage_config.console_wave {
+        32 => false,
+        64 => true,
+        _ => wave.is_wave64,
+    });
 
     let mut open_regions: Vec<OpenRegion> = Vec::new();
 
@@ -4169,6 +4833,7 @@ impl Builder {
         m.texture_slots = opts.texture_slot_base;
         m.storage_slots = opts.storage_slot_base;
         m.stage_config.use_thread_dimensions = opts.use_thread_dimensions;
+        m.stage_config.console_wave = opts.console_wave;
         m.stage_config.requests_sample_id = opts.requests_sample_id;
         m.stage_config.sig_registers = opts.sig_registers.clone();
         m.stage_config.bindless_feedback = opts.bindless_feedback;
@@ -4213,6 +4878,7 @@ impl Builder {
             .into_iter()
             .map(|(r, op)| (r, m.emit(0, Ty::U32, op)))
             .collect();
+        let initial = scale_mesh_group(&mut m, initial, stage, opts.mesh_group_stride);
         let vcc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
         let exec_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
         let scc_init = m.emit(0, Ty::Bool, SsaOp::ConstBool(false));
@@ -5143,7 +5809,8 @@ impl Builder {
             } => {
                 let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let vals: Vec<ValueId> = (0..*count).map(|k| b.read_vgpr(*vdata + k)).collect();
-                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let in_range =
+                    b.mubuf_store_in_range(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let mut written = true;
                 b.store_where(Some(in_range), |b| {
                     written = b.write_typed_values(addr, *fmt, &vals)
@@ -5210,7 +5877,8 @@ impl Builder {
                 for k in 0..*count {
                     vals.push(b.read_vgpr(*vdata + k));
                 }
-                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let in_range =
+                    b.mubuf_store_in_range(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 b.store_where(Some(in_range), |b| {
                     let blk = b.cur_block;
                     b.m.emit(
@@ -5347,6 +6015,7 @@ impl Builder {
             Inst::ImageSample {
                 dst,
                 addr_vgpr,
+                samp_sgpr,
                 dmask,
                 dim,
                 mode,
@@ -5456,7 +6125,38 @@ impl Builder {
                         | SampleMode::Gather
                 ) && b.m.stage == Stage::Pixel;
                 let blk = b.cur_block;
-                if mode.is_gather() {
+                // The level a gather names: its LOD, or in a stage without
+                // derivatives (implicit LOD 0) its bias.
+                let gather_level = match mode {
+                    SampleMode::GatherLod | SampleMode::GatherCompareLod => {
+                        Some(b.as_f32(addr[cur + coord_n]))
+                    }
+                    SampleMode::GatherBias | SampleMode::GatherCompareBias
+                        if b.m.stage != Stage::Pixel =>
+                    {
+                        bias_val
+                    }
+                    _ => None,
+                };
+                let gather_at_level = gather_level.is_some()
+                    && !*d16
+                    && !*a16
+                    && matches!(class, ImageDim::D2 | ImageDim::D2Array);
+                if gather_at_level {
+                    let comp = match *dmask {
+                        0x2 => 1,
+                        0x4 => 2,
+                        0x8 => 3,
+                        _ => 0,
+                    };
+                    let lod = gather_level.expect("checked");
+                    let compare = dref.map(|r| (r, *samp_sgpr));
+                    let texels =
+                        b.gather_at_level(slot, class, [u, v, w], lod, ext.offset, comp, compare);
+                    for (k, t) in texels.into_iter().enumerate() {
+                        b.write_vgpr(*dst + k as u8, t);
+                    }
+                } else if mode.is_gather() {
                     let comp = match *dmask {
                         0x2 => 1,
                         0x4 => 2,
@@ -5907,16 +6607,20 @@ impl Builder {
                 let blk = b.cur_block;
                 let r1_hi = b.m.emit(blk, Ty::U32, SsaOp::AndU32(r1, mask16));
                 let addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo: r0, hi: r1_hi });
-                if let Some(reg) = *soffset {
-                    // A run-time offset (SGPR + immediate, in bytes): as in
-                    // XSEmu (`translate/memory.rs` `smem`), each dword is
-                    // checked against the V#'s range (`num_records` bytes,
-                    // times the stride when it has one) and reads 0 outside
-                    // it. Out of range, the load reads the buffer's first
-                    // dword instead, so it never touches memory past it.
-                    // VCC and EXEC as their 32-bit halves (XSEmu `isa/decode.rs`
+                if crate::cache::CHECKED_SMEM_IMMEDIATE || soffset.is_some() {
+                    // SGPR + immediate (in bytes), the SGPR 0 when there is
+                    // none: as in XSEmu (`translate/memory.rs` `smem`), every
+                    // `s_buffer_load` dword is checked against the V#'s range
+                    // (`num_records` bytes, times the stride when it has
+                    // one), the immediate form too, and reads 0 outside it.
+                    // Out of range, the load reads the buffer's first dword
+                    // instead, so it never touches memory past it. VCC and
+                    // EXEC as their 32-bit halves (XSEmu `isa/decode.rs`
                     // takes any scalar register here).
-                    let s_off = b.read_op_u32_raw(Operand::from_src9(u16::from(reg), None));
+                    let s_off = match *soffset {
+                        Some(reg) => b.read_op_u32_raw(Operand::from_src9(u16::from(reg), None)),
+                        None => b.konst(0),
+                    };
                     let r2 = b.read_sgpr(*srsrc + 2);
                     let imm = b.konst((*offset).max(0) as u32);
                     let zero = b.konst(0);
@@ -6111,7 +6815,8 @@ impl Builder {
                 let addr = b.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let val = b.read_vgpr(*vdata);
                 let cmp = matches!(op, AtomicOp::CmpSwap).then(|| b.read_vgpr(*vdata + 1));
-                let in_range = b.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let in_range =
+                    b.mubuf_store_in_range(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let prev = b.load_where(Some(in_range), |b| {
                     let blk = b.cur_block;
                     vec![b.m.emit(
@@ -6368,6 +7073,11 @@ fn build_ssa_state_machine(
             HashMap::new(),
             image_slots.clone(),
         );
+        b.seed_mesh_wave_info(match b.m.stage_config.console_wave {
+        32 => false,
+        64 => true,
+        _ => wave.is_wave64,
+    });
         b.m.require_full_quads = opts.require_full_quads && opts.stage == Stage::Pixel;
         b.const_words = const_words.clone();
         b.mode_prefix_end = mode_prefix_end;
@@ -6822,5 +7532,121 @@ mod mask_b32_tests {
             ops.iter().any(|o| matches!(o, SsaOp::LogicalNot(..))),
             "the NOT (xor -1) is kept"
         );
+    }
+
+    /// `image_gather4_l` reads the level it names: four fetches at the
+    /// level (and a size query at it), not a core gather of level 0.
+    #[test]
+    fn gather_with_a_level_fetches_at_that_level() {
+        let prog = vec![
+            at(
+                0,
+                Inst::ImageSample {
+                    dst: 4,
+                    addr_vgpr: 0,
+                    rsrc_sgpr: 8,
+                    samp_sgpr: 16,
+                    dmask: 1,
+                    dim: 1,
+                    mode: SampleMode::GatherLod,
+                    offset: false,
+                    clamp: false,
+                    a16: false,
+                    d16: false,
+                },
+            ),
+            at(2, Inst::SEndpgm),
+        ];
+        let wave = crate::wave::analyze_wave_liveness(&prog);
+        let m = build_ssa(&prog, &wave, [64, 1, 1]).expect("builds");
+        let ops: Vec<&SsaOp> = m
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|i| &i.op))
+            .collect();
+        let fetches = ops
+            .iter()
+            .filter(|o| matches!(o, SsaOp::ImageFetch { lod: Some(_), .. }))
+            .count();
+        assert_eq!(fetches, 4);
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, SsaOp::ImageQuerySize { .. }))
+        );
+        assert!(!ops.iter().any(|o| matches!(o, SsaOp::ImageGather { .. })));
+    }
+}
+
+/// [`Builder::mubuf_store_in_range`] on the CPU: whether a store's first
+/// dword is in a V#'s range (`r1`, `records`, `r3` its words 1-3), at record
+/// `index`, VGPR + immediate offset `bytes` and SGPR offset `soffset`.
+#[cfg(test)]
+pub(crate) fn store_in_range(
+    r1: u32,
+    records: u32,
+    r3: u32,
+    index: u32,
+    bytes: u32,
+    soffset: u32,
+) -> bool {
+    let stride = (r1 >> 16) & 0x3fff;
+    let within = |at: u32, limit: u32| limit >= 4 && at <= limit - 4;
+    let raw_at = bytes.wrapping_add(soffset);
+    let oob = (r3 >> 28) & 3;
+    let measured = match oob {
+        0 => index < records && within(bytes, stride),
+        1 => index < records,
+        2 => records != 0,
+        _ => within(raw_at, records),
+    };
+    let contained = if stride != 0 && oob != 3 {
+        index < records && within(bytes, stride)
+    } else {
+        let scaled = index.wrapping_mul(stride);
+        let pos = scaled.wrapping_add(raw_at);
+        index < 1 << 18 && pos >= scaled && within(pos, records)
+    };
+    measured && contained
+}
+
+#[cfg(test)]
+mod store_range_tests {
+    use super::store_in_range;
+
+    const RAW: u32 = 3 << 28;
+
+    #[test]
+    fn raw_mode_measures_the_sgpr_offset_and_stays_in_the_buffer() {
+        // The console ignores a raw V#'s stride * index (XSEmu, PengVIn);
+        // Strata keeps the store inside the buffer (G132) ...
+        assert!(!store_in_range(16 << 16, 4, RAW, 100, 0, 0));
+        assert!(store_in_range(16 << 16, 64, RAW, 3, 0, 0));
+        assert!(!store_in_range(16 << 16, 64, RAW, 4, 0, 0));
+        assert!(!store_in_range(16 << 16, 64, RAW, 1 << 18, 0, 0));
+        // ... and counts soffset.
+        assert!(!store_in_range(0, 64, RAW, 0, 0, 64));
+        assert!(store_in_range(0, 64, RAW, 0, 0, 60));
+        // The dword's end, not its start.
+        assert!(!store_in_range(0, 6, RAW, 0, 4, 0));
+        assert!(!store_in_range(0, 0, RAW, 0, 0, 0));
+    }
+
+    #[test]
+    fn structured_modes_check_the_index_without_a_stride_rule() {
+        // Mode 1 with a stride of 0: the index, and the bytes within the
+        // buffer (the console checks the index alone).
+        assert!(!store_in_range(0, 1, 1 << 28, 0, 4096, 0));
+        assert!(store_in_range(0, 8, 1 << 28, 0, 4, 0));
+        // Mode 1 with a stride: the offset stays within its element.
+        assert!(!store_in_range(16 << 16, 8, 1 << 28, 0, 16, 0));
+        assert!(!store_in_range(0, 1, 1 << 28, 1, 0, 0));
+        // Mode 0: the offset's dword within the stride.
+        assert!(store_in_range(16 << 16, 8, 0, 7, 12, 0));
+        assert!(!store_in_range(16 << 16, 8, 0, 7, 13, 0));
+        assert!(!store_in_range(16 << 16, 8, 0, 8, 0, 0));
+        // Mode 2: not null, and inside the buffer.
+        assert!(!store_in_range(0, 1, 2 << 28, 99, 1 << 20, 0));
+        assert!(store_in_range(0, 64, 2 << 28, 0, 8, 0));
+        assert!(!store_in_range(0, 0, 2 << 28, 0, 0, 0));
     }
 }

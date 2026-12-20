@@ -560,6 +560,8 @@ pub struct PostPasses {
     pub hud: Option<HudOverlay>,
     /// `ambient_clamp.slang` over RGBA32F frames.
     pub ambient: Option<AmbientClamp>,
+    /// The compile screen ([`crate::banner`]) over 8-bit RGBA/BGRA frames.
+    pub banner: Option<crate::banner::CompileBanner>,
 }
 
 /// What the HUD shows.
@@ -599,6 +601,7 @@ impl PostPasses {
     pub fn applies_to(&self, format: vk::Format) -> bool {
         (self.hud.is_some() && hud_format(format))
             || (self.ambient.is_some() && ambient_format(format))
+            || (self.banner.is_some() && hud_format(format))
     }
 }
 
@@ -691,7 +694,68 @@ pub fn apply_post_passes(
         runner.free_bda_buffer(times);
         r?;
     }
+    if let Some(b) = &post.banner
+        && hud_format(frame.format)
+    {
+        draw_banner(runner, frame, b)?;
+    }
     Ok(())
+}
+
+/// Copies the compile screen's panel ([`crate::banner::draw`]) into `frame`.
+fn draw_banner(
+    runner: &ComputeRunner,
+    img: &GpuImage,
+    b: &crate::banner::CompileBanner,
+) -> Result<(), GpuError> {
+    let Some(([x, y, w, h], scale)) = crate::banner::rect(img.width, img.height, b.headline.len())
+    else {
+        return Ok(());
+    };
+    let bgra = matches!(
+        img.format,
+        vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+    );
+    let px = crate::banner::draw(b, w, h, scale, bgra);
+    let mut buf = runner.alloc_bda_buffer(px.len() as u64)?;
+    // SAFETY: the buffer holds `px.len()` bytes.
+    unsafe { buf.as_mut_slice::<u8>(px.len()) }.copy_from_slice(&px);
+    let region = [vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D {
+            x: x as i32,
+            y: y as i32,
+            z: 0,
+        })
+        .image_extent(vk::Extent3D {
+            width: w,
+            height: h,
+            depth: 1,
+        })];
+    let buffer = buf.buffer;
+    let result = runner.one_shot(|dev, cmd| unsafe {
+        barrier_image(
+            dev,
+            cmd,
+            img,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+        );
+        dev.cmd_copy_buffer_to_image(cmd, buffer, img.image, vk::ImageLayout::GENERAL, &region);
+        barrier_image(
+            dev,
+            cmd,
+            img,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+        );
+    });
+    runner.free_bda_buffer(buf);
+    result
 }
 
 /// Formats [`upscale_image`] reads and writes (packed 8-bit RGBA / BGRA:
@@ -987,6 +1051,9 @@ pub struct Display {
     last_suboptimal_rebuild: Option<u64>,
     sdr_fallback: Option<SdrFallback>,
     checked_blit_formats: Option<(vk::Format, vk::Format)>,
+    /// The DXGI colour space the title presented its scene plane in
+    /// ([`Self::set_source_colour_space`]); `None`: unknown.
+    source_colour_space: Option<u32>,
     vsync: bool,
     slots: [PresentSlot; 2],
     next_slot: usize,
@@ -1411,6 +1478,7 @@ impl Display {
                 last_suboptimal_rebuild: None,
                 sdr_fallback: None,
                 checked_blit_formats: None,
+                source_colour_space: None,
                 vsync,
                 slots: [PresentSlot::default(); 2],
                 next_slot: 0,
@@ -1658,6 +1726,26 @@ impl Display {
     }
 
     /// The display mode a back buffer of `format` asks for.
+    /// The mode a frame of `format` presented in the DXGI colour space
+    /// `space` is shown in: HDR10 only for `RGB_FULL_G2084_NONE_P2020` (12),
+    /// scRGB only for `RGB_FULL_G10_NONE_P709` (1), SDR for every other
+    /// space whatever the format (vodka `hdr.rs`: G22/P709 unless HDR10 is
+    /// asked). A 10-bit SDR plane shown as PQ is far too bright.
+    pub fn mode_for_space(format: vk::Format, space: Option<u32>) -> DisplayMode {
+        match (space, Self::mode_for(format)) {
+            (None, mode) => mode,
+            (Some(12), DisplayMode::Hdr10) => DisplayMode::Hdr10,
+            (Some(1), DisplayMode::ScRgb) => DisplayMode::ScRgb,
+            _ => DisplayMode::Sdr,
+        }
+    }
+
+    /// Sets the colour space the title presents its scene in (DXGI
+    /// `DXGI_COLOR_SPACE_TYPE`), for [`Self::mode_for_space`].
+    pub fn set_source_colour_space(&mut self, space: Option<u32>) {
+        self.source_colour_space = space;
+    }
+
     pub fn mode_for(format: vk::Format) -> DisplayMode {
         match format {
             vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32 => {
@@ -1706,7 +1794,7 @@ impl Display {
         if runner.is_device_lost() {
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
         }
-        let mode = Self::mode_for(frame.format);
+        let mode = Self::mode_for_space(frame.format, self.source_colour_space);
         if width == 0 || height == 0 {
             return Ok(false);
         }
@@ -2495,6 +2583,23 @@ mod post_pass_tests {
     }
 
     #[test]
+    fn a_ten_bit_frame_in_an_sdr_colour_space_is_shown_as_sdr() {
+        let ten = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let half = vk::Format::R16G16B16A16_SFLOAT;
+        assert_eq!(Display::mode_for_space(ten, Some(0)), DisplayMode::Sdr);
+        assert_eq!(Display::mode_for_space(ten, Some(12)), DisplayMode::Hdr10);
+        assert_eq!(Display::mode_for_space(half, Some(1)), DisplayMode::ScRgb);
+        assert_eq!(Display::mode_for_space(half, Some(0)), DisplayMode::Sdr);
+        // An 8-bit frame is never HDR, whatever space it claims.
+        assert_eq!(
+            Display::mode_for_space(vk::Format::R8G8B8A8_UNORM, Some(12)),
+            DisplayMode::Sdr
+        );
+        // Unknown space: the format decides, as before.
+        assert_eq!(Display::mode_for_space(ten, None), DisplayMode::Hdr10);
+    }
+
+    #[test]
     fn surface_format_selection_requires_the_matching_color_space() {
         let hdr = vk::SurfaceFormatKHR {
             format: vk::Format::A2R10G10B10_UNORM_PACK32,
@@ -2645,6 +2750,7 @@ mod post_pass_tests {
                 ram_ratio: 0.25,
             }),
             ambient: None,
+            banner: None,
         };
         apply_post_passes(&runner, &img, &post).unwrap();
         let out = runner.read_image(&img, src.len()).unwrap();
@@ -2674,6 +2780,7 @@ mod post_pass_tests {
         runner.upload_image(&img, &bytes).unwrap();
         let post = PostPasses {
             hud: None,
+            banner: None,
             ambient: Some(AmbientClamp {
                 floor: 0.05,
                 max_luminance: 4.0,

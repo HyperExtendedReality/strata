@@ -443,6 +443,15 @@ unsafe extern "system" fn read_file_guarded(
     overlapped: *mut c_void,
 ) -> i32 {
     prepare_kernel_io_buffer(buf as u64, u64::from(len), !overlapped.is_null(), true);
+    strata_gpu::watch::note(
+        if overlapped.is_null() {
+            "io read"
+        } else {
+            "io read async"
+        },
+        buf as u64,
+        u64::from(len),
+    );
     if !read.is_null() {
         prepare_kernel_io_buffer(read as u64, 4, false, true);
     }
@@ -472,6 +481,7 @@ unsafe extern "system" fn read_file_ex_guarded(
     completion: *mut c_void,
 ) -> i32 {
     prepare_kernel_io_buffer(buf as u64, u64::from(len), true, true);
+    strata_gpu::watch::note("io read async", buf as u64, u64::from(len));
     // SAFETY: kernel32's `ReadFileEx`, with the title's arguments.
     match unsafe { host_kernel32::<ReadFileExFn>("ReadFileEx") } {
         Some(real) => unsafe { real(file, buf, len, overlapped, completion) },

@@ -15,6 +15,9 @@ pub const SLANG_BUILD_MANIFEST_HASH: &str = env!("STRATA_SLANG_MANIFEST_HASH");
 pub const DIRTY_HASH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dirty_hash.spv"));
 pub const MIRROR_DIFF_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mirror_diff.spv"));
 pub const DETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv"));
+/// Console-layout detile/retile through a per-element offset table
+/// (`table_retile.slang`).
+pub const TABLE_RETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/table_retile.spv"));
 pub const BVH_ORACLE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bvh_oracle.spv"));
 pub const RAY_PROBE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ray_probe.spv"));
 /// BMA Mapping stage (3x3 tile convolution over sampled BVH paths).

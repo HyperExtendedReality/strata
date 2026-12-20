@@ -303,7 +303,15 @@ pub struct FssmStageIo {
     pub ps_cb_shader_mask: Option<u32>,
     /// Mesh shader thread/vertex/primitive counts and topology (`stage_data(0x48) + 0x448`).
     pub ms_info: Option<FssmMeshInfo>,
+    /// The console wave size of the mesh (`0x48`) and compute (`0x60`)
+    /// records: record flags (`+0x14`) bit 5 set = wave32, else wave64
+    /// (vodka `larp-shader/src/native.rs`, `FLAG_WAVE32`).
+    pub ms_wave64: Option<bool>,
+    pub cs_wave64: Option<bool>,
 }
+
+/// Record flags bit 5: the program runs as wave32 (else wave64).
+pub const FSSM_RECORD_WAVE32: u32 = 1 << 5;
 
 /// Reads [`FssmStageIo`] from an unpacked `FSSM` block: the PS record's
 /// stage data (32 inputs of 8 bytes from +0x24, count at +0x124) and the
@@ -338,6 +346,16 @@ pub fn fssm_stage_io(fssm: &[u8]) -> FssmStageIo {
         }
         io.ps_cb_shader_mask = le32(d, 0x13c);
     }
+    let wave64 = |slot: usize| -> Option<bool> {
+        let start = u64::from_le_bytes(payload.get(slot..slot + 8)?.try_into().ok()?);
+        if start == ABSENT {
+            return None;
+        }
+        let flags = le32(payload, usize::try_from(start).ok()?.checked_add(0x14)?)?;
+        Some(flags & FSSM_RECORD_WAVE32 == 0)
+    };
+    io.ms_wave64 = wave64(0x48);
+    io.cs_wave64 = wave64(0x60);
     if let Some(d) = stage_data(0x48)
         && let Some(info) = d.get(0x448..0x450)
     {
@@ -543,6 +561,24 @@ pub fn extract_fssm_root_layout(bytes: &[u8]) -> Vec<FssmRootParam> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_io_reads_the_console_wave_flag() {
+        // FSSM header, then a payload whose slot table names a mesh record
+        // at 0x70 (flags bit 5: wave32) and a compute record at 0xd0 (wave64).
+        let mut b = vec![0u8; 0x10 + 0x200];
+        b[0..4].copy_from_slice(b"FSSM");
+        let payload = 0x10;
+        for slot in (0x08..=0x60).step_by(8) {
+            b[payload + slot..payload + slot + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        b[payload + 0x48..payload + 0x50].copy_from_slice(&0x70u64.to_le_bytes());
+        b[payload + 0x60..payload + 0x68].copy_from_slice(&0xd0u64.to_le_bytes());
+        b[payload + 0x70 + 0x14..payload + 0x70 + 0x18].copy_from_slice(&FSSM_RECORD_WAVE32.to_le_bytes());
+        let io = fssm_stage_io(&b);
+        assert_eq!(io.ms_wave64, Some(false));
+        assert_eq!(io.cs_wave64, Some(true));
+    }
 
     #[test]
     fn fssm_rejects_overflowing_code_ranges() {

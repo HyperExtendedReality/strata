@@ -192,6 +192,11 @@ pub fn installed() -> bool {
     INSTALLED.load(Relaxed)
 }
 
+/// The arena as `(base, len)` (len 0 before [`open`]).
+pub fn arena_range() -> (u64, u64) {
+    (ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64)
+}
+
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub fn in_arena(at: usize, len: usize) -> bool {
     let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
@@ -560,6 +565,10 @@ fn round64k(bytes: u64) -> u64 {
 trait Host {
     /// Commits `[at, at + len)`; false if refused.
     fn commit(&mut self, at: usize, len: usize) -> bool;
+    /// Zeroes `[at, at + len)` when reusing already-committed pages so hand-outs
+    /// match fresh `MEM_COMMIT` semantics (no stale float/texture bytes from
+    /// previous owners).
+    fn zero(&mut self, _at: usize, _len: usize) {}
     /// The memory at `[at, at + len)` is new to whoever reads it next.
     fn renewed(&mut self, at: usize, len: usize);
 }
@@ -581,6 +590,12 @@ impl Host for Strata {
             )
         };
         !done.is_null()
+    }
+
+    fn zero(&mut self, at: usize, len: usize) {
+        // SAFETY: `at..at+len` is already committed inside the pager arena and
+        // is being handed out as a fresh allocation.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
     }
 
     fn renewed(&mut self, at: usize, len: usize) {
@@ -609,6 +624,11 @@ struct State {
     committed: Vec<u64>,
     /// What is handed out, by the allocator's own count.
     counted: u64,
+    /// Recently freed blocks held in FIFO quarantine before returning to
+    /// `buddy` so dangling worker-thread reads during streaming eviction see
+    /// intact memory instead of freshly overwritten texture/mesh bytes.
+    quarantine: std::collections::VecDeque<(u32, usize, std::time::Instant)>,
+    quarantine_bytes: u64,
     host: Box<dyn Host + Send>,
     /// Whether a storage read still writes a range.
     in_flight: Option<fn(usize, usize) -> bool>,
@@ -641,6 +661,8 @@ impl State {
             resting: Vec::new(),
             committed: vec![0; (pages as usize).div_ceil(64)],
             counted: 0,
+            quarantine: std::collections::VecDeque::new(),
+            quarantine_bytes: 0,
             host,
             in_flight,
         }
@@ -668,37 +690,89 @@ impl State {
     /// A block nothing holds any more goes back to the free ones, unless a
     /// storage read still writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize) {
+        const QUARANTINE_CAP: u64 = 128 * 1024 * 1024;
         if self.written(page, order) {
             self.resting.push((page, order));
             add(RESTED, 1);
+        } else if !cfg!(test) {
+            let bytes = (PAGE << order) as u64;
+            self.quarantine
+                .push_back((page, order, std::time::Instant::now()));
+            self.quarantine_bytes += bytes;
+            while self.quarantine_bytes > QUARANTINE_CAP {
+                let Some((qp, qo, _)) = self.quarantine.pop_front() else {
+                    break;
+                };
+                self.quarantine_bytes = self.quarantine_bytes.saturating_sub((PAGE << qo) as u64);
+                self.buddy.give(qp, qo);
+            }
         } else {
             self.buddy.give(page, order);
         }
     }
 
+    /// Drains all quarantined blocks back into `buddy` (fallback before OOM).
+    fn drain_quarantine(&mut self) {
+        while let Some((qp, qo, _)) = self.quarantine.pop_front() {
+            self.quarantine_bytes = self.quarantine_bytes.saturating_sub((PAGE << qo) as u64);
+            self.buddy.give(qp, qo);
+        }
+    }
+
+    /// Takes a block of `2^order` pages from `buddy`, draining quarantine first
+    /// if the free lists are empty.
+    fn take_order(&mut self, order: usize) -> Option<u32> {
+        if let Some(p) = self.buddy.take(order) {
+            return Some(p);
+        }
+        if !self.quarantine.is_empty() {
+            self.drain_quarantine();
+            return self.buddy.take(order);
+        }
+        None
+    }
+
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
-        if self.resting.is_empty() {
-            return;
+        const QUARANTINE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+        if !self.resting.is_empty() {
+            for (page, order) in std::mem::take(&mut self.resting) {
+                if self.written(page, order) {
+                    self.resting.push((page, order));
+                } else {
+                    self.buddy.give(page, order);
+                }
+            }
         }
-        for (page, order) in std::mem::take(&mut self.resting) {
-            if self.written(page, order) {
-                self.resting.push((page, order));
-            } else {
-                self.buddy.give(page, order);
+        let now = std::time::Instant::now();
+        while let Some(&(_, _, ts)) = self.quarantine.front() {
+            if now.saturating_duration_since(ts) < QUARANTINE_TTL {
+                break;
+            }
+            if let Some((qp, qo, _)) = self.quarantine.pop_front() {
+                self.quarantine_bytes = self.quarantine_bytes.saturating_sub((PAGE << qo) as u64);
+                self.buddy.give(qp, qo);
             }
         }
     }
 
     /// Makes `pages` pages from `page` usable: commits those never
-    /// committed (in runs), and says the memory is new. False if the host
-    /// refused.
-    fn commit(&mut self, page: u32, pages: u32) -> bool {
+    /// committed (in runs), optionally zeroes already-committed pages when
+    /// handing out a fresh allocation (`zero_existing`), and says the memory
+    /// is new. False if the host refused.
+    fn commit(&mut self, page: u32, pages: u32, zero_existing: bool) -> bool {
         let is = |c: &[u64], p: u32| c[p as usize / 64] >> (p % 64) & 1 != 0;
         let mut p = page;
         while p < page + pages {
             if is(&self.committed, p) {
-                p += 1;
+                let start = p;
+                while p < page + pages && is(&self.committed, p) {
+                    p += 1;
+                }
+                if zero_existing {
+                    let (at, len) = (self.address(start), (p - start) as usize * PAGE);
+                    self.host.zero(at, len);
+                }
                 continue;
             }
             let start = p;
@@ -733,12 +807,12 @@ impl State {
     fn block_as(&mut self, bytes: u64, kind: Kind, commit: bool) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.buddy.take(order) else {
+        let Some(page) = self.take_order(order) else {
             add(REFUSED_ROOM, 1);
             return None;
         };
         let pages = (round64k(bytes) / PAGE as u64) as u32;
-        if commit && !self.commit(page, pages) {
+        if commit && !self.commit(page, pages, true) {
             self.buddy.give(page, order);
             add(REFUSED_ROOM, 1);
             return None;
@@ -830,7 +904,9 @@ impl State {
                 let mut s = self.small[&page];
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
+                let at = self.address(page) + slot as usize * SLOT;
+                self.host.zero(at, n as usize * SLOT);
+                return Some(at);
             }
         }
         if t.used() >= t.budget() && !t.lend(PAGE as u64) {
@@ -838,11 +914,11 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.buddy.take(0) else {
+        let Some(page) = self.take_order(0) else {
             add(REFUSED_ROOM, 1);
             return None;
         };
-        if !self.commit(page, 1) {
+        if !self.commit(page, 1, true) {
             self.buddy.give(page, 0);
             add(REFUSED_ROOM, 1);
             return None;
@@ -1306,7 +1382,29 @@ pub fn mip_commit(at: usize, len: usize) -> bool {
     let (Some(first), Some(last)) = (st.page_of(at), st.page_of(at + len.max(1) - 1)) else {
         return false;
     };
-    st.commit(first, last - first + 1)
+    st.commit(first, last - first + 1, false)
+}
+
+/// VEH demand-commit handler for uncommitted pages inside the pager arena
+/// (e.g. `mip_range_in_place` pages read by CPU code before `mip_commit`).
+pub fn commit_fault(addr: usize) -> bool {
+    if !in_arena(addr, 1) {
+        return false;
+    }
+    let Ok(mut g) = STATE.try_lock() else {
+        return false;
+    };
+    let Some(st) = g.as_mut() else {
+        return false;
+    };
+    let Some(page) = st.page_of(addr) else {
+        return false;
+    };
+    let already = (st.committed[page as usize / 64] >> (page % 64)) & 1 != 0;
+    if already {
+        return false;
+    }
+    st.commit(page, 1, false)
 }
 
 /// Gives back a range [`mip_range`] handed out for `bytes`. It rests while

@@ -30,8 +30,8 @@ use crate::runner::{BdaBuffer, ComputeRunner};
 
 /// Maximum deferred operations recorded into one open command buffer before
 /// auto-flushing, preventing a single `vkQueueSubmit` from exceeding the
-/// Windows WDDM 2-second TDR limit on discrete GPUs.
-const DEFAULT_MAX_BATCH_OPS: usize = 4096;
+/// Windows WDDM 2-second TDR limit on discrete GPUs (especially Polaris/RX 580).
+const DEFAULT_MAX_BATCH_OPS: usize = 512;
 
 fn max_batch_ops() -> usize {
     static MAX_OPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -84,6 +84,7 @@ pub(crate) struct LastGfxState {
     pub scissor0: [i32; 4],
     pub extra_sc_count: u8,
     pub stencil_ref: u32,
+    pub stencil_ref_back: u32,
     pub blend_constants: [u32; 4],
 }
 
@@ -124,6 +125,8 @@ pub(crate) struct Pending {
     pub(crate) last_depth_bounds: Option<[u32; 2]>,
     pub(crate) last_shading_rate: Option<([u32; 2], [u32; 2])>,
     pub(crate) cmds: Vec<vk::CommandBuffer>,
+    /// GPU timestamps by label (`STRATA_GPU_TIMES`).
+    pub(crate) stamps: Option<crate::gpu_times::Stamps>,
     sets: Vec<vk::DescriptorSet>,
     buffers: Vec<BdaBuffer>,
     images: Vec<GpuImage>,
@@ -148,6 +151,7 @@ impl Pending {
             last_depth_bounds: None,
             last_shading_rate: None,
             cmds: Vec::new(),
+            stamps: None,
             sets: Vec::new(),
             buffers: Vec::new(),
             images: Vec::new(),
@@ -191,6 +195,17 @@ pub fn enabled() -> bool {
 static SUBMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FLUSH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Async batches in flight over every runner (each runner's
+/// `async_in_flight_count`, summed).
+static ASYNC_IN_FLIGHT_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether any runner has an async batch the GPU has not finished. A
+/// submission that has not finished still writes memory: what the CPU
+/// remembers about its writes must outlive [`flush_epoch`] until then.
+pub fn any_async_in_flight() -> bool {
+    ASYNC_IN_FLIGHT_ALL.load(std::sync::atomic::Ordering::Acquire) != 0
+}
 
 /// Monotonic counter incremented on every queue submission/flush.
 pub fn flush_epoch() -> u64 {
@@ -478,6 +493,14 @@ impl ComputeRunner {
                 if let Some(rp) = prev_rp {
                     unsafe { self.end_active_render_pass(cmd, &rp) };
                 }
+                BATCH.with(|b| {
+                    if let Some(p) = b.borrow_mut().as_mut()
+                        && p.runner == me
+                    {
+                        // SAFETY: `cmd` is this batch's, recording.
+                        unsafe { crate::gpu_times::mark(&self.device, &mut p.stamps, cmd, false) };
+                    }
+                });
                 record(&self.device, cmd);
                 BATCH.with(|b| {
                     if let Some(p) = b.borrow_mut().as_mut()
@@ -520,7 +543,7 @@ impl ComputeRunner {
             unsafe { self.device.free_command_buffers(self.cmd_pool, &[cmd]) };
             return Err(error.into());
         }
-        unsafe { self.submit_command_buffer_and_wait(cmd, wait) }
+        crate::submit_sites::timed(|| unsafe { self.submit_command_buffer_and_wait(cmd, wait) })
     }
 
     /// Records a lightweight buffer transfer (`vkCmdCopyBuffer` / `Fill` / `Update`)
@@ -611,6 +634,21 @@ impl ComputeRunner {
                 &vk::DependencyInfo::default().memory_barriers(&before),
             );
         }
+        BATCH.with(|b| {
+            if let Some(p) = b.borrow_mut().as_mut()
+                && p.runner == me
+            {
+                // SAFETY: `cmd` is this batch's, recording.
+                unsafe {
+                    crate::gpu_times::mark_as(
+                        &self.device,
+                        &mut p.stamps,
+                        cmd,
+                        crate::gpu_times::TRANSFERS,
+                    )
+                };
+            }
+        });
         record(&self.device, cmd);
         BATCH.with(|b| {
             if let Some(p) = b.borrow_mut().as_mut()
@@ -767,6 +805,14 @@ impl ComputeRunner {
                 (cr.fp().cmd_begin_conditional_rendering_ext)(cmd, &info);
             }
         }
+        BATCH.with(|b| {
+            if let Some(p) = b.borrow_mut().as_mut()
+                && p.runner == me
+            {
+                // SAFETY: `cmd` is this batch's, recording.
+                unsafe { crate::gpu_times::mark(&self.device, &mut p.stamps, cmd, false) };
+            }
+        });
         record_draw(&self.device, cmd, already_bound);
         if let Some((_, cr)) = cond {
             unsafe { (cr.fp().cmd_end_conditional_rendering_ext)(cmd) };
@@ -891,6 +937,14 @@ impl ComputeRunner {
                 (cr.fp().cmd_begin_conditional_rendering_ext)(cmd, &info);
             }
         }
+        BATCH.with(|b| {
+            if let Some(p) = b.borrow_mut().as_mut()
+                && p.runner == me
+            {
+                // SAFETY: `cmd` is this batch's, recording.
+                unsafe { crate::gpu_times::mark(&self.device, &mut p.stamps, cmd, false) };
+            }
+        });
         record(
             &self.device,
             cmd,
@@ -953,6 +1007,8 @@ impl ComputeRunner {
                         }
                     }
                     // SAFETY: `cmd` was begun on this thread and is now sealed for submission.
+                    // SAFETY: the batch's open buffer, still recording.
+                    unsafe { crate::gpu_times::mark(&self.device, &mut p.stamps, cmd, true) };
                     let _ = unsafe { self.device.end_command_buffer(cmd) };
                     p.cmds.push(cmd);
                 }
@@ -1000,7 +1056,15 @@ impl ComputeRunner {
 
     /// Frees what a completed (or failed) batch held; its command buffers
     /// are freed by the next holder of the pool lock.
-    pub(crate) fn release_pending(&self, p: Pending) {
+    pub(crate) fn release_pending(&self, mut p: Pending) {
+        if let Some(stamps) = p.stamps.take() {
+            crate::gpu_times::land(
+                &self.device,
+                stamps,
+                self.timestamp_period,
+                self.timestamp_bits,
+            );
+        }
         // SAFETY: the submission using these descriptor acquisitions is complete.
         unsafe { self.free_completed_image_sets(&p.sets) };
         for buf in p.buffers {
@@ -1066,7 +1130,62 @@ impl ComputeRunner {
             return self.wait_in_flight();
         }
         // SAFETY: an empty list of the caller's own; the pending ones go first.
-        unsafe { self.submit_buffers_and_wait(&[], None) }
+        crate::submit_sites::timed(|| unsafe { self.submit_buffers_and_wait(&[], None) })
+    }
+
+    /// A mark for "everything submitted so far": every submission made
+    /// before this call has an id below it.
+    pub fn submission_mark(&self) -> u64 {
+        self.next_submission_id
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether every async batch submitted before `mark`
+    /// ([`Self::submission_mark`]) has finished on the GPU, without waiting.
+    /// Batches submitted and waited for at once are finished when their
+    /// call returns.
+    pub fn submissions_done_before(&self, mark: u64) -> bool {
+        self.reap_completed_async_batches();
+        self.async_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .is_none_or(|b| b.submission_id >= mark)
+    }
+
+    /// Waits until every async batch submitted before `mark` has finished,
+    /// oldest first, and no other: a scratch ring that needs its oldest
+    /// arena back waits for that arena's work only, where `flush_batch`
+    /// emptied the whole queue (run G57: 14.5% of the replay thread waiting
+    /// in `mesh_scratch` <- `flush_batch` <- `wait_in_flight`).
+    pub fn wait_submissions_before(&self, mark: u64) -> Result<(), GpuError> {
+        loop {
+            let oldest = {
+                let mut q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
+                match q.front() {
+                    Some(b) if b.submission_id < mark => q.pop_front(),
+                    _ => None,
+                }
+            };
+            let Some(b) = oldest else {
+                return Ok(());
+            };
+            self.async_in_flight_count
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            self.finish_in_flight_submission(b.submission_id);
+            if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
+                self.idle_fences
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(b.fence);
+            } else {
+                unsafe { self.device.destroy_fence(b.fence, None) };
+            }
+            self.release_pending(b.pending);
+            wait?;
+        }
     }
 
     /// Whether any asynchronously submitted batches are currently in flight.
@@ -1097,6 +1216,7 @@ impl ComputeRunner {
             if let Some(b) = batch {
                 self.async_in_flight_count
                     .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 self.finish_in_flight_submission(b.submission_id);
                 if unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
                     self.idle_fences
@@ -1173,6 +1293,7 @@ impl ComputeRunner {
             };
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             let wait = unsafe { self.wait_fence_sliced(b.fence) };
             self.finish_in_flight_submission(b.submission_id);
             if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
@@ -1242,6 +1363,7 @@ impl ComputeRunner {
             });
         self.async_in_flight_count
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ASYNC_IN_FLIGHT_ALL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -1259,6 +1381,7 @@ impl ComputeRunner {
             };
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             let wait = unsafe { self.wait_fence_sliced(b.fence) };
             self.finish_in_flight_submission(b.submission_id);
             if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {

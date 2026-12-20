@@ -17,6 +17,8 @@
 //! writes, attachments and copies alike; every use is a whole synchronous
 //! submission, so barriers are full-image and coarse.
 
+#[allow(unused_imports)]
+use crate::memcount::Counted as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
@@ -261,9 +263,43 @@ pub struct GpuImage {
     /// Sampled views in [`Self::twin_format`], made on first need: the
     /// same image and memory (owned by this one), only the views its own.
     pub twin: Option<Box<GpuImage>>,
+    /// Sampled views of this image in another descriptor's swizzle (and
+    /// format: this one's or [`Self::twin_format`]), made on first need: a
+    /// T# that samples a render target or UAV reads it through its own
+    /// `dst_sel` (XSEmu builds each view from its descriptor), not the
+    /// writer's identity mapping (the glyph atlas: R8 with alpha = red).
+    pub swizzled: Option<Box<GpuImage>>,
+    /// Storage views of a block-compressed image in the uncompressed format
+    /// of its blocks (`[2D (layer 0), 2D array]` of level 0), one element a
+    /// 4x4 block: PengVIn's `BLOCK_TEXEL_VIEW_COMPATIBLE` storage images.
+    pub block_views: [Option<vk::ImageView>; 2],
+}
+
+/// The uncompressed format a block of `format` is stored to as
+/// (`R32G32_UINT` for 8-byte blocks, `R32G32B32A32_UINT` for 16-byte ones;
+/// PengVIn `raw_uint_storage_format`).
+pub fn block_storage_format(format: vk::Format) -> Option<vk::Format> {
+    if !crate::texture::is_block_compressed(format) {
+        return None;
+    }
+    match element_bytes(format) {
+        8 => Some(vk::Format::R32G32_UINT),
+        16 => Some(vk::Format::R32G32B32A32_UINT),
+        _ => None,
+    }
 }
 
 impl GpuImage {
+    /// The storage view of a block-compressed image for `dim` (its blocks
+    /// as uncompressed elements), if it has one.
+    pub fn block_view_for(&self, dim: ImageDim) -> Option<vk::ImageView> {
+        match dim {
+            ImageDim::D2 => self.block_views[0],
+            ImageDim::D2Array => self.block_views[1],
+            _ => None,
+        }
+    }
+
     /// The view to bind for an instruction of class `dim`, if this image
     /// can be seen that way.
     pub fn view_for(&self, dim: ImageDim) -> Option<vk::ImageView> {
@@ -545,6 +581,7 @@ impl ComputeRunner {
     /// Creates an image of any [`ImageShape`] with `spec.mips` levels, and
     /// the views every class it can be bound as needs.
     pub fn create_image(&self, spec: &ImageSpec) -> Result<GpuImage, GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("create_image");
         let format = spec.format;
         let aspect = aspect_of(format);
         let is_depth = aspect.contains(vk::ImageAspectFlags::DEPTH)
@@ -594,6 +631,23 @@ impl ComputeRunner {
         } else {
             flags
         };
+        // A block-compressed image stored to: written through views in the
+        // uncompressed format of its blocks (PengVIn `compute_create_params`:
+        // BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE with
+        // STORAGE usage). Not for 3D images of 16-byte blocks (as PengVIn).
+        let block_format = block_storage_format(format).filter(|&b| {
+            spec.storage
+                && !matches!(spec.shape, ImageShape::D3 { .. } | ImageShape::Cube { .. })
+                && self.format_supports(b, vk::FormatFeatureFlags::STORAGE_IMAGE)
+        });
+        let flags = if block_format.is_some() {
+            flags
+                | vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
+                | vk::ImageCreateFlags::MUTABLE_FORMAT
+                | vk::ImageCreateFlags::EXTENDED_USAGE
+        } else {
+            flags
+        };
         let max_mips = 32
             - spec
                 .width
@@ -609,7 +663,9 @@ impl ComputeRunner {
         };
         // SAFETY: plain object creation on our device.
         unsafe {
-            let view_formats = [format, twin_format.unwrap_or(format)];
+            let mut view_formats = vec![format];
+            view_formats.extend(twin_format);
+            view_formats.extend(block_format);
             let mut format_list =
                 vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
             let ci = vk::ImageCreateInfo::default()
@@ -628,7 +684,7 @@ impl ComputeRunner {
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
-            let ci = if twin_format.is_some() {
+            let ci = if twin_format.is_some() || block_format.is_some() {
                 ci.push_next(&mut format_list)
             } else {
                 ci
@@ -712,7 +768,9 @@ impl ComputeRunner {
                     .format(format)
                     .components(components)
                     .subresource_range(range);
-                if sampled_only {
+                // Compressed-format views of a block-storage image cannot
+                // carry STORAGE (only its block views do).
+                if sampled_only || block_format.is_some() {
                     ci = ci.push_next(&mut view_usage);
                 }
                 let view = self.device.create_image_view(&ci, None)?;
@@ -865,10 +923,37 @@ impl ComputeRunner {
                         pool.collect(u64::MAX);
                     }
                     self.device.destroy_image(image, None);
-                    self.device.free_memory(memory, None);
+                    self.device.free_memory_counted(memory, None);
                     return Err(error.into());
                 }
             };
+            // Level 0 in the block format, storage-only (an uncompressed
+            // view of a block-texel-compatible image holds one level).
+            let mut block_views = [None, None];
+            if let Some(bf) = block_format {
+                let mut storage_only =
+                    vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+                for (slot, (ty, count)) in [
+                    (vk::ImageViewType::TYPE_2D, 1),
+                    (vk::ImageViewType::TYPE_2D_ARRAY, layers),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let ci = vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(ty)
+                        .format(bf)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .level_count(1)
+                                .layer_count(count),
+                        )
+                        .push_next(&mut storage_only);
+                    block_views[slot] = self.device.create_image_view(&ci, None).ok();
+                }
+            }
             Ok(GpuImage {
                 image,
                 memory,
@@ -885,6 +970,8 @@ impl ComputeRunner {
                 components,
                 twin_format,
                 twin: None,
+                swizzled: None,
+                block_views,
             })
         }
     }
@@ -895,6 +982,33 @@ impl ComputeRunner {
         let format = img
             .twin_format
             .ok_or(GpuError::Unsupported("image has no other encoding"))?;
+        self.make_view_twin(img, format, img.components, false)
+    }
+
+    /// Sampled views of `img` in `format` (its own or its
+    /// [`GpuImage::twin_format`]) with `components`: the swizzle of a T#
+    /// that reads a written image ([`GpuImage::swizzled`]). Sampled only:
+    /// storage views must keep the identity mapping.
+    pub fn make_swizzled(
+        &self,
+        img: &GpuImage,
+        format: vk::Format,
+        components: vk::ComponentMapping,
+    ) -> Result<GpuImage, GpuError> {
+        if format != img.format && Some(format) != img.twin_format {
+            return Err(GpuError::Unsupported("swizzled view in a foreign format"));
+        }
+        self.make_view_twin(img, format, components, true)
+    }
+
+    fn make_view_twin(
+        &self,
+        img: &GpuImage,
+        format: vk::Format,
+        components: vk::ComponentMapping,
+        sampled_only: bool,
+    ) -> Result<GpuImage, GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("make_twin");
         let layers = img.shape.layers();
         let mut created: Vec<vk::ImageView> = Vec::new();
         let mut make_with_levels = |ty: vk::ImageViewType,
@@ -905,7 +1019,7 @@ impl ComputeRunner {
                 format,
                 vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB
             );
-            let view_usage = if !is_srgb {
+            let view_usage = if !is_srgb && !sampled_only {
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE
             } else {
                 vk::ImageUsageFlags::SAMPLED
@@ -915,7 +1029,7 @@ impl ComputeRunner {
                 .image(img.image)
                 .view_type(ty)
                 .format(format)
-                .components(img.components)
+                .components(components)
                 .subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -1012,9 +1126,11 @@ impl ComputeRunner {
             mips: img.mips,
             storage: false,
             pooled_slot: None,
-            components: img.components,
+            components,
             twin_format: None,
             twin: None,
+            swizzled: None,
+            block_views: [None, None],
         })
     }
 
@@ -1033,6 +1149,7 @@ impl ComputeRunner {
         tight: &[u8],
         block: u32,
     ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("upload_image_levels");
         if let Some(stencil_offset) = packed_stencil_offset(img.format) {
             let layout = PackedDepthStencil::new(img, tight.len(), stencil_offset);
             let mut planes = vec![0; layout.plane_bytes];
@@ -1053,6 +1170,43 @@ impl ComputeRunner {
         result
     }
 
+    /// [`Self::upload_image_levels`] for a packed depth/stencil image that
+    /// writes the depth aspect only: the stencil the GPU holds survives a
+    /// re-upload from title memory. Other formats upload as usual.
+    pub fn upload_depth_keep_stencil(
+        &self,
+        img: &GpuImage,
+        tight: &[u8],
+        block: u32,
+    ) -> Result<(), GpuError> {
+        let Some(stencil_offset) = packed_stencil_offset(img.format) else {
+            return self.upload_image_levels(img, tight, block);
+        };
+        let _gpu_label = crate::gpu_times::label_named("upload_depth_keep_stencil");
+        let layout = PackedDepthStencil::new(img, tight.len(), stencil_offset);
+        let mut planes = vec![0; layout.plane_bytes];
+        layout.unpack(tight, &mut planes);
+        let depth_only: Vec<vk::BufferImageCopy> = layout
+            .copies
+            .iter()
+            .filter(|c| c.image_subresource.aspect_mask == vk::ImageAspectFlags::DEPTH)
+            .copied()
+            .collect();
+        let staging = self.image_staging(&planes)?;
+        let result = self.one_shot(|dev, cmd| {
+            record_image_upload_from(
+                dev,
+                cmd,
+                img,
+                staging.buffer,
+                &depth_only,
+                vk::ImageLayout::GENERAL,
+            );
+        });
+        self.free_bda_buffer(staging);
+        result
+    }
+
     /// Replaces level 0 of a single-slice linear image from `src` with an
     /// explicit `row_pitch_texels` (`0` = tightly packed), avoiding `detile.slang`
     /// and VRAM detile buffer allocations for 256-byte-pitched linear textures
@@ -1064,6 +1218,7 @@ impl ComputeRunner {
         row_pitch_texels: u32,
         block: u32,
     ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("upload_image_linear_pitched");
         if packed_stencil_offset(img.format).is_some()
             || matches!(
                 img.format,
@@ -1211,6 +1366,7 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("upload_image_detiled_gpu");
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         let pipeline = self.pipeline_for_now(&detile_words(), None)?;
@@ -1334,6 +1490,7 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("patch_mirror_and_detile");
         validate_mirror_patch(jobs, mirror.size, tight_len, entries)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         if (entries.len() as u64).div_ceil(64) > u64::from(self.max_workgroup_count[0]) {
@@ -1394,6 +1551,363 @@ impl ComputeRunner {
         result
     }
 
+    /// Lands an owed image in title memory and refreshes a cached texture
+    /// over that memory from it, all on the GPU in the open batch (no CPU
+    /// wait): `owed` is copied to a VRAM buffer and retiled into title
+    /// memory at `owed_bda` (`detile.slang` in retile mode), then the
+    /// container's tiled bytes at `cont_bda` are detiled into `cont`.
+    /// Paying the owed image with a GPU read-back, a CPU retile and a full
+    /// CPU re-read of the container instead was ~40% of the replay thread
+    /// (run G90: small GPU-written images inside a 7.6 MB BC7 array).
+    pub fn land_alias_gpu(
+        &self,
+        owed: &[AliasLanding<'_>],
+        cont: Option<AliasLanding<'_>>,
+    ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("land_alias_gpu");
+        let check = |l: &AliasLanding<'_>| -> Result<Vec<vk::BufferImageCopy>, GpuError> {
+            match l.xfer {
+                TileXfer::Jobs(jobs) => {
+                    validate_detile_jobs(jobs, l.foot, l.tight)?;
+                    validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
+                }
+                TileXfer::Table { count, dwords, .. } => {
+                    let words = u64::from(count) * u64::from(dwords);
+                    if !matches!(dwords, 1 | 2 | 4)
+                        || words * 4 != l.tight as u64
+                        || words.div_ceil(64) > u64::from(self.max_workgroup_count[0])
+                    {
+                        return Err(GpuError::Unsupported("land_alias_gpu: bad offset table"));
+                    }
+                }
+            }
+            let r = copy_regions(l.image, l.tight, l.block);
+            if r.len() as u32 != l.image.mips {
+                return Err(GpuError::Unsupported("land_alias_gpu: levels not covered"));
+            }
+            Ok(r)
+        };
+        let cont_regions = match &cont {
+            Some(c) => check(c)?,
+            None => Vec::new(),
+        };
+        let mut owed_regions = Vec::with_capacity(owed.len());
+        for o in owed {
+            owed_regions.push(check(o)?);
+        }
+        let detile = self.pipeline_for_now(&detile_words(), None)?;
+        let table = self.pipeline_for_now(
+            &crate::passes::spirv_words(strata_runtime_shaders::TABLE_RETILE_SPV),
+            None,
+        )?;
+        let mut bufs = Vec::with_capacity(owed.len() + 1);
+        for o in owed.iter().chain(cont.as_ref()) {
+            match self.alloc_vram_bda_buffer(o.tight.max(16) as u64, &[]) {
+                Ok(b) => bufs.push(b),
+                Err(e) => {
+                    for b in bufs {
+                        self.free_bda_buffer(b);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let layout = self.pipe_layout;
+        let tmp: Vec<(u64, vk::Buffer)> = bufs.iter().map(|x| (x.bda, x.buffer)).collect();
+        let push = |dev: &ash::Device, cmd: vk::CommandBuffer, pc: &[u8; 32]| unsafe {
+            dev.cmd_push_constants(cmd, layout, crate::layout::PUSH_STAGES, 0, pc);
+        };
+        let table_pc = |tight: u64, title: u64, tbl: u64, count: u32, dwords: u32, retile: bool| {
+            let mut pc = [0u8; 32];
+            pc[0..8].copy_from_slice(&tight.to_le_bytes());
+            pc[8..16].copy_from_slice(&title.to_le_bytes());
+            pc[16..24].copy_from_slice(&tbl.to_le_bytes());
+            pc[24..28].copy_from_slice(&count.to_le_bytes());
+            let flags = dwords | if retile { 0x100 } else { 0 };
+            pc[28..32].copy_from_slice(&flags.to_le_bytes());
+            pc
+        };
+        let result = self.one_shot(|dev, cmd| unsafe {
+            for (o, (&(_, a_buf), regions)) in owed.iter().zip(tmp.iter().zip(&owed_regions)) {
+                // Prior writes to the owed image (it was drawn or stored to).
+                barrier_image(
+                    dev,
+                    cmd,
+                    o.image,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                dev.cmd_copy_image_to_buffer(
+                    cmd,
+                    o.image.image,
+                    vk::ImageLayout::GENERAL,
+                    a_buf,
+                    regions,
+                );
+            }
+            let to_compute = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                )
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_compute),
+            );
+            for (o, &(a_bda, _)) in owed.iter().zip(&tmp) {
+                match o.xfer {
+                    TileXfer::Jobs(jobs) => {
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, detile);
+                        for j in jobs {
+                            let mut pc = [0u8; 32];
+                            pc[0..8].copy_from_slice(&(a_bda + j.dst_offset).to_le_bytes());
+                            pc[8..16].copy_from_slice(&(o.bda + j.src_offset).to_le_bytes());
+                            pc[16..20].copy_from_slice(&j.width.to_le_bytes());
+                            pc[20..24].copy_from_slice(&j.height.to_le_bytes());
+                            pc[24..28].copy_from_slice(&j.bpp.to_le_bytes());
+                            let mode = j.mode | crate::gpu_decode::SHADER_MODE_RETILE;
+                            pc[28..32].copy_from_slice(&mode.to_le_bytes());
+                            push(dev, cmd, &pc);
+                            dev.cmd_dispatch(cmd, j.width.div_ceil(8), j.height.div_ceil(8), 1);
+                        }
+                    }
+                    TileXfer::Table {
+                        bda: tbl,
+                        count,
+                        dwords,
+                    } => {
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, table);
+                        push(dev, cmd, &table_pc(a_bda, o.bda, tbl, count, dwords, true));
+                        dev.cmd_dispatch(cmd, (count * dwords).div_ceil(64), 1, 1);
+                    }
+                }
+            }
+            if let (Some(c), Some(&(b_bda, b_buf))) = (&cont, tmp.last()) {
+                // The retiled title bytes are read below (the barriers
+                // order these compute writes before the compute reads).
+                match c.xfer {
+                    TileXfer::Jobs(jobs) => record_detile_upload(
+                        dev,
+                        cmd,
+                        layout,
+                        detile,
+                        c.image,
+                        c.bda,
+                        b_bda,
+                        b_buf,
+                        jobs,
+                        &cont_regions,
+                    ),
+                    TileXfer::Table {
+                        bda: tbl,
+                        count,
+                        dwords,
+                    } => {
+                        let before = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(
+                                vk::PipelineStageFlags2::HOST
+                                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                            )
+                            .src_access_mask(
+                                vk::AccessFlags2::HOST_WRITE | vk::AccessFlags2::SHADER_WRITE,
+                            )
+                            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                            .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+                        dev.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&before),
+                        );
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, table);
+                        push(dev, cmd, &table_pc(b_bda, c.bda, tbl, count, dwords, false));
+                        dev.cmd_dispatch(cmd, (count * dwords).div_ceil(64), 1, 1);
+                        let to_copy = [vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+                        dev.cmd_pipeline_barrier2(
+                            cmd,
+                            &vk::DependencyInfo::default().memory_barriers(&to_copy),
+                        );
+                        barrier_image(
+                            dev,
+                            cmd,
+                            c.image,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        );
+                        dev.cmd_copy_buffer_to_image(
+                            cmd,
+                            b_buf,
+                            c.image.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &cont_regions,
+                        );
+                        barrier_image(
+                            dev,
+                            cmd,
+                            c.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::GENERAL,
+                        );
+                    }
+                }
+            }
+            // Later title commands read the landed title memory (and the
+            // refreshed container) on the GPU.
+            let done = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&done));
+        });
+        for x in bufs {
+            self.free_bda_buffer(x);
+        }
+        result
+    }
+
+    /// Copies bytes `src_off..src_off + len` of `img`'s title-memory form
+    /// (its levels retiled as `xfer` says, `foot` bytes that the retile
+    /// covers whole) into `dst` at `dst_off`, all on the GPU in the open
+    /// batch: a title copy out of memory an image the GPU drew owes, without
+    /// waiting for it (vodka copies between its host resources so).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_owed_range(
+        &self,
+        img: &GpuImage,
+        xfer: TileXfer<'_>,
+        tight: usize,
+        block: u32,
+        foot: usize,
+        src_off: u64,
+        len: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+    ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("copy_owed_range");
+        if len == 0 || src_off.saturating_add(len) > foot as u64 {
+            return Err(GpuError::Unsupported("copy_owed_range: outside the image"));
+        }
+        match xfer {
+            TileXfer::Jobs(jobs) => {
+                validate_detile_jobs(jobs, foot, tight)?;
+                validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
+            }
+            TileXfer::Table { count, dwords, .. } => {
+                let words = u64::from(count) * u64::from(dwords);
+                if words * 4 != tight as u64
+                    || words.div_ceil(64) > u64::from(self.max_workgroup_count[0])
+                {
+                    return Err(GpuError::Unsupported("copy_owed_range: bad offset table"));
+                }
+            }
+        }
+        let regions = copy_regions(img, tight, block);
+        if regions.len() as u32 != img.mips {
+            return Err(GpuError::Unsupported("copy_owed_range: levels not covered"));
+        }
+        let detile = self.pipeline_for_now(&detile_words(), None)?;
+        let table = self.pipeline_for_now(
+            &crate::passes::spirv_words(strata_runtime_shaders::TABLE_RETILE_SPV),
+            None,
+        )?;
+        let a = self.alloc_vram_bda_buffer(tight.max(16) as u64, &[])?;
+        let b = match self.alloc_vram_bda_buffer(foot.max(16) as u64, &[]) {
+            Ok(b) => b,
+            Err(e) => {
+                self.free_bda_buffer(a);
+                return Err(e);
+            }
+        };
+        let layout = self.pipe_layout;
+        let (a_bda, a_buf, b_bda, b_buf) = (a.bda, a.buffer, b.bda, b.buffer);
+        let result = self.one_shot(|dev, cmd| unsafe {
+            barrier_image(
+                dev,
+                cmd,
+                img,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+            );
+            dev.cmd_copy_image_to_buffer(cmd, img.image, vk::ImageLayout::GENERAL, a_buf, &regions);
+            let to_compute = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_compute),
+            );
+            match xfer {
+                TileXfer::Jobs(jobs) => {
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, detile);
+                    for j in jobs {
+                        let mut pc = [0u8; 32];
+                        pc[0..8].copy_from_slice(&(a_bda + j.dst_offset).to_le_bytes());
+                        pc[8..16].copy_from_slice(&(b_bda + j.src_offset).to_le_bytes());
+                        pc[16..20].copy_from_slice(&j.width.to_le_bytes());
+                        pc[20..24].copy_from_slice(&j.height.to_le_bytes());
+                        pc[24..28].copy_from_slice(&j.bpp.to_le_bytes());
+                        let mode = j.mode | crate::gpu_decode::SHADER_MODE_RETILE;
+                        pc[28..32].copy_from_slice(&mode.to_le_bytes());
+                        dev.cmd_push_constants(cmd, layout, crate::layout::PUSH_STAGES, 0, &pc);
+                        dev.cmd_dispatch(cmd, j.width.div_ceil(8), j.height.div_ceil(8), 1);
+                    }
+                }
+                TileXfer::Table {
+                    bda: tbl,
+                    count,
+                    dwords,
+                } => {
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, table);
+                    let mut pc = [0u8; 32];
+                    pc[0..8].copy_from_slice(&a_bda.to_le_bytes());
+                    pc[8..16].copy_from_slice(&b_bda.to_le_bytes());
+                    pc[16..24].copy_from_slice(&tbl.to_le_bytes());
+                    pc[24..28].copy_from_slice(&count.to_le_bytes());
+                    pc[28..32].copy_from_slice(&(dwords | 0x100).to_le_bytes());
+                    dev.cmd_push_constants(cmd, layout, crate::layout::PUSH_STAGES, 0, &pc);
+                    dev.cmd_dispatch(cmd, (count * dwords).div_ceil(64), 1, 1);
+                }
+            }
+            let to_copy = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                )];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
+            dev.cmd_copy_buffer(
+                cmd,
+                b_buf,
+                dst,
+                &[vk::BufferCopy {
+                    src_offset: src_off,
+                    dst_offset: dst_off,
+                    size: len,
+                }],
+            );
+            let done = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&done));
+        });
+        self.free_bda_buffer(a);
+        self.free_bda_buffer(b);
+        result
+    }
+
     /// [`Self::upload_image_detiled_gpu`] without waiting: the detile and
     /// copy run on the main queue while the title keeps recording. Works with
     /// or without a dedicated transfer queue (the copy engine cannot run
@@ -1406,6 +1920,7 @@ impl ComputeRunner {
         tight_len: usize,
         block: u32,
     ) -> Result<PendingUpload, GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("upload_image_detiled_gpu_async");
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
         let pipeline = self.pipeline_for_now(&detile_words(), None)?;
@@ -1535,6 +2050,106 @@ impl ComputeRunner {
         self.read_image_regions(img, bytes, &regions)
     }
 
+    /// [`Self::read_image_levels`] for several images in one submission
+    /// and one wait: `(image, bytes, block)` each, the packed levels back
+    /// in order (`None` for an image this path cannot read: packed
+    /// depth/stencil, which the caller reads alone).
+    pub fn read_images_levels(
+        &self,
+        imgs: &[(&GpuImage, usize, u32)],
+    ) -> Result<Vec<Option<Vec<u8>>>, GpuError> {
+        let mut offsets = Vec::with_capacity(imgs.len());
+        let mut total = 0u64;
+        for &(img, bytes, _) in imgs {
+            if packed_stencil_offset(img.format).is_some() {
+                offsets.push(None);
+                continue;
+            }
+            offsets.push(Some(total));
+            total = (total + bytes as u64).next_multiple_of(16);
+        }
+        if total == 0 {
+            return Ok(vec![None; imgs.len()]);
+        }
+        let staging = self.alloc_bda_buffer(total.max(4))?;
+        let buffer = staging.buffer;
+        let result = self.one_shot(|dev, cmd| unsafe {
+            for (&(img, bytes, block), off) in imgs.iter().zip(&offsets) {
+                let Some(off) = *off else { continue };
+                barrier_image(
+                    dev,
+                    cmd,
+                    img,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                );
+                let mut regions = copy_regions(img, bytes, block);
+                for r in &mut regions {
+                    r.buffer_offset += off;
+                }
+                if !regions.is_empty() {
+                    dev.cmd_copy_image_to_buffer(
+                        cmd,
+                        img.image,
+                        vk::ImageLayout::GENERAL,
+                        buffer,
+                        &regions,
+                    );
+                }
+            }
+        });
+        let out = result.map(|()| {
+            imgs.iter()
+                .zip(&offsets)
+                .map(|(&(_, bytes, _), off)| {
+                    // SAFETY: the copies above finished (one_shot waits).
+                    off.map(|o| unsafe {
+                        staging.as_slice::<u8>(total as usize)[o as usize..o as usize + bytes]
+                            .to_vec()
+                    })
+                })
+                .collect()
+        });
+        self.free_bda_buffer(staging);
+        out
+    }
+
+    /// `len` bytes of `buffer` at `offset`, copied back once the GPU work
+    /// recorded so far has run (diagnostics; flushes this thread's batch
+    /// and waits).
+    pub fn read_buffer_region(
+        &self,
+        buffer: vk::Buffer,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        self.flush_batch()?;
+        let staging = self.alloc_bda_buffer(len.max(4))?;
+        let dst = staging.buffer;
+        let result = self.one_shot(|dev, cmd| unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
+            dev.cmd_copy_buffer(
+                cmd,
+                buffer,
+                dst,
+                &[vk::BufferCopy {
+                    src_offset: offset,
+                    dst_offset: 0,
+                    size: len,
+                }],
+            );
+        });
+        // SAFETY: the copy above finished (one_shot waits).
+        let out = result.map(|()| unsafe { staging.as_slice::<u8>(len as usize).to_vec() });
+        self.free_bda_buffer(staging);
+        out
+    }
+
     fn read_image_regions(
         &self,
         img: &GpuImage,
@@ -1590,6 +2205,7 @@ impl ComputeRunner {
         depth: f32,
         stencil: u32,
     ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("clear_image_aspects");
         let full_aspect = aspect_of(img.format);
         let clear_aspect = if full_aspect == vk::ImageAspectFlags::COLOR {
             full_aspect
@@ -1724,47 +2340,34 @@ impl ComputeRunner {
                     _ => 1,
                 },
             });
+        // Both images stay in GENERAL, the layout every cached image is
+        // kept in, which a copy accepts: one memory barrier on each side
+        // instead of four layout changes, each a full barrier (and on AMD
+        // possibly a decompression of the drawn image).
+        let _ = (src_range, dst_range);
         self.one_shot(|dev, cmd| unsafe {
-            barrier_range(
-                dev,
-                cmd,
-                src.image,
-                vk::ImageLayout::GENERAL,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                src_range,
-            );
-            barrier_range(
-                dev,
-                cmd,
-                dst.image,
-                vk::ImageLayout::GENERAL,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                dst_range,
-            );
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                )];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
             dev.cmd_copy_image(
                 cmd,
                 src.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 dst.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 &[region],
             );
-            barrier_range(
-                dev,
-                cmd,
-                src.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-                src_range,
-            );
-            barrier_range(
-                dev,
-                cmd,
-                dst.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-                dst_range,
-            );
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
         })
     }
 
@@ -1777,6 +2380,7 @@ impl ComputeRunner {
         dst: &GpuImage,
         layer_count: u32,
     ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("copy_image_cross_aspect");
         let Some(bpe) = formats_cross_aspect_compatible(src.format, dst.format) else {
             return Err(GpuError::Unsupported(
                 "copy_image_cross_aspect: incompatible formats",
@@ -1813,11 +2417,22 @@ impl ComputeRunner {
             height: src.height,
             depth: 1,
         };
+        // A copy names one aspect: a depth-stencil image moves its depth
+        // (the 32-bit float plane a colour view of it reads); its stencil
+        // stays as it is. Barriers still cover every aspect.
+        let one_aspect = |a: vk::ImageAspectFlags| {
+            if a.contains(vk::ImageAspectFlags::DEPTH) {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                a
+            }
+        };
+        let (src_copy_aspect, dst_copy_aspect) = (one_aspect(src_aspect), one_aspect(dst_aspect));
         let src_copy = vk::BufferImageCopy::default()
             .buffer_offset(0)
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
-                    .aspect_mask(src_aspect)
+                    .aspect_mask(src_copy_aspect)
                     .mip_level(0)
                     .base_array_layer(0)
                     .layer_count(layer_count),
@@ -1827,7 +2442,7 @@ impl ComputeRunner {
             .buffer_offset(0)
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
-                    .aspect_mask(dst_aspect)
+                    .aspect_mask(dst_copy_aspect)
                     .mip_level(0)
                     .base_array_layer(0)
                     .layer_count(layer_count),
@@ -1899,8 +2514,9 @@ impl ComputeRunner {
         let Some(mut img) = self.keep_image_while_pending(img) else {
             return;
         };
-        // Its other-encoding views go first (the image and memory are this one's).
-        if let Some(twin) = img.twin.take() {
+        // Its other-encoding and swizzled views go first (the image and
+        // memory are this one's).
+        for twin in [img.twin.take(), img.swizzled.take()].into_iter().flatten() {
             let views = std::iter::once(twin.view)
                 .chain(twin.alt_views.iter().copied().flatten())
                 .collect::<Vec<_>>();
@@ -1918,6 +2534,7 @@ impl ComputeRunner {
         let views = [Some(img.view), img.depth_stencil_attachment_view]
             .into_iter()
             .chain(img.alt_views.iter().copied())
+            .chain(img.block_views.iter().copied())
             .flatten()
             .map(|v| ash::vk::Handle::as_raw(v))
             .collect::<Vec<_>>();
@@ -1930,9 +2547,12 @@ impl ComputeRunner {
             for v in img.alt_views.into_iter().flatten() {
                 self.device.destroy_image_view(v, None);
             }
+            for v in img.block_views.into_iter().flatten() {
+                self.device.destroy_image_view(v, None);
+            }
             self.device.destroy_image_view(img.view, None);
             self.device.destroy_image(img.image, None);
-            self.device.free_memory(img.memory, None);
+            self.device.free_memory_counted(img.memory, None);
         }
         if let Some(slot) = img.pooled_slot {
             let mut pool = self.image_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -2310,14 +2930,21 @@ fn record_image_upload(
     src: vk::Buffer,
     regions: &[vk::BufferImageCopy],
 ) {
+    record_image_upload_from(dev, cmd, image, src, regions, vk::ImageLayout::UNDEFINED);
+}
+
+/// [`record_image_upload`] from `old` layout: `GENERAL` keeps what the
+/// regions do not cover (`UNDEFINED` may discard it).
+fn record_image_upload_from(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: &GpuImage,
+    src: vk::Buffer,
+    regions: &[vk::BufferImageCopy],
+    old: vk::ImageLayout,
+) {
     unsafe {
-        barrier_image(
-            dev,
-            cmd,
-            image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        barrier_image(dev, cmd, image, old, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         if !regions.is_empty() {
             dev.cmd_copy_buffer_to_image(
                 cmd,
@@ -2591,8 +3218,14 @@ pub fn formats_cross_aspect_compatible(a: vk::Format, b: vk::Format) -> Option<u
     match (a, b) {
         (vk::Format::D16_UNORM, vk::Format::R16_UNORM | vk::Format::R16_UINT)
         | (vk::Format::R16_UNORM | vk::Format::R16_UINT, vk::Format::D16_UNORM) => Some(2),
-        (vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT | vk::Format::R32_UINT)
-        | (vk::Format::R32_SFLOAT | vk::Format::R32_UINT, vk::Format::D32_SFLOAT) => Some(4),
+        (
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT,
+            vk::Format::R32_SFLOAT | vk::Format::R32_UINT,
+        )
+        | (
+            vk::Format::R32_SFLOAT | vk::Format::R32_UINT,
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT,
+        ) => Some(4),
         _ => None,
     }
 }
@@ -2987,6 +3620,28 @@ unsafe fn barrier_range(
     };
 }
 
+/// How [`ComputeRunner::land_alias_gpu`] moves an image's texels between
+/// title memory and tight levels.
+#[derive(Clone, Copy)]
+pub enum TileXfer<'a> {
+    /// `detile.slang` jobs (Strata's surface model).
+    Jobs(&'a [GpuDetileJob]),
+    /// `table_retile.slang`: `count` elements of `dwords` dwords, their
+    /// byte offsets a u32 table at GPU address `bda` (console layouts).
+    Table { bda: u64, count: u32, dwords: u32 },
+}
+
+/// One owed image for [`ComputeRunner::land_alias_gpu`]: its levels are
+/// retiled by `jobs` into title memory at GPU address `bda`.
+pub struct AliasLanding<'a> {
+    pub image: &'a GpuImage,
+    pub xfer: TileXfer<'a>,
+    pub tight: usize,
+    pub block: u32,
+    pub bda: u64,
+    pub foot: usize,
+}
+
 /// One slice of a GPU detile ([`ComputeRunner::upload_image_detiled_gpu`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuDetileJob {
@@ -3156,6 +3811,7 @@ impl ComputeRunner {
         tight: &[u8],
         block: u32,
     ) -> Result<Option<PendingUpload>, GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("upload_image_levels_async");
         let Some(t) = &self.transfer else {
             return Ok(None);
         };
@@ -3295,6 +3951,7 @@ impl ComputeRunner {
     /// acquires the image on the main queue (layout `GENERAL`) and frees the
     /// staging memory.
     pub fn finish_upload(&self, p: PendingUpload) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("finish_upload");
         let ticket = p.ticket;
         let result = self.finish_upload_inner(p);
         // Both success and error paths drain or lose the device before
@@ -3725,5 +4382,212 @@ mod detile_job_validation_tests {
         assert!(vol.view_for(ImageDim::D2).is_some());
         assert!(vol.view_for(ImageDim::D2Array).is_some());
         runner.destroy_image(vol);
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    fn test_runner(what: &str) -> Option<ComputeRunner> {
+        match ComputeRunner::new() {
+            Ok(r) => Some(r),
+            Err(e) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping {what}: {e}");
+                None
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A BC7 image stored to gets PengVIn's block views (one 16-byte
+    /// element a block) beside its BC7 sampled views.
+    #[test]
+    fn block_compressed_storage_images_have_block_views() {
+        let Some(runner) = test_runner("block views") else {
+            return;
+        };
+        let img = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::BC7_UNORM_BLOCK,
+                width: 32,
+                height: 32,
+                shape: ImageShape::D2 { layers: 2 },
+                mips: 3,
+                storage: true,
+                components: Default::default(),
+            })
+            .unwrap();
+        assert!(img.block_view_for(ImageDim::D2).is_some());
+        assert!(img.block_view_for(ImageDim::D2Array).is_some());
+        assert!(img.view_for(ImageDim::D2Array).is_some());
+        runner.destroy_image(img);
+    }
+
+    /// A copy out of an owed image's title form (Morton-tiled here) gets
+    /// the tiled bytes of the range asked for.
+    #[test]
+    fn copy_owed_range_copies_the_tiled_bytes() {
+        let Some(runner) = test_runner("owed copy") else {
+            return;
+        };
+        let img = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::R8G8B8A8_UNORM,
+                width: 8,
+                height: 8,
+                shape: ImageShape::D2 { layers: 1 },
+                mips: 1,
+                storage: false,
+                components: Default::default(),
+            })
+            .unwrap();
+        let drawn: Vec<u8> = (0..256).map(|i| (i * 7 + 1) as u8).collect();
+        runner.upload_image_levels(&img, &drawn, 1).unwrap();
+        let mut out = runner.alloc_bda_buffer(256).unwrap();
+        // SAFETY: 256 bytes.
+        unsafe { out.as_mut_slice::<u8>(256).fill(0) };
+        let job = GpuDetileJob {
+            src_offset: 0,
+            dst_offset: 0,
+            width: 8,
+            height: 8,
+            bpp: 4,
+            mode: 1,
+        };
+        runner
+            .copy_owed_range(
+                &img,
+                TileXfer::Jobs(&[job]),
+                256,
+                1,
+                256,
+                64,
+                128,
+                out.buffer,
+                16,
+            )
+            .unwrap();
+        let mut tiled = vec![0u8; 256];
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let at = crate::gpu_decode::shader_tiled_offset(x, y, 8, 4, 1) as usize;
+                let lin = ((y * 8 + x) * 4) as usize;
+                tiled[at..at + 4].copy_from_slice(&drawn[lin..lin + 4]);
+            }
+        }
+        // SAFETY: the copy finished (it waited outside a batch).
+        let got = unsafe { out.as_slice::<u8>(256).to_vec() };
+        assert_eq!(&got[16..144], &tiled[64..192]);
+        assert!(got[..16].iter().all(|&b| b == 0));
+        runner.free_bda_buffer(out);
+        runner.destroy_image(img);
+    }
+
+    /// An owed image lands in (Morton-tiled) title memory on the GPU and
+    /// the container over that memory is detiled from it.
+    #[test]
+    fn land_alias_gpu_retiles_and_refreshes_the_container() {
+        let Some(runner) = test_runner("GPU landing") else {
+            return;
+        };
+        let spec = ImageSpec {
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 8,
+            height: 8,
+            shape: ImageShape::D2 { layers: 1 },
+            mips: 1,
+            storage: false,
+            components: Default::default(),
+        };
+        let owed = runner.create_image(&spec).unwrap();
+        let cont = runner.create_image(&spec).unwrap();
+        let drawn: Vec<u8> = (0..256).map(|i| (i * 13 + 5) as u8).collect();
+        runner.upload_image_levels(&owed, &drawn, 1).unwrap();
+        runner.upload_image_levels(&cont, &[0u8; 256], 1).unwrap();
+        let mut title = runner.alloc_bda_buffer(256).unwrap();
+        // SAFETY: 256 bytes.
+        unsafe { title.as_mut_slice::<u8>(256).fill(0xee) };
+        let job = GpuDetileJob {
+            src_offset: 0,
+            dst_offset: 0,
+            width: 8,
+            height: 8,
+            bpp: 4,
+            mode: 1,
+        };
+        runner
+            .land_alias_gpu(
+                &[AliasLanding {
+                    image: &owed,
+                    xfer: TileXfer::Jobs(&[job]),
+                    tight: 256,
+                    block: 1,
+                    bda: title.bda,
+                    foot: 256,
+                }],
+                Some(AliasLanding {
+                    image: &cont,
+                    xfer: TileXfer::Jobs(&[job]),
+                    tight: 256,
+                    block: 1,
+                    bda: title.bda,
+                    foot: 256,
+                }),
+            )
+            .unwrap();
+        let back = runner.read_image_levels(&cont, 256, 1).unwrap();
+        assert_eq!(back, drawn);
+        // SAFETY: the landing finished (it waited outside a batch).
+        let tiled = unsafe { title.as_slice::<u8>(256).to_vec() };
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let at = crate::gpu_decode::shader_tiled_offset(x, y, 8, 4, 1) as usize;
+                let lin = ((y * 8 + x) * 4) as usize;
+                assert_eq!(&tiled[at..at + 4], &drawn[lin..lin + 4], "texel {x},{y}");
+            }
+        }
+        runner.free_bda_buffer(title);
+        runner.destroy_image(owed);
+        runner.destroy_image(cont);
+    }
+
+    /// A drawn 1-mip image copied into level 1 of a chain lands there
+    /// whole, level 0 untouched (copies run in GENERAL).
+    #[test]
+    fn copy_image_subresource_lands_one_level_of_a_chain() {
+        let runner = match ComputeRunner::new() {
+            Ok(r) => r,
+            Err(e) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping image copy: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let spec = |w, h, mips| ImageSpec {
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: w,
+            height: h,
+            shape: ImageShape::D2 { layers: 1 },
+            mips,
+            storage: false,
+            components: Default::default(),
+        };
+        let src = runner.create_image(&spec(8, 4, 1)).unwrap();
+        let chain = runner.create_image(&spec(16, 8, 2)).unwrap();
+        let drawn: Vec<u8> = (0..8 * 4 * 4).map(|i| (i * 7 + 3) as u8).collect();
+        let level0 = vec![0x5a_u8; 16 * 8 * 4];
+        let mut both = level0.clone();
+        both.extend(vec![0_u8; 8 * 4 * 4]);
+        runner.upload_image_levels(&src, &drawn, 1).unwrap();
+        runner.upload_image_levels(&chain, &both, 1).unwrap();
+        runner
+            .copy_image_subresource(&src, 0, 0, &chain, 1, 0, 1)
+            .unwrap();
+        let back = runner.read_image_levels(&chain, both.len(), 1).unwrap();
+        assert_eq!(&back[..level0.len()], &level0[..]);
+        assert_eq!(&back[level0.len()..], &drawn[..]);
+        runner.destroy_image(src);
+        runner.destroy_image(chain);
     }
 }

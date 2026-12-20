@@ -227,6 +227,8 @@ pub enum ThinCommand {
     /// `RSSetScissorRects` (multi-scissor, 2..=16 entries): left, top, right, bottom.
     SetScissors(Box<[[i32; 4]]>),
     SetStencilRef(u32),
+    /// `OMSetFrontAndBackStencilRef`: front, back.
+    SetFrontAndBackStencilRef(u32, u32),
     /// `OMSetBlendFactor`, as f32 bits.
     SetBlendFactor([u32; 4]),
     /// `IASetPrimitiveTopology`, as a `VkPrimitiveTopology` value.

@@ -1084,8 +1084,15 @@ pub fn vk_compare(f: u32) -> i32 {
 }
 
 /// `D3D12_STENCIL_OP` → `VkStencilOp` (same order, D3D12 from 1).
+/// `D3D12_STENCIL_OP` → `VkStencilOp`. The console's own operations past
+/// `DECR` (`ONE` .. `XNOR`) have no Vulkan form and become `KEEP` (the
+/// stream reader logs them), not `DECREMENT_AND_WRAP`.
 pub fn vk_stencil_op(op: u32) -> i32 {
-    op.saturating_sub(1).min(7) as i32
+    if op > 8 {
+        0
+    } else {
+        op.saturating_sub(1) as i32
+    }
 }
 
 /// `D3D_PRIMITIVE_TOPOLOGY` → `VkPrimitiveTopology`.

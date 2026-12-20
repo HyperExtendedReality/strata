@@ -5,6 +5,8 @@
 *.log
 cache/
 data/
+!crates/strata-hle/data/
+!crates/strata-hle/data/**
 strata.toml
 launcher/node_modules/
 launcher/dist/

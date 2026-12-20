@@ -91,6 +91,17 @@ impl Context {
         self.reg(CONTEXT_RIP)
     }
 
+    /// A copy of a `CONTEXT` (an exception's).
+    ///
+    /// # Safety
+    /// `p` points at a whole x64 `CONTEXT`.
+    pub unsafe fn from_raw(p: *const u8) -> Box<Self> {
+        let mut ctx = Box::new(Self([0; 1232]));
+        // SAFETY: the caller's CONTEXT is 1232 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(p, ctx.0.as_mut_ptr(), 1232) };
+        ctx
+    }
+
     /// The calling thread's context, as `RtlCaptureContext` reports it.
     #[cfg(windows)]
     pub fn capture() -> Box<Self> {
@@ -300,6 +311,13 @@ pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
 
 /// Appends a path-scrubbed line to the crash log (and stderr) without
 /// clobbering the calling thread's Win32 `GetLastError()` value.
+///
+/// The line is queued and written by one writer thread, so the caller never
+/// waits on stderr: in boots G6-G9 (2026-12-18) one write stayed in
+/// `NtWriteFile` for good, and every thread that logged after it, the frame
+/// thread included, waited behind it. A write stuck longer than
+/// `STRATA_LOG_STALL_S` (default 60; `0` off) ends the process (code
+/// `ERROR_TIMEOUT`, 1460) instead of leaving a frozen game.
 pub fn log_line(text: &str) {
     crate::envx::keep_last_error(|| {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -308,16 +326,156 @@ pub fn log_line(text: &str) {
             .elapsed()
             .as_secs_f64();
         let clean = strata_gpu::perf::scrub_sensitive_paths(text);
-        eprintln!("[strata {t:7.1}s] {clean}");
-        let path = log_path().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(f, "{clean}");
-        }
+        log_queue::push(format!("[strata {t:7.1}s] {clean}\n"), clean);
     });
+}
+
+/// Waits up to `timeout` for queued log lines to be written.
+pub fn flush_log(timeout: std::time::Duration) {
+    log_queue::flush(timeout);
+}
+
+mod log_queue {
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Lines queued at most; more are counted and dropped.
+    const CAP: usize = 100_000;
+
+    struct Queue {
+        lines: VecDeque<(String, String)>,
+        dropped: u64,
+        /// Lines taken by the writer and not yet written.
+        writing: usize,
+    }
+
+    static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+        lines: VecDeque::new(),
+        dropped: 0,
+        writing: 0,
+    });
+    static READY: Condvar = Condvar::new();
+    static DONE: Condvar = Condvar::new();
+    /// Milliseconds since `EPOCH` when the write under way began (0: none).
+    static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+    fn now_ms() -> u64 {
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+    }
+
+    fn start() {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = now_ms();
+            let writer = std::thread::Builder::new()
+                .name("strata-log".into())
+                .spawn(writer);
+            if writer.is_ok() {
+                let stall = crate::envx::var("STRATA_LOG_STALL_S")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(60);
+                if stall > 0 {
+                    let _ = std::thread::Builder::new()
+                        .name("strata-log-watchdog".into())
+                        .spawn(move || watchdog(stall));
+                }
+            }
+            writer.is_ok()
+        });
+    }
+
+    pub(super) fn push(line: String, clean: String) {
+        start();
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.lines.len() >= CAP {
+            q.dropped += 1;
+            return;
+        }
+        q.lines.push_back((line, clean));
+        drop(q);
+        READY.notify_one();
+    }
+
+    pub(super) fn flush(timeout: Duration) {
+        let end = Instant::now() + timeout;
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        while !q.lines.is_empty() || q.writing > 0 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            q = DONE
+                .wait_timeout(q, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn writer() {
+        loop {
+            let (batch, dropped) = {
+                let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                while q.lines.is_empty() {
+                    q = READY.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                let batch: Vec<_> = q.lines.drain(..).collect();
+                q.writing = batch.len();
+                (batch, std::mem::take(&mut q.dropped))
+            };
+            BUSY_SINCE.store(now_ms(), SeqCst);
+            let mut out = String::new();
+            if dropped > 0 {
+                out.push_str(&format!(
+                    "[strata] {dropped} log lines dropped (the log queue was full)\n"
+                ));
+            }
+            for (line, _) in &batch {
+                out.push_str(line);
+            }
+            let _ = std::io::stderr().lock().write_all(out.as_bytes());
+            let path = super::log_path()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let mut text = String::new();
+                for (_, clean) in &batch {
+                    text.push_str(clean);
+                    text.push('\n');
+                }
+                let _ = f.write_all(text.as_bytes());
+            }
+            BUSY_SINCE.store(0, SeqCst);
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.writing = 0;
+            drop(q);
+            DONE.notify_all();
+        }
+    }
+
+    fn watchdog(stall_s: u64) {
+        unsafe extern "system" {
+            fn TerminateProcess(process: isize, code: u32) -> i32;
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let since = BUSY_SINCE.load(SeqCst);
+            if since != 0 && now_ms().saturating_sub(since) > stall_s * 1000 {
+                // No logging here: the log is what is stuck.
+                // SAFETY: the pseudo-handle -1 is this process.
+                unsafe { TerminateProcess(-1, 1460) };
+            }
+        }
+    }
 }
 
 /// Returns the current crash-log destination.
@@ -674,9 +832,94 @@ fn exception_name(code: u32) -> &'static str {
 }
 
 #[cfg(windows)]
+/// Ends the process when a crash report hangs.
+///
+/// Boots G6-G8 (2026-12-18): five title threads faulted within seconds; the
+/// thread writing the first report stayed in `NtWriteFile` on stderr while
+/// holding its lock, the other four waited on that lock, every other thread
+/// that logged waited too, and the game froze for the rest of the run instead
+/// of ending. While any report is under way for longer than
+/// `STRATA_CRASH_REPORT_TIMEOUT_S` (default 30; `0` off) the process is
+/// ended with the exception's code. A handler that returns in time (the
+/// title's recoverable faults resume) disarms it.
+mod report_watchdog {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+    static ACTIVE: AtomicU32 = AtomicU32::new(0);
+    /// Milliseconds since `START` when `ACTIVE` last left 0.
+    static SINCE_MS: AtomicU64 = AtomicU64::new(0);
+    static CODE: AtomicU32 = AtomicU32::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+
+    fn now_ms() -> u64 {
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    fn timeout_s() -> u64 {
+        static T: OnceLock<u64> = OnceLock::new();
+        *T.get_or_init(|| {
+            crate::envx::var("STRATA_CRASH_REPORT_TIMEOUT_S")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(30)
+        })
+    }
+
+    pub(super) struct Armed;
+
+    /// Counts one report under way until the returned value is dropped.
+    pub(super) fn arm(code: u32) -> Option<Armed> {
+        let limit = timeout_s();
+        if limit == 0 {
+            return None;
+        }
+        static THREAD: OnceLock<()> = OnceLock::new();
+        THREAD.get_or_init(|| {
+            let _ = now_ms();
+            let _ = std::thread::Builder::new()
+                .name("strata-crash-watchdog".into())
+                .spawn(move || {
+                    unsafe extern "system" {
+                        fn TerminateProcess(process: isize, code: u32) -> i32;
+                    }
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        let since = SINCE_MS.load(SeqCst);
+                        if ACTIVE.load(SeqCst) > 0 && now_ms().saturating_sub(since) > limit * 1000
+                        {
+                            // No stderr, no locks: they may be what hangs.
+                            // SAFETY: the pseudo-handle -1 is this process.
+                            unsafe { TerminateProcess(-1, CODE.load(SeqCst)) };
+                        }
+                    }
+                });
+        });
+        if ACTIVE.fetch_add(1, SeqCst) == 0 {
+            SINCE_MS.store(now_ms(), SeqCst);
+            CODE.store(code, SeqCst);
+        }
+        Some(Armed)
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
 unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
     // Capture before logging or cleanup can change the faulting thread's error.
     let last_error = unsafe { GetLastError() };
+    let _watch = if info.is_null() || unsafe { (*info).record.is_null() } {
+        None
+    } else {
+        report_watchdog::arm(unsafe { (*(*info).record).code })
+    };
     crate::input::stop_all_rumble();
     if info.is_null() || unsafe { (*info).record.is_null() || (*info).context.is_null() } {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -749,10 +992,24 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
             }
         }
     }
+    for off in [
+        0x78usize, 0x80, 0x88, 0x90, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8,
+        0xf0,
+    ] {
+        let v = ctx.reg(off) as u64;
+        if v > 0x10000 {
+            for line in crate::owner_check::describe(v) {
+                log_line(&format!("owner of reg+{off:#x}: {line}"));
+            }
+        }
+    }
     for line in strata_gpu::watch::recent("sec ", 60) {
         log_line(&line);
     }
     for line in strata_gpu::watch::recent("xm ", 30) {
+        log_line(&line);
+    }
+    for line in strata_gpu::watch::recent("io ", 40) {
         log_line(&line);
     }
     for line in strata_gpu::watch::recent("ds ", 80) {
@@ -873,10 +1130,28 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         backtrace,
         timestamp_secs: unix_timestamp_secs(),
     };
+    // The report's lines are queued: let them reach the log before the
+    // process may end.
+    flush_log(std::time::Duration::from_secs(5));
     let _ = emit_ipc_crash_report(&report);
     // The title's own filter (kept aside by `hook_set_unhandled_exception_filter`)
     // still decides what happens next, as it would without Strata.
     let title_filter = TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire);
+    // The title's filter is its crash reporter. In G8-G10 (2026-12-18) it
+    // never returned and the process stayed frozen for the rest of the run,
+    // Strata's own watchdog threads included (so it stops other threads).
+    // Strata's report is written by now: the process ends here, with the
+    // exception's code, unless `STRATA_TITLE_CRASH_FILTER=1` asks for the
+    // title's reporter.
+    let title_reporter =
+        crate::envx::var("STRATA_TITLE_CRASH_FILTER").is_ok_and(|v| v.trim() == "1");
+    if title_filter != 0 && !title_reporter {
+        unsafe extern "system" {
+            fn TerminateProcess(process: isize, code: u32) -> i32;
+        }
+        // SAFETY: the pseudo-handle -1 is this process.
+        unsafe { TerminateProcess(-1, rec.code) };
+    }
     if title_filter != 0 {
         type Filter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
         // SAFETY: the title registered this as its top-level filter.
@@ -1075,5 +1350,49 @@ mod tests {
         }
         assert!(json.contains("<USER>"));
         assert!(json.contains("\"code\":\"0xC0000005\""));
+    }
+}
+
+/// Logs a neutralised title `__debugbreak`'s stack and argument registers
+/// (an assert's message is usually one of them): the first four per site.
+#[cfg(windows)]
+pub fn log_break(ctx: &Context) {
+    static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let rip = ctx.rip();
+        if let Some(e) = seen.iter_mut().find(|e| e.0 == rip) {
+            if e.1 >= 4 {
+                return;
+            }
+            e.1 += 1;
+        } else if seen.len() < 32 {
+            seen.push((rip, 1));
+        } else {
+            return;
+        }
+    }
+    // x64 CONTEXT: rcx 0x80, rdx 0x88, r8 0xb8, r9 0xc0.
+    let mut regs = Vec::new();
+    for (name, off) in [("rcx", 0x80), ("rdx", 0x88), ("r8", 0xb8), ("r9", 0xc0)] {
+        let v = ctx.reg(off);
+        let text = read_process_bytes(v as usize, 96).map(|b| {
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            let t = &b[..end];
+            if end >= 4 && t.iter().all(|&c| (0x20..0x7f).contains(&c)) {
+                format!(" \"{}\"", String::from_utf8_lossy(t))
+            } else {
+                String::new()
+            }
+        });
+        regs.push(format!("{name}={v:#x}{}", text.unwrap_or_default()));
+    }
+    log_line(&format!(
+        "title break at {}: {}",
+        describe_address(ctx.rip() as usize),
+        regs.join(" ")
+    ));
+    for (i, pc) in walk_stack(ctx).into_iter().enumerate().take(16) {
+        log_line(&format!("  #{i:<2} {}", describe_address(pc)));
     }
 }

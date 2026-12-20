@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use strata_formats::xma::{self, WmaProFrames, XmaFrame, XmaFrameDecoder};
 
-const AUDIO_FRAME: u32 = 2;
+/// Message kind 2: a flowgraph the title loaded has completed (larp's
+/// `FLOWGRAPH_COMPLETED`, which all siblings post once per `LOAD_FLOWGRAPH`).
+const FLOWGRAPH_COMPLETED: u32 = 2;
 const COMMAND_DONE: u32 = 0x10;
 const DISCONNECTED: u32 = 0x80;
 const LOAD_FLOWGRAPH: u32 = 1;
@@ -218,7 +220,7 @@ unsafe extern "system" fn submit(
         LOAD_FLOWGRAPH => {
             let flowgraph = word(1).unwrap_or(0);
             let mut state = hal.channel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(hr) = state.post(AUDIO_FRAME, &flowgraph.to_le_bytes()) {
+            if let Err(hr) = state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes()) {
                 return hr;
             }
         }
@@ -245,6 +247,18 @@ unsafe extern "system" fn submit(
     0
 }
 
+/// Whether `pop` makes up a kind-2 message every 128 samples
+/// (`STRATA_ACP_FRAME_TICK=1`; default off). Kind 2 is "flowgraph
+/// completed", not an audio frame: a made-up one every 2.7 ms told the
+/// title's mixer again and again that a graph had completed, and during
+/// world load it freed mix-group effects its mixer thread still walked
+/// (`+0x4e59ae4`, `+0x4e59bca`: G12, G13). No sibling posts one; the title
+/// keeps its own mixer time.
+fn frame_tick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var("STRATA_ACP_FRAME_TICK").is_ok_and(|v| v.trim() == "1"))
+}
+
 unsafe extern "system" fn pop(hal: &AcpHal, output: *mut Message) -> bool {
     if output.is_null() {
         return false;
@@ -253,12 +267,12 @@ unsafe extern "system" fn pop(hal: &AcpHal, output: *mut Message) -> bool {
     let now = Instant::now();
     let message = if let Some(message) = state.events.pop_front() {
         message
-    } else if let Some(frame) = state.frame_at.filter(|&frame| frame <= now) {
+    } else if let Some(frame) = state.frame_at.filter(|&frame| frame_tick() && frame <= now) {
         // A title returning from a pause gets a fresh tick without having
         // to drain all of the time that elapsed while it was paused.
         state.frame_at = Some((frame + FRAME_PERIOD).max(now));
         Message {
-            kind: AUDIO_FRAME,
+            kind: FLOWGRAPH_COMPLETED,
             dropped: 0,
             usec: state.usec() as u32,
             data: [0u8; 16],
@@ -272,7 +286,7 @@ unsafe extern "system" fn pop(hal: &AcpHal, output: *mut Message) -> bool {
 
 unsafe extern "system" fn count(hal: &AcpHal) -> u32 {
     let state = hal.channel.lock().unwrap_or_else(|e| e.into_inner());
-    let due = state.frame_at.is_some_and(|frame| Instant::now() >= frame);
+    let due = frame_tick() && state.frame_at.is_some_and(|frame| Instant::now() >= frame);
     u32::try_from(state.events.len())
         .unwrap_or(u32::MAX)
         .saturating_add(u32::from(due))
@@ -557,6 +571,10 @@ const XMA_SAMPLES_PER_BLOCK: usize = XMA_BLOCK_BYTES / 2;
 const XMA_INPUT_INVALID: u32 = 4;
 const XMA_SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 const XMA_LEAD_MS: usize = 60;
+/// How long a voice whose input ran out keeps its partial block and
+/// decoder state for the title to refill it before its stream ends
+/// (vodka `LARP_XMA_HOLD_MS` default).
+const XMA_HOLD: Duration = Duration::from_millis(50);
 const XMA_WORKERS: usize = 2;
 
 fn apu_heap_bytes(apu: u32, len: usize) -> Option<&'static [u8]> {
@@ -628,6 +646,10 @@ struct XmaVoice {
     encoded: Vec<u8>,
     skip: usize,
     ended: bool,
+    /// When the input ran out while the voice was still enabled: the
+    /// title gets [`XMA_HOLD`] to refill it before the stream ends
+    /// (vodka `input_ready`).
+    dry_since: Option<Instant>,
 }
 
 impl XmaVoice {
@@ -639,6 +661,7 @@ impl XmaVoice {
             encoded: Vec::with_capacity(2048),
             skip,
             ended: false,
+            dry_since: None,
         }
     }
 }
@@ -801,6 +824,11 @@ fn write_xma_block_locked(ctx: XmaContext, voice: &mut XmaVoice) -> bool {
     if size == 0 {
         return false;
     }
+    // Only an ended stream's last block is short (padded with silence):
+    // a voice waiting on input keeps its partial block (vodka `fill_block`).
+    if voice.pcm.is_empty() || (voice.pcm.len() < XMA_SAMPLES_PER_BLOCK && !voice.ended) {
+        return false;
+    }
     let write = ctx.field(0, 27, 5) % size;
     let out_addr = ctx.get(7).wrapping_add(write * XMA_BLOCK_BYTES as u32);
     let Some(dst) = apu_heap_bytes_mut(out_addr, XMA_BLOCK_BYTES) else {
@@ -823,17 +851,47 @@ fn write_xma_block_locked(ctx: XmaContext, voice: &mut XmaVoice) -> bool {
     true
 }
 
-fn decode_xma_frame(ctx: XmaContext, voice: &mut XmaVoice) -> bool {
-    let valid = ctx.field(0, 20, 2);
-    if valid == 0 {
-        if !voice.ended {
-            voice.ended = true;
-            ctx.set_field(2, 26, 5, XMA_INPUT_INVALID);
-            ctx.set_field(2, 31, 1, 1);
+/// Whether the voice has input to decode (vodka `input_ready`). Starving
+/// is signalled at once (`INPUT_INVALID`), but the partial block and the
+/// decoder state are kept for [`XMA_HOLD`]; only then does the stream end
+/// (its tail padded out). Input given back clears the error status, which
+/// Strata left set: the title's mixer kept seeing a stalled voice, and a
+/// short starve wrote zero-padded blocks into the ring (audible gaps).
+fn xma_input_ready(ctx: XmaContext, voice: &mut XmaVoice, valid: u32) -> bool {
+    let mark_invalid = || {
+        ctx.set_field(2, 26, 5, XMA_INPUT_INVALID);
+        ctx.set_field(2, 31, 1, 1);
+    };
+    if valid != 0 {
+        if voice.dry_since.take().is_some() || voice.ended {
+            voice.ended = false;
+            if ctx.field(2, 26, 5) == XMA_INPUT_INVALID {
+                ctx.set_field(2, 26, 6, 0);
+            }
         }
+        return true;
+    }
+    if voice.ended {
         return false;
     }
-    voice.ended = false;
+    let since = *voice.dry_since.get_or_insert_with(|| {
+        mark_invalid();
+        Instant::now()
+    });
+    if since.elapsed() < XMA_HOLD {
+        return false;
+    }
+    voice.dry_since = None;
+    voice.ended = true;
+    mark_invalid();
+    false
+}
+
+fn decode_xma_frame(ctx: XmaContext, voice: &mut XmaVoice) -> bool {
+    let valid = ctx.field(0, 20, 2);
+    if !xma_input_ready(ctx, voice, valid) {
+        return false;
+    }
     let channels = ctx.channels();
     let mut current = ctx.field(4, 31, 1);
     if valid & (1 << current) == 0 {
@@ -1487,6 +1545,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_starved_xma_voice_holds_its_partial_block_and_recovers_on_refill() {
+        let mut words = [0u32; 16];
+        let ctx = XmaContext(words.as_mut_ptr());
+        ctx.set_field(0, 22, 5, 4); // a ring of four blocks
+        ctx.set_field(1, 31, 1, 1); // writable
+        let mut voice = XmaVoice::new(0);
+        voice.pcm.extend(std::iter::repeat_n(7i16, 10)); // less than a block
+        // Starved: signalled at once, but nothing is padded into the ring.
+        assert!(!xma_input_ready(ctx, &mut voice, 0));
+        assert_eq!(ctx.field(2, 26, 5), XMA_INPUT_INVALID);
+        assert!(!voice.ended);
+        assert!(!write_xma_block_locked(ctx, &mut voice));
+        assert_eq!(voice.pcm.len(), 10);
+        // Refilled within the hold: the error is cleared and decoding goes on.
+        assert!(xma_input_ready(ctx, &mut voice, 1));
+        assert_eq!(ctx.field(2, 26, 6), 0);
+        // Starved past the hold: the stream ends and its tail goes out padded.
+        assert!(!xma_input_ready(ctx, &mut voice, 0));
+        voice.dry_since = Some(Instant::now() - XMA_HOLD);
+        assert!(!xma_input_ready(ctx, &mut voice, 0));
+        assert!(voice.ended);
+        assert_eq!(ctx.field(2, 26, 5), XMA_INPUT_INVALID);
+        // The ring's memory is not APU heap here, so only the gate is checked.
+        assert!(voice.pcm.len() < XMA_SAMPLES_PER_BLOCK && voice.ended);
+    }
+
+    #[test]
     fn observed_acp_vtable_delivers_command_and_disconnect_messages() {
         let mut ptr = std::ptr::null_mut();
         let exported = crate::thunks::resolve_hle("acphal.dll", "AcpHalCreate").unwrap();
@@ -1506,9 +1591,20 @@ mod tests {
             let kind = message.kind;
             let id = u64::from_le_bytes(message.data[4..12].try_into().unwrap());
             assert_eq!((kind, id), (COMMAND_DONE, 99));
+            // No made-up kind-2 message once a frame is due (`frame_tick` off).
             hal.channel.lock().unwrap().frame_at = Some(Instant::now());
+            assert!(!(v.pop)(hal, &mut message));
+            assert_eq!((v.count)(hal), 0);
+            // A flowgraph load completes once, with its id.
+            let load = [0u32, 7u32];
+            assert_eq!(
+                (v.submit)(hal, LOAD_FLOWGRAPH, 0, 0, load.as_ptr().cast(), 0),
+                0
+            );
             assert!((v.pop)(hal, &mut message));
-            assert_eq!({ message.kind }, AUDIO_FRAME);
+            assert_eq!({ message.kind }, FLOWGRAPH_COMPLETED);
+            assert_eq!(u32::from_le_bytes(message.data[..4].try_into().unwrap()), 7);
+            assert!(!(v.pop)(hal, &mut message));
             assert_eq!((v.disconnect)(hal), 0);
             assert!((v.pop)(hal, &mut message));
             assert_eq!({ message.kind }, DISCONNECTED);

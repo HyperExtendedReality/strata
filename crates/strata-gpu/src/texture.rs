@@ -55,7 +55,7 @@ pub enum TextureError {
 
 /// Schema version mixed into persistent texture-cache keys so detiler/layout
 /// algorithm changes cleanly invalidate stale on-disk entries.
-pub const TEXTURE_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const TEXTURE_CACHE_SCHEMA_VERSION: u32 = 6;
 
 /// Expected byte length of the tightly packed detiled output for `model`.
 pub fn surface_tight_bytes(model: &SurfaceModel) -> usize {
@@ -142,6 +142,28 @@ pub fn vk_format(info: &FormatInfo) -> Option<vk::Format> {
     })
 }
 
+/// Whether two view mappings read the same channels (IDENTITY is the
+/// component's own channel).
+fn same_mapping(a: vk::ComponentMapping, b: vk::ComponentMapping) -> bool {
+    use vk::ComponentSwizzle as S;
+    let own = |s: S, c: S| if s == S::IDENTITY { c } else { s };
+    own(a.r, S::R) == own(b.r, S::R)
+        && own(a.g, S::G) == own(b.g, S::G)
+        && own(a.b, S::B) == own(b.b, S::B)
+        && own(a.a, S::A) == own(b.a, S::A)
+}
+
+/// Logs (once each, at most 32) a written image read through the writer's
+/// swizzle because no view in the reader's could be made.
+fn log_swizzle_miss(what: &str) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 32 && !seen.iter().any(|s| s == what) {
+        seen.push(what.to_owned());
+        eprintln!("[strata-gpu] written image read in the writer's swizzle: {what}");
+    }
+}
+
 fn swizzle(s: Select) -> vk::ComponentSwizzle {
     match s {
         Select::Zero => vk::ComponentSwizzle::ZERO,
@@ -185,9 +207,16 @@ pub fn vk_format_extended(dfmt: u16) -> Option<vk::Format> {
     // 190 = R16_UNORM_X8_TYPELESS -> R16_UNORM
     // 191 = X16_TYPELESS_G8_UINT -> R8_UINT
     match dfmt {
+        88 => return Some(vk::Format::R8_SRGB),
+        89 => return Some(vk::Format::R8G8_SRGB),
+        90 => return Some(vk::Format::R8G8B8A8_SRGB),
+        102 => return Some(vk::Format::R32_SFLOAT),
+        105 => return Some(vk::Format::R8G8B8A8_UNORM),
+        159 | 160 => return Some(vk::Format::R16G16B16A16_SFLOAT),
         189 => return Some(vk::Format::D24_UNORM_S8_UINT),
         190 => return Some(vk::Format::R16_UNORM),
         191 => return Some(vk::Format::R8_UINT),
+        192 => return Some(vk::Format::R8G8B8A8_UNORM),
         _ => {}
     }
     if let Some(bc) = bc_format(dfmt) {
@@ -212,10 +241,17 @@ pub fn vk_format_extended(dfmt: u16) -> Option<vk::Format> {
             PackedFormat::Unorm5_6_5 => vk::Format::R5G6B5_UNORM_PACK16,
             PackedFormat::Unorm1_5_5_5 => vk::Format::A1R5G5B5_UNORM_PACK16,
             PackedFormat::Unorm4_4_4_4 => vk::Format::R4G4B4A4_UNORM_PACK16,
-            PackedFormat::Snorm10_11_11 => vk::Format::R16G16B16A16_SNORM,
-            PackedFormat::Uscaled10_11_11 | PackedFormat::Sscaled10_11_11 => {
-                vk::Format::R32G32B32A32_SFLOAT
+            PackedFormat::Snorm10_11_11 | PackedFormat::Snorm11_11_10 => {
+                vk::Format::R16G16B16A16_SNORM
             }
+            PackedFormat::Uscaled10_11_11
+            | PackedFormat::Sscaled10_11_11
+            | PackedFormat::Uscaled11_11_10
+            | PackedFormat::Sscaled11_11_10
+            | PackedFormat::Uscaled10_10_10_2
+            | PackedFormat::Sscaled10_10_10_2
+            | PackedFormat::Uscaled2_10_10_10
+            | PackedFormat::Sscaled2_10_10_10 => vk::Format::R32G32B32A32_SFLOAT,
         });
     }
     gfx10_format(dfmt).and_then(|info| vk_format(&info))
@@ -270,8 +306,8 @@ pub fn source_layout(d: &ImageDescriptor, bpp: usize) -> Result<(Tiling, usize),
             let pitch = (w * bpp).next_multiple_of(256);
             Ok((Tiling::Linear { pitch }, pitch * h))
         }
-        5 | 6 | 9 | 10 => Ok((Tiling::Morton, w.div_ceil(8) * h.div_ceil(8) * 64 * bpp)),
-        m @ 25..=27 => Ok((
+        1..=15 => Ok((Tiling::Morton, w.div_ceil(8) * h.div_ceil(8) * 64 * bpp)),
+        m @ 16..=31 => Ok((
             Tiling::MortonXor { mode: m },
             w.div_ceil(8) * h.div_ceil(8) * 64 * bpp,
         )),
@@ -301,9 +337,7 @@ pub fn mip_chain_footprint(
         let (mw, mh) = mip_level_dimensions(width, height, m);
         let level_bytes = match sw_mode {
             0 => (mw as usize * bpp).next_multiple_of(256) * mh as usize,
-            5 | 6 | 9 | 10 | 25 | 26 | 27 => {
-                (mw as usize).div_ceil(8) * (mh as usize).div_ceil(8) * 64 * bpp
-            }
+            1..=31 => (mw as usize).div_ceil(8) * (mh as usize).div_ceil(8) * 64 * bpp,
             other => return Err(TextureError::SwizzleMode(other)),
         };
         total += level_bytes;
@@ -327,10 +361,10 @@ fn morton_xor_offset(x: usize, y: usize, width: usize, bpp: usize, mode: u8) -> 
     let tiles_per_row = width.div_ceil(8);
     let (tx, ty) = (x >> 3, y >> 3);
     let (lx, ly) = (x & 7, y & 7);
-    let bank_xor = match mode {
-        26 => (ty & 3) ^ ((tx & 3) << 1),
-        27 => (ty & 7) ^ (tx & 3),
-        _ => ty & 3, // 64KB_S_X (25)
+    let bank_xor = match mode & 3 {
+        2 => (ty & 3) ^ ((tx & 3) << 1), // *_D_T / *_D_X (e.g. 64KB_D_X = 26)
+        3 => (ty & 7) ^ (tx & 3),        // *_R_T / *_R_X (e.g. 64KB_R_X = 27)
+        _ => ty & 3,                     // *_Z_* / *_S_* (e.g. 64KB_S_X = 25)
     };
     let lx_sw = lx ^ (bank_xor & 7);
     let morton = (lx_sw & 1)
@@ -630,7 +664,15 @@ fn park_id(k: &TextureKey) -> (u32, u64) {
 const PREFETCH_CAP: usize = 64;
 
 /// A texture's device-local title-memory copy ([`Entry::raw_mirror`]).
-struct RawMirror(crate::runner::BdaBuffer);
+struct RawMirror(crate::runner::BdaBuffer, std::sync::Arc<MirrorJobs>);
+
+/// How a mirror is detiled into its image (kept for patches made outside
+/// `refresh`: [`TextureCache::patch_containers`]).
+struct MirrorJobs {
+    jobs: Vec<crate::images::GpuDetileJob>,
+    tight_len: usize,
+    block: u32,
+}
 
 // SAFETY: a device-local buffer only the runner touches (its mapped pointer
 // is unused), like `PendingUpload`'s staging buffer.
@@ -689,6 +731,63 @@ pub struct WatchFns {
     pub token: fn(u64, u64) -> Option<u64>,
 }
 static WATCH: std::sync::OnceLock<WatchFns> = std::sync::OnceLock::new();
+
+/// One owed image [`TextureCache::land_gpu`] retiles into title memory.
+struct LandPlan {
+    key: TextureKey,
+    xfer: LandXfer,
+    tight: usize,
+    block: u32,
+    base: u64,
+    foot: usize,
+}
+
+/// How a surface's texels move between title memory and tight levels on
+/// the GPU (see [`crate::images::TileXfer`]).
+enum LandXfer {
+    Jobs(Vec<crate::images::GpuDetileJob>),
+    Table(std::sync::Arc<OffsetTable>),
+}
+
+impl LandXfer {
+    fn as_xfer(&self) -> crate::images::TileXfer<'_> {
+        match self {
+            Self::Jobs(j) => crate::images::TileXfer::Jobs(j),
+            Self::Table(t) => crate::images::TileXfer::Table {
+                bda: t.buf.bda,
+                count: t.count,
+                dwords: t.dwords,
+            },
+        }
+    }
+}
+
+/// A console layout's per-element offsets in GPU memory
+/// ([`SurfaceModel::console_offset_table`]).
+struct OffsetTable {
+    buf: crate::runner::BdaBuffer,
+    count: u32,
+    dwords: u32,
+}
+// SAFETY: the buffer is written once at creation and only read by the GPU after.
+unsafe impl Send for OffsetTable {}
+unsafe impl Sync for OffsetTable {}
+
+/// The device's title memory manager, reached only through its mutex.
+struct TitleUma(std::sync::Weak<std::sync::Mutex<crate::uma::UmaManager>>);
+// SAFETY: the manager is only used under its mutex (`try_lock`), as every
+// queue sharing it does; its raw pointers are host mappings of title memory.
+unsafe impl Send for TitleUma {}
+unsafe impl Sync for TitleUma {}
+
+/// Told of title memory the GPU writes outside a title command (owed images
+/// landed by [`TextureCache::try_land_alias_gpu`]), so CPU reads of it wait.
+static GPU_WROTE: std::sync::OnceLock<fn(u64, u64)> = std::sync::OnceLock::new();
+
+/// Sets the [`GPU_WROTE`] hook.
+pub fn set_gpu_wrote(f: fn(u64, u64)) {
+    let _ = GPU_WROTE.set(f);
+}
 
 /// Lets re-binds of unchanged textures skip reading title memory.
 pub fn set_watch(w: WatchFns) {
@@ -762,6 +861,67 @@ fn compact_channels(mut host: Vec<u8>, stride: usize, keep: usize) -> Vec<u8> {
 
 // Check spans before the write watch or the UMA walker sees them. A texture
 // can exceed the cache budget but cannot exceed the whole guest memory pool.
+/// Largest footprint a plausible UAV T# names: more than any console
+/// resource (16384² × 16 bytes, all mips) and far less than the 9–12 GB
+/// junk descriptors read as.
+const MAX_PLAUSIBLE_FOOTPRINT: usize = 6 << 30;
+
+/// Why a storage (UAV) T# is not one a driver wrote, if it is not: the
+/// structural rules of XSEmu `formats/descriptors.rs`
+/// `TextureDescriptor::plausible` (after AME's `descriptors.cpp`), on the
+/// fields Strata does not reuse for its own trailer, plus a footprint
+/// bound. Such a T# binds as a null view: its writes are dropped, as a null
+/// UAV's are, rather than read back and written over title memory.
+pub fn implausible_storage_t(words: &[u32; 8]) -> Option<&'static str> {
+    let d = ImageDescriptor::decode(*words);
+    if words[2] & (3 << 12 | 3 << 28) != 0 {
+        return Some("reserved bits set");
+    }
+    if matches!(d.sw_mode, 12..=15 | 28..=31) {
+        return Some("variable swizzle mode");
+    }
+    let layered = matches!(
+        d.kind,
+        ImageKind::Tex1DArray | ImageKind::Tex2DArray | ImageKind::Tex2DMsaaArray
+    );
+    match d.kind {
+        ImageKind::Other(_) => return Some("not an image type"),
+        ImageKind::Tex3D if d.width > 2048 || d.height > 2048 || d.depth > 2048 => {
+            return Some("volume extent");
+        }
+        ImageKind::Cube if d.width != d.height => return Some("cube not square"),
+        ImageKind::Tex1D | ImageKind::Tex1DArray if d.height != 1 => {
+            return Some("1D image with height");
+        }
+        _ => {}
+    }
+    if layered && (d.depth > 8192 || d.base_array >= d.depth) {
+        return Some("array range");
+    }
+    if matches!(d.kind, ImageKind::Tex2DMsaa | ImageKind::Tex2DMsaaArray) {
+        if d.last_level > 4 {
+            return Some("sample count");
+        }
+    } else {
+        let depth = if d.kind == ImageKind::Tex3D {
+            d.depth
+        } else {
+            1
+        };
+        let full_chain = 32 - d.width.max(d.height).max(depth).max(1).leading_zeros();
+        if u32::from(d.last_level) >= full_chain || d.base_level > d.last_level {
+            return Some("mip range");
+        }
+    }
+    if TextureCache::model(words, None)
+        .and_then(|m| m.footprint())
+        .is_ok_and(|bytes| bytes > MAX_PLAUSIBLE_FOOTPRINT)
+    {
+        return Some("footprint");
+    }
+    None
+}
+
 fn checked_texture_span(addr: u64, len: usize, pool: u64) -> Result<usize, TextureError> {
     if len == 0
         || len > isize::MAX as usize
@@ -789,16 +949,17 @@ impl SurfaceModel {
     /// every texture it reads from title memory): mips of a slice smallest
     /// first with a shared tail, mip 0 last, in the mode's real micro-tile
     /// pattern. The 256 B / 4 KiB / 64 KiB `S` and `D` modes (linear keeps
-    /// Strata's model, which matches it for one slice); the
-    /// pipe/bank XOR modes (render targets and depth, which the host renders,
-    /// as in MiniXS) keep Strata's model. `None` too when the layout's
+    /// Strata's model, which matches it for one slice), and `SW_64KB_S_T`,
+    /// `SW_64KB_D_T` and `SW_64KB_R_X` with their console XOR equations
+    /// (checked in `strata-formats/tests/xg_layout_cross_check.rs`); the
+    /// other pipe/bank XOR modes keep Strata's model. `None` too when the layout's
     /// element sizes are not the ones the host image is made with.
     pub fn console_layout(&self) -> Option<strata_formats::texture::SurfaceLayout> {
         use strata_formats::texture::{Dimension, SurfaceDesc, SurfaceLayout, Swizzle};
         if self.resource_mips == 0
             || !matches!(
                 self.desc.sw_mode,
-                1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26
+                1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 25 | 26 | 27
             )
         {
             return None;
@@ -986,6 +1147,37 @@ impl SurfaceModel {
     /// [`Self::detile_all`]: title-memory bytes to tightly packed levels.
     pub fn detile_levels(&self, src: &[u8]) -> Result<Vec<u8>, TextureError> {
         self.detile_all(src)
+    }
+
+    /// For a console-layout surface of 4, 8 or 16-byte elements stored as
+    /// is: each element's byte offset from the base, in [`Self::detile_all`]
+    /// (tight) order, and the tight size, for `table_retile.slang`.
+    pub fn console_offset_table(&self) -> Option<(Vec<u32>, usize)> {
+        if !matches!(self.bpe, 4 | 8 | 16)
+            || crate::images::packed_stencil_offset(self.format).is_some()
+            || !matches!(self.repack(), Repack::None)
+        {
+            return None;
+        }
+        let layout = self.console_layout()?;
+        let foot = self.console_footprint(&layout) as u64;
+        let mut table = Vec::new();
+        for (m, slice) in self.console_subresources(&layout) {
+            let lm = layout.mips.get(m as usize)?;
+            for z in 0..lm.depth {
+                for y in 0..lm.height {
+                    for x in 0..lm.width {
+                        let off = layout.element_offset(m, slice, x, y, z)?;
+                        if off + self.bpe as u64 > foot || off > u64::from(u32::MAX) {
+                            return None;
+                        }
+                        table.push(off as u32);
+                    }
+                }
+            }
+        }
+        let tight = table.len() * self.bpe;
+        Some((table, tight))
     }
 
     /// The `detile.slang` jobs for every level and slice, and the packed
@@ -1262,6 +1454,20 @@ pub fn trailer_flags(w: &[u32; 8]) -> Option<u32> {
 /// [`crate::memory_stack::MemoryTelemetry`] latency histograms.
 type TextureKey = ([u32; 5], i32, u32);
 
+/// Kinds of read whose write-back went through the CPU (logged once each).
+/// Whether owed write-backs under a different resource are dropped
+/// (default) rather than read back (`STRATA_ALIAS_WRITE_BACK=pay`).
+fn alias_write_back_dropped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(not(test))
+            && !crate::envx::var("STRATA_ALIAS_WRITE_BACK").is_ok_and(|v| v.trim() == "pay")
+    })
+}
+
+static PAID_SEEN: std::sync::Mutex<Vec<(u32, u32, u32, u32, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
 pub struct TextureCache {
     /// By the T#'s first five dwords (address, format, size, tiling, selects,
     /// levels, depth) and, for depth targets, the depth format.
@@ -1274,6 +1480,27 @@ pub struct TextureCache {
     late_wb_keys: std::collections::HashSet<TextureKey>,
     late_wb_min: u64,
     late_wb_max: u64,
+    /// Owed ranges sorted by base, and the running maximum of their ends:
+    /// an O(log n) overlap test for the bind fast path, built with the
+    /// bounds above (a scan of up to 64 used to stand in, and past 64 owed
+    /// images every bind in their span took the slow path: G87).
+    late_wb_index: Vec<(u64, u64)>,
+    late_wb_prefix_end: Vec<u64>,
+    late_wb_index_of: usize,
+    /// `(base, len, texture)`: Strata's own writes of paid write-backs
+    /// already patched into `texture`'s mirror; the dirty-log runs of
+    /// exactly those writes leave it clean.
+    self_patched: Vec<(u64, u64, TextureKey)>,
+    /// The last [`crate::dirty_log::freed_generation`] applied.
+    freed_seen: u64,
+    /// Title memory as the GPU sees it, for landing owed images there on
+    /// the GPU ([`Self::try_land_alias_gpu`]).
+    title_uma: Option<TitleUma>,
+    /// Packed levels of owed images read back beside another's pay, by key,
+    /// with the write-back's epoch ([`Self::pay_write_backs`]).
+    readback_cache: HashMap<TextureKey, (u64, Vec<u8>)>,
+    /// Console-layout offset tables by layout ([`Self::land_xfer`]).
+    offset_tables: HashMap<String, std::sync::Arc<OffsetTable>>,
     late_wb_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     wb_gen: u64,
     by_base: std::collections::BTreeMap<u64, Vec<(TextureKey, u64)>>,
@@ -1399,6 +1626,14 @@ impl Default for TextureCache {
             late_wb_keys: std::collections::HashSet::new(),
             late_wb_min: u64::MAX,
             late_wb_max: 0,
+            late_wb_index: Vec::new(),
+            late_wb_prefix_end: Vec::new(),
+            late_wb_index_of: 0,
+            self_patched: Vec::new(),
+            freed_seen: 0,
+            title_uma: None,
+            offset_tables: HashMap::new(),
+            readback_cache: HashMap::new(),
             late_wb_len: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wb_gen: 0,
             by_base: std::collections::BTreeMap::new(),
@@ -1596,6 +1831,16 @@ fn rgba16_to_rgb9e5(src: &[u8]) -> Vec<u8> {
 }
 
 pub fn texel_format(code: u16) -> Result<(vk::Format, usize, u32), TextureError> {
+    match code {
+        88 => return Ok((vk::Format::R8_SRGB, 1, 1)),
+        89 => return Ok((vk::Format::R8G8_SRGB, 2, 1)),
+        90 => return Ok((vk::Format::R8G8B8A8_SRGB, 4, 1)),
+        102 => return Ok((vk::Format::R32_SFLOAT, 4, 1)),
+        105 => return Ok((vk::Format::R8G8B8A8_UNORM, 4, 1)),
+        159 | 160 => return Ok((vk::Format::R16G16B16A16_SFLOAT, 8, 1)),
+        192 => return Ok((vk::Format::R8G8B8A8_UNORM, 4, 1)),
+        _ => {}
+    }
     if let Some(f) = bc_format(code) {
         return Ok((f, bcn_block_bytes(f), 4));
     }
@@ -1644,11 +1889,17 @@ pub fn texel_format(code: u16) -> Result<(vk::Format, usize, u32), TextureError>
             | PackedFormat::Uint10_10_10_2
             | PackedFormat::Sint10_10_10_2
             | PackedFormat::Uscaled10_11_11
-            | PackedFormat::Sscaled10_11_11,
+            | PackedFormat::Sscaled10_11_11
+            | PackedFormat::Uscaled11_11_10
+            | PackedFormat::Sscaled11_11_10
+            | PackedFormat::Uscaled10_10_10_2
+            | PackedFormat::Sscaled10_10_10_2
+            | PackedFormat::Uscaled2_10_10_10
+            | PackedFormat::Sscaled2_10_10_10,
         ) => {
             return Ok((vk::Format::R32G32B32A32_SFLOAT, 4, 1));
         }
-        Some(PackedFormat::Snorm10_11_11) => {
+        Some(PackedFormat::Snorm10_11_11 | PackedFormat::Snorm11_11_10) => {
             return Ok((vk::Format::R16G16B16A16_SNORM, 4, 1));
         }
         None => {}
@@ -2029,6 +2280,20 @@ impl TextureCache {
 
     /// Applies logged writes to the cached entries.
     fn apply_dirty_log(&mut self) {
+        if crate::dirty_log::freed_generation() != self.freed_seen {
+            let freed = crate::dirty_log::freed_since(&mut self.freed_seen);
+            if !freed.is_empty() && !self.late_write_backs.is_empty() {
+                let before = self.late_write_backs.len();
+                self.late_write_backs
+                    .retain(|w| !freed.iter().any(|&(b, l)| w.overlaps(b, l)));
+                let dropped = before - self.late_write_backs.len();
+                if dropped != 0 {
+                    self.wb_gen = self.wb_gen.wrapping_add(1);
+                    self.sync_late_wb_len();
+                    bind_stats::freed_dropped(dropped as u64);
+                }
+            }
+        }
         if let Some(q) = &self.dirty {
             let d = q.drain();
             if d.everything {
@@ -2046,6 +2311,8 @@ impl TextureCache {
             if !d.ranges.is_empty() {
                 self.mark_dirty_runs(&d.ranges);
             }
+            // Every write noted so far was in this drain.
+            self.self_patched.clear();
         } else {
             let dirty_gen = crate::dirty_log::sharded_generation();
             if dirty_gen == self.last_dirty_gen {
@@ -2056,6 +2323,7 @@ impl TextureCache {
             if !runs.is_empty() {
                 self.mark_dirty_runs(&runs);
             }
+            self.self_patched.clear();
         }
     }
 
@@ -2126,6 +2394,11 @@ impl TextureCache {
                     for &(k, foot) in list {
                         if base < hi
                             && addr < base.saturating_add(foot)
+                            && !self.self_patched.iter().any(|&(b, l, pk)| {
+                                pk == k
+                                    && b <= addr
+                                    && addr.saturating_add(len) <= b.saturating_add(l)
+                            })
                             && let Some(entry) = self.textures.get_mut(&k)
                         {
                             entry.dirty = true;
@@ -2412,6 +2685,7 @@ impl TextureCache {
             if !self.late_write_backs.is_empty()
                 && base < self.late_wb_max
                 && base.saturating_add(foot) > self.late_wb_min
+                && self.late_wb_may_overlap(base, foot.max(tight))
             {
                 for w in &self.late_write_backs {
                     if w.key != k && w.epoch > synced_gen && w.overlaps_tex(base, foot, tight) {
@@ -2516,6 +2790,41 @@ impl TextureCache {
                 if depth_as_color(e.image.format) {
                     return Ok(&self.textures[&wk].image);
                 }
+                // Read through this T#'s own swizzle, not the writer's view
+                // (XSEmu makes each view from its descriptor): an R8 glyph
+                // atlas drawn as a target and sampled with alpha = red read
+                // alpha 1 through the target's identity view (solid glyph
+                // boxes on the legal and load screens).
+                let wanted = vk::ComponentMapping {
+                    r: swizzle(model.desc.select[0]),
+                    g: swizzle(model.desc.select[1]),
+                    b: swizzle(model.desc.select[2]),
+                    a: swizzle(model.desc.select[3]),
+                };
+                if !storage && !same_mapping(e.image.components, wanted) {
+                    let fits = |v: &GpuImage| {
+                        v.format == model.format && same_mapping(v.components, wanted)
+                    };
+                    if e.image.swizzled.is_none() {
+                        match runner.make_swizzled(&e.image, model.format, wanted) {
+                            Ok(v) => e.image.swizzled = Some(Box::new(v)),
+                            Err(err) => {
+                                log_swizzle_miss(&format!("{base:#x} {:?}: {err}", model.format))
+                            }
+                        }
+                    }
+                    if e.image.swizzled.as_deref().is_some_and(fits) {
+                        return Ok(self.textures[&wk]
+                            .image
+                            .swizzled
+                            .as_deref()
+                            .expect("checked above"));
+                    }
+                    log_swizzle_miss(&format!(
+                        "{base:#x} {:?}: a view in another swizzle is already made",
+                        model.format
+                    ));
+                }
                 if e.image.format != model.format {
                     if e.image.twin.is_none() {
                         e.image.twin = Some(Box::new(runner.make_twin(&e.image)?));
@@ -2567,15 +2876,26 @@ impl TextureCache {
                 if !mip_copies.is_empty() {
                     let layers = model.shape.layers();
                     let max_copied_gen = mip_copies.iter().map(|&(_, _, g)| g).max().unwrap_or(0);
-                    if self.textures.contains_key(&k) {
+                    if let Some(dst) = self.textures.get(&k) {
+                        // Only the levels drawn since the chain last took
+                        // its write-backs (every one up to `wb_synced_gen`
+                        // is in it). Copying all of them on each read made
+                        // a mip chain drawn level by level, each level read
+                        // back as the chain, cost a copy per level per
+                        // level (run G65: 5.7 s of 9 s of GPU time).
+                        let synced = dst.wb_synced_gen;
                         let mut all_ok = true;
-                        for &(lvl, wb_key, _) in &mip_copies {
+                        for &(lvl, wb_key, _) in mip_copies.iter().filter(|&&(_, _, g)| g > synced)
+                        {
                             let ok = if let (Some(src), Some(dst)) =
                                 (self.textures.get(&wb_key), self.textures.get(&k))
                             {
                                 dst.pending.is_none()
                                     && runner
                                         .deferrable(|| {
+                                            let _gpu_label = crate::gpu_times::label_named(
+                                                "copy: mips into cached chain",
+                                            );
                                             runner.copy_image_subresource(
                                                 &src.image, 0, 0, &dst.image, lvl, 0, layers,
                                             )
@@ -2630,6 +2950,9 @@ impl TextureCache {
                                 let ok = self.textures.get(&wb_key).is_some_and(|src| {
                                     runner
                                         .deferrable(|| {
+                                            let _gpu_label = crate::gpu_times::label_named(
+                                                "copy: mips into new chain",
+                                            );
                                             runner.copy_image_subresource(
                                                 &src.image, 0, 0, &new_img, lvl, 0, layers,
                                             )
@@ -2676,10 +2999,38 @@ impl TextureCache {
             }
         }
         if !self.late_write_backs.is_empty() {
+            self.apply_dirty_log();
+        }
+        if !self.late_write_backs.is_empty() {
             // Title memory this read covers may be owed an image's bytes.
             // The image under this same T# is current itself, unless it is
             // made again (needed as storage now).
             let model = Self::model(&words, depth)?;
+            // A storage bind of a format the GPU cannot store to (BC7 and
+            // the other block formats: no STORAGE_IMAGE feature) ends in
+            // "store to" below and binds a placeholder anyway: fail before
+            // paying the owed bytes with a GPU read-back (run G85: BC7
+            // 32x32 storage reads paid every frame).
+            if storage
+                && depth.is_none()
+                && !self.textures.get(&k).is_some_and(|e| e.image.storage)
+                && !Self::block_storable(runner, &model)
+                && !runner.format_supports(
+                    model.format,
+                    vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE,
+                )
+                && !(model.format == vk::Format::E5B9G9R9_UFLOAT_PACK32
+                    && runner.format_supports(
+                        vk::Format::R16G16B16A16_SFLOAT,
+                        vk::FormatFeatureFlags::SAMPLED_IMAGE
+                            | vk::FormatFeatureFlags::STORAGE_IMAGE,
+                    ))
+            {
+                return Err(TextureError::Unsupported {
+                    format: model.format,
+                    what: "store to",
+                });
+            }
             let keep = self
                 .textures
                 .get(&k)
@@ -2691,14 +3042,14 @@ impl TextureCache {
             } else {
                 fl
             };
+            let mut paid_note: Option<((u32, u32, u32, u32, bool), String)> = None;
             if let Some(w) = self
                 .late_write_backs
                 .iter()
                 .find(|w| w.overlaps_tex(fb, fl, ft) && Some(w.key) != keep)
             {
-                // Which reads cost a CPU round trip (first few kinds only).
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, u32, u32, bool)>> =
-                    std::sync::Mutex::new(Vec::new());
+                // Which reads cost a CPU round trip (first few kinds only;
+                // logged below only when no GPU copy stood in for it).
                 let img = self.textures.get(&w.key).map(|e| {
                     (
                         e.image.width,
@@ -2715,23 +3066,25 @@ impl TextureCache {
                     img.map_or(0, |i| i.2.as_raw() as u32),
                     storage,
                 );
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = PAID_SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if seen.len() < 16 && !seen.contains(&kind) {
-                    seen.push(kind);
-                    eprintln!(
-                        "[strata-gpu] write-back paid for a read: read fmt {} ({:?}, {} levels) {}x{} sw {} at {fb:#x}+{fl:#x} storage={storage} depth={:?}; owed image (w, h, format, pending, mips) {:?} at {:#x}+{:#x} depth={:?}",
-                        model.desc.format,
-                        model.format,
-                        model.levels,
-                        model.desc.width,
-                        model.desc.height,
-                        model.desc.sw_mode,
-                        depth.is_some(),
-                        img,
-                        w.base,
-                        w.len,
-                        w.depth.is_some()
-                    );
+                    paid_note = Some((
+                        kind,
+                        format!(
+                            "[strata-gpu] write-back paid for a read: read fmt {} ({:?}, {} levels) {}x{} sw {} at {fb:#x}+{fl:#x} storage={storage} depth={:?}; owed image (w, h, format, pending, mips) {:?} at {:#x}+{:#x} depth={:?}",
+                            model.desc.format,
+                            model.format,
+                            model.levels,
+                            model.desc.width,
+                            model.desc.height,
+                            model.desc.sw_mode,
+                            depth.is_some(),
+                            img,
+                            w.base,
+                            w.len,
+                            w.depth.is_some()
+                        ),
+                    ));
                 }
             }
             let has_overlap = self
@@ -2756,7 +3109,12 @@ impl TextureCache {
                                 return None;
                             }
                             if w.depth.is_some() == depth.is_some() {
-                                (src.image.shape.layers() == model.shape.layers()
+                                // The drawn image must hold every layer
+                                // the read sees (an array read as fewer
+                                // slices copies the first ones).
+                                (std::mem::discriminant(&src.image.shape)
+                                    == std::mem::discriminant(&model.shape)
+                                    && src.image.shape.layers() >= model.shape.layers()
                                     && crate::images::formats_copy_compatible(
                                         src.image.format,
                                         model.format,
@@ -2776,6 +3134,39 @@ impl TextureCache {
                         && dst.pending.is_none()
                         && (dst.image.storage || !storage)
                     {
+                        if crate::gpu_times::enabled() {
+                            static SEEN: std::sync::Mutex<Vec<(i32, i32, u32, u32)>> =
+                                std::sync::Mutex::new(Vec::new());
+                            let kind = (
+                                src.image.format.as_raw(),
+                                dst.image.format.as_raw(),
+                                src.image.width,
+                                dst.image.mips,
+                            );
+                            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                            if seen.len() < 24 && !seen.contains(&kind) {
+                                seen.push(kind);
+                                let ws = self
+                                    .late_write_backs
+                                    .iter()
+                                    .find(|w| w.key == wb_key)
+                                    .map(|w| w.words);
+                                let differ: Vec<usize> = ws
+                                    .map(|a| (0..8).filter(|&i| a[i] != words[i]).collect())
+                                    .unwrap_or_default();
+                                eprintln!(
+                                    "[strata-gpu] alias copy into cached: {:?} {}x{} mips {} storage={} -> {:?} mips {} storage={} (read storage={storage}, cross={cross_aspect}); T# words differ at {differ:?}: drawn {ws:x?} read {words:x?}",
+                                    src.image.format,
+                                    src.image.width,
+                                    src.image.height,
+                                    src.image.mips,
+                                    src.image.storage,
+                                    dst.image.format,
+                                    dst.image.mips,
+                                    dst.image.storage,
+                                );
+                            }
+                        }
                         let copy_ok = if cross_aspect {
                             let layers = src.image.shape.layers().min(dst.image.shape.layers());
                             runner
@@ -2788,6 +3179,9 @@ impl TextureCache {
                             (0..copy_mips).all(|mip| {
                                 runner
                                     .deferrable(|| {
+                                        let _gpu_label = crate::gpu_times::label_named(
+                                            "copy: alias into cached",
+                                        );
                                         runner.copy_image_subresource(
                                             &src.image,
                                             mip,
@@ -2795,7 +3189,7 @@ impl TextureCache {
                                             &dst.image,
                                             mip,
                                             0,
-                                            model.shape.layers(),
+                                            src.image.shape.layers().min(dst.image.shape.layers()),
                                         )
                                     })
                                     .is_ok()
@@ -2846,6 +3240,9 @@ impl TextureCache {
                                 (0..copy_mips).all(|mip| {
                                     runner
                                         .deferrable(|| {
+                                            let _gpu_label = crate::gpu_times::label_named(
+                                                "copy: alias into new",
+                                            );
                                             runner.copy_image_subresource(
                                                 &src.image,
                                                 mip,
@@ -2853,7 +3250,10 @@ impl TextureCache {
                                                 &new_img,
                                                 mip,
                                                 0,
-                                                model.shape.layers(),
+                                                src.image
+                                                    .shape
+                                                    .layers()
+                                                    .min(new_img.shape.layers()),
                                             )
                                         })
                                         .is_ok()
@@ -2896,7 +3296,58 @@ impl TextureCache {
                         self.sync_late_wb_len();
                     }
                 }
+                if !gpu_copied && alias_write_back_dropped() {
+                    // Owed images over this memory that are another resource
+                    // (another base, size or texel size): the memory was
+                    // given to the resource read now, and an aliased placed
+                    // resource's contents are undefined until written (D3D12;
+                    // vodka never lands its render targets in title memory).
+                    // Their debt is dropped, not paid by a GPU read-back and a
+                    // wait (run G57: ~17% of the replay thread). The images
+                    // stay cached under their own T#.
+                    let other = |w: &LateWriteBack| {
+                        w.overlaps_tex(fb, fl, ft)
+                            && Some(w.key) != keep
+                            && (w.base != fb
+                                // A depth target over a colour one's memory
+                                // (or the reverse) is another resource even
+                                // at equal texel bytes (D32_S8 and RGBA16 at
+                                // 1280x720 were paid each read: run G85).
+                                || w.depth.is_some() != depth.is_some()
+                                || self.textures.get(&w.key).is_none_or(|src| {
+                                    src.image.width != model.desc.width
+                                        || src.image.height != model.desc.height
+                                        || crate::images::element_bytes(src.image.format)
+                                            != crate::images::element_bytes(model.format)
+                                }))
+                    };
+                    let before = self.late_write_backs.len();
+                    let kept: Vec<LateWriteBack> = std::mem::take(&mut self.late_write_backs)
+                        .into_iter()
+                        .filter(|w| !other(w))
+                        .collect();
+                    let dropped = before - kept.len();
+                    self.late_write_backs = kept;
+                    if dropped > 0 {
+                        self.sync_late_wb_len();
+                        bind_stats::alias_dropped(dropped as u64);
+                    }
+                    gpu_copied = !self
+                        .late_write_backs
+                        .iter()
+                        .any(|w| w.overlaps_tex(fb, fl, ft) && Some(w.key) != keep);
+                }
+                if !gpu_copied && !storage && depth.is_none() {
+                    gpu_copied = self.try_land_alias_gpu(runner, k, &model, fb, fl, ft, keep);
+                }
                 if !gpu_copied {
+                    if let Some((kind, note)) = paid_note.take() {
+                        let mut seen = PAID_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.len() < 16 && !seen.contains(&kind) {
+                            seen.push(kind);
+                            eprintln!("{note}");
+                        }
+                    }
                     let t_wb = std::time::Instant::now();
                     self.flush_write_backs_over_tex(runner, fb, fl, ft, keep)?;
                     bind_stats::wb_flush(t_wb.elapsed());
@@ -3122,6 +3573,10 @@ impl TextureCache {
 
         let need = match (depth, storage) {
             (Some(_), _) => vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+            // Stored to through its blocks' uncompressed views (PengVIn).
+            (None, true) if Self::block_storable(runner, &model) => {
+                vk::FormatFeatureFlags::SAMPLED_IMAGE
+            }
             (None, true) => {
                 vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE
             }
@@ -3196,9 +3651,17 @@ impl TextureCache {
                 );
             }
         }
+        // A storage-capable image has identity views only (Vulkan forbids a
+        // swizzled storage view), so a sampled T# whose dst_sel is not the
+        // identity must not be made storage-capable on speculation: the R8
+        // glyph atlas (sel [0,0,0,X], alpha = red, linear, one mip) read
+        // alpha 1 through the identity view, and every glyph from it drew
+        // as a solid box (legal and load screens, G128–G139). XSEmu builds
+        // each sampled view from its descriptor's swizzle.
         let img_storage = storage
             || (!cfg!(test)
                 && depth.is_none()
+                && same_mapping(components, vk::ComponentMapping::default())
                 && model.desc.sw_mode == 0
                 && model.levels == 1
                 && runner.format_supports(host_format, vk::FormatFeatureFlags::STORAGE_IMAGE));
@@ -3252,7 +3715,7 @@ impl TextureCache {
             }
         }
         if pending.is_none()
-            && let Err(e) = self.fill(runner, &image, &model, &src)
+            && let Err(e) = self.fill(runner, &image, &model, &src, false)
         {
             runner.destroy_image(image);
             return Err(e);
@@ -3315,6 +3778,7 @@ impl TextureCache {
         hash: u64,
         gpu_check: bool,
     ) -> Result<(), TextureError> {
+        let _gpu_label = crate::gpu_times::label_named("texture refresh");
         let chunks = src.len() / CHUNK_BYTES;
         let flags = if gpu_check && e.chunk_hashes.len() == chunks {
             match runner.chunk_dirty_hash_gpu(src, &mut e.chunk_hashes) {
@@ -3408,17 +3872,24 @@ impl TextureCache {
                     });
                     match done {
                         Ok(()) => {
-                            e.raw_mirror = Some(RawMirror(mirror));
+                            e.raw_mirror = Some(RawMirror(
+                                mirror,
+                                std::sync::Arc::new(MirrorJobs {
+                                    jobs: jobs.clone(),
+                                    tight_len: *tight_len,
+                                    block: model.block,
+                                }),
+                            ));
                             self.gpu_detiles += 1;
                             self.uploads += 1;
                         }
                         Err(_) => {
                             runner.free_bda_buffer(mirror);
-                            self.fill(runner, &e.image, model, src)?;
+                            self.fill(runner, &e.image, model, src, true)?;
                         }
                     }
                 }
-                _ => self.fill(runner, &e.image, model, src)?,
+                _ => self.fill(runner, &e.image, model, src, true)?,
             }
         }
         e.hash = new_hash;
@@ -3428,13 +3899,19 @@ impl TextureCache {
     /// Uploads `src` (title-memory bytes) into `image`: from the texture
     /// store when it has the detiled levels, detiled on the GPU for large
     /// Morton surfaces, else detiled on the CPU (and stored).
+    /// `refill`: the image already holds GPU contents; a depth/stencil
+    /// image then keeps its stencil aspect, which title memory's depth
+    /// plane does not carry ([`Repack::SplitStencil`]), instead of being
+    /// zeroed under every draw that tests it.
     fn fill(
         &mut self,
         runner: &ComputeRunner,
         image: &GpuImage,
         model: &SurfaceModel,
         src: &[u8],
+        refill: bool,
     ) -> Result<(), TextureError> {
+        let _gpu_label = crate::gpu_times::label_named("texture fill");
         let t0 = std::time::Instant::now();
         // Fast path for single-mip, single-slice linear textures (e.g. Bink
         // 3840x2160 / 1920x1080 R8_UNORM video planes, which are 256-byte row
@@ -3494,7 +3971,12 @@ impl TextureCache {
             .detile_latency
             .record_us(t0.elapsed().as_micros() as u64);
         let up_t0 = std::time::Instant::now();
-        runner.deferrable(|| runner.upload_image_levels(image, &tight, model.block))?;
+        let keep_stencil = refill && matches!(model.repack(), Repack::SplitStencil);
+        if keep_stencil {
+            runner.deferrable(|| runner.upload_depth_keep_stencil(image, &tight, model.block))?;
+        } else {
+            runner.deferrable(|| runner.upload_image_levels(image, &tight, model.block))?;
+        }
         self.telemetry
             .upload_latency
             .record_us(up_t0.elapsed().as_micros() as u64);
@@ -3537,6 +4019,9 @@ impl TextureCache {
         width: u32,
         height: u32,
     ) -> bool {
+        // The GPU may write a cached image: read-backs made before go.
+        self.readback_cache.clear();
+        let _gpu_label = crate::gpu_times::label_named("texture gpu copy");
         if src_va == 0 || dst_va == 0 || src_va == dst_va || self.late_write_backs.is_empty() {
             return false;
         }
@@ -3574,6 +4059,7 @@ impl TextureCache {
         let ok = (0..mips).all(|mip| {
             runner
                 .deferrable(|| {
+                    let _gpu_label = crate::gpu_times::label_named("copy: by va");
                     runner.copy_image_subresource(&src.image, mip, 0, &dst.image, mip, 0, layers)
                 })
                 .is_ok()
@@ -3604,11 +4090,48 @@ impl TextureCache {
     pub fn texture_dim(
         &mut self,
         runner: &ComputeRunner,
-        words: [u32; 8],
+        mut words: [u32; 8],
         storage: bool,
         dim: ImageDim,
         read: ReadFn<'_>,
     ) -> Result<vk::ImageView, TextureError> {
+        let placeholder_shape = match dim {
+            ImageDim::D3 => ImageShape::D3 { depth: 1 },
+            ImageDim::Cube => ImageShape::Cube { cubes: 1 },
+            ImageDim::D2 | ImageDim::D2Array => ImageShape::D2 { layers: 1 },
+        };
+        let d_raw = ImageDescriptor::decode(words);
+        // RDNA2 shaders can sample/store a 2D or 2D-array T# through a 3D image
+        // instruction (e.g. volumetric LUTs / clipmaps). Vulkan forbids 3D views
+        // of 2D images, so promote the descriptor to Tex3D when it fits max_3d
+        // (and fall back cleanly to a 3D placeholder for oversized sampled views).
+        if dim == ImageDim::D3
+            && matches!(
+                d_raw.kind,
+                ImageKind::Tex1D
+                    | ImageKind::Tex2D
+                    | ImageKind::Tex2DMsaa
+                    | ImageKind::Tex1DArray
+                    | ImageKind::Tex2DArray
+                    | ImageKind::Tex2DMsaaArray
+            )
+        {
+            let layers = match d_raw.kind {
+                ImageKind::Tex1D | ImageKind::Tex2D | ImageKind::Tex2DMsaa => 1,
+                _ => d_raw.depth.max(1),
+            };
+            let (w, h) = level_extent(d_raw.width, d_raw.height, u32::from(d_raw.base_level));
+            if w.max(h).max(layers) <= runner.image_limits[1] {
+                words[3] = (words[3] & 0x0fff_ffff) | (10 << 28);
+                words[4] = (words[4] & !0x1fff) | ((layers - 1) & 0x1fff);
+            } else if let Some(v) = runner
+                .placeholder_image(placeholder_shape)
+                .and_then(|i| i.view_for(dim))
+            {
+                self.placeholder_binds += 1;
+                return Ok(v);
+            }
+        }
         let k = key(&words, None);
         let dirty_clean = match &self.dirty {
             Some(q) => q.is_empty(),
@@ -3631,15 +4154,31 @@ impl TextureCache {
             && (self.late_write_backs.is_empty()
                 || e.base_address >= self.late_wb_max
                 || e.base_address.saturating_add(e.footprint as u64) <= self.late_wb_min
-                || (self.late_write_backs.len() <= 64
-                    && !self
-                        .late_write_backs
-                        .iter()
-                        .any(|w| w.overlaps_tex(e.base_address, e.footprint as u64, e.tight_len))))
+                || !self.late_wb_may_overlap(e.base_address, e.footprint as u64)
+                // As `entry_with` judges it: only another image's write-back
+                // newer than what this entry has copied conflicts; its own
+                // (a render target sampled afterwards) does not. Counting
+                // its own sent every post-process read of a render target
+                // down the slow path (~550k misses / 15 s, run G88).
+                || !self.late_write_backs.iter().any(|w| {
+                    w.key != k
+                        && w.epoch > e.wb_synced_gen
+                        && w.overlaps_tex(e.base_address, e.footprint as u64, e.tight_len)
+                }))
         {
             self.clean_skips += 1;
             bind_stats::watched_clean();
-            return e.image.view_for(dim).ok_or(TextureError::View {
+            if let Some(v) = e.image.view_for(dim) {
+                return Ok(v);
+            }
+            if let Some(v) = runner
+                .placeholder_image(placeholder_shape)
+                .and_then(|i| i.view_for(dim))
+            {
+                self.placeholder_binds += 1;
+                return Ok(v);
+            }
+            return Err(TextureError::View {
                 shape: e.image.shape,
                 dim,
             });
@@ -3648,10 +4187,9 @@ impl TextureCache {
         // standard sampled image: console reads of one return zeros, as the
         // 1-texel default image does.
         let d = ImageDescriptor::decode(words);
-        if !storage
-            && (d.format == 0 || (123..=134).contains(&d.format))
+        if (d.format == 0 || (123..=134).contains(&d.format))
             && let Some(v) = runner
-                .placeholder_image(shape_of(&d).unwrap_or(ImageShape::D2 { layers: 1 }))
+                .placeholder_image(shape_of(&d).unwrap_or(placeholder_shape))
                 .and_then(|i| i.view_for(dim))
         {
             self.placeholder_binds += 1;
@@ -3669,9 +4207,45 @@ impl TextureCache {
             self.placeholder_binds += 1;
             return Ok(v);
         }
-        let img = self.entry_with(runner, words, storage, None, read, !storage)?;
+        // A sampled read of memory an owed image (a render target or UAV
+        // output not landed in title memory) holds under another T# of the
+        // same texels: bind that image itself, as vodka reads its render
+        // targets where they live. Copying it into this T#'s image, or
+        // paying its write-back with a GPU read-back and a wait when the
+        // copy cannot be made, cost ~26% of the replay thread (run G85).
+        if !storage
+            && !self.late_write_backs.is_empty()
+            && let Some(v) = self.owed_alias_view(&words, k, dim)
+        {
+            bind_stats::alias_view();
+            return Ok(v);
+        }
+        let img = match self.entry_with(runner, words, storage, None, read, !storage) {
+            Ok(img) => img,
+            Err(TextureError::Unsupported {
+                what: "fit the dimensions of" | "store to",
+                ..
+            }) => {
+                if let Some(v) = runner
+                    .placeholder_image(placeholder_shape)
+                    .and_then(|i| i.view_for(dim))
+                {
+                    self.placeholder_binds += 1;
+                    return Ok(v);
+                }
+                return Err(TextureError::View {
+                    shape: shape_of(&d).unwrap_or(placeholder_shape),
+                    dim,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let shape = img.shape;
-        let view = img.view_for(dim);
+        let view = if storage && img.block_views.iter().any(Option::is_some) {
+            img.block_view_for(dim)
+        } else {
+            img.view_for(dim)
+        };
         if self.textures.get(&k).is_some_and(|e| e.pending.is_some()) {
             match runner
                 .placeholder_image(shape)
@@ -3684,17 +4258,48 @@ impl TextureCache {
                 None => self.settle_entry(runner, k)?,
             }
             let img = &self.textures[&k].image;
-            return img.view_for(dim).ok_or(TextureError::View {
+            if let Some(v) = img.view_for(dim) {
+                return Ok(v);
+            }
+            if let Some(v) = runner
+                .placeholder_image(placeholder_shape)
+                .and_then(|i| i.view_for(dim))
+            {
+                self.placeholder_binds += 1;
+                return Ok(v);
+            }
+            return Err(TextureError::View {
                 shape: img.shape,
                 dim,
             });
         }
-        view.ok_or(TextureError::View { shape, dim })
+        if let Some(v) = view {
+            return Ok(v);
+        }
+        if let Some(v) = runner
+            .placeholder_image(placeholder_shape)
+            .and_then(|i| i.view_for(dim))
+        {
+            self.placeholder_binds += 1;
+            return Ok(v);
+        }
+        Err(TextureError::View { shape, dim })
     }
 
     /// Finishes every transfer-queue upload still running (before reading
     /// images back or tearing down).
+    /// The cached images whose memory starts at `base` (diagnostics: the
+    /// scene probe's render targets).
+    pub fn images_at(&self, base: u64) -> Vec<&GpuImage> {
+        self.textures
+            .values()
+            .filter(|e| e.base_address == base && e.pending.is_none())
+            .map(|e| &e.image)
+            .collect()
+    }
+
     pub fn settle_uploads(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("settle uploads");
         let keys: Vec<_> = self
             .textures
             .iter()
@@ -3759,6 +4364,74 @@ impl TextureCache {
         self.textures
             .get(&key(words, None))
             .filter(|e| e.pending.is_none())
+            .map(|e| &e.image)
+    }
+
+    /// Makes the view a present plane is read through: the image
+    /// [`Self::resolve_present_words`] gave (`resolved`) in the format of the
+    /// plane the title presented (`presented`), which may be the other
+    /// encoding of the image (a UNORM plane drawn through an sRGB target).
+    /// Returns that format, or `None` when the plane is read as its image is.
+    /// The console's display scans the plane's bytes out as they are (vodka
+    /// `planes.rs` views each plane in its presented format and copies the
+    /// scene's bytes); reading them through the writer's sRGB view decoded
+    /// them, and the composition re-encoded or not by the base plane's
+    /// format: the interface or the scene came out too bright or too dark.
+    pub fn prepare_present_view(
+        &mut self,
+        runner: &ComputeRunner,
+        resolved: &[u32; 8],
+        presented: &[u32; 8],
+    ) -> Option<vk::Format> {
+        // The display shows the plane's bytes: read them unconverted (UNORM)
+        // whatever encoding the plane or its writer declared, so the scene,
+        // the interface over it and the blit to the window all keep them.
+        let want = match Self::model(presented, None).ok()?.format {
+            vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+            vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+            f => f,
+        };
+        let e = self.textures.get_mut(&key(resolved, None))?;
+        if e.pending.is_some() || e.image.format == want || e.image.twin_format != Some(want) {
+            return None;
+        }
+        if e.image.twin.is_none() {
+            match runner.make_twin(&e.image) {
+                Ok(t) => e.image.twin = Some(Box::new(t)),
+                Err(err) => {
+                    log_swizzle_miss(&format!("present plane in {want:?}: {err}"));
+                    return None;
+                }
+            }
+        }
+        Some(want)
+    }
+
+    /// The image of a present plane after [`Self::prepare_present_view`]:
+    /// its view in `format` when one was made.
+    pub fn present_plane_image(&self, resolved: &[u32; 8], format: Option<vk::Format>) -> Option<&GpuImage> {
+        let image = self.image(resolved)?;
+        Some(match (format, image.twin.as_deref()) {
+            (Some(f), Some(t)) if t.format == f => t,
+            _ => image,
+        })
+    }
+
+    /// Diagnostic lookup: every live (non-pending) GPU image at `base`,
+    /// such as a depth attachment and its R32 alias.
+    pub fn images_by_base(&self, base: u64) -> Vec<&GpuImage> {
+        self.textures
+            .values()
+            .filter(|e| e.base_address == base && e.pending.is_none())
+            .map(|e| &e.image)
+            .collect()
+    }
+
+    /// Diagnostic lookup: any live (non-pending) GPU image at `base`.
+    pub fn image_by_base(&self, base: u64) -> Option<&GpuImage> {
+        self.textures
+            .values()
+            .find(|e| e.base_address == base && e.pending.is_none())
             .map(|e| &e.image)
     }
 
@@ -3856,10 +4529,45 @@ impl TextureCache {
         }
         self.late_wb_min = min_a;
         self.late_wb_max = max_a;
+        self.late_wb_index.clear();
+        self.late_wb_index.extend(
+            self.late_write_backs
+                .iter()
+                .filter(|w| w.len != 0)
+                .map(|w| (w.base, w.base.saturating_add(w.len.max(w.tight_len)))),
+        );
+        self.late_wb_index.sort_unstable();
+        self.late_wb_prefix_end.clear();
+        let mut run = 0u64;
+        for &(_, end) in &self.late_wb_index {
+            run = run.max(end);
+            self.late_wb_prefix_end.push(run);
+        }
+        self.late_wb_index_of = self.late_write_backs.len();
         self.late_wb_len.store(
             self.late_write_backs.len(),
             std::sync::atomic::Ordering::Release,
         );
+    }
+
+    /// Whether an owed write-back may overlap `base..base + len`
+    /// (conservative: `true` when unsure, as when the index is stale).
+    fn late_wb_may_overlap(&self, base: u64, len: u64) -> bool {
+        if self.late_write_backs.is_empty() {
+            return false;
+        }
+        // Built for another list (a change not followed by
+        // `sync_late_wb_len`): scan it.
+        if self.late_wb_index_of != self.late_write_backs.len() {
+            return self
+                .late_write_backs
+                .iter()
+                .any(|w| w.overlaps_tex(base, len, len));
+        }
+        let end = base.saturating_add(len.max(1));
+        // Ranges starting before `end`; one of them reaching past `base`.
+        let n = self.late_wb_index.partition_point(|&(b, _)| b < end);
+        n != 0 && self.late_wb_prefix_end[n - 1] > base
     }
 
     /// Write-backs still owed to title memory.
@@ -3884,10 +4592,13 @@ impl TextureCache {
         write: WriteFn<'_>,
         read: ReadFn<'_>,
     ) -> Result<(), TextureError> {
+        let _gpu_label = crate::gpu_times::label_named("write-back later");
         if self.late_write_io.is_none() {
-            return self.write_back_as(runner, words, depth, write, read);
+            return self.write_back_as(runner, words, depth, write, read, None);
         }
         let k = key(&words, depth);
+        // Written again: a read-back made before is stale.
+        self.readback_cache.remove(&k);
         if let Some(existing) = self.late_write_backs.iter_mut().find(|w| w.key == k) {
             self.wb_gen = self.wb_gen.wrapping_add(1);
             existing.epoch = self.wb_gen;
@@ -3922,6 +4633,9 @@ impl TextureCache {
 
     /// Makes every write-back put off so far.
     pub fn flush_write_backs(&mut self, runner: &ComputeRunner) -> Result<(), TextureError> {
+        if !self.late_write_backs.is_empty() {
+            self.apply_dirty_log();
+        }
         let owed = std::mem::take(&mut self.late_write_backs);
         self.sync_late_wb_len();
         self.pay_write_backs(runner, owed, None)
@@ -3946,6 +4660,9 @@ impl TextureCache {
         len: u64,
         keep: Option<TextureKey>,
     ) -> Result<(), TextureError> {
+        if !self.late_write_backs.is_empty() {
+            self.apply_dirty_log();
+        }
         let conflicts = |w: &LateWriteBack| w.overlaps(base, len) && Some(w.key) != keep;
         if !self.late_write_backs.iter().any(conflicts) {
             return Ok(());
@@ -3953,6 +4670,28 @@ impl TextureCache {
         let (owed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_write_backs)
             .into_iter()
             .partition(conflicts);
+        {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                let list = owed
+                    .iter()
+                    .map(|w| {
+                        let m = Self::model(&w.words, w.depth).ok();
+                        format!(
+                            "{:#x}+{:#x} {:?} {}x{} sw{}",
+                            w.base,
+                            w.len,
+                            m.as_ref().map(|m| m.format),
+                            m.as_ref().map_or(0, |m| m.desc.width),
+                            m.as_ref().map_or(0, |m| m.desc.height),
+                            m.as_ref().map_or(0, |m| m.desc.sw_mode)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                eprintln!("[strata-gpu] range flush {base:#x}+{len:#x} pays: {list}");
+            }
+        }
         self.late_write_backs = rest;
         self.sync_late_wb_len();
         self.pay_write_backs(runner, owed, Some((base, len)))
@@ -3966,6 +4705,10 @@ impl TextureCache {
         tight_len: u64,
         keep: Option<TextureKey>,
     ) -> Result<(), TextureError> {
+        let _gpu_label = crate::gpu_times::label_named("write-back flush");
+        if !self.late_write_backs.is_empty() {
+            self.apply_dirty_log();
+        }
         let conflicts =
             |w: &LateWriteBack| w.overlaps_tex(base, len, tight_len) && Some(w.key) != keep;
         if !self.late_write_backs.iter().any(conflicts) {
@@ -3992,6 +4735,7 @@ impl TextureCache {
         owed: Vec<LateWriteBack>,
         clip: Option<(u64, u64)>,
     ) -> Result<(), TextureError> {
+        let _gpu_label = crate::gpu_times::label_named("write-back pay");
         if owed.is_empty() {
             return Ok(());
         }
@@ -3999,26 +4743,137 @@ impl TextureCache {
             return Ok(());
         };
         let read_bytes = |addr, len| read(runner, addr, len);
-        let write_bytes = |addr: u64, bytes: &[u8]| match clip {
-            None => write(runner, addr, bytes),
-            Some((base, len)) => {
-                let end = addr.saturating_add(bytes.len() as u64);
-                let (lo, hi) = (addr.max(base), end.min(base.saturating_add(len)));
-                if lo >= hi {
-                    return true;
+        let write_bytes = |addr: u64, bytes: &[u8]| {
+            if (0x9_0000_0000..0x9_48a0_0000).contains(&addr) {
+                static MAIN_HEAP_WB: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if MAIN_HEAP_WB.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    eprintln!(
+                        "[strata-gpu] WARNING: pay_write_backs writing {:#x} bytes into main heap at {addr:#x}",
+                        bytes.len()
+                    );
                 }
-                write(
-                    runner,
-                    lo,
-                    &bytes[(lo - addr) as usize..(hi - addr) as usize],
-                )
+            }
+            match clip {
+                None => write(runner, addr, bytes),
+                Some((base, len)) => {
+                    let end = addr.saturating_add(bytes.len() as u64);
+                    let (lo, hi) = (addr.max(base), end.min(base.saturating_add(len)));
+                    if lo >= hi {
+                        return true;
+                    }
+                    write(
+                        runner,
+                        lo,
+                        &bytes[(lo - addr) as usize..(hi - addr) as usize],
+                    )
+                }
             }
         };
+        // Every owed image read back in one submission, with same-format
+        // owed images within 1 MiB of them (a mip chain a compute pass wrote
+        // level by level): one GPU wait, not one per image (run G105:
+        // CopyMemory paid a chain image by image, ~900 waits per 10 s).
+        // The extra ones are only kept (`readback_cache`, by epoch), and
+        // land in title memory when they are paid themselves.
+        let mut prefetched: Vec<Option<Vec<u8>>> = owed
+            .iter()
+            .map(|w| match self.readback_cache.remove(&w.key) {
+                Some((epoch, t)) if epoch == w.epoch => Some(t),
+                _ => None,
+            })
+            .collect();
+        {
+            const NEAR: u64 = 1 << 20;
+            let formats: Vec<vk::Format> = owed
+                .iter()
+                .filter_map(|w| Self::model(&w.words, w.depth).ok().map(|m| m.format))
+                .collect();
+            let lo = owed
+                .iter()
+                .map(|w| w.base)
+                .min()
+                .unwrap_or(0)
+                .saturating_sub(NEAR);
+            let hi = owed
+                .iter()
+                .map(|w| w.base.saturating_add(w.len))
+                .max()
+                .unwrap_or(0)
+                .saturating_add(NEAR);
+            let extra: Vec<LateWriteBack> = self
+                .late_write_backs
+                .iter()
+                .filter(|w| {
+                    w.depth.is_none()
+                        && w.base >= lo
+                        && w.base.saturating_add(w.len) <= hi
+                        && w.len <= 4 << 20
+                        && !self
+                            .readback_cache
+                            .get(&w.key)
+                            .is_some_and(|c| c.0 == w.epoch)
+                        && Self::model(&w.words, None).is_ok_and(|m| formats.contains(&m.format))
+                })
+                .take(32)
+                .copied()
+                .collect();
+            let mut want: Vec<(Option<usize>, LateWriteBack)> = owed
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| prefetched[*i].is_none())
+                .map(|(i, w)| (Some(i), *w))
+                .collect();
+            want.extend(extra.into_iter().map(|w| (None, w)));
+            if want.len() > 1 {
+                let mut reads = Vec::new();
+                for (slot, w) in &want {
+                    let Ok(model) = Self::model(&w.words, w.depth) else {
+                        continue;
+                    };
+                    let k = key(&w.words, w.depth);
+                    if self.settle_entry(runner, k).is_err() {
+                        continue;
+                    }
+                    let Some(e) = self.textures.get(&k) else {
+                        continue;
+                    };
+                    if e.image.format != model.format {
+                        continue;
+                    }
+                    let bytes = e
+                        .image
+                        .tight_bytes(crate::images::element_bytes(e.image.format), model.block);
+                    reads.push((*slot, k, w.epoch, bytes, model.block));
+                }
+                if reads.len() > 1 {
+                    let imgs: Vec<(&crate::images::GpuImage, usize, u32)> = reads
+                        .iter()
+                        .map(|r| (&self.textures[&r.1].image, r.3, r.4))
+                        .collect();
+                    if let Ok(got) = runner.read_images_levels(&imgs) {
+                        bind_stats::batched_readbacks(reads.len() as u64);
+                        for (r, t) in reads.into_iter().zip(got) {
+                            match (r.0, t) {
+                                (Some(i), t) => prefetched[i] = t,
+                                (None, Some(t)) => {
+                                    if self.readback_cache.len() >= 256 {
+                                        self.readback_cache.clear();
+                                    }
+                                    self.readback_cache.insert(r.1, (r.2, t));
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut first_error = None;
         let mut retry = Vec::new();
-        for w in owed {
+        for (w, pre) in owed.into_iter().zip(prefetched) {
             if let Err(error) =
-                self.write_back_as(runner, w.words, w.depth, &write_bytes, &read_bytes)
+                self.write_back_as(runner, w.words, w.depth, &write_bytes, &read_bytes, pre)
             {
                 first_error.get_or_insert(error);
                 retry.push(w);
@@ -4030,6 +4885,553 @@ impl TextureCache {
             self.sync_late_wb_len();
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// A block-compressed 2D surface whose blocks' uncompressed format can
+    /// be stored to: made as a block-texel-view storage image.
+    fn block_storable(runner: &ComputeRunner, model: &SurfaceModel) -> bool {
+        !matches!(model.shape, ImageShape::D3 { .. } | ImageShape::Cube { .. })
+            && crate::images::block_storage_format(model.format)
+                .is_some_and(|b| runner.format_supports(b, vk::FormatFeatureFlags::STORAGE_IMAGE))
+    }
+
+    /// Lets owed images be landed in title memory on the GPU.
+    pub fn set_title_uma(
+        &mut self,
+        uma: std::sync::Weak<std::sync::Mutex<crate::uma::UmaManager>>,
+    ) {
+        self.title_uma = Some(TitleUma(uma));
+    }
+
+    fn gpu_land_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !cfg!(test)
+            && *ON.get_or_init(|| !std::env::var("STRATA_GPU_LAND").is_ok_and(|v| v.trim() == "0"))
+    }
+
+    /// How owed write-back `w` lands on the GPU: its key, retile jobs,
+    /// tight size, block and footprint (`None`: only the CPU way).
+    fn gpu_land_plan(&mut self, runner: &ComputeRunner, w: &LateWriteBack) -> Option<LandPlan> {
+        fn why(reason: &str, detail: String) {
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let k = format!("{reason}: {detail}");
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 24 && !seen.contains(&k) {
+                eprintln!("[strata-gpu] GPU landing refused ({k})");
+                seen.push(k);
+            }
+        }
+        if w.depth.is_some() {
+            why("depth", String::new());
+            return None;
+        }
+        let Ok(om) = Self::model(&w.words, None) else {
+            why("model", String::new());
+            return None;
+        };
+        let detail = format!(
+            "{:?} bpe {} sw {} {}x{} levels {} {:?}",
+            om.format, om.bpe, om.desc.sw_mode, om.desc.width, om.desc.height, om.levels, om.shape
+        );
+        let Some(oe) = self.textures.get(&w.key) else {
+            why("no image", detail);
+            return None;
+        };
+        if oe.pending.is_some() || oe.image.format != om.format {
+            why(
+                "pending or format",
+                format!("{detail} image {:?}", oe.image.format),
+            );
+            return None;
+        }
+        let Ok(foot) = self.span(&om) else {
+            why("span", detail);
+            return None;
+        };
+        let Some((xfer, tight)) = self.land_xfer(runner, &om) else {
+            why("no GPU layout", detail);
+            return None;
+        };
+        Some(LandPlan {
+            key: w.key,
+            xfer,
+            tight,
+            block: om.block,
+            base: w.base,
+            foot,
+        })
+    }
+
+    /// `model`'s texels as the GPU moves them: `detile.slang` jobs for
+    /// Strata's model, else a (cached) console offset table.
+    fn land_xfer(
+        &mut self,
+        runner: &ComputeRunner,
+        model: &SurfaceModel,
+    ) -> Option<(LandXfer, usize)> {
+        if let Some((jobs, tight)) = model.gpu_detile_jobs() {
+            return Some((LandXfer::Jobs(jobs), tight));
+        }
+        let d = model.desc;
+        let key = format!(
+            "{}x{} sw{} bpe{} blk{} {:?} rm{} fl{} l{}",
+            d.width,
+            d.height,
+            d.sw_mode,
+            model.bpe,
+            model.block,
+            model.shape,
+            model.resource_mips,
+            model.first_level,
+            model.levels
+        );
+        if let Some(t) = self.offset_tables.get(&key) {
+            let tight = t.count as usize * t.dwords as usize * 4;
+            return Some((LandXfer::Table(t.clone()), tight));
+        }
+        let (table, tight) = model.console_offset_table()?;
+        let count = u32::try_from(table.len()).ok()?;
+        let mut buf = runner
+            .alloc_bda_buffer((table.len() * 4).max(16) as u64)
+            .ok()?;
+        // SAFETY: the buffer holds `table.len()` u32s and is not in use yet.
+        unsafe { buf.as_mut_slice::<u32>(table.len()).copy_from_slice(&table) };
+        let t = std::sync::Arc::new(OffsetTable {
+            buf,
+            count,
+            dwords: (model.bpe / 4) as u32,
+        });
+        // A few hundred layouts at most; past that, tables are not kept.
+        if self.offset_tables.len() < 512 {
+            self.offset_tables.insert(key, t.clone());
+        }
+        Some((LandXfer::Table(t), tight))
+    }
+
+    /// Lands `plans` (owed images) in title memory on the GPU, in the open
+    /// batch, and refreshes `cont` (a cached texture over them, with its
+    /// detile jobs) from there. On success the write-backs are paid: they
+    /// are dropped, CPU reads of the memory wait for the GPU, and textures
+    /// over it (but the landed ones and `cont`) are read again.
+    fn land_gpu(
+        &mut self,
+        runner: &ComputeRunner,
+        plans: &[LandPlan],
+        cont: Option<(TextureKey, &LandXfer, usize, u32, u64, usize)>,
+    ) -> bool {
+        // The GPU may write a cached image: read-backs made before go.
+        self.readback_cache.clear();
+        let Some(uma) = self.title_uma.as_ref().and_then(|t| t.0.upgrade()) else {
+            return false;
+        };
+        let bdas = {
+            let Ok(u) = uma.try_lock() else {
+                static BUSY: std::sync::Once = std::sync::Once::new();
+                BUSY.call_once(|| {
+                    eprintln!("[strata-gpu] GPU landing refused (title memory busy)")
+                });
+                return false;
+            };
+            let bda = |va: u64, len: u64| -> Option<u64> {
+                static MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let Some((_, off, rem)) = u.buffer_at(va) else {
+                    if MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                        eprintln!("[strata-gpu] landing: {va:#x}+{len:#x} has no GPU address");
+                    }
+                    return None;
+                };
+                if rem < len {
+                    if MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                        eprintln!(
+                            "[strata-gpu] landing: {va:#x}+{len:#x} spans imports (offset {off:#x}, {rem:#x} left)"
+                        );
+                    }
+                    return None;
+                }
+                u.bda_of(va)
+            };
+            let mut owed = Vec::with_capacity(plans.len());
+            for p in plans {
+                let Some(b) = bda(p.base, p.foot as u64) else {
+                    static NOBDA: std::sync::Once = std::sync::Once::new();
+                    NOBDA.call_once(|| {
+                        eprintln!("[strata-gpu] GPU landing refused (no contiguous GPU address at {:#x}+{:#x})", p.base, p.foot)
+                    });
+                    return false;
+                };
+                owed.push(b);
+            }
+            let cont_bda = match &cont {
+                Some(c) => match bda(c.4, c.5 as u64) {
+                    Some(b) => Some(b),
+                    None => return false,
+                },
+                None => None,
+            };
+            (owed, cont_bda)
+        };
+        let landings: Vec<crate::images::AliasLanding<'_>> = plans
+            .iter()
+            .zip(&bdas.0)
+            .map(|(p, &bda)| crate::images::AliasLanding {
+                image: &self.textures[&p.key].image,
+                xfer: p.xfer.as_xfer(),
+                tight: p.tight,
+                block: p.block,
+                bda,
+                foot: p.foot,
+            })
+            .collect();
+        let cont_landing = match (&cont, bdas.1) {
+            (Some(c), Some(bda)) => Some(crate::images::AliasLanding {
+                image: &self.textures[&c.0].image,
+                xfer: c.1.as_xfer(),
+                tight: c.2,
+                block: c.3,
+                bda,
+                foot: c.5,
+            }),
+            _ => None,
+        };
+        let done = runner.deferrable(|| runner.land_alias_gpu(&landings, cont_landing));
+        drop(landings);
+        if let Err(error) = done {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                eprintln!("[strata-gpu] GPU landing of owed images failed: {error}");
+            }
+            return false;
+        }
+        let landed: Vec<TextureKey> = plans.iter().map(|p| p.key).collect();
+        self.late_write_backs.retain(|w| !landed.contains(&w.key));
+        self.wb_gen = self.wb_gen.wrapping_add(1);
+        self.sync_late_wb_len();
+        let mut touched: Vec<(u64, u64, TextureKey)> = plans
+            .iter()
+            .map(|p| (p.base, p.foot as u64, p.key))
+            .collect();
+        if let Some(c) = &cont {
+            touched.push((c.4, c.5 as u64, c.0));
+        }
+        for &(base, len, key) in &touched {
+            if let Some(e) = self.textures.get_mut(&key) {
+                // Current in VRAM; title memory is not hashed here.
+                e.hash = e.hash.wrapping_add(1);
+                e.chunk_hashes.clear();
+                if let Some(m) = e.raw_mirror.take() {
+                    runner.free_bda_buffer(m.0);
+                }
+            }
+            self.self_patched.push((base, len, key));
+        }
+        for p in plans {
+            crate::dirty_log::note(p.base, p.foot as u64);
+            if let Some(f) = GPU_WROTE.get() {
+                f(p.base, p.foot as u64);
+            }
+        }
+        bind_stats::gpu_landed(plans.len() as u64);
+        true
+    }
+
+    /// A sampled read of cached texture `k` (base `fb`, `fl` bytes) over
+    /// memory owed images wholly inside it: each owed image is retiled into
+    /// title memory on the GPU and `k` detiled again from there, in the
+    /// open batch, instead of a GPU read-back, a CPU retile and a full CPU
+    /// re-read of `k` (`STRATA_GPU_LAND=0`: always the CPU way). `false`:
+    /// not possible here (nothing changed).
+    #[allow(clippy::too_many_arguments)]
+    fn try_land_alias_gpu(
+        &mut self,
+        runner: &ComputeRunner,
+        k: TextureKey,
+        model: &SurfaceModel,
+        fb: u64,
+        fl: u64,
+        ft: u64,
+        keep: Option<TextureKey>,
+    ) -> bool {
+        if !Self::gpu_land_enabled() {
+            return false;
+        }
+        let Some(c) = self.textures.get(&k) else {
+            return false;
+        };
+        if c.dirty
+            || c.pending.is_some()
+            || c.image.storage
+            || c.image.format != model.format
+            || c.base_address != fb
+            || c.footprint as u64 != fl
+        {
+            return false;
+        }
+        let owed: Vec<LateWriteBack> = self
+            .late_write_backs
+            .iter()
+            .filter(|w| w.overlaps_tex(fb, fl, ft) && Some(w.key) != keep)
+            .cloned()
+            .collect();
+        if owed.is_empty()
+            || owed
+                .iter()
+                .any(|w| w.base < fb || w.base.saturating_add(w.len) > fb.saturating_add(fl))
+        {
+            return false;
+        }
+        let mut plans = Vec::new();
+        for w in &owed {
+            match self.gpu_land_plan(runner, w) {
+                Some(p) => plans.push(p),
+                None => return false,
+            }
+        }
+        let Some((cont_xfer, cont_tight)) = self.land_xfer(runner, model) else {
+            return false;
+        };
+        self.land_gpu(
+            runner,
+            &plans,
+            Some((k, &cont_xfer, cont_tight, model.block, fb, fl as usize)),
+        )
+    }
+
+    /// A title copy of `src..src + len` (console VA) into `dst` at
+    /// `dst_off`, made on the GPU from the one owed image that holds every
+    /// byte of it, when its title-memory form can be made on the GPU whole
+    /// (no padding the retile leaves out). The image stays owed. `false`:
+    /// not so (nothing recorded); the caller pays and copies as before.
+    pub fn copy_from_owed(
+        &mut self,
+        runner: &ComputeRunner,
+        src: u64,
+        len: u64,
+        dst: vk::Buffer,
+        dst_off: u64,
+    ) -> bool {
+        if len == 0 || self.late_write_backs.is_empty() || !Self::gpu_land_enabled() {
+            return false;
+        }
+        self.apply_dirty_log();
+        let mut hits = self
+            .late_write_backs
+            .iter()
+            .filter(|w| w.overlaps(src, len));
+        let (Some(w), None) = (hits.next().copied(), hits.next()) else {
+            return false;
+        };
+        if w.depth.is_some() || src < w.base || src + len > w.base + w.len {
+            return false;
+        }
+        let Some(plan) = self.gpu_land_plan(runner, &w) else {
+            return false;
+        };
+        if plan.tight != plan.foot {
+            return false; // padding: bytes the retile does not write
+        }
+        let Some(e) = self.textures.get(&plan.key) else {
+            return false;
+        };
+        let done = runner.deferrable(|| {
+            runner.copy_owed_range(
+                &e.image,
+                plan.xfer.as_xfer(),
+                plan.tight,
+                plan.block,
+                plan.foot,
+                src - w.base,
+                len,
+                dst,
+                dst_off,
+            )
+        });
+        if let Err(error) = done {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                eprintln!("[strata-gpu] GPU copy out of an owed image failed: {error}");
+            }
+            return false;
+        }
+        bind_stats::owed_copies(1);
+        true
+    }
+
+    /// [`Self::flush_write_backs_range`] for memory only GPU commands read
+    /// next (a buffer or texture copy that runs on the GPU, or whose CPU
+    /// fallback reads through `sync_for_read`): owed images that can land
+    /// in title memory on the GPU do, the rest are paid the CPU way.
+    pub fn flush_write_backs_range_for_gpu(
+        &mut self,
+        runner: &ComputeRunner,
+        base: u64,
+        len: u64,
+    ) -> Result<(), TextureError> {
+        if self.late_write_backs.is_empty() {
+            return Ok(());
+        }
+        self.apply_dirty_log();
+        if Self::gpu_land_enabled() && self.title_uma.is_some() {
+            let owed: Vec<LateWriteBack> = self
+                .late_write_backs
+                .iter()
+                .filter(|w| w.overlaps(base, len))
+                .cloned()
+                .collect();
+            let plans: Vec<LandPlan> = owed
+                .iter()
+                .filter_map(|w| self.gpu_land_plan(runner, w))
+                .collect();
+            if !plans.is_empty() {
+                self.land_gpu(runner, &plans, None);
+            }
+        }
+        self.flush_write_backs_over(runner, base, len, None)
+    }
+
+    /// After Strata wrote a paid write-back's bytes to `base..base + len`:
+    /// every other cached texture wholly containing that range and kept in a
+    /// VRAM mirror gets only the changed chunks scattered into the mirror
+    /// and detiled on the GPU, and stays clean. Re-reading and re-hashing
+    /// the whole texture instead (a 7.6 MB BC7 array with small GPU-written
+    /// images inside it, every frame) was ~40% of the replay thread (G90).
+    fn patch_containers(
+        &mut self,
+        runner: &ComputeRunner,
+        own: TextureKey,
+        base: u64,
+        len: u64,
+        read: ReadFn<'_>,
+    ) {
+        if len == 0 || self.by_base.is_empty() {
+            return;
+        }
+        let end = base.saturating_add(len);
+        let lo = base.saturating_sub(self.max_footprint);
+        let mut hits = Vec::new();
+        for (&b, list) in self.by_base.range(lo..=base) {
+            for &(ck, foot) in list {
+                if ck != own && end <= b.saturating_add(foot) {
+                    hits.push((ck, b));
+                }
+            }
+        }
+        for (ck, cb) in hits {
+            let Some(e) = self.textures.get_mut(&ck) else {
+                continue;
+            };
+            if e.dirty || e.pending.is_some() || e.base_address != cb {
+                continue;
+            }
+            let Some(m) = &e.raw_mirror else {
+                continue;
+            };
+            let chunks = e.footprint / CHUNK_BYTES;
+            let first = (base - cb) as usize / CHUNK_BYTES;
+            let last = ((end - cb) as usize).div_ceil(CHUNK_BYTES).min(chunks);
+            if last <= first || m.0.size < (e.footprint as u64) {
+                continue;
+            }
+            let at = cb + (first * CHUNK_BYTES) as u64;
+            let n = (last - first) * CHUNK_BYTES;
+            let Some(bytes) = read(at, n).filter(|b| b.len() == n) else {
+                continue;
+            };
+            let dword0 = (first * CHUNK_BYTES / 4) as u32;
+            let writes: Vec<(u32, u32)> = bytes
+                .chunks_exact(4)
+                .enumerate()
+                .map(|(j, d)| {
+                    (
+                        dword0 + j as u32,
+                        u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
+                    )
+                })
+                .collect();
+            let jobs = std::sync::Arc::clone(&m.1);
+            let done = runner.deferrable(|| {
+                runner.patch_mirror_and_detile(
+                    &e.image,
+                    &m.0,
+                    &writes,
+                    &jobs.jobs,
+                    jobs.tight_len,
+                    jobs.block,
+                )
+            });
+            if done.is_err() {
+                continue;
+            }
+            if e.chunk_hashes.len() == chunks {
+                for (i, c) in bytes.chunks_exact(CHUNK_BYTES).enumerate() {
+                    e.chunk_hashes[first + i] = chunk_hash((first + i) as u32, c);
+                }
+                e.hash = fold_chunk_hashes(&e.chunk_hashes);
+            } else {
+                // Unknown now: a later full check uploads it once more.
+                e.hash = e.hash.wrapping_add(1);
+            }
+            self.mirror_patches += 1;
+            bind_stats::container_patched();
+            self.self_patched.push((base, len, ck));
+        }
+    }
+
+    /// The view of an owed image over the same texels as `words` (same
+    /// base, kind, format, size, levels, first slice, tiling and component
+    /// select; at least as many slices), if one is settled.
+    fn owed_alias_view(
+        &self,
+        words: &[u32; 8],
+        k: TextureKey,
+        dim: ImageDim,
+    ) -> Option<vk::ImageView> {
+        let d = ImageDescriptor::decode(*words);
+        self.late_write_backs.iter().rev().find_map(|w| {
+            if w.key == k || w.depth.is_some() || w.base != d.base_address {
+                return None;
+            }
+            let o = ImageDescriptor::decode(w.words);
+            let same = o.kind == d.kind
+                && o.format == d.format
+                && o.width == d.width
+                && o.height == d.height
+                && o.depth >= d.depth
+                && o.sw_mode == d.sw_mode
+                && o.select == d.select
+                && o.base_level == d.base_level
+                && o.last_level == d.last_level
+                && o.base_array == d.base_array;
+            if !same {
+                return None;
+            }
+            let e = self.textures.get(&w.key)?;
+            if e.pending.is_some() {
+                return None;
+            }
+            e.image.view_for(dim)
+        })
+    }
+
+    /// Drops write-backs owed to images lying wholly inside `base..base +
+    /// len`, memory a copy is about to overwrite: paying them first (a GPU
+    /// read-back and wait per image) only for the copy to replace the bytes
+    /// cost ~18% of the replay thread (run G85). Partial overlaps are kept
+    /// for the caller to pay. Returns how many were dropped.
+    pub fn drop_write_backs_inside(&mut self, base: u64, len: u64) -> usize {
+        if self.late_write_backs.is_empty() || len == 0 {
+            return 0;
+        }
+        let end = base.saturating_add(len);
+        let before = self.late_write_backs.len();
+        self.late_write_backs
+            .retain(|w| !(w.base >= base && w.base.saturating_add(w.len) <= end));
+        let dropped = before - self.late_write_backs.len();
+        if dropped > 0 {
+            self.wb_gen = self.wb_gen.wrapping_add(1);
+            self.sync_late_wb_len();
+            bind_stats::alias_dropped(dropped as u64);
+        }
+        dropped
     }
 
     /// Forgets write-backs owed to `base..base + len` (memory the title
@@ -4048,7 +5450,7 @@ impl TextureCache {
         write: WriteFn<'_>,
         read: ReadFn<'_>,
     ) -> Result<(), TextureError> {
-        self.write_back_as(runner, words, None, write, read)
+        self.write_back_as(runner, words, None, write, read, None)
     }
 
     /// [`Self::write_back`] for a depth target of `format`.
@@ -4060,7 +5462,7 @@ impl TextureCache {
         write: WriteFn<'_>,
         read: ReadFn<'_>,
     ) -> Result<(), TextureError> {
-        self.write_back_as(runner, words, Some(format), write, read)
+        self.write_back_as(runner, words, Some(format), write, read, None)
     }
 
     fn write_back_as(
@@ -4070,6 +5472,7 @@ impl TextureCache {
         depth: Option<vk::Format>,
         write: WriteFn<'_>,
         read: ReadFn<'_>,
+        prefetched: Option<Vec<u8>>,
     ) -> Result<(), TextureError> {
         let model = Self::model(&words, depth)?;
         let d = model.desc;
@@ -4091,7 +5494,10 @@ impl TextureCache {
         let bytes = e
             .image
             .tight_bytes(crate::images::element_bytes(e.image.format), model.block);
-        let mut tight = runner.read_image_levels(&e.image, bytes, model.block)?;
+        let mut tight = match prefetched {
+            Some(t) if t.len() == bytes => t,
+            _ => runner.read_image_levels(&e.image, bytes, model.block)?,
+        };
         if e.image.format != model.format {
             tight = rgba16_to_rgb9e5(&tight);
             // Keep the cached image consistent with the quantized guest bytes.
@@ -4120,6 +5526,8 @@ impl TextureCache {
         if let Some(m) = e.raw_mirror.take() {
             runner.free_bda_buffer(m.0);
         }
+        let written = dst.len() as u64;
+        self.patch_containers(runner, k, d.base_address, written, read);
         Ok(())
     }
 
@@ -4138,6 +5546,9 @@ impl TextureCache {
         write: WriteFn<'_>,
         read: ReadFn<'_>,
     ) -> Result<(), TextureError> {
+        // The GPU may write a cached image: read-backs made before go.
+        self.readback_cache.clear();
+        let _gpu_label = crate::gpu_times::label_named("texture clear");
         self.clear_aspects(
             runner,
             words,
@@ -4280,6 +5691,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_swizzle_differs_from_the_writer_identity_only_by_channel() {
+        use vk::ComponentSwizzle as S;
+        let identity = vk::ComponentMapping::default();
+        let rgba = vk::ComponentMapping {
+            r: S::R,
+            g: S::G,
+            b: S::B,
+            a: S::A,
+        };
+        let alpha_red = vk::ComponentMapping {
+            r: swizzle(Select::Zero),
+            g: swizzle(Select::Zero),
+            b: swizzle(Select::Zero),
+            a: swizzle(Select::X),
+        };
+        assert!(same_mapping(identity, rgba));
+        assert!(!same_mapping(identity, alpha_red));
+        assert!(same_mapping(alpha_red, alpha_red));
+    }
+
+    #[test]
     fn texture_identity_ignores_reserved_bits_but_preserves_view_semantics() {
         let mut a = [0u32; 8];
         a[3] = 9 << 28;
@@ -4358,6 +5790,39 @@ mod tests {
     }
 
     #[test]
+    fn implausible_uav_descriptors_are_named() {
+        let mut d = desc(1920, 1080, 27);
+        d.base_address = 0x1_0000_0000;
+        assert_eq!(implausible_storage_t(&d.encode()), None);
+        let mut mips = d;
+        mips.last_level = 12;
+        assert_eq!(implausible_storage_t(&mips.encode()), Some("mip range"));
+        let mut huge = desc(16384, 16384, 9);
+        huge.base_address = 0x1_0000_0000;
+        huge.kind = ImageKind::Tex2DArray;
+        huge.depth = 64;
+        assert_eq!(implausible_storage_t(&huge.encode()), Some("footprint"));
+        let mut slices = d;
+        slices.kind = ImageKind::Tex2DArray;
+        slices.depth = 4;
+        slices.base_array = 4;
+        assert_eq!(implausible_storage_t(&slices.encode()), Some("array range"));
+        let mut volume = d;
+        volume.kind = ImageKind::Tex3D;
+        volume.width = 4096;
+        assert_eq!(
+            implausible_storage_t(&volume.encode()),
+            Some("volume extent")
+        );
+        let mut variable = d;
+        variable.sw_mode = 13;
+        assert_eq!(
+            implausible_storage_t(&variable.encode()),
+            Some("variable swizzle mode")
+        );
+    }
+
+    #[test]
     fn linear_and_morton_layouts_round_trip() {
         for mode in [0u8, 9, 25, 26, 27] {
             let d = desc(12, 5, mode);
@@ -4384,9 +5849,12 @@ mod tests {
             source_layout(&desc(8, 8, 0), 4).unwrap(),
             (Tiling::Linear { pitch: 256 }, 2048)
         );
+        for sw in [8u8, 16, 17, 20, 23, 24] {
+            assert!(source_layout(&desc(8, 8, sw), 4).is_ok(), "sw_mode {sw}");
+        }
         assert!(matches!(
-            source_layout(&desc(8, 8, 24), 4),
-            Err(TextureError::SwizzleMode(24))
+            source_layout(&desc(8, 8, 32), 4),
+            Err(TextureError::SwizzleMode(32))
         ));
     }
 
@@ -4427,7 +5895,7 @@ mod tests {
         assert_eq!(detile_like_gpu(&m, &src), cpu);
         // Linear (256-byte pitch) and bank-XOR surfaces, including BCn
         // blocks, take the GPU path with identical output.
-        for (sw, format) in [(0u8, 56u16), (25, 56), (26, 109), (27, 121)] {
+        for (sw, format) in [(0u8, 56u16), (25, 56), (26, 109)] {
             let mut d = desc(21, 10, sw);
             d.format = format;
             d.kind = ImageKind::Tex2DArray;
@@ -4443,10 +5911,16 @@ mod tests {
                 "SW {sw}"
             );
         }
-        // Modes the CPU model refuses have no GPU jobs either.
+        // SW_64KB_R_X is the console's own layout (exact X equation), so it
+        // detiles on the CPU from `strata_formats`, not `detile.slang`.
+        let mut d = desc(21, 10, 27);
+        d.format = 121;
+        let m = TextureCache::model(&d.encode(), None).unwrap();
+        assert!(m.console_layout().is_some() && m.gpu_detile_jobs().is_none());
+        // All 32 GFX10 swizzle modes (0..=31) are now modelled on both CPU and GPU.
         assert!(
             TextureCache::model(&desc(16, 16, 24).encode(), None)
-                .is_ok_and(|m| m.gpu_detile_jobs().is_none())
+                .is_ok_and(|m| m.gpu_detile_jobs().is_some())
         );
     }
 
@@ -5766,7 +7240,18 @@ mod streaming_budget_and_eviction_tests {
         let rtv_view = cache.image(&rtv_words).unwrap().view;
         let reads_before_srv = reads.get();
         let srv_view = cache.texture(&runner, srv_words, false, &read_cb).unwrap();
-        assert_eq!(srv_view, rtv_view);
+        // The same VRAM, read through the SRV's own swizzle (W,Y,Z,X): a
+        // view of the target's image, not the target's identity view.
+        assert_ne!(srv_view, rtv_view);
+        assert_eq!(
+            cache
+                .image(&rtv_words)
+                .unwrap()
+                .swizzled
+                .as_ref()
+                .map(|v| v.view),
+            Some(srv_view)
+        );
         assert_eq!(reads.get(), reads_before_srv);
         assert_eq!(writes.get(), 0);
         assert_eq!(cache.late_write_back_count(), 1);
@@ -5868,8 +7353,57 @@ pub mod bind_stats {
         NOT_CLEAN[why].fetch_add(1, Relaxed);
     }
 
+    static ALIAS_DROPPED: AtomicU64 = AtomicU64::new(0);
+    static ALIAS_VIEWS: AtomicU64 = AtomicU64::new(0);
+    static CONTAINER_PATCHES: AtomicU64 = AtomicU64::new(0);
+    static FREED_DROPPED: AtomicU64 = AtomicU64::new(0);
+    static GPU_LANDED: AtomicU64 = AtomicU64::new(0);
+
+    static BATCHED: AtomicU64 = AtomicU64::new(0);
+    static OWED_COPIES: AtomicU64 = AtomicU64::new(0);
+
+    /// Title copies made on the GPU straight out of owed images.
+    pub(crate) fn owed_copies(n: u64) {
+        OWED_COPIES.fetch_add(n, Relaxed);
+    }
+
+    /// Owed images read back together in one submission.
+    pub(crate) fn batched_readbacks(n: u64) {
+        BATCHED.fetch_add(n, Relaxed);
+    }
+
+    /// Owed images landed in title memory on the GPU.
+    pub(crate) fn gpu_landed(n: u64) {
+        GPU_LANDED.fetch_add(n, Relaxed);
+    }
+
+    /// Owed write-backs dropped because the title freed their memory.
+    pub(crate) fn freed_dropped(n: u64) {
+        FREED_DROPPED.fetch_add(n, Relaxed);
+    }
+
+    /// Containing textures patched after a paid write-back.
+    pub(crate) fn container_patched() {
+        CONTAINER_PATCHES.fetch_add(1, Relaxed);
+    }
+
+    /// Reads served by an owed image's own view.
+    pub(crate) fn alias_view() {
+        ALIAS_VIEWS.fetch_add(1, Relaxed);
+    }
+
+    /// Owed write-backs dropped for an aliasing resource.
+    pub(crate) fn alias_dropped(n: u64) {
+        ALIAS_DROPPED.fetch_add(n, Relaxed);
+    }
+
     pub(crate) fn watched_clean() {
         WATCHED_CLEAN.fetch_add(1, Relaxed);
+    }
+
+    /// Clean re-binds so far (for a caller timing hits apart from misses).
+    pub fn clean_count() -> u64 {
+        WATCHED_CLEAN.load(Relaxed)
     }
 
     pub(crate) fn refreshed(gpu_check: bool, took: std::time::Duration) {
@@ -5893,7 +7427,7 @@ pub mod bind_stats {
     /// Since the last call: reads (re-reads), MiB, read ms, GPU checks, check ms.
     pub fn take() -> String {
         format!(
-            "texture reads {} ({} again), {} MiB in {} ms; {} GPU checks, re-checks {} ms; wb_flush {} ({} ms); phases(dirty/watch/ovl={}ms/{}ms/{}ms); {} unchanged by the watch, read again: {} unwatched / {} dirty / {} GPU store / {} written; raw-store runs so far {}",
+            "texture reads {} ({} again), {} MiB in {} ms; {} GPU checks, re-checks {} ms; wb_flush {} ({} ms), alias-dropped {}, alias views {}, container patches {}, freed-dropped {}, gpu-landed {}, batched read-backs {}, GPU copies from owed {}; phases(dirty/watch/ovl={}ms/{}ms/{}ms); {} unchanged by the watch, read again: {} unwatched / {} dirty / {} GPU store / {} written; raw-store runs so far {}",
             READS.swap(0, Relaxed),
             REREADS.swap(0, Relaxed),
             BYTES.swap(0, Relaxed) >> 20,
@@ -5902,6 +7436,13 @@ pub mod bind_stats {
             REFRESH_US.swap(0, Relaxed) / 1000,
             WB_FLUSHES.swap(0, Relaxed),
             WB_FLUSH_US.swap(0, Relaxed) / 1000,
+            ALIAS_DROPPED.swap(0, Relaxed),
+            ALIAS_VIEWS.swap(0, Relaxed),
+            CONTAINER_PATCHES.swap(0, Relaxed),
+            FREED_DROPPED.swap(0, Relaxed),
+            GPU_LANDED.swap(0, Relaxed),
+            BATCHED.swap(0, Relaxed),
+            OWED_COPIES.swap(0, Relaxed),
             PHASE_US[0].swap(0, Relaxed) / 1000,
             PHASE_US[1].swap(0, Relaxed) / 1000,
             PHASE_US[2].swap(0, Relaxed) / 1000,

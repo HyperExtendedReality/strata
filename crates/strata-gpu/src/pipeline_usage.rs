@@ -11,12 +11,20 @@ use crate::graphics::{GraphicsPsoState, GraphicsStages};
 use crate::runner::ComputeRunner;
 
 const VERSION: &str = "usage-v1";
-const MAX_RECIPES: usize = 256;
+/// Recipes kept for the next start's warm-up. At 256 the world's ~1,500
+/// pipelines (vodka lists the whole batch) were mostly left to be built
+/// in the frame again at every boot.
+const MAX_RECIPES: usize = 8192;
 const MAX_RECIPE_BYTES: u64 = 4 * 1024 * 1024;
 pub const WARM_ORDER_FILE: &str = "warm-order.json";
+const WARM_ORDER_MAX_BYTES: u64 = 4 << 20;
 pub const PRECOMPILED_STAMP_FILE: &str = "precompiled.txt";
-pub const DEFAULT_CHECKPOINT_MIN_PSOS: u32 = 16;
-pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 30;
+/// New pipelines between driver-cache checkpoints. At 16, G140's ~5
+/// pipelines a second rewrote the whole cache (125 MB, serialized by the
+/// driver while it compiled) every ~3 s; vodka writes each pipeline's own
+/// blob instead (`pipeline/blobs.rs`).
+pub const DEFAULT_CHECKPOINT_MIN_PSOS: u32 = 256;
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PipelineStats {
@@ -452,7 +460,10 @@ struct WarmOrder {
 /// Read startup-priority PSO recipe filenames from a runtime cache directory.
 pub fn warm_order(directory: &Path) -> Vec<(String, u64)> {
     let path = directory.join(WARM_ORDER_FILE);
-    if !path.metadata().is_ok_and(|meta| meta.len() <= 64 * 1024) {
+    // At 64 KiB (some 1,400 recipes) a grown order was dropped whole: G140
+    // left 3,678 recipes in a 167 KB order and G141 queued none of them.
+    // `MAX_RECIPES` names take ~45 bytes each.
+    if !path.metadata().is_ok_and(|meta| meta.len() <= WARM_ORDER_MAX_BYTES) {
         return Vec::new();
     }
     let Some(order) = std::fs::read(path)
@@ -505,6 +516,11 @@ impl ComputeRunner {
         if let Some(seed) = seed {
             driver_cache_loaded |= self.load_pipeline_cache(seed).unwrap_or(false);
         }
+        let blobs = crate::pipeline_blobs::enable(&directory, driver_cache_loaded);
+        eprintln!(
+            "[strata-gpu] pipeline blobs (one cached driver blob per pipeline, vodka): {}",
+            if blobs { "on" } else { "off (warm driver.bin)" }
+        );
         let ordered = warm_order(&directory);
         let priorities: BTreeMap<_, _> = ordered.iter().cloned().collect();
         let handoff = if prewarm {
@@ -578,8 +594,10 @@ impl ComputeRunner {
     /// PSOs on crash. Returns `Ok(true)` if a checkpoint was written.
     pub fn maybe_checkpoint_pipeline_cache(&self) -> Result<bool, crate::context::GpuError> {
         let now = Instant::now();
+        // Claimed under the lock: eight workers finishing together each
+        // serialized and wrote the whole driver cache (125 MB) before.
         let directory = {
-            let usage = self
+            let mut usage = self
                 .pipeline_usage
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -589,16 +607,12 @@ impl ComputeRunner {
             let Some(dir) = usage.directory.clone() else {
                 return Ok(false);
             };
+            usage.checkpoint.mark_checkpointed(now);
             dir
         };
         let io = |e: std::io::Error| crate::context::GpuError::Io(e.to_string());
         std::fs::create_dir_all(&directory).map_err(io)?;
         self.save_pipeline_cache(&directory.join("driver.bin"))?;
-        self.pipeline_usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .checkpoint
-            .mark_checkpointed(now);
         Ok(true)
     }
 
@@ -968,6 +982,20 @@ pub fn purge_incompatible_shader_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_warm_order_is_read_whole() {
+        let dir = std::env::temp_dir().join(format!("strata-warm-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recipes: Vec<(String, u64)> =
+            (0..4000).map(|i| (format!("cs-{i:016x}-0.json"), 0)).collect();
+        let json = serde_json::json!({"schema_version": 1, "recipes": recipes});
+        let bytes = serde_json::to_vec(&json).unwrap();
+        assert!(bytes.len() > 64 * 1024);
+        std::fs::write(dir.join(WARM_ORDER_FILE), bytes).unwrap();
+        assert_eq!(warm_order(&dir).len(), 4000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn refused_pipeline_log_persists_and_invalidates_on_fingerprint_change() {

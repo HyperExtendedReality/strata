@@ -1,0 +1,4 @@
+# Removed in v0.3.3 (2026-12-08): all 41 shaders previously listed here were
+# raster compute skinning and VB/IB unpacking (CSComputeSkinningPedBlendShapes*,
+# CSComputeSkinningPed*, CSComputeSkinningStaticPedProp, CSUnpackVB/IB, etc.),
+# not RT/BVH-only passes. Skipping them made characters headless.

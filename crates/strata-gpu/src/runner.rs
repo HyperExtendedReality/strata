@@ -5,6 +5,8 @@
 //! dispatches arbitrary SPIR-V 1.6 compute shaders (both direct-emitted RDNA2->SPIR-V
 //! and build-time Slang shaders), and reads back results on real GPU hardware.
 
+#[allow(unused_imports)]
+use crate::memcount::Counted as _;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
@@ -1057,7 +1059,12 @@ impl ComputeRunner {
                     .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge)
                     .shader_int8(avail_f12.shader_int8 == vk::TRUE)
                     .shader_float16(avail_f12.shader_float16 == vk::TRUE)
-                    .storage_buffer8_bit_access(avail_f12.storage_buffer8_bit_access == vk::TRUE);
+                    .storage_buffer8_bit_access(avail_f12.storage_buffer8_bit_access == vk::TRUE)
+                    .host_query_reset(avail_f12.host_query_reset == vk::TRUE);
+                crate::gpu_times::USABLE.store(
+                    avail_f12.host_query_reset == vk::TRUE,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                     .synchronization2(true)
                     .dynamic_rendering(true)
@@ -1357,6 +1364,12 @@ impl ComputeRunner {
                     };
                     continue;
                 }
+                crate::layout::set_push_limit(props.limits.max_push_constants_size);
+                eprintln!(
+                    "[strata] push block: {} bytes (device limit {})",
+                    crate::layout::push_bytes(),
+                    props.limits.max_push_constants_size
+                );
                 let crate::layout::GlobalLayout {
                     set_layout,
                     pipeline_layout: pipe_layout,
@@ -1417,6 +1430,7 @@ impl ComputeRunner {
                     optional.nv_device_diagnostic_checkpoints,
                     optional.amd_buffer_marker,
                 );
+                crate::pipeline_in_flight::set_driver_job_cap(if cfg!(windows) && props.vendor_id == 0x1002 { crate::pso_async::AMD_WINDOWS_MAX_PIPELINE_WORKERS } else { 0 });
                 let mut runner = Self {
                     _entry: entry,
                     instance,
@@ -2151,7 +2165,7 @@ impl ComputeRunner {
         let start = std::time::Instant::now();
         let max_total = std::time::Duration::from_secs(4);
         loop {
-            match unsafe { self.device.allocate_memory(info, None) } {
+            match unsafe { self.device.allocate_memory_counted(info, None) } {
                 Ok(mem) => {
                     self.oom_breaker
                         .lock()
@@ -2169,7 +2183,7 @@ impl ComputeRunner {
                         if SAID.fetch_add(1, Relaxed) < 12 {
                             let import = !info.p_next.is_null();
                             eprintln!(
-                                "[strata-gpu] memory allocation refused: {e}; {} MiB, type {}, {}{}",
+                                "[strata-gpu] memory allocation refused: {e}; {} MiB, type {}, {}{}; live allocations {} (peak {})",
                                 info.allocation_size >> 20,
                                 info.memory_type_index,
                                 if import {
@@ -2177,7 +2191,9 @@ impl ComputeRunner {
                                 } else {
                                     "plain"
                                 },
-                                crate::compilemem::heap_budget_note()
+                                crate::compilemem::heap_budget_note(),
+                                crate::memcount::live().0,
+                                crate::memcount::live().1
                             );
                         }
                     }
@@ -2663,7 +2679,7 @@ impl ComputeRunner {
                 Ok(ptr) => ptr.cast(),
                 Err(error) => {
                     self.device.destroy_buffer(buffer, None);
-                    self.device.free_memory(memory, None);
+                    self.device.free_memory_counted(memory, None);
                     return Err(error.into());
                 }
             };
@@ -2788,7 +2804,7 @@ impl ComputeRunner {
             };
             if let Err(error) = self.device.bind_buffer_memory(buffer, memory, 0) {
                 self.device.destroy_buffer(buffer, None);
-                self.device.free_memory(memory, None);
+                self.device.free_memory_counted(memory, None);
                 return Err(error.into());
             }
 
@@ -2894,7 +2910,7 @@ impl ComputeRunner {
                 Ok(ptr) => ptr.cast(),
                 Err(error) => {
                     self.device.destroy_buffer(buffer, None);
-                    self.device.free_memory(memory, None);
+                    self.device.free_memory_counted(memory, None);
                     return Err(error.into());
                 }
             };
@@ -2985,7 +3001,7 @@ impl ComputeRunner {
                     stage_req.memory_type_bits,
                     "vram_bda_stage",
                 )?;
-                let stage_mem = self.device.allocate_memory(
+                let stage_mem = self.device.allocate_memory_counted(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(stage_req.size)
                         .memory_type_index(stage_mem_type),
@@ -3021,7 +3037,7 @@ impl ComputeRunner {
 
                 let result = self.submit_and_wait(cmd);
                 self.device.destroy_buffer(stage_buf, None);
-                self.device.free_memory(stage_mem, None);
+                self.device.free_memory_counted(stage_mem, None);
                 result?;
             }
 
@@ -3076,7 +3092,7 @@ impl ComputeRunner {
                 req.memory_type_bits,
                 "present_blit_target",
             )?;
-            let img_mem = self.device.allocate_memory(
+            let img_mem = self.device.allocate_memory_counted(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
                     .memory_type_index(mem_type),
@@ -3305,7 +3321,7 @@ impl ComputeRunner {
             self.device.destroy_shader_module(fs_mod, None);
             self.device.destroy_image_view(view, None);
             self.device.destroy_image(img, None);
-            self.device.free_memory(img_mem, None);
+            self.device.free_memory_counted(img_mem, None);
 
             pixel
         }
@@ -3336,7 +3352,7 @@ impl ComputeRunner {
                 self.device.unmap_memory(buf.memory);
             }
             self.device.destroy_buffer(buf.buffer, None);
-            self.device.free_memory(buf.memory, None);
+            self.device.free_memory_counted(buf.memory, None);
         }
     }
 
@@ -3897,6 +3913,32 @@ impl ComputeRunner {
         unsafe { self.dispatch_recorded(pipeline, self.empty_image_set, [(push_bytes, groups)]) }
     }
 
+    /// [`Self::dispatch_internal_spirv`] with the shader's [`spirv_hash`]
+    /// computed once by the caller: hashing the words at every dispatch
+    /// was 7.6% of the replay thread (run G90, the indirect clamp).
+    pub fn dispatch_internal_spirv_hashed(
+        &self,
+        hash: u64,
+        spirv_words: &[u32],
+        push_bytes: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        self.validate_dispatch_groups(groups)?;
+        let cached = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(hash, 0))
+            .map(|&(_, p)| p);
+        let pipeline = match cached {
+            Some(p) => p,
+            // Made now, as `dispatch_internal_spirv` does (never deferred).
+            None => self.pipeline_for_now(spirv_words, None)?,
+        };
+        // SAFETY: as in `dispatch_internal_spirv`.
+        unsafe { self.dispatch_recorded(pipeline, self.empty_image_set, [(push_bytes, groups)]) }
+    }
+
     pub fn dispatch_spirv_bound_batch(
         &self,
         hash: u64,
@@ -4141,6 +4183,7 @@ impl ComputeRunner {
         if !crate::graphics::async_pipelines()
             || !crate::batch::in_title_work()
             || SYNC.with(std::cell::Cell::get)
+            || crate::cull_first::waits(hash)
         {
             return self.pipeline_for_now(spirv_words, required_subgroup_size);
         }
@@ -4202,7 +4245,7 @@ impl ComputeRunner {
                         Err(e) => eprintln!("[strata-gpu] background compute pipeline failed: {e}"),
                         Ok(_) if t.elapsed() > std::time::Duration::from_secs(1) => {
                             eprintln!(
-                                "[strata-gpu] background compute pipeline {:016x} built in {:.1}s (dispatches skipped meanwhile)",
+                                "[strata-gpu] background compute pipeline {:016x} built in {:.1}s (its dispatches waited for it)",
                                 key.0,
                                 t.elapsed().as_secs_f64()
                             );
@@ -4226,14 +4269,39 @@ impl ComputeRunner {
         }
         // Give fast/cached compute pipelines a short synchronous window without
         // freezing the frame loop on cold multi-second AMD driver compiles.
-        let requested = if crate::graphics::compute_waits() {
-            std::time::Duration::from_millis(150)
+        // A dispatch waits for its pipeline, as MiniXS's do: one left out
+        // loses what later passes and the title's CPU read (counts,
+        // visibility lists, readbacks), and cold AMD compiles take up to
+        // 30 s (runs G22–G24, which crashed on garbage soon after). The
+        // wait is not charged to the frame's bind budget. With
+        // `STRATA_COMPUTE_SKIP=1` the short budgeted wait comes back.
+        let ready = if crate::graphics::compute_waits() {
+            let t = std::time::Instant::now();
+            let ready = self
+                .cs_async
+                .wait_for(&key, crate::graphics::compute_wait_cap());
+            let waited = t.elapsed();
+            if waited > std::time::Duration::from_secs(1) {
+                eprintln!(
+                    "[strata-gpu] dispatch waited {:.1}s for compute pipeline {:016x}{}",
+                    waited.as_secs_f64(),
+                    key.0,
+                    if ready {
+                        ""
+                    } else {
+                        " (cap reached, left out)"
+                    }
+                );
+            }
+            ready
         } else {
-            crate::graphics::ASYNC_PIPELINE_WAIT
+            let (limit, began) = self
+                .title_build_wait
+                .begin_wait(crate::graphics::ASYNC_PIPELINE_WAIT);
+            let ready = self.cs_async.wait_for(&key, limit);
+            self.title_build_wait.end_wait(began);
+            ready
         };
-        let (limit, began) = self.title_build_wait.begin_wait(requested);
-        let ready = self.cs_async.wait_for(&key, limit);
-        self.title_build_wait.end_wait(began);
         if !ready {
             return Err(GpuError::Unsupported("compute pipeline still being built"));
         }
@@ -4383,10 +4451,30 @@ impl ComputeRunner {
                 key.1 as u64,
             );
             crate::pipeline_usage::note_compiled();
+            // Vodka `pipeline/blobs.rs`: this pipeline's own cache on disk.
+            let blob = crate::pipeline_blobs::open(
+                &self.device,
+                crate::pipeline_blobs::key_of(
+                    [2, key.0, key.1 as u64]
+                        .into_iter()
+                        .chain(spec_bytes.chunks(8).map(|c| {
+                            let mut w = [0u8; 8];
+                            w[..c.len()].copy_from_slice(c);
+                            u64::from_le_bytes(w)
+                        })),
+                ),
+            );
             let created = self
                 .device
-                .create_compute_pipelines(self.pipeline_cache, &pipe_ci, None)
+                .create_compute_pipelines(
+                    blob.as_ref().map_or(self.pipeline_cache, |b| b.cache),
+                    &pipe_ci,
+                    None,
+                )
                 .map_err(|(_, e)| e);
+            if let Some(b) = blob {
+                b.finish(&self.device, created.is_ok());
+            }
             let pipeline = match created {
                 Ok(p) => p[0],
                 Err(e) => {
@@ -4559,6 +4647,11 @@ impl ComputeRunner {
 
     /// Writes the driver's pipeline cache atomically (`.tmp`, then rename).
     pub fn save_pipeline_cache(&self, path: &Path) -> Result<usize, GpuError> {
+        // Pipelines are kept as blobs: the shared cache holds none of them,
+        // and writing it would replace a warm `driver.bin` with an empty one.
+        if crate::pipeline_blobs::active() {
+            return Ok(0);
+        }
         let data = {
             let _cache = self
                 .pipeline_cache_lock
@@ -5829,7 +5922,7 @@ impl Drop for ComputeRunner {
                 }
                 self.device.destroy_image_view(img.view, None);
                 self.device.destroy_image(img.image, None);
-                self.device.free_memory(img.memory, None);
+                self.device.free_memory_counted(img.memory, None);
             }
             self.device.destroy_sampler(self.default_sampler, None);
             self.set_cache

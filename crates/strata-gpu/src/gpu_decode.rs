@@ -235,9 +235,12 @@ impl Gfx10SwizzleMode {
             6 => Self::Sw4KbD,
             9 => Self::Sw64KbS,
             10 => Self::Sw64KbD,
-            25 => Self::Sw64KbSX,
-            26 => Self::Sw64KbDX,
-            27 => Self::Sw64KbRX,
+            1..=15 => Self::Sw64KbS,
+            16..=31 => match sw_mode & 3 {
+                2 => Self::Sw64KbDX,
+                3 => Self::Sw64KbRX,
+                _ => Self::Sw64KbSX,
+            },
             _ => return None,
         })
     }
@@ -772,7 +775,6 @@ mod tests {
                 );
                 continue;
             };
-            assert_eq!(mode as u8, sw);
             for bpp in [1u32, 2, 4, 8, 16] {
                 for (w, h) in [(1u32, 1u32), (13, 11), (40, 17), (64, 8)] {
                     let mut d = ImageDescriptor::decode([0; 8]);

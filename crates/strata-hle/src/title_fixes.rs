@@ -90,6 +90,7 @@ pub fn apply(base: usize, size: usize) {
     crate::tex_locks::hook(base, size);
     crate::dead_objects::install(base, size);
     crate::pager::hook(base, size);
+    crate::phase_hold::hook(base, size);
 }
 
 // --- The title's own upscaler on Series S (MiniXS `UpscalerMode`) ---
@@ -211,6 +212,14 @@ fn relay(base: usize) -> Option<usize> {
 
 /// The relay to the function at `at` as it was: its first instructions
 /// (`entry`, no RIP-relative ones), then a jump to the rest.
+/// Copies `code` into fresh executable memory of ours; its address.
+pub(crate) fn place_code(code: &[u8]) -> Option<usize> {
+    let at = os::executable(code.len())?;
+    // SAFETY: fresh memory of ours, as long as the code.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+    Some(at)
+}
+
 pub(crate) fn relay_of(at: usize, entry: &[u8]) -> Option<usize> {
     let mut code = entry.to_vec();
     code.extend_from_slice(&far_jump(at + entry.len()));

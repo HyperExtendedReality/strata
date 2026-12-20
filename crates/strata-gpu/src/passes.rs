@@ -922,6 +922,7 @@ impl ComputeRunner {
         src: &[u8],
         prev_hashes: &mut [u32],
     ) -> Result<Vec<u32>, GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("chunk_dirty_hash_gpu");
         chunk_dirty_hash_with(self, src, prev_hashes)
     }
 

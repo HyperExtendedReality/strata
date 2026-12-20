@@ -365,6 +365,11 @@ unsafe extern "system" fn bink_copy_to_buffer(
     if let Some(ffi) = host_bink()
         && ffi.bink_copy_to_buffer != 0
     {
+        strata_gpu::watch::note(
+            "io bink",
+            dest as u64,
+            u64::from(dest_pitch.unsigned_abs()) * u64::from(dest_height),
+        );
         let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, u32, u32, u32, u32) -> i32 =
             unsafe { std::mem::transmute(ffi.bink_copy_to_buffer) };
         return unsafe { f(handle, dest, dest_pitch, dest_height, dest_x, dest_y, flags) };

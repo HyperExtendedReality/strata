@@ -12,6 +12,38 @@ pub struct LandingStats {
     pub bytes_landed: usize,
 }
 
+/// The title's main heap (one `XMemVirtualAlloc` claim; runs G28-G39).
+const MAIN_HEAP: std::ops::Range<usize> = 0x9_0000_0000..0x9_48a0_0000;
+
+/// Logs (with the call stack) a landing into the title's main heap whose
+/// bytes are one 16-byte block repeated over at least 128 bytes, not all
+/// zero and not one dword repeated: the shape of the data found over title
+/// objects at world-load crashes (runs G2, G10, G36). The stack is
+/// `strata-cli.exe` offsets as `STRATA_SUBMIT_SITES` prints them.
+fn note_block_fill(src: &[u8], dst: usize, changed: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if changed < 32 || src.len() < 128 || !MAIN_HEAP.contains(&dst) {
+        return;
+    }
+    let block = &src[..16];
+    if block.iter().all(|&b| b == 0) || block.chunks(4).all(|d| d == &block[..4]) {
+        return;
+    }
+    if !src.chunks_exact(16).all(|c| c == block) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Relaxed) + 1;
+    if n <= 32 || n.is_power_of_two() {
+        eprintln!(
+            "[strata-gpu] repeated 16-byte block landed in the main heap (#{n}): {dst:#x}+{:#x}, block {:02x?}; stack {}",
+            src.len(),
+            block,
+            crate::submit_sites::stack_text()
+        );
+    }
+}
+
 /// Compare `gpu_shadow` against `title_dst` in 32-bit dword units and write
 /// only the differing dwords into `title_dst`.
 pub fn land_changed_dwords(gpu_shadow: &[u8], title_dst: &mut [u8]) -> LandingStats {
@@ -23,16 +55,10 @@ pub fn land_changed_dwords(gpu_shadow: &[u8], title_dst: &mut [u8]) -> LandingSt
         bytes_landed: 0,
     };
 
-    for i in 0..dword_count {
-        let off = i * 4;
-        let src_dw = u32::from_le_bytes(gpu_shadow[off..off + 4].try_into().unwrap());
-        let dst_dw = u32::from_le_bytes(title_dst[off..off + 4].try_into().unwrap());
-        if src_dw != dst_dw {
-            title_dst[off..off + 4].copy_from_slice(&src_dw.to_le_bytes());
-            stats.dwords_changed += 1;
-            stats.bytes_landed += 4;
-        }
-    }
+    // 32 bytes a step (AVX2), writing only the dwords that differ.
+    let changed = crate::simd::land_changed(&gpu_shadow[..len], &mut title_dst[..len]);
+    stats.dwords_changed += changed;
+    stats.bytes_landed += changed * 4;
 
     // Handle any trailing 1..3 bytes.
     for i in (dword_count * 4)..len {
@@ -41,7 +67,11 @@ pub fn land_changed_dwords(gpu_shadow: &[u8], title_dst: &mut [u8]) -> LandingSt
             stats.bytes_landed += 1;
         }
     }
-
+    note_block_fill(
+        &gpu_shadow[..len],
+        title_dst.as_ptr() as usize,
+        stats.dwords_changed,
+    );
     stats
 }
 
@@ -60,18 +90,13 @@ pub fn land_changed_dwords_against_baseline(
         dwords_changed: 0,
         bytes_landed: 0,
     };
-    for i in 0..dword_count {
-        let off = i * 4;
-        let g = u32::from_le_bytes(gpu_shadow[off..off + 4].try_into().unwrap());
-        let b = u32::from_le_bytes(baseline[off..off + 4].try_into().unwrap());
-        if g != b {
-            let bytes = g.to_le_bytes();
-            title_dst[off..off + 4].copy_from_slice(&bytes);
-            baseline[off..off + 4].copy_from_slice(&bytes);
-            stats.dwords_changed += 1;
-            stats.bytes_landed += 4;
-        }
-    }
+    let changed = crate::simd::land_against_baseline(
+        &gpu_shadow[..len],
+        &mut baseline[..len],
+        &mut title_dst[..len],
+    );
+    stats.dwords_changed += changed;
+    stats.bytes_landed += changed * 4;
     for i in (dword_count * 4)..len {
         if gpu_shadow[i] != baseline[i] {
             title_dst[i] = gpu_shadow[i];
@@ -79,6 +104,11 @@ pub fn land_changed_dwords_against_baseline(
             stats.bytes_landed += 1;
         }
     }
+    note_block_fill(
+        &gpu_shadow[..len],
+        title_dst.as_ptr() as usize,
+        stats.dwords_changed,
+    );
     stats
 }
 

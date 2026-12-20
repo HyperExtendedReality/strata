@@ -177,6 +177,18 @@ impl DescriptorUse {
             && matches!(&self.resource, Origin::Table { base, .. } if !has_unknown(base))
     }
 
+    /// Whether a T# the shader picks from a table falls back to the
+    /// looked-up table when none of the table's first [`TABLE_SLOTS`]
+    /// entries is it: the binder then fills the looked-up slots too.
+    pub fn table_looks_up(&self) -> bool {
+        lookup_enabled()
+            && self.from_table()
+            && matches!(
+                self.kind,
+                ResourceKind::SampledImage | ResourceKind::LoadedImage | ResourceKind::StorageImage
+            )
+    }
+
     /// Whether the shader looks this image's T# up by its words as it runs
     /// ([`dynamic`]): its dwords come from nowhere a host binding can read.
     /// Its own slot holds the default image, which a miss reads.
@@ -414,7 +426,31 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
     let mut vgpr: HashMap<u8, Origin> = HashMap::new();
     let mut traced = 0usize;
 
+    // The register states forward branches carry to their targets, and
+    // whether the instruction before ends its path (`s_branch`,
+    // `s_endpgm`): at a target the states merge ([`merge_origins`]), and a
+    // target reached only by branches takes theirs instead of what the
+    // straight-line walk carried over the jump. Without it the lighting
+    // shaders of run G50 read their tables at (0x88000000:0x88000000), a
+    // constant pair a skipped block set, in place of [[s5]+0x2f0]: 60-odd
+    // textures a draw, 700,000 null views every 15 s, a black scene.
+    let mut incoming: HashMap<usize, Vec<HashMap<u8, Origin>>> = HashMap::new();
+    let mut dead = false;
+
     for (at, di) in program.iter().enumerate() {
+        if let Some(states) = incoming.remove(&di.pc) {
+            let mut states = states.into_iter();
+            if dead && let Some(first) = states.next() {
+                sgpr = first;
+            }
+            for other in states {
+                merge_origins(&mut sgpr, &other);
+            }
+        }
+        if let Some(t) = forward_target(&di.inst).filter(|&t| t > di.pc) {
+            incoming.entry(t).or_default().push(sgpr.clone());
+        }
+        dead = matches!(di.inst, Inst::SBranch { .. } | Inst::SEndpgm);
         let mut next_add_dst = None;
         match &di.inst {
             // --- writes that keep or create a traceable origin ---
@@ -843,6 +879,46 @@ pub fn trace_descriptors(program: &[DecodedInst]) -> Vec<DescriptorUse> {
     uses
 }
 
+/// A branch's target, in dwords.
+fn forward_target(inst: &Inst) -> Option<usize> {
+    match *inst {
+        Inst::SBranch { target_dw }
+        | Inst::SCBranchExecz { target_dw }
+        | Inst::SCBranchExecnz { target_dw }
+        | Inst::SCBranchVccz { target_dw }
+        | Inst::SCBranchVccnz { target_dw }
+        | Inst::SCBranchScc { target_dw, .. } => Some(target_dw),
+        _ => None,
+    }
+}
+
+/// Whether an origin is a traced address source (not a constant or
+/// unknown).
+fn traced(o: &Origin) -> bool {
+    !matches!(o, Origin::Const(_) | Origin::Unknown)
+}
+
+/// Merges the register state of another path into `sgpr` where paths meet.
+/// Equal origins stay. Where they differ, a traced one wins over a constant
+/// or an unknown one: a constant pair is not a table address, and the
+/// binder reads whatever the register is traced to. Two different traced
+/// origins keep the straight-line one, as before.
+fn merge_origins(sgpr: &mut HashMap<u8, Origin>, other: &HashMap<u8, Origin>) {
+    for (r, o) in other {
+        match sgpr.get(r) {
+            Some(mine) if mine == o => {}
+            Some(mine) if traced(mine) => {}
+            _ if traced(o) => {
+                sgpr.insert(*r, o.clone());
+            }
+            None => {
+                sgpr.insert(*r, o.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 fn put(
     sgpr: &mut HashMap<u8, Origin>,
     writer: &mut HashMap<u8, usize>,
@@ -1164,6 +1240,33 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_traced_table_wins_over_a_constant_where_paths_meet() {
+        let load = Origin::Load {
+            base: Box::new(Origin::Pair {
+                lo: Box::new(Origin::User(5)),
+                hi: Box::new(Origin::Const(0)),
+            }),
+            offset: 0x2f0,
+        };
+        let mut mine: HashMap<u8, Origin> = [
+            (4, Origin::Const(0x8800_0000)),
+            (6, Origin::User(6)),
+            (7, Origin::Const(1)),
+        ]
+        .into();
+        let other: HashMap<u8, Origin> = [
+            (4, load.clone()),
+            (6, Origin::User(9)),
+            (7, Origin::Const(2)),
+        ]
+        .into();
+        merge_origins(&mut mine, &other);
+        assert_eq!(mine[&4], load);
+        assert_eq!(mine[&6], Origin::User(6));
+        assert_eq!(mine[&7], Origin::Const(1));
+    }
     use crate::rdna2::decode_program;
     use crate::rdna2::encode::*;
 

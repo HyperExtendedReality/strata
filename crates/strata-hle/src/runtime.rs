@@ -128,6 +128,14 @@ impl HleRuntime {
                 arm: crate::tex_watch::arm,
                 token: crate::tex_watch::token,
             });
+            strata_gpu::commit_census::start(|| {
+                let mut r = crate::xmem_reserve::with_table(|t| t.ranges());
+                let arena = crate::pager::arena_range();
+                if arena.1 > 0 {
+                    r.push(arena);
+                }
+                r
+            });
             let _ = strata_gpu::compilemem::MEMORY_NOTE.set(|| {
                 let (allocated, committed) = crate::phys_section::stats::now();
                 let slots = crate::phys_section::stats::slots().unwrap_or_default();

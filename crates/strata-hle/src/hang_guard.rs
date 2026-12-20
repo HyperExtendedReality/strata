@@ -21,7 +21,8 @@
 //! puts the file elsewhere (default `%LOCALAPPDATA%\strata\hang_guard.txt`);
 //! `STRATA_SKIP_FILE=<path>` adds a list of hashes (victory's format: one
 //! 16-digit hex hash a line, `#` comments); `STRATA_RX580_SKIP=0` keeps the
-//! built-in lists off (on by default on GPUs without hardware ray tracing).
+//! built-in lists off (on by default on GPUs without hardware ray tracing),
+//! `STRATA_RX580_SKIP=all` adds victory's quality cuts (fog, AO, ...).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -38,13 +39,22 @@ const KEPT: usize = 4096;
 /// card without ray tracing gains nothing from (`bvhskin`, `sptrace`,
 /// `sprays`, `spfilter`, `spinject`), and the effect drawn when someone dies
 /// (`killfx`), named before its RX 580 GPU hangs.
-const RX580_LISTS: [&str; 10] = [
+const RX580_LISTS: [&str; 6] = [
     include_str!("../data/rx580_skip/skip_bvhskin.txt"),
     include_str!("../data/rx580_skip/skip_sptrace.txt"),
     include_str!("../data/rx580_skip/skip_sprays.txt"),
     include_str!("../data/rx580_skip/skip_spfilter.txt"),
     include_str!("../data/rx580_skip/skip_spinject.txt"),
     include_str!("../data/rx580_skip/skip_killfx.txt"),
+];
+
+/// victory-rx580's menu-switched quality cuts (`rx580/skip`): passes left
+/// out for speed, not because they hang. victory never leaves them out at
+/// start (`run_rx580.ps1` writes only [`RX580_LISTS`]); here they are
+/// opt-in with `STRATA_RX580_SKIP=all`. Left out by default they took ~210
+/// compute shaders (fog volumes, AO, far shadows, cloud bake) out of every
+/// frame, so the scene's composite read their never-written outputs.
+const RX580_QUALITY_LISTS: [&str; 4] = [
     include_str!("../data/rx580_skip/skip_fog.txt"),
     include_str!("../data/rx580_skip/skip_cloudbake.txt"),
     include_str!("../data/rx580_skip/skip_farshadow.txt"),
@@ -103,19 +113,23 @@ fn hashes(text: &str) -> impl Iterator<Item = u64> + '_ {
 /// scene's own vertex shaders were left out from every later start: the
 /// game ran in play behind a black screen (runs 217/218).
 const MAX_NAMED: usize = 2;
+/// Upper bound on shaders in a "wide" hang line that may still be intersected
+/// across two hangs. Giant first-frame bursts (hundreds of shaders bound in
+/// 5 s when 3D rendering starts) otherwise intersect and ban hundreds of core
+/// 3D compute shaders (runs 333-336 banned 396 compute shaders from 894/888-shader
+/// lines, leaving the 3D scene plane completely black).
+const MAX_WIDE: usize = 16;
 
 /// Hashes named by the hang file: a pixel shader needs two hangs; a hang
-/// naming more than [`MAX_NAMED`] shaders leaves none out by itself, but a
-/// shader two such hangs both name is left out (two hangs at the same
-/// first in-game frame, runs before 217 and 219, named 8 shaders in common
-/// out of 72 and 26).
+/// naming `MAX_NAMED + 1..=MAX_WIDE` shaders leaves none out by itself, but a
+/// compute shader two such hangs both name is left out. Bursts larger than
+/// [`MAX_WIDE`] are recorded for diagnostics only and never ban shaders.
 fn banned(text: &str) -> HashSet<u64> {
     let mut wide: HashMap<u64, u32> = HashMap::new();
-    for line in text
-        .lines()
-        .filter(|l| l.starts_with("hang "))
-        .filter(|l| l.split_whitespace().count() - 2 > MAX_NAMED)
-    {
+    for line in text.lines().filter(|l| l.starts_with("hang ")).filter(|l| {
+        let n = l.split_whitespace().count().saturating_sub(2);
+        n > MAX_NAMED && n <= MAX_WIDE
+    }) {
         let mut seen = HashSet::new();
         for word in line.split_whitespace().skip(2) {
             if let Some((stage, hash)) = word.split_once(':')
@@ -160,12 +174,24 @@ fn skip_set(no_rt: bool) -> &'static HashSet<u64> {
     static SET: OnceLock<HashSet<u64>> = OnceLock::new();
     SET.get_or_init(|| {
         let mut set = HashSet::new();
-        let builtin = no_rt && crate::envx::var("STRATA_RX580_SKIP").map_or(true, |v| v.trim() != "0");
+        let switch = crate::envx::var("STRATA_RX580_SKIP").map(|v| v.trim().to_ascii_lowercase());
+        let builtin = no_rt && switch.as_deref().map_or(true, |v| v != "0");
         if builtin {
             for list in RX580_LISTS {
                 set.extend(hashes(list));
             }
+            if matches!(switch.as_deref(), Ok("all")) {
+                for list in RX580_QUALITY_LISTS {
+                    set.extend(hashes(list));
+                }
+            }
+            // victory-rx580 (`hang_guard.rs`): `MS_VS_TransformD` hangs Polaris (RX 580).
+            set.insert(0xea3c_4866_d511_f59b);
+            // run329: 11.3s GPU hang / device lost on RX 580.
+            set.insert(0x6240_622d_2584_21b8);
         }
+        // Confirmed solo compute hang on NVIDIA RTX 5060 (Vulkan 1.4).
+        set.insert(0x052a_2316_a03b_9ba1);
         let mut from_file = 0;
         if let Ok(path) = crate::envx::var("STRATA_SKIP_FILE")
             && let Ok(text) = std::fs::read_to_string(path.trim())
@@ -193,6 +219,10 @@ fn skip_set(no_rt: bool) -> &'static HashSet<u64> {
 struct State {
     /// The named stages of each pipeline, by pipeline key.
     stages: HashMap<u64, Vec<(&'static str, u64)>>,
+    /// The compute shader's title hash, by its translated SPIR-V's hash
+    /// ([`note_spirv`]): diagnostics name passes as the siblings do, and
+    /// the name survives a new compiler version.
+    titles: HashMap<u64, u64>,
     /// Pipelines left out.
     skipped: HashSet<u64>,
     /// Pipelines bound at least once.
@@ -251,6 +281,9 @@ fn dump_wanted(stages: &[(&'static str, &[u8])]) {
 /// blobs are absent stages). `no_rt`: the GPU has no hardware ray tracing.
 pub fn pipeline_made(key: u64, stages: &[(&'static str, &[u8])], no_rt: bool) {
     dump_wanted(stages);
+    // The culling chain is never left out (vodka `cullfirst.rs`): a skipped
+    // reset or cull leaves the indirect mesh draws with zero counts.
+    let chain = crate::cull_first::pipeline_made(key, stages);
     if !on() {
         return;
     }
@@ -263,7 +296,8 @@ pub fn pipeline_made(key: u64, stages: &[(&'static str, &[u8])], no_rt: bool) {
     let hit = named
         .iter()
         .find(|(_, h)| skip.contains(h) && !crate::shader_replace::has_replacement(*h))
-        .copied();
+        .copied()
+        .filter(|_| !chain);
     with(|s| {
         if let Some((stage, hash)) = hit
             && s.skipped.insert(key)
@@ -274,6 +308,52 @@ pub fn pipeline_made(key: u64, stages: &[(&'static str, &[u8])], no_rt: bool) {
         }
         s.stages.insert(key, named);
     });
+}
+
+/// Pipeline `key`'s compute shader was translated to SPIR-V hashing to
+/// `spirv_hash`: remembers its title hash for [`title_of_spirv`].
+pub fn note_spirv(key: u64, spirv_hash: u64) {
+    crate::cull_first::translated(key, spirv_hash);
+    with(|s| {
+        let title = s
+            .stages
+            .get(&key)
+            .and_then(|st| st.iter().find(|(stage, _)| *stage == "compute"))
+            .map(|&(_, h)| h);
+        if let Some(h) = title {
+            s.titles.insert(spirv_hash, h);
+        }
+    });
+}
+
+/// The title hash (victory's naming) of the compute shader translated to
+/// `spirv_hash`, if known.
+pub fn title_of_spirv(spirv_hash: u64) -> Option<u64> {
+    with(|s| s.titles.get(&spirv_hash).copied())
+}
+
+/// Whether a translated compute/graphics SPIR-V hash is known to hang on non-RT
+/// GPUs (e.g. Polaris/RX 580) and should be skipped before dispatch.
+pub fn spirv_skipped(spirv_hash: u64, no_rt: bool) -> bool {
+    if !on()
+        || !no_rt
+        || crate::envx::var("STRATA_RX580_SKIP").is_ok_and(|v| v.trim() == "0")
+        || strata_gpu::cull_first::waits(spirv_hash)
+    {
+        return false;
+    }
+    matches!(
+        spirv_hash,
+        0x6240_622d_2584_21b8
+            | 0x05a9_5f2c_bfae_6158
+            | 0x05ba_01af_ec96_29cd
+            | 0xa9d4_1ab3_a795_8502
+            | 0x3bf7_3f95_b913_2969
+            | 0x96ca_a756_7ffe_5615
+            // Last bound before two separate RX 580 device losses after the
+            // legal screen (runA 6.4 s, run G3 8.0 s GPU waits, then lost).
+            | 0x4fbe_5caf_7b77_c0cc
+    )
 }
 
 /// Whether draws and dispatches of pipeline `key` are left out. Notes the
@@ -377,6 +457,8 @@ mod tests {
                 .iter()
                 .any(|l| hashes(l).any(|h| h == 0x2aa0_6caf_cc9b_e3ea))
         );
+        let quality: usize = RX580_QUALITY_LISTS.iter().map(|l| hashes(l).count()).sum();
+        assert!(quality >= 100, "{quality}");
     }
 
     #[test]
@@ -401,6 +483,16 @@ mod tests {
             b.contains(&0xa3) && !b.contains(&0xa2) && b.len() == 1,
             "{b:x?}"
         );
+    }
+
+    #[test]
+    fn a_huge_first_frame_burst_never_bans_the_scene() {
+        let shaders: String = (1u64..=20)
+            .map(|i| format!("compute:{i:016x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let two_bursts = format!("hang 1 {shaders}\nhang 2 {shaders}\n");
+        assert!(banned(&two_bursts).is_empty());
     }
 
     #[test]

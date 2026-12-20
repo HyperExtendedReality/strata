@@ -23,7 +23,46 @@ use strata_shader::spirv::{
     BINDING_TEXTURES_CUBE, IMAGE_ARRAY_LEN,
 };
 
+/// The title's 32 user SGPRs: every Vulkan device takes 128 bytes of push
+/// constants (the RX 580 no more). There the mesh emulation's words go in
+/// title words its programs leave free, or in a per-draw buffer.
 pub const PUSH_CONSTANT_BYTES: u32 = 128;
+
+/// The wide block: the 32 SGPRs, 8 words past them (the mesh emulation's,
+/// or a geometry program's own user SGPRs) and the thread dimensions (on
+/// devices whose `maxPushConstantsSize` has room: most take 256).
+pub const PUSH_CONSTANT_BYTES_WIDE: u32 = 176;
+
+static PUSH_BYTES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(PUSH_CONSTANT_BYTES);
+
+/// The push block this device's layout takes: wide where its limit has room.
+pub fn push_bytes_for(max_push_constants_size: u32) -> u32 {
+    if max_push_constants_size >= PUSH_CONSTANT_BYTES_WIDE {
+        PUSH_CONSTANT_BYTES_WIDE
+    } else {
+        PUSH_CONSTANT_BYTES
+    }
+}
+
+/// Sets the push block size from the device's limit (before the layout is
+/// made; translators ask [`wide_push`] when they place their words).
+pub fn set_push_limit(max_push_constants_size: u32) {
+    PUSH_BYTES.store(
+        push_bytes_for(max_push_constants_size),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The push block's size on this device.
+pub fn push_bytes() -> u32 {
+    PUSH_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether words 32..=39 of the push block are there on this device.
+pub fn wide_push() -> bool {
+    push_bytes() >= PUSH_CONSTANT_BYTES_WIDE
+}
 
 /// Stages that see the push constants and set 0. Every `vkCmdPushConstants`
 /// call passes exactly these flags. `ALL` covers compute, vertex, fragment,
@@ -101,7 +140,7 @@ impl GlobalLayout {
         let push_range = [vk::PushConstantRange::default()
             .stage_flags(PUSH_STAGES)
             .offset(0)
-            .size(PUSH_CONSTANT_BYTES)];
+            .size(push_bytes())];
         let set_layouts = [set_layout];
         let pipe_ci = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
@@ -120,5 +159,19 @@ impl GlobalLayout {
             set_layout,
             pipeline_layout,
         })
+    }
+}
+
+#[cfg(test)]
+mod push_size_tests {
+    use super::*;
+
+    #[test]
+    fn the_push_block_is_wide_only_where_the_device_has_room() {
+        // The RX 580 (and the Vulkan minimum): 128.
+        assert_eq!(push_bytes_for(128), PUSH_CONSTANT_BYTES);
+        assert_eq!(push_bytes_for(160), PUSH_CONSTANT_BYTES);
+        assert_eq!(push_bytes_for(176), PUSH_CONSTANT_BYTES_WIDE);
+        assert_eq!(push_bytes_for(256), PUSH_CONSTANT_BYTES_WIDE);
     }
 }

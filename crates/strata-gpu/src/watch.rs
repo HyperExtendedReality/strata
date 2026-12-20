@@ -34,6 +34,11 @@ fn start() -> std::time::Instant {
     *S.get_or_init(std::time::Instant::now)
 }
 
+/// Whether a range is watched (`STRATA_WATCH` set).
+pub fn active() -> bool {
+    range().is_some()
+}
+
 /// Records `what` whatever its address (an event to line others up with).
 pub fn event(what: &'static str, base: u64, len: u64) {
     if range().is_none() {
@@ -108,8 +113,8 @@ pub fn recent(prefix: &str, n: usize) -> Vec<String> {
     out
 }
 
-/// The recorded writes overlapping `addr - radius..addr + radius`, newest
-/// last, as report lines.
+/// The newest recorded writes overlapping `addr - radius..addr + radius`
+/// (at most 48), newest last, as report lines.
 pub fn near(addr: u64, radius: u64) -> Vec<String> {
     if range().is_none() {
         return Vec::new();
@@ -119,8 +124,16 @@ pub fn near(addr: u64, radius: u64) -> Vec<String> {
         return vec!["watch ring busy".into()];
     };
     let now = std::time::Instant::now();
-    r.iter()
+    // The newest 48: a store buffer the size of the title's heap matches
+    // every address, once per dispatch.
+    let mut hits: Vec<&Entry> = r
+        .iter()
+        .rev()
         .filter(|e| e.base < hi && lo < e.base.saturating_add(e.len))
+        .take(48)
+        .collect();
+    hits.reverse();
+    hits.into_iter()
         .map(|e| {
             format!(
                 "WATCH {} {:#x}+{:#x} ({:.3}s before the report, t={:.3}s)",

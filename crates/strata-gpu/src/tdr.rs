@@ -4,6 +4,8 @@
 //! `VK_ERROR_DEVICE_LOST`, Strata identifies the exact offending pass/shader,
 //! records it in the fault book, and coordinates clean device recovery.
 
+#[allow(unused_imports)]
+use crate::memcount::Counted as _;
 use ash::vk;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -125,10 +127,24 @@ pub unsafe fn query_ext_device_fault_info(
     let description = unsafe { std::ffi::CStr::from_ptr(info.description.as_ptr()) }
         .to_string_lossy()
         .into_owned();
-    let fault_addresses = addrs
+    let mut fault_addresses: Vec<u64> = addrs
         .iter()
         .map(|a| sign_extend_48bit_va(a.reported_address))
         .collect();
+    if fault_addresses.is_empty() {
+        for tok in description.split_whitespace() {
+            let trimmed = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                && hex.len() >= 6
+                && hex.len() <= 16
+                && let Ok(addr) = u64::from_str_radix(hex, 16)
+            {
+                fault_addresses.push(sign_extend_48bit_va(addr));
+            }
+        }
+    }
     let vendor_info_names = vendors
         .iter()
         .map(|v| {
@@ -215,7 +231,7 @@ impl GpuMarkerEmitter {
         let alloc_ci = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type);
-        let mem = match device.allocate_memory(&alloc_ci, None) {
+        let mem = match device.allocate_memory_counted(&alloc_ci, None) {
             Ok(m) => m,
             Err(_) => {
                 device.destroy_buffer(buf, None);
@@ -223,14 +239,14 @@ impl GpuMarkerEmitter {
             }
         };
         if device.bind_buffer_memory(buf, mem, 0).is_err() {
-            device.free_memory(mem, None);
+            device.free_memory_counted(mem, None);
             device.destroy_buffer(buf, None);
             return None;
         }
         let ptr = match device.map_memory(mem, 0, 16, vk::MemoryMapFlags::empty()) {
             Ok(p) => p as *mut u32,
             Err(_) => {
-                device.free_memory(mem, None);
+                device.free_memory_counted(mem, None);
                 device.destroy_buffer(buf, None);
                 return None;
             }
@@ -350,7 +366,7 @@ impl GpuMarkerEmitter {
         if let Some((buf, mem, _)) = self.amd_marker_buffer.take() {
             device.unmap_memory(mem);
             device.destroy_buffer(buf, None);
-            device.free_memory(mem, None);
+            device.free_memory_counted(mem, None);
         }
     }
 }

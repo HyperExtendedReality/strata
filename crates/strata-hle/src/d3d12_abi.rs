@@ -1929,8 +1929,9 @@ unsafe fn graphics_pso_identity(
     g: &GraphicsPipelineStateDesc,
     as_bytes: Option<&[u8]>,
     ms: Option<&[u8]>,
+    x: &PsoExtras,
 ) -> u64 {
-    unsafe { graphics_pso_digest(g, as_bytes, ms) }.0
+    unsafe { graphics_pso_digest(g, as_bytes, ms, x) }.0
 }
 
 /// [`graphics_pso_identity`] with its wide digest.
@@ -1941,6 +1942,7 @@ unsafe fn graphics_pso_digest(
     g: &GraphicsPipelineStateDesc,
     as_bytes: Option<&[u8]>,
     ms: Option<&[u8]>,
+    x: &PsoExtras,
 ) -> PsoDigest {
     let mut d = PsoDigest::new(b"graphics");
     for stage in [g.vs, g.ps, g.ds, g.hs, g.gs] {
@@ -1950,6 +1952,9 @@ unsafe fn graphics_pso_digest(
     d.field(ms.unwrap_or_default());
     d.root(root_of(g.root_signature).as_deref());
     d.field(format!("{:?}{:?}{:?}", g.blend, g.rasterizer, g.depth_stencil).as_bytes());
+    if *x != PsoExtras::default() {
+        d.field(format!("{x:?}").as_bytes());
+    }
     for v in [
         g.sample_mask,
         g.ib_strip_cut_value,
@@ -4510,6 +4515,10 @@ unsafe extern "system" fn q_execute_command_lists(
     let Some(e) = &q.engine else {
         return;
     };
+    // Title memory the GPU missed since the last submission gets its GPU
+    // copy now (`crate::pin_demand`; only the legacy queue entry drained it,
+    // so chunks the CPU touched first never reached the GPU: run G110).
+    crate::pin_demand::drain();
     let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
     if unsafe { (*e.0).gpu_runner.as_ref() }.is_some_and(|runner| runner.is_device_lost()) {
         return;
@@ -4570,6 +4579,79 @@ unsafe extern "system" fn q_present_x(
     }
 }
 
+/// `STRATA_DEFERRED_SIGNAL=0`: `Signal` waits for the GPU on the calling
+/// thread again (the old behaviour).
+fn deferred_signals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_DEFERRED_SIGNAL").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A queue `Signal` waiting for the GPU to finish the submissions before
+/// `mark`. Holds a reference on the fence object until it is completed.
+struct PendingSignal {
+    mark: u64,
+    fence: usize,
+    value: u64,
+    runner: Arc<ComputeRunner>,
+}
+
+/// Signals in submission order, and the completer's wake-up.
+static DEFERRED_SIGNALS: (Mutex<std::collections::VecDeque<PendingSignal>>, Condvar) = (
+    Mutex::new(std::collections::VecDeque::new()),
+    Condvar::new(),
+);
+
+fn defer_signal(p: PendingSignal) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("strata-fence-complete".into())
+            .spawn(signal_completer);
+    });
+    let (q, cv) = &DEFERRED_SIGNALS;
+    q.lock().unwrap_or_else(|e| e.into_inner()).push_back(p);
+    cv.notify_one();
+}
+
+/// Completes queued signals, oldest first, as the GPU finishes their work.
+fn signal_completer() {
+    let (q, cv) = &DEFERRED_SIGNALS;
+    loop {
+        let front = {
+            let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+            while g.is_empty() {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            g.front().map(|p| (p.mark, Arc::clone(&p.runner)))
+        };
+        let Some((mark, runner)) = front else {
+            continue;
+        };
+        // Polled, not waited: the replay thread owns the batch fences'
+        // waits; this only watches them finish (a lost device ends it).
+        let started = std::time::Instant::now();
+        while !runner.submissions_done_before(mark) && !runner.is_device_lost() {
+            let spun = started.elapsed();
+            if spun < std::time::Duration::from_micros(200) {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        }
+        let Some(p) = q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+            continue;
+        };
+        let fence = p.fence as *mut c_void;
+        if let Some(f) = unsafe { inner::<FenceInner>(fence) } {
+            // Never lower a value a later CPU `Signal` already set.
+            if f.progress.value.load(Ordering::Acquire) < p.value {
+                f.signal(p.value);
+            }
+        }
+        unsafe { release(fence) };
+    }
+}
+
 unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
     match unsafe { inner::<FenceInner>(fence) } {
         Some(f) => {
@@ -4581,9 +4663,40 @@ unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value:
             }
             if let Some(e) = &q.engine
                 && let Some(runner) = unsafe { (*e.0).gpu_runner.as_ref() }
-                && runner.has_in_flight()
             {
-                let _ = runner.wait_in_flight();
+                if deferred_signals() {
+                    // Completed when the GPU passes the work submitted so
+                    // far, as on the console (vodka completes fences from
+                    // its queue's submissions): waiting here held the
+                    // title's submitting thread, which also replays the
+                    // next lists (~10% of the replay thread, run G90).
+                    // Work still in the open batch belongs before the
+                    // signal: submit it (without waiting) so the mark covers
+                    // it. Left out, the fence completed before that work ran
+                    // and the title reused memory it still read (run G91: a
+                    // 10.6 s GPU hang and a lost device at the world start).
+                    if runner.batch_pending() && runner.flush_batch_async().is_err() {
+                        let _ = runner.flush_batch();
+                    }
+                    let mark = runner.submission_mark();
+                    let queued = !DEFERRED_SIGNALS
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    if queued || !runner.submissions_done_before(mark) {
+                        unsafe { add_ref(fence) };
+                        defer_signal(PendingSignal {
+                            mark,
+                            fence: fence as usize,
+                            value,
+                            runner: Arc::clone(runner),
+                        });
+                        return S_OK;
+                    }
+                } else if runner.has_in_flight() {
+                    let _ = runner.wait_in_flight();
+                }
             }
             f.signal(value);
             S_OK
@@ -5077,7 +5190,7 @@ fn next_pso_key() -> PipelineKey {
 }
 
 /// Fixed-function state of a graphics PSO description.
-fn pso_state(d: &GraphicsPipelineStateDesc) -> GraphicsPsoState {
+fn pso_state(d: &GraphicsPipelineStateDesc, x: &PsoExtras) -> GraphicsPsoState {
     use ash::vk;
     let mut s = GraphicsPsoState {
         topology: match d.primitive_topology_type {
@@ -5086,6 +5199,7 @@ fn pso_state(d: &GraphicsPipelineStateDesc) -> GraphicsPsoState {
             4 => vk::PrimitiveTopology::PATCH_LIST,
             _ => vk::PrimitiveTopology::TRIANGLE_LIST,
         },
+        is_rectlist: d.primitive_topology_type == 19,
         ..Default::default()
     };
     let r = &d.rasterizer;
@@ -5124,6 +5238,18 @@ fn pso_state(d: &GraphicsPipelineStateDesc) -> GraphicsPsoState {
     };
     s.stencil_front = face(&ds.front);
     s.stencil_back = face(&ds.back);
+    if let Some((read, write)) = x.back_masks {
+        s.stencil_back = s
+            .stencil_back
+            .compare_mask(u32::from(read))
+            .write_mask(u32::from(write));
+    }
+    if let Some(bias) = x.depth_bias {
+        s.depth_bias_constant = bias;
+        s.depth_bias_enable = bias != 0.0 || r.slope_scaled_depth_bias != 0.0;
+    }
+    s.pso_depth_bounds = Some(x.depth_bounds);
+    s.pso_stencil_refs = x.stencil_refs;
     s.alpha_to_coverage = d.blend.alpha_to_coverage != 0;
     s.depth_format = dxgi_format(d.dsv_format)
         .and_then(|f| f.depth)
@@ -5178,6 +5304,12 @@ fn translate_dxil_graphics_pso(
         gfx: Some(state),
         half_views: Vec::new(),
         user_data_remap: Vec::new(),
+        ms_user_data_remap: Vec::new(),
+        ms_image_count: 0,
+        geo_push_moves: Vec::new(),
+        geo_buffer: None,
+        extra_stages: Vec::new(),
+        ps_buffer: None,
         raw_memory_access: Default::default(),
         stored_buffers: None,
     })
@@ -5335,8 +5467,9 @@ fn make_graphics_pso(
     d: &GraphicsPipelineStateDesc,
     as_bytes: Option<&[u8]>,
     ms: Option<&[u8]>,
+    x: &PsoExtras,
 ) -> *mut Com<PipelineStateInner> {
-    let digest = unsafe { graphics_pso_digest(d, as_bytes, ms) };
+    let digest = unsafe { graphics_pso_digest(d, as_bytes, ms, x) };
     let key = match &device_inner(dev).backend {
         Some(b) => b.pipeline_key(digest.wide(), false, |key| {
             let source = GraphicsSource {
@@ -5347,7 +5480,7 @@ fn make_graphics_pso(
                 gs: b.keep_shader(unsafe { d.gs.bytes() }),
                 task: as_bytes.map(|s| b.keep_shader(s)),
                 mesh: ms.map(|s| b.keep_shader(s)),
-                state: pso_state(d),
+                state: pso_state(d, x),
                 formats: precompile_formats(d),
                 vertex_inputs: {
                     let mut inputs = unsafe { parse_vertex_inputs(&d.input_layout) };
@@ -5411,7 +5544,8 @@ fn precompile_formats(d: &GraphicsPipelineStateDesc) -> Option<Vec<ash::vk::Form
 
 /// Translates a graphics PSO into `b`'s pipeline table under `key`.
 fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
-    let insert = |e| {
+    let insert = |e: crate::d3d12x::PipelineEntry| {
+        crate::cull_first::translated(key.0, e.spirv_hash);
         b.pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5425,8 +5559,14 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
     let mesh_desc = s.mesh.as_deref().and_then(|ms_raw| {
         strata_shader::container::fssm_blocks(ms_raw)
             .into_iter()
-            .find_map(|block| strata_shader::container::fssm_stage_io(&block).ms_info)
-            .map(|info| strata_shader::geometry::MeshShaderDesc {
+            .map(|block| strata_shader::container::fssm_stage_io(&block))
+            .find_map(|io| Some((io.ms_info?, io.ms_wave64)))
+            .map(|(info, wave64)| strata_shader::geometry::MeshShaderDesc {
+                console_wave: match wave64 {
+                    Some(true) => 64,
+                    Some(false) => 32,
+                    None => 0,
+                },
                 workgroup_size: [info.threads.clamp(1, 1024), 1, 1],
                 max_vertices: info.max_vertices.clamp(1, 256),
                 max_primitives: info.max_primitives.clamp(1, 256),
@@ -5436,6 +5576,9 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
                 },
             })
     });
+    if let Some(d) = &mesh_desc {
+        crate::d3d12x::note_console_wave("mesh", d.console_wave);
+    }
     let flags = crate::d3d12x::TranslateFlags {
         early_fragment_tests: crate::d3d12x::early_fragment_tests_from_bytecode(&s.ps),
         ps_cb_shader_mask,
@@ -5464,6 +5607,43 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
                         None => &[&s.ps, ms_raw],
                     };
                     e.user_data_remap = crate::d3d12x::build_user_data_remap(task_bytes);
+                    e.ms_user_data_remap = match s.task.as_deref() {
+                        Some(t) => crate::d3d12x::build_user_data_remap(&[ms_raw, t]),
+                        None => crate::d3d12x::build_user_data_remap(&[ms_raw]),
+                    };
+                    separate_stage_words(&mut e);
+                    // Where the pixel shader's layout put another parameter in
+                    // an SGPR the mesh program reads, the merged table gave the
+                    // mesh program the pixel shader's (before G140).
+                    {
+                        static CLASHES: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let ps_remap = crate::d3d12x::build_user_data_remap(&[&s.ps]);
+                        let clash: Vec<String> = e
+                            .ms_user_data_remap
+                            .iter()
+                            .filter_map(|m| {
+                                ps_remap
+                                    .iter()
+                                    .find(|p| p.dst_sgpr == m.dst_sgpr && p.source != m.source)
+                                    .map(|p| {
+                                        format!(
+                                            "s{}: ps {:?} ms {:?}",
+                                            m.dst_sgpr, p.source, m.source
+                                        )
+                                    })
+                            })
+                            .collect();
+                        if !clash.is_empty() {
+                            let n = CLASHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n < 8 {
+                                crate::crash::log_line(&format!(
+                                    "mesh PSO user SGPR clash #{n} (mesh program now reads its own): {}",
+                                    clash.join(", ")
+                                ));
+                            }
+                        }
+                    }
                     insert(e);
                 }
                 Err(e) => crate::crash::log_line(&format!("mesh PSO not translated: {e}")),
@@ -5488,6 +5668,15 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
             ) {
                 Ok(mut e) => {
                     e.user_data_remap = crate::d3d12x::build_user_data_remap(&[&s.ps, &s.vs]);
+                    e.ms_user_data_remap = crate::d3d12x::build_user_data_remap(&[&s.vs]);
+                    for x in &mut e.extra_stages {
+                        x.remap = crate::d3d12x::build_user_data_remap(&[match x.kind {
+                            crate::d3d12x::ExtraStageKind::Hull => &s.hs,
+                            crate::d3d12x::ExtraStageKind::Domain => &s.ds,
+                            crate::d3d12x::ExtraStageKind::Geometry => &s.gs,
+                        }]);
+                    }
+                    separate_stage_words(&mut e);
                     if crate::d3d12x::trace_draws_enabled() {
                         static PSO_TRACE_COUNT: std::sync::atomic::AtomicU32 =
                             std::sync::atomic::AtomicU32::new(0);
@@ -5530,6 +5719,15 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
             ) {
                 Ok(mut e) => {
                     e.user_data_remap = crate::d3d12x::build_user_data_remap(&[&s.vs]);
+                    e.ms_user_data_remap = e.user_data_remap.clone();
+                    for x in &mut e.extra_stages {
+                        x.remap = crate::d3d12x::build_user_data_remap(&[match x.kind {
+                            crate::d3d12x::ExtraStageKind::Hull => &s.hs,
+                            crate::d3d12x::ExtraStageKind::Domain => &s.ds,
+                            crate::d3d12x::ExtraStageKind::Geometry => &s.gs,
+                        }]);
+                    }
+                    separate_stage_words(&mut e);
                     insert(e);
                 }
                 Err(e) => {
@@ -5651,6 +5849,7 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
         Some(words) => match crate::d3d12x::translate_compute(&words, wg) {
             Ok(mut e) => {
                 e.user_data_remap = crate::d3d12x::build_user_data_remap(&[cs]);
+                crate::hang_guard::note_spirv(key.0, e.spirv_hash);
                 b.pipelines
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -5660,6 +5859,7 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
         },
         None if cs.starts_with(b"DXBC") => match translate_dx_compute(cs, root) {
             Ok(entry) => {
+                crate::hang_guard::note_spirv(key.0, entry.spirv_hash);
                 b.pipelines
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -5732,6 +5932,12 @@ fn translate_dx_compute(
         gfx: None,
         half_views: Vec::new(),
         user_data_remap: Vec::new(),
+        ms_user_data_remap: Vec::new(),
+        ms_image_count: 0,
+        geo_push_moves: Vec::new(),
+        geo_buffer: None,
+        extra_stages: Vec::new(),
+        ps_buffer: None,
         raw_memory_access: Default::default(),
         stored_buffers: None,
     })
@@ -5746,7 +5952,12 @@ unsafe extern "system" fn dev_create_graphics_pso(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { hand_out(make_graphics_pso(this, &*desc, None, None), out) }
+    unsafe {
+        hand_out(
+            make_graphics_pso(this, &*desc, None, None, &PsoExtras::default()),
+            out,
+        )
+    }
 }
 
 unsafe extern "system" fn dev_create_compute_pso(
@@ -7498,7 +7709,7 @@ unsafe extern "system" fn plib_load_graphics(
     if desc.is_null() {
         return unsafe { plib_fail(out, E_INVALIDARG) };
     }
-    let identity = unsafe { graphics_pso_identity(&*desc, None, None) };
+    let identity = unsafe { graphics_pso_identity(&*desc, None, None, &PsoExtras::default()) };
     let hr = unsafe { plib_check(this, name, PLIB_KIND_GRAPHICS, identity) };
     if hr != S_OK {
         return unsafe { plib_fail(out, hr) };
@@ -7553,8 +7764,8 @@ unsafe extern "system" fn plib_load_stream(
             PLIB_KIND_COMPUTE,
             compute_pso_identity(&cs, root_of(root as *mut c_void).as_deref()),
         ),
-        Some(PsoStream::Graphics(d, as_b, ms)) => (PLIB_KIND_GRAPHICS, unsafe {
-            graphics_pso_identity(&d, as_b.as_deref(), ms.as_deref())
+        Some(PsoStream::Graphics(d, as_b, ms, x)) => (PLIB_KIND_GRAPHICS, unsafe {
+            graphics_pso_identity(&d, as_b.as_deref(), ms.as_deref(), &x)
         }),
         None => return unsafe { plib_fail(out, E_INVALIDARG) },
     };
@@ -7790,9 +8001,9 @@ unsafe extern "system" fn dev_create_pipeline_state(
         Some(PsoStream::Compute { cs, root }) => unsafe {
             create_compute_pso(this, &cs, root as *mut c_void, out)
         },
-        Some(PsoStream::Graphics(d, as_b, ms)) => unsafe {
+        Some(PsoStream::Graphics(d, as_b, ms, x)) => unsafe {
             hand_out(
-                make_graphics_pso(this, &d, as_b.as_deref(), ms.as_deref()),
+                make_graphics_pso(this, &d, as_b.as_deref(), ms.as_deref(), &x),
                 out,
             )
         },
@@ -7826,21 +8037,139 @@ enum PsoStream {
         Box<GraphicsPipelineStateDesc>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
+        PsoExtras,
     ),
 }
 
-/// A `D3D12_PIPELINE_STATE_STREAM_DESC` stream: pointer-aligned subobjects,
-/// each a type dword then its desc (at offset 8 when the desc holds
-/// pointers, else 4).
-fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
+/// Console state a pipeline-state stream can carry beyond
+/// `D3D12_GRAPHICS_PIPELINE_STATE_DESC` (XSEmu `xs/graphics.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PsoExtras {
+    /// The back face's stencil read and write masks, where they are its
+    /// own (`DEPTH_STENCIL2`, the console's depth-stencil options).
+    pub back_masks: Option<(u8, u8)>,
+    /// `DepthBoundsTestEnable` of `DEPTH_STENCIL1`/`2`, less the console
+    /// options' `DepthBoundsDisable`. The plain description has none: the
+    /// test is off whatever `OMSetDepthBounds` set.
+    pub depth_bounds: bool,
+    /// The console depth-stencil options' stencil reference bytes
+    /// (test and operation, front and back), when any is non-zero.
+    pub stencil_refs: Option<[u8; 4]>,
+    /// `RASTERIZER1`/`2`'s float depth bias, unrounded.
+    pub depth_bias: Option<f32>,
+}
+
+/// `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE` with the console's numbers (XSEmu
+/// `xs/compute.rs` `subobject`): amplification and mesh are 23 and 24
+/// (PC: 24 and 25), the console's own types follow, and the PC's later
+/// depth-stencil and rasterizer descriptions sit at 0x64..0x66.
+mod pso_sub {
+    pub const ROOT_SIGNATURE: u32 = 0;
+    pub const VS: u32 = 1;
+    pub const PS: u32 = 2;
+    pub const DS: u32 = 3;
+    pub const HS: u32 = 4;
+    pub const GS: u32 = 5;
+    pub const CS: u32 = 6;
+    pub const STREAM_OUTPUT: u32 = 7;
+    pub const BLEND: u32 = 8;
+    pub const SAMPLE_MASK: u32 = 9;
+    pub const RASTERIZER: u32 = 10;
+    pub const DEPTH_STENCIL: u32 = 11;
+    pub const INPUT_LAYOUT: u32 = 12;
+    pub const IB_STRIP_CUT_VALUE: u32 = 13;
+    pub const PRIMITIVE_TOPOLOGY: u32 = 14;
+    pub const RENDER_TARGET_FORMATS: u32 = 15;
+    pub const DEPTH_STENCIL_FORMAT: u32 = 16;
+    pub const SAMPLE_DESC: u32 = 17;
+    pub const NODE_MASK: u32 = 18;
+    pub const CACHED_PSO: u32 = 19;
+    pub const FLAGS: u32 = 20;
+    pub const DEPTH_STENCIL1: u32 = 21;
+    pub const VIEW_INSTANCING: u32 = 22;
+    pub const AS: u32 = 0x17;
+    pub const MS: u32 = 0x18;
+    pub const PIXEL_SHADER_OPTIONS: u32 = 0x19;
+    pub const DEPTH_STENCIL_OPTIONS: u32 = 0x1a;
+    pub const GRAPHICS_SHADER_LIMITS: u32 = 0x1b;
+    pub const TESSELLATION_PARAMETERS: u32 = 0x1c;
+    pub const COMPUTE_SHADER_LIMITS: u32 = 0x1d;
+    pub const DEPTH_STENCIL2: u32 = 0x64;
+    pub const RASTERIZER1: u32 = 0x65;
+    pub const RASTERIZER2: u32 = 0x66;
+
+    /// A subobject's value: its size and alignment in the stream.
+    pub fn shape(kind: u32) -> Option<(usize, usize)> {
+        Some(match kind {
+            ROOT_SIGNATURE => (8, 8),
+            VS | PS | DS | HS | GS | CS | AS | MS => (16, 8),
+            STREAM_OUTPUT => (32, 8),
+            BLEND => (328, 4),
+            SAMPLE_MASK | IB_STRIP_CUT_VALUE | PRIMITIVE_TOPOLOGY | DEPTH_STENCIL_FORMAT
+            | NODE_MASK | FLAGS => (4, 4),
+            RASTERIZER | RASTERIZER1 => (44, 4),
+            RASTERIZER2 => (40, 4),
+            DEPTH_STENCIL => (52, 4),
+            DEPTH_STENCIL1 => (56, 4),
+            DEPTH_STENCIL2 => (60, 4),
+            INPUT_LAYOUT | CACHED_PSO => (16, 8),
+            RENDER_TARGET_FORMATS => (36, 4),
+            SAMPLE_DESC => (8, 4),
+            VIEW_INSTANCING => (24, 8),
+            PIXEL_SHADER_OPTIONS => (32, 4),
+            DEPTH_STENCIL_OPTIONS => (24, 4),
+            GRAPHICS_SHADER_LIMITS => (60, 4),
+            TESSELLATION_PARAMETERS => (12, 4),
+            COMPUTE_SHADER_LIMITS => (24, 4),
+            _ => return None,
+        })
+    }
+}
+
+/// The PC's last stencil operation, `DECR`; the console's `ONE` to `XNOR`
+/// follow it and Vulkan has none of them.
+const LAST_PC_STENCIL_OP: u32 = 8;
+
+/// Logs `why` once per distinct text (pipeline streams refused or read
+/// with a value the host can't draw).
+fn log_pso_once(why: String) {
+    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(why.clone())
+    {
+        crate::crash::log_line(&format!("pipeline stream: {why}"));
+    }
+}
+
+/// The default graphics description a stream starts from, as the PC's
+/// stream defaults (XSEmu `stream`): no blending, every channel written,
+/// every sample, solid back-face culling with depth clip, depth testing
+/// with `LESS`, stencil off with KEEP/ALWAYS faces and 0xFF masks,
+/// triangles, one sample.
+fn stream_default_desc() -> GraphicsPipelineStateDesc {
     let mut d: GraphicsPipelineStateDesc = unsafe { std::mem::zeroed() };
     d.sample_mask = u32::MAX;
+    d.sample_count = 1;
     d.rasterizer.depth_clip_enable = 1;
     d.rasterizer.fill_mode = 3;
     d.rasterizer.cull_mode = 3;
     d.depth_stencil.depth_enable = 1;
     d.depth_stencil.depth_write_mask = 1;
     d.depth_stencil.depth_func = 2;
+    d.depth_stencil.stencil_read_mask = 0xff;
+    d.depth_stencil.stencil_write_mask = 0xff;
+    let keep = DepthStencilOpDesc {
+        fail_op: 1,
+        depth_fail_op: 1,
+        pass_op: 1,
+        func: 8,
+    };
+    d.depth_stencil.front = keep;
+    d.depth_stencil.back = keep;
     d.primitive_topology_type = 3;
     for rt in &mut d.blend.render_target {
         rt.write_mask = 0xf;
@@ -7850,82 +8179,237 @@ fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
         rt.src_blend_alpha = 2;
         rt.dest_blend_alpha = 1;
         rt.blend_op_alpha = 1;
+        rt.logic_op = 4;
     }
+    d
+}
+
+fn u32_le(v: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
+}
+
+/// A stencil face of 16 bytes at `at`: fail, depth-fail, pass, func.
+fn stencil_face(v: &[u8], at: usize) -> DepthStencilOpDesc {
+    DepthStencilOpDesc {
+        fail_op: u32_le(v, at),
+        depth_fail_op: u32_le(v, at + 4),
+        pass_op: u32_le(v, at + 8),
+        func: u32_le(v, at + 12),
+    }
+}
+
+/// `D3D12_RASTERIZER_DESC1` (`line_mode` false) or `2` as the plain
+/// description, its float depth bias rounded (XSEmu `rasterizer_float`).
+fn rasterizer_float(v: &[u8], line_mode: bool) -> (RasterizerDesc, f32) {
+    let w = |k: usize| u32_le(v, 4 * k);
+    let f = |k: usize| f32::from_bits(w(k));
+    let (multisample, antialiased, rest) = if line_mode {
+        match w(7) {
+            1 => (0, 1, 8),
+            2 | 3 => (1, 0, 8),
+            _ => (0, 0, 8),
+        }
+    } else {
+        (w(7), w(8), 9)
+    };
+    let r = RasterizerDesc {
+        fill_mode: w(0),
+        cull_mode: w(1),
+        front_counter_clockwise: w(2) as i32,
+        depth_bias: f(3).round() as i32,
+        depth_bias_clamp: f(4),
+        slope_scaled_depth_bias: f(5),
+        depth_clip_enable: w(6) as i32,
+        multisample_enable: multisample as i32,
+        antialiased_line_enable: antialiased as i32,
+        forced_sample_count: w(rest),
+        conservative_raster: w(rest + 1),
+    };
+    (r, f(3))
+}
+
+/// A `D3D12_PIPELINE_STATE_STREAM_DESC` stream with the console's
+/// subobject numbers (XSEmu `xs/graphics.rs`): each subobject is its type,
+/// then its value at the value's alignment, the whole padded to 8 bytes.
+/// `Err` names why the stream was refused (an unknown type, a cut-off
+/// stream, a compute shader beside graphics stages).
+fn parse_pso_stream_checked(b: &[u8]) -> Result<PsoStream, String> {
+    use pso_sub::*;
+    let mut d = stream_default_desc();
+    let mut x = PsoExtras::default();
     let mut cs: Option<Vec<u8>> = None;
     let mut as_b: Option<Vec<u8>> = None;
     let mut ms: Option<Vec<u8>> = None;
-    let mut o = 0usize;
-    let rd = |o: usize, n: usize| o.checked_add(n).and_then(|end| b.get(o..end));
+    let mut ds_options: Option<[u8; 22]> = None;
+    let mut ps_options: Option<[u32; 8]> = None;
+    let mut graphics_stage = false;
     let copy_into = |dst: *mut u8, src: &[u8]| unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len())
     };
-    while o.checked_add(4).is_some_and(|end| end <= b.len()) {
-        let ty = u32::from_le_bytes(rd(o, 4)?.try_into().ok()?);
-        let (align, size) = match ty {
-            0 => (8, 8),
-            // Xbox Series X (D3D12.X) subobject IDs: 23 = AS (amplification),
-            // 24 = MS (mesh) — see vodka `larp-gpu/src/pipeline.rs:1212-1224`.
-            1..=6 | 23 | 24 => (8, 16),
-            7 => (8, 32),
-            8 => (4, 328),
-            9 | 13 | 14 | 16 | 18 | 20 => (4, 4),
-            10 => (4, 44),
-            11 => (4, 52),
-            12 | 19 => (8, 16),
-            15 => (4, 36),
-            17 => (4, 8),
-            21 => (4, 56),
-            22 => (8, 24),
-            _ => return None,
+    let bytecode = |v: &[u8]| -> Vec<u8> {
+        let p = u64::from_le_bytes(v[0..8].try_into().unwrap()) as *const u8;
+        let n = u64::from_le_bytes(v[8..16].try_into().unwrap()) as usize;
+        if p.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(p, n) }.to_vec()
+        }
+    };
+    let mut o = 0usize;
+    while o < b.len() {
+        let Some(kind) = b
+            .get(o..o + 4)
+            .map(|k| u32::from_le_bytes(k.try_into().unwrap()))
+        else {
+            return Err("the stream ends inside a subobject".into());
         };
-        let at = o.checked_add(align)?;
-        let v = rd(at, size)?;
-        let bytecode = |v: &[u8]| -> Vec<u8> {
-            let p = u64::from_le_bytes(v[0..8].try_into().unwrap()) as *const u8;
-            let n = u64::from_le_bytes(v[8..16].try_into().unwrap()) as usize;
-            if p.is_null() || n == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(p, n) }.to_vec()
+        let Some((size, align)) = shape(kind) else {
+            return Err(format!("unknown stream subobject {kind:#x}"));
+        };
+        let at = (o + 4).next_multiple_of(align);
+        let Some(v) = at.checked_add(size).and_then(|end| b.get(at..end)) else {
+            return Err(format!("the stream ends inside subobject {kind:#x}"));
+        };
+        match kind {
+            ROOT_SIGNATURE => {
+                d.root_signature = u64::from_le_bytes(v.try_into().unwrap()) as *mut c_void
             }
-        };
-        match ty {
-            0 => d.root_signature = u64::from_le_bytes(v.try_into().ok()?) as *mut c_void,
-            1 => copy_into(&mut d.vs as *mut ShaderBytecode as *mut u8, v),
-            2 => copy_into(&mut d.ps as *mut ShaderBytecode as *mut u8, v),
-            3 => copy_into(&mut d.ds as *mut ShaderBytecode as *mut u8, v),
-            4 => copy_into(&mut d.hs as *mut ShaderBytecode as *mut u8, v),
-            5 => copy_into(&mut d.gs as *mut ShaderBytecode as *mut u8, v),
-            6 => cs = Some(bytecode(v)),
-            23 => as_b = Some(bytecode(v)),
-            24 => ms = Some(bytecode(v)),
-            8 => copy_into(&mut d.blend as *mut BlendDesc as *mut u8, v),
-            9 => d.sample_mask = u32::from_le_bytes(v.try_into().ok()?),
-            10 => copy_into(&mut d.rasterizer as *mut RasterizerDesc as *mut u8, v),
-            11 | 21 => copy_into(
-                &mut d.depth_stencil as *mut DepthStencilDesc as *mut u8,
-                &v[..52],
-            ),
-            12 => copy_into(&mut d.input_layout as *mut InputLayoutDesc as *mut u8, v),
-            14 => d.primitive_topology_type = u32::from_le_bytes(v.try_into().ok()?),
-            15 => {
+            VS => copy_into(&mut d.vs as *mut ShaderBytecode as *mut u8, v),
+            PS => copy_into(&mut d.ps as *mut ShaderBytecode as *mut u8, v),
+            DS => copy_into(&mut d.ds as *mut ShaderBytecode as *mut u8, v),
+            HS => copy_into(&mut d.hs as *mut ShaderBytecode as *mut u8, v),
+            GS => copy_into(&mut d.gs as *mut ShaderBytecode as *mut u8, v),
+            CS => cs = Some(bytecode(v)),
+            AS => as_b = Some(bytecode(v)),
+            MS => ms = Some(bytecode(v)),
+            BLEND => copy_into(&mut d.blend as *mut BlendDesc as *mut u8, v),
+            SAMPLE_MASK => d.sample_mask = u32_le(v, 0),
+            RASTERIZER => copy_into(&mut d.rasterizer as *mut RasterizerDesc as *mut u8, v),
+            RASTERIZER1 | RASTERIZER2 => {
+                let (r, bias) = rasterizer_float(v, kind == RASTERIZER2);
+                d.rasterizer = r;
+                x.depth_bias = Some(bias);
+            }
+            DEPTH_STENCIL | DEPTH_STENCIL1 => {
+                copy_into(
+                    &mut d.depth_stencil as *mut DepthStencilDesc as *mut u8,
+                    &v[..52],
+                );
+                x.back_masks = None;
+                x.depth_bounds = kind == DEPTH_STENCIL1 && u32_le(v, 52) != 0;
+            }
+            DEPTH_STENCIL2 => {
+                // Four dwords, then two faces of 20 bytes (ops, func, read
+                // and write masks), then DepthBoundsTestEnable.
+                let ds = &mut d.depth_stencil;
+                ds.depth_enable = u32_le(v, 0) as i32;
+                ds.depth_write_mask = u32_le(v, 4);
+                ds.depth_func = u32_le(v, 8);
+                ds.stencil_enable = u32_le(v, 12) as i32;
+                ds.front = stencil_face(v, 16);
+                (ds.stencil_read_mask, ds.stencil_write_mask) = (v[32], v[33]);
+                ds.back = stencil_face(v, 36);
+                x.back_masks = Some((v[52], v[53]));
+                x.depth_bounds = u32_le(v, 56) != 0;
+            }
+            INPUT_LAYOUT => copy_into(&mut d.input_layout as *mut InputLayoutDesc as *mut u8, v),
+            IB_STRIP_CUT_VALUE => d.ib_strip_cut_value = u32_le(v, 0),
+            PRIMITIVE_TOPOLOGY => d.primitive_topology_type = u32_le(v, 0),
+            RENDER_TARGET_FORMATS => {
                 for i in 0..8 {
-                    d.rtv_formats[i] = u32::from_le_bytes(v[4 * i..4 * i + 4].try_into().ok()?);
+                    d.rtv_formats[i] = u32_le(v, 4 * i);
                 }
-                d.num_render_targets = u32::from_le_bytes(v[32..36].try_into().ok()?);
+                d.num_render_targets = u32_le(v, 32);
             }
-            16 => d.dsv_format = u32::from_le_bytes(v.try_into().ok()?),
+            DEPTH_STENCIL_FORMAT => d.dsv_format = u32_le(v, 0),
+            SAMPLE_DESC => (d.sample_count, d.sample_quality) = (u32_le(v, 0), u32_le(v, 4)),
+            NODE_MASK => d.node_mask = u32_le(v, 0),
+            FLAGS => d.flags = u32_le(v, 0),
+            DEPTH_STENCIL_OPTIONS => ds_options = Some(v[..22].try_into().unwrap()),
+            PIXEL_SHADER_OPTIONS => ps_options = Some(std::array::from_fn(|k| u32_le(v, 4 * k))),
+            // Stream output, cached blobs, view instancing, the console's
+            // shader limits and tessellation parameters schedule or cache
+            // work: read past.
             _ => {}
+        }
+        if matches!(kind, VS | PS | DS | HS | GS | AS | MS) {
+            graphics_stage = true;
         }
         o = (at + size).next_multiple_of(8);
     }
-    Some(match cs {
-        Some(cs) => PsoStream::Compute {
+    if let Some(cs) = cs {
+        if graphics_stage {
+            return Err("a compute shader beside graphics stages".into());
+        }
+        return Ok(PsoStream::Compute {
             cs,
             root: d.root_signature as usize,
-        },
-        None => PsoStream::Graphics(Box::new(d), as_b, ms),
-    })
+        });
+    }
+    if let Some(opt) = ds_options {
+        // Four BOOLs (back face disable, depth bounds disable, colour
+        // writes on depth fail, none on depth pass), the back face's read
+        // and write masks, then the stencil reference bytes.
+        let flag = |k: usize| opt[4 * k..4 * k + 4] != [0; 4];
+        if flag(2) || flag(3) {
+            log_pso_once(
+                "depth-stencil options with colour writes on a failed depth test or none on a passed one (drawn as the PC does)".into(),
+            );
+        }
+        if flag(0) {
+            d.depth_stencil.back = d.depth_stencil.front;
+            x.back_masks = None;
+        } else {
+            x.back_masks = Some((opt[16], opt[17]));
+        }
+        if flag(1) {
+            x.depth_bounds = false;
+        }
+        let refs: [u8; 4] = opt[18..22].try_into().unwrap();
+        if refs != [0; 4] {
+            x.stencil_refs = Some(refs);
+            if d.depth_stencil.stencil_enable != 0 {
+                log_pso_once(format!(
+                    "depth-stencil options with stencil reference bytes {refs:?}"
+                ));
+            }
+        }
+    }
+    if let Some([per_sample, _, _, hier_fail, noop, depth_before, _, _]) = ps_options {
+        if per_sample != 0 && d.sample_count > 1 {
+            log_pso_once(format!(
+                "pixel shader options force shading per sample or per pixel ({per_sample})"
+            ));
+        }
+        if depth_before == 1 {
+            log_pso_once("pixel shader options test depth before the pixel program".into());
+        }
+        if hier_fail == 2 || noop == 2 {
+            log_pso_once(
+                "pixel shader options skip the pixel program on a failed or no-op test".into(),
+            );
+        }
+    }
+    let ds = &d.depth_stencil;
+    if ds.stencil_enable != 0 {
+        for (side, f) in [("front", &ds.front), ("back", &ds.back)] {
+            for op in [f.fail_op, f.depth_fail_op, f.pass_op] {
+                if op > LAST_PC_STENCIL_OP {
+                    log_pso_once(format!(
+                        "the console's stencil operation {op:#x} on the {side} face (drawn as KEEP)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(PsoStream::Graphics(Box::new(d), as_b, ms, x))
+}
+
+/// [`parse_pso_stream_checked`], logging a refusal once per reason.
+fn parse_pso_stream(b: &[u8]) -> Option<PsoStream> {
+    parse_pso_stream_checked(b)
+        .map_err(|why| log_pso_once(format!("refused: {why}")))
+        .ok()
 }
 
 /// The VRAM budget residency is tracked against (the device heap budget,
@@ -9109,15 +9593,171 @@ mod tests {
             s.extend_from_slice(&v.to_le_bytes());
         }
         match parse_pso_stream(&s) {
-            Some(PsoStream::Graphics(d, None, None)) => {
+            Some(PsoStream::Graphics(d, None, None, x)) => {
                 assert_eq!(d.primitive_topology_type, 2);
                 assert_eq!(d.dsv_format, 40);
-                let st = pso_state(&d);
+                let st = pso_state(&d, &x);
                 assert_eq!(st.topology, ash::vk::PrimitiveTopology::LINE_LIST);
                 assert_eq!(st.depth_format, Some(ash::vk::Format::D32_SFLOAT));
             }
             _ => panic!("expected a graphics stream"),
         }
+    }
+
+    /// Appends one subobject as the console lays it out: type, then the
+    /// value at its alignment, the whole padded to 8 bytes.
+    fn push_sub(s: &mut Vec<u8>, kind: u32, value: &[u8]) {
+        let (size, align) = pso_sub::shape(kind).expect("known subobject");
+        assert_eq!(value.len(), size);
+        s.extend_from_slice(&kind.to_le_bytes());
+        while s.len() % align != 0 {
+            s.push(0);
+        }
+        s.extend_from_slice(value);
+        while s.len() % 8 != 0 {
+            s.push(0);
+        }
+    }
+
+    fn dwords(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn graphics(s: &[u8]) -> (Box<GraphicsPipelineStateDesc>, PsoExtras) {
+        match parse_pso_stream_checked(s) {
+            Ok(PsoStream::Graphics(d, _, _, x)) => (d, x),
+            Ok(PsoStream::Compute { .. }) => panic!("expected a graphics stream"),
+            Err(why) => panic!("refused: {why}"),
+        }
+    }
+
+    #[test]
+    fn a_stream_without_depth_stencil_keeps_the_pc_stencil_defaults() {
+        let mut s = Vec::new();
+        push_sub(&mut s, pso_sub::DEPTH_STENCIL_FORMAT, &dwords(&[20]));
+        let (d, x) = graphics(&s);
+        let st = pso_state(&d, &x);
+        assert!(!st.stencil_test_enable);
+        for f in [st.stencil_front, st.stencil_back] {
+            assert_eq!(f.compare_op, ash::vk::CompareOp::ALWAYS);
+            assert_eq!(f.pass_op, ash::vk::StencilOp::KEEP);
+            assert_eq!(f.fail_op, ash::vk::StencilOp::KEEP);
+            assert_eq!((f.compare_mask, f.write_mask), (0xff, 0xff));
+        }
+        assert_eq!(st.pso_depth_bounds, Some(false));
+    }
+
+    #[test]
+    fn depth_stencil2_gives_each_face_its_masks_and_the_bounds_test() {
+        // Depth on, write all, GREATER_EQUAL; stencil on; front REPLACE on
+        // pass with EQUAL, masks 0x0f/0xf0; back INVERT with ALWAYS, masks
+        // 0x33/0x44; depth bounds on.
+        let mut v = dwords(&[1, 1, 7, 1, 1, 1, 3, 3]);
+        v.extend_from_slice(&[0x0f, 0xf0, 0, 0]);
+        v.extend(dwords(&[6, 6, 6, 8]));
+        v.extend_from_slice(&[0x33, 0x44, 0, 0]);
+        v.extend(dwords(&[1]));
+        let mut s = Vec::new();
+        push_sub(&mut s, pso_sub::DEPTH_STENCIL2, &v);
+        let (d, x) = graphics(&s);
+        assert_eq!(x.back_masks, Some((0x33, 0x44)));
+        assert!(x.depth_bounds);
+        let st = pso_state(&d, &x);
+        assert!(st.stencil_test_enable);
+        assert_eq!(st.depth_compare_op, ash::vk::CompareOp::GREATER_OR_EQUAL);
+        assert_eq!(st.stencil_front.pass_op, ash::vk::StencilOp::REPLACE);
+        assert_eq!(st.stencil_front.compare_op, ash::vk::CompareOp::EQUAL);
+        assert_eq!(
+            (st.stencil_front.compare_mask, st.stencil_front.write_mask),
+            (0x0f, 0xf0)
+        );
+        assert_eq!(st.stencil_back.pass_op, ash::vk::StencilOp::INVERT);
+        assert_eq!(
+            (st.stencil_back.compare_mask, st.stencil_back.write_mask),
+            (0x33, 0x44)
+        );
+        assert_eq!(st.pso_depth_bounds, Some(true));
+    }
+
+    #[test]
+    fn a_mesh_stream_with_console_options_and_limits_parses() {
+        let mut ds = dwords(&[1, 1, 7, 1, 1, 1, 3, 3, 6, 6, 6, 8]);
+        ds.splice(16..16, [0xffu8, 0xff, 0, 0]);
+        ds.truncate(52);
+        ds.extend(dwords(&[1]));
+        let mut opts = vec![0u8; 24];
+        opts[0] = 1; // BackFaceDisable
+        opts[4] = 1; // DepthBoundsDisable
+        opts[18] = 0x80; // a stencil test reference byte
+        let mut s = Vec::new();
+        push_sub(&mut s, pso_sub::MS, &[0; 16]);
+        push_sub(&mut s, pso_sub::DEPTH_STENCIL1, &ds);
+        push_sub(&mut s, pso_sub::DEPTH_STENCIL_OPTIONS, &opts);
+        push_sub(&mut s, pso_sub::GRAPHICS_SHADER_LIMITS, &[0; 60]);
+        push_sub(&mut s, pso_sub::PIXEL_SHADER_OPTIONS, &[0; 32]);
+        push_sub(&mut s, pso_sub::DEPTH_STENCIL_FORMAT, &dwords(&[20]));
+        let (d, x) = graphics(&s);
+        assert!(
+            !x.depth_bounds,
+            "DepthBoundsDisable wins over DEPTH_STENCIL1"
+        );
+        assert_eq!(x.back_masks, None);
+        assert_eq!(x.stencil_refs, Some([0x80, 0, 0, 0]));
+        assert_eq!(d.depth_stencil.back.pass_op, d.depth_stencil.front.pass_op);
+        assert_eq!(d.dsv_format, 20);
+    }
+
+    #[test]
+    fn rasterizer1_keeps_its_float_depth_bias() {
+        let mut v = dwords(&[3, 1, 1]);
+        v.extend(dwords(&[
+            (-1.5f32).to_bits(),
+            0,
+            2.0f32.to_bits(),
+            1,
+            0,
+            0,
+            0,
+            0,
+        ]));
+        let mut s = Vec::new();
+        push_sub(&mut s, pso_sub::RASTERIZER1, &v);
+        let (d, x) = graphics(&s);
+        assert_eq!(x.depth_bias, Some(-1.5));
+        let st = pso_state(&d, &x);
+        assert!(st.depth_bias_enable);
+        assert_eq!(st.depth_bias_constant, -1.5);
+        assert_eq!(st.cull_mode, ash::vk::CullModeFlags::NONE);
+    }
+
+    #[test]
+    fn unknown_or_cut_streams_are_refused_with_a_reason() {
+        let mut s = Vec::new();
+        s.extend(dwords(&[0x30, 0]));
+        assert!(
+            parse_pso_stream_checked(&s)
+                .err()
+                .unwrap_or_default()
+                .contains("0x30")
+        );
+        let mut s = Vec::new();
+        s.extend(dwords(&[pso_sub::BLEND, 0]));
+        assert!(
+            parse_pso_stream_checked(&s)
+                .err()
+                .unwrap_or_default()
+                .contains("ends inside")
+        );
+    }
+
+    #[test]
+    fn console_stencil_ops_become_keep() {
+        assert_eq!(vk_stencil_op(3), ash::vk::StencilOp::REPLACE.as_raw());
+        assert_eq!(
+            vk_stencil_op(8),
+            ash::vk::StencilOp::DECREMENT_AND_WRAP.as_raw()
+        );
+        assert_eq!(vk_stencil_op(9), ash::vk::StencilOp::KEEP.as_raw());
     }
 
     #[test]
@@ -10371,5 +11011,25 @@ mod command_signature_tests {
         assert_eq!(w[5], BUFFER_VIEW_MAGIC);
         assert_eq!(w[6], 0x600);
         assert_eq!(cbv_view(0x1000, 0x608)[2], 0x61);
+    }
+}
+
+/// [`crate::d3d12x::separate_geometry_stage_words`], logging the PSOs it
+/// moved words for and the ones it could not.
+fn separate_stage_words(e: &mut crate::d3d12x::PipelineEntry) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let said = || SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16;
+    match crate::d3d12x::separate_geometry_stage_words(e, strata_gpu::layout::wide_push()) {
+        Ok(0) => {}
+        Ok(_) if said() => crate::crash::log_line(&format!(
+            "PSO {:016x}: geometry program reads its own user SGPRs at moved push words {:?} / from a per-draw buffer {:?}",
+            e.spirv_hash, e.geo_push_moves, e.geo_buffer
+        )),
+        Ok(_) => {}
+        Err(why) if said() => crate::crash::log_line(&format!(
+            "PSO {:016x}: geometry program shares the pixel shader's user SGPRs ({why})",
+            e.spirv_hash
+        )),
+        Err(_) => {}
     }
 }

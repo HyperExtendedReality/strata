@@ -356,6 +356,25 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_ALLOW_TEARING`: Allow DXGI/Vulkan tearing (VRR/immediate present).
 - `STRATA_BINK_DUMP`: Dump decoded Bink video plane frames for diagnostics.
 - `STRATA_DEAD_OBJECT_GUARD`: Enable (`1`, default) or disable (`0`) dead-object crashguard hooks.
+- `STRATA_CRASH_REPORT_TIMEOUT_S`: Seconds a crash report may run before the process is ended with the exception code (default `30`; `0` off). Stops a stuck report from freezing the game.
+- `STRATA_LOG_STALL_S`: Seconds one log write may stay stuck before the process is ended with code 1460 (default `60`; `0` off). Log lines are written by a writer thread, so logging threads never wait on stderr.
+- `STRATA_TITLE_CRASH_FILTER`: `1` passes a crash on to the title's own crash reporter after Strata's report (default: the process ends with the exception code, since the title's reporter froze the game in boots G8-G10).
+- `STRATA_COMMIT_CENSUS`: Seconds between commit census lines (private commit by title, heaps and other allocations; default `60`, `0` off).
+- `STRATA_COMMIT_RETRY`: A commit Windows refuses for its commit limit (error 1455, page file too small) is asked again up to 12 times within 10 s while a growing page file lifts the limit, instead of failing at once (default on, `0` off; from clancy-larp). Successful commits cost nothing more.
+- `STRATA_OWNER_CHECK`: Debug (`1`): claims every range `XMemVirtualAlloc` hands the title and reports a range handed out over a live claim, a release nothing claimed, and a physical page freed while still shown; a crash report names each register's owner and claims released there lately (`owner check:` / `owner of reg` lines).
+- `STRATA_PHASE_HOLD`: Hold the title at `frame_render_phases_create` (Series X 1.0.2.1 build, title+0x1D87EF0) until every queued pipeline is made, feeding its hang watchdog meanwhile (default on, `0` off; from vodka `render_phases_create`).
+- `STRATA_PHASE_HOLD_S`: The longest that hold lasts, in seconds (default `1800`).
+- `STRATA_COMPILE_SCREEN`: Draw the compile screen (headline, `made / of` and a bar) over 8-bit frames while pipelines are queued (default on, `0` off).
+- `STRATA_PSO_YIELD`: Pipeline precompile workers pause while the title's thread builds a compute pipeline (`1`; default off, so the pool keeps building).
+- `STRATA_SPIRV_DUMP`: Debug: writes the SPIR-V of the named shader hashes next to the cache (`spirv-<hash>.bin` / `.txt`).
+- `STRATA_SUBMIT_SITES`: Debug (`1`): times each waited submission by its call stack and logs the costliest every 15 s (`waited submit:` lines).
+- `STRATA_REPLAY_PROFILE`: Debug: samples the replay thread every N ms (`2` is a good value): leaf, inclusive and fence-wait caller chains every 15 s (`replay profile` lines), named from the build's PDB.
+- `STRATA_ALIAS_WRITE_BACK`: What happens to a rendered image's owed bytes when a different resource (another base, size or texel size) is bound over the same memory: dropped (default, D3D12 placed-resource aliasing; the image stays cached on the GPU) or `pay` (read back to title memory first, with a GPU wait).
+- `STRATA_GPU_TIMES`: `1` logs every 15 s where the GPU's time went: timestamps where batched work changes shader (vodka's `LARP_CARD_TIMES`), summed by draw/dispatch shader hash, heaviest forty. Needs host query reset.
+- `STRATA_DRAW_STATS`: `1` samples one draw per pixel shader (at most 80) with occlusion and pipeline-statistics queries and logs "draw stats: ..." with samples written; for emulated mesh draws it also logs the clamped indirect arguments, the source record and the first indices and vertices. Diagnostic: slows replay.
+- `STRATA_DRAW_STATS_AFTER`: seconds after start before `STRATA_DRAW_STATS` samples (default 120).
+- `STRATA_MESH_EMU_OPEN`: Debug: `1` draws emulated mesh output with culling, depth test and depth bounds off (to tell vertex problems from state problems).
+- `STRATA_DEFERRED_SIGNAL`: `0` makes a queue `Signal` wait for the GPU on the calling thread; by default the fence is completed by a `strata-fence-complete` thread once the work submitted before it finishes.
 - `STRATA_DYN_LOOKUP`: Enable (`1`, default) or disable (`0`) dynamic descriptor-table T# lookup mirroring.
 - `STRATA_EXACT_TIMESTAMPS`: Record exact GPU timestamp queries without batching shortcuts.
 - `STRATA_LOCK_EVENTS`: Enable (`1`, default) or disable (`0`) texture lock close write-back hooks.
@@ -611,6 +630,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_XESS_DIR`: Optional Intel XeSS SDK DLL folder (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`); defaults to `%LOCALAPPDATA%\Strata\sdk\intel`.
 - `STRATA_NO_AUTO_SDK`: Disable automatic on-demand download of missing GPU-vendor upscaler/FG SDK DLLs on startup (`1`).
 - `STRATA_AMD_COMPILE_WORKERS`: Override the default AMD concurrent pipeline-compile worker cap (`8`).
+- `STRATA_ACP_FRAME_TICK`: `1` brings back a made-up AcpHal kind-2 message every 128 samples (default off). Kind 2 is "flowgraph completed" and is posted once per flowgraph load, as every sibling does; the ticks made the title free audio mix-group effects its mixer still used (world-load crashes at `+0x4e59ae4` / `+0x4e59bca`).
+- `STRATA_SCRATCH_RING`: Scratch arenas a queue keeps before a full one is waited for (1..=16, default `4`; `1` is the old flush-and-wait at every full arena).
+- `STRATA_MESH_SCRATCH_VRAM`: Emulated mesh output (GPUs without mesh shaders, RX 580) in VRAM arenas (default on); `0` keeps it in the UMA scratch in system RAM, which the GPU reaches over the bus.
+- `STRATA_MESH_SCRATCH_MB`: Size of one VRAM mesh arena in MiB (32..=1024, default `128`).
 - `STRATA_AUDIO_LOCK`: Enable opt-in `VirtualLock` working-set pinning for XAPU audio heap allocations (1 GiB cap; `1`/`true`).
 - `STRATA_IME_DETACH`: Detach Windows IME via `ImmAssociateContextEx` on title windows (`1` default, `0`/`false` disables).
 - `STRATA_CONSOLE`: Console to present as (`series-x`/`series-s`). Unset, the launcher picks from the hardware: Series X needs more than 8 GB of VRAM, 24 GB of RAM and six cores; otherwise Series S (1920x1080 output, 8 GiB title memory).
@@ -631,15 +654,16 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_TIMING`: Log shader translation times (`1`).
 - `STRATA_PS_DUMP`: `1` writes each translated pixel shader's decoded program to `ps-<hash>.txt` in the working directory (`STRATA_TRACE_BINK` logs the movie shader's hash).
 - `STRATA_TRACE_BINK`, `STRATA_TRACE_DRAWS`, `STRATA_TRACE_GDK`, `STRATA_TRACE_ORIGINS`, `STRATA_TRACE_PAGES`, `STRATA_TRACE_REMAP`, `STRATA_TRACE_TEX`, `STRATA_TRACE_XRES`: Debug traces (`1`).
-- `STRATA_WATCH` / `STRATA_WATCH_WRITE`: Record Strata's own writes over a range of title memory (`0xADDR:0xLEN`) for crash reports (debug).
+- `STRATA_WATCH` / `STRATA_WATCH_WRITE`: Record Strata's own writes over a range of title memory (`0xADDR:0xLEN`) for crash reports (debug). GPU stores are recorded too: the ranges of a shader's stored V#s (`shader store`, buffers of any size), and for a shader that builds its store addresses, each 64-bit user-SGPR pair pointing into title memory as the start of a 4 MiB window (`shader raw-store base`). A crash report lists the newest 48 records near each register.
 - `STRATA_PHYS_SECTIONS`: Physical pages are sections, so every address a page is mapped at is the same memory (default `1`; `0` copies pages between views as before).
 - `STRATA_SECTIONS_NO_VIEWS` / `STRATA_SECTIONS_COMMIT_FIRST`: Debug bisection for section-backed pages: never map views / commit a mapping's chunk before mapping views over it (`1`).
 - `STRATA_TRACE_SECTIONS`: Log every physical-page slot change (`1`; slow).
 - `STRATA_TITLE_HIGHEST`: Priority for title threads that ask for highest (`-2..2`, default `-1`; `2` keeps highest). From victory-rx580: the title's polling job threads starved the threads a frame waits for.
 - `STRATA_HANG_GUARD` / `STRATA_HANG_GUARD_FILE`: Hang guard (from victory-rx580): shaders first bound in the 5 s before a GPU device loss are written to the file (default `%LOCALAPPDATA%\strata\hang_guard.txt`) and left out from the next start (`0` turns it off). Delete the file to bring them back.
 - `STRATA_SKIP_FILE`: A file of shader hashes to leave out (victory's skip-list format: BLAKE3 of the title's shader blob, 16 hex digits a line).
-- `STRATA_RX580_SKIP`: victory-rx580's default skip lists (ray-tracing passes and the death effect) on GPUs without hardware ray tracing (default on; `0` off).
+- `STRATA_RX580_SKIP`: victory-rx580's default skip lists (ray-tracing passes and the death effect) on GPUs without hardware ray tracing (default on; `0` off; `all` also leaves out victory's quality cuts: fog, cloud bake, far shadows, AO).
 - `STRATA_SHADER_REPLACE`: Directory of precompiled `<16-hex-hash>.<stage>.spv` shader replacements; bypasses `hang_guard` skip lists for replaced hashes.
 - `STRATA_TEX_WATCH`: Texture watch (from MiniXS/CNF-Larp `watch.rs`): checked textures' 64 KiB blocks of XMem memory are left read-only so a write is seen, and an unchanged texture is re-bound without reading it (default on; `0` reads and hashes at every bind as before).
-- `STRATA_COMPUTE_SKIP`: `1` leaves compute dispatches out while their pipeline is translated or built (the earlier behaviour). By default they wait for it, as MiniXS does: a dispatch left out loses data later passes and frames read.
+- `STRATA_COMPUTE_SKIP`: `1` leaves compute dispatches out while their pipeline is translated or built, after a short budgeted wait (the earlier behaviour). By default they wait for it, as MiniXS does, up to `STRATA_COMPUTE_WAIT_S`: a dispatch left out loses data later passes and the title's CPU read (runs G22–G24 crashed on garbage while 30 s compiles left dispatches out). A wait over 1 s is logged (`dispatch waited`).
+- `STRATA_COMPUTE_WAIT_S`: Longest a compute dispatch waits for its pipeline, in seconds (default `120`, `1`–`600`); past it the dispatch is left out.
 - `STRATA_PSO_LIST` / `STRATA_PSO_LIST_FILE`: the list of pipelines earlier runs bound (default `%LOCALAPPDATA%\strata\pipelines-used.txt`, from MiniXS's `created.rs`). Listed pipelines are queued for translation as the title creates them; `STRATA_PSO_LIST=0` turns it off.

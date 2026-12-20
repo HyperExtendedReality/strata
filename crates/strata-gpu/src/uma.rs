@@ -1621,8 +1621,23 @@ impl UmaManager {
         src_va: u64,
         len: u64,
     ) -> Result<bool, GpuError> {
-        if len == 0 {
+        if len == 0 || dst_va == src_va {
             return Ok(true);
+        }
+        // `vkCmdCopyBuffer` leaves a copy between overlapping ranges of one
+        // memory undefined; done front to back in chunks it repeats the
+        // source's start over the destination (title objects found filled
+        // with one repeated 16-byte block in runs G2, G10 and G20). The
+        // caller's CPU path reads the whole source before writing it.
+        if dst_va < src_va.saturating_add(len) && src_va < dst_va.saturating_add(len) {
+            static OVERLAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                eprintln!(
+                    "[strata-gpu] overlapping memory copy #{n}: {src_va:#x} -> {dst_va:#x}, {len:#x} bytes (copied on the CPU)"
+                );
+            }
+            return Ok(false);
         }
         let Some((src, src_off)) = self.locate(src_va) else {
             return Ok(false);

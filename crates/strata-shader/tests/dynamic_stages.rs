@@ -151,6 +151,7 @@ fn dynamic_mesh_shader_sets_counts_from_m0_and_writes_per_lane_outputs() {
         max_vertices: 32,
         max_primitives: 32,
         output_topology: GsOutputPrimitive::TriangleStrip,
+        console_wave: 0,
     };
     let spv = translate_mesh_rdna2(&w, &desc).unwrap();
     validate(&spv, "mesh");

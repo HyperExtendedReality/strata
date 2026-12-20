@@ -8,7 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const COMPILER_VERSION: u32 = 29;
+/// Whether MUBUF stores and atomics use the range rule XSEmu and PengVIn
+/// measured on hardware, with Strata's containment in the V#'s buffer
+/// (`ssa.rs` `mubuf_store_in_range`, version 37), or the G41 rule
+/// (version 35). Version 36 was the measured rule alone, which let stores
+/// leave their buffer (G132 crash). Each version keeps its own shader and
+/// driver caches. Version 38: `image_gather4_l` reads the level it names
+/// (`ssa.rs` `gather_at_level`). Version 39: a T# picked from a table
+/// past its first 16 entries is looked up by its words instead of reading
+/// the zero image (UI glyphs drawn as solid blocks).
+pub const MEASURED_STORE_RANGE: bool = true;
+
+/// Whether `s_buffer_load` with an immediate offset alone is range checked
+/// like one with an SGPR offset (XSEmu `smem`, PengVIn: the hardware checks
+/// both; past the V#'s records it reads 0). Part of version 39.
+pub const CHECKED_SMEM_IMMEDIATE: bool = true;
+
+/// Version 40: the mesh emulation's scratch pointers moved from push
+/// words 26..=30 (title user SGPRs the pixel shader reads) to 32..=36.
+/// Version 41: emulated mesh threads past the declared vertices or
+/// primitives store into a dump slot (push words 37..=38), not the last one.
+/// Version 42: a group's slot counts z (`x + gx * (y + gy * z)`, the
+/// groups in a column in word 39).
+pub const COMPILER_VERSION: u32 = if MEASURED_STORE_RANGE { 42 } else { 35 };
 
 /// Deterministic FNV-1a 64-bit hash of all `crates/strata-shader/src/**/*.rs` files,
 /// computed at build time by `build.rs` from `CARGO_MANIFEST_DIR` (Item 2.15).
@@ -479,6 +501,14 @@ pub fn hash_rdna2(words: &[u32]) -> u64 {
 
 /// Per-stage content hash so identical RDNA2 machine code compiled for
 /// different pipeline stages never collides in the disk cache.
+fn salted(key: u64, salt: u64) -> u64 {
+    if salt == 0 {
+        key
+    } else {
+        (key ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(17)
+    }
+}
+
 pub fn hash_rdna2_for_stage(stage: crate::ssa::Stage, words: &[u32]) -> u64 {
     let stage_tag = match stage {
         crate::ssa::Stage::Compute => 1u64,
@@ -522,6 +552,7 @@ fn hash_mesh_key(
             desc.max_vertices,
             desc.max_primitives,
             desc.output_topology as u32,
+            desc.console_wave,
             pixel_read_attrs.len() as u32,
         ]
         .into_iter()
@@ -535,7 +566,12 @@ pub fn hash_emulated_mesh(
     desc: &crate::geometry::MeshShaderDesc,
     pixel_read_attrs: &[u8],
 ) -> u64 {
-    hash_mesh_key(0x454d_5348, words, desc, pixel_read_attrs)
+    hash_mesh_key(
+        0x454d_5348 ^ (u64::from(desc.mesh_group_stride() == 0) << 40),
+        words,
+        desc,
+        pixel_read_attrs,
+    )
 }
 
 /// Content hash for a native `VK_EXT_mesh_shader` SPIR-V linked to `pixel_read_attrs`.
@@ -544,7 +580,12 @@ pub fn hash_mesh_for_pixel(
     desc: &crate::geometry::MeshShaderDesc,
     pixel_read_attrs: &[u8],
 ) -> u64 {
-    hash_mesh_key(0x4e4d_5348, words, desc, pixel_read_attrs)
+    hash_mesh_key(
+        0x4e4d_5348 ^ (u64::from(desc.mesh_group_stride() == 0) << 40),
+        words,
+        desc,
+        pixel_read_attrs,
+    )
 }
 
 /// Content hash for a task/amplification shader SPIR-V.
@@ -690,6 +731,31 @@ impl ShaderDiskCache {
         rdna2_words: &[u32],
     ) -> Option<Vec<u32>> {
         self.load_key(hash_rdna2_for_stage(stage, rdna2_words))
+    }
+
+    /// [`Self::load_for_stage`] for a translation that also depends on
+    /// `salt` (image slot bases); salt 0 is the plain key.
+    pub fn load_for_stage_salted(
+        &self,
+        stage: crate::ssa::Stage,
+        rdna2_words: &[u32],
+        salt: u64,
+    ) -> Option<Vec<u32>> {
+        self.load_key(salted(hash_rdna2_for_stage(stage, rdna2_words), salt))
+    }
+
+    /// [`Self::store_for_stage`] under [`Self::load_for_stage_salted`]'s key.
+    pub fn store_for_stage_salted(
+        &self,
+        stage: crate::ssa::Stage,
+        rdna2_words: &[u32],
+        salt: u64,
+        spirv: &[u32],
+    ) -> std::io::Result<()> {
+        self.store_key(
+            salted(hash_rdna2_for_stage(stage, rdna2_words), salt),
+            spirv,
+        )
     }
 
     pub fn store_for_stage(
@@ -1114,7 +1180,7 @@ fn is_valid_spirv_words(words: &[u32]) -> bool {
 }
 
 const EMU_MESH_MAGIC: u32 = 0x454d_5348; // "EMSH"
-const EMU_MESH_VERSION: u32 = 1;
+const EMU_MESH_VERSION: u32 = 4;
 
 fn encode_emulated_mesh(key: u64, emu: &crate::geometry::EmulatedMeshSpirv) -> Vec<u8> {
     let mut out = Vec::with_capacity(

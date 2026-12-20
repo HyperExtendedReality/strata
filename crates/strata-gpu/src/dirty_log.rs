@@ -761,3 +761,43 @@ mod tests {
         let _ = drain_sharded();
     }
 }
+
+/// Title memory freed since the texture caches last looked (`VirtualFree`,
+/// `XMemVirtualFree`): write-backs owed to images there are dropped, as on
+/// the console nothing writes to memory once its resource is gone. Landing
+/// one later put a stale render target over the title's new objects there
+/// (crashes on zeroed vtables in title heaps: runs G84, G86, G95).
+static FREED: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static FREED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Notes `[addr, addr + len)` as freed by the title (the newest 8192
+/// ranges are kept for caches that have not looked yet).
+pub fn note_freed(addr: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut f = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = FREED_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if f.len() >= 8192 {
+        f.pop_front();
+    }
+    f.push_back((seq, addr, len));
+}
+
+/// The freed-range generation (changes with every [`note_freed`]).
+pub fn freed_generation() -> u64 {
+    FREED_GEN.load(Ordering::Acquire)
+}
+
+/// Freed ranges noted after generation `*seen`; moves `*seen` on.
+pub fn freed_since(seen: &mut u64) -> Vec<(u64, u64)> {
+    let f = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    let out = f
+        .iter()
+        .filter(|r| r.0 > *seen)
+        .map(|r| (r.1, r.2))
+        .collect();
+    *seen = f.back().map_or(*seen, |r| r.0.max(*seen));
+    out
+}

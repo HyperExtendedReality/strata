@@ -220,6 +220,7 @@ extern "system" fn on_unimplemented(site: &'static ImportSite, return_address: u
                     DebugBreak();
                 }
             }
+            crate::crash::flush_log(std::time::Duration::from_secs(2));
             std::process::exit(1);
         }
     }

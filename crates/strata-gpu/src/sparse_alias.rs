@@ -1,5 +1,7 @@
 //! Live sparse image aliasing for identically laid out RGBA8 color tiles.
 
+#[allow(unused_imports)]
+use crate::memcount::Counted as _;
 use std::sync::Arc;
 
 use ash::vk;
@@ -23,7 +25,7 @@ pub(crate) struct SparseTile {
 
 impl Drop for SparseTile {
     fn drop(&mut self) {
-        unsafe { self.device.free_memory(self.memory, None) };
+        unsafe { self.device.free_memory_counted(self.memory, None) };
     }
 }
 
@@ -871,7 +873,7 @@ impl ComputeRunner {
                         continue;
                     }
                     let memory = unsafe {
-                        self.device.allocate_memory(
+                        self.device.allocate_memory_counted(
                             &vk::MemoryAllocateInfo::default()
                                 .allocation_size(TILE_BYTES)
                                 .memory_type_index(live.memory_type),
@@ -1232,7 +1234,7 @@ impl ComputeRunner {
         if let Some((_, meta_size)) = live.metadata_region {
             if meta_size > 0 {
                 let meta_mem = unsafe {
-                    self.device.allocate_memory(
+                    self.device.allocate_memory_counted(
                         &vk::MemoryAllocateInfo::default()
                             .allocation_size(meta_size.max(TILE_BYTES))
                             .memory_type_index(memory_type),
@@ -1271,7 +1273,7 @@ impl Drop for AliasResources<'_> {
             for image in self.images {
                 self.runner.device.destroy_image(image, None);
             }
-            self.runner.device.free_memory(self.tile, None);
+            self.runner.device.free_memory_counted(self.tile, None);
         }
     }
 }
@@ -1362,7 +1364,7 @@ impl ComputeRunner {
             }
             let memory_type_index =
                 self.device_local_type(req.memory_type_bits & second_req.memory_type_bits)?;
-            resources.tile = dev.allocate_memory(
+            resources.tile = dev.allocate_memory_counted(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(TILE_BYTES)
                     .memory_type_index(memory_type_index),
