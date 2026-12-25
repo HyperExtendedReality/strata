@@ -58,6 +58,7 @@ float cubic(float t) {
 
 void easu_main(uint3 id) {
     if (pc.src_w == 0u || pc.src_h == 0u || pc.dst_w == 0u || pc.dst_h == 0u ||
+        pc.src == 0ul || pc.dst == 0ul ||
         id.x >= pc.dst_w || id.y >= pc.dst_h) {
         return;
     }
@@ -124,7 +125,8 @@ void easu_main(uint3 id) {
 
 void rcas_main(uint3 id) {
     // Operates at the output size: src is `dst_w` x `dst_h` here.
-    if (pc.dst_w == 0u || pc.dst_h == 0u || id.x >= pc.dst_w || id.y >= pc.dst_h) {
+    if (pc.dst_w == 0u || pc.dst_h == 0u || pc.src == 0ul || pc.dst == 0ul ||
+        id.x >= pc.dst_w || id.y >= pc.dst_h) {
         return;
     }
     int x = int(id.x);

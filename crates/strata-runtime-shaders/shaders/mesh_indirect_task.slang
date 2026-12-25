@@ -59,9 +59,10 @@ void main(uint3 gid : SV_GroupID) {
         uint32_t total = gx * gy * gz;
         if (pc.budget_addr != 0ul && total > 0u) {
             uint32_t *budget = (uint32_t *)pc.budget_addr;
-            uint32_t cur = budget[0];
+            uint32_t cur = 0u;
+            InterlockedOr(budget[0], 0u, cur);
             bool fits = false;
-            for (uint32_t attempt = 0u; attempt < 64u; ++attempt) {
+            for (uint32_t attempt = 0u; attempt < 4096u; ++attempt) {
                 if (cur >= WORK_BUDGET || total > WORK_BUDGET - cur) {
                     fits = false;
                     break;

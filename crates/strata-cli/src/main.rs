@@ -99,8 +99,8 @@ fn print_top_level_help() {
 }
 
 /// Whether this CPU runs a build made for x86-64-v3 (`.cargo/config.toml`).
-/// Checked before anything else, so a CPU without AVX2 gets a message, not
-/// an illegal-instruction crash later (vodka's launcher checks the same).
+/// Checked before anything else, so a CPU without AVX2 gets a message, not an
+/// illegal-instruction crash later.
 #[cfg(target_arch = "x86_64")]
 fn cpu_baseline_ok() -> bool {
     !cfg!(target_feature = "avx2")
@@ -110,7 +110,36 @@ fn cpu_baseline_ok() -> bool {
             && std::arch::is_x86_feature_detected!("f16c"))
 }
 
+/// The process's allocator: mimalloc's heap per thread keeps the translation
+/// workers from queueing on the system heap's locks. Eight of them translate the
+/// title's programs in about three quarters (compute) and two thirds (mesh) of
+/// the time. Only Rust's allocations go through it; the title's own and the
+/// driver's stay on the system's heaps.
+#[cfg(windows)]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Gives freed pages back after 200 ms (1000 by default) and commits memory as
+/// it is used, for a lower commit charge. The numbers are mimalloc v3's
+/// `mi_option_e`, which `libmimalloc-sys` 0.1.49 builds: check them again when
+/// it changes. `MIMALLOC_*` variables still win over these defaults.
+#[cfg(windows)]
+fn tune_allocator() {
+    const PURGE_DELAY: i32 = 15;
+    const PAGE_COMMIT_ON_DEMAND: i32 = 40;
+    unsafe extern "C" {
+        fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    }
+    // SAFETY: writes mimalloc's option table, for valid option ids.
+    unsafe {
+        mi_option_set_default(PURGE_DELAY, 200);
+        mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    tune_allocator();
     #[cfg(target_arch = "x86_64")]
     if !cpu_baseline_ok() {
         eprintln!(
@@ -127,7 +156,6 @@ fn main() {
     match cmd.as_str() {
         "-h" | "--help" | "help" => {
             print_top_level_help();
-            return;
         }
         "probe" => cmd_probe(),
         "smoke" => {
@@ -199,6 +227,7 @@ fn main() {
             strata_hle::loader::reserve_title_pe_range_from_file(std::path::Path::new(path));
             // Millisecond waits for the title's mixer and movie pacing.
             strata_hle::console_timers::use_console_timers();
+            strata_hle::working_set::keep();
             cmd_run(path);
         }
         #[cfg(not(windows))]
@@ -3094,7 +3123,7 @@ fn cmd_run(path: &str) {
                 let fps: f64 = value
                     .parse()
                     .ok()
-                    .filter(|&f: &f64| f.is_finite() && f >= 1.0 && f <= 1000.0)
+                    .filter(|&f: &f64| f.is_finite() && (1.0..=1000.0).contains(&f))
                     .unwrap_or_else(|| invalid("--frame-cap requires an FPS between 1 and 1000"));
                 let ms_str = format!("{:.3}", 1000.0 / fps);
                 config.frame_interval_ms =
@@ -3471,6 +3500,9 @@ fn cmd_run(path: &str) {
                 }
             }
             eprintln!("Loading '{path}' failed: {error}");
+            // The log is written on its own thread; exiting would drop the
+            // line naming the failed stage.
+            strata_hle::crash::flush_log(std::time::Duration::from_secs(2));
             std::process::exit(1);
         }
     };
@@ -3637,6 +3669,8 @@ fn cmd_run(path: &str) {
         }
     }
     strata_hle::pipeline_cache::flush();
+    // The log is written on its own thread; exiting would drop its last lines.
+    strata_hle::crash::flush_log(std::time::Duration::from_secs(2));
     if let Some(error) = &csv_failed {
         eprintln!("[FAIL] Frame timing CSV: {error}");
         std::process::exit(1);

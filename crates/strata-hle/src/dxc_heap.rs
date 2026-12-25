@@ -379,7 +379,7 @@ mod tests {
 
             free(m, a);
             free(m, std::ptr::null_mut());
-            let heap = heap.end().err().expect("a block is still live");
+            let heap = heap.end().expect_err("a block is still live");
 
             free(m, b);
             assert_eq!(heap.live(), (0, 0));
@@ -387,7 +387,7 @@ mod tests {
             let mut out = std::ptr::null_mut();
             assert_eq!(query_interface(m, &IID_IMALLOC, &mut out), S_OK);
             assert_eq!((out, heap.held()), (m.cast(), 1));
-            let heap = heap.end().err().expect("external IMalloc ref is held");
+            let heap = heap.end().expect_err("external IMalloc ref is held");
 
             assert_eq!(
                 query_interface(

@@ -4,6 +4,9 @@
 float4 main(float2 uv : TEXCOORD0) : SV_Target0 {
     uint width, height;
     planes[0].GetDimensions(width, height);
+    if (width == 0u || height == 0u) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
     int2 edge = int2(width, height) - 1;
     float2 p = uv * float2(width, height) - 0.5;
     int2 lo = int2(floor(p));

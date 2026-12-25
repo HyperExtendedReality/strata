@@ -19,7 +19,7 @@ ConstantBuffer<BcPackDecodePush> pc;
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t b = dtid.x;
-    if (b >= pc.block_count) {
+    if (b >= pc.block_count || pc.endpoints_addr == 0ul || pc.indices_addr == 0ul || pc.dst_blocks_addr == 0ul) {
         return;
     }
     if (pc.block_bytes == 8u) {
@@ -27,7 +27,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         uint32_t *ix = (uint32_t *)pc.indices_addr;
         uint2 *dst = (uint2 *)pc.dst_blocks_addr;
         dst[b] = uint2(ep[b], ix[b]);
-    } else {
+    } else if (pc.block_bytes == 16u) {
         uint2 *ep = (uint2 *)pc.endpoints_addr;
         uint2 *ix = (uint2 *)pc.indices_addr;
         uint4 *dst = (uint4 *)pc.dst_blocks_addr;

@@ -41,7 +41,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     } else {
         args[0] = count;
         args[1] = inst;
-        args[2] = min(args[2], e.max_count);
-        args[3] = min(args[3], e.max_inst);
+        // Preserve args[2] (firstVertex) and args[3] (firstInstance) intact:
+        // draws into shared vertex/instance buffers legitimately exceed max_count/max_inst.
     }
 }

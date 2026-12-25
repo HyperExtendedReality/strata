@@ -83,7 +83,7 @@ fn mapping_spirv_words() -> &'static [u32] {
     WORDS.get_or_init(|| spirv_words(strata_runtime_shaders::BMA_MAPPING_SPV))
 }
 
-fn has_spec_id(words: &[u32], spec_id: u32) -> bool {
+pub(crate) fn has_spec_id(words: &[u32], spec_id: u32) -> bool {
     // OpDecorate (71, 4 words) <target> SpecId(1) <id>
     words
         .windows(4)

@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Writes an all-thread crash minidump via [`crate::minidump`] to `path`.
@@ -307,6 +308,71 @@ pub fn report_gpu_device_fault(diag: &strata_gpu::tdr::DeviceFaultDiagnostic) {
     };
     let _ = emit_ipc_crash_report(&report);
     crate::d3d12_abi::notify_device_lost();
+    close_after_device_loss();
+}
+
+/// The exit code of a run ended by a device loss
+/// (`DXGI_ERROR_DEVICE_REMOVED`).
+pub const DEVICE_LOST_EXIT_CODE: u32 = 0x887A_0005;
+
+/// Set by [`install`], which only a title run calls.
+static TITLE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Ends a title run whose GPU is gone: every thread waited for good behind a
+/// black screen. `STRATA_KEEP_AFTER_DEVICE_LOSS=1` leaves it running. The
+/// delay lets the rest of the loss report (fault log, marker sentinel) be
+/// written by the thread that called.
+fn close_after_device_loss() {
+    let keep = crate::envx::var("STRATA_KEEP_AFTER_DEVICE_LOSS").is_ok_and(|v| v.trim() == "1");
+    if !closes_on_loss(
+        TITLE_RUNNING.load(Ordering::Acquire),
+        keep,
+        cfg!(test) || is_test_binary(std::env::current_exe().ok().as_deref()),
+    ) {
+        return;
+    }
+    static CLOSING: AtomicBool = AtomicBool::new(false);
+    if CLOSING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    log_line(&format!(
+        "the graphics card was reset by Windows (device lost): Strata is closing \
+         (exit code {DEVICE_LOST_EXIT_CODE:#x}; STRATA_KEEP_AFTER_DEVICE_LOSS=1 keeps it open)"
+    ));
+    let _ = std::thread::Builder::new()
+        .name("strata-device-lost".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            flush_log(std::time::Duration::from_secs(3));
+            end_process(DEVICE_LOST_EXIT_CODE);
+        });
+}
+
+/// A title is running, nothing asked to keep it, and this is no test.
+fn closes_on_loss(title: bool, keep: bool, test: bool) -> bool {
+    title && !keep && !test
+}
+
+/// A cargo test binary lives in `deps` (`out` since cargo 1.100), and some
+/// run a title.
+fn is_test_binary(exe: Option<&std::path::Path>) -> bool {
+    exe.and_then(|e| e.parent()?.file_name())
+        .is_some_and(|d| d == "deps" || d == "out")
+}
+
+/// Ends the process without running anything else of it: the other threads are
+/// stuck behind the lost device.
+fn end_process(code: u32) {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn TerminateProcess(process: isize, code: u32) -> i32;
+        }
+        // SAFETY: the pseudo-handle -1 is this process.
+        unsafe { TerminateProcess(-1, code) };
+    }
+    #[cfg(not(windows))]
+    std::process::exit(code as i32);
 }
 
 /// Appends a path-scrubbed line to the crash log (and stderr) without
@@ -517,6 +583,7 @@ pub fn install(log: Option<PathBuf>) {
     // SAFETY: installs a process-wide filter; the previous one is dropped.
     unsafe { SetUnhandledExceptionFilter(Some(unhandled)) };
     install_abort_reporter();
+    TITLE_RUNNING.store(true, Ordering::Release);
 }
 
 /// UCRT's `abort()` raises `SIGABRT`, then ends the process with code 3 and
@@ -548,6 +615,7 @@ pub fn install(log: Option<PathBuf>) {
     }
     announce_log_destination();
     install_panic_hook();
+    TITLE_RUNNING.store(true, Ordering::Release);
 }
 
 /// `module+0xrva` for an address in a loaded module (title images by their
@@ -588,6 +656,74 @@ pub fn module_at(addr: usize) -> Option<(String, usize)> {
     let path = String::from_utf16_lossy(&buf[..n]);
     let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
     Some((name, module as usize))
+}
+
+/// Logs the 256 bytes around `at` (from 64 before it), if they can be read.
+pub(crate) fn log_memory(name: &str, at: usize) {
+    let start = at.saturating_sub(0x40) & !0xf;
+    // The next page may be unmapped: fall back to this page's rest.
+    let page_rest = 0x1000 - (start & 0xfff);
+    if let Some(bytes) =
+        read_process_bytes(start, 0x100).or_else(|| read_process_bytes(start, page_rest.min(0x100)))
+    {
+        log_line(&format!(
+            "memory at {name}={at:#x} ({}, title reserve: {}):",
+            describe_region(at),
+            crate::xmem_reserve::is_reserved_range(at as u64, 1)
+        ));
+        for (i, row) in bytes.chunks(16).enumerate() {
+            let hex: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
+            log_line(&format!("  {:#014x}: {}", start + i * 16, hex.join(" ")));
+        }
+        for line in crate::stray_store::describe(at) {
+            log_line(&line);
+        }
+    }
+}
+
+/// The title memory that the objects in `regs` point at from their first 0x60
+/// bytes, and who wrote near it. The bad value of run G258 was in a table a
+/// register's object pointed at, and nothing in the report showed that table.
+fn log_pointed_at(regs: &[(&str, usize)]) {
+    /// Title memory: the main heap and up to the end of its windows.
+    const TITLE: std::ops::Range<usize> = strata_gpu::uma::TITLE_FROM as usize..0x80_0000_0000;
+    const MOST: usize = 12;
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, at) in regs.iter().filter(|(_, at)| TITLE.contains(at)) {
+        let Some(bytes) = read_process_bytes(*at, 0x60) else {
+            continue;
+        };
+        for (i, q) in bytes.chunks_exact(8).enumerate() {
+            let p = u64::from_le_bytes(q.try_into().unwrap_or_default()) as usize;
+            if !TITLE.contains(&p) || seen.len() >= MOST || !seen.insert(p) {
+                continue;
+            }
+            let from = format!("[{name}+{:#x}]", i * 8);
+            log_memory(&from, p);
+            for line in strata_gpu::watch::near(p as u64, 0x100, |h| {
+                crate::hang_guard::title_of_spirv(h).and_then(crate::hang_guard::name_of_title)
+            }) {
+                log_line(&format!("near {from}={p:#x}: {line}"));
+            }
+        }
+    }
+}
+
+/// The title memory the innermost frames keep pointers to: registers a callee
+/// saved hold its callers' objects (run G277's damaged map was only there).
+fn log_stack_objects(rsp: usize) {
+    const TITLE: std::ops::Range<usize> = strata_gpu::uma::TITLE_FROM as usize..0x80_0000_0000;
+    const MOST: usize = 10;
+    let Some(bytes) = read_process_bytes(rsp, 0x300) else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, q) in bytes.chunks_exact(8).enumerate() {
+        let p = u64::from_le_bytes(q.try_into().unwrap_or_default()) as usize;
+        if TITLE.contains(&p) && seen.len() < MOST && seen.insert(p) {
+            log_memory(&format!("[RSP+{:#x}]", i * 8), p);
+        }
+    }
 }
 
 /// Reads process memory without dereferencing an address supplied by a faulting
@@ -985,10 +1121,16 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
     for off in [
         0x78usize, 0x80, 0x88, 0x90, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8, 0xf0,
     ] {
-        let v = ctx.reg(off) as u64;
+        let v = ctx.reg(off);
         if v > 0x10000 {
-            for line in strata_gpu::watch::near(v, 0x20000) {
-                log_line(&format!("near reg+{off:#x}={v:#x}: {line}"));
+            // Close by first: the wider list holds the newest only, and one
+            // small store would not be among them (run G262: 8 bytes).
+            for (what, radius) in [("at", 0x80), ("near", 0x20000)] {
+                for line in strata_gpu::watch::near(v, radius, |h| {
+                    crate::hang_guard::title_of_spirv(h).and_then(crate::hang_guard::name_of_title)
+                }) {
+                    log_line(&format!("{what} reg+{off:#x}={v:#x}: {line}"));
+                }
             }
         }
     }
@@ -996,7 +1138,7 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         0x78usize, 0x80, 0x88, 0x90, 0xa0, 0xa8, 0xb0, 0xb8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8,
         0xf0,
     ] {
-        let v = ctx.reg(off) as u64;
+        let v = ctx.reg(off);
         if v > 0x10000 {
             for line in crate::owner_check::describe(v) {
                 log_line(&format!("owner of reg+{off:#x}: {line}"));
@@ -1027,6 +1169,8 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         ("RBX", ctx.reg(0x90) as usize),
         ("RSI", ctx.reg(0xa8) as usize),
         ("RDI", ctx.reg(0xb0) as usize),
+        ("R12", ctx.reg(0xd8) as usize),
+        ("R13", ctx.reg(0xe0) as usize),
         ("R14", ctx.reg(0xe8) as usize),
         ("R15", ctx.reg(0xf0) as usize),
         ("RBX+RDI", slot),
@@ -1043,23 +1187,10 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         if at < 0x1_0000 {
             continue;
         }
-        let start = at.saturating_sub(0x40) & !0xf;
-        // The next page may be unmapped: fall back to this page's rest.
-        let page_rest = 0x1000 - (start & 0xfff);
-        if let Some(bytes) = read_process_bytes(start, 0x100)
-            .or_else(|| read_process_bytes(start, page_rest.min(0x100)))
-        {
-            log_line(&format!(
-                "memory at {name}={at:#x} ({}, title reserve: {}):",
-                describe_region(at),
-                crate::xmem_reserve::is_reserved_range(at as u64, 1)
-            ));
-            for (i, row) in bytes.chunks(16).enumerate() {
-                let hex: Vec<String> = row.iter().map(|b| format!("{b:02x}")).collect();
-                log_line(&format!("  {:#014x}: {}", start + i * 16, hex.join(" ")));
-            }
-        }
+        log_memory(name, at);
     }
+    log_pointed_at(&regs);
+    log_stack_objects(ctx.reg(CONTEXT_RSP) as usize);
     if rec.code == 0x8000_0003 {
         log_line(&format!(
             "breakpoint context: thread GetLastError={last_error} (0x{last_error:08X}), flags=0x{:08X}",
@@ -1229,6 +1360,16 @@ pub unsafe extern "system" fn hook_output_debug_string_w(text: *const u16) {
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_title_run_closes_on_a_device_loss() {
+        let game = std::path::Path::new("C:/strata/target/release/strata-cli.exe");
+        let test = std::path::Path::new("C:/strata/target/debug/deps/probe-1.exe");
+        assert!(closes_on_loss(true, false, is_test_binary(Some(game))));
+        assert!(!closes_on_loss(false, false, false));
+        assert!(!closes_on_loss(true, true, false));
+        assert!(!closes_on_loss(true, false, is_test_binary(Some(test))));
+    }
 
     #[test]
     fn describes_addresses_as_module_plus_rva() {

@@ -619,6 +619,20 @@ mod tests {
         assert_eq!(*stored.borrow(), 0x1122_3344_5566_7788u64.to_le_bytes());
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn sse4a_imm_stubs_encode_rex_and_preserve_flags() {
+        let ex = emit_extrq_imm_stub(9, 8, 4);
+        assert_eq!(&ex[..2], &[0x9C, 0x50]); // pushfq; push rax
+        assert_eq!(&ex[2..6], &[0x66, 0x4C, 0x0F, 0x7E]); // movq rax, xmm9
+        assert_eq!(&ex[ex.len() - 2..], &[0x58, 0x9D]); // pop rax; popfq
+
+        let ins = emit_insertq_imm_stub(9, 9, 4, 8);
+        assert_eq!(&ins[..4], &[0x9C, 0x50, 0x52, 0x51]); // pushfq; push rax; push rdx; push rcx
+        assert_eq!(&ins[4..8], &[0x66, 0x4C, 0x0F, 0x7E]); // movq rax, xmm9
+        assert_eq!(&ins[ins.len() - 4..], &[0x59, 0x5A, 0x58, 0x9D]); // pop rcx; rdx; rax; popfq
+    }
+
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn hardware_oracle_sse4a() {

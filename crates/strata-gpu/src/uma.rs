@@ -252,9 +252,8 @@ pub struct RebarDirectMapping {
 }
 
 /// ReBAR direct-mapped `DEVICE_LOCAL | HOST_VISIBLE` write-combined (WC) buffer
-/// tier policy. Eligible write-only/streaming buffers `>= WC_NO_BACK_MIN_BYTES`
-/// map straight into BAR VRAM without a host-RAM shadow copy (`STRATA_WC_BAR=1`
-/// / `KLBF_REBAR_DIRECT`, M6).
+/// tier policy. Eligible write-only/streaming buffers `>= WC_NO_BACK_MIN_BYTES` map
+/// straight into BAR VRAM without a host-RAM shadow copy.
 #[derive(Debug, Clone)]
 pub struct RebarWcTier {
     pub rebar_available: bool,
@@ -341,11 +340,9 @@ impl RebarWcTier {
         freed
     }
 
-    /// Constructs a `RebarWcTier` honoring `STRATA_WC_BAR`, `STRATA_WC_BAR`,
-    /// or `KLBF_REBAR_DIRECT` environment opt-in/out flags (M6).
+    /// Constructs a `RebarWcTier` honoring `STRATA_WC_BAR` environment opt-in/out flags (M6).
     pub fn from_env(rebar_available: bool, budget_bytes: u64) -> Self {
         let env_enabled = crate::envx::var("STRATA_WC_BAR")
-            .or_else(|_| crate::envx::var("KLBF_REBAR_DIRECT"))
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
         let active = match env_enabled {
@@ -782,6 +779,10 @@ pub struct UmaManager {
     /// Console VA of each allocation by its BDA, for addresses already
     /// translated.
     by_bda: std::collections::BTreeMap<u64, u64>,
+    /// Unbroken device ranges of title reservations, by console base.
+    spans: std::collections::BTreeMap<u64, crate::span::Span>,
+    /// Blocks of title memory living in the card's.
+    card: std::sync::Mutex<crate::card_home::CardHome>,
     shadow_count: usize,
     mirror_diff: bool,
     verify_mirror_diff: bool,
@@ -841,6 +842,8 @@ impl UmaManager {
             procmem: std::sync::Mutex::new(crate::procmem::ProcMemCensus::default()),
             allocations: std::collections::BTreeMap::new(),
             by_bda: std::collections::BTreeMap::new(),
+            spans: Default::default(),
+            card: Default::default(),
             shadow_count: 0,
             mirror_diff: crate::envx::var("STRATA_GPU_MIRROR_DIFF").is_ok_and(|v| v == "1")
                 || crate::envx::var("STRATA_VERIFY_MIRROR_DIFF").is_ok_and(|v| v == "1"),
@@ -1312,6 +1315,11 @@ impl UmaManager {
                 full
             })
             .unwrap_or(true);
+        // No mirrors, nothing below to copy (the walk was over every
+        // allocation).
+        if self.shadow_count == 0 {
+            return Ok(stats);
+        }
         for alloc in self.allocations.values() {
             let Some(shadow) = &alloc.shadow else {
                 continue;
@@ -1430,6 +1438,9 @@ impl UmaManager {
     ) -> Result<u64, GpuError> {
         let end = console_va.saturating_add(len);
         let mut moved = 0;
+        if self.shadow_count == 0 {
+            return Ok(moved);
+        }
         for alloc in self.allocations.values() {
             let Some(shadow) = &alloc.shadow else {
                 continue;
@@ -1639,25 +1650,83 @@ impl UmaManager {
             }
             return Ok(false);
         }
-        let Some((src, src_off)) = self.locate(src_va) else {
-            return Ok(false);
-        };
-        if src_off.saturating_add(len) > src.size {
+        self.card_writes(runner, dst_va, len);
+        self.copy_runs(runner, [(dst_va, src_va, len)])
+    }
+
+    /// Copies the rows of an image kept in memory on the GPU: `size` bytes
+    /// at each `(destination, source)`. As [`Self::gpu_copy_buffer`], all or
+    /// none: `Ok(false)` where a byte is not UMA-backed or `spans` (all the
+    /// destinations, all the sources: start and end) overlap.
+    pub fn gpu_copy_rows(
+        &self,
+        runner: &ComputeRunner,
+        rows: impl IntoIterator<Item = (u64, u64)>,
+        size: u64,
+        [dst, src]: [(u64, u64); 2],
+    ) -> Result<bool, GpuError> {
+        if dst.0 < src.1 && src.0 < dst.1 {
             return Ok(false);
         }
-        let Some((dst, dst_off)) = self.locate(dst_va) else {
-            return Ok(false);
-        };
-        if dst_off.saturating_add(len) > dst.size {
+        self.gpu_copy_runs(
+            runner,
+            rows.into_iter().map(|(d, s)| (d, s, size)),
+            [dst, src],
+        )
+    }
+
+    /// [`Self::gpu_copy_rows`] of pieces of any length: destination, source,
+    /// bytes.
+    pub fn gpu_copy_runs(
+        &self,
+        runner: &ComputeRunner,
+        runs: impl IntoIterator<Item = (u64, u64, u64)>,
+        [dst, src]: [(u64, u64); 2],
+    ) -> Result<bool, GpuError> {
+        if dst.0 < src.1 && src.0 < dst.1 {
             return Ok(false);
         }
-        runner.deferrable(|| {
-            runner.copy_buffer_regions(
-                src.buffer.buffer,
-                dst.buffer.buffer,
-                &[(src_off, dst_off, len)],
-            )
-        })?;
+        self.card_writes(runner, dst.0, dst.1 - dst.0);
+        self.copy_runs(runner, runs)
+    }
+
+    fn copy_runs(
+        &self,
+        runner: &ComputeRunner,
+        runs: impl IntoIterator<Item = (u64, u64, u64)>,
+    ) -> Result<bool, GpuError> {
+        type Copies = (ash::vk::Buffer, ash::vk::Buffer, Vec<(u64, u64, u64)>);
+        // Either range may run on from one imported buffer into the next. All
+        // of it is found before any is recorded: the caller's CPU path, which
+        // waits for the GPU, takes the whole copy or none.
+        let mut parts: Vec<Copies> = Vec::with_capacity(2);
+        for (dst_va, src_va, size) in runs {
+            let mut done = 0;
+            while done < size {
+                let (Some((src, src_off, src_left)), Some((dst, dst_off, dst_left))) = (
+                    self.buffer_at(src_va.saturating_add(done)),
+                    self.buffer_at(dst_va.saturating_add(done)),
+                ) else {
+                    return Ok(false);
+                };
+                let n = (size - done).min(src_left).min(dst_left);
+                if n == 0 {
+                    return Ok(false);
+                }
+                done += n;
+                match parts.last_mut() {
+                    Some((s, d, regions)) if (*s, *d) == (src, dst) => match regions.last_mut() {
+                        // Rows without a gap between them are one.
+                        Some(r) if (r.0 + r.2, r.1 + r.2) == (src_off, dst_off) => r.2 += n,
+                        _ => regions.push((src_off, dst_off, n)),
+                    },
+                    _ => parts.push((src, dst, vec![(src_off, dst_off, n)])),
+                }
+            }
+        }
+        for (src, dst, regions) in &parts {
+            runner.deferrable(|| runner.copy_buffer_regions(*src, *dst, regions))?;
+        }
         Ok(true)
     }
 
@@ -1682,7 +1751,20 @@ impl UmaManager {
         if dst_off.saturating_add(len) > dst.size {
             return Ok(false);
         }
-        runner.deferrable(|| runner.fill_buffer(dst.buffer.buffer, dst_off, len, value))?;
+        self.card_writes(runner, dst_va, len);
+        // Where the GPU reads it: part of it may live on the card.
+        let mut done = 0;
+        while done < len {
+            let Some((buffer, at, left)) = self.buffer_at(dst_va + done) else {
+                return Ok(false);
+            };
+            let n = left.min(len - done) & !3;
+            if n == 0 {
+                return Ok(false);
+            }
+            runner.deferrable(|| runner.fill_buffer(buffer, at, n, value))?;
+            done += n;
+        }
         Ok(true)
     }
 
@@ -1703,7 +1785,24 @@ impl UmaManager {
         if dst_off.saturating_add(8) > dst.size {
             return Ok(false);
         }
-        runner.deferrable(|| runner.update_buffer_u64(dst.buffer.buffer, dst_off, value))?;
+        self.card_writes(runner, dst_va, 8);
+        // The title may wait for this value and read what was written before:
+        // that goes to title memory first, and so does the value itself.
+        runner.card_back_now()?;
+        let Some((buffer, at, _)) = self.buffer_at(dst_va).filter(|b| b.2 >= 8) else {
+            return Ok(false);
+        };
+        runner.deferrable(|| runner.update_buffer_u64(buffer, at, value))?;
+        // The title may take the value and put another there: it must not
+        // count as something still to send back.
+        let va = dst.console_va + dst_off;
+        let reference = self.card().reference(va);
+        if let Some((reference, at)) = reference {
+            runner.deferrable(|| runner.update_buffer_u64(reference, at, value))?;
+        }
+        if buffer != dst.buffer.buffer {
+            runner.deferrable(|| runner.update_buffer_u64(dst.buffer.buffer, dst_off, value))?;
+        }
         Ok(true)
     }
 
@@ -1717,7 +1816,11 @@ impl UmaManager {
         size: u64,
     ) -> Result<&UmaAllocation, GpuError> {
         let aligned_size = checked_host_allocation_size(size, runner.min_host_pointer_alignment)?;
-        let raw = os_alloc_host_pages_at(requested_va, aligned_size as usize);
+        let raw = if requested_va == 0 {
+            os_alloc_clear_of_device(aligned_size as usize)
+        } else {
+            os_alloc_host_pages_at(requested_va, aligned_size as usize)
+        };
         self.adopt_fresh_pages(runner, raw, aligned_size)
     }
 
@@ -1769,10 +1872,23 @@ impl UmaManager {
             }
         };
         let console_va = raw as u64;
+        // A device range of its own, so that what shaders read of it can live
+        // on the card as reservations' memory does ([`crate::card_home`]).
+        // Without one the title's tables of its deformation networks (24 MiB,
+        // read hundreds of times a frame) stayed in title memory (run G284).
+        const WORTH: u64 = 1 << 20;
+        let host_bda = if aligned_size >= WORTH
+            && (console_va | aligned_size) % crate::card_home::BLOCK == 0
+        {
+            self.open_span(runner, console_va, aligned_size);
+            self.show_in_span(runner, console_va, &buf)
+        } else {
+            buf.bda
+        };
         self.address_space.register(MemoryRegion {
             console_base: console_va,
             size: aligned_size,
-            host_bda: buf.bda,
+            host_bda,
             kind: BackingKind::ZeroCopyHost,
             last_gpu_write_epoch: 0,
         });
@@ -1781,7 +1897,7 @@ impl UmaManager {
             UmaAllocation {
                 console_va,
                 size: aligned_size,
-                host_bda: buf.bda,
+                host_bda,
                 kind: BackingKind::ZeroCopyHost,
                 raw_host_ptr: Some(raw),
                 owns_host_pages: true,
@@ -1815,10 +1931,11 @@ impl UmaManager {
         // SAFETY: committed and aligned per the caller's contract.
         let buf = unsafe { runner.import_host_bda_buffer(host_ptr, size)? };
         let console_va = host_ptr as u64;
+        let host_bda = self.show_in_span(runner, console_va, &buf);
         self.address_space.register(MemoryRegion {
             console_base: console_va,
             size,
-            host_bda: buf.bda,
+            host_bda,
             kind: BackingKind::ZeroCopyHost,
             last_gpu_write_epoch: 0,
         });
@@ -1827,7 +1944,7 @@ impl UmaManager {
             UmaAllocation {
                 console_va,
                 size,
-                host_bda: buf.bda,
+                host_bda,
                 kind: BackingKind::ZeroCopyHost,
                 raw_host_ptr: Some(host_ptr),
                 owns_host_pages: false,
@@ -1838,6 +1955,138 @@ impl UmaManager {
         self.index_bda(console_va);
         crate::memory_stack::bump_mapping_gen();
         Ok(&self.allocations[&console_va])
+    }
+
+    /// Gives the reservation `[base, base + len)` one unbroken device range:
+    /// chunks of it imported from now on are placed in that
+    /// ([`crate::span`]). No effect when it has one, or on a device without.
+    pub fn open_span(&mut self, runner: &ComputeRunner, base: u64, len: u64) {
+        if runner.spans() {
+            self.spans
+                .entry(base)
+                .or_insert_with(|| crate::span::Span::new(len));
+        }
+    }
+
+    /// Ends the device range of the reservation at `base`, whose imports are
+    /// all freed.
+    pub fn close_span(&mut self, runner: &ComputeRunner, base: u64) {
+        if let Some(span) = self.spans.remove(&base) {
+            span.free(runner);
+        }
+    }
+
+    /// Where the 64 KiB block at `va` is imported and shown, if it is title
+    /// memory shown in a span.
+    fn card_place(&self, va: u64) -> Option<crate::card_home::Place> {
+        let (&start, a) = self.allocations.range(..=va).next_back()?;
+        let offset = va - start;
+        if a.host_bda == a.buffer.bda
+            || a.kind != BackingKind::ZeroCopyHost
+            || offset + crate::card_home::BLOCK > a.size
+        {
+            return None;
+        }
+        let (&base, span) = self.spans.range(..=va).next_back()?;
+        let (buffer, span_offset, _) = span.buffer_at(va - base)?;
+        Some(crate::card_home::Place {
+            import: a.buffer.buffer,
+            import_bda: a.buffer.bda + offset,
+            memory: a.buffer.memory,
+            offset,
+            span: buffer,
+            span_offset,
+        })
+    }
+
+    fn card(&self) -> std::sync::MutexGuard<'_, crate::card_home::CardHome> {
+        self.card.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A shader reads `[addr, addr + len)` (console or device address).
+    pub fn card_reads(&self, addr: u64, len: u64) -> crate::card_home::Seen {
+        match self.console_va_of(addr) {
+            Some(va) => self.card().reads(va, len),
+            None => Default::default(),
+        }
+    }
+
+    /// The GPU is about to write there: into title memory, whatever of it
+    /// lives on the card ([`crate::card_home`]).
+    pub fn card_writes(&self, runner: &ComputeRunner, addr: u64, len: u64) {
+        if let Some(va) = self.console_va_of(addr) {
+            // Every write of the card passes here. (A larger one is a view of
+            // a shader's, noted by its name.) The copies of texture rows were
+            // not in the crash reports of runs G290 and G292.
+            if len <= 1 << 20 {
+                crate::watch::note("write on the card", va, len);
+            }
+            self.card()
+                .gpu_writes(runner, va, len, &|b| self.card_place(b));
+        }
+    }
+
+    /// Between two command lists: the blocks to watch, if any. The caller
+    /// watches them without this lock, then calls [`Self::card_apply`].
+    pub fn card_plan(&self, runner: &ComputeRunner) -> Option<Vec<crate::card_home::Watch>> {
+        self.card().plan(runner, &|b| self.card_place(b))
+    }
+
+    pub fn card_apply(
+        &self,
+        runner: &ComputeRunner,
+        watched: Vec<(crate::card_home::Watch, crate::card_home::Watched)>,
+    ) {
+        self.card().apply(runner, watched, &|b| self.card_place(b));
+    }
+
+    /// The span holding `[va, va + size)` and the offset into it.
+    fn span_at(&mut self, va: u64, size: u64) -> Option<(&mut crate::span::Span, u64)> {
+        let (&base, span) = self.spans.range_mut(..=va).next_back()?;
+        let off = va - base;
+        (off.checked_add(size)? <= span.len).then_some((span, off))
+    }
+
+    /// The console VA a device address inside a span stands for, imported
+    /// there or not.
+    fn span_va(&self, addr: u64) -> Option<u64> {
+        self.spans
+            .iter()
+            .find_map(|(base, s)| s.offset_of(addr).map(|off| base + off))
+    }
+
+    /// Shows `buf`, the import of `[va, va + size)`, in its reservation's span
+    /// and returns the device address the title's memory has: its own when
+    /// there is no span or the driver refuses.
+    fn show_in_span(&mut self, runner: &ComputeRunner, va: u64, buf: &BdaBuffer) -> u64 {
+        let mut title = Vec::new();
+        match self.span_at(va, buf.size) {
+            None => return buf.bda,
+            Some((span, off)) if span.needs_part(off) => {
+                title.extend(self.spans.iter().map(|(&b, s)| (b, s.len)));
+                title.extend(self.allocations.values().map(|a| (a.console_va, a.size)));
+                title.extend(crate::span::reserved());
+            }
+            Some(_) => {}
+        }
+        self.card()
+            .forget(runner, va, buf.size, &|b| self.card_place(b));
+        let Some((span, off)) = self.span_at(va, buf.size) else {
+            return buf.bda;
+        };
+        match span.bind(runner, off, buf.size, Some(buf), &title) {
+            Ok(bda) => bda,
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    eprintln!(
+                        "[strata-gpu] span: {va:#x}+{:#x} not bound ({e:?}): GPU buffers crossing out of it are broken",
+                        buf.size
+                    );
+                }
+                buf.bda
+            }
+        }
     }
 
     /// The Tier 1 import (title memory imported in place) covering `va`:
@@ -1857,16 +2106,119 @@ impl UmaManager {
     /// the memory it found. The old import is freed once GPU work using it
     /// is done.
     ///
+    /// The new one must have the old one's device address: V#s, root
+    /// arguments and pointers the title already holds were made from it. A
+    /// driver gives it back once the old import is gone, but not while GPU
+    /// work keeps that alive or after another allocation took it (RX 580:
+    /// every import renewed with work pending moved, and nothing says so:
+    /// shaders read freed memory). So it is asked for until it comes back.
+    ///
     /// # Safety
     /// `base..base + size` is committed read/write memory that stays
     /// committed until this allocation is freed.
     pub unsafe fn reimport_identity(&mut self, runner: &ComputeRunner, base: u64) -> bool {
+        if runner.is_device_lost() {
+            return false;
+        }
         let Some((base, size)) = self.identity_import_at(base) else {
             return false;
         };
+        let was = self.bda_of(base);
+        let _ = runner.wait_in_flight();
+        // In a span the new import takes the old one's place at once.
+        if self.span_at(base, size).is_some()
+            && self.allocations[&base].host_bda != self.allocations[&base].buffer.bda
+        {
+            // SAFETY: the caller's contract.
+            if let Ok(new) = unsafe { runner.import_host_bda_buffer(base as *mut u8, size) } {
+                if Some(self.show_in_span(runner, base, &new)) == was
+                    && let Some(a) = self.allocations.get_mut(&base)
+                {
+                    let old = std::mem::replace(&mut a.buffer, new);
+                    runner.free_bda_buffer(old);
+                    crate::memory_stack::bump_mapping_gen();
+                    return true;
+                }
+                runner.free_bda_buffer(new);
+            }
+        }
         self.free_allocation(runner, base);
         // SAFETY: the caller's contract.
-        unsafe { self.xmem_import_committed_identity(runner, base as *mut u8, size) }.is_ok()
+        match unsafe { self.xmem_import_committed_identity(runner, base as *mut u8, size) } {
+            Ok(_) => {
+                if self.bda_of(base) != was {
+                    // SAFETY: the caller's contract.
+                    unsafe { self.restore_address(runner, base, size, was) };
+                }
+                true
+            }
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    let lost = runner.is_device_lost();
+                    eprintln!(
+                        "[strata-gpu] reimport_identity({base:#x}, {size:#x}) failed (device_lost={lost}): {e:?}"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Imports `base` again until it has the device address `was`, keeping
+    /// each miss until then so the driver offers another.
+    ///
+    /// # Safety
+    /// As [`Self::reimport_identity`].
+    unsafe fn restore_address(
+        &mut self,
+        runner: &ComputeRunner,
+        base: u64,
+        size: u64,
+        was: Option<u64>,
+    ) {
+        const TRIES: usize = 8;
+        let mut misses = Vec::new();
+        for _ in 0..TRIES {
+            if let Some(a) = self.allocations.remove(&base) {
+                self.by_bda.remove(&a.host_bda);
+                self.address_space.remove_region(base);
+                misses.push(a);
+            }
+            // SAFETY: the caller's contract.
+            let made =
+                unsafe { self.xmem_import_committed_identity(runner, base as *mut u8, size) };
+            if made.is_err() || self.bda_of(base) == was {
+                break;
+            }
+        }
+        // Refused (host memory to pin ran out): the last one made serves.
+        if !self.allocations.contains_key(&base)
+            && let Some(a) = misses.pop()
+        {
+            self.address_space.register(MemoryRegion {
+                console_base: base,
+                size,
+                host_bda: a.host_bda,
+                kind: BackingKind::ZeroCopyHost,
+                last_gpu_write_epoch: 0,
+            });
+            self.allocations.insert(base, a);
+            self.index_bda(base);
+        }
+        for a in misses {
+            a.free(runner);
+        }
+        crate::memory_stack::bump_mapping_gen();
+        let now = self.bda_of(base);
+        if now != was {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                eprintln!(
+                    "[strata-gpu] import at {base:#x} moved from {was:x?} to {now:x?}: views made before it are stale"
+                );
+            }
+        }
     }
 
     /// Tier 2 for committed title memory at a fixed address (a chunk of an
@@ -2022,16 +2374,84 @@ impl UmaManager {
             .find(|a| addr >= a.host_bda && addr < a.host_bda + a.size)
             .map(|a| (a, addr - a.host_bda));
         if hit.is_none() {
-            crate::pin_demand::missed(addr);
+            crate::pin_demand::missed(self.span_va(addr).unwrap_or(addr));
         }
         hit
+    }
+
+    /// Whether `addr` is a device address of a live allocation, and not a
+    /// console VA. The two share one number space: the title reserves
+    /// addresses above 4 GiB for itself and the driver places its buffers
+    /// there too ([`TITLE_FROM`] keeps them apart), so code that takes `addr`
+    /// for title memory has to ask first.
+    pub fn is_device_address(&self, addr: u64) -> bool {
+        self.locate(addr)
+            .is_some_and(|(a, off)| a.console_va + off != addr)
+    }
+
+    /// An allocation whose console range shares numbers with the device range
+    /// of another one: [`Self::locate`] then finds the wrong one for a device
+    /// address, and a store through it lands in unrelated title memory.
+    fn ambiguous_with(&self, a: &UmaAllocation) -> Option<(u64, u64)> {
+        let meet = |a: u64, a_len: u64, b: u64, b_len: u64| {
+            a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+        };
+        self.allocations
+            .values()
+            .find(|b| {
+                b.console_va != a.console_va
+                    && (meet(a.host_bda, a.size, b.console_va, b.size)
+                        || meet(b.host_bda, b.size, a.console_va, a.size))
+            })
+            .map(|b| (b.console_va, b.host_bda))
     }
 
     /// Indexes the allocation at `console_va` by its BDA.
     fn index_bda(&mut self, console_va: u64) {
         if let Some(a) = self.allocations.get(&console_va) {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.load(std::sync::atomic::Ordering::Relaxed) < 16
+                && let Some((va, bda)) = self.ambiguous_with(a)
+            {
+                SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!(
+                    "[strata-gpu] address clash: title {console_va:#x} (device {:#x})+{:#x} and title {va:#x} (device {bda:#x}) share numbers; device addresses there resolve to the wrong memory",
+                    a.host_bda, a.size
+                );
+            }
             self.by_bda.insert(a.host_bda, console_va);
         }
+    }
+
+    /// The CPU address of the 64 KiB at `page` (a console VA or a GPU BDA), if
+    /// every address there is found in one allocation without another view.
+    pub fn plain_window(&self, page: u64) -> Option<u64> {
+        const SIZE: u64 = 64 << 10;
+        let (a, off) = self.locate(page)?;
+        let (start, end) = (page - off, page.checked_add(SIZE)?);
+        if off + SIZE > a.size {
+            return None;
+        }
+        // Another one would be found first for part of it.
+        let inner = if start == a.console_va {
+            self.allocations.range(page + 1..end).next().is_some()
+        } else {
+            self.by_bda.range(page + 1..end).next().is_some()
+                || self
+                    .allocations
+                    .range(..end)
+                    .rev()
+                    .take(8)
+                    .any(|(_, x)| x.console_va + x.size > page)
+        };
+        if inner
+            || self
+                .address_space
+                .has_secondary_view(a.console_va + off, SIZE)
+        {
+            return None;
+        }
+        Some(a.cpu_ptr()? as u64 + off)
     }
 
     /// The CPU address of `addr`, a console VA or a GPU BDA.
@@ -2061,7 +2481,31 @@ impl UmaManager {
     /// arguments) bind directly, without a copy.
     pub fn buffer_at(&self, addr: u64) -> Option<(ash::vk::Buffer, u64, u64)> {
         let (a, off) = self.locate(addr)?;
-        Some((a.buffer.buffer, off, a.size - off))
+        self.span_buffer(a, off)
+            .or(Some((a.buffer.buffer, off, a.size - off)))
+    }
+
+    /// The span's buffer at `off` into `a`, when `a` is shown in one, with
+    /// the bytes left before the first chunk not imported.
+    fn span_buffer(&self, a: &UmaAllocation, off: u64) -> Option<(ash::vk::Buffer, u64, u64)> {
+        if a.host_bda == a.buffer.bda {
+            return None;
+        }
+        let at = a.console_va + off;
+        let (&base, span) = self.spans.range(..=at).next_back()?;
+        let (buffer, offset, left) = span.buffer_at(at - base)?;
+        let limit = at.saturating_add(left);
+        let mut end = a.console_va + a.size;
+        for next in self.allocations.range(end..).map(|(_, n)| n) {
+            if end >= limit
+                || next.console_va != end
+                || next.host_bda != a.host_bda + (end - a.console_va)
+            {
+                break;
+            }
+            end += next.size;
+        }
+        Some((buffer, offset, end.min(limit) - at))
     }
 
     /// The console VA of `addr` (a console VA or a GPU BDA).
@@ -2097,6 +2541,20 @@ impl UmaManager {
                 crate::dirty_log::unwatch(alloc.console_va);
             }
             self.address_space.remove_region(alloc.console_va);
+            self.card()
+                .forget(runner, alloc.console_va, alloc.size, &|b| {
+                    self.card_place(b)
+                });
+            // Out of the span before its memory goes.
+            if alloc.host_bda != alloc.buffer.bda
+                && let Some((span, off)) = self.span_at(alloc.console_va, alloc.size)
+            {
+                let _ = runner.wait_in_flight();
+                let _ = span.bind(runner, off, alloc.size, None, &[]);
+            }
+            if alloc.owns_host_pages {
+                self.close_span(runner, alloc.console_va);
+            }
             self.lazy_readback
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2110,6 +2568,7 @@ impl UmaManager {
 
     /// Free all tracked Vulkan buffers and host virtual memory blocks cleanly.
     pub fn destroy_all(&mut self, runner: &ComputeRunner) {
+        self.card().destroy(runner);
         self.by_bda.clear();
         for (_, alloc) in std::mem::take(&mut self.allocations) {
             if let Some((logical, charge)) = alloc.shadow.as_ref().and_then(|s| s.admission) {
@@ -2120,6 +2579,9 @@ impl UmaManager {
                 crate::dirty_log::unwatch(alloc.console_va);
             }
             alloc.free(runner);
+        }
+        for span in std::mem::take(&mut self.spans).into_values() {
+            span.free(runner);
         }
         self.address_space = AddressSpace::new();
         *self
@@ -2282,13 +2744,12 @@ pub fn release_low_va_spare() -> bool {
 }
 
 /// console's 32-bit graphics memory is placed with `VirtualAlloc2` address
-/// requirements (VIctory-xmem `address_range`).
+/// requirements.
 pub fn os_alloc_host_pages_below(highest: u64, size: usize, commit: bool) -> *mut u8 {
     os_alloc_host_pages_below_aligned(highest, size, 0, commit)
 }
 
-/// Like [`os_alloc_host_pages_below`], with an optional power-of-two base
-/// `alignment` (e.g. `2 << 20` for `XMEM_2MB_ALIGN` / 2 MiB pages, matching Darner).
+/// Like [`os_alloc_host_pages_below`], with an optional power-of-two base `alignment`.
 pub fn os_alloc_host_pages_below_aligned(
     highest: u64,
     size: usize,
@@ -2529,6 +2990,31 @@ mod low_va {
     }
 }
 
+/// Where the title's 64-bit memory begins: above the numbers the driver gives
+/// its device addresses. An RX 580 gave 0x3_0000_0000 to 0x9_e3a0_0000 so far;
+/// with the main heap at 0x9_0000_0000, Strata's scratch arenas got device
+/// addresses inside it, and lookups of those found the heap (run G256).
+pub const TITLE_FROM: u64 = 0x10_0000_0000;
+/// The title's main heap: its first 64-bit claim (runs G28-G39).
+pub const MAIN_HEAP: std::ops::Range<u64> = TITLE_FROM..TITLE_FROM + 0x48a0_0000;
+
+/// Host pages at an address of Strata's choice, for memory title and device
+/// addresses are looked up beside: above the numbers the driver gives its
+/// device addresses (0x3_0000_0000 to 0xf_ffff_ffff seen on an RX 580) and the
+/// title's own windows (from 0x40_0000_0000). Placed by Windows, the scratch
+/// arenas landed on the numbers of the title's descriptor heap: every
+/// descriptor table then read as zeros, and no light pass ran (run G254).
+fn os_alloc_clear_of_device(size: usize) -> *mut u8 {
+    const FROM: u64 = 0x80_0000_0000;
+    const TO: u64 = (1 << 40) - 1;
+    let p = os_alloc_host_pages_in_range(FROM, TO, size, 0, true);
+    if p.is_null() {
+        os_alloc_host_pages(size)
+    } else {
+        p
+    }
+}
+
 /// Host pages at `addr` (any address when 0).
 fn os_alloc_host_pages_at(addr: u64, size: usize) -> *mut u8 {
     if addr == 0 {
@@ -2661,6 +3147,35 @@ mod tests {
     }
 
     #[test]
+    fn a_device_address_is_told_from_title_memory() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("SKIPPED device address: no Vulkan device");
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("SKIPPED device address: no VK_EXT_external_memory_host");
+            return;
+        }
+        let mut uma = UmaManager::new();
+        let va = 0x9000_0000;
+        let bda = uma
+            .alloc_shadowed_mirror(&runner, va, 1 << 20)
+            .unwrap()
+            .host_bda;
+        assert!(uma.is_device_address(bda + 0x100));
+        assert!(!uma.is_device_address(va + 0x100));
+        assert!(!uma.is_device_address(0x7_0000_1234_0000));
+        assert!(uma.ambiguous_with(&uma.allocations[&va]).is_none());
+        // Title memory at the very numbers of that buffer's device address.
+        uma.alloc_shadowed_mirror(&runner, bda, 1 << 20).unwrap();
+        assert_eq!(
+            uma.ambiguous_with(&uma.allocations[&va]).map(|c| c.0),
+            Some(bda)
+        );
+        uma.destroy_all(&runner);
+    }
+
+    #[test]
     fn sparse_gpu_readback_preserves_pending_cpu_bytes_in_the_same_word() {
         let Ok(runner) = ComputeRunner::new() else {
             eprintln!("SKIPPED mirror_diff: no Vulkan device");
@@ -2704,6 +3219,495 @@ mod tests {
         assert_eq!(uma.transfer_stats().readback_bytes, 2);
         runner.free_bda_buffer(upload);
         uma.destroy_all(&runner);
+    }
+
+    /// Runs the indirect clamp over one draw at the device address `cmd`:
+    /// the shader reads and writes its first two dwords.
+    fn clamp_at(runner: &ComputeRunner, cmd: u64) {
+        let mut entry = runner.alloc_bda_buffer(16).unwrap();
+        // SAFETY: 16 host-visible bytes, no GPU work pending on them.
+        unsafe {
+            entry.as_mut_slice::<u64>(2)[0] = cmd;
+            entry.as_mut_slice::<u32>(4)[2..4].copy_from_slice(&[64, 2]);
+        }
+        let mut push = [0u8; 16];
+        push[..8].copy_from_slice(&entry.bda.to_le_bytes());
+        push[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let spv: Vec<u32> = strata_runtime_shaders::CLAMP_INDIRECT_SPV
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .collect();
+        runner.dispatch_spirv(&spv, &push, [1, 1, 1]).unwrap();
+        runner.free_bda_buffer(entry);
+    }
+
+    #[test]
+    fn a_gpu_store_crosses_from_one_chunk_into_the_next() {
+        const CHUNK: u64 = 2 << 20;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 || !runner.spans() {
+            eprintln!("skipped: no sparse buffers or host imports");
+            return;
+        }
+        let host = os_alloc_host_pages(3 * CHUNK as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        uma.open_span(&runner, base, 3 * CHUNK);
+        // Imported out of order, as a title touches its memory.
+        for i in [2, 0, 1] {
+            // SAFETY: committed above, freed after `destroy_all`.
+            unsafe {
+                uma.xmem_import_committed_identity(&runner, (base + i * CHUNK) as *mut u8, CHUNK)
+            }
+            .unwrap();
+        }
+        let gpu = uma.bda_of(base).unwrap();
+        for i in 1..3 {
+            assert_eq!(uma.bda_of(base + i * CHUNK), Some(gpu + i * CHUNK));
+        }
+        assert_eq!(uma.console_va_of(gpu + CHUNK + 8), Some(base + CHUNK + 8));
+
+        // The draw's first dword ends chunk 0 and its second starts chunk 1.
+        let cross = |va: u64| (va - 4) as *mut [u32; 4];
+        let check = |uma: &UmaManager, va: u64| {
+            // SAFETY: inside the three chunks; the dispatch has finished.
+            unsafe { cross(va).write_volatile([91, 8, 7, 11]) };
+            clamp_at(&runner, uma.bda_of(va - 4).unwrap());
+            assert_eq!(unsafe { cross(va).read_volatile() }, [64, 2, 7, 11]);
+        };
+        check(&uma, base + CHUNK);
+        check(&uma, base + 2 * CHUNK);
+
+        // Fixed-function reads and copies see it unbroken too.
+        assert_eq!(uma.buffer_at(base + 8).unwrap().2, 3 * CHUNK - 8);
+        // SAFETY: inside the three chunks.
+        unsafe { cross(base + CHUNK).write_volatile([1, 2, 3, 4]) };
+        assert!(
+            uma.gpu_copy_buffer(&runner, base + 2 * CHUNK - 4, base + CHUNK - 4, 16)
+                .unwrap()
+        );
+        runner.wait_in_flight().unwrap();
+        assert_eq!(
+            unsafe { cross(base + 2 * CHUNK).read_volatile() },
+            [1, 2, 3, 4]
+        );
+
+        // A renewed import keeps its address and still joins its neighbours.
+        // SAFETY: the range stays committed.
+        assert!(unsafe { uma.reimport_identity(&runner, base + CHUNK) });
+        assert_eq!(uma.bda_of(base + CHUNK), Some(gpu + CHUNK));
+        check(&uma, base + CHUNK);
+        check(&uma, base + 2 * CHUNK);
+
+        // With the next chunk gone, the store past the end goes nowhere.
+        assert!(uma.free_allocation(&runner, base + CHUNK));
+        // SAFETY: as above.
+        unsafe { cross(base + CHUNK).write_volatile([91, 8, 7, 11]) };
+        clamp_at(&runner, gpu + CHUNK - 4);
+        assert_eq!(
+            unsafe { cross(base + CHUNK).read_volatile() },
+            [0, 8, 7, 11],
+            "the instance count reads 0, and the shader zeroes such a draw"
+        );
+        assert!(!runner.is_device_lost());
+
+        assert!(uma.free_allocation(&runner, base));
+        assert!(uma.free_allocation(&runner, base + 2 * CHUNK));
+        uma.close_span(&runner, base);
+        uma.destroy_all(&runner);
+        os_free_host_pages(host, 3 * CHUNK as usize);
+    }
+
+    /// The changes told are the process's: tests of them take turns.
+    fn one_card_home() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Title memory shaders read moves to the card, and what the title or the
+    /// GPU writes is still seen by both.
+    #[test]
+    fn blocks_live_on_the_card_and_see_every_write() {
+        let _turn = one_card_home();
+        use crate::card_home::{BLOCK, changed};
+        const LEN: u64 = 2 << 20;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 || !runner.spans() {
+            eprintln!("skipped: no sparse buffers or host imports");
+            return;
+        }
+        let host = os_alloc_host_pages(LEN as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        uma.open_span(&runner, base, LEN);
+        // SAFETY: committed above, freed after `destroy_all`.
+        unsafe { uma.xmem_import_committed_identity(&runner, host, LEN) }.unwrap();
+        let block = base + 3 * BLOCK;
+        // SAFETY: inside the import; no work of the test runs meanwhile.
+        let put = |at: u64, v: u32| unsafe { (at as *mut u32).write_volatile(v) };
+        let get = |at: u64| unsafe { (at as *const u32).read_volatile() };
+        for i in 0..LEN / 4 {
+            put(base + 4 * i, i as u32);
+        }
+        let mut out = runner.alloc_bda_buffer(16).unwrap();
+        // What the GPU reads at a title address.
+        let mut seen = |uma: &UmaManager, va: u64| {
+            let (buffer, at, _) = uma.buffer_at(va).unwrap();
+            runner
+                .copy_buffer_regions(buffer, out.buffer, &[(at, 0, 4)])
+                .unwrap();
+            runner.flush_batch().unwrap();
+            runner.wait_in_flight().unwrap();
+            // SAFETY: the copy has finished.
+            let read = unsafe { out.as_mut_slice::<u32>(1) };
+            read[0]
+        };
+        let tick = |uma: &UmaManager| {
+            if let Some(w) = uma.card_plan(&runner) {
+                uma.card_apply(
+                    &runner,
+                    w.into_iter().map(|w| (w, Some(Vec::new()))).collect(),
+                );
+            }
+            runner.flush_batch().unwrap();
+        };
+        // Read for a while: moved. A write nobody tells of is not seen then,
+        // which says where the GPU reads.
+        let address = uma.bda_of(block);
+        let settle = |uma: &UmaManager| {
+            for _ in 0..80 {
+                uma.card_reads(block + 100, 64);
+                tick(uma);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        settle(&uma);
+        put(block, 7);
+        assert_eq!(seen(&uma, block), (3 * BLOCK / 4) as u32, "not on the card");
+        assert_eq!(uma.bda_of(block), address);
+        assert_eq!(seen(&uma, block - 4), (3 * BLOCK / 4) as u32 - 1);
+        assert_eq!(seen(&uma, block + BLOCK), (4 * BLOCK / 4) as u32);
+
+        // Told of, it is there before the next work.
+        changed(block + 8);
+        tick(&uma);
+        assert_eq!(seen(&uma, block), 7);
+        put(block, 8);
+        assert_eq!(seen(&uma, block), 7, "still on the card");
+
+        // A write of the GPU stays on the card and goes to title memory too,
+        // without what the CPU wrote there meanwhile.
+        assert!(uma.gpu_fill_buffer(&runner, block + 4, 4, 99).unwrap());
+        runner.flush_batch().unwrap();
+        assert_eq!((get(block), get(block + 4)), (8, 99));
+        assert_eq!((seen(&uma, block), seen(&uma, block + 4)), (7, 99));
+        changed(block);
+        tick(&uma);
+        assert_eq!((seen(&uma, block), seen(&uma, block + 4)), (8, 99));
+        assert_eq!((get(block), get(block + 4)), (8, 99));
+
+        // The import goes while a block of it is on the card.
+        let other = base + 10 * BLOCK;
+        for _ in 0..80 {
+            uma.card_reads(other, 4);
+            tick(&uma);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        put(other, 1);
+        assert_ne!(seen(&uma, other), 1, "not on the card");
+        // SAFETY: the range stays committed.
+        assert!(unsafe { uma.reimport_identity(&runner, base) });
+        assert_eq!(uma.bda_of(block), address);
+        assert_eq!(seen(&uma, other), 1);
+
+        assert!(!runner.is_device_lost());
+        runner.free_bda_buffer(out);
+        uma.destroy_all(&runner);
+        os_free_host_pages(host, LEN as usize);
+    }
+
+    /// Blocks the CPU and the GPU both write all the time, to words beside
+    /// each other, come to live on the card; neither side ever misses or
+    /// undoes a write of the other, wherever a block is.
+    #[test]
+    fn blocks_shaders_write_live_on_the_card() {
+        let _turn = one_card_home();
+        use crate::card_home::{BLOCK, changed};
+        const LEN: u64 = 2 << 20;
+        const BLOCKS: u64 = LEN / BLOCK;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 || !runner.spans() {
+            eprintln!("skipped: no sparse buffers or host imports");
+            return;
+        }
+        let host = os_alloc_host_pages(LEN as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        uma.open_span(&runner, base, LEN);
+        // SAFETY: committed above, freed after `destroy_all`.
+        unsafe { uma.xmem_import_committed_identity(&runner, host, LEN) }.unwrap();
+        let words = (LEN / 4) as usize;
+        let mut model = vec![0u32; words];
+        let mut out = runner.alloc_bda_buffer(LEN).unwrap();
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            u64::from(seed)
+        };
+        let begun = std::time::Instant::now();
+        let (mut rounds, mut on_card) = (0u32, 0);
+        while begun.elapsed() < std::time::Duration::from_secs(9) {
+            rounds += 1;
+            let batch = runner.open_batch_always();
+            for _ in 0..1 + next() % 3 {
+                for block in 0..BLOCKS {
+                    uma.card_reads(base + block * BLOCK, BLOCK);
+                }
+                if let Some(w) = uma.card_plan(&runner) {
+                    uma.card_apply(
+                        &runner,
+                        w.into_iter().map(|w| (w, Some(Vec::new()))).collect(),
+                    );
+                }
+                for _ in 0..next() % 12 {
+                    let (word, v) = ((next() % (words as u64)) as usize, next() as u32);
+                    let at = base + word as u64 * 4;
+                    match next() % 8 {
+                        // The title: even words. Told before it is made, as a
+                        // page fault does.
+                        0..=2 => {
+                            let at = at & !7;
+                            changed(at);
+                            // SAFETY: inside the import; the GPU writes odd
+                            // words only.
+                            unsafe { (at as *mut u32).write_volatile(v) };
+                            model[word & !1] = v;
+                        }
+                        // The GPU: odd ones, a view of all of it named as
+                        // the title's shaders have.
+                        3..=5 => {
+                            uma.card_writes(&runner, base, LEN);
+                            assert!(uma.gpu_fill_buffer(&runner, at | 4, 4, v).unwrap());
+                            model[word | 1] = v;
+                        }
+                        // From one place to another.
+                        6 => {
+                            let to = (next() % (words as u64)) as usize | 1;
+                            let from = word | 1;
+                            let [d, s] = [to, from].map(|w| base + w as u64 * 4);
+                            if to != from {
+                                assert!(uma.gpu_copy_buffer(&runner, d, s, 4).unwrap());
+                                model[to] = model[from];
+                            }
+                        }
+                        // Sent in between.
+                        _ => runner.flush_batch_async().unwrap(),
+                    }
+                }
+            }
+            drop(batch);
+            runner.flush_batch().unwrap();
+            // SAFETY: nothing runs.
+            let title = unsafe { std::slice::from_raw_parts(host.cast::<u32>(), words) };
+            let wrong = (0..words).find(|&i| title[i] != model[i]);
+            assert_eq!(wrong, None, "title memory, round {rounds}");
+            // Every write told of is on the card with the next look.
+            if let Some(w) = uma.card_plan(&runner) {
+                uma.card_apply(
+                    &runner,
+                    w.into_iter().map(|w| (w, Some(Vec::new()))).collect(),
+                );
+            }
+            let (buffer, at, left) = uma.buffer_at(base).unwrap();
+            assert!(left >= LEN);
+            runner
+                .copy_buffer_regions(buffer, out.buffer, &[(at, 0, LEN)])
+                .unwrap();
+            runner.flush_batch().unwrap();
+            // SAFETY: the copy is done.
+            let card = unsafe { out.as_mut_slice::<u32>(words) };
+            let wrong = (0..words).find(|&i| card[i] != model[i]);
+            assert_eq!(wrong, None, "what the GPU reads, round {rounds}");
+            on_card = on_card.max(runner.blocks_owned());
+        }
+        assert_eq!(on_card as u64, BLOCKS, "not on the card in {rounds} rounds");
+        eprintln!("{rounds} rounds");
+        // Its import may go at any time, and leaves title memory whole.
+        assert!(uma.gpu_fill_buffer(&runner, base + 4, 4, 1234).unwrap());
+        // SAFETY: the range stays committed.
+        assert!(unsafe { uma.reimport_identity(&runner, base) });
+        // SAFETY: nothing runs.
+        assert_eq!(unsafe { ((base + 4) as *const u32).read_volatile() }, 1234);
+        assert_eq!(runner.blocks_owned(), 0);
+        assert!(!runner.is_device_lost());
+        runner.free_bda_buffer(out);
+        uma.destroy_all(&runner);
+        os_free_host_pages(host, LEN as usize);
+    }
+
+    /// The title may read what the GPU wrote as soon as a label written after
+    /// it is there, though the batch still runs.
+    #[test]
+    fn a_label_comes_after_what_was_written_before_it() {
+        let _turn = one_card_home();
+        use crate::card_home::BLOCK;
+        const LEN: u64 = 2 << 20;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 || !runner.spans() {
+            eprintln!("skipped: no sparse buffers or host imports");
+            return;
+        }
+        let host = os_alloc_host_pages(LEN as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        uma.open_span(&runner, base, LEN);
+        // SAFETY: committed above, freed after `destroy_all`.
+        unsafe { uma.xmem_import_committed_identity(&runner, host, LEN) }.unwrap();
+        let (data, label) = (base, base + 4 * BLOCK);
+        // SAFETY: inside the import.
+        let get = |at: u64| unsafe { (at as *const u32).read_volatile() };
+        for i in 0..80u32 {
+            uma.card_reads(data, BLOCK);
+            uma.card_reads(label, 8);
+            if let Some(w) = uma.card_plan(&runner) {
+                uma.card_apply(
+                    &runner,
+                    w.into_iter().map(|w| (w, Some(Vec::new()))).collect(),
+                );
+            }
+            assert!(uma.gpu_fill_buffer(&runner, data, BLOCK, i).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_ne!(runner.blocks_owned(), 0, "not on the card");
+        let batch = runner.open_batch_always();
+        for v in 100..140u32 {
+            assert!(uma.gpu_fill_buffer(&runner, data, BLOCK, v).unwrap());
+            assert!(uma.gpu_write_u64(&runner, label, u64::from(v)).unwrap());
+            // More work behind it, all in one batch.
+            for _ in 0..20 {
+                assert!(
+                    uma.gpu_fill_buffer(&runner, base + 8 * BLOCK, 8 * BLOCK, v)
+                        .unwrap()
+                );
+            }
+            runner.flush_batch_async().unwrap();
+            let begun = std::time::Instant::now();
+            while get(label) != v {
+                assert!(
+                    begun.elapsed() < std::time::Duration::from_secs(5),
+                    "no label"
+                );
+                std::hint::spin_loop();
+            }
+            assert_eq!((get(data), get(data + BLOCK - 4)), (v, v));
+        }
+        drop(batch);
+        runner.flush_batch().unwrap();
+        assert!(!runner.is_device_lost());
+        uma.destroy_all(&runner);
+        os_free_host_pages(host, LEN as usize);
+    }
+
+    #[test]
+    fn a_gpu_copy_runs_on_into_the_next_buffer() {
+        const CHUNK: u64 = 2 << 20;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("skipped: no host imports");
+            return;
+        }
+        let host = os_alloc_host_pages(5 * CHUNK as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        // Each its own buffer: no span over them. The fifth stays out.
+        for i in 0..4 {
+            // SAFETY: committed above, freed after `destroy_all`.
+            unsafe {
+                uma.xmem_import_committed_identity(&runner, (base + i * CHUNK) as *mut u8, CHUNK)
+            }
+            .unwrap();
+        }
+        let words = (CHUNK / 4) as usize;
+        // SAFETY: the committed range, no GPU work on it yet.
+        let mem = unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), 5 * words) };
+        for (i, w) in mem.iter_mut().enumerate() {
+            *w = i as u32;
+        }
+        // The source crosses at one place, the destination at another.
+        let (src, dst) = (CHUNK / 2, 2 * CHUNK + CHUNK / 4);
+        assert!(
+            uma.gpu_copy_buffer(&runner, base + dst, base + src, CHUNK)
+                .unwrap()
+        );
+        runner.flush_batch().unwrap();
+        runner.wait_in_flight().unwrap();
+        let (s, d) = ((src / 4) as usize, (dst / 4) as usize);
+        assert!((0..words).all(|i| mem[d + i] == (s + i) as u32));
+        assert_eq!(
+            (mem[d - 1], mem[d + words]),
+            ((d - 1) as u32, (d + words) as u32)
+        );
+        // Part of it out of the GPU's reach: none is copied.
+        assert!(
+            !uma.gpu_copy_buffer(&runner, base + 4 * CHUNK - 64, base, 128)
+                .unwrap()
+        );
+        assert_eq!(mem[4 * words - 16], (4 * words - 16) as u32);
+        uma.destroy_all(&runner);
+        os_free_host_pages(host, 5 * CHUNK as usize);
+    }
+
+    /// The size and chunking of a title's main heap, imported while the GPU
+    /// is busy: `cargo test -p strata-gpu --lib span_of_a_main_heap -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "pins 1 GiB; a measurement"]
+    fn span_of_a_main_heap() {
+        const CHUNK: u64 = 16 << 20;
+        const N: u64 = 64;
+        let runner = ComputeRunner::new().unwrap();
+        let host = os_alloc_host_pages((N * CHUNK) as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        uma.open_span(&runner, base, N * CHUNK);
+        let t = std::time::Instant::now();
+        let mut worst = std::time::Duration::ZERO;
+        for i in 0..N {
+            let one = std::time::Instant::now();
+            // SAFETY: committed above, freed after `destroy_all`.
+            unsafe {
+                uma.xmem_import_committed_identity(&runner, (base + i * CHUNK) as *mut u8, CHUNK)
+            }
+            .unwrap();
+            worst = worst.max(one.elapsed());
+            if i == N / 2 {
+                eprintln!("{} imports in {:?}, worst {worst:?}", i + 1, t.elapsed());
+            }
+        }
+        eprintln!("{N} imports in {:?}, worst {worst:?}", t.elapsed());
+        let (_, _, left) = uma.buffer_at(base).unwrap();
+        assert_eq!(left, N * CHUNK);
+        let t = std::time::Instant::now();
+        uma.destroy_all(&runner);
+        eprintln!("freed in {:?}", t.elapsed());
+        os_free_host_pages(host, (N * CHUNK) as usize);
     }
 
     #[test]
@@ -2878,6 +3882,12 @@ mod tests {
         );
 
         let ident = uma.xmem_alloc_identity(&runner, 0, 8192).unwrap();
+        // Not on numbers the driver gives device addresses.
+        assert!(
+            ident.console_va >= 0x80_0000_0000,
+            "{:#x}",
+            ident.console_va
+        );
         let (va, ptr) = (ident.console_va, ident.cpu_ptr().unwrap());
         assert_eq!(va, ptr as u64, "the title's pointer is the host pointer");
         assert_eq!(uma.host_ptr(va + 8), Some(unsafe { ptr.add(8) }));
@@ -3640,8 +4650,7 @@ mod uma_extra_tests {
 // 4.13 Hot In-Place Pool Extension Above 4 GiB (`STRATA_INPLACE_HOT[_MB]`)
 // ============================================================================
 
-/// Configuration for the hot in-place zero-copy pool extension above 4 GiB
-/// (`STRATA_INPLACE_HOT` / `STRATA_INPLACE_HOT_MB`, fallback `VESPER_INPLACE_HOT[_MB]`).
+/// Configuration for the hot in-place zero-copy pool extension above 4 GiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotInPlacePoolConfig {
     pub enabled: bool,
@@ -3663,7 +4672,6 @@ impl HotInPlacePoolConfig {
     pub fn from_env() -> Self {
         let def = Self::default();
         let enabled = crate::envx::var("STRATA_INPLACE_HOT")
-            .or_else(|_| crate::envx::var("VESPER_INPLACE_HOT"))
             .ok()
             .map(|v| {
                 !matches!(
@@ -3673,7 +4681,6 @@ impl HotInPlacePoolConfig {
             })
             .unwrap_or(def.enabled);
         let budget_mb = crate::envx::var("STRATA_INPLACE_HOT_MB")
-            .or_else(|_| crate::envx::var("VESPER_INPLACE_HOT_MB"))
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(def.budget_bytes >> 20);

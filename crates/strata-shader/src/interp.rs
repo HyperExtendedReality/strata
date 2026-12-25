@@ -3,7 +3,7 @@
 //! `SsaModule` programs, supporting `live_mask` and `force_ballots` without
 //! requiring a physical GPU.
 
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 use crate::rdna2::{CmpOp, CmpType};
 use crate::ssa::{SsaModule, SsaOp, ValueId};
@@ -52,9 +52,9 @@ impl Default for CpuShaderOracle {
 impl CpuShaderOracle {
     pub fn new() -> Self {
         Self {
-            memory: HashMap::new(),
-            lds: HashMap::new(),
-            images: HashMap::new(),
+            memory: HashMap::default(),
+            lds: HashMap::default(),
+            images: HashMap::default(),
             unsupported_ops: 0,
             step_limit_hit: false,
         }
@@ -72,7 +72,7 @@ impl CpuShaderOracle {
         max_steps: usize,
     ) -> Vec<HashMap<u32, u32>> {
         let lanes = cfg.lanes.clamp(1, 64);
-        let mut state: Vec<HashMap<u32, u32>> = (0..lanes).map(|_| HashMap::new()).collect();
+        let mut state: Vec<HashMap<u32, u32>> = (0..lanes).map(|_| HashMap::default()).collect();
         if module.blocks.is_empty() {
             return state;
         }
@@ -80,6 +80,7 @@ impl CpuShaderOracle {
             if (cfg.live_mask & (1u64 << lane)) == 0 {
                 continue;
             }
+            let mut locals = vec![0u32; module.local_vars.len()];
             let mut cur = 0usize;
             let mut prev = 0usize;
             let mut steps = 0usize;
@@ -131,6 +132,8 @@ impl CpuShaderOracle {
                             crate::alu::AluOp::UMax if args.len() >= 2 => {
                                 get(args[0]).max(get(args[1]))
                             }
+                            // 64-bit values keep their low word here.
+                            crate::alu::AluOp::LaneBit if lane < 32 => (get(args[0]) >> lane) & 1,
                             _ => 0,
                         },
                         SsaOp::AndU32(a, b) => get(*a) & get(*b),
@@ -274,6 +277,9 @@ impl CpuShaderOracle {
                             }
                             0
                         }
+                        SsaOp::CodeDword { table, index } => {
+                            table.get(get(*index) as usize).copied().unwrap_or(0)
+                        }
                         SsaOp::LdsLoadU32 { byte_addr } => {
                             self.lds.get(&get(*byte_addr)).copied().unwrap_or(0)
                         }
@@ -349,6 +355,11 @@ impl CpuShaderOracle {
                         SsaOp::LogicalXor(a, b) => u32::from((get(*a) != 0) != (get(*b) != 0)),
                         SsaOp::WaveAny(a) => u32::from(get(*a) != 0),
                         SsaOp::WorkgroupBarrier => 0,
+                        SsaOp::LocalLoad { slot } => locals[*slot as usize],
+                        SsaOp::LocalStore { slot, val } => {
+                            locals[*slot as usize] = get(*val);
+                            0
+                        }
                         _ => {
                             self.unsupported_ops += 1;
                             0
@@ -413,7 +424,7 @@ impl CpuShaderOracle {
         cfg: &OracleConfig,
     ) -> Vec<HashMap<u32, u32>> {
         let lanes = cfg.lanes.clamp(1, 64);
-        let mut state: Vec<HashMap<u32, u32>> = (0..lanes).map(|_| HashMap::new()).collect();
+        let mut state: Vec<HashMap<u32, u32>> = (0..lanes).map(|_| HashMap::default()).collect();
         let Some(blk) = module.blocks.first() else {
             return state;
         };
@@ -843,8 +854,8 @@ impl Rdna2Oracle {
             } else {
                 (1u64 << lanes) - 1
             },
-            memory: HashMap::new(),
-            images: HashMap::new(),
+            memory: HashMap::default(),
+            images: HashMap::default(),
         }
     }
 

@@ -7,7 +7,8 @@
 //! This scan screens candidates. A replacement also needs proven ray inputs,
 //! memory effects, and a value for every register live past the loop.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::fast_hash::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use crate::rdna2::{DecodedInst, Inst};
 use crate::ssa::{SsaModule, SsaOp, Terminator, Ty, ValueId};
@@ -189,46 +190,92 @@ pub struct RayLoopCandidate {
 /// Scans a decoded RDNA2 program for BVH traversal loops containing
 /// `image_bvh64_intersect_ray` enclosed by a backward branch.
 pub fn find_ray_loops(program: &[DecodedInst]) -> Vec<RayLoopCandidate> {
+    if !program
+        .iter()
+        .any(|di| matches!(di.inst, Inst::ImageBvh64IntersectRay { .. }))
+    {
+        return Vec::new();
+    }
+    // Precompute branch targets and side-effecting instruction positions once so
+    // large BVH shaders avoid O(N^2)/O(N^3) rescans.
+    let mut branches: Vec<(usize, usize)> = Vec::new();
+    let mut side_effects: Vec<(usize, usize)> = Vec::new(); // (pc, idx)
+    let mut pcs_monotonic = true;
+    let mut prev_pc = 0usize;
+    for (idx, di) in program.iter().enumerate() {
+        if idx > 0 && di.pc < prev_pc {
+            pcs_monotonic = false;
+        }
+        prev_pc = di.pc;
+        match di.inst {
+            Inst::SBranch { target_dw }
+            | Inst::SCBranchScc { target_dw, .. }
+            | Inst::SCBranchVccz { target_dw }
+            | Inst::SCBranchVccnz { target_dw }
+            | Inst::SCBranchExecz { target_dw }
+            | Inst::SCBranchExecnz { target_dw } => {
+                branches.push((idx, target_dw));
+            }
+            Inst::GlobalStore { .. } | Inst::GlobalAtomic { .. } | Inst::BufferAtomic { .. } => {
+                side_effects.push((di.pc, idx));
+            }
+            _ => {}
+        }
+    }
+    // Segment tree over `branches` storing minimum `target_dw` for O(log B)
+    // "first branch after idx with target_dw <= di.pc" queries.
+    let nb = branches.len();
+    let seg_n = nb.next_power_of_two();
+    let mut seg = vec![usize::MAX; seg_n * 2];
+    for (i, &(_, target_dw)) in branches.iter().enumerate() {
+        seg[seg_n + i] = target_dw;
+    }
+    for i in (1..seg_n).rev() {
+        seg[i] = seg[i * 2].min(seg[i * 2 + 1]);
+    }
+    let first_back_branch = |start: usize, max_target: usize| -> Option<(usize, usize)> {
+        if start >= nb {
+            return None;
+        }
+        // Recursive-free descent via stack: visit left child before right.
+        let mut stack: Vec<(usize, usize, usize)> = vec![(1, 0, seg_n)];
+        while let Some((node, lo, hi)) = stack.pop() {
+            if hi <= start || seg[node] > max_target {
+                continue;
+            }
+            if hi - lo == 1 {
+                return Some(branches[lo]);
+            }
+            let mid = (lo + hi) / 2;
+            stack.push((node * 2 + 1, mid, hi));
+            stack.push((node * 2, lo, mid));
+        }
+        None
+    };
+
     let mut out = Vec::new();
     for (idx, di) in program.iter().enumerate() {
         let Inst::ImageBvh64IntersectRay { dst, .. } = di.inst else {
             continue;
         };
-        for (b_idx, b_di) in program.iter().enumerate().skip(idx + 1) {
-            let target = match b_di.inst {
-                Inst::SBranch { target_dw }
-                | Inst::SCBranchScc { target_dw, .. }
-                | Inst::SCBranchVccz { target_dw }
-                | Inst::SCBranchVccnz { target_dw }
-                | Inst::SCBranchExecz { target_dw }
-                | Inst::SCBranchExecnz { target_dw } => {
-                    if target_dw <= di.pc {
-                        Some(target_dw)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
+        let b_start = branches.partition_point(|&(bi, _)| bi <= idx);
+        if let Some((b_idx, loop_start)) = first_back_branch(b_start, di.pc) {
+            let has_side_effects = if pcs_monotonic {
+                let lo = side_effects.partition_point(|&(pc, _)| pc < loop_start);
+                let hi = side_effects.partition_point(|&(_, si)| si < b_idx);
+                lo < hi
+            } else {
+                side_effects
+                    .iter()
+                    .any(|&(pc, si)| si < b_idx && pc >= loop_start)
             };
-            if let Some(loop_start) = target {
-                let has_side_effects = program.iter().take(b_idx).any(|inner| {
-                    inner.pc >= loop_start
-                        && matches!(
-                            inner.inst,
-                            Inst::GlobalStore { .. }
-                                | Inst::GlobalAtomic { .. }
-                                | Inst::BufferAtomic { .. }
-                        )
-                });
-                out.push(RayLoopCandidate {
-                    loop_start_pc: loop_start,
-                    back_edge_pc: b_di.pc,
-                    bvh_inst_index: idx,
-                    result_vgpr: dst,
-                    liftable: !has_side_effects,
-                });
-                break;
-            }
+            out.push(RayLoopCandidate {
+                loop_start_pc: loop_start,
+                back_edge_pc: program[b_idx].pc,
+                bvh_inst_index: idx,
+                result_vgpr: dst,
+                liftable: !has_side_effects,
+            });
         }
     }
     out
@@ -269,8 +316,8 @@ pub fn lifting_enabled() -> bool {
 /// refused with the first obligation it fails, and the module is left
 /// untouched; the verdicts say which.
 pub fn lift_ray_loops(module: &SsaModule) -> Vec<(usize, RayLoopVerdict)> {
-    let mut def_block: HashMap<ValueId, usize> = HashMap::new();
-    let mut def_op: HashMap<ValueId, &SsaOp> = HashMap::new();
+    let mut def_block: HashMap<ValueId, usize> = HashMap::default();
+    let mut def_op: HashMap<ValueId, &SsaOp> = HashMap::default();
     for (bi, b) in module.blocks.iter().enumerate() {
         for i in b.insts.iter().filter(|i| !i.dead) {
             def_block.insert(i.id, bi);
@@ -328,7 +375,7 @@ fn has_structured_exit(
         return false;
     }
 
-    let mut predecessors = HashMap::<usize, Vec<usize>>::new();
+    let mut predecessors = HashMap::<usize, Vec<usize>>::default();
     for (index, block) in module.blocks.iter().enumerate() {
         let inside = loop_blocks.contains(&index);
         let successors = block.term.successors();
@@ -347,7 +394,7 @@ fn has_structured_exit(
 
     // Every loop block must have a route to the designated merge. This
     // validates the shape of the CFG, without claiming it always terminates.
-    let mut reaches_merge = HashSet::new();
+    let mut reaches_merge = HashSet::default();
     let mut work = vec![merge];
     while let Some(block) = work.pop() {
         if reaches_merge.insert(block)
@@ -435,7 +482,7 @@ fn prove(
         return "the ray direction is not proven (inverse direction is not rcp of an invariant)";
     }
     // Values the loop defines that are used after it.
-    let mut live_out = HashSet::new();
+    let mut live_out = HashSet::default();
     for (bi, b) in module.blocks.iter().enumerate() {
         if blocks.contains(&bi) {
             continue;

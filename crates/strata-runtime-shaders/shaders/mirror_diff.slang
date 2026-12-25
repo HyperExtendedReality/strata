@@ -15,6 +15,9 @@ struct MirrorPush {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 thread : SV_DispatchThreadID) {
+    if (pc.vram == 0ul || pc.host == 0ul || pc.baseline == 0ul || pc.counter == 0ul) {
+        return;
+    }
     uint i = thread.x;
     uint bytes = 0;
     if (i < pc.wordCount) {

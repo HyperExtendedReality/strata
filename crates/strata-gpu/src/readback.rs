@@ -12,9 +12,6 @@ pub struct LandingStats {
     pub bytes_landed: usize,
 }
 
-/// The title's main heap (one `XMemVirtualAlloc` claim; runs G28-G39).
-const MAIN_HEAP: std::ops::Range<usize> = 0x9_0000_0000..0x9_48a0_0000;
-
 /// Logs (with the call stack) a landing into the title's main heap whose
 /// bytes are one 16-byte block repeated over at least 128 bytes, not all
 /// zero and not one dword repeated: the shape of the data found over title
@@ -23,7 +20,7 @@ const MAIN_HEAP: std::ops::Range<usize> = 0x9_0000_0000..0x9_48a0_0000;
 fn note_block_fill(src: &[u8], dst: usize, changed: usize) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static SEEN: AtomicU64 = AtomicU64::new(0);
-    if changed < 32 || src.len() < 128 || !MAIN_HEAP.contains(&dst) {
+    if changed < 32 || src.len() < 128 || !crate::uma::MAIN_HEAP.contains(&(dst as u64)) {
         return;
     }
     let block = &src[..16];
@@ -218,7 +215,79 @@ impl LazyReadbackTracker {
     pub fn has_pending_readback(&self) -> bool {
         self.pending_bytes > 0
     }
+}
 
+/// Seqlock coupling landed readback bytes with their content hash so a
+/// concurrent upload cannot overwrite newer GPU-written bytes.
+#[derive(Debug, Default)]
+pub struct ReadbackSeqlock {
+    seq: std::sync::atomic::AtomicU64,
+    hash: std::sync::atomic::AtomicU64,
+}
+
+impl ReadbackSeqlock {
+    pub const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            hash: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Marks the start of a GPU->CPU land (odd sequence number).
+    pub fn begin_land(&self) {
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Publishes the landed content `hash` and completes the land (even sequence).
+    pub fn finish_land(&self, hash: u64) {
+        self.hash.store(hash, std::sync::atomic::Ordering::Release);
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns `Some((seq, hash))` when no land is in progress and `seq` stayed
+    /// stable across the read; returns `None` on contention.
+    pub fn try_snapshot(&self) -> Option<(u64, u64)> {
+        let s1 = self.seq.load(std::sync::atomic::Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let h = self.hash.load(std::sync::atomic::Ordering::Acquire);
+        let s2 = self.seq.load(std::sync::atomic::Ordering::Acquire);
+        (s1 == s2).then_some((s1, h))
+    }
+}
+
+/// Unpacks tightly packed image rows from a pitched GPU readback buffer (e.g.
+/// screenshot/phone capture where `row_pitch >= width * bytes_per_pixel`). Uses
+/// checked arithmetic and returns `None` if `src` is too short or invalid.
+pub fn unpack_pitched_rows(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    row_pitch: usize,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || bytes_per_pixel == 0 {
+        return Some(Vec::new());
+    }
+    let row_bytes = (width as usize).checked_mul(bytes_per_pixel)?;
+    if row_pitch < row_bytes {
+        return None;
+    }
+    let last_row_off = (height as usize - 1).checked_mul(row_pitch)?;
+    let required = last_row_off.checked_add(row_bytes)?;
+    if src.len() < required {
+        return None;
+    }
+    let mut dst = Vec::with_capacity(row_bytes.checked_mul(height as usize)?);
+    for y in 0..(height as usize) {
+        let start = y * row_pitch;
+        dst.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    Some(dst)
+}
+
+impl LazyReadbackTracker {
     /// Materializes a guarded title page (`PAGE_NOACCESS`) on VEH fault or
     /// file/DirectStorage I/O, returning the pending `(va, len)` if present.
     pub fn materialize_on_fault(&mut self, fault_va: u64) -> Option<(u64, u64)> {
@@ -1135,16 +1204,14 @@ mod parallel_texback_tests {
     }
 }
 
-// ============================================================================
-// Item 1.17: Hot-Piece Card Compare Tracking & Deferred Readback (`VESPER_CARD_COMPARE_HOT*`)
+// ============================================================================ Item 1.17:
+// Hot-Piece Card Compare Tracking & Deferred Readback
 // ============================================================================
 
 /// Default submission span (~3 frames = 90 submissions) for hot-piece card compare tracking.
 pub const DEFAULT_CARD_COMPARE_HOT_SPAN: u64 = 90;
 
-/// Configuration for hot-piece card compare tracking & deferred readback
-/// (`STRATA_CARD_COMPARE_HOT` / `VESPER_CARD_COMPARE_HOT`,
-/// `STRATA_CARD_COMPARE_HOT_SPAN` / `VESPER_CARD_COMPARE_HOT_SPAN`, Item 1.17).
+/// Configuration for hot-piece card compare tracking & deferred readback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardCompareHotConfig {
     pub enabled: bool,
@@ -1161,10 +1228,8 @@ impl Default for CardCompareHotConfig {
 impl CardCompareHotConfig {
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let enabled = get("STRATA_CARD_COMPARE_HOT")
-            .or_else(|| get("VESPER_CARD_COMPARE_HOT"))
             .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"));
         let span = get("STRATA_CARD_COMPARE_HOT_SPAN")
-            .or_else(|| get("VESPER_CARD_COMPARE_HOT_SPAN"))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_CARD_COMPARE_HOT_SPAN);
@@ -1257,7 +1322,7 @@ mod hot_piece_card_compare_tests {
     #[test]
     fn hot_piece_tracker_defers_redundant_card_compares() {
         let cfg = CardCompareHotConfig::from_lookup(|k| match k {
-            "VESPER_CARD_COMPARE_HOT_SPAN" => Some("90".into()),
+            "STRATA_CARD_COMPARE_HOT_SPAN" => Some("90".into()),
             _ => None,
         });
         assert!(cfg.enabled);
@@ -1273,8 +1338,8 @@ mod hot_piece_card_compare_tests {
     }
 }
 
-// ============================================================================
-// 4.10 Parallel GPU-to-CPU Readback (`STRATA_PARALLEL_READBACK` / `VESPER_PARALLEL_READBACK`)
+// ============================================================================ 4.10 Parallel
+// GPU-to-CPU Readback
 // ============================================================================
 
 /// Configuration for parallel GPU-to-CPU readback landing (`4.10`).
@@ -1300,7 +1365,6 @@ impl Default for ParallelReadbackConfig {
 impl ParallelReadbackConfig {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let enabled = get("STRATA_PARALLEL_READBACK")
-            .or_else(|| get("VESPER_PARALLEL_READBACK"))
             .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"));
         Self {
             enabled,
@@ -1405,8 +1469,8 @@ impl Default for ShadowUnderDiffConfig {
 
 impl ShadowUnderDiffConfig {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let flag = |primary: &str, fallback: &str, default: bool| -> bool {
-            match get(primary).or_else(|| get(fallback)) {
+        let flag = |key: &str, default: bool| -> bool {
+            match get(key) {
                 None => default,
                 Some(v) => {
                     let t = v.trim();
@@ -1415,17 +1479,15 @@ impl ShadowUnderDiffConfig {
             }
         };
         let threads = get("STRATA_UNDER_THREADS")
-            .or_else(|| get("VESPER_UNDER_THREADS"))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 8))
             .unwrap_or(4);
         let min_words = get("STRATA_UNDER_WORDS")
-            .or_else(|| get("VESPER_UNDER_WORDS"))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(65_536);
         Self {
-            fused: flag("STRATA_UNDER_FUSED", "VESPER_UNDER_FUSED", true),
-            wide: flag("STRATA_UNDER_WIDE", "VESPER_UNDER_WIDE", true),
+            fused: flag("STRATA_UNDER_FUSED", true),
+            wide: flag("STRATA_UNDER_WIDE", true),
             threads,
             min_words,
         }
@@ -1587,5 +1649,30 @@ mod shadow_under_diff_tests {
         assert_eq!(dst[0], 0xAA);
         // Prior shadow was updated in-place.
         assert_eq!(prior, gpu);
+    }
+
+    #[test]
+    fn readback_seqlock_blocks_snapshots_mid_land() {
+        let lock = ReadbackSeqlock::new();
+        assert_eq!(lock.try_snapshot(), Some((0, 0)));
+        lock.begin_land();
+        assert_eq!(lock.try_snapshot(), None);
+        lock.finish_land(0xdead_beef);
+        assert_eq!(lock.try_snapshot(), Some((2, 0xdead_beef)));
+    }
+
+    #[test]
+    fn unpack_pitched_rows_strips_padding_and_checks_bounds() {
+        // 2x2 RGBA8 (row_bytes=8) packed with row_pitch=12.
+        let src = [
+            1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xFF, 0xFF, 0xFF, // row 0 + pad
+            9, 10, 11, 12, 13, 14, 15, 16, // row 1 (no trailing pad required)
+        ];
+        assert_eq!(
+            unpack_pitched_rows(&src, 2, 2, 4, 12),
+            Some(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        );
+        assert_eq!(unpack_pitched_rows(&src, 2, 2, 4, 4), None);
+        assert_eq!(unpack_pitched_rows(&src[..10], 2, 2, 4, 12), None);
     }
 }

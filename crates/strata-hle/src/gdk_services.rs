@@ -196,11 +196,9 @@ pub unsafe extern "system" fn xsystem_get_runtime_info(out: *mut [u16; 8]) -> *m
     out
 }
 
-/// `XSystemGetAnalyticsInfo()`: OS and hosting OS versions, then the
-/// family ("Xbox") and form (the console's name) strings, 64 bytes each, as
-/// MiniXS answers (`larp-hle` `xsystem.rs` `analytics_info`). A fixed
-/// "Xbox Series X" form had the title run as a Series X on the Series S
-/// profile (its crash report's `device.model`, run 220).
+/// `XSystemGetAnalyticsInfo()`: OS and hosting OS versions, then the family ("Xbox") and form (the
+/// console's name) strings, 64 bytes each. A fixed "Xbox Series X" form had the title run as a
+/// Series X on the Series S profile (its crash report's `device.model`, run 220).
 pub unsafe extern "system" fn xsystem_get_analytics_info(out: *mut u8) -> *mut u8 {
     if out.is_null() {
         return out;

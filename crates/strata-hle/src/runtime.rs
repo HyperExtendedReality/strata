@@ -124,9 +124,11 @@ impl HleRuntime {
                 strata_gpu::uma::WRITE_WATCH_COMMITTED
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            strata_gpu::texture::set_present(crate::phys_section::all_real);
             strata_gpu::texture::set_watch(strata_gpu::texture::WatchFns {
                 arm: crate::tex_watch::arm,
                 token: crate::tex_watch::token,
+                changes: crate::tex_watch::changes,
             });
             strata_gpu::commit_census::start(|| {
                 let mut r = crate::xmem_reserve::with_table(|t| t.ranges());
@@ -154,6 +156,10 @@ impl HleRuntime {
                         })
                         .collect();
                     crate::crash::log_line(&format!("memory: largest reservations: {}", list.join(", ")));
+                    crate::crash::log_line(&format!(
+                        "memory: slots by reservation, MiB of views/private/filler: {}",
+                        crate::phys_section::by_reservation()
+                    ));
                 }
                 format!(
                     "; title XMem allocations {} MiB, reservations {} MiB ({} MiB materialized, {} MiB committed for the CPU), physical pages {} MiB ({} MiB committed), slots: views {} MiB, private {} MiB, filler {} MiB",

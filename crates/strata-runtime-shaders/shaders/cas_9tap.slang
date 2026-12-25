@@ -26,7 +26,7 @@ float3 load_rgb(uint32_t *buf, int x, int y, int w, int h) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
-    if (pc.width == 0u || pc.height == 0u || dtid.x >= pc.width || dtid.y >= pc.height) {
+    if (pc.width == 0u || pc.height == 0u || dtid.x >= pc.width || dtid.y >= pc.height || pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     int w = int(pc.width);

@@ -2,14 +2,11 @@
 //! `IDStorageFactoryX2`, `IDStorageQueueX2`, `IDStorageFileX` and
 //! `IDStorageStatusArrayX` interfaces.
 //!
-//! Evidence for the layout below, which all agree:
-//! - the title binary itself: it asks `DStorageGetFactory` for the factory
-//!   id `62959d11-…` (`IDStorageFactoryX2`), calls slot 8 with a 32 MiB size
-//!   (`SetStagingBufferSize`) and slot 10 with a 32-byte queue description
-//!   whose last word is 1 (`CreateQueue1`, auto-submit disabled), and asks for
-//!   the file, status-array and queue ids listed here;
-//! - `XSEmu/core/crates/storage/src/abi.rs` (ids, slot order, structures);
-//! - `mandy/runtime/shims/dstorage_xs_abi.h` (structures, error codes).
+//! Evidence for the layout below, which all agree: - the title binary itself: it asks
+//! `DStorageGetFactory` for the factory id `62959d11-…` (`IDStorageFactoryX2`), calls slot 8 with a
+//! 32 MiB size (`SetStagingBufferSize`) and slot 10 with a 32-byte queue description whose last
+//! word is 1 (`CreateQueue1`, auto-submit disabled), and asks for the file, status-array and queue
+//! ids listed here;
 //!
 //! Requests reuse the PC path's worker, decompression and landing; only the
 //! 72-byte console `DSTORAGE_REQUEST` and its options word are decoded here.

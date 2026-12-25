@@ -12,17 +12,15 @@ use crate::runner::ComputeRunner;
 
 const VERSION: &str = "usage-v1";
 /// Recipes kept for the next start's warm-up. At 256 the world's ~1,500
-/// pipelines (vodka lists the whole batch) were mostly left to be built
-/// in the frame again at every boot.
+/// pipelines were mostly left to be built in the frame again at every boot.
 const MAX_RECIPES: usize = 8192;
 const MAX_RECIPE_BYTES: u64 = 4 * 1024 * 1024;
 pub const WARM_ORDER_FILE: &str = "warm-order.json";
 const WARM_ORDER_MAX_BYTES: u64 = 4 << 20;
 pub const PRECOMPILED_STAMP_FILE: &str = "precompiled.txt";
-/// New pipelines between driver-cache checkpoints. At 16, G140's ~5
-/// pipelines a second rewrote the whole cache (125 MB, serialized by the
-/// driver while it compiled) every ~3 s; vodka writes each pipeline's own
-/// blob instead (`pipeline/blobs.rs`).
+/// New pipelines between driver-cache checkpoints. At 16, G140's ~5 pipelines a second rewrote the
+/// whole cache (125 MB, serialized by the driver while it compiled) every ~3 s; a blob per pipeline
+/// avoids that.
 pub const DEFAULT_CHECKPOINT_MIN_PSOS: u32 = 256;
 pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 
@@ -84,6 +82,8 @@ pub(crate) struct FixedState {
     blends: Vec<[u32; 8]>,
     depth_bounds: bool,
     patch_points: u32,
+    #[serde(default)]
+    no_requests: bool,
 }
 
 impl From<&GraphicsPsoState> for FixedState {
@@ -131,6 +131,7 @@ impl From<&GraphicsPsoState> for FixedState {
                 .collect(),
             depth_bounds: s.depth_bounds_test_enable,
             patch_points: s.patch_control_points,
+            no_requests: s.no_requests,
         }
     }
 }
@@ -181,6 +182,7 @@ impl FixedState {
                 .collect(),
             depth_bounds_test_enable: self.depth_bounds,
             patch_control_points: self.patch_points,
+            no_requests: self.no_requests,
             ..Default::default()
         }
     }
@@ -463,7 +465,10 @@ pub fn warm_order(directory: &Path) -> Vec<(String, u64)> {
     // At 64 KiB (some 1,400 recipes) a grown order was dropped whole: G140
     // left 3,678 recipes in a 167 KB order and G141 queued none of them.
     // `MAX_RECIPES` names take ~45 bytes each.
-    if !path.metadata().is_ok_and(|meta| meta.len() <= WARM_ORDER_MAX_BYTES) {
+    if !path
+        .metadata()
+        .is_ok_and(|meta| meta.len() <= WARM_ORDER_MAX_BYTES)
+    {
         return Vec::new();
     }
     let Some(order) = std::fs::read(path)
@@ -510,6 +515,15 @@ impl ComputeRunner {
         let start = Instant::now();
         let adapter_key = self.adapter_cache_key();
         let directory = root.join(VERSION).join(&adapter_key);
+        if let Ok(purged) =
+            purge_incompatible_shader_cache(&directory, strata_shader::cache::COMPILER_SOURCE_HASH)
+            && purged > 0
+        {
+            eprintln!(
+                "[strata-gpu] pipeline cache: purged {purged} stale entries for translator hash {}",
+                strata_shader::cache::COMPILER_SOURCE_HASH
+            );
+        }
         let mut driver_cache_loaded = self
             .load_pipeline_cache(&directory.join("driver.bin"))
             .unwrap_or(false);
@@ -518,7 +532,7 @@ impl ComputeRunner {
         }
         let blobs = crate::pipeline_blobs::enable(&directory, driver_cache_loaded);
         eprintln!(
-            "[strata-gpu] pipeline blobs (one cached driver blob per pipeline, vodka): {}",
+            "[strata-gpu] pipeline blobs (one cached driver blob per pipeline): {}",
             if blobs { "on" } else { "off (warm driver.bin)" }
         );
         let ordered = warm_order(&directory);
@@ -663,14 +677,13 @@ impl ComputeRunner {
         }
     }
 
-    /// Asks for `driver.bin` to be written soon, whatever the checkpoint
-    /// policy says: after a build that took seconds, which a stalled frame
-    /// loop would not save before the run ends (runs 213/214 built the same
-    /// 20 s compute pipelines at every boot). The cache's writer thread
+    /// Asks for `driver.bin` to be written soon, whatever the checkpoint policy
+    /// says: after a build that took seconds, which a stalled frame loop would
+    /// not save before the run ends (runs 213/214 built the same 20 s compute
+    /// pipelines at every boot). The cache's writer thread
     /// (`strata_hle::pipeline_cache`) writes it, not the caller: writing the
-    /// whole cache (72 MB by run 233) here held the dispatch waiting for
-    /// this build (MiniXS `pipeline/blobs.rs`: written by one writer
-    /// thread, never over a disk call of a creating thread).
+    /// whole cache (72 MB by run 233) here held the dispatch waiting for this
+    /// build.
     pub fn save_driver_cache_now(&self) -> Result<bool, crate::context::GpuError> {
         COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SAVE_NOW.store(true, std::sync::atomic::Ordering::Release);
@@ -705,9 +718,8 @@ impl ComputeRunner {
             let Some(directory) = usage.directory.clone() else {
                 return Ok(());
             };
-            // Nothing compiled since the last save and no recipe waiting:
-            // the cache on disk is the one in memory (MiniXS: "nothing
-            // written is written again").
+            // Nothing compiled since the last save and no recipe waiting: the
+            // cache on disk is the one in memory.
             if usage.pending.is_empty()
                 && compiled == SAVED.load(std::sync::atomic::Ordering::Relaxed)
             {
@@ -967,6 +979,7 @@ pub fn purge_incompatible_shader_cache(
             continue;
         }
         let is_cache_file = name == WARM_REFUSED_FILE
+            || name == PRECOMPILED_STAMP_FILE
             || path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -987,8 +1000,9 @@ mod tests {
     fn a_large_warm_order_is_read_whole() {
         let dir = std::env::temp_dir().join(format!("strata-warm-order-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let recipes: Vec<(String, u64)> =
-            (0..4000).map(|i| (format!("cs-{i:016x}-0.json"), 0)).collect();
+        let recipes: Vec<(String, u64)> = (0..4000)
+            .map(|i| (format!("cs-{i:016x}-0.json"), 0))
+            .collect();
         let json = serde_json::json!({"schema_version": 1, "recipes": recipes});
         let bytes = serde_json::to_vec(&json).unwrap();
         assert!(bytes.len() > 64 * 1024);

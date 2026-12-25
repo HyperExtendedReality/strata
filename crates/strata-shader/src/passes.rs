@@ -61,7 +61,7 @@ pub fn run_compiler_fixes_lowering(module: &mut SsaModule, wave_size: u32) -> Co
     let mut ir_builder =
         compiler_fixes::BoundedIrBuilder::new(module.live_inst_count().max(64) * 4);
 
-    let mut f32_consts = std::collections::HashMap::new();
+    let mut f32_consts = crate::fast_hash::HashMap::default();
     for blk in &module.blocks {
         for inst in &blk.insts {
             if inst.dead {
@@ -243,10 +243,11 @@ pub fn restore_early_z_on_sampled_mark_ps(module: &mut SsaModule) -> SampledMark
                 SsaOp::Export {
                     target: crate::ssa::ExportTarget::Depth,
                     ..
-                } => {
+                }
+                | SsaOp::DemoteIfNot(_) => {
                     has_discard_or_depth = true;
                 }
-                SsaOp::ImageStore { .. } | SsaOp::BdaStore { .. } => {
+                SsaOp::ImageStore { .. } | SsaOp::ImageAtomic { .. } | SsaOp::BdaStore { .. } => {
                     has_general_uav_write = true;
                 }
                 SsaOp::BdaAtomic { .. } => {
@@ -420,7 +421,7 @@ pub fn plan_dispatch_chain_split(
 // ---------------------------------------------------------------------------
 
 /// Allowlisted underwater volumetric transmission shader digests that require
-/// wave32 fallback with host-wave-bounded loop retry (`foxhound` Item 2.14).
+/// wave32 fallback with host-wave-bounded loop retry.
 pub const UNDERWATER_VOLUMETRIC_WAVE32_ALLOWLIST: &[u64] =
     &[0xa101_79ab_7eda_0dc3, 0x926c_46ba_b3b8_6bd6];
 
@@ -853,5 +854,52 @@ mod tests {
         let _ = cache::gather_level_const_enabled();
         let _ = cache::null_guard_proof_enabled();
         let _ = cache::pack16_enabled();
+    }
+
+    #[test]
+    fn early_z_restore_skips_demote_and_image_atomic() {
+        let mut base = SsaModule::new([1, 1, 1]);
+        base.stage = Stage::Pixel;
+        let zero = base.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        let addr = base.emit(0, Ty::U64, SsaOp::PackU64 { lo: zero, hi: zero });
+        base.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaAtomic {
+                op: crate::rdna2::AtomicOp::Add,
+                addr,
+                val: zero,
+                cmp: None,
+            },
+        );
+
+        let mut with_demote = base.clone();
+        let cond = with_demote.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+        with_demote.emit(0, Ty::U32, SsaOp::DemoteIfNot(cond));
+        let rep = restore_early_z_on_sampled_mark_ps(&mut with_demote);
+        assert!(!rep.sampled_mark_only);
+        assert!(!rep.early_z_restored);
+        assert!(!with_demote.stage_config.early_fragment_tests);
+
+        let mut with_img_atomic = base.clone();
+        with_img_atomic.emit(
+            0,
+            Ty::U32,
+            SsaOp::ImageAtomic {
+                op: crate::rdna2::AtomicOp::Add,
+                slot: 0,
+                slot_index: None,
+                dim: crate::ssa::ImageDim::D2,
+                x: zero,
+                y: zero,
+                z: zero,
+                val: zero,
+                cmp: None,
+            },
+        );
+        let rep = restore_early_z_on_sampled_mark_ps(&mut with_img_atomic);
+        assert!(!rep.sampled_mark_only);
+        assert!(!rep.early_z_restored);
+        assert!(!with_img_atomic.stage_config.early_fragment_tests);
     }
 }

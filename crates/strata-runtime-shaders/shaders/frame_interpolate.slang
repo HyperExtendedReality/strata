@@ -34,7 +34,9 @@ float4 sampleFrame(uint* frame, float2 position) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (pc.extent.x == 0u || pc.extent.y == 0u || any(id.xy >= pc.extent)) {
+    if (pc.extent.x == 0u || pc.extent.y == 0u || any(id.xy >= pc.extent) ||
+        uint64_t(pc.previous) == 0ul || uint64_t(pc.current) == 0ul ||
+        uint64_t(pc.motion) == 0ul || uint64_t(pc.output) == 0ul) {
         return;
     }
     uint index = id.y * pc.extent.x + id.x;

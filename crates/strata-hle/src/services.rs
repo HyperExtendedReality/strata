@@ -697,7 +697,7 @@ impl SimulationTimestepCap {
     pub fn from_env() -> Option<Self> {
         let raw = crate::envx::var("STRATA_MAX_STEP_MS").ok()?;
         let ms: f32 = raw.trim().parse().ok()?;
-        (ms.is_finite() && ms >= 8.0 && ms <= 250.0).then_some(Self { max_step_ms: ms })
+        (ms.is_finite() && (8.0..=250.0).contains(&ms)).then_some(Self { max_step_ms: ms })
     }
 
     pub fn clamp_delta_ms(self, dt_ms: f32) -> f32 {

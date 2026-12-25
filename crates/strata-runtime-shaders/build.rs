@@ -19,6 +19,7 @@ const COMMON_FLAGS: &[&str] = &[
 const SHADERS: &[(&str, &str, &str, &str)] = &[
     ("dirty_hash.slang", "dirty_hash.spv", "main", "compute"),
     ("mirror_diff.slang", "mirror_diff.spv", "main", "compute"),
+    ("card_back.slang", "card_back.spv", "main", "compute"),
     ("detile.slang", "detile.spv", "main", "compute"),
     ("table_retile.slang", "table_retile.spv", "main", "compute"),
     ("bvh_oracle.slang", "bvh_oracle.spv", "main", "compute"),
@@ -55,6 +56,12 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
     (
         "ambient_clamp.slang",
         "ambient_clamp.spv",
+        "main",
+        "compute",
+    ),
+    (
+        "ambient_fallback.slang",
+        "ambient_fallback.spv",
         "main",
         "compute",
     ),
@@ -166,24 +173,31 @@ fn resolve_named_on_path(path: &std::ffi::OsStr, name: &Path) -> Option<PathBuf>
     None
 }
 
-fn query_slangc_version(slangc: &Path) -> String {
+fn query_slangc_version(slangc: &Path) -> (String, bool) {
     for flag in ["-v", "--version"] {
-        if let Ok(out) = Command::new(slangc).arg(flag).output()
-            && out.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = if !stdout.trim().is_empty() {
-                stdout.trim().to_string()
-            } else {
-                stderr.trim().to_string()
-            };
-            if !combined.is_empty() {
-                return combined.lines().next().unwrap_or("unknown").to_string();
+        if let Ok(out) = Command::new(slangc).arg(flag).output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let combined = if !stdout.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    stderr.trim().to_string()
+                };
+                if !combined.is_empty() {
+                    return (
+                        combined.lines().next().unwrap_or("unknown").to_string(),
+                        true,
+                    );
+                }
+            }
+            // Executable launched; treat `-v` exit as usable only when `-v` ran.
+            if flag == "-v" {
+                return ("unknown".to_string(), true);
             }
         }
     }
-    "unknown".to_string()
+    ("unknown".to_string(), false)
 }
 
 /// Parse a literal preprocessor include, including whitespace between `#` and `include`.
@@ -256,12 +270,79 @@ fn relative_display(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+/// Returns true if a Slang source line contains an `import` token outside a
+/// leading `//` comment. Used conservatively to decide whether a shader's
+/// cache key must include the full local source inventory hash.
+fn source_uses_import(contents: &str) -> bool {
+    for line in contents.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        let mut tokens = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        if tokens.any(|t| t == "import") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministic per-shader cache key covering compiler identity, flags,
+/// entry/stage, transitive `#include` contents, and (when `import` is present)
+/// the full local source inventory hash.
+#[allow(clippy::too_many_arguments)]
+fn shader_cache_key(
+    compiler_hash: u64,
+    version: &str,
+    flags: &str,
+    src_name: &str,
+    entry: &str,
+    stage: &str,
+    source_hashes: &[(String, u64)],
+    inventory_hash: Option<u64>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+    };
+    feed(&compiler_hash.to_le_bytes());
+    feed(version.as_bytes());
+    feed(flags.as_bytes());
+    feed(src_name.as_bytes());
+    feed(entry.as_bytes());
+    feed(stage.as_bytes());
+    for (rel, sh) in source_hashes {
+        feed(rel.as_bytes());
+        feed(&sh.to_le_bytes());
+    }
+    if let Some(inv) = inventory_hash {
+        feed(b"INV");
+        feed(&inv.to_le_bytes());
+    }
+    h
+}
+
+/// Write bytes atomically to `path` via a unique temp file in the same directory.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        // On Windows, `rename` may fail if another process briefly opened the destination.
+        if path.exists() {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Record the complete local Slang source inventory. Slang `import` resolves
 /// modules independently of textual `#include`, so an include graph alone
 /// cannot describe every source that could affect compilation. This inventory
 /// deliberately includes unused modules as well; it makes no claim that each
 /// file is a dependency of every entry point.
-fn append_source_inventory(manifest: &mut String, shader_dir: &Path) -> std::io::Result<()> {
+fn append_source_inventory(manifest: &mut String, shader_dir: &Path) -> std::io::Result<u64> {
     fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -277,16 +358,18 @@ fn append_source_inventory(manifest: &mut String, shader_dir: &Path) -> std::io:
     let mut files = Vec::new();
     visit(shader_dir, &mut files)?;
     files.sort();
+    let mut inv_text = String::new();
     for file in files {
         let bytes = fs::read(&file)?;
         let canonical = fs::canonicalize(&file)?;
-        manifest.push_str(&format!(
+        inv_text.push_str(&format!(
             "inventory {} {:016x}\n",
             relative_display(shader_dir, &canonical),
             fnv64(&bytes)
         ));
     }
-    Ok(())
+    manifest.push_str(&inv_text);
+    Ok(fnv64(inv_text.as_bytes()))
 }
 
 /// Provenance of one build: compiler identity, options, and for each output
@@ -346,10 +429,11 @@ fn main() {
     let shader_dir = manifest_dir.join("shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let slangc = find_slangc();
-    let slangc_version = query_slangc_version(&slangc);
+    let (slangc_version, compiler_usable) = query_slangc_version(&slangc);
     let flags = COMMON_FLAGS.join(" ");
 
     println!("cargo:rerun-if-env-changed=STRATA_SLANGC_REQUIRE_VERSION");
+    println!("cargo:rerun-if-env-changed=STRATA_SLANGC_NO_CACHE");
     match env::var("STRATA_SLANGC_REQUIRE_VERSION") {
         // Pin the compiler for reproducible builds (CI, releases).
         Ok(required) if !required.trim().is_empty() => {
@@ -401,7 +485,7 @@ fn main() {
         &flags,
         &per_shader,
     );
-    append_source_inventory(&mut manifest, &shader_dir).unwrap_or_else(|e| {
+    let inventory_hash = append_source_inventory(&mut manifest, &shader_dir).unwrap_or_else(|e| {
         panic!(
             "cannot inventory Slang sources in {}: {e}",
             shader_dir.display()
@@ -415,7 +499,6 @@ fn main() {
     }
     // A missing compiler is a clear, actionable error unless a precompiled
     // SPIR-V directory is supplied as a documented fallback.
-    let compiler_usable = Command::new(&slangc).arg("-v").output().is_ok();
     if !compiler_usable && precompiled.is_none() {
         panic!(
             "slangc not found or not executable ({}). Install the Vulkan SDK / Slang (>= 2024.x),              set STRATA_SLANGC to the compiler, or set STRATA_PRECOMPILED_SPV_DIR to a directory              of prebuilt SPIR-V 1.6 .spv files named as the build outputs.",
@@ -423,55 +506,6 @@ fn main() {
         );
     }
 
-    let mut outputs = Vec::with_capacity(SHADERS.len());
-    for &(src_name, out_name, entry, stage) in SHADERS {
-        let src = shader_dir.join(src_name);
-        let dst = out_dir.join(out_name);
-        // Never let a stale module from an earlier build satisfy a failed one.
-        let _ = fs::remove_file(&dst);
-
-        if !compiler_usable {
-            let dir = precompiled.as_ref().expect("checked above");
-            let from = dir.join(out_name);
-            println!("cargo:rerun-if-changed={}", from.display());
-            fs::copy(&from, &dst).unwrap_or_else(|e| {
-                panic!("precompiled shader {} unavailable: {e}", from.display())
-            });
-        } else {
-            let output = Command::new(&slangc)
-                .arg(&src)
-                .arg("-I")
-                .arg(&shader_dir)
-                .args(COMMON_FLAGS)
-                .arg("-entry")
-                .arg(entry)
-                .arg("-stage")
-                .arg(stage)
-                .arg("-o")
-                .arg(&dst)
-                .output()
-                .unwrap_or_else(|e| panic!("failed to invoke slangc ({}): {e}", slangc.display()));
-
-            if !output.status.success() {
-                panic!(
-                    "slangc failed for {src_name}:
-stdout:
-{}
-stderr:
-{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-            }
-        }
-
-        let bytes = fs::read(&dst)
-            .unwrap_or_else(|e| panic!("{out_name}: compiler produced no output: {e}"));
-        if let Err(why) = validate_spirv_entry(&bytes, entry, stage) {
-            panic!("{out_name} (from {src_name}) is not a valid SPIR-V 1.6 module: {why}");
-        }
-        outputs.push((out_name, bytes));
-    }
     let compiler_bytes = compiler_usable.then(|| {
         fs::read(&slangc).unwrap_or_else(|e| {
             panic!(
@@ -480,6 +514,153 @@ stderr:
             )
         })
     });
+    let compiler_hash = compiler_bytes.as_deref().map_or(0, fnv64);
+    let use_cache = compiler_usable
+        && env::var("STRATA_SLANGC_NO_CACHE")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty() || v.trim() == "0");
+    let cache_dir = out_dir.join(".slang_cache");
+    if use_cache {
+        let _ = fs::create_dir_all(&cache_dir);
+    }
+
+    let cache_keys: Vec<Option<u64>> = per_shader
+        .iter()
+        .map(|(src_name, _out_name, entry, stage, files)| {
+            if !use_cache {
+                return None;
+            }
+            let mut source_hashes = Vec::with_capacity(files.len());
+            let mut uses_import = false;
+            for file in files {
+                let bytes = fs::read(file).ok()?;
+                if let Ok(text) = std::str::from_utf8(&bytes)
+                    && source_uses_import(text)
+                {
+                    uses_import = true;
+                }
+                source_hashes.push((relative_display(&shader_dir, file), fnv64(&bytes)));
+            }
+            Some(shader_cache_key(
+                compiler_hash,
+                &slangc_version,
+                &flags,
+                src_name,
+                entry,
+                stage,
+                &source_hashes,
+                uses_import.then_some(inventory_hash),
+            ))
+        })
+        .collect();
+
+    // Remove stale outputs before building so a failed shader never reuses an old .spv.
+    for &(_src_name, out_name, _entry, _stage) in SHADERS {
+        let _ = fs::remove_file(out_dir.join(out_name));
+    }
+
+    let outputs: Vec<(&str, Vec<u8>)> = if !compiler_usable {
+        let dir = precompiled.as_ref().expect("checked above");
+        SHADERS
+            .iter()
+            .map(|&(src_name, out_name, entry, stage)| {
+                let from = dir.join(out_name);
+                let dst = out_dir.join(out_name);
+                println!("cargo:rerun-if-changed={}", from.display());
+                fs::copy(&from, &dst).unwrap_or_else(|e| {
+                    panic!("precompiled shader {} unavailable: {e}", from.display())
+                });
+                let bytes = fs::read(&dst)
+                    .unwrap_or_else(|e| panic!("{out_name}: compiler produced no output: {e}"));
+                if let Err(why) = validate_spirv_entry(&bytes, entry, stage) {
+                    panic!("{out_name} (from {src_name}) is not a valid SPIR-V 1.6 module: {why}");
+                }
+                (out_name, bytes)
+            })
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(SHADERS.len())
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..SHADERS.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= SHADERS.len() {
+                        break;
+                    }
+                    let (src_name, out_name, entry, stage) = SHADERS[i];
+                    let dst = out_dir.join(out_name);
+                    let cache_path = cache_keys[i]
+                        .map(|k| cache_dir.join(format!("{k:016x}.spv")));
+                    let cached_bytes = cache_path.as_ref().and_then(|cp| {
+                        let b = fs::read(cp).ok()?;
+                        validate_spirv_entry(&b, entry, stage).ok()?;
+                        Some(b)
+                    });
+                    let bytes = if let Some(b) = cached_bytes {
+                        fs::write(&dst, &b).unwrap_or_else(|e| {
+                            panic!("{out_name}: failed writing cached SPIR-V: {e}")
+                        });
+                        b
+                    } else {
+                        let src = shader_dir.join(src_name);
+                        let output = Command::new(&slangc)
+                            .arg(&src)
+                            .arg("-I")
+                            .arg(&shader_dir)
+                            .args(COMMON_FLAGS)
+                            .arg("-entry")
+                            .arg(entry)
+                            .arg("-stage")
+                            .arg(stage)
+                            .arg("-o")
+                            .arg(&dst)
+                            .output()
+                            .unwrap_or_else(|e| {
+                                panic!("failed to invoke slangc ({}): {e}", slangc.display())
+                            });
+                        if !output.status.success() {
+                            panic!(
+                                "slangc failed for {src_name}:\nstdout:\n{}\nstderr:\n{}",
+                                String::from_utf8_lossy(&output.stdout),
+                                String::from_utf8_lossy(&output.stderr),
+                            );
+                        }
+                        let b = fs::read(&dst).unwrap_or_else(|e| {
+                            panic!("{out_name}: compiler produced no output: {e}")
+                        });
+                        if let Err(why) = validate_spirv_entry(&b, entry, stage) {
+                            panic!(
+                                "{out_name} (from {src_name}) is not a valid SPIR-V 1.6 module: {why}"
+                            );
+                        }
+                        if let Some(cp) = cache_path {
+                            let _ = write_file_atomic(&cp, &b);
+                        }
+                        b
+                    };
+                    *results[i].lock().unwrap() = Some(bytes);
+                });
+            }
+        });
+        SHADERS
+            .iter()
+            .zip(results)
+            .map(|(&(_, out_name, _, _), cell)| {
+                let bytes = cell
+                    .into_inner()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{out_name}: missing compiled output"));
+                (out_name, bytes)
+            })
+            .collect()
+    };
     append_artifact_provenance(&mut manifest, compiler_bytes.as_deref(), &outputs);
     fs::write(out_dir.join("slang_manifest.txt"), &manifest)
         .unwrap_or_else(|e| panic!("cannot write the Slang build manifest: {e}"));
@@ -676,7 +857,7 @@ mod tests {
         fs::write(root.join("nested/helper.slang"), "// first\n").unwrap();
         let inventory = || {
             let mut manifest = String::new();
-            append_source_inventory(&mut manifest, &root).unwrap();
+            let _ = append_source_inventory(&mut manifest, &root).unwrap();
             manifest
         };
         let first = inventory();
@@ -746,5 +927,65 @@ mod tests {
             Some(compiler)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_detection_ignores_comments_and_substrings() {
+        assert!(source_uses_import("import helper;\n"));
+        assert!(source_uses_import("  import\tfoo_bar;\n"));
+        assert!(!source_uses_import("// import ignored;\n"));
+        assert!(!source_uses_import("uint imported_count = 0;\n"));
+    }
+
+    #[test]
+    fn cache_key_changes_with_every_input() {
+        let srcs = vec![("a.slang".to_string(), 1u64)];
+        let base = shader_cache_key(10, "v1", "-O2", "a.slang", "main", "compute", &srcs, None);
+        assert_ne!(
+            base,
+            shader_cache_key(11, "v1", "-O2", "a.slang", "main", "compute", &srcs, None)
+        );
+        assert_ne!(
+            base,
+            shader_cache_key(10, "v2", "-O2", "a.slang", "main", "compute", &srcs, None)
+        );
+        assert_ne!(
+            base,
+            shader_cache_key(10, "v1", "-O3", "a.slang", "main", "compute", &srcs, None)
+        );
+        assert_ne!(
+            base,
+            shader_cache_key(10, "v1", "-O2", "a.slang", "alt", "compute", &srcs, None)
+        );
+        assert_ne!(
+            base,
+            shader_cache_key(10, "v1", "-O2", "a.slang", "main", "vertex", &srcs, None)
+        );
+        assert_ne!(
+            base,
+            shader_cache_key(
+                10,
+                "v1",
+                "-O2",
+                "a.slang",
+                "main",
+                "compute",
+                &[("a.slang".to_string(), 2u64)],
+                None
+            )
+        );
+        assert_ne!(
+            base,
+            shader_cache_key(
+                10,
+                "v1",
+                "-O2",
+                "a.slang",
+                "main",
+                "compute",
+                &srcs,
+                Some(99)
+            )
+        );
     }
 }

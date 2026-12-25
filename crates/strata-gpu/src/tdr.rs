@@ -201,6 +201,9 @@ impl GpuMarkerEmitter {
         } else {
             None
         };
+        if let (Some(amd), Some((buffer, _, _))) = (&amd_buffer_marker, amd_marker_buffer) {
+            crate::gpu_times::mark_steps_in(device.handle(), amd.clone(), buffer);
+        }
         Self {
             nv_checkpoints,
             amd_buffer_marker,
@@ -351,8 +354,15 @@ impl GpuMarkerEmitter {
 
     /// `(last reached, last finished)` work sequence numbers.
     pub fn read_work_marks(&self) -> Option<(u32, u32)> {
+        Some(self.work_marks()?.read())
+    }
+
+    /// The mapped marks, for a reader on another thread. It must be gone
+    /// before [`Self::destroy`].
+    pub(crate) fn work_marks(&self) -> Option<WorkMarks> {
         let (_, _, ptr) = self.amd_marker_buffer?;
-        Some(unsafe { (ptr.add(2).read_volatile(), ptr.add(3).read_volatile()) })
+        // SAFETY: the buffer holds the marker word and both marks.
+        Some(WorkMarks::of(unsafe { ptr.add(2) }))
     }
 
     /// Returns the last software-recorded marker word, if any.
@@ -368,6 +378,24 @@ impl GpuMarkerEmitter {
             device.destroy_buffer(buf, None);
             device.free_memory_counted(mem, None);
         }
+    }
+}
+
+/// Where the GPU writes the last reached and last finished work.
+pub(crate) struct WorkMarks(*const u32);
+
+// SAFETY: only read, and the owner outlives the reader ([`GpuMarkerEmitter::work_marks`]).
+unsafe impl Send for WorkMarks {}
+
+impl WorkMarks {
+    /// `at` points at two readable words.
+    pub(crate) fn of(at: *const u32) -> Self {
+        Self(at)
+    }
+
+    pub(crate) fn read(&self) -> (u32, u32) {
+        // SAFETY: per `of`.
+        unsafe { (self.0.read_volatile(), self.0.add(1).read_volatile()) }
     }
 }
 

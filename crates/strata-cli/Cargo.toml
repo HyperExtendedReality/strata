@@ -13,6 +13,7 @@ strata-runtime-shaders = { path = "../strata-runtime-shaders" }
 strata-gpu = { path = "../strata-gpu" }
 
 [target.'cfg(windows)'.dependencies]
+mimalloc.workspace = true
 strata-hle = { path = "../strata-hle" }
 
 [lints]

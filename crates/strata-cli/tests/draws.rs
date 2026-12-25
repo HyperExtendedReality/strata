@@ -64,6 +64,15 @@ fn draw(
         (vt.close)(this);
         let lists = [this];
         ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
+        // ExecuteCommandLists submits asynchronously; read back only finished work.
+        // Image write-backs to title memory are owed until a CPU read asks.
+        (*queue)
+            .textures
+            .lock()
+            .unwrap()
+            .flush_write_backs(runner)
+            .unwrap();
+        runner.flush_batch().unwrap();
         let n = (*queue)
             .executed_draws
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -91,6 +100,9 @@ fn near(a: [u8; 4], b: [u8; 4]) -> bool {
 
 #[test]
 fn translated_vertex_and_pixel_shaders_draw_into_title_memory() {
+    // A draw whose pipeline is still building in the background is skipped:
+    // build in line. SAFETY: the only test of this binary.
+    unsafe { std::env::set_var("STRATA_ASYNC_PIPELINES", "0") };
     let Ok(runner) = ComputeRunner::new() else {
         eprintln!("no Vulkan device: skipped");
         return;

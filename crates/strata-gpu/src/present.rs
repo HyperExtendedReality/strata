@@ -1,10 +1,9 @@
 //! `PresentX` Frame-Pacing Clock, Atomic Disk `VkPipelineCache`, & No-API
 //! `VK_KHR_dynamic_rendering` Presenter.
 //!
-//! Ensures every console frame-event type due at a deadline fires together
-//! (preventing the black-screen hang seen in XCL when only one event type
-//! fired per deadline), and persists Vulkan pipeline caches via atomic
-//! temp-file rename (avoiding strata-fork's mapped-file device loss).
+//! Ensures every console frame-event type due at a deadline fires together,
+//! and persists Vulkan pipeline caches via atomic temp-file rename (avoiding
+//! strata-fork's mapped-file device loss).
 
 use std::path::Path;
 

@@ -1,13 +1,12 @@
 //! Physical pages that are the same memory at every address they are shown.
 //!
-//! On the console a 64 KiB physical page mapped at two addresses is one
-//! page: a write through either is seen through both. Strata's views were
-//! copies (`phys_home`), and the title's heap read a node from a view that
-//! never saw the write made through another (the crash at `+0x4e9b54a`,
-//! runs 109 and 110). As MiniXS does (`crates/larp-hle/src/modules/xmem.rs`,
-//! `XMemAllocatePhysicalPages` / `XMemMapPhysicalPages`), each batch of
-//! physical pages is a section here, and showing a page maps a view of its
-//! piece of the section with `MapViewOfFile3` into a placeholder.
+//! On the console a 64 KiB physical page mapped at two addresses is one page: a
+//! write through either is seen through both. Strata's views were copies
+//! (`phys_home`), and the title's heap read a node from a view that never saw
+//! the write made through another (the crash at `+0x4e9b54a`, runs 109 and
+//! 110)., each batch of physical pages is a section here, and showing a page
+//! maps a view of its piece of the section with `MapViewOfFile3` into a
+//! placeholder.
 //!
 //! Every title XMem reservation is a placeholder ([`reserve`]), and each
 //! 64 KiB slot of it is one of: still a placeholder (nothing there yet),
@@ -49,12 +48,10 @@ pub fn enabled() -> bool {
 struct Section {
     handle: usize,
     home: u64,
-    /// Which pages are committed, a bit each. As MiniXS does (`#526`,
-    /// `XMemAllocatePhysicalPages` makes `SEC_RESERVE` sections), a section
-    /// is created reserved and a page is committed the first time it is
-    /// shown or written through its home ([`Section::commit_page`]): a
-    /// page the title allocates and never maps costs no system commit.
-    /// Committed through any view, a page is committed for all.
+    /// Which pages are committed, a bit each. A section is created reserved and a page is committed
+    /// the first time it is shown or written through its home ([`Section::commit_page`]): a page
+    /// the title allocates and never maps costs no system commit. Committed through any view, a
+    /// page is committed for all.
     committed: Box<[std::sync::atomic::AtomicU64]>,
 }
 
@@ -132,6 +129,8 @@ struct State {
     changed: Vec<u64>,
     /// Slots decommitted (a GPU import over them is stale until renewed).
     decommitted: std::collections::HashSet<u64>,
+    /// Slots decommitted since the last [`take_emptied`].
+    emptied: Vec<u64>,
     /// The slots showing each page (by [`Backing::key`]).
     views: HashMap<(usize, u64), Vec<u64>>,
     /// The filler page's section (made at the first [`fill`]) and how many
@@ -349,6 +348,7 @@ pub fn show(at: u64, pfn: u64) -> bool {
             s.views.entry(b.key()).or_default().push(at);
             s.slots.insert(at, Slot::View(b));
             keep_execute(at);
+            crate::pin_demand::slot_filled(at);
             true
         } else {
             log_failure("map a view", at);
@@ -379,12 +379,40 @@ pub fn private(at: u64) -> bool {
         if os::replace_private(at) {
             s.slots.insert(at, Slot::Private);
             keep_execute(at);
+            crate::pin_demand::slot_filled(at);
             true
         } else {
             log_failure("commit a private page", at);
             false
         }
     })
+}
+
+/// The title unmapped slot `at`: it shows the filler page from now on, so an
+/// import over it still has every page backed and no memory is held for it.
+/// (A private page was put there before, one for every page the title let go
+/// of.) A slot that is a private page already stays one.
+pub fn unshow(at: u64) -> bool {
+    let _changing = changing(at, PAGE);
+    let left = with(|s| {
+        if reservation_of(s, at).is_none() {
+            return None;
+        }
+        if matches!(s.slots.get(&at), Some(Slot::Private | Slot::Filler)) {
+            return Some(false);
+        }
+        trace("sec unshow", at, PAGE, 0);
+        if !leave(s, at) {
+            return None;
+        }
+        s.changed.push(at);
+        Some(true)
+    });
+    match left {
+        Some(true) => fill(at, PAGE),
+        Some(false) => true,
+        None => false,
+    }
 }
 
 /// A new slot where the title made its memory executable stays so (the
@@ -432,6 +460,7 @@ pub fn commit(va: u64, len: u64) -> bool {
             }
             s.slots.insert(at, Slot::Private);
             keep_execute(at);
+            crate::pin_demand::slot_filled(at);
             CHANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
             // A placeholder was never imported; one decommitted may have been.
             if s.decommitted.remove(&at) {
@@ -439,6 +468,33 @@ pub fn commit(va: u64, len: u64) -> bool {
             }
         }
         true
+    })
+}
+
+/// Whether `s` holds at least one real mapped slot (`View` or `Private`, not
+/// empty or `Filler`) anywhere in `[va, va + len)`.
+fn state_has_real_slot(s: &State, va: u64, len: u64) -> bool {
+    slots_in(va, len).any(|at| matches!(s.slots.get(&at), Some(Slot::View(_) | Slot::Private)))
+}
+
+/// Whether `[va, va + len)` holds at least one real mapped slot (`View` or
+/// `Private`, ignoring empty placeholders and shared `Filler` pages).
+/// Returns `true` when `phys_section` is disabled or does not manage `va`.
+pub fn has_real_slot(va: u64, len: u64) -> bool {
+    if !enabled() || !managed(va) {
+        return true;
+    }
+    with(|s| state_has_real_slot(s, va, len))
+}
+
+/// Whether the title has memory at all of `[va, va + len)`: no slot of it is
+/// empty or shows the filler page. True where `phys_section` manages nothing.
+pub fn all_real(va: u64, len: u64) -> bool {
+    if !enabled() || len == 0 || !managed(va) {
+        return true;
+    }
+    with(|s| {
+        slots_in(va, len).all(|at| matches!(s.slots.get(&at), Some(Slot::View(_) | Slot::Private)))
     })
 }
 
@@ -530,6 +586,7 @@ pub fn decommit(va: u64, len: u64) {
             if reservation_of(s, at).is_some() && s.slots.contains_key(&at) {
                 leave(s, at);
                 s.decommitted.insert(at);
+                s.emptied.push(at);
             }
         }
     });
@@ -570,6 +627,23 @@ pub fn protect(va: u64, len: u64, protect: u32) -> bool {
     })
 }
 
+/// Makes the committed memory at `[va, va + len)` of reservations writable
+/// where it is not: it goes to a new owner.
+pub fn make_writable(va: u64, len: u64) {
+    const PAGE_READWRITE: u32 = 4;
+    if crate::tex_watch::os::all_writable(va, len) {
+        return;
+    }
+    protect(va, len, PAGE_READWRITE);
+    if crate::tex_watch::os::all_writable(va, len) {
+        return;
+    }
+    // Not slots of ours (sections off).
+    for at in slots_in(va, len) {
+        crate::tex_watch::os::protect(at, PAGE_READWRITE);
+    }
+}
+
 /// Slot changes made so far: a caller that looked at slots and then acts
 /// on them can tell whether any changed in between.
 pub fn changes() -> u64 {
@@ -603,6 +677,49 @@ pub fn take_changed() -> Vec<u64> {
     with(|s| std::mem::take(&mut s.changed))
 }
 
+/// `[va, va + len)` is about to get its first import: that finds the slots
+/// as they are now, so changes up to here need none renewed (which would
+/// undo title writes racing it, `pager::Strata::ready`).
+pub fn import_comes(va: u64, len: u64) {
+    let within = move |at: &u64| *at >= va && *at - va < len;
+    with(|s| {
+        s.changed.retain(|at| !within(at));
+        s.emptied.retain(|at| !within(at));
+    });
+}
+
+/// The slots decommitted since the last call (an import may hold nothing
+/// else any more).
+pub fn take_emptied() -> Vec<u64> {
+    with(|s| std::mem::take(&mut s.emptied))
+}
+
+/// The reservations holding the most real memory, for the log: base, and
+/// MiB of views, private pages and filler.
+pub fn by_reservation() -> String {
+    with(|s| {
+        let mut rows: Vec<(u64, [u64; 3])> = s.reservations.keys().map(|&b| (b, [0; 3])).collect();
+        rows.sort_unstable();
+        for (at, slot) in &s.slots {
+            let i = rows.partition_point(|r| r.0 <= *at);
+            if let Some(r) = i.checked_sub(1).and_then(|i| rows.get_mut(i)) {
+                r.1[match slot {
+                    Slot::View(_) => 0,
+                    Slot::Private => 1,
+                    Slot::Filler => 2,
+                }] += PAGE;
+            }
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.iter().sum::<u64>()));
+        rows.iter()
+            .take(6)
+            .filter(|r| r.1 != [0; 3])
+            .map(|(b, n)| format!("{b:#x} {}/{}/{}", n[0] >> 20, n[1] >> 20, n[2] >> 20))
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
 /// An access fault at `va`: waits for any slot change in progress, then
 /// says whether the slot is memory now (run the access again).
 pub fn settle_fault(va: u64) -> bool {
@@ -633,11 +750,28 @@ pub fn settle_fault(va: u64) -> bool {
     })
 }
 
-/// An access fault at `va` on a reserved page of a mapped view: commits it
-/// and says to run the access again (MiniXS `alias_pool_pages`'s
-/// `touched`). Every page is committed when shown or written through its
-/// home, so this is a fallback for an access that reaches a page by another
-/// way. Takes no lock: a slot change in progress holds the state's.
+/// A write fault at `va` in a slot the title may write, on a page left
+/// read-only by nobody: opened, and the write runs again. No code of ours
+/// leaves one any more; a page that is would end the title for nothing.
+pub fn stray_read_only(va: u64) -> bool {
+    if !enabled() || HOLDING.with(|h| h.get()) || !managed(va) {
+        return false;
+    }
+    const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    if crate::xmem_reserve::protection_at(va) & WRITABLE == 0 || !crate::tex_watch::stray_fault(va)
+    {
+        return false;
+    }
+    tally("a page left read-only by nobody was opened", &STRAYS);
+    true
+}
+
+static STRAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// An access fault at `va` on a reserved page of a mapped view: commits it and
+/// says to run the access again. Every page is committed when shown or written
+/// through its home, so this is a fallback for an access that reaches a page by
+/// another way. Takes no lock: a slot change in progress holds the state's.
 pub fn commit_fault(va: u64) -> bool {
     if !enabled() || !stats::any() {
         return false;
@@ -1076,6 +1210,83 @@ mod tests {
     }
 
     #[test]
+    fn a_first_import_leaves_nothing_to_renew() {
+        let base = reserve(0, 4 * PAGE);
+        assert!(commit(base, 4 * PAGE));
+        decommit(base, 4 * PAGE);
+        assert!(commit(base, 4 * PAGE));
+        import_comes(base, 2 * PAGE);
+        // Looked at, not taken: other tests take theirs.
+        let renewed = |at: u64| with(|s| s.changed.contains(&at) || s.emptied.contains(&at));
+        assert!(!renewed(base) && !renewed(base + PAGE));
+        assert!(release(base));
+    }
+
+    #[test]
+    fn a_page_the_title_unmaps_holds_no_memory() {
+        let a = 0x7e57_0011u64;
+        assert!(alloc(&[a]));
+        let base = reserve(0, 4 * PAGE);
+        assert_ne!(base, 0);
+        assert!(show(base, a));
+        set(base + 3, 7);
+        assert!(with(|s| state_has_real_slot(s, base, 4 * PAGE)));
+        // The view and a page never mapped: filler, not a private page each.
+        assert!(unshow(base));
+        assert!(unshow(base + PAGE));
+        assert!(!with(|s| state_has_real_slot(s, base, 4 * PAGE)));
+        assert_eq!(byte(base + 3), 0);
+        // Committed memory the title put there stays its own.
+        assert!(commit(base + 2 * PAGE, PAGE));
+        set(base + 2 * PAGE, 5);
+        assert!(unshow(base + 2 * PAGE));
+        assert_eq!(byte(base + 2 * PAGE), 5);
+        // Mapped again, the page kept its bytes.
+        assert!(show(base, a));
+        assert_eq!(byte(base + 3), 7);
+        decommit(base + 2 * PAGE, PAGE);
+        assert!(release(base));
+        free(a);
+    }
+
+    #[test]
+    fn a_renewed_import_keeps_its_device_address() {
+        let Ok(runner) = strata_gpu::runner::ComputeRunner::new() else {
+            return;
+        };
+        const LEN: u64 = 16 * PAGE;
+        let base = reserve(0, 4 * LEN);
+        assert!(commit(base, 4 * LEN));
+        let mut uma = strata_gpu::uma::UmaManager::new();
+        for k in 0..4 {
+            let at = (base + k * LEN) as *mut u8;
+            // SAFETY: committed above, until released below.
+            assert!(unsafe { uma.xmem_import_committed_identity(&runner, at, LEN) }.is_ok());
+        }
+        let target = runner.alloc_vram_bda_buffer(4096, &[]).unwrap();
+        // One chunk freed below the others: the driver would offer its place.
+        assert!(uma.free_allocation(&runner, base));
+        for k in [3, 1, 2] {
+            // GPU work in flight on this thread's batch, sent without waiting.
+            let batch = runner.open_batch();
+            runner
+                .deferrable(|| runner.fill_buffer(target.buffer, 0, 4096, 0))
+                .unwrap();
+            runner.flush_batch_async().unwrap();
+            let at = base + k * LEN;
+            let was = uma.bda_of(at);
+            assert!(was.is_some());
+            // SAFETY: as above.
+            assert!(unsafe { uma.reimport_identity(&runner, at) });
+            assert_eq!(uma.bda_of(at), was, "chunk {k}");
+            drop(batch);
+        }
+        runner.free_bda_buffer(target);
+        uma.destroy_all(&runner);
+        assert!(release(base));
+    }
+
+    #[test]
     fn the_gpu_import_of_views_is_renewed_after_a_slot_changes() {
         let Ok(runner) = strata_gpu::runner::ComputeRunner::new() else {
             return;
@@ -1105,16 +1316,15 @@ mod tests {
 
 // --- Reads in place and slot changes keep apart ---------------------------
 //
-// Ported from MiniXS (`crates/larp-gpu/src/watch.rs`, `title_memory_reading`
-// and `title_memory_remapping`). A slot changes through a placeholder
-// ([`leave`]): for that moment its bytes are not mapped. A title thread that
-// touches them faults and [`settle_fault`] runs it again, but the kernel's
-// own write (a `ReadFile` into title memory) takes no fault: the read fails
-// or lands in part, and the title parses what it got (archives it then could
-// not mount, objects with their first bytes gone; runs 222-232). So a read
-// in place holds the slots it writes ([`reading`]) and a change of a slot
-// waits for the reads over it to end ([`changing`]); a read that begins
-// while a change is asked for waits for the change.
+// Ported. A slot changes through a placeholder ([`leave`]): for that moment its
+// bytes are not mapped. A title thread that touches them faults and
+// [`settle_fault`] runs it again, but the kernel's own write (a `ReadFile` into
+// title memory) takes no fault: the read fails or lands in part, and the title
+// parses what it got (archives it then could not mount, objects with their first
+// bytes gone; runs 222-232). So a read in place holds the slots it writes
+// ([`reading`]) and a change of a slot waits for the reads over it to end
+// ([`changing`]); a read that begins while a change is asked for waits for the
+// change.
 
 /// `(id, start, end, reader thread)` of reads in place, and `(id, start,
 /// end)` of changes asked for or under way.
@@ -1285,5 +1495,20 @@ mod span_tests {
         t.join().unwrap();
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!read_under_way(base, 0x100));
+    }
+
+    #[test]
+    fn state_has_real_slot_ignores_empty_and_filler_slots() {
+        let mut s = State::default();
+        let base = 0x9_bb20_0000u64;
+        let chunk = 16 << 20;
+        assert!(!state_has_real_slot(&s, base, chunk));
+        s.slots.insert(base, Slot::Filler);
+        s.slots.insert(base + PAGE, Slot::Filler);
+        assert!(!state_has_real_slot(&s, base, chunk));
+        s.slots.insert(base + chunk, Slot::Private);
+        assert!(!state_has_real_slot(&s, base, chunk));
+        s.slots.insert(base + 2 * PAGE, Slot::Private);
+        assert!(state_has_real_slot(&s, base, chunk));
     }
 }

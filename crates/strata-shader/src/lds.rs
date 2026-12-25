@@ -15,25 +15,20 @@ use crate::rdna2::{DecodedInst, Inst};
 /// Returns `true` when `STRATA_LDS_BATCH` (or `STRATA_LDS_BATCH`) is enabled.
 /// Default: `true`.
 pub fn lds_batch_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_LDS_BATCH").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_LDS_BATCH").is_none_or(|v| v != "0")
 }
 
-/// Returns `true` when LDS first-initialization hoisting
-/// (`STRATA_LDS_INIT_HOIST` / `VESPER_LDS_INIT_HOIST`)
-/// is enabled (Item 2.9). Default: `true`.
+/// Returns `true` when LDS first-initialization hoisting is
+/// enabled (Item 2.9). Default: `true`.
 pub fn lds_init_hoist_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_LDS_INIT_HOIST").is_none_or(|v| v != "0");
-    let vesper = crate::envx::var_os("VESPER_LDS_INIT_HOIST").is_none_or(|v| v != "0");
-    strata && vesper
+    crate::envx::var_os("STRATA_LDS_INIT_HOIST").is_none_or(|v| v != "0")
 }
 
 /// Returns `true` when LDS loop-atomics barrier separation
 /// (`STRATA_LDS_LOOP_ATOMICS`) is enabled (Item 2.9).
 /// Default: `true`.
 pub fn lds_loop_atomics_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0")
 }
 
 /// Hoists constant `0` or `0xFFFF_FFFF` LDS first-initialization writes out of
@@ -45,8 +40,8 @@ pub fn hoist_lds_init_writes(module: &mut crate::ssa::SsaModule) -> usize {
     if module.blocks.len() < 2 {
         return 0;
     }
-    let mut const_u32: std::collections::HashMap<crate::ssa::ValueId, u32> =
-        std::collections::HashMap::new();
+    let mut const_u32: crate::fast_hash::HashMap<crate::ssa::ValueId, u32> =
+        crate::fast_hash::HashMap::default();
     for block in &module.blocks {
         for inst in &block.insts {
             if !inst.dead {

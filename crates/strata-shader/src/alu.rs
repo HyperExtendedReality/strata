@@ -771,7 +771,8 @@ pub enum LaneMod {
         src1_abs: bool,
     },
     /// DPP8: 3-bit lane selectors for lanes 0..7 of each group of 8.
-    Dpp8 { sel: u32 },
+    /// Without `fetch_inactive` a lane EXEC has off reads as 0.
+    Dpp8 { sel: u32, fetch_inactive: bool },
     /// SDWA: byte/word selects (0..3 = byte, 4..5 = word, 6 = dword).
     Sdwa {
         dst_sel: u8,
@@ -786,6 +787,7 @@ pub enum LaneMod {
         src1_neg: bool,
         src1_abs: bool,
         clamp: bool,
+        omod: u8,
     },
 }
 
@@ -810,13 +812,20 @@ impl LaneMod {
                     row_mask: ((ext >> 28) & 0xf) as u8,
                 },
             ),
-            0xe9 | 0xea => (vgpr, LaneMod::Dpp8 { sel: ext >> 8 }),
+            0xe9 | 0xea => (
+                vgpr,
+                LaneMod::Dpp8 {
+                    sel: ext >> 8,
+                    fetch_inactive: src0_code == 0xea,
+                },
+            ),
             0xf9 => (
                 vgpr,
                 LaneMod::Sdwa {
                     dst_sel: ((ext >> 8) & 7) as u8,
                     dst_unused: ((ext >> 11) & 3) as u8,
                     clamp: (ext >> 13) & 1 != 0,
+                    omod: ((ext >> 14) & 3) as u8,
                     src0_sel: ((ext >> 16) & 7) as u8,
                     src0_sext: (ext >> 19) & 1 != 0,
                     src0_neg: (ext >> 20) & 1 != 0,
@@ -835,7 +844,7 @@ impl LaneMod {
     /// `None` when the DPP16 control makes the read out of range.
     pub fn dpp_source_lane(&self, lane: u32) -> Option<u32> {
         match *self {
-            LaneMod::Dpp8 { sel } => {
+            LaneMod::Dpp8 { sel, .. } => {
                 let i = lane & 7;
                 Some((lane & !7) | ((sel >> (3 * i)) & 7))
             }
@@ -892,6 +901,9 @@ pub enum AluOp {
     Shl64,
     Lshr64,
     Ashr64,
+    /// Two floats as a pair of normalised 16-bit integers.
+    PackSnorm2x16,
+    PackUnorm2x16,
     Or64,
     Xor64,
     Not64,
@@ -928,6 +940,8 @@ pub enum AluOp {
     /// Device / subgroup clock (`u64`): `ReadClockKHR`.
     ClockDevice,
     ClockSubgroup,
+    /// `(u32) -> u32`: the value combined over the subgroup's lanes that run.
+    WaveReduce(WaveReduceOp),
     /// `(u32) -> u64` zero extension.
     UConvert64,
     /// An f64 primitive; doubles travel as `u64` bits.
@@ -947,9 +961,18 @@ impl AluOp {
     pub fn is_pure(self) -> bool {
         !matches!(
             self,
-            AluOp::ClockDevice | AluOp::ClockSubgroup | AluOp::Rmw { .. }
+            AluOp::ClockDevice | AluOp::ClockSubgroup | AluOp::WaveReduce(_) | AluOp::Rmw { .. }
         )
     }
+}
+
+/// How [`AluOp::WaveReduce`] combines two lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaveReduceOp {
+    Or,
+    And,
+    MinU,
+    MaxU,
 }
 
 /// The f64 primitives [`AluOp::F64`] emits.

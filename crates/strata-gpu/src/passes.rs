@@ -515,6 +515,64 @@ pub fn ambient_clamp_push(
     p
 }
 
+/// Push-constant payload (120 bytes) for `ambient_fallback.slang`.
+#[derive(Debug, Clone, Copy)]
+pub struct AmbientFallbackParams {
+    pub src_addr: u64,
+    pub depth_addr: u64,
+    pub cells_addr: u64,
+    pub points_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth_slices: u32,
+    pub mode: u32,
+    pub level: f32,
+    pub floor_level: f32,
+    pub most_mult: f32,
+    pub flags: u32,
+    pub follow: f32,
+    pub jump_factor: f32,
+    pub crease_strength: f32,
+    pub crease_radius: f32,
+    pub near_plane: f32,
+    pub tan_y: f32,
+    pub air_multiple: f32,
+    pub dt: f32,
+    pub carry: f32,
+    pub pre: f32,
+    pub albedo_addr: u64,
+    pub store_addr: u64,
+}
+
+pub fn ambient_fallback_push(params: AmbientFallbackParams) -> Vec<u8> {
+    let mut p = Vec::with_capacity(120);
+    push_u64(&mut p, params.src_addr);
+    push_u64(&mut p, params.depth_addr);
+    push_u64(&mut p, params.cells_addr);
+    push_u64(&mut p, params.points_addr);
+    push_u32(&mut p, params.width);
+    push_u32(&mut p, params.height);
+    push_u32(&mut p, params.depth_slices);
+    push_u32(&mut p, params.mode);
+    push_f32(&mut p, params.level);
+    push_f32(&mut p, params.floor_level);
+    push_f32(&mut p, params.most_mult);
+    push_u32(&mut p, params.flags);
+    push_f32(&mut p, params.follow);
+    push_f32(&mut p, params.jump_factor);
+    push_f32(&mut p, params.crease_strength);
+    push_f32(&mut p, params.crease_radius);
+    push_f32(&mut p, params.near_plane);
+    push_f32(&mut p, params.tan_y);
+    push_f32(&mut p, params.air_multiple);
+    push_f32(&mut p, params.dt);
+    push_f32(&mut p, params.carry);
+    push_f32(&mut p, params.pre);
+    push_u64(&mut p, params.albedo_addr);
+    push_u64(&mut p, params.store_addr);
+    p
+}
+
 /// Push-constant payload for `overlay_hud.slang`.
 #[allow(clippy::too_many_arguments)]
 pub fn overlay_hud_push(
@@ -967,6 +1025,27 @@ impl ComputeRunner {
         self.dispatch_spirv(&words, &pc, [width.div_ceil(8), height.div_ceil(8), 1])
     }
 
+    /// Dispatch `ambient_fallback.slang` (No-API BDA-only non-RT ambient GI & air fallback).
+    pub fn ambient_fallback_dispatch(
+        &self,
+        params: AmbientFallbackParams,
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        if groups.contains(&0) {
+            return Ok(());
+        }
+        static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+        let (hash, words) = CACHED.get_or_init(|| {
+            let w = spirv_words(strata_runtime_shaders::AMBIENT_FALLBACK_SPV);
+            (crate::runner::spirv_hash(&w), w)
+        });
+        let pc = ambient_fallback_push(params);
+        // Nothing reads its results before the batch goes, as with the image
+        // copies around it: sent alone it waited for all GPU work, at every
+        // hooked dispatch (run G251).
+        self.deferrable(|| self.dispatch_internal_spirv_hashed(*hash, words, &pc, groups))
+    }
+
     /// Dispatch `overlay_hud.slang` to composite the performance HUD onto an RGBA8 BDA framebuffer.
     #[allow(clippy::too_many_arguments)]
     pub fn overlay_hud_gpu(
@@ -1253,7 +1332,7 @@ mod tests {
         use strata_runtime_shaders as rs;
         let upscale_len = upscale_push(1, 2, [1, 1], [2, 2], 0.3).len();
         let upscale_offsets = &[0, 8, 16, 20, 24, 28, 32, 36];
-        let cases: [(&str, &[u8], usize, &[u32]); 10] = [
+        let cases: [(&str, &[u8], usize, &[u32]); 11] = [
             (
                 "msaa_resolve",
                 rs::MSAA_RESOLVE_SPV,
@@ -1283,6 +1362,41 @@ mod tests {
                 rs::AMBIENT_CLAMP_SPV,
                 ambient_clamp_push(1, 2, 3, 0.1, 1.0, true).len(),
                 &[0, 8, 12, 16, 20, 24, 28],
+            ),
+            (
+                "ambient_fallback",
+                rs::AMBIENT_FALLBACK_SPV,
+                ambient_fallback_push(AmbientFallbackParams {
+                    src_addr: 1,
+                    depth_addr: 2,
+                    cells_addr: 3,
+                    points_addr: 4,
+                    width: 64,
+                    height: 36,
+                    depth_slices: 1,
+                    mode: 0,
+                    level: 1.0,
+                    floor_level: 0.04,
+                    most_mult: 4.0,
+                    flags: 2 | 4,
+                    follow: 0.1,
+                    jump_factor: 3.0,
+                    crease_strength: 0.45,
+                    crease_radius: 0.6,
+                    near_plane: 0.1,
+                    tan_y: 0.45,
+                    air_multiple: 4.0,
+                    dt: 0.016,
+                    carry: 1.0,
+                    pre: 1.0,
+                    albedo_addr: 5,
+                    store_addr: 6,
+                })
+                .len(),
+                &[
+                    0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92,
+                    96, 100, 104, 112,
+                ],
             ),
             (
                 "overlay_hud",

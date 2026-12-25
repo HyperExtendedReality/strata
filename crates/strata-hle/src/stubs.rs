@@ -471,6 +471,7 @@ mod tests {
         let _policy = policy_lock(UnimplementedPolicy::ReturnZero);
         let first = stub_for("race.dll", "StrataRaceFirst").unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (runs, running) = std::sync::mpsc::channel();
         let caller = {
             let stop = stop.clone();
             std::thread::spawn(move || {
@@ -479,10 +480,15 @@ mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     assert_eq!(f(), 0);
                     calls += 1;
+                    if calls == 1 {
+                        runs.send(()).unwrap();
+                    }
                 }
                 calls
             })
         };
+        // (On a busy machine it may start only after the loop below.)
+        running.recv().unwrap();
         for i in 0..400 {
             assert!(stub_for("race.dll", &format!("StrataRace{i}")).is_some());
         }

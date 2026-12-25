@@ -1332,11 +1332,9 @@ impl PressureTier {
     }
 }
 
-/// Default deferred resource-free delay in frames (`STRATA_DEFER_FREE_FRAMES` /
-/// `VESPER_DEFER_FREE_FRAMES`, default `2`, 4.6).
+/// Default deferred resource-free delay in frames.
 pub fn defer_free_frames_from_env() -> u64 {
     crate::envx::var("STRATA_DEFER_FREE_FRAMES")
-        .or_else(|_| crate::envx::var("VESPER_DEFER_FREE_FRAMES"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(2)
@@ -2205,17 +2203,10 @@ impl Default for TargetVramRoomReservation {
 
 impl TargetVramRoomReservation {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let first = |a: &str, b: &str| get(a).or_else(|| get(b));
-        let mb = first(
-            "STRATA_CARD_ROOM_FOR_TARGETS_MB",
-            "STRATA_CARD_ROOM_FOR_TARGETS_MB",
-        )
+        let mb = get("STRATA_CARD_ROOM_FOR_TARGETS_MB")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(256);
-        let settle_ms = first(
-            "STRATA_CARD_ROOM_FOR_TARGETS_SETTLE_MS",
-            "STRATA_CARD_ROOM_FOR_TARGETS_SETTLE_MS",
-        )
+        let settle_ms = get("STRATA_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(5_000);
         Self {
@@ -2274,10 +2265,9 @@ impl Default for PhysicalRamPressurePolicy {
 
 impl PhysicalRamPressurePolicy {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let first = |a: &str, b: &str| get(a).or_else(|| get(b));
-        let use_physical = first("STRATA_PRESSURE_PHYSICAL", "VESPER_PRESSURE_PHYSICAL")
+        let use_physical = get("STRATA_PRESSURE_PHYSICAL")
             .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"));
-        let free_mb = first("STRATA_PRESSURE_FREE_MB", "VESPER_PRESSURE_FREE_MB")
+        let free_mb = get("STRATA_PRESSURE_FREE_MB")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(1024);
         Self {

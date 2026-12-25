@@ -86,6 +86,8 @@ fn run(lists_of_values: &[&[u32]], with_copy: bool, barrier: bool) -> Option<(Ve
             lists.len() as u32,
             lists.as_ptr(),
         );
+        // ExecuteCommandLists submits asynchronously; read back only finished work.
+        runner.flush_batch().unwrap();
         let dispatches: usize = lists_of_values.iter().map(|v| v.len()).sum();
         assert_eq!(
             (*queue).executed_gpu_dispatches.load(Ordering::Relaxed) as usize,

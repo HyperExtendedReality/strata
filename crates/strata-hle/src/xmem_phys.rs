@@ -21,11 +21,10 @@ pub const FOUR_GIB_CEILING: u64 = 0x1_0000_0000;
 /// Xbox Series X|S 21-bit PFN ceiling (64 KiB pages -> 128 GiB address space).
 pub const MAX_PFN_21BIT: u64 = (1u64 << 21) - 1;
 
-/// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of 16:
-/// the title keeps them as 21-bit `number >> 4` and rebuilds them with
-/// `<< 4` (MiniXS `xmem.rs` `FRAMES`). Consecutive numbers made sixteen
-/// pages one (pages 0x37f0..0x37ff all came back as 0x37f0), which copied
-/// views hid and views of one memory do not.
+/// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of 16: the
+/// title keeps them as 21-bit `number >> 4` and rebuilds them with `<< 4`.
+/// Consecutive numbers made sixteen pages one (pages 0x37f0..0x37ff all came
+/// back as 0x37f0), which copied views hid and views of one memory do not.
 pub const PFN_STRIDE: u64 = 16;
 
 /// The highest page number the title can keep.
@@ -270,8 +269,7 @@ impl PlaceholderTable {
             return Ok(true);
         }
 
-        // A replaced piece given back whole, keeping the placeholder: it is one
-        // again (XSEmu's `follow_free`, Leila's `UnmapViewOfFile2(.., PRESERVE)`).
+        // A replaced piece given back whole, keeping the placeholder: it is one again.
         if flags == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) && !region.placeholder {
             if base != start || (size != 0 && base.checked_add(size) != Some(region.end)) {
                 return Err("a replaced piece is given back whole");
@@ -766,12 +764,10 @@ pub const fn pfn_within_21bit_ceiling(pfn: u64) -> bool {
 /// Splitting large title-memory sections avoids Windows per-section kernel view-list lock contention.
 pub const DEFAULT_SECTION_MB: usize = 64;
 
-/// Reads `STRATA_SECTION_MB` (falling back to `VESPER_SECTION_MB`), defaulting to
-/// [`DEFAULT_SECTION_MB`] (64 MiB), and returns the bounded section size in bytes
-/// aligned to [`XMEM_PAGE_BYTES`].
+/// Reads `STRATA_SECTION_MB`, defaulting to [`DEFAULT_SECTION_MB`] (64 MiB), and
+/// returns the bounded section size in bytes aligned to [`XMEM_PAGE_BYTES`].
 pub fn section_split_bytes_from_env() -> usize {
     let mb = crate::envx::var("STRATA_SECTION_MB")
-        .or_else(|_| crate::envx::var("VESPER_SECTION_MB"))
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&m| m >= 1)

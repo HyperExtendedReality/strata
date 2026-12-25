@@ -1562,8 +1562,8 @@ impl Default for RebarUploadConfig {
 
 impl RebarUploadConfig {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let flag = |primary: &str, fallback: &str, default: bool| -> bool {
-            match get(primary).or_else(|| get(fallback)) {
+        let flag = |key: &str, default: bool| -> bool {
+            match get(key) {
                 None => default,
                 Some(v) => {
                     let t = v.trim();
@@ -1572,12 +1572,11 @@ impl RebarUploadConfig {
             }
         };
         let window_mb = get("STRATA_REBAR_WINDOW_MB")
-            .or_else(|| get("VESPER_REBAR_WINDOW_MB"))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_REBAR_WINDOW_MB);
         Self {
-            direct_upload: flag("STRATA_REBAR_UPLOAD", "VESPER_REBAR_UPLOAD", true),
-            rebar_staging: flag("STRATA_REBAR_STAGING", "VESPER_REBAR_STAGING", true),
+            direct_upload: flag("STRATA_REBAR_UPLOAD", true),
+            rebar_staging: flag("STRATA_REBAR_STAGING", true),
             window_bytes: window_mb.saturating_mul(1024 * 1024),
         }
     }
@@ -1652,13 +1651,13 @@ impl RebarUploadPlanner {
     }
 }
 
-/// Whether clean-page upload skipping is enabled (`STRATA_UPLOAD_SKIP_CLEAN` / `VESPER_UPLOAD_SKIP_CLEAN`, default `true`, `4.9`).
+/// Whether clean-page upload skipping is enabled.
 pub fn upload_skip_clean_enabled() -> bool {
     upload_skip_clean_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn upload_skip_clean_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
-    match get("STRATA_UPLOAD_SKIP_CLEAN").or_else(|| get("VESPER_UPLOAD_SKIP_CLEAN")) {
+    match get("STRATA_UPLOAD_SKIP_CLEAN") {
         None => true,
         Some(v) => {
             let t = v.trim();

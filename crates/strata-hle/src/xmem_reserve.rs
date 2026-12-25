@@ -178,6 +178,24 @@ impl ReservationTable {
         Some((chunk_base, (base + r.len - chunk_base).min(r.chunk)))
     }
 
+    /// The chunk of a reservation holding `va` whenever it is not yet
+    /// materialized for the GPU (including chunks currently `in_flight` on
+    /// another thread so callers can wait instead of binding null).
+    pub fn needs_materialize_at(&self, va: u64) -> Option<(u64, u64)> {
+        let base = self.containing(va, 1)?;
+        let r = self.by_base.get(&base)?;
+        let chunk_base = base + (va - base) / r.chunk * r.chunk;
+        if r.materialized.contains(&chunk_base) {
+            return None;
+        }
+        Some((chunk_base, (base + r.len - chunk_base).min(r.chunk)))
+    }
+
+    /// The length of the reservation starting at `base`.
+    pub fn len_of(&self, base: u64) -> Option<u64> {
+        self.by_base.get(&base).map(|r| r.len)
+    }
+
     /// The reservation base containing all of `[va, va + len)`, if any.
     pub fn containing(&self, va: u64, len: u64) -> Option<u64> {
         let end = va.checked_add(len.max(1))?;
@@ -402,6 +420,12 @@ pub fn commit_for_cpu(va: u64, len: u64) -> Option<bool> {
 /// thread that holds the table (or one waiting for it) answers `None`.
 pub fn unpinned_chunk_at(va: u64) -> Option<(u64, u64)> {
     RESERVATIONS.try_lock().ok()?.unpinned_chunk_at(va)
+}
+
+/// See [`ReservationTable::needs_materialize_at`]. Never waits on the table
+/// lock; returns `Some` for both unpinned and currently `in_flight` chunks.
+pub fn needs_materialize_at(va: u64) -> Option<(u64, u64)> {
+    RESERVATIONS.try_lock().ok()?.needs_materialize_at(va)
 }
 
 /// `PAGE_READWRITE`: what every XMem allocation starts out as.
@@ -699,7 +723,10 @@ fn track_reserved_with_chunk(base: u64, size: usize, chunk: u64) -> Option<u64> 
 /// Commits one chunk in place. The caller imports it afterwards.
 pub fn commit_chunk(chunk_base: u64, chunk_len: u64) -> bool {
     let reserve_only = with_table(|t| t.is_reserve_only(chunk_base));
+    // The streaming arena's chunks hold real pages from the start: a filler
+    // page swapped for one later needs the import renewed (`pager::Strata::ready`).
     if reserve_only
+        && !crate::pager::in_arena(chunk_base as usize, 1)
         && filler_wanted()
         && crate::phys_section::enabled()
         && crate::phys_section::managed(chunk_base)

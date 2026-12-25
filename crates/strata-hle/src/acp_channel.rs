@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use strata_formats::xma::{self, WmaProFrames, XmaFrame, XmaFrameDecoder};
 
-/// Message kind 2: a flowgraph the title loaded has completed (larp's
-/// `FLOWGRAPH_COMPLETED`, which all siblings post once per `LOAD_FLOWGRAPH`).
+/// Message kind 2: a flowgraph the title loaded has completed.
 const FLOWGRAPH_COMPLETED: u32 = 2;
 const COMMAND_DONE: u32 = 0x10;
 const DISCONNECTED: u32 = 0x80;
@@ -252,7 +251,7 @@ unsafe extern "system" fn submit(
 /// completed", not an audio frame: a made-up one every 2.7 ms told the
 /// title's mixer again and again that a graph had completed, and during
 /// world load it freed mix-group effects its mixer thread still walked
-/// (`+0x4e59ae4`, `+0x4e59bca`: G12, G13). No sibling posts one; the title
+/// (`+0x4e59ae4`, `+0x4e59bca`: G12, G13). The console posts one per load; the title
 /// keeps its own mixer time.
 fn frame_tick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -563,7 +562,7 @@ pub(crate) unsafe extern "system" fn release_shape_contexts() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// SHAPE XMA Hardware Decoder (AcpHal.dll, referencing vodka/modules/audio.rs)
+// SHAPE XMA Hardware Decoder
 // ---------------------------------------------------------------------------
 
 const XMA_BLOCK_BYTES: usize = 256;
@@ -572,8 +571,7 @@ const XMA_INPUT_INVALID: u32 = 4;
 const XMA_SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 const XMA_LEAD_MS: usize = 60;
 /// How long a voice whose input ran out keeps its partial block and
-/// decoder state for the title to refill it before its stream ends
-/// (vodka `LARP_XMA_HOLD_MS` default).
+/// decoder state for the title to refill it before its stream ends.
 const XMA_HOLD: Duration = Duration::from_millis(50);
 const XMA_WORKERS: usize = 2;
 
@@ -647,8 +645,7 @@ struct XmaVoice {
     skip: usize,
     ended: bool,
     /// When the input ran out while the voice was still enabled: the
-    /// title gets [`XMA_HOLD`] to refill it before the stream ends
-    /// (vodka `input_ready`).
+    /// title gets [`XMA_HOLD`] to refill it before the stream ends.
     dry_since: Option<Instant>,
 }
 
@@ -824,8 +821,8 @@ fn write_xma_block_locked(ctx: XmaContext, voice: &mut XmaVoice) -> bool {
     if size == 0 {
         return false;
     }
-    // Only an ended stream's last block is short (padded with silence):
-    // a voice waiting on input keeps its partial block (vodka `fill_block`).
+    // Only an ended stream's last block is short (padded with silence): a voice
+    // waiting on input keeps its partial block.
     if voice.pcm.is_empty() || (voice.pcm.len() < XMA_SAMPLES_PER_BLOCK && !voice.ended) {
         return false;
     }
@@ -851,12 +848,12 @@ fn write_xma_block_locked(ctx: XmaContext, voice: &mut XmaVoice) -> bool {
     true
 }
 
-/// Whether the voice has input to decode (vodka `input_ready`). Starving
-/// is signalled at once (`INPUT_INVALID`), but the partial block and the
-/// decoder state are kept for [`XMA_HOLD`]; only then does the stream end
-/// (its tail padded out). Input given back clears the error status, which
-/// Strata left set: the title's mixer kept seeing a stalled voice, and a
-/// short starve wrote zero-padded blocks into the ring (audible gaps).
+/// Whether the voice has input to decode. Starving is signalled at once
+/// (`INPUT_INVALID`), but the partial block and the decoder state are kept
+/// for [`XMA_HOLD`]; only then does the stream end (its tail padded out).
+/// Input given back clears the error status, which Strata left set: the
+/// title's mixer kept seeing a stalled voice, and a short starve wrote
+/// zero-padded blocks into the ring (audible gaps).
 fn xma_input_ready(ctx: XmaContext, voice: &mut XmaVoice, valid: u32) -> bool {
     let mark_invalid = || {
         ctx.set_field(2, 26, 5, XMA_INPUT_INVALID);

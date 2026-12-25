@@ -1,15 +1,11 @@
-//! Translated shaders kept on disk, ported from MiniXS
-//! `larp-gpu/src/shader_cache.rs` (decision 0003): every boot translated
-//! the title's ~1,500 pipelines again, seconds each, and the world's frames
-//! went black while they were made. An entry is keyed by the program's
-//! words, the translator (`strata_shader::cache::hash_rdna2`, which folds in
-//! the compiler version, the hash of the translator's sources and the
-//! shader-affecting switches) and the options it was built with, so a
-//! changed translator never serves an old translation. It holds what the
-//! pipelines use of a translation: the SPIR-V, the half views and the pixel
-//! inputs. Entries are written atomically (`.tmp`, then rename); one that
-//! does not read back, or names other words, is translated again.
-//! `STRATA_SHADER_DISK_CACHE=0` turns it off.
+//! Translated shaders kept on disk: every boot translated the title's ~1,500 pipelines again,
+//! seconds each, and the world's frames went black while they were made. An entry is keyed by the
+//! program's words, the translator (`strata_shader::cache::hash_rdna2`, which folds in the compiler
+//! version, the hash of the translator's sources and the shader-affecting switches) and the options
+//! it was built with, so a changed translator never serves an old translation. It holds what the
+//! pipelines use of a translation: the SPIR-V, the half views and the pixel inputs. Entries are
+//! written atomically (`.tmp`, then rename); one that does not read back, or names other words, is
+//! translated again. `STRATA_SHADER_DISK_CACHE=0` turns it off.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -70,16 +66,52 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+fn fnv_words(mut h: u64, words: &[u32]) -> u64 {
+    for &w in words {
+        h = fnv(h, &w.to_le_bytes());
+    }
+    h
+}
+
+/// Formats `opts` deterministically, sorting `BuildOptions::nsa_addresses`
+/// (a `HashMap` with randomized iteration order) so identical options always
+/// produce identical disk-cache keys across runs.
+fn hash_build_options(mut h: u64, opts: &BuildOptions) -> u64 {
+    if opts.nsa_addresses.is_empty() {
+        let s = format!("{opts:?}");
+        return fnv(h, s.as_bytes());
+    }
+    let mut normalized = opts.clone();
+    normalized.nsa_addresses.clear();
+    let s = format!("{normalized:?}");
+    h = fnv(h, s.as_bytes());
+    let mut entries: Vec<(&usize, &Vec<u8>)> = opts.nsa_addresses.iter().collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    for (&k, v) in entries {
+        h = fnv(h, &(k as u64).to_le_bytes());
+        h = fnv(h, &(v.len() as u64).to_le_bytes());
+        h = fnv(h, v);
+    }
+    h
+}
+
 /// The entry's name, and a second hash of the same inputs stored inside
 /// it, so two keys that share a name are told apart.
+///
+/// `strata_shader::cache::hash_rdna2` already folds in `COMPILER_VERSION`,
+/// `compiler_source_hash_u64()` and `semantic_flags_seed()` (all
+/// shader-affecting env switches).
 fn key(words: &[u32], workgroup_size: [u32; 3], opts: &BuildOptions) -> (u64, u64) {
-    let setup = format!("{ENCODE_VERSION}|{workgroup_size:?}|{opts:?}");
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let name = fnv(
-        strata_shader::cache::hash_rdna2(words) ^ fnv(0xcbf2_9ce4_8422_2325, setup.as_bytes()),
-        &[],
-    );
-    let check = fnv(fnv(0x9e37_79b9_7f4a_7c15, setup.as_bytes()), &bytes);
+    let mut setup_h = fnv(0xcbf2_9ce4_8422_2325, &ENCODE_VERSION.to_le_bytes());
+    setup_h = fnv_words(setup_h, &workgroup_size);
+    setup_h = hash_build_options(setup_h, opts);
+    let name = strata_shader::cache::hash_rdna2(words)
+        ^ setup_h
+        ^ strata_shader::title_fixes::cache_salt(words);
+    let mut check_h = fnv(0x9e37_79b9_7f4a_7c15, &ENCODE_VERSION.to_le_bytes());
+    check_h = fnv_words(check_h, &workgroup_size);
+    check_h = hash_build_options(check_h, opts);
+    let check = fnv_words(check_h, words);
     (name, check)
 }
 
@@ -121,13 +153,17 @@ fn decode(bytes: &[u8], check: u64, words: usize) -> Option<Translation> {
         u32_at(24)? as usize,
         u32_at(28)? as usize,
     );
-    let mut at = 32;
+    let mut at = 32usize;
     let mut take = |n: usize| -> Option<Vec<u32>> {
-        let v = (0..n)
-            .map(|k| u32_at(at + 4 * k))
-            .collect::<Option<Vec<_>>>()?;
-        at += 4 * n;
-        Some(v)
+        let byte_len = n.checked_mul(4)?;
+        let slice = bytes.get(at..at.checked_add(byte_len)?)?;
+        at += byte_len;
+        Some(
+            slice
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
     };
     let spirv = take(n_spirv)?;
     let half_views = take(n_half)?;
@@ -169,10 +205,11 @@ pub fn compile(
         && let Some(t) = decode(&bytes, check, words.len())
     {
         // The program the translation was made from: the translator
-        // decodes the water-tile rewrite of the words where it applies.
-        let rewritten = strata_shader::water_tile::rewrite_water_tile_slots_words(words);
+        // decodes the fixed words, or their water-tile rewrite.
+        let fixed = strata_shader::title_fixes::fixed(words);
+        let rewritten = strata_shader::water_tile::rewrite_water_tile_slots_words(&fixed);
         if let Ok(decoded) =
-            strata_shader::rdna2::decode_program(rewritten.as_deref().unwrap_or(words))
+            strata_shader::rdna2::decode_program(rewritten.as_deref().unwrap_or(&fixed))
         {
             record_hit();
             return Ok((t, decoded));
@@ -181,7 +218,9 @@ pub fn compile(
     MISSES.fetch_add(1, Ordering::Relaxed);
     let (c, decoded) = strata_shader::compile_rdna2_with_decoded(words, workgroup_size, opts)?;
     let t: Translation = c.into();
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}.{seq}", std::process::id()));
     if std::fs::write(&tmp, encode(check, words.len(), &t)).is_ok()
         && std::fs::rename(&tmp, &path).is_err()
     {
@@ -353,5 +392,21 @@ mod tests {
         let c = key(&[1, 2, 3], [32, 1, 1], &BuildOptions::default());
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn keys_are_deterministic_with_nsa_addresses() {
+        let mut opts1 = BuildOptions::default();
+        let mut opts2 = BuildOptions::default();
+        for (k, v) in [(0usize, vec![1u8, 2]), (4, vec![3]), (9, vec![4, 5, 6])] {
+            opts1.nsa_addresses.insert(k, v);
+        }
+        for (k, v) in [(9usize, vec![4u8, 5, 6]), (0, vec![1, 2]), (4, vec![3])] {
+            opts2.nsa_addresses.insert(k, v);
+        }
+        assert_eq!(
+            key(&[1, 2, 3], [64, 1, 1], &opts1),
+            key(&[1, 2, 3], [64, 1, 1], &opts2)
+        );
     }
 }

@@ -29,7 +29,7 @@ VsOut main_vs(uint vid : SV_VertexID) {
 
 [shader("fragment")]
 float4 main_fs(VsOut inp) : SV_Target0 {
-    if (pc.width == 0u || pc.height == 0u) {
+    if (pc.width == 0u || pc.height == 0u || pc.src_rgba8_bda == 0ul) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
     uint32_t x = min(uint32_t(max(inp.uv.x, 0.0) * float(pc.width)), pc.width - 1u);
@@ -46,9 +46,9 @@ float4 main_fs(VsOut inp) : SV_Target0 {
     float exposure = isfinite(pc.exposure) ? max(pc.exposure, 0.0) : 1.0;
     float3 rgb = rgba.rgb;
     if (exposure != 1.0) {
-        float3 linear_rgb = pow(max(rgb, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+        float3 linear_rgb = select(rgb > 0.0, pow(max(rgb, float3(1e-7, 1e-7, 1e-7)), float3(2.2, 2.2, 2.2)), float3(0.0, 0.0, 0.0));
         linear_rgb = saturate(linear_rgb * exposure);
-        rgb = pow(linear_rgb, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+        rgb = select(linear_rgb > 0.0, pow(max(linear_rgb, float3(1e-7, 1e-7, 1e-7)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2)), float3(0.0, 0.0, 0.0));
     }
     return float4(saturate(rgb), saturate(rgba.a));
 }

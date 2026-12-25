@@ -468,23 +468,42 @@ impl OpusDecoder {
             rest = remaining;
         }
         if !rest.is_empty() {
-            return self.decode_packet(bytes).unwrap_or_default();
+            return match self.decode_packet(bytes) {
+                Some(pcm) => pcm,
+                None => {
+                    self.packets_failed += 1;
+                    Vec::new()
+                }
+            };
         }
 
         let mut out = Vec::new();
         let mut decoded = false;
+        let prev_failed = self.packets_failed;
         rest = bytes;
         while let Some((packet, remaining)) = split_length_prefixed(rest) {
             if let Some(pcm) = self.decode_packet(packet) {
                 out.extend(pcm);
                 decoded = true;
+            } else {
+                self.packets_failed += 1;
             }
             rest = remaining;
         }
         if decoded {
             out
         } else {
-            self.decode_packet(bytes).unwrap_or_default()
+            self.packets_failed = prev_failed;
+            if bytes.is_empty() {
+                return Vec::new();
+            }
+            match self.decode_packet(bytes) {
+                Some(pcm) => pcm,
+                None => {
+                    self.packets_failed += 1;
+                    Vec::new()
+                }
+            }
         }
     }
 }
@@ -766,5 +785,23 @@ mod tests {
         let mut decoder = OpusDecoder::new(1, 48_000);
         assert_eq!(decoder.decode_packet(&combined).unwrap(), expected);
         assert_eq!(decoder.packets_failed, 0);
+    }
+
+    #[test]
+    fn decode_stream_counts_malformed_packets_without_counting_empty() {
+        let mut dec = OpusDecoder::without_backend(1, 48_000);
+        assert!(dec.decode_stream(&[]).is_empty());
+        assert_eq!(dec.packets_failed, 0);
+
+        // Raw malformed code-1 packet with odd payload length.
+        assert!(dec.decode_stream(&[0x99, 0x00, 0x00, 0x00]).is_empty());
+        assert_eq!(dec.packets_failed, 1);
+
+        // Framed envelope containing one invalid code-3 packet (count=0), also invalid as raw.
+        assert!(
+            dec.decode_stream(&[0x03, 0x00, 0x03, 0x00, 0x00])
+                .is_empty()
+        );
+        assert_eq!(dec.packets_failed, 2);
     }
 }

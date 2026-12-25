@@ -38,7 +38,7 @@ uint32_t pack_rgb9e5(float3 rgb) {
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t idx = dtid.x;
-    if (idx >= pc.count) {
+    if (idx >= pc.count || pc.src_rgba32f_addr == 0ul || pc.dst_r32u_addr == 0ul) {
         return;
     }
     float4 px = ((float4 *)pc.src_rgba32f_addr)[idx];

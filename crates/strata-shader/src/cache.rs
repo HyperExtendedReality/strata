@@ -3,25 +3,23 @@
 //! Keys translated SPIR-V binaries by `(compiler_version, FNV-1a-64(rdna2_bytes))`
 //! using atomic `.tmp` rename writes so concurrent/crashed runs never corrupt cache entries.
 
-use std::collections::HashSet;
+use crate::fast_hash::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Whether MUBUF stores and atomics use the range rule XSEmu and PengVIn
-/// measured on hardware, with Strata's containment in the V#'s buffer
-/// (`ssa.rs` `mubuf_store_in_range`, version 37), or the G41 rule
-/// (version 35). Version 36 was the measured rule alone, which let stores
-/// leave their buffer (G132 crash). Each version keeps its own shader and
-/// driver caches. Version 38: `image_gather4_l` reads the level it names
-/// (`ssa.rs` `gather_at_level`). Version 39: a T# picked from a table
-/// past its first 16 entries is looked up by its words instead of reading
-/// the zero image (UI glyphs drawn as solid blocks).
+/// Whether MUBUF stores and atomics use the range rule measured on hardware, with Strata's
+/// containment in the V#'s buffer (`ssa.rs` `mubuf_store_in_range`, version 37), or the G41 rule
+/// (version 35). Version 36 was the measured rule alone, which let stores leave their buffer (G132
+/// crash). Each version keeps its own shader and driver caches. Version 38: `image_gather4_l` reads
+/// the level it names (`ssa.rs` `gather_at_level`). Version 39: a T# picked from a table past its
+/// first 16 entries is looked up by its words instead of reading the zero image (UI glyphs drawn as
+/// solid blocks).
 pub const MEASURED_STORE_RANGE: bool = true;
 
-/// Whether `s_buffer_load` with an immediate offset alone is range checked
-/// like one with an SGPR offset (XSEmu `smem`, PengVIn: the hardware checks
-/// both; past the V#'s records it reads 0). Part of version 39.
+/// Whether `s_buffer_load` with an immediate offset alone is range checked like
+/// one with an SGPR offset (past the V#'s records it reads 0). Part of version
+/// 39.
 pub const CHECKED_SMEM_IMMEDIATE: bool = true;
 
 /// Version 40: the mesh emulation's scratch pointers moved from push
@@ -30,7 +28,30 @@ pub const CHECKED_SMEM_IMMEDIATE: bool = true;
 /// primitives store into a dump slot (push words 37..=38), not the last one.
 /// Version 42: a group's slot counts z (`x + gx * (y + gy * z)`, the
 /// groups in a column in word 39).
-pub const COMPILER_VERSION: u32 = if MEASURED_STORE_RANGE { 42 } else { 35 };
+/// Version 43: byte and word stores are range checked at their own width
+/// (as dwords, every store to an R8 or R16 buffer was dropped).
+/// Also 43: `buffer_*_format_*` convert by the V#'s format (they moved raw
+/// dwords), and sub-dword, `d16`, 2-3 dword and `_x2` / compare buffer
+/// accesses are range and EXEC checked like the dword ones.
+/// Version 44: pixel shaders get their screen position and facing
+/// (`SPI_PS_INPUT_ADDR`), interpolate packed halves apart, run their 32-bit
+/// colour exports and write integer and dual-source targets; `d16` image
+/// accesses of integer textures; DPP, SDWA and 16-bit operand fixes; 16-bit
+/// compares are false on a NaN, `med3` gives the least with one.
+/// Version 46: 64-bit image atomics change both dwords of the texel (only
+/// the low one was written: software-drawn hair lost its depth). Compute
+/// shaders that turn lanes on, or read them, behind an EXEC branch take it
+/// as a whole wave (hair lost the tiles it partly covers).
+/// Version 47: pixel shader loops over the lanes serve helper lanes, and the
+/// ones that only pick a texture run once (`own_lanes.rs`).
+/// Version 48: pixel shaders whose only writes are requests for descriptors
+/// are tested early, or can be built without the requests if they discard,
+/// and ask once for a descriptor the host cannot serve.
+/// Version 49: image stores keep integers whose bits read as a NaN.
+/// Version 50: the table of looked-up images holds four times as many.
+/// Version 51: a saved lane mask is counted with all its lanes, not only
+/// those behind a later branch (`ballots.rs`): lists were a fraction full.
+pub const COMPILER_VERSION: u32 = if MEASURED_STORE_RANGE { 52 } else { 36 };
 
 /// Deterministic FNV-1a 64-bit hash of all `crates/strata-shader/src/**/*.rs` files,
 /// computed at build time by `build.rs` from `CARGO_MANIFEST_DIR` (Item 2.15).
@@ -84,22 +105,15 @@ struct CachedCacheEnv {
 impl CachedCacheEnv {
     fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
         let truthy = |name: &str| lookup(name).is_some_and(|v| v != "0" && !v.is_empty());
-        let truthy_either = |primary: &str, fallback: &str| {
-            lookup(primary)
-                .or_else(|| lookup(fallback))
-                .is_some_and(|v| v != "0" && !v.is_empty())
-        };
         let cache_only_mode = lookup("STRATA_SHADER_CACHE_ONLY").is_some_and(|v| v != "0");
         let mesh_output_strict =
-            truthy_either("STRATA_MESH_OUTPUT_STRICT", "VESPER_MESH_OUTPUT_STRICT");
+            truthy("STRATA_MESH_OUTPUT_STRICT");
         let mesh_alloc_counts =
-            truthy_either("STRATA_MESH_ALLOC_COUNTS", "VESPER_MESH_ALLOC_COUNTS");
+            truthy("STRATA_MESH_ALLOC_COUNTS");
         let rdna_opt_level = lookup("STRATA_RDNA_OPT")
-            .or_else(|| lookup("VESPER_RDNA_OPT"))
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(1);
         let rdna_float_mode = match lookup("STRATA_RDNA_FLOAT")
-            .or_else(|| lookup("VESPER_RDNA_FLOAT"))
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -109,7 +123,7 @@ impl CachedCacheEnv {
             "fast" | "2" => RdnaFloatMode::Fast,
             _ => RdnaFloatMode::Default,
         };
-        let rdna_wave32 = truthy_either("STRATA_RDNA_WAVE32", "VESPER_RDNA_WAVE32");
+        let rdna_wave32 = truthy("STRATA_RDNA_WAVE32");
         let gather_level_const = truthy("STRATA_GATHER_LEVEL_CONST");
         let null_guard_proof = truthy("STRATA_NULL_GUARD_PROOF");
         let pack16 = truthy("STRATA_PACK16");
@@ -118,7 +132,16 @@ impl CachedCacheEnv {
         let hdr_clamp = truthy("STRATA_HDR_CLAMP");
         let early_depth = lookup("STRATA_EARLY_DEPTH").is_none_or(|v| v != "0");
         let fp16_round_modes = truthy("STRATA_FP16_ROUND_MODES");
-        let semantic_flags_seed = semantic_flags_seed_with(&lookup);
+        let mut semantic_flags_seed = semantic_flags_seed_with(&lookup);
+        if lookup("STRATA_SUN_TILE_PACK").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        }) {
+            semantic_flags_seed = (semantic_flags_seed ^ 0x5A17_711E_FAC0_0001u64)
+                .wrapping_mul(0x0000_0100_0000_01b3);
+        }
         let skip_pipelines = truthy("STRATA_SKIP_PIPELINES");
         let skip_pipeline_hashes = lookup("STRATA_SKIP_PIPELINES")
             .map(|v| parse_shader_hash_list(&v))
@@ -136,7 +159,9 @@ impl CachedCacheEnv {
             .unwrap_or(SHADER_OPT_DEFAULT);
         let loops_wave = truthy("STRATA_LOOPS_WAVE");
         let lds_first_init = truthy("STRATA_LDS_FIRST_INIT");
-        let bvh_miss = truthy_either("STRATA_BVH_MISS", "BVH_MISS");
+        let bvh_miss = lookup("STRATA_BVH_MISS")
+            .or_else(|| lookup("BVH_MISS"))
+            .is_some_and(|v| v != "0" && !v.is_empty());
         let rt_off_skip_hashes = lookup("STRATA_RT_OFF_SKIP_HASHES")
             .map(|v| parse_shader_hash_list(&v))
             .unwrap_or_default();
@@ -300,6 +325,7 @@ pub const fn bindless_feedback_slot_offset(slot: u32) -> u64 {
 /// All shader-affecting `STRATA_*` environment flags that must participate in
 /// the disk/memory shader cache key so toggled compilation modes never collide.
 pub const SHADER_AFFECTING_ENV_FLAGS: &[&str] = &[
+    "STRATA_PER_LANE_LOADS",
     "STRATA_MINMAX_NONZERO",
     "STRATA_MED3_CLAMP",
     "STRATA_LEGACY_MUL_PLAIN",
@@ -887,8 +913,8 @@ pub fn skip_pipelines_enabled() -> bool {
 
 /// Parses a comma-, semicolon-, or whitespace-separated list of 64-bit shader
 /// hashes (hex with optional `0x` prefix, or decimal).
-pub fn parse_shader_hash_list(raw: &str) -> std::collections::HashSet<u64> {
-    let mut out = std::collections::HashSet::new();
+pub fn parse_shader_hash_list(raw: &str) -> crate::fast_hash::HashSet<u64> {
+    let mut out = crate::fast_hash::HashSet::default();
     for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
         let t = tok.trim();
         if t.is_empty() {
@@ -910,7 +936,7 @@ pub fn parse_shader_hash_list(raw: &str) -> std::collections::HashSet<u64> {
 
 /// Returns the per-shader hash skip list parsed from `STRATA_SKIP_PIPELINES` or
 /// `STRATA_SKIP_PIPELINES` (Item 50).
-pub fn skip_pipeline_hashes_from_env() -> std::collections::HashSet<u64> {
+pub fn skip_pipeline_hashes_from_env() -> crate::fast_hash::HashSet<u64> {
     with_cached_env(|env| env.skip_pipeline_hashes.clone())
 }
 
@@ -964,7 +990,7 @@ pub fn bvh_miss_enabled() -> bool {
 
 /// Returns the RT-off shader hash skip list parsed from `STRATA_RT_OFF_SKIP_HASHES`
 /// or `STRATA_RT_OFF_SKIP_HASHES` (Item 44).
-pub fn rt_off_skip_hashes_from_env() -> std::collections::HashSet<u64> {
+pub fn rt_off_skip_hashes_from_env() -> crate::fast_hash::HashSet<u64> {
     with_cached_env(|env| env.rt_off_skip_hashes.clone())
 }
 

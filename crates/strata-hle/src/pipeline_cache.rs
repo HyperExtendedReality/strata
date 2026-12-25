@@ -117,12 +117,11 @@ pub fn streaming_stats() -> strata_gpu::texture::StreamingStats {
 /// used to write the whole cache itself every 120 frames: 72 MB of
 /// `driver.bin` and its recipes, seconds of a frame each time, run 233).
 ///
-/// Ported from MiniXS (`crates/larp-gpu/src/pipeline/blobs.rs`): entries are
-/// written by one writer thread below normal priority, never by a thread
-/// that draws or compiles, and only what changed: at once when a long build
-/// asks for it (`save_driver_cache_now`), else at most every 20 s while the
-/// cache holds pipelines its last save did not. The run's end still saves
-/// on its own thread ([`flush`]).
+/// Ported: entries are written by one writer thread below normal priority, never
+/// by a thread that draws or compiles, and only what changed: at once when a
+/// long build asks for it (`save_driver_cache_now`), else at most every 20 s
+/// while the cache holds pipelines its last save did not. The run's end still
+/// saves on its own thread ([`flush`]).
 pub fn start_writer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {

@@ -496,7 +496,7 @@ where
         BmiOp::Blsi { dst, src, wide } => {
             let bytes = if wide { 8 } else { 4 };
             let s = read_gpr_src(src, bytes, gpr, &mut ea, &mut read_mem);
-            let out = s & s.wrapping_neg();
+            let out = s.isolate_lowest_one();
             write_gpr_sized(gpr, dst, out, bytes);
             flags = bmi_flags(out, bytes, s != 0);
         }
@@ -887,12 +887,10 @@ pub fn patch_lzcnt_tzcnt_in_code(
 
 /// Minimal x86-64 instruction-length decoder.
 ///
-/// Neither `xcl` (`insn.rs` decodes only the console-only opcodes it
-/// emulates), `Darner` nor `VIctory-xmem` has a general one to port, so this
-/// is written from the Intel SDM opcode maps. It is deliberately strict:
-/// anything it cannot size with certainty (undefined opcodes, truncated
-/// bytes, over-long encodings) yields `None`, and callers must treat that as
-/// "boundaries unknown" rather than guess.
+/// There is no existing general one to port, so this is written from the Intel SDM opcode maps. It
+/// is deliberately strict: anything it cannot size with certainty (undefined opcodes, truncated
+/// bytes, over-long encodings) yields `None`, and callers must treat that as "boundaries unknown"
+/// rather than guess.
 pub mod x86len {
     /// Architectural maximum instruction length.
     pub const MAX_INSN_LEN: usize = 15;

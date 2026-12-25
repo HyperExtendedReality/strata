@@ -295,6 +295,90 @@ impl PresentTimingTracker {
     }
 }
 
+/// Frame-generation / temporal-upscaler pause/hitch history reset and GPU stall
+/// circuit breaker:
+/// - Requests history reset after `> 1 s` idle gap (upscaler) or `> 100 ms` &
+///   `> 3x` typical frame time (FG).
+/// - Disables FG after two `>= 4 s` GPU waits inside a 60 s window.
+#[derive(Debug, Default)]
+pub struct FgHitchGuard {
+    avg_frame_ms: f64,
+    stall_times_ms: [Option<u64>; 2],
+    pub fg_disabled_by_stall: bool,
+}
+
+impl FgHitchGuard {
+    pub fn on_frame_gap(&mut self, gap_ms: u64) -> (bool, bool) {
+        let reset_upscaler = gap_ms > 1_000;
+        let reset_fg =
+            gap_ms > 100 && self.avg_frame_ms > 0.0 && (gap_ms as f64) > self.avg_frame_ms * 3.0;
+        if gap_ms > 0 && gap_ms <= 500 {
+            let g = gap_ms as f64;
+            self.avg_frame_ms = if self.avg_frame_ms == 0.0 {
+                g
+            } else {
+                self.avg_frame_ms * 0.9 + g * 0.1
+            };
+        }
+        (reset_upscaler, reset_fg)
+    }
+
+    pub fn record_gpu_wait(&mut self, now_ms: u64, wait_ms: u64) -> bool {
+        if wait_ms < 4_000 {
+            return self.fg_disabled_by_stall;
+        }
+        if let Some(prev) = self.stall_times_ms[0]
+            && now_ms.saturating_sub(prev) <= 60_000
+        {
+            self.fg_disabled_by_stall = true;
+            self.stall_times_ms = [Some(prev), Some(now_ms)];
+        } else {
+            self.stall_times_ms = [Some(now_ms), None];
+        }
+        self.fg_disabled_by_stall
+    }
+}
+
+/// Depth/motion gating, menu/F10 pause toggle, and real-vs-generated frame
+/// accounting for Frame Generation (`BuildWatch E`).
+#[derive(Debug, Default)]
+pub struct FgGateState {
+    pub paused_by_user: bool,
+    pub real_presents: u64,
+    pub generated_frames: u64,
+    pub gated_skips: u64,
+}
+
+impl FgGateState {
+    /// Toggles user FG pause (e.g. menu open or F10 hotkey).
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused_by_user = paused;
+    }
+
+    /// Evaluates whether a frame may emit interpolated frames. Requires both
+    /// valid depth and motion-vector inputs, no user pause, and an active
+    /// hitch-guard state.
+    pub fn should_generate(
+        &mut self,
+        has_depth: bool,
+        has_motion_vectors: bool,
+        disabled_by_stall: bool,
+    ) -> bool {
+        if self.paused_by_user || disabled_by_stall || !has_depth || !has_motion_vectors {
+            self.gated_skips = self.gated_skips.saturating_add(1);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Records one real application present and any generated frames emitted for it.
+    pub fn record_real_present(&mut self, emitted_generated: u64) {
+        self.real_presents = self.real_presents.saturating_add(1);
+        self.generated_frames = self.generated_frames.saturating_add(emitted_generated);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +652,26 @@ mod live_fg_and_ultrawide_tests {
             guard.stock_bytes_for(0x1400_1000),
             Some(&[0x48, 0x89, 0x5C, 0x24][..])
         );
+    }
+
+    #[test]
+    fn fg_hitch_guard_resets_and_disables_on_repeated_stalls() {
+        let mut g = FgHitchGuard::default();
+        assert_eq!(g.on_frame_gap(16), (false, false));
+        assert_eq!(g.on_frame_gap(150), (false, true));
+        assert_eq!(g.on_frame_gap(1500), (true, true));
+        assert!(!g.record_gpu_wait(1_000, 4_500));
+        assert!(g.record_gpu_wait(30_000, 4_500));
+
+        let mut gate = FgGateState::default();
+        assert!(gate.should_generate(true, true, false));
+        assert!(!gate.should_generate(true, false, false));
+        assert!(!gate.should_generate(false, true, false));
+        gate.set_paused(true);
+        assert!(!gate.should_generate(true, true, false));
+        gate.record_real_present(1);
+        assert_eq!(gate.real_presents, 1);
+        assert_eq!(gate.generated_frames, 1);
+        assert_eq!(gate.gated_skips, 3);
     }
 }

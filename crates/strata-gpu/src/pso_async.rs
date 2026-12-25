@@ -35,9 +35,71 @@ pub fn effective_pipeline_compiler_workers(
         base
     }
 }
+
+/// Scales warm-startup pipeline workers to logical CPUs (capped at 24) bounded by
+/// available memory (`1.5 GiB` per worker + `3 GiB` headroom) and AMD Windows cap.
+pub fn warm_startup_pipeline_workers(
+    logical_cpus: usize,
+    free_ram_bytes: u64,
+    is_amd_windows: bool,
+) -> usize {
+    const HEADROOM: u64 = 3 * 1024 * 1024 * 1024;
+    const PER_WORKER: u64 = 3 * 512 * 1024 * 1024;
+    let by_ram = free_ram_bytes
+        .saturating_sub(HEADROOM)
+        .checked_div(PER_WORKER)
+        .unwrap_or(0)
+        .max(1) as usize;
+    let capped = logical_cpus.clamp(1, 24).min(by_ram);
+    effective_pipeline_compiler_workers(capped, false, is_amd_windows)
+}
+
+/// Returns whether a drawn PSO should remain resident under current free RAM.
+#[inline]
+pub const fn should_retain_drawn_pso(was_drawn: bool, free_ram_mb: u64, min_free_mb: u64) -> bool {
+    was_drawn && free_ram_mb >= min_free_mb
+}
+
+/// Single-shot driver cache trim hysteresis per RAM-pressure transition:
+/// fires once when `free_ram_mb` drops below `low_mb`, and will not fire again
+/// until free RAM recovers above `high_mb` (avoids periodic 30 s trims).
+#[derive(Debug, Clone, Copy)]
+pub struct CacheTrimHysteresis {
+    low_mb: u64,
+    high_mb: u64,
+    armed: bool,
+    pub trims_triggered: u64,
+}
+
+impl CacheTrimHysteresis {
+    pub const fn new(low_mb: u64, high_mb: u64) -> Self {
+        let high = if high_mb > low_mb { high_mb } else { low_mb };
+        Self {
+            low_mb,
+            high_mb: high,
+            armed: true,
+            trims_triggered: 0,
+        }
+    }
+
+    /// Evaluates current `free_ram_mb`, returning `true` at most once per
+    /// low-memory pressure episode.
+    pub fn observe(&mut self, free_ram_mb: u64) -> bool {
+        if self.armed && free_ram_mb < self.low_mb {
+            self.armed = false;
+            self.trims_triggered = self.trims_triggered.saturating_add(1);
+            true
+        } else {
+            if !self.armed && free_ram_mb >= self.high_mb {
+                self.armed = true;
+            }
+            false
+        }
+    }
+}
 /// Default screen-pass PSO wait budget (`STRATA_SCREEN_WAIT_MS`, 10,000 ms).
 pub const DEFAULT_SCREEN_WAIT_MS: u64 = 10_000;
-/// Default mesh-shader PSO bind wait budget (`STRATA_PIPELINE_MESH_WAIT_MS` / `VESPER_PIPELINE_MESH_WAIT_MS`, 16 ms, Item 1.5).
+/// Default mesh-shader PSO bind wait budget.
 pub const DEFAULT_PIPELINE_MESH_WAIT_MS: u64 = 16;
 /// Default global pipeline gate upper bound in seconds (`STRATA_PIPELINE_GATE_S`, 120 s, Item 1.5).
 pub const DEFAULT_PIPELINE_GATE_S: u64 = 120;
@@ -46,15 +108,13 @@ pub const DEFAULT_FIRST_HOLD_SECS: u64 = 120;
 /// Fast-first SJF shader byte threshold (`<= 8 KiB`).
 pub const FAST_SHADER_THRESHOLD_BYTES: usize = 8 * 1024;
 
-/// Returns the dedicated mesh-shader PSO bind wait budget
-/// (`STRATA_PIPELINE_MESH_WAIT_MS` / `VESPER_PIPELINE_MESH_WAIT_MS`, default 16 ms, Item 1.5).
+/// Returns the dedicated mesh-shader PSO bind wait budget.
 pub fn pipeline_mesh_wait_budget() -> Duration {
     pipeline_mesh_wait_budget_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn pipeline_mesh_wait_budget_from<F: Fn(&str) -> Option<String>>(get: F) -> Duration {
     let ms = get("STRATA_PIPELINE_MESH_WAIT_MS")
-        .or_else(|| get("VESPER_PIPELINE_MESH_WAIT_MS"))
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_PIPELINE_MESH_WAIT_MS);
@@ -419,7 +479,6 @@ mod startup_present_hold_tests {
 /// Returns the configured PSO bind backstop timeout (`STRATA_BIND_BACKSTOP_MS`, default 3000 ms).
 pub fn bind_backstop() -> Duration {
     let ms = crate::envx::var("STRATA_BIND_BACKSTOP_MS")
-        .or_else(|_| crate::envx::var("XCL_BIND_BACKSTOP_MS"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -430,7 +489,6 @@ pub fn bind_backstop() -> Duration {
 /// Returns the configured cumulative per-frame stall budget (`STRATA_FRAME_STALL_BUDGET_MS`, default 1000 ms).
 pub fn frame_stall_budget() -> Duration {
     let ms = crate::envx::var("STRATA_FRAME_STALL_BUDGET_MS")
-        .or_else(|_| crate::envx::var("XCL_FRAME_STALL_BUDGET_MS"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
@@ -1154,5 +1212,36 @@ mod tests {
         assert_eq!(outcome, BindWaitOutcome::Ready);
         assert_eq!(budget.culling_waits(), 1);
         assert_eq!(budget.graphics_skips(), 1);
+    }
+
+    #[test]
+    fn warm_startup_pipeline_workers_respects_ram_and_amd_cap() {
+        assert_eq!(
+            warm_startup_pipeline_workers(16, 32 * 1024 * 1024 * 1024, true),
+            AMD_WINDOWS_MAX_PIPELINE_WORKERS
+        );
+        assert_eq!(
+            warm_startup_pipeline_workers(16, 3 * 1024 * 1024 * 1024, false),
+            1
+        );
+        assert_eq!(
+            warm_startup_pipeline_workers(64, 128 * 1024 * 1024 * 1024, false),
+            24
+        );
+    }
+
+    #[test]
+    fn cache_trim_hysteresis_fires_once_per_pressure_episode() {
+        let mut h = CacheTrimHysteresis::new(2048, 3072);
+        assert!(!h.observe(4096));
+        assert!(h.observe(1800));
+        assert!(!h.observe(1500));
+        assert!(!h.observe(2500));
+        assert!(!h.observe(3200));
+        assert!(h.observe(1900));
+        assert_eq!(h.trims_triggered, 2);
+        assert!(should_retain_drawn_pso(true, 4096, 2048));
+        assert!(!should_retain_drawn_pso(false, 4096, 2048));
+        assert!(!should_retain_drawn_pso(true, 1024, 2048));
     }
 }

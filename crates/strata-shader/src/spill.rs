@@ -1,7 +1,7 @@
 //! Register spilling (`SCRATCH_LOAD_*` / `SCRATCH_STORE_*`) and per-invocation
 //! scratch-frame allocation for high-VGPR RDNA2 shaders.
 
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 /// SPIR-V `SpecId`s for the 64-bit BDA scratch base address when a shader spills
 /// to [`SpillBacking::BdaScratch`].

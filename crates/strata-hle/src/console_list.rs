@@ -30,14 +30,13 @@
 //!   `EVENT_WRITE`, `WAIT_REG_MEM`, `ACQUIRE_MEM`, `CONTEXT_CONTROL`,
 //!   `CLEAR_STATE`, `PREAMBLE_CNTL`, `NOP`.
 //!
-//! Ahead of PM4, the records D3D12.X code compiled into titles writes (the
-//! format xcl documents, `crates/xcl/src/hle/d3d12x/console_list.rs`,
-//! GPL-3.0-or-later): root-argument records built from the headers Strata
-//! puts at `+0x344 + 4·i` (`0xC000_0000 | i << 10`, plus `offset · 4` and
-//! `(count - 1) << 16`), the 7-dword pipeline packet copied from `+0x10` of a
-//! pipeline state, and dispatch records (`0x4002_C400` / `0x4002_E800`,
-//! `x, y, z`). Root-argument records are recognised while a compute or
-//! graphics root signature is set, using its parameter kinds for their length.
+//! Ahead of PM4, the records D3D12.X code compiled into titles writes:
+//! root-argument records built from the headers Strata puts at `+0x344 + 4·i`
+//! (`0xC000_0000 | i << 10`, plus `offset · 4` and `(count - 1) << 16`), the
+//! 7-dword pipeline packet copied from `+0x10` of a pipeline state, and dispatch
+//! records (`0x4002_C400` / `0x4002_E800`, `x, y, z`). Root-argument records are
+//! recognised while a compute or graphics root signature is set, using its
+//! parameter kinds for their length.
 //!
 //! Every other packet is counted and reported by opcode, never guessed at,
 //! and a dword that is neither stops the drain.
@@ -752,17 +751,15 @@ fn decode_record(w: &[u32], st: &Pm4State, out: &mut Decoded) -> Option<Option<u
     let (graphics, params) = if st.graphics_active {
         if let Some(p) = st.graphics_params.as_ref() {
             (true, p)
-        } else if let Some(p) = st.params.as_ref() {
-            (false, p)
         } else {
-            return None;
+            let p = st.params.as_ref()?;
+            (false, p)
         }
     } else if let Some(p) = st.params.as_ref() {
         (false, p)
-    } else if let Some(p) = st.graphics_params.as_ref() {
-        (true, p)
     } else {
-        return None;
+        let p = st.graphics_params.as_ref()?;
+        (true, p)
     };
     if h & 0xC000_0000 != PARAM_BASE {
         return None;

@@ -2,9 +2,8 @@
 //! `QueryApiImpl` class id, interface id and vtable slot, as the public PC
 //! GDK's thunk library (`xgameruntime.lib`, GDK 261000) calls them.
 //!
-//! Taken unchanged from xcl (`crates/xcl/src/hle/xgameruntime/gdk_table.rs`,
-//! generated there by `scripts/gen_gdk_table.py`), GPL-3.0-or-later,
-//! Copyright the xcl authors. See THIRD_PARTY_NOTICES.md.
+//! Taken unchanged, GPL-3.0-or-later, Copyright the xcl authors. See
+//! THIRD_PARTY_NOTICES.md.
 
 /// (function, class id, interface id, slot)
 pub static API: &[(&str, u128, u128, u8)] = &[

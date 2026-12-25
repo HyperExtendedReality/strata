@@ -1,8 +1,6 @@
 //! The layer's allocator of streamed memory, in place of the title's pager.
 //!
-//! Ported from MiniXS (`crates/larp-gpu/src/pager.rs`, its front end
-//! `apps/larp/src/hooks.rs` `stream_pager`, and its table of this build's
-//! entry points in `crates/larp-game/src/hooks.rs`).
+//! Ported.
 //!
 //! **Why.** The title's pager hands streamed resources address ranges in
 //! two windows (A for the CPU, B for the GPU) and maps pool pages under
@@ -40,10 +38,10 @@
 //! the category budgets with it); a lowered budget is lent back in the
 //! title's streaming pause so it does not take the pool for deadlocked.
 //!
-//! **Memory.** The arena's pages are committed through the layer's own
-//! `XMemVirtualAlloc` at their first hand-out (Tier 1 memory: the address is
-//! the host pointer for CPU and GPU) and stay committed: Strata keeps a
-//! reservation's committed chunks for their GPU imports. A hand-out and a
+//! **Memory.** The arena's pages are committed through the layer's own `XMemVirtualAlloc` at their
+//! first hand-out (Tier 1 memory: the address is the host pointer for CPU and GPU). Decommitting a
+//! block's pages as it is given back would renew a GPU import for every one, so whole import chunks
+//! go back once nothing was handed out in them for a while ([`State::trim`]). A hand-out and a
 //! release of pages tell the texture watch that the memory is new.
 //!
 //! **Checks.** Every hand-out is taken from free space only; every release
@@ -72,7 +70,7 @@ pub const STREAMING_PAUSE: u8 = 1 << 1;
 /// The least a loan raises the budget by past what its hand-out needs.
 const LOAN_STEP: u64 = 64 << 20;
 
-// --- This build's table (MiniXS `larp-game` hooks, BLAKE3 b99f876b…e93) ---
+// --- This build's table ---
 
 /// An entry point replaced whole: its offset and the bytes compared first.
 struct Entry {
@@ -111,9 +109,9 @@ const READBACK_DEST: Entry = Entry {
     rva: 0x0097_99E0,
     entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
 };
-/// `xmem_pager_writeback_ranges_if_unaliased_q(map)`: with the windows one
-/// it writes the map's chunks' cache lines back, the console's concern and
-/// not the host's; it does nothing else (MiniXS replaces it). Here: `ret`.
+/// `xmem_pager_writeback_ranges_if_unaliased_q(map)`: with the windows one it
+/// writes the map's chunks' cache lines back, the console's concern and not
+/// the host's; it does nothing else. Here: `ret`.
 const WRITEBACK: Entry = Entry {
     name: "xmem_pager_writeback_ranges_if_unaliased_q",
     rva: 0x050F_75C0,
@@ -258,6 +256,142 @@ pub(crate) fn scale_category_budgets(
 /// budgets scaled with it. Only lower: one at or above the title's leaves
 /// the title's. Called from [`open`], before any hand-out.
 fn lower_budget() {
+    ask_budget();
+    let t = title();
+    // SAFETY: the title's budgets, eight bytes each in its mapped image;
+    // its init waits in the pager's.
+    let (pool, categories) = unsafe {
+        (
+            (t.budget as *const u64).read_volatile(),
+            std::array::from_fn(|i| ((t.categories + i * 8) as *const u64).read_volatile()),
+        )
+    };
+    if pool != 0 {
+        *FULL.lock().unwrap_or_else(|e| e.into_inner()) = Some((pool, categories));
+        NOW.store(pool, Relaxed);
+    }
+}
+
+/// The budgets [`lower_budget`] set or left: the pool's and each category's,
+/// the most [`follow_memory`] gives back.
+static FULL: Mutex<Option<(u64, [u64; CATEGORIES])>> = Mutex::new(None);
+/// The streaming budget in force ([`follow_memory`]).
+static NOW: AtomicU64 = AtomicU64::new(0);
+/// The card's system memory is past what [`follow_memory`] keeps it under:
+/// what is unused goes back sooner.
+static SHORT: AtomicBool = AtomicBool::new(false);
+/// When [`follow_memory`] last looked, and last lowered the budgets.
+static FOLLOWED: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)> =
+    Mutex::new((None, None));
+
+/// How long a cut waits for the title's pool to come down to it, and how
+/// long after one the budget starts back up.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The streaming budget wanted next, of the one `now` in force and the most
+/// `full`: lowered by what the use `used` is past `target`, from what the title's
+/// pool holds, `pool`, where that is less, 512 MB at most at a time and never
+/// under half of `full` (nor 1 GB). The title gives memory back some time after a
+/// cut: while its pool is still past the budget in force, no further cut for
+/// [`PATIENCE`], unless the use is past `critical`. Run G286 cut 2 GB in 22 s for
+/// a use 550 MB over, and the title threw out meshes it asked for again. Given
+/// back 128 MB at a time while the use is 512 MB under, the last cut [`PATIENCE`]
+/// ago (`since_cut`): the budget is only a cap, and waiting for the pool to fill
+/// it left textures' category full while other categories' room went unused.
+fn wanted(
+    target: u64,
+    critical: u64,
+    used: u64,
+    now: u64,
+    full: u64,
+    pool: u64,
+    since_cut: Option<std::time::Duration>,
+) -> u64 {
+    let least = (full / 2).max(1 << 30).min(full);
+    let waited = since_cut.is_none_or(|d| d >= PATIENCE);
+    (if used > target {
+        if waited || used > critical || pool <= now.saturating_add(128 << 20) {
+            now.min(pool)
+                .saturating_sub((used - target).min(512 << 20))
+                .max(least)
+                .min(now)
+        } else {
+            now
+        }
+    } else if used + (512 << 20) < target && waited {
+        (now + (128 << 20)).min(full)
+    } else {
+        now
+    }) & !0xFFFF
+}
+
+/// The title's streaming budgets follow the memory the card can reach: `used` of
+/// `budget` bytes of the heap title memory is imported in. The title streams for
+/// a console's memory; on the RX 580 that heap was full after 1,174 s of run
+/// G270, every import was refused from there on and the picture stood still.
+/// Kept 1.5 GiB under: the use falls some seconds after the budget. Only the
+/// categories' budgets, over which the title lowers its level caps: the pool's
+/// also admits what a load cannot do without, which was then asked for forever.
+/// `STRATA_STREAM_FOLLOW=0` leaves the budgets as [`lower_budget`] left them.
+/// Called once a frame.
+pub fn follow_memory(figures: impl FnOnce() -> Option<(u64, u64)>) {
+    const LOOKS: std::time::Duration = std::time::Duration::from_secs(2);
+    const SETTLES: std::time::Duration = std::time::Duration::from_secs(4);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| !crate::envx::var("STRATA_STREAM_FOLLOW").is_ok_and(|v| v.trim() == "0"))
+    {
+        return;
+    }
+    let Some((full, categories)) = *FULL.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    let mut followed = FOLLOWED.lock().unwrap_or_else(|e| e.into_inner());
+    let (looked, lowered) = *followed;
+    if looked.is_some_and(|at| at.elapsed() < LOOKS) {
+        return;
+    }
+    followed.0 = Some(std::time::Instant::now());
+    let Some((used, budget)) = figures() else {
+        return;
+    };
+    let t = title();
+    // SAFETY: the title's pool use, eight aligned bytes it writes whole.
+    let pool = unsafe { (t.used as *const u64).read_volatile() };
+    let now = NOW.load(Relaxed);
+    let target = budget.saturating_sub(1536 << 20);
+    SHORT.store(used > target, Relaxed);
+    let critical = budget.saturating_sub(512 << 20);
+    let since_cut = lowered.map(|at| at.elapsed());
+    let want = wanted(target, critical, used, now, full, pool, since_cut);
+    if want == now || want < now && lowered.is_some_and(|at| at.elapsed() < SETTLES) {
+        return;
+    }
+    if want < now {
+        followed.1 = followed.0;
+    }
+    for (i, c) in scale_category_budgets(full, want, categories)
+        .into_iter()
+        .enumerate()
+    {
+        // SAFETY: the title's budgets, eight aligned bytes each in its
+        // mapped image, which it reads whole.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(c) };
+    }
+    NOW.store(want, Relaxed);
+    say(&format!(
+        "{} of {} MB of the card's system memory in use (kept under {} MB), the title's pool holds {} MB: its \
+         categories' budget {} MB -> {} MB",
+        used >> 20,
+        budget >> 20,
+        target >> 20,
+        pool >> 20,
+        now >> 20,
+        want >> 20
+    ));
+}
+
+/// The budget asked for, by the switch or for the card.
+fn ask_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -298,7 +432,7 @@ pub fn open(base: usize, len: usize) {
     *state() = Some(State::new(base, pages));
     lower_budget();
     say(&format!(
-        "the layer's allocator serves the pager's hand-outs from {base:#x}+{:#x} (both windows; MiniXS pager)",
+        "the layer's allocator serves the pager's hand-outs from {base:#x}+{:#x} (both windows)",
         pages as usize * PAGE
     ));
 }
@@ -468,8 +602,23 @@ impl Kind {
 
 #[derive(Clone, Copy, Debug)]
 struct Block {
-    order: u8,
+    /// The pages it holds: those asked for, not the power of two they were
+    /// taken from ([`State::block_as`]).
+    pages: u32,
     kind: Kind,
+}
+
+/// The aligned blocks (first page, order) that make up `pages` pages from
+/// `page`.
+fn pieces(page: u32, pages: u32) -> impl Iterator<Item = (u32, usize)> {
+    let (mut at, end) = (page, page + pages);
+    std::iter::from_fn(move || {
+        let left = end.checked_sub(at).filter(|&n| n != 0)?;
+        let order = (at.trailing_zeros().min(left.ilog2()) as usize).min(MAX_ORDER);
+        let piece = (at, order);
+        at += 1 << order;
+        Some(piece)
+    })
 }
 
 /// A small page: its class ([`CPU`], [`GPU`], [`MIP`]), and which of its
@@ -538,6 +687,28 @@ impl Buddy {
         Some(at)
     }
 
+    /// Takes the block of 2^`order` pages at `page`, all of it free.
+    fn take_at(&mut self, page: u32, order: usize) -> bool {
+        for mut k in order..=MAX_ORDER {
+            let mut start = page & !((1u32 << k) - 1);
+            if !self.free[k].remove(&start) {
+                continue;
+            }
+            while k > order {
+                k -= 1;
+                let upper = start + (1 << k);
+                if page < upper {
+                    self.free[k].insert(upper);
+                } else {
+                    self.free[k].insert(start);
+                    start = upper;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     fn give(&mut self, mut at: u32, mut order: usize) {
         while order < MAX_ORDER {
             let buddy = at ^ (1 << order);
@@ -565,15 +736,32 @@ fn round64k(bytes: u64) -> u64 {
 trait Host {
     /// Commits `[at, at + len)`; false if refused.
     fn commit(&mut self, at: usize, len: usize) -> bool;
+    /// Gives the committed pages of `[at, at + len)` back to the system.
+    fn decommit(&mut self, _at: usize, _len: usize) -> bool {
+        false
+    }
+    /// Whether pages [`Self::decommit`] gave back can be handed out again.
+    fn gone(&self, _at: usize) -> bool {
+        true
+    }
+    /// `[at, at + len)` is about to be handed out, committed or not.
+    fn ready(&mut self, _at: usize, _len: usize) {}
     /// Zeroes `[at, at + len)` when reusing already-committed pages so hand-outs
     /// match fresh `MEM_COMMIT` semantics (no stale float/texture bytes from
     /// previous owners).
     fn zero(&mut self, _at: usize, _len: usize) {}
     /// The memory at `[at, at + len)` is new to whoever reads it next.
     fn renewed(&mut self, at: usize, len: usize);
+    /// The title gave `[at, at + len)` back.
+    fn freed(&mut self, _at: usize, _len: usize) {}
 }
 
 struct Strata;
+
+thread_local! {
+    /// This thread is in [`commit_fault`].
+    static IN_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl Host for Strata {
     fn commit(&mut self, at: usize, len: usize) -> bool {
@@ -592,7 +780,45 @@ impl Host for Strata {
         !done.is_null()
     }
 
+    fn ready(&mut self, at: usize, len: usize) {
+        // Whole import chunks, imported for the GPU before anyone gets the
+        // memory. An import reads the first byte of every page and writes it
+        // back (the driver's write probe): done while the title filled its
+        // neighbours or the new pages themselves, it undid writes there, and
+        // a pointer at a page start lost its low byte (the crashes of runs
+        // G258, G262 and G264; `tests/import_stress.rs`). Later commits in
+        // the chunk find it done. A refused import is tried again when the
+        // GPU asks, as before.
+        // Not from a fault: the thread may hold the locks an import takes.
+        if !IN_FAULT.with(|f| f.get())
+            && crate::phys_section::enabled()
+            && crate::phys_section::managed(at as u64)
+        {
+            let _ = crate::thunks::import_before_use(at as u64, len as u64);
+        }
+    }
+
+    fn decommit(&mut self, at: usize, len: usize) -> bool {
+        if !crate::phys_section::enabled() || !crate::phys_section::managed(at as u64) {
+            return false;
+        }
+        crate::phys_section::decommit(at as u64, len as u64);
+        crate::d3d12x::invalidate_mapped_ranges();
+        true
+    }
+
+    /// Once the import over them went too (`thunks::flush_phys_section_imports`,
+    /// before a submission): taken again sooner, it would be renewed under
+    /// the title's writes.
+    fn gone(&self, at: usize) -> bool {
+        crate::xmem_reserve::with_table(|t| t.needs_materialize_at(at as u64)).is_some()
+    }
+
     fn zero(&mut self, at: usize, len: usize) {
+        // The title makes some streamed data read-only and gives it back
+        // like that; the next owner writes it (run G261: this zeroing hit
+        // 24 KiB of such pages).
+        crate::phys_section::make_writable(at as u64, len as u64);
         // SAFETY: `at..at+len` is already committed inside the pager arena and
         // is being handed out as a fresh allocation.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -604,6 +830,43 @@ impl Host for Strata {
         }
         strata_gpu::dirty_log::note(at as u64, len as u64);
         strata_gpu::watch::note("pager page", at as u64, len as u64);
+    }
+
+    fn freed(&mut self, at: usize, len: usize) {
+        // As for the title's own frees (`thunks`): write-backs still owed to
+        // images there must not land in what is put there next.
+        strata_gpu::dirty_log::note_freed(at as u64, len as u64);
+        crate::page_starts::given_back(at, len);
+        strata_gpu::watch::note("pager free", at as u64, len as u64);
+    }
+}
+
+/// Whether memory given back can go to another. In tests of the allocator: at
+/// once.
+#[derive(Clone, Copy)]
+enum Held {
+    No,
+    Gpu(strata_gpu::reuse_fence::Fence),
+    #[cfg(test)]
+    Until(&'static AtomicBool),
+}
+
+impl Held {
+    fn now() -> Held {
+        if cfg!(test) {
+            Held::No
+        } else {
+            Held::Gpu(strata_gpu::reuse_fence::Fence::now())
+        }
+    }
+
+    fn passed(&self) -> bool {
+        match self {
+            Held::No => true,
+            Held::Gpu(f) => f.passed(),
+            #[cfg(test)]
+            Held::Until(over) => over.load(Relaxed),
+        }
     }
 }
 
@@ -620,15 +883,27 @@ struct State {
     /// Blocks given back while a storage read still wrote them (first page,
     /// order): free again once it does not.
     resting: Vec<(u32, usize)>,
-    /// Pages committed so far (one bit each): they stay committed.
+    /// Committed pages (one bit each).
     committed: Vec<u64>,
+    /// Import chunks (by first page) with committed pages and nothing handed
+    /// out in them, and since when; and when that was last looked at.
+    idle: BTreeMap<u32, std::time::Instant>,
+    trimmed: Option<std::time::Instant>,
+    /// Chunks given back to the system (first page), kept out of the free
+    /// blocks until [`Host::gone`].
+    leaving: Vec<u32>,
     /// What is handed out, by the allocator's own count.
     counted: u64,
     /// Recently freed blocks held in FIFO quarantine before returning to
     /// `buddy` so dangling worker-thread reads during streaming eviction see
     /// intact memory instead of freshly overwritten texture/mesh bytes.
-    quarantine: std::collections::VecDeque<(u32, usize, std::time::Instant)>,
+    quarantine: std::collections::VecDeque<(u32, usize, std::time::Instant, Held)>,
     quarantine_bytes: u64,
+    /// Slots given back (address, bytes) in pages still in use, until the GPU
+    /// has finished what may write them.
+    slots_held: std::collections::VecDeque<(usize, usize, Held)>,
+    /// Makes the fence of memory given back now.
+    fence: fn() -> Held,
     host: Box<dyn Host + Send>,
     /// Whether a storage read still writes a range.
     in_flight: Option<fn(usize, usize) -> bool>,
@@ -660,9 +935,14 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             committed: vec![0; (pages as usize).div_ceil(64)],
+            idle: BTreeMap::new(),
+            trimmed: None,
+            leaving: Vec::new(),
             counted: 0,
             quarantine: std::collections::VecDeque::new(),
             quarantine_bytes: 0,
+            slots_held: std::collections::VecDeque::new(),
+            fence: Held::now,
             host,
             in_flight,
         }
@@ -694,13 +974,19 @@ impl State {
         if self.written(page, order) {
             self.resting.push((page, order));
             add(RESTED, 1);
-        } else if !cfg!(test) {
+        } else if let fence = (self.fence)()
+            && !(cfg!(test) && matches!(fence, Held::No))
+        {
             let bytes = (PAGE << order) as u64;
             self.quarantine
-                .push_back((page, order, std::time::Instant::now()));
+                .push_back((page, order, std::time::Instant::now(), fence));
             self.quarantine_bytes += bytes;
-            while self.quarantine_bytes > QUARANTINE_CAP {
-                let Some((qp, qo, _)) = self.quarantine.pop_front() else {
+            // (Past the cap by those the GPU may still write: loading a scene
+            // gives back 128 MB within a frame.)
+            while self.quarantine_bytes > QUARANTINE_CAP
+                && self.quarantine.front().is_some_and(|q| q.3.passed())
+            {
+                let Some((qp, qo, ..)) = self.quarantine.pop_front() else {
                     break;
                 };
                 self.quarantine_bytes = self.quarantine_bytes.saturating_sub((PAGE << qo) as u64);
@@ -711,9 +997,25 @@ impl State {
         }
     }
 
-    /// Drains all quarantined blocks back into `buddy` (fallback before OOM).
+    /// The 4 MiB import chunks something handed out lies in: what the arena
+    /// costs in real memory.
+    fn pieces_in_use(&self) -> usize {
+        let mut used = std::collections::BTreeSet::new();
+        for (&page, b) in &self.blocks {
+            used.extend(page / 64..=(page + b.pages - 1) / 64);
+        }
+        used.extend(self.small.keys().map(|p| p / 64));
+        used.len()
+    }
+
+    /// Drains the quarantined blocks no GPU work writes any more back into
+    /// `buddy` (fallback before OOM); the title asks again for what is
+    /// refused.
     fn drain_quarantine(&mut self) {
-        while let Some((qp, qo, _)) = self.quarantine.pop_front() {
+        while self.quarantine.front().is_some_and(|q| q.3.passed()) {
+            let Some((qp, qo, ..)) = self.quarantine.pop_front() else {
+                break;
+            };
             self.quarantine_bytes = self.quarantine_bytes.saturating_sub((PAGE << qo) as u64);
             self.buddy.give(qp, qo);
         }
@@ -732,6 +1034,61 @@ impl State {
         None
     }
 
+    /// Every few seconds: the pages of import chunks in which nothing has been
+    /// handed out for a while go back to the system.
+    fn trim(&mut self, now: std::time::Instant) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+        const IDLE_SHORT: std::time::Duration = std::time::Duration::from_secs(2);
+        /// Pages of an import chunk (4 MiB, `thunks::reserve_only_chunk`): one
+        /// word of `committed`.
+        const CHUNK: u32 = 64;
+        if self
+            .trimmed
+            .is_some_and(|t| now.saturating_duration_since(t) < EVERY)
+        {
+            return;
+        }
+        self.trimmed = Some(now);
+        let wait = if SHORT.load(Relaxed) {
+            IDLE_SHORT
+        } else {
+            IDLE
+        };
+        let mut idle = BTreeMap::new();
+        let order = CHUNK.trailing_zeros() as usize;
+        for page in std::mem::take(&mut self.leaving) {
+            if self.host.gone(self.address(page)) {
+                self.buddy.give(page, order);
+            } else {
+                self.leaving.push(page);
+            }
+        }
+        for (k, blocks) in self.buddy.free.iter().enumerate().skip(order) {
+            for &block in blocks {
+                for page in (block..block + (1 << k)).step_by(CHUNK as usize) {
+                    if self.committed[(page / CHUNK) as usize] != 0 {
+                        idle.insert(page, self.idle.get(&page).copied().unwrap_or(now));
+                    }
+                }
+            }
+        }
+        for (&page, &since) in &idle {
+            let at = self.address(page);
+            if now.saturating_duration_since(since) < wait || !self.buddy.take_at(page, order) {
+                continue;
+            }
+            if self.host.decommit(at, CHUNK as usize * PAGE) {
+                self.committed[(page / CHUNK) as usize] = 0;
+                self.leaving.push(page);
+                add(GIVEN_BACK, 1);
+            } else {
+                self.buddy.give(page, order);
+            }
+        }
+        self.idle = idle;
+    }
+
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         const QUARANTINE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -740,20 +1097,23 @@ impl State {
                 if self.written(page, order) {
                     self.resting.push((page, order));
                 } else {
-                    self.buddy.give(page, order);
+                    // (The card may have written it as well: until run G292
+                    // such a block was free at once.)
+                    self.give(page, order);
                 }
             }
         }
         let now = std::time::Instant::now();
-        while let Some(&(_, _, ts)) = self.quarantine.front() {
-            if now.saturating_duration_since(ts) < QUARANTINE_TTL {
+        while let Some((_, _, ts, fence)) = self.quarantine.front() {
+            if now.saturating_duration_since(*ts) < QUARANTINE_TTL || !fence.passed() {
                 break;
             }
-            if let Some((qp, qo, _)) = self.quarantine.pop_front() {
+            if let Some((qp, qo, ..)) = self.quarantine.pop_front() {
                 self.quarantine_bytes = self.quarantine_bytes.saturating_sub((PAGE << qo) as u64);
                 self.buddy.give(qp, qo);
             }
         }
+        self.trim(now);
     }
 
     /// Makes `pages` pages from `page` usable: commits those never
@@ -762,6 +1122,8 @@ impl State {
     /// is new. False if the host refused.
     fn commit(&mut self, page: u32, pages: u32, zero_existing: bool) -> bool {
         let is = |c: &[u64], p: u32| c[p as usize / 64] >> (p % 64) & 1 != 0;
+        let (at, len) = (self.address(page), pages as usize * PAGE);
+        self.host.ready(at, len);
         let mut p = page;
         while p < page + pages {
             if is(&self.committed, p) {
@@ -817,13 +1179,13 @@ impl State {
             add(REFUSED_ROOM, 1);
             return None;
         }
-        self.blocks.insert(
-            page,
-            Block {
-                order: order as u8,
-                kind,
-            },
-        );
+        // The pages past those asked for serve others. Kept to the block
+        // they cost their share of a 4 MiB import, all of which is real
+        // memory: 11.1 GiB for 6.2 GiB in use when run G282 had none left.
+        for (at, order) in pieces(page + pages, (1 << order) - pages) {
+            self.buddy.give(at, order);
+        }
+        self.blocks.insert(page, Block { pages, kind });
         self.counted += round64k(bytes);
         Some(self.address(page))
     }
@@ -839,19 +1201,22 @@ impl State {
             ));
             return None;
         };
-        if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
+        let held = b.pages as usize * PAGE;
+        if b.kind != kind || held < round64k(bytes) as usize {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
                  nothing is given back",
-                b.kind,
-                PAGE << b.order
+                b.kind, held
             ));
             return None;
         }
         self.blocks.remove(&page);
-        self.give(page, b.order as usize);
+        for (at, order) in pieces(page, b.pages) {
+            self.give(at, order);
+        }
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        self.host.renewed(address, PAGE << b.order);
+        self.host.freed(address, held);
+        self.host.renewed(address, held);
         Some(b)
     }
 
@@ -883,6 +1248,13 @@ impl State {
     /// KiB to the title's count, unless it stands at the budget.
     fn slots(&mut self, t: &dyn Budget, n: u32, class: u8) -> Option<usize> {
         if n <= 15 {
+            while self.slots_held.front().is_some_and(|h| h.2.passed()) {
+                self.slots_held.pop_front();
+            }
+            let held = |at: usize, len: usize| {
+                let mut all = self.slots_held.iter();
+                all.any(|&(a, l, _)| at < a + l && a < at + len)
+            };
             let mut found: Option<(u32, u32)> = None;
             for run in n as usize..=16 {
                 for &page in &self.runs[usize::from(class)][run] {
@@ -890,10 +1262,13 @@ impl State {
                         break;
                     }
                     if let Some(slot) = first_fit(self.small[&page].used, n, |slot| {
-                        self.in_flight.is_none_or(|f| {
-                            add(IN_FLIGHT_ASKS, 1);
-                            !f(self.address(page) + slot as usize * SLOT, n as usize * SLOT)
-                        })
+                        let at = self.address(page) + slot as usize * SLOT;
+                        let len = n as usize * SLOT;
+                        !held(at, len)
+                            && self.in_flight.is_none_or(|f| {
+                                add(IN_FLIGHT_ASKS, 1);
+                                !f(at, len)
+                            })
                     }) {
                         found = Some((page, slot));
                         break;
@@ -904,8 +1279,9 @@ impl State {
                 let mut s = self.small[&page];
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
-                let at = self.address(page) + slot as usize * SLOT;
-                self.host.zero(at, n as usize * SLOT);
+                let (at, len) = (self.address(page) + slot as usize * SLOT, n as usize * SLOT);
+                self.host.zero(at, len);
+                self.host.renewed(at, len);
                 return Some(at);
             }
         }
@@ -954,7 +1330,7 @@ impl State {
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
-                Some(b) if b.order == 0 => {
+                Some(b) if b.pages == 1 => {
                     let class = b.kind.class();
                     self.blocks.remove(&page);
                     self.set_small(
@@ -984,8 +1360,14 @@ impl State {
             return;
         }
         s.used &= !mask;
+        self.host.freed(address, n as usize * SLOT);
         if s.used != 0 {
             self.set_small(page, s);
+            let fence = (self.fence)();
+            if !fence.passed() {
+                self.slots_held
+                    .push_back((address, n as usize * SLOT, fence));
+            }
             return;
         }
         self.index(page, self.small[&page], false);
@@ -1029,6 +1411,15 @@ impl Budget for Locked {
 unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     // SAFETY: by the contract.
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
+}
+
+/// The arena's bytes a chunk of `size` takes: its slots, or its block.
+fn held_bytes(size: u64) -> u64 {
+    if size < BIG {
+        u64::from(slots_for(size)) * SLOT as u64
+    } else {
+        round64k(size)
+    }
 }
 
 fn slots_for(size: u64) -> u32 {
@@ -1103,11 +1494,16 @@ unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     for i in 0..count {
         let s = size(i);
+        add(BYTES_IN + usize::from(i >= virtuals), held_bytes(s));
         if s >= BIG {
             t.set_used(t.used().wrapping_add(round64k(s)));
         }
     }
     add(MAPS, 1);
+    for i in 0..virtuals {
+        // SAFETY: as above.
+        crate::page_starts::handed_out(unsafe { chunk(map, i).add(1).read_unaligned() } as usize);
+    }
     t.peak();
     // SAFETY: as above; the map takes its first chunk's address as its base.
     unsafe {
@@ -1163,6 +1559,7 @@ unsafe fn free_map(map: *mut u8) {
         let gpu = i >= first_physical;
         if size < BIG {
             st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            add(BYTES_OUT + usize::from(gpu), held_bytes(size));
             continue;
         }
         let bytes = round64k(size);
@@ -1177,6 +1574,7 @@ unsafe fn free_map(map: *mut u8) {
         {
             continue;
         }
+        add(BYTES_OUT + usize::from(gpu), bytes);
         t.set_used(t.used().wrapping_sub(bytes));
     }
     add(FREES, 1);
@@ -1198,11 +1596,11 @@ fn trim(st: &mut State, t: &dyn Budget, at: usize, size: u64, kept: u16) {
             ));
             return;
         };
-        if b.order != 0 || gone != 0 {
+        if b.pages != 1 || gone != 0 {
             breach(format_args!(
                 "a trim of {at:#x}+{size:#x} to {kept} slots, a block of {} pages: not a shape the title makes; the \
                  chunk is kept whole",
-                1u32 << b.order
+                b.pages
             ));
             return;
         }
@@ -1256,7 +1654,11 @@ const REFUSED_ROOM: usize = 4;
 const RESTED: usize = 5;
 const COMMITS: usize = 6;
 const IN_FLIGHT_ASKS: usize = 7;
-const COUNTS: usize = 8;
+const GIVEN_BACK: usize = 8;
+/// Resource maps' bytes, by CPU and GPU chunks: handed out, then given back.
+const BYTES_IN: usize = 9;
+const BYTES_OUT: usize = 11;
+const COUNTS: usize = 13;
 
 static TOTALS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -1270,8 +1672,8 @@ pub fn report() -> Option<String> {
         return None;
     }
     let c: [u64; COUNTS] = std::array::from_fn(|i| TOTALS[i].load(Relaxed));
-    let (counted, resting, small, blocks, committed) =
-        state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
+    let (counted, resting, small, blocks, committed, touched) =
+        state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
             let committed: u64 = s
                 .committed
                 .iter()
@@ -1284,13 +1686,14 @@ pub fn report() -> Option<String> {
                 s.small.len(),
                 s.blocks.len(),
                 committed,
+                s.pieces_in_use(),
             )
         });
     Some(
         format!(
-            "streamed memory: {} MB handed out, {} MB committed ({blocks} blocks, {small} small pages), {resting} resting \
+            "streamed memory: {} MB handed out, {} MB committed, in {touched} pieces of 4 MB ({blocks} blocks, {small} small pages), {resting} resting \
          for reads; maps \
-         {} freed {}, refused {} (budget {}, room {}), rested {}, commits {}, in-flight asks {}, breaches {}",
+         {} freed {}, refused {} (budget {}, room {}), rested {}, commits {}, 4 MB pieces given back {}, in-flight asks {}, breaches {}",
             counted >> 20,
             committed >> 20,
             c[MAPS],
@@ -1300,8 +1703,15 @@ pub fn report() -> Option<String> {
             c[REFUSED_ROOM],
             c[RESTED],
             c[COMMITS],
+            c[GIVEN_BACK],
             c[IN_FLIGHT_ASKS],
             BREACHES.load(Relaxed)
+        ) + &format!(
+            "; maps' bytes in {} / {} MB (CPU / GPU), out {} / {} MB",
+            c[BYTES_IN] >> 20,
+            c[BYTES_IN + 1] >> 20,
+            c[BYTES_OUT] >> 20,
+            c[BYTES_OUT + 1] >> 20
         ) + &title_counts()
             + "; "
             + &crate::mips::report(),
@@ -1404,7 +1814,10 @@ pub fn commit_fault(addr: usize) -> bool {
     if already {
         return false;
     }
-    st.commit(page, 1, false)
+    let was = IN_FAULT.with(|f| f.replace(true));
+    let done = st.commit(page, 1, false);
+    IN_FAULT.with(|f| f.set(was));
+    done
 }
 
 /// Gives back a range [`mip_range`] handed out for `bytes`. It rests while
@@ -1490,12 +1903,11 @@ extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
 /// See [`WRITEBACK`]: nothing to do on the host.
 const RET: [u8; 7] = [0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
 
-/// In place of `xmem_readback_item_alloc_dest_q(item)` (MiniXS
-/// `readback_dest`): sizes the item and says where the CPU reads the
-/// texture, as the title's does, with the copy made whenever
-/// `tex_readback_copy_wanted_q` says so (the title's test that window A is
-/// not window B is gone: they are one now), and the texture's address taken
-/// as it is.
+/// In place of `xmem_readback_item_alloc_dest_q(item)`: sizes the item and says
+/// where the CPU reads the texture, as the title's does, with the copy made
+/// whenever `tex_readback_copy_wanted_q` says so (the title's test that window
+/// A is not window B is gone: they are one now), and the texture's address
+/// taken as it is.
 ///
 /// The item: +8 its descriptor (width +8, height +0xA, depth +0xC,
 /// dimension +0xE, format +0xF), +0x18 the CPU's source, +0x24 the size,
@@ -1506,8 +1918,8 @@ const RET: [u8; 7] = [0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
 /// list, +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
 extern "system" fn readback_dest(item: *mut u8) -> u64 {
     let at = global;
-    // SAFETY: the title's functions at their offsets in this build, with
-    // the signatures MiniXS read in their disassembly.
+    // SAFETY: the title's functions at their offsets in this build, with the signatures read in
+    // their disassembly.
     let (substitute, blocks, bits, getter, set_getter, copy_wanted, new16, plain_size) = unsafe {
         (
             std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(RB_SUBSTITUTE)),
@@ -1718,7 +2130,7 @@ pub fn hook(base: usize, size: usize) {
     }
     INSTALLED.store(true, Relaxed);
     say(
-        "the title's pager and mip streaming's memory functions are replaced by the layer's allocator (MiniXS \
+        "the title's pager and mip streaming's memory functions are replaced by the layer's allocator (\
          pager and mips; reads in flight hold their blocks)",
     );
 }
@@ -1735,6 +2147,189 @@ mod tests {
         assert!(!pager_enabled(Some(" 0 ")));
     }
 
+    /// Run G270's figures: the heap of 15,578 MB kept under 14,042.
+    #[test]
+    fn the_streaming_budget_follows_the_memory_left() {
+        const MB: u64 = 1 << 20;
+        let after = |used: u64, now: u64, pool: u64, secs: Option<u64>| {
+            wanted(
+                14_042 * MB,
+                15_066 * MB,
+                used * MB,
+                now * MB,
+                3977 * MB,
+                pool * MB,
+                secs.map(std::time::Duration::from_secs),
+            ) / MB
+        };
+        let next = |used, now, pool| after(used, now, pool, None);
+        assert_eq!(next(12_441, 3977, 2500), 3977);
+        assert_eq!(next(14_924, 3977, 3285), 2773, "512 MB at a time");
+        assert_eq!(next(14_142, 3977, 3285), 3185);
+        assert_eq!(next(15_578, 2100, 2000), 1988, "half at least");
+        assert_eq!(next(13_800, 2773, 2700), 2773, "near it: left alone");
+        assert_eq!(next(13_000, 2773, 2700), 2901);
+        assert_eq!(next(13_000, 2773, 1000), 2901, "room is given back");
+        // Run G286: the pool had not come down to the last cut yet.
+        assert_eq!(after(14_331, 3152, 3568, Some(5)), 3152, "waits");
+        assert_eq!(after(14_331, 3152, 3568, Some(31)), 2863, "not for ever");
+        assert_eq!(after(15_200, 3152, 3568, Some(5)), 2640, "nearly full");
+        assert_eq!(after(14_331, 3152, 3152, Some(5)), 2863, "it came down");
+        assert_eq!(after(13_000, 2773, 2700, Some(5)), 2773, "just cut");
+    }
+
+    #[test]
+    fn an_import_chunk_left_unused_goes_back_to_the_system() {
+        struct Counting(std::sync::Arc<Mutex<Vec<(usize, usize)>>>);
+        impl Host for Counting {
+            fn commit(&mut self, _: usize, _: usize) -> bool {
+                true
+            }
+            fn decommit(&mut self, at: usize, len: usize) -> bool {
+                self.0.lock().unwrap().push((at, len));
+                true
+            }
+            fn renewed(&mut self, _: usize, _: usize) {}
+        }
+        let back = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let base = 0x1_0000_0000;
+        let mut st = State::with_host(base, 256, Box::new(Counting(back.clone())), None);
+        let kept = st.block(MIB, Kind::Mip).unwrap();
+        let gone = st.block(4 * MIB, Kind::Mip).unwrap();
+        assert_eq!((kept, gone), (base, base + (4 << 20)));
+        st.unblock(gone, 4 * MIB, Kind::Mip, "test").unwrap();
+        let start = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let after = |s| start + std::time::Duration::from_secs(s);
+        st.trim(after(0));
+        st.trim(after(9));
+        assert!(back.lock().unwrap().is_empty(), "too soon");
+        st.trim(after(12));
+        assert_eq!(*back.lock().unwrap(), [(gone, 4 << 20)]);
+        st.trim(after(30));
+        assert_eq!(back.lock().unwrap().len(), 1, "once, and never a used one");
+        // Handed out again, it is committed again.
+        assert!(st.block(4 * MIB, Kind::Mip).is_some());
+        assert_ne!(st.committed[1], 0);
+    }
+
+    #[test]
+    fn a_chunk_given_back_waits_for_its_import_to_go() {
+        struct Slow(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Host for Slow {
+            fn commit(&mut self, _: usize, _: usize) -> bool {
+                true
+            }
+            fn decommit(&mut self, _: usize, _: usize) -> bool {
+                true
+            }
+            fn gone(&self, _: usize) -> bool {
+                self.0.load(Relaxed)
+            }
+            fn renewed(&mut self, _: usize, _: usize) {}
+        }
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut st = State::with_host(0x1_0000_0000, 192, Box::new(Slow(gone.clone())), None);
+        let all: Vec<usize> = (0..3)
+            .map(|_| st.block(4 * MIB, Kind::Mip).unwrap())
+            .collect();
+        assert!(st.block(4 * MIB, Kind::Mip).is_none());
+        st.unblock(all[1], 4 * MIB, Kind::Mip, "test").unwrap();
+        let start = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let after = |s| start + std::time::Duration::from_secs(s);
+        st.trim(after(0));
+        st.trim(after(12));
+        assert_eq!(st.leaving, [64]);
+        assert!(st.block(4 * MIB, Kind::Mip).is_none(), "still imported");
+        st.trim(after(15));
+        assert_eq!(st.leaving, [64]);
+        gone.store(true, Relaxed);
+        st.trim(after(18));
+        assert_eq!(st.block(4 * MIB, Kind::Mip), Some(all[1]));
+    }
+
+    #[test]
+    fn the_pages_past_a_block_serve_others() {
+        let host = || {
+            Box::new(Fake {
+                commits: Default::default(),
+            })
+        };
+        let base = 0x1_0000_0000;
+        let mut st = State::with_host(base, 256, host(), None);
+        // 17 pages come from a block of 32; the 15 after them are free.
+        let a = st.block(17 * PAGE as u64, Kind::Mip).unwrap();
+        let b = st.block(8 * PAGE as u64, Kind::Mip).unwrap();
+        let c = st.block(PAGE as u64, Kind::Gpu).unwrap();
+        assert_eq!((a, b, c), (base, base + 24 * PAGE, base + 17 * PAGE));
+        assert_eq!(st.pieces_in_use(), 1);
+        st.unblock(a, 17 * PAGE as u64, Kind::Mip, "test").unwrap();
+        // Only its own pages came back.
+        assert!(!st.buddy.take_at(17, 0) && !st.buddy.take_at(24, 3));
+        st.unblock(b, 8 * PAGE as u64, Kind::Mip, "test").unwrap();
+        st.unblock(c, PAGE as u64, Kind::Gpu, "test").unwrap();
+        assert!(st.buddy.take_at(0, 8), "whole again");
+    }
+
+    /// Hand-outs of mixed sizes, in and out: none overlaps another, and all
+    /// of it joins again.
+    #[test]
+    fn blocks_of_any_size_never_overlap() {
+        let base = 0x1_0000_0000usize;
+        let mut st = State::with_host(
+            base,
+            4096,
+            Box::new(Fake {
+                commits: Default::default(),
+            }),
+            None,
+        );
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut live: Vec<(usize, u64)> = Vec::new();
+        let mut owner = vec![false; 4096];
+        for _ in 0..20_000 {
+            if live.len() < 60 || next() % 2 == 0 {
+                let bytes = u64::from(next() % 40 + 1) * PAGE as u64;
+                let Some(at) = st.block_as(bytes, Kind::Mip, false) else {
+                    continue;
+                };
+                for p in 0..bytes as usize / PAGE {
+                    let o = &mut owner[(at - base) / PAGE + p];
+                    assert!(!*o, "handed out twice");
+                    *o = true;
+                }
+                live.push((at, bytes));
+            } else {
+                let (at, bytes) = live.swap_remove(next() as usize % live.len());
+                st.unblock(at, bytes, Kind::Mip, "test").unwrap();
+                owner[(at - base) / PAGE..][..bytes as usize / PAGE].fill(false);
+            }
+        }
+        for (at, bytes) in live {
+            st.unblock(at, bytes, Kind::Mip, "test").unwrap();
+        }
+        assert_eq!(st.counted, 0);
+        assert!(st.buddy.take_at(0, 12.min(MAX_ORDER)));
+    }
+
+    #[test]
+    fn a_free_block_is_taken_out_of_a_larger_one() {
+        let mut b = Buddy::new(256);
+        assert!(b.take_at(64, 6));
+        assert!(!b.take_at(64, 6));
+        assert!(!b.take_at(0, 7), "half of it is taken");
+        assert!(b.take_at(0, 6) && b.take_at(128, 7));
+        for (page, order) in [(0, 6), (64, 6), (128, 7)] {
+            b.give(page, order);
+        }
+        assert!(b.take_at(0, 8), "joined again");
+    }
+
     const MIB: u64 = 1 << 20;
 
     struct Fake {
@@ -1747,6 +2342,39 @@ mod tests {
             true
         }
         fn renewed(&mut self, _: usize, _: usize) {}
+    }
+
+    #[test]
+    fn what_the_title_gives_back_is_reported_freed() {
+        struct Frees(std::sync::Arc<Mutex<Vec<(usize, usize)>>>);
+        impl Host for Frees {
+            fn commit(&mut self, _: usize, _: usize) -> bool {
+                true
+            }
+            fn renewed(&mut self, _: usize, _: usize) {}
+            fn freed(&mut self, at: usize, len: usize) {
+                self.0.lock().unwrap().push((at, len));
+            }
+        }
+        let freed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut st = State::with_host(0x48_0000_0000, 256, Box::new(Frees(freed.clone())), None);
+        let t = Plain {
+            used: std::cell::Cell::new(0),
+            budget: u64::MAX,
+        };
+        // Two slots of a page that stays in use, then a whole block.
+        let _kept = st.slots(&t, 1, CPU).unwrap();
+        let slots = st.slots(&t, 2, CPU).unwrap();
+        st.unslot(&t, slots, 2, "test");
+        let block = st.block(4 * PAGE as u64, Kind::Gpu).unwrap();
+        assert!(
+            st.unblock(block, 4 * PAGE as u64, Kind::Gpu, "test")
+                .is_some()
+        );
+        assert_eq!(
+            *freed.lock().unwrap(),
+            [(slots, 2 * SLOT), (block, 4 * PAGE)]
+        );
     }
 
     struct Plain {
@@ -1884,6 +2512,33 @@ mod tests {
     }
 
     #[test]
+    fn memory_the_gpu_may_still_write_is_not_handed_out_again() {
+        // The G285 crash: a texture's last level landed on the object loaded
+        // into its page.
+        static OVER: AtomicBool = AtomicBool::new(false);
+        let (mut st, _) = state_with(4, None);
+        st.fence = || Held::Until(&OVER);
+        let t = Plain {
+            used: 0.into(),
+            budget: 64 * MIB,
+        };
+        let page = st.slots(&t, 16, GPU).unwrap();
+        let slot = page + 6 * SLOT;
+        st.unslot(&t, slot, 1, "test");
+        let other = st.slots(&t, 1, GPU).unwrap();
+        assert_ne!(other, slot, "a slot");
+        let a = st.block(round64k(65_536), Kind::Gpu).unwrap();
+        st.unblock(a, round64k(65_536), Kind::Gpu, "test").unwrap();
+        let b = st.block(round64k(65_536), Kind::Cpu).unwrap();
+        assert_ne!(b, a, "a block");
+        // Not even when nothing else is left.
+        assert_eq!(st.block(round64k(65_536), Kind::Cpu), None);
+        OVER.store(true, Relaxed);
+        assert_eq!(st.block(round64k(65_536), Kind::Cpu), Some(a));
+        assert_eq!(st.slots(&t, 1, GPU), Some(slot));
+    }
+
+    #[test]
     fn partial_page_skips_a_busy_freed_slot_until_the_read_finishes() {
         static BUSY: AtomicBool = AtomicBool::new(true);
         static AT: AtomicUsize = AtomicUsize::new(0);
@@ -1974,5 +2629,36 @@ mod tests {
         let j = entry_jump(0x1122_3344_5566_7788);
         assert_eq!(&j[..2], &[0x48, 0xb8]);
         assert_eq!(&j[10..], &[0xff, 0xe0, 0x90]);
+    }
+
+    /// Run G261: a block given back with 24 KiB of it read-only was zeroed
+    /// for its next owner, and the title went down with it.
+    #[cfg(windows)]
+    #[test]
+    fn memory_given_back_read_only_is_writable_for_its_next_owner() {
+        const RESERVE_COMMIT: u32 = 0x3000;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualProtect(at: *mut u8, len: usize, new: u32, old: *mut u32) -> i32;
+        }
+        let len = 2 * PAGE;
+        // SAFETY: a new allocation, written inside its bounds.
+        unsafe {
+            let at = crate::thunks::xmem_virtual_alloc(
+                std::ptr::null_mut(),
+                len,
+                RESERVE_COMMIT,
+                0x21,
+                4,
+            )
+            .cast::<u8>();
+            assert!(!at.is_null());
+            at.write_bytes(7, len);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(at.add(PAGE), 0x6000, 2, &mut old), 0);
+            Strata.zero(at as usize, len);
+            assert!((0..len).all(|i| at.add(i).read() == 0));
+            at.add(PAGE).write(1);
+        }
     }
 }

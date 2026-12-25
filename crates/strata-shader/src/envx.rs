@@ -39,6 +39,14 @@ pub fn var_os<K: AsRef<std::ffi::OsStr>>(key: K) -> Option<OsString> {
     keep_last_error(|| std::env::var_os(key))
 }
 
+/// Memoized `STRATA_SHADER_TIMING == "1"` check so hot compile paths avoid
+/// repeated Win32 `GetEnvironmentVariableW` + `GetLastError`/`SetLastError` calls.
+#[inline]
+pub fn shader_timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1"))
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

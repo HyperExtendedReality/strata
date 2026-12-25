@@ -1,6 +1,5 @@
-//! Read-only Microsoft Connected Storage format 14 import. Field layouts
-//! follow the public GPSaveConverter Xbox Save Format notes, cross-checked
-//! against the XSEmu launcher-wgs-format reference.
+//! Read-only Microsoft Connected Storage format 14 import. Field layouts follow the public
+//! GPSaveConverter Xbox Save Format notes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};

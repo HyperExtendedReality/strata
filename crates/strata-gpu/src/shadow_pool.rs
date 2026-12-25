@@ -552,26 +552,23 @@ impl Default for ShadowUnderDiffConfig {
 
 impl ShadowUnderDiffConfig {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let first = |a: &str, b: &str| get(a).or_else(|| get(b));
-        let bool_or = |a: &str, b: &str, def: bool| match first(a, b).as_deref().map(str::trim) {
+        let bool_or = |a: &str, def: bool| match get(a).as_deref().map(str::trim) {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
             _ => def,
         };
-        let usize_or = |a: &str, b: &str, def: usize| {
-            first(a, b)
+        let usize_or = |a: &str, def: usize| {
+            get(a)
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|&n| n > 0)
                 .unwrap_or(def)
         };
         let def = Self::default();
         Self {
-            fused: bool_or("STRATA_UNDER_FUSED", "VESPER_UNDER_FUSED", def.fused),
-            wide: bool_or("STRATA_UNDER_WIDE", "VESPER_UNDER_WIDE", def.wide),
-            threads: usize_or("STRATA_UNDER_THREADS", "VESPER_UNDER_THREADS", def.threads),
-            words_per_chunk: usize_or(
-                "STRATA_UNDER_WORDS",
-                "VESPER_UNDER_WORDS",
+            fused: bool_or("STRATA_UNDER_FUSED", def.fused),
+            wide: bool_or("STRATA_UNDER_WIDE", def.wide),
+            threads: usize_or("STRATA_UNDER_THREADS", def.threads),
+            words_per_chunk: usize_or("STRATA_UNDER_WORDS",
                 def.words_per_chunk,
             ),
         }

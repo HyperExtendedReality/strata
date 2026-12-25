@@ -5,7 +5,7 @@
 //!    same base pointer into a single 16-byte aligned `BdaLoad { count: 4 }`).
 //! 4. **Dead Code Elimination (DCE)** across all blocks, terminators, and `Phi` nodes.
 
-use std::collections::{HashMap, HashSet};
+use crate::fast_hash::{HashMap, HashSet};
 
 use crate::ssa::{SsaModule, SsaOp, Ty, ValueId};
 
@@ -47,7 +47,8 @@ pub(crate) fn optimize_dword_aligned(module: &mut SsaModule) -> OptStats {
 
 fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     let before = module.live_inst_count();
-    let __timing = crate::envx::var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1");
+    let simplified = crate::simplify::simplify(module);
+    let __timing = crate::envx::shader_timing_enabled();
     let __last = std::cell::Cell::new(std::time::Instant::now());
     let __phase = |name: &str| {
         if __timing {
@@ -60,18 +61,39 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         }
     };
 
+    let served_once = crate::own_lanes::serve_each_lane(module);
+    __phase("opt:own lanes");
     // Pass 0: Collapse RDNA2 sampler waterfall loops (`v_readfirstlane_b32` +
     // `s_and_saveexec_b64` + `s_cbranch_execnz`) into straight-line NonUniformEXT
     // indexing before constant folding, CSE, and DCE.
     let waterfall_report = crate::sampler::rewrite_sampler_waterfalls(module);
     __phase("opt:waterfalls");
+    crate::ballots::take_where_made(module);
     for tag in &waterfall_report.non_uniform_tags {
         module.non_uniform_values.insert(tag.index_value);
     }
     let collapsed_waterfalls = waterfall_report.rewritten_loops.len();
+    if collapsed_waterfalls > 0 {
+        // Each lane goes on with its own value where the wave read the first
+        // lane's: a "scalar" address may differ between lanes now.
+        module.scalar_loads.clear();
+    }
+    let mut simplified = simplified;
+    // Equal masks under one name first: merges are told apart by theirs. One
+    // merge gone can leave the next one unread.
+    simplified += crate::simplify::share_equal_values(module);
+    for _ in 0..3 {
+        let gone = crate::lane_masks::drop_unread_merges(module);
+        simplified += gone;
+        if gone == 0 {
+            break;
+        }
+        simplified += crate::simplify::simplify(module);
+    }
+    __phase("opt:lane_masks");
 
-    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut folded_consts = 0usize;
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::default();
+    let mut folded_consts = simplified;
     let mut elided_barriers = 0usize;
     let mut forwarded_loads = 0usize;
     let mut gvn_reused = 0usize;
@@ -83,7 +105,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
 
     // Precompute single-predecessor branch facts (FACTS) and entry-block GVN table (REUSE).
     let mut pred_count = vec![0usize; module.blocks.len()];
-    let mut block_facts: HashMap<usize, (ValueId, bool)> = HashMap::new();
+    let mut block_facts: HashMap<usize, (ValueId, bool)> = HashMap::default();
     for block in &module.blocks {
         match block.term {
             crate::ssa::Terminator::Branch(t) => {
@@ -109,7 +131,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
             _ => {}
         }
     }
-    let mut entry_gvn: HashMap<(SsaOp, bool), ValueId> = HashMap::new();
+    let mut entry_gvn: HashMap<(SsaOp, bool), ValueId> = HashMap::default();
 
     __phase("opt:facts");
     // Pass 1: Per-block bitcast cancellation, constant folding (FOLD), trivial
@@ -117,20 +139,20 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     // intra-block BDA store->load forwarding (LOADS), entry-dominator GVN (REUSE),
     // and local CSE.
     for (bi, block) in module.blocks.iter_mut().enumerate() {
-        let mut bitcast_u2f: HashMap<ValueId, ValueId> = HashMap::new();
-        let mut bitcast_f2u: HashMap<ValueId, ValueId> = HashMap::new();
-        let mut const_u32: HashMap<ValueId, u32> = HashMap::new();
-        let mut const_f32: HashMap<ValueId, f32> = HashMap::new();
-        let mut const_bool: HashMap<ValueId, bool> = HashMap::new();
-        let mut uniform_vals: HashSet<ValueId> = HashSet::new();
+        let mut bitcast_u2f: HashMap<ValueId, ValueId> = HashMap::default();
+        let mut bitcast_f2u: HashMap<ValueId, ValueId> = HashMap::default();
+        let mut const_u32: HashMap<ValueId, u32> = HashMap::default();
+        let mut const_f32: HashMap<ValueId, f32> = HashMap::default();
+        let mut const_bool: HashMap<ValueId, bool> = HashMap::default();
+        let mut uniform_vals: HashSet<ValueId> = HashSet::default();
         if pred_count.get(bi).copied().unwrap_or(0) == 1 {
             if let Some(&(cond, known)) = block_facts.get(&bi) {
                 const_bool.insert(cond, known);
             }
         }
-        let mut bda_stores: HashMap<(ValueId, u32), ValueId> = HashMap::new();
+        let mut bda_stores: HashMap<(ValueId, u32), ValueId> = HashMap::default();
         let mut prev_was_barrier = false;
-        let mut cse: HashMap<(SsaOp, bool), ValueId> = HashMap::new();
+        let mut cse: HashMap<(SsaOp, bool), ValueId> = HashMap::default();
 
         for inst in &mut block.insts {
             if inst.dead {
@@ -368,16 +390,19 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
                     gvn_reused += 1;
                     continue;
                 }
-                cse.insert(key.clone(), inst.id);
                 if bi == 0 {
-                    entry_gvn.insert(key, inst.id);
+                    entry_gvn.insert(key.clone(), inst.id);
                 }
+                cse.insert(key, inst.id);
             }
         }
 
         if let Some(cond) = block.term.cond_mut() {
             *cond = resolve(&repl, *cond);
         }
+    }
+    if let Some((_, is_back)) = &mut module.state_machine_back_edge {
+        *is_back = resolve(&repl, *is_back);
     }
 
     // A loop header's phi reads values its body defines later; rewrite every
@@ -391,6 +416,9 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         if let Some(cond) = block.term.cond_mut() {
             *cond = resolve(&repl, *cond);
         }
+    }
+    if let Some((_, is_back)) = &mut module.state_machine_back_edge {
+        *is_back = resolve(&repl, *is_back);
     }
 
     __phase("opt:pass1");
@@ -435,9 +463,9 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
 
     __phase("opt:coalesce");
     // Pass 3: Dead Code Elimination across all blocks, terminators, and Phis
-    let mut used: HashSet<ValueId> = HashSet::new();
+    let mut used: HashSet<ValueId> = HashSet::default();
     let mut worklist: Vec<ValueId> = Vec::new();
-    let mut def_map: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    let mut def_map: HashMap<ValueId, (usize, usize)> = HashMap::default();
 
     for (bi, block) in module.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
@@ -451,6 +479,11 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         {
             worklist.push(cond);
         }
+    }
+    if let Some((_, is_back)) = module.state_machine_back_edge
+        && used.insert(is_back)
+    {
+        worklist.push(is_back);
     }
 
     while let Some(v) = worklist.pop() {
@@ -493,7 +526,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         gvn_reused,
         facts_elided,
         licm_hoisted,
-        collapsed_waterfalls,
+        collapsed_waterfalls: collapsed_waterfalls + served_once,
         cross_branch_srv_reused,
         dominated_srv_reused,
         global_load_clusters,
@@ -524,7 +557,7 @@ pub fn run_cross_branch_raw_srv_reuse(module: &mut SsaModule) -> usize {
     if has_bda_write {
         return 0;
     }
-    let mut entry_loads: HashMap<(ValueId, u32, u8), ValueId> = HashMap::new();
+    let mut entry_loads: HashMap<(ValueId, u32, u8), ValueId> = HashMap::default();
     for inst in &module.blocks[0].insts {
         if inst.dead {
             continue;
@@ -543,7 +576,7 @@ pub fn run_cross_branch_raw_srv_reuse(module: &mut SsaModule) -> usize {
     if entry_loads.is_empty() {
         return 0;
     }
-    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::default();
     let mut reused = 0usize;
     for block in module.blocks.iter_mut().skip(1) {
         for inst in &mut block.insts {
@@ -578,10 +611,10 @@ pub fn run_cross_branch_raw_srv_reuse(module: &mut SsaModule) -> usize {
 
 fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
     let mut coalesced = 0usize;
-    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::default();
 
     for block_idx in 0..module.blocks.len() {
-        let mut by_addr: HashMap<ValueId, HashMap<u32, (usize, ValueId)>> = HashMap::new();
+        let mut by_addr: HashMap<ValueId, HashMap<u32, (usize, ValueId)>> = HashMap::default();
         let mut merges: Vec<(ValueId, u32, [ValueId; 4])> = Vec::new();
 
         for (i, inst) in module.blocks[block_idx].insts.iter().enumerate() {
@@ -623,12 +656,12 @@ fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
         // members die. One pass over the block (was: three scans and a splice
         // per group, and a rewrite of the whole module per block, quadratic
         // in the large shaders that took seconds to translate).
-        let members: std::collections::HashSet<ValueId> = merges
+        let members: crate::fast_hash::HashSet<ValueId> = merges
             .iter()
             .flat_map(|(_, _, ids)| ids.iter().copied())
             .collect();
         // The earliest member of each group, by position.
-        let mut group_at: HashMap<ValueId, usize> = HashMap::new();
+        let mut group_at: HashMap<ValueId, usize> = HashMap::default();
         {
             let mut seen = vec![false; merges.len()];
             let group_of: HashMap<ValueId, usize> = merges
@@ -652,6 +685,9 @@ fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
                 let (addr, base_off, ids) = merges[g];
                 let vec_id = ValueId(module.next_id);
                 module.next_id += 1;
+                if ids.iter().any(|id| module.scalar_loads.contains(id)) {
+                    module.scalar_loads.insert(vec_id);
+                }
                 out.push(crate::ssa::SsaInst {
                     id: vec_id,
                     ty: Ty::U32x4,
@@ -755,6 +791,7 @@ pub(crate) fn is_pure(op: &SsaOp) -> bool {
             | SsaOp::LogicalNot(_)
             | SsaOp::SelectU32 { .. }
             | SsaOp::ExtractLane(_, _)
+            | SsaOp::CodeDword { .. }
     ) || matches!(op, SsaOp::Alu { op, .. } if op.is_pure())
 }
 
@@ -771,17 +808,17 @@ pub(crate) fn has_side_effect(op: &SsaOp) -> bool {
                 ..
             }
             | SsaOp::SpillStore { .. }
+            | SsaOp::LocalStore { .. }
             | SsaOp::ImageStore { .. }
             | SsaOp::ImageAtomic { .. }
             | SsaOp::Export { .. }
+            | SsaOp::DemoteIfNot(_)
             | SsaOp::EmitVertex
             | SsaOp::EndPrimitive
             | SsaOp::SetMeshOutputs { .. }
             | SsaOp::TaskCounts { .. }
             | SsaOp::WorkgroupBarrier
             | SsaOp::MemoryBarrier { .. }
-            | SsaOp::WaveBallot64(_)
-            | SsaOp::WaveBallot64Paired(_, _)
     )
 }
 
@@ -809,6 +846,7 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
         | SsaOp::LocalThreadIndex
         | SsaOp::StageInput(_)
         | SsaOp::SpillLoad { .. }
+        | SsaOp::LocalLoad { .. }
         | SsaOp::WorkgroupBarrier
         | SsaOp::MemoryBarrier { .. } => {}
         SsaOp::Phi { incoming } => {
@@ -859,7 +897,9 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
         | SsaOp::QuadSwap { val: a, .. }
         | SsaOp::QuadBroadcast { val: a, .. }
         | SsaOp::LdsLoadU32 { byte_addr: a }
+        | SsaOp::CodeDword { index: a, .. }
         | SsaOp::SpillStore { val: a, .. }
+        | SsaOp::LocalStore { val: a, .. }
         | SsaOp::ExtractLane(a, _)
         | SsaOp::HalfToF32(a)
         | SsaOp::RoundEvenF32(a)
@@ -974,6 +1014,7 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
             f(lane);
         }
         SsaOp::Export { values, .. } => values.iter_mut().for_each(&f),
+        SsaOp::DemoteIfNot(cond) => f(cond),
         SsaOp::EmitVertex | SsaOp::EndPrimitive => {}
         SsaOp::SetMeshOutputs {
             vertices,
@@ -1091,6 +1132,7 @@ pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
         | SsaOp::LocalThreadIndex
         | SsaOp::StageInput(_)
         | SsaOp::SpillLoad { .. }
+        | SsaOp::LocalLoad { .. }
         | SsaOp::WorkgroupBarrier
         | SsaOp::MemoryBarrier { .. } => {}
         SsaOp::Phi { incoming } => {
@@ -1141,7 +1183,9 @@ pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
         | SsaOp::QuadSwap { val: a, .. }
         | SsaOp::QuadBroadcast { val: a, .. }
         | SsaOp::LdsLoadU32 { byte_addr: a }
+        | SsaOp::CodeDword { index: a, .. }
         | SsaOp::SpillStore { val: a, .. }
+        | SsaOp::LocalStore { val: a, .. }
         | SsaOp::ExtractLane(a, _)
         | SsaOp::HalfToF32(a)
         | SsaOp::RoundEvenF32(a)
@@ -1253,6 +1297,7 @@ pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
             f(*lane);
         }
         SsaOp::Export { values, .. } => values.iter().for_each(|&v| f(v)),
+        SsaOp::DemoteIfNot(cond) => f(*cond),
         SsaOp::EmitVertex | SsaOp::EndPrimitive => {}
         SsaOp::SetMeshOutputs {
             vertices,
@@ -1610,7 +1655,7 @@ pub fn find_same_base_global_load_clusters(module: &SsaModule) -> Vec<GlobalLoad
     let mut clusters = Vec::new();
 
     for (block_idx, block) in module.blocks.iter().enumerate() {
-        let mut active: HashMap<ValueId, Vec<(ValueId, u32, u8)>> = HashMap::new();
+        let mut active: HashMap<ValueId, Vec<(ValueId, u32, u8)>> = HashMap::default();
         let flush = |active: &mut HashMap<ValueId, Vec<(ValueId, u32, u8)>>,
                      clusters: &mut Vec<GlobalLoadCluster>| {
             for (base_addr, mut items) in active.drain() {
@@ -1694,11 +1739,11 @@ pub struct SmemUniformAnalysis {
 pub fn analyze_wave_uniform_smem(program: &[crate::rdna2::DecodedInst]) -> SmemUniformAnalysis {
     use crate::rdna2::{Inst, Operand};
     let mut out = SmemUniformAnalysis::default();
-    let mut divergent_sgprs: HashSet<u8> = HashSet::new();
-    let mut readfirstlane_only_sgprs: HashSet<u8> = HashSet::new();
+    let mut divergent_sgprs: HashSet<u8> = HashSet::default();
+    let mut readfirstlane_only_sgprs: HashSet<u8> = HashSet::default();
 
     // Collect branch target PCs so we detect control-flow join/loop headers.
-    let mut branch_targets: HashSet<usize> = HashSet::new();
+    let mut branch_targets: HashSet<usize> = HashSet::default();
     for di in program {
         let target = match &di.inst {
             Inst::SBranch { target_dw }
@@ -1853,9 +1898,9 @@ pub fn reuse_dominated_raw_srv_loads(module: &mut SsaModule) -> usize {
     }
 
     type Key = (ValueId, u32, u8);
-    let mut available: HashMap<Key, ValueId> = HashMap::new();
+    let mut available: HashMap<Key, ValueId> = HashMap::default();
     let mut undo: Vec<(Key, Option<ValueId>)> = Vec::new();
-    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::default();
     let mut reused = 0usize;
 
     for root in roots.into_iter().rev() {
@@ -1925,7 +1970,7 @@ pub fn reuse_dominated_raw_srv_loads(module: &mut SsaModule) -> usize {
 /// first block (in index order) of each region the entry does not reach.
 /// Cooper, Harvey and Kennedy's iteration over reverse post-order, from a
 /// virtual root above all of them.
-fn immediate_dominators(module: &SsaModule) -> Vec<Option<usize>> {
+pub(crate) fn immediate_dominators(module: &SsaModule) -> Vec<Option<usize>> {
     let n = module.blocks.len();
     let virt = n;
     let mut succs: Vec<Vec<usize>> = module
@@ -2033,6 +2078,11 @@ fn rewrite_all_uses(module: &mut SsaModule, map: &HashMap<ValueId, ValueId>) {
             }
         }
     }
+    if let Some((_, is_back)) = &mut module.state_machine_back_edge {
+        if let Some(&r) = map.get(is_back) {
+            *is_back = r;
+        }
+    }
 }
 
 /// S6: Descriptor window check reuse, shared carry window, and `rodata` probe skipping.
@@ -2068,8 +2118,8 @@ pub fn analyze_descriptor_windows(
     };
 
     for blk in &module.blocks {
-        let mut seen_windows: HashSet<(ValueId, u32)> = HashSet::new();
-        let mut carry_bases: HashMap<ValueId, usize> = HashMap::new();
+        let mut seen_windows: HashSet<(ValueId, u32)> = HashSet::default();
+        let mut carry_bases: HashMap<ValueId, usize> = HashMap::default();
         for inst in &blk.insts {
             if inst.dead {
                 continue;
@@ -2279,7 +2329,7 @@ pub struct StaticLdsFoldStats {
 /// no barrier or aliasing dynamic LDS write intervenes, and counts hoistable
 /// static LDS init stores.
 pub fn fold_static_lds_aliases_and_hoist_inits(module: &mut SsaModule) -> StaticLdsFoldStats {
-    let mut const_u32: HashMap<ValueId, u32> = HashMap::new();
+    let mut const_u32: HashMap<ValueId, u32> = HashMap::default();
     for blk in &module.blocks {
         for inst in &blk.insts {
             if !inst.dead {
@@ -2291,10 +2341,10 @@ pub fn fold_static_lds_aliases_and_hoist_inits(module: &mut SsaModule) -> Static
     }
 
     let mut stats = StaticLdsFoldStats::default();
-    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::default();
 
     for blk in &mut module.blocks {
-        let mut known_lds: HashMap<u32, ValueId> = HashMap::new();
+        let mut known_lds: HashMap<u32, ValueId> = HashMap::default();
         for inst in &mut blk.insts {
             if inst.dead {
                 continue;
@@ -2499,7 +2549,7 @@ pub fn bounded_in<'a>(
 
 /// Top-level entry point for extended `bounded()` analysis on an `SsaModule`.
 pub fn is_value_bounded(module: &SsaModule, v: ValueId) -> bool {
-    let mut defs: HashMap<ValueId, &SsaOp> = HashMap::new();
+    let mut defs: HashMap<ValueId, &SsaOp> = HashMap::default();
     for blk in &module.blocks {
         for inst in &blk.insts {
             if !inst.dead {
@@ -2508,7 +2558,7 @@ pub fn is_value_bounded(module: &SsaModule, v: ValueId) -> bool {
         }
     }
     let mut budget = 32usize;
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     bounded_in(&defs, v, &mut budget, &mut visited)
 }
 
@@ -2623,7 +2673,7 @@ mod bounded_tests {
 /// are conservatively treated as non-uniform; `Select` requires its condition
 /// and both arms to be uniform.
 pub fn is_globally_wave_uniform(module: &SsaModule, val: ValueId) -> bool {
-    let mut defs: HashMap<ValueId, &SsaOp> = HashMap::new();
+    let mut defs: HashMap<ValueId, &SsaOp> = HashMap::default();
     for block in &module.blocks {
         for inst in &block.insts {
             if !inst.dead {
@@ -2631,7 +2681,7 @@ pub fn is_globally_wave_uniform(module: &SsaModule, val: ValueId) -> bool {
             }
         }
     }
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     is_uniform_rec(&defs, val, &mut visited)
 }
 
@@ -2726,6 +2776,11 @@ pub fn classify_shader_writes(insts: &[crate::rdna2::DecodedInst]) -> ShaderWrit
             }
             Inst::BufferStore { .. } | Inst::BufferAtomic { .. } => ShaderWrites::Buffer,
             Inst::ImageStore { .. } | Inst::ImageAtomic { .. } => ShaderWrites::Texture,
+            Inst::Ext(x) => match x.memory() {
+                Some((crate::ext::Mem::Buffer { .. }, true)) => ShaderWrites::Buffer,
+                Some((crate::ext::Mem::Global { .. }, true)) => ShaderWrites::RawAddress,
+                _ => ShaderWrites::None,
+            },
             _ => ShaderWrites::None,
         };
         if inst_tier > tier {

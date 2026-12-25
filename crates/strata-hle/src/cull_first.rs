@@ -1,14 +1,12 @@
-//! Which of the title's programs make up its culling chain, by the name
-//! its shader container carries (vodka `larp-gpu/src/cullfirst.rs`, from
-//! DILIH's `cullwatch`). Each frame the title builds a depth pyramid
-//! (`CS_InitDepthPyramid3x3`, `CS_DepthPyramid2`/`4`,
-//! `PS_DownsampleMinDepth`), resets its counts (`CS_InitBatchCullDispatchArgs`,
-//! `CS_BatchCullInitArgs`, `CS_InitTotalCulledMeshlets`,
-//! `CS_ClearCulledMeshletOffsets`, `CS_AllocBatchCSCullOutput`) and culls
-//! (`CS_BatchCullMeshlets` and its forms, `CS_Visibility`,
-//! `CS_CullMaskPass`) into the counts its indirect mesh dispatches read.
-//! Pipelines of these are never left out by the hang guard, and the GPU
-//! side builds them on the title's thread (`strata_gpu::cull_first`).
+//! Which of the title's programs make up its culling chain, by the name its shader
+//! container carries. Each frame the title builds a depth pyramid
+//! (`CS_InitDepthPyramid3x3`, `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`),
+//! resets its counts (`CS_InitBatchCullDispatchArgs`, `CS_BatchCullInitArgs`,
+//! `CS_InitTotalCulledMeshlets`, `CS_ClearCulledMeshletOffsets`,
+//! `CS_AllocBatchCSCullOutput`) and culls (`CS_BatchCullMeshlets` and its forms,
+//! `CS_Visibility`, `CS_CullMaskPass`) into the counts its indirect mesh dispatches
+//! read. Pipelines of these are never left out by the hang guard, and the GPU side
+//! builds them on the title's thread (`strata_gpu::cull_first`).
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -80,21 +78,106 @@ pub fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-/// Whether a pixel program named `name` bakes something once (vodka
-/// `draw.rs` `BAKE_PIXEL_SHADERS`: the decoration bake draws a character's
-/// skin while it loads). A bake draw left out while its pipeline is built
-/// is lost for good (vodka `Pending::lasting`), so it is waited for as the
-/// chain's are.
+/// Whether a pixel program named `name` bakes something once. A bake draw left
+/// out while its pipeline is built is lost for good, so it is waited for as
+/// the chain's are.
+///
+/// The tables lighting reads for good (the environment BRDFs, area lights,
+/// hair's phase function, thin films) are drawn once as well: "dropped once,
+/// these targets stay zeroed (black skin, crushed interiors)".
 pub fn bakes(name: &str) -> bool {
-    bare(name).contains("Bake")
+    let n = bare(name);
+    [
+        "Bake",
+        "DecorationBlend",
+        "IntegrateEnvBRDF",
+        "AreaLightIlluminance",
+        "AnisotropicPhaseFunction",
+        "SpectralIntegration",
+    ]
+    .iter()
+    .any(|p| n.contains(p))
+}
+
+/// How a pipeline's draws behave while it is translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Left out after a moment, as what is drawn anew each frame may be.
+    Little,
+    /// Shadows and depth-only passes: some seconds.
+    Some,
+    /// What is written once, and the culling chain: until it is there.
+    Full,
+}
+
+/// Pipelines that draw shadows or depth alone ([`Wait::Some`]).
+static DEPTH: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Pipelines that write something once ([`bakes`]).
+static ONCE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// What each pipeline was translated to, for one translated before
+/// [`pipeline_made`] named it: another thread may be that quick.
+static HASHES: Mutex<Option<std::collections::HashMap<u64, Vec<u64>>>> = Mutex::new(None);
+
+fn holds(set: &Mutex<Option<HashSet<u64>>>, key: u64) -> bool {
+    set.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&key))
+}
+
+fn add(set: &Mutex<Option<HashSet<u64>>>, key: u64) {
+    set.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(key);
+}
+
+/// How long work with pipeline `key` waits for its translation.
+pub fn wait(key: u64) -> Wait {
+    if is_chain(key) {
+        Wait::Full
+    } else if holds(&DEPTH, key) {
+        Wait::Some
+    } else {
+        Wait::Little
+    }
+}
+
+/// Whether pipeline `key` writes something the title makes once.
+pub fn writes_once(key: u64) -> bool {
+    holds(&ONCE, key)
+}
+
+/// Pipeline `key` has no colour target.
+pub fn depth_only(key: u64) {
+    add(&DEPTH, key);
+}
+
+/// The compute or pixel program name of pipeline `key`.
+pub fn name_of_key(key: u64) -> Option<String> {
+    NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&key)
+        .cloned()
 }
 
 /// Pipeline `key` was made from `stages`: remembers it when one of them
 /// is in the chain (or a bake, waited for the same way), and says so.
 pub fn pipeline_made(key: u64, stages: &[(&'static str, &[u8])]) -> bool {
-    let chain = stages.iter().any(|&(s, b)| {
-        of_container(s, b) || (s == "pixel" && program_name(b).is_some_and(bakes))
-    });
+    let once = stages
+        .iter()
+        .any(|&(s, b)| s == "pixel" && program_name(b).is_some_and(bakes));
+    let chain = once || stages.iter().any(|&(s, b)| of_container(s, b));
+    if once {
+        add(&ONCE, key);
+    }
+    if stages.iter().any(|&(s, b)| {
+        s != "compute" && program_name(b).is_some_and(|n| bare(n).contains("Shadow"))
+    }) {
+        add(&DEPTH, key);
+    }
     if let Some(name) = stages
         .iter()
         .filter(|(s, _)| matches!(*s, "compute" | "pixel"))
@@ -112,6 +195,14 @@ pub fn pipeline_made(key: u64, stages: &[(&'static str, &[u8])]) -> bool {
             .get_or_insert_with(HashSet::new)
             .insert(key);
     }
+    let before = HASHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key).cloned());
+    for hash in before.into_iter().flatten() {
+        name_and_mark(key, hash);
+    }
     chain
 }
 
@@ -126,12 +217,26 @@ pub fn is_chain(key: u64) -> bool {
 /// Pipeline `key` was translated to SPIR-V (its compute or pixel shader)
 /// hashing to `spirv_hash`: a chain pipeline's is waited for on the GPU.
 pub fn translated(key: u64, spirv_hash: u64) {
-    let name = NAMES
+    HASHES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&key).cloned());
-    if let Some(name) = name {
+        .get_or_insert_with(Default::default)
+        .entry(key)
+        .or_default()
+        .push(spirv_hash);
+    name_and_mark(key, spirv_hash);
+}
+
+/// The compute pass that stands in for pipeline `key`'s mesh shader was
+/// translated to `spirv_hash`: a bake's is waited for like its pixel shader.
+pub fn expansion_translated(key: u64, spirv_hash: u64) {
+    if is_chain(key) {
+        strata_gpu::cull_first::mark(spirv_hash);
+    }
+}
+
+fn name_and_mark(key: u64, spirv_hash: u64) {
+    if let Some(name) = name_of_key(key) {
         SPIRV_NAMES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -150,13 +255,47 @@ mod tests {
     #[test]
     fn bake_programs_are_waited_for() {
         assert!(bakes("characters:PS_BakeDecorations_1a2b3c4d"));
+        assert!(bakes("brdf:PS_IntegrateEnvBRDF_ThinFilm_e4d137db"));
         assert!(!bakes("deferred:PS_DeferredTextured_c5fd36bb"));
         let key = 0xbac3_0001;
         assert!(pipeline_made(
             key,
-            &[("pixel", b"\0characters:PS_BakeDecorations_1a2b3c4d_Wrapped\0")]
+            &[(
+                "pixel",
+                b"\0characters:PS_BakeDecorations_1a2b3c4d_Wrapped\0"
+            )]
         ));
         assert!(is_chain(key));
+        assert!(writes_once(key));
+        assert_eq!(wait(key), Wait::Full);
+    }
+
+    #[test]
+    fn shadows_wait_longer_than_other_draws() {
+        let (named, bare, colour) = (0xbac3_0002, 0xbac3_0003, 0xbac3_0004);
+        pipeline_made(
+            named,
+            &[("mesh", b"\0s:MS_CascadeShadows_00112233_Wrapped\0")],
+        );
+        depth_only(bare);
+        pipeline_made(colour, &[("pixel", b"\0d:PS_Textured_00112233_Wrapped\0")]);
+        assert_eq!(wait(named), Wait::Some);
+        assert_eq!(wait(bare), Wait::Some);
+        assert_eq!(wait(colour), Wait::Little);
+        assert!(!writes_once(named));
+    }
+
+    #[test]
+    fn a_pipeline_translated_before_it_is_named_is_marked() {
+        let key = 0xbac3_0005;
+        translated(key, 0xfeed_0005);
+        assert!(!strata_gpu::cull_first::waits(0xfeed_0005));
+        pipeline_made(
+            key,
+            &[("pixel", b"\0c:PS_BakeDecorations_0001_1a2b3c4d_Wrapped\0")],
+        );
+        assert!(strata_gpu::cull_first::waits(0xfeed_0005));
+        assert!(name_of_spirv(0xfeed_0005).is_some());
     }
 
     #[test]

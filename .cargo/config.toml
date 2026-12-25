@@ -2,9 +2,8 @@
 # `cargo xtask asset-check` / `cargo xtask install-hook`
 xtask = "run -q -p xtask --"
 
-# x86-64-v3 (AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE), as vodka's releases are
-# built: the compiler vectorizes the replay's byte and texel loops with
-# 256-bit registers. `strata-cli` stops at start on a CPU without them
+# x86-64-v3 (AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE): the compiler vectorizes the replay's byte and
+# texel loops with 256-bit registers. `strata-cli` stops at start on a CPU without them
 # (`cpu_baseline_ok`); build with `--config` overriding these flags for one.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=x86-64-v3"]

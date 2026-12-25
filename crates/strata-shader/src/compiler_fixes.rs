@@ -1,25 +1,25 @@
 //! Targeted shader-compiler, ray-tracing, and performance fixes (Category 2, #22–#29).
 //!
 //! Consolidates:
-//! - #22: Widened GPU particle emitters on Wave32 GPUs (`foxhound` default digest table).
+//! - #22: Widened GPU particle emitters on Wave32 GPUs.
 //! - #23: NVIDIA exact host-float per-op bitmask (`STRATA_HOST_FLOAT`)
 //!   + `min(|a|, |b|) == 0` legacy-mul exact lowering & bit-exact test suite.
 //! - #24: Hardware DXIL `Ibfe` (51) / `Ubfe` (52) opcode swap fix for constant width `< 32`.
 //! - #25: SDWA 16-bit `dst_unused == 1` explicit `(x << 16) >>a 16` sign-extension helper.
 //! - #26: Clamped VOP3 `v_cvt_pkrtz_f16_f32`, flat-read carry window sharing, sub-dword
-//!   rodata loads, and Wave32 graphics spill shadows / PS masks (`xcl`).
+//! Rodata loads, and Wave32 graphics spill shadows / PS masks.
 //! - #27: Opt-in FP16 rounding-mode preservation (`STRATA_FP16_ROUND_MODES`).
 //! - #28: Compiler perf optimizations (BDD unique-table compaction, sampler handle cache,
 //!   bounded extensions, wide-builder bounds, fast hash).
 //! - #29: Full BVH4 `tri1`/OBB interior GI parity & single-pass FBT (`Strata-Fast`).
 
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 // ---------------------------------------------------------------------------
-// #22: Widened GPU particle emitters on Wave32 GPUs (foxhound)
+// #22: Widened GPU particle emitters on Wave32 GPUs
 // ---------------------------------------------------------------------------
 
-/// Default particle-emitter shader digests widened on 32-lane GPUs (`foxhound` 4ec928a).
+/// Default particle-emitter shader digests widened on 32-lane GPUs.
 pub const WAVE32_PARTICLE_EMITTER_DIGESTS: [u64; 4] = [
     0xae0d_eeaf_e219_c15c,
     0x5e3d_d99e_0f06_7aee,
@@ -221,7 +221,7 @@ pub fn cvt_pkrtz_f16_f32_clamped(a: f32, b: f32, clamp: bool) -> u32 {
     lo | (hi << 16)
 }
 
-/// Shared flat-read carry window (`xcl` lower_window).
+/// Shared flat-read carry window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CarryWindow {
     pub base_addr_id: u32,
@@ -232,19 +232,22 @@ pub struct CarryWindow {
 #[derive(Debug, Default)]
 pub struct CarryWindowPool {
     windows: Vec<CarryWindow>,
+    by_base: HashMap<u32, Vec<usize>>,
 }
 
 impl CarryWindowPool {
     /// Finds an existing carry window covering `[byte_offset, byte_offset + 4)`
     /// or inserts a new one, returning `(window_index, dword_lane_offset)`.
     pub fn find_or_insert(&mut self, base_addr_id: u32, byte_offset: u32) -> (usize, u32) {
-        for (idx, w) in self.windows.iter().enumerate() {
-            if w.base_addr_id == base_addr_id
-                && byte_offset >= w.byte_offset
-                && byte_offset < w.byte_offset + u32::from(w.dword_count) * 4
-                && (byte_offset - w.byte_offset) % 4 == 0
-            {
-                return (idx, (byte_offset - w.byte_offset) / 4);
+        if let Some(indices) = self.by_base.get(&base_addr_id) {
+            for &idx in indices {
+                let w = self.windows[idx];
+                if byte_offset >= w.byte_offset
+                    && byte_offset < w.byte_offset + u32::from(w.dword_count) * 4
+                    && (byte_offset - w.byte_offset).is_multiple_of(4)
+                {
+                    return (idx, (byte_offset - w.byte_offset) / 4);
+                }
             }
         }
         let idx = self.windows.len();
@@ -253,6 +256,7 @@ impl CarryWindowPool {
             byte_offset,
             dword_count: 4,
         });
+        self.by_base.entry(base_addr_id).or_default().push(idx);
         (idx, 0)
     }
 
@@ -972,7 +976,7 @@ pub fn ieee_med3_f32(a: f32, b: f32, c: f32) -> f32 {
 }
 
 /// Sign-extends a 16-bit packed `D16 IMAGE_STORE` lane to 32 bits for `SINT`
-/// textures (`xcl` 579efb72).
+/// textures.
 #[inline]
 pub const fn sign_extend_d16_image_store_sint(raw16: u16) -> u32 {
     (raw16 as i16 as i32) as u32
@@ -990,10 +994,14 @@ pub fn rewrite_d16_image_store_sint(
     if d16_sint_slots.is_empty() {
         return 0;
     }
-    let mut const_u32: std::collections::HashMap<crate::ssa::ValueId, u32> =
-        std::collections::HashMap::new();
+    let slot_set: crate::fast_hash::HashSet<u32> = d16_sint_slots.iter().copied().collect();
+    let mut const_u32: HashMap<crate::ssa::ValueId, u32> = HashMap::default();
+    let mut next_raw = module.next_id;
     for block in &module.blocks {
         for inst in &block.insts {
+            if inst.id.0 >= next_raw {
+                next_raw = inst.id.0 + 1;
+            }
             if !inst.dead {
                 if let crate::ssa::SsaOp::ConstU32(v) = inst.op {
                     const_u32.insert(inst.id, v);
@@ -1003,15 +1011,7 @@ pub fn rewrite_d16_image_store_sint(
     }
 
     let mut rewritten = 0usize;
-    let mut next_id = crate::ssa::ValueId(
-        module
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .map(|i| i.id.0 + 1)
-            .max()
-            .unwrap_or(0),
-    );
+    let mut next_id = crate::ssa::ValueId(next_raw);
     for block in &mut module.blocks {
         let mut extra_insts = Vec::new();
         for inst in &mut block.insts {
@@ -1024,7 +1024,7 @@ pub fn rewrite_d16_image_store_sint(
                 ..
             } = inst.op
             {
-                if !d16_sint_slots.contains(&slot) {
+                if !slot_set.contains(&slot) {
                     continue;
                 }
                 for lane in values.iter_mut() {
@@ -1052,11 +1052,12 @@ pub fn rewrite_d16_image_store_sint(
             block.insts = extra_insts;
         }
     }
+    module.next_id = next_id.0;
     rewritten
 }
 
 /// Aligns an `s_load*` base byte address down to a 4-byte dword boundary before
-/// adding the component byte offset (`xcl` ff0c364b).
+/// adding the component byte offset.
 #[inline]
 pub const fn align_s_load_component_offset(base_bytes: u64, component_offset: u64) -> u64 {
     (base_bytes & !3u64).wrapping_add(component_offset)

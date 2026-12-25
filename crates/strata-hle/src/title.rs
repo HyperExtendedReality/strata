@@ -883,6 +883,7 @@ fn detach_for_exit(main: &'static TitleModule, code: u32) {
 }
 
 unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
+    console_float_mode();
     // SAFETY: `param` is the leaked `&'static TitleModule` from `run`.
     let main = unsafe { &*(param as *const TitleModule) };
     if let Err(failed) = attach_pending() {
@@ -1203,9 +1204,33 @@ fn boxed_start(proc_: usize, param: *mut c_void, void_ret: bool) -> Option<*mut 
     })) as *mut c_void)
 }
 
+/// Gives the calling thread the console's floating point mode: denormal results and inputs count as
+/// zero. With the host's, title code that decays values towards zero (its audio mixer, animation
+/// blends) runs into slow denormal arithmetic it never met. `STRATA_DENORMALS=keep` turns it off.
+fn console_float_mode() {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP.get_or_init(|| crate::envx::var("STRATA_DENORMALS").is_ok_and(|v| v.trim() == "keep"))
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only its
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
 unsafe extern "system" fn thread_trampoline(p: *mut c_void) -> u32 {
     // SAFETY: `p` is a `Box<Start>` made by `boxed_start`.
     let start = unsafe { Box::from_raw(p as *mut Start) };
+    console_float_mode();
     notify_all(DLL_THREAD_ATTACH);
     let code = if start.void_ret {
         // SAFETY: the title's `_beginthread` routine.
@@ -1767,6 +1792,24 @@ unsafe extern "C" fn hook_register_tl_atexit_noop(_cb: *const c_void) {}
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_threads_flush_denormals() {
+        let halves = || {
+            let mut v = std::hint::black_box(f32::MIN_POSITIVE);
+            v *= std::hint::black_box(0.5);
+            std::hint::black_box(v)
+        };
+        let (host, title) = std::thread::spawn(move || {
+            let host = halves();
+            super::console_float_mode();
+            (host, halves())
+        })
+        .join()
+        .unwrap();
+        assert!(host > 0.0 && title == 0.0, "{host:e} {title:e}");
+    }
 
     #[test]
     fn pending_exports_resolve_forwarders_and_reject_cycles() {

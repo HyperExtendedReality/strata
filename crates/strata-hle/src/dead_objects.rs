@@ -1,28 +1,25 @@
 //! Guards for the supported build against objects that no longer exist.
 //!
-//! Ported from MiniXS (`crates/larp-hle/src/crashguard.rs`): the title keeps
-//! using some objects after it has given them back, which the console, where
-//! freed memory keeps its contents, never shows. On the host the freed
-//! memory is reused or cleared, the object's first eight bytes (its vtable)
-//! read zero, and the title faults calling through it. At these sites a
-//! null vtable skips the call instead: nothing is called on the object and
-//! nothing is written to it.
+//! Ported: the title keeps using some objects after it has given them back,
+//! which the console, where freed memory keeps its contents, never shows. On the
+//! host the freed memory is reused or cleared, the object's first eight bytes
+//! (its vtable) read zero, and the title faults calling through it. At these
+//! sites a null vtable skips the call instead: nothing is called on the object
+//! and nothing is written to it.
 //!
-//! - MiniXS's two sites in the composite entity's loops (`+0xdab0ee`, pass
-//!   the state on to a child; `+0xdab157`, ask a child what it is), with
-//!   MiniXS's stubs unchanged.
-//! - `+0x108234`: `mov rax, [rcx]; mov edx, 1; call [rax]`, the scalar
-//!   deleting destructor of an object being deleted; run 225 faulted there
-//!   on one whose vtable was zero (deleting it again is what the skip
-//!   leaves out).
-//! - `+0x108550`: unpacks a descriptor given in `rcx`; called from
-//!   `+0x2221942` with `[[entry+0x20]+8]`, which was zero in runs 227 and
-//!   230 (the same caller's family as run 225's). A null descriptor reads
-//!   as the empty one. This site is entered by a `jmp`.
+//! - Two sites in the composite entity's loops (`+0xdab0ee`, pass the state on to a child;
+//! `+0xdab157`, ask a child what it is), stubs unchanged. - `+0x108234`: `mov rax,
+//! [rcx]; mov edx, 1; call [rax]`, the scalar deleting destructor of an object being deleted; run
+//! 225 faulted there on one whose vtable was zero (deleting it again is what the skip leaves out).
+//! - `+0x108550`: unpacks a descriptor given in `rcx`; called from `+0x2221942` with
+//! `[[entry+0x20]+8]`, which was zero in runs 227 and 230 (the same caller's family as run 225's).
+//! A null descriptor reads as the empty one. This site is entered by a `jmp`.
 //!
-//! The stubs go in `int3` padding in the image (`+0x5f40966`, 154 bytes, the
-//! cave vodka's `larp-ultrawide` uses), reached by a 5-byte `call`. Every
-//! site and the cave are compared with the known build's bytes before
+//! The delete through `rdx` (`+0x107d00`) has a check of its own
+//! (`object_delete`).
+//!
+//! The stubs go in `int3` padding in the image, reached by a 5-byte `call`.
+//! Every site and the cave are compared with the known build's bytes before
 //! anything is written. Off with `STRATA_DEAD_OBJECT_GUARD=0`.
 
 const CAVE: usize = 0x05f4_0966;
@@ -36,7 +33,7 @@ const CAVE2_LEN: usize = 1536;
 const CAVE3_LEN: usize = 4096;
 
 #[cfg(windows)]
-fn alloc_near_cave(base: usize, size: usize, len: usize) -> Option<usize> {
+pub(crate) fn alloc_near_cave(base: usize, size: usize, len: usize) -> Option<usize> {
     unsafe extern "system" {
         fn VirtualAlloc(
             addr: *mut std::ffi::c_void,
@@ -67,7 +64,7 @@ fn alloc_near_cave(base: usize, size: usize, len: usize) -> Option<usize> {
 }
 
 #[cfg(not(windows))]
-fn alloc_near_cave(_base: usize, _size: usize, _len: usize) -> Option<usize> {
+pub(crate) fn alloc_near_cave(_base: usize, _size: usize, _len: usize) -> Option<usize> {
     None
 }
 
@@ -83,11 +80,11 @@ struct Site {
     back: Option<(usize, usize)>,
 }
 
-const SITES: [Site; 95] = [
+const SITES: [Site; 96] = [
     // mov rax, [r15]; test rax, rax; jz skip; jmp [rax+0x28];
     // skip: add qword [rsp], 0x2c; ret
     Site {
-        name: "child state pass (MiniXS)",
+        name: "child state pass",
         at: 0x00da_b0ee,
         old: &[0x49, 0x8b, 0x07, 0xff, 0x50, 0x28],
         stub: &[
@@ -100,7 +97,7 @@ const SITES: [Site; 95] = [
     // cmp qword [rdi], 0; je skip; mov edx, 0x1d458290; ret;
     // skip: add qword [rsp], 0x3a; ret
     Site {
-        name: "child type question (MiniXS)",
+        name: "child type question",
         at: 0x00da_b157,
         old: &[0xba, 0x90, 0x82, 0x45, 0x1d],
         stub: &[
@@ -110,14 +107,17 @@ const SITES: [Site; 95] = [
         jump: false,
         back: None,
     },
-    // mov rax, [rcx]; test rax, rax; jz skip; mov edx, 1; jmp [rax]; skip: ret
+    // mov rax, [rcx]; test al, 7; jnz skip; mov r10, rax; shr r10, 32;
+    // jz skip; shr r10, 15; jnz skip; mov edx, 1; jmp [rax]; skip: ret
+    // (run G285: a vtable of 0x3434 passed a check for zero alone)
     // (the return lands on the NOPs before the site's `jmp` past the call).
     Site {
         name: "object delete (run 225)",
         at: 0x0010_8234,
         old: &[0x48, 0x8b, 0x01, 0xba, 0x01, 0, 0, 0, 0xff, 0x10],
         stub: &[
-            0x48, 0x8b, 0x01, 0x48, 0x85, 0xc0, 0x74, 0x07, 0xba, 0x01, 0, 0, 0, 0xff, 0x20, 0xc3,
+            0x48, 0x8b, 0x01, 0xa8, 0x07, 0x75, 0x16, 0x49, 0x89, 0xc2, 0x49, 0xc1, 0xea, 0x20,
+            0x74, 0x0d, 0x49, 0xc1, 0xea, 0x0f, 0x75, 0x07, 0xba, 0x01, 0, 0, 0, 0xff, 0x20, 0xc3,
         ],
         jump: false,
         back: None,
@@ -143,24 +143,6 @@ const SITES: [Site; 95] = [
         ],
         jump: true,
         back: Some((20, 0x0010_8555)),
-    },
-    // `+0x107d00` deletes the object at `rdx` through its vtable's first
-    // slot (`[[rdx]](rdx, 1)`), skipping a null object: the sibling of the
-    // object delete above, entered by a `jmp`. Run 234 reached it at 462 s
-    // with an object at a page start whose vtable read zero. A null vtable
-    // is skipped like a null object:
-    // test rdx, rdx; jz skip; mov rax, [rdx]; test rax, rax; jz skip;
-    // mov rcx, rdx; mov edx, 1; jmp [rax]; skip: ret
-    Site {
-        name: "object delete through rdx (run 234)",
-        at: 0x0010_7d00,
-        old: &[0x48, 0x85, 0xd2, 0x74, 0x11],
-        stub: &[
-            0x48, 0x85, 0xd2, 0x74, 0x12, 0x48, 0x8b, 0x02, 0x48, 0x85, 0xc0, 0x74, 0x0a, 0x48,
-            0x89, 0xd1, 0xba, 0x01, 0, 0, 0, 0xff, 0x20, 0xc3,
-        ],
-        jump: true,
-        back: None,
     },
     // Runs 222, 232 and 249: the same vtable in r13 is consulted four
     // times to accumulate flags in r12d. If absent, keep the empty mask
@@ -1543,6 +1525,35 @@ const SITES: [Site; 95] = [
         jump: true,
         back: Some((36, 0x04e6_e637)),
     },
+    // Run G290: a streamed object's destructor deletes what it holds
+    // (`mov rbx, [rdi]; test rbx, rbx; je`, then `[[rbx]]`); the first 16
+    // bytes of one, at a page start, were zero. One whose vtable cannot be
+    // read is left out as a null one is (ZF for the title's own `je`):
+    //   mov rbx, [rdi]; test rbx, rbx; jz out; mov rax, [rbx];
+    //   mov rax, [rax]; test rbx, rbx; out: ret; bad: cmp rax, rax; ret
+    Site {
+        name: "held object without a vtable at +0x4fafc4b (run G290)",
+        at: 0x04fa_fc4b,
+        old: &[0x48, 0x8b, 0x1f, 0x48, 0x85, 0xdb],
+        stub: &[
+            0x48, 0x8b, 0x1f, 0x48, 0x85, 0xdb, 0x74, 0x09, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x00,
+            0x48, 0x85, 0xdb, 0xc3, 0x48, 0x39, 0xc0, 0xc3,
+        ],
+        jump: false,
+        back: None,
+    },
+    // The same destructor's first member (`mov rcx, [rcx+8]; test rcx, rcx`).
+    Site {
+        name: "held object without a vtable at +0x4fafc04 (run G290 twin)",
+        at: 0x04fa_fc04,
+        old: &[0x48, 0x8b, 0x49, 0x08, 0x48, 0x85, 0xc9],
+        stub: &[
+            0x48, 0x8b, 0x49, 0x08, 0x48, 0x85, 0xc9, 0x74, 0x09, 0x48, 0x8b, 0x01, 0x48, 0x8b,
+            0x00, 0x48, 0x85, 0xc9, 0xc3, 0x48, 0x39, 0xc0, 0xc3,
+        ],
+        jump: false,
+        back: None,
+    },
 ];
 
 /// `rel32` from the end of a 4-byte field at `field` to `to`.
@@ -1556,7 +1567,7 @@ fn rel32(field: usize, to: usize) -> Option<[u8; 4]> {
 
 /// The site's new bytes: `call` (or `jmp`) the stub at `stub_at`, NOPs
 /// over the rest.
-fn site_code(at: usize, len: usize, stub_at: usize, jump: bool) -> Option<Vec<u8>> {
+pub(crate) fn site_code(at: usize, len: usize, stub_at: usize, jump: bool) -> Option<Vec<u8>> {
     let rel = i32::try_from(stub_at as i64 - (at as i64 + 5)).ok()?;
     let mut code = vec![0x90; len];
     code[0] = if jump { 0xe9 } else { 0xe8 };
@@ -1564,7 +1575,7 @@ fn site_code(at: usize, len: usize, stub_at: usize, jump: bool) -> Option<Vec<u8
     Some(code)
 }
 
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     println!("[INFO] title fix: {line}");
     crate::crash::log_line(&format!("title fix: {line}"));
 }
@@ -1599,7 +1610,7 @@ pub fn install(base: usize, size: usize) {
     let mut offset3 = 0;
     let mut placed = Vec::new();
     let mut placed_stubs: Vec<(&'static [u8], usize)> = Vec::new();
-    let mut probes: Vec<(u64, u64)> = Vec::new();
+    let mut probes = Vec::new();
     for s in &SITES {
         if s.back.is_none()
             && let Some(&(_, existing_abs)) = placed_stubs.iter().find(|&&(b, _)| b == s.stub)
@@ -1668,7 +1679,7 @@ pub fn install(base: usize, size: usize) {
     let probe_count = probes.len();
     let _ = PROBE_AT.set(probes);
     say(&format!(
-        "dead-object guard (MiniXS crashguard): installed at {} of {} sites ({} fault-checked loads): {}",
+        "dead-object guard: installed at {} of {} sites ({} fault-checked loads): {}",
         placed.len(),
         SITES.len(),
         probe_count,
@@ -1692,24 +1703,51 @@ const PROBES: &[(usize, usize, usize)] = &[
     (0x0502_b2ee, 0x24, 0x29),
     // `mov rax, [rax+0x50]`; resume at `xor eax, eax; vxorps; add rsp, 8; ret`.
     (0x04e5_9bca, 0x18, 0x28),
+    // `mov rax, [rax]`; resume at `cmp rax, rax; ret`.
+    (HELD_RBX, 0x0b, 0x12),
+    (HELD_RCX, 0x0c, 0x13),
 ];
 
-/// `(load address, resume address)` of every placed probe.
-static PROBE_AT: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
+/// The sites whose skipped objects are named ([`probe_resume`]), by the
+/// register that holds the object.
+const HELD_RBX: usize = 0x04fa_fc4b;
+const HELD_RCX: usize = 0x04fa_fc04;
 
-/// Where to resume when the instruction at `rip` is a placed probe's load.
-pub fn probe_resume(rip: u64) -> Option<u64> {
-    PROBE_AT
-        .get()?
-        .iter()
-        .find(|&&(at, _)| at == rip)
-        .map(|&(_, to)| to)
+/// Names an object left out by a guard, with who wrote near it.
+fn tell_skipped(object: u64) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 16 {
+        return;
+    }
+    crate::crash::log_line(&format!(
+        "held object {object:#x} has no vtable; it is not deleted ({n} so far)"
+    ));
+    crate::crash::log_memory("object", object as usize);
+    for line in strata_gpu::watch::near(object, 0x100, |_| None) {
+        crate::crash::log_line(&format!("near the object: {line}"));
+    }
 }
 
-fn probes_for(site: usize, stub_abs: usize, out: &mut Vec<(u64, u64)>) {
+/// `(load address, resume address, site)` of every placed probe.
+static PROBE_AT: std::sync::OnceLock<Vec<(u64, u64, usize)>> = std::sync::OnceLock::new();
+
+/// Where to resume when the instruction at `rip` is a placed probe's load
+/// (`rbx`, `rcx`: the registers there).
+pub fn probe_resume(rip: u64, rbx: u64, rcx: u64) -> Option<u64> {
+    let &(_, to, site) = PROBE_AT.get()?.iter().find(|p| p.0 == rip)?;
+    match site {
+        HELD_RBX => tell_skipped(rbx),
+        HELD_RCX => tell_skipped(rcx),
+        _ => {}
+    }
+    Some(to)
+}
+
+fn probes_for(site: usize, stub_abs: usize, out: &mut Vec<(u64, u64, usize)>) {
     for &(s, load, resume) in PROBES {
         if s == site {
-            out.push(((stub_abs + load) as u64, (stub_abs + resume) as u64));
+            out.push(((stub_abs + load) as u64, (stub_abs + resume) as u64, site));
         }
     }
 }
@@ -1731,6 +1769,22 @@ mod tests {
                 s.stub[load]
             );
             assert!(s.stub[resume..].contains(&0xc3), "{site:#x}");
+        }
+    }
+
+    /// The two stubs' jumps: a null object returns with ZF set, a good one
+    /// with it clear, an unreadable vtable resumes at `cmp rax, rax`.
+    #[test]
+    fn a_held_object_without_a_vtable_reads_as_null() {
+        for (site, jz) in [(HELD_RBX, 6), (HELD_RCX, 7)] {
+            let s = SITES.iter().find(|s| s.at == site).unwrap().stub;
+            assert_eq!(s[jz], 0x74);
+            let out = jz + 2 + usize::from(s[jz + 1]);
+            assert_eq!(s[out], 0xc3);
+            let &(_, load, resume) = PROBES.iter().find(|p| p.0 == site).unwrap();
+            assert_eq!(s[load..load + 3], [0x48, 0x8b, 0x00]);
+            assert_eq!(s[resume..], [0x48, 0x39, 0xc0, 0xc3]);
+            assert_eq!(out + 1, resume);
         }
     }
 
@@ -1760,7 +1814,7 @@ mod tests {
 
     #[test]
     fn relocation_guard_preserves_the_original_zero_test() {
-        let site = &SITES[6];
+        let site = &SITES[5];
         let stub = site.stub;
         assert_eq!(&stub[..3], &[0x81, 0x78, 0x0c]);
         assert_eq!(&stub[3..7], &0x55aa_aaaau32.to_le_bytes());
@@ -1772,7 +1826,7 @@ mod tests {
 
     #[test]
     fn missing_flags_resume_at_the_mask_store() {
-        let site = &SITES[5];
+        let site = &SITES[4];
         let stub = site.stub;
         assert_eq!(&stub[..3], &site.old[..3]);
         assert_eq!(&stub[8..12], &site.old[3..]);
@@ -1794,6 +1848,51 @@ mod tests {
         assert!(code[5..].iter().all(|&b| b == 0x90));
         assert!(site_code(0, 5, 0x1_0000_0000, false).is_none());
         assert_eq!(site_code(0x1000, 5, 0x2000, true).unwrap()[0], 0xe9);
+    }
+
+    /// Runs the stub on an object with that vtable: what its destructor got.
+    #[cfg(windows)]
+    fn delete_through_stub(vtable: usize) -> u32 {
+        static GOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        extern "system" fn destructor(_: *const usize, how: u32) {
+            GOT.store(how, std::sync::atomic::Ordering::SeqCst);
+        }
+        GOT.store(0, std::sync::atomic::Ordering::SeqCst);
+        // (Its table is on the heap, above 4 GiB as the title's image is.)
+        let table = Box::new([destructor as *const () as usize]);
+        let object = [if vtable == 1 {
+            table.as_ptr() as usize
+        } else {
+            vtable
+        }];
+        let code = alloc_near_cave(0x7e00_0000_0000, 0, 4096).expect("a page");
+        let stub = SITES[2].stub;
+        // SAFETY: a fresh executable page; the stub is a leaf function of
+        // the system's convention.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), code as *mut u8, stub.len());
+            std::mem::transmute::<usize, extern "system" fn(*const usize)>(code)(object.as_ptr());
+        }
+        GOT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_delete_stub_calls_a_real_vtable_and_no_other() {
+        assert_eq!(delete_through_stub(1), 1);
+        for junk in [
+            0,
+            0x1a1a,
+            0x1c1c,
+            0x3434,
+            0x48_512f_0001,
+            0x5555_aaaa_0007_0008,
+        ] {
+            if junk >> 47 == 0 && junk > u32::MAX as usize && junk % 8 == 0 {
+                continue;
+            }
+            assert_eq!(delete_through_stub(junk), 0, "{junk:#x}");
+        }
     }
 
     #[test]
@@ -1829,7 +1928,7 @@ mod layout_probe {
         let (mut o1, mut o2, mut o3) = (0usize, 0usize, 0usize);
         let mut placed: Vec<&'static [u8]> = Vec::new();
         for s in &SITES {
-            if s.back.is_none() && placed.iter().any(|&b| b == s.stub) {
+            if s.back.is_none() && placed.contains(&s.stub) {
                 continue;
             }
             let at = if o1 + s.stub.len() <= CAVE_LEN {

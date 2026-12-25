@@ -1,5 +1,4 @@
-//! Millisecond timers for the whole run (victory-rx580 / vodka / MiniXS
-//! `runtime.rs` `use_console_timers`).
+//! Millisecond timers for the whole run.
 //!
 //! The title paces itself with short waits: its audio mixer waits about
 //! 4 ms per 5.3 ms block, and Bink paces movie frames against the clock. Its

@@ -199,9 +199,13 @@ pub fn parse_fssm(bytes: &[u8]) -> Result<FssmProgram<'_>, ContainerError> {
         8 => ShaderStage::Library,
         other => ShaderStage::Unknown(other),
     };
-    // Optional compute workgroup dimensions stored as three non-zero u32s at +0x104..+0x110
-    // when the FSSM header carries inline compute dimensions.
-    let workgroup_size = if stage == ShaderStage::Compute && bytes.len() >= 0x110 {
+    // The compute record's group size; else three non-zero u32s at
+    // +0x104..+0x110 when the FSSM header carries them inline.
+    let workgroup_size = if stage != ShaderStage::Compute {
+        None
+    } else if let Some(inputs) = fssm_stage_io(bytes).cs_inputs {
+        Some(inputs.threads)
+    } else if bytes.len() >= 0x110 {
         let x = u32::from_le_bytes(bytes[0x104..0x108].try_into().unwrap());
         let y = u32::from_le_bytes(bytes[0x108..0x10C].try_into().unwrap());
         let z = u32::from_le_bytes(bytes[0x10C..0x110].try_into().unwrap());
@@ -277,8 +281,7 @@ pub struct FssmSigRegister {
     pub component: u32,
 }
 
-/// Native FSSM mesh-shader stage parameters (`MS_INFO` at stage_data + `0x448`,
-/// matching `vodka/crates/larp-shader/src/native.rs`).
+/// Native FSSM mesh-shader stage parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FssmMeshInfo {
     pub threads: u32,
@@ -288,10 +291,9 @@ pub struct FssmMeshInfo {
     pub topology: u8,
 }
 
-/// A stage's interpolated I/O as the console compiler's stage data names it
-/// (MiniXS `crates/larp-shader/src/native.rs`): pixel inputs as
-/// `(v_interp attr, input signature row)`, vertex or mesh outputs as
-/// `(exp param, output signature row)`. Rows are registers of the
+/// A stage's interpolated I/O as the console compiler's stage data names it:
+/// pixel inputs as `(v_interp attr, input signature row)`, vertex or mesh
+/// outputs as `(exp param, output signature row)`. Rows are registers of the
 /// container's `ISG1`/`OSG1` parts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FssmStageIo {
@@ -301,13 +303,19 @@ pub struct FssmStageIo {
     pub vs_inputs: Vec<(u8, u8)>,
     /// Pixel shader `CB_SHADER_MASK` (`stage_data(0x30) + 0x13c`): 4 channel bits per logical MRT.
     pub ps_cb_shader_mask: Option<u32>,
+    /// Pixel shader `SPI_PS_INPUT_ADDR` (`+0x134`): which system values
+    /// arrive in VGPRs, in order.
+    pub ps_input_addr: Option<u32>,
+    /// The pixel shader runs once a sample (`+0x144`).
+    pub ps_per_sample: bool,
     /// Mesh shader thread/vertex/primitive counts and topology (`stage_data(0x48) + 0x448`).
     pub ms_info: Option<FssmMeshInfo>,
     /// The console wave size of the mesh (`0x48`) and compute (`0x60`)
-    /// records: record flags (`+0x14`) bit 5 set = wave32, else wave64
-    /// (vodka `larp-shader/src/native.rs`, `FLAG_WAVE32`).
+    /// records: record flags (`+0x14`) bit 5 set = wave32, else wave64.
     pub ms_wave64: Option<bool>,
     pub cs_wave64: Option<bool>,
+    /// The compute record's (`0x60`) register set-up and group size.
+    pub cs_inputs: Option<crate::compute_inputs::ComputeInputs>,
 }
 
 /// Record flags bit 5: the program runs as wave32 (else wave64).
@@ -345,6 +353,8 @@ pub fn fssm_stage_io(fssm: &[u8]) -> FssmStageIo {
             io.ps_inputs = e.chunks_exact(8).map(|e| (e[3], e[1])).collect();
         }
         io.ps_cb_shader_mask = le32(d, 0x13c);
+        io.ps_input_addr = le32(d, 0x134);
+        io.ps_per_sample = le32(d, 0x144).is_some_and(|n| n != 0);
     }
     let wave64 = |slot: usize| -> Option<bool> {
         let start = u64::from_le_bytes(payload.get(slot..slot + 8)?.try_into().ok()?);
@@ -356,6 +366,7 @@ pub fn fssm_stage_io(fssm: &[u8]) -> FssmStageIo {
     };
     io.ms_wave64 = wave64(0x48);
     io.cs_wave64 = wave64(0x60);
+    io.cs_inputs = stage_data(0x60).and_then(crate::compute_inputs::ComputeInputs::parse);
     if let Some(d) = stage_data(0x48)
         && let Some(info) = d.get(0x448..0x450)
     {
@@ -387,6 +398,49 @@ pub fn fssm_stage_io(fssm: &[u8]) -> FssmStageIo {
         }
     }
     io
+}
+
+/// Writes a pixel program's 32-bit colour exports over `code`, its words.
+///
+/// The console patches the exports of a pixel program when it makes a pipeline,
+/// to suit each colour target's format: the stage data has the code for each of
+/// the ten formats, and the program ships with FP16's, which converts the colour
+/// to halves. That loses an integer altogether and most of a 32-bit float; the
+/// 32_ABGR code exports the registers as they are, which suits every format here.
+pub fn patch_color_exports(fssm: &[u8], code: &mut [u32]) {
+    const PATCH_SIZE: usize = 0x148;
+    const PATCHES: usize = 0x14c;
+    const SLOT_DWORDS: usize = 10;
+    const PATCH_BYTES: usize = 4 + 10 * SLOT_DWORDS * 4;
+    const FULL: usize = 9;
+    let le32 = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+    };
+    let data = || -> Option<&[u8]> {
+        let payload = fssm.get(0x10..)?;
+        let start = u64::from_le_bytes(payload.get(0x30..0x38)?.try_into().ok()?);
+        payload.get(usize::try_from(start).ok()?.checked_add(0x54)?..)
+    };
+    let Some(data) = data() else { return };
+    let size = match le32(data, PATCH_SIZE) {
+        Some(n) if (1..=SLOT_DWORDS as u32).contains(&n) => n as usize,
+        _ => return,
+    };
+    for target in 0..8 {
+        let at = PATCHES + target * PATCH_BYTES;
+        let Some(offset) = le32(data, at).filter(|&o| o != u32::MAX) else {
+            continue;
+        };
+        let full = at + 4 + FULL * SLOT_DWORDS * 4;
+        let new: Option<Vec<u32>> = (0..size).map(|i| le32(data, full + 4 * i)).collect();
+        let site = (offset as usize)
+            .checked_add(size)
+            .and_then(|end| code.get_mut(offset as usize..end));
+        if let (Some(site), Some(new)) = (site, new) {
+            site.copy_from_slice(&new);
+        }
+    }
 }
 
 /// The unpacked `FSSM` blocks in a shader's bytes (`XBCH`-packed or plain),
@@ -570,14 +624,23 @@ mod tests {
         b[0..4].copy_from_slice(b"FSSM");
         let payload = 0x10;
         for slot in (0x08..=0x60).step_by(8) {
-            b[payload + slot..payload + slot + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+            b[payload + slot..payload + slot + 8]
+                .copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
         }
         b[payload + 0x48..payload + 0x50].copy_from_slice(&0x70u64.to_le_bytes());
         b[payload + 0x60..payload + 0x68].copy_from_slice(&0xd0u64.to_le_bytes());
-        b[payload + 0x70 + 0x14..payload + 0x70 + 0x18].copy_from_slice(&FSSM_RECORD_WAVE32.to_le_bytes());
+        b[payload + 0x70 + 0x14..payload + 0x70 + 0x18]
+            .copy_from_slice(&FSSM_RECORD_WAVE32.to_le_bytes());
+        // The compute record's stage data: COMPUTE_PGM_RSRC2, numthreads.
+        for (at, v) in [(0x24, 0x18cu32), (0x28, 8), (0x2c, 4), (0x30, 1)] {
+            let at = payload + 0xd0 + 0x54 + at;
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
         let io = fssm_stage_io(&b);
         assert_eq!(io.ms_wave64, Some(false));
         assert_eq!(io.cs_wave64, Some(true));
+        let cs = io.cs_inputs.unwrap();
+        assert_eq!((cs.rsrc2, cs.threads), (0x18c, [8, 4, 1]));
     }
 
     #[test]
@@ -977,7 +1040,7 @@ pub fn parse_fspx_program(bytes: &[u8]) -> Result<FspxProgram<'_>, ContainerErro
                         }
                         raw_dwords.min(32 - user_data)
                     }
-                    1 | 2 | 3 => raw_dwords,
+                    1..=3 => raw_dwords,
                     5 | 6 => {
                         if user_data >= 32 {
                             return Err(ContainerError::OutOfBounds {

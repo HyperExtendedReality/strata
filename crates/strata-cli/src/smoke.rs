@@ -172,7 +172,7 @@ fn synthetic(
     trace.record(CapturedOp::Present { frame_index: 1 });
     let frame = ExecutableFrame {
         provenance: Some(CaptureProvenance::new(
-            &runner,
+            runner,
             CaptureProducer::SyntheticSmoke,
         )),
         trace,

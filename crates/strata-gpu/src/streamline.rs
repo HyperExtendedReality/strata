@@ -103,6 +103,86 @@ impl LowLatencyController {
             self.markers_emitted += 1;
         }
     }
+
+    /// Returns whether the low-latency FPS cap should actively throttle base
+    /// frames. Stands down while Frame Generation is active so generated frames are
+    /// not double-capped.
+    #[inline]
+    pub const fn effective_fps_cap_active(&self, fg_active: bool) -> bool {
+        !fg_active
+    }
+}
+
+/// Sanitized scalar inputs for DLSS / FSR / Ray Reconstruction dispatches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UpscalerScalarInputs {
+    pub jitter: [f32; 2],
+    pub mv_scale: [f32; 2],
+    pub frame_ms: f32,
+    pub pre_exposure: f32,
+}
+
+impl UpscalerScalarInputs {
+    /// Replaces non-finite or invalid scalar inputs so a single NaN/Inf/zero
+    /// cannot blank or corrupt the upscaler's output image.
+    pub fn sanitize(
+        jitter: [f32; 2],
+        mv_scale: [f32; 2],
+        frame_ms: f32,
+        pre_exposure: f32,
+    ) -> Self {
+        Self {
+            jitter: jitter.map(|j| if j.is_finite() { j } else { 0.0 }),
+            mv_scale: mv_scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 }),
+            frame_ms: if frame_ms.is_finite() && frame_ms >= 0.0 {
+                frame_ms
+            } else {
+                16.667
+            },
+            pre_exposure: if pre_exposure.is_finite() && pre_exposure > 0.0 {
+                pre_exposure
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+/// Maximum frame age for cached Ray Reconstruction G-buffer bindings before eviction
+/// against aliased title VAs.
+pub const RR_FRESH_FRAMES: u64 = 8;
+
+/// Bounded-age Ray Reconstruction G-buffer binding tracker protecting against
+/// aliased title virtual addresses across frames.
+#[derive(Debug, Default)]
+pub struct RrGbufferCache {
+    entries: Vec<(u64, u64, [u32; 2])>,
+}
+
+impl RrGbufferCache {
+    /// Records `(frame, va, size)` and evicts entries older than [`RR_FRESH_FRAMES`].
+    pub fn record(&mut self, frame: u64, va: u64, size: [u32; 2]) {
+        self.entries
+            .retain(|&(f, _, _)| frame.saturating_sub(f) <= RR_FRESH_FRAMES);
+        self.entries.push((frame, va, size));
+    }
+
+    /// Returns the newest binding matching `size` within [`RR_FRESH_FRAMES`].
+    pub fn latest_for(&self, frame: u64, size: [u32; 2]) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|&&(f, _, s)| s == size && frame.saturating_sub(f) <= RR_FRESH_FRAMES)
+            .map(|&(_, va, _)| va)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// Bounded Frame Generation snapshot ring that releases prior frame snapshots
@@ -205,8 +285,12 @@ impl DlssQualityMode {
         }
     }
 
-    /// Compute render extent, falling back to `fallback_scale_factor` if the
-    /// plugin returned `(0, 0)`.
+    /// Maximum render extent side (256 lighting tiles of 16 px).
+    pub const MAX_TILE_SCALED_EXTENT: u32 = 4096;
+
+    /// Compute render extent, falling back to `fallback_scale_factor` if the plugin
+    /// returned `(0, 0)`. Keeps exact native dimensions (no 16-px floor shrinking
+    /// 1080p to 1072p).
     pub fn resolve_render_extent(
         self,
         output_extent: [u32; 2],
@@ -214,13 +298,23 @@ impl DlssQualityMode {
     ) -> [u32; 2] {
         if let Some([w, h]) = plugin_extent {
             if w > 0 && h > 0 {
-                return [w, h];
+                return [
+                    w.min(Self::MAX_TILE_SCALED_EXTENT),
+                    h.min(Self::MAX_TILE_SCALED_EXTENT),
+                ];
             }
         }
         let s = self.fallback_scale_factor();
-        let rw = ((output_extent[0] as f32 * s).round() as u32).max(16) & !1;
-        let rh = ((output_extent[1] as f32 * s).round() as u32).max(16) & !1;
-        [rw, rh]
+        let ow = output_extent[0].clamp(1, Self::MAX_TILE_SCALED_EXTENT);
+        let oh = output_extent[1].clamp(1, Self::MAX_TILE_SCALED_EXTENT);
+        if (s - 1.0).abs() < f32::EPSILON {
+            return [ow, oh];
+        }
+        let rw =
+            ((ow as f32 * s).round() as u32).clamp(16.min(ow), Self::MAX_TILE_SCALED_EXTENT) & !1;
+        let rh =
+            ((oh as f32 * s).round() as u32).clamp(16.min(oh), Self::MAX_TILE_SCALED_EXTENT) & !1;
+        [rw.max(1), rh.max(1)]
     }
 }
 
@@ -436,5 +530,23 @@ mod tests {
             loaded: false,
         };
         assert!(!mfg.probe_mod_dll(&[]));
+
+        let san =
+            UpscalerScalarInputs::sanitize([f32::NAN, 0.25], [0.0, f32::INFINITY], -1.0, f32::NAN);
+        assert_eq!(san.jitter, [0.0, 0.25]);
+        assert_eq!(san.mv_scale, [1.0, 1.0]);
+        assert_eq!(san.frame_ms, 16.667);
+        assert_eq!(san.pre_exposure, 1.0);
+        assert!(!sl.low_latency.effective_fps_cap_active(true));
+        assert!(sl.low_latency.effective_fps_cap_active(false));
+
+        let mut rr = RrGbufferCache::default();
+        rr.record(10, 0x1000, [1920, 1080]);
+        assert_eq!(
+            rr.latest_for(10 + RR_FRESH_FRAMES, [1920, 1080]),
+            Some(0x1000)
+        );
+        rr.record(11 + RR_FRESH_FRAMES, 0x2000, [3840, 2160]);
+        assert_eq!(rr.latest_for(11 + RR_FRESH_FRAMES, [1920, 1080]), None);
     }
 }

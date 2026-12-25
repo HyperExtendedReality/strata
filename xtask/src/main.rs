@@ -408,8 +408,8 @@ fn generate_status() -> Result<(), String> {
     std::fs::create_dir_all("assets/readme").map_err(|e| e.to_string())?;
     std::fs::write("assets/readme/status.svg", svg).map_err(|e| e.to_string())?;
 
-    // 2. Render assets/readme/translation-map.svg (AnyXboxX-style cell-by-cell mosaic).
-    // Live RDNA2 ISA (1,465 / 1,465 = 100.0%) & GDK (287 handlers + 109 offline-refused / 396 = 100.0%).
+    // 2. Render assets/readme/translation-map.svg. Live RDNA2 ISA (1,465 / 1,465 = 100.0%) & GDK
+    // (287 handlers + 109 offline-refused / 396 = 100.0%).
     let isa_total = 1465usize;
     let isa_translated = 1465usize;
     let isa_unlowered = 0usize;

@@ -438,9 +438,522 @@ where
     }
 }
 
+/// Fixed binary contract magic for Strata single-pass offline Vulkan+Slang compute replay
+/// (analogous to `VKRCAS01`, using SPIR-V instead of DX12 root signature + DXBC).
+pub const SINGLE_PASS_REPLAY_MAGIC: &[u8; 8] = b"STRC01\0\0";
+pub const SINGLE_PASS_REPLAY_VERSION: u32 = 1;
+pub const SINGLE_PASS_MIN_DIM: u32 = 8;
+pub const SINGLE_PASS_MAX_DIM: u32 = 4096;
+pub const SINGLE_PASS_MAX_PIXELS: usize = 4096 * 2160;
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// Deterministic 128-bit digest (two independent FNV-1a lanes) for replay payload integrity.
+fn replay_digest_128(bytes: &[u8]) -> [u8; 16] {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    for (i, &b) in bytes.iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add((i as u64) & 0xff);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(7);
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h1.to_le_bytes());
+    out[8..].copy_from_slice(&h2.to_le_bytes());
+    out
+}
+
+fn validate_rgba16f_dims(width: u32, height: u32) -> Result<usize, String> {
+    if !(SINGLE_PASS_MIN_DIM..=SINGLE_PASS_MAX_DIM).contains(&width)
+        || !(SINGLE_PASS_MIN_DIM..=SINGLE_PASS_MAX_DIM).contains(&height)
+    {
+        return Err(format!(
+            "dimensions {width}x{height} outside {SINGLE_PASS_MIN_DIM}..={SINGLE_PASS_MAX_DIM}"
+        ));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "dimension product overflow".to_string())?;
+    if pixels > SINGLE_PASS_MAX_PIXELS {
+        return Err(format!(
+            "pixel count {pixels} exceeds max {SINGLE_PASS_MAX_PIXELS}"
+        ));
+    }
+    pixels
+        .checked_mul(8)
+        .ok_or_else(|| "RGBA16F byte size overflow".to_string())
+}
+
+fn is_uniform_rgba16f(bytes: &[u8]) -> bool {
+    let Some(first) = bytes.get(..8) else {
+        return true;
+    };
+    bytes.chunks_exact(8).all(|px| px == first)
+}
+
+/// Offline single-pass Vulkan+Slang compute replay contract (`STRC01`).
+///
+/// Captures four push/uniform constants, dispatch dimensions, SPIR-V bytecode,
+/// complete single-sample single-mip 2D RGBA16F input, and non-uniform expected
+/// RGBA16F output, protected by a 128-bit integrity digest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinglePassReplayContract {
+    pub width: u32,
+    pub height: u32,
+    pub dispatch_groups: [u32; 3],
+    pub constants: [f32; 4],
+    pub shader_spirv: Vec<u32>,
+    pub input_rgba16f: Vec<u8>,
+    pub expected_output_rgba16f: Vec<u8>,
+}
+
+impl SinglePassReplayContract {
+    /// Validates every contract invariant before encoding or execution.
+    pub fn validate(&self) -> Result<(), String> {
+        let expected_bytes = validate_rgba16f_dims(self.width, self.height)?;
+        if self.dispatch_groups.contains(&0) {
+            return Err("dispatch_groups must be non-zero in all axes".into());
+        }
+        if self.constants.iter().any(|c| !c.is_finite()) {
+            return Err("replay constants must all be finite".into());
+        }
+        if self.shader_spirv.len() < 5 || self.shader_spirv[0] != SPIRV_MAGIC {
+            return Err("shader_spirv must start with valid SPIR-V magic".into());
+        }
+        if self.input_rgba16f.len() != expected_bytes {
+            return Err(format!(
+                "input RGBA16F size mismatch: expected {expected_bytes}, got {}",
+                self.input_rgba16f.len()
+            ));
+        }
+        if self.expected_output_rgba16f.len() != expected_bytes {
+            return Err(format!(
+                "expected output RGBA16F size mismatch: expected {expected_bytes}, got {}",
+                self.expected_output_rgba16f.len()
+            ));
+        }
+        if is_uniform_rgba16f(&self.expected_output_rgba16f) {
+            return Err("uniform expected output reference is rejected".into());
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        let header_and_body = 8
+            + 4
+            + 8
+            + 12
+            + 16
+            + 4
+            + self.shader_spirv.len() * 4
+            + self.input_rgba16f.len()
+            + self.expected_output_rgba16f.len();
+        let mut out = Vec::with_capacity(header_and_body + 16);
+        out.extend_from_slice(SINGLE_PASS_REPLAY_MAGIC);
+        out.extend_from_slice(&SINGLE_PASS_REPLAY_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        for g in self.dispatch_groups {
+            out.extend_from_slice(&g.to_le_bytes());
+        }
+        for c in self.constants {
+            out.extend_from_slice(&c.to_bits().to_le_bytes());
+        }
+        out.extend_from_slice(&(self.shader_spirv.len() as u32).to_le_bytes());
+        for &w in &self.shader_spirv {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&self.input_rgba16f);
+        out.extend_from_slice(&self.expected_output_rgba16f);
+        let digest = replay_digest_128(&out);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        const MIN_LEN: usize = 8 + 4 + 8 + 12 + 16 + 4 + 16;
+        if bytes.len() < MIN_LEN {
+            return Err("truncated STRC01 replay contract".into());
+        }
+        let body_len = bytes.len() - 16;
+        let expected_digest = replay_digest_128(&bytes[..body_len]);
+        if bytes[body_len..] != expected_digest {
+            return Err("STRC01 checksum mismatch".into());
+        }
+        if &bytes[..8] != SINGLE_PASS_REPLAY_MAGIC {
+            return Err("invalid STRC01 magic".into());
+        }
+        let mut cur = 8usize;
+        let read_u32 = |c: &mut usize| -> Result<u32, String> {
+            let slice = bytes
+                .get(*c..*c + 4)
+                .ok_or_else(|| "truncated STRC01 header".to_string())?;
+            *c += 4;
+            Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+        };
+        let version = read_u32(&mut cur)?;
+        if version != SINGLE_PASS_REPLAY_VERSION {
+            return Err(format!("unsupported STRC01 version {version}"));
+        }
+        let width = read_u32(&mut cur)?;
+        let height = read_u32(&mut cur)?;
+        let img_bytes = validate_rgba16f_dims(width, height)?;
+        let dispatch_groups = [
+            read_u32(&mut cur)?,
+            read_u32(&mut cur)?,
+            read_u32(&mut cur)?,
+        ];
+        let constants = [
+            f32::from_bits(read_u32(&mut cur)?),
+            f32::from_bits(read_u32(&mut cur)?),
+            f32::from_bits(read_u32(&mut cur)?),
+            f32::from_bits(read_u32(&mut cur)?),
+        ];
+        let spv_words = read_u32(&mut cur)? as usize;
+        let spv_bytes = spv_words
+            .checked_mul(4)
+            .ok_or_else(|| "SPIR-V length overflow".to_string())?;
+        let end_spv = cur
+            .checked_add(spv_bytes)
+            .ok_or_else(|| "SPIR-V offset overflow".to_string())?;
+        let spv_raw = bytes
+            .get(cur..end_spv)
+            .ok_or_else(|| "truncated SPIR-V payload".to_string())?;
+        cur = end_spv;
+        let shader_spirv: Vec<u32> = spv_raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let end_in = cur
+            .checked_add(img_bytes)
+            .ok_or_else(|| "input image offset overflow".to_string())?;
+        let input_rgba16f = bytes
+            .get(cur..end_in)
+            .ok_or_else(|| "truncated input RGBA16F payload".to_string())?
+            .to_vec();
+        cur = end_in;
+        let end_out = cur
+            .checked_add(img_bytes)
+            .ok_or_else(|| "output image offset overflow".to_string())?;
+        let expected_output_rgba16f = bytes
+            .get(cur..end_out)
+            .ok_or_else(|| "truncated expected output RGBA16F payload".to_string())?
+            .to_vec();
+        cur = end_out;
+        if cur != body_len {
+            return Err("unexpected trailing bytes in STRC01 replay contract".into());
+        }
+        let contract = Self {
+            width,
+            height,
+            dispatch_groups,
+            constants,
+            shader_spirv,
+            input_rgba16f,
+            expected_output_rgba16f,
+        };
+        contract.validate()?;
+        Ok(contract)
+    }
+}
+
+/// Dispatch order for a single counterbalanced block (`ABBA` or `BAAB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayOrder {
+    Abba,
+    Baab,
+}
+
+/// Generates an even sequence of alternating `ABBA` / `BAAB` replay blocks.
+pub fn generate_abba_baab_blocks(num_blocks: usize) -> Result<Vec<(usize, ReplayOrder)>, String> {
+    if num_blocks < 2 || !num_blocks.is_multiple_of(2) {
+        return Err(format!(
+            "block count must be even and >= 2, got {num_blocks}"
+        ));
+    }
+    Ok((0..num_blocks)
+        .map(|i| {
+            let order = if i % 2 == 0 {
+                ReplayOrder::Abba
+            } else {
+                ReplayOrder::Baab
+            };
+            (i, order)
+        })
+        .collect())
+}
+
+/// One paired GPU timing sample comparing baseline `A` against candidate `B`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedReplaySample {
+    pub block: usize,
+    pub order: ReplayOrder,
+    pub a_ns: u64,
+    pub b_ns: u64,
+    pub output_exact: bool,
+}
+
+/// Vendor-agnostic GPU clock and VRAM screening telemetry (no CUDA/NVML requirement).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReplayTelemetry {
+    pub clock_imbalance_p95_pct: Option<f64>,
+    pub clock_range_pct: Option<f64>,
+    pub vram_usage_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayVerdict {
+    PassFaster,
+    PassSlower,
+    Noise,
+    Inconclusive(String),
+    RejectedOutputMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayControlReport {
+    pub blocks: usize,
+    pub aa_p95_abs_delta_ns: f64,
+    pub median_paired_delta_ns: f64,
+    pub abba_median_delta_ns: f64,
+    pub baab_median_delta_ns: f64,
+    pub all_outputs_exact: bool,
+    pub verdict: ReplayVerdict,
+}
+
+fn median_sorted(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+fn p95_abs(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    for v in values.iter_mut() {
+        *v = v.abs();
+    }
+    values.sort_by(f64::total_cmp);
+    let idx = ((values.len() - 1) as f64 * 0.95).ceil() as usize;
+    values[idx.min(values.len() - 1)]
+}
+
+/// Evaluates an identical-code A/A control phase and a counterbalanced ABBA/BAAB
+/// A/B phase using the screening rules from `gpu-replay.md`:
+/// - Any output mismatch immediately invalidates timing.
+/// - Fewer than 8 blocks, odd block count, missing telemetry, clock imbalance >= 2%
+///   at p95, clock range >= 10%, or VRAM usage >= 90% yield `Inconclusive`.
+/// - Both order medians must clear the A/A p95 absolute noise floor in the same direction.
+pub fn evaluate_replay_control(
+    aa_samples: &[PairedReplaySample],
+    ab_samples: &[PairedReplaySample],
+    telemetry: ReplayTelemetry,
+) -> ReplayControlReport {
+    let all_outputs_exact = aa_samples
+        .iter()
+        .chain(ab_samples.iter())
+        .all(|s| s.output_exact);
+    let mut aa_abs: Vec<f64> = aa_samples
+        .iter()
+        .map(|s| s.b_ns as f64 - s.a_ns as f64)
+        .collect();
+    let aa_p95_abs_delta_ns = p95_abs(&mut aa_abs);
+
+    let mut all_deltas: Vec<f64> = ab_samples
+        .iter()
+        .map(|s| s.b_ns as f64 - s.a_ns as f64)
+        .collect();
+    let mut abba_deltas: Vec<f64> = ab_samples
+        .iter()
+        .filter(|s| s.order == ReplayOrder::Abba)
+        .map(|s| s.b_ns as f64 - s.a_ns as f64)
+        .collect();
+    let mut baab_deltas: Vec<f64> = ab_samples
+        .iter()
+        .filter(|s| s.order == ReplayOrder::Baab)
+        .map(|s| s.b_ns as f64 - s.a_ns as f64)
+        .collect();
+
+    let median_paired_delta_ns = median_sorted(&mut all_deltas);
+    let abba_median_delta_ns = median_sorted(&mut abba_deltas);
+    let baab_median_delta_ns = median_sorted(&mut baab_deltas);
+
+    let verdict = if !all_outputs_exact {
+        ReplayVerdict::RejectedOutputMismatch
+    } else if ab_samples.len() < 8 || !ab_samples.len().is_multiple_of(2) || aa_samples.len() < 2 {
+        ReplayVerdict::Inconclusive("need even >= 8 A/B blocks and >= 2 A/A blocks".into())
+    } else if abba_deltas.is_empty() || baab_deltas.is_empty() {
+        ReplayVerdict::Inconclusive("both ABBA and BAAB order blocks are required".into())
+    } else if let Some(reason) = match (
+        telemetry.clock_imbalance_p95_pct,
+        telemetry.clock_range_pct,
+        telemetry.vram_usage_ratio,
+    ) {
+        (None, _, _) | (_, None, _) | (_, _, None) => {
+            Some("missing GPU clock or VRAM telemetry".to_string())
+        }
+        (Some(imbal), _, _) if !imbal.is_finite() || imbal >= 2.0 => {
+            Some(format!("clock imbalance p95 {imbal:.2}% >= 2.00%"))
+        }
+        (_, Some(range), _) if !range.is_finite() || range >= 10.0 => {
+            Some(format!("clock range {range:.2}% >= 10.00%"))
+        }
+        (_, _, Some(vram)) if !vram.is_finite() || vram >= 0.90 => {
+            Some(format!("VRAM usage {:.1}% >= 90.0%", vram * 100.0))
+        }
+        _ => None,
+    } {
+        ReplayVerdict::Inconclusive(reason)
+    } else if abba_median_delta_ns < -aa_p95_abs_delta_ns
+        && baab_median_delta_ns < -aa_p95_abs_delta_ns
+    {
+        ReplayVerdict::PassFaster
+    } else if abba_median_delta_ns > aa_p95_abs_delta_ns
+        && baab_median_delta_ns > aa_p95_abs_delta_ns
+    {
+        ReplayVerdict::PassSlower
+    } else {
+        ReplayVerdict::Noise
+    };
+
+    ReplayControlReport {
+        blocks: ab_samples.len(),
+        aa_p95_abs_delta_ns,
+        median_paired_delta_ns,
+        abba_median_delta_ns,
+        baab_median_delta_ns,
+        all_outputs_exact,
+        verdict,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_contract() -> SinglePassReplayContract {
+        let len = 8 * 8 * 8;
+        let input_rgba16f: Vec<u8> = (0..len).map(|i| (i * 13) as u8).collect();
+        let mut expected_output_rgba16f: Vec<u8> = (0..len).map(|i| (i * 17 + 1) as u8).collect();
+        expected_output_rgba16f[0] ^= 0xFF;
+        SinglePassReplayContract {
+            width: 8,
+            height: 8,
+            dispatch_groups: [1, 1, 1],
+            constants: [0.5, 0.25, 0.0, 1.0],
+            shader_spirv: vec![SPIRV_MAGIC, 0x0001_0000, 0, 1, 0],
+            input_rgba16f,
+            expected_output_rgba16f,
+        }
+    }
+
+    #[test]
+    fn single_pass_contract_roundtrips_and_rejects_invalid_payloads() {
+        let c = sample_contract();
+        let bytes = c.encode().unwrap();
+        assert_eq!(SinglePassReplayContract::decode(&bytes).unwrap(), c);
+
+        // Bit flip caught by checksum.
+        let mut corrupt = bytes.clone();
+        corrupt[30] ^= 1;
+        assert!(SinglePassReplayContract::decode(&corrupt).is_err());
+
+        // Trailing extra byte rejected.
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(SinglePassReplayContract::decode(&extra).is_err());
+
+        // Uniform output rejected.
+        let mut uniform = c.clone();
+        uniform.expected_output_rgba16f.fill(0);
+        assert!(uniform.validate().is_err());
+
+        // Non-finite constant rejected.
+        let mut nan_c = c.clone();
+        nan_c.constants[0] = f32::NAN;
+        assert!(nan_c.validate().is_err());
+
+        // Bad SPIR-V magic rejected.
+        let mut bad_spv = c;
+        bad_spv.shader_spirv[0] = 0;
+        assert!(bad_spv.validate().is_err());
+    }
+
+    #[test]
+    fn replay_control_screens_noise_mismatches_and_telemetry() {
+        assert!(generate_abba_baab_blocks(3).is_err());
+        let schedule = generate_abba_baab_blocks(8).unwrap();
+        let aa: Vec<_> = schedule
+            .iter()
+            .map(|&(block, order)| PairedReplaySample {
+                block,
+                order,
+                a_ns: 10_000,
+                b_ns: 10_010,
+                output_exact: true,
+            })
+            .collect();
+        let ab_fast: Vec<_> = schedule
+            .iter()
+            .map(|&(block, order)| PairedReplaySample {
+                block,
+                order,
+                a_ns: 10_000,
+                b_ns: 9_900,
+                output_exact: true,
+            })
+            .collect();
+        let good_tel = ReplayTelemetry {
+            clock_imbalance_p95_pct: Some(0.5),
+            clock_range_pct: Some(2.0),
+            vram_usage_ratio: Some(0.45),
+        };
+        assert_eq!(
+            evaluate_replay_control(&aa, &ab_fast, good_tel).verdict,
+            ReplayVerdict::PassFaster
+        );
+
+        let mut mismatch = ab_fast.clone();
+        mismatch[0].output_exact = false;
+        assert_eq!(
+            evaluate_replay_control(&aa, &mismatch, good_tel).verdict,
+            ReplayVerdict::RejectedOutputMismatch
+        );
+
+        let bad_clock = ReplayTelemetry {
+            clock_imbalance_p95_pct: Some(2.1),
+            ..good_tel
+        };
+        assert!(matches!(
+            evaluate_replay_control(&aa, &ab_fast, bad_clock).verdict,
+            ReplayVerdict::Inconclusive(_)
+        ));
+        let high_vram = ReplayTelemetry {
+            vram_usage_ratio: Some(0.92),
+            ..good_tel
+        };
+        assert!(matches!(
+            evaluate_replay_control(&aa, &ab_fast, high_vram).verdict,
+            ReplayVerdict::Inconclusive(_)
+        ));
+        assert!(matches!(
+            evaluate_replay_control(&aa, &ab_fast, ReplayTelemetry::default()).verdict,
+            ReplayVerdict::Inconclusive(_)
+        ));
+        assert!(matches!(
+            evaluate_replay_control(&aa, &ab_fast[..6], good_tel).verdict,
+            ReplayVerdict::Inconclusive(_)
+        ));
+    }
 
     #[test]
     fn stepwise_replay_pinpoints_failing_command_group() {

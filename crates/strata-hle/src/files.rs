@@ -1171,17 +1171,14 @@ unsafe extern "C" fn crt_fiopen_w(path: *const u16, mode: i32, prot: i32) -> Ptr
     unsafe { f(path, mode, prot) }
 }
 
-/// Whether `dll` is one whose path-taking exports we wrap.
-/// `fread`, ported from MiniXS (`files.rs` `fread`). The host CRT reads a
-/// large request straight into the caller's buffer through the kernel, whose
-/// write fails on a watched (read-only) block or a slot that is changing,
-/// instead of faulting where Strata's handlers could open or settle it; and
-/// `fread`, unlike the title's `ReadFile` loop, has no retry, so the caller
-/// gets short data. So the bytes are read beside, a chunk at a time (a
-/// caller may ask for far more than the file holds), and copied in from
-/// user mode, where such a block faults into the handlers like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// Whether `dll` is one whose path-taking exports we wrap. `fread`: The host CRT reads a large
+/// request straight into the caller's buffer through the kernel, whose write fails on a watched
+/// (read-only) block or a slot that is changing, instead of faulting where Strata's handlers could
+/// open or settle it; and `fread`, unlike the title's `ReadFile` loop, has no retry, so the caller
+/// gets short data. So the bytes are read beside, a chunk at a time (a caller may ask for far more
+/// than the file holds), and copied in from user mode, where such a block faults into the handlers
+/// like the title's own writes. Returns the items read, as the CRT does; the bytes of a partial
+/// last item are copied too, as the CRT leaves them.
 unsafe extern "C" fn crt_fread(buffer: *mut u8, size: usize, count: usize, stream: Ptr) -> usize {
     type F = unsafe extern "C" fn(*mut u8, usize, usize, Ptr) -> usize;
     // SAFETY: the host export has exactly this signature.

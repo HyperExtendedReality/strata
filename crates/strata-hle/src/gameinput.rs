@@ -580,9 +580,9 @@ fn playback_applies_events_in_frame_order() {
     playback.advance(0, 10_000);
     assert!(playback.pressed.is_empty());
     playback.advance(1, 10_000);
-    assert_eq!(playback.pressed, BTreeSet::from([b'W']));
+    assert_eq!(playback.pressed, BTreeSet::from(*b"W"));
     playback.advance(3, 10_000);
-    assert_eq!(playback.pressed, BTreeSet::from([b' ']));
+    assert_eq!(playback.pressed, BTreeSet::from(*b" "));
     assert!(KeyPlayback::parse("frame:0 W down\n100 W up").is_err());
 }
 
@@ -656,9 +656,9 @@ fn scripted_press_hold_duration_defaults_to_200ms_and_releases() {
     playback.advance(0, 99);
     assert!(playback.pressed.is_empty());
     playback.advance(0, 100);
-    assert_eq!(playback.pressed, BTreeSet::from([b'A']));
+    assert_eq!(playback.pressed, BTreeSet::from(*b"A"));
     playback.advance(0, 299);
-    assert_eq!(playback.pressed, BTreeSet::from([b'A']));
+    assert_eq!(playback.pressed, BTreeSet::from(*b"A"));
     playback.advance(0, 300);
     assert!(playback.pressed.is_empty());
 }
@@ -953,11 +953,10 @@ impl GameInputManager {
                 }
             };
             // The keyboard presses the pad's buttons and moves its left stick
-            // whether or not a controller is connected (as Darner and Larp
-            // do): a virtual or idle controller (a streaming tool's virtual
-            // pad, say) otherwise left the keyboard with no way to press A/X.
-            // The arrows and the mouse drive the right stick only when no
-            // controller is connected.
+            // whether or not a controller is connected: a virtual or idle
+            // controller (a streaming tool's virtual pad, say) otherwise left the
+            // keyboard with no way to press A/X. The arrows and the mouse drive
+            // the right stick only when no controller is connected.
             {
                 if pad.is_none() && hid.is_none() {
                     let k = |vk: u8| keys.contains(&vk);
@@ -1907,7 +1906,7 @@ impl TapLatch {
 
 /// Minimum analog stick deflection (>50%) required for a gamepad to take active
 /// input focus away from keyboard/mouse, preventing stick drift from stealing
-/// focus (ref: DropItLikeItsHot `48e671ee`).
+/// focus.
 pub const GAMEPAD_TAKEOVER_STICK_THRESHOLD: f32 = 0.50;
 
 /// Currently active input device for last-device-wins arbitration.

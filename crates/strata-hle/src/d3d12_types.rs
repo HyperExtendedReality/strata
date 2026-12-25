@@ -662,14 +662,14 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         115 => m(82, 2, XYZW),                  // B4G4R4A4_UNORM
         // Console-only DXGI formats (Xbox Series X|S / GDK).
         116 | 117 => m(50, 4, XYZW), // R10G10B10_7E3_A2_FLOAT / R10G10B10_6E4_A2_FLOAT
-        // A 16-bit UNORM depth plane with stencil after it (XSEmu
-        // `xg_layout/depth.rs`); the host image is D32S8 (strata-gpu `model`).
+        // A 16-bit UNORM depth plane with stencil after it; the host image is
+        // D32S8 (strata-gpu `model`).
         118 => depth(7, 2, VK_D16_UNORM_S8_UINT), // D16_UNORM_S8_UINT
         119 => depth(7, 2, VK_D16_UNORM_S8_UINT), // R16_UNORM_X8_TYPELESS
-        120 => depth(30, 4, VK_D24_UNORM_S8_UINT), // X16_TYPELESS_G8_UINT
-        189 => m(50, 4, XYZW),                    // R10G10B10_SNORM_A2_UNORM
-        190 => m(1, 1, XY01),                     // R4G4_UNORM
-        191 => m(30, 4, XY01),                    // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
+        120 => m(5, 2, X001), // X16_TYPELESS_G8_UINT: the stencil plane alone
+        189 => m(50, 4, XYZW), // R10G10B10_SNORM_A2_UNORM
+        190 => m(1, 1, XY01), // R4G4_UNORM
+        191 => m(30, 4, XY01), // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
         _ => return None,
     })
 }
@@ -711,6 +711,11 @@ pub struct TextureLayout {
 impl TextureLayout {
     pub fn of(desc: &ResourceDesc) -> Self {
         let (bytes, block) = dxgi_bytes(desc.format);
+        // Depth and stencil are two planes: the memory at the resource's
+        // address is the depth plane alone, which is what its views name.
+        // Taken as one 8-byte texel, a copy of a D32S8 target ran past the
+        // end of its memory and copied nothing (run G270, every frame).
+        let bytes = crate::xg::depth_plane_element_bytes(desc.format, bytes);
         let width = desc.width.max(1) as u32;
         let height = if desc.dimension == DIMENSION_TEXTURE1D {
             1
@@ -788,12 +793,108 @@ impl TextureLayout {
     }
 }
 
+/// The swizzle mode of a texture the title fills and only reads: it is in
+/// the console's layout, in its views as in copies. (What the GPU writes as
+/// an image has the linear layout of [`TextureLayout`].)
+pub fn console_swizzle(desc: &ResourceDesc) -> Option<u8> {
+    const GPU_WRITE_FLAGS: u32 = 1 | 2 | 4; // ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+    if desc.dimension == DIMENSION_BUFFER
+        || desc.layout < 0x100
+        || desc.flags & GPU_WRITE_FLAGS != 0
+    {
+        return None;
+    }
+    let sw = (desc.layout & 0x1f) as u8;
+    matches!(sw, 1 | 2 | 5 | 6 | 9 | 10).then_some(sw)
+}
+
+/// The console has no linear texture but by request: a description without a
+/// layout is tiled, in the mode `XGSuggestSwizzleMode` names (SW_4KB_S for what
+/// the GPU does not write). The size the title is told is that layout's. Taken
+/// for linear, a 128x128 BC7 chain is 0x6100 bytes of 0x6000, and its last level
+/// went over the next object (the five `page start:` reports of run G294).
+pub fn resolve_console_layout(mut desc: ResourceDesc) -> ResourceDesc {
+    if desc.layout == 0
+        && matches!(desc.dimension, DIMENSION_TEXTURE2D | DIMENSION_TEXTURE3D)
+        && desc.flags & 7 == 0
+        && desc.sample_count <= 1
+    {
+        desc.layout = 0x105; // SWIZZLED | SW_4KB_S
+    }
+    desc
+}
+
+/// Where a linear copy into subresource `sub` would end and the bytes the
+/// title was told `desc` takes, if the copy ends behind them: it would write
+/// over whatever the title put there. (What the GPU writes is copied as an
+/// image and left alone here.)
+pub fn copy_past_allocation(desc: &ResourceDesc, sub: u32) -> Option<(u64, u64)> {
+    if desc.dimension == DIMENSION_BUFFER || desc.flags & 7 != 0 || console_swizzle(desc).is_some()
+    {
+        return None;
+    }
+    let t = TextureLayout::of(desc);
+    let (m, s) = t.subresource(sub);
+    let (slice, slices) = if t.is_3d { (0, t.slices(m)) } else { (s, 1) };
+    let (w, h) = t.extent(m);
+    // The last row ends with its last block, not with the pitch.
+    let end = t.offset(m, slice) + t.slice_bytes(m) * u64::from(slices) - t.row_pitch(m)
+        + u64::from(w.div_ceil(t.block)) * u64::from(t.bytes);
+    let told = crate::d3d12_abi::aligned_resource_size(desc).0;
+    (end > told).then_some((end, told))
+}
+
+/// Subresource `sub` of a texture of `desc` at `va`. Copies used to take
+/// every texture for linear: the last level of a 128x128 BC texture was then
+/// written behind it, over the first 16 bytes of the next object (the crashes
+/// of runs G278 to G292), and the others into the wrong blocks.
+pub fn texture_surface(desc: &ResourceDesc, va: u64, sub: u32) -> strata_gpu::thin_list::Surface {
+    use strata_gpu::thin_list::{Surface, Tiling};
+    let t = TextureLayout::of(desc);
+    let (level, s) = t.subresource(sub);
+    let slice = if t.is_3d { 0 } else { s };
+    let tiling = console_swizzle(desc).map(|mode| Tiling {
+        mode,
+        three_d: t.is_3d,
+        width: t.width,
+        height: t.height,
+        depth: t.depth_or_layers,
+        mips: t.mips,
+        block: t.block,
+        level,
+        slice,
+    });
+    let tiling = tiling.filter(|x| x.layout(t.bytes).is_some());
+    Surface {
+        va: if tiling.is_some() {
+            va
+        } else {
+            va + t.offset(level, slice)
+        },
+        row_pitch: t.row_pitch(level),
+        slice_pitch: t.slice_bytes(level),
+        bpe: t.bytes,
+        tiling,
+    }
+}
+
+/// Bytes the subresources of `desc` take from its start.
+pub fn texture_bytes(desc: &ResourceDesc) -> u64 {
+    match texture_surface(desc, 0, 0) {
+        s if s.tiling.is_some() => s
+            .tiling
+            .and_then(|t| t.layout(s.bpe))
+            .map_or(0, |l| l.total_size),
+        _ => TextureLayout::of(desc).total_bytes(),
+    }
+}
+
 /// Bytes a resource of `desc` occupies, 64 KiB aligned.
 pub fn resource_size(desc: &ResourceDesc) -> u64 {
     let size = if desc.dimension == DIMENSION_BUFFER {
         desc.width
     } else {
-        TextureLayout::of(desc).total_bytes()
+        texture_bytes(desc)
     };
     size.max(256)
         .checked_next_multiple_of(65536)
@@ -916,8 +1017,28 @@ pub fn image_descriptor(
     // A single level, or every slice: describable exactly. A sub-range of
     // slices over several levels is read as the whole array (the model
     // strides levels by the resource's slice count).
+    let console_sw = console_swizzle(&res.desc);
+    // Of a texture in the console's layout the levels stay named (the
+    // smallest are stored first), and only slices have a place of their own.
+    let slice_size = if t.is_3d {
+        None
+    } else {
+        texture_surface(&res.desc, 0, 0)
+            .tiling
+            .and_then(|x| x.layout(t.bytes))
+            .map(|l| l.slice_size)
+    };
     let (base, width, height, base_level, last_level, depth) =
-        if !t.is_3d && (!whole_slices || levels == 1 && mip > 0) {
+        if let (Some(size), false) = (slice_size, whole_slices) {
+            (
+                res.gpu_va + u64::from(first_slice) * size,
+                t.width,
+                t.height,
+                mip,
+                mip + levels - 1,
+                slices.max(1),
+            )
+        } else if slice_size.is_none() && !t.is_3d && (!whole_slices || levels == 1 && mip > 0) {
             let (w, h) = t.extent(mip);
             let n = if whole_slices {
                 t.slices(mip)
@@ -943,13 +1064,6 @@ pub fn image_descriptor(
         ImageKind::Cube => (depth / 6).max(1),
         ImageKind::Tex1D | ImageKind::Tex2D | ImageKind::Tex2DMsaa => 1,
         _ => depth.max(1),
-    };
-    const GPU_WRITE_FLAGS: u32 = 1 | 2 | 4; // ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
-    let console_sw = if res.desc.layout >= 0x100 && (res.desc.flags & GPU_WRITE_FLAGS) == 0 {
-        let sw = (res.desc.layout & 0x1f) as u8;
-        matches!(sw, 1 | 2 | 5 | 6 | 9 | 10).then_some(sw)
-    } else {
-        None
     };
     let sw_mode = console_sw.unwrap_or(0);
     let select = component_mapping(mapping, f.select);
@@ -996,14 +1110,19 @@ pub fn image_descriptor(
 /// A V# (buffer descriptor), per the public RDNA2 ISA `SQ_BUF_RSRC_WORD0..3`:
 /// base address (48 bits), stride, record count, component selects and a
 /// GFX10 buffer format (`format` 0: raw dwords, read as `32_FLOAT`).
+///
+/// `num_records` counts elements with a stride and bytes without, and `OOB_SELECT`
+/// says which: 1 checks the index, 3 the byte offset. With 3 on a strided buffer,
+/// stores past the first `1 / stride` of it were dropped.
 pub fn buffer_descriptor(base: u64, stride: u32, num_records: u32, format: u16) -> [u32; 4] {
     let fmt = if format == 0 { 22 } else { format };
     let sel = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let oob_select: u32 = if stride == 0 { 3 } else { 1 };
     [
         base as u32,
         ((base >> 32) as u32 & 0xffff) | ((stride & 0x3fff) << 16),
         num_records,
-        sel | (u32::from(fmt & 0x7f) << 12) | (1 << 24) | (3 << 28),
+        sel | (u32::from(fmt & 0x7f) << 12) | (1 << 24) | (oob_select << 28),
     ]
 }
 
@@ -1402,6 +1521,233 @@ pub fn dxbc_wrap(fourcc: &[u8; 4], part: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run G270: counted as one 8-byte texel, a 1280x720 depth and stencil
+    /// target reached 0x708000 bytes, past the 0x4b0000 the title gives it.
+    #[test]
+    fn a_depth_and_stencil_target_is_its_depth_plane_in_memory() {
+        let mut desc = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 1280,
+            height: 720,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 20,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 2,
+        };
+        assert_eq!(TextureLayout::of(&desc).total_bytes(), 1280 * 4 * 720);
+        assert_eq!(crate::d3d12_abi::aligned_resource_size(&desc).0, 0x4b_0000);
+        desc.format = 10;
+        assert_eq!(TextureLayout::of(&desc).total_bytes(), 1280 * 8 * 720);
+    }
+
+    /// A depth pyramid as the title makes it: every level written through
+    /// its own `CreateUnorderedAccessView`, the chain read through one
+    /// `CreateShaderResourceView`. Also first read with some levels written
+    /// only, the others from memory.
+    #[test]
+    fn a_chain_reads_the_levels_its_own_views_wrote() {
+        use strata_gpu::{runner::ComputeRunner, texture::TextureCache};
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        for (width, height, partial, format) in [
+            (512u32, 256u32, false, 41),
+            (960, 540, false, 41),
+            (427, 240, false, 41),
+            (960, 540, true, 41),
+            (427, 240, true, 41),
+        ] {
+            let desc = ResourceDesc {
+                dimension: DIMENSION_TEXTURE2D,
+                width: width.into(),
+                height,
+                depth_or_array_size: 1,
+                mip_levels: 8,
+                format, // R32_FLOAT
+                sample_count: 1,
+                flags: 4,
+                ..Default::default()
+            };
+            let base = 0x10_0000u64;
+            let t = TextureLayout::of(&desc);
+            let res = ViewResource { gpu_va: base, desc };
+            let view = |mip, levels| {
+                let words =
+                    image_descriptor(&res, 0, ImageKind::Tex2D, mip, levels, 0, 0, 0x1688).unwrap();
+                strata_gpu::descriptors::RawDescriptor { words }
+                    .normalized(8)
+                    .words
+            };
+            let in_memory = 7.5f32;
+            let bytes: Vec<u8> = in_memory
+                .to_le_bytes()
+                .repeat(resource_size(&desc) as usize / 4);
+            let mem = std::sync::Arc::new(std::sync::Mutex::new(bytes));
+            let get = {
+                let mem = mem.clone();
+                move |addr: u64, len: usize| {
+                    let at = (addr - base) as usize;
+                    Some(mem.lock().unwrap()[at..at + len].to_vec())
+                }
+            };
+            let put = {
+                let mem = mem.clone();
+                move |addr: u64, bytes: &[u8]| {
+                    let at = (addr - base) as usize;
+                    mem.lock().unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
+                    true
+                }
+            };
+            let mut cache = TextureCache::new();
+            let (g, p) = (get.clone(), put.clone());
+            cache.defer_write_backs(
+                std::sync::Arc::new(move |_, addr, len| g(addr, len)),
+                std::sync::Arc::new(move |_, addr, bytes| p(addr, bytes)),
+            );
+            let chain = view(0, t.mips);
+            for frame in 1..4u32 {
+                let value = |m: u32| {
+                    if partial && m >= 4 {
+                        in_memory
+                    } else {
+                        (frame * 16 + m) as f32
+                    }
+                };
+                for m in (0..t.mips).filter(|&m| value(m) != in_memory) {
+                    let bits = [value(m).to_bits(); 4];
+                    cache
+                        .clear(&runner, view(m, 1), None, bits, 0.0, 0, &put, &get)
+                        .unwrap();
+                }
+                cache.texture(&runner, chain, false, &get).unwrap();
+                cache.settle_uploads(&runner).unwrap();
+                let img = cache.image(&chain).expect("the chain has an image");
+                let texels: usize = (0..t.mips)
+                    .map(|m| t.extent(m).0 as usize * t.extent(m).1 as usize)
+                    .sum();
+                let got = runner.read_image_levels(img, texels * 4, 1).unwrap();
+                let mut at = 0;
+                for m in 0..t.mips {
+                    let n = t.extent(m).0 as usize * t.extent(m).1 as usize;
+                    let off = got[at..at + n * 4]
+                        .chunks(4)
+                        .filter(|t| *t != &value(m).to_le_bytes()[..])
+                        .count();
+                    let first = f32::from_le_bytes(got[at..at + 4].try_into().unwrap());
+                    assert_eq!(
+                        off, 0,
+                        "{width}x{height} partial {partial} frame {frame} level {m}: {off} of {n}, first {first}"
+                    );
+                    at += n * 4;
+                }
+            }
+            cache.destroy(&runner);
+        }
+    }
+
+    #[test]
+    fn copies_into_a_console_texture_stay_inside_it() {
+        // BC7, 128x128 with all its levels, 4 KiB blocks: 0x6000 bytes. Taken
+        // for linear, the last level came right behind them.
+        let desc = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 8,
+            format: 98,
+            sample_count: 1,
+            layout: 0x105,
+            ..Default::default()
+        };
+        assert_eq!(TextureLayout::of(&desc).offset(7, 0), 0x6000);
+        assert_eq!(texture_bytes(&desc), 0x6000);
+        let mut used = std::collections::HashSet::new();
+        for level in 0..8 {
+            let at = texture_surface(&desc, 0x10_0000, level).locator().unwrap();
+            let n = (128u32 >> level).max(1).div_ceil(4);
+            for (x, y) in (0..n * n).map(|i| (i % n, i / n)) {
+                let a = at(x, y, 0).unwrap();
+                assert!((0x10_0000..0x10_6000).contains(&a) && used.insert(a));
+            }
+            assert_eq!(at(n, 0, 0), None);
+        }
+        // A copy of the finest level from a buffer: every block once, in
+        // order at the source.
+        use strata_gpu::thin_list::{Surface, TextureCopy};
+        let copy = TextureCopy {
+            dst: texture_surface(&desc, 0x10_0000, 0),
+            dst_origin: [0; 3],
+            src: Surface {
+                va: 0x20_0000,
+                row_pitch: 512,
+                slice_pitch: 512 * 32,
+                bpe: 16,
+                tiling: None,
+            },
+            src_origin: [0; 3],
+            extent: [32, 32, 1],
+        };
+        let runs = copy.runs().unwrap();
+        assert_eq!(runs.iter().map(|r| r.2).sum::<u64>(), 512 * 32);
+        let at = copy.dst.locator().unwrap();
+        for (d, s, len) in runs {
+            for b in (0..len).step_by(16) {
+                let n = ((s + b - 0x20_0000) / 16) as u32;
+                assert_eq!(at(n % 32, n / 32, 0), Some(d + b));
+            }
+        }
+        // What the GPU writes as an image stays linear.
+        let target = ResourceDesc { flags: 1, ..desc };
+        assert_eq!(texture_surface(&target, 0, 7).va, 0x6000);
+        assert_eq!(texture_surface(&target, 0, 7).tiling, None);
+    }
+
+    #[test]
+    fn a_console_texture_without_a_layout_stays_inside_what_the_title_was_told() {
+        // Run G294's writer: 128x128, 16-byte blocks, eight levels, no layout.
+        let desc = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 8,
+            format: 98,
+            sample_count: 1,
+            ..Default::default()
+        };
+        let told = crate::d3d12_abi::aligned_resource_size(&desc).0;
+        assert_eq!(told, 0x6000);
+        // Linear, the last level is the 16 bytes behind it.
+        assert_eq!(copy_past_allocation(&desc, 7), Some((0x6010, 0x6000)));
+        assert_eq!(copy_past_allocation(&desc, 0), None);
+        let tiled = resolve_console_layout(desc);
+        assert_eq!(console_swizzle(&tiled), Some(5));
+        assert_eq!(texture_bytes(&tiled), told);
+        assert_eq!(crate::d3d12_abi::aligned_resource_size(&tiled).0, told);
+        for level in 0..8 {
+            assert_eq!(copy_past_allocation(&tiled, level), None);
+            let at = texture_surface(&tiled, 0x10_0000, level).locator().unwrap();
+            assert!(at(0, 0, 0).unwrap() < 0x10_0000 + told);
+        }
+        // What the GPU writes, buffers and a named layout stay as they are.
+        for keep in [
+            ResourceDesc { flags: 1, ..desc },
+            ResourceDesc { flags: 4, ..desc },
+            ResourceDesc { layout: 1, ..desc },
+            ResourceDesc {
+                dimension: DIMENSION_BUFFER,
+                ..desc
+            },
+        ] {
+            assert_eq!(resolve_console_layout(keep).layout, keep.layout);
+        }
+    }
 
     #[test]
     fn texture_layout_pads_rows_and_stacks_levels() {

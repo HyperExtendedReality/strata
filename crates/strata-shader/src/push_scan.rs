@@ -36,8 +36,8 @@ fn insts(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
 /// (the title's 32 SGPRs, then the mesh emulation's words).
 /// All bits when one is not a constant.
 pub fn push_sgprs_read(words: &[u32]) -> u64 {
-    let mut consts = std::collections::HashMap::new();
-    let mut push_vars = std::collections::HashSet::new();
+    let mut consts = crate::fast_hash::HashMap::default();
+    let mut push_vars = crate::fast_hash::HashSet::default();
     for (op, ops) in insts(words) {
         match op {
             OP_CONSTANT if ops.len() >= 3 => {
@@ -88,11 +88,11 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
         return None;
     }
     let mut consts: Vec<(u32, u32, u32)> = Vec::new(); // (type, id, value)
-    let mut push_vars = std::collections::HashSet::new();
-    let mut push_ptr_types = std::collections::HashSet::new();
-    let mut pointee = std::collections::HashMap::new();
-    let mut struct_first = std::collections::HashMap::new();
-    let mut arrays = std::collections::HashMap::new(); // id -> (elem, len id)
+    let mut push_vars = crate::fast_hash::HashSet::default();
+    let mut push_ptr_types = crate::fast_hash::HashSet::default();
+    let mut pointee = crate::fast_hash::HashMap::default();
+    let mut struct_first = crate::fast_hash::HashMap::default();
+    let mut arrays = crate::fast_hash::HashMap::default(); // id -> (elem, len id)
     let mut u32_type = None;
     let mut first_fn = None;
     let mut at = 5usize;
@@ -240,11 +240,11 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
 
 /// How many words the push block's SGPR array declares (`None`: no block).
 pub fn push_array_words(words: &[u32]) -> Option<u32> {
-    let mut consts = std::collections::HashMap::new();
+    let mut consts = crate::fast_hash::HashMap::default();
     let mut ptr = Vec::new();
-    let mut st = std::collections::HashMap::new();
-    let mut arr = std::collections::HashMap::new();
-    let mut pointee = std::collections::HashMap::new();
+    let mut st = crate::fast_hash::HashMap::default();
+    let mut arr = crate::fast_hash::HashMap::default();
+    let mut pointee = crate::fast_hash::HashMap::default();
     for (op, ops) in insts(words) {
         match op {
             OP_CONSTANT if ops.len() >= 3 => {
@@ -277,6 +277,16 @@ const OP_LOAD: u32 = 61;
 const OP_DECORATE: u32 = 71;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_BITCAST: u32 = 124;
+const OP_FUNCTION_CALL: u32 = 57;
+const OP_STORE: u32 = 62;
+const OP_COPY_MEMORY: u32 = 63;
+const OP_PTR_ACCESS_CHAIN: u32 = 67;
+const OP_COPY_OBJECT: u32 = 83;
+const OP_CONVERT_PTR_TO_U: u32 = 117;
+const OP_SELECT: u32 = 169;
+const ATOMICS: std::ops::RangeInclusive<u32> = 227..=242;
+const OP_PHI: u32 = 245;
+const OP_RETURN_VALUE: u32 = 254;
 const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -305,7 +315,7 @@ pub fn push_words_to_buffer(
     }
     // What the module declares.
     let mut consts: Vec<(u32, u32, u32)> = Vec::new(); // (type, id, value)
-    let mut push_vars = std::collections::HashSet::new();
+    let mut push_vars = crate::fast_hash::HashSet::default();
     let mut u32_type = None;
     let mut uvec2 = None;
     let mut psb_u32 = None;
@@ -393,7 +403,7 @@ pub fn push_words_to_buffer(
     let t_psb_u32 = psb_u32.unwrap_or_else(&mut fresh);
     // The body: each moved read's access chain becomes the buffer's.
     let mut body: Vec<u32> = Vec::with_capacity(words.len() + 64);
-    let mut moved_ptrs = std::collections::HashSet::new();
+    let mut moved_ptrs = crate::fast_hash::HashSet::default();
     let mut at = 5usize;
     let mut moved_any = false;
     while at < words.len() {
@@ -460,15 +470,28 @@ pub fn push_words_to_buffer(
             let count = (head >> 16) as usize;
             let op = head & 0xffff;
             let operands = &body[at + 1..at + count];
-            // Loads of it and the chains that make it are what it is for;
-            // constants, names and decorations hold literals.
-            let fine = matches!(
-                op,
-                OP_LOAD | OP_CONSTANT | OP_DECORATE | OP_MEMBER_DECORATE | 5 | 6
-            ) || (op == OP_ACCESS_CHAIN && operands.first() == Some(&t_psb_u32));
-            if !fine && operands.iter().any(|w| moved_ptrs.contains(w)) {
-                // Strict: a literal equal to the id refuses too (the
-                // caller then has no room for the PSO, and says so).
+            // Only where an operand is an id: a literal that happens to equal
+            // one (a workgroup of 128, `NClamp`'s 81) refused 3% of the
+            // title's mesh programs, whose draws were then left out.
+            let ids: &[u32] = match op {
+                OP_LOAD | OP_VARIABLE | OP_FUNCTION => &[],
+                OP_STORE | OP_COPY_MEMORY => operands.get(..2).unwrap_or(operands),
+                OP_ACCESS_CHAIN if operands.first() == Some(&t_psb_u32) => &[],
+                OP_ACCESS_CHAIN
+                | OP_IN_BOUNDS_ACCESS_CHAIN
+                | OP_PTR_ACCESS_CHAIN
+                | OP_FUNCTION_CALL
+                | OP_COPY_OBJECT
+                | OP_CONVERT_PTR_TO_U
+                | OP_BITCAST
+                | OP_SELECT
+                | OP_PHI
+                | OP_RETURN_VALUE => operands,
+                op if ATOMICS.contains(&op) => operands,
+                // Nothing else takes a pointer.
+                _ => &[],
+            };
+            if ids.iter().any(|w| moved_ptrs.contains(w)) {
                 return None;
             }
             at += count;
@@ -658,6 +681,30 @@ mod tests {
         )
         .expect("rewrites");
         spirv_val(&v, "emu_vertex_buffer");
+    }
+
+    /// 44 of 1,588 of the title's mesh programs hold such a number.
+    #[test]
+    fn a_literal_equal_to_a_moved_pointers_id_is_no_use_of_it() {
+        let spv = small_mesh().compute;
+        let slots: Vec<(u32, u32)> = (0..8).map(|i| (32 + i, i)).collect();
+        let (mut at, mut chains, mut first_decoration) = (5, Vec::new(), None);
+        while at < spv.len() {
+            match spv[at] & 0xffff {
+                OP_ACCESS_CHAIN if spv[at] >> 16 == 6 => chains.push(spv[at + 2]),
+                OP_DECORATE => first_decoration = first_decoration.or(Some(at)),
+                _ => {}
+            }
+            at += (spv[at] >> 16) as usize;
+        }
+        assert!(!chains.is_empty());
+        for id in chains {
+            // `OpSource`: a language and a version, both literals.
+            let mut with = spv.clone();
+            let at = first_decoration.unwrap();
+            with.splice(at..at, [(3 << 16) | 3, 0, id]);
+            assert!(push_words_to_buffer(&with, &slots, (30, 29)).is_some());
+        }
     }
 
     #[test]

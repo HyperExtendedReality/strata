@@ -351,7 +351,14 @@ mod tests {
         unsafe {
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 1, 1, 1, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    1,
+                    1,
+                    1,
+                    &mut conn
+                ),
                 0
             );
             let ir = [0.5f32, 0.25];
@@ -397,7 +404,14 @@ mod tests {
         unsafe {
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 1, 2, 2, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    1,
+                    2,
+                    2,
+                    &mut conn
+                ),
                 0
             );
             let ir = [0.5f32, 0.125, 0.25, 0.75];
@@ -437,7 +451,14 @@ mod tests {
         unsafe {
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 1, 1, 2, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    1,
+                    1,
+                    2,
+                    &mut conn
+                ),
                 0
             );
             let ir = [0.5f32, 0.25];
@@ -482,7 +503,14 @@ mod tests {
             }
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 1, 1, 1, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    1,
+                    1,
+                    1,
+                    &mut conn
+                ),
                 0
             );
             let desc = StreamDesc {
@@ -518,7 +546,14 @@ mod tests {
         unsafe {
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 1, 1, 1, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    1,
+                    1,
+                    1,
+                    &mut conn
+                ),
                 0
             );
             let ir = [1.0f32];
@@ -544,7 +579,14 @@ mod tests {
         unsafe {
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 0, 1, 1, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    0,
+                    1,
+                    1,
+                    &mut conn
+                ),
                 0
             );
             let ir = [1.0f32];
@@ -573,7 +615,14 @@ mod tests {
         unsafe {
             let mut conn = std::ptr::null_mut();
             assert_eq!(
-                connect(1usize as *mut c_void, 0x10000, 1, 1, 1, &mut conn),
+                connect(
+                    std::ptr::dangling_mut::<c_void>(),
+                    0x10000,
+                    1,
+                    1,
+                    1,
+                    &mut conn
+                ),
                 0
             );
             let ir = [1.0];

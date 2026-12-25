@@ -56,7 +56,9 @@ pub fn as_build_post_barrier() -> ash::vk::MemoryBarrier2<'static> {
         .dst_access_mask(
             AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
                 | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
-                | AccessFlags2::SHADER_WRITE,
+                | AccessFlags2::SHADER_READ
+                | AccessFlags2::SHADER_WRITE
+                | AccessFlags2::TRANSFER_READ,
         )
 }
 
@@ -64,6 +66,16 @@ pub fn as_build_post_barrier() -> ash::vk::MemoryBarrier2<'static> {
 pub const AS_SLAB_BYTES: u64 = 64 * 1024 * 1024;
 /// Reclaimable tiered acceleration-structure slab size (8 MiB, `R1`).
 pub const AS_RECLAIMABLE_SLAB_BYTES: u64 = 8 * 1024 * 1024;
+/// Tight-VRAM acceleration-structure slab size (2 MiB).
+pub const AS_TIGHT_SLAB_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Checks whether a full AS build requiring `required_bytes` fits inside a destination reservation
+/// of `dest_range_bytes`, preventing fallback rebuilds from overwriting neighboring compacted
+/// BLASes.
+#[inline]
+pub const fn build_room_fits(dest_range_bytes: u64, required_bytes: u64) -> bool {
+    required_bytes > 0 && required_bytes <= dest_range_bytes
+}
 /// Frames a static BVH arena may remain untouched before `GetWriteWatch` is skipped (`R4`).
 pub const BVH_COLD_ARENA_FRAMES: u64 = 120;
 /// Required Vulkan `VK_KHR_acceleration_structure` buffer offset alignment (256 bytes).
@@ -118,6 +130,48 @@ pub fn bvh_one_arena_enabled() -> bool {
             .ok()
             .is_some_and(|v| v.trim() == "1")
     })
+}
+
+/// Whether ray tracing is asked for: off unless `STRATA_RT_MODE` names a mode
+/// (`hw`, `sw`, `native`, `dual`, `on` or `1`). Off, the title sees a device
+/// without ray tracing, as on a card that has none.
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| asked_on(crate::envx::var("STRATA_RT_MODE").ok().as_deref()))
+}
+
+fn asked_on(mode: Option<&str>) -> bool {
+    mode.is_some_and(|m| {
+        matches!(
+            m.trim().to_ascii_lowercase().as_str(),
+            "hw" | "sw" | "native" | "dual" | "on" | "1"
+        )
+    })
+}
+
+/// Whether the device in use can trace rays itself (whatever [`enabled`] says).
+static CARD_TRACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_card(traces: bool) {
+    CARD_TRACES.store(traces, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the device in use has ray tracing hardware.
+pub fn card_traces() -> bool {
+    CARD_TRACES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    #[test]
+    fn ray_tracing_is_off_until_a_mode_asks_for_it() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("nonsense")] {
+            assert!(!super::asked_on(off), "{off:?}");
+        }
+        for on in ["hw", "SW", " native ", "dual", "on", "1"] {
+            assert!(super::asked_on(Some(on)), "{on}");
+        }
+    }
 }
 
 static HW_RT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -939,6 +993,13 @@ impl AccelStructManager {
             0
         };
         reclaimed
+    }
+
+    /// Returns whether an in-place `PERFORM_UPDATE` refit is valid for `guest_va`.
+    pub fn can_perform_update(&self, guest_va: u64, required_bytes: u64) -> bool {
+        self.blas_by_guest
+            .get(&guest_va)
+            .is_some_and(|e| e.allow_update && build_room_fits(e.slice.size, required_bytes))
     }
 
     /// Register or update a BLAS for `guest_va`.
@@ -2523,9 +2584,7 @@ pub const fn should_run_reflection_miss_program(
 // Item 3.7: Granular Ray-Tracing Shader Toggles
 // ============================================================================
 
-/// Granular RT shader toggles (`STRATA_RT_HAIR_VB`, `STRATA_RT_SKIN`,
-/// `STRATA_SKIP_RT_SHADOW`, `STRATA_RT_MISS`, `STRATA_RT_RESOLVE`, `STRATA_RT_TRACE`,
-/// with `VESPER_*` aliases, Item 3.7).
+/// Granular RT shader toggles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtShaderToggles {
     pub rt_hair_vb: bool,
@@ -2548,8 +2607,8 @@ impl RtShaderToggles {
     }
 
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let flag = |strata_key: &str, vesper_key: &str, default: bool| -> bool {
-            match get(strata_key).or_else(|| get(vesper_key)) {
+        let flag = |key: &str, default: bool| -> bool {
+            match get(key) {
                 Some(v) => !matches!(
                     v.trim().to_ascii_lowercase().as_str(),
                     "0" | "false" | "off" | "no"
@@ -2558,12 +2617,12 @@ impl RtShaderToggles {
             }
         };
         Self {
-            rt_hair_vb: flag("STRATA_RT_HAIR_VB", "VESPER_RT_HAIR_VB", true),
-            rt_skin: flag("STRATA_RT_SKIN", "VESPER_RT_SKIN", true),
-            skip_rt_shadow: flag("STRATA_SKIP_RT_SHADOW", "VESPER_SKIP_RT_SHADOW", false),
-            rt_miss: flag("STRATA_RT_MISS", "VESPER_RT_MISS", true),
-            rt_resolve: flag("STRATA_RT_RESOLVE", "VESPER_RT_RESOLVE", true),
-            rt_trace: flag("STRATA_RT_TRACE", "VESPER_RT_TRACE", true),
+            rt_hair_vb: flag("STRATA_RT_HAIR_VB", true),
+            rt_skin: flag("STRATA_RT_SKIN", true),
+            skip_rt_shadow: flag("STRATA_SKIP_RT_SHADOW", false),
+            rt_miss: flag("STRATA_RT_MISS", true),
+            rt_resolve: flag("STRATA_RT_RESOLVE", true),
+            rt_trace: flag("STRATA_RT_TRACE", true),
         }
     }
 }
@@ -2845,9 +2904,9 @@ pub const MAX_DECODED_IBS: usize = 8_192;
 /// Maximum validated index-buffer entries retained in RT caches (ref: ReVIctory `4b86299`).
 pub const MAX_VALIDATED_IBS: usize = 16_384;
 
-/// Returns `true` when ray-tracing acceleration structure buffers should use
-/// whole (non-sparse) committed memory instead of sparse residency to avoid
-/// AMD RDNA `DEVICE_HUNG` faults at world entry (ref: port-gellhorn `72d457c`).
+/// Returns `true` when ray-tracing acceleration structure buffers should use whole
+/// (non-sparse) committed memory instead of sparse residency to avoid AMD RDNA
+/// `DEVICE_HUNG` faults at world entry.
 pub fn prefer_whole_rt_as_backing(vendor_id: u32) -> bool {
     vendor_id == AMD_VENDOR_ID
 }

@@ -28,6 +28,44 @@ use crate::context::GpuError;
 use crate::images::GpuImage;
 use crate::runner::{BdaBuffer, ComputeRunner};
 
+/// Whether this thread's work is being recorded ahead of the draws.
+pub fn recording_ahead() -> bool {
+    AHEAD.get().is_some()
+}
+
+/// Why a group of [`ComputeRunner::ahead`] work ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AheadEnd {
+    /// The next draw has other targets.
+    Targets = 0,
+    /// A barrier, the title's or ours.
+    Barrier = 1,
+    /// Other compute work, a copy or a clear.
+    Work = 2,
+    /// The batch was submitted (a full arena, a read-back, a present).
+    Submit = 3,
+}
+
+static AHEAD_ENDS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Groups ended since start-up by [`AheadEnd`].
+pub fn ahead_ends() -> [u64; 4] {
+    AHEAD_ENDS
+        .each_ref()
+        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static AHEAD_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AHEAD_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Groups of work recorded ahead of draws ([`ComputeRunner::ahead`]) since
+/// start-up, and the compute passes in them.
+pub fn ahead_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (AHEAD_GROUPS.load(Relaxed), AHEAD_PASSES.load(Relaxed))
+}
+
 /// Maximum deferred operations recorded into one open command buffer before
 /// auto-flushing, preventing a single `vkQueueSubmit` from exceeding the
 /// Windows WDDM 2-second TDR limit on discrete GPUs (especially Polaris/RX 580).
@@ -45,10 +83,14 @@ fn max_batch_ops() -> usize {
 
 fn force_compute_barriers() -> bool {
     static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCE.get_or_init(|| {
-        crate::envx::var("STRATA_FORCE_COMPUTE_BARRIERS")
-            .ok()
-            .is_some_and(|v| v.trim() == "1")
+    // Default ON: Strata binds all buffers via 64-bit BDA without descriptor
+    // hazard tracking, so omitting inter-dispatch compute barriers risks
+    // racing producer->consumer dispatches (indirect args, light grids, culling,
+    // skinning, probes). Set `STRATA_FORCE_COMPUTE_BARRIERS=0` or
+    // `STRATA_SKIP_COMPUTE_BARRIERS=1` to opt out.
+    *FORCE.get_or_init(|| match crate::envx::var("STRATA_FORCE_COMPUTE_BARRIERS") {
+        Ok(v) => v.trim() != "0",
+        Err(_) => true,
     })
 }
 
@@ -59,6 +101,35 @@ fn skip_compute_barriers() -> bool {
             .ok()
             .is_some_and(|v| v.trim() == "1")
     })
+}
+
+/// Most title dispatches in a row without a wait, as many as a run of
+/// indirect ones.
+const MOST_BESIDE: u32 = 64;
+
+/// Whether the title's dispatches wait only where the title does
+/// (`STRATA_DISPATCHES_BESIDE=0`: before each, as Strata's own work).
+fn title_dispatches_beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_DISPATCHES_BESIDE")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
+/// Whether a dispatch waits for the work before it: after other than compute
+/// work (`!prev_was_compute`), where a wait was `asked` for, and where Strata
+/// waits before every one (`forced`) unless it is one of the title's
+/// following the title's own (`title`: how many in a row before it).
+fn waits(prev_was_compute: bool, asked: bool, forced: bool, title: Option<u32>) -> bool {
+    let follows = title.is_some_and(|run| run > 0 && run < MOST_BESIDE);
+    !prev_was_compute || asked || (forced && !follows)
+}
+
+thread_local! {
+    /// The dispatch being recorded is one of the title's.
+    static TITLE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// An open dynamic rendering pass inside `Pending::open_cmd`, allowing
@@ -111,12 +182,16 @@ unsafe impl Send for AsyncBatch {}
 /// What a batch holds until its work is done.
 pub(crate) struct Pending {
     runner: usize,
+    active: bool,
     pub(crate) open_cmd: Option<vk::CommandBuffer>,
     ops: usize,
     transfers: usize,
     last_transfer: bool,
     needs_host_barrier: bool,
     compute_barrier_needed: bool,
+    /// Title dispatches recorded in a row, the last compute work among them;
+    /// 0 when the last dispatch was Strata's own.
+    title_run: u32,
     pub(crate) active_rp: Option<ActiveRenderPass>,
     pub(crate) last_compute_bind: Option<(vk::Pipeline, vk::DescriptorSet)>,
     pub(crate) last_gfx_bind: Option<(vk::Pipeline, vk::DescriptorSet)>,
@@ -125,6 +200,9 @@ pub(crate) struct Pending {
     pub(crate) last_depth_bounds: Option<[u32; 2]>,
     pub(crate) last_shading_rate: Option<([u32; 2], [u32; 2])>,
     pub(crate) cmds: Vec<vk::CommandBuffer>,
+    /// The open group of work that runs ahead of `open_cmd`
+    /// ([`ComputeRunner::ahead`]): one buffer per [`Ahead`] step.
+    ahead: Option<[vk::CommandBuffer; 2]>,
     /// GPU timestamps by label (`STRATA_GPU_TIMES`).
     pub(crate) stamps: Option<crate::gpu_times::Stamps>,
     sets: Vec<vk::DescriptorSet>,
@@ -137,12 +215,14 @@ impl Pending {
     fn new(runner: usize) -> Self {
         Self {
             runner,
+            active: false,
             open_cmd: None,
             ops: 0,
             transfers: 0,
             last_transfer: false,
             needs_host_barrier: false,
             compute_barrier_needed: true,
+            title_run: 0,
             active_rp: None,
             last_compute_bind: None,
             last_gfx_bind: None,
@@ -151,6 +231,7 @@ impl Pending {
             last_depth_bounds: None,
             last_shading_rate: None,
             cmds: Vec::new(),
+            ahead: None,
             stamps: None,
             sets: Vec::new(),
             buffers: Vec::new(),
@@ -160,7 +241,20 @@ impl Pending {
     }
 }
 
+/// The steps of work recorded ahead of the draws that use it. Work of one
+/// step runs side by side; the second step waits for the first, and the
+/// draws for the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ahead {
+    /// Indirect arguments and cleared index ranges.
+    Arguments = 0,
+    /// The passes that expand meshlets into them.
+    Expand = 1,
+}
+
 thread_local! {
+    static AHEAD: Cell<Option<Ahead>> = const { Cell::new(None) };
+    static BESIDE: Cell<bool> = const { Cell::new(false) };
     static BATCH: RefCell<Option<Pending>> = const { RefCell::new(None) };
     static DEFERRABLE: Cell<bool> = const { Cell::new(false) };
     static CURRENT_PREDICATE: Cell<Option<PredicateBinding>> = const { Cell::new(None) };
@@ -207,6 +301,32 @@ pub fn any_async_in_flight() -> bool {
     ASYNC_IN_FLIGHT_ALL.load(std::sync::atomic::Ordering::Acquire) != 0
 }
 
+/// Whether this thread has recorded work it has not submitted, for any
+/// runner. [`flush_epoch`] counts every thread's submissions: another
+/// thread's says nothing about the work recorded here.
+pub fn thread_has_unsubmitted() -> bool {
+    BATCH.with(|b| {
+        b.borrow()
+            .as_ref()
+            .is_some_and(|p| !p.cmds.is_empty() || p.open_cmd.is_some())
+    })
+}
+
+thread_local! {
+    static SENT: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// How many batches this thread has sent to the card, and the submission
+/// number of the last.
+pub fn thread_sent() -> (u64, u64) {
+    SENT.get()
+}
+
+/// This thread's batch goes to the card as submission `id`.
+pub(crate) fn note_sent(id: u64) {
+    SENT.set((SENT.get().0 + 1, id));
+}
+
 /// Monotonic counter incremented on every queue submission/flush.
 pub fn flush_epoch() -> u64 {
     FLUSH_EPOCH.load(std::sync::atomic::Ordering::Acquire)
@@ -248,7 +368,13 @@ impl Drop for BatchScope<'_> {
             if let Err(error) = runner.flush_batch_async() {
                 eprintln!("[STRATA] batched submission failed: {error}");
             }
-            BATCH.with(|b| b.borrow_mut().take());
+            if let Some(p) = BATCH.with(|b| b.borrow_mut().take())
+                && p.active
+            {
+                runner
+                    .open_batches
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 }
@@ -279,7 +405,7 @@ impl ComputeRunner {
     }
 
     /// [`Self::open_batch`] whatever `STRATA_BATCH_SUBMIT` says.
-    pub(crate) fn open_batch_always(&self) -> BatchScope<'_> {
+    pub fn open_batch_always(&self) -> BatchScope<'_> {
         let opened = BATCH.with(|b| {
             let mut b = b.borrow_mut();
             if b.is_some() {
@@ -388,6 +514,21 @@ impl ComputeRunner {
         })
     }
 
+    pub(crate) fn invalidate_gfx_cache(&self) {
+        let me = self.id();
+        BATCH.with(|b| {
+            if let Some(p) = b.borrow_mut().as_mut()
+                && p.runner == me
+            {
+                p.last_gfx_bind = None;
+                p.last_gfx_state = None;
+                p.last_index_buffer = None;
+                p.last_depth_bounds = None;
+                p.last_shading_rate = None;
+            }
+        });
+    }
+
     pub(crate) fn check_and_update_shading_rate(&self, rate: ([u32; 2], [u32; 2])) -> bool {
         let me = self.id();
         BATCH.with(|b| {
@@ -415,10 +556,17 @@ impl ComputeRunner {
         if !DEFERRABLE.get() {
             return false;
         }
+        self.end_ahead(AheadEnd::Work);
         let me = self.id();
         let taken = BATCH.with(|b| match b.borrow_mut().as_mut() {
             Some(p) if p.runner == me => {
+                if !p.active {
+                    p.active = true;
+                    self.open_batches
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 p.cmds.push(cmd);
+                p.last_compute_bind = None;
                 true
             }
             _ => false,
@@ -445,6 +593,7 @@ impl ComputeRunner {
         wait: Option<vk::Semaphore>,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), GpuError> {
+        self.end_ahead(AheadEnd::Work);
         if wait.is_none() && DEFERRABLE.get() {
             let me = self.id();
             let needs_flush = BATCH.with(|b| {
@@ -478,6 +627,11 @@ impl ComputeRunner {
                             if let Some(p) = b.borrow_mut().as_mut()
                                 && p.runner == me
                             {
+                                if !p.active {
+                                    p.active = true;
+                                    self.open_batches
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                }
                                 p.open_cmd = Some(cmd);
                             }
                         });
@@ -560,6 +714,17 @@ impl ComputeRunner {
         if !DEFERRABLE.get() {
             return Ok(false);
         }
+        if let Some(step) = AHEAD.get()
+            && current_predicate().is_none()
+        {
+            let Some(cmd) = (unsafe { self.ahead_cmd(step)? }) else {
+                return Ok(false);
+            };
+            record(&self.device, cmd);
+            self.count_ahead(false);
+            return Ok(true);
+        }
+        self.end_ahead(AheadEnd::Work);
         let me = self.id();
         let needs_flush = BATCH.with(|b| {
             b.borrow()
@@ -594,6 +759,11 @@ impl ComputeRunner {
                     if let Some(p) = b.borrow_mut().as_mut()
                         && p.runner == me
                     {
+                        if !p.active {
+                            p.active = true;
+                            self.open_batches
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
                         p.open_cmd = Some(cmd);
                     }
                 });
@@ -644,7 +814,7 @@ impl ComputeRunner {
                         &self.device,
                         &mut p.stamps,
                         cmd,
-                        crate::gpu_times::TRANSFERS,
+                        crate::gpu_times::transfer_label(),
                     )
                 };
             }
@@ -766,6 +936,11 @@ impl ComputeRunner {
                     if let Some(p) = b.borrow_mut().as_mut()
                         && p.runner == me
                     {
+                        if !p.active {
+                            p.active = true;
+                            self.open_batches
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
                         p.open_cmd = Some(cmd);
                     }
                 });
@@ -787,6 +962,9 @@ impl ComputeRunner {
                     p.last_shading_rate = None;
                 }
             });
+            // A later draw of this pass may be predicated, and no barrier
+            // goes inside it.
+            unsafe { self.predicate_barrier(cmd) };
             begin_rp(&self.device, cmd);
         }
         let already_bound = reuse && last_gfx == Some((pipeline, set));
@@ -839,10 +1017,262 @@ impl ComputeRunner {
         Ok(true)
     }
 
+    /// Records the compute passes and buffer fills of `f` ahead of the draws that follow them,
+    /// outside their render pass. Each such draw is a clamp, a fill, an expansion and the draw;
+    /// recorded in that order, every one waited for the one before and broke the render pass. The
+    /// expansion passes read title memory over the bus and leave most of the GPU idle while they
+    /// wait (about 9 ms a draw, one draw at a time: run G259); a group of them runs at once here.
+    ///
+    /// `f`'s work may read only what was written before the group began and
+    /// what the step before it wrote, and no two of them the same memory.
+    /// The group ends at any other compute work, copy, barrier or
+    /// submission, and at [`Self::end_ahead`].
+    pub fn ahead<R>(&self, step: Option<Ahead>, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<Ahead>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                AHEAD.set(self.0);
+            }
+        }
+        let _restore = Restore(AHEAD.replace(step));
+        f()
+    }
+
+    /// The dispatches `f` records are the title's own. Where nothing but
+    /// other such dispatches was recorded since the last wait, they run
+    /// beside each other: the title asks for a wait (a resource barrier,
+    /// [`Self::mark_compute_barrier_needed`]) where one needs the other, and
+    /// Strata's own copies, clears, draws and dispatches in between each
+    /// bring their own. Run G286 waited before every one, and the card sat
+    /// idle behind small dispatches.
+    pub fn title_dispatch<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TITLE.set(self.0);
+            }
+        }
+        let _restore = Restore(TITLE.replace(true));
+        f()
+    }
+
+    /// Records the dispatches of `f` without the wait Strata puts before each
+    /// ([`force_compute_barriers`]): the title orders none between them and
+    /// the work before. One asked for ([`Self::mark_compute_barrier_needed`])
+    /// still goes in.
+    pub fn beside<R>(&self, beside: bool, f: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BESIDE.set(self.0);
+            }
+        }
+        let _restore = Restore(BESIDE.replace(beside));
+        f()
+    }
+
+    /// Whether a predicate covers the work recorded now.
+    pub fn predicated(&self) -> bool {
+        current_predicate().is_some()
+    }
+
+    /// Ends the open group of [`Self::ahead`] work: what follows may depend
+    /// on the draws recorded so far.
+    pub fn end_ahead(&self, cause: AheadEnd) {
+        let me = self.id();
+        let open = BATCH.with(|b| {
+            let b = b.borrow();
+            b.as_ref()
+                .is_some_and(|p| p.runner == me && p.ahead.is_some())
+        });
+        if !open {
+            return;
+        }
+        let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        BATCH.with(|b| {
+            if let Some(p) = b.borrow_mut().as_mut()
+                && p.runner == me
+                && let Some(steps) = p.ahead.take()
+            {
+                AHEAD_ENDS[cause as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                for cmd in steps {
+                    // SAFETY: begun on this thread, and sealed here for the
+                    // submission. `open_cmd`, which follows, is still open.
+                    let _ = unsafe { self.device.end_command_buffer(cmd) };
+                    p.cmds.push(cmd);
+                }
+            }
+        });
+    }
+
+    /// A recording one-time command buffer.
+    ///
+    /// # Safety
+    /// The caller holds `cmd_pool_lock`.
+    unsafe fn begun_cmd(&self) -> Result<vk::CommandBuffer, GpuError> {
+        let cmd = unsafe { self.take_main_cmd()? };
+        if let Err(error) = unsafe {
+            self.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        } {
+            unsafe { self.device.free_command_buffers(self.cmd_pool, &[cmd]) };
+            return Err(error.into());
+        }
+        Ok(cmd)
+    }
+
+    /// The command buffer of `step` in the open group, beginning a group
+    /// when none is open; `None` without a batch on this thread.
+    ///
+    /// # Safety
+    /// The caller holds `cmd_pool_lock`.
+    unsafe fn ahead_cmd(&self, step: Ahead) -> Result<Option<vk::CommandBuffer>, GpuError> {
+        let me = self.id();
+        if BATCH.with(|b| {
+            b.borrow()
+                .as_ref()
+                .is_some_and(|p| p.runner == me && p.ops >= max_batch_ops())
+        }) {
+            self.flush_batch_async()?;
+        }
+        let state = BATCH.with(|b| match b.borrow().as_ref() {
+            Some(p) if p.runner == me => Some(p.ahead),
+            _ => None,
+        });
+        match state {
+            None => return Ok(None),
+            Some(Some(steps)) => return Ok(Some(steps[step as usize])),
+            Some(None) => {}
+        }
+        let mut made = Vec::with_capacity(3);
+        for _ in 0..3 {
+            match unsafe { self.begun_cmd() } {
+                Ok(cmd) => made.push(cmd),
+                Err(e) => {
+                    unsafe { self.device.free_command_buffers(self.cmd_pool, &made) };
+                    return Err(e);
+                }
+            }
+        }
+        let (steps, main) = ([made[0], made[1]], made[2]);
+        // One wait before each step, and one before the draws. The first is for everything before
+        // the group. The other two are for the step before them, compute work and fills, as full
+        // UAV barriers: they waited for everything too, which empties the colour and depth caches
+        // in the middle of compute work, and that is where the card stopped, all work before the
+        // wait done and none after it begun (runs G267, G269, G272 and G274).
+        for (n, cmd) in made.into_iter().enumerate() {
+            let all = [vk::MemoryBarrier2::default()
+                .src_stage_mask(if n == 0 {
+                    vk::PipelineStageFlags2::ALL_COMMANDS
+                } else {
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::COPY
+                        | vk::PipelineStageFlags2::CLEAR
+                })
+                .src_access_mask(if n == 0 {
+                    vk::AccessFlags2::MEMORY_WRITE
+                } else {
+                    vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE
+                })
+                .dst_stage_mask(if n == 1 {
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::DRAW_INDIRECT
+                        | vk::PipelineStageFlags2::COPY
+                        | vk::PipelineStageFlags2::CLEAR
+                } else {
+                    vk::PipelineStageFlags2::ALL_COMMANDS
+                })
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            unsafe {
+                self.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&all),
+                );
+            }
+        }
+        let (before, rp) = BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            let p = b.as_mut().expect("this thread's batch, seen above");
+            (p.open_cmd.take(), p.active_rp.take())
+        });
+        if let Some(cmd) = before {
+            if let Some(rp) = rp {
+                unsafe { self.end_active_render_pass(cmd, &rp) };
+            }
+            let _ = unsafe { self.device.end_command_buffer(cmd) };
+        }
+        BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            let p = b.as_mut().expect("this thread's batch, seen above");
+            if !p.active {
+                p.active = true;
+                self.open_batches
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            p.cmds.extend(before);
+            p.open_cmd = Some(main);
+            p.ahead = Some(steps);
+            p.last_transfer = false;
+            p.last_compute_bind = None;
+            p.last_gfx_bind = None;
+            p.last_gfx_state = None;
+            p.last_index_buffer = None;
+            p.last_depth_bounds = None;
+            p.last_shading_rate = None;
+            p.needs_host_barrier = true;
+            p.compute_barrier_needed = true;
+            for (cmd, what) in [
+                (steps[0], "mesh arguments, grouped"),
+                (steps[1], "mesh expansion, grouped"),
+                (main, "after mesh expansion"),
+            ] {
+                // SAFETY: both record; the draws' stamps come after them.
+                unsafe {
+                    crate::gpu_times::mark_as(
+                        &self.device,
+                        &mut p.stamps,
+                        cmd,
+                        crate::gpu_times::named(what),
+                    )
+                };
+            }
+        });
+        AHEAD_GROUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(steps[step as usize]))
+    }
+
+    /// Counts one operation recorded ahead.
+    fn count_ahead(&self, dispatch: bool) {
+        let me = self.id();
+        BATCH.with(|b| {
+            if let Some(p) = b.borrow_mut().as_mut()
+                && p.runner == me
+            {
+                p.ops += usize::from(dispatch);
+            }
+        });
+        if dispatch {
+            AHEAD_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        TEST_COUNTS.with(|c| {
+            let (submitted, deferred) = c.get();
+            c.set((submitted, deferred + 1));
+        });
+        DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Marks that the next compute dispatch in this thread's open batch must
     /// emit a compute-to-compute memory barrier (e.g. after an explicit UAV or
     /// resource barrier).
     pub fn mark_compute_barrier_needed(&self) {
+        if AHEAD.get().is_some() {
+            return; // the group waits once for each step
+        }
+        self.end_ahead(AheadEnd::Barrier);
         let me = self.id();
         BATCH.with(|b| {
             if let Some(p) = b.borrow_mut().as_mut()
@@ -851,6 +1281,28 @@ impl ComputeRunner {
                 p.compute_barrier_needed = true;
             }
         });
+    }
+
+    /// Makes earlier writes visible to the predicate read of conditional
+    /// rendering: a title's `SetPredication` value is often GPU-written.
+    ///
+    /// # Safety
+    /// `cmd` is recording, outside a render pass.
+    unsafe fn predicate_barrier(&self, cmd: vk::CommandBuffer) {
+        if self.ext_conditional_rendering.is_none() {
+            return;
+        }
+        let writes = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::CONDITIONAL_RENDERING_EXT)
+            .dst_access_mask(vk::AccessFlags2::CONDITIONAL_RENDERING_READ_EXT)];
+        unsafe {
+            self.device.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&writes),
+            );
+        }
     }
 
     /// Records a compute dispatch into the open batch command buffer, closing
@@ -869,6 +1321,17 @@ impl ComputeRunner {
         if !DEFERRABLE.get() {
             return Ok(false);
         }
+        if let Some(step) = AHEAD.get()
+            && current_predicate().is_none()
+        {
+            let Some(cmd) = (unsafe { self.ahead_cmd(step)? }) else {
+                return Ok(false);
+            };
+            record(&self.device, cmd, false, true, false);
+            self.count_ahead(true);
+            return Ok(true);
+        }
+        self.end_ahead(AheadEnd::Work);
         let me = self.id();
         let needs_flush = BATCH.with(|b| {
             b.borrow()
@@ -884,10 +1347,11 @@ impl ComputeRunner {
                 p.active_rp,
                 p.last_compute_bind,
                 p.compute_barrier_needed,
+                p.title_run,
             )),
             _ => None,
         });
-        let Some((open, current_rp, last_bind, barrier_flag)) = existing else {
+        let Some((open, current_rp, last_bind, barrier_flag, title_run)) = existing else {
             return Ok(false);
         };
         let cmd = match open {
@@ -908,6 +1372,11 @@ impl ComputeRunner {
                     if let Some(p) = b.borrow_mut().as_mut()
                         && p.runner == me
                     {
+                        if !p.active {
+                            p.active = true;
+                            self.open_batches
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
                         p.open_cmd = Some(cmd);
                     }
                 });
@@ -919,9 +1388,14 @@ impl ComputeRunner {
         }
         let already_bound = open.is_some() && last_bind == Some((pipeline, set));
         let prev_was_compute = open.is_some() && last_bind.is_some();
-        let need_barrier = !prev_was_compute
-            || barrier_flag
-            || (force_compute_barriers() && !skip_compute_barriers());
+        let title = TITLE.get() && title_dispatches_beside();
+        let forced = force_compute_barriers() && !skip_compute_barriers() && !BESIDE.get();
+        let need_barrier = waits(
+            prev_was_compute,
+            barrier_flag,
+            forced,
+            title.then_some(title_run),
+        );
         let cond = current_predicate().zip(self.ext_conditional_rendering.as_ref());
         if let Some((pred, cr)) = cond {
             let flags = if pred.inverted {
@@ -934,6 +1408,7 @@ impl ComputeRunner {
                 .offset(pred.offset)
                 .flags(flags);
             unsafe {
+                self.predicate_barrier(cmd);
                 (cr.fp().cmd_begin_conditional_rendering_ext)(cmd, &info);
             }
         }
@@ -967,6 +1442,11 @@ impl ComputeRunner {
                 p.last_gfx_state = None;
                 p.needs_host_barrier = true;
                 p.compute_barrier_needed = false;
+                p.title_run = match title {
+                    false => 0,
+                    true if need_barrier => 1,
+                    true => title_run + 1,
+                };
             }
         });
         #[cfg(test)]
@@ -981,6 +1461,8 @@ impl ComputeRunner {
     /// The pending command buffers and what they use, leaving the batch
     /// open and empty.
     pub(crate) fn take_pending(&self) -> Option<Pending> {
+        let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.end_ahead(AheadEnd::Submit);
         let me = self.id();
         BATCH.with(|b| match b.borrow_mut().as_mut() {
             Some(p) if p.runner == me && (!p.cmds.is_empty() || p.open_cmd.is_some()) => {
@@ -1012,7 +1494,12 @@ impl ComputeRunner {
                     let _ = unsafe { self.device.end_command_buffer(cmd) };
                     p.cmds.push(cmd);
                 }
-                Some(std::mem::replace(p, Pending::new(me)))
+                let taken = std::mem::replace(p, Pending::new(me));
+                if taken.active {
+                    self.open_batches
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                Some(taken)
             }
             _ => None,
         })
@@ -1035,6 +1522,21 @@ impl ComputeRunner {
         })
     }
 
+    /// [`Self::keep_while_pending`], and with no batch open, while submitted
+    /// ones still run: with the newest of them, the last that can use `item`
+    /// (an image went at once, under the work reading it).
+    fn keep_while_used<T>(&self, item: T, slot: impl Fn(&mut Pending) -> &mut Vec<T>) -> Option<T> {
+        let item = self.keep_while_pending(item, &slot)?;
+        if self.has_in_flight() {
+            let mut q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = q.back_mut() {
+                slot(&mut last.pending).push(item);
+                return None;
+            }
+        }
+        Some(item)
+    }
+
     pub(crate) fn keep_set_while_pending(
         &self,
         set: vk::DescriptorSet,
@@ -1047,11 +1549,15 @@ impl ComputeRunner {
     }
 
     pub(crate) fn keep_image_while_pending(&self, img: GpuImage) -> Option<GpuImage> {
-        self.keep_while_pending(img, |p| &mut p.images)
+        let img = self.keep_while_used(img, |p| &mut p.images)?;
+        self.bury(crate::bury::Grave::Image(Box::new(img)));
+        None
     }
 
     pub(crate) fn keep_sampler_while_pending(&self, sampler: vk::Sampler) -> Option<vk::Sampler> {
-        self.keep_while_pending(sampler, |p| &mut p.samplers)
+        let s = self.keep_while_used(sampler, |p| &mut p.samplers)?;
+        self.bury(crate::bury::Grave::Sampler(s));
+        None
     }
 
     /// Frees what a completed (or failed) batch held; its command buffers
@@ -1068,13 +1574,19 @@ impl ComputeRunner {
         // SAFETY: the submission using these descriptor acquisitions is complete.
         unsafe { self.free_completed_image_sets(&p.sets) };
         for buf in p.buffers {
-            self.recycle_or_free_staging_buffer(buf);
+            if buf.is_host_staging() && buf.size <= Self::MAX_POOLED_SIZE {
+                self.pool_idle_buffer(buf);
+            } else {
+                self.bury(crate::bury::Grave::Buffer(buf));
+            }
         }
         for img in p.images {
-            self.destroy_image(img);
+            // Destroyed for good: asked again, the batch being recorded by
+            // now (which cannot use it) took it over, and so did the next.
+            self.destroy_image_now(img);
         }
         for sampler in p.samplers {
-            self.destroy_sampler(sampler);
+            self.destroy_sampler_now(sampler);
         }
         self.retired_cmds
             .lock()
@@ -1140,17 +1652,20 @@ impl ComputeRunner {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Every submission numbered below this has finished.
+    pub fn finished_submissions(&self) -> u64 {
+        self.finished_below()
+    }
+
     /// Whether every async batch submitted before `mark`
     /// ([`Self::submission_mark`]) has finished on the GPU, without waiting.
     /// Batches submitted and waited for at once are finished when their
     /// call returns.
     pub fn submissions_done_before(&self, mark: u64) -> bool {
         self.reap_completed_async_batches();
-        self.async_batches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .front()
-            .is_none_or(|b| b.submission_id >= mark)
+        // Not by the list of batches: one another thread waits for has left
+        // it and still runs.
+        self.finished_below() >= mark
     }
 
     /// Waits until every async batch submitted before `mark` has finished,
@@ -1168,13 +1683,15 @@ impl ComputeRunner {
                 }
             };
             let Some(b) = oldest else {
+                self.others_done_below(mark);
                 return Ok(());
             };
+            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            self.finish_in_flight_submission(b.submission_id);
+            // Not before: until here it runs.
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            let wait = unsafe { self.wait_fence_sliced(b.fence) };
-            self.finish_in_flight_submission(b.submission_id);
             if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
                 self.idle_fences
                     .lock()
@@ -1188,6 +1705,19 @@ impl ComputeRunner {
         }
     }
 
+    /// Waits for what other threads took out of the list to wait for, and it
+    /// still runs.
+    fn others_done_below(&self, mark: u64) {
+        let start = std::time::Instant::now();
+        while self.finished_below() < mark && !self.is_device_lost() {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                eprintln!("[strata-gpu] work another thread waits for has not ended in 10 s");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+
     /// Whether any asynchronously submitted batches are currently in flight.
     pub fn has_in_flight(&self) -> bool {
         self.async_in_flight_count
@@ -1198,19 +1728,17 @@ impl ComputeRunner {
     /// Non-blocking reap of any completed async batches from the front of the queue.
     pub(crate) fn reap_completed_async_batches(&self) {
         loop {
-            let front_fence = {
-                let q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
-                match q.front() {
-                    Some(b) => b.fence,
-                    None => return,
-                }
-            };
-            let signaled = unsafe { self.device.get_fence_status(front_fence) }.unwrap_or(false);
-            if !signaled {
-                return;
-            }
+            // Looked at and taken under one lock: between two, another thread
+            // took the finished batch, and this one the next, its command
+            // buffers recorded anew while the card ran them.
             let batch = {
                 let mut q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
+                let done = q.front().is_some_and(|b| {
+                    unsafe { self.device.get_fence_status(b.fence) }.unwrap_or(false)
+                });
+                if !done {
+                    return;
+                }
                 q.pop_front()
             };
             if let Some(b) = batch {
@@ -1239,6 +1767,8 @@ impl ComputeRunner {
         &self,
         coalescer: &mut crate::barriers::BarrierCoalescer,
     ) -> Result<bool, GpuError> {
+        let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.end_ahead(AheadEnd::Work);
         let me = self.id();
         let open = BATCH.with(|b| match b.borrow().as_ref() {
             Some(p) if p.runner == me => p.open_cmd.map(|cmd| (cmd, p.active_rp)),
@@ -1259,7 +1789,6 @@ impl ComputeRunner {
             {
                 p.active_rp = None;
                 p.last_transfer = false;
-                p.compute_barrier_needed = false;
             }
         });
         Ok(true)
@@ -1271,13 +1800,27 @@ impl ComputeRunner {
     /// Windows WDDM 2-second TDR limits.
     pub fn flush_batch_async(&self) -> Result<(), GpuError> {
         const MAX_IN_FLIGHT_BATCHES: usize = 16;
+        const SUBMIT_TRIES: u32 = 8;
+        let out_of_memory = |r: Result<(), vk::Result>| {
+            matches!(
+                r,
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            )
+        };
         self.reap_completed_async_batches();
-        let Some(pending) = self.take_pending() else {
+        self.unbury(false);
+        let _sending = self.sending();
+        let ops = self.pending_ops();
+        let Some(mut pending) = self.take_pending() else {
             return Ok(());
         };
         if pending.cmds.is_empty() {
             self.release_pending(pending);
             return Ok(());
+        }
+        if let Some((cmd, list)) = self.card_back_tail(ops, Some(&mut pending.stamps)) {
+            pending.cmds.push(cmd);
+            pending.buffers.push(list);
         }
         while self
             .async_in_flight_count
@@ -1291,11 +1834,12 @@ impl ComputeRunner {
             let Some(b) = oldest else {
                 break;
             };
+            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            self.finish_in_flight_submission(b.submission_id);
+            // Not before: until here it runs.
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            let wait = unsafe { self.wait_fence_sliced(b.fence) };
-            self.finish_in_flight_submission(b.submission_id);
             if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
                 self.idle_fences
                     .lock()
@@ -1328,31 +1872,54 @@ impl ComputeRunner {
                 },
             }
         };
-        let submission_id = self
-            .next_submission_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let submission_id = self.begin_submission(pending.cmds.len());
+        note_sent(submission_id);
         let submit = [vk::SubmitInfo::default().command_buffers(&pending.cmds)];
-        let submitted = {
+        let send = || {
             let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::pipeline_refused::work::sent(
+                pending.cmds.iter().map(|&c| vk::Handle::as_raw(c)),
+            );
             unsafe { self.device.queue_submit(self.queue, &submit, fence) }
         };
+        let mut submitted = send();
+        // Refused for want of memory, the batch and the queue are as they
+        // were: sent again once the work before it is done and unused memory
+        // is given back. Dropped instead, its frame was lost and whatever it
+        // set up for later ones with it (run G263, 60,000 errors a quarter
+        // minute from the first refusal on).
+        for tries in 0..SUBMIT_TRIES {
+            if !out_of_memory(submitted) {
+                break;
+            }
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                eprintln!(
+                    "[strata-gpu] submission of {} command buffers refused for want of memory (try {tries}): {}; live allocations {}",
+                    pending.cmds.len(),
+                    crate::compilemem::heap_budget_note(),
+                    crate::memcount::live().0,
+                );
+            }
+            if let Err(e) = self.wait_submissions_before(submission_id) {
+                eprintln!("[strata-gpu] waiting for the work before it: {e}");
+            }
+            self.emergency_reclaim();
+            if tries != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            submitted = send();
+        }
         if let Err(e) = submitted {
             if e == vk::Result::ERROR_DEVICE_LOST {
                 self.log_device_fault();
             }
+            self.finish_in_flight_submission(submission_id);
             unsafe { self.device.destroy_fence(fence, None) };
             self.release_pending(pending);
             return Err(e.into());
         }
         note_submission();
-        let hint = self
-            .last_bound_pipeline
-            .load(std::sync::atomic::Ordering::Relaxed);
-        self.record_in_flight_submission(
-            submission_id,
-            pending.cmds.len(),
-            (hint != 0).then_some(hint),
-        );
         self.async_batches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1370,6 +1937,7 @@ impl ComputeRunner {
     /// Waits for all asynchronously submitted batches to complete and releases
     /// their held resources.
     pub fn wait_in_flight(&self) -> Result<(), GpuError> {
+        let mark = self.submission_mark();
         let mut first_err: Option<GpuError> = None;
         loop {
             let next = {
@@ -1379,11 +1947,12 @@ impl ComputeRunner {
             let Some(b) = next else {
                 break;
             };
+            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            self.finish_in_flight_submission(b.submission_id);
+            // Not before: until here it runs.
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            let wait = unsafe { self.wait_fence_sliced(b.fence) };
-            self.finish_in_flight_submission(b.submission_id);
             if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
                 self.idle_fences
                     .lock()
@@ -1397,6 +1966,8 @@ impl ComputeRunner {
                 first_err.get_or_insert_with(|| e.into());
             }
         }
+        self.others_done_below(mark);
+        self.unbury(false);
         first_err.map_or(Ok(()), Err)
     }
 
@@ -1442,6 +2013,212 @@ mod tests {
             runner.mark_compute_barrier_needed();
             runner.free_bda_buffer(scratch);
         }
+    }
+
+    /// An image let go with no batch open, while one that may read it still
+    /// runs, goes with that batch; and it goes then, not to the batch opened
+    /// next.
+    #[test]
+    fn an_image_lives_as_long_as_the_batches_in_flight() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let words = fill_words();
+        let hash = crate::runner::spirv_hash(&words);
+        let n: u32 = 64 * 65_535;
+        let out = runner.alloc_bda_buffer(u64::from(n) * 4).unwrap();
+        let mut pc = Vec::with_capacity(32);
+        pc.extend_from_slice(&out.bda.to_le_bytes());
+        pc.extend_from_slice(&0u64.to_le_bytes());
+        for v in [n, 1, 7, 0] {
+            pc.extend_from_slice(&v.to_le_bytes());
+        }
+        let fill = || {
+            runner
+                .deferrable(|| {
+                    runner.dispatch_internal_spirv_hashed(hash, &words, &pc, [65_535, 1, 1])
+                })
+                .unwrap();
+        };
+        let image = runner
+            .create_image(&crate::images::ImageSpec {
+                format: vk::Format::R8G8B8A8_UNORM,
+                width: 4,
+                height: 4,
+                shape: crate::images::ImageShape::D2 { layers: 1 },
+                mips: 1,
+                storage: false,
+                components: vk::ComponentMapping::default(),
+            })
+            .unwrap();
+        let _batch = runner.open_batch_always();
+        for _ in 0..32 {
+            fill();
+        }
+        runner.flush_batch_async().unwrap();
+        assert!(!runner.batch_pending() && runner.has_in_flight());
+        runner.destroy_image(image);
+        let kept = |runner: &ComputeRunner| -> usize {
+            let q = runner.async_batches.lock().unwrap();
+            q.iter().map(|b| b.pending.images.len()).sum()
+        };
+        assert_eq!(kept(&runner), 1, "kept by the batch in flight");
+        // The next batch is open when that one's work is done.
+        fill();
+        runner.wait_in_flight().unwrap();
+        assert_eq!(kept(&runner), 0);
+        runner.flush_batch_async().unwrap();
+        assert_eq!(kept(&runner), 0, "not handed on to the next batch");
+        runner.flush_batch().unwrap();
+        runner.wait_in_flight().unwrap();
+        runner.free_bda_buffer(out);
+    }
+
+    /// Two threads asking what is done while a third submits, as the fence
+    /// completer beside the replay thread: "done" means the card wrote it.
+    /// (One of them took a batch still running, and its command buffers were
+    /// recorded anew.)
+    #[test]
+    fn done_is_done_whoever_asks() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let words = fill_words();
+        let hash = crate::runner::spirv_hash(&words);
+        const ROUNDS: usize = 400;
+        const N: u32 = 32 * 1024;
+        let mut out = runner
+            .alloc_bda_buffer(ROUNDS as u64 * u64::from(N) * 4)
+            .unwrap();
+        unsafe { out.as_mut_slice::<u32>(ROUNDS * N as usize) }.fill(0);
+        let base = out.ptr as usize;
+        let marks: Vec<std::sync::atomic::AtomicU64> = (0..ROUNDS).map(|_| 0.into()).collect();
+        let early = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    for (i, m) in marks.iter().enumerate() {
+                        let mark = loop {
+                            match m.load(std::sync::atomic::Ordering::Acquire) {
+                                0 => std::hint::spin_loop(),
+                                m => break m,
+                            }
+                        };
+                        while !runner.submissions_done_before(mark) {
+                            std::hint::spin_loop();
+                        }
+                        let last = (i + 1) * N as usize - 1;
+                        // SAFETY: inside the mapping, which outlives the scope.
+                        let v = unsafe { (base as *const u32).add(last).read_volatile() };
+                        if v == 0 {
+                            early.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            for (i, m) in marks.iter().enumerate() {
+                {
+                    let _batch = runner.open_batch_always();
+                    let mut pc = Vec::with_capacity(32);
+                    let at = out.bda + i as u64 * u64::from(N) * 4;
+                    pc.extend_from_slice(&at.to_le_bytes());
+                    pc.extend_from_slice(&0u64.to_le_bytes());
+                    for v in [N, 1, 7, 0] {
+                        pc.extend_from_slice(&v.to_le_bytes());
+                    }
+                    runner
+                        .deferrable(|| {
+                            runner.dispatch_internal_spirv_hashed(
+                                hash,
+                                &words,
+                                &pc,
+                                [N.div_ceil(64), 1, 1],
+                            )
+                        })
+                        .unwrap();
+                }
+                m.store(
+                    runner.submission_mark(),
+                    std::sync::atomic::Ordering::Release,
+                );
+            }
+        });
+        runner.wait_in_flight().unwrap();
+        assert_eq!(early.into_inner(), 0, "said done before it was");
+        runner.free_bda_buffer(out);
+    }
+
+    #[test]
+    fn work_ahead_of_draws_runs_in_its_steps_and_ends_at_other_work() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let words = fill_words();
+        let hash = crate::runner::spirv_hash(&words);
+        let out = runner.alloc_bda_buffer(4096).unwrap();
+        let fill = |step: Option<Ahead>, n: u32, value: u32| {
+            let mut pc = Vec::with_capacity(32);
+            pc.extend_from_slice(&out.bda.to_le_bytes());
+            pc.extend_from_slice(&0u64.to_le_bytes());
+            for v in [n, 1, value, 0] {
+                pc.extend_from_slice(&v.to_le_bytes());
+            }
+            runner.ahead(step, || {
+                runner
+                    .deferrable(|| {
+                        runner.dispatch_internal_spirv_hashed(
+                            hash,
+                            &words,
+                            &pc,
+                            [n.div_ceil(64), 1, 1],
+                        )
+                    })
+                    .unwrap();
+                // Within a group this asks for nothing more.
+                runner.mark_compute_barrier_needed();
+            });
+        };
+        let _batch = runner.open_batch_always();
+        fill(None, 64, 1);
+        // Recorded the wrong way round: the steps set the order.
+        fill(Some(Ahead::Expand), 16, 3);
+        fill(Some(Ahead::Arguments), 32, 2);
+        // Other work ends the group and comes after it.
+        fill(None, 4, 4);
+        // So the next group comes after that work again.
+        fill(Some(Ahead::Arguments), 1, 5);
+        runner.flush_batch().unwrap();
+        let got = unsafe { out.as_slice::<u32>(64) };
+        let want: Vec<u32> = (0..64)
+            .map(|i| match i {
+                0 => 5,
+                1..4 => 4,
+                4..16 => 3,
+                16..32 => 2,
+                _ => 1,
+            })
+            .collect();
+        assert_eq!(got, &want[..]);
+        assert!(!runner.batch_pending());
+        drop(_batch);
+        runner.free_bda_buffer(out);
+    }
+
+    #[test]
+    fn a_title_dispatch_waits_only_where_it_must() {
+        use super::{MOST_BESIDE, waits};
+        // After the title's own, no wait; one asked for still goes in.
+        assert!(!waits(true, false, true, Some(1)));
+        assert!(waits(true, true, true, Some(1)));
+        // After a copy or a draw, after Strata's own dispatch, at the bound.
+        assert!(waits(false, false, true, Some(1)));
+        assert!(waits(true, false, true, Some(0)));
+        assert!(waits(true, false, true, Some(MOST_BESIDE)));
+        // Strata's own dispatch waits as before.
+        assert!(waits(true, false, true, None));
     }
 
     #[test]

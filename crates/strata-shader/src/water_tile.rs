@@ -21,8 +21,8 @@
 //!
 //! Opt-out via `STRATA_WATER_TILE_SLOTS=0` or `STRATA_WATER_TILE_SLOTS=0`.
 
+use crate::fast_hash::HashSet;
 use crate::ssa::{SsaModule, SsaOp, ValueId};
-use std::collections::HashSet;
 
 /// The container's digest (bytes 4..20 of the container).
 pub const CONTAINER_DIGEST: [u8; 16] = [
@@ -59,8 +59,100 @@ const BACK: AppendRegion = AppendRegion {
 
 /// Returns whether the water tile slot rewrite is enabled (default: `true`).
 pub fn water_tile_slots_enabled() -> bool {
-    let strata_ok = crate::envx::var_os("STRATA_WATER_TILE_SLOTS").is_none_or(|v| v != "0");
-    strata_ok
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envx::var_os("STRATA_WATER_TILE_SLOTS").is_none_or(|v| v != "0"))
+}
+
+// --------------------------------------------------------------------------- SUN_TILE_PACK
+// (`CS_DepthProcessingHBO` 2f03a2df10503cef & `CS_DepthProcessing` 6298cb5bfeb38e94). Fixes upper
+// 4-bit material-flag packing overflow causing 16×16 black sun tiles. Default: enabled
+// (`STRATA_SUN_TILE_PACK=0|off|false` turns it off).
+// ---------------------------------------------------------------------------
+
+struct CodeWordPatch {
+    len_bytes: usize,
+    fnv1a: u64,
+    patches: [(usize, u32); 2],
+}
+
+const SUN_TILE_PACK_PATCHES: [CodeWordPatch; 2] = [
+    // 2f03a2df10503cef (CS_DepthProcessingHBO): mask s20 low nibble into s9 and pack with s_lshl4_add_u32.
+    CodeWordPatch {
+        len_bytes: 7424,
+        fnv1a: 0x7c6d_ae8c_1b0c_607b,
+        patches: [
+            (0x1330, 0x8709_8F14), // s_and_b32 s9, s20, 15
+            (0x1354, 0x98AE_0809), // s_lshl4_add_u32 s46, s9, s8
+        ],
+    },
+    // 6298cb5bfeb38e94 (CS_DepthProcessing): mask s16 low nibble into s11 and pack with s_lshl4_add_u32.
+    CodeWordPatch {
+        len_bytes: 5376,
+        fnv1a: 0xef59_5edc_73bc_edba,
+        patches: [
+            (0x0c6c, 0x870B_8F10), // s_and_b32 s11, s16, 15
+            (0x0ca4, 0x98AC_0A0B), // s_lshl4_add_u32 s44, s11, s10
+        ],
+    },
+];
+
+/// Returns whether the `SUN_TILE_PACK` RDNA2 bytecode patch is enabled (default: `true`).
+pub fn sun_tile_pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::envx::var("STRATA_SUN_TILE_PACK")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false"
+                )
+            })
+    })
+}
+
+/// Applies the `SUN_TILE_PACK` patch to `code` in-place when its length and
+/// FNV-1a hash match `CS_DepthProcessingHBO` or `CS_DepthProcessing`.
+pub fn rewrite_sun_tile_pack_code(code: &mut [u8]) -> bool {
+    if !sun_tile_pack_enabled() {
+        return false;
+    }
+    let Some(spec) = SUN_TILE_PACK_PATCHES
+        .iter()
+        .find(|p| p.len_bytes == code.len())
+    else {
+        return false;
+    };
+    if fnv1a_64(code) != spec.fnv1a {
+        return false;
+    }
+    for (byte_off, word) in spec.patches {
+        code[byte_off..byte_off + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    true
+}
+
+/// Word-slice wrapper for [`rewrite_sun_tile_pack_code`].
+pub fn rewrite_sun_tile_pack_words(words: &[u32]) -> Option<Vec<u32>> {
+    if !sun_tile_pack_enabled() {
+        return None;
+    }
+    let byte_len = words.len().checked_mul(4)?;
+    let spec = SUN_TILE_PACK_PATCHES
+        .iter()
+        .find(|p| p.len_bytes == byte_len)?;
+    let mut bytes = Vec::with_capacity(byte_len);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    if fnv1a_64(&bytes) != spec.fnv1a {
+        return None;
+    }
+    let mut out = words.to_vec();
+    for (byte_off, word) in spec.patches {
+        out[byte_off / 4] = word;
+    }
+    Some(out)
 }
 
 /// 64-bit FNV-1a hash used to identify the known water tile program.
@@ -145,7 +237,7 @@ pub fn rewrite_water_tile_slots(module: &mut SsaModule) -> usize {
     if !water_tile_slots_enabled() || module.workgroup_size[0] != 32 {
         return 0;
     }
-    let mut ballots: HashSet<ValueId> = HashSet::new();
+    let mut ballots: HashSet<ValueId> = HashSet::default();
     for block in &module.blocks {
         for inst in &block.insts {
             if inst.dead {
@@ -214,7 +306,7 @@ pub fn collect_wave_local_ds_rtn_carries(
     module: &SsaModule,
     existing_lds_bytes: u32,
 ) -> Result<Vec<WaveLocalDsRtnCarry>, u32> {
-    let mut defs: std::collections::HashMap<ValueId, usize> = std::collections::HashMap::new();
+    let mut defs: crate::fast_hash::HashMap<ValueId, usize> = crate::fast_hash::HashMap::default();
     for (bi, block) in module.blocks.iter().enumerate() {
         for inst in &block.insts {
             if inst.dead {
@@ -233,7 +325,7 @@ pub fn collect_wave_local_ds_rtn_carries(
         return Ok(Vec::new());
     }
 
-    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut seen: HashSet<ValueId> = HashSet::default();
     let mut carries = Vec::new();
     for (bi, block) in module.blocks.iter().enumerate() {
         for inst in &block.insts {
@@ -408,9 +500,32 @@ mod tests {
         let slot64 = rewrite_water_light_tile_writer_slot(100, 35, 64, cfg);
         assert_eq!(slot64, 135);
     }
+
+    #[test]
+    fn sun_tile_pack_patch_matches_expected_lengths_and_words() {
+        // Verify patch offsets are word-aligned, within bounds, and match the expected constants.
+        assert_eq!(SUN_TILE_PACK_PATCHES[0].len_bytes, 7424);
+        assert_eq!(SUN_TILE_PACK_PATCHES[0].fnv1a, 0x7c6d_ae8c_1b0c_607b);
+        assert_eq!(SUN_TILE_PACK_PATCHES[0].patches[0], (0x1330, 0x8709_8F14));
+        assert_eq!(SUN_TILE_PACK_PATCHES[0].patches[1], (0x1354, 0x98AE_0809));
+        assert_eq!(SUN_TILE_PACK_PATCHES[1].len_bytes, 5376);
+        assert_eq!(SUN_TILE_PACK_PATCHES[1].fnv1a, 0xef59_5edc_73bc_edba);
+        assert_eq!(SUN_TILE_PACK_PATCHES[1].patches[0], (0x0c6c, 0x870B_8F10));
+        assert_eq!(SUN_TILE_PACK_PATCHES[1].patches[1], (0x0ca4, 0x98AC_0A0B));
+        for spec in &SUN_TILE_PACK_PATCHES {
+            for (off, _) in spec.patches {
+                assert_eq!(off % 4, 0);
+                assert!(off + 4 <= spec.len_bytes);
+            }
+        }
+        // Arbitrary buffer with non-matching hash is left untouched.
+        let mut dummy = vec![0u8; 7424];
+        assert!(!rewrite_sun_tile_pack_code(&mut dummy));
+        assert!(dummy.iter().all(|&b| b == 0));
+    }
 }
 
-/// Configuration for Wave32 water light tile writer lowering (`foxhound` 85b56b9).
+/// Configuration for Wave32 water light tile writer lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaterLightWriterConfig {
     /// Use per-lane atomic append on Wave32 instead of wave-first-lane prefix sum.

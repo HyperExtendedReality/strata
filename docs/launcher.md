@@ -40,14 +40,3 @@ Run `bash scripts/check-host-runners.sh` to find Wine and print its version. Pas
 ## Offline diagnostics
 
 Pass explicitly selected logs to `scripts/support-bundle.ps1` to generate a ZIP containing severity counts and a numbered input inventory. It omits original text, file names, paths and environment variables. Use the Windows `strata-cli save export` command separately for a private save archive containing actual save bytes. See [release verification](../VERIFY.md) for archive checks and runner rollback.
-
-## Source references and reproduction
-
-Strata's implementation uses its own PowerShell process and package code. Sibling sources served as behavior references. The repository audit lists source locations for all sibling reviews. Each reference below records the evidence used for the launcher work.
-
-| Work | Sibling reference | Local license file | Reproduction and observed result |
-|---|---|---|---|
-| Runner lifecycle and profile plans | XSEmu `docs/launcher-protocol.md` and `launcher/tests` | `XSEmu/LICENSE` | Windows headless fixture exercised argument passing, preset choice, damaged-library recovery, logs, warm progress, failure and cancellation. |
-| Portable release packaging | cool_fox release verification and klbf-lab `docs/klbf/VERIFY.md` | `cool_fox/LICENSE` and `klbf-lab/LICENSE` | Windows headless fixture verified ZIP members, selected installed runners, ignored an incomplete staging directory, rolled back and rejected archive tampering. Native Linux runner execution and the GitHub attestation workflow require separate runs. |
-| Local support summary | RAZDA4A-XEN `collect_logs.bat` and strata reporting | `RAZDA4A-XEN/LICENSE` and `strata/LICENSE.md` | An original headless fixture confirmed severity counts and omission of test paths and credential-like log contents. |
-| External runner preflight | strata `docs/linux-proton.md` | `strata/LICENSE` | Linux host runner discovery and guest lifecycle remain to be exercised with installed Wine and Proton. |

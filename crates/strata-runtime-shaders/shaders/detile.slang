@@ -85,7 +85,7 @@ ConstantBuffer<DetilePush> pc;
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint2 p = dtid.xy;
-    if (p.x >= pc.width || p.y >= pc.height) {
+    if (p.x >= pc.width || p.y >= pc.height || pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     uint64_t tiled_off = computeTiledOffset(p.x, p.y, pc.width, pc.bpp, pc.swizzle_mode);

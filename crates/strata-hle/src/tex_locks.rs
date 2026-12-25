@@ -1,8 +1,6 @@
-//! The title's texture/buffer lock close (`tex_unlock(lock)`, MiniXS
-//! `WcHeapWrites::unlock` and texture events `lock_written`): the end of
-//! every CPU write window on a texture's or a buffer's memory. MiniXS takes
-//! a lock that may write as the event that the memory holds the resource's
-//! contents now, and uploads it whole; it does not rely on watching pages.
+//! The title's texture/buffer lock close: the end of every CPU write window on a texture's or a
+//! buffer's memory. A lock that may write is taken as the event that the memory holds the
+//! resource's contents now, and it is uploaded whole; this does not rely on watching pages.
 //!
 //! Detoured here to tell the texture watch the locked range changed
 //! (`tex_watch::lock_written`): every texture there is read again at its
@@ -14,7 +12,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// `tex_unlock` in the retail build (MiniXS `RETAIL_BUILD`).
+/// `tex_unlock` in the retail build.
 const UNLOCK: usize = 0x04e8_abe0;
 /// `mov r8, rcx; mov rcx, [rcx+10h]; test rcx, rcx; jne +1; ret`: moved to
 /// the relay whole. Its `jne` skips the `ret` onto the relay's jump back to
@@ -94,7 +92,7 @@ pub fn hook(base: usize, size: usize) {
         )
     } == crate::patch::PatchResult::Applied;
     crate::crash::log_line(&format!(
-        "title fix: texture lock close hooked (written locks refresh their textures, MiniXS lock events): {}",
+        "title fix: texture lock close hooked (written locks refresh their textures): {}",
         if placed { "yes" } else { "NO" }
     ));
 }

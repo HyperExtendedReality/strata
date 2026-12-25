@@ -52,77 +52,33 @@ pub struct TranslatedBatch {
     pub hoisted_clamps: Vec<(u64, u32, u32)>,
 }
 
-/// Multi-threaded worker pool that flattens and prepares thin command lists
-/// off the title's rendering threads.
-pub struct ThinTranslationPool {
-    workers: usize,
-}
+/// Prepares a submission's thin command lists for replay, in order, on the
+/// calling thread: a list's commands move whole, so threads for it cost far
+/// more than the work (5.6% of the replay thread to start and join them, run
+/// G289).
+pub struct ThinTranslationPool;
 
 impl ThinTranslationPool {
-    pub fn new(workers: usize) -> Self {
-        Self {
-            workers: workers.max(1),
-        }
-    }
-
-    /// Translate multiple recorded thin command lists in parallel, preserving
-    /// submission order in the returned batches.
-    pub fn translate_parallel(&self, lists: Vec<ThinCommandList>) -> Vec<TranslatedBatch> {
-        let count = lists.len();
-        if count <= 1 || self.workers == 1 {
-            return lists
-                .into_iter()
-                .enumerate()
-                .map(|(i, l)| translate_one(i as u64, l))
-                .collect();
-        }
-        let chunk_size = count.div_ceil(self.workers);
-        let mut results: Vec<Option<TranslatedBatch>> = vec![None; count];
-        let indexed: Vec<(u64, ThinCommandList)> = lists
+    /// The lists of one submission, in submission order.
+    pub fn translate(&self, lists: Vec<ThinCommandList>) -> Vec<TranslatedBatch> {
+        lists
             .into_iter()
             .enumerate()
-            .map(|(i, l)| (i as u64, l))
-            .collect();
-
-        thread::scope(|s| {
-            let mut handles = Vec::new();
-            let mut remaining = indexed;
-            while !remaining.is_empty() {
-                let split = remaining.len().min(chunk_size);
-                let chunk: Vec<_> = remaining.drain(..split).collect();
-                handles.push(s.spawn(move || {
-                    chunk
-                        .into_iter()
-                        .map(|(id, l)| translate_one(id, l))
-                        .collect::<Vec<_>>()
-                }));
-            }
-            for h in handles {
-                for b in h
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                {
-                    let idx = b.ticket as usize;
-                    results[idx] = Some(b);
-                }
-            }
-        });
-
-        results.into_iter().flatten().collect()
+            .map(|(i, l)| translate_one(i as u64, l))
+            .collect()
     }
 }
 
 fn translate_one(ticket: u64, list: ThinCommandList) -> TranslatedBatch {
-    let (raw_ops, hoisted_clamps) = list.into_recording();
-    let mut ops = Vec::with_capacity(raw_ops.len());
+    let (ops, hoisted_clamps) = list.into_recording();
     let mut draw_count = 0usize;
     let mut dispatch_count = 0usize;
     // State bits alone cannot prove that a transition or dependency is redundant.
     // Keep every barrier in order until translation carries the resource and
     // synchronization information needed to establish equivalence.
     let coalesced_barriers = 0usize;
-    for op in raw_ops {
-        match &op {
+    for op in &ops {
+        match op {
             ThinCommand::DrawInstanced { .. }
             | ThinCommand::DrawIndexedInstanced { .. }
             | ThinCommand::DrawIndirect { .. } => {
@@ -133,7 +89,6 @@ fn translate_one(ticket: u64, list: ThinCommandList) -> TranslatedBatch {
             }
             _ => {}
         }
-        ops.push(op);
     }
     TranslatedBatch {
         ticket,
@@ -527,8 +482,7 @@ mod tests {
         l1.draw_instanced(3, 1, 0, 0);
         l1.draw_indirect(4096, 6, 1);
 
-        let pool = ThinTranslationPool::new(4);
-        let batches = pool.translate_parallel(vec![l0, l1]);
+        let batches = ThinTranslationPool.translate(vec![l0, l1]);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].ticket, 0);
         assert_eq!(batches[0].dispatch_count, 1);

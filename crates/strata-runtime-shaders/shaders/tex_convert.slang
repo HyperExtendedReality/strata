@@ -15,7 +15,7 @@ ConstantBuffer<TexConvertPush> pc;
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
-    if (idx >= pc.pixel_count) {
+    if (idx >= pc.pixel_count || pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     uint32_t* src32 = (uint32_t*)pc.src_addr;

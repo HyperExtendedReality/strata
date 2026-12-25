@@ -130,6 +130,11 @@ impl BindlessFeedbackEvictor {
         self.sweep_at_most(now_sec, usize::MAX, |_| true)
     }
 
+    /// How long an image goes unread before it may be let go.
+    pub(crate) fn set_idle_window(&mut self, seconds: u64) {
+        self.idle_window_s = seconds;
+    }
+
     pub(crate) fn sweep_at_most(
         &mut self,
         now_sec: u64,

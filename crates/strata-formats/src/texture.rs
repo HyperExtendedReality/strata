@@ -873,6 +873,71 @@ pub const FORMAT_TABLE: &[TextureFormatInfo] = &[
         kind: ChannelKind::Srgb,
         gfx10_code: Some(93),
     },
+    // The remaining depth formats with a stencil plane; 118-120 are the
+    // console's 16-bit ones.
+    TextureFormatInfo {
+        dxgi: 21,
+        name: "R32_FLOAT_X8X24_TYPELESS",
+        element_bytes: 8,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::Typeless,
+        gfx10_code: None,
+    },
+    TextureFormatInfo {
+        dxgi: 22,
+        name: "X32_TYPELESS_G8X24_UINT",
+        element_bytes: 8,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::Typeless,
+        gfx10_code: None,
+    },
+    TextureFormatInfo {
+        dxgi: 46,
+        name: "R24_UNORM_X8_TYPELESS",
+        element_bytes: 4,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::Typeless,
+        gfx10_code: None,
+    },
+    TextureFormatInfo {
+        dxgi: 47,
+        name: "X24_TYPELESS_G8_UINT",
+        element_bytes: 4,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::Typeless,
+        gfx10_code: None,
+    },
+    TextureFormatInfo {
+        dxgi: 118,
+        name: "D16_UNORM_S8_UINT",
+        element_bytes: 2,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::DepthStencil,
+        gfx10_code: None,
+    },
+    TextureFormatInfo {
+        dxgi: 119,
+        name: "R16_UNORM_X8_TYPELESS",
+        element_bytes: 2,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::Typeless,
+        gfx10_code: None,
+    },
+    TextureFormatInfo {
+        dxgi: 120,
+        name: "X16_TYPELESS_G8_UINT",
+        element_bytes: 2,
+        block_dim: 1,
+        channels: 2,
+        kind: ChannelKind::Typeless,
+        gfx10_code: None,
+    },
 ];
 
 /// Look up a texture format by DXGI format number.
@@ -980,6 +1045,19 @@ pub struct MipLayout {
     pub size_bytes: u64,
     pub in_tail: bool,
     pub tail_offset: u32,
+    pub tail_x: u32,
+    pub tail_y: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sw4KbAddress {
+    pub offset: u64,
+    pub size: u64,
+    pub pitch_blocks: u32,
+    pub x_shift: u32,
+    pub y_shift: u32,
+    pub x_mask: u32,
+    pub y_mask: u32,
     pub tail_x: u32,
     pub tail_y: u32,
 }
@@ -1280,6 +1358,7 @@ impl SurfaceLayout {
         };
 
         let slices_padded = d.depth.next_multiple_of(block[2]);
+        let slab_depth = u64::from(block[2]);
         let mip_depth = |i: u32| {
             if thick {
                 padded_mip_dim(d.depth, i, 1)
@@ -1298,11 +1377,8 @@ impl SurfaceLayout {
             let h = mip_dim(d.height, 0, d.block_dim);
             let pitch = w.next_multiple_of(block[0]);
             let rows = h.next_multiple_of(block[1]);
-            slice_size = u64::from(pitch)
-                * u64::from(rows)
-                * if thick { u64::from(slices_padded) } else { 1 }
-                * bpe
-                * u64::from(d.samples);
+            slice_size =
+                u64::from(pitch) * u64::from(rows) * slab_depth * bpe * u64::from(d.samples);
             mips.push(MipLayout {
                 width: w,
                 height: h,
@@ -1351,24 +1427,18 @@ impl SurfaceLayout {
             for i in 0..d.mips {
                 let pw = padded_mip_dim(d.width, i, d.block_dim);
                 let ph = padded_mip_dim(d.height, i, d.block_dim);
-                if pw <= fixed[0]
-                    && ph <= fixed[1]
-                    && (!thick || mip_depth(i) <= fixed[2])
-                    && d.mips - i <= max_in_tail
-                {
+                // addrlib `IsInMipTail` permits deep thick-3D mips to span several slabs.
+                if pw <= fixed[0] && ph <= fixed[1] && d.mips - i <= max_in_tail {
                     first_tail_mip = i;
-                    slice_size += if thick {
-                        block_bytes
-                    } else {
-                        block_bytes / u64::from(block[2])
-                    };
+                    slice_size += block_bytes;
                     break;
                 }
                 let pitch = pw.next_multiple_of(block[0]);
                 let rows = ph.next_multiple_of(block[1]);
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
-                let size = if thick { one * u64::from(depth) } else { one };
+                // Each thick slab repeats the whole mip chain.
+                let size = one * slab_depth;
                 slice_size += size;
                 sizes[i as usize] = size;
                 mips.push(MipLayout {
@@ -1452,7 +1522,7 @@ impl SurfaceLayout {
             }
         }
 
-        let slices = if thick { 1 } else { slices_padded / block[2] };
+        let slices = slices_padded / block[2];
         Ok(Self {
             desc: d,
             block,
@@ -1504,8 +1574,8 @@ impl SurfaceLayout {
     }
 
     /// Byte offset of `(x, y)` in a [`Self::exact_64k_xor`] surface, from
-    /// TuxBox `runtime/xg-layout/src/element.rs` (Apache-2.0, as XSEmu's
-    /// `xg_layout` carries it) with the Series X (non-v4) bank tables:
+    /// TuxBox `runtime/xg-layout/src/element.rs` with the Series X (non-v4)
+    /// bank tables:
     /// - S_T/D_T body levels: the 64 KiB S/D pattern with the three upper
     ///   address bits folded into the bank bits;
     /// - R_X body levels: each X/Y coordinate bit XORs a fixed address term
@@ -1551,6 +1621,42 @@ impl SurfaceLayout {
         Some(slice_base + m.offset + tile * 65536 + inner)
     }
 
+    /// Exports the same block addressing used by the CPU walker for the
+    /// host GPU's streamed-mip utility (`SW_4KB_S` 2D single-sample surfaces).
+    pub fn sw4kb_address(&self, mip: u32, slice: u32) -> Option<Sw4KbAddress> {
+        if self.desc.swizzle != Swizzle::SW_4KB_S
+            || self.desc.dimension != Dimension::Tex2d
+            || self.desc.samples != 1
+            || self.thick
+            || slice >= self.slices
+        {
+            return None;
+        }
+        let m = self.mips.get(mip as usize)?;
+        let x_shift = self.block[0].trailing_zeros();
+        let y_shift = self.block[1].trailing_zeros();
+        let (tail_x, tail_y, size) = if m.in_tail {
+            (m.tail_x, m.tail_y, self.alignment)
+        } else {
+            (
+                0,
+                0,
+                u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+            )
+        };
+        Some(Sw4KbAddress {
+            offset: u64::from(slice) * self.slice_size + m.offset,
+            size,
+            pitch_blocks: m.pitch >> x_shift,
+            x_shift,
+            y_shift,
+            x_mask: *self.pattern[0].last()?,
+            y_mask: *self.pattern[1].last()?,
+            tail_x,
+            tail_y,
+        })
+    }
+
     /// Compute the byte offset of element `(x, y, z)` in `(mip, slice)`.
     pub fn element_offset(&self, mip: u32, slice: u32, x: u32, y: u32, z: u32) -> Option<u64> {
         let m = self.mips.get(mip as usize)?;
@@ -1587,15 +1693,7 @@ impl SurfaceLayout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Some(base + row * u64::from(self.desc.element_bytes));
         }
-        let slab = u64::from(m.pitch)
-            * u64::from(m.rows)
-            * u64::from(self.block[2])
-            * u64::from(self.desc.element_bytes);
-        let base = if self.thick {
-            m.offset + u64::from(phys_slice) * slab
-        } else {
-            u64::from(phys_slice) * self.slice_size + m.offset
-        };
+        let base = u64::from(phys_slice) * self.slice_size + m.offset;
         let tx = x + m.tail_x;
         let ty = y + m.tail_y;
         let bx = tx / self.block[0];
@@ -1655,6 +1753,150 @@ impl SurfaceLayout {
         Ok(runs)
     }
 
+    /// The column half of [`Self::element_offset`]. Every mode's address is
+    /// `x.add + y.add + (x.xor ^ y.xor)`, so a mip needs one table per axis
+    /// rather than the whole equation per element.
+    fn x_term(&self, m: &MipLayout, x: u32) -> AxisTerm {
+        let bpe = self.desc.element_bytes;
+        if let Some(config) = self.render_xor {
+            let at = config.offset(x as usize, 0) as u64;
+            return AxisTerm {
+                add: at & !0xffff,
+                xor: (at & 0xffff) as u32,
+            };
+        }
+        if self.exact_64k_xor() {
+            let add = u64::from(x / self.block[0]) * 65536;
+            if self.desc.swizzle.0 != 27 && !m.in_tail {
+                let inner = self.pattern[0][(x % self.block[0]) as usize];
+                return AxisTerm {
+                    add,
+                    xor: fold_bank_bits(inner),
+                };
+            }
+            let terms = r_x_terms(bpe).map_or(0, |t| r_x_xor(t.0, x));
+            // A packed tail is one block: no tile index.
+            return AxisTerm {
+                add: if m.in_tail { 0 } else { add },
+                xor: terms,
+            };
+        }
+        if self.desc.swizzle == Swizzle::LINEAR {
+            return AxisTerm {
+                add: 0,
+                xor: x * bpe,
+            };
+        }
+        let tx = x + m.tail_x;
+        let bx = tx / self.block[0];
+        let mut xor = self.pattern[0]
+            .get((tx % self.block[0]) as usize)
+            .copied()
+            .unwrap_or(0);
+        if self.approximate_xor() {
+            xor ^= (bx & 3) << 8;
+        }
+        AxisTerm {
+            add: if m.in_tail {
+                0
+            } else {
+                u64::from(bx) * self.alignment
+            },
+            xor,
+        }
+    }
+
+    /// The row half of [`Self::x_term`], with the mip, slice and depth
+    /// terms. `None` where [`Self::element_offset`] has no address.
+    fn y_term(&self, mip: u32, slice: u32, y: u32, z: u32) -> Option<AxisTerm> {
+        let m = self.mips.get(mip as usize)?;
+        let logical_z = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return None;
+            }
+            z
+        } else {
+            if z != 0 {
+                return None;
+            }
+            slice
+        };
+        let (phys_slice, inner_z) = if self.thick {
+            (logical_z / self.block[2], logical_z % self.block[2])
+        } else {
+            if logical_z >= self.slices {
+                return None;
+            }
+            (logical_z, 0)
+        };
+        if let Some(config) = self.render_xor {
+            let at = config.offset(0, y as usize) as u64;
+            return Some(AxisTerm {
+                add: at & !0xffff,
+                xor: (at & 0xffff) as u32,
+            });
+        }
+        let slice_base = u64::from(phys_slice) * self.slice_size;
+        if self.exact_64k_xor() {
+            let row =
+                u64::from(y / self.block[1]) * u64::from((m.pitch / self.block[0]).max(1)) * 65536;
+            if self.desc.swizzle.0 != 27 && !m.in_tail {
+                let inner = self.pattern[1].get((y % self.block[1]) as usize).copied()?;
+                return Some(AxisTerm {
+                    add: slice_base + m.offset + row,
+                    xor: fold_bank_bits(inner),
+                });
+            }
+            let (_, y_terms, tail_origins) = r_x_terms(self.desc.element_bytes)?;
+            let mut xor = r_x_xor(y_terms, y) ^ slice_bank_xor(phys_slice);
+            if m.in_tail {
+                let origin = tail_origins.get(mip.checked_sub(self.first_tail_mip)? as usize)?;
+                xor ^= *origin as u32;
+                return Some(AxisTerm {
+                    add: slice_base,
+                    xor,
+                });
+            }
+            return Some(AxisTerm {
+                add: slice_base + m.offset + row,
+                xor,
+            });
+        }
+        let base = slice_base + m.offset;
+        if self.desc.swizzle == Swizzle::LINEAR {
+            return Some(AxisTerm {
+                add: base + u64::from(y) * u64::from(m.pitch) * u64::from(self.desc.element_bytes),
+                xor: 0,
+            });
+        }
+        let ty = y + m.tail_y;
+        let by = ty / self.block[1];
+        let mut xor = self.pattern[1]
+            .get((ty % self.block[1]) as usize)
+            .copied()
+            .unwrap_or(0)
+            | self.pattern[2].get(inner_z as usize).copied().unwrap_or(0);
+        if self.approximate_xor() {
+            let bz = if self.thick { phys_slice } else { 0 };
+            xor ^= ((by ^ bz) & 3) << 8;
+        }
+        let row = if m.in_tail {
+            0
+        } else {
+            u64::from(by) * u64::from((m.pitch / self.block[0]).max(1)) * self.alignment
+        };
+        Some(AxisTerm {
+            add: base + row,
+            xor,
+        })
+    }
+
+    /// The X modes [`Self::element_offset`] only approximates. Its bank bits
+    /// (8, 9) stay inside a 4 or 64 KiB block, so the XOR always applies.
+    fn approximate_xor(&self) -> bool {
+        self.desc.swizzle.is_xor() && self.alignment >= 4096
+    }
+
     /// Detile a single `(mip, slice)` from tiled surface bytes into tightly packed rows.
     pub fn detile_mip(
         &self,
@@ -1663,35 +1905,10 @@ impl SurfaceLayout {
         tiled: &[u8],
         linear: &mut [u8],
     ) -> Result<(), LayoutError> {
-        let m = self.mips.get(mip as usize).ok_or(LayoutError::Invalid)?;
-        let bpp = self.desc.element_bytes as usize;
-        let need = (m.width as usize)
-            .checked_mul(m.height as usize)
-            .and_then(|v| v.checked_mul(m.depth as usize))
-            .and_then(|v| v.checked_mul(bpp))
-            .ok_or(LayoutError::Invalid)?;
-        if linear.len() < need {
-            return Err(LayoutError::TooSmall);
-        }
-        for z in 0..m.depth {
-            for y in 0..m.height {
-                for x in 0..m.width {
-                    let src_off = self
-                        .element_offset(mip, slice, x, y, z)
-                        .ok_or(LayoutError::Invalid)? as usize;
-                    if src_off + bpp > tiled.len() {
-                        return Err(LayoutError::TooSmall);
-                    }
-                    let dst_off = (((z * m.height + y) * m.width + x) as usize) * bpp;
-                    linear[dst_off..dst_off + bpp].copy_from_slice(&tiled[src_off..src_off + bpp]);
-                }
-            }
-        }
-        Ok(())
+        self.detile_mip_simd(mip, slice, tiled, linear).map(drop)
     }
 
-    /// SIMD-accelerated coalesced-run detile (uses AVX-512 / AVX2 block copies when available,
-    /// with fault-safe bounds checking so partial/streaming tails never panic).
+    /// Detile by runs of contiguous elements, on several threads for large mips.
     pub fn detile_mip_simd(
         &self,
         mip: u32,
@@ -1712,35 +1929,16 @@ impl SurfaceLayout {
             return Err(LayoutError::Invalid);
         }
         let dst = linear.get_mut(..bytes).ok_or(LayoutError::TooSmall)?;
-        // Like vodka's large mip path, split complete rows among workers.
-        // Coalesce while copying instead of allocating a run table that can
-        // dwarf the image. Each band writes only its own disjoint slice.
+        let columns = Columns::new(self, m);
+        // Split complete rows among workers. Each band writes only its own disjoint slice.
         let copy = |first: usize, band: &mut [u8]| -> Result<(), LayoutError> {
             for (i, out) in band.chunks_exact_mut(row).enumerate() {
                 let y = ((first + i) % m.height as usize) as u32;
                 let z = ((first + i) / m.height as usize) as u32;
-                let mut start = 0usize;
-                let mut src = 0usize;
-                for x in 0..m.width {
-                    let offset = self
-                        .element_offset(mip, slice, x, y, z)
-                        .ok_or(LayoutError::Invalid)? as usize;
-                    let at = x as usize * bpp;
-                    if x == 0 {
-                        src = offset;
-                    } else if offset.checked_sub(src) != Some(at - start) {
-                        let run = tiled
-                            .get(src..src.saturating_add(at - start))
-                            .ok_or(LayoutError::TooSmall)?;
-                        safe_copy_blocks(run, &mut out[start..at]);
-                        start = at;
-                        src = offset;
-                    }
-                }
-                let run = tiled
-                    .get(src..src.saturating_add(row - start))
-                    .ok_or(LayoutError::TooSmall)?;
-                safe_copy_blocks(run, &mut out[start..]);
+                let y = self.y_term(mip, slice, y, z).ok_or(LayoutError::Invalid)?;
+                columns.walk(y, |at, linear_at, len| {
+                    copy_run(tiled, at, out, linear_at, len)
+                })?;
             }
             Ok(())
         };
@@ -1792,22 +1990,147 @@ impl SurfaceLayout {
         if linear.len() < need {
             return Err(LayoutError::TooSmall);
         }
-        for z in 0..m.depth {
-            for y in 0..m.height {
-                for x in 0..m.width {
-                    let dst_off = self
-                        .element_offset(mip, slice, x, y, z)
-                        .ok_or(LayoutError::Invalid)? as usize;
-                    if dst_off + bpp > tiled.len() {
-                        return Err(LayoutError::TooSmall);
-                    }
-                    let src_off = (((z * m.height + y) * m.width + x) as usize) * bpp;
-                    tiled[dst_off..dst_off + bpp].copy_from_slice(&linear[src_off..src_off + bpp]);
-                }
-            }
+        if need == 0 {
+            return Ok(());
+        }
+        let columns = Columns::new(self, m);
+        let row = m.width as usize * bpp;
+        for (i, src) in linear[..need].chunks_exact(row).enumerate() {
+            let y = (i % m.height as usize) as u32;
+            let z = (i / m.height as usize) as u32;
+            let y = self.y_term(mip, slice, y, z).ok_or(LayoutError::Invalid)?;
+            columns.walk(y, |at, linear_at, len| {
+                copy_run(src, linear_at, tiled, at, len)
+            })?;
         }
         Ok(())
     }
+}
+
+/// One coordinate's part of an element address (`SurfaceLayout::x_term`).
+#[derive(Debug, Clone, Copy)]
+struct AxisTerm {
+    add: u64,
+    xor: u32,
+}
+
+impl AxisTerm {
+    #[inline]
+    fn at(self, y: AxisTerm) -> usize {
+        (self.add + y.add + u64::from(self.xor ^ y.xor)) as usize
+    }
+}
+
+/// The S_T/D_T bank fold; XOR-linear, so it can be applied per axis.
+fn fold_bank_bits(inner: u32) -> u32 {
+    inner ^ ((inner & 0x2000) >> 1) ^ ((inner & 0x4000) >> 3) ^ ((inner & 0x8000) >> 5)
+}
+
+fn r_x_xor(terms: &[u64; 10], coord: u32) -> u32 {
+    terms
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| coord & (1 << i) != 0)
+        .fold(0, |v, (_, &t)| v ^ t as u32)
+}
+
+fn slice_bank_xor(slice: u32) -> u32 {
+    ((slice & 1) << 11) | ((slice & 2) << 9) | ((slice & 4) << 7)
+}
+
+/// A mip's column table, with the longest power-of-two run of elements that
+/// is contiguous in every row whose terms leave the run's bits alone.
+struct Columns {
+    each: Vec<AxisTerm>,
+    /// The first column of each whole run.
+    heads: Vec<AxisTerm>,
+    run: usize,
+    bpp: usize,
+}
+
+impl Columns {
+    fn new(layout: &SurfaceLayout, m: &MipLayout) -> Self {
+        let bpp = layout.desc.element_bytes as usize;
+        let each: Vec<_> = (0..m.width).map(|x| layout.x_term(m, x)).collect();
+        let mut run = 256 / bpp;
+        // Checked against the table itself, so no mode can be assumed wrong.
+        while run > 1
+            && !each.chunks_exact(run).all(|c| {
+                c[0].xor as usize % (run * bpp) == 0
+                    && c.iter()
+                        .enumerate()
+                        .all(|(i, t)| t.add == c[0].add && t.xor == c[0].xor + (i * bpp) as u32)
+            })
+        {
+            run /= 2;
+        }
+        let heads = each.chunks_exact(run).map(|c| c[0]).collect();
+        Self {
+            each,
+            heads,
+            run,
+            bpp,
+        }
+    }
+
+    /// Calls `copy(tiled offset, row offset, bytes)` over one row.
+    #[inline]
+    fn walk(
+        &self,
+        y: AxisTerm,
+        mut copy: impl FnMut(usize, usize, usize) -> Result<(), LayoutError>,
+    ) -> Result<(), LayoutError> {
+        let len = self.run * self.bpp;
+        // A row term inside the run would reorder it: go element by element.
+        let whole = if y.xor as usize % len == 0 {
+            self.heads.len()
+        } else {
+            0
+        };
+        // Constant lengths, so each copy is a few moves and not a `memcpy`.
+        macro_rules! runs {
+            ($n:expr) => {
+                for (i, x) in self.heads[..whole].iter().enumerate() {
+                    copy(x.at(y), i * $n, $n)?;
+                }
+            };
+        }
+        match len {
+            1 => runs!(1),
+            2 => runs!(2),
+            4 => runs!(4),
+            8 => runs!(8),
+            16 => runs!(16),
+            32 => runs!(32),
+            64 => runs!(64),
+            128 => runs!(128),
+            _ => runs!(256),
+        }
+        for (i, x) in self.each.iter().enumerate().skip(whole * self.run) {
+            copy(x.at(y), i * self.bpp, self.bpp)?;
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn copy_run(
+    src: &[u8],
+    from: usize,
+    dst: &mut [u8],
+    to: usize,
+    len: usize,
+) -> Result<(), LayoutError> {
+    let src = from
+        .checked_add(len)
+        .and_then(|end| src.get(from..end))
+        .ok_or(LayoutError::TooSmall)?;
+    let dst = to
+        .checked_add(len)
+        .and_then(|end| dst.get_mut(to..end))
+        .ok_or(LayoutError::TooSmall)?;
+    dst.copy_from_slice(src);
+    Ok(())
 }
 
 /// Validates pitched 2D/3D volume copy geometry against overflow and
@@ -1902,6 +2225,170 @@ unsafe fn copy_blocks_avx2(src: *const u8, dst: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test --release -p strata-formats bench_detile -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing"]
+    fn bench_detile_and_retile() {
+        for (name, sw, eb, w, h) in [
+            ("64K_S  bpp4 ", Swizzle::SW_64KB_S, 4, 1024, 1024),
+            ("64K_R_X bpp4", Swizzle::SW_64KB_R_X, 4, 1024, 1024),
+            ("64K_S  bpp16", Swizzle::SW_64KB_S, 16, 512, 512),
+            ("4K_S   bpp1 ", Swizzle::SW_4KB_S, 1, 1280, 720),
+            ("LINEAR bpp4 ", Swizzle::LINEAR, 4, 1024, 1024),
+        ] {
+            let l = SurfaceLayout::compute(&SurfaceDesc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips: 1,
+                element_bytes: eb,
+                block_dim: 1,
+                samples: 1,
+                swizzle: sw,
+            })
+            .unwrap();
+            let mut tiled = vec![1u8; l.total_size as usize];
+            let mut linear = vec![2u8; (w * h * eb) as usize];
+            let n = 20;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                l.detile_mip_simd(0, 0, &tiled, &mut linear).unwrap();
+                std::hint::black_box(&linear);
+            }
+            let d = t.elapsed() / n;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                l.retile_mip(0, 0, &linear, &mut tiled).unwrap();
+                std::hint::black_box(&tiled);
+            }
+            println!("{name} detile {d:?} retile {:?}", t.elapsed() / n);
+        }
+    }
+
+    /// The per-axis copies against `element_offset`, over every mode, element
+    /// size, mip (tails included), slice and odd dimension.
+    #[test]
+    fn run_copies_match_element_offset_everywhere() {
+        let mut checked = 0;
+        let noise: Vec<u8> = (0..16u32 << 20)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 21) as u8)
+            .collect();
+        for sw in [0, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 23, 24, 25, 26, 27] {
+            for eb in [1u32, 2, 4, 8, 16] {
+                for (dimension, width, height, depth, mips, samples) in [
+                    (Dimension::Tex2d, 1, 1, 1, 1, 1),
+                    (Dimension::Tex2d, 67, 35, 1, 1, 1),
+                    (Dimension::Tex2d, 269, 261, 2, 1, 1),
+                    (Dimension::Tex2d, 265, 135, 1, 9, 1),
+                    (Dimension::Tex2d, 128, 128, 5, 8, 1),
+                    (Dimension::Tex2d, 130, 70, 1, 1, 4),
+                    (Dimension::Tex1d, 700, 1, 2, 10, 1),
+                    (Dimension::Tex3d, 37, 41, 19, 1, 1),
+                    (Dimension::Tex3d, 69, 38, 11, 7, 1),
+                ] {
+                    let Ok(mut l) = SurfaceLayout::compute(&SurfaceDesc {
+                        dimension,
+                        width,
+                        height,
+                        depth,
+                        mips,
+                        element_bytes: eb,
+                        block_dim: 1,
+                        samples,
+                        swizzle: Swizzle(sw),
+                    }) else {
+                        continue;
+                    };
+                    check_runs(&l, &noise);
+                    checked += 1;
+                    // Block-compressed dimensions.
+                    l.desc.block_dim = 4;
+                    if let Ok(bc) = SurfaceLayout::compute(&l.desc) {
+                        check_runs(&bc, &noise);
+                    }
+                }
+            }
+        }
+        for config in [
+            RenderPipeConfig::Pipes8Packers4,
+            RenderPipeConfig::Pipes32Packers8,
+        ] {
+            let mut l = SurfaceLayout::compute(&SurfaceDesc {
+                dimension: Dimension::Tex2d,
+                width: 256,
+                height: 256,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block_dim: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_R_X,
+            })
+            .unwrap();
+            l.configure_render_xor(config);
+            assert!(l.render_xor.is_some());
+            check_runs(&l, &noise);
+        }
+        assert!(checked > 400, "{checked}");
+    }
+
+    fn check_runs(l: &SurfaceLayout, noise: &[u8]) {
+        let bpp = l.desc.element_bytes as usize;
+        for (mip, m) in l.mips.iter().enumerate() {
+            let mip = mip as u32;
+            let slices = if l.desc.dimension == Dimension::Tex3d {
+                1
+            } else {
+                l.slices
+            };
+            for slice in 0..slices {
+                let bytes = (m.width * m.height * m.depth) as usize * bpp;
+                let mut offsets = Vec::with_capacity(bytes / bpp);
+                for z in 0..m.depth {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            offsets.extend(
+                                l.element_offset(mip, slice, x, y, z).map(|at| at as usize),
+                            );
+                        }
+                    }
+                }
+                // Where the reference has no address, neither has a copy.
+                if offsets.len() != bytes / bpp {
+                    let (tiled, mut got) = (vec![0; 1 << 24], vec![0; bytes]);
+                    assert!(l.detile_mip_simd(mip, slice, &tiled, &mut got).is_err());
+                    continue;
+                }
+                let end = offsets.iter().max().unwrap() + bpp;
+                // Two stretches of one noise buffer, made once: per case it
+                // is most of an unoptimised run.
+                let tiled = &noise[..end];
+                let linear = &noise[noise.len() - bytes..];
+                let mut want_linear = vec![0; bytes];
+                let mut want_tiled = tiled.to_vec();
+                for (i, &at) in offsets.iter().enumerate() {
+                    want_linear[i * bpp..][..bpp].copy_from_slice(&tiled[at..at + bpp]);
+                    want_tiled[at..at + bpp].copy_from_slice(&linear[i * bpp..][..bpp]);
+                }
+                let what = || format!("{:?} mip {mip} slice {slice}", l.desc);
+                let mut got = vec![0; bytes];
+                l.detile_mip_simd(mip, slice, tiled, &mut got).unwrap();
+                assert!(got == want_linear, "detile {}", what());
+                let mut got = tiled.to_vec();
+                l.retile_mip(mip, slice, linear, &mut got).unwrap();
+                assert!(got == want_tiled, "retile {}", what());
+                // One byte short of the furthest element must still fail.
+                assert_eq!(
+                    l.detile_mip_simd(mip, slice, &tiled[..end - 1], &mut want_linear),
+                    Err(LayoutError::TooSmall),
+                    "{}",
+                    what()
+                );
+            }
+        }
+    }
 
     #[test]
     fn format_table_covers_bc_and_uncompressed() {
@@ -2091,5 +2578,164 @@ mod tests {
         assert_eq!(small_layout.first_tail_mip, 0);
         assert_eq!(small_layout.total_size, 65536);
         assert!(small_layout.mips[0].in_tail);
+    }
+
+    fn scatter_bits(mut coord: u32, mut mask: u32) -> u32 {
+        let mut out = 0u32;
+        while mask != 0 {
+            let lsb = mask.isolate_lowest_one();
+            if coord & 1 != 0 {
+                out |= lsb;
+            }
+            coord >>= 1;
+            mask ^= lsb;
+        }
+        out
+    }
+
+    #[test]
+    fn sw4kb_address_matches_element_offset_for_body_tail_and_slices() {
+        for element_bytes in [1u32, 2, 4, 8, 16] {
+            let layout = SurfaceLayout::compute(&SurfaceDesc {
+                dimension: Dimension::Tex2d,
+                width: 129,
+                height: 67,
+                depth: 3,
+                mips: 6,
+                element_bytes,
+                block_dim: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            })
+            .unwrap();
+            assert_eq!(layout.sw4kb_address(0, 3), None);
+            assert_eq!(layout.sw4kb_address(6, 0), None);
+            for slice in 0..3u32 {
+                for (mip, m) in layout.mips.iter().enumerate() {
+                    let addr = layout.sw4kb_address(mip as u32, slice).unwrap();
+                    let block_w = 1u32 << addr.x_shift;
+                    let block_h = 1u32 << addr.y_shift;
+                    let expected_size = if m.in_tail {
+                        4096
+                    } else {
+                        u64::from(m.pitch) * u64::from(m.rows) * u64::from(element_bytes)
+                    };
+                    assert_eq!(addr.size, expected_size);
+                    for y in [0, m.height / 2, m.height - 1] {
+                        for x in [0, m.width / 2, m.width - 1] {
+                            let tx = x + addr.tail_x;
+                            let ty = y + addr.tail_y;
+                            let block = u64::from(ty / block_h) * u64::from(addr.pitch_blocks)
+                                + u64::from(tx / block_w);
+                            let in_block = scatter_bits(tx & (block_w - 1), addr.x_mask)
+                                | scatter_bits(ty & (block_h - 1), addr.y_mask);
+                            let computed = addr.offset + block * 4096 + u64::from(in_block);
+                            assert_eq!(
+                                computed,
+                                layout.element_offset(mip as u32, slice, x, y, 0).unwrap(),
+                                "eb={element_bytes} slice={slice} mip={mip} ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Reject non-SW_4KB_S and 3D layouts.
+        let sw64 = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block_dim: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert_eq!(sw64.sw4kb_address(0, 0), None);
+        let tex3d = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex3d,
+            width: 32,
+            height: 32,
+            depth: 16,
+            mips: 1,
+            element_bytes: 4,
+            block_dim: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .unwrap();
+        assert_eq!(tex3d.sw4kb_address(0, 0), None);
+    }
+
+    #[test]
+    fn thick_3d_slabs_repeat_whole_mip_chain_and_match_gfx10_addresses() {
+        // 64x64x32 RGBA8 full chain: 2 slabs of 16 slices.
+        let full = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex3d,
+            width: 64,
+            height: 64,
+            depth: 32,
+            mips: 7,
+            element_bytes: 4,
+            block_dim: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert_eq!(full.block, [32, 32, 16]);
+        assert_eq!(full.first_tail_mip, 2);
+        assert_eq!(full.slices, 2);
+        assert_eq!(full.slice_size, 0x60000);
+        assert_eq!(full.total_size, 0xc0000);
+        assert_eq!(full.element_offset(2, 0, 0, 0, 0), Some(0x8000));
+        assert_eq!(full.element_offset(1, 0, 0, 0, 0), Some(0x10000));
+        assert_eq!(full.element_offset(0, 0, 0, 0, 0), Some(0x20000));
+        assert_eq!(full.element_offset(0, 0, 0, 0, 16), Some(0x80000));
+
+        // 16x16x64 deep tail repeats in every 16-slice slab.
+        let deep = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex3d,
+            width: 16,
+            height: 16,
+            depth: 64,
+            mips: 7,
+            element_bytes: 4,
+            block_dim: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert_eq!(deep.first_tail_mip, 0);
+        assert_eq!(deep.slices, 4);
+        assert_eq!(deep.slice_size, 0x10000);
+        assert_eq!(deep.total_size, 0x40000);
+        assert_eq!(deep.element_offset(0, 0, 0, 0, 16), Some(0x18000));
+        assert_eq!(deep.element_offset(0, 0, 0, 0, 48), Some(0x38000));
+
+        // 61x53x31 BC 16-byte blocks far corner.
+        let bc = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex3d,
+            width: 61,
+            height: 53,
+            depth: 31,
+            mips: 6,
+            element_bytes: 16,
+            block_dim: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert_eq!(bc.element_offset(0, 0, 15, 13, 30), Some(0x3fee0));
+
+        // Round-trip retile -> detile across slab boundary.
+        let linear_len = (64 * 64 * 32 * 4) as usize;
+        let src: Vec<u8> = (0..linear_len).map(|i| (i * 29 + 3) as u8).collect();
+        let mut tiled = vec![0u8; full.total_size as usize];
+        full.retile_mip(0, 0, &src, &mut tiled).unwrap();
+        let mut dst = vec![0u8; linear_len];
+        full.detile_mip(0, 0, &tiled, &mut dst).unwrap();
+        assert_eq!(src, dst);
     }
 }

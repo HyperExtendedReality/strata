@@ -184,6 +184,31 @@ pub fn redirect(dst: usize, len: usize, views: impl Fn(u64) -> Vec<u64>) -> Vec<
     out
 }
 
+/// Logs (the first 64 times) a page that gains a view while another view still
+/// shows it: views are copies here, so the title's writes through one do not
+/// reach the other, where on the console both are the same memory. Evidence for
+/// the crash at game+0x4e9b54a, a heap node read as zeros.
+fn note_aliased(space: &AddressSpace, pfn: u64, va: u64) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    static ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let others: Vec<u64> = space
+        .views_of_physical_page(pfn)
+        .iter()
+        .copied()
+        .filter(|&v| v & !(PAGE as u64 - 1) != va)
+        .collect();
+    if others.is_empty() {
+        return;
+    }
+    let n = ALIASED.fetch_add(1, Ordering::Relaxed) + 1;
+    if SAID.fetch_add(1, Ordering::Relaxed) < 64 || n.is_power_of_two() {
+        crate::crash::log_line(&format!(
+            "physical page {pfn:#x} shown at {va:#x} while also at {others:x?} ({n} such views so far)"
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,31 +238,5 @@ mod tests {
         // SAFETY: a home is 64 KiB.
         assert_eq!(unsafe { *(at as *const u8).add(9) }, 3);
         free(pfn);
-    }
-}
-
-/// Logs (the first 64 times) a page that gains a view while another view
-/// still shows it: views are copies here, so the title's writes through one
-/// do not reach the other, where on the console both are the same memory
-/// (MiniXS maps every view of a page from one section for this). Evidence
-/// for the crash at game+0x4e9b54a, a heap node read as zeros.
-fn note_aliased(space: &AddressSpace, pfn: u64, va: u64) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static SAID: AtomicU32 = AtomicU32::new(0);
-    static ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let others: Vec<u64> = space
-        .views_of_physical_page(pfn)
-        .iter()
-        .copied()
-        .filter(|&v| v & !(PAGE as u64 - 1) != va)
-        .collect();
-    if others.is_empty() {
-        return;
-    }
-    let n = ALIASED.fetch_add(1, Ordering::Relaxed) + 1;
-    if SAID.fetch_add(1, Ordering::Relaxed) < 64 || n.is_power_of_two() {
-        crate::crash::log_line(&format!(
-            "physical page {pfn:#x} shown at {va:#x} while also at {others:x?} ({n} such views so far)"
-        ));
     }
 }

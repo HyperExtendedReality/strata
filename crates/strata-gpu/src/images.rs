@@ -253,8 +253,8 @@ pub struct GpuImage {
     pub mips: u32,
     /// Created with `STORAGE` usage (and identity views).
     pub storage: bool,
-    /// Optional suballocator slot tracked by [`crate::image_pool::SmallImageSuballocator`].
-    pub pooled_slot: Option<crate::image_pool::PooledImageSlot>,
+    /// Its place in memory it shares with others (`memory` is null then).
+    pub pooled_slot: Option<crate::image_heap::HeapSlot>,
     /// The swizzle of the sampled views.
     pub components: vk::ComponentMapping,
     /// The other encoding of the same texels ([`srgb_twin_format`]) the
@@ -264,20 +264,22 @@ pub struct GpuImage {
     /// same image and memory (owned by this one), only the views its own.
     pub twin: Option<Box<GpuImage>>,
     /// Sampled views of this image in another descriptor's swizzle (and
-    /// format: this one's or [`Self::twin_format`]), made on first need: a
-    /// T# that samples a render target or UAV reads it through its own
-    /// `dst_sel` (XSEmu builds each view from its descriptor), not the
-    /// writer's identity mapping (the glyph atlas: R8 with alpha = red).
+    /// format: this one's or [`Self::twin_format`]), made on first need: a T#
+    /// that samples a render target or UAV reads it through its own `dst_sel`,
+    /// not the writer's identity mapping (the glyph atlas: R8 with alpha =
+    /// red).
     pub swizzled: Option<Box<GpuImage>>,
-    /// Storage views of a block-compressed image in the uncompressed format
-    /// of its blocks (`[2D (layer 0), 2D array]` of level 0), one element a
-    /// 4x4 block: PengVIn's `BLOCK_TEXEL_VIEW_COMPATIBLE` storage images.
+    /// Storage views of a block-compressed image in the uncompressed format of its blocks (`[2D
+    /// (layer 0), 2D array]` of level 0), one element a 4x4 block: `BLOCK_TEXEL_VIEW_COMPATIBLE`
+    /// storage images.
     pub block_views: [Option<vk::ImageView>; 2],
+    /// `R64_UINT` storage views (`[2D (layer 0), 2D array]` of level 0) of
+    /// an image of two 32-bit channels: 64-bit image atomics need them.
+    pub atomic_views: [Option<vk::ImageView>; 2],
 }
 
-/// The uncompressed format a block of `format` is stored to as
-/// (`R32G32_UINT` for 8-byte blocks, `R32G32B32A32_UINT` for 16-byte ones;
-/// PengVIn `raw_uint_storage_format`).
+/// The uncompressed format a block of `format` is stored to as (`R32G32_UINT`
+/// for 8-byte blocks, `R32G32B32A32_UINT` for 16-byte ones).
 pub fn block_storage_format(format: vk::Format) -> Option<vk::Format> {
     if !crate::texture::is_block_compressed(format) {
         return None;
@@ -296,6 +298,15 @@ impl GpuImage {
         match dim {
             ImageDim::D2 => self.block_views[0],
             ImageDim::D2Array => self.block_views[1],
+            _ => None,
+        }
+    }
+
+    /// The `R64_UINT` view for a 64-bit atomic of class `dim`, if it has one.
+    pub fn atomic_view_for(&self, dim: ImageDim) -> Option<vk::ImageView> {
+        match dim {
+            ImageDim::D2 => self.atomic_views[0],
+            ImageDim::D2Array => self.atomic_views[1],
             _ => None,
         }
     }
@@ -370,6 +381,8 @@ pub fn level_extent(width: u32, height: u32, m: u32) -> (u32, u32) {
 pub struct ImageBindings {
     pub textures: Vec<Option<(vk::ImageView, Option<vk::Sampler>, ImageDim)>>,
     pub storage: Vec<Option<(vk::ImageView, ImageDim)>>,
+    /// The looked-up table the shaders use ([`crate::texture::LookupRef`]).
+    pub lookup: Option<crate::texture::LookupRef>,
 }
 
 impl ImageBindings {
@@ -509,6 +522,23 @@ pub fn plan_depth_shadow_sync(
     Some((spec, emit_aliasing, use_frag_depth_pass))
 }
 
+/// Probes optimal-tiling attachment+sampling support for formats that vary by GPU
+/// generation (`E5B9G9R9_UFLOAT_PACK32` on RDNA1, `D16_UNORM_S8_UINT` across
+/// vendors).
+pub fn format_optimal_attachment_capable(
+    props: vk::FormatProperties,
+    is_depth_stencil: bool,
+) -> bool {
+    let attachment = if is_depth_stencil {
+        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+    } else {
+        vk::FormatFeatureFlags::COLOR_ATTACHMENT
+    };
+    props
+        .optimal_tiling_features
+        .contains(attachment | vk::FormatFeatureFlags::SAMPLED_IMAGE)
+}
+
 pub fn aspect_of(format: vk::Format) -> vk::ImageAspectFlags {
     match format {
         vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => {
@@ -632,9 +662,7 @@ impl ComputeRunner {
             flags
         };
         // A block-compressed image stored to: written through views in the
-        // uncompressed format of its blocks (PengVIn `compute_create_params`:
-        // BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE with
-        // STORAGE usage). Not for 3D images of 16-byte blocks (as PengVIn).
+        // uncompressed format of its blocks. Not for 3D images of 16-byte blocks.
         let block_format = block_storage_format(format).filter(|&b| {
             spec.storage
                 && !matches!(spec.shape, ImageShape::D3 { .. } | ImageShape::Cube { .. })
@@ -645,6 +673,21 @@ impl ComputeRunner {
                 | vk::ImageCreateFlags::BLOCK_TEXEL_VIEW_COMPATIBLE
                 | vk::ImageCreateFlags::MUTABLE_FORMAT
                 | vk::ImageCreateFlags::EXTENDED_USAGE
+        } else {
+            flags
+        };
+        // Two 32-bit channels are also one 64-bit texel to an atomic.
+        let atomic_format = (spec.storage
+            && self.optional.image_int64_atomics
+            && matches!(format, vk::Format::R32G32_SFLOAT | vk::Format::R32G32_UINT)
+            && matches!(spec.shape, ImageShape::D2 { .. })
+            && self.format_supports(
+                vk::Format::R64_UINT,
+                vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC,
+            ))
+        .then_some(vk::Format::R64_UINT);
+        let flags = if atomic_format.is_some() {
+            flags | vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
         } else {
             flags
         };
@@ -666,6 +709,7 @@ impl ComputeRunner {
             let mut view_formats = vec![format];
             view_formats.extend(twin_format);
             view_formats.extend(block_format);
+            view_formats.extend(atomic_format);
             let mut format_list =
                 vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
             let ci = vk::ImageCreateInfo::default()
@@ -698,34 +742,13 @@ impl ComputeRunner {
                     return Err(e);
                 }
             };
-            let pooled_slot = if crate::image_pool::SmallImageSuballocator::eligible(req.size) {
-                Some(
-                    self.image_pool
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .allocate(req.size, req.alignment, mem_type),
-                )
-            } else {
-                None
-            };
-            let memory = match {
-                let alloc_ci = vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mem_type);
-                self.alloc_memory_with_retry(&alloc_ci, &mut || self.emergency_reclaim())
-            } {
+            let memory = match self.bind_new_image(image, &req, mem_type) {
                 Ok(m) => m,
                 Err(e) => {
-                    if let Some(slot) = pooled_slot {
-                        let mut pool = self.image_pool.lock().unwrap_or_else(|e| e.into_inner());
-                        pool.retire(0, slot);
-                        pool.collect(u64::MAX);
-                    }
                     self.device.destroy_image(image, None);
                     return Err(e);
                 }
             };
-            self.device.bind_image_memory(image, memory, 0)?;
             let view_aspect = data_aspect(format);
             let depth = spec.shape.depth();
             let mut created_views: Vec<vk::ImageView> = Vec::with_capacity(4);
@@ -917,20 +940,20 @@ impl ComputeRunner {
                     for v in created_views {
                         self.device.destroy_image_view(v, None);
                     }
-                    if let Some(slot) = pooled_slot {
-                        let mut pool = self.image_pool.lock().unwrap_or_else(|e| e.into_inner());
-                        pool.retire(0, slot);
-                        pool.collect(u64::MAX);
-                    }
                     self.device.destroy_image(image, None);
-                    self.device.free_memory_counted(memory, None);
+                    self.free_image_memory(memory.own, memory.slot);
                     return Err(error.into());
                 }
             };
             // Level 0 in the block format, storage-only (an uncompressed
             // view of a block-texel-compatible image holds one level).
             let mut block_views = [None, None];
-            if let Some(bf) = block_format {
+            let mut atomic_views = [None, None];
+            for (views, vf) in [
+                (&mut block_views, block_format),
+                (&mut atomic_views, atomic_format),
+            ] {
+                let Some(vf) = vf else { continue };
                 let mut storage_only =
                     vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
                 for (slot, (ty, count)) in [
@@ -943,7 +966,7 @@ impl ComputeRunner {
                     let ci = vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(ty)
-                        .format(bf)
+                        .format(vf)
                         .subresource_range(
                             vk::ImageSubresourceRange::default()
                                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -951,12 +974,12 @@ impl ComputeRunner {
                                 .layer_count(count),
                         )
                         .push_next(&mut storage_only);
-                    block_views[slot] = self.device.create_image_view(&ci, None).ok();
+                    views[slot] = self.device.create_image_view(&ci, None).ok();
                 }
             }
             Ok(GpuImage {
                 image,
-                memory,
+                memory: memory.own,
                 view,
                 depth_stencil_attachment_view,
                 alt_views,
@@ -966,12 +989,13 @@ impl ComputeRunner {
                 shape: spec.shape,
                 mips,
                 storage: spec.storage,
-                pooled_slot,
+                pooled_slot: memory.slot,
                 components,
                 twin_format,
                 twin: None,
                 swizzled: None,
                 block_views,
+                atomic_views,
             })
         }
     }
@@ -1131,6 +1155,7 @@ impl ComputeRunner {
             twin: None,
             swizzled: None,
             block_views: [None, None],
+            atomic_views: [None, None],
         })
     }
 
@@ -1158,7 +1183,7 @@ impl ComputeRunner {
             let result = self.one_shot(|dev, cmd| {
                 record_image_upload(dev, cmd, img, staging.buffer, &layout.copies);
             });
-            self.free_bda_buffer(staging);
+            self.recycle_staging_buffer(staging);
             return result;
         }
         let regions = copy_regions(img, tight.len(), block);
@@ -1203,7 +1228,7 @@ impl ComputeRunner {
                 vk::ImageLayout::GENERAL,
             );
         });
-        self.free_bda_buffer(staging);
+        self.recycle_staging_buffer(staging);
         result
     }
 
@@ -1279,29 +1304,9 @@ impl ComputeRunner {
     }
 
     /// Returns a host-visible staging `BdaBuffer` to the batch's pending list
-    /// (if a batch is open) or directly to `staging_pool` (up to 32 buffers /
+    /// (if a batch is open) or directly to `staging_pool` (up to 64 buffers /
     /// 64 MiB), avoiding per-upload `vkAllocateMemory`/`vkFreeMemory` stalls.
     pub(crate) fn recycle_staging_buffer(&self, buf: crate::runner::BdaBuffer) {
-        if let Some(buf) = self.keep_buffer_while_pending(buf) {
-            self.recycle_or_free_staging_buffer(buf);
-        }
-    }
-
-    /// Pushes a completed host-visible staging buffer back into `staging_pool`
-    /// if under budget, otherwise frees it via `free_bda_buffer`.
-    pub(crate) fn recycle_or_free_staging_buffer(&self, buf: crate::runner::BdaBuffer) {
-        const MAX_POOL_BUFFERS: usize = 32;
-        const MAX_POOL_BYTES: u64 = 64 * 1024 * 1024;
-        if buf.is_host_staging() {
-            let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
-            let total_bytes: u64 = pool.iter().map(|b| b.0.size).sum();
-            if pool.len() < MAX_POOL_BUFFERS
-                && total_bytes.saturating_add(buf.size) <= MAX_POOL_BYTES
-            {
-                pool.push(crate::runner::KeptBuffer(buf));
-                return;
-            }
-        }
         self.free_bda_buffer(buf);
     }
 
@@ -1581,7 +1586,7 @@ impl ComputeRunner {
                     }
                 }
             }
-            let r = copy_regions(l.image, l.tight, l.block);
+            let r = copy_regions_for_data(l.image, l.tight, l.block);
             if r.len() as u32 != l.image.mips {
                 return Err(GpuError::Unsupported("land_alias_gpu: levels not covered"));
             }
@@ -1770,11 +1775,211 @@ impl ComputeRunner {
         result
     }
 
-    /// Copies bytes `src_off..src_off + len` of `img`'s title-memory form
-    /// (its levels retiled as `xfer` says, `foot` bytes that the retile
-    /// covers whole) into `dst` at `dst_off`, all on the GPU in the open
-    /// batch: a title copy out of memory an image the GPU drew owes, without
-    /// waiting for it (vodka copies between its host resources so).
+    /// Copies the 8-bit `STENCIL` aspect of `src` (`D32_SFLOAT_S8_UINT` or
+    /// `D24_UNORM_S8_UINT`) into `dst` (`R32_SFLOAT`, widened to 32-bit raw
+    /// unsigned integer bits matching `Repack::Widen { bytes: 1 }`) entirely
+    /// on the GPU, ordered inside the open command batch when deferred.
+    pub fn copy_stencil_to_r32(&self, src: &GpuImage, dst: &GpuImage) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("copy_stencil_to_r32");
+        if !matches!(
+            src.format,
+            vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+        ) || dst.format != vk::Format::R32_SFLOAT
+            || src.width != dst.width
+            || src.height != dst.height
+            || src.mips != 1
+            || dst.mips != 1
+            || src.shape.layers() != dst.shape.layers()
+            || src.width == 0
+            || src.height == 0
+        {
+            return Err(GpuError::Unsupported(
+                "copy_stencil_to_r32: incompatible images",
+            ));
+        }
+        self.widening_copy(
+            (src, vk::ImageAspectFlags::STENCIL),
+            (dst, vk::ImageAspectFlags::COLOR),
+            4,
+            stencil_widen_words(),
+        )
+    }
+
+    /// Writes the 16-bit steps of `src` (R16_UNORM or R16_UINT) as the depth
+    /// of `dst`, a plane the title holds in 16 bits and the host in 32-bit
+    /// floats. The stencil of `dst` stays as it is.
+    pub fn copy_unorm16_to_depth32(&self, src: &GpuImage, dst: &GpuImage) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("copy_unorm16_to_depth32");
+        if !matches!(src.format, vk::Format::R16_UNORM | vk::Format::R16_UINT)
+            || !matches!(
+                dst.format,
+                vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT
+            )
+            || src.width != dst.width
+            || src.height != dst.height
+            || src.shape.layers() < dst.shape.layers()
+            || src.width == 0
+            || src.height == 0
+        {
+            return Err(GpuError::Unsupported(
+                "copy_unorm16_to_depth32: incompatible images",
+            ));
+        }
+        self.widening_copy(
+            (src, vk::ImageAspectFlags::COLOR),
+            (dst, vk::ImageAspectFlags::DEPTH),
+            2,
+            unorm16_depth_words(),
+        )
+    }
+
+    /// Copies an aspect of `src` into one of `dst` (level 0, every layer of
+    /// `dst`) through `spv`, which widens the `per_word` texels packed in
+    /// each 32-bit word to 32 bits each.
+    fn widening_copy(
+        &self,
+        (src, src_aspect): (&GpuImage, vk::ImageAspectFlags),
+        (dst, dst_aspect): (&GpuImage, vk::ImageAspectFlags),
+        per_word: u64,
+        spv: &[u32],
+    ) -> Result<(), GpuError> {
+        let layers = dst.shape.layers();
+        let texels = (src.width as u64) * (src.height as u64) * u64::from(layers);
+        let word_count = texels.div_ceil(per_word);
+        if word_count == 0 || word_count > u64::from(u32::MAX) {
+            return Err(GpuError::Unsupported("widening copy: image too large"));
+        }
+        let wg_x = word_count.div_ceil(64) as u32;
+        if wg_x > self.max_workgroup_count[0] {
+            return Err(GpuError::Unsupported(
+                "widening copy: dispatch exceeds device limit",
+            ));
+        }
+        let pipe = self.pipeline_for_now(spv, None)?;
+        let src_bytes = (word_count * 4).max(16);
+        let dst_bytes = (word_count * per_word * 4).max(16);
+        // Kept between copies: made anew, two allocations on the card each
+        // took 2% of the replay thread (run G293). The copy ends with a
+        // barrier for all that follows it.
+        let mut kept = self.widen_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, want) in kept.iter_mut().zip([src_bytes, dst_bytes]) {
+            if slot.as_ref().is_none_or(|k| k.0.size < want) {
+                if let Some(old) = slot.take() {
+                    self.free_bda_buffer(old.0);
+                }
+                *slot = Some(crate::runner::KeptBuffer(
+                    self.alloc_vram_bda_buffer(want.next_power_of_two(), &[])?,
+                ));
+            }
+        }
+        let [Some(src_kept), Some(dst_kept)] = &*kept else {
+            unreachable!("both were just made")
+        };
+        let (src_buf, dst_buf) = (&src_kept.0, &dst_kept.0);
+        let to_buf = [vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(src_aspect)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(layers),
+            )
+            .image_extent(vk::Extent3D {
+                width: src.width,
+                height: src.height,
+                depth: 1,
+            })];
+        let to_img = [vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(dst_aspect)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(layers),
+            )
+            .image_extent(vk::Extent3D {
+                width: dst.width,
+                height: dst.height,
+                depth: 1,
+            })];
+        let mut pc = [0u8; 20];
+        pc[0..8].copy_from_slice(&src_buf.bda.to_le_bytes());
+        pc[8..16].copy_from_slice(&dst_buf.bda.to_le_bytes());
+        pc[16..20].copy_from_slice(&(word_count as u32).to_le_bytes());
+        let layout = self.pipe_layout;
+        let result = self.one_shot(|dev, cmd| unsafe {
+            barrier_image(
+                dev,
+                cmd,
+                src,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+            );
+            dev.cmd_copy_image_to_buffer(
+                cmd,
+                src.image,
+                vk::ImageLayout::GENERAL,
+                src_buf.buffer,
+                &to_buf,
+            );
+            let to_compute = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_compute),
+            );
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+            dev.cmd_push_constants(cmd, layout, crate::layout::PUSH_STAGES, 0, &pc);
+            dev.cmd_dispatch(cmd, wg_x, 1, 1);
+            let to_copy = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&to_copy),
+            );
+            barrier_image(
+                dev,
+                cmd,
+                dst,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            );
+            dev.cmd_copy_buffer_to_image(
+                cmd,
+                dst_buf.buffer,
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &to_img,
+            );
+            barrier_image(
+                dev,
+                cmd,
+                dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+            );
+            let done = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&done));
+        });
+        result
+    }
+
+    /// Copies bytes `src_off..src_off + len` of `img`'s title-memory form (its
+    /// levels retiled as `xfer` says, `foot` bytes that the retile covers whole)
+    /// into `dst` at `dst_off`, all on the GPU in the open batch: a title copy
+    /// out of memory an image the GPU drew owes, without waiting for it.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_owed_range(
         &self,
@@ -1806,7 +2011,7 @@ impl ComputeRunner {
                 }
             }
         }
-        let regions = copy_regions(img, tight, block);
+        let regions = copy_regions_for_data(img, tight, block);
         if regions.len() as u32 != img.mips {
             return Err(GpuError::Unsupported("copy_owed_range: levels not covered"));
         }
@@ -2047,6 +2252,12 @@ impl ComputeRunner {
             return Ok(packed);
         }
         let regions = copy_regions(img, bytes, block);
+        // Nothing fits: zeros nobody copied would pass for the image's texels.
+        if regions.is_empty() {
+            return Err(GpuError::Unsupported(
+                "an image read shorter than its first level",
+            ));
+        }
         self.read_image_regions(img, bytes, &regions)
     }
 
@@ -2071,7 +2282,7 @@ impl ComputeRunner {
         if total == 0 {
             return Ok(vec![None; imgs.len()]);
         }
-        let staging = self.alloc_bda_buffer(total.max(4))?;
+        let staging = self.alloc_readback_buffer(total.max(4))?;
         let buffer = staging.buffer;
         let result = self.one_shot(|dev, cmd| unsafe {
             for (&(img, bytes, block), off) in imgs.iter().zip(&offsets) {
@@ -2110,7 +2321,7 @@ impl ComputeRunner {
                 })
                 .collect()
         });
-        self.free_bda_buffer(staging);
+        self.free_readback_buffer(staging);
         out
     }
 
@@ -2124,7 +2335,7 @@ impl ComputeRunner {
         len: u64,
     ) -> Result<Vec<u8>, GpuError> {
         self.flush_batch()?;
-        let staging = self.alloc_bda_buffer(len.max(4))?;
+        let staging = self.alloc_readback_buffer(len.max(4))?;
         let dst = staging.buffer;
         let result = self.one_shot(|dev, cmd| unsafe {
             let before = [vk::MemoryBarrier2::default()
@@ -2146,7 +2357,7 @@ impl ComputeRunner {
         });
         // SAFETY: the copy above finished (one_shot waits).
         let out = result.map(|()| unsafe { staging.as_slice::<u8>(len as usize).to_vec() });
-        self.free_bda_buffer(staging);
+        self.free_readback_buffer(staging);
         out
     }
 
@@ -2156,7 +2367,7 @@ impl ComputeRunner {
         bytes: usize,
         regions: &[vk::BufferImageCopy],
     ) -> Result<Vec<u8>, GpuError> {
-        let staging = self.alloc_bda_buffer(bytes.max(4) as u64)?;
+        let staging = self.alloc_readback_buffer(bytes.max(4) as u64)?;
         let buffer = staging.buffer;
         let result = self.one_shot(|dev, cmd| unsafe {
             barrier_image(
@@ -2178,7 +2389,7 @@ impl ComputeRunner {
         });
         // SAFETY: the copy above finished (one_shot waits).
         let out = result.map(|()| unsafe { staging.as_slice::<u8>(bytes).to_vec() });
-        self.free_bda_buffer(staging);
+        self.free_readback_buffer(staging);
         out
     }
 
@@ -2272,6 +2483,118 @@ impl ComputeRunner {
     /// Both images must have matching dimensions, format, and layer count.
     pub fn copy_image_level0(&self, src: &GpuImage, dst: &GpuImage) -> Result<(), GpuError> {
         self.copy_image_subresource(src, 0, 0, dst, 0, 0, src.shape.layers())
+    }
+
+    /// Copies mip `mip` (depth plane only for depth-stencil images) from a
+    /// `GENERAL`-layout `GpuImage` into a linear buffer on the GPU with no CPU
+    /// stall. Safe to invoke inside [`ComputeRunner::deferrable`].
+    pub fn copy_image_to_bda_buffer(
+        &self,
+        src: &GpuImage,
+        dst: vk::Buffer,
+        dst_offset: u64,
+        mip: u32,
+        layer_count: u32,
+    ) -> Result<(), GpuError> {
+        let raw_aspect = aspect_of(src.format);
+        let aspect = if raw_aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            raw_aspect
+        };
+        let w = (src.width >> mip).max(1);
+        let h = (src.height >> mip).max(1);
+        let depth = match src.shape {
+            ImageShape::D3 { depth } => (depth >> mip).max(1),
+            _ => 1,
+        };
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(dst_offset)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(mip)
+                    .base_array_layer(0)
+                    .layer_count(layer_count.max(1)),
+            )
+            .image_extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth,
+            });
+        self.one_shot(|dev, cmd| unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                )];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
+            dev.cmd_copy_image_to_buffer(cmd, src.image, vk::ImageLayout::GENERAL, dst, &[region]);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
+        })
+    }
+
+    /// Copies a linear buffer back into mip `mip` of a `GENERAL`-layout
+    /// `GpuImage` on the GPU with no CPU stall. Safe to invoke inside
+    /// [`ComputeRunner::deferrable`].
+    pub fn copy_bda_buffer_to_image(
+        &self,
+        src: vk::Buffer,
+        src_offset: u64,
+        dst: &GpuImage,
+        mip: u32,
+        layer_count: u32,
+    ) -> Result<(), GpuError> {
+        let raw_aspect = aspect_of(dst.format);
+        let aspect = if raw_aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            raw_aspect
+        };
+        let w = (dst.width >> mip).max(1);
+        let h = (dst.height >> mip).max(1);
+        let depth = match dst.shape {
+            ImageShape::D3 { depth } => (depth >> mip).max(1),
+            _ => 1,
+        };
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(src_offset)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(mip)
+                    .base_array_layer(0)
+                    .layer_count(layer_count.max(1)),
+            )
+            .image_extent(vk::Extent3D {
+                width: w,
+                height: h,
+                depth,
+            });
+        self.one_shot(|dev, cmd| unsafe {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                )];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
+            dev.cmd_copy_buffer_to_image(cmd, src, dst.image, vk::ImageLayout::GENERAL, &[region]);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
+        })
     }
 
     /// Copies one mip level and layer range from `src` to `dst` on the GPU.
@@ -2511,9 +2834,13 @@ impl ComputeRunner {
 
     pub fn destroy_image(&self, img: GpuImage) {
         // A batched submission may still use it: destroyed when that is done.
-        let Some(mut img) = self.keep_image_while_pending(img) else {
-            return;
-        };
+        if let Some(img) = self.keep_image_while_pending(img) {
+            self.destroy_image_now(img);
+        }
+    }
+
+    /// Destroys an image no recorded or running work uses.
+    pub(crate) fn destroy_image_now(&self, mut img: GpuImage) {
         // Its other-encoding and swizzled views go first (the image and
         // memory are this one's).
         for twin in [img.twin.take(), img.swizzled.take()].into_iter().flatten() {
@@ -2535,6 +2862,7 @@ impl ComputeRunner {
             .into_iter()
             .chain(img.alt_views.iter().copied())
             .chain(img.block_views.iter().copied())
+            .chain(img.atomic_views.iter().copied())
             .flatten()
             .map(|v| ash::vk::Handle::as_raw(v))
             .collect::<Vec<_>>();
@@ -2547,30 +2875,41 @@ impl ComputeRunner {
             for v in img.alt_views.into_iter().flatten() {
                 self.device.destroy_image_view(v, None);
             }
-            for v in img.block_views.into_iter().flatten() {
+            for v in img
+                .block_views
+                .into_iter()
+                .chain(img.atomic_views)
+                .flatten()
+            {
                 self.device.destroy_image_view(v, None);
             }
             self.device.destroy_image_view(img.view, None);
             self.device.destroy_image(img.image, None);
-            self.device.free_memory_counted(img.memory, None);
         }
-        if let Some(slot) = img.pooled_slot {
-            let mut pool = self.image_pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.retire(0, slot);
-            pool.collect(u64::MAX);
-        }
+        self.free_image_memory(img.memory, img.pooled_slot);
     }
 
     /// A sampler for an S#, with guest anisotropy bounded by the device and
     /// user settings. A depth comparison function makes a comparison sampler.
     pub fn create_sampler(&self, s: &SamplerDescriptor) -> Result<vk::Sampler, GpuError> {
         let mirror_once = self.sampler_mirror_clamp_to_edge;
-        let (mip_mode, max_lod) = match s.mip {
+        // Sanitize NaN/Inf/negative LODs & bias.
+        let min_lod = if s.min_lod.is_finite() {
+            s.min_lod.max(0.0)
+        } else {
+            0.0
+        };
+        let (mip_mode, raw_max_lod) = match s.mip {
             None => (vk::SamplerMipmapMode::NEAREST, 0.25), // base level only
             Some(Filter::Point) => (vk::SamplerMipmapMode::NEAREST, s.max_lod),
             Some(Filter::Linear) => (vk::SamplerMipmapMode::LINEAR, s.max_lod),
         };
-        let (max_aniso, mip_bias) = sampler_filter_limits(
+        let max_lod = if raw_max_lod.is_finite() {
+            raw_max_lod.max(min_lod)
+        } else {
+            vk::LOD_CLAMP_NONE.max(min_lod)
+        };
+        let (max_aniso, raw_bias) = sampler_filter_limits(
             s,
             self.sampler_anisotropy_limit
                 .min(crate::descriptors::max_anisotropy_cap() as f32),
@@ -2578,6 +2917,11 @@ impl ComputeRunner {
             crate::descriptors::min_anisotropy_floor(),
             crate::descriptors::material_mip_lod_bias(),
         );
+        let mip_bias = if raw_bias.is_finite() {
+            raw_bias.clamp(-self.sampler_lod_bias_limit, self.sampler_lod_bias_limit)
+        } else {
+            0.0
+        };
         let mut ci = vk::SamplerCreateInfo::default()
             .mag_filter(filter(s.mag))
             .min_filter(filter(s.min))
@@ -2588,8 +2932,8 @@ impl ComputeRunner {
             .mip_lod_bias(mip_bias)
             .anisotropy_enable(max_aniso > 1.0)
             .max_anisotropy(max_aniso)
-            .min_lod(s.min_lod)
-            .max_lod(max_lod.max(s.min_lod))
+            .min_lod(min_lod)
+            .max_lod(max_lod)
             .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
         if let Some(func) = s.compare {
             ci = ci
@@ -2826,6 +3170,11 @@ impl ComputeRunner {
         let Some(s) = self.keep_sampler_while_pending(s) else {
             return;
         };
+        self.destroy_sampler_now(s);
+    }
+
+    /// Destroys a sampler no recorded or running work uses.
+    pub(crate) fn destroy_sampler_now(&self, s: vk::Sampler) {
         self.forget_descriptors(&[ash::vk::Handle::as_raw(s)]);
         // SAFETY: no submission uses it.
         unsafe { self.device.destroy_sampler(s, None) };
@@ -2853,6 +3202,198 @@ impl ComputeRunner {
 
 fn detile_words() -> Vec<u32> {
     crate::passes::spirv_words(strata_runtime_shaders::DETILE_SPV)
+}
+
+/// Computes `stencil_u8[4*i..4*i+4] -> u32[4*i..4*i+4]` (zero-extended raw bits)
+/// over packed stencil bytes. Push constants: `s[0..1]` = src BDA, `s[2..3]` =
+/// dst BDA, `s[4]` = `word_count` (at least 1; both buffers hold `word_count`
+/// entries so tail lanes clamp to `word_count - 1` with zero divergence).
+fn stencil_widen_words() -> &'static [u32] {
+    static WORDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        use strata_shader::rdna2::{CmpOp, CmpType};
+        use strata_shader::spirv::emit_spirv;
+        use strata_shader::ssa::{SsaModule, SsaOp, Stage, Ty};
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.stage = Stage::Compute;
+        let b = 0;
+        let src_lo = m.emit(b, Ty::U32, SsaOp::PushConstSgpr(0));
+        let src_hi = m.emit(b, Ty::U32, SsaOp::PushConstSgpr(1));
+        let src_ptr = m.emit(
+            b,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: src_lo,
+                hi: src_hi,
+            },
+        );
+        let dst_lo = m.emit(b, Ty::U32, SsaOp::PushConstSgpr(2));
+        let dst_hi = m.emit(b, Ty::U32, SsaOp::PushConstSgpr(3));
+        let dst_ptr = m.emit(
+            b,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: dst_lo,
+                hi: dst_hi,
+            },
+        );
+        let word_count = m.emit(b, Ty::U32, SsaOp::PushConstSgpr(4));
+        let c_0 = m.emit(b, Ty::U32, SsaOp::ConstU32(0));
+        let c_1 = m.emit(b, Ty::U32, SsaOp::ConstU32(1));
+        let c_4 = m.emit(b, Ty::U32, SsaOp::ConstU32(4));
+        let c_8 = m.emit(b, Ty::U32, SsaOp::ConstU32(8));
+        let c_16 = m.emit(b, Ty::U32, SsaOp::ConstU32(16));
+        let c_24 = m.emit(b, Ty::U32, SsaOp::ConstU32(24));
+        let c_64 = m.emit(b, Ty::U32, SsaOp::ConstU32(64));
+        let c_ff = m.emit(b, Ty::U32, SsaOp::ConstU32(0xFF));
+        let wg_x = m.emit(b, Ty::U32, SsaOp::GroupId(0));
+        let tid = m.emit(b, Ty::U32, SsaOp::LocalThreadIndex);
+        let base_idx = m.emit(b, Ty::U32, SsaOp::MulU32(wg_x, c_64));
+        let raw_idx = m.emit(b, Ty::U32, SsaOp::AddU32(base_idx, tid));
+        let last_idx = m.emit(b, Ty::U32, SsaOp::SubU32(word_count, c_1));
+        let oob = m.emit(
+            b,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Ge,
+                ty: CmpType::U32,
+                a: raw_idx,
+                b: word_count,
+            },
+        );
+        let idx = m.emit(
+            b,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond: oob,
+                t: last_idx,
+                f: raw_idx,
+            },
+        );
+        let src_off32 = m.emit(b, Ty::U32, SsaOp::MulU32(idx, c_4));
+        let src_off64 = m.emit(
+            b,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: src_off32,
+                hi: c_0,
+            },
+        );
+        let rptr = m.emit(b, Ty::U64, SsaOp::AddU64(src_ptr, src_off64));
+        let packed = m.emit(
+            b,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr: rptr,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        let b0 = m.emit(b, Ty::U32, SsaOp::AndU32(packed, c_ff));
+        let s1 = m.emit(b, Ty::U32, SsaOp::LshrU32(packed, c_8));
+        let b1 = m.emit(b, Ty::U32, SsaOp::AndU32(s1, c_ff));
+        let s2 = m.emit(b, Ty::U32, SsaOp::LshrU32(packed, c_16));
+        let b2 = m.emit(b, Ty::U32, SsaOp::AndU32(s2, c_ff));
+        let s3 = m.emit(b, Ty::U32, SsaOp::LshrU32(packed, c_24));
+        let b3 = m.emit(b, Ty::U32, SsaOp::AndU32(s3, c_ff));
+        let dst_off32 = m.emit(b, Ty::U32, SsaOp::MulU32(idx, c_16));
+        let dst_off64 = m.emit(
+            b,
+            Ty::U64,
+            SsaOp::PackU64 {
+                lo: dst_off32,
+                hi: c_0,
+            },
+        );
+        let wptr = m.emit(b, Ty::U64, SsaOp::AddU64(dst_ptr, dst_off64));
+        m.emit(
+            b,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr: wptr,
+                byte_offset: 0,
+                values: vec![b0, b1, b2, b3],
+            },
+        );
+        emit_spirv(&m)
+    })
+}
+
+/// Computes `u16[2*i..2*i+2] -> f32[2*i..2*i+2]`, each step times the float
+/// nearest 1/65535 the title's tiled-lighting vertex shaders use
+/// ([`crate::texture`] `Repack::Unorm16Depth`), so EQUAL holds bit for bit.
+/// Push constants as in [`stencil_widen_words`].
+fn unorm16_depth_words() -> &'static [u32] {
+    static WORDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        use strata_shader::rdna2::{CmpOp, CmpType};
+        use strata_shader::ssa::{SsaModule, SsaOp, Stage, Ty};
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.stage = Stage::Compute;
+        let mut u = |op| m.emit(0, Ty::U32, op);
+        let [src_lo, src_hi, dst_lo, dst_hi, count] =
+            [0, 1, 2, 3, 4].map(|i| u(SsaOp::PushConstSgpr(i)));
+        let [c_0, c_1, c_4, c_8, c_16, c_64, c_ffff] =
+            [0, 1, 4, 8, 16, 64, 0xffff].map(|v| u(SsaOp::ConstU32(v)));
+        let group = u(SsaOp::GroupId(0));
+        let lane = u(SsaOp::LocalThreadIndex);
+        let first = u(SsaOp::MulU32(group, c_64));
+        let raw = u(SsaOp::AddU32(first, lane));
+        let last = u(SsaOp::SubU32(count, c_1));
+        let past = m.emit(
+            0,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: CmpOp::Ge,
+                ty: CmpType::U32,
+                a: raw,
+                b: count,
+            },
+        );
+        let mut u = |op| m.emit(0, Ty::U32, op);
+        let i = u(SsaOp::SelectU32 {
+            cond: past,
+            t: last,
+            f: raw,
+        });
+        let src_off = u(SsaOp::MulU32(i, c_4));
+        let dst_off = u(SsaOp::MulU32(i, c_8));
+        let mut at = |lo, hi, off| {
+            let base = m.emit(0, Ty::U64, SsaOp::PackU64 { lo, hi });
+            let off = m.emit(0, Ty::U64, SsaOp::PackU64 { lo: off, hi: c_0 });
+            m.emit(0, Ty::U64, SsaOp::AddU64(base, off))
+        };
+        let from = at(src_lo, src_hi, src_off);
+        let to = at(dst_lo, dst_hi, dst_off);
+        let mut u = |op| m.emit(0, Ty::U32, op);
+        let word = u(SsaOp::BdaLoad {
+            addr: from,
+            byte_offset: 0,
+            count: 1,
+        });
+        let steps = [
+            u(SsaOp::AndU32(word, c_ffff)),
+            u(SsaOp::LshrU32(word, c_16)),
+        ];
+        let step = m.emit(0, Ty::F32, SsaOp::ConstF32(0x3780_0080));
+        let values = steps
+            .map(|s| {
+                let f = m.emit(0, Ty::F32, SsaOp::CvtF32U32(s));
+                let d = m.emit(0, Ty::F32, SsaOp::MulF32(f, step));
+                m.emit(0, Ty::U32, SsaOp::BitcastF32ToU32(d))
+            })
+            .to_vec();
+        m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr: to,
+                byte_offset: 0,
+                values,
+            },
+        );
+        strata_shader::spirv::emit_spirv(&m)
+    })
 }
 
 /// Records `detile.slang` over `jobs` (reading `src_bda`, writing the tight
@@ -2967,8 +3508,27 @@ fn record_image_upload_from(
 /// Buffer ↔ image regions for the levels `bytes` covers, each level's slices
 /// following one another (`block`: 4 for BCn data, else 1).
 fn copy_regions(img: &GpuImage, bytes: usize, block: u32) -> Vec<vk::BufferImageCopy> {
+    copy_regions_with_bpe(img, bytes, block, element_bytes(img.format))
+}
+
+/// Like [`copy_regions`], except `D32_SFLOAT_S8_UINT` uses 4 bytes/texel to
+/// match its `DEPTH` aspect plane (without stencil).
+fn copy_regions_for_data(img: &GpuImage, bytes: usize, block: u32) -> Vec<vk::BufferImageCopy> {
+    let bpe = if img.format == vk::Format::D32_SFLOAT_S8_UINT {
+        4
+    } else {
+        element_bytes(img.format)
+    };
+    copy_regions_with_bpe(img, bytes, block, bpe)
+}
+
+fn copy_regions_with_bpe(
+    img: &GpuImage,
+    bytes: usize,
+    block: u32,
+    bpe: usize,
+) -> Vec<vk::BufferImageCopy> {
     let aspect = data_aspect(img.format);
-    let bpe = element_bytes(img.format);
     let mut offset = 0usize;
     let mut out = Vec::new();
     for m in 0..img.mips {
@@ -3198,9 +3758,8 @@ pub fn srgb_twin_format(format: vk::Format) -> Option<vk::Format> {
     }
 }
 
-/// Alternate sampled view format for a `MUTABLE_FORMAT` image: sRGB/UNORM pairs
-/// plus 32-bit `R32_SFLOAT`/`R32_UINT` <-> `E5B9G9R9_UFLOAT_PACK32` light buffers
-/// (ref: `vodka/crates/larp-gpu/src/formatviews.rs`).
+/// Alternate sampled view format for a `MUTABLE_FORMAT` image: sRGB/UNORM pairs plus
+/// 32-bit `R32_SFLOAT`/`R32_UINT` <-> `E5B9G9R9_UFLOAT_PACK32` light buffers.
 pub fn alias_twin_format(format: vk::Format) -> Option<vk::Format> {
     if let Some(srgb) = srgb_twin_format(format) {
         return Some(srgb);
@@ -3763,6 +4322,8 @@ fn validate_detile_dispatch_limits(
 /// The dedicated transfer (copy engine) queue of a [`ComputeRunner`].
 pub struct TransferQueue {
     pub(crate) family: u32,
+    /// Whether the family takes `vkQueueBindSparse`.
+    pub(crate) binds_sparse: bool,
     pub(crate) queue: std::sync::Mutex<vk::Queue>,
     pub(crate) pool: std::sync::Mutex<vk::CommandPool>,
 }
@@ -3987,7 +4548,7 @@ impl ComputeRunner {
                     let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
                     self.device.free_command_buffers(self.cmd_pool, &[p.cmd]);
                 }
-                self.free_bda_buffer(p.staging);
+                self.recycle_staging_buffer(p.staging);
                 self.free_bda_buffer(tight);
                 return waited.map_err(GpuError::from);
             }
@@ -4027,7 +4588,7 @@ impl ComputeRunner {
             let pool = t.pool.lock().unwrap_or_else(|e| e.into_inner());
             self.device.free_command_buffers(*pool, &[p.cmd]);
         }
-        self.free_bda_buffer(p.staging);
+        self.recycle_staging_buffer(p.staging);
         acquire
     }
 
@@ -4378,6 +4939,10 @@ mod detile_job_validation_tests {
                 components: vk::ComponentMapping::default(),
             })
             .expect("3D volume with 2D/2DArray views");
+        // One slice of the volume is not its level: an error, not zeros.
+        let slice = (vol.width * vol.height) as usize * element_bytes(vol.format);
+        assert!(runner.read_image(&vol, slice).is_err());
+        assert!(runner.read_image(&vol, slice * 17).is_ok());
         assert!(vol.view_for(ImageDim::D3).is_some());
         assert!(vol.view_for(ImageDim::D2).is_some());
         assert!(vol.view_for(ImageDim::D2Array).is_some());
@@ -4400,8 +4965,8 @@ mod copy_tests {
         }
     }
 
-    /// A BC7 image stored to gets PengVIn's block views (one 16-byte
-    /// element a block) beside its BC7 sampled views.
+    /// A BC7 image stored to gets block views (one 16-byte element a block) beside its BC7 sampled
+    /// views.
     #[test]
     fn block_compressed_storage_images_have_block_views() {
         let Some(runner) = test_runner("block views") else {
@@ -4589,5 +5154,229 @@ mod copy_tests {
         assert_eq!(&back[level0.len()..], &drawn[..]);
         runner.destroy_image(src);
         runner.destroy_image(chain);
+    }
+
+    #[test]
+    fn copy_stencil_to_r32_widens_stencil_bytes() {
+        let runner = match ComputeRunner::new() {
+            Ok(r) => r,
+            Err(e) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping stencil copy: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let ds = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::D32_SFLOAT_S8_UINT,
+                width: 8,
+                height: 4,
+                shape: ImageShape::D2 { layers: 1 },
+                mips: 1,
+                storage: false,
+                components: Default::default(),
+            })
+            .unwrap();
+        let dst = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::R32_SFLOAT,
+                width: 8,
+                height: 4,
+                shape: ImageShape::D2 { layers: 1 },
+                mips: 1,
+                storage: false,
+                components: Default::default(),
+            })
+            .unwrap();
+        let mut raw = Vec::with_capacity(8 * 4 * 8);
+        for i in 0..32u8 {
+            raw.extend_from_slice(&0.5f32.to_le_bytes());
+            raw.extend_from_slice(&[i.wrapping_mul(3).wrapping_add(7), 0, 0, 0]);
+        }
+        runner.upload_image_levels(&ds, &raw, 1).unwrap();
+        runner.copy_stencil_to_r32(&ds, &dst).unwrap();
+        let back = runner.read_image(&dst, 32 * 4).unwrap();
+        let got: Vec<u32> = back
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let want: Vec<u32> = (0..32u32).map(|i| (i * 3 + 7) & 0xFF).collect();
+        runner.destroy_image(ds);
+        runner.destroy_image(dst);
+        assert_eq!(got, want);
+    }
+
+    /// Integers are held in float images as their bits: a clear keeps them,
+    /// those of no float (a denormal, a NaN) too.
+    #[test]
+    fn a_clear_keeps_the_bits_of_integers() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let image = runner
+            .create_image_2d(vk::Format::R32_SFLOAT, 16, 16, false, Default::default())
+            .unwrap();
+        for bits in [0, 1, 0x2000_0081, 0x7f80_0001, u32::MAX] {
+            runner.clear_image(&image, [bits; 4], 0.0, 0).unwrap();
+            let back = runner.read_image(&image, 16 * 16 * 4).unwrap();
+            assert!(
+                back.chunks_exact(4).all(|c| c == bits.to_le_bytes()),
+                "{bits:08x} {:x?}",
+                &back[..4]
+            );
+        }
+        runner.destroy_image(image);
+    }
+
+    #[test]
+    fn copy_unorm16_to_depth32_gives_the_titles_float_for_every_step() {
+        let runner = match ComputeRunner::new() {
+            Ok(r) => r,
+            Err(e) if !crate::context::require_gpu_from_env() => {
+                eprintln!("skipping depth copy: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let make = |format| {
+            runner
+                .create_image(&ImageSpec {
+                    format,
+                    width: 256,
+                    height: 256,
+                    shape: ImageShape::D2 { layers: 1 },
+                    mips: 1,
+                    storage: false,
+                    components: Default::default(),
+                })
+                .unwrap()
+        };
+        let steps = make(vk::Format::R16_UNORM);
+        let plane = make(vk::Format::D32_SFLOAT_S8_UINT);
+        let stencil = make(vk::Format::R32_SFLOAT);
+        let raw: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        runner.upload_image_levels(&steps, &raw, 1).unwrap();
+        runner
+            .clear_image_aspects(&plane, true, true, [0; 4], 0.5, 9)
+            .unwrap();
+        runner.copy_unorm16_to_depth32(&steps, &plane).unwrap();
+        let back = runner.read_image(&plane, 256 * 256 * 8).unwrap();
+        // Depth and stencil words alternate.
+        let depth: Vec<u32> = back
+            .chunks_exact(8)
+            .map(|c| u32::from_le_bytes(c[..4].try_into().unwrap()))
+            .collect();
+        runner.copy_stencil_to_r32(&plane, &stencil).unwrap();
+        let kept = runner.read_image(&stencil, 256 * 256 * 4).unwrap();
+        for i in [steps, plane, stencil] {
+            runner.destroy_image(i);
+        }
+        let step = f32::from_bits(0x3780_0080);
+        let bad = (0..=u16::MAX)
+            .filter(|&n| depth[usize::from(n)] != (f32::from(n) * step).to_bits())
+            .count();
+        assert_eq!(bad, 0, "first {:x?}", &depth[..4]);
+        assert!(kept.chunks_exact(4).all(|c| c == [9, 0, 0, 0]));
+    }
+
+    #[test]
+    fn copy_regions_for_data_uses_depth_4bpe_for_d32s8() {
+        let img = GpuImage {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            depth_stencil_attachment_view: None,
+            alt_views: [None, None],
+            format: vk::Format::D32_SFLOAT_S8_UINT,
+            width: 1280,
+            height: 720,
+            shape: ImageShape::D2 { layers: 1 },
+            mips: 1,
+            storage: false,
+            pooled_slot: None,
+            components: Default::default(),
+            twin_format: None,
+            twin: None,
+            swizzled: None,
+            block_views: [None, None],
+            atomic_views: [None, None],
+        };
+        let r = copy_regions_for_data(&img, 1280 * 720 * 4, 1);
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            r[0].image_subresource.aspect_mask,
+            vk::ImageAspectFlags::DEPTH
+        );
+        assert_eq!(r[0].buffer_offset, 0);
+        assert_eq!(r[0].image_extent.width, 1280);
+        assert_eq!(r[0].image_extent.height, 720);
+        assert!(copy_regions(&img, 1280 * 720 * 4, 1).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod staging_pool_tests {
+    use crate::runner::ComputeRunner;
+
+    /// A pool full of sizes no upload asks for still takes the one in use.
+    #[test]
+    fn a_full_staging_pool_keeps_the_size_in_use() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        // Held together, then given back: 32 buffers of 2 MiB, 64 MiB.
+        let big: Vec<_> = (0..32)
+            .map(|_| runner.acquire_staging_buffer(2 << 20).unwrap())
+            .collect();
+        for buf in big {
+            runner.recycle_staging_buffer(buf);
+        }
+        let start = std::time::Instant::now();
+        let mut handles = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let buf = runner.acquire_staging_buffer(8 << 10).unwrap();
+            handles.insert(ash::vk::Handle::as_raw(buf.buffer));
+            runner.recycle_staging_buffer(buf);
+        }
+        println!("200 uploads of 8 KiB: {:?}", start.elapsed());
+        let pool = runner.staging_pool.lock().unwrap();
+        assert!(pool.iter().any(|b| b.0.size == 8 << 10));
+        assert!(pool.iter().map(|b| b.0.size).sum::<u64>() <= 64 << 20);
+        drop(pool);
+        assert_eq!(handles.len(), 1, "allocated again for every upload");
+    }
+}
+
+#[cfg(test)]
+mod readback_memory_tests {
+    use crate::runner::ComputeRunner;
+
+    /// The CPU reads a read-back buffer in cached memory, and it is reused.
+    #[test]
+    fn read_backs_use_memory_the_cpu_reads_fast() {
+        let Ok(runner) = ComputeRunner::new() else {
+            assert!(!crate::context::require_gpu_from_env());
+            return;
+        };
+        const LEN: usize = 8 << 20;
+        let time = |buf: &crate::runner::BdaBuffer| {
+            let t = std::time::Instant::now();
+            for _ in 0..4 {
+                // SAFETY: mapped, `LEN` long, no GPU work on it.
+                let v = unsafe { buf.as_slice::<u8>(LEN).to_vec() };
+                std::hint::black_box(v);
+            }
+            t.elapsed()
+        };
+        let upload = runner.alloc_bda_buffer(LEN as u64).unwrap();
+        let back = runner.alloc_readback_buffer(LEN as u64).unwrap();
+        let (slow, fast) = (time(&upload), time(&back));
+        eprintln!("32 MiB read by the CPU: upload memory {slow:?}, read-back {fast:?}");
+        let first = back.buffer;
+        runner.free_bda_buffer(upload);
+        runner.free_readback_buffer(back);
+        let again = runner.alloc_readback_buffer(LEN as u64).unwrap();
+        assert_eq!(again.buffer, first);
+        runner.free_readback_buffer(again);
     }
 }

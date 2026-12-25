@@ -1,8 +1,7 @@
-//! The title's windows, as XSEmu (`kernel/src/windowing.rs`) and xcl
-//! (`hle/user.rs`) keep them. A console title makes a window
-//! (`RegisterClassExA`, `CreateWindowExA`, `ShowWindow`) and pumps its
-//! messages, but on a console that window is the screen: nothing moves,
-//! sizes or focuses it, and its client area is the output's 1920x1080.
+//! The title's windows, as the console keeps them. A console title makes a window
+//! (`RegisterClassExA`, `CreateWindowExA`, `ShowWindow`) and pumps its messages, but on a console
+//! that window is the screen: nothing moves, sizes or focuses it, and its client area is the
+//! output's 1920x1080.
 //!
 //! When Strata shows the title's frames in a window of its own
 //! (`strata-cli run --window`), every top-level window the title makes is

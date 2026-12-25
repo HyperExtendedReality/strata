@@ -50,6 +50,11 @@ fn texture_copy_contains(
     extent: [u32; 3],
     va: u64,
 ) -> bool {
+    if let Some(tiling) = surface.tiling {
+        // Some of the texture: which bytes is not worked out here.
+        let size = tiling.layout(surface.bpe).map_or(0, |l| l.total_size);
+        return (surface.va..surface.va.saturating_add(size)).contains(&va);
+    }
     let [width, height, depth] = extent.map(u64::from);
     let [x, y, z] = origin.map(u64::from);
     let bpe = u64::from(surface.bpe);
@@ -1132,6 +1137,7 @@ mod tests {
             row_pitch: 16,
             slice_pitch: 64,
             bpe: 4,
+            tiling: None,
         };
         let dst = Surface { va: 0x2000, ..src };
         let mut capture = FrameCapture::default();

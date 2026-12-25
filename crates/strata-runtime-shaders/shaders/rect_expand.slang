@@ -15,7 +15,7 @@ ConstantBuffer<RectExpandPush> pc;
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t r = dtid.x;
-    if (r >= pc.rect_count) {
+    if (r >= pc.rect_count || pc.src_verts_addr == 0ul || pc.dst_verts_addr == 0ul) {
         return;
     }
     float4 *src = (float4 *)pc.src_verts_addr;

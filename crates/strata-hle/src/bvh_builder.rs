@@ -77,9 +77,9 @@ unsafe extern "system" fn bvh_dtor(_this: *mut c_void) {}
 /// `XboxBvhBuilder` operating mode (controlled by `STRATA_RT_MODE=off|native|dual`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BvhBuilderMode {
-    /// RT-off skip: skip BVH builds and rehydration for maximum raster FPS.
+    /// RT-off skip (default): skip BVH builds and rehydration for maximum raster FPS.
     RtOffSkip,
-    /// Native RT + static rehydration split (default).
+    /// Native RT + static rehydration split.
     NativePlusStaticRehydrate,
     /// Dual-run mode for verification.
     DualRun,
@@ -87,7 +87,7 @@ pub enum BvhBuilderMode {
 
 pub fn builder_mode() -> BvhBuilderMode {
     match crate::envx::var("STRATA_RT_MODE").ok().as_deref() {
-        Some("off") | Some("0") => BvhBuilderMode::RtOffSkip,
+        _ if !strata_gpu::raytracing::enabled() => BvhBuilderMode::RtOffSkip,
         Some("dual") => BvhBuilderMode::DualRun,
         _ => BvhBuilderMode::NativePlusStaticRehydrate,
     }
@@ -848,7 +848,7 @@ mod tests {
     }
 }
 
-/// Non-reentrant BVH reclaim guard with frame-cooldown hysteresis (`vesper` #30).
+/// Non-reentrant BVH reclaim guard with frame-cooldown hysteresis.
 ///
 /// Prevents two failure modes under tight VRAM:
 /// 1. **Re-entrant VRAM deadlock**: attempting to reclaim BVH slabs while already

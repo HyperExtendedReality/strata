@@ -9,11 +9,10 @@
 //! `GetNodeCount`: it returned 1 (a success code) and left the adapter null,
 //! and the title faulted reading address 0.
 //!
-//! The layouts are the ones XSEmu names: `IDXGIDevice2` (17 slots),
-//! `IDXGIAdapter2` (12) and the console `IDXGIOutput`, which is the PC's 19
-//! slots then `GetRefreshRate`, `GetAspectRatio` and `GetDisplayModeListX`.
-//! Each object holds a reference to the D3D12 device (its `ComBase::device`),
-//! so they live no longer than it needs to and never keep each other alive.
+//! The console layouts: `IDXGIDevice2` (17 slots), `IDXGIAdapter2` (12) and the console
+//! `IDXGIOutput`, which is the PC's 19 slots then `GetRefreshRate`, `GetAspectRatio` and
+//! `GetDisplayModeListX`. Each object holds a reference to the D3D12 device (its
+//! `ComBase::device`), so they live no longer than it needs to and never keep each other alive.
 
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicI32;

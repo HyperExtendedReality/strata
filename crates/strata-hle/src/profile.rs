@@ -12,8 +12,7 @@ impl ConsoleModel {
     /// Numeric `XSystemDeviceType` enum value.
     pub const fn xsystem_device_type(self) -> u32 {
         match self {
-            // XSEmu `memory/src/profile.rs`, xcl `xgameruntime` (5 is an
-            // Xbox One X devkit).
+            // 5 is an Xbox One X devkit.
             Self::SeriesS => 6, // XboxScarlettLockhart
             Self::SeriesX => 7, // XboxScarlettAnaconda
         }

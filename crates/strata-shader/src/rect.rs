@@ -52,7 +52,7 @@ pub const RECTLIST_VK_MARKER: i32 = -(RECTLIST_TOPOLOGY_ID as i32);
 /// `Location`s of a vertex shader's `vec4` output variables (its parameter
 /// exports), ascending.
 pub fn vs_param_locations(spirv: &[u32]) -> Vec<u32> {
-    let mut locations = std::collections::HashMap::new();
+    let mut locations = crate::fast_hash::HashMap::default();
     let mut outputs = Vec::new();
     let mut at = 5;
     while at < spirv.len() {
@@ -249,14 +249,12 @@ pub fn emit_rectlist_gs_spirv(locations: &[u32]) -> Vec<u32> {
     w
 }
 
-/// Options for [`emit_rectlist_gs_spirv_with_options`] matching `vodka`'s
-/// `emit/rect.rs` edge cases:
-/// - `two_triangles`: emit 6 vertices (2 independent triangles) instead of a
-///   4-vertex triangle strip when the pixel shader reads `SV_Barycentrics` or
-///   per-vertex attributes.
-/// - `forward_primitive_id`: forward `BuiltIn PrimitiveId` from input to output.
-/// - `flat_locations`: parameter locations whose value should be copied from
-///   input vertex 0 (provoking vertex) rather than linearly extrapolated.
+/// Options for [`emit_rectlist_gs_spirv_with_options`] covering these edge cases: -
+/// `two_triangles`: emit 6 vertices (2 independent triangles) instead of a 4-vertex triangle strip
+/// when the pixel shader reads `SV_Barycentrics` or per-vertex attributes. -
+/// `forward_primitive_id`: forward `BuiltIn PrimitiveId` from input to output. - `flat_locations`:
+/// parameter locations whose value should be copied from input vertex 0 (provoking vertex) rather
+/// than linearly extrapolated.
 #[derive(Debug, Clone, Default)]
 pub struct RectlistOptions {
     pub two_triangles: bool,

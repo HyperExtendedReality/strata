@@ -316,6 +316,7 @@ mod tests {
             stage: Some(ShaderStage::Compute),
             workgroup_size: None,
             words: vec![encode::s_endpgm()],
+            pixel: (None, 0),
         };
 
         let mut store = ShaderStore::open(&dir);
@@ -348,6 +349,7 @@ mod tests {
                 stage: Some(ShaderStage::Compute),
                 workgroup_size: Some([64, 1, i + 1]),
                 words: vec![encode::s_endpgm()],
+                pixel: (None, 0),
             });
         }
         // Duplicate of entry 0 within the same batch.

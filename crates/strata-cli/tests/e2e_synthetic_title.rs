@@ -474,7 +474,7 @@ fn run_ok(name: &str, spec: TitleSpec, extra: &[&str]) -> Option<(Sandbox, Outco
 
 #[test]
 fn entry_return_propagates_zero_and_reports_stages() {
-    let Some((sb, out)) = run_ok("ret0", RETURNS_0, &[]) else {
+    let Some((sb, out)) = run_ok("ret0", RETURNS_0, &["--headless"]) else {
         return;
     };
     // Exit 0 also means every self-check inside the title passed: TLS callback

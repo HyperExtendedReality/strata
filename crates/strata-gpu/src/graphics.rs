@@ -101,6 +101,9 @@ pub struct GraphicsPsoState {
     /// and operation, front and back) when any is non-zero; applied only
     /// under `STRATA_PSO_STENCIL_REF=1` until their meaning is confirmed.
     pub pso_stencil_refs: Option<[u8; 4]>,
+    /// The pixel shader asks for no descriptor it misses
+    /// (`strata_shader::spirv::SPEC_ID_REQUESTS`).
+    pub no_requests: bool,
 }
 
 /// Records the stencil references of `state`: one for both faces, or the
@@ -200,6 +203,58 @@ pub struct DrawQueryResults {
 static DRAWS_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Graphics draws recorded with a built pipeline.
 static DRAWS_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Graphics draws dropped because background PSO compilation failed.
+static DRAWS_FAILED_PSO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Mesh draws dropped because `VK_EXT_mesh_shader` is unavailable.
+static DRAWS_DROPPED_MESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Graphics draws dropped on a dispatch/compute-only path (BuildWatch).
+static DRAWS_DROPPED_DISPATCH_GFX: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// TLAS instances missing a backing host BLAS (BuildWatch).
+static TLAS_MISSING_BLAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Unmet GPU waits bypassed at present (BuildWatch).
+static UNMET_PRESENT_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of BuildWatch-style rendering drop counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawWatchSnapshot {
+    pub recorded: u64,
+    pub left_out_building: u64,
+    pub failed_pso: u64,
+    pub dropped_mesh: u64,
+    pub dropped_dispatch_gfx: u64,
+    pub tlas_missing_blas: u64,
+    pub unmet_present_waits: u64,
+}
+
+/// Records a graphics draw dropped on a dispatch/compute-only path.
+pub fn note_graphics_on_dispatch_drop() {
+    DRAWS_DROPPED_DISPATCH_GFX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records a TLAS instance lacking a host BLAS.
+pub fn note_tlas_missing_blas() {
+    TLAS_MISSING_BLAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records an unmet GPU wait skipped at present.
+pub fn note_unmet_present_wait() {
+    UNMET_PRESENT_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns a lock-free snapshot of BuildWatch rendering counters.
+pub fn draw_watch_snapshot() -> DrawWatchSnapshot {
+    use std::sync::atomic::Ordering::Relaxed;
+    DrawWatchSnapshot {
+        recorded: DRAWS_RECORDED.load(Relaxed),
+        left_out_building: DRAWS_LEFT_OUT.load(Relaxed),
+        failed_pso: DRAWS_FAILED_PSO.load(Relaxed),
+        dropped_mesh: DRAWS_DROPPED_MESH.load(Relaxed),
+        dropped_dispatch_gfx: DRAWS_DROPPED_DISPATCH_GFX.load(Relaxed),
+        tlas_missing_blas: TLAS_MISSING_BLAS.load(Relaxed),
+        unmet_present_waits: UNMET_PRESENT_WAITS.load(Relaxed),
+    }
+}
 
 thread_local! {
     static PREHASHED_STAGES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
@@ -264,11 +319,43 @@ impl Default for GraphicsPsoState {
             shading_rate_combiners: [0, 0],
             pso_depth_bounds: None,
             pso_stencil_refs: None,
+            no_requests: false,
         }
     }
 }
 
 impl GraphicsPsoState {
+    /// Whether target 0 is blended with the pixel shader's second output.
+    pub fn dual_source(&self) -> bool {
+        self.blend_attachments.first().is_some_and(|b| {
+            b.blend_enable == vk::TRUE
+                && [
+                    b.src_color_blend_factor,
+                    b.dst_color_blend_factor,
+                    b.src_alpha_blend_factor,
+                    b.dst_alpha_blend_factor,
+                ]
+                .iter()
+                .any(|f| {
+                    (vk::BlendFactor::SRC1_COLOR..=vk::BlendFactor::ONE_MINUS_SRC1_ALPHA)
+                        .contains(f)
+                })
+        })
+    }
+
+    /// Whether a draw may change the depth target: its depth, or only its
+    /// stencil (a stencil-marking pass with depth writes off).
+    pub fn writes_depth_stencil(&self) -> bool {
+        let face = |s: &vk::StencilOpState| {
+            s.write_mask != 0
+                && [s.fail_op, s.pass_op, s.depth_fail_op]
+                    .iter()
+                    .any(|&op| op != vk::StencilOp::KEEP)
+        };
+        self.depth_write_enable
+            || (self.stencil_test_enable && (face(&self.stencil_front) || face(&self.stencil_back)))
+    }
+
     // A pass with no attachments can still write storage buffers and images.
     // Use the union of the active viewports for its dynamic rendering area.
     fn viewport_area(&self, limits: [u32; 2]) -> Option<(u32, u32)> {
@@ -285,6 +372,16 @@ impl GraphicsPsoState {
         (area.0 > 0 && area.1 > 0).then_some(area)
     }
 
+    /// Effective `(viewport_count == scissor_count)` for this state.
+    pub(crate) fn viewport_scissor_count(&self, multi_viewport: bool) -> u32 {
+        if !multi_viewport {
+            return 1;
+        }
+        (1 + self.extra_viewports.len())
+            .max(1 + self.extra_scissors.len())
+            .clamp(1, 16) as u32
+    }
+
     fn state_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mix = |h: &mut u64, v: u64| {
@@ -292,6 +389,9 @@ impl GraphicsPsoState {
             *h = h.wrapping_mul(0x100_0000_01b3);
         };
         mix(&mut h, self.topology.as_raw() as u64);
+        if self.no_requests {
+            mix(&mut h, u64::from(strata_shader::spirv::SPEC_ID_REQUESTS));
+        }
         mix(&mut h, self.polygon_mode.as_raw() as u64);
         mix(&mut h, self.cull_mode.as_raw() as u64);
         mix(&mut h, self.front_face.as_raw() as u64);
@@ -320,6 +420,7 @@ impl GraphicsPsoState {
         mix(&mut h, u64::from(self.alpha_to_coverage));
         mix(&mut h, u64::from(self.depth_bounds_test_enable));
         mix(&mut h, u64::from(self.patch_control_points));
+        mix(&mut h, u64::from(self.viewport_scissor_count(true)));
         mix(
             &mut h,
             self.depth_format.map_or(0, |f| f.as_raw() as u64 + 1),
@@ -493,6 +594,144 @@ fn vrs_combiner(op: u32) -> vk::FragmentShadingRateCombinerOpKHR {
     }
 }
 
+/// Returns `true` for integer color attachment formats where Vulkan forbids
+/// blending and VRS must fall back to 1x1 + KEEP/KEEP.
+fn is_integer_color_format(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8_UINT
+            | vk::Format::R8_SINT
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R8G8B8A8_UINT
+            | vk::Format::R8G8B8A8_SINT
+            | vk::Format::R16_UINT
+            | vk::Format::R16_SINT
+            | vk::Format::R16G16_UINT
+            | vk::Format::R16G16_SINT
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R32_UINT
+            | vk::Format::R32_SINT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT
+            | vk::Format::A2B10G10R10_UINT_PACK32
+            | vk::Format::A2B10G10R10_SINT_PACK32
+            | vk::Format::A2R10G10B10_UINT_PACK32
+            | vk::Format::A2R10G10B10_SINT_PACK32
+    )
+}
+
+/// Effective `(fragment_rate, combiners)` for a draw, forcing 1x1 + KEEP/KEEP
+/// on depth-only, color-only, or integer-format render targets.
+fn effective_vrs(
+    targets: &[Option<&GpuImage>],
+    depth_target: Option<&GpuImage>,
+    state: &GraphicsPsoState,
+) -> ([u32; 2], [u32; 2]) {
+    let has_int_target = targets
+        .iter()
+        .flatten()
+        .any(|t| is_integer_color_format(t.format));
+    if targets.iter().all(|t| t.is_none()) || depth_target.is_none() || has_int_target {
+        ([1, 1], [0, 0])
+    } else {
+        (state.shading_rate, state.shading_rate_combiners)
+    }
+}
+
+/// Checks whether `view` belongs to `img` (including its depth/stencil
+/// attachment view, alternate views, block views, twin, or swizzled views).
+fn image_owns_view(img: &GpuImage, view: vk::ImageView) -> bool {
+    if view == vk::ImageView::null() {
+        return false;
+    }
+    if img.view == view
+        || img.depth_stencil_attachment_view == Some(view)
+        || img.alt_views.contains(&Some(view))
+        || img.block_views.contains(&Some(view))
+        || img.atomic_views.contains(&Some(view))
+    {
+        return true;
+    }
+    img.twin
+        .as_deref()
+        .is_some_and(|t| image_owns_view(t, view))
+        || img
+            .swizzled
+            .as_deref()
+            .is_some_and(|s| image_owns_view(s, view))
+}
+
+/// `state` as a draw into a depth target of `depth` uses it.
+fn state_for_depth(
+    state: &GraphicsPsoState,
+    depth: Option<vk::Format>,
+) -> std::borrow::Cow<'_, GraphicsPsoState> {
+    use std::borrow::Cow;
+    let mut with_depth = match depth {
+        Some(f) if state.depth_format != Some(f) => state.clone(),
+        None if state.depth_format.is_some()
+            || state.depth_test_enable
+            || state.depth_write_enable
+            || state.stencil_test_enable =>
+        {
+            state.clone()
+        }
+        _ => return Cow::Borrowed(state),
+    };
+    with_depth.depth_format = depth;
+    if depth.is_none() {
+        with_depth.depth_test_enable = false;
+        with_depth.depth_write_enable = false;
+        with_depth.stencil_test_enable = false;
+    }
+    Cow::Owned(with_depth)
+}
+
+/// `state` as the title created it, as its draws will use it: into the depth
+/// format the host holds the title's in (D16S8 and D24S8 are D32S8).
+fn state_ahead_of_draws(state: &GraphicsPsoState) -> std::borrow::Cow<'_, GraphicsPsoState> {
+    let host = state.depth_format.map(crate::texture::host_depth_format);
+    state_for_depth(state, host)
+}
+
+/// What a pipeline's key is made of besides its first and last shader.
+fn key_text(
+    stages: GraphicsStages<'_>,
+    formats: &[vk::Format],
+    state: &GraphicsPsoState,
+) -> String {
+    let geometry = match stages {
+        GraphicsStages::Classic { gs, .. } => gs.map_or(0, spirv_hash),
+        GraphicsStages::Mesh { .. } => 0,
+    };
+    let masks: Vec<_> = state
+        .blend_attachments
+        .iter()
+        .map(|b| (b.blend_enable, b.color_write_mask.as_raw()))
+        .collect();
+    format!(
+        "{formats:?} depth {:?} test {} write {} {:?} bounds {} stencil {} {:?} cull {:?} front {:?} clamp {} bias {} {} {} viewports {} blend {masks:?} gs {geometry:#x}",
+        state.depth_format,
+        state.depth_test_enable,
+        state.depth_write_enable,
+        state.depth_compare_op,
+        state.depth_bounds_test_enable,
+        state.stencil_test_enable,
+        state.topology,
+        state.cull_mode,
+        state.front_face,
+        state.depth_clamp,
+        state.depth_bias_enable,
+        state.depth_bias_constant,
+        state.depth_bias_slope,
+        state.viewport_scissor_count(true),
+    )
+}
+
 impl ComputeRunner {
     pub fn precompile_graphics(
         &self,
@@ -500,8 +739,40 @@ impl ComputeRunner {
         formats: &[vk::Format],
         state: &GraphicsPsoState,
     ) -> Result<(), GpuError> {
-        self.gfx_pipeline_for_stages(stages, formats, state)
-            .map(|_| ())
+        let state = state_ahead_of_draws(state);
+        self.gfx_pipeline_for_stages(stages, formats, &state)?;
+        // For a draw that asks for the same shaders another way.
+        let key = Self::gfx_key(stages, formats, &state);
+        self.gfx_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((key.0, key.1), key_text(stages, formats, &state));
+        Ok(())
+    }
+
+    /// Logs (the first 16) a draw whose shaders were made ahead of it for
+    /// another state: the work was wasted and the draw is left out.
+    fn report_made_for_another_state(
+        &self,
+        stages: GraphicsStages<'_>,
+        formats: &[vk::Format],
+        state: &GraphicsPsoState,
+        key: &GfxKey,
+    ) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ahead = self.gfx_ahead.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(made) = ahead.get(&(key.0, key.1)) else {
+            return;
+        };
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            eprintln!(
+                "[strata-gpu] pipeline {:#018x}/{:#018x} made ahead for another state (#{n}): made {made}; drawn {}",
+                key.0,
+                key.1,
+                key_text(stages, formats, state)
+            );
+        }
     }
 
     /// Runs `f` with precomputed `(vs_or_mesh_hash, ps_hash)` so [`Self::gfx_key`]
@@ -659,6 +930,12 @@ impl ComputeRunner {
             }
         }
         let _start = std::time::Instant::now();
+        let no_requests_at = [vk::SpecializationMapEntry::default()
+            .constant_id(strata_shader::spirv::SPEC_ID_REQUESTS)
+            .size(4)];
+        let no_requests = vk::SpecializationInfo::default()
+            .map_entries(&no_requests_at)
+            .data(&[0; 4]); // VK_FALSE
         // SAFETY: plain object creation; modules are kept with the pipeline.
         unsafe {
             let mut modules: Vec<vk::ShaderModule> = Vec::new();
@@ -681,6 +958,15 @@ impl ComputeRunner {
                         .name(name),
                 );
                 Ok(())
+            };
+            let codes: Vec<&[u32]> = match stages_in {
+                GraphicsStages::Classic { vs, hs, ds, gs, ps } => [Some(vs), hs, ds, gs, Some(ps)]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                GraphicsStages::Mesh { task, mesh, ps } => {
+                    [task, Some(mesh), Some(ps)].into_iter().flatten().collect()
+                }
             };
             let init_res: Result<(), GpuError> = match stages_in {
                 GraphicsStages::Classic { vs, hs, ds, gs, ps } => add_stage(
@@ -748,6 +1034,13 @@ impl ComputeRunner {
                     })
                 }
             };
+            if state.no_requests
+                && let Some(ps) = stage_infos
+                    .iter_mut()
+                    .find(|s| s.stage == vk::ShaderStageFlags::FRAGMENT)
+            {
+                *ps = ps.specialization_info(&no_requests);
+            }
             if let Err(e) = init_res {
                 for m in modules {
                     self.device.destroy_shader_module(m, None);
@@ -763,9 +1056,10 @@ impl ComputeRunner {
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topo);
             let tess_state = vk::PipelineTessellationStateCreateInfo::default()
                 .patch_control_points(state.patch_control_points.max(1));
+            let vp_sc_count = state.viewport_scissor_count(self.multi_viewport);
             let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
+                .viewport_count(vp_sc_count)
+                .scissor_count(vp_sc_count);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .depth_clamp_enable(state.depth_clamp && self.depth_clamp)
                 .polygon_mode(state.polygon_mode)
@@ -799,33 +1093,9 @@ impl ComputeRunner {
                         })
                         .collect()
                 };
-            // Blending on integer render targets is invalid in Vulkan (matches vodka-rdna).
+            // Blending on integer render targets is invalid in Vulkan.
             for (att, &fmt) in blend_attachments.iter_mut().zip(formats.iter()) {
-                if matches!(
-                    fmt,
-                    vk::Format::R8_UINT
-                        | vk::Format::R8_SINT
-                        | vk::Format::R8G8_UINT
-                        | vk::Format::R8G8_SINT
-                        | vk::Format::R8G8B8A8_UINT
-                        | vk::Format::R8G8B8A8_SINT
-                        | vk::Format::R16_UINT
-                        | vk::Format::R16_SINT
-                        | vk::Format::R16G16_UINT
-                        | vk::Format::R16G16_SINT
-                        | vk::Format::R16G16B16A16_UINT
-                        | vk::Format::R16G16B16A16_SINT
-                        | vk::Format::R32_UINT
-                        | vk::Format::R32_SINT
-                        | vk::Format::R32G32_UINT
-                        | vk::Format::R32G32_SINT
-                        | vk::Format::R32G32B32A32_UINT
-                        | vk::Format::R32G32B32A32_SINT
-                        | vk::Format::A2B10G10R10_UINT_PACK32
-                        | vk::Format::A2B10G10R10_SINT_PACK32
-                        | vk::Format::A2R10G10B10_UINT_PACK32
-                        | vk::Format::A2R10G10B10_SINT_PACK32
-                ) {
+                if is_integer_color_format(fmt) {
                     att.blend_enable = vk::FALSE;
                 }
             }
@@ -861,7 +1131,7 @@ impl ComputeRunner {
                 .multisample_state(&ms)
                 .color_blend_state(&blend)
                 .dynamic_state(&dynamic)
-                .layout(self.pipe_layout)
+                .layout(self.layout_of(&codes))
                 .push_next(&mut rendering);
             if !is_mesh {
                 gpci = gpci
@@ -887,7 +1157,7 @@ impl ComputeRunner {
             let compile_start = std::time::Instant::now();
             let at_once = compile_stats::begin();
             crate::pipeline_usage::note_compiled();
-            // Vodka `pipeline/blobs.rs`: this pipeline's own cache on disk.
+            // This pipeline's own cache on disk.
             let blob = crate::pipeline_blobs::open(
                 &self.device,
                 crate::pipeline_blobs::key_of(
@@ -897,7 +1167,8 @@ impl ComputeRunner {
                 ),
             );
             let created = self.device.create_graphics_pipelines(
-                blob.as_ref().map_or_else(|| self.pipeline_cache(), |b| b.cache),
+                blob.as_ref()
+                    .map_or_else(|| self.pipeline_cache(), |b| b.cache),
                 &ci,
                 None,
             );
@@ -1144,8 +1415,17 @@ impl ComputeRunner {
         state: &GraphicsPsoState,
         query: Option<&mut DrawQueryResults>,
     ) -> Result<(), GpuError> {
-        let (w, h) = match targets.iter().copied().flatten().next().or(depth_target) {
-            Some(first) => (first.width, first.height),
+        let (w, h) = match targets.iter().copied().flatten().chain(depth_target).fold(
+            None::<(u32, u32)>,
+            |acc, img| {
+                Some(match acc {
+                    Some((aw, ah)) => (aw.min(img.width), ah.min(img.height)),
+                    None => (img.width, img.height),
+                })
+            },
+        ) {
+            Some((0, _)) | Some((_, 0)) => return Ok(()),
+            Some(extent) => extent,
             None if targets.is_empty() => {
                 let Some(area) = state.viewport_area(self.framebuffer_limits) else {
                     return Ok(());
@@ -1168,23 +1448,7 @@ impl ComputeRunner {
                 .collect::<Vec<_>>();
             &formats_heap
         };
-        let mut state_with_depth;
-        let state = match depth_target {
-            Some(d) if state.depth_format != Some(d.format) => {
-                state_with_depth = state.clone();
-                state_with_depth.depth_format = Some(d.format);
-                &state_with_depth
-            }
-            None if state.depth_format.is_some() => {
-                state_with_depth = state.clone();
-                state_with_depth.depth_format = None;
-                state_with_depth.depth_test_enable = false;
-                state_with_depth.depth_write_enable = false;
-                state_with_depth.stencil_test_enable = false;
-                &state_with_depth
-            }
-            _ => state,
-        };
+        let state = &*state_for_depth(state, depth_target.map(|d| d.format));
         let Some(pipeline) = self.gfx_pipeline_or_build(stages, formats, state)? else {
             // Still being built: this draw is left out (as DXVK's async
             // pipelines do) rather than holding the title's frame.
@@ -1200,6 +1464,9 @@ impl ComputeRunner {
             }
             return Ok(());
         };
+        let pipeline = self
+            .pipeline_without_requests(stages, formats, state)
+            .unwrap_or(pipeline);
         let n = DRAWS_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() && n >= 1024 {
             eprintln!(
@@ -1291,6 +1558,7 @@ impl ComputeRunner {
             min_depth: zmin,
             max_depth: zmax,
         };
+        let vp_sc_count = state.viewport_scissor_count(self.multi_viewport) as usize;
         let first_vp = state
             .viewport
             .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
@@ -1298,20 +1566,28 @@ impl ComputeRunner {
         vps_arr[0] = to_vk_vp(first_vp);
         let mut vps_len = 1usize;
         for &extra in &state.extra_viewports {
-            if vps_len >= 16 {
+            if vps_len >= vp_sc_count {
                 break;
             }
             vps_arr[vps_len] = to_vk_vp(extra);
+            vps_len += 1;
+        }
+        while vps_len < vp_sc_count {
+            vps_arr[vps_len] = vps_arr[vps_len - 1];
             vps_len += 1;
         }
         let mut scissors_arr = [vk::Rect2D::default(); 16];
         scissors_arr[0] = state.scissor.unwrap_or(area);
         let mut scissors_len = 1usize;
         for &extra in &state.extra_scissors {
-            if scissors_len >= 16 {
+            if scissors_len >= vp_sc_count {
                 break;
             }
             scissors_arr[scissors_len] = extra;
+            scissors_len += 1;
+        }
+        while scissors_len < vp_sc_count {
+            scissors_arr[scissors_len] = scissors_arr[scissors_len - 1];
             scissors_len += 1;
         }
 
@@ -1350,15 +1626,24 @@ impl ComputeRunner {
                 attachments: rp_attachments,
                 attachment_count: att_count as u8,
             };
-            let self_sample = images.textures.iter().flatten().any(|(v, _, _)| {
-                (*v != vk::ImageView::null())
-                    && (color_views[..targets.len()].contains(v)
-                        || (depth_view != vk::ImageView::null() && *v == depth_view))
-            }) || images.storage.iter().flatten().any(|(v, _)| {
-                (*v != vk::ImageView::null())
-                    && (color_views[..targets.len()].contains(v)
-                        || (depth_view != vk::ImageView::null() && *v == depth_view))
-            });
+            let matches_attachment = |v: vk::ImageView| {
+                targets
+                    .iter()
+                    .copied()
+                    .flatten()
+                    .chain(depth_target)
+                    .any(|att| image_owns_view(att, v))
+            };
+            let self_sample = images
+                .textures
+                .iter()
+                .flatten()
+                .any(|(v, _, _)| matches_attachment(*v))
+                || images
+                    .storage
+                    .iter()
+                    .flatten()
+                    .any(|(v, _)| matches_attachment(*v));
             let force_new_pass = self_sample;
             let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             let rec = unsafe {
@@ -1384,6 +1669,7 @@ impl ComputeRunner {
                                 vk::AccessFlags2::INDIRECT_COMMAND_READ
                                     | vk::AccessFlags2::INDEX_READ
                                     | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                                    | vk::AccessFlags2::UNIFORM_READ
                                     | vk::AccessFlags2::SHADER_READ
                                     | vk::AccessFlags2::SHADER_WRITE,
                             )];
@@ -1427,14 +1713,7 @@ impl ComputeRunner {
                                 std::sync::atomic::Ordering::Relaxed,
                             );
                             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                            dev.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.pipe_layout,
-                                0,
-                                &[set],
-                                &[],
-                            );
+                            self.bind_image_sets(cmd, vk::PipelineBindPoint::GRAPHICS, set);
                         }
                         if !push.is_empty() {
                             dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push);
@@ -1461,44 +1740,47 @@ impl ComputeRunner {
                             set_stencil_references(dev, cmd, &state);
                             dev.cmd_set_blend_constants(cmd, &state.blend_constants);
                         }
-                        if state.depth_bounds_test_enable
-                            && self.depth_bounds
-                            && !self.check_and_update_depth_bounds([
+                        if state.depth_bounds_test_enable && self.depth_bounds {
+                            let changed = !self.check_and_update_depth_bounds([
                                 state.min_depth_bounds.to_bits(),
                                 state.max_depth_bounds.to_bits(),
-                            ])
-                        {
-                            dev.cmd_set_depth_bounds(
-                                cmd,
-                                state.min_depth_bounds,
-                                state.max_depth_bounds,
-                            );
+                            ]);
+                            if !already_bound || changed {
+                                dev.cmd_set_depth_bounds(
+                                    cmd,
+                                    state.min_depth_bounds,
+                                    state.max_depth_bounds,
+                                );
+                            }
                         }
                         if let Some(vrs) = &self.khr_fragment_shading_rate {
-                            let effective_rate =
-                                if targets.iter().all(|t| t.is_none()) || depth_target.is_none() {
-                                    [1, 1]
-                                } else {
-                                    state.shading_rate
-                                };
+                            let (effective_rate, effective_combiners) =
+                                effective_vrs(targets, depth_target, state);
                             if !self.check_and_update_shading_rate((
                                 effective_rate,
-                                state.shading_rate_combiners,
+                                effective_combiners,
                             )) {
                                 let frag_size = vk::Extent2D {
                                     width: effective_rate[0].max(1),
                                     height: effective_rate[1].max(1),
                                 };
                                 let combiners = [
-                                    vrs_combiner(state.shading_rate_combiners[0]),
-                                    vrs_combiner(state.shading_rate_combiners[1]),
+                                    vrs_combiner(effective_combiners[0]),
+                                    vrs_combiner(effective_combiners[1]),
                                 ];
                                 (vrs.fp().cmd_set_fragment_shading_rate_khr)(
                                     cmd, &frag_size, &combiners,
                                 );
                             }
                         }
-                        if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader)
+                        if mesh_groups.is_some() && self.ext_mesh_shader.is_none() {
+                            DRAWS_DROPPED_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else if indirect.is_some_and(|ind| ind.mesh_tasks)
+                            && self.ext_mesh_shader.is_none()
+                        {
+                            DRAWS_DROPPED_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else if let (Some(groups), Some(mesh_ext)) =
+                            (mesh_groups, &self.ext_mesh_shader)
                         {
                             mesh_ext.cmd_draw_mesh_tasks(cmd, groups[0], groups[1], groups[2]);
                             if self.quirks.intel_arc_mesh_rest {
@@ -1508,6 +1790,7 @@ impl ComputeRunner {
                                         vk::PipelineBindPoint::GRAPHICS,
                                         rest_pipe,
                                     );
+                                    self.invalidate_gfx_cache();
                                 }
                             }
                         } else if let (Some(ind), Some(mesh_ext)) =
@@ -1690,6 +1973,7 @@ impl ComputeRunner {
                             vk::AccessFlags2::INDIRECT_COMMAND_READ
                                 | vk::AccessFlags2::INDEX_READ
                                 | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                                | vk::AccessFlags2::UNIFORM_READ
                                 | vk::AccessFlags2::SHADER_READ
                                 | vk::AccessFlags2::SHADER_WRITE,
                         )];
@@ -1743,14 +2027,7 @@ impl ComputeRunner {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                dev.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipe_layout,
-                    0,
-                    &[set],
-                    &[],
-                );
+                self.bind_image_sets(cmd, vk::PipelineBindPoint::GRAPHICS, set);
                 if !push.is_empty() {
                     dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, push);
                 }
@@ -1762,24 +2039,31 @@ impl ComputeRunner {
                     min_depth: zmin,
                     max_depth: zmax,
                 };
+                let vp_sc_count = state.viewport_scissor_count(self.multi_viewport) as usize;
                 let first_vp = state
                     .viewport
                     .unwrap_or([0.0, 0.0, w as f32, h as f32, 0.0, 1.0]);
-                let mut vps = Vec::with_capacity(1 + state.extra_viewports.len());
+                let mut vps = Vec::with_capacity(vp_sc_count);
                 vps.push(to_vk_vp(first_vp));
                 for &extra in &state.extra_viewports {
-                    if vps.len() >= 16 {
+                    if vps.len() >= vp_sc_count {
                         break;
                     }
                     vps.push(to_vk_vp(extra));
                 }
-                let mut scissors = Vec::with_capacity(1 + state.extra_scissors.len());
+                while vps.len() < vp_sc_count {
+                    vps.push(*vps.last().unwrap());
+                }
+                let mut scissors = Vec::with_capacity(vp_sc_count);
                 scissors.push(state.scissor.unwrap_or(area));
                 for &extra in &state.extra_scissors {
-                    if scissors.len() >= 16 {
+                    if scissors.len() >= vp_sc_count {
                         break;
                     }
                     scissors.push(extra);
+                }
+                while scissors.len() < vp_sc_count {
+                    scissors.push(*scissors.last().unwrap());
                 }
                 dev.cmd_set_viewport(cmd, 0, &vps);
                 dev.cmd_set_scissor(cmd, 0, &scissors);
@@ -1789,19 +2073,15 @@ impl ComputeRunner {
                     dev.cmd_set_depth_bounds(cmd, state.min_depth_bounds, state.max_depth_bounds);
                 }
                 if let Some(ref vrs) = self.khr_fragment_shading_rate {
-                    let effective_rate =
-                        if targets.iter().all(|t| t.is_none()) || depth_target.is_none() {
-                            [1, 1]
-                        } else {
-                            state.shading_rate
-                        };
+                    let (effective_rate, effective_combiners) =
+                        effective_vrs(targets, depth_target, state);
                     let frag_size = vk::Extent2D {
                         width: effective_rate[0].max(1),
                         height: effective_rate[1].max(1),
                     };
                     let combiners = [
-                        vrs_combiner(state.shading_rate_combiners[0]),
-                        vrs_combiner(state.shading_rate_combiners[1]),
+                        vrs_combiner(effective_combiners[0]),
+                        vrs_combiner(effective_combiners[1]),
                     ];
                     (vrs.fp().cmd_set_fragment_shading_rate_khr)(cmd, &frag_size, &combiners);
                 }
@@ -1811,13 +2091,47 @@ impl ComputeRunner {
                 if let Some(p) = stats_pool {
                     dev.cmd_begin_query(cmd, p, 0, vk::QueryControlFlags::empty());
                 }
-                if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader) {
+                if mesh_groups.is_some() && self.ext_mesh_shader.is_none() {
+                    DRAWS_DROPPED_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if indirect.is_some_and(|ind| ind.mesh_tasks)
+                    && self.ext_mesh_shader.is_none()
+                {
+                    DRAWS_DROPPED_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if let (Some(groups), Some(mesh_ext)) = (mesh_groups, &self.ext_mesh_shader)
+                {
                     mesh_ext.cmd_draw_mesh_tasks(cmd, groups[0], groups[1], groups[2]);
                     if self.quirks.intel_arc_mesh_rest {
                         if let Ok(rest_pipe) = self.get_or_create_mesh_rest_pipeline() {
                             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, rest_pipe);
+                            self.invalidate_gfx_cache();
                         }
                     }
+                } else if let (Some(ind), Some(mesh_ext)) =
+                    (indirect.filter(|ind| ind.mesh_tasks), &self.ext_mesh_shader)
+                {
+                    let seq = self.begin_work(cmd, pipeline, "draw_mesh_tasks_indirect");
+                    if let Some((cbuf, coff)) = ind.count_buffer
+                        && self.draw_indirect_count
+                    {
+                        mesh_ext.cmd_draw_mesh_tasks_indirect_count(
+                            cmd,
+                            ind.buffer,
+                            ind.offset,
+                            cbuf,
+                            coff,
+                            ind.draw_count,
+                            ind.stride,
+                        );
+                    } else {
+                        mesh_ext.cmd_draw_mesh_tasks_indirect(
+                            cmd,
+                            ind.buffer,
+                            ind.offset,
+                            ind.draw_count,
+                            ind.stride,
+                        );
+                    }
+                    self.end_work(cmd, seq);
                 } else if let Some(ind) = indirect {
                     let seq = self.begin_work(cmd, pipeline, "draw_indirect");
                     if let Some(ib) = index_buffer {
@@ -1952,16 +2266,25 @@ impl ComputeRunner {
             }
             if let Some(p) = stats_pool {
                 let mut stats = [0u64; 11];
-                let _ = unsafe {
+                match unsafe {
                     self.device.get_query_pool_results(
                         p,
                         0,
                         &mut stats,
                         vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                     )
-                };
-                for (dst, src) in q.pipeline_stats.iter_mut().zip(stats.iter()) {
-                    *dst = dst.saturating_add(*src);
+                } {
+                    Ok(()) => {
+                        for (dst, src) in q.pipeline_stats.iter_mut().zip(stats.iter()) {
+                            *dst = dst.saturating_add(*src);
+                        }
+                    }
+                    Err(e) => {
+                        static STATS_ERR: std::sync::Once = std::sync::Once::new();
+                        STATS_ERR.call_once(|| {
+                            eprintln!("[strata-gpu] pipeline statistics query read failed: {e}");
+                        });
+                    }
                 }
             }
         }
@@ -2436,12 +2759,117 @@ mod state_identity_tests {
     }
 
     #[test]
+    fn a_pipeline_made_ahead_is_the_one_its_draws_ask_for() {
+        // The title's D16S8 is held as D32S8, which its draws are made for.
+        for (title, host) in [
+            (
+                vk::Format::D16_UNORM_S8_UINT,
+                vk::Format::D32_SFLOAT_S8_UINT,
+            ),
+            (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT),
+        ] {
+            let state = GraphicsPsoState {
+                depth_format: Some(title),
+                depth_test_enable: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                state_ahead_of_draws(&state).state_hash(),
+                state_for_depth(&state, Some(host)).state_hash()
+            );
+        }
+        // Without a depth target nothing is tested.
+        let state = GraphicsPsoState {
+            depth_format: None,
+            depth_test_enable: true,
+            ..Default::default()
+        };
+        assert!(!state_ahead_of_draws(&state).depth_test_enable);
+    }
+
+    #[test]
     fn depth_layer_render_pass_fallback_triggers_only_on_amd_layer_gt_zero() {
         assert!(DepthLayerRenderPassFallback::should_use(true, 1, 1));
         assert!(DepthLayerRenderPassFallback::should_use(true, 5, 1));
         assert!(!DepthLayerRenderPassFallback::should_use(true, 0, 1));
         assert!(!DepthLayerRenderPassFallback::should_use(true, 1, 2));
         assert!(!DepthLayerRenderPassFallback::should_use(false, 1, 1));
+    }
+
+    fn dummy_image(format: vk::Format, raw_view: u64) -> GpuImage {
+        GpuImage {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::Handle::from_raw(raw_view),
+            depth_stencil_attachment_view: None,
+            alt_views: [None, None],
+            format,
+            width: 64,
+            height: 64,
+            shape: crate::images::ImageShape::D2 { layers: 1 },
+            mips: 1,
+            storage: false,
+            pooled_slot: None,
+            components: vk::ComponentMapping::default(),
+            twin_format: None,
+            twin: None,
+            swizzled: None,
+            block_views: [None, None],
+            atomic_views: [None, None],
+        }
+    }
+
+    #[test]
+    fn effective_vrs_forces_1x1_keep_on_depth_only_color_only_and_int_targets() {
+        let state = GraphicsPsoState {
+            shading_rate: [2, 2],
+            shading_rate_combiners: [1, 2],
+            ..Default::default()
+        };
+        let color = dummy_image(vk::Format::R16G16B16A16_SFLOAT, 1);
+        let int_sint = dummy_image(vk::Format::A2B10G10R10_SINT_PACK32, 2);
+        let int_ar = dummy_image(vk::Format::A2R10G10B10_SINT_PACK32, 3);
+        let depth = dummy_image(vk::Format::D32_SFLOAT_S8_UINT, 4);
+
+        assert_eq!(
+            effective_vrs(&[Some(&color)], Some(&depth), &state),
+            ([2, 2], [1, 2])
+        );
+        assert_eq!(
+            effective_vrs(&[Some(&color)], None, &state),
+            ([1, 1], [0, 0])
+        );
+        assert_eq!(
+            effective_vrs(&[None], Some(&depth), &state),
+            ([1, 1], [0, 0])
+        );
+        assert_eq!(
+            effective_vrs(&[Some(&int_sint)], Some(&depth), &state),
+            ([1, 1], [0, 0])
+        );
+        assert_eq!(
+            effective_vrs(&[Some(&int_ar)], Some(&depth), &state),
+            ([1, 1], [0, 0])
+        );
+        assert!(is_integer_color_format(vk::Format::A2B10G10R10_SINT_PACK32));
+        assert!(is_integer_color_format(vk::Format::A2R10G10B10_SINT_PACK32));
+        assert!(!is_integer_color_format(vk::Format::R16G16B16A16_SFLOAT));
+    }
+
+    #[test]
+    fn image_owns_view_matches_primary_ds_alt_twin_and_swizzled() {
+        let mut img = dummy_image(vk::Format::D32_SFLOAT_S8_UINT, 10);
+        img.depth_stencil_attachment_view = Some(vk::Handle::from_raw(11));
+        img.alt_views[1] = Some(vk::Handle::from_raw(12));
+        img.block_views[0] = Some(vk::Handle::from_raw(13));
+        img.twin = Some(Box::new(dummy_image(vk::Format::R8G8B8A8_SRGB, 14)));
+        img.swizzled = Some(Box::new(dummy_image(vk::Format::R8G8B8A8_UNORM, 15)));
+
+        for id in 10..=15 {
+            assert!(image_owns_view(&img, vk::Handle::from_raw(id)), "view {id}");
+        }
+        assert!(!image_owns_view(&img, vk::ImageView::null()));
+        assert!(!image_owns_view(&img, vk::Handle::from_raw(99)));
     }
 }
 
@@ -2505,6 +2933,9 @@ pub(crate) struct AsyncBuilds<K> {
     /// When a pending build was first waited for: the wait is spent once
     /// per pipeline, not once per use ([`Self::wait_for`]).
     first_wait: std::sync::Mutex<std::collections::HashMap<K, std::time::Instant>>,
+    /// Keys whose background build failed, so callers skip them instead of
+    /// retrying synchronously on the render thread every draw.
+    failed: std::sync::Mutex<std::collections::HashSet<K>>,
 }
 
 impl<K> Default for AsyncBuilds<K> {
@@ -2513,11 +2944,25 @@ impl<K> Default for AsyncBuilds<K> {
             pending: std::sync::Mutex::new(std::collections::HashSet::new()),
             idle: std::sync::Condvar::new(),
             first_wait: std::sync::Mutex::new(std::collections::HashMap::new()),
+            failed: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 }
 
 impl<K: std::hash::Hash + Eq + Clone> AsyncBuilds<K> {
+    pub(crate) fn mark_failed(&self, key: K) {
+        self.failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+
+    pub(crate) fn is_failed(&self, key: &K) -> bool {
+        self.failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
     /// Waits while `key` is being built, up to `limit` counted from the
     /// first wait for it; whether it ended. A pipeline still building after
     /// that is skipped at once by every later draw or dispatch that uses it:
@@ -2581,12 +3026,19 @@ impl<K: std::hash::Hash + Eq + Clone> AsyncBuilds<K> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test that wants its thread's pipelines built in the background.
+    static ASYNC_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `STRATA_ASYNC_PIPELINES=0` builds every graphics pipeline on the
 /// drawing thread, as before.
 pub(crate) fn async_pipelines() -> bool {
     // Unit tests check what their draws and dispatches produce: built in line.
-    if cfg!(test) {
-        return false;
+    #[cfg(test)]
+    if true {
+        return ASYNC_HERE.get();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !crate::envx::var("STRATA_ASYNC_PIPELINES").is_ok_and(|v| v.trim() == "0"))
@@ -2673,6 +3125,23 @@ thread_local! {
     static LAST_BUILD: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
+/// The hash of the draw's pixel shader, known already for the title's draws
+/// ([`ComputeRunner::with_stage_hashes`]): it takes a multiplication a byte.
+fn ps_hash(ps: &[u32]) -> u64 {
+    match PREHASHED_STAGES.with(std::cell::Cell::get).1 {
+        0 => spirv_hash(ps),
+        known => known,
+    }
+}
+
+/// Whether draw `n` of a pixel shader asks for the descriptors it misses:
+/// one of four, in no order. Every fourth would be the same ones each frame
+/// where a frame has a multiple of four, and the others' never asked for.
+fn asks(n: u32) -> bool {
+    let h = (n ^ (n >> 15)).wrapping_mul(0x9e37_79b1);
+    (h ^ (h >> 13)).wrapping_mul(0x85eb_ca6b) >> 30 == 0
+}
+
 /// How long a draw waits for its pipeline before it is left out.
 pub(crate) const ASYNC_PIPELINE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -2682,6 +3151,46 @@ impl ComputeRunner {
     /// little for it (most build in milliseconds) and is otherwise left
     /// out, so one that takes seconds (a title's largest shaders, on a
     /// driver without pipeline libraries) does not stop the frame.
+    /// The pipeline of a draw whose pixel shader leaves its requests for
+    /// descriptors out, so that what is hidden is not shaded, once it is
+    /// built: three draws of four of those that write depth. (With depth
+    /// writes off the driver tests early whatever the shader writes.)
+    fn pipeline_without_requests(
+        &self,
+        stages: GraphicsStages<'_>,
+        formats: &[vk::Format],
+        state: &GraphicsPsoState,
+    ) -> Option<vk::Pipeline> {
+        /// Draws of a pixel shader before it gets a second pipeline.
+        const FIRST: u32 = 16;
+        if !(state.depth_test_enable && state.depth_write_enable) || !crate::batch::in_title_work()
+        {
+            return None;
+        }
+        let (GraphicsStages::Classic { ps, .. } | GraphicsStages::Mesh { ps, .. }) = stages;
+        let hash = ps_hash(ps);
+        let n = {
+            let mut asking = self
+                .asking_shaders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let n = asking.entry(hash).or_insert_with(|| {
+                crate::bma::has_spec_id(ps, strata_shader::spirv::SPEC_ID_REQUESTS).then_some(0)
+            });
+            let n = n.as_mut()?;
+            *n = n.wrapping_add(1);
+            *n
+        };
+        if n < FIRST || asks(n) {
+            return None;
+        }
+        let state = GraphicsPsoState {
+            no_requests: true,
+            ..state.clone()
+        };
+        self.gfx_pipeline_or_build(stages, formats, &state).ok()?
+    }
+
     fn gfx_pipeline_or_build(
         &self,
         stages: GraphicsStages<'_>,
@@ -2704,12 +3213,18 @@ impl ComputeRunner {
         if let Some(p) = ready(self) {
             return Ok(Some(p));
         }
+        if self.gfx_async.is_failed(&key) {
+            DRAWS_FAILED_PSO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(GpuError::Unsupported(
+                "graphics pipeline background build failed",
+            ));
+        }
         // A culling-chain pixel program (the depth pyramid's downsample) is
         // built here, however long it takes (`crate::cull_first`).
         let ps = match stages {
             GraphicsStages::Classic { ps, .. } | GraphicsStages::Mesh { ps, .. } => ps,
         };
-        if crate::cull_first::on() && crate::cull_first::waits(crate::runner::spirv_hash(ps)) {
+        if crate::cull_first::on() && crate::cull_first::waits(ps_hash(ps)) {
             return self
                 .gfx_pipeline_for_stages(stages, formats, state)
                 .map(Some);
@@ -2723,30 +3238,38 @@ impl ComputeRunner {
             pending.insert(key.clone())
         };
         if started {
+            if !state.no_requests {
+                self.report_made_for_another_state(stages, formats, state, &key);
+            }
             let owned = OwnedStages::of(stages);
             let formats_owned = formats.to_vec();
             let state_owned = state.clone();
             let me = self as *const Self as usize;
             let key2 = key.clone();
-            let spawned = gfx_pso_pool_send(Box::new(move || {
-                // SAFETY: the runner waits for `pending` to empty
-                // before it is dropped (`GfxAsync::drain`).
-                let runner = unsafe { &*(me as *const Self) };
-                let started = std::time::Instant::now();
-                LAST_BUILD.with(|b| b.set([0; 3]));
-                if let Err(e) =
-                    runner.gfx_pipeline_for_stages(owned.stages(), &formats_owned, &state_owned)
-                {
-                    eprintln!("[strata-gpu] background graphics pipeline failed: {e}");
-                } else if started.elapsed() > std::time::Duration::from_secs(1) {
-                    let [same, cache, compile] = LAST_BUILD.with(std::cell::Cell::get);
-                    eprintln!(
-                        "[strata-gpu] background graphics pipeline built in {:.1}s (draws left out meanwhile): waited {same} ms for the same build, {cache} ms for the driver cache, compiled in {compile} ms",
-                        started.elapsed().as_secs_f64()
-                    );
-                }
-                runner.gfx_async.finish(&key2);
-            }));
+            let is_amd_windows = cfg!(windows) && self.vendor_id == 0x1002;
+            let spawned = gfx_pso_pool_send(
+                is_amd_windows,
+                Box::new(move || {
+                    // SAFETY: the runner waits for `pending` to empty
+                    // before it is dropped (`GfxAsync::drain`).
+                    let runner = unsafe { &*(me as *const Self) };
+                    let started = std::time::Instant::now();
+                    LAST_BUILD.with(|b| b.set([0; 3]));
+                    if let Err(e) =
+                        runner.gfx_pipeline_for_stages(owned.stages(), &formats_owned, &state_owned)
+                    {
+                        eprintln!("[strata-gpu] background graphics pipeline failed: {e}");
+                        runner.gfx_async.mark_failed(key2.clone());
+                    } else if started.elapsed() > std::time::Duration::from_secs(1) {
+                        let [same, cache, compile] = LAST_BUILD.with(std::cell::Cell::get);
+                        eprintln!(
+                            "[strata-gpu] background graphics pipeline built in {:.1}s (draws left out meanwhile): waited {same} ms for the same build, {cache} ms for the driver cache, compiled in {compile} ms",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    runner.gfx_async.finish(&key2);
+                }),
+            );
             if !spawned {
                 self.gfx_async
                     .pending
@@ -2758,6 +3281,10 @@ impl ComputeRunner {
                     .map(Some);
             }
         }
+        // The draw has another pipeline to use meanwhile.
+        if state.no_requests {
+            return Ok(None);
+        }
         // Wait a little: most pipelines are ready by then.
         let (limit, began) = self.title_build_wait.begin_wait(ASYNC_PIPELINE_WAIT);
         let complete = self.gfx_async.wait_for(&key, limit);
@@ -2765,30 +3292,38 @@ impl ComputeRunner {
         if !complete {
             return Ok(None);
         }
-        // Built (or failed: then build here, which reports the error).
+        // A background build that failed is remembered (it already logged why):
+        // do not retry synchronously on the render thread every draw.
         match ready(self) {
             Some(p) => Ok(Some(p)),
-            None => self
-                .gfx_pipeline_for_stages(stages, formats, state)
-                .map(Some),
+            None if self.gfx_async.is_failed(&key) => {
+                DRAWS_FAILED_PSO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(GpuError::Unsupported(
+                    "graphics pipeline background build failed",
+                ))
+            }
+            None => Ok(None),
         }
     }
 }
 
 type PsoJob = Box<dyn FnOnce() + Send + 'static>;
 
-fn gfx_pso_pool_send(job: PsoJob) -> bool {
+fn gfx_pso_pool_send(is_amd_windows: bool, job: PsoJob) -> bool {
     static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<PsoJob>> = std::sync::OnceLock::new();
     let tx = POOL.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<PsoJob>();
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        let workers = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(2, 4))
+        let requested = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(2);
+        let workers =
+            crate::pso_async::effective_pipeline_compiler_workers(requested, false, is_amd_windows);
         for i in 0..workers {
             let rx = std::sync::Arc::clone(&rx);
             let _ = std::thread::Builder::new()
                 .name(format!("strata-gfx-pso-{i}"))
+                .stack_size(64 * 1024 * 1024)
                 .spawn(move || {
                     loop {
                         let job = {
@@ -2813,6 +3348,18 @@ mod async_build_wait_tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn every_draw_of_a_frame_asks_in_time() {
+        for per_frame in [1u32, 4, 8, 12, 64, 100, 256] {
+            for draw in 0..per_frame {
+                let first = (0..64).find(|f| super::asks(f * per_frame + draw));
+                assert!(first.is_some(), "draw {draw} of {per_frame}");
+            }
+        }
+        let asked = (0..40_000).filter(|&n| super::asks(n)).count();
+        assert!((9_000..11_000).contains(&asked), "{asked}");
+    }
+
+    #[test]
     fn a_pending_build_is_waited_for_once() {
         let builds = AsyncBuilds::<u32>::default();
         builds.pending.lock().unwrap().insert(7);
@@ -2827,5 +3374,554 @@ mod async_build_wait_tests {
         assert!(t.elapsed() < Duration::from_millis(30));
         builds.finish(&7);
         assert!(builds.wait_for(&7, Duration::from_millis(40)));
+    }
+}
+
+#[cfg(test)]
+mod depth_stencil_write_tests {
+    use super::*;
+
+    #[test]
+    fn a_stencil_only_pass_writes_the_depth_target() {
+        let mut state = GraphicsPsoState::default();
+        state.depth_write_enable = false;
+        assert!(!state.writes_depth_stencil());
+        state.stencil_test_enable = true;
+        state.stencil_front.write_mask = 0xff;
+        assert!(!state.writes_depth_stencil(), "every op keeps");
+        state.stencil_front.pass_op = vk::StencilOp::REPLACE;
+        assert!(state.writes_depth_stencil());
+        state.stencil_front.write_mask = 0;
+        assert!(!state.writes_depth_stencil(), "the mask writes nothing");
+    }
+}
+
+#[cfg(test)]
+mod packed_half_tests {
+    use super::*;
+    use strata_shader::rdna2::encode as asm;
+    use strata_shader::ssa::{BuildOptions, Stage};
+
+    fn compile(words: &[u32], stage: Stage) -> Vec<u32> {
+        compile_to(words, stage, 0)
+    }
+
+    fn compile_to(words: &[u32], stage: Stage, ps_output_kinds: u16) -> Vec<u32> {
+        let opts = BuildOptions {
+            stage,
+            ps_output_kinds,
+            ..Default::default()
+        };
+        strata_shader::compile_rdna2_with(words, [1, 1, 1], &opts)
+            .expect("translates")
+            .spirv
+            .to_vec()
+    }
+
+    /// `v_interp_p2_f16 dst.<half>, v1, attr0.x.<half>, v2` and its `p1ll`.
+    fn interp_f16(op: u32, dst: u32, src: u32, src2: u32, high: bool, dst_high: bool) -> [u32; 2] {
+        [
+            0xd400_0000 | (op << 16) | (u32::from(dst_high) << 14) | dst,
+            (u32::from(high) << 8) | ((256 + src) << 9) | (src2 << 18),
+        ]
+    }
+
+    /// Each vertex exports its position as two halves in one dword. The
+    /// pixel shader interpolates them apart and exports the pair.
+    #[test]
+    fn packed_halves_are_interpolated_apart() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut vs = vec![
+            asm::v_and_b32_imm(1, 1, 0),
+            asm::v_cvt_f32_u32(1, 1),
+            asm::v_mul_f32_code(1, 246, 1),
+            asm::v_add_f32_code(1, 243, 1), // x = 4 (id & 1) - 1
+            asm::v_lshrrev_b32_imm(2, 1, 0),
+            asm::v_cvt_f32_u32(2, 2),
+            asm::v_mul_f32_code(2, 246, 2),
+            asm::v_add_f32_code(2, 243, 2), // y = 4 (id >> 1) - 1
+            (0x2f << 25) | (4 << 17) | (2 << 9) | (256 + 1), // v_cvt_pkrtz_f16_f32 v4, v1, v2
+            asm::v_and_b32_imm(5, 0, 0),
+            asm::v_add_f32_code(6, 242, 5), // 1.0
+        ];
+        vs.extend(asm::exp(12, 0xf, [1, 2, 5, 6], true, false));
+        vs.extend(asm::exp(32, 0x1, [4, 5, 5, 5], false, false));
+        vs.push(0xbf81_0000);
+        let mut ps = Vec::new();
+        ps.extend(interp_f16(0x342, 2, 0, 128, false, false));
+        ps.extend(interp_f16(0x35a, 3, 1, 256 + 2, false, false));
+        ps.extend(interp_f16(0x342, 2, 0, 128, true, false));
+        ps.extend(interp_f16(0x35a, 3, 1, 256 + 2, true, true));
+        ps.extend(asm::exp(0, 0xf, [3, 3, 3, 3], true, true));
+        ps.push(0xbf81_0000);
+        let (vs, ps) = (compile(&vs, Stage::Vertex), compile(&ps, Stage::Pixel));
+        let format = vk::Format::R32G32B32A32_SFLOAT;
+        let target = runner
+            .create_image_2d(format, 8, 8, false, Default::default())
+            .expect("a target");
+        let args = DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        runner
+            .draw_spirv(&vs, &ps, &[], args, &[&target], &ImageBindings::default())
+            .expect("draws");
+        let bytes = runner.read_image(&target, 8 * 8 * 16).expect("reads");
+        runner.destroy_image(target);
+        let texel: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        for y in 0..8 {
+            for x in 0..8 {
+                let at = |k: usize| texel[(y * 8 + x) * 4 + k];
+                let ndc = |p: usize| (p as f32 + 0.5) / 4.0 - 1.0;
+                // The viewport may be flipped, as the title's is.
+                assert!((at(0) - ndc(x)).abs() < 0.01, "x at {x},{y}: {}", at(0));
+                assert!(
+                    (at(1).abs() - ndc(y).abs()).abs() < 0.01,
+                    "y at {x},{y}: {}",
+                    at(1)
+                );
+            }
+        }
+    }
+
+    /// A pixel shader that adds one to the dword at `s[0:1]` where `x` is
+    /// above -2 (everywhere), and discards the right half if `discards`; the
+    /// adding is a request of Strata's own if `request`.
+    fn counting_ps(discards: bool, request: bool) -> Vec<u32> {
+        use strata_shader::ssa::SsaOp;
+        let mut ps = asm::v_mov_b32_literal(3, 1).to_vec();
+        ps.extend(asm::v_mov_b32_literal(4, 0));
+        ps.push((0x32 << 26) | (2 << 18)); // v_interp_p1_f32 v2, v0, attr0.x
+        ps.push((0x32 << 26) | (2 << 18) | (1 << 16) | 1); // v_interp_p2_f32
+        ps.push(asm::s_mov_b64(4, 126));
+        ps.push((0x3e << 25) | (1 << 17) | (2 << 9) | 245); // v_cmp_lt_f32 vcc, -2, v2
+        ps.push(asm::s_and_saveexec_b64(6, 106));
+        ps.push(asm::s_cbranch_execz(2));
+        ps.extend([0xdcc8_8000, 0x0000_0304]); // global_atomic_add s[0:1], v4, v3
+        ps.push(asm::s_mov_b64(126, 4));
+        if discards {
+            ps.push((0x3e << 25) | (4 << 17) | (2 << 9) | 128); // v_cmp_gt_f32 vcc, 0, v2
+            ps.push(asm::s_mov_b64(126, 106));
+        }
+        ps.extend(asm::exp(0, 0xf, [2, 2, 2, 2], true, false));
+        ps.push(0xbf81_0000);
+        let decoded = strata_shader::rdna2::decode_program(&ps).expect("decodes");
+        let wave = strata_shader::wave::analyze_wave_liveness(&decoded);
+        let opts = BuildOptions {
+            stage: Stage::Pixel,
+            ..Default::default()
+        };
+        let mut m =
+            strata_shader::ssa::build_ssa_with(&decoded, &wave, [1, 1, 1], &opts).expect("builds");
+        let adds = |i: &&strata_shader::ssa::SsaInst| matches!(i.op, SsaOp::BdaAtomic { .. });
+        let add = m.blocks.iter().flat_map(|b| &b.insts).find(adds);
+        let add = add.expect("adds").id.0;
+        if !discards {
+            for b in &mut m.blocks {
+                b.insts.retain(|i| !matches!(i.op, SsaOp::DemoteIfNot(_)));
+            }
+        }
+        if request {
+            m.request_ops.push(add..add + 1);
+        }
+        strata_shader::spirv::emit_spirv(&m)
+    }
+
+    /// A pixel shader that writes memory is run for hidden fragments too. One
+    /// that writes only requests is tested early, unless it discards: that
+    /// would write the depth of what it discards. Such a one is built without
+    /// the requests as well.
+    #[test]
+    fn hidden_fragments_ask_for_nothing_and_discarded_ones_keep_their_depth() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let vs = |z: u8| {
+            let mut vs = vec![
+                asm::v_and_b32_imm(1, 1, 0),
+                asm::v_cvt_f32_u32(1, 1),
+                asm::v_mul_f32_code(1, 246, 1),
+                asm::v_add_f32_code(1, 243, 1),
+                asm::v_lshrrev_b32_imm(2, 1, 0),
+                asm::v_cvt_f32_u32(2, 2),
+                asm::v_mul_f32_code(2, 246, 2),
+                asm::v_add_f32_code(2, 243, 2),
+                asm::v_mov_b32_sgpr(5, z),
+                asm::v_mov_b32_sgpr(6, 242), // 1.0
+            ];
+            vs.extend(asm::exp(12, 0xf, [1, 2, 5, 6], true, false));
+            vs.extend(asm::exp(32, 0x1, [1, 5, 5, 5], false, false));
+            vs.push(0xbf81_0000);
+            compile(&vs, Stage::Vertex)
+        };
+        let can_leave_out =
+            |ps: &[u32]| crate::bma::has_spec_id(ps, strata_shader::spirv::SPEC_ID_REQUESTS);
+        let title = counting_ps(true, false);
+        let discards = counting_ps(true, true);
+        let whole = counting_ps(false, true);
+        assert!(!can_leave_out(&title) && !can_leave_out(&whole));
+        assert!(can_leave_out(&discards));
+
+        let mut count = runner.alloc_bda_buffer(64).expect("a counter");
+        let mut push = [0u8; 128];
+        push[..8].copy_from_slice(&count.bda.to_le_bytes());
+        let size = 64u32;
+        let image = |format| {
+            runner
+                .create_image_2d(format, size, size, false, Default::default())
+                .expect("a target")
+        };
+        let target = image(vk::Format::R32G32B32A32_SFLOAT);
+        let depth = image(vk::Format::D32_SFLOAT);
+        let args = DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        let mut counted = |vs: &[u32], ps: &[u32], compare, no_requests| {
+            let state = GraphicsPsoState {
+                depth_test_enable: true,
+                depth_write_enable: true,
+                depth_compare_op: compare,
+                depth_format: Some(vk::Format::D32_SFLOAT),
+                no_requests,
+                ..Default::default()
+            };
+            // SAFETY: nothing runs on the GPU between the draws.
+            unsafe { count.as_mut_slice::<u32>(1) }.fill(0);
+            let stages = GraphicsStages::Classic {
+                vs,
+                hs: None,
+                ds: None,
+                gs: None,
+                ps,
+            };
+            runner
+                .draw_stages_with_state(
+                    stages,
+                    &push,
+                    Some(args),
+                    None,
+                    &[&target],
+                    Some(&depth),
+                    None,
+                    &ImageBindings::default(),
+                    &state,
+                    None,
+                )
+                .expect("draws");
+            runner.flush_batch().expect("finishes");
+            // SAFETY: as above.
+            unsafe { count.as_mut_slice::<u32>(1) }.to_vec()[0]
+        };
+        // The depth in the left half and in the right one.
+        let halves = || {
+            let bytes = runner
+                .read_image(&depth, (size * size * 4) as usize)
+                .expect("reads");
+            [16, 48].map(|x| {
+                let at = ((32 * size + x) * 4) as usize;
+                f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            })
+        };
+        let (always, less, greater) = (
+            vk::CompareOp::ALWAYS,
+            vk::CompareOp::LESS,
+            vk::CompareOp::GREATER,
+        );
+        let all = size * size;
+        let (near, far) = (vs(128), vs(240)); // z = 0, z = 0.5
+        assert_eq!(counted(&near, &whole, always, false), all);
+        assert_eq!(halves(), [0.0; 2]);
+        // Hidden: the title's own writes are made (so are requests, by a
+        // shader that discards).
+        assert_eq!(counted(&far, &title, less, false), all);
+        assert_eq!(counted(&far, &discards, less, false), all);
+        assert_eq!(counted(&far, &whole, less, false), 0);
+        assert_eq!(counted(&far, &discards, less, true), 0);
+        assert_eq!(halves(), [0.0; 2]);
+        // Seen: the discarded half keeps its depth, whoever asks.
+        for no_requests in [false, true] {
+            counted(&near, &whole, always, false);
+            let n = counted(&far, &discards, greater, no_requests);
+            assert_eq!(n, if no_requests { 0 } else { all });
+            assert_eq!(halves(), [0.5, 0.0]);
+        }
+        // In a title's draw it is built in the background, and is there
+        // later (it was only ever marked as being built: run G279).
+        let state = GraphicsPsoState {
+            depth_test_enable: true,
+            depth_write_enable: true,
+            depth_format: Some(vk::Format::D32_SFLOAT),
+            no_requests: true,
+            ..Default::default()
+        };
+        let stages = GraphicsStages::Classic {
+            vs: &near,
+            hs: None,
+            ds: None,
+            gs: None,
+            ps: &discards,
+        };
+        ASYNC_HERE.set(true);
+        let formats = [vk::Format::R32G32B32A32_SFLOAT];
+        let begun = std::time::Instant::now();
+        let built = loop {
+            let p = runner.deferrable(|| runner.gfx_pipeline_or_build(stages, &formats, &state));
+            if p.expect("no failure").is_some() {
+                break true;
+            }
+            if begun.elapsed().as_secs() >= 20 {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        ASYNC_HERE.set(false);
+        assert!(built, "the pipeline without requests is never made");
+        runner.gfx_async.drain(std::time::Duration::from_secs(20));
+        runner.free_bda_buffer(count);
+        runner.destroy_image(target);
+        runner.destroy_image(depth);
+    }
+
+    /// A `d16` load of one component of an integer texture gives its integer
+    /// and leaves the high half of the register; an integer target gets the
+    /// bits exported, a NaN's among them.
+    #[test]
+    fn integers_reach_an_integer_target_whole() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut vs = vec![
+            asm::v_and_b32_imm(1, 1, 0),
+            asm::v_cvt_f32_u32(1, 1),
+            asm::v_mul_f32_code(1, 246, 1),
+            asm::v_add_f32_code(1, 243, 1),
+            asm::v_lshrrev_b32_imm(2, 1, 0),
+            asm::v_cvt_f32_u32(2, 2),
+            asm::v_mul_f32_code(2, 246, 2),
+            asm::v_add_f32_code(2, 243, 2),
+            asm::v_and_b32_imm(5, 0, 0),
+            asm::v_add_f32_code(6, 242, 5),
+        ];
+        vs.extend(asm::exp(12, 0xf, [1, 2, 5, 6], true, false));
+        vs.push(0xbf81_0000);
+        let mut ps = Vec::new();
+        ps.extend(asm::v_mov_b32_literal(1, 1));
+        ps.extend(asm::v_mov_b32_literal(2, 0));
+        ps.extend(asm::v_mov_b32_literal(4, 0xabcd_1111));
+        let mut load = asm::image_load_2d(4, 1, 0, 1);
+        load[1] |= 1 << 31; // d16
+        ps.extend(load);
+        ps.extend(asm::v_mov_b32_literal(5, 0x7fc0_0000));
+        ps.extend(asm::v_mov_b32_literal(6, u32::MAX));
+        ps.extend(asm::v_mov_b32_literal(7, 3));
+        ps.extend(asm::exp(0, 0xf, [4, 5, 6, 7], true, false));
+        ps.push(0xbf81_0000);
+        let (vs, ps) = (
+            compile(&vs, Stage::Vertex),
+            compile_to(&ps, Stage::Pixel, 1),
+        );
+        let texture = runner
+            .create_image_2d(vk::Format::R16_UINT, 4, 1, false, Default::default())
+            .expect("a texture");
+        let texels: Vec<u8> = [1u16, 0xfedc, 3, 4]
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect();
+        runner.upload_image(&texture, &texels).expect("uploads");
+        let mut images = ImageBindings::default();
+        images.set_texture(0, texture.view, None);
+        let target = runner
+            .create_image_2d(
+                vk::Format::R32G32B32A32_UINT,
+                4,
+                4,
+                false,
+                Default::default(),
+            )
+            .expect("a target");
+        let args = DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        // The texture's descriptor in s0..s7: word 1 has the format, 16_UINT.
+        let mut push = [0u8; 32];
+        push[4..8].copy_from_slice(&(11u32 << 20).to_le_bytes());
+        runner
+            .draw_spirv(&vs, &ps, &push, args, &[&target], &images)
+            .expect("draws");
+        let bytes = runner.read_image(&target, 4 * 4 * 16).expect("reads");
+        runner.destroy_image(target);
+        runner.destroy_image(texture);
+        for texel in bytes.chunks_exact(16) {
+            let words: Vec<u32> = texel
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(words, [0xabcd_fedc, 0x7fc0_0000, u32::MAX, 3]);
+        }
+    }
+
+    /// A pixel shader finds where its pixel is in the registers
+    /// `SPI_PS_INPUT_ADDR` gives, after the barycentrics.
+    #[test]
+    fn a_pixel_shader_knows_where_its_pixel_is() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut vs = vec![
+            asm::v_and_b32_imm(1, 1, 0),
+            asm::v_cvt_f32_u32(1, 1),
+            asm::v_mul_f32_code(1, 246, 1),
+            asm::v_add_f32_code(1, 243, 1),
+            asm::v_lshrrev_b32_imm(2, 1, 0),
+            asm::v_cvt_f32_u32(2, 2),
+            asm::v_mul_f32_code(2, 246, 2),
+            asm::v_add_f32_code(2, 243, 2),
+            // (4x, 4y, 1, 4): w is 4 and the depth 1/4.
+            asm::v_mul_f32_code(1, 246, 1),
+            asm::v_mul_f32_code(2, 246, 2),
+            asm::v_and_b32_imm(5, 0, 0),
+            asm::v_add_f32_code(6, 242, 5),
+            asm::v_add_f32_code(7, 246, 5),
+        ];
+        vs.extend(asm::exp(12, 0xf, [1, 2, 6, 7], true, false));
+        vs.push(0xbf81_0000);
+        // The title's most common sets: 0x0f02.
+        let mut ps = Vec::new();
+        ps.extend(asm::exp(0, 0xf, [2, 3, 4, 5], true, false));
+        ps.push(0xbf81_0000);
+        let vs = compile(&vs, Stage::Vertex);
+        let opts = BuildOptions {
+            stage: Stage::Pixel,
+            ps_input_vgprs: Some(
+                strata_shader::geometry::PsInputVgprs::from_spi_ps_input_ena(0x0f02),
+            ),
+            ..Default::default()
+        };
+        let ps = strata_shader::compile_rdna2_with(&ps, [1, 1, 1], &opts)
+            .expect("translates")
+            .spirv
+            .to_vec();
+        let format = vk::Format::R32G32B32A32_SFLOAT;
+        let target = runner
+            .create_image_2d(format, 4, 4, false, Default::default())
+            .expect("a target");
+        let args = DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        runner
+            .draw_spirv(&vs, &ps, &[], args, &[&target], &ImageBindings::default())
+            .expect("draws");
+        let bytes = runner.read_image(&target, 4 * 4 * 16).expect("reads");
+        runner.destroy_image(target);
+        for (i, texel) in bytes.chunks_exact(16).enumerate() {
+            let at = |k: usize| f32::from_le_bytes(texel[4 * k..4 * k + 4].try_into().unwrap());
+            assert_eq!(at(0), (i % 4) as f32 + 0.5);
+            assert_eq!(at(1), (i / 4) as f32 + 0.5);
+            assert!((at(2) - 0.25).abs() < 1e-3, "depth {}", at(2));
+            assert!((at(3) - 4.0).abs() < 1e-3, "w {}", at(3));
+        }
+    }
+
+    /// Colour export 1 is target 0's blend factor, not a second target.
+    #[test]
+    fn a_second_colour_output_blends_the_first() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut vs = vec![
+            asm::v_and_b32_imm(1, 1, 0),
+            asm::v_cvt_f32_u32(1, 1),
+            asm::v_mul_f32_code(1, 246, 1),
+            asm::v_add_f32_code(1, 243, 1),
+            asm::v_lshrrev_b32_imm(2, 1, 0),
+            asm::v_cvt_f32_u32(2, 2),
+            asm::v_mul_f32_code(2, 246, 2),
+            asm::v_add_f32_code(2, 243, 2),
+            asm::v_and_b32_imm(5, 0, 0),
+            asm::v_add_f32_code(6, 242, 5),
+        ];
+        vs.extend(asm::exp(12, 0xf, [1, 2, 5, 6], true, false));
+        vs.push(0xbf81_0000);
+        let mut ps = Vec::new();
+        for (v, value) in [(1, 0.5f32), (2, 0.25), (3, 1.0), (4, 0.0)] {
+            ps.extend(asm::v_mov_b32_literal(v, value.to_bits()));
+        }
+        ps.extend(asm::exp(0, 0xf, [3, 3, 3, 3], false, false));
+        ps.extend(asm::exp(1, 0xf, [1, 2, 3, 4], true, false));
+        ps.push(0xbf81_0000);
+        let vs = compile(&vs, Stage::Vertex);
+        let opts = BuildOptions {
+            stage: Stage::Pixel,
+            ps_dual_source: true,
+            ..Default::default()
+        };
+        let ps = strata_shader::compile_rdna2_with(&ps, [1, 1, 1], &opts)
+            .expect("translates")
+            .spirv
+            .to_vec();
+        let state = GraphicsPsoState {
+            blend_attachments: vec![vk::PipelineColorBlendAttachmentState {
+                blend_enable: vk::TRUE,
+                src_color_blend_factor: vk::BlendFactor::SRC1_COLOR,
+                dst_color_blend_factor: vk::BlendFactor::ZERO,
+                color_blend_op: vk::BlendOp::ADD,
+                src_alpha_blend_factor: vk::BlendFactor::SRC1_ALPHA,
+                dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+                alpha_blend_op: vk::BlendOp::ADD,
+                color_write_mask: vk::ColorComponentFlags::RGBA,
+            }],
+            ..Default::default()
+        };
+        assert!(state.dual_source());
+        let target = runner
+            .create_image_2d(
+                vk::Format::R32G32B32A32_SFLOAT,
+                4,
+                4,
+                false,
+                Default::default(),
+            )
+            .expect("a target");
+        let args = DrawArgs {
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+        runner
+            .draw_spirv_with_state(
+                &vs,
+                &ps,
+                &[],
+                args,
+                &[&target],
+                None,
+                None,
+                &ImageBindings::default(),
+                &state,
+            )
+            .expect("draws");
+        let bytes = runner.read_image(&target, 4 * 4 * 16).expect("reads");
+        runner.destroy_image(target);
+        for texel in bytes.chunks_exact(16) {
+            let at = |k: usize| f32::from_le_bytes(texel[4 * k..4 * k + 4].try_into().unwrap());
+            assert_eq!([at(0), at(1), at(2), at(3)], [0.5, 0.25, 1.0, 0.0]);
+        }
     }
 }

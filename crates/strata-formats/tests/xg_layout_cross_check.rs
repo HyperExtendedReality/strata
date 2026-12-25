@@ -1,6 +1,6 @@
 //! Strata's tiled addressing against TuxBox's `runtime/xg-layout` equations
-//! (Apache-2.0; carried by the XSEmu sibling as `formats/xg_layout`) and the
-//! element offsets the console's own XG library reported there.
+//! (Apache-2.0) and the element offsets the console's own XG library reported
+//! there.
 
 use std::collections::HashSet;
 use strata_formats::texture::*;

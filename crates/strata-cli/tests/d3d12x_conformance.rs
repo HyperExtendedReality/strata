@@ -24,31 +24,31 @@ fn d3d12x_resource_com_lifecycle_and_map_roundtrip() {
         let vt = (*res).header.vtable;
 
         // AddRef / Release refcount checks
-        assert_eq!(((*vt).add_ref)(obj), 2);
-        assert_eq!(((*vt).release)(obj), 1);
+        assert_eq!((vt.add_ref)(obj), 2);
+        assert_eq!((vt.release)(obj), 1);
 
         // GPU virtual address matches requested address
-        assert_eq!(((*vt).get_gpu_virtual_address)(obj), 0x0000_0001_0000_0000);
+        assert_eq!((vt.get_gpu_virtual_address)(obj), 0x0000_0001_0000_0000);
 
         // Map -> write -> Unmap -> Map -> verify
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        assert_eq!(((*vt).map)(obj, 0, std::ptr::null(), &mut ptr), 0);
+        assert_eq!((vt.map)(obj, 0, std::ptr::null(), &mut ptr), 0);
         assert!(!ptr.is_null());
         let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, 16);
         for (i, b) in slice.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(17).wrapping_add(3);
         }
-        ((*vt).unmap)(obj, 0, std::ptr::null());
+        (vt.unmap)(obj, 0, std::ptr::null());
 
         let mut ptr2: *mut c_void = std::ptr::null_mut();
-        assert_eq!(((*vt).map)(obj, 0, std::ptr::null(), &mut ptr2), 0);
+        assert_eq!((vt.map)(obj, 0, std::ptr::null(), &mut ptr2), 0);
         let readback = std::slice::from_raw_parts(ptr2 as *const u8, 16);
         for (i, &b) in readback.iter().enumerate() {
             assert_eq!(b, (i as u8).wrapping_mul(17).wrapping_add(3));
         }
-        ((*vt).unmap)(obj, 0, std::ptr::null());
+        (vt.unmap)(obj, 0, std::ptr::null());
 
-        assert_eq!(((*vt).release)(obj), 0);
+        assert_eq!((vt.release)(obj), 0);
     }
 }
 

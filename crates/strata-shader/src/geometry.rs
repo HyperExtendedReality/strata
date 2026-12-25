@@ -56,9 +56,9 @@ pub struct MeshShaderDesc {
 }
 
 impl MeshShaderDesc {
-    /// What the console multiplies a mesh group's id by:
-    /// `max(threads, max vertices, max primitives)` (vodka `mesh_stride`).
-    /// `STRATA_MESH_GROUP_STRIDE=0` passes the raw group id (A/B check).
+    /// What the console multiplies a mesh group's id by: `max(threads, max
+    /// vertices, max primitives)`. `STRATA_MESH_GROUP_STRIDE=0` passes the raw
+    /// group id (A/B check).
     pub fn mesh_group_stride(&self) -> u32 {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *OFF.get_or_init(|| {
@@ -217,7 +217,8 @@ pub fn gs_alloc_req_multiwave_reduce(wave_counts: &[u32]) -> u32 {
 }
 
 impl PsInputVgprs {
-    /// Compute hardware VGPR slot assignments from an RDNA2 `SPI_PS_INPUT_ENA` register value.
+    /// Hardware VGPR slot assignments from an RDNA2 `SPI_PS_INPUT_ENA` (or
+    /// `SPI_PS_INPUT_ADDR`) register value: every bit set takes its registers.
     pub fn from_spi_ps_input_ena(ena: u32) -> Self {
         let mut out = Self::default();
         let mut next = 0u8;
@@ -233,13 +234,18 @@ impl PsInputVgprs {
         out.persp_sample = take(0, 2);
         out.persp_center = take(1, 2);
         out.persp_centroid = take(2, 2);
+        take(3, 3); // the pull model's 1/w, i/w and j/w
+        take(4, 2); // linear, at the sample
         out.linear_center = take(5, 2);
+        take(6, 2); // linear, at the centroid
+        take(7, 1); // line stipple
         out.pos_x = take(8, 1);
         out.pos_y = take(9, 1);
         out.pos_z = take(10, 1);
         out.pos_w = take(11, 1);
         out.front_face = take(12, 1);
         out.ancillary = take(13, 1);
+        take(14, 1); // sample coverage
         out.pos_fixed_pt = take(15, 1);
         out.total_vgprs = next;
         out
@@ -271,7 +277,7 @@ pub fn emit_geometry_spirv(desc: &GeometryShaderDesc, actions: &[GsAction]) -> V
     let pos_var = alloc();
     let entry_label = alloc();
 
-    let mut const_map = std::collections::HashMap::<u32, u32>::new();
+    let mut const_map = crate::fast_hash::HashMap::<u32, u32>::default();
     let mut const_insts = Vec::new();
     let mut body_insts = Vec::new();
 
@@ -454,8 +460,8 @@ pub fn emit_mesh_spirv(
 
     let entry_label = alloc();
 
-    let mut f32_consts = std::collections::HashMap::<u32, u32>::new();
-    let mut u32_consts = std::collections::HashMap::<u32, u32>::new();
+    let mut f32_consts = crate::fast_hash::HashMap::<u32, u32>::default();
+    let mut u32_consts = crate::fast_hash::HashMap::<u32, u32>::default();
     let mut const_insts = Vec::new();
     let mut body_insts = Vec::new();
 
@@ -487,7 +493,7 @@ pub fn emit_mesh_spirv(
     push_inst(&mut body_insts, 248, &[write_label]);
 
     let get_u32 = |val: u32,
-                   u32_consts: &mut std::collections::HashMap<u32, u32>,
+                   u32_consts: &mut crate::fast_hash::HashMap<u32, u32>,
                    const_insts: &mut Vec<u32>,
                    alloc: &mut dyn FnMut() -> u32|
      -> u32 {
@@ -969,8 +975,7 @@ pub fn translate_mesh_rdna2_linked(
 /// (`STRATA_MESH_LINK`) is enabled (Item 2.12).
 /// Default: `true`.
 pub fn mesh_link_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_MESH_LINK").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_MESH_LINK").is_none_or(|v| v != "0")
 }
 
 /// Detected NGG fixed procedural triangle (3-vertex, 1-primitive allocation
@@ -1190,10 +1195,9 @@ pub struct EmulatedMeshSpirv {
     pub max_primitives: u32,
 }
 
-/// Push-block words of the mesh emulation, past the title's 32 user SGPRs
-/// (victory-rx580 gives its emulation root slots of its own): the vertex
-/// scratch pointer, the index scratch pointer and the groups in a row.
-/// Words 26..=30 before G137, which the pixel shader sharing the block
+/// Push-block words of the mesh emulation, past the title's 32 user SGPRs:
+/// the vertex scratch pointer, the index scratch pointer and the groups in a
+/// row. Words 26..=30 before G137, which the pixel shader sharing the block
 /// read as its own user data (`PS_Textured_Eight` reads all of 26..=31).
 pub const EMU_PUSH_VERT_LO: u8 = 32;
 pub const EMU_PUSH_VERT_HI: u8 = 33;
@@ -1215,6 +1219,48 @@ pub const EMU_PUSH_GROUPS_Y: u8 = 39;
 /// programs leave free (128 bytes on the RX 580).
 pub const PUSH_WORDS_WIDE: u32 = 40;
 
+/// Drops the group barriers of a mesh program after which no thread touches
+/// group-shared memory. The console needs them to order `GS_ALLOC_REQ` with the
+/// exports; an expansion writes only its own vertices and triangles. They are
+/// also not reached alike: for an empty meshlet only wave 0 of the two meets the
+/// first one and counts on the other having ended, which Vulkan leaves undefined.
+fn drop_idle_barriers(module: &mut crate::ssa::SsaModule) {
+    use crate::ssa::SsaOp;
+    let shares = |op: &SsaOp| format!("{op:?}").starts_with("Lds");
+    let own: Vec<bool> = module
+        .blocks
+        .iter()
+        .map(|b| module.uses_lds && b.insts.iter().any(|i| !i.dead && shares(&i.op)))
+        .collect();
+    // Whether a block, or one after it, touches shared memory.
+    let mut later = own.clone();
+    loop {
+        let mut changed = false;
+        for (i, b) in module.blocks.iter().enumerate().rev() {
+            if !later[i] && b.term.successors().into_iter().any(|s| later[s]) {
+                later[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for b in &mut module.blocks {
+        let mut shared_later = b.term.successors().into_iter().any(|s| later[s]);
+        for inst in b.insts.iter_mut().rev() {
+            if inst.dead {
+                continue;
+            }
+            if matches!(inst.op, SsaOp::WorkgroupBarrier) {
+                inst.dead = !shared_later;
+            } else if module.uses_lds && shares(&inst.op) {
+                shared_later = true;
+            }
+        }
+    }
+}
+
 /// Translates an RDNA2 mesh shader into a `(compute, vertex)` SPIR-V pair that
 /// requires only `PhysicalStorageBuffer64` (no `SPV_EXT_mesh_shader`).
 pub fn translate_mesh_emulated_for_pixel(
@@ -1222,15 +1268,15 @@ pub fn translate_mesh_emulated_for_pixel(
     desc: &MeshShaderDesc,
     pixel_read_attrs: &[u8],
 ) -> Result<EmulatedMeshSpirv, crate::rdna2::DecodeError> {
+    use crate::fast_hash::HashMap;
     use crate::rdna2::{CmpOp, CmpType};
     use crate::ssa::{ExportTarget, SsaInst, SsaOp, Stage, Ty, ValueId};
     use crate::static_stage::unsupported;
-    use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
     static EMU_MESH_CACHE: OnceLock<Mutex<HashMap<u64, EmulatedMeshSpirv>>> = OnceLock::new();
     let cache_key = crate::cache::hash_emulated_mesh(words, desc, pixel_read_attrs);
-    let cache = EMU_MESH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = EMU_MESH_CACHE.get_or_init(|| Mutex::new(HashMap::default()));
     if let Ok(guard) = cache.lock()
         && let Some(hit) = guard.get(&cache_key)
     {
@@ -1295,6 +1341,7 @@ pub fn translate_mesh_emulated_for_pixel(
     module.stage = Stage::Compute;
     module.stage_config.mesh = None;
     module.stage_config.modes.clear();
+    drop_idle_barriers(&mut module);
 
     let mut next_id = module.next_id;
     let mut alloc = |ty: Ty, op: SsaOp, out: &mut Vec<SsaInst>| -> ValueId {
@@ -1407,9 +1454,8 @@ pub fn translate_mesh_emulated_for_pixel(
                         },
                         &mut new_insts,
                     );
-                    // A thread past the declared outputs stores into the dump slot
-                    // (victory-rx580 `emit_indices` skips it: `flat < max_primitives`)
-                    // rather than over the last real one, as the clamp did.
+                    // A thread past the declared outputs stores into the dump slot rather
+                    // than over the last real one, as the clamp did.
                     let g_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
                     let d_lo = alloc(
                         Ty::U32,
@@ -1555,9 +1601,8 @@ pub fn translate_mesh_emulated_for_pixel(
                             },
                             &mut new_insts,
                         );
-                        // A thread past the declared outputs stores into the dump slot
-                        // (victory-rx580 `emit_indices` skips it: `flat < max_primitives`)
-                        // rather than over the last real one, as the clamp did.
+                        // A thread past the declared outputs stores into the dump slot rather
+                        // than over the last real one, as the clamp did.
                         let g_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
                         let d_lo = alloc(
                             Ty::U32,
@@ -1770,9 +1815,8 @@ pub fn translate_mesh_emulated_for_pixel(
                         },
                         &mut new_insts,
                     );
-                    // A thread past the declared outputs stores into the dump slot
-                    // (victory-rx580 `emit_indices` skips it: `flat < max_primitives`)
-                    // rather than over the last real one, as the clamp did.
+                    // A thread past the declared outputs stores into the dump slot rather
+                    // than over the last real one, as the clamp did.
                     let g_zero = alloc(Ty::U32, SsaOp::ConstU32(0), &mut new_insts);
                     let d_lo = alloc(
                         Ty::U32,
@@ -1963,6 +2007,7 @@ pub fn emit_mesh_emu_vs_spirv(param_locations: &[u8]) -> Vec<u32> {
         uses_wave64_ballot: false,
         texture_slots: 0,
         storage_slots: 0,
+        read_vgprs: [0; 4],
         stage: Stage::Vertex,
         inputs: std::collections::BTreeMap::new(),
         require_full_quads: false,
@@ -1974,9 +2019,15 @@ pub fn emit_mesh_emu_vs_spirv(param_locations: &[u8]) -> Vec<u32> {
         ray_query_verdicts: Vec::new(),
         stage_config: StageConfig::default(),
         float_mode: 0,
-        const_u32: std::collections::HashMap::new(),
-        const_f32: std::collections::HashMap::new(),
+        const_u32: crate::fast_hash::HashMap::default(),
+        const_f32: crate::fast_hash::HashMap::default(),
         non_uniform_values: std::collections::BTreeSet::new(),
+        scalar_loads: std::collections::BTreeSet::new(),
+        from_code: Default::default(),
+        from_code_slots: Default::default(),
+        request_ops: Vec::new(),
+        local_vars: Vec::new(),
+        state_machine_back_edge: None,
     };
     crate::spirv::emit_spirv(&module)
 }
@@ -1985,6 +2036,43 @@ pub fn emit_mesh_emu_vs_spirv(param_locations: &[u8]) -> Vec<u32> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn a_mesh_expansion_keeps_only_barriers_before_shared_memory() {
+        use crate::ssa::{SsaModule, SsaOp, Stage, Terminator, Ty};
+        let live = |m: &SsaModule| -> Vec<usize> {
+            m.blocks
+                .iter()
+                .map(|b| {
+                    b.insts
+                        .iter()
+                        .filter(|i| !i.dead && matches!(i.op, SsaOp::WorkgroupBarrier))
+                        .count()
+                })
+                .collect()
+        };
+        let program = |shares: bool| {
+            let mut m = SsaModule::new([128, 1, 1]);
+            m.stage = Stage::Mesh;
+            m.uses_lds = shares;
+            let mid = m.new_block();
+            let end = m.new_block();
+            m.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+            let byte_addr = m.emit(mid, Ty::U32, SsaOp::ConstU32(0));
+            if shares {
+                m.emit(mid, Ty::U32, SsaOp::LdsLoadU32 { byte_addr });
+            }
+            m.emit(mid, Ty::U32, SsaOp::WorkgroupBarrier);
+            m.emit(end, Ty::U32, SsaOp::WorkgroupBarrier);
+            m.blocks[0].term = Terminator::Branch(mid);
+            m.blocks[mid].term = Terminator::Branch(end);
+            m.blocks[end].term = Terminator::Return;
+            drop_idle_barriers(&mut m);
+            m
+        };
+        assert_eq!(live(&program(false)), [0, 0, 0]);
+        assert_eq!(live(&program(true)), [1, 0, 0]);
+    }
 
     #[test]
     fn geometry_shader_spirv_validates_with_spirv_val() {
@@ -2174,6 +2262,47 @@ mod tests {
             }
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+
+    /// Lanes past a meshlet's primitive count run with EXEC clear: their
+    /// exports must not be stored (stale registers as triangle indices).
+    #[test]
+    fn a_mesh_programs_exports_run_only_in_lanes_exec_holds() {
+        use crate::rdna2::encode::*;
+        use crate::ssa::{ExportTarget, SsaOp, Stage, Terminator};
+
+        let mut words = Vec::new();
+        words.extend(v_mov_b32_literal(2, (2 << 20) | (1 << 10)));
+        words.push(s_mov_b64(126, 128 + 7)); // exec = the first three lanes
+        words.extend(exp(20, 1, [2, 2, 2, 2], true, false)); // prim
+        words.push(s_endpgm());
+        let program = crate::rdna2::decode_program(&words).expect("decodes");
+        let wave = crate::wave::analyze_wave_liveness(&program);
+        let opts = crate::ssa::BuildOptions {
+            stage: Stage::Mesh,
+            ..Default::default()
+        };
+        let module =
+            crate::ssa::build_ssa_with(&program, &wave, [32, 1, 1], &opts).expect("builds");
+        let at = module
+            .blocks
+            .iter()
+            .position(|b| {
+                b.insts.iter().any(|i| {
+                    matches!(
+                        i.op,
+                        SsaOp::Export {
+                            target: ExportTarget::Primitive,
+                            ..
+                        }
+                    )
+                })
+            })
+            .expect("exports a primitive");
+        assert!(module.blocks.iter().any(|b| matches!(
+            b.term,
+            Terminator::BranchCond { true_block, .. } if true_block == at
+        )));
     }
 
     #[test]

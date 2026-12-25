@@ -8,6 +8,12 @@ use std::collections::{HashMap, VecDeque};
 
 /// Maximum image allocation eligible for suballocation (8 MiB).
 pub const MAX_POOLED_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Formats that must stay isolated from alias-pool sharing.
+#[inline]
+pub const fn alias_pool_isolated(format: ash::vk::Format) -> bool {
+    matches!(format, ash::vk::Format::B10G11R11_UFLOAT_PACK32)
+}
 /// Default backing page size (16 MiB).
 pub const DEFAULT_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 /// Minimum suballocation quantum (4 KiB).

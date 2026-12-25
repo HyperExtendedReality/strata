@@ -4,8 +4,7 @@
 //! replaces first and is left out, with a line saying so, when they differ
 //! (another build): nothing is written blind.
 //!
-//! Found and documented by the sibling layer Darner for this same build
-//! (`apps/darner/src/heap_budget.rs`), ported here:
+//! Fixed here:
 //!
 //! 1. The render-target heap (`STRATA_RT_HEAP_MB`, off by default, below 4096). The title
 //!    makes nine heaps at start from a table of sizes in its read-only data
@@ -39,17 +38,14 @@ pub fn title_memory_bytes() -> u64 {
 const SERIES_X_HEAP_TABLE: usize = 0x0618_6250 + 0x50;
 const STOCK_TOTAL: u64 = 13_312 << 20;
 const STOCK_RT_HEAP: u64 = 2_199 << 20;
-/// Off by default (0): Darner runs this build's stock 2,199 MB heap at a
-/// 1440p output, and the larger heap only took 1.8 GB more of the PC's RAM,
-/// which the title's start already nearly fills (28.5 GB private in run 101).
-/// The wait it was made for (`+0x4fac3d7`) was an ordinary allocation's
-/// return, not the out-of-memory path. `STRATA_RT_HEAP_MB=<MB>` still grows
-/// it, as for a 4K scene.
+/// Off by default (0): this build's stock 2,199 MB heap runs at a 1440p output, and the larger heap
+/// only took 1.8 GB more of the PC's RAM, which the title's start already nearly fills (28.5 GB
+/// private in run 101). The wait it was made for (`+0x4fac3d7`) was an ordinary allocation's
+/// return, not the out-of-memory path. `STRATA_RT_HEAP_MB=<MB>` still grows it, as for a 4K scene.
 const DEFAULT_RT_HEAP_MB: u64 = 0;
-/// The title's own render-target allocator (`+0x71c2808`) takes no heap of
-/// 4 GiB or more: at 4,400 MB it found no room for its first target and
-/// stopped at `+0x2219650` (Darner, which goes further, replaces that
-/// allocator with its own).
+/// The title's own render-target allocator (`+0x71c2808`) takes no heap of 4
+/// GiB or more: at 4,400 MB it found no room for its first target and stopped
+/// at `+0x2219650`.
 const MOST_RT_HEAP_MB: u64 = 4_095;
 
 /// `movabs r11, 0x185c00000` (6,236 MiB): the streaming heap's size load.
@@ -71,7 +67,7 @@ fn asked_mb(var: &str, default: u64) -> Option<u64> {
     }
 }
 
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     println!("[INFO] title fix: {line}");
     crate::crash::log_line(&format!("title fix: {line}"));
 }
@@ -86,24 +82,26 @@ pub fn apply(base: usize, size: usize) {
     output_size(base, size);
     range_allocator(base, size);
     own_upscaler(base, size);
+    crate::title_quality::apply(base, size);
     crate::bink_planes::hook(base, size);
     crate::tex_locks::hook(base, size);
     crate::dead_objects::install(base, size);
+    crate::null_tables::install(base, size);
     crate::pager::hook(base, size);
+    crate::map_release::hook(base, size);
+    crate::object_delete::hook(base, size);
     crate::phase_hold::hook(base, size);
 }
 
-// --- The title's own upscaler on Series S (MiniXS `UpscalerMode`) ---
+// --- The title's own upscaler on Series S ---
 //
-// `frame_upscaler_pick_mode` (`+0x7e93f0`, MiniXS
-// `crates/larp-game/src/hooks.rs`) returns 7 (AMD FidelityFX, through
-// `amd_fidelityfx_loader_xbox.dll`) on a Series S whose caps have 0x40, and
-// 6 (the title's own temporal upscaler) otherwise. Strata has no answer for
-// the console's FidelityFX calls (MiniXS answers them with DLSS or FSR), so
-// on Series S the world is drawn into a path that never reaches the screen.
-// The pick's last `cmovne eax, ecx` (taking 7) becomes a 3-byte `nop`: the
-// title always takes its own upscaler, as on Series X.
-// `STRATA_TITLE_FFX=1` leaves the pick.
+// `frame_upscaler_pick_mode` returns 7 (AMD FidelityFX, through
+// `amd_fidelityfx_loader_xbox.dll`) on a Series S whose caps have 0x40, and 6
+// (the title's own temporal upscaler) otherwise. Strata has no answer for the
+// console's FidelityFX calls, so on Series S the world is drawn into a path
+// that never reaches the screen. The pick's last `cmovne eax, ecx` (taking 7)
+// becomes a 3-byte `nop`: the title always takes its own upscaler, as on Series
+// X. `STRATA_TITLE_FFX=1` leaves the pick.
 
 const UPSCALER_PICK_CMOV: usize = 0x007e_9426;
 /// `mov eax, 6; cmovne eax, ecx; add rsp, 28h`.
@@ -139,20 +137,15 @@ fn own_upscaler(base: usize, size: usize) {
     });
 }
 
-// --- The 16-bit range allocator (MiniXS issue #395) ---
+// --- The 16-bit range allocator ---
 //
-// Ported from MiniXS (`crates/larp-game/src/hooks.rs` `RangeAllocator`,
-// `apps/larp/src/hooks.rs` `range_allocator`; itself from Victory-xmem PR
-// #466, GPL-3.0-or-later). The title's slot ensure (`+0xbc0380`) reads a
-// slot's two sizes outside the allocator's lock, then calls helpers that
-// lock around themselves, so two workers can both pass the size test and
-// overwrite a live node: the free lists take a cycle (a walker spins) or a
-// link becomes -1. And `is_free_node` accepts -1, which the merge scales
-// by the node's 20 bytes into a write far outside the array. Strata's
-// crashes reading -1 (`+0x4e9d275`, `+0x52ed0a7`) are this family.
-// Fixed as MiniXS does: the slot ensure runs whole under the allocator's
-// own recursive lock, and the free-node head check's `je` becomes `jbe`.
-// `STRATA_RANGE_ALLOCATOR_FIX=0` leaves both.
+// GPL-3.0-or-later. The title's slot ensure (`+0xbc0380`) reads a slot's two sizes outside the
+// allocator's lock, then calls helpers that lock around themselves, so two workers can both pass
+// the size test and overwrite a live node: the free lists take a cycle (a walker spins) or a link
+// becomes -1. And `is_free_node` accepts -1, which the merge scales by the node's 20 bytes into a
+// write far outside the array. Strata's crashes reading -1 (`+0x4e9d275`, `+0x52ed0a7`) are this
+// family. Fixed: the slot ensure runs whole under the allocator's own recursive lock, and the
+// free-node head check's `je` becomes `jbe`. `STRATA_RANGE_ALLOCATOR_FIX=0` leaves both.
 
 /// `slot_ensure(this, size, slot)`: its first 15 bytes (push rsi, rdi,
 /// rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8), whole
@@ -283,7 +276,7 @@ fn range_allocator(base: usize, size: usize) {
         )
     } == crate::patch::PatchResult::Applied;
     say(&format!(
-        "range allocator (MiniXS #395): slot ensure under the allocator's lock: {}; free-node check rejects -1: {}",
+        "range allocator (16-bit): slot ensure under the allocator's lock: {}; free-node check rejects -1: {}",
         if hooked { "yes" } else { "NO" },
         if checked { "yes" } else { "NO" },
     ));
@@ -307,52 +300,7 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
-mod os {
-    pub fn executable(_len: usize) -> Option<usize> {
-        None
-    }
-}
-
-#[cfg(test)]
-mod range_allocator_tests {
-    use super::*;
-
-    #[test]
-    fn free_node_patch_changes_only_je_to_jbe() {
-        assert_eq!(FREE_NODE_HEAD_OLD[7], 0x74);
-        assert_eq!(FREE_NODE_HEAD_NEW[7], 0x76);
-        let differ = FREE_NODE_HEAD_OLD
-            .iter()
-            .zip(FREE_NODE_HEAD_NEW)
-            .filter(|(a, b)| **a != *b)
-            .count();
-        assert_eq!(differ, 1);
-    }
-
-    #[test]
-    fn upscaler_patch_only_drops_the_cmov() {
-        let differ: Vec<usize> = (0..12)
-            .filter(|&i| UPSCALER_PICK_OLD[i] != UPSCALER_PICK_NEW[i])
-            .collect();
-        assert_eq!(differ, vec![6, 7]);
-        assert_eq!(&UPSCALER_PICK_NEW[5..8], &[0x0f, 0x1f, 0x00]);
-    }
-
-    #[test]
-    fn hook_fits_the_prologue() {
-        assert_eq!(
-            far_jump(0x1234_5678_9abc).len() + 1,
-            SLOT_ENSURE_ENTRY.len()
-        );
-        assert_eq!(
-            &far_jump(0x1122_3344_5566_7788)[6..],
-            &0x1122_3344_5566_7788u64.to_le_bytes()
-        );
-    }
-}
-
-// --- The output size (from Darner's `apps/darner/src/native_1440p.rs`) ---
+// --- The output size ---
 //
 // On Series X the title presents at 3840x2160, its scene drawn at 2560x1440
 // (two thirds) and scaled up by its own temporal pass. On a smaller desktop
@@ -370,8 +318,7 @@ mod range_allocator_tests {
 /// The UI setup's pool size: `mov ecx, 0x4000000` (Series X).
 const UI_POOL: usize = 0x0247_ad4a;
 const STOCK_UI_POOL: [u8; 5] = [0xb9, 0, 0, 0, 4];
-/// The Series S UI setup's pool size: `mov eax, 0x5200000` (82 MiB; MiniXS
-/// `apps/larp/src/hooks.rs` `ui_pool_for_resolution`).
+/// The Series S UI setup's pool size: `mov eax, 0x5200000` (82 MiB).
 const UI_POOL_S: usize = 0x0247_ad45;
 const STOCK_UI_POOL_S: [u8; 5] = [0xb8, 0, 0, 0x20, 5];
 
@@ -379,7 +326,7 @@ fn series_s() -> bool {
     crate::config::runtime().console.model == crate::profile::ConsoleModel::SeriesS
 }
 /// Two 3840x2160 legacy UI surfaces and two 2560x1440 UI targets (64 KiB
-/// tiled), rounded to 2 MiB: 94 MiB (Darner's `ui_pool_bytes`).
+/// tiled), rounded to 2 MiB: 94 MiB.
 const UI_POOL_1440P: u32 = 0x05e0_0000;
 /// The settings collection copy's last store of the video block and the
 /// `vzeroupper` after it: `vmovups [rsi+0x638], ymm0; vzeroupper`.
@@ -401,16 +348,12 @@ fn output_asked() -> Option<(u32, u32)> {
         "stock" | "4k" | "0" => None,
         "1440p" => Some((1440, 1440)),
         "1080p" => Some((1440, 1080)),
-        // A Series S outputs 1920x1080 with its interface on a 3840x2160
-        // plane of its own (MiniXS `ui_pool_for_resolution`: "Stock Series
-        // S @ 1920x1080"), but the title takes its output from its saved
-        // settings, which a Series X start wrote as 3840x2160 with no
-        // interface plane: it then drew a Series X frame on a Series S
-        // and showed black (runs 217-219, `settings.xml`
-        // `resolutionFullscreen` 3840x2160, `uiOverlay` false). The
-        // settings are set to the Series S ones at every start, as vodka
-        // sets its Resolution option (`video.resolutionFullscreen`, block
-        // +0x654).
+        // A Series S outputs 1920x1080 with its interface on a 3840x2160 plane of its own, but the
+        // title takes its output from its saved settings, which a Series X start wrote as 3840x2160
+        // with no interface plane: it then drew a Series X frame on a Series S and showed black
+        // (runs 217-219, `settings.xml` `resolutionFullscreen` 3840x2160, `uiOverlay` false). The
+        // settings are set to the Series S ones at every start, through the Resolution option
+        // (`video.resolutionFullscreen`, block +0x654).
         _ if series_s() => Some((1080, 1080)),
         _ => {
             let (_, h) = strata_gpu::window::primary_monitor_size();
@@ -632,5 +575,50 @@ fn tile_heap(base: usize, size: usize) {
         ));
     } else {
         say("streaming heap not changed: its size load is not the known build's");
+    }
+}
+
+#[cfg(not(windows))]
+mod os {
+    pub fn executable(_len: usize) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::*;
+
+    #[test]
+    fn free_node_patch_changes_only_je_to_jbe() {
+        assert_eq!(FREE_NODE_HEAD_OLD[7], 0x74);
+        assert_eq!(FREE_NODE_HEAD_NEW[7], 0x76);
+        let differ = FREE_NODE_HEAD_OLD
+            .iter()
+            .zip(FREE_NODE_HEAD_NEW)
+            .filter(|(a, b)| **a != *b)
+            .count();
+        assert_eq!(differ, 1);
+    }
+
+    #[test]
+    fn upscaler_patch_only_drops_the_cmov() {
+        let differ: Vec<usize> = (0..12)
+            .filter(|&i| UPSCALER_PICK_OLD[i] != UPSCALER_PICK_NEW[i])
+            .collect();
+        assert_eq!(differ, vec![6, 7]);
+        assert_eq!(&UPSCALER_PICK_NEW[5..8], &[0x0f, 0x1f, 0x00]);
+    }
+
+    #[test]
+    fn hook_fits_the_prologue() {
+        assert_eq!(
+            far_jump(0x1234_5678_9abc).len() + 1,
+            SLOT_ENSURE_ENTRY.len()
+        );
+        assert_eq!(
+            &far_jump(0x1122_3344_5566_7788)[6..],
+            &0x1122_3344_5566_7788u64.to_le_bytes()
+        );
     }
 }

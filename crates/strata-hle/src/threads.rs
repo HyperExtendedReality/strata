@@ -82,12 +82,10 @@ pub fn parse_title_priority_max(val: Option<&str>) -> Option<i32> {
         .filter(|&v| (-1..=2).contains(&v))
 }
 
-/// `STRATA_TITLE_HIGHEST=<-2..1>`: the priority a title thread that asks for
-/// "highest" gets (default -1, below normal; `2` keeps highest). Ported from
-/// victory-rx580 (`VICTORY_TITLE_HIGHEST`, kernel.rs): six or seven of the
-/// title's job threads ask for highest and keep polling for jobs, so the
-/// threads a frame waits for got a processor only every few seconds (on an
-/// RX 580 PC, 22 frozen log lines of 32 before, 0 of about 300 at -1).
+/// `STRATA_TITLE_HIGHEST=<-2..1>`: the priority a title thread that asks for "highest" gets
+/// (default -1, below normal; `2` keeps highest). There are six or seven of the title's job threads
+/// ask for highest and keep polling for jobs, so the threads a frame waits for got a processor only
+/// every few seconds (on an RX 580 PC, 22 frozen log lines of 32 before, 0 of about 300 at -1).
 pub fn parse_title_highest(val: Option<&str>) -> i32 {
     val.and_then(|s| s.trim().parse::<i32>().ok())
         .filter(|v| (-2..=2).contains(v))

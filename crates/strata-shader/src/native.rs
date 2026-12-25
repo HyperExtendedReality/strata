@@ -6,20 +6,18 @@
 //! (e.g., Wave32 vs Wave64, early-depth, procedural NGG triangle expansion)
 //! and fixes NGG triangle primitive export winding and index clamping.
 
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 /// Returns `true` when `STRATA_NATIVE_COMPUTE` (or `STRATA_NATIVE_COMPUTE`) is enabled.
 /// Default: `true`.
 pub fn native_compute_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_NATIVE_COMPUTE").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_NATIVE_COMPUTE").is_none_or(|v| v != "0")
 }
 
 /// Returns `true` when `STRATA_NATIVE_GRAPHICS` (or `STRATA_NATIVE_GRAPHICS`) is enabled.
 /// Default: `true`.
 pub fn native_graphics_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_NATIVE_GRAPHICS").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_NATIVE_GRAPHICS").is_none_or(|v| v != "0")
 }
 
 /// Per-draw pipeline variant key for native compute/graphics selection.
@@ -56,7 +54,7 @@ pub struct NativePipelineSelector {
 impl NativePipelineSelector {
     pub fn new() -> Self {
         Self {
-            variants: HashMap::new(),
+            variants: HashMap::default(),
             next_id: 1,
         }
     }

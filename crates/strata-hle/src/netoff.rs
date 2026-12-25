@@ -23,7 +23,7 @@ thread_local! {
     pub(crate) static OFFLINE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Returns `true` when offline network isolation is active (`STRATA_NETWORK=0` or `XCL_NETWORK=0`).
+/// Returns `true` when offline network isolation is active.
 pub fn enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = OFFLINE_HERE.with(|o| o.get()) {
@@ -32,7 +32,6 @@ pub fn enabled() -> bool {
     crate::config::runtime().offline_network
         || crate::envx::var("STRATA_NETWORK")
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "offline"))
-        || crate::envx::var("XCL_NETWORK").is_ok_and(|v| v.trim() == "0")
 }
 
 /// Returns `true` if `name` is a local/loopback hostname that resolves without a network.

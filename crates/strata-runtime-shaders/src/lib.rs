@@ -13,6 +13,7 @@ pub const SLANG_BUILD_MANIFEST: &str =
 pub const SLANG_BUILD_MANIFEST_HASH: &str = env!("STRATA_SLANG_MANIFEST_HASH");
 
 pub const DIRTY_HASH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dirty_hash.spv"));
+pub const CARD_BACK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/card_back.spv"));
 pub const MIRROR_DIFF_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mirror_diff.spv"));
 pub const DETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv"));
 /// Console-layout detile/retile through a per-element offset table
@@ -35,6 +36,8 @@ pub const SCATTER_UPLOAD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scatter_upload.spv"));
 pub const RECT_EXPAND_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect_expand.spv"));
 pub const AMBIENT_CLAMP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ambient_clamp.spv"));
+pub const AMBIENT_FALLBACK_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/ambient_fallback.spv"));
 pub const OVERLAY_HUD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_hud.spv"));
 pub const BCPACK_DECODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bcpack_decode.spv"));
 /// Edge-adaptive spatial upscale (`upscale.slang`).
@@ -274,11 +277,14 @@ mod tests {
     fn all_slang_shaders_compiled_to_spirv() {
         assert_valid_spv_header("dirty_hash", DIRTY_HASH_SPV);
         assert_valid_spv_header("mirror_diff", MIRROR_DIFF_SPV);
+        assert_valid_spv_header("card_back", CARD_BACK_SPV);
         assert_valid_spv_header("detile", DETILE_SPV);
+        assert_valid_spv_header("table_retile", TABLE_RETILE_SPV);
         assert_valid_spv_header("bvh_oracle", BVH_ORACLE_SPV);
         assert_valid_spv_header("ray_probe", RAY_PROBE_SPV);
         assert_valid_spv_header("bma_mapping", BMA_MAPPING_SPV);
         assert_valid_spv_header("clamp_indirect", CLAMP_INDIRECT_SPV);
+        assert_valid_spv_header("clamp_dispatch_indirect", CLAMP_DISPATCH_INDIRECT_SPV);
         assert_valid_spv_header("tex_convert", TEX_CONVERT_SPV);
         assert_valid_spv_header("mip_gen", MIP_GEN_SPV);
         assert_valid_spv_header("msaa_resolve", MSAA_RESOLVE_SPV);
@@ -286,6 +292,7 @@ mod tests {
         assert_valid_spv_header("scatter_upload", SCATTER_UPLOAD_SPV);
         assert_valid_spv_header("rect_expand", RECT_EXPAND_SPV);
         assert_valid_spv_header("ambient_clamp", AMBIENT_CLAMP_SPV);
+        assert_valid_spv_header("ambient_fallback", AMBIENT_FALLBACK_SPV);
         assert_valid_spv_header("upscale_easu", UPSCALE_EASU_SPV);
         assert_valid_spv_header("upscale_rcas", UPSCALE_RCAS_SPV);
         assert_valid_spv_header("cas_9tap", CAS_9TAP_SPV);
@@ -314,7 +321,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            30
+            33
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(
@@ -332,15 +339,38 @@ shader ",
     #[test]
     fn bda_only_passes_declare_no_descriptor_bindings() {
         for (name, spv) in [
+            ("dirty_hash", DIRTY_HASH_SPV),
+            ("mirror_diff", MIRROR_DIFF_SPV),
+            ("card_back", CARD_BACK_SPV),
             ("detile", DETILE_SPV),
+            ("table_retile", TABLE_RETILE_SPV),
+            ("bvh_oracle", BVH_ORACLE_SPV),
+            ("ray_probe", RAY_PROBE_SPV),
+            ("bma_mapping", BMA_MAPPING_SPV),
+            ("clamp_indirect", CLAMP_INDIRECT_SPV),
+            ("clamp_dispatch_indirect", CLAMP_DISPATCH_INDIRECT_SPV),
+            ("tex_convert", TEX_CONVERT_SPV),
+            ("mip_gen", MIP_GEN_SPV),
             ("msaa_resolve", MSAA_RESOLVE_SPV),
             ("bcpack_decode", BCPACK_DECODE_SPV),
             ("chunk_dirty_hash", CHUNK_DIRTY_HASH_SPV),
             ("scatter_upload", SCATTER_UPLOAD_SPV),
             ("rect_expand", RECT_EXPAND_SPV),
             ("ambient_clamp", AMBIENT_CLAMP_SPV),
+            ("ambient_fallback", AMBIENT_FALLBACK_SPV),
             ("overlay_hud", OVERLAY_HUD_SPV),
             ("cas_9tap", CAS_9TAP_SPV),
+            ("upscale_easu", UPSCALE_EASU_SPV),
+            ("upscale_rcas", UPSCALE_RCAS_SPV),
+            ("upscale_bilinear", UPSCALE_BILINEAR_SPV),
+            ("frame_interpolate", FRAME_INTERPOLATE_SPV),
+            ("hdr_to_sdr", HDR_TO_SDR_SPV),
+            ("present_blit_vs", PRESENT_BLIT_VS_SPV),
+            ("present_blit_fs", PRESENT_BLIT_FS_SPV),
+            ("compose_vs", COMPOSE_VS_SPV),
+            ("depth24_convert", DEPTH24_CONVERT_SPV),
+            ("rgb9e5_pack", RGB9E5_PACK_SPV),
+            ("mesh_indirect_task", MESH_INDIRECT_TASK_SPV),
         ] {
             assert_eq!(
                 reflect_descriptor_bindings(spv),
@@ -348,6 +378,11 @@ shader ",
                 "{name} declares descriptor bindings its host wrapper never binds"
             );
         }
+        assert_eq!(
+            reflect_descriptor_bindings(COMPOSE_FS_SPV),
+            Some(vec![(0, 0)]),
+            "compose_fs must declare binding (0, 0)"
+        );
     }
 
     #[test]
@@ -370,5 +405,85 @@ shader ",
             .expect("bcpack_decode.spv must expose PushConstant struct");
         assert_eq!(bc_sz, 40, "BcPackDecodePush size mismatch");
         assert_eq!(bc_offs, vec![0, 8, 16, 24, 28, 32, 36]);
+
+        // ambient_fallback.slang: 6x u64 (48B) + 18x u32/f32 (72B) = 120B (<= 128B RX 580 limit)
+        let (af_sz, af_offs) = reflect_push_constant_layout(AMBIENT_FALLBACK_SPV)
+            .expect("ambient_fallback.spv must expose PushConstant struct");
+        assert_eq!(af_sz, 120, "AmbientFallbackPush size mismatch");
+        assert_eq!(
+            af_offs,
+            vec![
+                0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96,
+                100, 104, 112
+            ]
+        );
+
+        // clamp_dispatch_indirect.slang: 3x u64 + 6x u32 + 3x u64 + 4x u32 = 88B (gpu_clamp_indirect, mesh_stream.rs)
+        let (cdi_sz, cdi_offs) = reflect_push_constant_layout(CLAMP_DISPATCH_INDIRECT_SPV)
+            .expect("clamp_dispatch_indirect.spv must expose PushConstant struct");
+        assert_eq!(cdi_sz, 88, "ClampIndirectPush size mismatch");
+        assert_eq!(
+            cdi_offs,
+            vec![0, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76, 80, 84]
+        );
+
+        // clamp_indirect.slang: u64 + u32 = 12B
+        let (ci_sz, ci_offs) = reflect_push_constant_layout(CLAMP_INDIRECT_SPV)
+            .expect("clamp_indirect.spv must expose PushConstant struct");
+        assert_eq!(ci_sz, 12, "ClampPush size mismatch");
+        assert_eq!(ci_offs, vec![0, 8]);
+
+        // table_retile.slang: 3x u64 + 2x u32 = 32B
+        let (tr_sz, tr_offs) = reflect_push_constant_layout(TABLE_RETILE_SPV)
+            .expect("table_retile.spv must expose PushConstant struct");
+        assert_eq!(tr_sz, 32, "TableRetilePush size mismatch");
+        assert_eq!(tr_offs, vec![0, 8, 16, 24, 28]);
+
+        // ambient_clamp.slang: u64 + 2x u32 + 2x f32 + 2x u32 = 32B
+        let (ac_sz, ac_offs) = reflect_push_constant_layout(AMBIENT_CLAMP_SPV)
+            .expect("ambient_clamp.spv must expose PushConstant struct");
+        assert_eq!(ac_sz, 32, "AmbientClampPush size mismatch");
+        assert_eq!(ac_offs, vec![0, 8, 12, 16, 20, 24, 28]);
+
+        // overlay_hud.slang: 2x u64 + 6x u32 + 3x f32 + u32 = 56B
+        let (oh_sz, oh_offs) = reflect_push_constant_layout(OVERLAY_HUD_SPV)
+            .expect("overlay_hud.spv must expose PushConstant struct");
+        assert_eq!(oh_sz, 56, "OverlayHudPush size mismatch");
+        assert_eq!(oh_offs, vec![0, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52]);
+
+        // upscale_easu/rcas.slang: 2x u64 + 4x u32 + f32 + u32 = 40B
+        for (name, spv) in [
+            ("upscale_easu", UPSCALE_EASU_SPV),
+            ("upscale_rcas", UPSCALE_RCAS_SPV),
+        ] {
+            let (sz, offs) = reflect_push_constant_layout(spv)
+                .unwrap_or_else(|| panic!("{name}.spv must expose PushConstant struct"));
+            assert_eq!(sz, 40, "{name} UpscalePush size mismatch");
+            assert_eq!(offs, vec![0, 8, 16, 20, 24, 28, 32, 36]);
+        }
+
+        // cas_9tap.slang: 2x u64 + 2x u32 + 2x f32 = 32B
+        let (cas_sz, cas_offs) = reflect_push_constant_layout(CAS_9TAP_SPV)
+            .expect("cas_9tap.spv must expose PushConstant struct");
+        assert_eq!(cas_sz, 32, "Cas9TapPush size mismatch");
+        assert_eq!(cas_offs, vec![0, 8, 16, 20, 24, 28]);
+
+        // scatter_upload.slang: 2x u64 + 4x u32 = 32B
+        let (su_sz, su_offs) = reflect_push_constant_layout(SCATTER_UPLOAD_SPV)
+            .expect("scatter_upload.spv must expose PushConstant struct");
+        assert_eq!(su_sz, 32, "ScatterUploadPush size mismatch");
+        assert_eq!(su_offs, vec![0, 8, 16, 20, 24, 28]);
+
+        // chunk_dirty_hash.slang: 3x u64 + u32 = 28B
+        let (cdh_sz, cdh_offs) = reflect_push_constant_layout(CHUNK_DIRTY_HASH_SPV)
+            .expect("chunk_dirty_hash.spv must expose PushConstant struct");
+        assert_eq!(cdh_sz, 28, "ChunkDirtyHashPush size mismatch");
+        assert_eq!(cdh_offs, vec![0, 8, 16, 24]);
+
+        // rect_expand.slang: 2x u64 + 2x u32 = 24B
+        let (re_sz, re_offs) = reflect_push_constant_layout(RECT_EXPAND_SPV)
+            .expect("rect_expand.spv must expose PushConstant struct");
+        assert_eq!(re_sz, 24, "RectExpandPush size mismatch");
+        assert_eq!(re_offs, vec![0, 8, 16, 20]);
     }
 }

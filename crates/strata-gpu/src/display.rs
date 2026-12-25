@@ -17,8 +17,7 @@ use crate::runner::ComputeRunner;
 use crate::swapchain::SurfaceHandle;
 
 /// Converts a premultiplied SDR sRGB RGBA pixel (`[0.0, 1.0]`) to premultiplied
-/// HDR10 ST.2084 PQ in Rec.2020 primaries at `paper_white_nits` (matching
-/// `vodka/crates/larp-gpu/src/planes.rs`).
+/// HDR10 ST.2084 PQ in Rec.2020 primaries at `paper_white_nits`.
 pub fn sdr_to_hdr10_pq_rgba(rgba: [f32; 4], paper_white_nits: f32) -> [f32; 4] {
     let a = rgba[3].clamp(0.0, 1.0);
     if a <= 1e-6 {
@@ -1725,12 +1724,11 @@ impl Display {
         Ok(true)
     }
 
-    /// The display mode a back buffer of `format` asks for.
-    /// The mode a frame of `format` presented in the DXGI colour space
-    /// `space` is shown in: HDR10 only for `RGB_FULL_G2084_NONE_P2020` (12),
-    /// scRGB only for `RGB_FULL_G10_NONE_P709` (1), SDR for every other
-    /// space whatever the format (vodka `hdr.rs`: G22/P709 unless HDR10 is
-    /// asked). A 10-bit SDR plane shown as PQ is far too bright.
+    /// The display mode a back buffer of `format` asks for. The mode a frame of
+    /// `format` presented in the DXGI colour space `space` is shown in: HDR10
+    /// only for `RGB_FULL_G2084_NONE_P2020` (12), scRGB only for
+    /// `RGB_FULL_G10_NONE_P709` (1), SDR for every other space whatever the
+    /// format. A 10-bit SDR plane shown as PQ is far too bright.
     pub fn mode_for_space(format: vk::Format, space: Option<u32>) -> DisplayMode {
         match (space, Self::mode_for(format)) {
             (None, mode) => mode,
@@ -2894,5 +2892,55 @@ mod observed_present_stats_tests {
         stats.record_present_dropped();
         assert_eq!(stats.generated_frames, 3);
         assert_eq!(stats.dropped_frames, 2);
+    }
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use super::*;
+
+    /// A Present puts composing off with the title's work, and shows the
+    /// frame without waiting for it.
+    #[test]
+    fn composing_put_off_gives_the_frame_composing_at_once_does() {
+        // (The driver refuses a device now and then while many tests each open
+        // theirs.)
+        let runner = (0..20)
+            .find_map(|_| {
+                ComputeRunner::new()
+                    .inspect_err(|_| std::thread::sleep(std::time::Duration::from_millis(500)))
+                    .ok()
+            })
+            .expect("Vulkan runner");
+        let image = || {
+            runner
+                .create_image_2d(vk::Format::R8G8B8A8_UNORM, 8, 8, false, Default::default())
+                .unwrap()
+        };
+        let (scene, hud, out) = (image(), image(), image());
+        let show = |shade: u8, later: bool| {
+            let base: Vec<u8> = (0..64u8).flat_map(|i| [i * 3, shade, 40, 255]).collect();
+            let over: Vec<u8> = (0..64u8)
+                .flat_map(|i| if i % 2 == 0 { [0; 4] } else { [128, 0, 0, 128] })
+                .collect();
+            runner.upload_image(&scene, &base).unwrap();
+            runner.upload_image(&hud, &over).unwrap();
+            let compose = || compose_planes(&runner, &[&scene, &hud], &out).unwrap();
+            if later {
+                runner.open_persistent_batch();
+                runner.deferrable(compose);
+                assert!(runner.batch_pending(), "it was submitted at once");
+                runner.flush_batch_async().unwrap();
+            } else {
+                compose();
+            }
+            runner.read_image(&out, 256).unwrap()
+        };
+        let want = [show(10, false), show(200, false)];
+        assert_ne!(want[0], want[1]);
+        assert_eq!([show(10, true), show(200, true)], want);
+        for i in [scene, hud, out] {
+            runner.destroy_image(i);
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! RDNA4 wait-flag analysis (`wait_flags_by_offset`) and `wave_local_checked`
 //! lossless lowering optimizations.
 
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 use crate::rdna2::{DecodedInst, Inst};
 
@@ -17,7 +17,7 @@ pub mod wait {
 /// flags keyed by the dword offset of the first non-wait instruction that follows.
 pub fn wait_flags_by_offset(words: &[u32]) -> (bool, HashMap<usize, u8>) {
     let mut has_any = false;
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut pending = 0u8;
 
     for (pc, &w) in words.iter().enumerate() {
@@ -453,7 +453,7 @@ pub struct RawTwinLivenessReport {
 /// `BdaStore` or `BdaAtomic` to the same base address (Item 2.7).
 pub fn analyze_raw_twins_with_liveness(module: &crate::ssa::SsaModule) -> RawTwinLivenessReport {
     let mut report = RawTwinLivenessReport::default();
-    let mut written_bases = std::collections::HashSet::new();
+    let mut written_bases = crate::fast_hash::HashSet::default();
     for block in &module.blocks {
         for inst in &block.insts {
             if inst.dead {
@@ -497,16 +497,14 @@ pub fn analyze_raw_twins_with_liveness(module: &crate::ssa::SsaModule) -> RawTwi
 /// (`STRATA_QUAD_DIVERGENT`) is enabled (Item 2.10).
 /// Default: `true`.
 pub fn quad_divergent_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_QUAD_DIVERGENT").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_QUAD_DIVERGENT").is_none_or(|v| v != "0")
 }
 
 /// Returns `true` when loose-guard retry on failed shader translation
 /// (`STRATA_GUARD_RETRY`) is enabled (Item 2.10).
 /// Default: `true`.
 pub fn guard_retry_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_GUARD_RETRY").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_GUARD_RETRY").is_none_or(|v| v != "0")
 }
 
 /// Counts and validates pixel-shader quad read operations (`WaveQuadSwap` /
@@ -545,7 +543,7 @@ mod tests {
         assert_eq!(plan.total_threads, 128);
         assert_eq!(plan.waves_per_group, 4);
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::fast_hash::HashSet::default();
         for w in 0..plan.waves_per_group {
             for l in 0..plan.host_wave_size {
                 let coord = plan.decode_3d(w, l, wg).expect("in-bounds thread");
@@ -815,6 +813,7 @@ mod tests {
                     en: 0xF,
                     compr: false,
                     done: false,
+                    vm: false,
                     vsrc: [0, 1, 2, 3],
                 },
             },
@@ -826,6 +825,7 @@ mod tests {
                     en: 0x1,
                     compr: false,
                     done: true,
+                    vm: false,
                     vsrc: [4, 0, 0, 0],
                 },
             },

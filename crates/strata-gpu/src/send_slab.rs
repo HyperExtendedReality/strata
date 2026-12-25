@@ -34,7 +34,6 @@ impl SendOwnSlab {
         F: Fn(&str) -> Option<String>,
     {
         let mb = get("STRATA_SEND_OWN_SLAB_MB")
-            .or_else(|| get("VESPER_SEND_OWN_SLAB_MB"))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_SEND_OWN_SLAB_MB)
             .max(16);
@@ -141,7 +140,7 @@ impl WcSubrangeElisionConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(4);
         let copy_plain =
-            first("STRATA_COPY_PLAIN", "KELVAROQ_COPY_PLAIN").is_none_or(|v| v.trim() != "0");
+            get("STRATA_COPY_PLAIN").is_none_or(|v| v.trim() != "0");
         Self {
             subrange_no_back,
             min_elide_bytes: min_kb * 1024,
@@ -245,7 +244,6 @@ impl RebarPreflightReport {
         F: Fn(&str) -> Option<String>,
     {
         let requested = get("STRATA_REBAR_DIRECT")
-            .or_else(|| get("KLBF_REBAR_DIRECT"))
             .is_some_and(|v| v.trim() == "1");
         Self::evaluate(requested, gpu_upload_heap_supported, vram_bytes)
     }
@@ -258,7 +256,7 @@ mod tests {
     #[test]
     fn send_own_slab_allocates_wraps_and_uses_not_zeroed() {
         let mut slab =
-            SendOwnSlab::parse_from(|k| (k == "VESPER_SEND_OWN_SLAB_MB").then(|| "128".into()));
+            SendOwnSlab::parse_from(|k| (k == "STRATA_SEND_OWN_SLAB_MB").then(|| "128".into()));
         assert_eq!(slab.capacity_bytes, 128 * 1024 * 1024);
         assert!(slab.create_not_zeroed);
         assert_eq!(slab.alloc(64 * 1024 * 1024, 4096), Some(0));
@@ -335,8 +333,8 @@ mod tests {
 /// Default maximum byte size eligible for fill-forward staging without flight waits (4 KiB).
 pub const DEFAULT_FILL_FORWARD_MAX_BYTES: usize = 4096;
 
-/// Policy for forwarding small fill bytes directly to staging without waiting on
-/// in-flight GPU submissions (`STRATA_FILL_FORWARD` / `VESPER_FILL_FORWARD`, Item 1.18).
+/// Policy for forwarding small fill bytes directly to staging without waiting on in-flight
+/// GPU submissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FillForwardPolicy {
     pub enabled: bool,
@@ -352,7 +350,6 @@ impl Default for FillForwardPolicy {
 impl FillForwardPolicy {
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let enabled = get("STRATA_FILL_FORWARD")
-            .or_else(|| get("VESPER_FILL_FORWARD"))
             .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"));
         Self {
             enabled,
@@ -380,7 +377,7 @@ mod fill_forward_tests {
         assert!(!pol.can_fill_forward(4097));
 
         let off =
-            FillForwardPolicy::from_lookup(|k| (k == "VESPER_FILL_FORWARD").then(|| "0".into()));
+            FillForwardPolicy::from_lookup(|k| (k == "STRATA_FILL_FORWARD").then(|| "0".into()));
         assert!(!off.can_fill_forward(256));
     }
 }
@@ -413,19 +410,18 @@ impl Default for RebarUploadConfig {
 
 impl RebarUploadConfig {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
-        let first = |a: &str, b: &str| get(a).or_else(|| get(b));
-        let bool_or = |a: &str, b: &str, def: bool| match first(a, b).as_deref().map(str::trim) {
+        let bool_or = |a: &str, def: bool| match get(a).as_deref().map(str::trim) {
             Some("1") | Some("true") => true,
             Some("0") | Some("false") => false,
             _ => def,
         };
-        let window_mb = first("STRATA_REBAR_WINDOW_MB", "VESPER_REBAR_WINDOW_MB")
+        let window_mb = get("STRATA_REBAR_WINDOW_MB")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&mb| mb > 0)
             .unwrap_or(DEFAULT_REBAR_WINDOW_MB);
         Self {
-            direct_upload: bool_or("STRATA_REBAR_UPLOAD", "VESPER_REBAR_UPLOAD", false),
-            rebar_staging: bool_or("STRATA_REBAR_STAGING", "VESPER_REBAR_STAGING", false),
+            direct_upload: bool_or("STRATA_REBAR_UPLOAD", false),
+            rebar_staging: bool_or("STRATA_REBAR_STAGING", false),
             window_bytes: window_mb.saturating_mul(1024 * 1024),
         }
     }
@@ -442,8 +438,8 @@ impl RebarUploadConfig {
     }
 }
 
-// ============================================================================
-// 4.9 Clean-Page Upload Skip (`STRATA_UPLOAD_SKIP_CLEAN` / `VESPER_UPLOAD_SKIP_CLEAN`)
+// ============================================================================ 4.9
+// Clean-Page Upload Skip
 // ============================================================================
 
 /// Policy for skipping clean (unmodified) pages during host-to-GPU upload (`4.9`).
@@ -465,7 +461,6 @@ impl Default for CleanPageUploadSkipPolicy {
 impl CleanPageUploadSkipPolicy {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let enabled = get("STRATA_UPLOAD_SKIP_CLEAN")
-            .or_else(|| get("VESPER_UPLOAD_SKIP_CLEAN"))
             .is_none_or(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"));
         Self {
             enabled,

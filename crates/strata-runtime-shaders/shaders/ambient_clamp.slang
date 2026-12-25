@@ -16,7 +16,7 @@ ConstantBuffer<AmbientClampPush> pc;
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= pc.width || dtid.y >= pc.height) {
+    if (dtid.x >= pc.width || dtid.y >= pc.height || pc.surface_addr == 0ul) {
         return;
     }
     uint32_t idx = dtid.y * pc.width + dtid.x;
@@ -28,8 +28,10 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         c.z = (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z;
         c.w = (isnan(c.w) || isinf(c.w)) ? 1.0 : c.w;
     }
-    c.xyz = clamp(max(c.xyz, float3(pc.ambient_floor, pc.ambient_floor, pc.ambient_floor)),
+    float lo = isfinite(pc.ambient_floor) ? max(pc.ambient_floor, 0.0) : 0.0;
+    float hi = isfinite(pc.max_luminance) ? max(pc.max_luminance, lo) : lo;
+    c.xyz = clamp(max(c.xyz, float3(lo, lo, lo)),
                   float3(0.0, 0.0, 0.0),
-                  float3(pc.max_luminance, pc.max_luminance, pc.max_luminance));
+                  float3(hi, hi, hi));
     buf[idx] = c;
 }

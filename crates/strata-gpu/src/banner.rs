@@ -1,8 +1,7 @@
 //! The compile screen: a panel over the presented frame while pipelines are
-//! being made (vodka `pipeline/make.rs` `progress_panel`: a headline,
-//! "made / of" and a bar; Nextena's "COMPILING SHADERS: N LEFT"). Drawn
-//! on the CPU from a 5x7 font and copied into the frame, so it needs no
-//! shader of its own (a shader to build would wait behind the queue).
+//! being made. Drawn on the CPU from a 5x7 font and copied into the frame, so
+//! it needs no shader of its own (a shader to build would wait behind the
+//! queue).
 
 /// What the panel says.
 #[derive(Debug, Clone, PartialEq, Eq)]

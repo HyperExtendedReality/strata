@@ -1,5 +1,4 @@
-//! Precompiled SPIR-V shader replacement loader, modeled on vodka's
-//! `shader_replace.rs`.
+//! Precompiled SPIR-V shader replacement loader.
 //!
 //! Looks for `<16-hex-hash>.<stage>.spv` files (`stage` in `vertex`, `pixel`,
 //! `compute`, `mesh`) in `STRATA_SHADER_REPLACE=<dir>`, or in

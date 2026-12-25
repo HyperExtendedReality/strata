@@ -1,7 +1,7 @@
 //! NDJSON Benchmark Comparison CLI (`bench-compare`, Item 92).
 //!
-//! Compares two `xcl-benchmark` v1 NDJSON files (baseline vs candidate) per scene
-//! across average FPS, p50/p99 frame time, and 1%-low FPS, reporting regressions.
+//! Compares two `strata-benchmark` v1 NDJSON files (baseline vs candidate) per scene across average
+//! FPS, p50/p99 frame time, and 1%-low FPS, reporting regressions.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -168,13 +168,13 @@ mod tests {
     #[test]
     fn ndjson_compare_detects_regression() {
         let base = parse_ndjson(
-            r#"{"schema":"xcl-benchmark/v1","scene":"downtown","avg_fps":60.0,"p99_ms":19.0}
-{"schema":"xcl-benchmark/v1","scene":"beach","avg_fps":50.0,"p99_ms":22.0}"#,
+            r#"{"schema":"strata-benchmark/v1","scene":"downtown","avg_fps":60.0,"p99_ms":19.0}
+{"schema":"strata-benchmark/v1","scene":"beach","avg_fps":50.0,"p99_ms":22.0}"#,
         )
         .unwrap();
         let cand = parse_ndjson(
-            r#"{"schema":"xcl-benchmark/v1","scene":"downtown","avg_fps":62.0,"p99_ms":18.0}
-{"schema":"xcl-benchmark/v1","scene":"beach","avg_fps":45.0,"p99_ms":25.0}"#,
+            r#"{"schema":"strata-benchmark/v1","scene":"downtown","avg_fps":62.0,"p99_ms":18.0}
+{"schema":"strata-benchmark/v1","scene":"beach","avg_fps":45.0,"p99_ms":25.0}"#,
         )
         .unwrap();
         let report = compare_records(&base, &cand, 3.0);

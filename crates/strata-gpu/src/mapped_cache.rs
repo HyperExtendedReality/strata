@@ -1,5 +1,5 @@
 //! Clean-room high-throughput submission & memory-stack optimizations ported
-//! from sibling compatibility layer engineering:
+//! for the submit path:
 //! 1. [`MappedRangeCache`]: Cross-submission range-granular VA validity cache
 //!    eliminating repeated per-submit OS `VirtualQuery` syscalls.
 //! 2. [`DescriptorDirtyBitmap`]: 128-slot chunked dirty bitmap eliminating

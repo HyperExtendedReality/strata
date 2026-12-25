@@ -1,5 +1,5 @@
-//! Ported from MiniXS (`larp-hle/src/modules/dstorage/destinations.rs`):
-//! the index of the title-memory ranges that DirectStorage reads still write.
+//! Ported: the index of the title-memory ranges that DirectStorage reads still
+//! write.
 //!
 //! The streaming pager asks while holding its allocator lock. Do not walk
 //! thousands of queued reads under the storage scheduler's lock for each

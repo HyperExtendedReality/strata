@@ -30,7 +30,9 @@ uint32_t pack_rgba8(float4 c) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= pc.dst_w || dtid.y >= pc.dst_h) {
+    if (dtid.x >= pc.dst_w || dtid.y >= pc.dst_h ||
+        pc.src_w == 0u || pc.src_h == 0u ||
+        pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     float u = (float(dtid.x) + 0.5) * float(pc.src_w) / float(pc.dst_w) - 0.5;

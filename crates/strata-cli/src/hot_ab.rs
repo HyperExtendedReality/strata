@@ -208,8 +208,8 @@ impl AsyncComputeAbSession {
         let avg_ms = times.iter().sum::<f64>() / times.len() as f64;
         let mut desc = times.to_vec();
         desc.sort_by(|a, b| b.total_cmp(a));
-        let n_10 = ((desc.len() + 9) / 10).max(1);
-        let n_1 = ((desc.len() + 99) / 100).max(1);
+        let n_10 = desc.len().div_ceil(10).max(1);
+        let n_1 = desc.len().div_ceil(100).max(1);
         let ten_pct_ms = desc[..n_10].iter().sum::<f64>() / n_10 as f64;
         let one_pct_ms = desc[..n_1].iter().sum::<f64>() / n_1 as f64;
         let avg_draws = if draws.is_empty() {

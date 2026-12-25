@@ -33,6 +33,24 @@ pub struct Box32Node {
     pub bounds_max: [[f32; 3]; 4],
 }
 
+/// Ordered `a <= b` comparison via integer bits, mapping `-0.0` to `+0.0` and
+/// returning `false` for NaN.
+#[inline]
+pub fn ordered_le_f32(a: f32, b: f32) -> bool {
+    if a.is_nan() || b.is_nan() {
+        return false;
+    }
+    let key = |x: f32| -> i32 {
+        let mut bits = x.to_bits();
+        if bits == 0x8000_0000 {
+            bits = 0;
+        }
+        let s = bits as i32;
+        if s < 0 { i32::MIN - s } else { s }
+    };
+    key(a) <= key(b)
+}
+
 /// Four-way AABB slab test + 5-comparator sorting network (nearest hit first).
 pub fn intersect_box32(ray: &Ray, node: &Box32Node) -> [u32; 4] {
     let mut hits = [INVALID_NODE; 4];
@@ -52,7 +70,7 @@ pub fn intersect_box32(ray: &Ray, node: &Box32Node) -> [u32; 4] {
             tmin = tmin.max(near);
             tmax = tmax.min(far);
         }
-        if tmin <= tmax {
+        if ordered_le_f32(tmin, tmax) {
             hits[i] = node.children[i];
             dists[i] = tmin;
         }
@@ -150,7 +168,7 @@ pub fn intersect_box32_prior_pruned(
             tmin = tmin.max(near);
             tmax = tmax.min(far);
         }
-        if tmin <= tmax {
+        if ordered_le_f32(tmin, tmax) {
             hits[i] = node.children[i];
             dists[i] = tmin;
         }
@@ -428,7 +446,7 @@ fn test_single_box(
         tmin = tmin.max(near);
         tmax = tmax.min(far);
     }
-    if tmin <= tmax {
+    if ordered_le_f32(tmin, tmax) {
         (child, if sort { tmin } else { f32::INFINITY })
     } else {
         (INVALID_NODE, f32::INFINITY)
@@ -550,7 +568,7 @@ pub fn intersect_box32_or_miss(ray: &Ray, node: &Box32Node, bvh_miss: bool) -> [
 /// `[INVALID_NODE; 4]` miss stub when `STRATA_BVH_MISS=1` is active (Item 44).
 /// Returns the number of BVH intersection sites stubbed.
 pub fn rewrite_bvh_to_miss_stub(module: &mut crate::ssa::SsaModule) -> usize {
-    let mut bvh_ids = std::collections::HashSet::new();
+    let mut bvh_ids = crate::fast_hash::HashSet::default();
     for block in &mut module.blocks {
         for inst in &mut block.insts {
             if !inst.dead && matches!(inst.op, crate::ssa::SsaOp::Bvh64IntersectBox32 { .. }) {

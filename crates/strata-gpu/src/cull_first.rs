@@ -1,12 +1,10 @@
-//! The title's culling chain never runs without its pipelines (vodka
-//! `larp-gpu/src/cullfirst.rs`, from DILIH's `cullwatch`; `STRATA_CULL_FIRST=0`
-//! turns it off). A dispatch or draw of the depth pyramid, the culling's
-//! count resets or the culls themselves left out while the driver builds
-//! its pipeline leaves the indirect mesh dispatches that read those counts
-//! with another frame's, or the reset's, counts. Pipelines of these
-//! programs are built on the title's thread, however long it takes.
-//! `strata-hle` names the programs from their containers and marks their
-//! translated SPIR-V here.
+//! The title's culling chain never runs without its pipelines
+//! (`STRATA_CULL_FIRST=0` turns it off). A dispatch or draw of the depth pyramid,
+//! the culling's count resets or the culls themselves left out while the driver
+//! builds its pipeline leaves the indirect mesh dispatches that read those counts
+//! with another frame's, or the reset's, counts. Pipelines of these programs are
+//! built on the title's thread, however long it takes. `strata-hle` names the
+//! programs from their containers and marks their translated SPIR-V here.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};

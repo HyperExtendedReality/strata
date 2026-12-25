@@ -24,7 +24,8 @@ ConstantBuffer<TableRetilePush> pc;
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t dpe = pc.flags & 0xffu;
     uint32_t idx = dtid.x;
-    if (dpe != 0u && idx < pc.count * dpe) {
+    if (dpe != 0u && idx < pc.count * dpe &&
+        pc.tight_addr != 0ul && pc.title_addr != 0ul && pc.table_addr != 0ul) {
         uint32_t elem = idx / dpe;
         uint32_t word = idx - elem * dpe;
         uint32_t off = *(uint32_t *)(pc.table_addr + uint64_t(elem) * 4ull);

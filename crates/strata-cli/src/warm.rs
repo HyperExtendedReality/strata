@@ -25,6 +25,8 @@ const COMPILER_VERSION_FILE: &str = "translator-version.txt";
 static WARM_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub const LAST_BUILD_FILE: &str = "last-build.txt";
+pub const ADAPTER_KEY_FILE: &str = "adapter-key.txt";
+pub const SETTINGS_HASH_FILE: &str = "warm-settings-hash.txt";
 
 /// Cache freshness status returned by `warm --check` (Item 7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,10 +79,42 @@ pub fn write_last_build(cache_dir: &Path, current_build: &str) -> io::Result<()>
     )
 }
 
-/// Fast O(1) freshness check for `warm --if-needed`: returns `true` when
-/// `last-build.txt` matches `current_build`, `translator-version.txt` matches
-/// `strata_shader::cache::COMPILER_VERSION`, and the pipeline cache file exists.
-pub fn is_warm_up_to_date(cache_dir: &Path, cache: &Path, current_build: &str) -> bool {
+/// Deterministic fingerprint of the translator version, translator source hash,
+/// and all effective shader translation settings (`strata_shader::cache`).
+pub fn current_warm_settings_hash() -> String {
+    format!("{:016x}", strata_shader::cache::hash_rdna2(&[]))
+}
+
+/// Records `current_build` into `cache_dir/last-build.txt`, plus optional
+/// GPU/driver identity (`adapter-key.txt`) and effective shader settings hash
+/// (`warm-settings-hash.txt`).
+pub fn write_warm_stamp(
+    cache_dir: &Path,
+    current_build: &str,
+    adapter_key: Option<&str>,
+    settings_hash: &str,
+) -> io::Result<()> {
+    write_last_build(cache_dir, current_build)?;
+    if let Some(adapter) = adapter_key.map(str::trim).filter(|s| !s.is_empty()) {
+        fs::write(cache_dir.join(ADAPTER_KEY_FILE), format!("{adapter}\n"))?;
+    }
+    fs::write(
+        cache_dir.join(SETTINGS_HASH_FILE),
+        format!("{}\n", settings_hash.trim()),
+    )
+}
+
+/// Fast O(1) freshness check for `warm --if-needed` / `--check`: verifies
+/// `last-build.txt`, pipeline cache file existence, `translator-version.txt`,
+/// and (when supplied) GPU/driver identity (`adapter-key.txt`) and effective
+/// shader settings hash (`warm-settings-hash.txt`).
+pub fn is_warm_up_to_date_for(
+    cache_dir: &Path,
+    cache: &Path,
+    current_build: &str,
+    expected_adapter: Option<&str>,
+    expected_settings: Option<&str>,
+) -> bool {
     if !check_cache_freshness(cache_dir, current_build).is_warm() {
         return false;
     }
@@ -88,9 +122,42 @@ pub fn is_warm_up_to_date(cache_dir: &Path, cache: &Path, current_build: &str) -
         return false;
     }
     let current_compiler = strata_shader::cache::COMPILER_VERSION.to_string();
-    fs::read_to_string(cache_dir.join(COMPILER_VERSION_FILE))
+    if !fs::read_to_string(cache_dir.join(COMPILER_VERSION_FILE))
         .ok()
         .is_some_and(|v| v.trim() == current_compiler)
+    {
+        return false;
+    }
+    if let Some(adapter) = expected_adapter.map(str::trim).filter(|s| !s.is_empty())
+        && !fs::read_to_string(cache_dir.join(ADAPTER_KEY_FILE))
+            .ok()
+            .is_some_and(|v| v.trim() == adapter)
+    {
+        return false;
+    }
+    if let Some(settings) = expected_settings.map(str::trim).filter(|s| !s.is_empty())
+        && !fs::read_to_string(cache_dir.join(SETTINGS_HASH_FILE))
+            .ok()
+            .is_some_and(|v| v.trim() == settings)
+    {
+        return false;
+    }
+    true
+}
+
+/// Fast O(1) freshness check for `warm --if-needed`: returns `true` when
+/// `last-build.txt` matches `current_build`, `translator-version.txt` matches
+/// `strata_shader::cache::COMPILER_VERSION`, the pipeline cache file exists,
+/// and (if recorded on disk) `warm-settings-hash.txt` matches current effective settings.
+pub fn is_warm_up_to_date(cache_dir: &Path, cache: &Path, current_build: &str) -> bool {
+    let settings_path = cache_dir.join(SETTINGS_HASH_FILE);
+    let current_settings = current_warm_settings_hash();
+    let expected_settings = if settings_path.is_file() {
+        Some(current_settings.as_str())
+    } else {
+        None
+    };
+    is_warm_up_to_date_for(cache_dir, cache, current_build, None, expected_settings)
 }
 
 /// Returns true when shader warming is explicitly bypassed via `STRATA_WARM=0`.
@@ -197,19 +264,43 @@ pub fn command() -> Result<(), String> {
     if check_only {
         let current_build = env!("CARGO_PKG_VERSION");
         let status = check_cache_freshness(&dir, current_build);
-        println!("{}", status.label());
-        return if status.is_warm() {
-            Ok(())
+        let settings_hash = current_warm_settings_hash();
+        let current_adapter = ComputeRunner::new().ok().map(|r| r.adapter_cache_key());
+        let fully_warm = status.is_warm()
+            && is_warm_up_to_date_for(
+                &dir,
+                &cache,
+                current_build,
+                current_adapter.as_deref(),
+                Some(&settings_hash),
+            );
+        if fully_warm {
+            println!("{}", CacheFreshness::Warm.label());
+            return Ok(());
+        }
+        let label = if status.is_warm() {
+            "CACHE STALE"
         } else {
-            Err(format!(
-                "cache not warm for build {current_build}: {:?}",
-                status
-            ))
+            status.label()
         };
+        println!("{label}");
+        return Err(format!(
+            "cache not warm for build {current_build} (status={status:?}, adapter={current_adapter:?}, settings={settings_hash})"
+        ));
     }
-    if if_needed && is_warm_up_to_date(&dir, &cache, env!("CARGO_PKG_VERSION")) {
-        println!("strata-cli warm --if-needed: cache is already warm (skipped)");
-        return Ok(());
+    if if_needed {
+        let current_adapter = ComputeRunner::new().ok().map(|r| r.adapter_cache_key());
+        let settings_hash = current_warm_settings_hash();
+        if is_warm_up_to_date_for(
+            &dir,
+            &cache,
+            env!("CARGO_PKG_VERSION"),
+            current_adapter.as_deref(),
+            Some(&settings_hash),
+        ) {
+            println!("strata-cli warm --if-needed: cache is already warm (skipped)");
+            return Ok(());
+        }
     }
     if rest_mode && !is_on_ac_power() {
         println!("strata-cli warm --rest: paused (running on battery power)");
@@ -258,12 +349,22 @@ pub fn command() -> Result<(), String> {
     );
     let _ = fs::remove_file(sidecar(&cache, "request.json"));
     let _ = fs::remove_file(sidecar(&cache, "active.json"));
-    // A completed (non-budget-limited) warm run stamps the build so `--check` reports Warm.
-    if result.is_ok()
-        && WARM_COMPLETE.load(std::sync::atomic::Ordering::Relaxed)
-        && let Err(e) = write_last_build(&dir, env!("CARGO_PKG_VERSION"))
-    {
-        eprintln!("[WARN] cannot record last-build marker: {e}");
+    // A completed (non-budget-limited) warm run stamps build, GPU/driver adapter,
+    // and effective shader settings so `--check` and `--if-needed` stay accurate.
+    if result.is_ok() && WARM_COMPLETE.load(std::sync::atomic::Ordering::Relaxed) {
+        let adapter_key = load_progress(&sidecar(&cache, "progress.json"))
+            .ok()
+            .map(|p| p.adapter)
+            .filter(|a| !a.is_empty());
+        let settings_hash = current_warm_settings_hash();
+        if let Err(e) = write_warm_stamp(
+            &dir,
+            env!("CARGO_PKG_VERSION"),
+            adapter_key.as_deref(),
+            &settings_hash,
+        ) {
+            eprintln!("[WARN] cannot record warm cache stamp: {e}");
+        }
     }
     result
 }
@@ -833,7 +934,13 @@ pub fn autoclean_stale_appdata(
             let cache_root = appdata_root.join(cache_name);
             if cache_root.is_dir() {
                 removed_entries += clear_all_runtime_caches(&cache_root)?;
-                for marker in [LAST_BUILD_FILE, COMPILER_VERSION_FILE, INFLIGHT_MARKER_FILE] {
+                for marker in [
+                    LAST_BUILD_FILE,
+                    COMPILER_VERSION_FILE,
+                    ADAPTER_KEY_FILE,
+                    SETTINGS_HASH_FILE,
+                    INFLIGHT_MARKER_FILE,
+                ] {
                     let p = cache_root.join(marker);
                     if p.is_file() {
                         fs::remove_file(&p)?;
@@ -1493,6 +1600,39 @@ mod p1_tests {
         assert!(
             !is_warm_up_to_date(&dir, &cache, "0.2.0"),
             "mismatched build version must not skip"
+        );
+
+        let settings = current_warm_settings_hash();
+        assert!(
+            !is_warm_up_to_date_for(&dir, &cache, "0.1.0", Some("gpu-a"), Some(&settings)),
+            "missing adapter-key.txt must not skip when adapter is checked"
+        );
+        write_warm_stamp(&dir, "0.1.0", Some("gpu-a"), &settings).unwrap();
+        assert!(is_warm_up_to_date_for(
+            &dir,
+            &cache,
+            "0.1.0",
+            Some("gpu-a"),
+            Some(&settings)
+        ));
+        assert!(
+            !is_warm_up_to_date_for(&dir, &cache, "0.1.0", Some("gpu-b"), Some(&settings)),
+            "changed GPU/driver adapter must invalidate warm state"
+        );
+        assert!(
+            !is_warm_up_to_date_for(
+                &dir,
+                &cache,
+                "0.1.0",
+                Some("gpu-a"),
+                Some("0000000000000000")
+            ),
+            "changed effective settings hash must invalidate warm state"
+        );
+        fs::write(dir.join(SETTINGS_HASH_FILE), "deadbeefdeadbeef\n").unwrap();
+        assert!(
+            !is_warm_up_to_date(&dir, &cache, "0.1.0"),
+            "stale warm-settings-hash.txt must invalidate is_warm_up_to_date"
         );
 
         let _ = fs::remove_dir_all(&dir);

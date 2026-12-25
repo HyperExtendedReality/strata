@@ -277,6 +277,15 @@ fn run_through_queue(
         (vt.close)(this);
         let lists = [this];
         ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
+        // ExecuteCommandLists submits asynchronously; read back only finished work.
+        // Image write-backs to title memory are owed until a CPU read asks.
+        (*queue)
+            .textures
+            .lock()
+            .unwrap()
+            .flush_write_backs(runner)
+            .unwrap();
+        runner.flush_batch().unwrap();
         assert_eq!(
             (*queue)
                 .executed_gpu_dispatches

@@ -129,6 +129,41 @@ impl PlacedCopyTracker {
         self.host_written_views.remove(&resource_id);
     }
 
+    /// Evicts all placed texture views overlapping `[heap_va + offset, +len)` when
+    /// the pager unmaps the backing range, returning evicted resource IDs.
+    pub fn evict_unmapped_range(&mut self, heap_va: u64, offset: u64, len: u64) -> Vec<u64> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let range_end = offset.saturating_add(len);
+        let mut evicted = Vec::new();
+        let keys: Vec<(u64, u64)> = self
+            .placed_twins
+            .keys()
+            .copied()
+            .filter(|&(hv, _)| hv == heap_va)
+            .collect();
+        for key in keys {
+            if let Some(list) = self.placed_twins.get_mut(&key) {
+                let (_, base_off) = key;
+                list.retain(|&(id, _, byte_size)| {
+                    let end = base_off.saturating_add(byte_size);
+                    let overlaps = base_off < range_end && offset < end;
+                    if overlaps {
+                        evicted.push(id);
+                        self.by_resource.remove(&id);
+                        self.host_written_views.remove(&id);
+                    }
+                    !overlaps
+                });
+                if list.is_empty() {
+                    self.placed_twins.remove(&key);
+                }
+            }
+        }
+        evicted
+    }
+
     /// Plans staging-buffer `twin_copy` operations when `dst_resource_id` is written
     /// by `CopyTextureRegion` / `CopyResource`, propagating to all cross-format twins
     /// at the same `(heap_va, offset)` and marking them `host_written_view`.
@@ -174,6 +209,23 @@ impl PlacedCopyTracker {
     pub fn clear_host_written_view(&mut self, resource_id: u64) {
         self.host_written_views.remove(&resource_id);
     }
+
+    /// Canonical WAR + RAW `MemoryBarrier2` bracketing a format-alias copy destination
+    /// so stale L2/TCC texels cannot leak.
+    pub fn alias_copy_dst_barriers() -> [ash::vk::MemoryBarrier2<'static>; 2] {
+        use ash::vk::{AccessFlags2, MemoryBarrier2, PipelineStageFlags2};
+        let war = MemoryBarrier2::default()
+            .src_stage_mask(PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(AccessFlags2::SHADER_READ | AccessFlags2::TRANSFER_READ)
+            .dst_stage_mask(PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(AccessFlags2::TRANSFER_WRITE);
+        let raw = MemoryBarrier2::default()
+            .src_stage_mask(PipelineStageFlags2::TRANSFER)
+            .src_access_mask(AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(AccessFlags2::SHADER_READ | AccessFlags2::TRANSFER_READ);
+        [war, raw]
+    }
 }
 
 #[cfg(test)]
@@ -210,5 +262,18 @@ mod tests {
         assert!(!placed_copied_enabled_from(|k| {
             (k == "STRATA_PLACED_COPIED").then(|| "0".into())
         }));
+    }
+
+    #[test]
+    fn evict_unmapped_range_and_alias_barriers() {
+        let mut tracker = PlacedCopyTracker::new(true);
+        tracker.register_placed_view(1, 0x1000, 0x0, 77, 0x2000);
+        tracker.register_placed_view(2, 0x1000, 0x4000, 77, 0x1000);
+        tracker.register_placed_view(3, 0x9000, 0x0, 77, 0x2000);
+        let evicted = tracker.evict_unmapped_range(0x1000, 0x1000, 0x1000);
+        assert_eq!(evicted, vec![1]);
+        let [war, raw] = PlacedCopyTracker::alias_copy_dst_barriers();
+        assert_eq!(war.dst_stage_mask, ash::vk::PipelineStageFlags2::TRANSFER);
+        assert_eq!(raw.src_stage_mask, ash::vk::PipelineStageFlags2::TRANSFER);
     }
 }

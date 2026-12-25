@@ -463,6 +463,44 @@ pub fn clamp_and_debit_mesh_launch(
     }
 }
 
+/// Validates that `count` indirect records of `stride` bytes starting at
+/// `offset` fit inside the original `buffer_bytes` using checked 64-bit math (no
+/// 32-bit scratch truncation).
+#[inline]
+pub fn validate_indirect_record_bounds(
+    buffer_bytes: u64,
+    offset: u64,
+    stride: u64,
+    count: u32,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if stride == 0 {
+        return false;
+    }
+    u64::from(count)
+        .checked_mul(stride)
+        .and_then(|span| offset.checked_add(span))
+        .is_some_and(|end| end <= buffer_bytes)
+}
+
+/// Splits an oversized 1D indirect dispatch (`groups_x > max_per_part`, e.g. `> 65,535`
+/// on TrailMap/InScattering passes) into `(base_group_x, count_x)` parts.
+pub fn split_oversized_dispatch_1d(groups_x: u32, max_per_part: u32) -> Vec<(u32, u32)> {
+    let limit = max_per_part.max(1);
+    let mut out = Vec::new();
+    let mut base = 0u32;
+    let mut rem = groups_x;
+    while rem > 0 {
+        let take = rem.min(limit);
+        out.push((base, take));
+        base = base.saturating_add(take);
+        rem -= take;
+    }
+    out
+}
+
 /// Batched indirect clamp planner (Item 25): groups up to `max_batch` (64..=1024)
 /// single-record non-mesh indirect draws/dispatches into a single prefix-sum clamp
 /// dispatch + single barrier.
@@ -1158,9 +1196,7 @@ pub fn mesh_one_dim_enabled() -> bool {
 /// to `(n, 1, 1)` so they do not execute zero groups (fixes black sand, Item 1.20).
 #[inline]
 /// A console mesh dispatch has one dimension: the hardware runs `x` groups
-/// whatever `y` and `z` hold (DarlingLucia / clancy-larp
-/// `emit/by_hash/code.rs`: the title writes `(x, 0, 0, 0)` records and its
-/// direct calls are `(x, 1, 1)`), so a non-empty one becomes `(x, 1, 1)`.
+/// whatever `y` and `z` hold, so a non-empty one becomes `(x, 1, 1)`.
 pub const fn normalize_dispatch_mesh_1d(x: u32, y: u32, z: u32, enabled: bool) -> (u32, u32, u32) {
     if enabled && x > 0 {
         (x, 1, 1)
@@ -1271,10 +1307,23 @@ mod split_chain_and_mesh_1d_tests {
         assert_eq!(indirect_window_record_count(256, 16, 4), (4, 16));
         assert_eq!(indirect_window_record_count(64, 0, 4), (0, 0));
     }
+
+    #[test]
+    fn validate_bounds_and_split_oversized_dispatch() {
+        assert!(validate_indirect_record_bounds(64, 0, 16, 4));
+        assert!(!validate_indirect_record_bounds(64, 4, 16, 4));
+        assert!(!validate_indirect_record_bounds(u64::MAX, 0, u64::MAX, 2));
+        assert!(validate_indirect_record_bounds(0, 0, 0, 0));
+        assert!(!validate_indirect_record_bounds(64, 0, 0, 1));
+        assert_eq!(
+            split_oversized_dispatch_1d(131_072, 65_535),
+            vec![(0, 65_535), (65_535, 65_535), (131_070, 2)]
+        );
+    }
 }
 
 /// Computes `(record_count, stride)` for a walked indirect argument window
-/// without reading past the end of the buffer (ref: JustCity `0090ed5`).
+/// without reading past the end of the buffer.
 ///
 /// When fewer than one full `arg_stride` bytes remain (`fit == 0`), returns
 /// `(0, arg_stride)` rather than clamping `fit` to `1`.

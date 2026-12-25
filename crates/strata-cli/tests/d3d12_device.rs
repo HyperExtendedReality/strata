@@ -8,10 +8,6 @@
 
 use std::ffi::c_void;
 
-use strata_hle::console_list::{
-    PKT3_DRAW_INDEX_INDIRECT, PKT3_INDEX_BASE, PKT3_INDEX_BUFFER_SIZE, PKT3_INDEX_TYPE,
-    PKT3_SET_BASE, pkt3,
-};
 use strata_hle::d3d12_abi::*;
 use strata_hle::d3d12_types::*;
 use strata_shader::test_kernels::{fullscreen_triangle_vs, interpolated_color_ps};
@@ -138,7 +134,15 @@ fn dxil_vertex_and_pixel_draw_through_the_d3d12_vtables() {
     }
 }
 
+/// A draw whose pipeline is still building in the background is skipped, so
+/// which pixels arrive would depend on the driver's cache: build in line.
+fn build_pipelines_in_line() {
+    // SAFETY: Windows' environment calls are thread safe.
+    unsafe { std::env::set_var("STRATA_ASYNC_PIPELINES", "0") };
+}
+
 fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
+    build_pipelines_in_line();
     let dev = StandardDevice::new_boxed() as *mut c_void;
     if unsafe { (*(dev as *const StandardDevice)).inner.backend.is_none() } {
         eprintln!("no Vulkan 1.3 GPU: skipped");
@@ -333,6 +337,32 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
         ) -> i32 = f(rt, RESOURCE_SLOT_MAP);
         let mut mapped = std::ptr::null_mut();
         assert_eq!(map(rt, 0, std::ptr::null(), &mut mapped), S_OK);
+        let create_fence: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            u32,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32 = f(dev, DEVICE_SLOT_CREATE_FENCE);
+        let mut fence = std::ptr::null_mut();
+        assert_eq!(create_fence(dev, 0, 0, std::ptr::null(), &mut fence), S_OK);
+        let signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32 =
+            f(q, QUEUE_SLOT_SIGNAL);
+        let wait: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> i32 =
+            f(fence, FENCE_SLOT_SET_EVENT_ON_COMPLETION);
+        // Submit, wait on a fence, then `Map` each target for reading, as a
+        // title does before its CPU looks at what the GPU drew.
+        let mut fence_value = 0;
+        let mut run = |list: *mut c_void| {
+            exec(q, 1, &list);
+            fence_value += 1;
+            assert_eq!(signal(q, fence, fence_value), S_OK);
+            assert_eq!(wait(fence, fence_value, std::ptr::null_mut()), S_OK);
+            for &target in &targets {
+                let mut image = std::ptr::null_mut();
+                assert_eq!(map(target, 0, std::ptr::null(), &mut image), S_OK);
+            }
+        };
 
         // 1. A clear alone: every pixel blue.
         set_rt(list, colors.len() as u32, &rtv, 1, std::ptr::null());
@@ -344,7 +374,7 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
             std::ptr::null(),
         );
         assert_eq!(close(list), S_OK);
-        exec(q, 1, &list);
+        run(list);
         for (i, px) in pixels(mapped as *const u8).into_iter().enumerate() {
             assert!(near(px, [0, 0, 255, 255]), "clear pixel {i}: {px:?}");
         }
@@ -379,7 +409,7 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
         );
         draw(list, 3, 1, 0, 0);
         assert_eq!(close(list), S_OK);
-        exec(q, 1, &list);
+        run(list);
         let param0 = colors[0];
         for (index, (&target, &expected)) in targets.iter().zip(colors).enumerate() {
             let mut image = std::ptr::null_mut();
@@ -394,7 +424,7 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
             }
         }
 
-        // 3. An inline indexed indirect draw with the right half clipped.
+        // 3. An indexed indirect draw with the right half clipped.
         let rd = ResourceDesc {
             dimension: DIMENSION_BUFFER,
             width: 64,
@@ -452,30 +482,56 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
             0,
             std::ptr::null(),
         );
-        let packets = [
-            pkt3(PKT3_INDEX_TYPE, 1),
-            0,
-            pkt3(PKT3_INDEX_BASE, 2),
-            address as u32,
-            (address >> 32) as u32,
-            pkt3(PKT3_INDEX_BUFFER_SIZE, 1),
-            4,
-            pkt3(PKT3_SET_BASE, 3),
-            1,
-            address as u32,
-            (address >> 32) as u32,
-            pkt3(PKT3_DRAW_INDEX_INDIRECT, 4),
-            16,
-            0,
-            0,
-            0,
-        ];
-        let cursor = list.cast::<u8>().add(0x18).cast::<*mut u32>();
-        let at = cursor.read();
-        at.copy_from_nonoverlapping(packets.as_ptr(), packets.len());
-        cursor.write(at.add(packets.len()));
+        let set_ib: unsafe extern "system" fn(*mut c_void, *const IndexBufferView) =
+            f(list, CMDLIST_SLOT_IA_SET_INDEX_BUFFER);
+        set_ib(
+            list,
+            &IndexBufferView {
+                location: address,
+                size: 8,
+                format: 57, // R16_UINT
+            },
+        );
+        let create_sig: unsafe extern "system" fn(
+            *mut c_void,
+            *const CommandSignatureDesc,
+            *mut c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32 = f(dev, DEVICE_SLOT_CREATE_COMMAND_SIGNATURE);
+        let argument = IndirectArgumentDesc {
+            arg_type: 1, // DRAW_INDEXED
+            u: [0; 3],
+        };
+        let signature = CommandSignatureDesc {
+            byte_stride: 20,
+            num_argument_descs: 1,
+            argument_descs: &argument,
+            node_mask: 0,
+        };
+        let mut sig = std::ptr::null_mut();
+        assert_eq!(
+            create_sig(
+                dev,
+                &signature,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut sig
+            ),
+            S_OK
+        );
+        let execute_indirect: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *mut c_void,
+            u64,
+            *mut c_void,
+            u64,
+        ) = f(list, CMDLIST_SLOT_EXECUTE_INDIRECT);
+        execute_indirect(list, sig, 1, draw_buffer, 16, std::ptr::null_mut(), 0);
         assert_eq!(close(list), S_OK);
-        exec(q, 1, &list);
+        run(list);
         for (i, px) in pixels(mapped as *const u8).into_iter().enumerate() {
             let want = if i % 8 < 4 { param0 } else { [0, 255, 0, 255] };
             assert!(near(px, want), "scissored pixel {i}: {px:?}");
@@ -509,7 +565,7 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
             );
             draw(list, 3, 1, 0, 0);
             assert_eq!(close(list), S_OK);
-            exec(q, 1, &list);
+            run(list);
             let mut image = std::ptr::null_mut();
             assert_eq!(map(*second, 0, std::ptr::null(), &mut image), S_OK);
             assert!(near(pixels(image.cast())[0], [16, 64, 128, 255]));
@@ -536,7 +592,7 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
             set_rt(list, 2, &rtv, 1, std::ptr::null());
             draw(list, 3, 1, 0, 0);
             assert_eq!(close(list), S_OK);
-            exec(q, 1, &list);
+            run(list);
             assert!(near(pixels(mapped.cast())[0], [64, 128, 191, 255]));
             let release_pso: unsafe extern "system" fn(*mut c_void) -> u32 =
                 f(front_pso, SLOT_RELEASE);
@@ -544,7 +600,7 @@ fn draw_through_d3d12(vs: &[u8], ps: &[u8], colors: &[[u8; 4]]) {
         }
 
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 = f(dev, SLOT_RELEASE);
-        for o in [list, q, heap, pso, rs, draw_buffer]
+        for o in [list, q, heap, pso, rs, draw_buffer, sig, fence]
             .into_iter()
             .chain(targets)
         {

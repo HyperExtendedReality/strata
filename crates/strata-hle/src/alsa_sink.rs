@@ -150,7 +150,7 @@ impl AlsaSink {
         Ok(Self {
             api,
             pcm,
-            buffer_frames: buffer.min(u32::MAX as c_ulong) as u32,
+            buffer_frames: buffer.min(u32::MAX as c_ulong),
             sample_rate: rate,
         })
     }

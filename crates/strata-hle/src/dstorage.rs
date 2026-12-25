@@ -68,7 +68,7 @@ pub const COMPRESSION_ZLIB_BCPACK: u8 = 0x91;
 /// - `STRATA_DSTORAGE_HALF`: halve worker concurrency for low-core / HDD systems
 /// - `STRATA_DSTORAGE_RETRIES`: retry count on transient I/O errors (default 2)
 /// - `STRATA_DSTORAGE_STAGING_MB`: staging buffer budget in MiB (default 64)
-/// - `STRATA_DSTORAGE_FILE_READS`: optional cap on concurrent archive file reads (ref: larp-amd `40a2ad9`)
+/// - `STRATA_DSTORAGE_FILE_READS`: optional cap on concurrent archive file reads
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectStorageTuning {
     pub half_concurrency: bool,
@@ -520,7 +520,16 @@ fn read_with_retries(file: &File, offset: u64, size: u32) -> Result<Vec<u8>, i32
     for attempt in 0..=max_retries {
         match dstorage_store::read_all_at(file, &mut buf, offset) {
             Ok(()) => return Ok(buf),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && attempt < max_retries => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) && attempt < max_retries =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt + 1)));
+            }
             Err(_) => return Err(E_FAIL),
         }
     }
@@ -662,7 +671,7 @@ enum Source {
 /// Controls when a DirectStorage page-destination's page list is read
 /// (`STRATA_PAGE_LIST` = `enqueue` | `submit`; `submit` by default).
 ///
-/// A retail title (GTA VI) gives each request a slot of a table it reuses
+/// A retail title gives each request a slot of a table it reuses
 /// and writes the slot's page number between `EnqueueRequest` and `Submit`:
 /// read at enqueue, the slot still holds zero or the page of its last use,
 /// which by then can be mapped under the title's frame allocator, whose
@@ -967,10 +976,9 @@ fn pfn_rows(
 struct RequestCancellation {
     tag: u64,
     cancelled: AtomicBool,
-    /// The title memory the read writes by address, indexed from its
-    /// enqueue until the request is done or dropped (MiniXS
-    /// `destination_in_flight`): the request's last strong reference ends
-    /// with its execution, after its bytes landed.
+    /// The title memory the read writes by address, indexed from its enqueue
+    /// until the request is done or dropped: the request's last strong
+    /// reference ends with its execution, after its bytes landed.
     dest: Mutex<Vec<(usize, usize)>>,
 }
 
@@ -1005,10 +1013,9 @@ fn in_flight_index() -> InFlightIndex {
     InFlightIndex(IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Whether a read enqueued and not finished or dropped writes title memory
-/// in `[at, at + len)` by address: the streaming allocator's question before
-/// it hands a released block out again (`crate::pager`, MiniXS
-/// `larp_gpu::pager` `install`).
+/// Whether a read enqueued and not finished or dropped writes title memory in
+/// `[at, at + len)` by address: the streaming allocator's question before it
+/// hands a released block out again.
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
     IN_FLIGHT
         .lock()
@@ -1686,72 +1693,44 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
     res
 }
 
-/// Copies `src` into `dst`, temporarily lifting read-only page protection on
-/// Windows when a title targets a `PAGE_READONLY` / `PAGE_EXECUTE_READ` page.
+/// Writes `bytes` to title memory as a finished request does.
+///
+/// # Safety
+///
+/// `dst..dst + bytes.len()` is committed memory of the title's.
+#[doc(hidden)]
+pub unsafe fn land_bytes(dst: *mut u8, bytes: &[u8]) {
+    // SAFETY: as the caller says.
+    unsafe { copy_with_ro_fallback(bytes.as_ptr(), dst, bytes.len()) }
+}
+
+/// Copies `src` into `dst`, lifting the protection of pages the title itself
+/// made read-only.
+///
+/// A page `tex_watch` made read-only is opened there instead: with its
+/// protection lifted here the write made no fault, and neither the texture
+/// cache nor the card's copy of the block was told of the new data (G280).
 unsafe fn copy_with_ro_fallback(src: *const u8, dst: *mut u8, len: usize) {
     strata_gpu::watch::note("ds land", dst as u64, len as u64);
     if len == 0 {
         return;
     }
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct MemoryBasicInformation {
-            base_address: *mut core::ffi::c_void,
-            allocation_base: *mut core::ffi::c_void,
-            allocation_protect: u32,
-            partition_id: u16,
-            _pad: u16,
-            region_size: usize,
-            state: u32,
-            protect: u32,
-            ty: u32,
+    // One watched again from here on faults like any other.
+    crate::tex_watch::open(dst as u64, len as u64, false);
+    const BLOCK: usize = 0x1_0000;
+    let mut at = 0;
+    while at < len {
+        let to = dst as usize + at;
+        let n = (BLOCK - to % BLOCK).min(len - at);
+        let lifted = crate::tex_watch::lift_read_only(to as u64, n as u64);
+        // SAFETY: as the caller says; `at + n <= len`.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), n) };
+        if let Some(old) = lifted {
+            crate::tex_watch::restore_read_only(to as u64, n as u64, old);
+            crate::tex_watch::gpu_wrote(to as u64, n as u64);
         }
-        const PAGE_READONLY: u32 = 0x02;
-        const PAGE_READWRITE: u32 = 0x04;
-        const PAGE_EXECUTE_READ: u32 = 0x20;
-        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-        unsafe extern "system" {
-            #[allow(clashing_extern_declarations)]
-            fn VirtualQuery(
-                addr: *const core::ffi::c_void,
-                buf: *mut MemoryBasicInformation,
-                len: usize,
-            ) -> usize;
-            fn VirtualProtect(
-                addr: *mut core::ffi::c_void,
-                size: usize,
-                new_prot: u32,
-                old_prot: *mut u32,
-            ) -> i32;
-        }
-        let mut mbi = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
-        let queried = unsafe {
-            VirtualQuery(
-                dst.cast(),
-                mbi.as_mut_ptr(),
-                std::mem::size_of::<MemoryBasicInformation>(),
-            )
-        };
-        if queried != 0 {
-            let prot = unsafe { mbi.assume_init().protect } & 0xFF;
-            if prot == PAGE_READONLY || prot == PAGE_EXECUTE_READ {
-                let temp = if prot == PAGE_EXECUTE_READ {
-                    PAGE_EXECUTE_READWRITE
-                } else {
-                    PAGE_READWRITE
-                };
-                let mut old = 0u32;
-                if unsafe { VirtualProtect(dst.cast(), len, temp, &mut old) } != 0 {
-                    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-                    let mut ignored = 0u32;
-                    let _ = unsafe { VirtualProtect(dst.cast(), len, old, &mut ignored) };
-                    return;
-                }
-            }
-        }
+        at += n;
     }
-    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
 }
 
 /// Thread-safe LRU cache for DirectStorage decoded blocks (`min(1536 MiB, RAM/16)`,
@@ -1988,6 +1967,20 @@ unsafe fn destination(r: &Request) -> Result<Destination, i32> {
                 let row_bytes = (fp.footprint.width.div_ceil(t.block) * t.bytes) as usize;
                 let n_rows = fp.footprint.height.div_ceil(t.block);
                 let slices = if t.is_3d { t.slices(m) } else { 1 };
+                let surface =
+                    crate::d3d12_types::texture_surface(&rs.desc, rs.mem.host, first + i as u32);
+                if surface.tiling.is_some() {
+                    let at = surface.locator().ok_or(E_INVALIDARG)?;
+                    for z in 0..slices {
+                        for y in 0..n_rows {
+                            for x in 0..fp.footprint.width.div_ceil(t.block) {
+                                let dst = at(x, y, z).ok_or(E_INVALIDARG)?;
+                                rows.push((dst as usize, t.bytes as usize));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for z in 0..slices {
                     let slice = if t.is_3d { z } else { s };
                     for y in 0..n_rows {
@@ -2613,6 +2606,63 @@ pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_
 }
 
 pub mod xs;
+
+/// Optional concurrency limiter for DirectStorage archive file reads.
+pub struct FileReadGate {
+    limit: Option<usize>,
+    in_flight: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub struct FileReadPermit<'a> {
+    gate: Option<&'a FileReadGate>,
+}
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate {
+            let mut n = gate.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_sub(1);
+            gate.cv.notify_one();
+        }
+    }
+}
+
+impl FileReadGate {
+    pub fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit: limit.filter(|&n| n > 0),
+            in_flight: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Acquires a permit, blocking if `limit` concurrent reads are already active.
+    pub fn acquire(&self) -> FileReadPermit<'_> {
+        let Some(limit) = self.limit else {
+            return FileReadPermit { gate: None };
+        };
+        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= limit {
+            n = self.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        FileReadPermit { gate: Some(self) }
+    }
+
+    /// Non-blocking permit acquisition.
+    pub fn try_acquire(&self) -> Option<FileReadPermit<'_>> {
+        let Some(limit) = self.limit else {
+            return Some(FileReadPermit { gate: None });
+        };
+        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(FileReadPermit { gate: Some(self) })
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3335,63 +3385,5 @@ mod tests {
 
         let unlimited = FileReadGate::new(None);
         assert!(unlimited.try_acquire().is_some());
-    }
-}
-
-/// Optional concurrency limiter for DirectStorage archive file reads
-/// (`STRATA_DSTORAGE_FILE_READS`, ref: larp-amd `40a2ad9`).
-pub struct FileReadGate {
-    limit: Option<usize>,
-    in_flight: Mutex<usize>,
-    cv: Condvar,
-}
-
-pub struct FileReadPermit<'a> {
-    gate: Option<&'a FileReadGate>,
-}
-
-impl Drop for FileReadPermit<'_> {
-    fn drop(&mut self) {
-        if let Some(gate) = self.gate {
-            let mut n = gate.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            *n = n.saturating_sub(1);
-            gate.cv.notify_one();
-        }
-    }
-}
-
-impl FileReadGate {
-    pub fn new(limit: Option<usize>) -> Self {
-        Self {
-            limit: limit.filter(|&n| n > 0),
-            in_flight: Mutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Acquires a permit, blocking if `limit` concurrent reads are already active.
-    pub fn acquire(&self) -> FileReadPermit<'_> {
-        let Some(limit) = self.limit else {
-            return FileReadPermit { gate: None };
-        };
-        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= limit {
-            n = self.cv.wait(n).unwrap_or_else(|e| e.into_inner());
-        }
-        *n += 1;
-        FileReadPermit { gate: Some(self) }
-    }
-
-    /// Non-blocking permit acquisition.
-    pub fn try_acquire(&self) -> Option<FileReadPermit<'_>> {
-        let Some(limit) = self.limit else {
-            return Some(FileReadPermit { gate: None });
-        };
-        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if *n >= limit {
-            return None;
-        }
-        *n += 1;
-        Some(FileReadPermit { gate: Some(self) })
     }
 }

@@ -147,7 +147,8 @@ Memory-type selection filters out unsuitable heap types (`LAZILY_ALLOCATED`, `PR
 - **GPU instructions (RDNA2 → SPIR-V 1.6): 100.0% (1,465 / 1,465 canonical encodings).** All 20 encoding families are at 100% (0 decode failures); every emitted SPIR-V 1.6 module passes `spirv-val --target-env vulkan1.3`.
 - **GDK runtime (`xgameruntime`): 100.0% (396 / 396 functions).** 287 native Rust handlers (`XTaskQueue`, `XAsync`, `XGameSave`, `XUser`, `XPackage`, `XNetworking`, `XAccessibility`) + 109 cleanly offline-refused Store/broadcast APIs (0 remaining/stub); zero outbound network telemetry.
 - **Build-time Slang runtime shaders: 100% (29 / 29 modules).** Includes `mesh_indirect_task` (`VK_EXT_mesh_shader` amplification shader) and `hdr_to_sdr`; all 29 are validated by `spirv-val` during `cargo build` (with `STRATA_PRECOMPILED_SPV_DIR` fallback when `slangc` is absent).
-- **Verified test suite & code hygiene:** `cargo test --workspace -- --skip translated_opcodes_validate` passes **841+ workspace tests** (0 failed; 0 `TODO`/`FIXME`/`unimplemented!` macros in `crates/`) alongside **540+ documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md).
+- **Retail title progress (experimental):** one retail title boots, renders its world in colour and reaches its first playable moment at about 3–4 fps on the development PC. Lighting in enclosed rooms, some character skin and frame rate are still open.
+- **Verified test suite & code hygiene:** `cargo test --workspace -- --skip translated_opcodes_validate` passes **2,100+ workspace tests** (0 failed; 0 `TODO`/`FIXME`/`unimplemented!` macros in `crates/`) alongside **720+ documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md).
 
 <p align="center">
   <a href="docs/STATUS.md">
@@ -339,7 +340,7 @@ cargo xtask switches                             # Verify documented STRATA_* sw
 
 ### Key Runtime Switches
 
-Strata exposes **540+ documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md). Common switches include:
+Strata exposes **720+ documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md). Common switches include:
 
 | Category | Variable | Effect |
 | :--- | :--- | :--- |
@@ -398,7 +399,7 @@ Strata uses a **differential, hardware-in-the-loop verification strategy**:
 | :--- | :--- |
 | [`docs/architecture.md`](docs/architecture.md) | Workspace overview and 4-Tier UMA tier selection, budgets, and pressure demotion rules |
 | [`docs/STATUS.md`](docs/STATUS.md) | Auto-generated subsystem completion tracker (`cargo xtask status`) |
-| [`docs/switches.md`](docs/switches.md) | Complete reference for all 540+ `STRATA_*` runtime switches |
+| [`docs/switches.md`](docs/switches.md) | Complete reference for all 720+ `STRATA_*` runtime switches |
 | [`docs/launcher.md`](docs/launcher.md) | PowerShell & Tauri v2 launchers, headless launch plans, support bundles, and preflight |
 | [`docs/replay.md`](docs/replay.md) | Deterministic SCAP frame capture, replay, pixel-diff, and bisection |
 | [`docs/LINUX_PROTON.md`](docs/LINUX_PROTON.md) | Linux / Proton / Mesa RADV setup and isolated execution |

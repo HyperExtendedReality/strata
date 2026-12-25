@@ -253,41 +253,6 @@ pub(crate) fn compile_tokens(bytes: &[u8], bindings: &[RootBuffer]) -> Result<Ve
         .finish())
 }
 
-#[cfg(test)]
-mod sync_tests {
-    use super::*;
-
-    fn program(sync_flags: u32) -> Vec<u8> {
-        let words = [
-            0x0005_0050u32,
-            8,
-            (4 << 24) | 155,
-            1,
-            1,
-            1,
-            (1 << 24) | sync_flags | 119,
-            (1 << 24) | 62,
-        ];
-        words.into_iter().flat_map(u32::to_le_bytes).collect()
-    }
-
-    #[test]
-    fn sync_rejects_unimplemented_scope_and_memory_semantics() {
-        for flags in [0x0800, 0x1800] {
-            assert!(compile_tokens(&program(flags), &[]).is_ok(), "{flags:#x}");
-        }
-        for flags in [0, 0x1000, 0x2000, 0x2800, 0x4000, 0x5800, 0x8000] {
-            assert!(
-                matches!(
-                    compile_tokens(&program(flags), &[]),
-                    Err(DxilError::UnsupportedInstruction(_))
-                ),
-                "{flags:#x}"
-            );
-        }
-    }
-}
-
 fn lower_instruction(
     lower: &mut Lowering,
     temps: &mut [[Option<ValueId>; 4]],
@@ -441,4 +406,39 @@ fn lower_instruction(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    fn program(sync_flags: u32) -> Vec<u8> {
+        let words = [
+            0x0005_0050u32,
+            8,
+            (4 << 24) | 155,
+            1,
+            1,
+            1,
+            (1 << 24) | sync_flags | 119,
+            (1 << 24) | 62,
+        ];
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn sync_rejects_unimplemented_scope_and_memory_semantics() {
+        for flags in [0x0800, 0x1800] {
+            assert!(compile_tokens(&program(flags), &[]).is_ok(), "{flags:#x}");
+        }
+        for flags in [0, 0x1000, 0x2000, 0x2800, 0x4000, 0x5800, 0x8000] {
+            assert!(
+                matches!(
+                    compile_tokens(&program(flags), &[]),
+                    Err(DxilError::UnsupportedInstruction(_))
+                ),
+                "{flags:#x}"
+            );
+        }
+    }
 }

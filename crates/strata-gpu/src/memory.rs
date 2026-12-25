@@ -3,6 +3,17 @@
 
 use std::collections::BTreeMap;
 
+static SPACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Changes with every region and view: what a kept look-up is good for.
+pub fn space_gen() -> u64 {
+    SPACE_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn space_moved() {
+    SPACE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackingKind {
     /// Tier 0: Direct-mapped ReBAR VRAM (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`).
@@ -102,6 +113,7 @@ impl AddressSpace {
             }
         }
 
+        space_moved();
         self.regions.insert(region.console_base, region);
         Ok(())
     }
@@ -127,6 +139,7 @@ impl AddressSpace {
         for base in overlapping {
             self.remove_region(base);
         }
+        space_moved();
         self.regions.insert(region.console_base, region);
     }
 
@@ -138,6 +151,7 @@ impl AddressSpace {
         let Some(removed) = self.regions.remove(&console_base) else {
             return false;
         };
+        space_moved();
         let end = console_base.saturating_add(removed.size);
         let first_page = console_base & !(Self::PAGE_SIZE - 1);
         let retired: Vec<_> = self
@@ -169,6 +183,7 @@ impl AddressSpace {
         if self.virtual_pages.get(&view_va) == Some(&phys_page) {
             return;
         }
+        space_moved();
         self.unmap_physical_view(view_va);
         self.virtual_pages.insert(view_va, phys_page);
         self.phys_views.entry(phys_page).or_default().push(view_va);
@@ -180,6 +195,7 @@ impl AddressSpace {
         let Some(phys_page) = self.virtual_pages.remove(&view_va) else {
             return false;
         };
+        space_moved();
         let views = self
             .phys_views
             .get_mut(&phys_page)
@@ -210,6 +226,7 @@ impl AddressSpace {
     /// Remove the views of a released PFN. Outstanding write epochs still
     /// belong to GPU completion and are retained until explicitly retired.
     pub fn unmap_physical_page(&mut self, phys_page: u64) {
+        space_moved();
         if let Some(views) = self.phys_views.remove(&phys_page) {
             for view in views {
                 self.virtual_pages.remove(&view);
@@ -1448,7 +1465,7 @@ mod tier_select_tests {
 }
 
 /// O(log n) augmented max-end segment tree for nested/overlapping buffer VA
-/// lookups (ref: JustCity `a9e2214`).
+/// lookups.
 #[derive(Debug, Default, Clone)]
 pub struct BufferIntervalIndex {
     /// Sorted by `(base, end)` with `base < end`.

@@ -12,6 +12,13 @@ ConstantBuffer<RayProbePush> pc;
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void main() {
+    if (uint64_t(pc.result) == 0ul) {
+        return;
+    }
+    if (pc.scene == 0ul) {
+        *pc.result = uint4(0xffffffff, 0, 0, 0);
+        return;
+    }
     RayDesc ray;
     ray.Origin = pc.origin_tmin.xyz;
     ray.TMin = pc.origin_tmin.w;

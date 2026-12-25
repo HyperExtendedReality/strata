@@ -17,7 +17,7 @@ ConstantBuffer<MsaaResolvePush> pc;
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= pc.width || dtid.y >= pc.height) {
+    if (dtid.x >= pc.width || dtid.y >= pc.height || pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     uint32_t samples = max(pc.sample_count, 1u);

@@ -104,10 +104,26 @@ impl SamplerDesc {
             AddressMode::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
             AddressMode::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
         };
-        let is_plain_material = self.max_lod > self.min_lod && !self.compare_enable;
+        // Sanitize NaN/Inf/negative LODs & bias.
+        let min_lod = if self.min_lod.is_finite() {
+            self.min_lod.max(0.0)
+        } else {
+            0.0
+        };
+        let max_lod = if self.max_lod.is_finite() {
+            self.max_lod.max(min_lod)
+        } else {
+            vk::LOD_CLAMP_NONE.max(min_lod)
+        };
+        let raw_bias = if self.mip_lod_bias.is_finite() {
+            self.mip_lod_bias.clamp(-16.0, 15.99)
+        } else {
+            0.0
+        };
+        let is_plain_material = max_lod > min_lod && !self.compare_enable;
         let mut eff_aniso_en = aniso_en;
         let mut eff_max_aniso = max_aniso;
-        let mut eff_mip_bias = self.mip_lod_bias;
+        let mut eff_mip_bias = raw_bias;
         if is_plain_material {
             if let Some(floor) = min_anisotropy_floor() {
                 eff_aniso_en = true;
@@ -129,9 +145,21 @@ impl SamplerDesc {
             .max_anisotropy(eff_max_aniso)
             .compare_enable(self.compare_enable)
             .compare_op(vk::CompareOp::LESS_OR_EQUAL)
-            .min_lod(self.min_lod)
-            .max_lod(self.max_lod)
+            .min_lod(min_lod)
+            .max_lod(max_lod)
     }
+}
+
+/// Clamps float sampler border color channels to finite `[0.0, 1.0]`.
+#[inline]
+pub fn sanitize_float_border_color(color: [f32; 4]) -> [f32; 4] {
+    color.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 /// Dynamic anisotropic filtering cap (`STRATA_MAX_ANISO`, clamped `1..=16`).
@@ -545,8 +573,7 @@ pub struct DescriptorHeap {
     pub base_va: u64,
     pub stride: u64,
     pub slots: Vec<RawDescriptor>,
-    /// Count of stray sampler records nulled out when written to a view heap
-    /// (ref: Vilocity `de1900e`, victory-xiaohu `db6518f`).
+    /// Count of stray sampler records nulled out when written to a view heap.
     stray_sampler_nulls: u64,
 }
 
@@ -567,8 +594,8 @@ impl DescriptorHeap {
         self.stray_sampler_nulls
     }
 
-    /// Writes a descriptor slot into a view heap, substituting a null view if a
-    /// stray sampler record arrives in a `CbvSrvUav` heap (ref: Vilocity `de1900e`).
+    /// Writes a descriptor slot into a view heap, substituting a null view if a stray
+    /// sampler record arrives in a `CbvSrvUav` heap.
     pub fn write_view_checked(
         &mut self,
         index: usize,
@@ -1370,7 +1397,7 @@ impl DescriptorKeepRefTable {
 
     /// Removes every live slot referencing `resource_va` and returns their
     /// sorted slot indices so the caller can immediately null out those host
-    /// descriptor slots on resource destruction (ref: larp-amd `88c323f`).
+    /// descriptor slots on resource destruction.
     pub fn release_resource(&mut self, resource_va: u64) -> Vec<usize> {
         let mut cleared = Vec::new();
         self.retained.retain(|&slot, &mut va| {

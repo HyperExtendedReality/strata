@@ -456,6 +456,10 @@ impl Default for BddUniqueTable {
 }
 
 impl BddUniqueTable {
+    /// Hard cap matching sibling structurizer limits: callers check
+    /// [`Self::try_intern`] so table overflow never reads as `false`.
+    pub const MAX_NODES: usize = 1 << 20;
+
     pub fn with_capacity(min_slots: usize) -> Self {
         let cap = min_slots.max(16).next_power_of_two();
         Self {
@@ -497,9 +501,10 @@ impl BddUniqueTable {
     }
 
     /// Interns a BDD node `(var, lo, hi)` using the reduction rule (`lo == hi => lo`).
-    pub fn intern(&mut self, var: u32, lo: u32, hi: u32) -> u32 {
+    /// Returns `None` if the table would exceed [`Self::MAX_NODES`].
+    pub fn try_intern(&mut self, var: u32, lo: u32, hi: u32) -> Option<u32> {
         if lo == hi {
-            return lo;
+            return Some(lo);
         }
         if (self.nodes.len() + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
@@ -509,16 +514,24 @@ impl BddUniqueTable {
         loop {
             let entry = self.slots[pos];
             if entry == u32::MAX {
+                if self.nodes.len() >= Self::MAX_NODES {
+                    return None;
+                }
                 let idx = self.nodes.len() as u32;
                 self.nodes.push((var, lo, hi));
                 self.slots[pos] = idx;
-                return idx + 2;
+                return Some(idx + 2);
             }
             if self.nodes[entry as usize] == (var, lo, hi) {
-                return entry + 2;
+                return Some(entry + 2);
             }
             pos = (pos + 1) & mask;
         }
+    }
+
+    /// Interns a BDD node `(var, lo, hi)` using the reduction rule (`lo == hi => lo`).
+    pub fn intern(&mut self, var: u32, lo: u32, hi: u32) -> u32 {
+        self.try_intern(var, lo, hi).unwrap_or(lo)
     }
 
     /// Compacts the unique table, keeping only node IDs listed in `live`.
@@ -558,6 +571,12 @@ impl BddUniqueTable {
     }
 }
 
+/// Orders predicate atoms newest-first (root = most recently introduced atom) to
+/// collapse branch-threading BDD sizes.
+pub fn order_atoms_latest_first(atoms: &mut [u32]) {
+    atoms.sort_unstable_by(|a, b| b.cmp(a));
+}
+
 /// Structurizes `blocks` starting at `entry` while interning branch-condition
 /// BDD predicates in `bdd` and compacting unreachable entries.
 pub fn structurize_with_bdd(
@@ -570,8 +589,11 @@ pub fn structurize_with_bdd(
         if blk.successors.len() >= 2 {
             let lo = blk.successors[0] as u32;
             let hi = blk.successors[1] as u32;
-            let id = bdd.intern(blk.id as u32, lo, hi);
-            live_ids.push(id);
+            if let Some(id) = bdd.try_intern(blk.id as u32, lo, hi) {
+                live_ids.push(id);
+            } else {
+                break;
+            }
         }
     }
     let reclaimed = bdd.compact(&live_ids);

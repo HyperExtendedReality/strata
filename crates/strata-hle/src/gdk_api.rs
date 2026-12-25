@@ -13,9 +13,8 @@
 //! outputs. Classes holding Strata user / save / package handles never mix
 //! with the PC runtime's objects.
 //!
-//! The table-driven vtables, the per-slot shims that drop `this`, the PC
-//! runtime forwarding and the older console interface layouts follow xcl
-//! (`crates/xcl/src/hle/xgameruntime/api.rs`, GPL-3.0-or-later).
+//! The table-driven vtables, the per-slot shims that drop `this`, the PC runtime forwarding and the
+//! older console interface layouts are handled here.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;

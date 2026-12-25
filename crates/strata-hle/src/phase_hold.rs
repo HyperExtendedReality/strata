@@ -1,22 +1,19 @@
-//! The title waits at its render phases until the host pipelines are made
-//! (vodka `apps/larp/src/hooks.rs` `render_phases_create` and
-//! `larp-gpu/src/pipeline/make.rs` `wait_until_all_made`).
+//! The title waits at its render phases until the host pipelines are made.
 //!
-//! `frame_render_phases_create()` (title+0x1D87EF0, the Series X 1.0.2.1
-//! build every sibling names) builds every render phase once, after the
-//! start press: its constructors create the title's second batch of
-//! pipelines and it ends by waiting for all its pipeline jobs. Here a
-//! creation returns at once, so the world started with the batch still
-//! being built, and each dispatch of a compute pipeline not yet made waited
-//! for it in the frame (runs G41/G42: 13-42 s apiece, eight in a row).
-//! Detoured, the function runs as it was and then waits until the
-//! background precompiler ([`crate::pipeline_warm`]) has nothing queued,
-//! while the loading screen keeps presenting with the compile screen over
-//! it ([`banner`]). The title's hang watchdog is fed meanwhile, as vodka's
-//! `feeder` does (heartbeat title+0x71b6338).
+//! `frame_render_phases_create()` (title+0x1D87EF0, the Series X 1.0.2.1 build) builds every render
+//! phase once, after the start press: its constructors create the title's second batch of pipelines
+//! and it ends by waiting for all its pipeline jobs. Here a creation returns at once, so the world
+//! started with the batch still being built, and each dispatch of a compute pipeline not yet made
+//! waited for it in the frame (runs G41/G42: 13-42 s apiece, eight in a row). Detoured, the
+//! function runs as it was and then waits until the background precompiler
+//! ([`crate::pipeline_warm`]) has nothing queued, while the loading screen keeps presenting with
+//! the compile screen over it ([`banner`]). The title's hang watchdog is fed meanwhile (heartbeat
+//! title+0x71b6338).
 //!
 //! `STRATA_PHASE_HOLD=0` turns it off; `STRATA_PHASE_HOLD_S` caps the wait
-//! (default 1800 s).
+//! (default 1800 s). Draws are left out while their pipeline is made, so
+//! once only those are queued the wait ends after `STRATA_PHASE_HOLD_DRAWS_S`
+//! (default 600 s) and the rest are made while the world runs.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -32,25 +29,37 @@ const ENTRY: [u8; 19] = [
 ];
 /// The `cmp`'s operand: title+0x1D87F03+0x82A4FFD.
 const FLAG_RVA: usize = 0x01d8_7f03 + 0x082a_4ffd;
-/// The title's watchdog heartbeat (vodka `larp-loader/src/hooks.rs`).
+/// The title's watchdog heartbeat.
 const HEARTBEAT_RVA: usize = 0x071b_6338;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
 static HOLDING: AtomicBool = AtomicBool::new(false);
-/// `ENQUEUED` when the hold began: the screen counts this batch alone.
-static BATCH_FROM: AtomicU64 = AtomicU64::new(0);
+/// Combines translation (`d3d12x::TRANSLATORS`) and Vulkan compile
+/// (`pipeline_warm::Precompiler`) queues into `(made, of, left)` without
+/// double-counting pipelines transitioning from translation to compilation
+/// or resetting progress when the render-phase hold begins.
+fn combined_progress(tr_left: u64, pw_enq: u64, pw_left: u64) -> (u64, u64, u64) {
+    let left = tr_left.saturating_add(pw_left);
+    let made = pw_enq.saturating_sub(pw_left);
+    let of = made.saturating_add(left);
+    (made, of, left)
+}
+
+fn pipeline_progress() -> (u64, u64, u64, u64, u64, u64) {
+    let (_, tr_left) = crate::d3d12x::translation_status();
+    let (pw_enq, pw_left) = crate::pipeline_warm::status();
+    let (made, of, left) = combined_progress(tr_left, pw_enq, pw_left);
+    (made, of, left, tr_left, pw_left, pw_enq)
+}
 
 /// The compile screen's text while the title is held, or while the queue
 /// has a sizeable batch: `(headline, made, of)`.
 pub fn banner() -> Option<(&'static str, u64, u64)> {
-    let (queued, left) = crate::pipeline_warm::status();
+    let (made, of, left, _, _, _) = pipeline_progress();
     if left == 0 {
         return None;
     }
-    let from = BATCH_FROM.load(Ordering::Relaxed).min(queued);
-    let of = queued - from;
-    let made = of.saturating_sub(left);
     if HOLDING.load(Ordering::Relaxed) {
         Some(("COMPILING SHADERS", made, of))
     } else if left >= 8 {
@@ -80,21 +89,60 @@ fn cap() -> Duration {
     Duration::from_secs(s.clamp(1, 7200))
 }
 
-/// Waits until nothing is queued for the precompiler (or the cap), feeding
-/// the title's watchdog.
+fn stall_cap() -> Duration {
+    let s = crate::envx::var("STRATA_PHASE_HOLD_STALL_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(300);
+    Duration::from_secs(s.clamp(10, 1800))
+}
+
+fn draws_cap() -> Duration {
+    let s = crate::envx::var("STRATA_PHASE_HOLD_DRAWS_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(600);
+    Duration::from_secs(s.min(7200))
+}
+
+/// Waits until nothing is queued for translation or Vulkan compilation (or
+/// the total/no-progress cap), feeding the title's watchdog.
 fn wait_until_all_made() {
     let began = Instant::now();
-    let (queued, left) = crate::pipeline_warm::status();
-    BATCH_FROM.store(queued.saturating_sub(left), Ordering::Relaxed);
     HOLDING.store(true, Ordering::Relaxed);
+    let (mut last_made, _, left, mut last_tr, mut last_pw, mut last_pw_enq) = pipeline_progress();
     crate::crash::log_line(&format!(
-        "pipelines: the title's render phases are built; holding it until the {left} queued pipelines are made"
+        "pipelines: the title's render phases are built; holding it until the {left} queued pipelines are made ({last_tr} translating, {last_pw} compiling, huge / queued now {:?})",
+        crate::pipeline_warm::huge_queued()
     ));
     let cap = cap();
+    let max_stall = stall_cap();
+    let mut last_progress = Instant::now();
     let mut said = Instant::now();
+    let mut reason = "drained";
     loop {
-        let (_, left) = crate::pipeline_warm::status();
-        if left == 0 || began.elapsed() >= cap {
+        let (made, _, left, tr_left, pw_left, pw_enq) = pipeline_progress();
+        if left == 0 {
+            break;
+        }
+        if made != last_made || pw_enq != last_pw_enq || tr_left < last_tr || pw_left < last_pw {
+            last_made = made;
+            last_tr = tr_left;
+            last_pw = pw_left;
+            last_pw_enq = pw_enq;
+            last_progress = Instant::now();
+        }
+        if began.elapsed() >= cap {
+            reason = "cap";
+            break;
+        }
+        if tr_left == 0 && began.elapsed() >= draws_cap() && crate::pipeline_warm::waited_for() == 0
+        {
+            reason = "only draws left";
+            break;
+        }
+        if last_progress.elapsed() >= max_stall {
+            reason = "stalled";
             break;
         }
         let at = HEARTBEAT.load(Ordering::Relaxed);
@@ -107,7 +155,7 @@ fn wait_until_all_made() {
         if said.elapsed() >= Duration::from_secs(10) {
             said = Instant::now();
             crate::crash::log_line(&format!(
-                "pipelines: holding at the render phases, {left} left ({:.0} s)",
+                "pipelines: holding at the render phases, {left} left ({tr_left} translating, {pw_left} compiling; {made} done; {:.0} s)",
                 began.elapsed().as_secs_f64()
             ));
         }
@@ -115,9 +163,9 @@ fn wait_until_all_made() {
     }
     HOLDING.store(false, Ordering::Relaxed);
     IN_WORLD.store(true, Ordering::Relaxed);
-    let (_, left) = crate::pipeline_warm::status();
+    let (_, _, left, tr_left, pw_left, _) = pipeline_progress();
     crate::crash::log_line(&format!(
-        "pipelines: released the title after {:.1} s ({left} still queued)",
+        "pipelines: released the title ({reason}) after {:.1} s ({left} still queued: {tr_left} translating, {pw_left} compiling)",
         began.elapsed().as_secs_f64()
     ));
 }
@@ -166,7 +214,7 @@ pub fn hook(base: usize, size: usize) {
         HEARTBEAT.store(base + HEARTBEAT_RVA, Ordering::Relaxed);
     }
     crate::crash::log_line(&format!(
-        "title fix: render-phase hold (the world waits for its pipelines, vodka): {}",
+        "title fix: render-phase hold (the world waits for its pipelines): {}",
         if placed { "yes" } else { "NO" }
     ));
 }
@@ -174,6 +222,18 @@ pub fn hook(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_progress_is_monotonic_across_handoff() {
+        // Hold begins: 100 translating, 20 compiling (30 previously finished).
+        assert_eq!(combined_progress(100, 50, 20), (30, 150, 120));
+        // 1 shader finishes translation and enters Precompiler: total stays 150, made stays 30.
+        assert_eq!(combined_progress(99, 51, 21), (30, 150, 120));
+        // 1 shader finishes Vulkan compile: made becomes 31, left 119, of 150.
+        assert_eq!(combined_progress(99, 51, 20), (31, 150, 119));
+        // All drained.
+        assert_eq!(combined_progress(0, 150, 0), (150, 150, 0));
+    }
 
     #[test]
     fn the_entry_holds_whole_instructions() {

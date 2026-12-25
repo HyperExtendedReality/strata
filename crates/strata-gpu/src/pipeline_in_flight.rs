@@ -149,11 +149,10 @@ impl PipelineInFlightGuard {
     }
 }
 
-/// Driver pipeline compiles allowed in flight across every pool (0: no
-/// limit). AMD's Windows driver compiler can crash with more than eight
-/// jobs at once (vodka `pipeline/make.rs`, larp #208); Strata's precompile
-/// workers (8), draw-time graphics builds (4) and compute builds (4) each
-/// capped only themselves, up to 16 together.
+/// Driver pipeline compiles allowed in flight across every pool (0: no limit).
+/// AMD's Windows driver compiler can crash with more than eight jobs at once;
+/// Strata's precompile workers (8), draw-time graphics builds (4) and compute
+/// builds (4) each capped only themselves, up to 16 together.
 static DRIVER_JOB_CAP: AtomicUsize = AtomicUsize::new(0);
 static DRIVER_JOBS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static DRIVER_JOB_FREED: std::sync::Condvar = std::sync::Condvar::new();

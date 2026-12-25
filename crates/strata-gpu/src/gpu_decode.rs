@@ -945,10 +945,9 @@ mod tests {
 // Item 1.6: GPU Detile Batch Scratch Cap & GPU-Only Copyback Minimum Size
 // ============================================================================
 
-/// Default GPU detile batch scratch cap in MiB (`STRATA_GPU_DETILE_BATCH_MB` / `VESPER_GPU_DETILE_BATCH_MB`).
+/// Default GPU detile batch scratch cap in MiB.
 pub const DEFAULT_GPU_DETILE_BATCH_MB: u64 = 64;
-/// Default minimum buffer size in MiB for GPU-only copyback promotion
-/// (`STRATA_GPU_ONLY_MIN_MB` / `VESPER_GPU_ONLY_MIN_MB`).
+/// Default minimum buffer size in MiB for GPU-only copyback promotion.
 pub const DEFAULT_GPU_ONLY_MIN_MB: u64 = 4;
 
 /// Configuration for GPU detile batch scratch cap and GPU-only copyback minimum size (Item 1.6).
@@ -967,12 +966,10 @@ impl Default for GpuDetileAndCopybackCaps {
 impl GpuDetileAndCopybackCaps {
     pub fn from_lookup<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let batch_mb = get("STRATA_GPU_DETILE_BATCH_MB")
-            .or_else(|| get("VESPER_GPU_DETILE_BATCH_MB"))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_GPU_DETILE_BATCH_MB);
         let min_mb = get("STRATA_GPU_ONLY_MIN_MB")
-            .or_else(|| get("VESPER_GPU_ONLY_MIN_MB"))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_GPU_ONLY_MIN_MB);
         Self {
@@ -1004,8 +1001,8 @@ mod detile_caps_tests {
     #[test]
     fn detile_batch_cap_and_gpu_only_min_size() {
         let caps = GpuDetileAndCopybackCaps::from_lookup(|k| match k {
-            "VESPER_GPU_DETILE_BATCH_MB" => Some("32".into()),
-            "VESPER_GPU_ONLY_MIN_MB" => Some("8".into()),
+            "STRATA_GPU_DETILE_BATCH_MB" => Some("32".into()),
+            "STRATA_GPU_ONLY_MIN_MB" => Some("8".into()),
             _ => None,
         });
         assert_eq!(caps.detile_batch_cap_bytes, 32 << 20);

@@ -103,7 +103,7 @@ impl PadButtonMap {
     pub fn apply_to_raw_buttons(&self, raw_mask: u32) -> u16 {
         let mut out = 0u16;
         for &(btn_idx, mask) in &self.bindings {
-            if btn_idx >= 1 && btn_idx <= 32 && ((raw_mask >> (btn_idx - 1)) & 1) != 0 {
+            if (1..=32).contains(&btn_idx) && ((raw_mask >> (btn_idx - 1)) & 1) != 0 {
                 out |= mask;
             }
         }
@@ -253,6 +253,12 @@ impl HidRetryBackoff {
         };
         self.failures = self.failures.saturating_add(1);
         std::time::Duration::from_millis(ms)
+    }
+}
+
+impl Default for HidRetryBackoff {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

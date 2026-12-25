@@ -19,7 +19,8 @@ uint4 unpack_rgba8(uint p) {
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.dst_width || tid.y >= pc.dst_height || pc.src_width == 0u || pc.src_height == 0u) {
+    if (tid.x >= pc.dst_width || tid.y >= pc.dst_height || pc.src_width == 0u || pc.src_height == 0u ||
+        pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     uint32_t* src = (uint32_t*)pc.src_addr;

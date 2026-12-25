@@ -20,6 +20,25 @@ pub struct Program {
     pub stage: Option<ShaderStage>,
     pub workgroup_size: Option<[u32; 3]>,
     pub words: Vec<u32>,
+    /// Pixel programs: where the system values arrive, and the integer
+    /// colour targets.
+    pub pixel: (Option<crate::geometry::PsInputVgprs>, u16),
+}
+
+fn pixel_setup(
+    fssm: &[u8],
+    container: &[u8],
+    stage: ShaderStage,
+) -> (Option<crate::geometry::PsInputVgprs>, u16) {
+    if stage != ShaderStage::Pixel {
+        return (None, 0);
+    }
+    (
+        crate::container::fssm_stage_io(fssm)
+            .ps_input_addr
+            .map(crate::geometry::PsInputVgprs::from_spi_ps_input_ena),
+        crate::dxil::integer_targets(container),
+    )
 }
 
 fn words_of(bytes: &[u8]) -> Vec<u32> {
@@ -32,7 +51,8 @@ fn words_of(bytes: &[u8]) -> Vec<u32> {
 }
 
 /// Notes a compute or mesh program's console wave size
-/// ([`crate::wave::note_console_wave`]) from its container record.
+/// ([`crate::wave::note_console_wave`]) and a compute program's register
+/// set-up ([`crate::compute_inputs`]) from its container record.
 fn note_wave(fssm: &[u8], stage: ShaderStage, code: &[u8]) {
     let io = crate::container::fssm_stage_io(fssm);
     let wave64 = match stage {
@@ -43,6 +63,20 @@ fn note_wave(fssm: &[u8], stage: ShaderStage, code: &[u8]) {
     if let Some(w) = wave64 {
         crate::wave::note_console_wave(&words_of(code), w);
     }
+    if stage == ShaderStage::Compute
+        && let Some(inputs) = io.cs_inputs
+    {
+        crate::compute_inputs::note(&words_of(code), inputs);
+    }
+}
+
+/// A program's words as the console runs them.
+fn program_words(fssm: &[u8], stage: ShaderStage, code: &[u8]) -> Vec<u32> {
+    let mut words = words_of(code);
+    if stage == ShaderStage::Pixel {
+        crate::container::patch_color_exports(fssm, &mut words);
+    }
+    words
 }
 
 fn find_all(hay: &[u8], needle: &[u8; 4]) -> Vec<usize> {
@@ -67,7 +101,8 @@ pub fn extract_programs(name: &str, bytes: &[u8]) -> Vec<Program> {
                 source: format!("{name}@0x{off:x} (XBCH)"),
                 stage: Some(p.stage),
                 workgroup_size: p.workgroup_size,
-                words: words_of(p.code_dwords),
+                words: program_words(&fssm, p.stage, p.code_dwords),
+                pixel: pixel_setup(&fssm, bytes, p.stage),
             });
         }
     }
@@ -78,7 +113,8 @@ pub fn extract_programs(name: &str, bytes: &[u8]) -> Vec<Program> {
                 source: format!("{name}@0x{off:x} (FSSM)"),
                 stage: Some(p.stage),
                 workgroup_size: p.workgroup_size,
-                words: words_of(p.code_dwords),
+                words: program_words(&bytes[off..], p.stage, p.code_dwords),
+                pixel: pixel_setup(&bytes[off..], bytes, p.stage),
             });
         }
     }
@@ -93,6 +129,7 @@ pub fn extract_programs(name: &str, bytes: &[u8]) -> Vec<Program> {
             stage: None,
             workgroup_size: None,
             words: words_of(bytes),
+            pixel: (None, 0),
         });
     }
     out
@@ -285,6 +322,8 @@ fn compile_program(program: &Program) -> Result<Vec<u32>, crate::CompileError> {
     let workgroup = program.workgroup_size.unwrap_or([64, 1, 1]);
     let opts = BuildOptions {
         stage,
+        ps_input_vgprs: program.pixel.0,
+        ps_output_kinds: program.pixel.1,
         ..Default::default()
     };
     Ok(crate::compile_rdna2_with(words, workgroup, &opts)?.spirv)

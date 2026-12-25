@@ -1,6 +1,6 @@
-//! AVX2 loops for the replay's byte work (build target x86-64-v3, as vodka's
-//! releases; `.cargo/config.toml`). Each has a scalar twin with the same
-//! result, used without AVX2 and checked against it in tests.
+//! AVX2 loops for the replay's byte work (`.cargo/config.toml`). Each has a
+//! scalar twin with the same result, used without AVX2 and checked against it in
+//! tests.
 
 /// Copies the dwords of `src` that differ from `dst` into `dst`, writing no
 /// other dword (a CPU write to a neighbour survives). Returns the number
@@ -52,6 +52,119 @@ unsafe fn land_changed_avx2(src: *const u8, dst: *mut u8, len: usize) -> usize {
         let rest_dst = std::slice::from_raw_parts_mut(dst, len);
         changed + land_changed_scalar(rest_src, rest_dst, off)
     }
+}
+
+/// Address ranges, kept as two flat arrays so that a search over them compares
+/// sixteen at a time.
+#[derive(Default, Clone, Debug)]
+pub struct Spans {
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+    /// Around all of them: most searches end here.
+    low: u64,
+    high: u64,
+}
+
+impl Spans {
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.starts.clear();
+        self.ends.clear();
+    }
+
+    pub fn get(&self, i: usize) -> (u64, u64) {
+        (self.starts[i], self.ends[i])
+    }
+
+    fn widen(&mut self, start: u64, end: u64) {
+        if self.starts.is_empty() {
+            (self.low, self.high) = (start, end);
+        } else {
+            (self.low, self.high) = (self.low.min(start), self.high.max(end));
+        }
+    }
+
+    pub fn push(&mut self, start: u64, end: u64) {
+        self.widen(start, end);
+        self.starts.push(start);
+        self.ends.push(end);
+    }
+
+    /// Makes range `i` reach over `start..end` too.
+    pub fn grow(&mut self, i: usize, start: u64, end: u64) {
+        self.widen(start, end);
+        self.starts[i] = self.starts[i].min(start);
+        self.ends[i] = self.ends[i].max(end);
+    }
+
+    /// The first range from number `from` on that overlaps `start..end`.
+    pub fn overlap(&self, from: usize, start: u64, end: u64) -> Option<usize> {
+        if self.starts.is_empty() || self.low >= end || start >= self.high {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.starts.len() >= from + 16 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked; the two arrays are of one length.
+            return unsafe { overlap_avx2(&self.starts, &self.ends, from, start, end) };
+        }
+        overlap_scalar(&self.starts, &self.ends, from, start, end)
+    }
+}
+
+fn overlap_scalar(
+    starts: &[u64],
+    ends: &[u64],
+    from: usize,
+    start: u64,
+    end: u64,
+) -> Option<usize> {
+    (from..starts.len()).find(|&i| starts[i] < end && start < ends[i])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn overlap_avx2(
+    starts: &[u64],
+    ends: &[u64],
+    from: usize,
+    start: u64,
+    end: u64,
+) -> Option<usize> {
+    use std::arch::x86_64::*;
+    // There is no unsigned comparison: both sides moved by half the range.
+    let half = _mm256_set1_epi64x(i64::MIN);
+    let (first, last) = (
+        _mm256_xor_si256(_mm256_set1_epi64x(start as i64), half),
+        _mm256_xor_si256(_mm256_set1_epi64x(end as i64), half),
+    );
+    let mut i = from;
+    while i + 16 <= starts.len() {
+        // SAFETY: sixteen of each from `i` on.
+        let four = |k: usize| unsafe {
+            let s = _mm256_loadu_si256(starts.as_ptr().add(i + k).cast());
+            let e = _mm256_loadu_si256(ends.as_ptr().add(i + k).cast());
+            _mm256_and_si256(
+                _mm256_cmpgt_epi64(last, _mm256_xor_si256(s, half)),
+                _mm256_cmpgt_epi64(_mm256_xor_si256(e, half), first),
+            )
+        };
+        let (a, b, c, d) = (four(0), four(4), four(8), four(12));
+        let any = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        if _mm256_testz_si256(any, any) == 0 {
+            let bits = |m| _mm256_movemask_pd(_mm256_castsi256_pd(m)) as u32;
+            let hits = bits(a) | bits(b) << 4 | bits(c) << 8 | bits(d) << 12;
+            return Some(i + hits.trailing_zeros() as usize);
+        }
+        i += 16;
+    }
+    overlap_scalar(starts, ends, i, start, end)
 }
 
 /// Three-way landing: dwords where `gpu` differs from `baseline` go to
@@ -214,6 +327,44 @@ mod tests {
                     v[at] = 0;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn searches_find_what_one_by_one_finds() {
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            seed >> 20
+        };
+        for n in [0usize, 1, 15, 16, 17, 33, 200] {
+            let mut spans = Spans::default();
+            for i in 0..n {
+                // Some past half the address space, as unsigned.
+                let top = if i % 5 == 0 { 1u64 << 63 } else { 0 };
+                let start = top + next() % 4096;
+                spans.push(start, start + next() % 64);
+            }
+            if n > 3 {
+                spans.grow(2, 100, 140);
+            }
+            for _ in 0..2000 {
+                let top = if next() % 5 == 0 { 1u64 << 63 } else { 0 };
+                let start = top + next() % 4200;
+                let end = start + 1 + next() % 32;
+                let from = next() as usize % (n + 1);
+                assert_eq!(
+                    spans.overlap(from, start, end),
+                    overlap_scalar(&spans.starts, &spans.ends, from, start, end),
+                );
+            }
+            spans.clear();
+            assert_eq!(spans.overlap(0, 0, u64::MAX), None);
         }
     }
 }

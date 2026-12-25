@@ -1,26 +1,31 @@
-//! Debug aid: `STRATA_WATCH=0xADDR:0xLEN` records every host-side write
-//! Strata makes over that range of title memory (write-backs, page remaps,
+//! Debug aid: `STRATA_WATCH=0xADDR:0xLEN[,0xADDR:0xLEN...]` records every
+//! host-side write Strata makes over those ranges of title memory (write-backs, page remaps,
 //! DirectStorage landings) in a ring; a crash report lists the recorded
 //! writes near the faulting registers ([`near`]).
 
 use std::sync::{Mutex, OnceLock};
 
-fn range() -> Option<(u64, u64)> {
-    static RANGE: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    *RANGE.get_or_init(|| {
-        let v = std::env::var("STRATA_WATCH").ok()?;
-        let (a, l) = v.split_once(':')?;
-        let p = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-        Some((p(a)?, p(l)?))
-    })
+fn parse(v: &str) -> Vec<(u64, u64)> {
+    let p = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    v.split(',')
+        .filter_map(|r| r.split_once(':'))
+        .filter_map(|(a, l)| Some((p(a)?, p(l)?)))
+        .collect()
 }
 
-const RING: usize = 1 << 16;
+fn ranges() -> &'static [(u64, u64)] {
+    static RANGES: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    RANGES.get_or_init(|| parse(&std::env::var("STRATA_WATCH").unwrap_or_default()))
+}
+
+const RING: usize = 1 << 18;
 
 struct Entry {
     what: &'static str,
     base: u64,
     len: u64,
+    /// Who wrote (a shader's SPIR-V hash), 0 when `what` says it all.
+    by: u64,
     at: std::time::Instant,
 }
 
@@ -36,20 +41,22 @@ fn start() -> std::time::Instant {
 
 /// Whether a range is watched (`STRATA_WATCH` set).
 pub fn active() -> bool {
-    range().is_some()
+    !ranges().is_empty()
 }
 
 /// Records `what` whatever its address (an event to line others up with).
 pub fn event(what: &'static str, base: u64, len: u64) {
-    if range().is_none() {
+    if !active() {
         return;
     }
-    push(what, base, len);
+    push(what, base, len, 0);
 }
 
-/// Whether `base..base + len` overlaps the watched range.
+/// Whether `base..base + len` overlaps a watched range.
 pub fn overlaps(base: u64, len: u64) -> bool {
-    range().is_some_and(|(w, wl)| base < w + wl && w < base.saturating_add(len))
+    ranges()
+        .iter()
+        .any(|&(w, wl)| base < w.saturating_add(wl) && w < base.saturating_add(len))
 }
 
 /// Logs `text` once per `key` (stderr).
@@ -61,15 +68,19 @@ pub fn describe_once(key: u64, text: String) {
     }
 }
 
-/// Records `what` when `base..base + len` overlaps the watched range.
+/// Records `what` when `base..base + len` overlaps a watched range.
 pub fn note(what: &'static str, base: u64, len: u64) {
-    let Some((w, wl)) = range() else { return };
-    if base < w + wl && w < base.saturating_add(len) {
-        push(what, base, len);
+    note_by(what, base, len, 0);
+}
+
+/// [`note`], with the SPIR-V hash of the shader that writes.
+pub fn note_by(what: &'static str, base: u64, len: u64, by: u64) {
+    if overlaps(base, len) {
+        push(what, base, len, by);
     }
 }
 
-fn push(what: &'static str, base: u64, len: u64) {
+fn push(what: &'static str, base: u64, len: u64, by: u64) {
     {
         start();
         let mut r = ring().lock().unwrap_or_else(|e| e.into_inner());
@@ -80,6 +91,7 @@ fn push(what: &'static str, base: u64, len: u64) {
             what,
             base,
             len,
+            by,
             at: std::time::Instant::now(),
         });
     }
@@ -87,7 +99,7 @@ fn push(what: &'static str, base: u64, len: u64) {
 
 /// The last `n` records of `what` kinds starting with `prefix`, as report lines.
 pub fn recent(prefix: &str, n: usize) -> Vec<String> {
-    if range().is_none() {
+    if !active() {
         return Vec::new();
     }
     let Ok(r) = ring().try_lock() else {
@@ -114,9 +126,9 @@ pub fn recent(prefix: &str, n: usize) -> Vec<String> {
 }
 
 /// The newest recorded writes overlapping `addr - radius..addr + radius`
-/// (at most 48), newest last, as report lines.
-pub fn near(addr: u64, radius: u64) -> Vec<String> {
-    if range().is_none() {
+/// (at most 48), newest last, as report lines; `name` names a shader hash.
+pub fn near(addr: u64, radius: u64, name: impl Fn(u64) -> Option<String>) -> Vec<String> {
+    if !active() {
         return Vec::new();
     }
     let (lo, hi) = (addr.saturating_sub(radius), addr.saturating_add(radius));
@@ -136,8 +148,12 @@ pub fn near(addr: u64, radius: u64) -> Vec<String> {
     hits.into_iter()
         .map(|e| {
             format!(
-                "WATCH {} {:#x}+{:#x} ({:.3}s before the report, t={:.3}s)",
+                "WATCH {}{} {:#x}+{:#x} ({:.3}s before the report, t={:.3}s)",
                 e.what,
+                match e.by {
+                    0 => String::new(),
+                    h => format!(" by {} [{h:016x}]", name(h).unwrap_or_default()),
+                },
                 e.base,
                 e.len,
                 now.duration_since(e.at).as_secs_f64(),
@@ -145,4 +161,16 @@ pub fn near(addr: u64, radius: u64) -> Vec<String> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn several_ranges_can_be_watched() {
+        assert_eq!(
+            super::parse("0x1000:0x20, 0x4800000000:0x400000000"),
+            [(0x1000, 0x20), (0x48_0000_0000, 0x4_0000_0000)]
+        );
+        assert!(super::parse("").is_empty());
+    }
 }

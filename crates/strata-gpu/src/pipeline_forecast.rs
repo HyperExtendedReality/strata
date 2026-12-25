@@ -204,11 +204,9 @@ pub fn preserve_pipeline_book_on_translator_bump(
 /// persisted to disk (`1.4`).
 pub const SLOW_COMPILE_BLOB_THRESHOLD_MS: u64 = 250;
 
-/// Returns the configured translator-independent PSO manifest path (`STRATA_PSO_MANIFEST`
-/// or `XCL_PSO_MANIFEST`), if enabled.
+/// Returns the configured translator-independent PSO manifest path, if enabled.
 pub fn pso_manifest_path() -> Option<PathBuf> {
     crate::envx::var("STRATA_PSO_MANIFEST")
-        .or_else(|_| crate::envx::var("XCL_PSO_MANIFEST"))
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty() && v != "0")

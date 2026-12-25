@@ -12,10 +12,11 @@
 
 #[path = "spirv_ext.rs"]
 mod ext_emit;
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 use crate::alu::AluOp;
 use crate::rdna2::{AtomicOp, CmpOp, CmpType};
+use crate::resource::{SHARED_IMAGES, SHARED_SLOT};
 use crate::ssa::{
     ExportTarget, ImageDim, MeshLayout, SsaModule, SsaOp, Stage, StageInput, Terminator,
     TessControlLayout, Ty, ValueId,
@@ -51,6 +52,7 @@ const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_SPEC_CONSTANT_TRUE: u16 = 48;
 const OP_SPEC_CONSTANT: u16 = 50;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_PARAMETER: u16 = 55;
@@ -120,7 +122,6 @@ const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_READ_CLOCK_KHR: u16 = 5056;
 const CAP_SHADER_CLOCK_KHR: u32 = 5055;
-const CAP_DRAW_PARAMETERS: u32 = 4427;
 const GLSL_TRUNC: u32 = 3;
 const GLSL_FABS: u32 = 4;
 const GLSL_CEIL: u32 = 9;
@@ -130,6 +131,8 @@ const GLSL_SMIN: u32 = 39;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_LDEXP: u32 = 53;
+const GLSL_PACK_SNORM_2X16: u32 = 56;
+const GLSL_PACK_UNORM_2X16: u32 = 57;
 const GLSL_FIND_ILSB: u32 = 73;
 const GLSL_FIND_SMSB: u32 = 74;
 const GLSL_FIND_UMSB: u32 = 75;
@@ -191,6 +194,19 @@ const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 // Capabilities
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
+const CAP_INT64_ATOMICS: u32 = 12;
+/// `SPV_EXT_shader_image_int64`: `R64ui` storage images.
+pub const CAP_INT64_IMAGE_EXT: u32 = 5016;
+
+/// The ids of the `R64ui` view of one storage image class.
+#[derive(Clone, Copy)]
+struct WideImage {
+    var: u32,
+    image: u32,
+    array: u32,
+    ptr_array: u32,
+    ptr_image: u32,
+}
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
@@ -202,6 +218,8 @@ const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_QUAD_CONTROL_KHR: u32 = 5087;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
+const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
+const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
 
 // Storage classes
 const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -218,21 +236,47 @@ pub fn set_host_shared_memory_bytes(bytes: u32) {
     HOST_SHARED_MEMORY_BYTES.store(bytes.max(1024), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether `module` is a pixel shader that would test depth early but for Strata's own requests for
+/// descriptors: a shader that writes memory is shaded for every fragment, hidden or not, and a head
+/// of hair took 150 ms a draw (runs G270 to G273). Early tests are given back for Strata's own
+/// writes, but not to a shader that discards: early tests write the depth of what is discarded, and
+/// on the RX 580 so do those of `VK_AMD_shader_early_and_late_fragment_tests`. Such a shader's
+/// requests are left out by [`SPEC_ID_REQUESTS`] instead, on most of its draws.
+pub(crate) fn only_requests_write(module: &SsaModule) -> bool {
+    let mut requests = false;
+    for i in module.blocks.iter().flat_map(|b| &b.insts) {
+        if i.dead || !crate::opt::has_side_effect(&i.op) {
+            continue;
+        }
+        match i.op {
+            _ if module.is_request(i) => requests = true,
+            SsaOp::Export {
+                target: ExportTarget::Depth | ExportTarget::SampleMask,
+                ..
+            } => return false,
+            SsaOp::Export { .. } | SsaOp::DemoteIfNot(_) => {}
+            _ => return false,
+        }
+    }
+    requests && module.stage == Stage::Pixel
+}
+
+/// `SpecId` of a bool, true unless set: whether a pixel shader that discards
+/// asks for the descriptors it misses. Without its requests it writes no
+/// memory, and the driver tests its depth early again. Only where that would
+/// help (see [`only_requests_write`]).
+pub const SPEC_ID_REQUESTS: u32 = 0x5349;
+
 fn host_shared_memory_bytes() -> u32 {
     HOST_SHARED_MEMORY_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Loop iterations one invocation may take, over all its loops (state
-/// machine steps included), before the watchdog ends them (see
-/// `loop_guard`), by stage. Darner (`darner-shader` `lower.rs`
-/// `loop_cap`) found a million iterations a pixel hung the GPU for seconds
-/// a draw and settled on 128 a pixel loop, 256 a vertex or mesh loop and
-/// 4,096 a compute loop, per entry; this counts every loop together, so
-/// it allows a little more. Darner reached those after its earlier
-/// 1,024 / 4,096 / 65,536 lost the card in the opening cutscene; Strata's
-/// 1,024 / 8,192 / 2,048 lost the RX 580 after the legal screen each run
-/// (runs G3, G4: a different shader every time), so they are now within
-/// 2x of Darner's.
+/// Loop iterations one invocation may take, over all its loops (state machine steps included),
+/// before the watchdog ends them (see `loop_guard`), by stage. A million iterations a pixel hung
+/// the GPU for seconds a draw; 128 a pixel loop, 256 a vertex or mesh loop and 4,096 a compute
+/// loop, per entry, hold. This counts every loop together, so it allows a little more. Limits of
+/// 1,024 / 4,096 / 65,536 lost the card in the opening cutscene; Strata's 1,024 / 8,192 / 2,048
+/// lost the RX 580 after the legal screen each run (runs G3, G4: a different shader every time).
 fn loop_watchdog(stage: Stage) -> u32 {
     match stage {
         Stage::Pixel => 1 << 8,
@@ -255,17 +299,22 @@ const DEC_FLAT: u32 = 14;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 const DEC_NON_UNIFORM: u32 = 5300;
+const DEC_PER_VERTEX_KHR: u32 = 5285;
+const DEC_INDEX: u32 = 32;
+const ONE_F32: u32 = 1.0f32.to_bits();
+const BUILTIN_BARY_COORD_KHR: u32 = 5286;
+const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
+const DEC_NO_CONTRACTION: u32 = 42;
 
 // BuiltIns
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_FRONT_FACING: u32 = 17;
 const BUILTIN_SAMPLE_ID: u32 = 18;
+const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
-const BUILTIN_BASE_VERTEX: u32 = 4424;
-const BUILTIN_BASE_INSTANCE: u32 = 4425;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -293,9 +342,32 @@ pub const BINDING_TEXTURES_CUBE: u32 = 4;
 pub const BINDING_TEXTURES_ARRAY: u32 = 5;
 pub const BINDING_STORAGE_3D: u32 = 6;
 pub const BINDING_STORAGE_ARRAY: u32 = 7;
-/// A uniform block holding the looked-up descriptor table's address
-/// (`crate::resource::dynamic`): low word, then high.
+/// A uniform block holding the looked-up descriptor table's addresses
+/// (`crate::resource::dynamic`): its groups', then its requests', each low
+/// word first.
 pub const BINDING_DYN_TABLE: u32 = 8;
+
+/// The descriptor set holding the shared image table
+/// (`crate::resource::SHARED_IMAGES`): binding `i` is the class
+/// `IMAGE_DIMS[i]`.
+pub const SHARED_SET: u32 = 1;
+
+/// Whether a module reads the shared image table (it then needs a pipeline
+/// layout with [`SHARED_SET`]).
+pub fn uses_shared_images(words: &[u32]) -> bool {
+    let mut rest = words.get(5..).unwrap_or_default();
+    while let Some(&word) = rest.first() {
+        let (op, len) = (word as u16, (word >> 16) as usize);
+        if len == 0 || len > rest.len() || op == OP_FUNCTION {
+            return false;
+        }
+        if op == OP_DECORATE && len == 4 && rest[2] == DEC_DESCRIPTOR_SET && rest[3] == SHARED_SET {
+            return true;
+        }
+        rest = &rest[len..];
+    }
+    false
+}
 
 /// The sampled-image binding of an image class.
 pub fn texture_binding(dim: ImageDim) -> u32 {
@@ -429,6 +501,21 @@ pub fn float_control_modes(mode: u32) -> Vec<(u32, u32, u32)> {
     out
 }
 
+/// Whether the results of scalar loads are passed through the first lane.
+/// AMD's Windows driver reads every buffer device address per lane and keeps
+/// the result in a vector register, so what a console shader holds in SGPRs
+/// filled the vector registers: 143 of 256 in a mesh expansion pass that
+/// takes 84 this way, which is three waves in flight and not one (RX 580,
+/// `VK_AMD_shader_info`). Only where the lanes of a host wave are lanes of
+/// one console wave; packed groups are not.
+fn tell_scalar_loads(module: &SsaModule) -> bool {
+    module.stage == Stage::Compute
+        && module.stage_config.console_wave == 64
+        && !matches!(module.stage_config.group_pack_factor, 2 | 4 | 8)
+        && !module.scalar_loads.is_empty()
+        && crate::envx::var_os("STRATA_PER_LANE_LOADS").is_none_or(|v| v == "0")
+}
+
 pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let mut w = Writer::new();
 
@@ -479,7 +566,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             | SsaOp::WaveAny(_)
             | SsaOp::ImageQuerySize { .. }
             | SsaOp::Alu {
-                op: AluOp::ClockSubgroup,
+                op: AluOp::ClockSubgroup | AluOp::WaveReduce(_),
                 ..
             } => {
                 uses_subgroup = true;
@@ -487,11 +574,26 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             _ => {}
         }
     }
-    if uses_subgroup || module.uses_wave64_ballot {
+    let scalar_loads = tell_scalar_loads(module);
+    if uses_subgroup || module.uses_wave64_ballot || scalar_loads {
         w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
         w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_VOTE]);
         w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
         w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_SHUFFLE]);
+    }
+    let reduces = module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        !i.dead
+            && matches!(
+                i.op,
+                SsaOp::Alu {
+                    op: AluOp::WaveReduce(_),
+                    ..
+                }
+            )
+    });
+    if reduces {
+        // GroupNonUniformArithmetic.
+        w.inst(OP_CAPABILITY, &[63]);
     }
     if uses_quad {
         w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_QUAD]);
@@ -559,6 +661,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             _ => {}
         }
     }
+    // Classes read through the shared table.
+    let mut shared_dims = [false; 4];
+    for i in module.blocks.iter().flat_map(|b| &b.insts) {
+        if let (false, Some((slot, dim))) = (i.dead, i.op.sampled_slot())
+            && slot & SHARED_SLOT != 0
+        {
+            shared_dims[dim_index(dim)] = true;
+        }
+    }
     let uses_textures = module.texture_slots > 0 || tex_dims.iter().any(|&b| b);
     let uses_storage = module.storage_slots > 0 || stor_dims.iter().any(|&b| b);
     if uses_textures && !tex_dims.iter().any(|&b| b) {
@@ -570,8 +681,29 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if uses_storage {
         w.inst(OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
-    if !module.non_uniform_values.is_empty() {
+    // A sampler picked at run time is indexed per invocation.
+    let picks_samplers = module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        !i.dead
+            && matches!(
+                &i.op,
+                SsaOp::ImageSample { ext, .. } | SsaOp::ImageGather { ext, .. }
+                    if ext.sampler.is_some()
+            )
+    });
+    if !module.non_uniform_values.is_empty() || picks_samplers {
         w.inst(OP_CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
+        if uses_textures {
+            w.inst(
+                OP_CAPABILITY,
+                &[CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING],
+            );
+        }
+        if uses_storage {
+            w.inst(
+                OP_CAPABILITY,
+                &[CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING],
+            );
+        }
     }
     // Images picked from a descriptor table at run time index their arrays.
     if module
@@ -609,11 +741,20 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     exports.dedup();
     let uses_vid = live().any(|i| i.op == SsaOp::StageInput(StageInput::VertexIndex));
     let uses_iid = live().any(|i| i.op == SsaOp::StageInput(StageInput::InstanceIndex));
-    if uses_vid || uses_iid {
-        w.inst(OP_CAPABILITY, &[CAP_DRAW_PARAMETERS]);
-    }
     let uses_frag_coord =
         live().any(|i| matches!(i.op, SsaOp::StageInput(StageInput::FragCoord(_))));
+    // (Dead reads count: their variables are declared all the same.)
+    let per_vertex = module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(
+            i.op,
+            SsaOp::StageInput(StageInput::AttrVertex { .. } | StageInput::Barycentric(_))
+        )
+    });
+    let uses_barycentric =
+        live().any(|i| matches!(i.op, SsaOp::StageInput(StageInput::Barycentric(_))));
+    if per_vertex {
+        w.inst(OP_CAPABILITY, &[CAP_FRAGMENT_BARYCENTRIC_KHR]);
+    }
     let uses_front_facing = live().any(|i| i.op == SsaOp::StageInput(StageInput::FrontFacing));
     let uses_sample_id = stage == Stage::Pixel
         && ((module.stage_config.requests_sample_id
@@ -627,6 +768,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let full_quads = stage == Stage::Pixel
         && module.require_full_quads
         && live().any(|i| matches!(i.op, SsaOp::QuadSwap { .. } | SsaOp::QuadBroadcast { .. }));
+    let uses_demote =
+        stage == Stage::Pixel && live().any(|i| matches!(i.op, SsaOp::DemoteIfNot(_)));
+    let uses_image_atomic =
+        stage == Stage::Pixel && live().any(|i| matches!(i.op, SsaOp::ImageAtomic { .. }));
+    if uses_demote {
+        w.inst(OP_CAPABILITY, &[CAP_DEMOTE_TO_HELPER_INVOCATION]);
+    }
+    let requests_only = only_requests_write(module);
+    let asks = (requests_only && uses_demote).then(|| w.id());
     let uses_ray_query = live().any(|i| matches!(i.op, SsaOp::RayQueryClosestHit { .. }));
     if uses_ray_query {
         w.inst(OP_CAPABILITY, &[crate::rayquery::CAP_RAY_QUERY_KHR]);
@@ -634,11 +784,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if full_quads {
         w.inst(OP_CAPABILITY, &[CAP_QUAD_CONTROL_KHR]);
     }
+    let uses_wide_image_atomic =
+        live().any(|i| i.ty == Ty::U64 && matches!(i.op, SsaOp::ImageAtomic { .. }));
+    if uses_wide_image_atomic {
+        w.inst(OP_CAPABILITY, &[CAP_INT64_ATOMICS]);
+        w.inst(OP_CAPABILITY, &[CAP_INT64_IMAGE_EXT]);
+    }
+    if per_vertex {
+        w.inst_str_plain(OP_EXTENSION, "SPV_KHR_fragment_shader_barycentric");
+    }
     if uses_ray_query {
         w.inst_str_plain(OP_EXTENSION, crate::rayquery::EXT_RAY_QUERY_KHR);
     }
     if full_quads {
         w.inst_str_plain(OP_EXTENSION, "SPV_KHR_quad_control");
+    }
+    if uses_wide_image_atomic {
+        w.inst_str_plain(OP_EXTENSION, "SPV_EXT_shader_image_int64");
     }
 
     let uses_clock = live().any(|i| {
@@ -714,7 +876,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let wave32_halves = module.stage_config.console_wave == 32 && stage.has_workgroup();
     let uses_permute = live().any(|i| matches!(i.op, SsaOp::WavePermute { .. }));
     let uses_sg_local_id = uses_permute
-        || (wave32_halves && live().any(|i| matches!(i.op, SsaOp::WaveShuffle { .. })));
+        || (wave32_halves
+            && live().any(|i| {
+                matches!(
+                    i.op,
+                    SsaOp::WaveShuffle { .. }
+                        | SsaOp::WaveAny(_)
+                        | SsaOp::WaveReadFirstLane(_)
+                        | SsaOp::WaveBallot64(_)
+                )
+            }));
     let alu_uses = |pred: fn(AluOp) -> bool| {
         live().any(|i| matches!(&i.op, SsaOp::Alu { op, .. } if pred(*op)))
     };
@@ -722,7 +893,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let uses_sg_lane =
         alu_uses(|o| matches!(o, AluOp::SubgroupLane)) || (uses_lane64 && !stage.has_workgroup());
 
-    let uses_wave_lds = stage == Stage::Compute && uses_permute;
+    // Lane permutes through group-shared memory only where one console wave64
+    // is the whole group, runs as two host waves of 32, and every lane reaches
+    // every permute: the exchange has barriers and 64 slots.
+    let uses_wave_lds = stage == Stage::Compute
+        && uses_permute
+        && crate::cache::rdna_wave32_enabled()
+        && module.workgroup_size.iter().product::<u32>() <= 64
+        && module
+            .blocks
+            .iter()
+            .all(|block| matches!(block.term, Terminator::Return | Terminator::Branch(_)));
     let uses_bda_scratch = module.spill_dwords > 0
         && matches!(
             module.spill_backing,
@@ -760,10 +941,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let lds_var = if module.uses_lds { Some(w.id()) } else { None };
     let tex_vars: [Option<u32>; 4] = tex_dims.map(|u| u.then(|| w.id()));
     let samp_var = uses_textures.then(|| w.id());
+    // (variable, array type, pointer type) of each class of the shared table.
+    let shared_vars: [Option<(u32, u32, u32)>; 4] =
+        shared_dims.map(|u| u.then(|| (w.id(), w.id(), w.id())));
     let simg_vars: [Option<u32>; 4] = stor_dims.map(|u| u.then(|| w.id()));
     // Image atomics need an integer image with an `R32ui` format: a second
     // view of the same storage binding.
     let mut atom_dims = [false; 4];
+    let mut wide_atom_dims = [false; 4];
     for i in module
         .blocks
         .iter()
@@ -771,25 +956,54 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         .filter(|i| !i.dead)
     {
         if let SsaOp::ImageAtomic { dim, .. } = &i.op {
-            atom_dims[dim_index(dim.for_storage())] = true;
+            if i.ty == Ty::U64 {
+                wide_atom_dims[dim_index(dim.for_storage())] = true;
+            } else {
+                atom_dims[dim_index(dim.for_storage())] = true;
+            }
         }
     }
     let aimg_vars: [Option<u32>; 4] = atom_dims.map(|u| u.then(|| w.id()));
+    // 64-bit ones (`Ty::U64`) go through a third view, `R64ui`. Its ids are
+    // taken only where used: every other module stays as it was.
+    let wide_images: [Option<WideImage>; 4] = wide_atom_dims.map(|u| {
+        u.then(|| WideImage {
+            var: w.id(),
+            image: w.id(),
+            array: w.id(),
+            ptr_array: w.id(),
+            ptr_image: w.id(),
+        })
+    });
+    let t_ptr_img_u64 = wide_images.iter().any(Option::is_some).then(|| w.id());
 
     let attr_vars: Vec<(u8, bool, u32)> = module
         .inputs
         .iter()
         .map(|(&loc, &flat)| (loc, flat, w.id()))
         .collect();
+    // Locations read per vertex.
+    let vertex_locs: std::collections::BTreeSet<u8> = module
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i.op {
+            SsaOp::StageInput(StageInput::AttrVertex { loc, .. }) => Some(loc),
+            _ => None,
+        })
+        .collect();
+    let bary_var = uses_barycentric.then(|| w.id());
+    // The array of three `vec4`s and the pointer to it.
+    let vertex_types = (!vertex_locs.is_empty()).then(|| (w.id(), w.id()));
     let vid_var = uses_vid.then(|| w.id());
-    let base_vid_var = uses_vid.then(|| w.id());
     let iid_var = uses_iid.then(|| w.id());
-    let base_iid_var = uses_iid.then(|| w.id());
     let frag_coord_var = uses_frag_coord.then(|| w.id());
     let front_facing_var = uses_front_facing.then(|| w.id());
     let sample_id_var = uses_sample_id.then(|| w.id());
     let t_ptr_push_uvec3 = use_thread_dims.then(|| w.id());
-    let t_ptr_func_bool = (use_thread_dims && has_barrier).then(|| w.id());
+    let uses_locals_u32 = module.local_vars.contains(&Ty::U32);
+    let uses_locals_bool = module.local_vars.contains(&Ty::Bool);
+    let t_ptr_func_bool = ((use_thread_dims && has_barrier) || uses_locals_bool).then(|| w.id());
     let partial_active_var = (use_thread_dims && has_barrier).then(|| w.id());
     // Tess factors and mesh primitives have their own variables.
     let out_vars: Vec<(ExportTarget, u32)> = exports
@@ -818,14 +1032,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     ep.extend(compute_id_vars.iter().filter_map(|&(var, _)| var));
     ep.extend(prim.interface());
     ep.extend(attr_vars.iter().map(|a| a.2));
-    ep.extend(
-        vid_var
-            .iter()
-            .chain(base_vid_var.iter())
-            .chain(iid_var.iter())
-            .chain(base_iid_var.iter())
-            .copied(),
-    );
+    ep.extend(bary_var);
+    ep.extend(vid_var.iter().chain(iid_var.iter()).copied());
     ep.extend(
         frag_coord_var
             .iter()
@@ -858,8 +1066,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             .iter()
             .flatten()
             .chain(samp_var.iter())
+            .chain(shared_vars.iter().flatten().map(|(v, ..)| v))
             .chain(simg_vars.iter().flatten())
             .chain(aimg_vars.iter().flatten())
+            .chain(wide_images.iter().flatten().map(|i| &i.var))
             .copied(),
     );
     w.inst(OP_ENTRY_POINT, &ep);
@@ -880,8 +1090,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             w.inst(OP_EXECUTION_MODE, &[main_fn, 7]); // OriginUpperLeft
             if exports.contains(&ExportTarget::Depth) {
                 w.inst(OP_EXECUTION_MODE, &[main_fn, 12]); // DepthReplacing
-            } else if module.stage_config.early_fragment_tests {
+            } else if module.stage_config.early_fragment_tests
+                && !uses_demote
+                && !uses_image_atomic
+                && !exports.contains(&ExportTarget::SampleMask)
+            {
                 w.inst(OP_EXECUTION_MODE, &[main_fn, 9]); // EarlyFragmentTests
+            } else if requests_only && !uses_demote {
+                w.inst(OP_EXECUTION_MODE, &[main_fn, 9]);
             }
             if full_quads {
                 w.inst(OP_EXECUTION_MODE, &[main_fn, 5089]); // RequireFullQuadsKHR
@@ -912,6 +1128,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let t_ptr_in_v4f = w.id();
     let t_ptr_out_v4f = w.id();
     let t_ptr_out_f32 = w.id();
+    let has_sample_mask = exports.contains(&ExportTarget::SampleMask);
+    let sample_mask_types = has_sample_mask.then(|| (w.id(), w.id(), w.id(), w.id()));
     let t_void = w.id();
     let t_bool = w.id();
     let t_u32 = w.id();
@@ -965,13 +1183,29 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     // `loop_watchdog`. A translated loop that never ends (a mistranslated
     // exit, a state machine stuck in one state) otherwise hangs the GPU and
     // loses the device; capped, the shader ends with a wrong result instead.
-    let loop_guard = module.blocks.iter().any(|b| {
+    // Not the loops whose count the program itself fixes ([`crate::trips`]).
+    let counted_back_edges = crate::trips::counted_back_edges(module);
+    let loop_guard = module.blocks.iter().enumerate().any(|(bi, b)| {
         matches!(
             b.term,
             Terminator::Loop { cond: Some(_), .. } | Terminator::BackEdge { cond: Some(_), .. }
-        )
+        ) && !counted_back_edges.contains(&bi)
     });
-    let t_ptr_func_u32 = (uses_spill || uses_bma || loop_guard).then(|| w.id());
+    // The program's own constant tables ([`SsaOp::CodeDword`]): table, the
+    // variable that holds it, and its pointer type and value (made with the
+    // constants).
+    let mut code_tables: Vec<(std::sync::Arc<[u32]>, u32, u32, u32)> = Vec::new();
+    for inst in live() {
+        if let SsaOp::CodeDword { table, .. } = &inst.op
+            && !code_tables.iter().any(|t| t.0 == *table)
+        {
+            code_tables.push((table.clone(), w.id(), w.id(), w.id()));
+        }
+    }
+    let t_ptr_func_u32 =
+        (uses_spill || uses_bma || loop_guard || uses_locals_u32 || !code_tables.is_empty())
+            .then(|| w.id());
+    let local_var_ids: Vec<(Ty, u32)> = module.local_vars.iter().map(|&ty| (ty, w.id())).collect();
     let loop_guard_var = loop_guard.then(|| w.id());
     let spill_var = uses_spill.then(|| w.id());
     // (table address low, high spec constants, per-invocation ray counter)
@@ -1017,23 +1251,22 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         );
     }
     prim.decorate(&mut w);
+    if let Some(v) = bary_var {
+        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_BARY_COORD_KHR]);
+    }
     for &(loc, flat, var) in &attr_vars {
         w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(loc)]);
-        if flat {
+        if vertex_locs.contains(&loc) {
+            w.inst(OP_DECORATE, &[var, DEC_PER_VERTEX_KHR]);
+        } else if flat {
             w.inst(OP_DECORATE, &[var, DEC_FLAT]);
         }
     }
     if let Some(v) = vid_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_VERTEX_INDEX]);
     }
-    if let Some(v) = base_vid_var {
-        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_BASE_VERTEX]);
-    }
     if let Some(v) = iid_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_INSTANCE_INDEX]);
-    }
-    if let Some(v) = base_iid_var {
-        w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_BASE_INSTANCE]);
     }
     if let Some(v) = frag_coord_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_FRAG_COORD]);
@@ -1044,12 +1277,20 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if let Some(v) = sample_id_var {
         w.inst(OP_DECORATE, &[v, DEC_BUILTIN, BUILTIN_SAMPLE_ID]);
     }
-    let mrt_locations = mrt_location_map(stage, module.stage_config.ps_cb_shader_mask, &exports);
+    let mut mrt_locations =
+        mrt_location_map(stage, module.stage_config.ps_cb_shader_mask, &exports);
+    let dual_source = stage == Stage::Pixel && module.stage_config.ps_dual_source;
+    if dual_source {
+        (mrt_locations[0], mrt_locations[1]) = (0, 0);
+    }
     for &(t, var) in &out_vars {
         match t {
             ExportTarget::Mrt(n) => {
                 let loc = mrt_locations[usize::from(n.min(7))];
                 w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(loc)]);
+                if dual_source && n <= 1 {
+                    w.inst(OP_DECORATE, &[var, DEC_INDEX, u32::from(n)]);
+                }
             }
             ExportTarget::Param(n) => {
                 w.inst(OP_DECORATE, &[var, DEC_LOCATION, u32::from(n)]);
@@ -1058,6 +1299,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             ExportTarget::Position if stage == Stage::Mesh => {}
             ExportTarget::Position => w.inst(OP_DECORATE, &[var, DEC_BUILTIN, BUILTIN_POSITION]),
             ExportTarget::Depth => w.inst(OP_DECORATE, &[var, DEC_BUILTIN, BUILTIN_FRAG_DEPTH]),
+            ExportTarget::SampleMask => {
+                w.inst(OP_DECORATE, &[var, DEC_BUILTIN, BUILTIN_SAMPLE_MASK])
+            }
             ExportTarget::Primitive | ExportTarget::TessFactor(_) => {}
         }
     }
@@ -1078,12 +1322,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             &[v, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
         );
     }
+    // A pixel shader's integer inputs are not interpolated.
+    if stage == Stage::Pixel {
+        for v in [sample_id_var, sg_local_id_var].into_iter().flatten() {
+            w.inst(OP_DECORATE, &[v, DEC_FLAT]);
+        }
+    }
     if let Some((var, block, _, _)) = dyn_ubo {
         w.inst(OP_DECORATE, &[block, DEC_BLOCK]);
         w.inst(OP_MEMBER_DECORATE, &[block, 0, DEC_OFFSET, 0]);
-        w.inst(OP_MEMBER_DECORATE, &[block, 1, DEC_OFFSET, 4]);
+        for k in 1..4 {
+            w.inst(OP_MEMBER_DECORATE, &[block, k, DEC_OFFSET, 4 * k]);
+        }
         w.inst(OP_DECORATE, &[var, DEC_DESCRIPTOR_SET, 0]);
         w.inst(OP_DECORATE, &[var, DEC_BINDING, BINDING_DYN_TABLE]);
+    }
+    if let Some(asks) = asks {
+        w.inst(OP_DECORATE, &[asks, DEC_SPEC_ID, SPEC_ID_REQUESTS]);
     }
     if let Some((lo, hi, _)) = bma_ids {
         w.inst(
@@ -1156,11 +1411,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 .enumerate()
                 .map(|(i, &d)| (aimg_vars[i], storage_binding(d))),
         )
+        .chain(
+            IMAGE_DIMS
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (wide_images[i].map(|v| v.var), storage_binding(d))),
+        )
         .collect::<Vec<_>>();
     for (var, binding) in image_vars {
         if let Some(v) = var {
             w.inst(OP_DECORATE, &[v, DEC_DESCRIPTOR_SET, 0]);
             w.inst(OP_DECORATE, &[v, DEC_BINDING, binding]);
+        }
+    }
+    for (i, v) in shared_vars.iter().enumerate() {
+        if let &Some((v, ..)) = v {
+            w.inst(OP_DECORATE, &[v, DEC_DESCRIPTOR_SET, SHARED_SET]);
+            w.inst(OP_DECORATE, &[v, DEC_BINDING, i as u32]);
         }
     }
     let annotations_insert_pos = w.body.len();
@@ -1230,9 +1497,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     w.inst(OP_TYPE_POINTER, &[t_ptr_wg_u32, SC_WORKGROUP, t_u32]);
 
     // The console's 64 KiB LDS, cut to what the host lets one workgroup
-    // declare beside this module's other workgroup arrays: amdvlk on an
-    // RX 580 allows 32 KiB and crashed compiling a module that declared
-    // more (XSEmu sizes LDS to the same 32 KiB, `translate/lds.rs`).
+    // declare beside this module's other workgroup arrays: amdvlk on an RX
+    // 580 allows 32 KiB and crashed compiling a module that declared more.
     // Indexes stay clamped to the array (`c_lds_max_idx`).
     let other_wg_dwords =
         if shared_ballots { ballot_dwords } else { 0 } + if uses_wave_lds { 64 } else { 0 };
@@ -1302,6 +1568,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if let Some(t_ptr) = t_ptr_img_u32 {
         w.inst(OP_TYPE_POINTER, &[t_ptr, SC_IMAGE, t_u32]);
     }
+    if let Some(t_ptr) = t_ptr_img_u64 {
+        w.inst(OP_TYPE_POINTER, &[t_ptr, SC_IMAGE, t_u64]);
+    }
     if let (Some(t_as), Some(t_rq), Some(t_ptr_rq)) =
         (t_accel_struct, t_ray_query, t_ptr_func_ray_query)
     {
@@ -1342,6 +1611,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     w.inst(OP_TYPE_POINTER, &[t_ptr_in_v4f, SC_INPUT, t_v4f]);
     w.inst(OP_TYPE_POINTER, &[t_ptr_out_v4f, SC_OUTPUT, t_v4f]);
     w.inst(OP_TYPE_POINTER, &[t_ptr_out_f32, SC_OUTPUT, t_f32]);
+    if let Some((c_sm_len, t_sm_arr, t_ptr_out_sm_arr, t_ptr_out_u32)) = sample_mask_types {
+        w.inst(OP_CONSTANT, &[t_u32, c_sm_len, 1]);
+        w.inst(OP_TYPE_ARRAY, &[t_sm_arr, t_u32, c_sm_len]);
+        w.inst(OP_TYPE_POINTER, &[t_ptr_out_sm_arr, SC_OUTPUT, t_sm_arr]);
+        w.inst(OP_TYPE_POINTER, &[t_ptr_out_u32, SC_OUTPUT, t_u32]);
+    }
     w.inst(OP_TYPE_VECTOR, &[t_uv2, t_u32, 2]);
     w.inst(OP_TYPE_VECTOR, &[t_v3f, t_f32, 3]);
     if let Some((fn_type, _)) = ray_query_fn {
@@ -1393,6 +1668,19 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         &[t_ptr_aimg[i], SC_UNIFORM_CONSTANT, t_aimg[i]],
                     );
                 }
+                if let Some(v) = &wide_images[i] {
+                    // Sampled type u64, storage (2), format R64ui (40).
+                    w.inst(OP_TYPE_IMAGE, &[v.image, t_u64, sdim, 0, arrayed, 0, 2, 40]);
+                    w.inst(OP_TYPE_ARRAY, &[v.array, v.image, c_img_len]);
+                    w.inst(
+                        OP_TYPE_POINTER,
+                        &[v.ptr_array, SC_UNIFORM_CONSTANT, v.array],
+                    );
+                    w.inst(
+                        OP_TYPE_POINTER,
+                        &[v.ptr_image, SC_UNIFORM_CONSTANT, v.image],
+                    );
+                }
                 w.inst(
                     OP_TYPE_POINTER,
                     &[t_ptr_simg_arr[i], SC_UNIFORM_CONSTANT, t_simg_arr[i]],
@@ -1401,6 +1689,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     OP_TYPE_POINTER,
                     &[t_ptr_simg[i], SC_UNIFORM_CONSTANT, t_simg[i]],
                 );
+            }
+        }
+        if shared_vars.iter().any(Option::is_some) {
+            let len = w.id();
+            w.inst(OP_CONSTANT, &[t_u32, len, SHARED_IMAGES]);
+            for (i, v) in shared_vars.iter().enumerate() {
+                if let &Some((_, arr, ptr)) = v {
+                    w.inst(OP_TYPE_ARRAY, &[arr, t_img[i], len]);
+                    w.inst(OP_TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, arr]);
+                }
             }
         }
         w.inst(OP_TYPE_SAMPLER, &[t_sampler]);
@@ -1416,9 +1714,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     }
 
     // Constant pool
-    let mut const_u32: HashMap<u32, u32> = HashMap::new();
-    let mut const_u64: HashMap<u64, u32> = HashMap::new();
-    let mut const_f32: HashMap<u32, u32> = HashMap::new();
+    let mut const_u32: HashMap<u32, u32> = HashMap::default();
+    let mut const_u64: HashMap<u64, u32> = HashMap::default();
+    let mut const_f32: HashMap<u32, u32> = HashMap::default();
     const_u32.insert(2, c_2);
     const_u32.insert(32, c_32);
 
@@ -1426,6 +1724,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let c_false = w.id();
     w.inst(OP_CONSTANT_TRUE, &[t_bool, c_true]);
     w.inst(OP_CONSTANT_FALSE, &[t_bool, c_false]);
+    if let Some(asks) = asks {
+        w.inst(OP_SPEC_CONSTANT_TRUE, &[t_bool, asks]);
+    }
 
     for val in [
         0u32,
@@ -1435,9 +1736,11 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         5,
         8,
         31,
+        32,
         63,
         64,
         0x108,
+        0x200,
         0x7f80_0000,
         0x7fff_ffff,
         0x8000_0000,
@@ -1457,7 +1760,6 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let c_scope_subgroup = const_u32[&3]; // Scope::Subgroup = 3
     let c_sem_wg = const_u32[&0x108]; // AcquireRelease | WorkgroupMemory
     let c_invalid_node = const_u32[&0xffff_ffff];
-    let c_f32_exp_mask = const_u32[&0x7f80_0000];
     let c_i32_max = const_u32[&0x7fff_ffff];
     let c_i32_min = const_u32[&0x8000_0000];
 
@@ -1484,6 +1786,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let c_fi32_hi = w.id();
     w.inst(OP_CONSTANT, &[t_f32, c_fi32_hi, 0x4f00_0000u32]); // 2147483648.0
     let nan_scrub_enabled = crate::envx::var_os("STRATA_NAN_SCRUB").is_none_or(|v| v != "0");
+    let c_nan_magnitude = w.id();
+    w.inst(OP_CONSTANT, &[t_u32, c_nan_magnitude, 0x7fff_ffff]);
+    let c_default_nan = w.id();
+    w.inst(OP_CONSTANT, &[t_u32, c_default_nan, f32::NAN.to_bits()]);
+    let c_nan_zero = w.id();
+    w.inst(OP_CONSTANT, &[t_u32, c_nan_zero, 0]);
 
     let c_32_u64 = w.id();
     w.inst(OP_CONSTANT, &[t_u64, c_32_u64, 32, 0]);
@@ -1564,12 +1872,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 SsaOp::ImageSample { slot, .. }
                 | SsaOp::ImageSampleDref { slot, .. }
                 | SsaOp::ImageQuerySize { slot, .. }
+                | SsaOp::ImageQueryLod { slot, .. }
                 | SsaOp::ImageFetch { slot, .. }
                 | SsaOp::ImageStore { slot, .. }
                 | SsaOp::ImageAtomic { slot, .. } => {
-                    const_u32.entry(*slot).or_insert_with(|| {
+                    let slot = *slot & !SHARED_SLOT;
+                    const_u32.entry(slot).or_insert_with(|| {
                         let id = w.id();
-                        w.inst(OP_CONSTANT, &[t_u32, id, *slot]);
+                        w.inst(OP_CONSTANT, &[t_u32, id, slot]);
                         id
                     });
                 }
@@ -1593,6 +1903,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         LanePermuteOp::DsBpermute => {
                             needed.push(2);
                         }
+                        LanePermuteOp::DsPermute if !uses_wave_lds => {
+                            needed.extend(0..=32);
+                        }
                         LanePermuteOp::PermLane16 { .. } | LanePermuteOp::PermLaneX16 { .. } => {
                             needed.extend_from_slice(&[2, 7, 15, 16, !15u32]);
                         }
@@ -1607,7 +1920,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     }
                 }
                 SsaOp::ImageGather { slot, comp, .. } => {
-                    for &k in &[*slot, *comp] {
+                    for k in [*slot & !SHARED_SLOT, *comp] {
                         const_u32.entry(k).or_insert_with(|| {
                             let id = w.id();
                             w.inst(OP_CONSTANT, &[t_u32, id, k]);
@@ -1620,10 +1933,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         }
     }
     // `ConstOffset` vectors (signed int2 / int3) for constant texel offsets.
-    let mut const_offsets: HashMap<(usize, [i8; 3]), u32> = HashMap::new();
+    let mut const_offsets: HashMap<(usize, [i8; 3]), u32> = HashMap::default();
     {
         let mut t_ivec: [Option<u32>; 2] = [None, None];
-        let mut const_i32: HashMap<i8, u32> = HashMap::new();
+        let mut const_i32: HashMap<i8, u32> = HashMap::default();
         for inst in module.blocks.iter().flat_map(|b| &b.insts) {
             if inst.dead {
                 continue;
@@ -1663,6 +1976,23 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             const_offsets.insert((n, o), id);
         }
     }
+    for (table, _, t_ptr, value) in &code_tables {
+        let mut word = |w: &mut Writer, v: u32| {
+            *const_u32.entry(v).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u32, id, v]);
+                id
+            })
+        };
+        let len = word(&mut w, table.len() as u32);
+        let words: Vec<u32> = table.iter().map(|&v| word(&mut w, v)).collect();
+        let t_arr = w.id();
+        w.inst(OP_TYPE_ARRAY, &[t_arr, t_u32, len]);
+        w.inst(OP_TYPE_POINTER, &[*t_ptr, SC_FUNCTION, t_arr]);
+        let mut ops = vec![t_arr, *value];
+        ops.extend(words);
+        w.inst(OP_CONSTANT_COMPOSITE, &ops);
+    }
     // Constants the image coordinate builders use (cube face decoding).
     for val in [4u32, 6, 7, 8, 16] {
         const_u32.entry(val).or_insert_with(|| {
@@ -1679,7 +2009,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         });
     }
     if let Some((_, block, ptr_block, ptr_u32)) = dyn_ubo {
-        w.inst(OP_TYPE_STRUCT, &[block, t_u32, t_u32]);
+        w.inst(OP_TYPE_STRUCT, &[block, t_u32, t_u32, t_u32, t_u32]);
         w.inst(OP_TYPE_POINTER, &[ptr_block, SC_UNIFORM, block]);
         w.inst(OP_TYPE_POINTER, &[ptr_u32, SC_UNIFORM, t_u32]);
     }
@@ -1809,15 +2139,42 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         t_ptr_out_v4f,
     };
     let mesh_param_arr = prim.declare(&mut w, &prim_types, &mut const_u32);
-    for &(_, _, var) in &attr_vars {
-        w.inst(OP_VARIABLE, &[t_ptr_in_v4f, var, SC_INPUT]);
+    if uses_frag_coord {
+        const_u32.entry(ONE_F32).or_insert_with(|| {
+            let id = w.id();
+            w.inst(OP_CONSTANT, &[t_u32, id, ONE_F32]);
+            id
+        });
     }
-    for v in vid_var
-        .iter()
-        .chain(base_vid_var.iter())
-        .chain(iid_var.iter())
-        .chain(base_iid_var.iter())
-    {
+    if let Some((arr, ptr)) = vertex_types {
+        let three = *const_u32.entry(3).or_insert_with(|| {
+            let id = w.id();
+            w.inst(OP_CONSTANT, &[t_u32, id, 3]);
+            id
+        });
+        for k in 0..3 {
+            const_u32.entry(k).or_insert_with(|| {
+                let id = w.id();
+                w.inst(OP_CONSTANT, &[t_u32, id, k]);
+                id
+            });
+        }
+        w.inst(OP_TYPE_ARRAY, &[arr, t_v4f, three]);
+        w.inst(OP_TYPE_POINTER, &[ptr, SC_INPUT, arr]);
+    }
+    for &(loc, _, var) in &attr_vars {
+        let ty = match vertex_types {
+            Some((_, ptr)) if vertex_locs.contains(&loc) => ptr,
+            _ => t_ptr_in_v4f,
+        };
+        w.inst(OP_VARIABLE, &[ty, var, SC_INPUT]);
+    }
+    if let Some(v) = bary_var {
+        let ptr = w.id();
+        w.inst(OP_TYPE_POINTER, &[ptr, SC_INPUT, t_v3f]);
+        w.inst(OP_VARIABLE, &[ptr, v, SC_INPUT]);
+    }
+    for v in vid_var.iter().chain(iid_var.iter()) {
         w.inst(OP_VARIABLE, &[t_ptr_in_i32, *v, SC_INPUT]);
     }
     if let Some(v) = frag_coord_var {
@@ -1829,12 +2186,36 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if let Some(v) = sample_id_var {
         w.inst(OP_VARIABLE, &[t_ptr_in_i32, v, SC_INPUT]);
     }
+    // Integer colour outputs: their vector type and the pointer to it.
+    let output_kind = |t: ExportTarget| match t {
+        ExportTarget::Mrt(n) if stage == Stage::Pixel => {
+            let loc = mrt_locations[usize::from(n.min(7))];
+            module.stage_config.ps_output_kinds >> (2 * loc) & 3
+        }
+        _ => 0,
+    };
+    let int_outputs = [1u16, 2].map(|kind| {
+        out_vars.iter().any(|o| output_kind(o.0) == kind).then(|| {
+            let v4 = if kind == 1 { t_uvec4 } else { w.id() };
+            if kind == 2 {
+                w.inst(OP_TYPE_VECTOR, &[v4, t_i32, 4]);
+            }
+            let ptr = w.id();
+            w.inst(OP_TYPE_POINTER, &[ptr, SC_OUTPUT, v4]);
+            (v4, ptr)
+        })
+    });
+    let int_output = |t: ExportTarget| match output_kind(t) {
+        k @ (1 | 2) => int_outputs[usize::from(k) - 1],
+        _ => None,
+    };
     for &(t, var) in &out_vars {
         let ty = match (t, &prim.mesh) {
             (ExportTarget::Position, Some(m)) => m.t_ptr_vtx_arr,
             (_, Some(_)) => mesh_param_arr.expect("mesh shaders declare a parameter array"),
             (ExportTarget::Depth, None) => t_ptr_out_f32,
-            (_, None) => t_ptr_out_v4f,
+            (ExportTarget::SampleMask, None) => sample_mask_types.unwrap().2,
+            (_, None) => int_output(t).map_or(t_ptr_out_v4f, |o| o.1),
         };
         w.inst(OP_VARIABLE, &[ty, var, SC_OUTPUT]);
     }
@@ -1865,6 +2246,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             w.inst(OP_VARIABLE, &[t_ptr_img_arr[i], v, SC_UNIFORM_CONSTANT]);
         }
     }
+    for &(v, _, ptr) in shared_vars.iter().flatten() {
+        w.inst(OP_VARIABLE, &[ptr, v, SC_UNIFORM_CONSTANT]);
+    }
     if let Some(v) = samp_var {
         w.inst(OP_VARIABLE, &[t_ptr_sampler_arr, v, SC_UNIFORM_CONSTANT]);
     }
@@ -1875,6 +2259,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         if let Some(v) = aimg_vars[i] {
             w.inst(OP_VARIABLE, &[t_ptr_aimg_arr[i], v, SC_UNIFORM_CONSTANT]);
         }
+        if let Some(v) = &wide_images[i] {
+            w.inst(OP_VARIABLE, &[v.ptr_array, v.var, SC_UNIFORM_CONSTANT]);
+        }
     }
 
     let img_ids = ImgIds {
@@ -1882,6 +2269,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         t_ptr_img,
         t_sampled,
         tex_vars,
+        shared_vars: shared_vars.map(|v| v.map(|(v, ..)| v)),
         t_sampler,
         t_ptr_sampler,
         samp_var,
@@ -1924,20 +2312,37 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     // Function body with multi-block labels
     w.inst(OP_FUNCTION, &[t_void, main_fn, 0, t_fn]);
     let block_labels: Vec<u32> = (0..module.blocks.len()).map(|_| w.id()).collect();
-    let mut val_map: HashMap<ValueId, u32> = HashMap::new();
+    let mut exit_labels: Vec<u32> = block_labels.clone();
+    let mut val_map: HashMap<ValueId, u32> = HashMap::default();
+    let float_facts = FloatFacts::of(module);
+    // Factors of legacy multiplies tested for zero in the current block.
+    let mut zero_tests: HashMap<ValueId, u32> = HashMap::default();
     // Phi operands defined later (loop back edges): `(word index, value)`.
     let mut phi_patches: Vec<(usize, ValueId)> = Vec::new();
+    // Phi predecessor labels patched after inline splits (`DemoteIfNot`, etc.).
+    let mut phi_label_patches: Vec<(usize, usize)> = Vec::new();
+    // NonUniform SPIR-V result IDs propagated through descriptor array indexing chains.
+    let mut non_uniform_spv_ids: std::collections::BTreeSet<u32> =
+        std::collections::BTreeSet::new();
 
     let c_loop_limit = const_u32[&loop_watchdog(stage)];
     // `cond && ++iterations < loop_watchdog(stage)` (only when guarded).
-    let guard_loop_cond = |w: &mut Writer, cond: u32| -> u32 {
+    let guard_loop_cond = |w: &mut Writer, cond: u32, count_when: Option<u32>| -> u32 {
         let (Some(var), true) = (loop_guard_var, loop_guard) else {
             return cond;
         };
         let n = w.id();
         w.inst(OP_LOAD, &[t_u32, n, var]);
         let n1 = w.id();
-        w.inst(OP_I_ADD, &[t_u32, n1, n, c_one]);
+        let step = match count_when {
+            Some(flag) => {
+                let s = w.id();
+                w.inst(OP_SELECT, &[t_u32, s, flag, c_one, c_zero]);
+                s
+            }
+            None => c_one,
+        };
+        w.inst(OP_I_ADD, &[t_u32, n1, n, step]);
         w.inst(OP_STORE, &[var, n1]);
         let ok = w.id();
         w.inst(OP_U_LESS_THAN, &[t_bool, ok, n1, c_loop_limit]);
@@ -1948,6 +2353,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     for bi in block_order(module) {
         let block = &module.blocks[bi];
         w.inst(OP_LABEL, &[block_labels[bi]]);
+        zero_tests.clear();
         let mut block_sampler_cache = crate::compiler_fixes::SamplerHandleCache::default();
 
         // SPIR-V requires Function-storage-class OpVariable declarations at the very
@@ -1964,6 +2370,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             }
             if let (Some(var), Some(t_ptr)) = (loop_guard_var, t_ptr_func_u32) {
                 w.inst(OP_VARIABLE, &[t_ptr, var, SC_FUNCTION, c_zero]);
+            }
+            for &(_, var, t_ptr, value) in &code_tables {
+                w.inst(OP_VARIABLE, &[t_ptr, var, SC_FUNCTION, value]);
+            }
+            for &(ty, var) in &local_var_ids {
+                let ptr_ty = match ty {
+                    Ty::Bool => t_ptr_func_bool.expect("t_ptr_func_bool"),
+                    Ty::U32 => t_ptr_func_u32.expect("t_ptr_func_u32"),
+                    other => panic!("unsupported local_vars type: {other:?}"),
+                };
+                w.inst(OP_VARIABLE, &[ptr_ty, var, SC_FUNCTION]);
             }
             prim.prologue(&mut w, &prim_types, c_zero);
             if let Some(t_ptr_dt) = t_ptr_push_uvec3 {
@@ -2033,7 +2450,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             ops.push(0);
                         }
                     }
-                    ops.push(block_labels[pred_blk]);
+                    phi_label_patches.push((first_word + ops.len(), pred_blk));
+                    ops.push(exit_labels[pred_blk]);
                 }
                 w.inst(OP_PHI, &ops);
                 val_map.insert(inst.id, res);
@@ -2153,6 +2571,11 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 SsaOp::PackU64 { lo, hi } => {
                     let lo64 = w.id();
                     w.inst(OP_U_CONVERT, &[t_u64, lo64, val_map[lo]]);
+                    // An offset: nothing above the low word.
+                    if val_map[hi] == c_zero {
+                        val_map.insert(inst.id, lo64);
+                        continue;
+                    }
                     let hi64 = w.id();
                     w.inst(OP_U_CONVERT, &[t_u64, hi64, val_map[hi]]);
                     let hi_sh = w.id();
@@ -2256,45 +2679,34 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::MulLegacyF32(a, b) => {
-                    if module.stage_config.nvidia_exact_float.is_some() {
-                        // NVIDIA host-float fast path (`STRATA_HOST_FLOAT` / `nvidia_exact_float`):
-                        // avoid integer bitcast domain crossings by testing float zero directly
-                        // (`FSETP` + `FSEL` on NVIDIA) while preserving `0 * Inf = 0`.
-                        let az = w.id();
-                        w.inst(OP_F_ORD_EQUAL, &[t_bool, az, val_map[a], c_fzero]);
-                        let bz = w.id();
-                        w.inst(OP_F_ORD_EQUAL, &[t_bool, bz, val_map[b], c_fzero]);
-                        let any_z = w.id();
-                        w.inst(OP_LOGICAL_OR, &[t_bool, any_z, az, bz]);
-                        let prod = w.id();
-                        w.inst(OP_F_MUL, &[t_f32, prod, val_map[a], val_map[b]]);
-                        let res = w.id();
-                        w.inst(OP_SELECT, &[t_f32, res, any_z, c_fzero, prod]);
-                        val_map.insert(inst.id, res);
-                    } else {
-                        // RDNA2 v_mul_legacy_f32 / v_mad_legacy_f32 / v_mac_legacy_f32:
-                        // flush subnormal factors (exponent == 0) to zero so 0 * Inf = 0
-                        // and subnormal * Inf = 0.
-                        let a_bits = w.id();
-                        w.inst(OP_BITCAST, &[t_u32, a_bits, val_map[a]]);
-                        let b_bits = w.id();
-                        w.inst(OP_BITCAST, &[t_u32, b_bits, val_map[b]]);
-                        let a_exp = w.id();
-                        w.inst(OP_BITWISE_AND, &[t_u32, a_exp, a_bits, c_f32_exp_mask]);
-                        let b_exp = w.id();
-                        w.inst(OP_BITWISE_AND, &[t_u32, b_exp, b_bits, c_f32_exp_mask]);
-                        let az = w.id();
-                        w.inst(OP_I_EQUAL, &[t_bool, az, a_exp, c_zero]);
-                        let bz = w.id();
-                        w.inst(OP_I_EQUAL, &[t_bool, bz, b_exp, c_zero]);
-                        let any_z = w.id();
-                        w.inst(OP_LOGICAL_OR, &[t_bool, any_z, az, bz]);
-                        let prod = w.id();
-                        w.inst(OP_F_MUL, &[t_f32, prod, val_map[a], val_map[b]]);
-                        let res = w.id();
-                        w.inst(OP_SELECT, &[t_f32, res, any_z, c_fzero, prod]);
-                        val_map.insert(inst.id, res);
+                    let tests = legacy_mul_tests(&float_facts, *a, *b);
+                    let prod = w.id();
+                    w.inst(OP_F_MUL, &[t_f32, prod, val_map[a], val_map[b]]);
+                    let mut any_z = None;
+                    for f in [(tests.0, a), (tests.1, b)]
+                        .into_iter()
+                        .filter_map(|(asked, f)| asked.then_some(*f))
+                    {
+                        let z = *zero_tests.entry(f).or_insert_with(|| {
+                            let z = w.id();
+                            // As a float, by the module's own rule for subnormals:
+                            // flushed, one is zero here as it is in the product; kept,
+                            // neither.
+                            w.inst(OP_F_ORD_EQUAL, &[t_bool, z, val_map[&f], c_fzero]);
+                            z
+                        });
+                        any_z = Some(any_z.map_or(z, |other| {
+                            let both = w.id();
+                            w.inst(OP_LOGICAL_OR, &[t_bool, both, other, z]);
+                            both
+                        }));
                     }
+                    let res = any_z.map_or(prod, |z| {
+                        let res = w.id();
+                        w.inst(OP_SELECT, &[t_f32, res, z, c_fzero, prod]);
+                        res
+                    });
+                    val_map.insert(inst.id, res);
                 }
                 SsaOp::MinF32(a, b) => {
                     let op_id = if module.stage_config.nvidia_exact_float.is_some() {
@@ -2500,10 +2912,40 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 }
                 SsaOp::WaveReadFirstLane(a) => {
                     let res = w.id();
-                    w.inst(
-                        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
-                        &[t_u32, res, c_scope_subgroup, val_map[a]],
-                    );
+                    if wave32_halves {
+                        let lid = w.id();
+                        w.inst(
+                            OP_LOAD,
+                            &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")],
+                        );
+                        let half = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
+                        let odd = w.id();
+                        w.inst(OP_I_NOT_EQUAL, &[t_bool, odd, half, c_zero]);
+                        let ballot = w.id();
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_BALLOT,
+                            &[t_uvec4, ballot, c_scope_subgroup, c_true],
+                        );
+                        let (lo, hi) = (w.id(), w.id());
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot, 0]);
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot, 1]);
+                        let own = w.id();
+                        w.inst(OP_SELECT, &[t_u32, own, odd, hi, lo]);
+                        let first = w.id();
+                        w.inst(OP_EXT_INST, &[t_u32, first, glsl_ext, GLSL_FIND_ILSB, own]);
+                        let src = w.id();
+                        w.inst(OP_BITWISE_OR, &[t_u32, src, half, first]);
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_SHUFFLE,
+                            &[t_u32, res, c_scope_subgroup, val_map[a], src],
+                        );
+                    } else {
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                            &[t_u32, res, c_scope_subgroup, val_map[a]],
+                        );
+                    }
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::WaveBallot64Paired(lo_pred, hi_pred) => {
@@ -2610,11 +3052,11 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         let hi = w.id();
                         w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot, 0]);
                         w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot, 1]);
-                        if let (true, Some(lvar)) = (wave32_halves, local_idx_var) {
-                            let li = w.id();
-                            w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                        if let (true, Some(lid_var)) = (wave32_halves, sg_local_id_var) {
+                            let lid = w.id();
+                            w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
                             let half = w.id();
-                            w.inst(OP_BITWISE_AND, &[t_u32, half, li, const_u32[&32]]);
+                            w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
                             let odd = w.id();
                             w.inst(OP_I_NOT_EQUAL, &[t_bool, odd, half, c_zero]);
                             let own = w.id();
@@ -2638,27 +3080,34 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let res = w.id();
                     match *input {
                         StageInput::VertexIndex | StageInput::InstanceIndex => {
-                            // Console RDNA2 v0/v3 are 0-based (excluding firstVertex/firstInstance);
-                            // Vulkan BuiltIn VertexIndex/InstanceIndex include the base offsets,
-                            // so subtract BaseVertex/BaseInstance to avoid double-counting.
-                            let (var, base_var) = if *input == StageInput::VertexIndex {
-                                (vid_var, base_vid_var)
+                            // Console RDNA2 v0 matches Vulkan BuiltIn VertexIndex (includes
+                            // firstVertex/baseVertex, as confirmed by P0_TONEMAP/DRAW_HDR1080
+                            // non-indexed draws with fv=3 indexing vbs[3..6]); keep BuiltIn
+                            // InstanceIndex directly as well.
+                            let var = if *input == StageInput::VertexIndex {
+                                vid_var
                             } else {
-                                (iid_var, base_iid_var)
+                                iid_var
                             };
                             let i = w.id();
-                            let base = w.id();
-                            let rel = w.id();
                             w.inst(OP_LOAD, &[t_i32, i, var.unwrap()]);
-                            w.inst(OP_LOAD, &[t_i32, base, base_var.unwrap()]);
-                            w.inst(OP_I_SUB, &[t_i32, rel, i, base]);
-                            w.inst(OP_BITCAST, &[t_u32, res, rel]);
+                            w.inst(OP_BITCAST, &[t_u32, res, i]);
                         }
                         StageInput::FragCoord(chan) => {
                             let v4 = w.id();
                             w.inst(OP_LOAD, &[t_v4f, v4, frag_coord_var.unwrap()]);
                             let f = w.id();
                             w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, f, v4, u32::from(chan)]);
+                            // The console's POS_W is w; `FragCoord` has 1 / w.
+                            let f = if chan == 3 {
+                                let one = w.id();
+                                w.inst(OP_BITCAST, &[t_f32, one, const_u32[&ONE_F32]]);
+                                let r = w.id();
+                                w.inst(OP_F_DIV, &[t_f32, r, one, f]);
+                                r
+                            } else {
+                                f
+                            };
                             w.inst(OP_BITCAST, &[t_u32, res, f]);
                         }
                         StageInput::FrontFacing => {
@@ -2738,6 +3187,24 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             let i = w.id();
                             w.inst(OP_LOAD, &[t_i32, i, var.unwrap()]);
                             w.inst(OP_BITCAST, &[t_u32, res, i]);
+                        }
+                        StageInput::AttrVertex { loc, chan, vertex } => {
+                            let var = attr_vars.iter().find(|a| a.0 == loc).unwrap().2;
+                            let vertex = const_u32[&u32::from(vertex)];
+                            let ptr = w.id();
+                            w.inst(OP_ACCESS_CHAIN, &[t_ptr_in_v4f, ptr, var, vertex]);
+                            let v4 = w.id();
+                            w.inst(OP_LOAD, &[t_v4f, v4, ptr]);
+                            let f = w.id();
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, f, v4, u32::from(chan)]);
+                            w.inst(OP_BITCAST, &[t_u32, res, f]);
+                        }
+                        StageInput::Barycentric(n) => {
+                            let v3 = w.id();
+                            w.inst(OP_LOAD, &[t_v3f, v3, bary_var.unwrap()]);
+                            let f = w.id();
+                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, f, v3, u32::from(n)]);
+                            w.inst(OP_BITCAST, &[t_u32, res, f]);
                         }
                         StageInput::Attr { loc, chan, .. } => {
                             let var = attr_vars.iter().find(|a| a.0 == loc).unwrap().2;
@@ -2872,6 +3339,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             .collect();
                         if *target == ExportTarget::Depth {
                             w.inst(OP_STORE, &[var, fs[0]]);
+                        } else if *target == ExportTarget::SampleMask {
+                            let ptr = w.id();
+                            w.inst(
+                                OP_ACCESS_CHAIN,
+                                &[sample_mask_types.unwrap().3, ptr, var, c_zero],
+                            );
+                            w.inst(OP_STORE, &[ptr, val_map[&values[0]]]);
                         } else if stage == Stage::Mesh {
                             if let Some(idx_var) = local_idx_var {
                                 // Lane i writes vertex i.
@@ -2893,6 +3367,22 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                                 }
                                 w.inst(OP_STORE, &[ptr, v4]);
                             }
+                        } else if let Some((t_v4, _)) = int_output(*target) {
+                            let vs = values.map(|v| {
+                                let v = val_map[&v];
+                                if t_v4 == t_uvec4 {
+                                    return v;
+                                }
+                                let i = w.id();
+                                w.inst(OP_BITCAST, &[t_i32, i, v]);
+                                i
+                            });
+                            let v4 = w.id();
+                            w.inst(
+                                OP_COMPOSITE_CONSTRUCT,
+                                &[t_v4, v4, vs[0], vs[1], vs[2], vs[3]],
+                            );
+                            w.inst(OP_STORE, &[var, v4]);
                         } else {
                             let v4 = w.id();
                             w.inst(
@@ -2901,6 +3391,22 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             );
                             w.inst(OP_STORE, &[var, v4]);
                         }
+                    }
+                    val_map.insert(inst.id, c_zero);
+                }
+                SsaOp::DemoteIfNot(cond) => {
+                    if stage == Stage::Pixel {
+                        let not_alive = w.id();
+                        w.inst(OP_LOGICAL_NOT, &[t_bool, not_alive, val_map[cond]]);
+                        let l_then = w.id();
+                        let l_merge = w.id();
+                        w.inst(OP_SELECTION_MERGE, &[l_merge, 0]);
+                        w.inst(OP_BRANCH_CONDITIONAL, &[not_alive, l_then, l_merge]);
+                        w.inst(OP_LABEL, &[l_then]);
+                        w.inst(OP_DEMOTE_TO_HELPER_INVOCATION, &[]);
+                        w.inst(OP_BRANCH, &[l_merge]);
+                        w.inst(OP_LABEL, &[l_merge]);
+                        exit_labels[bi] = l_merge;
                     }
                     val_map.insert(inst.id, c_zero);
                 }
@@ -2961,9 +3467,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let dyn_slot = slot_index.map(|ix| {
+                        if slot & SHARED_SLOT != 0 {
+                            return val_map[&ix];
+                        }
                         let r = w.id();
                         w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        if is_nu {
+                            non_uniform_spv_ids.insert(r);
+                        }
                         r
                     });
                     let si = sampled_image(
@@ -2974,6 +3488,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
+                        (is_nu || ext.sampler.is_some()).then_some(&mut non_uniform_spv_ids),
+                        ext.sampler.map(|v| val_map[&v]),
                     );
                     let const_off = ext
                         .const_offset
@@ -3075,9 +3591,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let dyn_slot = slot_index.map(|ix| {
+                        if slot & SHARED_SLOT != 0 {
+                            return val_map[&ix];
+                        }
                         let r = w.id();
                         w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        if is_nu {
+                            non_uniform_spv_ids.insert(r);
+                        }
                         r
                     });
                     let si = sampled_image(
@@ -3088,6 +3612,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
+                        is_nu.then_some(&mut non_uniform_spv_ids),
+                        None,
                     );
                     let const_off = ext
                         .const_offset
@@ -3180,9 +3706,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     ext,
                 } => {
                     let di = dim_index(*dim);
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let dyn_slot = slot_index.map(|ix| {
+                        if slot & SHARED_SLOT != 0 {
+                            return val_map[&ix];
+                        }
                         let r = w.id();
                         w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        if is_nu {
+                            non_uniform_spv_ids.insert(r);
+                        }
                         r
                     });
                     let si = sampled_image(
@@ -3193,6 +3727,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
+                        (is_nu || ext.sampler.is_some()).then_some(&mut non_uniform_spv_ids),
+                        ext.sampler.map(|v| val_map[&v]),
                     );
                     let const_off = ext
                         .const_offset
@@ -3242,7 +3778,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     lod,
                 } => {
                     let di = dim_index(*dim);
-                    let slot_idx = if module.stage_config.amd_rdna4_get_dimensions_split {
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
+                    let shared = slot & SHARED_SLOT != 0;
+                    let slot_idx = if let (true, Some(ix)) = (shared, slot_index) {
+                        val_map[ix]
+                    } else if module.stage_config.amd_rdna4_get_dimensions_split {
                         let b = w.id();
                         w.inst(
                             OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
@@ -3252,6 +3793,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     } else if let Some(ix) = slot_index {
                         let r = w.id();
                         w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                        if is_nu {
+                            non_uniform_spv_ids.insert(r);
+                        }
                         r
                     } else {
                         const_u32[slot]
@@ -3259,10 +3803,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let pi = w.id();
                     w.inst(
                         OP_ACCESS_CHAIN,
-                        &[t_ptr_img[di], pi, tex_vars[di].unwrap(), slot_idx],
+                        &[t_ptr_img[di], pi, img_ids.array(di, *slot), slot_idx],
                     );
                     let img = w.id();
                     w.inst(OP_LOAD, &[t_img[di], img, pi]);
+                    if is_nu && !module.stage_config.amd_rdna4_get_dimensions_split {
+                        non_uniform_spv_ids.extend([pi, img]);
+                    }
                     let res = w.id();
                     if matches!(dim, ImageDim::D3 | ImageDim::D2Array) {
                         let sz = w.id();
@@ -3295,9 +3842,17 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     w: wc,
                 } => {
                     let di = dim_index(*dim);
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let dyn_slot = slot_index.map(|ix| {
+                        if slot & SHARED_SLOT != 0 {
+                            return val_map[&ix];
+                        }
                         let r = w.id();
                         w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[&ix]]);
+                        if is_nu {
+                            non_uniform_spv_ids.insert(r);
+                        }
                         r
                     });
                     let si = sampled_image(
@@ -3308,6 +3863,8 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         dyn_slot,
                         &const_u32,
                         &mut block_sampler_cache,
+                        is_nu.then_some(&mut non_uniform_spv_ids),
+                        None,
                     );
                     let coord =
                         sample_coord(&mut w, &cube_ids, *dim, val_map[u], val_map[v], val_map[wc]);
@@ -3340,19 +3897,35 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     cmp,
                 } => {
                     let di = dim_index(dim.for_storage());
+                    let (t_val, image_var, ptr_image, ptr_texel) = if inst.ty == Ty::U64 {
+                        let v = wide_images[di].expect("declared with its atomics");
+                        (t_u64, v.var, v.ptr_image, t_ptr_img_u64.unwrap())
+                    } else {
+                        (
+                            t_u32,
+                            aimg_vars[di].unwrap(),
+                            t_ptr_aimg[di],
+                            t_ptr_img_u32.unwrap(),
+                        )
+                    };
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let slot_id = match slot_index {
                         Some(ix) => {
                             let r = w.id();
                             w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                            if is_nu {
+                                non_uniform_spv_ids.insert(r);
+                            }
                             r
                         }
                         None => const_u32[slot],
                     };
                     let pi = w.id();
-                    w.inst(
-                        OP_ACCESS_CHAIN,
-                        &[t_ptr_aimg[di], pi, aimg_vars[di].unwrap(), slot_id],
-                    );
+                    w.inst(OP_ACCESS_CHAIN, &[ptr_image, pi, image_var, slot_id]);
+                    if is_nu {
+                        non_uniform_spv_ids.insert(pi);
+                    }
                     let coord = if matches!(dim.for_storage(), ImageDim::D3 | ImageDim::D2Array) {
                         let c = w.id();
                         w.inst(
@@ -3368,54 +3941,57 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let texel_ptr = w.id();
                     w.inst(
                         OP_IMAGE_TEXEL_POINTER,
-                        &[t_ptr_img_u32.unwrap(), texel_ptr, pi, coord, c_zero],
+                        &[ptr_texel, texel_ptr, pi, coord, c_zero],
                     );
+                    if is_nu {
+                        non_uniform_spv_ids.insert(texel_ptr);
+                    }
                     let res = w.id();
                     let v_id = val_map[val];
                     match op {
                         AtomicOp::Swap => w.inst(
                             OP_ATOMIC_EXCHANGE,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::CmpSwap => {
                             let c_id = cmp.map_or(c_zero, |c| val_map[&c]);
                             w.inst(
                                 OP_ATOMIC_COMPARE_EXCHANGE,
-                                &[t_u32, res, texel_ptr, c_one, c_zero, c_zero, v_id, c_id],
+                                &[t_val, res, texel_ptr, c_one, c_zero, c_zero, v_id, c_id],
                             );
                         }
                         AtomicOp::Add => w.inst(
                             OP_ATOMIC_I_ADD,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::Sub => w.inst(
                             OP_ATOMIC_I_SUB,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::SMin => w.inst(
                             OP_ATOMIC_S_MIN,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::UMin => w.inst(
                             OP_ATOMIC_U_MIN,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::SMax => w.inst(
                             OP_ATOMIC_S_MAX,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::UMax => w.inst(
                             OP_ATOMIC_U_MAX,
-                            &[t_u32, res, texel_ptr, c_one, c_zero, v_id],
+                            &[t_val, res, texel_ptr, c_one, c_zero, v_id],
                         ),
                         AtomicOp::And => {
-                            w.inst(OP_ATOMIC_AND, &[t_u32, res, texel_ptr, c_one, c_zero, v_id])
+                            w.inst(OP_ATOMIC_AND, &[t_val, res, texel_ptr, c_one, c_zero, v_id])
                         }
                         AtomicOp::Or => {
-                            w.inst(OP_ATOMIC_OR, &[t_u32, res, texel_ptr, c_one, c_zero, v_id])
+                            w.inst(OP_ATOMIC_OR, &[t_val, res, texel_ptr, c_one, c_zero, v_id])
                         }
                         AtomicOp::Xor => {
-                            w.inst(OP_ATOMIC_XOR, &[t_u32, res, texel_ptr, c_one, c_zero, v_id])
+                            w.inst(OP_ATOMIC_XOR, &[t_val, res, texel_ptr, c_one, c_zero, v_id])
                         }
                     }
                     val_map.insert(inst.id, res);
@@ -3505,10 +4081,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     lod,
                 } => {
                     let di = dim_index(*dim);
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let slot_id = match slot_index {
+                        Some(ix) if slot & SHARED_SLOT != 0 => val_map[ix],
                         Some(ix) => {
                             let r = w.id();
                             w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                            if is_nu {
+                                non_uniform_spv_ids.insert(r);
+                            }
                             r
                         }
                         None => const_u32[slot],
@@ -3516,10 +4098,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     let pi = w.id();
                     w.inst(
                         OP_ACCESS_CHAIN,
-                        &[t_ptr_img[di], pi, tex_vars[di].unwrap(), slot_id],
+                        &[t_ptr_img[di], pi, img_ids.array(di, *slot), slot_id],
                     );
                     let img = w.id();
                     w.inst(OP_LOAD, &[t_img[di], img, pi]);
+                    if is_nu {
+                        non_uniform_spv_ids.extend([pi, img]);
+                    }
                     let xy = w.id();
                     if *dim == ImageDim::D2 {
                         w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uv2, xy, val_map[x], val_map[y]]);
@@ -3546,10 +4131,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     values,
                 } => {
                     let di = dim_index(dim.for_storage());
+                    let is_nu =
+                        slot_index.is_some_and(|ix| module.non_uniform_values.contains(&ix));
                     let slot_id = match slot_index {
                         Some(ix) => {
                             let r = w.id();
                             w.inst(OP_I_ADD, &[t_u32, r, const_u32[slot], val_map[ix]]);
+                            if is_nu {
+                                non_uniform_spv_ids.insert(r);
+                            }
                             r
                         }
                         None => const_u32[slot],
@@ -3561,6 +4151,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let img = w.id();
                     w.inst(OP_LOAD, &[t_simg[di], img, pi]);
+                    if is_nu {
+                        non_uniform_spv_ids.extend([pi, img]);
+                    }
                     let xy = w.id();
                     if dim.for_storage() == ImageDim::D2 {
                         w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uv2, xy, val_map[x], val_map[y]]);
@@ -3570,51 +4163,72 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             &[t_uvec3, xy, val_map[x], val_map[y], val_map[z]],
                         );
                     }
-                    let texel = if nan_scrub_enabled {
-                        // NAN_SCRUB: replace NaN lanes with 0.0 while preserving +/-Inf
-                        // (clamping +/-Inf to 65504 breaks volumetric sky/sun shaders).
-                        let mut fch = [0u32; 4];
-                        for (ci, &v) in values.iter().enumerate() {
-                            let fv = w.id();
-                            w.inst(OP_BITCAST, &[t_f32, fv, val_map[&v]]);
+                    // The NaN arithmetic makes is stored as 0, and only that
+                    // one: a title keeps integer masks in float images, and
+                    // any with bits 23..30 set reads as some other NaN.
+                    let mut channels = [0u32; 4];
+                    for (channel, &v) in channels.iter_mut().zip(values.iter()) {
+                        *channel = if nan_scrub_enabled {
+                            let magnitude = w.id();
+                            w.inst(
+                                OP_BITWISE_AND,
+                                &[t_u32, magnitude, val_map[&v], c_nan_magnitude],
+                            );
                             let is_nan = w.id();
-                            w.inst(OP_IS_NAN, &[t_bool, is_nan, fv]);
+                            w.inst(OP_I_EQUAL, &[t_bool, is_nan, magnitude, c_default_nan]);
                             let clean = w.id();
-                            w.inst(OP_SELECT, &[t_f32, clean, is_nan, c_fzero, fv]);
-                            fch[ci] = clean;
-                        }
-                        let t = w.id();
-                        w.inst(
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[t_v4f, t, fch[0], fch[1], fch[2], fch[3]],
-                        );
-                        t
-                    } else {
-                        let bits = w.id();
-                        w.inst(
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[
-                                t_uvec4,
-                                bits,
-                                val_map[&values[0]],
-                                val_map[&values[1]],
-                                val_map[&values[2]],
-                                val_map[&values[3]],
-                            ],
-                        );
-                        let t = w.id();
-                        w.inst(OP_BITCAST, &[t_v4f, t, bits]);
-                        t
-                    };
+                            w.inst(OP_SELECT, &[t_u32, clean, is_nan, c_nan_zero, val_map[&v]]);
+                            clean
+                        } else {
+                            val_map[&v]
+                        };
+                    }
+                    let bits = w.id();
+                    w.inst(
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[
+                            t_uvec4,
+                            bits,
+                            channels[0],
+                            channels[1],
+                            channels[2],
+                            channels[3],
+                        ],
+                    );
+                    let texel = w.id();
+                    w.inst(OP_BITCAST, &[t_v4f, texel, bits]);
                     w.inst(OP_IMAGE_WRITE, &[img, xy, texel]);
                     val_map.insert(inst.id, c_zero);
                 }
                 SsaOp::WaveAny(pred) => {
                     let res = w.id();
-                    w.inst(
-                        OP_GROUP_NON_UNIFORM_ANY,
-                        &[t_bool, res, c_scope_subgroup, val_map[pred]],
-                    );
+                    if wave32_halves {
+                        let lid = w.id();
+                        w.inst(
+                            OP_LOAD,
+                            &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")],
+                        );
+                        let half = w.id();
+                        w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
+                        let odd = w.id();
+                        w.inst(OP_I_NOT_EQUAL, &[t_bool, odd, half, c_zero]);
+                        let ballot = w.id();
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_BALLOT,
+                            &[t_uvec4, ballot, c_scope_subgroup, val_map[pred]],
+                        );
+                        let (lo, hi) = (w.id(), w.id());
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, lo, ballot, 0]);
+                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, hi, ballot, 1]);
+                        let own = w.id();
+                        w.inst(OP_SELECT, &[t_u32, own, odd, hi, lo]);
+                        w.inst(OP_I_NOT_EQUAL, &[t_bool, res, own, c_zero]);
+                    } else {
+                        w.inst(
+                            OP_GROUP_NON_UNIFORM_ANY,
+                            &[t_bool, res, c_scope_subgroup, val_map[pred]],
+                        );
+                    }
                     val_map.insert(inst.id, res);
                 }
                 SsaOp::Alu { op, args } => {
@@ -3634,6 +4248,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             w.inst(OP_LOAD, &[t_u32, t, lvar]);
                             let lanes = if wave32_halves { 31 } else { 63 };
                             w.inst(OP_BITWISE_AND, &[t_u32, li, t, const_u32[&lanes]]);
+                        } else if module.stage_config.console_wave == 32 {
+                            // Mask to 0..31 so console wave32 pixel/vertex shaders running
+                            // on 64-lane host waves compute each half's own lane ID / mbcnt.
+                            let t = w.id();
+                            w.inst(OP_LOAD, &[t_u32, t, sg_local_id_var.unwrap()]);
+                            w.inst(OP_BITWISE_AND, &[t_u32, li, t, const_u32[&31]]);
                         } else {
                             w.inst(OP_LOAD, &[t_u32, li, sg_local_id_var.unwrap()]);
                         }
@@ -3707,6 +4327,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             w.inst(OP_EXT_INST, &[rt, res, glsl_ext, g, arg(0)]);
                         }
                         AluOp::Neg => w.inst(OP_F_NEGATE, &[rt, res, arg(0)]),
+                        AluOp::PackSnorm2x16 | AluOp::PackUnorm2x16 => {
+                            let pair = w.id();
+                            w.inst(OP_COMPOSITE_CONSTRUCT, &[t_v2f, pair, arg(0), arg(1)]);
+                            let pack = if *op == AluOp::PackSnorm2x16 {
+                                GLSL_PACK_SNORM_2X16
+                            } else {
+                                GLSL_PACK_UNORM_2X16
+                            };
+                            w.inst(OP_EXT_INST, &[rt, res, glsl_ext, pack, pair]);
+                        }
                         AluOp::Ldexp => w.inst(
                             OP_EXT_INST,
                             &[rt, res, glsl_ext, GLSL_LDEXP, arg(0), arg(1)],
@@ -3745,6 +4375,18 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         AluOp::ClockDevice => w.inst(OP_READ_CLOCK_KHR, &[t_u64, res, c_one]),
                         AluOp::ClockSubgroup => {
                             w.inst(OP_READ_CLOCK_KHR, &[t_u64, res, c_scope_subgroup])
+                        }
+                        AluOp::WaveReduce(kind) => {
+                            use crate::alu::WaveReduceOp as R;
+                            // OpGroupNonUniform{BitwiseOr, BitwiseAnd, UMin, UMax}
+                            let code = match kind {
+                                R::Or => 360,
+                                R::And => 359,
+                                R::MinU => 354,
+                                R::MaxU => 357,
+                            };
+                            // GroupOperation Reduce = 0.
+                            w.inst(code, &[t_u32, res, c_scope_subgroup, 0, arg(0)]);
                         }
                     }
                     val_map.insert(inst.id, res);
@@ -3890,6 +4532,21 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     w.inst(OP_MEMORY_BARRIER, &[c_scope, c_sem]);
                     val_map.insert(inst.id, c_zero);
                 }
+                SsaOp::CodeDword { table, index } => {
+                    let var = code_tables
+                        .iter()
+                        .find(|t| t.0 == *table)
+                        .expect("declared above")
+                        .1;
+                    let ptr = w.id();
+                    w.inst(
+                        OP_ACCESS_CHAIN,
+                        &[t_ptr_func_u32.unwrap(), ptr, var, val_map[index]],
+                    );
+                    let res = w.id();
+                    w.inst(OP_LOAD, &[t_u32, res, ptr]);
+                    val_map.insert(inst.id, res);
+                }
                 SsaOp::LdsLoadU32 { byte_addr } => {
                     let lds = lds_var.unwrap();
                     let raw_idx = w.id();
@@ -3958,8 +4615,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             OP_ACCESS_CHAIN,
                             &[t_bda_uvec4_field_ptr, field_ptr, ptr, c_zero],
                         );
-                        let res = w.id();
+                        let mut res = w.id();
                         w.inst(OP_LOAD, &[t_uvec4, res, field_ptr, MEM_ALIGNED, 16]);
+                        if scalar_loads && module.scalar_loads.contains(&inst.id) {
+                            let lane = res;
+                            res = w.id();
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                                &[t_uvec4, res, c_scope_subgroup, lane],
+                            );
+                        }
                         val_map.insert(inst.id, res);
                     } else {
                         let ptr = w.id();
@@ -3969,8 +4634,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             OP_ACCESS_CHAIN,
                             &[t_bda_u32_field_ptr, field_ptr, ptr, c_zero],
                         );
-                        let res = w.id();
+                        let mut res = w.id();
                         w.inst(OP_LOAD, &[t_u32, res, field_ptr, MEM_ALIGNED, 4]);
+                        if scalar_loads && module.scalar_loads.contains(&inst.id) {
+                            let lane = res;
+                            res = w.id();
+                            w.inst(
+                                OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                                &[t_u32, res, c_scope_subgroup, lane],
+                            );
+                        }
                         val_map.insert(inst.id, res);
                     }
                 }
@@ -4402,12 +5075,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 SsaOp::WavePermute { op, value, aux } => {
                     use crate::wave_ops::LanePermuteOp;
                     let v = val_map[value];
+                    let mut out_id: Option<u32> = None;
                     let res = w.id();
                     match op {
                         LanePermuteOp::ReadFirstLane if wave32_halves => {
                             // The first active lane of the reader's own half.
                             let lid = w.id();
-                            w.inst(OP_LOAD, &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")]);
+                            w.inst(
+                                OP_LOAD,
+                                &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")],
+                            );
                             let half = w.id();
                             w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
                             let odd = w.id();
@@ -4439,7 +5116,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         }
                         LanePermuteOp::ReadLane { lane } if wave32_halves => {
                             let lid = w.id();
-                            w.inst(OP_LOAD, &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")]);
+                            w.inst(
+                                OP_LOAD,
+                                &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")],
+                            );
                             let half = w.id();
                             w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
                             let src = w.id();
@@ -4465,7 +5145,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             if wave32_halves {
                                 let l = w.id();
                                 w.inst(OP_BITWISE_AND, &[t_u32, l, lid, const_u32[&31]]);
-                                w.inst(OP_I_EQUAL, &[t_bool, is_target, l, const_u32[&(lane & 31)]]);
+                                w.inst(
+                                    OP_I_EQUAL,
+                                    &[t_bool, is_target, l, const_u32[&(lane & 31)]],
+                                );
                             } else {
                                 w.inst(OP_I_EQUAL, &[t_bool, is_target, lid, const_u32[lane]]);
                             }
@@ -4546,12 +5229,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                                 &[t_u32, lane_idx, addr_bytes, const_u32[&2]],
                             );
                             // Console wave32: lane `& 31` of the reader's own half.
-                            let lane_idx = match (wave32_halves, local_idx_var) {
-                                (true, Some(lvar)) => {
-                                    let li = w.id();
-                                    w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                            let lane_idx = match (wave32_halves, sg_local_id_var) {
+                                (true, Some(lid_var)) => {
+                                    let lid = w.id();
+                                    w.inst(OP_LOAD, &[t_u32, lid, lid_var]);
                                     let half = w.id();
-                                    w.inst(OP_BITWISE_AND, &[t_u32, half, li, const_u32[&32]]);
+                                    w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
                                     let l = w.id();
                                     w.inst(OP_BITWISE_AND, &[t_u32, l, lane_idx, const_u32[&31]]);
                                     let src = w.id();
@@ -4641,34 +5324,79 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             }
                         }
                         LanePermuteOp::DsPermute => {
+                            // Forward scatter: lane `self` writes `v` to `dst_lane`,
+                            // then reads its own slot (`my_slot`).
                             let lane_idx = aux.map_or(c_zero, |a| val_map[&a]);
                             if let (Some(wlds), Some(lvar)) = (wave_lds_var, local_idx_var) {
                                 let li = w.id();
                                 w.inst(OP_LOAD, &[t_u32, li, lvar]);
                                 let my_slot = w.id();
                                 w.inst(OP_BITWISE_AND, &[t_u32, my_slot, li, const_u32[&63]]);
+                                let dst_slot = if wave32_halves {
+                                    let half = w.id();
+                                    w.inst(OP_BITWISE_AND, &[t_u32, half, my_slot, const_u32[&32]]);
+                                    let l = w.id();
+                                    w.inst(OP_BITWISE_AND, &[t_u32, l, lane_idx, const_u32[&31]]);
+                                    let s = w.id();
+                                    w.inst(OP_BITWISE_OR, &[t_u32, s, half, l]);
+                                    s
+                                } else {
+                                    let s = w.id();
+                                    w.inst(OP_BITWISE_AND, &[t_u32, s, lane_idx, const_u32[&63]]);
+                                    s
+                                };
                                 let wptr = w.id();
-                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, wptr, wlds, my_slot]);
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, wptr, wlds, dst_slot]);
                                 w.inst(OP_STORE, &[wptr, v]);
                                 w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
-                                let src_slot = w.id();
-                                w.inst(
-                                    OP_BITWISE_AND,
-                                    &[t_u32, src_slot, lane_idx, const_u32[&63]],
-                                );
                                 let rptr = w.id();
-                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, rptr, wlds, src_slot]);
+                                w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, rptr, wlds, my_slot]);
                                 w.inst(OP_LOAD, &[t_u32, res, rptr]);
                                 w.inst(OP_CONTROL_BARRIER, &[c_scope_wg, c_scope_wg, c_sem_wg]);
                             } else {
+                                // Non-compute / LDS-free exact forward scatter via
+                                // subgroup shuffles (zero barriers, cannot deadlock):
+                                // each lane checks which sender targeted `my_lane`.
+                                // Respects RDNA2 32-lane halves when wave32.
+                                let lid = w.id();
                                 w.inst(
-                                    OP_GROUP_NON_UNIFORM_SHUFFLE,
-                                    &[t_u32, res, c_scope_subgroup, v, lane_idx],
+                                    OP_LOAD,
+                                    &[t_u32, lid, sg_local_id_var.expect("sg_local_id_var")],
                                 );
+                                // Each 32-lane half on its own, in a wave64
+                                // too.
+                                let half = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, half, lid, const_u32[&32]]);
+                                let my_lane = lid;
+                                let l_dst = w.id();
+                                w.inst(OP_BITWISE_AND, &[t_u32, l_dst, lane_idx, const_u32[&31]]);
+                                let dst_lane = w.id();
+                                w.inst(OP_BITWISE_OR, &[t_u32, dst_lane, half, l_dst]);
+                                let mut acc = c_zero;
+                                for k in 0..32 {
+                                    let src_lane = w.id();
+                                    w.inst(OP_BITWISE_OR, &[t_u32, src_lane, half, const_u32[&k]]);
+                                    let src_dst = w.id();
+                                    w.inst(
+                                        OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                        &[t_u32, src_dst, c_scope_subgroup, dst_lane, src_lane],
+                                    );
+                                    let src_val = w.id();
+                                    w.inst(
+                                        OP_GROUP_NON_UNIFORM_SHUFFLE,
+                                        &[t_u32, src_val, c_scope_subgroup, v, src_lane],
+                                    );
+                                    let hit = w.id();
+                                    w.inst(OP_I_EQUAL, &[t_bool, hit, src_dst, my_lane]);
+                                    let next = w.id();
+                                    w.inst(OP_SELECT, &[t_u32, next, hit, src_val, acc]);
+                                    acc = next;
+                                }
+                                out_id = Some(acc);
                             }
                         }
                     }
-                    val_map.insert(inst.id, res);
+                    val_map.insert(inst.id, out_id.unwrap_or(res));
                 }
                 SsaOp::SpillLoad { slot } => {
                     let res = w.id();
@@ -4759,6 +5487,22 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     }
                     val_map.insert(inst.id, c_zero);
                 }
+                SsaOp::LocalLoad { slot } => {
+                    let (ty, var) = local_var_ids[*slot as usize];
+                    let val_ty = match ty {
+                        Ty::Bool => t_bool,
+                        Ty::U32 => t_u32,
+                        other => panic!("unsupported local_vars type: {other:?}"),
+                    };
+                    let res = w.id();
+                    w.inst(OP_LOAD, &[val_ty, res, var]);
+                    val_map.insert(inst.id, res);
+                }
+                SsaOp::LocalStore { slot, val } => {
+                    let (_, var) = local_var_ids[*slot as usize];
+                    w.inst(OP_STORE, &[var, val_map[val]]);
+                    val_map.insert(inst.id, c_zero);
+                }
             }
         }
 
@@ -4783,14 +5527,21 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 false_block,
                 merge_block,
             } => {
+                let mut cond = val_map[cond];
+                if let Some(asks) = asks
+                    && module.blocks[*true_block]
+                        .insts
+                        .iter()
+                        .any(|i| !i.dead && module.is_request(i))
+                {
+                    let both = w.id();
+                    w.inst(OP_LOGICAL_AND, &[t_bool, both, cond, asks]);
+                    cond = both;
+                }
                 w.inst(OP_SELECTION_MERGE, &[block_labels[*merge_block], 0]);
                 w.inst(
                     OP_BRANCH_CONDITIONAL,
-                    &[
-                        val_map[cond],
-                        block_labels[*true_block],
-                        block_labels[*false_block],
-                    ],
+                    &[cond, block_labels[*true_block], block_labels[*false_block]],
                 );
             }
             Terminator::Loop {
@@ -4799,7 +5550,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 merge,
                 continue_block,
             } => {
-                let guarded = cond.map(|c| guard_loop_cond(&mut w, val_map[&c]));
+                let guarded = cond.map(|c| guard_loop_cond(&mut w, val_map[&c], None));
                 w.inst(
                     OP_LOOP_MERGE,
                     &[block_labels[*merge], block_labels[*continue_block], 0],
@@ -4814,7 +5565,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             }
             Terminator::BackEdge { cond, header, exit } => match cond {
                 Some(c) => {
-                    let c = guard_loop_cond(&mut w, val_map[c]);
+                    let count_when = module
+                        .state_machine_back_edge
+                        .filter(|&(latch, _)| latch == bi)
+                        .map(|(_, is_back)| val_map[&is_back]);
+                    let c = if counted_back_edges.contains(&bi) {
+                        val_map[c]
+                    } else {
+                        guard_loop_cond(&mut w, val_map[c], count_when)
+                    };
                     w.inst(
                         OP_BRANCH_CONDITIONAL,
                         &[c, block_labels[*header], block_labels[*exit]],
@@ -4844,9 +5603,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     for (word, val_id) in phi_patches {
         w.body[word] = val_map[&val_id];
     }
+    for (word, pred_blk) in phi_label_patches {
+        w.body[word] = exit_labels[pred_blk];
+    }
 
-    if !module.non_uniform_values.is_empty() {
-        let mut decorated_ids = std::collections::BTreeSet::new();
+    if !module.non_uniform_values.is_empty() || !non_uniform_spv_ids.is_empty() {
+        let mut decorated_ids = non_uniform_spv_ids;
         for &val_id in &module.non_uniform_values {
             if module.const_u32.contains_key(&val_id) || module.const_f32.contains_key(&val_id) {
                 continue;
@@ -4866,6 +5628,20 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             w.body
                 .splice(annotations_insert_pos..annotations_insert_pos, extra_decs);
         }
+    }
+
+    // Each operation rounds as the title's program has it. Without this the AMD
+    // driver reassociates (`(a + b) - a` gave `b`), another way in each program:
+    // positions of a surface drawn twice no longer match, which its depth test
+    // asks for.
+    if !w.exact.is_empty() {
+        let op_word = (3u32 << 16) | u32::from(OP_DECORATE);
+        let decs: Vec<u32> = std::mem::take(&mut w.exact)
+            .into_iter()
+            .flat_map(|id| [op_word, id, DEC_NO_CONTRACTION])
+            .collect();
+        w.body
+            .splice(annotations_insert_pos..annotations_insert_pos, decs);
     }
 
     w.inst(OP_FUNCTION_END, &[]);
@@ -4891,17 +5667,37 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         w.inst(OP_U_CONVERT, &[t_u64, zero_u64, c_zero]);
         let is_null = w.id();
         w.inst(OP_I_EQUAL, &[t_bool, is_null, scene, zero_u64]);
+        // Clamp negative non-NaN `t_min` to 0.0 while preserving NaN so invalid
+        // rays remain rejected.
+        let t_min_neg = w.id();
+        w.inst(OP_F_ORD_LESS_THAN, &[t_bool, t_min_neg, t_min, c_fzero]);
+        let safe_t_min = w.id();
+        w.inst(OP_SELECT, &[t_f32, safe_t_min, t_min_neg, c_fzero, t_min]);
+        // Ordered range check rejects NaN and inverted `t_min > t_max` (-0 == +0).
+        let range_ok = w.id();
+        w.inst(
+            OP_F_ORD_LESS_THAN_EQUAL,
+            &[t_bool, range_ok, safe_t_min, t_max],
+        );
+        let range_bad = w.id();
+        w.inst(OP_LOGICAL_NOT, &[t_bool, range_bad, range_ok]);
+        let skip_ray = w.id();
+        w.inst(OP_LOGICAL_OR, &[t_bool, skip_ray, is_null, range_bad]);
         w.inst(OP_SELECTION_MERGE, &[done, 0]);
-        w.inst(OP_BRANCH_CONDITIONAL, &[is_null, done, valid]);
+        w.inst(OP_BRANCH_CONDITIONAL, &[skip_ray, done, valid]);
         w.inst(OP_LABEL, &[valid]);
         let tlas = w.id();
         w.inst(
             OP_CONVERT_U_TO_ACCELERATION_STRUCTURE_KHR,
             &[t_as, tlas, scene],
         );
+        // This helper only accepts committed triangle hits (`status == 1`), so
+        // skip procedural primitives (`0x200`).
+        let tri_flags = w.id();
+        w.inst(OP_BITWISE_OR, &[t_u32, tri_flags, flags, const_u32[&0x200]]);
         w.inst(
             crate::rayquery::OP_RAY_QUERY_INITIALIZE_KHR,
-            &[query, tlas, flags, mask, origin, t_min, dir, t_max],
+            &[query, tlas, tri_flags, mask, origin, safe_t_min, dir, t_max],
         );
         w.inst(OP_BRANCH, &[header]);
         w.inst(OP_LABEL, &[header]);
@@ -4981,9 +5777,23 @@ struct ImgIds {
     t_ptr_img: [u32; 4],
     t_sampled: [u32; 4],
     tex_vars: [Option<u32>; 4],
+    /// Each class's array of the shared table, where the module reads it.
+    shared_vars: [Option<u32>; 4],
     t_sampler: u32,
     t_ptr_sampler: u32,
     samp_var: Option<u32>,
+}
+
+impl ImgIds {
+    /// The array the image of `slot` and class `di` is in.
+    fn array(&self, di: usize, slot: u32) -> u32 {
+        let vars = if slot & SHARED_SLOT != 0 {
+            &self.shared_vars
+        } else {
+            &self.tex_vars
+        };
+        vars[di].expect("declared for the class in use")
+    }
 }
 
 /// `textures*[slot]` of class `di` combined with `samplers[slot]`.
@@ -4997,32 +5807,48 @@ fn sampled_image(
     dyn_slot: Option<u32>,
     const_u32: &HashMap<u32, u32>,
     sampler_cache: &mut crate::compiler_fixes::SamplerHandleCache,
+    mut non_uniform_out: Option<&mut std::collections::BTreeSet<u32>>,
+    picked_sampler: Option<u32>,
 ) -> u32 {
-    let index = dyn_slot.unwrap_or(const_u32[&slot]);
+    let own = slot & !SHARED_SLOT;
+    let index = dyn_slot.unwrap_or(const_u32[&own]);
+    // An image of the shared table is sampled with the sampler at its use's
+    // own slot.
+    let shared = slot != own;
+    let sampler_index = picked_sampler.unwrap_or(if shared { const_u32[&own] } else { index });
     let pi = w.id();
     w.inst(
         OP_ACCESS_CHAIN,
-        &[ids.t_ptr_img[di], pi, ids.tex_vars[di].unwrap(), index],
+        &[ids.t_ptr_img[di], pi, ids.array(di, slot), index],
     );
     let img = w.id();
     w.inst(OP_LOAD, &[ids.t_img[di], img, pi]);
-    let load_sampler = |w: &mut Writer| {
+    let mut load_sampler = |w: &mut Writer| {
         let ps = w.id();
         w.inst(
             OP_ACCESS_CHAIN,
-            &[ids.t_ptr_sampler, ps, ids.samp_var.unwrap(), index],
+            &[ids.t_ptr_sampler, ps, ids.samp_var.unwrap(), sampler_index],
         );
         let loaded = w.id();
         w.inst(OP_LOAD, &[ids.t_sampler, loaded, ps]);
+        if let Some(nu) = non_uniform_out.as_deref_mut()
+            && (!shared || picked_sampler.is_some())
+        {
+            nu.extend([ps, loaded]);
+        }
         loaded
     };
     // A run-time slot's sampler is loaded each time (the cache keys slots).
     let smp = match dyn_slot {
-        Some(_) => load_sampler(w),
-        None => sampler_cache.get_or_insert_with(&[slot, 0, 0, 0], || load_sampler(w)),
+        _ if picked_sampler.is_some() => load_sampler(w),
+        Some(_) if !shared => load_sampler(w),
+        _ => sampler_cache.get_or_insert_with(&[own, 0, 0, 0], || load_sampler(w)),
     };
     let si = w.id();
     w.inst(OP_SAMPLED_IMAGE, &[ids.t_sampled[di], si, img, smp]);
+    if let Some(nu) = non_uniform_out {
+        nu.extend([pi, img, si]);
+    }
     si
 }
 
@@ -5501,9 +6327,59 @@ fn emit_bma_shortcut(w: &mut Writer, t: &BmaTypes<'_>, ids: &BmaIds, node: u32) 
     eff
 }
 
+/// What the legacy multiply asks about its factors.
+struct FloatFacts {
+    constants: HashMap<ValueId, f32>,
+    /// Neither infinite nor NaN.
+    finite: crate::fast_hash::HashSet<ValueId>,
+}
+
+impl FloatFacts {
+    fn of(module: &SsaModule) -> Self {
+        let mut facts = Self {
+            constants: HashMap::default(),
+            finite: crate::fast_hash::HashSet::default(),
+        };
+        for inst in module.blocks.iter().flat_map(|b| &b.insts) {
+            if inst.dead {
+                continue;
+            }
+            let finite = match &inst.op {
+                SsaOp::ConstF32(bits) => {
+                    let x = f32::from_bits(*bits);
+                    facts.constants.insert(inst.id, x);
+                    x.is_finite()
+                }
+                SsaOp::CvtF32U32(_) | SsaOp::CvtF32I32(_) => true,
+                _ => false,
+            };
+            if finite {
+                facts.finite.insert(inst.id);
+            }
+        }
+        facts
+    }
+}
+
+/// Which factors of `v_mul_legacy_f32` need the test for zero that makes the
+/// product 0: only `0 * infinity` and `0 * NaN` differ from the plain one. The
+/// same value twice has no such pair, a finite factor can only be the zero of
+/// one, and a constant is known.
+fn legacy_mul_tests(facts: &FloatFacts, a: ValueId, b: ValueId) -> (bool, bool) {
+    if a == b {
+        return (false, false);
+    }
+    let not_zero = |x: &ValueId| facts.constants.get(x).is_some_and(|k| k.is_normal());
+    let finite = |x: &ValueId| facts.finite.contains(x);
+    // A factor matters as the zero when the other may be infinite or NaN.
+    (!not_zero(&a) && !finite(&b), !not_zero(&b) && !finite(&a))
+}
+
 struct Writer {
     next_id: u32,
     body: Vec<u32>,
+    /// Results of the float operations the driver must not fuse or reorder.
+    exact: Vec<u32>,
 }
 
 impl Writer {
@@ -5511,6 +6387,7 @@ impl Writer {
         Self {
             next_id: 1,
             body: Vec::new(),
+            exact: Vec::new(),
         }
     }
 
@@ -5521,6 +6398,9 @@ impl Writer {
     }
 
     fn inst(&mut self, op: u16, operands: &[u32]) {
+        if matches!(op, OP_F_ADD | OP_F_SUB | OP_F_MUL) {
+            self.exact.push(operands[1]);
+        }
         let count = (1 + operands.len()) as u32;
         self.body.push((count << 16) | (op as u32));
         self.body.extend_from_slice(operands);
@@ -5948,7 +6828,7 @@ mod stage_guard_tests {
     }
 
     #[test]
-    fn vertex_shader_subtracts_base_vertex_and_base_instance() {
+    fn vertex_shader_uses_vertex_and_instance_index_directly() {
         let mut module = SsaModule::new([1, 1, 1]);
         module.stage = Stage::Vertex;
         module.blocks.push(SsaBlock {
@@ -5979,10 +6859,46 @@ mod stage_guard_tests {
             term: Terminator::Return,
         });
         let words = emit_spirv(&module);
-        assert!(words.contains(&CAP_DRAW_PARAMETERS));
-        assert!(words.contains(&BUILTIN_BASE_VERTEX));
-        assert!(words.contains(&BUILTIN_BASE_INSTANCE));
-        assert!(words.iter().any(|&w| (w & 0xFFFF) as u16 == OP_I_SUB));
+        let mut opcodes = Vec::new();
+        let mut has_cap = false;
+        let has_builtin = |id: u32| -> bool {
+            let mut idx = 5;
+            while idx < words.len() {
+                let len = (words[idx] >> 16) as usize;
+                let op = (words[idx] & 0xFFFF) as u16;
+                if len == 0 || idx + len > words.len() {
+                    break;
+                }
+                if op == OP_DECORATE
+                    && len >= 4
+                    && words[idx + 2] == DEC_BUILTIN
+                    && words[idx + 3] == id
+                {
+                    return true;
+                }
+                idx += len;
+            }
+            false
+        };
+        let mut idx = 5;
+        while idx < words.len() {
+            let len = (words[idx] >> 16) as usize;
+            let op = (words[idx] & 0xFFFF) as u16;
+            if len == 0 || idx + len > words.len() {
+                break;
+            }
+            opcodes.push(op);
+            if op == OP_CAPABILITY && len >= 2 && words[idx + 1] == 4427 {
+                has_cap = true;
+            }
+            idx += len;
+        }
+        assert!(has_builtin(BUILTIN_VERTEX_INDEX));
+        assert!(has_builtin(BUILTIN_INSTANCE_INDEX));
+        assert!(!has_cap); // CAP_DRAW_PARAMETERS
+        assert!(!has_builtin(4424)); // BUILTIN_BASE_VERTEX
+        assert!(!has_builtin(4425)); // BUILTIN_BASE_INSTANCE
+        assert!(!opcodes.contains(&OP_I_SUB));
     }
 
     #[test]
@@ -5998,15 +6914,14 @@ mod stage_guard_tests {
 }
 
 /// Mask clamping raw/typed buffer byte offsets below 2 GiB (64-byte aligned) to
-/// prevent GPU MMU faults and TDR hangs on out-of-bounds guest offsets
-/// (ref: Darner `docs/larp-translator.md`).
+/// prevent GPU MMU faults and TDR hangs on out-of-bounds guest offsets.
 pub const RAW_BUFFER_OFFSET_MASK: u32 = 0x7fff_ffc0;
 
-/// Mask clamping dword-indexed atomic buffer offsets below 512 MiB (ref: Darner).
+/// Mask clamping dword-indexed atomic buffer offsets below 512 MiB.
 pub const ATOMIC_DWORD_OFFSET_MASK: u32 = 0x07ff_ffff;
 
 /// SPIR-V `OpCapability DemoteToHelperInvocation` (Vulkan 1.3 core).
-pub const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5395;
+pub const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 
 /// SPIR-V `OpDemoteToHelperInvocation` (preserves helper lanes for quad ops).
 pub const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
@@ -6040,7 +6955,7 @@ mod lds_budget_tests {
             .expect("translates")
             .spirv;
         // OpConstant (opcode 43) lengths of OpTypeArray (28) declarations.
-        let mut consts = std::collections::HashMap::new();
+        let mut consts = crate::fast_hash::HashMap::default();
         let mut arrays = Vec::new();
         let mut i = 5;
         while i < spirv.len() {
@@ -6079,10 +6994,330 @@ mod lds_budget_tests {
         let direct = super::mrt_location_map(Stage::Pixel, 0x0000_f0f0, &sparse);
         assert_eq!(direct[2], 2);
     }
+
+    #[test]
+    fn non_uniform_image_sample_and_store_propagate_decorations_and_validate() {
+        use crate::resource::ImageDim;
+        use crate::ssa::{SampleExt, SsaBlock, SsaModule, SsaOp, Stage, Terminator, Ty};
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.stage = Stage::Compute;
+        m.texture_slots = 8;
+        m.storage_slots = 8;
+        m.blocks.push(SsaBlock {
+            id: 0,
+            insts: Vec::new(),
+            term: Terminator::Return,
+        });
+        let ix = m.emit(0, Ty::U32, SsaOp::ThreadId(0));
+        let u = m.emit(0, Ty::F32, SsaOp::ConstF32(0.5f32.to_bits()));
+        let z = m.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        m.non_uniform_values.insert(ix);
+        let _s = m.emit(
+            0,
+            Ty::U32x4,
+            SsaOp::ImageSample {
+                slot_index: Some(ix),
+                slot: 0,
+                dim: ImageDim::D2,
+                u,
+                v: u,
+                w: u,
+                lod: None,
+                bias: None,
+                implicit: false,
+                ext: SampleExt::default(),
+            },
+        );
+        let _st = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::ImageStore {
+                slot_index: Some(ix),
+                slot: 0,
+                dim: ImageDim::D2,
+                x: z,
+                y: z,
+                z,
+                values: [z, z, z, z],
+            },
+        );
+        let words = super::emit_spirv(&m);
+        let mut caps = Vec::new();
+        let mut non_uniform_decs = 0usize;
+        let mut idx = 5;
+        while idx < words.len() {
+            let len = (words[idx] >> 16) as usize;
+            let op = (words[idx] & 0xFFFF) as u16;
+            if len == 0 || idx + len > words.len() {
+                break;
+            }
+            if op == super::OP_CAPABILITY && len >= 2 {
+                caps.push(words[idx + 1]);
+            } else if op == super::OP_DECORATE
+                && len >= 3
+                && words[idx + 2] == super::DEC_NON_UNIFORM
+            {
+                non_uniform_decs += 1;
+            }
+            idx += len;
+        }
+        assert!(caps.contains(&super::CAP_SHADER_NON_UNIFORM));
+        assert!(caps.contains(&super::CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING));
+        assert!(caps.contains(&super::CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING));
+        // Must decorate ix plus propagated OpIAdd / OpAccessChain / OpLoad / OpSampledImage IDs.
+        assert!(
+            non_uniform_decs >= 8,
+            "expected propagated NonUniform decorations, got {non_uniform_decs}"
+        );
+        if let Ok(mut child) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "spirv-val rejected NonUniform shader: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn early_fragment_tests_suppressed_on_demote_or_sample_mask() {
+        use crate::ssa::{ExportTarget, SsaBlock, SsaModule, SsaOp, Stage, Terminator, Ty};
+        let has_early_z = |words: &[u32]| {
+            let mut idx = 5;
+            while idx < words.len() {
+                let len = (words[idx] >> 16) as usize;
+                let op = (words[idx] & 0xFFFF) as u16;
+                if len == 0 || idx + len > words.len() {
+                    break;
+                }
+                if op == super::OP_EXECUTION_MODE && len >= 3 && words[idx + 2] == 9 {
+                    return true;
+                }
+                idx += len;
+            }
+            false
+        };
+
+        let mut plain = SsaModule::new([1, 1, 1]);
+        plain.stage = Stage::Pixel;
+        plain.stage_config.early_fragment_tests = true;
+        plain.blocks.push(SsaBlock {
+            id: 0,
+            insts: Vec::new(),
+            term: Terminator::Return,
+        });
+        assert!(has_early_z(&super::emit_spirv(&plain)));
+
+        let mut demote = plain.clone();
+        let cond = demote.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+        demote.emit(0, Ty::U32, SsaOp::DemoteIfNot(cond));
+        assert!(!has_early_z(&super::emit_spirv(&demote)));
+
+        let mut smask = plain.clone();
+        let zero = smask.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        smask.emit(
+            0,
+            Ty::U32,
+            SsaOp::Export {
+                target: ExportTarget::SampleMask,
+                values: [zero; 4],
+            },
+        );
+        assert!(!has_early_z(&super::emit_spirv(&smask)));
+
+        let mut img_atomic = plain.clone();
+        let zero = img_atomic.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        img_atomic.emit(
+            0,
+            Ty::U32,
+            SsaOp::ImageAtomic {
+                op: crate::rdna2::AtomicOp::Add,
+                slot: 0,
+                slot_index: None,
+                dim: crate::ssa::ImageDim::D2,
+                x: zero,
+                y: zero,
+                z: zero,
+                val: zero,
+                cmp: None,
+            },
+        );
+        assert!(!has_early_z(&super::emit_spirv(&img_atomic)));
+    }
+
+    #[test]
+    fn wave32_halves_scope_wave_any_and_read_first_lane() {
+        use crate::ssa::{SsaBlock, SsaModule, SsaOp, Stage, Terminator, Ty};
+        let has_op = |words: &[u32], target: u16| {
+            let mut idx = 5;
+            while idx < words.len() {
+                let len = (words[idx] >> 16) as usize;
+                let op = (words[idx] & 0xFFFF) as u16;
+                if len == 0 || idx + len > words.len() {
+                    break;
+                }
+                if op == target {
+                    return true;
+                }
+                idx += len;
+            }
+            false
+        };
+
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.stage = Stage::Compute;
+        m.stage_config.console_wave = 32;
+        m.blocks = vec![SsaBlock {
+            id: 0,
+            insts: Vec::new(),
+            term: Terminator::Return,
+        }];
+        let p = m.emit(0, Ty::Bool, SsaOp::ConstBool(true));
+        let _any = m.emit(0, Ty::Bool, SsaOp::WaveAny(p));
+        let v = m.emit(0, Ty::U32, SsaOp::ConstU32(7));
+        let _first = m.emit(0, Ty::U32, SsaOp::WaveReadFirstLane(v));
+
+        let spv = super::emit_spirv(&m);
+        crate::spirv_check::validate(&spv).expect("wave32_halves SPIR-V must be valid");
+        assert!(!has_op(&spv, super::OP_GROUP_NON_UNIFORM_ANY));
+        assert!(!has_op(&spv, super::OP_GROUP_NON_UNIFORM_BROADCAST_FIRST));
+        assert!(has_op(&spv, super::OP_GROUP_NON_UNIFORM_BALLOT));
+        assert!(has_op(&spv, super::OP_GROUP_NON_UNIFORM_SHUFFLE));
+    }
+
+    #[test]
+    fn state_machine_watchdog_counts_only_back_edges() {
+        use crate::ssa::{SsaBlock, SsaModule, SsaOp, Stage, Terminator, Ty};
+        let has_op = |words: &[u32], target: u16| {
+            let mut idx = 5;
+            while idx < words.len() {
+                let len = (words[idx] >> 16) as usize;
+                let op = (words[idx] & 0xFFFF) as u16;
+                if len == 0 || idx + len > words.len() {
+                    break;
+                }
+                if op == target {
+                    return true;
+                }
+                idx += len;
+            }
+            false
+        };
+
+        // Construct a minimal state-machine module with `state_machine_back_edge`.
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.stage = Stage::Pixel;
+        m.blocks = vec![
+            SsaBlock {
+                id: 0,
+                insts: Vec::new(),
+                term: Terminator::Branch(1),
+            },
+            SsaBlock {
+                id: 1,
+                insts: Vec::new(),
+                term: Terminator::Loop {
+                    cond: None,
+                    body: 2,
+                    merge: 4,
+                    continue_block: 3,
+                },
+            },
+            SsaBlock {
+                id: 2,
+                insts: Vec::new(),
+                term: Terminator::Branch(3),
+            },
+            SsaBlock {
+                id: 3,
+                insts: Vec::new(),
+                term: Terminator::Return,
+            },
+            SsaBlock {
+                id: 4,
+                insts: Vec::new(),
+                term: Terminator::Return,
+            },
+        ];
+        let keep = m.emit(3, Ty::Bool, SsaOp::ConstBool(true));
+        let is_back = m.emit(3, Ty::Bool, SsaOp::ConstBool(false));
+        m.blocks[3].term = Terminator::BackEdge {
+            cond: Some(keep),
+            header: 1,
+            exit: 4,
+        };
+        m.state_machine_back_edge = Some((3, is_back));
+        // DCE must keep `is_back` alive.
+        let _ = crate::opt::optimize(&mut m);
+        assert!(m.blocks[3].insts.iter().any(|i| i.id == is_back && !i.dead));
+        let spv = super::emit_spirv(&m);
+        crate::spirv_check::validate(&spv).expect("state machine SPIR-V must be valid");
+        assert!(has_op(&spv, super::OP_SELECT));
+    }
+
+    #[test]
+    fn non_compute_ds_permute_emits_scatter_and_wave32_mask() {
+        use crate::ssa::{SsaBlock, SsaModule, SsaOp, Stage, Terminator, Ty};
+        let count_op = |words: &[u32], target: u16| {
+            let mut n = 0usize;
+            let mut idx = 5;
+            while idx < words.len() {
+                let len = (words[idx] >> 16) as usize;
+                let op = (words[idx] & 0xFFFF) as u16;
+                if len == 0 || idx + len > words.len() {
+                    break;
+                }
+                if op == target {
+                    n += 1;
+                }
+                idx += len;
+            }
+            n
+        };
+
+        for (console_wave, want_lanes) in [(32u32, 32usize), (64u32, 32usize)] {
+            let mut m = SsaModule::new([1, 1, 1]);
+            m.stage = Stage::Pixel;
+            m.stage_config.console_wave = console_wave;
+            m.blocks = vec![SsaBlock {
+                id: 0,
+                insts: Vec::new(),
+                term: Terminator::Return,
+            }];
+            let v = m.emit(0, Ty::U32, SsaOp::ConstU32(42));
+            let lane = m.emit(0, Ty::U32, SsaOp::ConstU32(3));
+            let _p = m.emit(
+                0,
+                Ty::U32,
+                SsaOp::WavePermute {
+                    op: crate::wave_ops::LanePermuteOp::DsPermute,
+                    value: v,
+                    aux: Some(lane),
+                },
+            );
+            let spv = super::emit_spirv(&m);
+            crate::spirv_check::validate(&spv).expect("non-compute DsPermute SPIR-V must be valid");
+            assert_eq!(
+                count_op(&spv, super::OP_GROUP_NON_UNIFORM_SHUFFLE),
+                want_lanes * 2
+            );
+            assert_eq!(count_op(&spv, super::OP_I_EQUAL), want_lanes);
+            assert_eq!(count_op(&spv, super::OP_SELECT), want_lanes);
+            assert_eq!(count_op(&spv, super::OP_CONTROL_BARRIER), 0);
+        }
+    }
 }
 
 /// Maps hardware pixel-shader `ExportTarget::Mrt(n)` slots to SPIR-V output
-/// `Location`s using `CB_SHADER_MASK` (matching `vodka`'s `color_outputs`).
+/// `Location`s using `CB_SHADER_MASK`.
 fn mrt_location_map(stage: Stage, cb_shader_mask: u32, exports: &[ExportTarget]) -> [u8; 8] {
     let mut map = [0, 1, 2, 3, 4, 5, 6, 7];
     if stage != Stage::Pixel || cb_shader_mask == 0 {

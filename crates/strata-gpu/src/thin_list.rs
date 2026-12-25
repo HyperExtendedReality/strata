@@ -15,8 +15,10 @@ pub const MAX_INDIRECT_DISPATCH_GROUPS: u32 = 65_535;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PipelineKey(pub u64);
 
-/// A linear surface in title memory: element rows `row_pitch` apart,
-/// slices `slice_pitch` apart (elements are texels, or 4×4 blocks).
+/// A surface in title memory. Linear: element rows `row_pitch` apart, slices
+/// `slice_pitch` apart (elements are texels, or 4×4 blocks). With `tiling`,
+/// one level and slice of a texture in the console's layout, `va` the
+/// texture's start; the pitches say nothing then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Surface {
     pub va: u64,
@@ -24,6 +26,101 @@ pub struct Surface {
     pub slice_pitch: u64,
     /// Bytes per element.
     pub bpe: u32,
+    #[serde(default)]
+    pub tiling: Option<Tiling>,
+}
+
+/// A texture in the console's layout (`strata_formats::texture::SurfaceLayout`,
+/// as its views are read), and which level and slice of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Tiling {
+    /// The swizzle mode.
+    pub mode: u8,
+    pub three_d: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Slices, or the depth.
+    pub depth: u32,
+    pub mips: u32,
+    /// Texels a block is wide.
+    pub block: u32,
+    pub level: u32,
+    pub slice: u32,
+}
+
+impl Tiling {
+    pub fn layout(&self, bpe: u32) -> Option<strata_formats::texture::SurfaceLayout> {
+        use strata_formats::texture::{Dimension, SurfaceDesc, SurfaceLayout, Swizzle};
+        SurfaceLayout::compute(&SurfaceDesc {
+            dimension: if self.three_d {
+                Dimension::Tex3d
+            } else {
+                Dimension::Tex2d
+            },
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            mips: self.mips,
+            element_bytes: bpe,
+            block_dim: self.block,
+            samples: 1,
+            swizzle: Swizzle(u32::from(self.mode)),
+        })
+        .ok()
+    }
+}
+
+impl Surface {
+    /// Where the element at `(x, y, z)` is, by a function (the layout is
+    /// worked out once).
+    pub fn locator(&self) -> Option<impl Fn(u32, u32, u32) -> Option<u64> + use<>> {
+        let s = *self;
+        let tiled = match s.tiling {
+            Some(t) => Some((t, t.layout(s.bpe)?)),
+            None => None,
+        };
+        Some(move |x: u32, y: u32, z: u32| {
+            let off = match &tiled {
+                Some((t, l)) => l.element_offset(t.level, t.slice, x, y, z)?,
+                None => u64::from(z)
+                    .checked_mul(s.slice_pitch)?
+                    .checked_add(u64::from(y).checked_mul(s.row_pitch)?)?
+                    .checked_add(u64::from(x) * u64::from(s.bpe))?,
+            };
+            s.va.checked_add(off)
+        })
+    }
+}
+
+impl TextureCopy {
+    /// The copy as runs of bytes: destination, source, length.
+    pub fn runs(&self) -> Option<Vec<(u64, u64, u64)>> {
+        let (dst, src) = (self.dst.locator()?, self.src.locator()?);
+        let size = u64::from(self.dst.bpe.min(self.src.bpe));
+        let mut runs: Vec<(u64, u64, u64)> = Vec::new();
+        let at = |o: [u32; 3], x: u32, y: u32, z: u32| {
+            Some((
+                o[0].checked_add(x)?,
+                o[1].checked_add(y)?,
+                o[2].checked_add(z)?,
+            ))
+        };
+        for z in 0..self.extent[2] {
+            for y in 0..self.extent[1] {
+                for x in 0..self.extent[0] {
+                    let (a, b, c) = at(self.dst_origin, x, y, z)?;
+                    let d = dst(a, b, c)?;
+                    let (a, b, c) = at(self.src_origin, x, y, z)?;
+                    let s = src(a, b, c)?;
+                    match runs.last_mut() {
+                        Some(r) if (r.0 + r.2, r.1 + r.2) == (d, s) => r.2 += size,
+                        _ => runs.push((d, s, size)),
+                    }
+                }
+            }
+        }
+        Some(runs)
+    }
 }
 
 /// `CopyTextureRegion`: `extent` elements from `src` at `src_origin` to
@@ -522,8 +619,8 @@ impl ThinCommandList {
     }
 
     /// Returns `true` if this command list recorded any GPU work (draws,
-    /// dispatches, copies, clears, or hoisted clamps) so untouched empty lists
-    /// can be skipped at queue submission (ref: larp `d964563`).
+    /// dispatches, copies, clears, or hoisted clamps) so untouched empty lists can
+    /// be skipped at queue submission.
     pub fn has_gpu_work(&self) -> bool {
         !self.commands.is_empty() || !self.hoisted_clamps.is_empty()
     }

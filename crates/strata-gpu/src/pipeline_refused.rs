@@ -237,6 +237,23 @@ impl AsyncPipelineCacheWriter {
     }
 }
 
+/// Returns whether a compiling pipeline should receive a failure strike after
+/// device loss: never blame concurrent compiles when breadcrumbs show the GPU
+/// stopped mid-list unless the driver reported an internal error.
+#[inline]
+pub const fn should_strike_on_device_loss(
+    stopped_in_list: bool,
+    driver_internal_error: bool,
+) -> bool {
+    driver_internal_error || !stopped_in_list
+}
+
+/// Returns whether PSO compile retries should halt.
+#[inline]
+pub const fn should_stop_retries_on_device_loss(device_lost: bool) -> bool {
+    device_lost
+}
+
 #[cfg(test)]
 mod async_cache_and_slot_diff_tests {
     use super::*;
@@ -835,6 +852,52 @@ pub mod driver_crash {
         }
     }
 
+    /// Compiles [`watch_hung_compiles`] listed in this run. One that ends
+    /// after all was slow, not hung, and is taken off the list again.
+    static TAKEN_FOR_HUNG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    /// The list file's `text` without `id`.
+    fn list_without(text: &str, id: u64) -> String {
+        text.lines()
+            .filter(|l| u64::from_str_radix(l.trim(), 16) != Ok(id))
+            .flat_map(|l| [l, "\n"])
+            .collect()
+    }
+
+    /// Takes `id` off the list when it was only there for being slow: with
+    /// every core compiling, run G235 took 124 and 161 s over two pipelines
+    /// that were then made, and every later run would have refused them.
+    fn compile_ended(id: u64) {
+        {
+            let mut hung = TAKEN_FOR_HUNG.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(at) = hung.iter().position(|&h| h == id) else {
+                return;
+            };
+            hung.swap_remove(at);
+        }
+        let mut known = known().lock().unwrap_or_else(|e| e.into_inner());
+        known.remove(&id);
+        if let Ok(text) = std::fs::read_to_string(path()) {
+            let _ = std::fs::write(path(), list_without(&text, id));
+        }
+        eprintln!("[strata-gpu] compute pipeline {id:016x} was slow, not hung: allowed again");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_slow_compile_leaves_only_its_own_line() {
+            let text = "4ee0da42ad821f95\n23e9b0932746583e\n05579471fa7d1b32\n";
+            assert_eq!(
+                list_without(text, 0x23e9_b093_2746_583e),
+                "4ee0da42ad821f95\n05579471fa7d1b32\n"
+            );
+            assert_eq!(list_without(text, 1), text);
+        }
+    }
+
     /// A compute compile still running after this long is taken for a hung
     /// driver compiler (run 101: amdvlk sat on `0x79824a49c6ea0ffe` for over
     /// three minutes, twice at once, while the title waited on its work).
@@ -843,7 +906,8 @@ pub mod driver_crash {
     /// Starts (once) a thread that records every compute compile in flight
     /// for longer than [`HUNG_COMPILE`] in the list: the thread stuck in the
     /// driver cannot be stopped, but this run builds it no second time and
-    /// later runs refuse it at once ([`crashed_before`]).
+    /// later runs refuse it at once ([`crashed_before`]). One that ends
+    /// after all is taken off again ([`compile_ended`]).
     pub fn watch_hung_compiles() {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
@@ -865,6 +929,10 @@ pub mod driver_crash {
                                     e.tid,
                                     path().display()
                                 );
+                                TAKEN_FOR_HUNG
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(e.hash_a);
                                 record(e.hash_a);
                             }
                         }
@@ -895,7 +963,7 @@ pub mod driver_crash {
 
     impl Drop for Compiling {
         fn drop(&mut self) {
-            COMPILING.with(|c| c.set(0));
+            compile_ended(COMPILING.with(|c| c.replace(0)));
             WORDS.with(|w| w.set((std::ptr::null(), 0)));
         }
     }
@@ -941,16 +1009,27 @@ pub mod work {
 
     const RING: usize = 1 << 16;
     static SEQ: AtomicU32 = AtomicU32::new(0);
-    static LOG: Mutex<Vec<(u32, u64, &'static str)>> = Mutex::new(Vec::new());
+    static LOG: Mutex<Vec<(u32, u64, &'static str, u64)>> = Mutex::new(Vec::new());
 
-    /// Notes one draw or dispatch of pipeline `id`; returns its number.
-    pub fn next(id: u64, kind: &'static str) -> u32 {
+    /// Notes one draw or dispatch of pipeline `id` recorded in command buffer
+    /// `cmd`; returns its number.
+    pub fn next(id: u64, kind: &'static str, cmd: u64) -> u32 {
         let seq = SEQ.fetch_add(1, Relaxed).wrapping_add(1);
         let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
         if log.len() < RING {
-            log.resize(RING, (0, 0, ""));
+            log.resize(RING, (0, 0, "", 0));
         }
-        log[seq as usize % RING] = (seq, id, kind);
+        log[seq as usize % RING] = (seq, id, kind, cmd);
+        drop(log);
+        if kind != crate::gpu_times::STEP
+            && let Some(about) = ABOUT.take()
+        {
+            let mut a = ADDRESSES.lock().unwrap_or_else(|e| e.into_inner());
+            if a.len() < RING {
+                a.resize(RING, (0, [0; 4]));
+            }
+            a[seq as usize % RING] = (seq, about);
+        }
         seq
     }
 
@@ -995,7 +1074,138 @@ pub mod work {
     /// The pipeline of work `seq`, if still remembered.
     pub fn pipeline_of(seq: u32) -> Option<(u64, &'static str)> {
         let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-        let &(s, id, kind) = log.get(seq as usize % RING)?;
+        let &(s, id, kind, _) = log.get(seq as usize % RING)?;
         (s == seq && seq != 0).then_some((id, kind))
+    }
+
+    /// Command buffers in the order they went to the graphics queue, each
+    /// with the last work number given out by then: the handles are used
+    /// again, and work of an earlier use is not this one's.
+    static SENT: Mutex<std::collections::VecDeque<(u64, u32)>> =
+        Mutex::new(std::collections::VecDeque::new());
+
+    /// Notes command buffers sent to the graphics queue, in order.
+    pub fn sent(cmds: impl Iterator<Item = u64>) {
+        let mut q = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let upto = SEQ.load(Relaxed);
+        q.extend(cmds.map(|c| (c, upto)));
+        let over = q.len().saturating_sub(4096);
+        q.drain(..over);
+    }
+
+    thread_local! {
+        static ABOUT: std::cell::Cell<Option<[u64; 4]>> = const { std::cell::Cell::new(None) };
+    }
+    static ADDRESSES: Mutex<Vec<(u32, [u64; 4])>> = Mutex::new(Vec::new());
+
+    /// The addresses the next work recorded on this thread touches.
+    pub fn about(addresses: [u64; 4]) {
+        ABOUT.set(Some(addresses));
+    }
+
+    /// What [`about`] said of work `seq`.
+    pub fn addresses_of(seq: u32) -> Option<[u64; 4]> {
+        let a = ADDRESSES.lock().unwrap_or_else(|e| e.into_inner());
+        a.get(seq as usize % RING)
+            .filter(|e| e.0 == seq)
+            .map(|e| e.1)
+    }
+
+    /// The work the GPU runs after `finished`, in the order it runs, at most
+    /// `most` of each of four command buffers. Numbers are given while
+    /// recording, and the passes of a group of mesh draws are recorded into
+    /// command buffers of their own that run before the draws (`batch.rs`),
+    /// so number `finished + 1` need not be what comes next.
+    pub fn after(finished: u32, most: usize) -> Vec<u32> {
+        let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let from = finished.saturating_sub(RING as u32 / 4).max(1);
+        let to = finished.saturating_add(RING as u32 / 4);
+        let cmd_of = |seq: u32| {
+            log.get(seq as usize % RING)
+                .filter(|e| e.0 == seq && seq != 0)
+                .map(|e| e.3)
+        };
+        let Some(cmd) = cmd_of(finished) else {
+            return Vec::new();
+        };
+        let of = |cmd: u64, from: u32, to: u32| {
+            (from..to)
+                .filter(move |&seq| cmd_of(seq) == Some(cmd))
+                .take(most)
+        };
+        let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        // The use of `cmd` that `finished` was recorded for.
+        let at = sent
+            .iter()
+            .position(|&(c, upto)| c == cmd && upto >= finished);
+        let end = at.map_or(to, |at| sent[at].1.saturating_add(1).min(to));
+        let mut found: Vec<u32> = of(cmd, finished + 1, end).collect();
+        if let Some(at) = at {
+            // Work of the use of each buffer that starts after its last one.
+            let begin = |n: usize| {
+                let c = sent[n].0;
+                let before = sent.iter().take(n).rev().find(|e| e.0 == c);
+                before.map_or(from, |e| e.1.saturating_add(1).max(from))
+            };
+            found.extend(
+                (at + 1..sent.len())
+                    .map(|n| {
+                        let end = sent[n].1.saturating_add(1).min(to);
+                        of(sent[n].0, begin(n), end).collect::<Vec<_>>()
+                    })
+                    .filter(|works| !works.is_empty())
+                    .take(3)
+                    .flatten(),
+            );
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod device_loss_policy_tests {
+    use super::*;
+
+    #[test]
+    fn stuck_work_is_named_in_the_order_the_gpu_runs_it() {
+        // A group of mesh draws: arguments in one command buffer, expansions
+        // in the next, draws in a third, numbered in turns.
+        let (args, expansions, draws) = (0x7e57_0000, 0x7e57_0001, 0x7e57_0002);
+        let mut seqs = Vec::new();
+        for id in 0..2 {
+            work::about([id, 0, 0, 0]);
+            seqs.push(work::next(id, "arguments", args));
+            seqs.push(work::next(id, "expansion", expansions));
+            seqs.push(work::next(id, "draw", draws));
+        }
+        work::sent([args, expansions, draws].into_iter());
+        assert_eq!(
+            work::after(seqs[0], 16),
+            [seqs[3], seqs[1], seqs[4], seqs[2], seqs[5]]
+        );
+        assert_eq!(work::after(seqs[3], 1), [seqs[1], seqs[2]]);
+        assert_eq!(work::after(seqs[2], 16), [seqs[5]]);
+        // The same command buffer used again: the first use's work is done.
+        let again = [work::next(7, "again", args), work::next(8, "again", args)];
+        work::sent([args].into_iter());
+        assert_eq!(work::after(again[0], 16), [again[1]]);
+        assert_eq!(work::after(seqs[3], 1), [seqs[1], seqs[2], again[0]]);
+        assert_eq!(work::addresses_of(seqs[3]), Some([1, 0, 0, 0]));
+        assert_eq!(work::addresses_of(seqs[4]), None);
+        // A step noted in between leaves them to the work itself.
+        work::about([9, 0, 0, 0]);
+        let step = work::next(1, crate::gpu_times::STEP, args);
+        let pass = work::next(1, "arguments", args);
+        assert_eq!(work::addresses_of(step), None);
+        assert_eq!(work::addresses_of(pass), Some([9, 0, 0, 0]));
+    }
+
+    #[test]
+    fn device_loss_strike_and_retry_policy() {
+        assert!(!should_strike_on_device_loss(true, false));
+        assert!(should_strike_on_device_loss(true, true));
+        assert!(should_strike_on_device_loss(false, false));
+        assert!(should_stop_retries_on_device_loss(true));
+        assert!(!should_stop_retries_on_device_loss(false));
     }
 }

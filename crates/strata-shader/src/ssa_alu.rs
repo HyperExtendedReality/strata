@@ -38,9 +38,9 @@ fn apply_mode_write(mode: u32, offset: u8, size: u8, value: Option<u32>) -> Opti
 /// The fp16/fp64 rounding field of `MODE` (bits 2-3).
 const FP16_64_ROUND: u32 = 0xc;
 
-/// Whether a constant `MODE` write after the prologue, leaving `mode`, can
-/// be taken under a shader entered in `entry` (XSEmu `translate/hwreg.rs`):
-/// only the fp16/fp64 rounding may differ.
+/// Whether a constant `MODE` write after the prologue, leaving `mode`, can be
+/// taken under a shader entered in `entry`: only the fp16/fp64 rounding may
+/// differ.
 fn mid_shader_mode_accepted(entry: u32, mode: u32) -> bool {
     (mode & !FP16_64_ROUND) == (entry & !FP16_64_ROUND)
 }
@@ -58,15 +58,12 @@ fn entry_mode_representable(mode: u32) -> bool {
     fields_ok && (mode & !0xff) == (hwreg::MODE_DEFAULT & !0xff)
 }
 
-/// The pc of the first instruction after the entry prefix in which a
-/// constant `MODE` change applies to the whole shader: the leading run of
-/// scalar instructions (no floating-point work, no branches, no `exec`
-/// writes) that no branch targets, so it executes exactly once before any
-/// instruction the mode affects. XSEmu's prologue (`translate/hwreg.rs`:
-/// the entry block "up to its first non-scalar instruction"): the title's
-/// shaders load their constants (`s_load`, `s_and`) before they set the
-/// mode, and a shorter prefix left 14 of their pipelines untranslated
-/// (run 219).
+/// The pc of the first instruction after the entry prefix in which a constant `MODE` change applies
+/// to the whole shader: the leading run of scalar instructions (no floating-point work, no
+/// branches, no `exec` writes) that no branch targets, so it executes exactly once before any
+/// instruction the mode affects. The prologue is the entry block "up to its first non-scalar
+/// instruction"): the title's shaders load their constants (`s_load`, `s_and`) before they set the
+/// mode, and a shorter prefix left 14 of their pipelines untranslated (run 219).
 pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
     let targets: BTreeSet<usize> = program.iter().filter_map(|d| is_branch(&d.inst)).collect();
     program
@@ -104,55 +101,6 @@ pub(super) fn mode_prefix_end(program: &[DecodedInst]) -> usize {
                 )
         })
         .map_or(usize::MAX, |d| d.pc)
-}
-
-#[cfg(test)]
-mod mode_write_tests {
-    #[test]
-    fn mid_shader_writes_may_change_only_the_fp16_rounding() {
-        let entry = MODE_DEFAULT;
-        // fp16/fp64 round toward zero: taken (XSEmu).
-        assert!(super::mid_shader_mode_accepted(entry, entry | 0xc));
-        // fp32 rounding, denormals or upper bits: refused.
-        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x3));
-        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x30));
-        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x200));
-    }
-
-    use super::{apply_mode_write, entry_mode_representable, unchanged_mode_write};
-    use crate::alu::hwreg::MODE_DEFAULT;
-
-    #[test]
-    fn constant_writes_apply_to_their_field_only() {
-        assert_eq!(apply_mode_write(0xab, 0, 4, Some(0x5)), Some(0xa5));
-        assert_eq!(apply_mode_write(0xab, 4, 4, Some(0x1f)), Some(0xfb));
-        assert_eq!(apply_mode_write(0xab, 0, 4, None), None);
-        assert_eq!(apply_mode_write(0, 31, 2, Some(0)), None);
-    }
-
-    #[test]
-    fn only_float_control_expressible_modes_are_representable() {
-        assert!(entry_mode_representable(MODE_DEFAULT));
-        assert!(entry_mode_representable(MODE_DEFAULT | 0x3)); // f32 RTZ
-        assert!(entry_mode_representable(MODE_DEFAULT | 0x30)); // f32 denorm preserve
-        assert!(!entry_mode_representable(MODE_DEFAULT | 0x1)); // toward +inf
-        assert!(!entry_mode_representable(MODE_DEFAULT | 0x2)); // toward -inf
-        assert!(!entry_mode_representable(MODE_DEFAULT | 0x10)); // flush inputs only
-        assert!(!entry_mode_representable(MODE_DEFAULT & !(1 << 9))); // IEEE off
-        assert!(!entry_mode_representable(MODE_DEFAULT | (1 << 12))); // exceptions
-    }
-
-    #[test]
-    fn only_proven_unchanged_writes_are_accepted() {
-        assert!(unchanged_mode_write(0xab, 0, 4, Some(0xb)));
-        assert!(unchanged_mode_write(0xab, 4, 4, Some(0xa)));
-        assert!(unchanged_mode_write(u32::MAX, 0, 32, Some(u32::MAX)));
-        assert!(!unchanged_mode_write(0xab, 0, 4, Some(0xa)));
-        assert!(!unchanged_mode_write(0xab, 0, 4, None));
-        assert!(!unchanged_mode_write(0, 31, 2, Some(0)));
-        assert!(!unchanged_mode_write(0, 32, 1, Some(0)));
-        assert!(!unchanged_mode_write(0, 0, 0, Some(0)));
-    }
 }
 
 /// Whether `inst` takes the generic path in [`Builder::lower_ext`].
@@ -198,7 +146,11 @@ pub(super) fn needs_ext(b: &Builder, inst: &Inst) -> bool {
             !is_mask_dst(*dst) && !b.is_mask_operand(*src0)
         }
         Inst::VCmp { op, ty, .. } => !simple_cmp(*op, *ty),
-        Inst::SLoadDword { sbase, count, .. } => b.pc_rel.contains_key(sbase) || *count == 2,
+        Inst::SLoadDword { sbase, count, .. } => {
+            b.pc_rel.contains_key(sbase) || *count == 2 || b.may_read_code(*sbase)
+        }
+        // It may read the program's own table (`Builder::global_load_n`).
+        Inst::GlobalLoad { .. } if b.code_table.is_some() => true,
         Inst::GlobalLoad { offset, count, .. } | Inst::GlobalStore { offset, count, .. } => {
             *offset < 0 || matches!(count, 2 | 3)
         }
@@ -234,7 +186,7 @@ fn simple_cmp(op: CmpOp, ty: CmpType) -> bool {
 
 /// The dword words of [`Inst::ConstData`] blocks by dword index.
 pub(super) fn const_words(program: &[DecodedInst]) -> HashMap<u32, u32> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for di in program {
         if let Inst::ConstData { words } = &di.inst {
             for (i, &w) in words.iter().enumerate() {
@@ -243,6 +195,26 @@ pub(super) fn const_words(program: &[DecodedInst]) -> HashMap<u32, u32> {
         }
     }
     map
+}
+
+/// The constant data after a program that takes its own address
+/// (`s_getpc_b64`), as its first dword's index and its words, without the
+/// `s_code_end` padding. `None` for programs that cannot read it.
+pub(super) fn code_table(program: &[DecodedInst]) -> Option<(u32, std::sync::Arc<[u32]>)> {
+    const S_CODE_END: u32 = 0xBF9F_0000;
+    if !program
+        .iter()
+        .any(|di| matches!(di.inst, Inst::SGetPc { .. }))
+    {
+        return None;
+    }
+    program.iter().find_map(|di| match &di.inst {
+        Inst::ConstData { words } => {
+            let len = words.iter().rposition(|&w| w != S_CODE_END)? + 1;
+            Some((di.pc as u32, words[..len].into()))
+        }
+        _ => None,
+    })
 }
 
 impl Builder {
@@ -309,12 +281,12 @@ impl Builder {
         }
     }
 
-    fn e(&mut self, ty: Ty, op: SsaOp) -> ValueId {
+    pub(in crate::ssa) fn e(&mut self, ty: Ty, op: SsaOp) -> ValueId {
         let blk = self.cur_block;
         self.m.emit(blk, ty, op)
     }
 
-    fn alu(&mut self, ty: Ty, op: AluOp, args: &[ValueId]) -> ValueId {
+    pub(in crate::ssa) fn alu(&mut self, ty: Ty, op: AluOp, args: &[ValueId]) -> ValueId {
         self.e(
             ty,
             SsaOp::Alu {
@@ -324,7 +296,7 @@ impl Builder {
         )
     }
 
-    fn k(&mut self, v: u32) -> ValueId {
+    pub(in crate::ssa) fn k(&mut self, v: u32) -> ValueId {
         self.konst(v)
     }
 
@@ -332,24 +304,24 @@ impl Builder {
         self.e(Ty::Bool, SsaOp::ConstBool(v))
     }
 
-    fn add(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn add(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::AddU32(a, b))
     }
 
-    fn sub(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn sub(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::SubU32(a, b))
     }
 
-    fn and(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn and(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::AndU32(a, b))
     }
 
-    fn andk(&mut self, a: ValueId, m: u32) -> ValueId {
+    pub(in crate::ssa) fn andk(&mut self, a: ValueId, m: u32) -> ValueId {
         let m = self.k(m);
         self.and(a, m)
     }
 
-    fn or(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn or(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::OrU32(a, b))
     }
 
@@ -361,20 +333,20 @@ impl Builder {
         self.alu(Ty::U32, AluOp::Not, &[a])
     }
 
-    fn shl(&mut self, a: ValueId, s: ValueId) -> ValueId {
+    pub(in crate::ssa) fn shl(&mut self, a: ValueId, s: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::ShlU32(a, s))
     }
 
-    fn shlk(&mut self, a: ValueId, s: u32) -> ValueId {
+    pub(in crate::ssa) fn shlk(&mut self, a: ValueId, s: u32) -> ValueId {
         let s = self.k(s);
         self.shl(a, s)
     }
 
-    fn shr(&mut self, a: ValueId, s: ValueId) -> ValueId {
+    pub(in crate::ssa) fn shr(&mut self, a: ValueId, s: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::LshrU32(a, s))
     }
 
-    fn shrk(&mut self, a: ValueId, s: u32) -> ValueId {
+    pub(in crate::ssa) fn shrk(&mut self, a: ValueId, s: u32) -> ValueId {
         let s = self.k(s);
         self.shr(a, s)
     }
@@ -383,15 +355,15 @@ impl Builder {
         self.e(Ty::U32, SsaOp::AshrI32(a, s))
     }
 
-    fn mul(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn mul(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::MulU32(a, b))
     }
 
-    fn sel(&mut self, cond: ValueId, t: ValueId, f: ValueId) -> ValueId {
+    pub(in crate::ssa) fn sel(&mut self, cond: ValueId, t: ValueId, f: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::SelectU32 { cond, t, f })
     }
 
-    fn cmpu(&mut self, op: CmpOp, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn cmpu(&mut self, op: CmpOp, a: ValueId, b: ValueId) -> ValueId {
         self.e(
             Ty::Bool,
             SsaOp::Cmp {
@@ -427,25 +399,25 @@ impl Builder {
         )
     }
 
-    fn nz(&mut self, a: ValueId) -> ValueId {
+    pub(in crate::ssa) fn nz(&mut self, a: ValueId) -> ValueId {
         let z = self.k(0);
         self.cmpu(CmpOp::Ne, a, z)
     }
 
-    fn eqk(&mut self, a: ValueId, v: u32) -> ValueId {
+    pub(in crate::ssa) fn eqk(&mut self, a: ValueId, v: u32) -> ValueId {
         let z = self.k(v);
         self.cmpu(CmpOp::Eq, a, z)
     }
 
-    fn lnot(&mut self, a: ValueId) -> ValueId {
+    pub(in crate::ssa) fn lnot(&mut self, a: ValueId) -> ValueId {
         self.e(Ty::Bool, SsaOp::LogicalNot(a))
     }
 
-    fn land(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn land(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::Bool, SsaOp::LogicalAnd(a, b))
     }
 
-    fn lor(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn lor(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::Bool, SsaOp::LogicalOr(a, b))
     }
 
@@ -455,7 +427,7 @@ impl Builder {
         self.sel(c, one, zero)
     }
 
-    fn bfe(&mut self, src: ValueId, offset: u32, width: u32) -> ValueId {
+    pub(in crate::ssa) fn bfe(&mut self, src: ValueId, offset: u32, width: u32) -> ValueId {
         let (o, w) = (self.k(offset), self.k(width));
         self.e(
             Ty::U32,
@@ -467,7 +439,7 @@ impl Builder {
         )
     }
 
-    fn sbfe(&mut self, src: ValueId, offset: u32, width: u32) -> ValueId {
+    pub(in crate::ssa) fn sbfe(&mut self, src: ValueId, offset: u32, width: u32) -> ValueId {
         let (o, w) = (self.k(offset), self.k(width));
         self.e(
             Ty::U32,
@@ -523,38 +495,39 @@ impl Builder {
         self.sel(isz, neg, n)
     }
 
-    fn u2f(&mut self, a: ValueId) -> ValueId {
+    pub(in crate::ssa) fn u2f(&mut self, a: ValueId) -> ValueId {
         self.e(Ty::F32, SsaOp::BitcastU32ToF32(a))
     }
 
-    fn f2u(&mut self, a: ValueId) -> ValueId {
+    pub(in crate::ssa) fn f2u(&mut self, a: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::BitcastF32ToU32(a))
     }
 
-    fn fk(&mut self, v: f32) -> ValueId {
+    pub(in crate::ssa) fn fk(&mut self, v: f32) -> ValueId {
         self.konst_f(v)
     }
 
-    fn fadd(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn fadd(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::F32, SsaOp::AddF32(a, b))
     }
 
-    fn fmul(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn fmul(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::F32, SsaOp::MulF32(a, b))
     }
 
-    fn fmin(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn fmin(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::F32, SsaOp::MinF32(a, b))
     }
 
-    fn fmax(&mut self, a: ValueId, b: ValueId) -> ValueId {
+    pub(in crate::ssa) fn fmax(&mut self, a: ValueId, b: ValueId) -> ValueId {
         self.e(Ty::F32, SsaOp::MaxF32(a, b))
     }
 
     fn fclamp(&mut self, x: ValueId, lo: f32, hi: f32) -> ValueId {
+        // The lower bound first: a NaN gives it, as DX10_CLAMP does.
         let (l, h) = (self.fk(lo), self.fk(hi));
-        let m = self.fmin(x, h);
-        self.fmax(m, l)
+        let m = self.fmax(x, l);
+        self.fmin(m, h)
     }
 
     fn fma(&mut self, a: ValueId, b: ValueId, c: ValueId) -> ValueId {
@@ -574,23 +547,53 @@ impl Builder {
     }
 
     /// Low (or, with `high`, upper) half as an f16, widened to f32.
-    fn half(&mut self, a: ValueId, high: bool) -> ValueId {
+    pub(in crate::ssa) fn half(&mut self, a: ValueId, high: bool) -> ValueId {
         let v = if high { self.shrk(a, 16) } else { a };
         self.e(Ty::F32, SsaOp::HalfToF32(v))
     }
 
     /// `f` as an f16 in the low 16 bits (upper bits zero).
-    fn half_bits(&mut self, f: ValueId) -> ValueId {
+    pub(in crate::ssa) fn half_bits(&mut self, f: ValueId) -> ValueId {
         let z = self.fk(0.0);
         let p = self.e(Ty::U32, SsaOp::PackHalf2x16(f, z));
         self.andk(p, 0xffff)
     }
 
-    fn pack64(&mut self, lo: ValueId, hi: ValueId) -> ValueId {
+    /// `f` moved up half a step of an f16, away from zero, so that packing it
+    /// toward zero (AMD's Windows driver does, and offers no control over it)
+    /// rounds to nearest. Truncating instead darkens what a shader keeps as
+    /// halves from frame to frame. Infinities, NaN and zero stay.
+    pub(super) fn half_rounded(&mut self, f: ValueId) -> ValueId {
+        if (self.m.float_mode >> 2) & 3 == 3 {
+            return f; // the program asked for toward zero
+        }
+        let bits = self.f2u(f);
+        let base = self.andk(bits, 0xff80_0000);
+        let base = self.u2f(base);
+        let step = self.fk(1.0 / 2048.0);
+        self.e(Ty::F32, SsaOp::FmaF32(base, step, f))
+    }
+
+    /// The f32 nearest `f`, toward zero, that is an f16 too.
+    fn toward_zero_f16(&mut self, f: ValueId) -> ValueId {
+        let bits = self.f2u(f);
+        let cut = self.andk(bits, 0xffff_e000);
+        let mag = self.andk(bits, 0x7fff_ffff);
+        let (max, inf) = (self.k(0x477f_e000), self.k(0x7f80_0000));
+        let over = self.cmpu(CmpOp::Gt, mag, max);
+        let finite = self.cmpu(CmpOp::Lt, mag, inf);
+        let over = self.land(over, finite);
+        let sign = self.andk(bits, 0x8000_0000);
+        let top = self.or(sign, max);
+        let r = self.sel(over, top, cut);
+        self.u2f(r)
+    }
+
+    pub(in crate::ssa) fn pack64(&mut self, lo: ValueId, hi: ValueId) -> ValueId {
         self.e(Ty::U64, SsaOp::PackU64 { lo, hi })
     }
 
-    fn lo64(&mut self, v: ValueId) -> ValueId {
+    pub(in crate::ssa) fn lo64(&mut self, v: ValueId) -> ValueId {
         self.e(Ty::U32, SsaOp::UnpackLoU64(v))
     }
 
@@ -598,7 +601,7 @@ impl Builder {
         self.e(Ty::U32, SsaOp::UnpackHiU64(v))
     }
 
-    fn k64(&mut self, v: u64) -> ValueId {
+    pub(in crate::ssa) fn k64(&mut self, v: u64) -> ValueId {
         let (lo, hi) = (self.k(v as u32), self.k((v >> 32) as u32));
         self.pack64(lo, hi)
     }
@@ -625,10 +628,10 @@ impl Builder {
     }
 
     /// Writes a 32-bit SGPR, dropping lane-mask / pc-relative views of it.
-    fn write_sgpr(&mut self, dst: u8, v: ValueId) {
-        self.sgpr.insert(dst, v);
-        self.mask_lanes.remove(&dst);
-        if dst > 0 {
+    pub(in crate::ssa) fn write_sgpr(&mut self, dst: u8, v: ValueId) {
+        self.write_scalar(dst, v);
+        // The upper half of a wave64 mask; a wave32 mask has none.
+        if dst > 0 && self.m.stage_config.console_wave != 32 {
             self.mask_lanes.remove(&(dst - 1));
         }
         self.pc_rel.remove(&dst);
@@ -679,6 +682,21 @@ impl Builder {
         }
     }
 
+    /// The lane mask in a register pair last written as a number: this lane's bit
+    /// of it. The console has one value per register, and the siblings keep only
+    /// that. It read as every lane here, so `s_cselect_b64 s, exec, 0` was a full
+    /// mask whatever SCC said: the light clustering dropped each light it had
+    /// found.
+    pub(super) fn lane_of_number(&mut self, s: u8) -> ValueId {
+        let lo = self.read_sgpr(s);
+        if self.m.stage_config.console_wave == 32 {
+            return self.own_bit_u32(lo);
+        }
+        let hi = self.read_sgpr(s.wrapping_add(1));
+        let bits = self.pack64(lo, hi);
+        self.alu(Ty::Bool, AluOp::LaneBit, &[bits])
+    }
+
     /// Writes a 64-bit scalar result: VCC / EXEC take it as lane bits.
     fn write_u64(&mut self, dst: u8, v: ValueId) {
         if is_mask_dst(dst) {
@@ -710,7 +728,7 @@ impl Builder {
     }
 
     /// Combines two lane bits with a [`MaskOp`] (`a` = source, `b` = EXEC).
-    fn mask_op(&mut self, op: MaskOp, a: ValueId, b: ValueId) -> ValueId {
+    pub(super) fn mask_op(&mut self, op: MaskOp, a: ValueId, b: ValueId) -> ValueId {
         match op {
             MaskOp::And => self.land(a, b),
             MaskOp::Or => self.lor(a, b),
@@ -811,6 +829,86 @@ impl Builder {
                 )
             })
             .collect()
+    }
+
+    /// As [`Builder::bda_load_n`] for the lanes EXEC has on, from the table
+    /// after the program's code where the address lies in it. `s_getpc_b64`
+    /// gives a byte offset in the code here, and no title memory lies below 4
+    /// GiB, so such an address has a high half of 0.
+    pub(super) fn global_load_n(&mut self, addr: ValueId, byte_offset: u32, n: u8) -> Vec<ValueId> {
+        if self.code_table.is_none() {
+            return self.load_where(None, |b| b.bda_load_n(addr, byte_offset, n));
+        }
+        let (inside, words) = self.code_dwords(addr, byte_offset, n);
+        let outside = self.lnot(inside);
+        let memory = self.load_where(Some(outside), |b| b.bda_load_n(addr, byte_offset, n));
+        words
+            .into_iter()
+            .zip(memory)
+            .map(|(word, m)| self.sel(inside, word, m))
+            .collect()
+    }
+
+    /// Whether the address in the SGPR pair `sbase` may lie in the program's
+    /// own table, at a place only known when it runs.
+    fn may_read_code(&self, sbase: u8) -> bool {
+        self.code_table.is_some()
+            && match self.sgpr.get(&sbase) {
+                Some(v) => self.m.from_code.contains(v),
+                None => self
+                    .local_slots
+                    .get(&LoopReg::S(sbase))
+                    .is_some_and(|slot| self.m.from_code_slots.contains(slot)),
+            }
+    }
+
+    /// As [`Self::global_load_n`] for a scalar load: its result is every
+    /// lane's, whatever EXEC is. (Read as title memory, the neighbour
+    /// offsets of the title's cloud rebuild were all 0: each texel looked at
+    /// itself 17 times and none beside a near object found the sky's.)
+    fn scalar_code_load(&mut self, addr: ValueId, byte_offset: u32, n: u8) -> Vec<ValueId> {
+        let (inside, words) = self.code_dwords(addr, byte_offset, n);
+        let outside = self.lnot(inside);
+        let all = std::mem::replace(&mut self.exec_is_all_true, true);
+        let memory = self.load_where(Some(outside), |b| b.bda_load_n(addr, byte_offset, n));
+        self.exec_is_all_true = all;
+        words
+            .into_iter()
+            .zip(memory)
+            .map(|(word, m)| self.sel(inside, word, m))
+            .collect()
+    }
+
+    /// Whether `addr + byte_offset` lies in the table after the program's
+    /// code, and the `n` dwords there (its last one past its end).
+    fn code_dwords(&mut self, addr: ValueId, byte_offset: u32, n: u8) -> (ValueId, Vec<ValueId>) {
+        let (first, table) = self.code_table.clone().expect("asked by the caller");
+        let (lo, hi) = (self.lo64(addr), self.hi64(addr));
+        let low = self.eqk(hi, 0);
+        let start = self.k((first * 4).wrapping_sub(byte_offset));
+        let rel = self.sub(lo, start);
+        let last = self.k(table.len() as u32 - 1);
+        let len = self.k(table.len() as u32);
+        let two = self.k(2);
+        let base = self.shr(rel, two);
+        // Judged by the first dword: a load does not straddle the table's start.
+        let below = self.cmpu(CmpOp::Lt, base, len);
+        let inside = self.land(low, below);
+        let words = (0..u32::from(n))
+            .map(|k| {
+                let k = self.k(k);
+                let at = self.add(base, k);
+                let index = self.umin(at, last);
+                self.e(
+                    Ty::U32,
+                    SsaOp::CodeDword {
+                        table: table.clone(),
+                        index,
+                    },
+                )
+            })
+            .collect();
+        (inside, words)
     }
 
     /// Stores `vals` at `addr + byte_offset`, one dword each unless four.
@@ -967,8 +1065,11 @@ impl Builder {
         match ty {
             CmpType::F64 => self.cmp_f64(op, src0, src1),
             CmpType::I64 | CmpType::U64 => {
-                let a = self.read_v64(src0);
-                let b = self.read_v64(src1);
+                let (a, b) = if ty == CmpType::I64 {
+                    (self.read_i64(src0), self.read_i64(src1))
+                } else {
+                    (self.read_v64(src0), self.read_v64(src1))
+                };
                 let lt = if ty == CmpType::I64 {
                     AluOp::SLt64
                 } else {
@@ -1003,7 +1104,9 @@ impl Builder {
                 self.e(Ty::Bool, SsaOp::Cmp { op, ty: t, a, b })
             }
             CmpType::F16 if op == CmpOp::Class => {
+                self.src16 = true;
                 let a = self.read_op_u32(src0);
+                self.src16 = false;
                 let m = self.read_op_u32(src1);
                 self.class_test(a, m, 5, 10)
             }
@@ -1013,8 +1116,10 @@ impl Builder {
                 self.class_test(a, m, 8, 23)
             }
             CmpType::F16 | CmpType::F32 => {
+                self.src16 = ty == CmpType::F16;
                 let a = self.read_op_u32(src0);
                 let b = self.read_op_u32(src1);
+                self.src16 = false;
                 let (fa, fb) = if ty == CmpType::F16 {
                     (self.half(a, false), self.half(b, false))
                 } else {
@@ -1182,6 +1287,7 @@ impl Builder {
                 let lo = self.k(*next_byte);
                 let hi = self.k(0);
                 self.write_sgpr(*dst, lo);
+                self.m.from_code.insert(lo);
                 self.write_sgpr(dst.wrapping_add(1), hi);
                 self.pc_rel.insert(*dst, *next_byte);
             }
@@ -1191,10 +1297,7 @@ impl Builder {
                 sbase,
                 offset,
                 soffset,
-            } if self.pc_rel.contains_key(sbase) => {
-                if soffset.is_some() {
-                    return unsupported("s_getpc-relative load with an SGPR offset");
-                }
+            } if self.pc_rel.contains_key(sbase) && soffset.is_none() => {
                 let base = self.pc_rel[sbase].wrapping_add(*offset as u32);
                 for k in 0..*count {
                     let dw = base / 4 + u32::from(k);
@@ -1223,7 +1326,15 @@ impl Builder {
                     addr = self.e(Ty::U64, SsaOp::AddU64(addr, s_off64));
                 }
                 let (addr, off) = self.offset_addr(addr, *offset);
-                let vals = self.bda_load_n(addr, off, *count);
+                let from = self.m.next_id;
+                let vals = if self.may_read_code(*sbase) {
+                    self.scalar_code_load(addr, off, *count)
+                } else {
+                    self.bda_load_n(addr, off, *count)
+                };
+                // Every load made here (a lane extract among them is no load).
+                let made = (from..self.m.next_id).map(ValueId);
+                self.m.scalar_loads.extend(made);
                 for (k, v) in vals.into_iter().enumerate() {
                     self.write_sgpr(dst + k as u8, v);
                 }
@@ -1237,7 +1348,8 @@ impl Builder {
             } => {
                 let addr = self.build_bda_addr(*vaddr, *saddr);
                 let (addr, off) = self.offset_addr(addr, *offset);
-                let vals = self.bda_load_n(addr, off, *count);
+                // Only lanes EXEC has on may load.
+                let vals = self.global_load_n(addr, off, *count);
                 for (k, v) in vals.into_iter().enumerate() {
                     self.write_vgpr(dst + k as u8, v);
                 }
@@ -1266,7 +1378,8 @@ impl Builder {
                 ..
             } => {
                 let addr = self.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
-                let vals = self.bda_load_n(addr, 0, *count);
+                let inside = self.mubuf_in_range(*srsrc, *vaddr, *offset, *offen, *idxen);
+                let vals = self.load_where(Some(inside), |b| b.bda_load_n(addr, 0, *count));
                 for (k, v) in vals.into_iter().enumerate() {
                     self.write_vgpr(dst + k as u8, v);
                 }
@@ -1284,7 +1397,10 @@ impl Builder {
             } => {
                 let addr = self.build_mubuf_addr(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen);
                 let vals: Vec<_> = (0..*count).map(|k| self.read_vgpr(vdata + k)).collect();
-                self.guarded(|b| b.bda_store_n(addr, 0, vals));
+                let four = self.k(4);
+                let inside = self
+                    .mubuf_store_in_range(*srsrc, *vaddr, *soffset, *offset, *offen, *idxen, four);
+                self.store_where(Some(inside), |b| b.bda_store_n(addr, 0, vals));
             }
             Inst::GlobalLoadSub {
                 dst,
@@ -1302,7 +1418,7 @@ impl Builder {
                 let lo = self.lo64(ea);
                 let byte = self.andk(lo, 3);
                 let sh = self.shlk(byte, 3);
-                let v = self.bda_load_n(aligned, 0, 1)[0];
+                let v = self.global_load_n(aligned, 0, 1)[0];
                 let w = self.k(u32::from(*bytes) * 8);
                 let r = if *signed {
                     self.e(
@@ -1599,12 +1715,9 @@ impl Builder {
                 src1,
             } => {
                 let cmp = self.cmp_lane(*op, *ty, *src0, *src1);
+                let cmp = self.active_lanes(cmp);
                 let dst_reg = dst.unwrap_or(106);
                 self.write_mask_lane(dst_reg, cmp);
-                if wave.whole_live_pcs.contains(&pc) && dst_reg == 106 {
-                    let ballot = self.e(Ty::U64, SsaOp::WaveBallot64(cmp));
-                    self.vcc_ballot64 = Some(ballot);
-                }
             }
             Inst::VCmpx { op, ty, src0, src1 } => {
                 let cmp = self.cmp_lane(*op, *ty, *src0, *src1);
@@ -1621,21 +1734,35 @@ impl Builder {
                 opsel,
             } => self.lower_valu(pc, *op, *dst, *sdst, *src, *mods, *opsel)?,
             Inst::Vop3Mod { mods, inner } => {
-                self.read_mods = Some((*mods, 0));
-                let before = self.vgpr.clone();
-                let r = self.lower_inner(di, inner, wave, opts);
-                self.read_mods = None;
-                r?;
-                if mods.clamp || mods.omod != 0 {
-                    for (reg, v) in self.changed_vgprs(&before) {
-                        let f = self.u2f(v);
-                        let f = self.out_mods(f, *mods);
-                        let u = self.f2u(f);
-                        self.vgpr.insert(reg, u);
+                match (&**inner, mods.clamp) {
+                    // `clamp` on the no-carry integer forms saturates.
+                    (Inst::VAddU32 { dst, src0, src1 }, true) => {
+                        let (x, y) = (self.read_op_u32(*src0), self.read_op_u32(*src1));
+                        let r = self.add_saturate(x, y, false);
+                        self.write_vgpr(*dst, r);
+                    }
+                    (Inst::VSubU32 { dst, src0, src1 }, true) => {
+                        let (x, y) = (self.read_op_u32(*src0), self.read_op_u32(*src1));
+                        let top = self.umax(x, y);
+                        let r = self.sub(top, y);
+                        self.write_vgpr(*dst, r);
+                    }
+                    _ => {
+                        self.read_mods = Some((*mods, 0));
+                        self.result_mods = float_result(inner).then_some(ResultMods {
+                            float: Some(*mods),
+                            place: None,
+                        });
+                        let r = self.lower_inner(di, inner, wave, opts);
+                        self.read_mods = None;
+                        self.result_mods = None;
+                        r?;
                     }
                 }
             }
-            Inst::LaneMod { m, inner } => self.lower_lane_mod(di, *m, inner, wave, opts)?,
+            Inst::LaneMod { m, rev, inner } => {
+                self.lower_lane_mod(di, *m, *rev, inner, wave, opts)?;
+            }
             other => {
                 // Routed here by `needs_ext` but handled above in every case.
                 let _ = other;
@@ -1654,13 +1781,11 @@ impl Builder {
                 self.m.float_mode = m;
                 Ok(())
             }
-            // XSEmu (`translate/hwreg.rs`): rounding may be written anywhere,
-            // denormals only in the prologue (later writes keep them), fp32
-            // rounding stays the host's nearest-even. A constant mid-shader
-            // write that changes only the fp16/fp64 rounding (bits 2-3) of
-            // the entry mode is taken: fp16 results here round to nearest
-            // (XSEmu narrows them by the mode, `f16.rs`), at most a last-bit
-            // difference, where refusing it left the pipeline out.
+            // Rounding may be written anywhere, denormals only in the prologue (later writes keep
+            // them), fp32 rounding stays the host's nearest-even. A constant mid-shader write that
+            // changes only the fp16/fp64 rounding (bits 2-3) of the entry mode is taken: fp16
+            // results here round to nearest, at most a last-bit difference, where refusing it left
+            // the pipeline out.
             Some(m) if mid_shader_mode_accepted(self.m.float_mode, m) => {
                 self.float_mode = m;
                 Ok(())
@@ -1688,19 +1813,8 @@ impl Builder {
         self.lower_non_branch_inst(&sub, wave, opts)
     }
 
-    fn changed_vgprs(&self, before: &HashMap<u8, ValueId>) -> Vec<(u8, ValueId)> {
-        let mut out: Vec<_> = self
-            .vgpr
-            .iter()
-            .filter(|(r, v)| before.get(r) != Some(v))
-            .map(|(r, v)| (*r, *v))
-            .collect();
-        out.sort_by_key(|(r, _)| *r);
-        out
-    }
-
     /// VOP3 output modifiers: `omod` scale, then `clamp` to `[0, 1]`.
-    fn out_mods(&mut self, f: ValueId, mods: Vop3Mods) -> ValueId {
+    pub(crate) fn out_mods(&mut self, f: ValueId, mods: Vop3Mods) -> ValueId {
         let f = match mods.omod {
             1 => {
                 let k = self.fk(2.0);
@@ -1723,53 +1837,176 @@ impl Builder {
         }
     }
 
+    /// [`Self::out_mods`] of a 16-bit result: the scale is ignored while the
+    /// program keeps 16-bit denormals, as the title's do.
+    pub(crate) fn half_mods(&mut self, f: ValueId, mut mods: Vop3Mods) -> ValueId {
+        if self.m.float_mode & 0xc0 == 0xc0 {
+            mods.omod = 0;
+        }
+        self.out_mods(f, mods)
+    }
+
     /// Applies VOP3 `abs` / `neg` of source `i` to f32 bits.
-    fn in_mods(&mut self, bits: ValueId, mods: Vop3Mods, i: u8) -> ValueId {
+    pub(crate) fn in_mods(&mut self, bits: ValueId, mods: Vop3Mods, i: u8) -> ValueId {
         let mut v = bits;
         if mods.abs & (1 << i) != 0 {
-            v = self.andk(v, 0x7fff_ffff);
+            v = self.andk(v, if self.src16 { 0x7fff } else { 0x7fff_ffff });
         }
         if mods.neg & (1 << i) != 0 {
-            let s = self.k(0x8000_0000);
+            let s = self.k(if self.src16 { 0x8000 } else { 0x8000_0000 });
             v = self.xor(v, s);
         }
         v
+    }
+
+    /// `val` as the instruction's modifiers leave it: scaled and clamped,
+    /// then put in the bytes SDWA names. (Done on the merged register, after
+    /// the lanes EXEC has off had taken their old value back, it clamped and
+    /// scaled what those lanes held.)
+    pub(super) fn modified_result(&mut self, dst: u8, val: ValueId, m: ResultMods) -> ValueId {
+        let mut v = val;
+        if let Some(mods) = m.float
+            && (mods.clamp || mods.omod != 0)
+        {
+            let f = self.u2f(v);
+            let f = self.out_mods(f, mods);
+            v = self.f2u(f);
+        }
+        let Some((sel, unused)) = m.place else {
+            return v;
+        };
+        let (off, width) = match sel {
+            0..=3 => (u32::from(sel) * 8, 8),
+            4 | 5 => (u32::from(sel - 4) * 16, 16),
+            _ => return v,
+        };
+        let field = self.bfe(v, 0, width);
+        let placed = self.shlk(field, off);
+        match unused {
+            2 => {
+                let old = self.read_vgpr(dst);
+                let mask = (((1u64 << width) - 1) as u32) << off;
+                let keep = self.andk(old, !mask);
+                self.or(keep, placed)
+            }
+            1 if off + width < 32 => {
+                let s = self.sbfe(v, 0, width);
+                self.shlk(s, off)
+            }
+            _ => placed,
+        }
+    }
+
+    /// Whether EXEC has lane `from` on, where a cross-lane read depends on it.
+    pub(super) fn source_lane_on(
+        &mut self,
+        from: ValueId,
+        fetch_inactive: bool,
+    ) -> Option<ValueId> {
+        if fetch_inactive || self.exec_is_all_true {
+            return None;
+        }
+        let on = self.exec_lane;
+        let val = self.b2u(on);
+        let on = self.e(Ty::U32, SsaOp::WaveShuffle { val, lane: from });
+        Some(self.nz(on))
+    }
+
+    /// Zero for the lanes that the `ds_swizzle_b32` `op` makes gives the value
+    /// `res` of a lane EXEC has off, `res` for the others.
+    pub(super) fn zero_from_inactive(
+        &mut self,
+        op: impl Fn(ValueId) -> SsaOp,
+        res: ValueId,
+    ) -> ValueId {
+        if self.exec_is_all_true {
+            return res;
+        }
+        let on = self.exec_lane;
+        let value = self.b2u(on);
+        let on = self.e(Ty::U32, op(value));
+        let cond = self.nz(on);
+        let f = self.konst(0);
+        self.e(Ty::U32, SsaOp::SelectU32 { cond, t: res, f })
+    }
+
+    /// A 64-bit source of a signed integer op, whose literal sign-extends.
+    fn read_i64(&mut self, op: Operand) -> ValueId {
+        match op {
+            Operand::Literal(l) => self.k64(i64::from(l as i32) as u64),
+            _ => self.read_v64(op),
+        }
+    }
+
+    /// What the sources of `inner`, in encoding order, read instead of their
+    /// registers, in the order the lowering reads them.
+    fn override_sources(&mut self, inner: &Inst, rev: bool, values: Vec<(Operand, ValueId)>) {
+        self.src_override = values;
+        if rev {
+            self.src_override.reverse();
+        }
+        debug_assert!(self.src_override.len() <= vop_srcs_of(inner).len());
     }
 
     fn lower_lane_mod(
         &mut self,
         di: &DecodedInst,
         m: LaneMod,
+        rev: bool,
         inner: &Inst,
         wave: &WaveAnalysis,
         opts: &BuildOptions,
     ) -> Result<(), LowerError> {
-        let src0 = vop_src0_of(inner);
+        let mut srcs = vop_srcs_of(inner);
+        srcs.truncate(2);
+        if rev {
+            srcs.reverse();
+        }
+        let saved = (self.exec_lane, self.exec_is_all_true);
+        let mut values = Vec::new();
+        let mut inner = inner.clone();
         match m {
-            LaneMod::Dpp16 {
-                ctrl,
-                bound_ctrl,
-                row_mask,
-                bank_mask,
-                src0_neg,
-                src0_abs,
-                ..
-            } => {
-                let Some(Operand::Vgpr(v)) = src0 else {
+            LaneMod::Dpp16 { .. } | LaneMod::Dpp8 { .. } => {
+                let Some(&Operand::Vgpr(v)) = srcs.first() else {
                     return Err(LowerError::Unsupported {
                         pc: di.pc,
                         desc: "DPP on a non-VGPR source",
                     });
                 };
-                let c = u32::from(ctrl);
-                if matches!(c, 0x130..=0x13f | 0x142 | 0x143 | 0x100 | 0x110 | 0x120) || c > 0x16f {
-                    return Err(LowerError::Unsupported {
-                        pc: di.pc,
-                        desc: "DPP control GFX10 does not define",
-                    });
-                }
                 let lane = self.alu(Ty::U32, AluOp::SubgroupLane, &[]);
-                let (src_lane, valid) = self.dpp_source(lane, c);
+                let (src_lane, mut valid, fetch_inactive) = match m {
+                    LaneMod::Dpp16 {
+                        ctrl,
+                        fetch_inactive,
+                        ..
+                    } => {
+                        let c = u32::from(ctrl);
+                        if matches!(c, 0x130..=0x13f | 0x142 | 0x143 | 0x100 | 0x110 | 0x120)
+                            || c > 0x16f
+                        {
+                            return Err(LowerError::Unsupported {
+                                pc: di.pc,
+                                desc: "DPP control GFX10 does not define",
+                            });
+                        }
+                        let (l, valid) = self.dpp_source(lane, c);
+                        (l, valid, fetch_inactive)
+                    }
+                    LaneMod::Dpp8 {
+                        sel,
+                        fetch_inactive,
+                    } => {
+                        let i = self.andk(lane, 7);
+                        let k3 = self.k(3);
+                        let i3 = self.mul(i, k3);
+                        let ks = self.k(sel);
+                        let s = self.shr(ks, i3);
+                        let pick = self.andk(s, 7);
+                        let base = self.andk(lane, !7);
+                        (self.or(base, pick), self.kb(true), fetch_inactive)
+                    }
+                    LaneMod::Sdwa { .. } => unreachable!("matched above"),
+                };
                 let val = self.read_vgpr(v);
                 let shuffled = self.e(
                     Ty::U32,
@@ -1778,57 +2015,67 @@ impl Builder {
                         lane: src_lane,
                     },
                 );
+                if let Some(on) = self.source_lane_on(src_lane, fetch_inactive) {
+                    // A lane EXEC has off reads as an invalid one.
+                    valid = self.land(valid, on);
+                }
                 let zero = self.k(0);
                 let mut x = self.sel(valid, shuffled, zero);
-                let mods = Vop3Mods {
-                    abs: u8::from(src0_abs),
-                    neg: u8::from(src0_neg),
-                    ..Default::default()
-                };
-                x = self.in_mods(x, mods, 0);
-                // Lanes a disabled row / bank, or an invalid read without
-                // `bound_ctrl`, leave their destination unchanged.
-                let mut write = if bound_ctrl { self.kb(true) } else { valid };
-                if row_mask != 0xf || bank_mask != 0xf {
-                    let l64 = self.alu(Ty::U32, AluOp::LaneId64, &[]);
-                    let row = self.bfe(l64, 4, 2);
-                    let bank = self.bfe(l64, 2, 2);
-                    let rm = self.k(u32::from(row_mask));
-                    let bm = self.k(u32::from(bank_mask));
-                    let rs = self.shr(rm, row);
-                    let bs = self.shr(bm, bank);
-                    let rb = self.and(rs, bs);
-                    let rb = self.andk(rb, 1);
-                    let en = self.nz(rb);
-                    write = self.land(write, en);
+                let mut write = None;
+                let mut second = Vop3Mods::default();
+                if let LaneMod::Dpp16 {
+                    bound_ctrl,
+                    row_mask,
+                    bank_mask,
+                    src0_neg,
+                    src0_abs,
+                    src1_neg,
+                    src1_abs,
+                    ..
+                } = m
+                {
+                    let mods = Vop3Mods {
+                        abs: u8::from(src0_abs),
+                        neg: u8::from(src0_neg),
+                        ..Default::default()
+                    };
+                    second = Vop3Mods {
+                        abs: u8::from(src1_abs),
+                        neg: u8::from(src1_neg),
+                        ..Default::default()
+                    };
+                    self.src16 = f16_source(&inner, 0);
+                    x = self.in_mods(x, mods, 0);
+                    // Lanes a disabled row / bank, or an invalid read without
+                    // `bound_ctrl`, leave their destination unchanged.
+                    let mut wr = if bound_ctrl { self.kb(true) } else { valid };
+                    if row_mask != 0xf || bank_mask != 0xf {
+                        let l64 = self.alu(Ty::U32, AluOp::LaneId64, &[]);
+                        let row = self.bfe(l64, 4, 2);
+                        let bank = self.bfe(l64, 2, 2);
+                        let rm = self.k(u32::from(row_mask));
+                        let bm = self.k(u32::from(bank_mask));
+                        let rs = self.shr(rm, row);
+                        let bs = self.shr(bm, bank);
+                        let rb = self.and(rs, bs);
+                        let rb = self.andk(rb, 1);
+                        let en = self.nz(rb);
+                        wr = self.land(wr, en);
+                    }
+                    write = Some(wr);
                 }
-                self.with_override(Operand::Vgpr(v), x, Some(write), di, inner, wave, opts)
-            }
-            LaneMod::Dpp8 { sel } => {
-                let Some(Operand::Vgpr(v)) = src0 else {
-                    return Err(LowerError::Unsupported {
-                        pc: di.pc,
-                        desc: "DPP on a non-VGPR source",
-                    });
-                };
-                let lane = self.alu(Ty::U32, AluOp::SubgroupLane, &[]);
-                let i = self.andk(lane, 7);
-                let k3 = self.k(3);
-                let i3 = self.mul(i, k3);
-                let ks = self.k(sel);
-                let s = self.shr(ks, i3);
-                let pick = self.andk(s, 7);
-                let base = self.andk(lane, !7);
-                let src_lane = self.or(base, pick);
-                let val = self.read_vgpr(v);
-                let x = self.e(
-                    Ty::U32,
-                    SsaOp::WaveShuffle {
-                        val,
-                        lane: src_lane,
-                    },
-                );
-                self.with_override(Operand::Vgpr(v), x, None, di, inner, wave, opts)
+                values.push((Operand::Vgpr(v), x));
+                if let Some(&op) = srcs.get(1) {
+                    self.src16 = f16_source(&inner, 1);
+                    let y = self.read_op_u32(op);
+                    let y = self.in_mods(y, second, 0);
+                    values.push((op, y));
+                }
+                self.src16 = false;
+                if let Some(wr) = write {
+                    self.exec_lane = self.land(saved.0, wr);
+                    self.exec_is_all_true = false;
+                }
             }
             LaneMod::Sdwa {
                 dst_sel,
@@ -1842,78 +2089,56 @@ impl Builder {
                 src1_neg,
                 src1_abs,
                 clamp,
+                omod,
             } => {
-                let srcs = vop_srcs_of(inner);
-                let mut overrides = Vec::new();
-                for (i, op) in srcs.iter().enumerate().take(2) {
+                for (i, op) in srcs.iter().enumerate() {
                     let (sel, sext, neg, abs) = if i == 0 {
                         (src0_sel, src0_sext, src0_neg, src0_abs)
                     } else {
                         (src1_sel, src1_sext, src1_neg, src1_abs)
                     };
-                    if sel == 6 && !neg && !abs {
-                        continue;
-                    }
+                    self.src16 = f16_source(&inner, i);
                     let raw = self.read_op_u32(*op);
-                    let mut x = self.sdwa_select(raw, sel, sext);
+                    let x = self.sdwa_select(raw, sel, sext);
                     let mods = Vop3Mods {
                         abs: u8::from(abs),
                         neg: u8::from(neg),
                         ..Default::default()
                     };
-                    x = self.in_mods(x, mods, 0);
-                    overrides.push((*op, x));
+                    let x = self.in_mods(x, mods, 0);
+                    self.src16 = false;
+                    values.push((*op, x));
                 }
-                let before = self.vgpr.clone();
-                self.src_override = overrides;
-                let r = self.lower_inner(di, inner, wave, opts);
-                self.src_override.clear();
-                r?;
-                for (reg, new) in self.changed_vgprs(&before) {
-                    let mut new = new;
-                    if clamp {
-                        let f = self.u2f(new);
-                        let f = self.fclamp(f, 0.0, 1.0);
-                        new = self.f2u(f);
+                let mut float = None;
+                match &mut inner {
+                    // These scale and clamp as their VOP3 form does.
+                    Inst::Valu { mods, .. } => {
+                        mods.clamp = clamp;
+                        mods.omod = omod;
                     }
-                    if (dst_sel == 4 || dst_sel == 6) && dst_unused == 1 {
-                        // SDWA 16-bit `dst_unused == 1` (SEXT) for WORD_0 (4) or DWORD (6):
-                        // explicit `(x << 16) >>a 16` sign-extension instead of zero-padding.
-                        let shl = self.shlk(new, 16);
-                        let k16 = self.k(16);
-                        let sext = self.e(Ty::U32, SsaOp::AshrI32(shl, k16));
-                        self.vgpr.insert(reg, sext);
-                        continue;
+                    i if float_result(i) => {
+                        float = Some(Vop3Mods {
+                            clamp,
+                            omod,
+                            ..Default::default()
+                        });
                     }
-                    if dst_sel == 6 {
-                        self.vgpr.insert(reg, new);
-                        continue;
-                    }
-                    let (off, width) = match dst_sel {
-                        0..=3 => (u32::from(dst_sel) * 8, 8),
-                        _ => (u32::from(dst_sel - 4) * 16, 16),
-                    };
-                    let field = self.bfe(new, 0, width);
-                    let placed = self.shlk(field, off);
-                    let merged = match dst_unused {
-                        2 => {
-                            let old = before.get(&reg).copied().unwrap_or_else(|| self.k(0));
-                            let m = self.k((((1u64 << width) - 1) as u32) << off);
-                            let nm = self.not(m);
-                            let keep = self.and(old, nm);
-                            self.or(keep, placed)
-                        }
-                        1 if off + width < 32 => {
-                            let s = self.sbfe(new, 0, width);
-                            self.shlk(s, off)
-                        }
-                        _ => placed,
-                    };
-                    self.vgpr.insert(reg, merged);
+                    _ => {}
                 }
-                Ok(())
+                self.result_mods = Some(ResultMods {
+                    float,
+                    place: Some((dst_sel, dst_unused)),
+                });
             }
         }
+        self.override_sources(&inner, rev, values);
+        let r = self.lower_inner(di, &inner, wave, opts);
+        self.src_override.clear();
+        self.result_mods = None;
+        if matches!(m, LaneMod::Dpp16 { .. }) && !matches!(inner, Inst::VCmpx { .. }) {
+            (self.exec_lane, self.exec_is_all_true) = saved;
+        }
+        r
     }
 
     /// Source lane (subgroup-relative) and whether it is in range for a
@@ -1985,34 +2210,6 @@ impl Builder {
         } else {
             self.bfe(x, off, width)
         }
-    }
-
-    /// Lowers `inner` with `src` reading `value`; with `write`, only lanes
-    /// where it holds update their destination.
-    #[allow(clippy::too_many_arguments)]
-    fn with_override(
-        &mut self,
-        src: Operand,
-        value: ValueId,
-        write: Option<ValueId>,
-        di: &DecodedInst,
-        inner: &Inst,
-        wave: &WaveAnalysis,
-        opts: &BuildOptions,
-    ) -> Result<(), LowerError> {
-        let saved = (self.exec_lane, self.exec_is_all_true);
-        if let Some(wr) = write {
-            self.exec_lane = self.land(saved.0, wr);
-            self.exec_is_all_true = false;
-        }
-        self.src_override = vec![(src, value)];
-        let r = self.lower_inner(di, inner, wave, opts);
-        self.src_override.clear();
-        if write.is_some() {
-            self.exec_lane = saved.0;
-            self.exec_is_all_true = saved.1;
-        }
-        r
     }
 
     fn lower_salu(&mut self, op: SaluOp, dst: u8, src0: Operand, src1: Operand) {
@@ -2108,8 +2305,17 @@ impl Builder {
                         self.not(x)
                     }
                 };
-                self.set_scc_nz(r);
-                r
+                let mop = match op {
+                    S::Andn2B32 => MaskOp::AndN2,
+                    S::Orn2B32 => MaskOp::OrN2,
+                    S::NandB32 => MaskOp::Nand,
+                    S::NorB32 => MaskOp::Nor,
+                    _ => MaskOp::Xnor,
+                };
+                let lane = self.write_logic_b32(dst, mop, src0, Some(src1), r);
+                self.pc_rel.remove(&dst);
+                self.set_scc_logic(r, lane);
+                return;
             }
             S::NandB64 | S::NorB64 | S::XnorB64 => {
                 let mop = match op {
@@ -2260,8 +2466,11 @@ impl Builder {
             }
             S::NotB32 => {
                 let r = self.not(a);
-                self.set_scc_nz(r);
-                r
+                let ones = Some(Operand::InlineInt(-1));
+                let lane = self.write_logic_b32(dst, MaskOp::Nand, src0, ones, r);
+                self.pc_rel.remove(&dst);
+                self.set_scc_logic(r, lane);
+                return;
             }
             S::WqmB32 => {
                 let r = self.wqm32(a);
@@ -2455,6 +2664,12 @@ impl Builder {
     }
 
     fn write_half(&mut self, dst: u8, v16: ValueId, high: bool) {
+        if self.result_mods.is_some_and(|m| m.place.is_some()) {
+            // SDWA places the half itself.
+            let v = self.andk(v16, 0xffff);
+            self.write_vgpr(dst, v);
+            return;
+        }
         let old = self.read_vgpr(dst);
         let r = if high {
             let keep = self.andk(old, 0xffff);
@@ -2474,6 +2689,7 @@ impl Builder {
         if d == 124 || d == 125 {
             return; // null
         }
+        let c = self.active_lanes(c);
         self.write_mask_lane(d, c);
     }
 
@@ -2501,7 +2717,15 @@ impl Builder {
             _ => {}
         }
         // Raw sources (16-bit ops read the half OP_SEL picks).
-        let raw: Vec<ValueId> = src.iter().map(|&s| self.read_op_u32(s)).collect();
+        let raw: Vec<ValueId> = (0..)
+            .zip(&src)
+            .map(|(i, &s)| {
+                self.src16 = f16_operand(op, i);
+                let v = self.read_op_u32(s);
+                self.src16 = false;
+                v
+            })
+            .collect();
         let hi = |i: u8| opsel & (1 << i) != 0;
         let h = |s: &mut Self, i: usize| {
             let v = if hi(i as u8) {
@@ -2527,7 +2751,7 @@ impl Builder {
             s.write_vgpr(dst, u);
         };
         let out_h = |s: &mut Self, x: ValueId| {
-            let x = s.out_mods(x, mods);
+            let x = s.half_mods(x, mods);
             let u = s.half_bits(x);
             s.write_half(dst, u, hi(3));
         };
@@ -2606,7 +2830,8 @@ impl Builder {
             }
             V::CvtF16F32 => {
                 let x = f(self, 0);
-                let x = self.out_mods(x, mods);
+                let x = self.half_mods(x, mods);
+                let x = self.half_rounded(x);
                 let u = self.half_bits(x);
                 self.write_half(dst, u, hi(3))
             }
@@ -2841,7 +3066,7 @@ impl Builder {
             }
             V::CvtPkrtzF16F32 => {
                 let (x, y) = (f(self, 0), f(self, 1));
-                // Round-to-nearest packing; RTZ differs by at most one ulp.
+                let (x, y) = (self.toward_zero_f16(x), self.toward_zero_f16(y));
                 let r = self.e(Ty::U32, SsaOp::PackHalf2x16(x, y));
                 out_u(self, r)
             }
@@ -3073,14 +3298,18 @@ impl Builder {
                     *slot = acc;
                 }
                 if op == V::MqsadU32U8 {
-                    for (k, &s) in sums.iter().enumerate() {
+                    // Every accumulator before any result: `dst` may overlap.
+                    let mut out = [c; 4];
+                    for (k, (&s, r)) in sums.iter().zip(&mut out).enumerate() {
                         let ck = match src[2] {
                             Operand::Vgpr(v) => self.read_vgpr(v.wrapping_add(k as u8)),
                             Operand::Sgpr(sg) => self.read_sgpr(sg.wrapping_add(k as u8)),
                             _ => c,
                         };
-                        let r = self.add(s, ck);
-                        self.write_vgpr(dst.wrapping_add(k as u8), r);
+                        *r = self.add(s, ck);
+                    }
+                    for (k, r) in (0u8..).zip(out) {
+                        self.write_vgpr(dst.wrapping_add(k), r);
                     }
                 } else {
                     let c_lo = c;
@@ -3197,7 +3426,11 @@ impl Builder {
                 out_u(self, r)
             }
             V::LshlrevB64 | V::LshrrevB64 | V::AshrrevI64 => {
-                let v = self.read_v64(src[1]);
+                let v = if op == V::AshrrevI64 {
+                    self.read_i64(src[1])
+                } else {
+                    self.read_v64(src[1])
+                };
                 let s = self.andk(a, 63);
                 let aop = match op {
                     V::LshlrevB64 => AluOp::Shl64,
@@ -3259,7 +3492,10 @@ impl Builder {
                             self.or(v, km)
                         }
                     };
-                    return Ok(out_u(self, r));
+                    return {
+                        let _: () = out_u(self, r);
+                        Ok(())
+                    };
                 }
                 let v = self.pack64(b, a);
                 let mut r = self.k(0);
@@ -3299,17 +3535,12 @@ impl Builder {
                 out_u(self, r)
             }
             V::ReadlaneB32 => {
-                // Uniform lane index: a whole-wave pull of that lane.
-                let l = self.andk(b, 63);
-                let bytes = self.shlk(l, 2);
-                let v = self.e(
-                    Ty::U32,
-                    SsaOp::WavePermute {
-                        op: crate::wave_ops::LanePermuteOp::DsBpermute,
-                        value: a,
-                        aux: Some(bytes),
-                    },
-                );
+                // The named lane of this wave. Never through group-shared
+                // memory: a group of 128 is two waves, which would share its 64
+                // slots, and its barriers hang a group of which one wave
+                // branches around the read.
+                let lane = self.andk(b, 63);
+                let v = self.e(Ty::U32, SsaOp::WaveShuffle { val: a, lane });
                 self.write_sgpr(dst, v);
             }
             V::WritelaneB32 => {
@@ -3354,6 +3585,27 @@ impl Builder {
                 out_u(self, r)
             }
             V::CvtPknormI16F32 | V::CvtPknormU16F32 | V::CvtPknormI16F16 | V::CvtPknormU16F16 => {
+                // Vulkan's own packing is this instruction on AMD: one op.
+                let packing = match op {
+                    V::CvtPknormI16F32 => Some(AluOp::PackSnorm2x16),
+                    V::CvtPknormU16F32 => Some(AluOp::PackUnorm2x16),
+                    _ => None,
+                };
+                if let Some(packing) = packing {
+                    let (mut x, mut y) = (f(self, 0), f(self, 1));
+                    // (Signed, the RX 580's driver packs a NaN as -1.)
+                    if op == V::CvtPknormI16F32 {
+                        for v in [&mut x, &mut y] {
+                            let nan = self.alu(Ty::Bool, AluOp::IsNan, &[*v]);
+                            let (zero, bits) = (self.k(0), self.f2u(*v));
+                            let bits = self.sel(nan, zero, bits);
+                            *v = self.u2f(bits);
+                        }
+                    }
+                    let r = self.alu(Ty::U32, packing, &[x, y]);
+                    out_u(self, r);
+                    return Ok(());
+                }
                 let signed = matches!(op, V::CvtPknormI16F32 | V::CvtPknormI16F16);
                 let (x, y) = if matches!(op, V::CvtPknormI16F32 | V::CvtPknormU16F32) {
                     (f(self, 0), f(self, 1))
@@ -3531,10 +3783,49 @@ impl Builder {
                 return self.fmin(clamped_lo, hi_id);
             }
         }
+        // With a NaN among them the result is the least of the others (GCN:
+        // `min3`). Constants are none, and two of them, the lesser first
+        // after the variable, give that as they are.
+        let known = |s: &Self, v: ValueId| {
+            let v = f32::from_bits(*s.m.const_f32.get(&v)?);
+            (!v.is_nan()).then_some(v)
+        };
+        let mut args = [x, y, z];
+        args.sort_by(|&a, &b| {
+            let key = |v| known(self, v).unwrap_or(f32::NEG_INFINITY);
+            key(a).total_cmp(&key(b))
+        });
+        let unknown: Vec<ValueId> = args
+            .into_iter()
+            .filter(|&v| known(self, v).is_none())
+            .collect();
+        let [x, y, z] = match unknown[..] {
+            // Not first where it is compared equal to a constant -inf.
+            [v] => {
+                let rest: Vec<ValueId> = args.into_iter().filter(|&a| a != v).collect();
+                match rest[..] {
+                    [lo, hi] => [v, lo, hi],
+                    _ => args,
+                }
+            }
+            _ => args,
+        };
         let mn = self.fmin(x, y);
         let mx = self.fmax(x, y);
         let t = self.fmin(mx, z);
-        self.fmax(mn, t)
+        let r = self.fmax(mn, t);
+        if unknown.len() < 2 {
+            return r;
+        }
+        let mut any = None;
+        for v in unknown {
+            let nan = self.alu(Ty::Bool, AluOp::IsNan, &[v]);
+            any = Some(any.map_or(nan, |a| self.lor(a, nan)));
+        }
+        let least = self.fmin(mn, z);
+        let (least, r) = (self.f2u(least), self.f2u(r));
+        let r = self.sel(any.expect("two or more"), least, r);
+        self.u2f(r)
     }
 
     fn int3(&mut self, op: ValuOp, a: ValueId, b: ValueId, c: ValueId) -> ValueId {
@@ -3903,9 +4194,64 @@ impl Builder {
     }
 }
 
-/// `src0` of a VOP1 / VOP2 / VOPC instruction.
-fn vop_src0_of(inst: &Inst) -> Option<Operand> {
-    vop_srcs_of(inst).first().copied()
+/// Whether source `i` of `op` is a half float.
+fn f16_operand(op: ValuOp, i: usize) -> bool {
+    use ValuOp as V;
+    match op {
+        V::LdexpF16 => i == 0,
+        V::F16Unary(_)
+        | V::F16Binary(_)
+        | V::FmacF16
+        | V::FmaF16
+        | V::Min3F16
+        | V::Max3F16
+        | V::Med3F16
+        | V::CvtF32F16
+        | V::CvtU16F16
+        | V::CvtI16F16
+        | V::CvtNormI16F16
+        | V::CvtNormU16F16
+        | V::CvtPknormI16F16
+        | V::CvtPknormU16F16
+        | V::DivFixupF16
+        | V::PackB32F16
+        | V::Dot2cF32F16 => true,
+        _ => false,
+    }
+}
+
+/// As [`f16_operand`], for the instruction under an SDWA / DPP modifier.
+fn f16_source(inst: &Inst, i: usize) -> bool {
+    match inst {
+        Inst::Valu { op, .. } => f16_operand(*op, i),
+        Inst::VCmp { op, ty, .. } | Inst::VCmpx { op, ty, .. } => {
+            *ty == CmpType::F16 && (*op != CmpOp::Class || i == 0)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a non-[`Inst::Valu`] instruction writes one f32, which `omod` and
+/// `clamp` then change.
+fn float_result(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::VAddF32 { .. }
+            | Inst::VSubF32 { .. }
+            | Inst::VMulF32 { .. }
+            | Inst::VMinF32 { .. }
+            | Inst::VMaxF32 { .. }
+            | Inst::VFmacF32 { .. }
+            | Inst::VCvtF32I32 { .. }
+            | Inst::VCvtF32U32 { .. }
+            | Inst::VFractF32 { .. }
+            | Inst::VFloorF32 { .. }
+            | Inst::VExpF32 { .. }
+            | Inst::VLogF32 { .. }
+            | Inst::VRcpF32 { .. }
+            | Inst::VRsqF32 { .. }
+            | Inst::VSqrtF32 { .. }
+    )
 }
 
 /// The source operands of a VOP1 / VOP2 / VOPC instruction, in encoding order.
@@ -3944,5 +4290,54 @@ fn vop_srcs_of(inst: &Inst) -> Vec<Operand> {
         | Inst::VAshrRevI32 { shift, src, .. } => vec![shift, src],
         Inst::Valu { src, .. } => src.to_vec(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod mode_write_tests {
+    #[test]
+    fn mid_shader_writes_may_change_only_the_fp16_rounding() {
+        let entry = MODE_DEFAULT;
+        // fp16/fp64 round toward zero: taken.
+        assert!(super::mid_shader_mode_accepted(entry, entry | 0xc));
+        // fp32 rounding, denormals or upper bits: refused.
+        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x3));
+        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x30));
+        assert!(!super::mid_shader_mode_accepted(entry, entry ^ 0x200));
+    }
+
+    use super::{apply_mode_write, entry_mode_representable, unchanged_mode_write};
+    use crate::alu::hwreg::MODE_DEFAULT;
+
+    #[test]
+    fn constant_writes_apply_to_their_field_only() {
+        assert_eq!(apply_mode_write(0xab, 0, 4, Some(0x5)), Some(0xa5));
+        assert_eq!(apply_mode_write(0xab, 4, 4, Some(0x1f)), Some(0xfb));
+        assert_eq!(apply_mode_write(0xab, 0, 4, None), None);
+        assert_eq!(apply_mode_write(0, 31, 2, Some(0)), None);
+    }
+
+    #[test]
+    fn only_float_control_expressible_modes_are_representable() {
+        assert!(entry_mode_representable(MODE_DEFAULT));
+        assert!(entry_mode_representable(MODE_DEFAULT | 0x3)); // f32 RTZ
+        assert!(entry_mode_representable(MODE_DEFAULT | 0x30)); // f32 denorm preserve
+        assert!(!entry_mode_representable(MODE_DEFAULT | 0x1)); // toward +inf
+        assert!(!entry_mode_representable(MODE_DEFAULT | 0x2)); // toward -inf
+        assert!(!entry_mode_representable(MODE_DEFAULT | 0x10)); // flush inputs only
+        assert!(!entry_mode_representable(MODE_DEFAULT & !(1 << 9))); // IEEE off
+        assert!(!entry_mode_representable(MODE_DEFAULT | (1 << 12))); // exceptions
+    }
+
+    #[test]
+    fn only_proven_unchanged_writes_are_accepted() {
+        assert!(unchanged_mode_write(0xab, 0, 4, Some(0xb)));
+        assert!(unchanged_mode_write(0xab, 4, 4, Some(0xa)));
+        assert!(unchanged_mode_write(u32::MAX, 0, 32, Some(u32::MAX)));
+        assert!(!unchanged_mode_write(0xab, 0, 4, Some(0xa)));
+        assert!(!unchanged_mode_write(0xab, 0, 4, None));
+        assert!(!unchanged_mode_write(0, 31, 2, Some(0)));
+        assert!(!unchanged_mode_write(0, 32, 1, Some(0)));
+        assert!(!unchanged_mode_write(0, 0, 0, Some(0)));
     }
 }

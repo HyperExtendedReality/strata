@@ -822,10 +822,9 @@ unsafe extern "system" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
     }
 }
 
-/// `bool XTaskQueueIsEmpty(XTaskQueueHandle, XTaskQueuePort)` (XCL's semantics):
-/// nothing queued on the port, and nothing admitted but unfinished on the
-/// queue (delayed callbacks count as admitted). An invalid port or handle
-/// reports empty.
+/// `bool XTaskQueueIsEmpty(XTaskQueueHandle, XTaskQueuePort)`: nothing queued on the
+/// port, and nothing admitted but unfinished on the queue (delayed callbacks count
+/// as admitted). An invalid port or handle reports empty.
 unsafe extern "system" fn xtq_is_empty(handle: *mut Queue, port: u32) -> bool {
     let Some(q) = queue(handle) else { return true };
     let Some(p) = q.port(port) else { return true };
@@ -1322,6 +1321,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    /// Held by each test that reads [`HITS`] or [`CANCELED`], which all share.
+    static COUNTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static HITS: AtomicUsize = AtomicUsize::new(0);
     static CANCELED: AtomicUsize = AtomicUsize::new(0);
 
@@ -1335,6 +1336,7 @@ mod tests {
 
     #[test]
     fn is_empty_tracks_queued_and_delayed_work() {
+        let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let mut q = std::ptr::null_mut();
             assert_eq!(xtq_create(2, 2, &mut q), S_OK);
@@ -1355,6 +1357,7 @@ mod tests {
 
     #[test]
     fn manual_queue_ports_composite_and_terminate() {
+        let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let mut q = std::ptr::null_mut();
             assert_eq!(xtq_create(2, 2, &mut q), S_OK);

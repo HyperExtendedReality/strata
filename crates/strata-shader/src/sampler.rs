@@ -3,7 +3,7 @@
 //! projection + Cube LOD math (`v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32`,
 //! `v_cubema_f32`).
 
-use std::collections::{HashMap, HashSet};
+use crate::fast_hash::{HashMap, HashSet};
 
 use crate::rdna2::CmpOp;
 use crate::ssa::{SsaModule, SsaOp, Terminator, ValueId};
@@ -77,14 +77,14 @@ struct WaterfallCandidate {
 
 /// Collects all blocks belonging to a natural structured loop starting at
 /// `body_block` and bounded by `merge_block`.
-fn collect_loop_blocks(
+pub(crate) fn collect_loop_blocks(
     module: &SsaModule,
     header_block: usize,
     body_block: usize,
     continue_block: usize,
     merge_block: usize,
 ) -> Vec<usize> {
-    let mut visited = HashSet::new();
+    let mut visited = HashSet::default();
     let mut stack = vec![body_block];
     visited.insert(header_block);
     while let Some(b) = stack.pop() {
@@ -193,12 +193,12 @@ pub fn rewrite_sampler_waterfalls(module: &mut SsaModule) -> WaterfallRewriteRep
     }
 
     let mut report = WaterfallRewriteReport::default();
-    let mut repl: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut repl: HashMap<ValueId, ValueId> = HashMap::default();
 
     for cand in candidates {
         let mut tags = Vec::new();
         let mut eliminated = Vec::new();
-        let mut tagged_vals = HashSet::new();
+        let mut tagged_vals = HashSet::default();
 
         // 1. De-scalarize WaveReadFirstLane(src) -> src and tag src as NonUniformEXT.
         for &(fl_id, src) in &cand.first_lanes {
@@ -245,7 +245,7 @@ pub fn rewrite_sampler_waterfalls(module: &mut SsaModule) -> WaterfallRewriteRep
         module.blocks[cand.continue_block].term = Terminator::Branch(cand.merge_block);
 
         // 4. Fold tautological lane-match Cmp(Eq, x, x) and s_and_saveexec_b64 BranchCond guards.
-        let mut always_true_conds: HashSet<ValueId> = HashSet::new();
+        let mut always_true_conds: HashSet<ValueId> = HashSet::default();
         for &lb in &cand.loop_blocks {
             for inst in &mut module.blocks[lb].insts {
                 if inst.dead {

@@ -668,8 +668,7 @@ unsafe extern "system" fn trace_register_frame_buffers(
         );
         let mut planes = REGISTERED_PLANES.lock().unwrap_or_else(|e| e.into_inner());
         for &w in &words {
-            if w >= 0x1_0000_0000
-                && w < 0x0001_0000_0000_0000
+            if (0x1_0000_0000..0x0001_0000_0000_0000).contains(&w)
                 && w % 64 == 0
                 && planes.len() < 12
                 && !planes.contains(&w)
@@ -855,13 +854,12 @@ mod tests {
     }
 }
 
-/// Skipping the title's own Bink movies (its `Bink2Scarlett.dll`), ported
-/// from MiniXS (`crates/larp-hle/src/modules/bink.rs`, `LARP_SKIP_BINK` /
-/// `LARP_SKIP_INTRO`). The DLL stays loaded and opens every movie, but a
-/// skipped movie is put on its last frame before its first is shown and no
-/// frame of it is decoded, so the title's own end-of-movie check ends it at
-/// once. Only the exports a player loop calls on an open movie are wrapped
-/// (all take the movie first and at most three more integer arguments).
+/// Skipping the title's own Bink movies (its `Bink2Scarlett.dll`), ported. The
+/// DLL stays loaded and opens every movie, but a skipped movie is put on its
+/// last frame before its first is shown and no frame of it is decoded, so the
+/// title's own end-of-movie check ends it at once. Only the exports a player
+/// loop calls on an open movie are wrapped (all take the movie first and at
+/// most three more integer arguments).
 ///
 /// Off by default: `STRATA_SKIP_INTRO=1` skips only the intro (3840x2160,
 /// 450 frames, the first movie), straight to the menu; `STRATA_SKIP_BINK=1`

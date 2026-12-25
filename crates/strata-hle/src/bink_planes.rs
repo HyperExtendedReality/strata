@@ -1,13 +1,11 @@
-//! The title's video player's write-back of a decoded Bink frame
-//! (`tex_bink_writeback_frame_planes`, MiniXS/vodka `VideoPlanes`): called
-//! at the end of `tex_bink_decode_frame` once the decode was waited for,
-//! with the player in rcx. The planes of the set just decoded are written
-//! through window-A pointers; the textures the GPU samples are at the same
-//! offset in window B (the pager's windows, title globals).
+//! The title's video player's write-back of a decoded Bink frame: called at
+//! the end of `tex_bink_decode_frame` once the decode was waited for, with the
+//! player in rcx. The planes of the set just decoded are written through
+//! window-A pointers; the textures the GPU samples are at the same offset in
+//! window B (the pager's windows, title globals).
 //!
-//! Detoured here to tell the texture watch each frame's planes changed
-//! (`tex_watch::video_written`: fed at the event, never page-protected, as
-//! MiniXS/vodka feed them); `STRATA_TRACE_BINK=1` logs them.
+//! Detoured here to tell the texture watch each frame's planes changed;
+//! `STRATA_TRACE_BINK=1` logs them.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -20,7 +18,7 @@ const ENTRY: [u8; 14] = [
 const WINDOW_A: usize = 0x09e1_dac0;
 const WINDOW_SIZE: usize = 0x09e1_dac8;
 const WINDOW_B: usize = 0x09e1_dad0;
-// The player's fields (MiniXS `crates/larp-game/src/hooks.rs`).
+// The player's fields.
 const NO_TEXTURES_AT: usize = 408;
 const STATE_AT: usize = 452;
 const PLAYING: u8 = 9;

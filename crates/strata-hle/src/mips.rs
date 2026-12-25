@@ -1,33 +1,26 @@
 //! Mip streaming's functions that name memory, replaced whole, so that the
 //! layer's arena (`crate::pager`) can stand in for the title's pager.
 //!
-//! Ported from MiniXS (`apps/larp/src/mips.rs`, its table in
-//! `crates/larp-game/src/mips.rs`), which transcribed each function branch
-//! for branch from the title's disassembly (labels below are its
-//! addresses), its slot, entry and texture writes and its calls as the
-//! title's, changing only the lines that named memory.
+//! Ported, which transcribed each function branch for branch from the title's
+//! disassembly (labels below are its addresses), its slot, entry and texture
+//! writes and its calls as the title's, changing only the lines that named
+//! memory.
 //!
-//! **Why.** With the arena in place the title's `xmem_pager_init` never
-//! runs, so its pool's page table (its pointer at title+0x71bfb08) stays
-//! null; the title's mip streaming takes its ranges from that pool
-//! (`tex_mip_alloc` +0x43c4830 → `xmem_pool_reserve_q` +0x221b9e0 → the
-//! pool's buddy allocator), and read the null table (run 237: read of 0x0 at
-//! +0x523885b under the residency update). Darner found the same
-//! (`docs/ported-switches.md` 8). These six functions are every way into
-//! that pool the mip code has (callers of +0x43c4830, +0x221c130 and the
-//! pool's page release checked in the image).
+//! **Why.** With the arena in place the title's `xmem_pager_init` never runs, so its pool's page
+//! table (its pointer at title+0x71bfb08) stays null; the title's mip streaming takes its ranges
+//! from that pool (`tex_mip_alloc` +0x43c4830 → `xmem_pool_reserve_q` +0x221b9e0 → the pool's buddy
+//! allocator), and read the null table (run 237: read of 0x0 at +0x523885b under the residency
+//! update). These six functions are every way into that pool the mip code has (callers of
+//! +0x43c4830, +0x221c130 and the pool's page release checked in the image).
 //!
-//! **What differs from MiniXS.** MiniXS keeps mip levels off title memory
-//! under handles of its card. Strata's card reads title memory itself, so
-//! here a range is title memory from the arena (`pager::mip_range`), placed
-//! where the title placed it (an in-place texture at its range plus the
-//! class's base, +48): the title's own view writers, readers and texture
-//! functions see addresses as before, and are not replaced. A read goes to
-//! the range's address; a level-set change maps nothing (the arena's pages
-//! stay committed); a range is given back to the arena, where it rests
-//! while a storage read still writes it; "reads pending" is the storage
-//! queue's own index (`dstorage::destination_in_flight`), the title's
-//! question of whether the pages were I/O-pinned.
+//! **What differs.** Strata's card reads title memory itself, so here a range is title memory from
+//! the arena (`pager::mip_range`), placed where the title placed it (an in-place texture at its
+//! range plus the class's base, +48): the title's own view writers, readers and texture functions
+//! see addresses as before, and are not replaced. A read goes to the range's address; a level-set
+//! change maps nothing (the arena's pages stay committed); a range is given back to the arena,
+//! where it rests while a storage read still writes it; "reads pending" is the storage queue's own
+//! index (`dstorage::destination_in_flight`), the title's question of whether the pages were
+//! I/O-pinned.
 //!
 //! Notation: `cur` the levels an entry holds now (qword 0 bits 0-2), `w` the
 //! levels it wants (bits 61-63), `n` the class's count of levels that
@@ -36,8 +29,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
-// --- This build's table (MiniXS `larp-game` mips, BLAKE3 b99f876b…e93) ---
+// --- This build's table ---
 
 /// A replaced function: its offset and first bytes, compared first.
 pub(crate) struct Replaced {
@@ -439,8 +433,8 @@ const NOT_HANDLE: usize = 0;
 const SMALL_COUNT: usize = 1;
 const COMMIT: usize = 2;
 
-/// A branch of the title's function that is not transcribed: said, then
-/// the process stops (as MiniXS).
+/// A branch of the title's function that is not transcribed: said, then the
+/// process stops.
 fn unreached(address: u64, what: &str) -> ! {
     say(&format!(
         "the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping"
@@ -462,6 +456,52 @@ struct Held {
 
 /// Ranges handed out and given back, and their bytes.
 static FLOW: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// A change of a texture's levels within this long of the opposite one is
+/// counted as churn.
+const AGAIN: Duration = Duration::from_secs(10);
+
+/// What the title asked of each texture last, to tell a scene's loads from
+/// levels dropped and loaded again (and back).
+#[derive(Default)]
+struct Churn {
+    /// By name hash: whether the last change added levels, and when.
+    last: HashMap<u64, (bool, Instant)>,
+    /// Changes that added levels, and that took them.
+    changes: [usize; 2],
+    /// Of those, the ones within [`AGAIN`] of the opposite change.
+    again: [usize; 2],
+}
+
+impl Churn {
+    fn note(&mut self, texture: u64, cur: u32, wanted: u32, now: Instant) {
+        if cur == wanted {
+            return;
+        }
+        let up = wanted > cur;
+        let side = usize::from(!up);
+        self.changes[side] += 1;
+        if let Some((was_up, at)) = self.last.insert(texture, (up, now))
+            && was_up != up
+            && now.duration_since(at) < AGAIN
+        {
+            self.again[side] += 1;
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "levels added {} times ({} within 10 s of a drop), dropped {} times ({} within 10 s of an add)",
+            self.changes[0], self.again[0], self.changes[1], self.again[1]
+        )
+    }
+}
+
+static CHURN: LazyLock<Mutex<Churn>> = LazyLock::new(Mutex::default);
+
+fn churn() -> std::sync::MutexGuard<'static, Churn> {
+    CHURN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 static HELD: LazyLock<Mutex<HashMap<u64, Held>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -637,6 +677,9 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 let texinfo = entry.texinfo();
                 let class = class_of(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
+                if cur != w {
+                    churn().note(name_hash(texinfo), cur, w, Instant::now());
+                }
                 if cur >= w {
                     // 0x140122E98: a drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
@@ -1073,6 +1116,7 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
         let index = unsafe { get::<u16>(texinfo + 6) };
         let slot = slot_of(texinfo);
         let requested = u32::from(slot.requested());
+        churn().note(name_hash(texinfo), requested, 0, Instant::now());
         let in_place = if requested != 0 {
             class.n() < requested
         } else {
@@ -1117,14 +1161,15 @@ pub fn report() -> String {
     let bytes: u64 = h.values().map(|v| v.bytes).sum();
     let f: [usize; 4] = std::array::from_fn(|i| FLOW[i].load(Ordering::Relaxed));
     format!(
-        "mips: {} ranges held in the arena, {} MB (handed out {} / {} MB, given back {} / {} MB; {} small counted)",
+        "mips: {} ranges held in the arena, {} MB (handed out {} / {} MB, given back {} / {} MB; {} small counted); {}",
         h.len(),
         bytes >> 20,
         f[0],
         f[1] >> 20,
         f[2],
         f[3] >> 20,
-        h.values().filter(|v| v.counted.is_some()).count()
+        h.values().filter(|v| v.counted.is_some()).count(),
+        churn().line()
     )
 }
 
@@ -1138,6 +1183,21 @@ mod tests {
         assert!(small(0x1_8000));
         assert!(!small(0x1_0000));
         assert!(!small(0x20_0000));
+    }
+
+    #[test]
+    fn churn_counts_only_a_quick_change_back() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut c = Churn::default();
+        c.note(1, 0, 3, at(0));
+        c.note(1, 3, 1, at(2)); // back within 10 s
+        c.note(1, 1, 1, at(3)); // no change
+        c.note(1, 1, 3, at(20)); // long after
+        c.note(2, 0, 2, at(21));
+        c.note(2, 2, 3, at(22)); // same way again
+        assert_eq!(c.changes, [4, 1]);
+        assert_eq!(c.again, [0, 1]);
     }
 
     #[test]

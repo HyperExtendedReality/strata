@@ -18,7 +18,6 @@ use strata_gpu::texture::TextureCache;
 use strata_gpu::thin_list::{PipelineKey, RenderTargetDesc, ThinCommand, ThinCommandList};
 use strata_gpu::timeline::{SpanTrack, TimelineProfiler};
 use strata_gpu::uma::UmaManager;
-use strata_runtime_shaders::CLAMP_INDIRECT_SPV;
 use strata_shader::descriptor::ImageDescriptor;
 use strata_shader::resource::{
     DescriptorUse, ImageBinding, Origin, ResourceKind, planned_image_bindings, trace_descriptors,
@@ -27,6 +26,9 @@ use strata_shader::ssa::{BuildOptions, Stage};
 
 const S_OK: i32 = 0;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+pub(crate) static LAST_TOPO_INFO: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static LAST_DRAW_SRC: AtomicU32 = AtomicU32::new(0);
 
 // ============================================================================
 // ID3D12ResourceX, ID3D12PipelineStateX, ID3D12FenceX COM Objects
@@ -365,9 +367,8 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         .dispatch(x, y, z, [64, 1, 1], false);
 }
 
-/// Threads (a dispatch group as 64, a mesh group as 128, a draw as
-/// vertices x instances) the indirect records of one command list may run
-/// (MiniXS `larp-gpu/src/indirect.rs` BUDGET).
+/// Threads (a dispatch group as 64, a mesh group as 128, a draw as vertices x
+/// instances) the indirect records of one command list may run.
 const CLAMP_BUDGET_PER_LIST: u32 = 1 << 27;
 
 unsafe extern "system" fn list_dispatch_indirect(this: *mut c_void, args_va: u64) {
@@ -734,13 +735,24 @@ pub fn resolve_bound_pipelines<'a>(lists: impl IntoIterator<Item = &'a ThinComma
         for cmd in list.commands() {
             if let ThinCommand::BindPipeline(key) = cmd {
                 let compute = used_list::bound(*key);
-                // A compute pipeline is waited for (MiniXS `make::wait_for`):
-                // a dispatch left out loses what later passes and frames
-                // read, and stays wrong after the pipeline is made.
-                if background && !(compute && compute_waits()) {
-                    resolve_pipeline_in_background(*key);
-                } else {
+                // A compute pipeline is waited for: a dispatch left out loses
+                // what later passes and frames read, and stays wrong after the
+                // pipeline is made. So does what the title draws once:
+                // characters' skin with its decorations is baked as they load,
+                // and a bake left out is a black face until they load again (run
+                // G284).
+                if !background || compute && compute_waits() {
                     resolve_pipeline(*key);
+                    continue;
+                }
+                match crate::cull_first::wait(key.0) {
+                    crate::cull_first::Wait::Full => resolve_pipeline(*key),
+                    crate::cull_first::Wait::Some => {
+                        resolve_pipeline_in_background(*key, SHADOW_WAIT);
+                    }
+                    crate::cull_first::Wait::Little => {
+                        resolve_pipeline_in_background(*key, TRANSLATION_WAIT);
+                    }
                 }
             }
         }
@@ -754,11 +766,11 @@ pub(crate) fn compute_waits() -> bool {
     strata_gpu::graphics::compute_waits()
 }
 
-/// A new pipeline the title created: `wide` is its content digest, the
-/// same in every run. One that an earlier run bound is queued for the
-/// translators now (MiniXS `make::listed`, `created::note_used`): the
-/// title creates its world's pipelines about 20 s before the world, and
-/// translated at the first bind they held or left out its first frames.
+/// A new pipeline the title created: `wide` is its content digest, the same
+/// in every run. One that an earlier run bound is queued for the
+/// translators now: the title creates its world's pipelines about 20 s
+/// before the world, and translated at the first bind they held or left out
+/// its first frames.
 pub fn pipeline_created(key: PipelineKey, wide: u128, compute: bool) {
     if let Some(listed) = used_list::created(key, wide, compute) {
         queue_translation(key, listed);
@@ -766,10 +778,17 @@ pub fn pipeline_created(key: PipelineKey, wide: u128, compute: bool) {
 }
 
 /// Puts `key` on the translators' queue without waiting for it: one an
-/// earlier run bound on the main queue, others on the one taken after it.
+/// earlier run bound, or that draws something once, on the main queue,
+/// others on the one taken after it.
+pub(crate) fn queue_once_work(key: PipelineKey) {
+    queue_translation(key, true);
+}
+
+/// [`queue_once_work`]'s and [`pipeline_created`]'s part.
 fn queue_translation(key: PipelineKey, listed: bool) {
     let mut translating = TRANSLATING.lock().unwrap_or_else(|e| e.into_inner());
     if translating.insert(key) {
+        TRANSLATE_ENQUEUED.fetch_add(1, Ordering::Relaxed);
         let t = &*TRANSLATORS;
         let mut q = t.queue.lock().unwrap_or_else(|e| e.into_inner());
         if listed {
@@ -777,12 +796,16 @@ fn queue_translation(key: PipelineKey, listed: bool) {
         } else {
             q.later.push_back(key);
         }
-        t.ready.notify_one();
+        // (A throttled worker woken alone would sleep on and leave it there.)
+        if crate::phase_hold::in_world() {
+            t.ready.notify_all();
+        } else {
+            t.ready.notify_one();
+        }
     }
 }
 
-/// The pipelines earlier runs bound, by content digest (MiniXS's
-/// `created.rs` keeps the used ones the same way, a key a line):
+/// The pipelines earlier runs bound, by content digest:
 /// `%LOCALAPPDATA%\strata\pipelines-used.txt`, or `STRATA_PSO_LIST_FILE`;
 /// `STRATA_PSO_LIST=0` turns it off.
 mod used_list {
@@ -870,24 +893,20 @@ mod used_list {
         })
     }
 
-    /// `STRATA_QUEUE_ALL_PSOS=1`: every pipeline is translated (and its
-    /// host pipelines made) as it is created, as vodka's `pipeline/make.rs`
-    /// queues all the title creates. Off by default: Strata keeps each
-    /// translation in memory for the run (vodka releases a made graphics
-    /// pipeline), and the title creates some 80,000; unlisted graphics
-    /// pipelines are translated at their first bind instead.
+    /// `STRATA_QUEUE_ALL_PSOS=1`: every pipeline is translated (and its host pipelines made) as it
+    /// is created. Off by default: Strata keeps each translation in memory for the run, and the
+    /// title creates some 80,000; unlisted graphics pipelines are translated at their first bind
+    /// instead.
     fn queue_all() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| crate::envx::var("STRATA_QUEUE_ALL_PSOS").is_ok_and(|v| v.trim() == "1"))
     }
 
     /// Every compute pipeline is translated and compiled as it is created,
-    /// listed or not (MiniXS `pipeline/make.rs`: the title creates its few
-    /// thousand before its world, and a dispatch whose pipeline is not made
-    /// holds the title's thread for the compile). Run 205: 13 compute
-    /// pipelines first made at their dispatch after Confirm, 2-22 s each,
-    /// held the submitting thread 107 s, one present in 167 s.
-    /// `STRATA_EAGER_COMPUTE=0` makes them at first use again.
+    /// listed or not. Run 205: 13 compute pipelines first made at their
+    /// dispatch after Confirm, 2-22 s each, held the submitting thread 107 s,
+    /// one present in 167 s. `STRATA_EAGER_COMPUTE=0` makes them at first use
+    /// again.
     fn eager_compute() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
@@ -954,12 +973,43 @@ fn async_translation() -> bool {
 /// Pipelines queued for or being translated by [`TRANSLATORS`].
 static TRANSLATING: std::sync::LazyLock<Mutex<std::collections::HashSet<PipelineKey>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+/// Total pipelines ever queued for background translation.
+static TRANSLATE_ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Signalled whenever a background translation ends.
 static TRANSLATED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// `(enqueued_ever, still_queued_or_translating)` for [`TRANSLATORS`].
+pub(crate) fn translation_status() -> (u64, u64) {
+    let left = TRANSLATING.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    (TRANSLATE_ENQUEUED.load(Ordering::Relaxed), left)
+}
 
 /// How long a submission waits for a pipeline it binds to be translated
 /// before its draws and dispatches go without it.
 const TRANSLATION_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// The same for shadows and depth-only passes, some of which are kept over
+/// many frames.
+const SHADOW_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Logs the first pipelines a submission went on without.
+fn note_gone_without(key: PipelineKey, waited: std::time::Duration) {
+    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    let n = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(Default::default);
+        if !seen.insert(key.0) {
+            return;
+        }
+        seen.len()
+    };
+    if n <= 64 || n.is_power_of_two() {
+        crate::crash::log_line(&format!(
+            "draws left out while their shaders are translated ({n} pipelines so far): {} after {} ms",
+            crate::cull_first::name_of_key(key.0).unwrap_or_else(|| "no pixel shader".into()),
+            waited.as_millis()
+        ));
+    }
+}
 
 /// The background translators: a few low-priority threads sharing a queue.
 /// A loading screen binds hundreds of new pipelines at once; a thread for
@@ -968,6 +1018,9 @@ const TRANSLATION_WAIT: std::time::Duration = std::time::Duration::from_millis(5
 struct Translators {
     queue: Mutex<TranslationQueue>,
     ready: std::sync::Condvar,
+    /// For the workers that take urgent ones alone: woken for another, they
+    /// slept on and nobody took it.
+    urgent: std::sync::Condvar,
 }
 
 /// What the translators take: `urgent` (pipelines actively bound by a live
@@ -995,18 +1048,20 @@ static TRANSLATORS: std::sync::LazyLock<Translators> = std::sync::LazyLock::new(
             .stack_size(64 << 20)
             .spawn(urgent_translator_loop);
     }
-    // Cap eager background prewarm workers so they don't saturate all CPU cores
-    // and starve Bink's async video/audio threads or the title's main thread.
-    let bg_workers = total.saturating_sub(2).clamp(1, 4);
+    // Scale background prewarm workers up while loading / holding at render
+    // phases (up to 12 threads) and throttle back to `in_world_translate_cap`
+    // once the world runs so Bink/audio/title threads keep their cores.
+    let bg_workers = total.saturating_sub(2).clamp(2, 12);
     for i in 0..bg_workers {
         let _ = std::thread::Builder::new()
             .name(format!("strata-pso-translate-{i}"))
             .stack_size(64 << 20)
-            .spawn(translator_loop);
+            .spawn(move || translator_loop(i));
     }
     Translators {
         queue: Mutex::new(TranslationQueue::default()),
         ready: std::sync::Condvar::new(),
+        urgent: std::sync::Condvar::new(),
     }
 });
 
@@ -1019,7 +1074,7 @@ fn urgent_translator_loop() {
                 if let Some(k) = q.urgent.pop_front() {
                     break k;
                 }
-                q = t.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                q = t.urgent.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
         let started = std::time::Instant::now();
@@ -1038,24 +1093,47 @@ fn urgent_translator_loop() {
     }
 }
 
-fn translator_loop() {
+fn in_world_translate_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("STRATA_IN_WORLD_TRANSLATE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(4)
+    })
+}
+
+fn translator_loop(worker_idx: usize) {
     lower_this_threads_priority();
+    let mut boosted = false;
+    let in_world_cap = in_world_translate_cap();
     loop {
         let key = {
             let t = &*TRANSLATORS;
             let mut q = t.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(k) = q
-                    .urgent
-                    .pop_front()
-                    .or_else(|| q.main.pop_front())
-                    .or_else(|| q.later.pop_front())
-                {
+                let holding = crate::phase_hold::holding();
+                let throttled =
+                    worker_idx >= in_world_cap && crate::phase_hold::in_world() && !holding;
+                if let Some(k) = q.urgent.pop_front() {
                     break k;
+                }
+                if !throttled && let Some(k) = q.main.pop_front().or_else(|| q.later.pop_front()) {
+                    break k;
+                }
+                if throttled {
+                    q = t
+                        .ready
+                        .wait_timeout(q, std::time::Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
                 }
                 q = t.ready.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
+        set_translator_priority(&mut boosted, crate::phase_hold::holding());
         let started = std::time::Instant::now();
         resolve_pipeline(key);
         TRANSLATING
@@ -1068,6 +1146,27 @@ fn translator_loop() {
                 "pipeline translated in the background in {:.1}s (its work skipped meanwhile)",
                 started.elapsed().as_secs_f64()
             ));
+        }
+    }
+}
+
+/// Switches a background translator between normal (during render-phase hold)
+/// and below-normal priority (so translation yields to the title's threads).
+fn set_translator_priority(boosted: &mut bool, want: bool) {
+    if *boosted == want {
+        return;
+    }
+    *boosted = want;
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+        }
+        // SAFETY: the pseudo-handle of the calling thread; 0 = NORMAL, -1 = BELOW_NORMAL.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), if want { 0 } else { -1 });
         }
     }
 }
@@ -1094,7 +1193,7 @@ fn lower_this_threads_priority() {
 /// built) until it is ready. A title's largest shaders take seconds to
 /// translate, and a loading screen binds dozens of new ones: translated in
 /// line they held the frame past the title's hang watchdog.
-fn resolve_pipeline_in_background(key: PipelineKey) {
+fn resolve_pipeline_in_background(key: PipelineKey, wait: std::time::Duration) {
     let slot = {
         let deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
         match deferred.get(&key) {
@@ -1102,10 +1201,10 @@ fn resolve_pipeline_in_background(key: PipelineKey) {
             None => return,
         }
     };
-    // Being run (here or by a synchronous caller) already.
-    match slot.try_lock() {
-        Ok(job) if job.is_some() => {}
-        _ => return,
+    // Made meanwhile. One a translator is at (the lock is taken) is waited
+    // for as any other: it was gone without at once, unsaid.
+    if matches!(slot.try_lock(), Ok(job) if job.is_none()) {
+        return;
     }
     drop(slot);
     let mut translating = TRANSLATING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1117,8 +1216,10 @@ fn resolve_pipeline_in_background(key: PipelineKey) {
         let t = &*TRANSLATORS;
         let mut q = t.queue.lock().unwrap_or_else(|e| e.into_inner());
         if translating.insert(key) {
+            TRANSLATE_ENQUEUED.fetch_add(1, Ordering::Relaxed);
             q.urgent.push_front(key);
             t.ready.notify_all();
+            t.urgent.notify_all();
         } else if let Some(at) = q.urgent.iter().position(|k| *k == key) {
             q.urgent.remove(at);
             q.urgent.push_front(key);
@@ -1126,16 +1227,20 @@ fn resolve_pipeline_in_background(key: PipelineKey) {
             q.main.remove(at);
             q.urgent.push_front(key);
             t.ready.notify_all();
+            t.urgent.notify_all();
         } else if let Some(at) = q.later.iter().position(|k| *k == key) {
             q.later.remove(at);
             q.urgent.push_front(key);
             t.ready.notify_all();
+            t.urgent.notify_all();
         }
     }
-    let deadline = std::time::Instant::now() + TRANSLATION_WAIT;
+    let deadline = std::time::Instant::now() + wait;
     while translating.contains(&key) {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
+            drop(translating);
+            note_gone_without(key, wait);
             return;
         }
         translating = TRANSLATED
@@ -1144,6 +1249,37 @@ fn resolve_pipeline_in_background(key: PipelineKey) {
             .0;
     }
 }
+#[cfg(test)]
+mod translation_wait_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    /// One a translator had begun was gone without at once.
+    #[test]
+    fn a_pipeline_being_translated_is_waited_for() {
+        static BEGUN: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let key = PipelineKey(0xbac3_1001);
+        defer_pipeline(
+            key,
+            Box::new(|| {
+                BEGUN.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(150));
+                DONE.store(true, Ordering::SeqCst);
+            }),
+        );
+        queue_once_work(key);
+        let begun = std::time::Instant::now();
+        while !BEGUN.load(Ordering::SeqCst) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "nobody took it");
+            std::thread::yield_now();
+        }
+        resolve_pipeline_in_background(key, Duration::from_secs(20));
+        assert!(DONE.load(Ordering::SeqCst));
+    }
+}
+
 /// Pipelines still waiting for their first use.
 pub fn deferred_pipeline_count() -> usize {
     DEFERRED_LEN.load(Ordering::Acquire)
@@ -1190,6 +1326,34 @@ struct TlsReadableCache {
     len: usize,
     next: usize,
     spans: [(u64, u64); 8],
+}
+
+/// 64 KiB of title memory this thread read before: where the CPU finds it,
+/// and the state of the address space and the mappings that holds for.
+#[derive(Clone, Copy)]
+struct Window {
+    page: u64,
+    uma: usize,
+    space: u64,
+    mapped: u64,
+    host: u64,
+}
+
+const NO_WINDOW: Window = Window {
+    page: 0,
+    uma: 0,
+    space: 0,
+    mapped: 0,
+    host: 0,
+};
+
+thread_local! {
+    static TLS_WINDOWS: std::cell::RefCell<[Window; 256]> =
+        const { std::cell::RefCell::new([NO_WINDOW; 256]) };
+}
+
+fn window_slot(page: u64) -> usize {
+    ((page >> 16) ^ (page >> 24)) as usize & 255
 }
 
 thread_local! {
@@ -1252,8 +1416,6 @@ pub struct D3D12CommandQueueX {
     defer_image_write_back: bool,
     /// Render targets by console address, described like textures.
     pub render_targets: Mutex<HashMap<u64, [u32; 8]>>,
-    /// `RECTLIST` geometry shaders by the vertex shader's parameter locations.
-    rect_gs: Mutex<HashMap<Vec<u32>, std::sync::Arc<Vec<u32>>>>,
     pub executed_draws: AtomicU32,
     /// Draws and dispatches `SetPredication` skipped.
     pub predicated_skips: AtomicU32,
@@ -1269,10 +1431,10 @@ pub struct D3D12CommandQueueX {
     scratch: Mutex<ScratchRing>,
     /// VRAM arenas for emulated mesh output ([`MeshScratch`]).
     mesh_scratch: Mutex<MeshScratch>,
+    mesh_stream: Mutex<crate::mesh_stream::MeshStream>,
     /// The indirect clamps' shared work budget for the current
     /// `ExecuteCommandLists`: a zeroed u32 in `scratch`, `(console VA, BDA)`,
-    /// made at the first clamp, and how much it allows (MiniXS
-    /// `larp-gpu/src/indirect.rs` BUDGET, 2^27 threads a list).
+    /// made at the first clamp, and how much it allows.
     clamp_budget: Mutex<Option<(u64, u64)>>,
     clamp_budget_limit: AtomicU32,
     /// The origin of `WriteTimestamp` values (1 GHz, like
@@ -1297,6 +1459,17 @@ pub struct D3D12CommandQueueX {
     pub budget_slabs: Mutex<strata_gpu::memory_stack::BudgetSlabPacker>,
     /// Hardware acceleration structure tracker (`BuildAccel` / `CopyAccel`).
     pub accel_structs: Mutex<strata_gpu::raytracing::AccelStructManager>,
+    /// Cached non-RT ambient GI fallback policy (`AmbientConfig::for_device`).
+    ambient_config: strata_gpu::ambient_rt::AmbientConfig,
+    /// Live Slang BDA ambient GI fallback state (lazily created on first hit).
+    ambient_fallback: Mutex<Option<strata_gpu::ambient_rt::AmbientFallbackState>>,
+    /// Timestamp of the last ambient fallback step for EMA `dt`.
+    ambient_last_tick: Mutex<Option<std::time::Instant>>,
+    /// The T# of the picture's depth as the diffuse resolve read it: the
+    /// reflection pass itself names one that is still clear when it runs.
+    ambient_depth: Mutex<Option<[u32; 8]>>,
+    /// The T# of the picture's surface colours, from `CS_GenerateMaterialMasks`.
+    ambient_albedo: Mutex<Option<[u32; 8]>>,
 }
 
 static CMD_QUEUE_VTABLE: CommandQueueVTable = CommandQueueVTable {
@@ -1354,6 +1527,7 @@ impl D3D12CommandQueueX {
             textures.lock().unwrap().set_title_uma(Arc::downgrade(u));
         }
         strata_gpu::texture::set_gpu_wrote(batch_raw_writes::note_range);
+        strata_gpu::texture::set_range_materializer(crate::thunks::ensure_xmem_reserved_committed);
         let late_wb_len = textures.lock().unwrap().late_wb_counter();
         let guest_bytes = crate::title_fixes::title_memory_bytes();
         textures.lock().unwrap().set_guest_bytes(guest_bytes);
@@ -1423,6 +1597,11 @@ impl D3D12CommandQueueX {
                 }
                 Some(s1)
             });
+        let ambient_config = gpu_runner
+            .as_ref()
+            .map_or_else(strata_gpu::ambient_rt::AmbientConfig::default, |r| {
+                strata_gpu::ambient_rt::AmbientConfig::for_device(r.ray_query)
+            });
         Box::into_raw(Box::new(Self {
             header: ComHeader {
                 vtable: &CMD_QUEUE_VTABLE,
@@ -1441,7 +1620,6 @@ impl D3D12CommandQueueX {
             replay_guard: Arc::new(Mutex::new(())),
             defer_image_write_back,
             render_targets: Mutex::new(HashMap::new()),
-            rect_gs: Mutex::new(HashMap::new()),
             executed_draws: AtomicU32::new(0),
             predicated_skips: AtomicU32::new(0),
             uma,
@@ -1449,15 +1627,12 @@ impl D3D12CommandQueueX {
             readback_bytes: std::sync::atomic::AtomicU64::new(0),
             scratch: Mutex::new(ScratchRing::default()),
             mesh_scratch: Mutex::new(MeshScratch::default()),
+            mesh_stream: Mutex::default(),
             clamp_budget: Mutex::new(None),
             clamp_budget_limit: AtomicU32::new(CLAMP_BUDGET_PER_LIST),
             epoch: std::time::Instant::now(),
             logged: Mutex::new(std::collections::HashSet::new()),
-            translation_pool: ThinTranslationPool::new(
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4),
-            ),
+            translation_pool: ThinTranslationPool,
             upload_queue: Mutex::new(UploadQueue::default()),
             pipeline_library: Mutex::new(PipelineLibrary::default()),
             texture_store: Mutex::new(auto_store),
@@ -1467,6 +1642,11 @@ impl D3D12CommandQueueX {
             ))),
             budget_slabs: Mutex::new(strata_gpu::memory_stack::BudgetSlabPacker::default()),
             accel_structs: Mutex::new(strata_gpu::raytracing::AccelStructManager::new()),
+            ambient_config,
+            ambient_fallback: Mutex::new(None),
+            ambient_last_tick: Mutex::new(None),
+            ambient_depth: Mutex::new(None),
+            ambient_albedo: Mutex::new(None),
         }))
     }
 
@@ -1527,7 +1707,7 @@ impl D3D12CommandQueueX {
     }
 
     /// Executes a batch of closed command lists, translating multi-list batches
-    /// in parallel via [`ThinTranslationPool`] and draining queued uploads first.
+    /// via [`ThinTranslationPool`] and draining queued uploads first.
     pub fn execute_command_lists(&self, lists: Vec<ThinCommandList>) {
         if lists.is_empty() {
             return;
@@ -1556,7 +1736,7 @@ impl D3D12CommandQueueX {
         }
         let prepare = strata_gpu::perf::start();
         let t0 = self.timeline.lock().unwrap().now_us();
-        let batches = self.translation_pool.translate_parallel(lists);
+        let batches = self.translation_pool.translate(lists);
         if let Some(prepare) = prepare {
             strata_gpu::perf::preparation_ns(prepare.elapsed().as_nanos() as u64);
         }
@@ -1635,10 +1815,12 @@ impl D3D12CommandQueueX {
                     z,
                     is_thread_count,
                 } => {
-                    let groups = if *is_thread_count {
-                        [(*x).div_ceil(64).max(1), (*y).max(1), (*z).max(1)]
-                    } else {
-                        [*x, *y, *z]
+                    let Some(groups) = dispatch_groups(
+                        [*x, *y, *z],
+                        *is_thread_count,
+                        active.and_then(|k| pipes.get(&k)),
+                    ) else {
+                        continue;
                     };
                     if !direct_groups_ok(groups, active) {
                         continue;
@@ -1648,8 +1830,8 @@ impl D3D12CommandQueueX {
                     else {
                         continue;
                     };
-                    // Image binding and write-back need the serial replay.
-                    if !entry.images.is_empty() {
+                    // Image binding, write-back, and user-SGPR remapping need the serial replay.
+                    if !entry.images.is_empty() || !entry.user_data_remap.is_empty() {
                         return None;
                     }
                     // This planner accepts only direct root values.
@@ -1768,6 +1950,7 @@ impl D3D12CommandQueueX {
                 ps_buffer: None,
                 raw_memory_access: Default::default(),
                 stored_buffers: None,
+                read_buffers: Default::default(),
             },
         );
     }
@@ -1850,11 +2033,9 @@ impl D3D12CommandQueueX {
     }
 }
 
-/// Runs shader translation on a thread with a large stack. Translation
-/// recurses over a shader's blocks, and a title's own threads (which call
-/// CreatePipelineState) have the stack the title chose: a large shader
-/// overflowed one. Darner and victory-rx580 likewise size their threads'
-/// stacks themselves.
+/// Runs shader translation on a thread with a large stack. Translation recurses over a shader's
+/// blocks, and a title's own threads (which call CreatePipelineState) have the stack the title
+/// chose: a large shader overflowed one.
 fn on_translation_stack(
     f: impl FnOnce() -> Result<PipelineEntry, strata_shader::CompileError> + Send,
 ) -> Result<PipelineEntry, strata_shader::CompileError> {
@@ -1979,7 +2160,7 @@ fn dump_by_spirv_hash(
     words: &[u32],
     decoded: &[strata_shader::rdna2::DecodedInst],
     uses: &[DescriptorUse],
-    stored: Option<&[DescriptorUse]>,
+    stored: Option<&StoredBuffers>,
 ) {
     if !spirv_dump_wanted().contains(&hash) {
         return;
@@ -2014,14 +2195,12 @@ fn dump_by_spirv_hash(
 /// How long a translation may run before its pipeline is skipped.
 const TRANSLATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long a translation on a background translator may run: the
-/// title's thread does not wait for it, so the limit only catches a
-/// translator that never ends. At [`TRANSLATION_LIMIT`] a compute program
-/// of 83,440 dwords that translates in 9.9 s alone was skipped for the
-/// whole run (G133, at startup on a below-normal-priority translator
-/// beside dozens of others); a culling pass skipped so leaves the
-/// indirect mesh counts at their reset (DarlingLucia `cullfirst.rs`: the
-/// culling chain is waited for however long it takes).
+/// How long a translation on a background translator may run: the title's
+/// thread does not wait for it, so the limit only catches a translator that
+/// never ends. At [`TRANSLATION_LIMIT`] a compute program of 83,440 dwords
+/// that translates in 9.9 s alone was skipped for the whole run (G133, at
+/// startup on a below-normal-priority translator beside dozens of others); a
+/// culling pass skipped so leaves the indirect mesh counts at their reset.
 const BACKGROUND_TRANSLATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The limit for a translation on the thread named `thread`.
@@ -2079,16 +2258,18 @@ fn translate_compute_on_stack(
     rdna2_words: &[u32],
     workgroup_size: [u32; 3],
 ) -> Result<PipelineEntry, strata_shader::CompileError> {
-    // The console wave size its container gave (vodka `native.wave64`):
-    // a wave32 program keeps its lanes and ballots in its own host half.
+    // The console wave size its container gave: a wave32 program keeps its
+    // lanes and ballots in its own host half.
     let opts = BuildOptions {
         console_wave: strata_shader::wave::console_wave(rdna2_words),
+        compute_inputs: strata_shader::compute_inputs::of(rdna2_words),
         ..BuildOptions::default()
     };
     note_console_wave("compute", opts.console_wave);
     let (compiled, decoded) = crate::shader_disk::compile(rdna2_words, workgroup_size, &opts)?;
     let uses = trace_descriptors(&decoded);
     let stored = stored_buffers(&decoded, &uses);
+    let read = read_buffers(&decoded, &uses, stored.as_ref());
     let uses_for_dump = if spirv_dump_wanted().is_empty() {
         Vec::new()
     } else {
@@ -2105,7 +2286,7 @@ fn translate_compute_on_stack(
         rdna2_words,
         &decoded,
         &uses_for_dump,
-        stored.as_deref(),
+        stored.as_ref(),
     );
     Ok(PipelineEntry {
         spirv: compiled.spirv,
@@ -2130,6 +2311,7 @@ fn translate_compute_on_stack(
         ps_buffer: None,
         raw_memory_access: Default::default(),
         stored_buffers: stored,
+        read_buffers: read,
     })
 }
 
@@ -2210,8 +2392,10 @@ fn translate_graphics_with_flags_on_stack(
         require_full_quads: quad_control,
         early_fragment_tests: flags.early_fragment_tests,
         ps_cb_shader_mask: flags.ps_cb_shader_mask,
+        ps_output_kinds: flags.ps_output_kinds,
+        ps_dual_source: flags.ps_dual_source,
+        ps_input_vgprs: flags.ps_input_vgprs,
         amd_rdna4_get_dimensions_split: flags.amd_rdna4_get_dimensions_split,
-        ps_input_vgprs: None,
         tess_factor_srsrc: None,
         sig_registers: flags.ps_links.clone(),
         ..BuildOptions::default()
@@ -2262,16 +2446,14 @@ fn translate_graphics_with_flags_on_stack(
         }
     }
     let ps_bind = planned_image_bindings(&ps_decoded, &ps_uses, tex_base, stor_base);
+    let mut read = read_buffers(&vs_decoded, &vs_uses, None);
+    read.add(read_buffers(&ps_decoded, &ps_uses, None));
     let stored = match (
         stored_buffers(&vs_decoded, &vs_uses),
         stored_buffers(&ps_decoded, &ps_uses),
     ) {
         (Some(mut vs_s), Some(ps_s)) => {
-            for u in ps_s {
-                if !vs_s.iter().any(|o| o.resource == u.resource) {
-                    vs_s.push(u);
-                }
-            }
+            vs_s.add(ps_s);
             Some(vs_s)
         }
         _ => None,
@@ -2308,6 +2490,7 @@ fn translate_graphics_with_flags_on_stack(
         ps_buffer: None,
         raw_memory_access: Default::default(),
         stored_buffers: stored,
+        read_buffers: read,
     })
 }
 
@@ -2334,6 +2517,11 @@ pub fn early_fragment_tests_from_bytecode(bytes: &[u8]) -> bool {
 pub struct TranslateFlags {
     pub early_fragment_tests: bool,
     pub ps_cb_shader_mask: u32,
+    pub ps_output_kinds: u16,
+    pub ps_dual_source: bool,
+    /// The registers the pixel shader finds its screen position, facing and
+    /// so on in.
+    pub ps_input_vgprs: Option<strata_shader::geometry::PsInputVgprs>,
     pub emulate_mesh: bool,
     pub mesh_desc: Option<strata_shader::geometry::MeshShaderDesc>,
     pub amd_rdna4_get_dimensions_split: bool,
@@ -2343,15 +2531,15 @@ pub struct TranslateFlags {
     pub ps_links: Vec<strata_shader::container::FssmSigRegister>,
 }
 
-/// Links a pixel shader's interpolated inputs to the vertex (or mesh)
-/// shader's parameter exports of the same pipeline by semantic, as the
-/// console does (`SPI_PS_INPUT_CNTL`): the PS reads `attr N` from whichever
-/// `exp param` carries the semantic of its input row, which need not be
-/// param N. Rows are matched through the containers' `ISG1`/`OSG1` parts
-/// (semantic name and index); the stage data gives each row's attr/param
-/// (MiniXS `native.rs`). A vertex shader's `exp param P` is location P, so
-/// each pixel input gets the location of its producer's param. Only links
-/// that differ from the identity, or that move a component, are returned.
+/// Links a pixel shader's interpolated inputs to the vertex (or mesh) shader's
+/// parameter exports of the same pipeline by semantic, as the console does
+/// (`SPI_PS_INPUT_CNTL`): the PS reads `attr N` from whichever `exp param`
+/// carries the semantic of its input row, which need not be param N. Rows are
+/// matched through the containers' `ISG1`/`OSG1` parts (semantic name and
+/// index); the stage data gives each row's attr/param. A vertex shader's `exp
+/// param P` is location P, so each pixel input gets the location of its
+/// producer's param. Only links that differ from the identity, or that move a
+/// component, are returned.
 pub fn ps_linkage(vs: &[u8], ps: &[u8]) -> Vec<strata_shader::container::FssmSigRegister> {
     use strata_shader::container::{FssmSigRegister, fssm_blocks, fssm_stage_io};
     use strata_shader::dxil::signature_part;
@@ -2488,6 +2676,7 @@ pub fn translate_graphics_depth_only_with_flags(
             let vs_uses = trace_descriptors(&vs_decoded);
             let vs_bind = planned_image_bindings(&vs_decoded, &vs_uses, 0, 0);
             let stored = stored_buffers(&vs_decoded, &vs_uses);
+            let read = read_buffers(&vs_decoded, &vs_uses, stored.as_ref());
             let images = vs_bind
                 .into_iter()
                 .zip(vs_uses)
@@ -2519,6 +2708,7 @@ pub fn translate_graphics_depth_only_with_flags(
                 ps_buffer: None,
                 raw_memory_access: Default::default(),
                 stored_buffers: stored,
+                read_buffers: read,
             };
             add_extra_stages(&mut entry, hs.as_deref(), ds.as_deref(), gs.as_deref())?;
             Ok(entry)
@@ -2773,6 +2963,9 @@ fn translate_mesh_with_flags_on_stack(
             require_full_quads: quad_control,
             early_fragment_tests: flags.early_fragment_tests,
             ps_cb_shader_mask: flags.ps_cb_shader_mask,
+            ps_output_kinds: flags.ps_output_kinds,
+            ps_dual_source: flags.ps_dual_source,
+            ps_input_vgprs: flags.ps_input_vgprs,
             amd_rdna4_get_dimensions_split: flags.amd_rdna4_get_dimensions_split,
             sig_registers: flags.ps_links.clone(),
             ..Default::default()
@@ -2808,7 +3001,12 @@ fn translate_mesh_with_flags_on_stack(
     let mut ps_buffer = None;
     let (mesh, mesh_emu, vertex_hash) = if flags.emulate_mesh {
         let e = crate::shader_disk::compile_mesh_emulated(ms_words, &mesh_desc, &pixel_inputs)?;
-        match place_emulation_words(e, &ps_spirv, strata_gpu::layout::wide_push()) {
+        match place_emulation_words(
+            e,
+            &ps_spirv,
+            strata_gpu::layout::wide_push(),
+            crate::mesh_stream::enabled(),
+        ) {
             Some((e, compute_words, vs_words, ps_moved)) => {
                 if let Some((ps, buf)) = ps_moved {
                     ps_spirv = ps;
@@ -2835,11 +3033,12 @@ fn translate_mesh_with_flags_on_stack(
             None => {
                 // Past 128 bytes of push constants the RX 580's driver
                 // promises nothing: such a PSO is not drawn.
-                static NO_ROOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if NO_ROOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                    crate::crash::log_line(
-                        "mesh emulation: no push words for the vertex shader's pointer, even past the pixel shader's (or a computed push index); PSO not drawn",
-                    );
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                    crate::crash::log_line(&format!(
+                        "mesh emulation: no room for the push words; PSO not drawn (ps {:016x})",
+                        strata_gpu::runner::spirv_hash(&ps_spirv)
+                    ));
                 }
                 (None, None, 0)
             }
@@ -2873,6 +3072,7 @@ fn translate_mesh_with_flags_on_stack(
         ps_buffer,
         raw_memory_access: Default::default(),
         stored_buffers: None,
+        read_buffers: Default::default(),
     })
 }
 
@@ -2946,7 +3146,8 @@ pub fn build_user_data_remap(blobs: &[&[u8]]) -> Vec<UserDataRemap> {
             if p.root_type == 3 {
                 let low = lowest(p.user_sgpr, p.slot);
                 if low != p.table_offset_dwords {
-                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    static SAID: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
                     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                         crate::crash::log_line(&format!(
                             "root layout: table slot {} in s{} has ranges at {} and {} dwords; its SGPR takes {low}",
@@ -3002,27 +3203,194 @@ pub fn build_user_data_remap(blobs: &[&[u8]]) -> Vec<UserDataRemap> {
 /// first if needed.
 pub(crate) mod batch_raw_writes {
     use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use strata_gpu::context::GpuError;
+    use strata_gpu::runner::ComputeRunner;
+    use strata_gpu::simd::Spans;
 
-    #[derive(Default)]
-    struct State {
-        epoch: u64,
+    /// What the GPU work of one batch writes.
+    #[derive(Default, Clone)]
+    struct Writes {
         any_untracked: bool,
-        ranges: Vec<(u64, u64)>,
+        ranges: Spans,
+        /// What shaders store, and their SPIR-V hashes. The whole view,
+        /// mostly far more than is written.
+        shaders: Spans,
+        hashes: Vec<u64>,
     }
 
-    impl State {
-        /// Forgets the noted writes once a submission has happened since
-        /// and no async batch is still in flight. An async submission (the
-        /// scratch rings submit without waiting) used to clear them while
-        /// the GPU was still writing, so a CPU read of those bytes did not
-        /// wait for them.
-        fn sync_epoch(&mut self) {
-            let cur = strata_gpu::batch::flush_epoch();
-            if self.epoch != cur && !strata_gpu::batch::any_async_in_flight() {
-                self.epoch = cur;
-                self.any_untracked = false;
-                self.ranges.clear();
+    impl Writes {
+        const MOST: usize = 1024;
+
+        fn add_shader(&mut self, store: (u64, u64, u64)) {
+            let (base, len, hash) = store;
+            let span = (base, base.saturating_add(len));
+            // (The runs of a pass name the same few views again and again.)
+            let mut from = 0;
+            while let Some(i) = self.shaders.overlap(from, base, base.saturating_add(1)) {
+                if self.shaders.get(i) == span && self.hashes[i] == hash {
+                    return;
+                }
+                from = i + 1;
             }
+            if self.shaders.len() < Self::MOST {
+                self.shaders.push(span.0, span.1);
+                self.hashes.push(hash);
+            } else {
+                self.any_untracked = true;
+            }
+        }
+
+        /// The shaders whose views overlap `[addr, addr + len)`.
+        fn shaders_over(&self, addr: u64, len: u64) -> impl Iterator<Item = u64> {
+            let end = addr.saturating_add(len.max(1));
+            let mut from = 0;
+            std::iter::from_fn(move || {
+                let i = self.shaders.overlap(from, addr, end)?;
+                from = i + 1;
+                Some(self.hashes[i])
+            })
+        }
+
+        fn plain_overlaps(&self, addr: u64, len: u64) -> bool {
+            let end = addr.saturating_add(len.max(1));
+            self.ranges.overlap(0, addr, end).is_some()
+        }
+
+        fn clear(&mut self) {
+            self.any_untracked = false;
+            self.ranges.clear();
+            self.shaders.clear();
+            self.hashes.clear();
+        }
+
+        fn add(&mut self, base: u64, len: u64) {
+            let end = base.saturating_add(len);
+            // Coalesce overlapping or adjacent ranges before growing the list.
+            let near = (base.saturating_sub(1), end.saturating_add(1));
+            if let Some(i) = self.ranges.overlap(0, near.0, near.1) {
+                self.ranges.grow(i, base, end);
+                return;
+            }
+            if self.ranges.len() < Self::MOST {
+                self.ranges.push(base, end);
+            } else {
+                self.any_untracked = true;
+            }
+        }
+
+        fn overlaps(&self, addr: u64, len: u64, untracked: bool) -> bool {
+            untracked && self.any_untracked
+                || self.plain_overlaps(addr, len)
+                || self.shaders_over(addr, len).next().is_some()
+        }
+
+        fn is_empty(&self) -> bool {
+            !self.any_untracked && self.ranges.is_empty() && self.shaders.is_empty()
+        }
+    }
+
+    /// Where a write that a read overlaps is.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Found {
+        /// In work this thread has not submitted.
+        Recorded,
+        /// In this submission or one before it.
+        Sent(u64),
+    }
+
+    /// The writes of this thread's GPU work not known to be finished, by the
+    /// submission they went with: a read of title memory waits for that one
+    /// only. They used to be forgotten when the card was idle; since a
+    /// Present does not wait for it that is never, and reads waited for all
+    /// work because of writes a frame old (run G290, 9 times a frame).
+    #[derive(Default)]
+    struct State {
+        /// Batches this thread had sent when `open` was begun.
+        batches: u64,
+        open: Writes,
+        sent: VecDeque<(u64, Writes)>,
+        /// Those of the command being replayed. They are noted before it is
+        /// recorded, and a full batch goes in between: its writes are then in
+        /// the next one.
+        command: Writes,
+        /// `batches` when `sent` was last looked through for finished ones.
+        looked: u64,
+        /// By shader: reads of tables under its stores that waited for it,
+        /// running, and found nothing new.
+        clean: std::collections::HashMap<u64, u32>,
+        /// Tables read without that wait: the submission to look at them
+        /// after (`None`: not sent yet), the address, what was read, and
+        /// the shaders.
+        unsure: VecDeque<Unsure>,
+    }
+
+    struct Unsure {
+        after: Option<u64>,
+        addr: u64,
+        read: Vec<u32>,
+        by: Vec<u64>,
+    }
+
+    /// A shader's stores were waited for this many times, running, for a
+    /// table that came out as it was: its view covers the heap the tables lie
+    /// in, and it writes elsewhere. (Run G292: the title's batch culls name
+    /// 174 MB; up to 17 waits a second, none of which found anything new.)
+    const CLEAN: u32 = 64;
+
+    impl State {
+        /// The shaders whose stores a table read there would wait for, if
+        /// shaders are all it would wait for and each is known to leave
+        /// tables alone.
+        fn may_skip(&self, addr: u64, len: u64) -> Option<Vec<u64>> {
+            let mut by = Vec::new();
+            for w in self.sent.iter().map(|s| &s.1).chain([&self.open]) {
+                if w.plain_overlaps(addr, len) {
+                    return None;
+                }
+                by.extend(w.shaders_over(addr, len));
+            }
+            by.sort_unstable();
+            by.dedup();
+            let known = |h: &u64| self.clean.get(h).is_some_and(|&n| n >= CLEAN);
+            (!by.is_empty() && by.iter().all(known)).then_some(by)
+        }
+
+        fn waited(&mut self, by: &[u64], changed: bool) {
+            for &h in by {
+                let n = self.clean.entry(h).or_default();
+                *n = if changed { 0 } else { n.saturating_add(1) };
+            }
+        }
+
+        /// `(batches, last)`: how many this thread sent, and the last's
+        /// number ([`strata_gpu::batch::thread_sent`]).
+        fn sync(&mut self, (batches, last): (u64, u64)) {
+            if batches == self.batches {
+                return;
+            }
+            self.batches = batches;
+            for u in &mut self.unsure {
+                u.after.get_or_insert(last);
+            }
+            let gone = std::mem::replace(&mut self.open, self.command.clone());
+            if !gone.is_empty() {
+                self.sent.push_back((last, gone));
+            }
+        }
+
+        fn finished(&mut self, below: u64) {
+            while self.sent.front().is_some_and(|s| s.0 < below) {
+                self.sent.pop_front();
+            }
+        }
+
+        fn find(&self, addr: u64, len: u64, untracked: bool) -> Option<Found> {
+            if self.open.overlaps(addr, len, untracked) {
+                return Some(Found::Recorded);
+            }
+            let hit = |s: &&(u64, Writes)| s.1.overlaps(addr, len, untracked);
+            self.sent.iter().rev().find(hit).map(|s| Found::Sent(s.0))
         }
     }
 
@@ -3030,75 +3398,266 @@ pub(crate) mod batch_raw_writes {
         static STATE: RefCell<State> = RefCell::new(State::default());
     }
 
-    pub(crate) fn note_range(base: u64, len: u64) {
-        if len == 0 {
-            return;
-        }
-        let end = base.saturating_add(len);
+    fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
-            s.sync_epoch();
-            if s.any_untracked {
-                return;
+            s.sync(strata_gpu::batch::thread_sent());
+            f(&mut s)
+        })
+    }
+
+    /// The next command of a list is replayed: what was noted before is of
+    /// commands recorded.
+    pub(crate) fn begin_command() {
+        with(|s| {
+            s.command.clear();
+        });
+    }
+
+    pub(crate) fn note_range(base: u64, len: u64) {
+        if len != 0 {
+            with(|s| {
+                s.open.add(base, len);
+                s.command.add(base, len);
+            });
+        }
+    }
+
+    /// [`note_range`] of what shader `spirv_hash` stores.
+    pub(crate) fn note_shader_range(spirv_hash: u64, base: u64, len: u64) {
+        if len != 0 {
+            with(|s| {
+                s.open.add_shader((base, len, spirv_hash));
+                s.command.add_shader((base, len, spirv_hash));
+            });
+        }
+    }
+
+    /// The writers a read of a table at `[addr, addr + len)` would wait for:
+    /// `Ok` when it can go on without ([`State::may_skip`]).
+    pub(crate) fn table_writers(addr: u64, len: u64) -> Result<Vec<u64>, Vec<u64>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON
+            .get_or_init(|| !crate::envx::var("STRATA_TABLE_SKIP").is_ok_and(|v| v.trim() == "0"));
+        with(|s| {
+            if on && let Some(by) = s.may_skip(addr, len) {
+                return Ok(by);
             }
-            // Coalesce overlapping or adjacent ranges before growing the list.
-            for r in &mut s.ranges {
-                let r_end = r.0.saturating_add(r.1);
-                if base <= r_end && r.0 <= end {
-                    let new_start = r.0.min(base);
-                    let new_end = r_end.max(end);
-                    *r = (new_start, new_end - new_start);
-                    return;
-                }
-            }
-            if s.ranges.len() < 1024 {
-                s.ranges.push((base, len));
-            } else {
-                s.any_untracked = true;
-                s.ranges.clear();
+            let all = s.sent.iter().map(|s| &s.1).chain([&s.open]);
+            let mut by: Vec<u64> = all.flat_map(|w| w.shaders_over(addr, len)).collect();
+            by.sort_unstable();
+            by.dedup();
+            Err(by)
+        })
+    }
+
+    /// `read` was taken from the table at `addr` without waiting for `by`.
+    pub(crate) fn note_unsure(addr: u64, read: &[u32], by: Vec<u64>) {
+        SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        with(|s| {
+            // (Not all are looked at: enough to notice.)
+            if s.unsure.len() < 256 {
+                s.unsure.push_back(Unsure {
+                    after: (!strata_gpu::batch::thread_has_unsubmitted())
+                        .then(|| strata_gpu::batch::thread_sent().1),
+                    addr,
+                    read: read.to_vec(),
+                    by,
+                });
             }
         });
+    }
+
+    static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Looks at the tables read without a wait whose writers are done: one
+    /// that changed makes those shaders be waited for again.
+    pub(crate) fn check_unsure(
+        runner: &ComputeRunner,
+        mut read: impl FnMut(u64, &mut [u32]) -> bool,
+    ) {
+        let next = || {
+            with(|s| {
+                let after = s.unsure.front()?.after?;
+                let done = runner.submissions_done_before(after + 1);
+                done.then(|| s.unsure.pop_front()).flatten()
+            })
+        };
+        while let Some(u) = next() {
+            let mut now = vec![0; u.read.len()];
+            if read(u.addr, &mut now) && now != u.read {
+                // (Or the title has written the next frame's there. Then it
+                // is waited for, as before, until it is clean again.)
+                WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                with(|s| s.waited(&u.by, true));
+            }
+        }
+    }
+
+    /// Reads of descriptor tables that waited for the GPU, by the shader they
+    /// waited for (two zeros, SPIR-V hash; zeros for a copy or an image):
+    /// how many, how many found something new, and the last address and length.
+    type TableWaits = std::collections::HashMap<(u64, u64, u64), (u32, u32, u64, u64)>;
+    static TABLE_WAITS: std::sync::Mutex<Option<TableWaits>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn note_table_wait(addr: u64, len: u64, by: &[u64], changed: bool) {
+        with(|s| s.waited(by, changed));
+        let by = by.first().map(|&h| (0, 0, h));
+        let mut waits = TABLE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let w = waits
+            .get_or_insert_default()
+            .entry(by.unwrap_or_default())
+            .or_default();
+        *w = (w.0 + 1, w.1 + u32::from(changed), addr, len);
+    }
+
+    /// The table waits since the last call, most first.
+    pub(crate) fn take_table_waits() -> Option<String> {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let (skipped, wrong) = (SKIPPED.swap(0, relaxed), WRONG.swap(0, relaxed));
+        let waits = TABLE_WAITS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if waits.is_none() && skipped == 0 {
+            return None;
+        }
+        let mut waits: Vec<_> = waits.unwrap_or_default().into_iter().collect();
+        waits.sort_by_key(|w| std::cmp::Reverse(w.1.0));
+        let said = waits.iter().take(8).map(|(by, (n, changed, at, len))| {
+            let name = match by.2 {
+                0 => "a copy or an image".to_string(),
+                h => crate::cull_first::name_of_spirv(h).unwrap_or(format!("{h:016x}")),
+            };
+            format!("{n} ({changed} new) at {at:#x}+{len:#x} for {name}")
+        });
+        let said = said.collect::<Vec<_>>().join(" | ");
+        Some(format!(
+            "{said}; {skipped} read without waiting, {wrong} of them changed after"
+        ))
     }
 
     pub(crate) fn note_untracked() {
-        STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            s.sync_epoch();
-            s.any_untracked = true;
-            s.ranges.clear();
+        with(|s| {
+            s.open.any_untracked = true;
+            s.command.any_untracked = true;
         });
     }
 
+    /// All GPU work of this thread has finished.
     pub(crate) fn clear() {
-        STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            s.epoch = strata_gpu::batch::flush_epoch();
-            s.any_untracked = false;
-            s.ranges.clear();
+        with(|s| {
+            s.sent.clear();
+            s.open = s.command.clone();
         });
     }
 
-    pub(crate) fn may_overlap_tracked(addr: u64, len: u64) -> bool {
-        let end = addr.saturating_add(len.max(1));
-        STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            s.sync_epoch();
-            s.ranges
-                .iter()
-                .any(|&(b, l)| l != 0 && b < end && addr < b.saturating_add(l))
+    fn find(runner: Option<&ComputeRunner>, addr: u64, len: u64, untracked: bool) -> Option<Found> {
+        with(|s| {
+            if let Some(r) = runner
+                && s.looked != s.batches
+            {
+                s.looked = s.batches;
+                s.finished(r.finished_submissions());
+            }
+            s.find(addr, len, untracked)
         })
     }
 
-    pub(crate) fn may_overlap(addr: u64, len: u64) -> bool {
-        let end = addr.saturating_add(len.max(1));
-        STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            s.sync_epoch();
-            s.any_untracked
-                || s.ranges
-                    .iter()
-                    .any(|&(b, l)| l != 0 && b < end && addr < b.saturating_add(l))
-        })
+    pub(crate) fn may_overlap_tracked(runner: Option<&ComputeRunner>, addr: u64, len: u64) -> bool {
+        find(runner, addr, len, false).is_some()
+    }
+
+    pub(crate) fn may_overlap(runner: Option<&ComputeRunner>, addr: u64, len: u64) -> bool {
+        find(runner, addr, len, true).is_some()
+    }
+
+    /// Waits for the GPU work that may write `addr..addr + len`, and no
+    /// other; whether there was any to wait for.
+    pub(crate) fn wait_for(
+        runner: &ComputeRunner,
+        addr: u64,
+        len: u64,
+        untracked: bool,
+    ) -> Result<bool, GpuError> {
+        let mut found = find(Some(runner), addr, len, untracked);
+        if found == Some(Found::Recorded) {
+            // Nothing recorded: they are the current command's own, not made
+            // yet, or of work that was waited for at once.
+            if strata_gpu::batch::thread_has_unsubmitted() {
+                runner.flush_batch_async()?;
+                let id = strata_gpu::batch::thread_sent().1;
+                found = Some(Found::Sent(id));
+            } else {
+                found = with(|s| {
+                    s.open = Writes::default();
+                    let found = s.find(addr, len, untracked);
+                    s.open = s.command.clone();
+                    found
+                });
+            }
+        }
+        let Some(Found::Sent(id)) = found else {
+            return Ok(false);
+        };
+        let waited = !runner.submissions_done_before(id + 1);
+        if waited {
+            runner.wait_submissions_before(id + 1)?;
+        }
+        with(|s| s.finished(id + 1));
+        Ok(waited)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_write_is_known_until_its_own_batch_is_done() {
+        let mut s = State::default();
+        let find = |s: &State, a| s.find(a, 4, false);
+        s.open.add(0x1000, 0x100);
+        assert_eq!(find(&s, 0x10f0), Some(Found::Recorded));
+        // That batch goes as submission 7; the next writes elsewhere.
+        s.sync((1, 7));
+        s.open.add(0x3000, 0x100);
+        s.sync((2, 9));
+        assert_eq!(find(&s, 0x10f0), Some(Found::Sent(7)));
+        assert_eq!(find(&s, 0x3000), Some(Found::Sent(9)));
+        assert_eq!(find(&s, 0x2000), None);
+        s.finished(8);
+        assert_eq!(find(&s, 0x10f0), None);
+        assert_eq!(find(&s, 0x3000), Some(Found::Sent(9)));
+        // Noted, and a full batch went before the command was recorded.
+        s.open.add(0x5000, 0x10);
+        s.command.add(0x5000, 0x10);
+        s.sync((3, 11));
+        assert_eq!(find(&s, 0x5000), Some(Found::Recorded));
+        // Writes of unknown place are asked about only where that matters.
+        s.open.any_untracked = true;
+        assert_eq!(find(&s, 0x2000), None);
+        assert_eq!(s.find(0x2000, 4, true), Some(Found::Recorded));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_table_is_not_waited_for_once_its_writers_proved_to_leave_it() {
+        let mut s = State::default();
+        s.open.add_shader((0x1000, 0x10000, 7));
+        assert_eq!(s.find(0x2000, 32, false), Some(Found::Recorded));
+        assert_eq!(s.may_skip(0x2000, 32), None);
+        for _ in 0..CLEAN {
+            s.waited(&[7], false);
+        }
+        assert_eq!(s.may_skip(0x2000, 32), Some(vec![7]));
+        // Another, not known, stores there too, in a batch sent before.
+        let mut other = Writes::default();
+        other.add_shader((0x2010, 4, 9));
+        s.sent.push_back((3, other));
+        assert_eq!(s.may_skip(0x2000, 32), None);
+        assert_eq!(s.may_skip(0x3000, 32), Some(vec![7]));
+        // A copy is always waited for.
+        s.open.add(0x3000, 4);
+        assert_eq!(s.may_skip(0x3000, 32), None);
+        // One that did change it is waited for again.
+        s.waited(&[7], true);
+        assert_eq!(s.may_skip(0x4000, 32), None);
+        assert_eq!(s.find(0x4000, 32, false), Some(Found::Recorded));
     }
 }
 
@@ -3122,10 +3681,10 @@ pub(crate) mod list_timing {
     static PCR_DRAW_IND: AtomicU64 = AtomicU64::new(0);
     static PCR_DISP_IND: AtomicU64 = AtomicU64::new(0);
     static PCR_EXEC_IND: AtomicU64 = AtomicU64::new(0);
-    static BIND_DESC_US: AtomicU64 = AtomicU64::new(0);
-    static BIND_TEX_US: AtomicU64 = AtomicU64::new(0);
-    static BIND_DYN_US: AtomicU64 = AtomicU64::new(0);
-    static BIND_SAMP_US: AtomicU64 = AtomicU64::new(0);
+    static BIND_DESC_NS: AtomicU64 = AtomicU64::new(0);
+    static BIND_TEX_NS: AtomicU64 = AtomicU64::new(0);
+    static BIND_DYN_NS: AtomicU64 = AtomicU64::new(0);
+    static BIND_SAMP_NS: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn add_pcr_site(site: u8) {
         match site {
@@ -3141,30 +3700,33 @@ pub(crate) mod list_timing {
         PCR_US.fetch_add(us, Relaxed);
     }
 
-    pub(crate) fn add_bind_desc(us: u64) {
-        BIND_DESC_US.fetch_add(us, Relaxed);
+    pub(crate) fn add_bind_desc(ns: u64) {
+        BIND_DESC_NS.fetch_add(ns, Relaxed);
     }
 
-    pub(crate) fn add_bind_tex(us: u64) {
-        BIND_TEX_US.fetch_add(us, Relaxed);
+    pub(crate) fn add_bind_tex(ns: u64) {
+        BIND_TEX_NS.fetch_add(ns, Relaxed);
     }
 
-    /// `[storage, sampled hit, sampled miss]`: binds and microseconds.
+    /// `[storage, sampled hit, sampled miss]`: binds and nanoseconds.
     static TEX_SPLIT: [(AtomicU64, AtomicU64); 3] =
         [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
 
-    pub(crate) fn add_bind_tex_kind(kind: usize, us: u64) {
+    pub(crate) fn add_bind_tex_kind(kind: usize, ns: u64) {
         TEX_SPLIT[kind].0.fetch_add(1, Relaxed);
-        TEX_SPLIT[kind].1.fetch_add(us, Relaxed);
-        BIND_TEX_US.fetch_add(us, Relaxed);
+        TEX_SPLIT[kind].1.fetch_add(ns, Relaxed);
+        BIND_TEX_NS.fetch_add(ns, Relaxed);
     }
 
     fn tex_split() -> String {
+        let [known, asked, checked, copies, dropped, touched, written] =
+            strata_gpu::texture::lookup_counts();
+        let [remembered, wrong] = strata_gpu::texture::memo_counts();
         let [st, hit, miss] = TEX_SPLIT
             .each_ref()
-            .map(|(n, us)| (n.swap(0, Relaxed), us.swap(0, Relaxed) as f64 / 1000.0));
+            .map(|(n, us)| (n.swap(0, Relaxed), us.swap(0, Relaxed) as f64 / 1e6));
         format!(
-            "tex binds: storage {} ({:.0} ms), sampled hit {} ({:.0} ms), sampled miss {} ({:.0} ms); table flushes {}, null views {}",
+            "tex binds: storage {} ({:.0} ms), sampled hit {} ({:.0} ms), sampled miss {} ({:.0} ms); table flushes {}, null views {}; looked-up T#s {} (asked for {}, checked {} (touched {}, written {}), table copies {}, dropped {}); answers remembered {remembered}, {wrong} out of date",
             st.0,
             st.1,
             hit.0,
@@ -3172,16 +3734,23 @@ pub(crate) mod list_timing {
             miss.0,
             miss.1,
             super::TABLE_FLUSHES.swap(0, Relaxed),
-            super::NULL_VIEWS.swap(0, Relaxed)
+            super::NULL_VIEWS.swap(0, Relaxed),
+            known,
+            asked,
+            checked,
+            touched,
+            written,
+            copies,
+            dropped
         )
     }
 
-    pub(crate) fn add_bind_dyn(us: u64) {
-        BIND_DYN_US.fetch_add(us, Relaxed);
+    pub(crate) fn add_bind_dyn(ns: u64) {
+        BIND_DYN_NS.fetch_add(ns, Relaxed);
     }
 
-    pub(crate) fn add_bind_samp(us: u64) {
-        BIND_SAMP_US.fetch_add(us, Relaxed);
+    pub(crate) fn add_bind_samp(ns: u64) {
+        BIND_SAMP_NS.fetch_add(ns, Relaxed);
     }
 
     pub(crate) fn record(sync_us: u64, replay_us: u64, settle_us: u64) {
@@ -3226,14 +3795,21 @@ pub(crate) mod list_timing {
         let p_di = PCR_DRAW_IND.swap(0, Relaxed);
         let p_ci = PCR_DISP_IND.swap(0, Relaxed);
         let p_ei = PCR_EXEC_IND.swap(0, Relaxed);
-        let desc_ms = BIND_DESC_US.swap(0, Relaxed) as f64 / 1000.0;
-        let tex_ms = BIND_TEX_US.swap(0, Relaxed) as f64 / 1000.0;
-        let dyn_ms = BIND_DYN_US.swap(0, Relaxed) as f64 / 1000.0;
-        let samp_ms = BIND_SAMP_US.swap(0, Relaxed) as f64 / 1000.0;
+        let desc_ms = BIND_DESC_NS.swap(0, Relaxed) as f64 / 1e6;
+        let tex_ms = BIND_TEX_NS.swap(0, Relaxed) as f64 / 1e6;
+        let dyn_ms = BIND_DYN_NS.swap(0, Relaxed) as f64 / 1e6;
+        let samp_ms = BIND_SAMP_NS.swap(0, Relaxed) as f64 / 1e6;
         for line in strata_gpu::submit_sites::take_report(8) {
             crate::crash::log_line(&format!("waited submit: {line}"));
         }
         crate::crash::log_line(&tex_split());
+        let (followed, found) = crate::page_starts::counts();
+        crate::crash::log_line(&format!(
+            "page starts: {followed} followed, {found} written over so far"
+        ));
+        if let Some(waits) = crate::d3d12x::batch_raw_writes::take_table_waits() {
+            crate::crash::log_line(&format!("table reads that waited: {waits}"));
+        }
         crate::crash::log_line(&format!(
             "null views by reason: {}",
             super::null_kinds_report()
@@ -3304,12 +3880,424 @@ fn emu_collision_check(entry: &PipelineEntry, sgprs: &[u32; 32]) {
     ));
 }
 
+/// Strips a shader container's `group:` prefix and `_<8hex>` suffix so
+/// `strata_gpu::ambient_rt::classify_pass_name` matches exact names like
+/// `CS_ShadeAlpha`.
+/// Which of its views `CS_ScreenProbes_TemporalResolve*` (`bare`) stores
+/// through, as table offsets: `(ran, unrun)`, the diffuse light first in each.
+///
+/// The pass names its light and its rough reflections twice, as a 5_9_9_9
+/// view and as a 32_UINT one it packs R9G9B9E5 into itself, and picks by a
+/// constant: dword 11 of the buffer after the views. Read from the title's
+/// own six variants of the shader.
+fn resolve_light_slots(
+    bare: &str,
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    mem: &TitleMemory<'_>,
+) -> Option<([i32; 2], [i32; 2])> {
+    let cb = bare.starts_with("CS_ScreenProbes_TemporalResolve_CB");
+    if !bare.starts_with("CS_ScreenProbes_TemporalResolve") {
+        return None;
+    }
+    let table = entry.images.iter().find_map(|(u, b)| match &u.resource {
+        Origin::Load { base, offset: 736 } if matches!(b, ImageBinding::Storage(_)) => Some(base),
+        _ => None,
+    })?;
+    let constants = Origin::Load {
+        base: table.clone(),
+        offset: if cb { 928 } else { 896 },
+    };
+    let v =
+        TitleMemory::descriptor_fixed::<4>(&constants, sgprs, &mut |a, d| mem.dwords_into(a, d))?;
+    let base = u64::from(v[0]) | u64::from(v[1] & 0xffff) << 32;
+    let mut packs = [0u32];
+    if base == 0 || !mem.dwords_into(base + 44, &mut packs) {
+        return None;
+    }
+    Some(resolve_slots_of(cb, packs[0] != 0))
+}
+
+/// [`resolve_light_slots`] for the shader's kind and its constant.
+fn resolve_slots_of(cb: bool, packs: bool) -> ([i32; 2], [i32; 2]) {
+    let (packed, typed) = if cb {
+        ([768, 672], [736, 704])
+    } else {
+        ([736, 640], [704, 672])
+    };
+    if packs {
+        (packed, typed)
+    } else {
+        (typed, packed)
+    }
+}
+
+/// The title's pre-exposure as a pass reads it: the record
+/// `[1 / factor, factor, ..]` of the buffer (16 bytes, one record) whose V# is
+/// at `offset` in the table `s[4]` points at. Read from the programs:
+/// `CS_CacheScreenSpaceRadiance` + 672, every `CS_ScreenProbes_TemporalResolve`
+/// + 736 (the frame before's at + 1216), `CS_RayMiss` + 4128.
+fn title_pre_exposure(sgprs: &[u32; 32], mem: &TitleMemory<'_>, offset: i32) -> Option<f32> {
+    let at = Origin::Load {
+        base: Box::new(Origin::Pair {
+            lo: Box::new(Origin::User(4)),
+            hi: Box::new(Origin::Const(0)),
+        }),
+        offset,
+    };
+    let v = TitleMemory::descriptor_fixed::<4>(&at, sgprs, &mut |a, d| mem.dwords_into(a, d))?;
+    let base = pre_exposure_buffer(v)?;
+    let mut record = [0u32; 2];
+    mem.dwords_into(base, &mut record)
+        .then_some(record.map(f32::from_bits))
+        .and_then(pre_exposure_of)
+}
+
+/// The T# of the picture's surface colours in the table `s[4]` of
+/// `CS_GenerateMaterialMasks`, at + 2336.
+fn title_albedo(
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    mem: &TitleMemory<'_>,
+) -> Option<[u32; 8]> {
+    entry.images.iter().find_map(|(u, _)| {
+        matches!(u.resource, Origin::Load { offset: 2336, .. })
+            .then(|| {
+                TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut |a, d| {
+                    mem.dwords_into(a, d)
+                })
+            })
+            .flatten()
+    })
+}
+
+/// The camera a screen-probe resolve sees with: 30 records of 16 bytes whose V#
+/// is at + 864 in the table `s[5]` points at (read from the captures of runs
+/// G295's two resolves, where it is there each time).
+fn title_camera(
+    sgprs: &[u32; 32],
+    mem: &TitleMemory<'_>,
+) -> Option<strata_gpu::ambient_rt::Camera> {
+    let at = Origin::Load {
+        base: Box::new(Origin::Pair {
+            lo: Box::new(Origin::User(5)),
+            hi: Box::new(Origin::Const(0)),
+        }),
+        offset: 864,
+    };
+    let v = TitleMemory::descriptor_fixed::<4>(&at, sgprs, &mut |a, d| mem.dwords_into(a, d))?;
+    let base = u64::from(v[0]) | u64::from(v[1] & 0xffff) << 32;
+    if base == 0 || (v[1] >> 16) & 0x3fff != 16 || v[2] != 30 {
+        return None;
+    }
+    let mut record = [0u32; strata_gpu::ambient_rt::CAMERA_RECORD / 4];
+    mem.dwords_into(base, &mut record)
+        .then(|| record.map(f32::from_bits))
+        .and_then(|r| strata_gpu::ambient_rt::Camera::from_record(&r))
+}
+
+/// Where `v` says a pre-exposure record is: a buffer of one 16-byte record.
+fn pre_exposure_buffer(v: [u32; 4]) -> Option<u64> {
+    let base = u64::from(v[0]) | u64::from(v[1] & 0xffff) << 32;
+    (base != 0 && (v[1] >> 16) & 0x3fff == 16 && v[2] == 1).then_some(base)
+}
+
+/// The factor of a record, if its two numbers are inverses.
+fn pre_exposure_of([inverse, factor]: [f32; 2]) -> Option<f32> {
+    (factor > 0.0 && factor.is_finite() && (inverse * factor - 1.0).abs() < 1e-3).then_some(factor)
+}
+
+/// The T# of the storage image a pass takes from its table at `offset`.
+fn storage_words_at(
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    mem: &TitleMemory<'_>,
+    offset: i32,
+) -> Option<[u32; 8]> {
+    entry.images.iter().find_map(|(u, b)| {
+        let here = matches!(b, ImageBinding::Storage(_))
+            && matches!(u.resource, Origin::Load { offset: o, .. } if o == offset);
+        here.then(|| {
+            TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut |a, d| {
+                mem.dwords_into(a, d)
+            })
+        })
+        .flatten()
+    })
+}
+
+/// Leaves out of a screen-probe resolve's `writes` the views it did not store
+/// through where they share memory with one it did: noted as written, the
+/// untouched image would stand for the new light in every later read.
+fn drop_unrun_resolve_writes(
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    mem: &TitleMemory<'_>,
+    writes: &mut Vec<[u32; 8]>,
+) {
+    let Some(name) = crate::cull_first::name_of_spirv(entry.spirv_hash) else {
+        return;
+    };
+    let Some((ran, unrun)) = resolve_light_slots(bare_ambient_name(&name), entry, sgprs, mem)
+    else {
+        return;
+    };
+    let ran = ran.map(|at| storage_words_at(entry, sgprs, mem, at));
+    let unrun = unrun.map(|at| storage_words_at(entry, sgprs, mem, at));
+    let before = writes.len();
+    drop_unrun_views(writes, &ran, &unrun);
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ONCE.swap(true, Ordering::Relaxed) {
+        let seen = |t: Option<[u32; 8]>| {
+            t.map(|t| {
+                let d = strata_shader::descriptor::ImageDescriptor::decode(t);
+                format!(
+                    "{:#x} f{} {}x{}",
+                    d.base_address, d.format, d.width, d.height
+                )
+            })
+        };
+        crate::crash::log_line(&format!(
+            "screen-probe resolve: stores through {:?}, not through {:?}; {} views left out",
+            ran.map(seen),
+            unrun.map(seen),
+            before - writes.len(),
+        ));
+    }
+}
+
+/// Removes from `writes` each view of `unrun` over the same memory as one of
+/// `ran` (and not itself one of them).
+fn drop_unrun_views(
+    writes: &mut Vec<[u32; 8]>,
+    ran: &[Option<[u32; 8]>],
+    unrun: &[Option<[u32; 8]>],
+) {
+    let base = |t: &[u32; 8]| strata_shader::descriptor::ImageDescriptor::decode(*t).base_address;
+    writes.retain(|w| {
+        !unrun.contains(&Some(*w))
+            || ran.contains(&Some(*w))
+            || !ran.iter().flatten().any(|r| base(r) == base(w))
+    });
+}
+
+fn bare_ambient_name(name: &str) -> &str {
+    let name = name.rsplit(':').next().unwrap_or(name);
+    match name.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            head
+        }
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod ambient_hook_tests {
+    use super::{
+        bare_ambient_name, drop_unrun_views, pre_exposure_buffer, pre_exposure_of, resolve_slots_of,
+    };
+    use strata_gpu::ambient_rt::{AmbientPassKind, classify_pass_name};
+
+    #[test]
+    fn a_resolve_keeps_only_the_view_it_stored_through() {
+        // Base address and format only: all the choice looks at.
+        let view = |base: u32, format: u32| [base, format << 20, 0, 0, 0, 0, 0, 0];
+        let (light, light_uint) = (view(0x107_dc80, 81), view(0x107_dc80, 20));
+        let (rough, rough_uint) = (view(0x107_e010, 81), view(0x107_f610, 20));
+        let mut writes = vec![light_uint, rough_uint, light, rough];
+        drop_unrun_views(
+            &mut writes,
+            &[Some(light), Some(rough)],
+            &[Some(light_uint), Some(rough_uint)],
+        );
+        // The rough pair here lies in different memory: both stay.
+        assert_eq!(writes, [rough_uint, light, rough]);
+        assert_eq!(resolve_slots_of(false, true), ([736, 640], [704, 672]));
+        assert_eq!(resolve_slots_of(true, false), ([736, 704], [768, 672]));
+    }
+
+    #[test]
+    fn a_pre_exposure_record_is_a_pair_of_inverses() {
+        // The V# as the capture of run G294 holds it.
+        let v = [0x7488_9c70, 0x0010_0003, 1, 0];
+        assert_eq!(pre_exposure_buffer(v), Some(0x3_7488_9c70));
+        assert_eq!(pre_exposure_buffer([v[0], v[1], 31, 0]), None);
+        assert_eq!(pre_exposure_of([8.0, 0.125]), Some(0.125));
+        assert_eq!(pre_exposure_of([8.0, 8.0]), None);
+        assert_eq!(pre_exposure_of([0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn bare_ambient_name_matches_classifier() {
+        assert_eq!(
+            classify_pass_name(bare_ambient_name(
+                "gi:CS_ScreenProbes_TemporalResolve_Diffuse_abcd1234"
+            )),
+            AmbientPassKind::ScreenProbesTemporalResolve
+        );
+        assert_eq!(
+            classify_pass_name(bare_ambient_name(
+                "post:CS_CacheScreenSpaceRadiance_00112233"
+            )),
+            AmbientPassKind::CacheScreenSpaceRadiance
+        );
+        assert_eq!(
+            classify_pass_name(bare_ambient_name("vol:CS_ShadeAlpha_deadbeef")),
+            AmbientPassKind::ShadeAlpha
+        );
+        assert!(
+            bare_ambient_name("vol:CS_AccumulateLocalLightInscatteringVolume_12345678")
+                .starts_with("CS_AccumulateLocalLightInscatteringVolume")
+        );
+    }
+}
+
+/// Images the GPU writes and the title's CPU Maps to read (the exposure values,
+/// small grids), found by their first such Map. Each is copied to title memory
+/// behind every list that wrote it, so a Map waits for nothing: a title that
+/// fenced the write finds it landed, and one that did not reads the write
+/// before, as on the console. Paying the owed image in the Map held the replay
+/// up for the whole GPU, once a frame (run G265).
+pub(crate) mod mapped_images {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Larger images keep the old way: their landing is not free.
+    const MOST_BYTES: u64 = 1 << 20;
+    const MOST: usize = 32;
+    const TRIES: u32 = 8;
+
+    #[derive(Default)]
+    struct Known {
+        /// Base, length and landings in a row the GPU could not make.
+        landed: Vec<(u64, u64, u32)>,
+        refused: Vec<u64>,
+    }
+
+    static KNOWN: Mutex<Known> = Mutex::new(Known {
+        landed: Vec::new(),
+        refused: Vec::new(),
+    });
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn none() -> bool {
+        COUNT.load(Ordering::Acquire) == 0
+    }
+
+    /// Whether `base..base + len` lands by itself.
+    pub fn lands(base: u64, len: u64) -> bool {
+        !none()
+            && KNOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .landed
+                .iter()
+                .any(|&(b, l, _)| b <= base && base + len <= b + l)
+    }
+
+    /// The title Mapped `base..base + len`, owed by an image, to read it.
+    pub fn mapped(base: u64, len: u64) {
+        let mut k = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if len == 0 || len > MOST_BYTES || k.refused.contains(&base) {
+            return;
+        }
+        k.landed
+            .retain(|&(b, l, _)| !(base <= b && b + l <= base + len));
+        if k.landed.len() == MOST {
+            k.landed.remove(0);
+        }
+        k.landed.push((base, len, 0));
+        COUNT.store(k.landed.len(), Ordering::Release);
+    }
+
+    pub fn all() -> Vec<(u64, u64)> {
+        KNOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .landed
+            .iter()
+            .map(|&(b, l, _)| (b, l))
+            .collect()
+    }
+
+    /// Whether the image at `base` landed: Maps pay one again that the GPU
+    /// could not land [`TRIES`] times in a row (title memory may be busy).
+    pub fn note(base: u64, done: bool) {
+        let mut k = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = k.landed.iter_mut().find(|e| e.0 == base) else {
+            return;
+        };
+        e.2 = if done { 0 } else { e.2 + 1 };
+        if e.2 < TRIES {
+            return;
+        }
+        k.landed.retain(|e| e.0 != base);
+        if k.refused.len() < 256 {
+            k.refused.push(base);
+        }
+        COUNT.store(k.landed.len(), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_mapped_image_lands_until_the_gpu_cannot() {
+            const AT: u64 = 0x7_1234_0000;
+            assert!(!super::lands(AT, 16));
+            super::mapped(AT, 0x100);
+            assert!(super::lands(AT, 16) && super::lands(AT + 0x80, 0x80));
+            assert!(!super::lands(AT + 0x80, 0x100), "reaches past it");
+            super::mapped(AT, 0x200);
+            assert_eq!(super::all().iter().filter(|e| e.0 == AT).count(), 1);
+            (1..super::TRIES).for_each(|_| super::note(AT, false));
+            assert!(super::lands(AT, 16), "may have been busy");
+            super::note(AT, true);
+            (0..super::TRIES).for_each(|_| super::note(AT, false));
+            assert!(!super::lands(AT, 16));
+            super::mapped(AT, 0x100);
+            assert!(!super::lands(AT, 16), "stays refused");
+            super::mapped(AT + 0x1000, 2 << 20);
+            assert!(!super::lands(AT + 0x1000, 16), "too large");
+        }
+    }
+}
+
 fn sgprs_to_bytes(sgprs: &[u32; 32]) -> [u8; 128] {
     let mut out = [0u8; 128];
     for (i, &w) in sgprs.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
     out
+}
+
+/// The thread group size a compute module declares (`OpExecutionMode
+/// LocalSize`).
+fn local_size(spirv: &[u32]) -> Option<[u32; 3]> {
+    let mut at = 5;
+    while let Some(&head) = spirv.get(at) {
+        let words = (head >> 16) as usize;
+        if head & 0xffff == 16 && words >= 6 && spirv.get(at + 2) == Some(&17) {
+            return spirv.get(at + 3..at + 6)?.try_into().ok();
+        }
+        at += words.max(1);
+    }
+    None
+}
+
+/// The groups a `Dispatch` runs. Console `DispatchX` with
+/// `USE_THREAD_DIMENSIONS` counts threads: each axis becomes whole groups of the
+/// bound shader's size. `None`: nothing to run.
+fn dispatch_groups(
+    counts: [u32; 3],
+    is_thread_count: bool,
+    entry: Option<&PipelineEntry>,
+) -> Option<[u32; 3]> {
+    if !is_thread_count {
+        return Some(counts);
+    }
+    let size = local_size(&entry?.spirv)?;
+    let groups: [u32; 3] = std::array::from_fn(|i| counts[i].div_ceil(size[i].max(1)));
+    (!groups.contains(&0)).then_some(groups)
 }
 
 fn direct_groups_ok(g: [u32; 3], pso: Option<impl std::fmt::Debug>) -> bool {
@@ -3356,16 +4344,24 @@ pub(crate) fn translate_gpu_va(uma: Option<&Mutex<UmaManager>>, va: u64) -> u64 
         if let Some(bda) = u.lock().unwrap_or_else(|e| e.into_inner()).bda_of(va) {
             return bda;
         }
-        if crate::xmem_reserve::unpinned_chunk_at(va).is_some()
-            && crate::thunks::ensure_xmem_reserved_committed(va, 1)
-            && let Some(bda) = u.lock().unwrap_or_else(|e| e.into_inner()).bda_of(va)
-        {
-            return bda;
-        }
+        // Use blocking `with_table` (neither `uma` nor `RESERVATIONS` is held
+        // here) so lock contention with `pin_demand` / `xmem_reserve` never
+        // spuriously skips materialization and permanently writes the null
+        // buffer address into a CBV/SRV/UAV descriptor.
+        let needs_mat = crate::xmem_reserve::with_table(|t| t.needs_materialize_at(va).is_some());
+        let ensured = if needs_mat {
+            let ok = crate::thunks::ensure_xmem_reserved_committed(va, 1);
+            if ok && let Some(bda) = u.lock().unwrap_or_else(|e| e.into_inner()).bda_of(va) {
+                return bda;
+            }
+            Some(ok)
+        } else {
+            None
+        };
         // Neither a game address Strata holds nor a device address: the GPU
         // must not get it raw (a page fault removes the device on AMD).
         if let Some(null) = strata_gpu::runner::null_buffer_address() {
-            note_untranslated(va);
+            note_untranslated(va, needs_mat, ensured);
             return null;
         }
     }
@@ -3373,7 +4369,7 @@ pub(crate) fn translate_gpu_va(uma: Option<&Mutex<UmaManager>>, va: u64) -> u64 
 }
 
 /// Logs the first game addresses (by 64 KiB block) sent to the null buffer.
-fn note_untranslated(va: u64) {
+fn note_untranslated(va: u64, needs_mat: bool, ensured: Option<bool>) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SAID: AtomicU32 = AtomicU32::new(0);
     static BLOCKS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
@@ -3383,8 +4379,10 @@ fn note_untranslated(va: u64) {
         .get_or_insert_with(Default::default)
         .insert(va >> 16);
     if new_block && SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+        let in_res = crate::xmem_reserve::is_reserved_range(va, 1);
+        let has_slot = crate::phys_section::has_real_slot(va, 1);
         crate::crash::log_line(&format!(
-            "GPU address {va:#x} is in no memory Strata maps for the GPU: pointed at the null buffer"
+            "GPU address {va:#x} is in no memory Strata maps for the GPU (in_res={in_res} needs_mat={needs_mat} ensured={ensured:?} has_slot={has_slot}): pointed at the null buffer"
         ));
     }
 }
@@ -3411,9 +4409,9 @@ pub(crate) struct StageSgprs {
 /// The geometry programs' user SGPRs (the vertex shader, or the mesh and
 /// task programs; and each hull, domain and geometry shader): `base`
 /// remapped by each one's own root layout, as the console gives each
-/// hardware stage its own (XSEmu `binder::user_data`). The merged table
-/// where a stage has none. Call it before the pixel shader's
-/// [`remap_sgprs`], which leaves `SGPR_HI` for the pixel shader.
+/// hardware stage its own. The merged table where a stage has none. Call it
+/// before the pixel shader's [`remap_sgprs`], which leaves `SGPR_HI` for the
+/// pixel shader.
 fn mesh_stage_sgprs(
     entry: &PipelineEntry,
     base: [u32; 32],
@@ -3771,6 +4769,27 @@ pub(crate) fn separate_geometry_stage_words(
     Ok(moved)
 }
 
+/// Whether every dispatch record in `args`, `stride` bytes apart, asks for no
+/// group at all. A record cut short counts as asking for some.
+fn no_groups(args: &[u8], stride: usize) -> bool {
+    stride >= 12
+        && args
+            .chunks(stride)
+            .all(|r| r.len() >= 12 && r[..12].chunks_exact(4).any(|n| n == [0; 4]))
+}
+
+#[cfg(test)]
+mod no_groups_tests {
+    #[test]
+    fn a_dispatch_needs_a_group_in_each_direction() {
+        let bytes = |g: &[u32]| g.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>();
+        assert!(super::no_groups(&bytes(&[0, 1, 1, 4, 0, 1]), 12));
+        assert!(!super::no_groups(&bytes(&[0, 1, 1, 1, 1, 256]), 12));
+        assert!(super::no_groups(&bytes(&[0, 1, 1, 9, 7, 7, 0, 9]), 16));
+        assert!(!super::no_groups(&bytes(&[0, 1]), 12));
+    }
+}
+
 fn remap_sgprs(
     base: [u32; 32],
     shadow: &[u32; 256],
@@ -3804,12 +4823,11 @@ fn remap_sgprs(
                 if let Some(&off) = st.root_param_offsets.get(slot as usize)
                     && let Some(&val) = shadow.get(off as usize + src_dword as usize)
                 {
-                    // The range's offset is added here. G145 tried the bare
-                    // table address (as XSEmu/vodka/victory bind tables):
-                    // programs then read shader code where their V#s are
+                    // The range's offset is added here. G145 tried the bare table
+                    // address: programs then read shader code where their V#s are
                     // (541db0aa) and the title crashed (memcpy from a garbage
-                    // pointer, game+0x4fd2bdd). Strata's root shadow holds
-                    // what the siblings' layouts do not see the same way.
+                    // pointer, game+0x4fd2bdd). Strata's root shadow holds what
+                    // the siblings' layouts do not see the same way.
                     let (adj_val, adj_hi) = if table_offset_dwords != 0 {
                         let lo = shadow.get(off as usize).copied().unwrap_or(0);
                         let hi = shadow.get(off as usize + 1).copied().unwrap_or(0);
@@ -3899,6 +4917,18 @@ pub struct EmulatedMeshPipeline {
     pub vs_words: [u8; 2],
 }
 
+/// An emulated mesh draw whose group count the GPU wrote.
+#[derive(Clone, Copy, Debug)]
+struct IndirectMesh {
+    /// The clamped records: the dispatch, and the draw 16 bytes on.
+    buffer: ash::vk::Buffer,
+    offset: u64,
+    cap: u32,
+    /// Room the GPU took (`mesh_stream`): the arena's buffer and address,
+    /// and the address of the expansion's words.
+    stream: Option<(ash::vk::Buffer, u64, u64)>,
+}
+
 /// Where a program reads values the host adds to its push block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmuWords {
@@ -3945,12 +4975,14 @@ impl PushBlock {
 /// for the vertex shader's pointer, four of its own reads go to a buffer of
 /// its own (the rewritten pixel shader and that buffer, last). `None` when
 /// even that finds no room, or a program reads its block by a computed
-/// index.
+/// index. `from_buffer`: the compute pass's always in a buffer, which the
+/// GPU can write (`mesh_stream`).
 #[allow(clippy::type_complexity)]
 fn place_emulation_words(
     e: strata_shader::geometry::EmulatedMeshSpirv,
     ps: &[u32],
     wide: bool,
+    from_buffer: bool,
 ) -> Option<(
     strata_shader::geometry::EmulatedMeshSpirv,
     EmuWords,
@@ -3962,11 +4994,14 @@ fn place_emulation_words(
         free_words, push_sgprs_read, push_words_to_buffer, relocate_push_words,
     };
     let base = u32::from(EMU_PUSH_VERT_LO);
-    let ms_read = push_sgprs_read(&e.compute);
-    let ps_read = push_sgprs_read(ps);
-    if ms_read == u64::MAX || ps_read == u64::MAX {
-        return None;
-    }
+    let log_drop = |why: &str, ms_r: u64, ps_r: u64, vs_r: u64| {
+        static NO_ROOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NO_ROOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+            crate::crash::log_line(&format!(
+                "mesh emulation: no push words ({why}; ms={ms_r:#x} ps={ps_r:#x} vs={vs_r:#x}); PSO not drawn"
+            ));
+        }
+    };
     if wide {
         let words: [u8; 8] = std::array::from_fn(|i| EMU_PUSH_VERT_LO + i as u8);
         return Some((
@@ -3976,7 +5011,13 @@ fn place_emulation_words(
             None,
         ));
     }
-    let (compute, cw) = if let Some(cw) = free_words(ms_read & 0xffff_ffff, 8) {
+    let ms_read = push_sgprs_read(&e.compute);
+    let ps_read = push_sgprs_read(ps);
+    if ms_read == u64::MAX || ps_read == u64::MAX {
+        log_drop("computed_push_index", ms_read, ps_read, 0);
+        return None;
+    }
+    let (compute, cw) = if !from_buffer && let Some(cw) = free_words(ms_read & 0xffff_ffff, 8) {
         let cw: [u8; 8] = cw.try_into().ok()?;
         let compute = relocate_push_words(&e.compute, |n| {
             if (base..base + 8).contains(&n) {
@@ -3995,35 +5036,63 @@ fn place_emulation_words(
     };
     let vs_title = push_sgprs_read(&e.vertex);
     if vs_title == u64::MAX {
+        log_drop("vs_computed_push_index", ms_read, ps_read, vs_title);
         return None;
     }
     let (vw, ps_moved): ([u8; 2], Option<(Vec<u32>, GeoBuffer)>) =
         match free_words(ps_read | (vs_title & 0xffff_ffff), 2) {
             Some(f) => (f.try_into().ok()?, None),
             None => {
-                // Four of the pixel shader's reads (none the vertex shader
-                // makes) to a buffer: two words for its address, two for
-                // the vertex shader's pointer.
-                let chosen: Vec<u8> = (0..32u8)
-                    .rev()
-                    .filter(|&w| ps_read & (1 << w) != 0 && vs_title & (1 << w) == 0)
-                    .take(4)
-                    .collect();
-                if chosen.len() < 4 {
-                    return None;
+                // Spill PS-only words (none read by the VS) to a per-draw buffer:
+                // prefer 3 words when 1 word is already free adjacent to a PS-only
+                // word; otherwise fall back to 4 PS-only words (`ptr` + `vw`).
+                let used = ps_read | (vs_title & 0xffff_ffff);
+                let ps_only = ps_read & !vs_title & 0xffff_ffff;
+                let mut plan: Option<(Vec<u8>, [u8; 2], [u8; 2])> = None;
+                'search: for p in (0..31u8).rev() {
+                    let pair = 3u64 << p;
+                    if ps_only & pair != pair {
+                        continue;
+                    }
+                    // `ptr` occupies `pair`, so keep `pair` marked used while
+                    // searching for a disjoint 2-word slot for `vw`.
+                    let rest = ps_only & !pair;
+                    for extra in (0..32u8).rev() {
+                        let ebit = 1u64 << extra;
+                        if rest & ebit == 0 {
+                            continue;
+                        }
+                        if let Some(vw) = free_words(used & !ebit, 2) {
+                            plan = Some((vec![p, p + 1, extra], [p, p + 1], [vw[0], vw[1]]));
+                            break 'search;
+                        }
+                    }
                 }
+                let (chosen, ptr, vw) = if let Some(p) = plan {
+                    p
+                } else {
+                    // Fallback: four PS-only words — two for `ptr`, two for `vw`.
+                    let chosen: Vec<u8> = (0..32u8)
+                        .rev()
+                        .filter(|&w| ps_only & (1u64 << w) != 0)
+                        .take(4)
+                        .collect();
+                    if chosen.len() < 4 {
+                        log_drop("ps_only_lt4", ms_read, ps_read, vs_title);
+                        return None;
+                    }
+                    let ptr = [chosen[0], chosen[1]];
+                    let vw = [chosen[2], chosen[3]];
+                    (chosen, ptr, vw)
+                };
                 let slots: Vec<(u32, u32)> = chosen
                     .iter()
                     .enumerate()
                     .map(|(i, &f)| (u32::from(f), i as u32))
                     .collect();
-                let ps =
-                    push_words_to_buffer(ps, &slots, (u32::from(chosen[0]), u32::from(chosen[1])))?;
-                let buf = GeoBuffer {
-                    from: chosen.clone(),
-                    ptr: [chosen[0], chosen[1]],
-                };
-                ([chosen[2], chosen[3]], Some((ps, buf)))
+                let ps = push_words_to_buffer(ps, &slots, (u32::from(ptr[0]), u32::from(ptr[1])))?;
+                let buf = GeoBuffer { from: chosen, ptr };
+                (vw, Some((ps, buf)))
             }
         };
     let vertex = relocate_push_words(&e.vertex, |n| {
@@ -4081,9 +5150,9 @@ pub struct PipelineEntry {
     /// Per-PSO FSSM `RECORD_LAYOUT` mapping from root slot dwords to hardware user SGPRs.
     pub user_data_remap: Vec<UserDataRemap>,
     /// The mesh (and task) programs' own remap: a hardware stage has its own
-    /// user SGPRs placed by its own root layout (XSEmu `binder::user_data`),
-    /// which `user_data_remap` (all stages, the pixel shader first) loses
-    /// wherever the two put different parameters in one SGPR.
+    /// user SGPRs placed by its own root layout, which `user_data_remap` (all
+    /// stages, the pixel shader first) loses wherever the two put different
+    /// parameters in one SGPR.
     pub ms_user_data_remap: Vec<UserDataRemap>,
     /// How many of `images`, the first ones, the geometry program (mesh
     /// and task, or vertex) reads.
@@ -4104,7 +5173,10 @@ pub struct PipelineEntry {
     /// The V#s every store into title memory goes through, when they are
     /// known ([`stored_buffers`]): a dispatch then logs the ranges they
     /// cover instead of counting a store that may have reached anything.
-    pub(crate) stored_buffers: Option<Vec<DescriptorUse>>,
+    pub(crate) stored_buffers: Option<StoredBuffers>,
+    /// The V#s it reads buffers through and does not store through, as far as
+    /// they are known ([`read_buffers`]).
+    pub(crate) read_buffers: ReadBuffers,
 }
 
 impl PipelineEntry {
@@ -4137,20 +5209,15 @@ impl PipelineEntry {
         self.raw_access().1
     }
 
-    /// Reports the title memory this run of the pipeline may store to,
-    /// before it runs: the ranges of its stored V#s
-    /// (`dirty_log::note`), so the texture cache reads again only the
-    /// textures over them; else (an address the shader builds, a V# that
-    /// cannot be read here) a store that may have reached anything
-    /// (`dirty_log::gpu_raw_store`), which makes every cached texture be
-    /// read again at its next bind. Run 233 counted every raw-store
-    /// dispatch so: ~3,500 textures (2.5 GB) read again each frame, a frame
-    /// every 25 s. MiniXS follows the ranges a list writes the same way
-    /// (`copyback.rs`, `shadow::Shadow::gpu_writes`).
-    /// Whether a stored-to V# can be a buffer the store reaches; one that
-    /// cannot (over 4 GiB, or a base outside the addresses the title gets)
-    /// is left out of the ranges noted as written, and logged (the first 24
-    /// times, then at powers of two).
+    /// Reports the title memory this run of the pipeline may store to, before it runs: the ranges
+    /// of its stored V#s (`dirty_log::note`), so the texture cache reads again only the textures
+    /// over them; else (an address the shader builds, a V# that cannot be read here) a store that
+    /// may have reached anything (`dirty_log::gpu_raw_store`), which makes every cached texture be
+    /// read again at its next bind. Run 233 counted every raw-store dispatch so: ~3,500 textures
+    /// (2.5 GB) read again each frame, a frame every 25 s. Whether a stored-to V# can be a buffer
+    /// the store reaches; one that cannot (over 4 GiB, or a base outside the addresses the title
+    /// gets) is left out of the ranges noted as written, and logged (the first 24 times, then at
+    /// powers of two).
     ///
     /// Such V#s are descriptor slots the title left unfilled for a store
     /// its program branches around (runs G31-G33: shader `23ac6547`'s
@@ -4173,10 +5240,17 @@ impl PipelineEntry {
         static TRACE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
         let trace = TRACE.get_or_init(|| {
             crate::envx::var("STRATA_STORE_TRACE")
-                .map(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+                        .collect()
+                })
                 .unwrap_or_default()
         });
-        if !trace.contains(&self.spirv_hash) {
+        if !trace.contains(&self.spirv_hash)
+            && !crate::hang_guard::title_of_spirv(self.spirv_hash)
+                .is_some_and(|t| trace.contains(&t))
+        {
             return;
         }
         let Origin::Load { base, offset } = origin else {
@@ -4189,9 +5263,10 @@ impl PipelineEntry {
             return;
         };
         let Some(t) = self.user_data_remap.iter().find_map(|m| match m.source {
-            UserDataSource::RootSlot { table_offset_dwords, .. } if m.dst_sgpr == *r => {
-                Some(table_offset_dwords)
-            }
+            UserDataSource::RootSlot {
+                table_offset_dwords,
+                ..
+            } if m.dst_sgpr == *r => Some(table_offset_dwords),
             _ => None,
         }) else {
             return;
@@ -4226,10 +5301,17 @@ impl PipelineEntry {
         static TRACE: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
         let trace = TRACE.get_or_init(|| {
             crate::envx::var("STRATA_STORE_TRACE")
-                .map(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+                        .collect()
+                })
                 .unwrap_or_default()
         });
-        if trace.contains(&self.spirv_hash) {
+        if trace.contains(&self.spirv_hash)
+            || crate::hang_guard::title_of_spirv(self.spirv_hash)
+                .is_some_and(|t| trace.contains(&t))
+        {
             static TRACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                 crate::crash::log_line(&format!(
@@ -4244,7 +5326,7 @@ impl PipelineEntry {
         if base == 0 || len == 0 {
             return true;
         }
-        let odd = len > (4u64 << 30) || base < 0x1_0000 || base >= 0x7f00_0000_0000;
+        let odd = len > (4u64 << 30) || !(0x1_0000..0x7f00_0000_0000).contains(&base);
         if !odd {
             return true;
         }
@@ -4263,77 +5345,232 @@ impl PipelineEntry {
         false
     }
 
+    /// Records a store range for `STRATA_WATCH`. The V#s and pointers shaders
+    /// take hold device addresses, the watched range and a crash's registers
+    /// title ones: compared as they are, no shader store was ever recorded
+    /// (G248), so the range is recorded where the title sees it. The first
+    /// store of each shader into the range is also logged.
+    fn watch_store(&self, what: &'static str, base: u64, len: u64, mem: &TitleMemory<'_>) {
+        if !strata_gpu::watch::active() {
+            return;
+        }
+        let title = mem.uma.and_then(|u| {
+            u.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .console_va_of(base)
+        });
+        let name = || {
+            crate::hang_guard::title_of_spirv(self.spirv_hash)
+                .and_then(crate::hang_guard::name_of_title)
+                .unwrap_or_default()
+        };
+        let Some(at) = title else {
+            // Only a range the shader itself names; a raw base is a guess.
+            if what == "shader store" {
+                strata_gpu::watch::describe_once(
+                    self.spirv_hash ^ 0x5ca1_ab1e,
+                    format!(
+                        "{what} by {} [{:016x}] to {base:#x}+{len:#x}, which no live import holds",
+                        name(),
+                        self.spirv_hash
+                    ),
+                );
+            }
+            return;
+        };
+        strata_gpu::watch::note_by(what, at, len, self.spirv_hash);
+        if strata_gpu::watch::overlaps(at, len) {
+            strata_gpu::watch::describe_once(
+                self.spirv_hash,
+                format!(
+                    "{what} by {} [{:016x}] into the watched range: {at:#x}+{len:#x} (device {base:#x})",
+                    name(),
+                    self.spirv_hash
+                ),
+            );
+        }
+    }
+
+    /// Names each pipeline whose stores cannot be followed, once.
+    fn tell_untracked(&self, runner: Option<&ComputeRunner>) {
+        strata_gpu::card_home::wrote_untracked(runner);
+        static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() < 64 && !said.contains(&self.spirv_hash) {
+            said.push(self.spirv_hash);
+            crate::crash::log_line(&format!(
+                "stores anywhere: spirv {:016x} ({}), {}",
+                self.spirv_hash,
+                crate::hang_guard::title_of_spirv(self.spirv_hash)
+                    .and_then(crate::hang_guard::name_of_title)
+                    .unwrap_or_default(),
+                match &self.stored_buffers {
+                    None => "its stores are not followed".to_string(),
+                    Some(s) => format!(
+                        "one of its {} V#s, or of its {} picked by records, cannot be read now",
+                        s.uses.len(),
+                        s.picks.len()
+                    ),
+                }
+            ));
+        }
+    }
+
+    /// Once per shader (`STRATA_GPU_TIMES`): the groups of a direct dispatch
+    /// and how many V#s it reads through that a dispatch can find, the two
+    /// things its time in the GPU report cannot be explained without.
+    fn note_shape(&self, groups: [u32; 3]) {
+        static SAID: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.get_or_insert_default().insert(self.spirv_hash) {
+            let r = &self.read_buffers;
+            crate::crash::log_line(&format!(
+                "dispatch shape {:016x}: groups {groups:?}, V#s read {} fixed, {} indexed, {} picked by records",
+                self.spirv_hash,
+                r.uses.len(),
+                r.indexed.len(),
+                r.picks.len()
+            ));
+        }
+    }
+
+    /// Tells what title memory a run of the pipeline reads through V#s, now
+    /// and then: what the GPU reads most is to live in its memory
+    /// (`strata_gpu::card_home`).
+    fn note_reads(&self, sgprs: &[u32; 32], mem: &TitleMemory<'_>) {
+        /// One run in this many, in no order, so that each of a frame's gets
+        /// its turn; more of those that pick their buffers by numbers of
+        /// their constants (skinning, hair), a run of which is an object's.
+        const ONE_IN: u32 = 16;
+        const ONE_OBJECT_IN: u32 = 4;
+        thread_local! {
+            static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let r = &self.read_buffers;
+        if r.is_empty() || !strata_gpu::card_home::enabled() {
+            return;
+        }
+        let n = N.get().wrapping_add(1);
+        N.set(n);
+        let one_in = if r.indexed.is_empty() {
+            ONE_IN
+        } else {
+            ONE_OBJECT_IN
+        };
+        if !(n.wrapping_mul(0x9e37_79b9) >> 16).is_multiple_of(one_in) {
+            return;
+        }
+        let Some(uma) = mem.uma else { return };
+        let mut seen: Vec<(u64, u64)> = Vec::with_capacity(r.uses.len() + r.indexed.len());
+        let mut add = |w: [u32; 4]| {
+            if let Some(range) = buffer_range(w)
+                && (0x1_0000..0x7f00_0000_0000).contains(&range.0)
+                && !seen.contains(&range)
+            {
+                seen.push(range);
+            }
+        };
+        for u in &r.uses {
+            if let Some(w) = TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut |a, d| {
+                mem.dwords_into(a, d)
+            }) {
+                add(w);
+            }
+        }
+        for i in &r.indexed {
+            if let Some(w) = indexed_vsharp(i, sgprs, &mut |a, d| mem.dwords_into(a, d)) {
+                add(w);
+            }
+        }
+        for p in &r.picks {
+            // (What it told before it met one it cannot read still holds.)
+            let _ = picked_vsharps(p, sgprs, mem, &mut add);
+        }
+        let uma = uma.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = strata_gpu::card_home::Seen::default();
+        for (base, len) in seen {
+            at += uma.card_reads(base, len);
+        }
+        drop(uma);
+        strata_gpu::card_home::note_reader(self.spirv_hash, at);
+    }
+
+    /// Adds the ranges of `stored` to `out`; false when one cannot be known.
+    fn stored_ranges(
+        &self,
+        stored: &StoredBuffers,
+        sgprs: &[u32; 32],
+        mem: &TitleMemory<'_>,
+        out: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        for u in &stored.uses {
+            let Some(w) = TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut |a, dst| {
+                mem.dwords_into(a, dst)
+            }) else {
+                return false;
+            };
+            self.trace_table_alternative(&u.resource, sgprs, mem);
+            // A null V#, or one of no records: its stores go nowhere. Taken
+            // for one that cannot be read, each of the title's passes with an
+            // output it does not use counted as having written anywhere
+            // (G279: ~120 a frame).
+            if self.check_store_vsharp(&u.resource, w, sgprs) {
+                out.extend(buffer_range(w));
+            }
+        }
+        stored.picks.iter().all(|p| {
+            picked_vsharps(p, sgprs, mem, &mut |w| {
+                if self.check_store_vsharp(&p.table, w, sgprs)
+                    && let Some(r) = buffer_range(w)
+                    && !out.contains(&r)
+                {
+                    out.push(r);
+                }
+            })
+            .is_some()
+        })
+    }
+
     fn note_stores(&self, sgprs: &[u32; 32], mem: &TitleMemory<'_>) {
+        self.note_reads(sgprs, mem);
         if !self.may_store_raw_memory() {
             return;
         }
         const MAX_TEXTURE_ALIAS_BUFFER: u64 = 64 * 1024 * 1024;
-        if let Some(uses) = self.stored_buffers.as_ref() {
-            if uses.len() <= 8 {
-                let mut stack = [(0u64, 0u64); 8];
-                let mut n = 0usize;
-                let mut ok = true;
-                for u in uses {
-                    let Some(w) =
-                        TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut |a, dst| {
-                            mem.dwords_into(a, dst)
-                        })
-                    else {
-                        ok = false;
-                        break;
-                    };
-                    self.trace_table_alternative(&u.resource, sgprs, mem);
-                    if !self.check_store_vsharp(&u.resource, w, sgprs) {
-                        continue;
-                    }
-                    let Some(r) = buffer_range(w) else {
-                        ok = false;
-                        break;
-                    };
-                    stack[n] = r;
-                    n += 1;
+        thread_local! {
+            static RANGES: std::cell::RefCell<Vec<(u64, u64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut ranges = RANGES.take();
+        ranges.clear();
+        let known = self
+            .stored_buffers
+            .as_ref()
+            .is_some_and(|s| self.stored_ranges(s, sgprs, mem, &mut ranges));
+        if known {
+            for &(base, len) in &ranges {
+                if len < MAX_TEXTURE_ALIAS_BUFFER {
+                    want_store_range(mem, base, len);
                 }
-                if ok {
-                    for &(base, len) in &stack[..n] {
-                        draw_stats::note_store(self.spirv_hash, base, len);
-                        batch_raw_writes::note_range(base, len);
-                        strata_gpu::watch::note("shader store", base, len);
-                        if len >= MAX_TEXTURE_ALIAS_BUFFER {
-                            continue;
-                        }
-                        strata_gpu::dirty_log::note(base, len);
-                    }
-                    return;
-                }
-            } else if let Some(ranges) = uses
-                .iter()
-                .map(|u| {
-                    let w =
-                        TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut |a, dst| {
-                            mem.dwords_into(a, dst)
-                        })?;
-                    Some(
-                        self.check_store_vsharp(&u.resource, w, sgprs)
-                            .then(|| buffer_range(w))
-                            .flatten(),
-                    )
-                })
-                .collect::<Option<Vec<_>>>()
-            {
-                for (base, len) in ranges.into_iter().flatten() {
-                    draw_stats::note_store(self.spirv_hash, base, len);
-                    batch_raw_writes::note_range(base, len);
-                    strata_gpu::watch::note("shader store", base, len);
-                    if len >= MAX_TEXTURE_ALIAS_BUFFER {
-                        continue;
-                    }
+            }
+            for &(base, len) in &ranges {
+                mem.card_writes(base, len);
+                draw_stats::note_store(self.spirv_hash, base, len);
+                batch_raw_writes::note_shader_range(self.spirv_hash, base, len);
+                self.watch_store("shader store", base, len, mem);
+                if len < MAX_TEXTURE_ALIAS_BUFFER {
                     strata_gpu::dirty_log::note(base, len);
                 }
-                return;
             }
         }
+        RANGES.set(ranges);
+        if known {
+            return;
+        }
+        self.tell_untracked(mem.runner);
         batch_raw_writes::note_untracked();
         strata_gpu::dirty_log::gpu_raw_store();
+        draw_stats::note_raw_store(self.spirv_hash, sgprs, mem);
         // For `STRATA_WATCH`: a store to an address the shader builds is
         // most often a base the dispatch passes in its user SGPRs plus an
         // offset. Each 64-bit SGPR pair that points into title memory is
@@ -4343,37 +5580,242 @@ impl PipelineEntry {
             for i in 0..31 {
                 let v = u64::from(sgprs[i]) | (u64::from(sgprs[i + 1]) << 32);
                 if (0x1_0000_0000..0x7f00_0000_0000).contains(&v) && v & 3 == 0 {
-                    strata_gpu::watch::note("shader raw-store base", v, RAW_STORE_WINDOW);
+                    self.watch_store("shader raw-store base", v, RAW_STORE_WINDOW, mem);
                 }
             }
         }
     }
 }
 
+/// Asks for the memory of a stored V# to be imported ([`want_buffer`]).
+fn want_store_range(mem: &TitleMemory<'_>, base: u64, len: u64) {
+    want_buffer(mem.uma, base, len);
+}
+
+/// Asks for all of the buffer `[base, base + len)` to be imported, `base` a
+/// title address or a device address. A buffer reaches from one 16 MiB import
+/// into the next, and stores into one that is missing are lost.
+pub(crate) fn want_buffer(uma: Option<&Mutex<UmaManager>>, base: u64, len: u64) {
+    let title = uma.and_then(|u| {
+        u.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .console_va_of(base)
+    });
+    crate::pin_demand::want_range(title.unwrap_or(base), len);
+}
+
 /// How far past a user-SGPR base a raw store is taken to reach (watch only).
 const RAW_STORE_WINDOW: u64 = 4 * 1024 * 1024;
 
+/// Calls `f` with every V# a dispatch may pick from a table by fields of its
+/// records (`strata_shader::record_index`), read from title memory. `None`
+/// when they cannot be known: the records or V#s cannot be read, or work the
+/// GPU has not finished writes them.
+fn picked_vsharps(
+    pick: &strata_shader::record_index::Pick,
+    sgprs: &[u32; 32],
+    mem: &TitleMemory<'_>,
+    f: &mut impl FnMut([u32; 4]),
+) -> Option<()> {
+    /// More records than a pass of the title goes over.
+    const MOST: u64 = 4096;
+    let mut read = |a: u64, dst: &mut [u32]| mem.dwords_into(a, dst);
+    let settled = |a: u64, len: u64| {
+        !mem.aliases(a)
+            .into_iter()
+            .any(|a| batch_raw_writes::may_overlap_tracked(mem.runner, a, len))
+    };
+    // Each such run compares every block shaders write: told why, a few times.
+    let cannot = |why: &str, a: u64, b: u64| {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::crash::log_line(&format!("picked V#s unreadable: {why} ({a:#x}, {b:#x})"));
+        }
+        None::<()>
+    };
+    let table = TitleMemory::pair_address_into(&pick.table, sgprs, &mut read)?
+        .wrapping_add(pick.offset as i64 as u64);
+    for field in &pick.fields {
+        let w = TitleMemory::descriptor_fixed::<4>(&field.records, sgprs, &mut read)?;
+        let Some((base, _)) = buffer_range(w) else {
+            continue;
+        };
+        let stride = u64::from((w[1] >> 16) & 0x3fff);
+        let all = u64::from(w[2]);
+        let (first, count) = match pick.range {
+            // The loop over them runs once before it looks at the count.
+            Some((a, n)) => (
+                u64::from(sgprs[a as usize]),
+                u64::from(sgprs[n as usize]).max(1),
+            ),
+            None => (0, all),
+        };
+        let count = count.min(all.saturating_sub(first));
+        if stride == 0 || stride % 4 != 0 || count > MOST || field.at % 4 != 0 {
+            return cannot("records' stride or count", stride, count);
+        }
+        if u64::from(field.at) + 4 > stride || count == 0 {
+            continue;
+        }
+        let from = base + first * stride;
+        if !settled(from, count * stride) {
+            return cannot("GPU work pending on the records", from, count * stride);
+        }
+        let step = (stride / 4) as usize;
+        let mut words = vec![0u32; count as usize * step];
+        if !read(from, &mut words) {
+            return cannot("records not readable", from, count * stride);
+        }
+        let mut offsets: Vec<u32> = words
+            .iter()
+            .skip(field.at as usize / 4)
+            .step_by(step)
+            .map(|&w| field.offset(w))
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        for o in offsets {
+            let at = table.wrapping_add(u64::from(o));
+            let mut w = [0u32; 4];
+            if !settled(at, 16) {
+                return cannot("GPU work pending on the table", at, 16);
+            }
+            if !read(at, &mut w) {
+                return cannot("table not readable", at, 16);
+            }
+            f(w);
+        }
+    }
+    Some(())
+}
+
+/// The V# at a place of a table that numbers of the dispatch's constants give
+/// (`strata_shader::scalar_index`), read from title memory.
+fn indexed_vsharp(
+    i: &strata_shader::scalar_index::Indexed,
+    sgprs: &[u32; 32],
+    read: &mut impl FnMut(u64, &mut [u32]) -> bool,
+) -> Option<[u32; 4]> {
+    use strata_shader::scalar_index::{Buffer, Indexed};
+    // (Not generic over `read`, which calls itself through the buffers.)
+    fn find(
+        i: &Indexed,
+        sgprs: &[u32; 32],
+        read: &mut dyn FnMut(u64, &mut [u32]) -> bool,
+    ) -> Option<[u32; 4]> {
+        let index = i.index.value(sgprs, &mut |b, at| {
+            let w = match b {
+                Buffer::At(o) => {
+                    TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut |a, d| read(a, d))?
+                }
+                Buffer::Indexed(i) => find(i, sgprs, read)?,
+            };
+            let mut d = [0u32; 1];
+            // A read past the buffer's end gives 0.
+            match buffer_range(w) {
+                Some((base, len)) if u64::from(at) + 4 <= len => {
+                    read(base + u64::from(at), &mut d).then_some(d[0])
+                }
+                _ => Some(0),
+            }
+        })?;
+        let table =
+            TitleMemory::pair_address_into(&i.table, sgprs, &mut |a, d: &mut [u32]| read(a, d))?;
+        let mut w = [0u32; 4];
+        read(
+            table
+                .wrapping_add(i.offset as i64 as u64)
+                .wrapping_add(u64::from(index)),
+            &mut w,
+        )
+        .then_some(w)
+    }
+    find(i, sgprs, read)
+}
+
+/// Where a program reads through V#s in vector loads, as far as a dispatch
+/// can tell.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReadBuffers {
+    pub(crate) uses: Vec<DescriptorUse>,
+    /// Picked from a table by numbers of the dispatch's constants.
+    pub(crate) indexed: Vec<strata_shader::scalar_index::Indexed>,
+    /// Picked from a table by fields of records.
+    pub(crate) picks: Vec<strata_shader::record_index::Pick>,
+}
+
+impl ReadBuffers {
+    fn is_empty(&self) -> bool {
+        self.uses.is_empty() && self.indexed.is_empty() && self.picks.is_empty()
+    }
+
+    fn add(&mut self, other: Self) {
+        self.uses.extend(other.uses);
+        self.indexed.extend(other.indexed);
+        self.picks.extend(other.picks);
+    }
+}
+
+/// Where a program stores: V#s a dispatch reads at places it knows, and V#s
+/// it picks from a table by fields of its records.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct StoredBuffers {
+    pub(crate) uses: Vec<DescriptorUse>,
+    pub(crate) picks: Vec<strata_shader::record_index::Pick>,
+}
+
+impl StoredBuffers {
+    fn add(&mut self, other: Self) {
+        for u in other.uses {
+            if !self.uses.iter().any(|o| o.resource == u.resource) {
+                self.uses.push(u);
+            }
+        }
+        for p in other.picks {
+            if !self.picks.contains(&p) {
+                self.picks.push(p);
+            }
+        }
+    }
+}
+
 /// The V#s through which `decoded` stores into title memory (buffer stores
 /// and atomics), when all of its stores go through V#s a dispatch can read
-/// (from user SGPRs or a table at a known place). `None` when it stores to
+/// (from user SGPRs, a table at a known place, or one picked by fields of
+/// records it can read too). `None` when it stores to
 /// an address it builds (global stores and atomics) or through a V# from
 /// elsewhere. Scratch stores (the spill frame) and DS stores (LDS) do not
 /// reach title memory.
 fn stored_buffers(
     decoded: &[strata_shader::rdna2::DecodedInst],
     uses: &[DescriptorUse],
-) -> Option<Vec<DescriptorUse>> {
+) -> Option<StoredBuffers> {
+    use strata_shader::ext::Mem;
     use strata_shader::rdna2::Inst;
-    let mut out: Vec<DescriptorUse> = Vec::new();
+    let by_pc: HashMap<usize, &DescriptorUse> = uses
+        .iter()
+        .filter(|u| u.kind == ResourceKind::Buffer)
+        .fold(HashMap::new(), |mut m, u| {
+            m.entry(u.pc).or_insert(u);
+            m
+        });
+    let mut out = StoredBuffers::default();
+    let mut from_tables: Vec<usize> = Vec::new();
     for di in decoded {
+        // Sub-dword, `d16` and `_x2` accesses are extended instructions.
+        let ext_write = match &di.inst {
+            Inst::Ext(x) => x.memory().filter(|&(_, writes)| writes),
+            _ => None,
+        };
         match &di.inst {
             Inst::GlobalStore { .. } | Inst::GlobalStoreSub { .. } | Inst::GlobalAtomic { .. } => {
                 return None;
             }
-            Inst::BufferStore { .. } | Inst::BufferAtomic { .. } => {
-                let u = uses
-                    .iter()
-                    .find(|u| u.pc == di.pc && u.kind == ResourceKind::Buffer)?;
+            Inst::Ext(_) if matches!(ext_write, Some((Mem::Global { .. }, _))) => return None,
+            inst if matches!(inst, Inst::BufferStore { .. } | Inst::BufferAtomic { .. })
+                || matches!(ext_write, Some((Mem::Buffer { .. }, _))) =>
+            {
+                let u = *by_pc.get(&di.pc)?;
                 let readable = u.contiguous
                     && !u.looked_up()
                     && matches!(
@@ -4381,16 +5823,80 @@ fn stored_buffers(
                         Origin::User(_) | Origin::Load { .. } | Origin::LoadDyn { .. }
                     );
                 if !readable {
-                    return None;
-                }
-                if !out.iter().any(|o| o.resource == u.resource) {
-                    out.push(u.clone());
+                    if !u.from_table() {
+                        return None;
+                    }
+                    from_tables.push(u.pc);
+                } else if !out.uses.iter().any(|o| o.resource == u.resource) {
+                    out.uses.push(u.clone());
                 }
             }
             _ => {}
         }
     }
+    let picks =
+        strata_shader::record_index::trace_picks(decoded, uses, |u| from_tables.contains(&u.pc));
+    for pc in from_tables {
+        let pick = picks.get(&pc)?.clone()?;
+        if !out.picks.contains(&pick) {
+            out.picks.push(pick);
+        }
+    }
     Some(out)
+}
+
+/// The V#s `decoded` reads through in vector loads, those a dispatch can find
+/// itself; `stored` are left out (their memory stays the title's).
+fn read_buffers(
+    decoded: &[strata_shader::rdna2::DecodedInst],
+    uses: &[DescriptorUse],
+    stored: Option<&StoredBuffers>,
+) -> ReadBuffers {
+    use strata_shader::ext::Mem;
+    use strata_shader::rdna2::Inst;
+    let loads = |u: &DescriptorUse| {
+        let at = decoded.partition_point(|d| d.pc < u.pc);
+        decoded.get(at).is_some_and(|d| match &d.inst {
+            Inst::BufferLoad { .. } => true,
+            Inst::Ext(x) => matches!(x.memory(), Some((Mem::Buffer { .. }, false))),
+            _ => false,
+        })
+    };
+    let mut out = ReadBuffers::default();
+    for u in uses {
+        let known = u.kind == ResourceKind::Buffer
+            && u.contiguous
+            && !u.looked_up()
+            && matches!(
+                u.resource,
+                Origin::User(_) | Origin::Load { .. } | Origin::LoadDyn { .. }
+            );
+        if known
+            && !out.uses.iter().any(|o| o.resource == u.resource)
+            && !stored.is_some_and(|s| s.uses.iter().any(|o| o.resource == u.resource))
+            && loads(u)
+        {
+            out.uses.push(u.clone());
+        }
+    }
+    let indexed = strata_shader::scalar_index::trace_indexed(decoded, uses, loads);
+    let mut left = strata_shader::record_index::trace_picks(decoded, uses, |u| {
+        loads(u) && !indexed.contains_key(&u.pc)
+    });
+    for u in uses {
+        for i in indexed.get(&u.pc).into_iter().flatten() {
+            if !out.indexed.contains(i) {
+                out.indexed.push(i.clone());
+            }
+        }
+        if let Some(Some(p)) = left.remove(&u.pc)
+            && !out.picks.contains(&p)
+            && !stored.is_some_and(|s| s.picks.contains(&p))
+        {
+            out.picks.push(p);
+        }
+    }
+    out
 }
 
 /// The bytes a V# reaches: its 48-bit base and `num_records` records of
@@ -4500,6 +6006,52 @@ fn spirv_may_access_raw_memory(words: &[u32]) -> bool {
     false
 }
 
+/// Copies `len` bytes at `host`, which [`ensure_readable`] accepted, to `dst`.
+/// False when they are gone.
+///
+/// Among the numbers of device addresses the host has memory too: the
+/// driver's own, which it maps and unmaps on its threads. A table the title
+/// left empty (`0x3_0000_0000`: a device address's high half and no low one)
+/// was found readable there, and unmapped before the copy (run G255). So was
+/// a stray address below them, 0x44a0_0000 (run G271).
+///
+/// `owned`: `host` is inside a live UMA allocation, so it is not one of those
+/// and is copied directly. Windows places those below `TITLE_FROM` too, and
+/// the checked read of each descriptor was 15% of the replay thread (run G272).
+///
+/// # Safety
+/// `dst` is valid for writes of `len` bytes.
+unsafe fn copy_readable(host: u64, owned: bool, dst: *mut u8, len: usize) -> bool {
+    #[cfg(windows)]
+    if !owned && host < strata_gpu::uma::TITLE_FROM {
+        unsafe extern "system" {
+            fn ReadProcessMemory(
+                process: *mut c_void,
+                from: *const c_void,
+                to: *mut c_void,
+                len: usize,
+                read: *mut usize,
+            ) -> i32;
+        }
+        let mut read = 0usize;
+        // SAFETY: this process (-1); a range that is not mapped fails the
+        // call, and `dst` has `len` bytes.
+        let ok = unsafe {
+            ReadProcessMemory(
+                -1isize as *mut c_void,
+                host as *const c_void,
+                dst.cast(),
+                len,
+                &mut read,
+            )
+        };
+        return ok != 0 && read == len;
+    }
+    // SAFETY: checked readable by the caller.
+    unsafe { std::ptr::copy_nonoverlapping(host as *const u8, dst, len) };
+    true
+}
+
 /// Ensures `[host, host + len)` is readable, materializing any covering
 /// demand-commit reservation chunks on first GPU read/write.
 pub(crate) fn ensure_readable(host: u64, len: usize) -> bool {
@@ -4516,12 +6068,43 @@ pub(crate) fn ensure_readable(host: u64, len: usize) -> bool {
     false
 }
 
+/// Moves blocks of title memory to and from the card's memory between two
+/// lists, and brings what the title wrote to those on the card
+/// (`strata_gpu::card_home`).
+pub fn settle_card(uma: &Mutex<UmaManager>, runner: &ComputeRunner) {
+    let plan = uma
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .card_plan(runner);
+    let Some(plan) = plan else { return };
+    // Not under the lock of title memory: watching takes the page tables'
+    // locks.
+    let watched = plan
+        .into_iter()
+        .map(|w| {
+            let twins = crate::tex_watch::watch_block(w.block);
+            (w, twins)
+        })
+        .collect();
+    uma.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .card_apply(runner, watched);
+}
+
+/// The two floats at title address `at`, read as a pass's descriptors are.
+pub(crate) fn title_record(uma: Option<&Mutex<UmaManager>>, at: u64) -> Option<[f32; 2]> {
+    let mut words = [0u32; 2];
+    TitleMemory { uma, runner: None }
+        .dwords_into(at, &mut words)
+        .then_some(words.map(f32::from_bits))
+}
+
 /// Reads and writes title memory by console address or GPU address (BDA):
 /// through the UMA when an allocation covers it (a mirror's host copy),
 /// else directly when readable.
-struct TitleMemory<'a> {
-    uma: Option<&'a Mutex<UmaManager>>,
-    runner: Option<&'a ComputeRunner>,
+pub(crate) struct TitleMemory<'a> {
+    pub(crate) uma: Option<&'a Mutex<UmaManager>>,
+    pub(crate) runner: Option<&'a ComputeRunner>,
 }
 
 impl TitleMemory<'_> {
@@ -4601,21 +6184,27 @@ impl TitleMemory<'_> {
         aliased.then_some(runs)
     }
 
-    /// Resolves `addr..addr+len` under a single `uma` lock: returns `Ok(host)`
-    /// for the common unaliased path, or `Err(runs)` when any 64 KiB page is a
-    /// secondary virtual alias.
-    fn resolve_host_or_runs(&self, addr: u64, len: usize) -> Result<u64, Vec<(u64, usize)>> {
+    /// Resolves `addr..addr+len` under a single `uma` lock: returns
+    /// `Ok((host, owned))` for the common unaliased path, or `Err(runs)` when
+    /// any 64 KiB page is a secondary virtual alias. `owned`: the UMA gave the
+    /// pointer ([`copy_readable`]).
+    fn resolve_host_or_runs(
+        &self,
+        addr: u64,
+        len: usize,
+    ) -> Result<(u64, bool), Vec<(u64, usize)>> {
         if len == 0 {
-            return Ok(addr);
+            return Ok((addr, false));
         }
         let Some(u) = self.uma else {
-            return Ok(addr);
+            return Ok((addr, false));
         };
         let uma = u.lock().unwrap();
         let (host, console_va) = match uma.locate_host_and_cva(addr) {
-            Some((h, cva)) => (h.map_or(addr, |p| p as u64), cva),
-            None => (addr, addr),
+            Some((h, cva)) => (h.map(|p| p as u64), cva),
+            None => (None, addr),
         };
+        let host = host.map_or((addr, false), |h| (h, true));
         if !uma.address_space.has_secondary_view(console_va, len as u64) {
             return Ok(host);
         }
@@ -4628,12 +6217,13 @@ impl TitleMemory<'_> {
 
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         match self.resolve_host_or_runs(addr, len) {
-            Ok(host) => {
+            Ok((host, owned)) => {
                 if !ensure_readable(host, len) {
                     return None;
                 }
-                // SAFETY: checked readable.
-                Some(unsafe { std::slice::from_raw_parts(host as *const u8, len) }.to_vec())
+                let mut out = vec![0u8; len];
+                // SAFETY: `out` has `len` bytes.
+                unsafe { copy_readable(host, owned, out.as_mut_ptr(), len) }.then_some(out)
             }
             Err(runs) => {
                 let mut out = Vec::with_capacity(len);
@@ -4648,6 +6238,15 @@ impl TitleMemory<'_> {
                 }
                 Some(out)
             }
+        }
+    }
+
+    /// The GPU is about to write there (`UmaManager::card_writes`).
+    fn card_writes(&self, addr: u64, len: u64) {
+        if let (Some(uma), Some(runner)) = (self.uma, self.runner) {
+            uma.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .card_writes(runner, addr, len);
         }
     }
 
@@ -4671,6 +6270,7 @@ impl TitleMemory<'_> {
             .unwrap_or(addr);
         let len = bytes.len() as u64;
         strata_gpu::dirty_log::note(base, len);
+        strata_gpu::watch::note("title memory write", base, len);
         if let (Some(uma), Some(runner)) = (&uma, self.runner)
             && let Err(error) = uma.publish_host_range(runner, base, len)
         {
@@ -4715,14 +6315,13 @@ impl TitleMemory<'_> {
     ) -> Result<(), strata_gpu::context::GpuError> {
         // Batched or in-flight async GPU work may write these bytes: flush and
         // wait only if raw memory writes could overlap `(addr, len)`.
-        let overlaps = if include_untracked {
-            batch_raw_writes::may_overlap(addr, len)
-        } else {
-            batch_raw_writes::may_overlap_tracked(addr, len)
-        };
-        if (runner.batch_pending() || runner.has_in_flight()) && overlaps {
-            runner.flush_batch()?;
-            batch_raw_writes::clear();
+        // A shader's writes are noted at the device address its V# holds, a
+        // read names the console's.
+        if runner.batch_pending() || runner.has_in_flight() {
+            batch_raw_writes::wait_for(runner, addr, len, include_untracked)?;
+            for at in self.aliases(addr) {
+                batch_raw_writes::wait_for(runner, at, len, include_untracked)?;
+            }
         }
         if let Some(u) = self.uma {
             let u = u.lock().unwrap();
@@ -4735,7 +6334,21 @@ impl TitleMemory<'_> {
         Ok(())
     }
 
-    fn flush_image_alias(
+    /// The addresses `addr` is known by: itself, its console VA and its GPU
+    /// BDA. An owed write-back is keyed by whichever its T# holds.
+    fn aliases(&self, addr: u64) -> [u64; 3] {
+        let Some(u) = self.uma else {
+            return [addr; 3];
+        };
+        let u = u.lock().unwrap();
+        [
+            addr,
+            u.console_va_of(addr).unwrap_or(addr),
+            u.bda_of(addr).unwrap_or(addr),
+        ]
+    }
+
+    pub(crate) fn flush_image_alias(
         &self,
         runner: &ComputeRunner,
         textures: &mut TextureCache,
@@ -4745,11 +6358,10 @@ impl TitleMemory<'_> {
         if textures.late_write_back_count() == 0 {
             return Ok(());
         }
-        let base = self
-            .uma
-            .and_then(|u| u.lock().unwrap().console_va_of(addr))
-            .unwrap_or(addr);
-        textures.flush_write_backs_range(runner, base, len)
+        for base in self.aliases(addr) {
+            textures.flush_write_backs_range(runner, base, len)?;
+        }
+        Ok(())
     }
 
     /// [`Self::flush_image_alias`] before GPU commands read the range
@@ -4764,11 +6376,10 @@ impl TitleMemory<'_> {
         if textures.late_write_back_count() == 0 {
             return Ok(());
         }
-        let base = self
-            .uma
-            .and_then(|u| u.lock().unwrap().console_va_of(addr))
-            .unwrap_or(addr);
-        textures.flush_write_backs_range_for_gpu(runner, base, len)
+        for base in self.aliases(addr) {
+            textures.flush_write_backs_range_for_gpu(runner, base, len)?;
+        }
+        Ok(())
     }
 
     /// [`TextureCache::drop_write_backs_inside`] for `addr..addr + len` (a
@@ -4777,29 +6388,39 @@ impl TitleMemory<'_> {
         if textures.late_write_back_count() == 0 {
             return;
         }
-        let base = self
-            .uma
-            .and_then(|u| u.lock().unwrap().console_va_of(addr))
-            .unwrap_or(addr);
-        textures.drop_write_backs_inside(base, len);
+        for base in self.aliases(addr) {
+            textures.drop_write_backs_inside(base, len);
+        }
+    }
+
+    /// [`TextureCache::drop_write_backs_under`] for a copy of `len` bytes
+    /// from `src` to `addr`.
+    fn drop_copied_over_write_backs(
+        &self,
+        textures: &mut TextureCache,
+        addr: u64,
+        src: u64,
+        len: u64,
+    ) {
+        if textures.late_write_back_count() == 0 {
+            return;
+        }
+        let from = self.aliases(src);
+        for base in self.aliases(addr) {
+            textures.drop_write_backs_under(base, len, from);
+        }
     }
 
     fn dwords(&self, addr: u64, n: usize) -> Option<Vec<u32>> {
         let len = n.checked_mul(4)?;
-        if let Ok(host) = self.resolve_host_or_runs(addr, len) {
+        if let Ok((host, owned)) = self.resolve_host_or_runs(addr, len) {
             if !ensure_readable(host, len) {
                 return None;
             }
             let mut out = vec![0u32; n];
-            // SAFETY: checked readable for `len` bytes; `out` has `n * 4` bytes (little-endian x64).
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    host as *const u8,
-                    out.as_mut_ptr().cast::<u8>(),
-                    len,
-                );
-            }
-            return Some(out);
+            // SAFETY: `out` has `n * 4` bytes (little-endian x64).
+            let copied = unsafe { copy_readable(host, owned, out.as_mut_ptr().cast::<u8>(), len) };
+            return copied.then_some(out);
         }
         let b = self.read(addr, len)?;
         Some(
@@ -4811,6 +6432,48 @@ impl TitleMemory<'_> {
         )
     }
 
+    /// `addr`'s window as it would be kept now, its place unknown.
+    fn window_now(&self, addr: u64) -> Option<Window> {
+        Some(Window {
+            page: addr & !0xffff,
+            uma: std::ptr::from_ref(self.uma?) as usize,
+            space: strata_gpu::memory::space_gen(),
+            mapped: MAPPED_GEN.load(Ordering::Acquire),
+            host: 0,
+        })
+    }
+
+    fn same_window(w: &Window, now: &Window) -> bool {
+        (w.page, w.uma, w.space, w.mapped) == (now.page, now.uma, now.space, now.mapped)
+    }
+
+    /// Where the CPU reads `addr..addr + len`, if a window kept says: without the
+    /// lock, the two searches and the check of the mapping that each of the
+    /// thousands of descriptors a frame took (a tenth of the replay thread in run
+    /// G293).
+    fn cached_host(&self, addr: u64, len: usize) -> Option<u64> {
+        if (addr & 0xffff) + len as u64 > 0x1_0000 {
+            return None;
+        }
+        let now = self.window_now(addr)?;
+        let w = TLS_WINDOWS.with(|c| c.borrow()[window_slot(now.page)]);
+        (w.host != 0 && Self::same_window(&w, &now)).then(|| w.host + (addr & 0xffff))
+    }
+
+    fn keep_window(&self, addr: u64) {
+        let (Some(u), Some(mut now)) = (self.uma, self.window_now(addr)) else {
+            return;
+        };
+        let i = window_slot(now.page);
+        // (One that cannot be kept is noted too, with no place.)
+        if Self::same_window(&TLS_WINDOWS.with(|c| c.borrow()[i]), &now) {
+            return;
+        }
+        let host = u.lock().unwrap().plain_window(now.page);
+        now.host = host.filter(|&h| readable(h, 0x1_0000)).unwrap_or(0);
+        TLS_WINDOWS.with(|c| c.borrow_mut()[i] = now);
+    }
+
     fn dwords_into(&self, addr: u64, dst: &mut [u32]) -> bool {
         let Some(len) = dst.len().checked_mul(4) else {
             return false;
@@ -4818,11 +6481,9 @@ impl TitleMemory<'_> {
         if len == 0 {
             return true;
         }
-        if let Ok(host) = self.resolve_host_or_runs(addr, len) {
-            if !ensure_readable(host, len) {
-                return false;
-            }
-            // SAFETY: checked readable for `len` bytes; `dst` has `dst.len() * 4` bytes (little-endian x64).
+        if let Some(host) = self.cached_host(addr, len) {
+            // SAFETY: inside a readable window, and nothing was unmapped or
+            // moved since it was looked up.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     host as *const u8,
@@ -4831,6 +6492,17 @@ impl TitleMemory<'_> {
                 );
             }
             return true;
+        }
+        if let Ok((host, owned)) = self.resolve_host_or_runs(addr, len) {
+            if !ensure_readable(host, len) {
+                return false;
+            }
+            // SAFETY: `dst` has `dst.len() * 4` bytes (little-endian x64).
+            let ok = unsafe { copy_readable(host, owned, dst.as_mut_ptr().cast::<u8>(), len) };
+            if ok && owned {
+                self.keep_window(addr);
+            }
+            return ok;
         }
         let Some(b) = self.read(addr, len) else {
             return false;
@@ -4898,14 +6570,12 @@ impl TitleMemory<'_> {
             }
             Origin::Pair { lo, hi } => {
                 let lo_val = Self::word_value_into(lo, sgprs, read)?;
+                let mapped_hi = match lo.as_ref() {
+                    Origin::User(r) if (*r as usize) < 32 => SGPR_HI.with(|c| c.get()[*r as usize]),
+                    _ => 0,
+                };
                 let hi_val = match hi.as_ref() {
                     Origin::Const(0) => {
-                        let mapped_hi = match lo.as_ref() {
-                            Origin::User(r) if (*r as usize) < 32 => {
-                                SGPR_HI.with(|c| c.get()[*r as usize])
-                            }
-                            _ => 0,
-                        };
                         if mapped_hi != 0 {
                             mapped_hi
                         } else {
@@ -4919,7 +6589,14 @@ impl TitleMemory<'_> {
                                 .unwrap_or(sgprs[31])
                         }
                     }
-                    _ => Self::word_value_into(hi, sgprs, read)?,
+                    _ => {
+                        let v = Self::word_value_into(hi, sgprs, read)?;
+                        if v == 0 && mapped_hi != 0 {
+                            mapped_hi
+                        } else {
+                            v
+                        }
+                    }
                 };
                 Some(u64::from(lo_val) | (u64::from(hi_val) << 32))
             }
@@ -5235,17 +6912,120 @@ fn bind_images(
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
 ) -> Result<(ImageBindings, Vec<[u32; 8]>), String> {
-    bind_images_staged(entry, sgprs, None, textures, runner, mem)
+    bind_images_staged(entry, sgprs, None, &[], textures, runner, mem)
 }
 
-/// [`bind_images`] where the first `ms.0` images are a mesh program's,
-/// read through its own user SGPRs `ms.1` (each hardware stage has its own,
-/// placed by its own root layout: XSEmu `binding.rs`, "a root CBV per
-/// stage"); the rest through `sgprs`.
+/// The view a store or an atomic (`u`) writes the image of T# `t` through.
+fn storage_view(
+    textures: &mut TextureCache,
+    runner: &ComputeRunner,
+    t: [u32; 8],
+    u: &DescriptorUse,
+    read: strata_gpu::texture::ReadFn<'_>,
+) -> Result<ash::vk::ImageView, strata_gpu::texture::TextureError> {
+    let dim = u.dim.for_storage();
+    if u.wide_atomic {
+        textures.texture_atomic(runner, t, dim, read)
+    } else {
+        textures.texture_dim(runner, t, true, dim, read)
+    }
+}
+
+/// Whether the once-a-minute trace of a presented surface's feeds also reads
+/// each of them back and logs what is in it (`PROBE_RT`): only when asked
+/// for with `STRATA_PROBE_RT=1`. It reads some forty whole images on the
+/// replay thread, about a second of stall each time (run G288).
+fn probe_rt_reads(asked: Option<String>) -> bool {
+    asked.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+#[test]
+fn render_targets_are_probed_only_when_asked() {
+    assert!(!probe_rt_reads(None));
+    assert!(!probe_rt_reads(Some("0".into())));
+    assert!(probe_rt_reads(Some("1".into())));
+}
+
+/// The T#s of the images a draw renders to.
+fn drawn_to(st: &DrawState) -> Vec<[u32; 8]> {
+    st.colors
+        .iter()
+        .flatten()
+        .chain(&st.depth)
+        .copied()
+        .collect()
+}
+
+/// Binds the first entries of the sampler table at `at`, for the shaders that
+/// pick their S# from it as they run ([`DescriptorUse::sampler_table`]).
+fn bind_picked_samplers(
+    b: &mut ImageBindings,
+    at: u64,
+    textures: &mut TextureCache,
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+) {
+    use strata_shader::resource::{SAMPLER_PICK_BASE, SAMPLER_PICKS};
+    const N: usize = SAMPLER_PICKS as usize;
+    thread_local! {
+        /// The entries last bound and their samplers, which are never
+        /// destroyed: the same table at every draw of a character.
+        static LAST: std::cell::RefCell<([u32; 4 * N], [Option<ash::vk::Sampler>; N])> =
+            const { std::cell::RefCell::new(([0; 4 * N], [None; N])) };
+    }
+    let mut words = [0u32; 4 * N];
+    if !mem.dwords_into(at, &mut words) {
+        // It ends before that many.
+        for (k, w) in (0u64..).zip(words.chunks_exact_mut(4)) {
+            if !mem.dwords_into(at.wrapping_add(16 * k), w) {
+                break;
+            }
+        }
+    }
+    let Some(zero) = runner
+        .placeholder_image(strata_gpu::images::ImageShape::D2 { layers: 1 })
+        .and_then(|i| i.view_for(strata_shader::resource::ImageDim::D2))
+    else {
+        return;
+    };
+    LAST.with_borrow_mut(|(seen, samplers)| {
+        if *seen != words || samplers[0].is_none() {
+            // The clamp modes (S# bits 0..9; 0 repeats, 0o666 is a border),
+            // to check what a pick gets.
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                let clamps: Vec<String> = words
+                    .chunks_exact(4)
+                    .map(|w| format!("{:o}", w[0] & 0x1ff))
+                    .collect();
+                crate::crash::log_line(&format!(
+                    "sampler table at {at:#x}, clamp modes: {}",
+                    clamps.join(" ")
+                ));
+            }
+            *seen = words;
+            for (s, w) in samplers.iter_mut().zip(words.chunks_exact(4)) {
+                *s = textures
+                    .sampler_for(runner, [w[0], w[1], w[2], w[3]], false)
+                    .ok();
+            }
+        }
+        for (k, s) in (0u32..).zip(samplers.iter()) {
+            if s.is_some() {
+                b.set_texture(SAMPLER_PICK_BASE + k, zero, *s);
+            }
+        }
+    });
+}
+
+/// [`bind_images`] for a draw to `targets`, where the first `ms.0` images are a mesh program's,
+/// read through its own user SGPRs `ms.1`; the rest through `sgprs`.
 fn bind_images_staged(
     entry: &PipelineEntry,
     sgprs: &[u32; 32],
     ms: Option<(usize, &StageSgprs)>,
+    targets: &[[u32; 8]],
     textures: &mut TextureCache,
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
@@ -5270,14 +7050,27 @@ fn bind_images_staged(
     // submissions / 14 s per 3 frames in run 269). Keep the flush under tests
     // for synthetic GPU-written-descriptor fixtures.
     let sync_tables = cfg!(test) && runner.batch_pending();
-    // Images whose T# the shader looks up by its words as it runs: their
-    // slots keep the default image (a miss), and the table's entries are
-    // bound past `DYN_BASE` once all uses are done.
-    let mut looked_up: Vec<(&strata_shader::resource::DescriptorUse, &[u32; 32])> = Vec::new();
+    // Images whose T# the shader looks up by its words as it runs: read ones
+    // are in the shared table, and their own slot holds their sampler;
+    // written ones are bound past `DYN_BASE` once all uses are done.
+    let mut looked_up_storage: Vec<strata_shader::resource::ImageDim> = Vec::new();
+    let lookups = entry
+        .images
+        .iter()
+        .any(|(u, _)| u.looked_up() || u.table_looks_up());
+    if lookups {
+        let t_dyn = strata_gpu::tick::Tick::now();
+        textures
+            .lookup_begin(runner, &read)
+            .map_err(|e| format!("looked-up descriptor table: {e}"))?;
+        list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+    }
     let track_reads = present_target::wants_reads();
     if track_reads {
         present_target::READS.with(|r| r.borrow_mut().clear());
     }
+    // Whether the sampler table the shaders pick from is bound.
+    let mut sampler_picks_bound = false;
     for (img_i, (u, binding)) in entry.images.iter().enumerate() {
         let extra = ms.and_then(|(_, geo)| {
             entry
@@ -5338,14 +7131,16 @@ fn bind_images_staged(
         {
             atlas_dump(entry, t, textures, runner, mem);
         }
-        if u.looked_up() {
-            looked_up.push((u, sgprs));
+        if u.kind == ResourceKind::StorageImage
+            && (u.looked_up() || u.table_looks_up())
+            && !looked_up_storage.contains(&u.dim)
+        {
+            looked_up_storage.push(u.dim);
+        }
+        if u.looked_up() && !u.in_shared_table() {
             continue;
         }
-        if u.table_looks_up() {
-            looked_up.push((u, sgprs));
-        }
-        if !u.contiguous {
+        if !u.contiguous && !u.in_shared_table() {
             return Err(format!(
                 "pc {}: descriptor dwords from {}{}",
                 u.pc,
@@ -5353,11 +7148,20 @@ fn bind_images_staged(
                 u.why.as_deref().unwrap_or("")
             ));
         }
+        // The title's sampler table, for the shaders that find their own S#
+        // among its first entries (one heap, so one block for all stages).
+        if !sampler_picks_bound && let Some(base) = u.sampler_table() {
+            let mut read_plain = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
+            if let Some(at) = TitleMemory::pair_address_into(base, sgprs, &mut read_plain) {
+                sampler_picks_bound = true;
+                bind_picked_samplers(&mut b, at, textures, runner, mem);
+            }
+        }
         let mut read_table = |addr: u64, dst: &mut [u32]| -> bool {
-            let t0 = std::time::Instant::now();
+            let t0 = strata_gpu::tick::Tick::now();
             let len = dst.len() as u64 * 4;
             if sync_tables && mem.sync_for_read_checked(runner, addr, len).is_err() {
-                list_timing::add_bind_desc(t0.elapsed().as_micros() as u64);
+                list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
                 return false;
             }
             // A table a copy or a tracked store earlier in the batch writes
@@ -5368,23 +7172,102 @@ fn bind_images_staged(
             // not.
             if !cfg!(test)
                 && (runner.batch_pending() || runner.has_in_flight())
-                && batch_raw_writes::may_overlap_tracked(addr, len)
+                && batch_raw_writes::may_overlap_tracked(Some(runner), addr, len)
             {
-                TABLE_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if runner.flush_batch().is_err() {
-                    list_timing::add_bind_desc(t0.elapsed().as_micros() as u64);
-                    return false;
+                batch_raw_writes::check_unsure(runner, |a, d| mem.dwords_into(a, d));
+                let by = match batch_raw_writes::table_writers(addr, len) {
+                    Ok(by) => {
+                        let ok = mem.dwords_into(addr, dst);
+                        if ok {
+                            batch_raw_writes::note_unsure(addr, dst, by);
+                        }
+                        list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                        return ok;
+                    }
+                    Err(by) => by,
+                };
+                let old = mem.dwords_into(addr, dst).then(|| dst.to_vec());
+                match batch_raw_writes::wait_for(runner, addr, len, false) {
+                    Ok(waited) => {
+                        if waited {
+                            let new = mem.dwords_into(addr, dst).then_some(&*dst);
+                            let changed = old.as_deref() != new;
+                            batch_raw_writes::note_table_wait(addr, len, &by, changed);
+                        }
+                        TABLE_FLUSHES
+                            .fetch_add(u64::from(waited), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                        return false;
+                    }
                 }
-                batch_raw_writes::clear();
             }
             if cfg!(test) && mem.flush_image_alias(runner, textures, addr, len).is_err() {
-                list_timing::add_bind_desc(t0.elapsed().as_micros() as u64);
+                list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
                 return false;
             }
             let ok = mem.dwords_into(addr, dst);
-            list_timing::add_bind_desc(t0.elapsed().as_micros() as u64);
+            list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
             ok
         };
+        if u.in_shared_table() {
+            let t_dyn = strata_gpu::tick::Tick::now();
+            // Enter the table's first descriptors now: a shader that finds
+            // its T# missing reads zeros for a frame.
+            let mut table = None;
+            if let (Origin::Table { base, offset }, true) = (&u.resource, u.from_table())
+                && let Some(at) = TitleMemory::pair_address_into(base, sgprs, &mut read_table)
+            {
+                let at = at.wrapping_add(*offset as i64 as u64);
+                let mut words = [0u32; strata_shader::resource::TABLE_SLOTS as usize * 8];
+                if !read_table(at, &mut words) {
+                    // It ends before that many.
+                    for (k, w) in (0u64..).zip(words.chunks_exact_mut(8)) {
+                        if !read_table(at.wrapping_add(32 * k), w) {
+                            w.fill(0);
+                        }
+                    }
+                }
+                table = Some((at, words));
+            }
+            // Its own slot holds its sampler: the default one where Strata
+            // cannot read it.
+            let mut sampler = None;
+            if let (ImageBinding::Sampled(slot), Some(o)) = (*binding, &u.sampler) {
+                let words = u.sampler_words.or_else(|| match o {
+                    Origin::Table { base, offset } => {
+                        let a = TitleMemory::pair_address_into(base, sgprs, &mut read_table)?;
+                        let mut sw = [0u32; 4];
+                        read_table(a.wrapping_add(*offset as i64 as u64), &mut sw).then_some(sw)
+                    }
+                    _ => TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table),
+                });
+                sampler = Some((slot, words.unwrap_or([0; 4])));
+            }
+            if let Some((at, words)) = &table {
+                textures
+                    .lookup_table(runner, &read, u.dim, *at, words)
+                    .map_err(|e| format!("looked-up descriptor table: {e}"))?;
+            }
+            if let Some((slot, mut sw)) = sampler {
+                if table.as_ref().is_some_and(|(_, w)| {
+                    strata_gpu::texture::reads_integer_bits(((w[1] >> 20) & 0x1ff) as u16)
+                }) {
+                    sw = strata_gpu::texture::point_sampler(sw);
+                }
+                if let (Ok(sampler), Some(zero)) = (
+                    textures.sampler_for(runner, sw, u.compare),
+                    runner
+                        .placeholder_image(strata_gpu::images::ImageShape::D2 { layers: 1 })
+                        .and_then(|i| i.view_for(strata_shader::resource::ImageDim::D2)),
+                ) {
+                    b.set_texture(slot, zero, Some(sampler));
+                }
+            }
+            list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+            continue;
+        }
         if let (Origin::Table { base, offset }, true) = (&u.resource, u.from_table()) {
             // The shader picks one of the table's first TABLE_SLOTS
             // descriptors at run time (by comparing it with what it
@@ -5435,9 +7318,9 @@ fn bind_images_staged(
                 let slot = first + k;
                 match *binding {
                     ImageBinding::Sampled(_) | ImageBinding::Fetched(_) => {
-                        let t_tx = std::time::Instant::now();
+                        let t_tx = strata_gpu::tick::Tick::now();
                         let made = textures.texture_dim(runner, t, false, u.dim, &read);
-                        list_timing::add_bind_tex(t_tx.elapsed().as_micros() as u64);
+                        list_timing::add_bind_tex(t_tx.elapsed().as_nanos() as u64);
                         if track_reads {
                             let d = strata_shader::descriptor::ImageDescriptor::decode(t);
                             present_target::READS.with(|r| {
@@ -5455,9 +7338,7 @@ fn bind_images_staged(
                         }
                     }
                     ImageBinding::Storage(_) => {
-                        if let Ok(view) =
-                            textures.texture_dim(runner, t, true, u.dim.for_storage(), &read)
-                        {
+                        if let Ok(view) = storage_view(textures, runner, t, u, &read) {
                             b.set_storage_dim(slot, view, u.dim);
                             writes.push(t);
                         }
@@ -5502,6 +7383,53 @@ fn bind_images_staged(
                     }
                     _ => None,
                 };
+                if LOGGED_T_FAIL.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+                    let remap_desc: Vec<String> = entry
+                        .user_data_remap
+                        .iter()
+                        .map(|r| format!("s{}<-{:?}", r.dst_sgpr, r.source))
+                        .collect();
+                    let extra = match &u.resource {
+                        Origin::Load { base, offset: _ } => match base.as_ref() {
+                            Origin::Load { base: b2, offset: o2 } => {
+                                TitleMemory::pair_address_into(b2, sgprs, &mut read_table).map(
+                                    |a| {
+                                        let mut head = [0u32; 8];
+                                        let _ = mem.dwords_into(a, &mut head);
+                                        let cb_ptr =
+                                            u64::from(head[0]) | (u64::from(head[1] & 0xffff) << 32);
+                                        let mut cb_at = [0u32; 8];
+                                        let cb_ok = cb_ptr >= 0x10000
+                                            && mem.dwords_into(
+                                                cb_ptr.wrapping_add(*o2 as i64 as u64),
+                                                &mut cb_at,
+                                            );
+                                        let mut span = [0u32; 32];
+                                        let span_ok = mem.dwords_into(a.wrapping_add(0x260), &mut span);
+                                        let mut vptr = [0u32; 8];
+                                        let v_ok = mem.dwords_into(a.wrapping_add(0x2a0), &mut vptr);
+                                        let v_base =
+                                            u64::from(vptr[0]) | (u64::from(vptr[1] & 0xffff) << 32);
+                                        let mut vdata = [0u32; 16];
+                                        let vdata_ok = v_ok
+                                            && v_base >= 0x10000
+                                            && mem.dwords_into(v_base, &mut vdata);
+                                        format!(
+                                            "spirv={:016x} remap=[{}] cb_ptr={cb_ptr:#x} cb+o2({cb_ok})={cb_at:08x?} span+0x260({span_ok})={span:08x?} v_base={v_base:#x} vdata({vdata_ok})={vdata:08x?}",
+                                            entry.spirv_hash,
+                                            remap_desc.join(", ")
+                                        )
+                                    },
+                                )
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(extra) = extra {
+                        crate::crash::log_line(&format!("T# read fail detail: {extra}"));
+                    }
+                }
                 crate::crash::log_line(&format!(
                     "T# read fail: pc={} kind={:?} binding={:?} resource={} addr={:?} remap_len={} sgprs[0..16]={:08x?} s31={:08x} hi_map={:x?}",
                     u.pc,
@@ -5515,9 +7443,7 @@ fn bind_images_staged(
                     SGPR_HI.with(|c| c.get())
                 ));
             }
-            // As a null view (vodka / MiniXS `larp-gpu` `descriptor/host.rs`
-            // `null_for`: a slot whose view cannot be made reads zeros and
-            // drops writes): the slot keeps the default image and the draw
+            // As a null view: the slot keeps the default image and the draw
             // runs, where leaving it out took whole passes off the screen.
             null_view_note(&format!("pc {}: cannot read T# at {}", u.pc, u.resource));
             continue;
@@ -5551,10 +7477,9 @@ fn bind_images_staged(
                         {
                             w
                         } else {
-                            // An S# that cannot be read samples with the
-                            // default sampler (XSEmu reads the null sampler
-                            // for one it cannot find): the draw runs, where
-                            // leaving it out took whole passes off the screen.
+                            // An S# that cannot be read samples with the default
+                            // sampler: the draw runs, where leaving it out took
+                            // whole passes off the screen.
                             null_view_note(&format!(
                                 "pc {}: sampler fallback to default at {o}",
                                 u.pc
@@ -5565,18 +7490,18 @@ fn bind_images_staged(
                         if strata_gpu::texture::reads_integer_bits(format) {
                             sw = strata_gpu::texture::point_sampler(sw);
                         }
-                        let t_s = std::time::Instant::now();
+                        let t_s = strata_gpu::tick::Tick::now();
                         let s = textures
                             .sampler_for(runner, sw, u.compare)
                             .map_err(|e| e.to_string())?;
-                        list_timing::add_bind_samp(t_s.elapsed().as_micros() as u64);
+                        list_timing::add_bind_samp(t_s.elapsed().as_nanos() as u64);
                         Some(s)
                     }
                     _ => None,
                 };
                 // A null T# (format 0) reads zeros on the console; one Strata
                 // cannot make a view of reads the default image the same way.
-                let t_tx = std::time::Instant::now();
+                let t_tx = strata_gpu::tick::Tick::now();
                 let hits = strata_gpu::texture::bind_stats::clean_count();
                 let made = textures.texture_dim(runner, t, false, u.dim, &read);
                 list_timing::add_bind_tex_kind(
@@ -5585,7 +7510,7 @@ fn bind_images_staged(
                     } else {
                         2
                     },
-                    t_tx.elapsed().as_micros() as u64,
+                    t_tx.elapsed().as_nanos() as u64,
                 );
                 if track_reads {
                     let d = strata_shader::descriptor::ImageDescriptor::decode(t);
@@ -5618,9 +7543,9 @@ fn bind_images_staged(
                 null_view_note(&format!("pc {}: implausible UAV T# ({why})", u.pc));
             }
             ImageBinding::Storage(slot) => {
-                let t_tx = std::time::Instant::now();
-                let made = textures.texture_dim(runner, t, true, u.dim.for_storage(), &read);
-                list_timing::add_bind_tex_kind(0, t_tx.elapsed().as_micros() as u64);
+                let t_tx = strata_gpu::tick::Tick::now();
+                let made = storage_view(textures, runner, t, u, &read);
+                list_timing::add_bind_tex_kind(0, t_tx.elapsed().as_nanos() as u64);
                 match made {
                     Ok(view) => {
                         b.set_storage_dim(slot, view, u.dim);
@@ -5633,86 +7558,286 @@ fn bind_images_staged(
             }
         }
     }
-    if !looked_up.is_empty() {
-        let t_dyn = std::time::Instant::now();
-        bind_looked_up(&looked_up, textures, runner, mem, &mut b, &mut writes)?;
-        list_timing::add_bind_dyn(t_dyn.elapsed().as_micros() as u64);
+    if lookups {
+        let t_dyn = strata_gpu::tick::Tick::now();
+        bind_looked_up_storage(
+            &looked_up_storage,
+            textures,
+            runner,
+            mem,
+            &mut b,
+            &mut writes,
+        );
+        b.lookup = Some(
+            textures
+                .lookup_ref(runner, &read, targets)
+                .map_err(|e| format!("looked-up descriptor table: {e}"))?,
+        );
+        list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
     }
     Ok((b, writes))
 }
 
-/// Binds the T#s shaders looked up by their words and the host mirrored
-/// (`strata_gpu::dyn_table`, XSEmu `heaps/dynamic.rs`) into slots
-/// `DYN_BASE + position` of each looked-up use's arrays, taking the requests
-/// shaders wrote since the last call first. A T# no view can be made of
+/// Logs each change of the title's sun words (words 12 to 15 of the 34 x 16
+/// byte constants its global table names at 0x1640), when the 128-pixel
+/// tiles' sun marks are written. With word 12 zero the title's own programs
+/// mark no tile and leave out the directional light (runs G271 to G276).
+fn log_sun_words(mem: &TitleMemory<'_>, sgprs: &[u32; 32], writes: &[[u32; 8]]) {
+    let marks = |w: &[u32; 8]| {
+        let d = strata_shader::descriptor::ImageDescriptor::decode(*w);
+        (d.width, d.height, d.format) == (10, 6, 1)
+    };
+    if writes.iter().any(marks) {
+        note_sun_words(mem, sgprs);
+    }
+}
+
+/// [`log_sun_words`] for the tables of one pass.
+fn note_sun_words(mem: &TitleMemory<'_>, sgprs: &[u32; 32]) {
+    static LAST: Mutex<([u32; 4], u32)> = Mutex::new(([u32::MAX; 4], 0));
+    let high = u64::from(sgprs[31]) << 32;
+    for &low in sgprs[..31].iter().filter(|&&w| w != 0 && w % 16 == 0) {
+        let mut v = [0u32; 4];
+        if !mem.dwords_into((high | u64::from(low)) + 0x1640, &mut v)
+            || (v[1] >> 16 & 0x3fff, v[2]) != (16, 34)
+        {
+            continue;
+        }
+        let base = u64::from(v[0]) | u64::from(v[1] & 0xffff) << 32;
+        let mut words = [0u32; 4];
+        if !mem.dwords_into(base + 48, &mut words) {
+            continue;
+        }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0 != words && last.1 < 200 {
+            *last = (words, last.1 + 1);
+            crate::crash::log_line(&format!("sun words now {words:x?} (at {base:#x}+0x30)"));
+        }
+        return;
+    }
+}
+
+/// The addresses of the images a draw or dispatch writes, those its shader
+/// picks as it runs left out.
+fn written_bases(
+    mem: &TitleMemory<'_>,
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    targets: &[Option<[u32; 8]>],
+) -> Vec<u64> {
+    let mut read = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
+    let stored = entry
+        .images
+        .iter()
+        .filter(|(_, b)| matches!(b, ImageBinding::Storage(_)))
+        .filter_map(|(u, _)| TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut read));
+    stored
+        .chain(targets.iter().flatten().copied())
+        .map(|w| strata_shader::descriptor::ImageDescriptor::decode(w).base_address)
+        .collect()
+}
+
+/// Saves a pass that read the light a screen-probe resolve left, if due.
+fn capture_light_reader(
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+    textures: &TextureCache,
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    targets: &[Option<[u32; 8]>],
+) {
+    let bases = || {
+        let mut read = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
+        entry
+            .images
+            .iter()
+            .filter(|(_, b)| !matches!(b, ImageBinding::Storage(_)))
+            .filter_map(|(u, _)| TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut read))
+            .map(|w| strata_shader::descriptor::ImageDescriptor::decode(w).base_address)
+            .collect()
+    };
+    if let Some(to) = crate::draw_capture::light_read(entry.spirv_hash, bases).or_else(|| {
+        let writes = || written_bases(mem, entry, sgprs, targets);
+        crate::draw_capture::follows(entry.spirv_hash, writes)
+    }) {
+        capture_draw(&to, runner, mem, textures, entry, sgprs, targets);
+    }
+}
+
+/// Saves a draw and what it reads for [`crate::draw_capture`].
+fn capture_draw(
+    to: &std::path::Path,
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+    textures: &TextureCache,
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    targets: &[Option<[u32; 8]>],
+) {
+    capture_draw_of(to, runner, mem, textures, entry, sgprs, targets, &|_| true);
+}
+
+/// [`capture_light_reader`] for a mesh draw: `sgprs` are the pixel shader's,
+/// so only its images are read through them (the mesh and amplification
+/// programs' have their own user data).
+#[allow(clippy::too_many_arguments)]
+fn capture_mesh_reader(
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+    textures: &TextureCache,
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    targets: &[Option<[u32; 8]>],
+) {
+    let pixel = |i: usize| {
+        i >= entry.ms_image_count && !entry.extra_stages.iter().any(|x| x.images.contains(&i))
+    };
+    let bases = || {
+        let mut read = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
+        (entry.images.iter().enumerate())
+            .filter(|(i, (_, b))| pixel(*i) && !matches!(b, ImageBinding::Storage(_)))
+            .filter_map(|(_, (u, _))| {
+                TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut read)
+            })
+            .map(|w| strata_shader::descriptor::ImageDescriptor::decode(w).base_address)
+            .collect()
+    };
+    if let Some(to) = crate::draw_capture::light_read(entry.spirv_hash, bases).or_else(|| {
+        let writes = || written_bases(mem, entry, sgprs, targets);
+        crate::draw_capture::follows(entry.spirv_hash, writes)
+    }) {
+        capture_draw_of(&to, runner, mem, textures, entry, sgprs, targets, &pixel);
+    }
+}
+
+/// [`capture_draw`] of the images `keep` picks, by their place in the entry.
+#[allow(clippy::too_many_arguments)]
+fn capture_draw_of(
+    to: &std::path::Path,
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+    textures: &TextureCache,
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    targets: &[Option<[u32; 8]>],
+    keep: &dyn Fn(usize) -> bool,
+) {
+    use crate::draw_capture::{Image, label, save};
+    let mut read_table = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
+    let mut images: Vec<Image> = Vec::new();
+    for (i, (u, b)) in entry.images.iter().enumerate() {
+        if !keep(i) {
+            continue;
+        }
+        let what = format!("pc {} {b:?} {:?} {}", u.pc, u.dim, u.resource);
+        // A table the shader picks from as it runs: each T# in it, and
+        // whether a look-up of it gets an image.
+        if u.in_shared_table()
+            && u.from_table()
+            && let Origin::Table { base, offset } = &u.resource
+            && let Some(at) = TitleMemory::pair_address_into(base, sgprs, &mut read_table)
+        {
+            let at = at.wrapping_add(*offset as i64 as u64);
+            for k in 0..strata_shader::resource::TABLE_SLOTS {
+                let mut words = [0u32; 8];
+                if read_table(at.wrapping_add(32 * u64::from(k)), &mut words)
+                    && words[3] >> 28 >= 8
+                    && (words[1] >> 20) & 0x1ff != 0
+                {
+                    let state = textures.looked_up_state(u.dim, words);
+                    images.push(Image {
+                        what: format!("{what} [{k}] looked up: {state}"),
+                        words,
+                    });
+                }
+            }
+            continue;
+        }
+        let words = TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut read_table);
+        images.push(Image {
+            what: match words {
+                Some(_) => what,
+                None => format!("{what} (T# known only as the shader runs)"),
+            },
+            words: words.unwrap_or_default(),
+        });
+    }
+    images.extend(targets.iter().flatten().map(|&words| Image {
+        what: "target".into(),
+        words,
+    }));
+    let live = |t: &[u32; 8]| {
+        let base = strata_shader::descriptor::ImageDescriptor::decode(*t).base_address;
+        (base, textures.images_by_base(base))
+    };
+    let known: Vec<(String, &strata_gpu::images::GpuImage)> = images
+        .iter()
+        .flat_map(|i| {
+            let (base, found) = live(&i.words);
+            found.into_iter().map(move |g| (label(base, g), g))
+        })
+        .collect();
+    let line = save(
+        to,
+        runner,
+        entry.spirv_hash,
+        sgprs,
+        &images,
+        &|t| {
+            let (base, found) = live(t);
+            found
+                .iter()
+                .filter_map(|g| {
+                    let l = label(base, g);
+                    known.iter().position(|(k, _)| *k == l).map(|n| (n, l))
+                })
+                .collect()
+        },
+        &|n| {
+            let img = known[n].1;
+            let block = if format!("{:?}", img.format).ends_with("BLOCK") {
+                4
+            } else {
+                1
+            };
+            let len = img.tight_bytes(strata_gpu::images::element_bytes(img.format), block);
+            (len != 0 && len <= 16 << 20)
+                .then(|| runner.read_image_levels(img, len, block).ok())
+                .flatten()
+        },
+        &|a, n| mem.read(a, n),
+    );
+    crate::crash::log_line(&line);
+}
+
+/// Binds the storage T#s shaders looked up by their words into slots `DYN_BASE
+/// + position` of each looked-up use's arrays. A T# no view can be made of
 /// keeps the default image there.
-fn bind_looked_up(
-    uses: &[(&strata_shader::resource::DescriptorUse, &[u32; 32])],
+fn bind_looked_up_storage(
+    dims: &[strata_shader::resource::ImageDim],
     textures: &mut TextureCache,
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
     b: &mut ImageBindings,
     writes: &mut Vec<[u32; 8]>,
-) -> Result<(), String> {
+) {
     use strata_shader::resource::DYN_BASE;
-    use strata_shader::resource::dynamic::{STORAGE, TEXTURES};
-    let entries = runner
-        .dyn_table()
-        .map_err(|e| format!("looked-up descriptor table: {e}"))?
-        .sync();
     let read = |a: u64, n: usize| mem.read(a, n);
-    let mut read_words = |a: u64, dst: &mut [u32]| mem.dwords_into(a, dst);
-    let mut done: Vec<(bool, strata_shader::resource::ImageDim)> = Vec::new();
-    for &(u, sgprs) in uses {
-        let storage = u.kind == ResourceKind::StorageImage;
-        if done.contains(&(storage, u.dim)) {
-            continue;
-        }
-        done.push((storage, u.dim));
-        if storage {
-            for (p, &t) in entries[STORAGE as usize].iter().enumerate() {
-                if strata_shader::descriptor::ImageDescriptor::decode(t).format == 0 {
-                    continue;
-                }
-                if let Ok(view) = textures.texture_dim(runner, t, true, u.dim.for_storage(), &read)
-                {
-                    b.set_storage_dim(DYN_BASE + p as u32, view, u.dim);
-                    present_target::note('c', &t);
-                    if !writes.contains(&t) {
-                        writes.push(t);
-                    }
-                }
+    let entries = textures.lookup_storage().to_vec();
+    for &dim in dims {
+        for (p, &t) in (0u32..).zip(&entries) {
+            if strata_shader::descriptor::ImageDescriptor::decode(t).format == 0 {
+                continue;
             }
-            continue;
-        }
-        // The use's own sampler where it has one Strata can read; the
-        // default sampler otherwise.
-        let sampler_words: Option<[u32; 4]> = match (&u.sampler, u.kind) {
-            (Some(o), ResourceKind::SampledImage) => u
-                .sampler_words
-                .or_else(|| TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_words)),
-            _ => None,
-        };
-        for (p, &t) in entries[TEXTURES as usize].iter().enumerate() {
-            let sampler = match sampler_words {
-                Some(mut sw) => {
-                    let format = ((t[1] >> 20) & 0x1ff) as u16;
-                    if strata_gpu::texture::reads_integer_bits(format) {
-                        sw = strata_gpu::texture::point_sampler(sw);
-                    }
-                    textures.sampler_for(runner, sw, u.compare).ok()
+            if let Ok(view) = textures.texture_dim(runner, t, true, dim.for_storage(), &read) {
+                b.set_storage_dim(DYN_BASE + p, view, dim);
+                present_target::note('c', &t);
+                if !writes.contains(&t) {
+                    writes.push(t);
                 }
-                None if u.kind == ResourceKind::SampledImage => {
-                    textures.sampler_for(runner, [0; 4], u.compare).ok()
-                }
-                None => None,
-            };
-            if let Ok(view) = textures.texture_dim(runner, t, false, u.dim, &read) {
-                b.set_texture_dim(DYN_BASE + p as u32, view, sampler, u.dim);
             }
         }
     }
-    Ok(())
 }
 
 /// Batches flushed because a descriptor table read overlapped a tracked
@@ -5830,6 +7955,8 @@ struct DrawState {
     /// `prepare_cpu_read` calls across consecutive draws/dispatches when no
     /// overlapping raw GPU write or batch flush occurred.
     predicate_cache: std::cell::Cell<Option<(u64, u64, bool)>>,
+    /// Indirect dispatches clamped ahead of their turn.
+    run: crate::indirect_run::Run,
 }
 
 /// One scratch arena: console VA, BDA and size.
@@ -5840,6 +7967,40 @@ struct ScratchArena {
     size: u64,
 }
 
+/// Longest wait for the expansion pass of a bake. The title draws a
+/// character's decorations once: left out while the pass was being built, the
+/// texture would stay black (suspected of run G286, whose first bakes read
+/// images all zero).
+const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks `done` until it holds; `false` after `most`.
+fn wait_until(most: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_ends_when_it_is_done_or_too_long() {
+    let mut asked = 0;
+    assert!(wait_until(BAKE_WAIT, || {
+        asked += 1;
+        asked == 3
+    }));
+    assert!(!wait_until(std::time::Duration::from_millis(5), || false));
+}
+
+thread_local! {
+    /// The clamps being recorded are a run's: none waits for another.
+    static CLAMPS_TOGETHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A queue's scratch arenas: the one being filled (with its next offset)
 /// and the full ones, each with the submission mark its work must reach
 /// before it is reused.
@@ -5847,6 +8008,9 @@ struct ScratchArena {
 struct ScratchRing {
     cur: Option<(ScratchArena, u64)>,
     retired: std::collections::VecDeque<(ScratchArena, u64)>,
+    /// How often another arena was taken: what lies in an earlier one may
+    /// be written over.
+    turns: u64,
 }
 
 /// A VRAM arena of emulated mesh output.
@@ -5872,18 +8036,42 @@ struct MeshScratch {
 }
 
 /// Bytes of one VRAM mesh arena (`STRATA_MESH_SCRATCH_MB`, 32..=1024,
-/// default 128). An emulated mesh draw reserves up to 32 MiB, so a 32 MiB
+/// default 128, or 256 with a texture heap budget of 5 GiB and more: a
+/// group of draws ends with the arena, [`mesh_ahead`]). An emulated mesh draw reserves up to 32 MiB, so a 32 MiB
 /// arena ended a batch (a host submit) at nearly every draw (G20 stacks:
 /// `flush_batch_async` <- `mesh_scratch`); 128 MiB holds four of them.
-fn mesh_arena_bytes() -> u64 {
+fn mesh_arena_bytes(runner: &ComputeRunner) -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         crate::envx::var("STRATA_MESH_SCRATCH_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(128, |n| n.clamp(32, 1024))
+            .map_or_else(
+                || match runner.texture_heap_budget() {
+                    Some((_, budget)) if budget >= 5 << 30 => 256,
+                    _ => 128,
+                },
+                |n| n.clamp(32, 1024),
+            )
             << 20
     })
+}
+
+/// The most mesh groups one emulated draw runs, a group taking `per_group`
+/// bytes: half an arena, `streamed` when the GPU takes the draw's room for
+/// the groups its record really asks for (`mesh_stream`). It was 32 MiB for
+/// every draw, from when each reserved its most beforehand: some 1,700
+/// groups, and a draw of more lost the rest without a word (houses with
+/// parts missing).
+fn most_mesh_groups(runner: &ComputeRunner, per_group: u64, streamed: bool) -> u32 {
+    let arena = mesh_arena_bytes(runner);
+    let bytes = if streamed {
+        crate::mesh_stream::arena_bytes(arena.max(128 << 20))
+    } else {
+        arena
+    } / 2
+        - strata_shader::geometry::EMU_DUMP_BYTES;
+    (bytes / per_group.max(1)).clamp(1, 65535) as u32
 }
 
 fn mesh_scratch_vram() -> bool {
@@ -5893,6 +8081,82 @@ fn mesh_scratch_vram() -> bool {
 
 static SCRATCH_ARENAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SCRATCH_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an emulated mesh draw's passes go ahead of the draws, side by
+/// side with those of the draws around it ([`ComputeRunner::ahead`]).
+/// Not under a predicate or a query, which cover the passes' order too, nor
+/// where a diagnostic reads each draw's own result. A draw to other targets
+/// than the last one begins a new group: it may read what the group's draws
+/// drew. `STRATA_MESH_AHEAD=0`: each draw's passes right before it, as
+/// before.
+/// Which count a clamp goes in: by mode (0..=4), then whether it waits on
+/// its own (between draws or dispatches), in a group ahead, or in a run.
+fn clamp_kind(mode: u32, ahead: bool, together: bool) -> usize {
+    let how = match (ahead, together) {
+        (true, _) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    };
+    (mode.min(4) as usize) * 3 + how
+}
+
+/// Counts the indirect clamps; a line now and then (`STRATA_GPU_TIMES`).
+fn note_clamp(mode: u32, ahead: bool, together: bool) {
+    static ALL: AtomicU32 = AtomicU32::new(0);
+    static KINDS: [AtomicU32; 15] = [const { AtomicU32::new(0) }; 15];
+    if !strata_gpu::gpu_times::enabled() {
+        return;
+    }
+    KINDS[clamp_kind(mode, ahead, together)].fetch_add(1, Ordering::Relaxed);
+    let n = ALL.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 65536 == 0 {
+        let by: Vec<[u32; 3]> = (0..5)
+            .map(|m| std::array::from_fn(|h| KINDS[m * 3 + h].load(Ordering::Relaxed)))
+            .collect();
+        crate::crash::log_line(&format!(
+            "indirect clamps {n}: by mode (dispatch, draw, indexed, mesh emulated, mesh) [alone, ahead, in a run] {by:?}"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod clamp_count_tests {
+    #[test]
+    fn every_clamp_has_its_own_count() {
+        let mut seen = std::collections::HashSet::new();
+        for mode in 0..5 {
+            for (ahead, together) in [(false, false), (true, false), (false, true)] {
+                assert!(seen.insert(super::clamp_kind(mode, ahead, together)));
+            }
+        }
+        assert_eq!(seen.iter().max(), Some(&14));
+    }
+}
+
+fn mesh_ahead(runner: &ComputeRunner, st: &DrawState) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    thread_local! {
+        static TARGETS: std::cell::RefCell<(Vec<Option<[u32; 8]>>, Option<[u32; 8]>)> =
+            const { std::cell::RefCell::new((Vec::new(), None)) };
+    }
+    if !*ON.get_or_init(|| !crate::envx::var("STRATA_MESH_AHEAD").is_ok_and(|v| v.trim() == "0"))
+        || runner.predicated()
+        || draw_stats::on()
+        || strata_gpu::perf::enabled()
+        || (!fast_queries()
+            && (st.active_occlusion_query.is_some() || st.active_stats_query.is_some()))
+    {
+        return false;
+    }
+    TARGETS.with_borrow_mut(|(colors, depth)| {
+        if *colors != st.colors || *depth != st.depth {
+            runner.end_ahead(strata_gpu::batch::AheadEnd::Targets);
+            colors.clone_from(&st.colors);
+            *depth = st.depth;
+        }
+    });
+    true
+}
 
 /// Arenas a queue keeps before a full one is waited for
 /// (`STRATA_SCRATCH_RING`, 1..=16, default 4; `1` is the old
@@ -5908,16 +8172,13 @@ fn scratch_ring_len() -> usize {
 }
 
 impl D3D12CommandQueueX {
-    /// Whether a scratch arena retired at `mark` may be handed out again.
-    /// `mark` is the id the next submission takes: commands recorded after
-    /// the arena was set aside (the emulated mesh draw that reads a clamp's
-    /// output from it) go into submission `mark`, so that one has to be
-    /// made and finished too. Vodka `directslab.rs` (LMB): "the command
-    /// list being recorded may not yet have incremented started(). Keep
-    /// the range until that next submission finishes" (`started() + 1`).
-    /// Reusing at `mark` let a later clamp or the CPU's budget-word zeroing
-    /// overwrite indirect args no draw had read yet (G139: records [3,1,1],
-    /// clamped args all zero).
+    /// Whether a scratch arena retired at `mark` may be handed out again. `mark` is the id the next
+    /// submission takes: commands recorded after the arena was set aside (the emulated mesh draw
+    /// that reads a clamp's output from it) go into submission `mark`, so that one has to be made
+    /// and finished too. The command list being recorded may not yet have been submitted, so the
+    /// range is kept until that next submission finishes. Reusing at `mark` let a later clamp or
+    /// the CPU's budget-word zeroing overwrite indirect args no draw had read yet (G139: records
+    /// [3,1,1], clamped args all zero).
     fn arena_idle(runner: &ComputeRunner, mark: u64) -> bool {
         runner.submission_mark() > mark && runner.submissions_done_before(mark.saturating_add(1))
     }
@@ -5959,6 +8220,7 @@ impl D3D12CommandQueueX {
         // The arena changes: the clamp budget's word goes with it (a fresh
         // one is made at the next clamp).
         *self.clamp_budget.lock().unwrap() = None;
+        s.turns += 1;
         let ring = scratch_ring_len();
         if let Some((a, offset)) = s.cur.take() {
             if ring <= 1 {
@@ -6098,7 +8360,11 @@ impl D3D12CommandQueueX {
             s.cur = Some((a, len));
             return Some(r);
         }
-        let size = len.max(mesh_arena_bytes()).checked_next_power_of_two()?;
+        // Half of one the GPU hands out: only draws whose groups the CPU
+        // knows come here then.
+        let size = len
+            .max(mesh_arena_bytes(runner) / if crate::mesh_stream::enabled() { 2 } else { 1 })
+            .checked_next_power_of_two()?;
         match runner.alloc_vram_bda_buffer(size, &[]) {
             Ok(buf) => {
                 let made = SCRATCH_ARENAS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6212,7 +8478,8 @@ impl D3D12CommandQueueX {
         runner: &ComputeRunner,
         st: &DrawState,
     ) -> Option<strata_gpu::batch::PredicateBinding> {
-        if !runner.conditional_rendering {
+        // Only batched recording wraps work in the predicate.
+        if !runner.conditional_rendering || !strata_gpu::batch::enabled() {
             return None;
         }
         let (va, skip_if_zero) = st.predicate?;
@@ -6239,7 +8506,7 @@ impl D3D12CommandQueueX {
         if let Some((cached_va, cached_epoch, cached_skip)) = st.predicate_cache.get()
             && cached_va == va
             && cached_epoch == epoch
-            && !batch_raw_writes::may_overlap(va, 8)
+            && !batch_raw_writes::may_overlap(Some(runner), va, 8)
         {
             if cached_skip {
                 self.predicated_skips.fetch_add(1, Ordering::Relaxed);
@@ -6269,8 +8536,8 @@ impl D3D12CommandQueueX {
         addr: u64,
         len: u64,
     ) -> bool {
-        let t0 = std::time::Instant::now();
-        struct PcrTimer(std::time::Instant);
+        let t0 = strata_gpu::tick::Tick::now();
+        struct PcrTimer(strata_gpu::tick::Tick);
         impl Drop for PcrTimer {
             fn drop(&mut self) {
                 list_timing::add_pcr(self.0.elapsed().as_micros() as u64);
@@ -6403,6 +8670,10 @@ impl D3D12CommandQueueX {
             groups,
             None,
         );
+        draw_stats::record_recent_cs(entry.spirv_hash, groups, entry.images.len());
+        if strata_gpu::gpu_times::enabled() {
+            entry.note_shape(groups);
+        }
         let _gpu_label = strata_gpu::gpu_times::label(1, entry.spirv_hash);
         if crate::hang_guard::spirv_skipped(entry.spirv_hash, !runner.ray_query) {
             static SEEN_SKIP: std::sync::OnceLock<
@@ -6443,14 +8714,25 @@ impl D3D12CommandQueueX {
                 return false;
             }
             return match runner.deferrable(|| {
-                runner.dispatch_spirv_bound_batch(
-                    entry.spirv_hash,
-                    &entry.spirv,
-                    &[(&push[..], groups)],
-                    &Default::default(),
-                )
+                runner.title_dispatch(|| {
+                    runner.dispatch_spirv_bound_batch(
+                        entry.spirv_hash,
+                        &entry.spirv,
+                        &[(&push[..], groups)],
+                        &Default::default(),
+                    )
+                })
             }) {
-                Ok(()) => true,
+                Ok(()) => {
+                    let mem = TitleMemory {
+                        uma: self.uma.as_deref(),
+                        runner: Some(runner),
+                    };
+                    let textures = self.textures.lock().unwrap();
+                    draw_stats::light_pass(runner, &mem, &textures, entry, sgprs, Some(groups), 0);
+                    capture_light_reader(runner, &mem, &textures, entry, sgprs, &[]);
+                    true
+                }
                 Err(error) => {
                     self.log_dispatch_failure(error);
                     false
@@ -6465,7 +8747,7 @@ impl D3D12CommandQueueX {
         if !Self::prepare_shader_memory(runner, &mut textures, entry) {
             return false;
         }
-        let t_bind = std::time::Instant::now();
+        let t_bind = strata_gpu::tick::Tick::now();
         let (bindings, writes) = match bind_images(entry, sgprs, &mut textures, runner, &mem) {
             Ok(x) => {
                 list_timing::add_bind(t_bind.elapsed().as_micros() as u64);
@@ -6477,9 +8759,35 @@ impl D3D12CommandQueueX {
             }
         };
         {
+            static SEEN_CS_LT: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<(u64, u32, u32, u16)>>,
+            > = std::sync::OnceLock::new();
             let targets: Vec<u64> = writes
                 .iter()
-                .map(|w| strata_shader::descriptor::ImageDescriptor::decode(*w).base_address)
+                .map(|w| {
+                    let dd = strata_shader::descriptor::ImageDescriptor::decode(*w);
+                    if (dd.width == 1280 && dd.height == 720 && matches!(dd.format, 20 | 71))
+                        || (dd.width == 10 && dd.height == 6)
+                    {
+                        let th = crate::hang_guard::title_of_spirv(entry.spirv_hash).unwrap_or(0);
+                        let mut s = SEEN_CS_LT
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if s.len() < 24 && s.insert((th, dd.width, dd.height, dd.format)) {
+                            crate::crash::log_line(&format!(
+                                "CS_LT t:{th:016x} spv:{:016x} base={:#x} {}x{} f{} groups={groups:?} imgs={}",
+                                entry.spirv_hash,
+                                dd.base_address,
+                                dd.width,
+                                dd.height,
+                                dd.format,
+                                entry.images.len(),
+                            ));
+                        }
+                    }
+                    dd.base_address
+                })
                 .collect();
             present_target::report_pass(
                 'c',
@@ -6488,24 +8796,429 @@ impl D3D12CommandQueueX {
             );
         }
         if let Err(error) = runner.deferrable(|| {
-            runner.dispatch_spirv_bound_batch(
-                entry.spirv_hash,
-                &entry.spirv,
-                &[(&push[..], groups)],
-                &bindings,
-            )
+            runner.title_dispatch(|| {
+                runner.dispatch_spirv_bound_batch(
+                    entry.spirv_hash,
+                    &entry.spirv,
+                    &[(&push[..], groups)],
+                    &bindings,
+                )
+            })
         }) {
             self.log_dispatch_failure(error);
             return false;
         }
         let read = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
+        let mut writes = writes;
+        drop_unrun_resolve_writes(entry, sgprs, &mem, &mut writes);
+        log_sun_words(&mem, sgprs, &writes);
+        capture_light_reader(runner, &mem, &textures, entry, sgprs, &[]);
+        self.run_ambient_fallback(runner, entry, sgprs, &mem, &textures, &writes);
         for t in writes {
             if let Err(e) = textures.write_back_later(runner, t, None, &write, &read) {
                 crate::crash::log_line(&format!("storage image write-back: {e}"));
             }
         }
+        draw_stats::light_pass(runner, &mem, &textures, entry, sgprs, Some(groups), 0);
         true
+    }
+
+    /// Runs the live Slang non-RT ambient GI / volumetric air fallback right
+    /// after `CS_CacheScreenSpaceRadiance`, `CS_ScreenProbes_TemporalResolve*`,
+    /// `CS_ShadeAlpha`, or `CS_AccumulateLocalLightInscatteringVolume` writes
+    /// its storage images (before write-back to title memory).
+    fn run_ambient_fallback(
+        &self,
+        runner: &ComputeRunner,
+        entry: &PipelineEntry,
+        sgprs: &[u32; 32],
+        mem: &TitleMemory<'_>,
+        textures: &TextureCache,
+        writes: &[[u32; 8]],
+    ) {
+        use strata_gpu::ambient_rt::{
+            AmbientFallbackState, AmbientMode, AmbientPassKind, classify_pass_name,
+            depth_surface_format_supported, diffuse_probe_format_supported,
+            hdr_surface_format_info,
+        };
+        if matches!(self.ambient_config.mode, AmbientMode::Off) || writes.is_empty() {
+            return;
+        }
+        let Some(full_name) = crate::cull_first::name_of_spirv(entry.spirv_hash) else {
+            return;
+        };
+        let bare = bare_ambient_name(&full_name);
+        let kind = classify_pass_name(bare);
+        if bare.starts_with("CS_GenerateMaterialMasks") {
+            if let Some(t) = title_albedo(entry, sgprs, mem) {
+                *self
+                    .ambient_albedo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(t);
+            }
+            return;
+        }
+        let is_air = kind == AmbientPassKind::ShadeAlpha
+            || bare.starts_with("CS_AccumulateLocalLightInscatteringVolume");
+        if !matches!(
+            kind,
+            AmbientPassKind::CacheScreenSpaceRadiance
+                | AmbientPassKind::ScreenProbesTemporalResolve
+        ) && !is_air
+            && bare != "CS_RayMiss"
+        {
+            return;
+        }
+        let dt = {
+            let now = std::time::Instant::now();
+            let mut last = self
+                .ambient_last_tick
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Since the last keeping of the light, once a frame: counted from
+            // whichever pass came last it was nothing, and the mean of the
+            // light around settles by it.
+            let since = last.map(|prev| now.duration_since(prev).as_secs_f32());
+            if kind == AmbientPassKind::CacheScreenSpaceRadiance {
+                *last = Some(now);
+            }
+            since.unwrap_or(1.0 / 60.0).clamp(0.001, 1.0)
+        };
+        let mut guard = self
+            .ambient_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match AmbientFallbackState::new(runner, self.ambient_config) {
+                Ok(st) => {
+                    crate::crash::log_line(&format!(
+                        "ambient fallback: active (mode={:?}, hw_rt={})",
+                        self.ambient_config.mode, runner.ray_query
+                    ));
+                    *guard = Some(st);
+                }
+                Err(e) => {
+                    self.log_once("ambient fallback: failed to allocate BDA state");
+                    crate::crash::log_line(&format!("ambient fallback alloc error: {e}"));
+                    return;
+                }
+            }
+        }
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        // Where each program's own table holds the record it scales the scene
+        // by; the air passes go by the last one said.
+        let record = match kind {
+            AmbientPassKind::CacheScreenSpaceRadiance => Some(672),
+            AmbientPassKind::ScreenProbesTemporalResolve => Some(736),
+            AmbientPassKind::RayMiss => Some(4128),
+            _ => None,
+        };
+        if let Some(at) = record {
+            let factor = title_pre_exposure(sgprs, mem, at);
+            static MISSED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if factor.is_none() && !MISSED.swap(true, Ordering::Relaxed) {
+                crate::crash::log_line(&format!(
+                    "ambient fallback: no pre-exposure record for {bare} at table + {at}"
+                ));
+            }
+            state.set_pre_exposure(factor);
+        }
+        let origin_off = |o: &Origin| match *o {
+            Origin::Load { offset, .. } => Some(offset),
+            _ => None,
+        };
+        match kind {
+            AmbientPassKind::RayMiss => {
+                // Which surfaces its rays are of, its first root constant:
+                // opaque (0) and see-through ones (1). Water's depth here is
+                // that of what lies under it.
+                if sgprs[6] > 1 {
+                    return;
+                }
+                let depth = *self.ambient_depth.lock().unwrap_or_else(|e| e.into_inner());
+                let depth = depth.as_ref().and_then(|t| textures.sampled_image(t));
+                let light = storage_words_at(entry, sgprs, mem, 416);
+                let light = light.as_ref().and_then(|t| textures.image(t));
+                let done = match (light, depth) {
+                    (Some(light), Some(depth)) => state.record_reflect_image(runner, light, depth),
+                    _ => Ok(false),
+                };
+                static SAID: [std::sync::atomic::AtomicBool; 2] =
+                    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+                if let Err(e) = &done {
+                    crate::crash::log_line(&format!("ambient reflections error: {e}"));
+                } else if !SAID[usize::from(matches!(done, Ok(true)))].swap(true, Ordering::Relaxed)
+                {
+                    let size = |i: Option<&strata_gpu::images::GpuImage>| {
+                        i.map(|i| (i.width, i.height, i.format))
+                    };
+                    crate::crash::log_line(&format!(
+                        "ambient fallback: {bare} for surfaces {}: {} (light {:?}, depth {:?})",
+                        sgprs[6],
+                        if matches!(done, Ok(true)) {
+                            "hooked"
+                        } else {
+                            "left as it is"
+                        },
+                        size(light),
+                        size(depth),
+                    ));
+                }
+            }
+            AmbientPassKind::CacheScreenSpaceRadiance => {
+                // Prefer the `RADIANCE` slot (table+16 dwords = 64 bytes).
+                let preferred = entry.images.iter().find_map(|(u, b)| {
+                    (matches!(b, ImageBinding::Storage(_)) && origin_off(&u.resource) == Some(64))
+                        .then(|| {
+                            TitleMemory::descriptor_fixed::<8>(
+                                &u.resource,
+                                sgprs,
+                                &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
+                            )
+                        })
+                        .flatten()
+                });
+                let img = preferred
+                    .as_ref()
+                    .and_then(|t| textures.image(t))
+                    .filter(|i| hdr_surface_format_info(i.format).is_some())
+                    .or_else(|| {
+                        writes
+                            .iter()
+                            .filter_map(|t| textures.image(t))
+                            .find(|i| hdr_surface_format_info(i.format).is_some())
+                    });
+                if let Some(img) = img {
+                    match state.record_radiance_keep_image(runner, img, dt) {
+                        Ok(true) => {
+                            static ONCE: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !ONCE.swap(true, Ordering::Relaxed) {
+                                crate::crash::log_line(&format!(
+                                    "ambient fallback: hooked {bare} ({}x{} {:?})",
+                                    img.width, img.height, img.format
+                                ));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            crate::crash::log_line(&format!("ambient radiance keep error: {e}"))
+                        }
+                    }
+                }
+            }
+            AmbientPassKind::ScreenProbesTemporalResolve => {
+                let Some([slot, rough]) =
+                    resolve_light_slots(bare, entry, sgprs, mem).map(|(ran, _)| ran)
+                else {
+                    self.log_once("ambient fallback: the resolve's view switch was not found");
+                    return;
+                };
+                let light = storage_words_at(entry, sgprs, mem, slot);
+                let diffuse = light
+                    .as_ref()
+                    .filter(|t| {
+                        strata_gpu::ambient_rt::holds_rgb9e5(
+                            strata_shader::descriptor::ImageDescriptor::decode(**t).format,
+                        )
+                    })
+                    .and_then(|t| textures.image(t))
+                    .filter(|i| diffuse_probe_format_supported(i.format));
+                let Some(diffuse) = diffuse else {
+                    if self
+                        .logged
+                        .lock()
+                        .unwrap()
+                        .insert("ambient fallback: no diffuse image")
+                    {
+                        crate::crash::log_line(&format!(
+                            "ambient fallback: no diffuse image for {bare} at {slot} (T# {:?}, held as {:?})",
+                            light.map(strata_shader::descriptor::ImageDescriptor::decode),
+                            light
+                                .as_ref()
+                                .and_then(|t| textures.image(t))
+                                .map(|i| i.format),
+                        ));
+                    }
+                    return;
+                };
+                // Prefer `DEPTH` slot (688 dwords = 2752 bytes), matching diffuse size.
+                let mut depth_fallback = None;
+                let mut depth_preferred = None;
+                for (u, b) in &entry.images {
+                    if matches!(b, ImageBinding::Storage(_)) {
+                        continue;
+                    }
+                    let Some(t) = TitleMemory::descriptor_fixed::<8>(
+                        &u.resource,
+                        sgprs,
+                        &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
+                    ) else {
+                        continue;
+                    };
+                    let Some(img) = textures.sampled_image(&t) else {
+                        continue;
+                    };
+                    if !depth_surface_format_supported(img.format) {
+                        continue;
+                    }
+                    if origin_off(&u.resource) == Some(2752) {
+                        depth_preferred = Some((img, t));
+                        break;
+                    }
+                    if img.width == diffuse.width && img.height == diffuse.height {
+                        depth_fallback.get_or_insert((img, t));
+                    }
+                }
+                let Some((depth, depth_words)) = depth_preferred.or(depth_fallback) else {
+                    self.log_once("ambient fallback: no depth image for the screen-probe resolve");
+                    return;
+                };
+                *self.ambient_depth.lock().unwrap_or_else(|e| e.into_inner()) = Some(depth_words);
+                let camera = title_camera(sgprs, mem);
+                state.set_camera(camera);
+                let albedo = *self
+                    .ambient_albedo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let albedo = albedo.as_ref().and_then(|t| textures.sampled_image(t));
+                static SEEN: [std::sync::atomic::AtomicBool; 4] =
+                    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+                if !SEEN[usize::from(camera.is_some())].swap(true, Ordering::Relaxed) {
+                    crate::crash::log_line(&format!("ambient fallback: camera {camera:?}"));
+                }
+                if !SEEN[2 + usize::from(albedo.is_some())].swap(true, Ordering::Relaxed) {
+                    crate::crash::log_line(&format!(
+                        "ambient fallback: surface colours {:?}",
+                        albedo.map(|i| (i.width, i.height, i.format))
+                    ));
+                }
+                match state.record_diffuse_resolve_images(runner, diffuse, depth, albedo, dt) {
+                    Ok(true) => {
+                        let rough = storage_words_at(entry, sgprs, mem, rough)
+                            .filter(|t| {
+                                strata_gpu::ambient_rt::holds_rgb9e5(
+                                    strata_shader::descriptor::ImageDescriptor::decode(*t).format,
+                                )
+                            })
+                            .and_then(|t| textures.image(&t))
+                            .filter(|i| (i.width, i.height) == (diffuse.width, diffuse.height));
+                        if let Some(rough) = rough
+                            && let Err(e) = state.record_rough_resolve_image(runner, rough, dt)
+                        {
+                            crate::crash::log_line(&format!(
+                                "ambient rough reflections error: {e}"
+                            ));
+                        }
+                        if let Some(to) = light.and_then(|t| {
+                            let base =
+                                strata_shader::descriptor::ImageDescriptor::decode(t).base_address;
+                            crate::draw_capture::light_left(entry.spirv_hash, base)
+                        }) {
+                            capture_draw(&to, runner, mem, textures, entry, sgprs, &[]);
+                            crate::crash::log_line(&format!(
+                                "ambient fallback: {}",
+                                state.measured(runner)
+                            ));
+                        }
+                        static SAID: std::sync::Mutex<Option<std::time::Instant>> =
+                            std::sync::Mutex::new(None);
+                        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+                        if said.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+                            *said = Some(std::time::Instant::now());
+                            crate::crash::log_line(&format!(
+                                "ambient fallback: room mean now {:?}, surfaces send back {:.2?}",
+                                state.mean_now(),
+                                &state.returned_now()[..3],
+                            ));
+                        }
+                        drop(said);
+                        static ONCE: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !ONCE.swap(true, Ordering::Relaxed) {
+                            crate::crash::log_line(&format!(
+                                "ambient fallback: hooked {bare} (diffuse {}x{} {:?}, depth {}x{} {:?})",
+                                diffuse.width,
+                                diffuse.height,
+                                diffuse.format,
+                                depth.width,
+                                depth.height,
+                                depth.format
+                            ));
+                        }
+                    }
+                    Ok(false) => {
+                        static ONCE_SKIP: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !ONCE_SKIP.swap(true, Ordering::Relaxed) {
+                            crate::crash::log_line(&format!(
+                                "ambient fallback: skipped {bare} (diffuse {}x{} {:?}, depth {}x{} {:?})",
+                                diffuse.width,
+                                diffuse.height,
+                                diffuse.format,
+                                depth.width,
+                                depth.height,
+                                depth.format
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        crate::crash::log_line(&format!("ambient diffuse resolve error: {e}"))
+                    }
+                }
+            }
+            _ if is_air => {
+                // Prefer the `AIR` slot (32 dwords = 128 bytes) or 3D image.
+                let preferred = entry.images.iter().find_map(|(u, b)| {
+                    (matches!(b, ImageBinding::Storage(_)) && origin_off(&u.resource) == Some(128))
+                        .then(|| {
+                            TitleMemory::descriptor_fixed::<8>(
+                                &u.resource,
+                                sgprs,
+                                &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
+                            )
+                        })
+                        .flatten()
+                });
+                let air = preferred
+                    .as_ref()
+                    .and_then(|t| textures.image(t))
+                    .filter(|i| hdr_surface_format_info(i.format).is_some())
+                    .or_else(|| {
+                        writes.iter().filter_map(|t| textures.image(t)).find(|i| {
+                            hdr_surface_format_info(i.format).is_some()
+                                && matches!(i.shape, strata_gpu::images::ImageShape::D3 { .. })
+                        })
+                    })
+                    .or_else(|| {
+                        writes
+                            .iter()
+                            .filter_map(|t| textures.image(t))
+                            .find(|i| hdr_surface_format_info(i.format).is_some())
+                    });
+                if let Some(air) = air {
+                    match state.record_air_bound_image(runner, air) {
+                        Ok(true) => {
+                            static ONCE: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !ONCE.swap(true, Ordering::Relaxed) {
+                                crate::crash::log_line(&format!(
+                                    "ambient fallback: hooked {bare} ({}x{} {:?})",
+                                    air.width, air.height, air.format
+                                ));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => crate::crash::log_line(&format!("ambient air bound error: {e}")),
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Runs one draw of a graphics `entry` into the bound targets (or the
@@ -6568,18 +9281,25 @@ impl D3D12CommandQueueX {
             }
             return match runner.deferrable(|| {
                 let _gpu_label = strata_gpu::gpu_times::label_probed(2, entry.spirv_hash, probe);
-                runner.dispatch_spirv_indirect_bound(
-                    entry.spirv_hash,
-                    &entry.spirv,
-                    &push,
-                    &Default::default(),
-                    indirect_buffer,
-                    indirect_offset,
-                    count,
-                    stride,
-                )
+                runner.title_dispatch(|| {
+                    runner.dispatch_spirv_indirect_bound(
+                        entry.spirv_hash,
+                        &entry.spirv,
+                        &push,
+                        &Default::default(),
+                        indirect_buffer,
+                        indirect_offset,
+                        count,
+                        stride,
+                    )
+                })
             }) {
-                Ok(()) => true,
+                Ok(()) => {
+                    let textures = self.textures.lock().unwrap();
+                    draw_stats::light_pass(runner, &mem, &textures, entry, sgprs, None, args_va);
+                    capture_light_reader(runner, &mem, &textures, entry, sgprs, &[]);
+                    true
+                }
                 Err(error) => {
                     self.log_dispatch_failure(error);
                     false
@@ -6590,7 +9310,7 @@ impl D3D12CommandQueueX {
         if !Self::prepare_shader_memory(runner, &mut textures, entry) {
             return false;
         }
-        let t_bind = std::time::Instant::now();
+        let t_bind = strata_gpu::tick::Tick::now();
         let (bindings, writes) = match bind_images(entry, sgprs, &mut textures, runner, &mem) {
             Ok(x) => {
                 list_timing::add_bind(t_bind.elapsed().as_micros() as u64);
@@ -6603,22 +9323,29 @@ impl D3D12CommandQueueX {
         };
         if let Err(error) = runner.deferrable(|| {
             let _gpu_label = strata_gpu::gpu_times::label_probed(2, entry.spirv_hash, probe);
-            runner.dispatch_spirv_indirect_bound(
-                entry.spirv_hash,
-                &entry.spirv,
-                &push,
-                &bindings,
-                indirect_buffer,
-                indirect_offset,
-                count,
-                stride,
-            )
+            runner.title_dispatch(|| {
+                runner.dispatch_spirv_indirect_bound(
+                    entry.spirv_hash,
+                    &entry.spirv,
+                    &push,
+                    &bindings,
+                    indirect_buffer,
+                    indirect_offset,
+                    count,
+                    stride,
+                )
+            })
         }) {
             self.log_dispatch_failure(error);
             return false;
         }
         let read = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
+        let mut writes = writes;
+        drop_unrun_resolve_writes(entry, sgprs, &mem, &mut writes);
+        log_sun_words(&mem, sgprs, &writes);
+        capture_light_reader(runner, &mem, &textures, entry, sgprs, &[]);
+        self.run_ambient_fallback(runner, entry, sgprs, &mem, &textures, &writes);
         for t in writes {
             if self.defer_image_write_back {
                 let _ = textures.write_back_later(runner, t, None, &write, &read);
@@ -6626,6 +9353,7 @@ impl D3D12CommandQueueX {
                 crate::crash::log_line(&format!("storage image write-back: {error}"));
             }
         }
+        draw_stats::light_pass(runner, &mem, &textures, entry, sgprs, None, args_va);
         true
     }
 
@@ -6722,11 +9450,12 @@ impl D3D12CommandQueueX {
             crate::crash::log_line(&format!("index buffer alias readback: {error}"));
             return false;
         }
-        let t_bind = std::time::Instant::now();
+        let t_bind = strata_gpu::tick::Tick::now();
         let (bindings, writes) = match bind_images_staged(
             entry,
             sgprs,
             Some((entry.ms_image_count, geo)),
+            &drawn_to(st),
             &mut textures,
             runner,
             &mem,
@@ -6744,7 +9473,7 @@ impl D3D12CommandQueueX {
             st,
             entry.images.iter().filter(|(u, _)| u.looked_up()).count(),
         );
-        if !probe_bases.is_empty() {
+        if !probe_bases.is_empty() && probe_rt_reads(crate::envx::var("STRATA_PROBE_RT").ok()) {
             let _ = runner.flush_batch();
             for base in probe_bases {
                 let imgs = textures.images_by_base(base);
@@ -6789,7 +9518,11 @@ impl D3D12CommandQueueX {
                             continue;
                         }
                     };
-                    let total = (img.width as usize).saturating_mul(img.height as usize);
+                    // Every slice: a read shorter than the level copies nothing
+                    // and says zeros (3D tables looked empty in G255 and G256).
+                    let total = (img.width as usize)
+                        .saturating_mul(img.height as usize)
+                        .saturating_mul(img.level_slices(0) as usize);
                     let byte_len = total.saturating_mul(bpp);
                     match runner.read_image(img, byte_len) {
                         Ok(pix) => {
@@ -6840,6 +9573,9 @@ impl D3D12CommandQueueX {
                                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                                     .collect();
                                 format!(" f32={fs:?}")
+                            } else if img.format == ash::vk::Format::R16G16B16A16_SFLOAT {
+                                let (lit, mean, max, bad) = crate::scene_view::hdr_level(&pix);
+                                format!(" lit={lit} mean={mean:e} max={max:e} not finite={bad}")
                             } else {
                                 String::new()
                             };
@@ -6862,7 +9598,7 @@ impl D3D12CommandQueueX {
                             {
                                 let path =
                                     std::path::Path::new(&dir).join(format!("gbuf_{base:x}.ppm"));
-                                let mut rgb = format!("P6\n640 360\n255\n").into_bytes();
+                                let mut rgb = "P6\n640 360\n255\n".to_string().into_bytes();
                                 for row in pix.chunks_exact(1280 * 4).step_by(2) {
                                     for p in row.chunks_exact(4).step_by(2) {
                                         rgb.extend_from_slice(&[p[0], p[1], p[2]]);
@@ -6904,15 +9640,8 @@ impl D3D12CommandQueueX {
         let is_rectlist =
             state.is_rectlist || st.topology == Some(strata_shader::rect::RECTLIST_VK_MARKER);
         if is_rectlist {
-            state.topology = ash::vk::PrimitiveTopology::TRIANGLE_LIST;
-            state.cull_mode = ash::vk::CullModeFlags::NONE;
-            if entry.geometry.is_none() && runner.geometry_shader {
-                let locs = strata_shader::rect::vs_param_locations(vs);
-                let mut cache = self.rect_gs.lock().unwrap();
-                rect_gs = Some(std::sync::Arc::clone(cache.entry(locs).or_insert_with_key(
-                    |locs| std::sync::Arc::new(strata_shader::rect::emit_rectlist_gs_spirv(locs)),
-                )));
-            } else {
+            rect_gs = rect_list_draw(runner, &mut state, vs, entry.geometry.is_some());
+            if rect_gs.is_none() {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -6924,22 +9653,285 @@ impl D3D12CommandQueueX {
         }
         for w in colors.iter().flatten() {
             let d = strata_shader::descriptor::ImageDescriptor::decode(*w);
-            if d.width == 1920 && d.height == 1080 {
-                static DRAW_1080_N: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                if DRAW_1080_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            let is_plane0 = d.width == 1920 && d.height == 1080 && d.format == 56;
+            let is_hdr1080 = d.width == 1920 && d.height == 1080 && d.format == 50;
+            let is_light = d.width == 1280 && d.height == 720 && d.format == 71;
+            let is_f20 = d.width == 1280 && d.height == 720 && d.format == 20;
+            if is_f20 {
+                static SEEN_F20: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::HashSet<(u64, bool)>>,
+                > = std::sync::OnceLock::new();
+                let mut s = SEEN_F20
+                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if s.len() < 6 && s.insert((entry.spirv_hash, indirect.is_some())) {
+                    let d_info = st.depth.map(|dw| {
+                        let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
+                        (dd.base_address, dd.width, dd.height, dd.format)
+                    });
                     crate::crash::log_line(&format!(
-                        "DRAW_1080 base={:#x} fmt={} topo={:?} rect_gs={} entry_gs={} runner_gs={} cull={:?} vp={:?} sc={:?}",
+                        "DRAW_F20 base={:#x} ps={:016x} vs={:016x} vc={} ind={} idx={} rect={is_rectlist}/{} depth={}/{}/{:?} d={d_info:?} blend={:?}",
+                        d.base_address,
+                        entry.spirv_hash,
+                        entry.vertex_hash,
+                        args.vertex_count,
+                        indirect.is_some(),
+                        indexed.is_some(),
+                        rect_gs.is_some(),
+                        state.depth_test_enable,
+                        state.depth_write_enable,
+                        state.depth_compare_op,
+                        state
+                            .blend_attachments
+                            .first()
+                            .map(|b| (b.blend_enable, b.color_write_mask.as_raw())),
+                    ));
+                }
+            }
+            if is_plane0 || is_hdr1080 {
+                static SEEN_1080: std::sync::Mutex<
+                    std::collections::BTreeSet<(u8, u64, u64, u32, bool, Option<i32>, bool)>,
+                > = std::sync::Mutex::new(std::collections::BTreeSet::new());
+                let bucket = u8::from(is_hdr1080);
+                let key = (
+                    bucket,
+                    entry.spirv_hash,
+                    entry.vertex_hash,
+                    args.vertex_count,
+                    indexed.is_some(),
+                    st.topology,
+                    is_rectlist,
+                );
+                let mut seen = SEEN_1080.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() < 40 && seen.insert(key) {
+                    let d_info = st.depth.map(|dw| {
+                        let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
+                        format!(
+                            "{:#x} {}x{} f{}",
+                            dd.base_address, dd.width, dd.height, dd.format
+                        )
+                    });
+                    crate::crash::log_line(&format!(
+                        "DRAW_{} base={:#x} fmt={} ps={:016x} vs={:016x} vc={} fv={} inst={} fi={} idx={} topo={:?} pso_rect={} is_rect={is_rectlist} rect_gs={} depth={}/{}/{:?} dtarget={d_info:?} cull={:?} front={:?} vp={:?} sc={:?} blend={:?}",
+                        if is_plane0 { "P0" } else { "HDR1080" },
                         d.base_address,
                         d.format,
+                        entry.spirv_hash,
+                        entry.vertex_hash,
+                        args.vertex_count,
+                        args.first_vertex,
+                        args.instance_count,
+                        args.first_instance,
+                        indexed.is_some(),
                         st.topology,
+                        state.is_rectlist,
                         rect_gs.is_some(),
-                        entry.geometry.is_some(),
-                        runner.geometry_shader,
+                        state.depth_test_enable,
+                        state.depth_write_enable,
+                        state.depth_compare_op,
                         state.cull_mode,
+                        state.front_face,
                         st.viewport,
-                        st.scissor
+                        st.scissor,
+                        state.blend_attachments.first().map(|b| (
+                            b.blend_enable,
+                            b.src_color_blend_factor,
+                            b.dst_color_blend_factor,
+                            b.color_blend_op,
+                            b.color_write_mask.as_raw()
+                        )),
                     ));
+                    if is_plane0 && entry.spirv_hash == 0xe643586bc2e2d0c2 {
+                        let rd_u32 = |i: usize| {
+                            push.get(i * 4..i * 4 + 4)
+                                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        };
+                        let (p9, p28, p29, p30) = (rd_u32(9), rd_u32(28), rd_u32(29), rd_u32(30));
+                        let vt_ptr = u64::from(p28) | (u64::from(p29) << 32);
+                        let vb_desc = mem.dwords(vt_ptr, 2);
+                        let mut vbs = Vec::new();
+                        if let Some(vd) = &vb_desc {
+                            let vb_va = u64::from(vd[0]) | (u64::from(vd[1] & 0xffff) << 32);
+                            let stride = ((vd[1] >> 16) & 0x3fff) as u64;
+                            for vi in 0..6u64 {
+                                if let Some(xy) = mem.dwords(vb_va + vi * stride, 2) {
+                                    vbs.push([f32::from_bits(xy[0]), f32::from_bits(xy[1])]);
+                                }
+                            }
+                        }
+                        let cb_ptr = (u64::from(p9) | (u64::from(p30) << 32)).wrapping_add(32);
+                        let cb_desc = mem.dwords(cb_ptr, 3);
+                        let mut cbs = Vec::new();
+                        if let Some(cd) = &cb_desc {
+                            let cb_va = u64::from(cd[0]) | (u64::from(cd[1] & 0xffff) << 32);
+                            if let Some(cw) = mem.dwords(cb_va, 8) {
+                                cbs = cw.into_iter().map(f32::from_bits).collect();
+                            }
+                        }
+                        let ti = LAST_TOPO_INFO.load(Ordering::Relaxed);
+                        let ds = LAST_DRAW_SRC.load(Ordering::Relaxed);
+                        crate::crash::log_line(&format!(
+                            "P0_TONEMAP topo_src={} raw_t={} draw_src={ds} p9={p9:#x} p28={p28:#x} p29={p29:#x} p30={p30:#x} vb_desc={vb_desc:?} vbs={vbs:?} cb_desc={cb_desc:?} cbs={cbs:?} texs={} stg={}",
+                            ti >> 32,
+                            ti as u32,
+                            bindings.textures.len(),
+                            bindings.storage.len(),
+                        ));
+                    }
+                }
+                break;
+            }
+            if is_light && indirect.is_some() && draw_stats::on() {
+                static LIGHT_IND_LOGGED: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                static LIGHT_IND_NZ: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let n = LIGHT_IND_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 220 {
+                    let src_info = draw_stats::LAST_SRC.get();
+                    let ind = indirect.unwrap();
+                    let _ = runner.flush_batch();
+                    let read_gpu_u32x4 =
+                        |va: u64, count: usize| -> (bool, Vec<(usize, [u32; 4])>) {
+                            let buf_info = self
+                                .uma
+                                .as_ref()
+                                .and_then(|u| u.lock().unwrap().buffer_at(va));
+                            let Some((buf, off, rem)) = buf_info else {
+                                return (false, Vec::new());
+                            };
+                            let bytes = (count * 16).min(rem as usize) & !3;
+                            if bytes < 16 {
+                                return (false, Vec::new());
+                            }
+                            let Ok(stg) = runner.alloc_bda_buffer(bytes as u64) else {
+                                return (false, Vec::new());
+                            };
+                            let ok = runner
+                                .copy_buffer_regions(buf, stg.buffer, &[(off, 0, bytes as u64)])
+                                .is_ok();
+                            let mut out = Vec::new();
+                            if ok {
+                                // SAFETY: `stg` is host-visible and `copy_buffer_regions` waited.
+                                let words = unsafe { stg.as_slice::<u32>(bytes / 4) };
+                                for (k, ch) in words.chunks_exact(4).enumerate() {
+                                    let r = [ch[0], ch[1], ch[2], ch[3]];
+                                    if r != [0; 4] {
+                                        out.push((k, r));
+                                    }
+                                }
+                            }
+                            runner.free_bda_buffer(stg);
+                            (ok, out)
+                        };
+                    let (src_ok, src_nz) =
+                        read_gpu_u32x4(src_info.0, ind.draw_count.max(1) as usize);
+                    if !src_nz.is_empty() {
+                        let nz_n = LIGHT_IND_NZ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if nz_n < 5 {
+                            crate::crash::log_line(&format!(
+                                "LIGHT_IND_NZ[{nz_n}] n={n} base={:#x} ps={:016x} src={:#x} sample={:?} depth_va={:?}",
+                                d.base_address,
+                                entry.spirv_hash,
+                                src_info.0,
+                                &src_nz[..src_nz.len().min(3)],
+                                st.depth.map(|dw| {
+                                    let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
+                                    (dd.base_address, dd.format)
+                                }),
+                            ));
+                        }
+                    }
+                    if n < 3 || n == 219 {
+                        let clamp_va = draw_stats::LAST_CLAMP.get();
+                        let (dst_ok, dst_nz) =
+                            read_gpu_u32x4(clamp_va, ind.draw_count.max(1) as usize);
+                        let (wide_ok, wide_nz) = if n == 0 {
+                            read_gpu_u32x4(src_info.0, 256)
+                        } else {
+                            (false, Vec::new())
+                        };
+                        let prod = draw_stats::producer(src_info.0);
+                        let near = if n == 0 {
+                            draw_stats::producer_near(src_info.0, 0x2000)
+                        } else {
+                            String::new()
+                        };
+                        let d_va = st.depth.map(|dw| {
+                            let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
+                            (dd.base_address, dd.format)
+                        });
+                        if n == 0
+                            && let Some((db, _)) = d_va
+                        {
+                            for off in [0u64, 0x10000, 0x20000, 0x30000] {
+                                let pva = db + off;
+                                let imgs = textures.images_by_base(pva);
+                                for img in imgs {
+                                    let bpp: usize = match img.format {
+                                        ash::vk::Format::R16_UNORM
+                                        | ash::vk::Format::R16_SFLOAT
+                                        | ash::vk::Format::D16_UNORM => 2,
+                                        ash::vk::Format::R8_UNORM | ash::vk::Format::R8_UINT => 1,
+                                        ash::vk::Format::R32_SFLOAT | ash::vk::Format::R32_UINT => {
+                                            4
+                                        }
+                                        ash::vk::Format::R32G32B32A32_SFLOAT => 16,
+                                        _ => continue,
+                                    };
+                                    let bl = (img.width as usize) * (img.height as usize) * bpp;
+                                    if let Ok(pix) = runner.read_image(img, bl) {
+                                        let nz = pix
+                                            .chunks_exact(bpp)
+                                            .filter(|c| c.iter().any(|&b| b != 0))
+                                            .count();
+                                        crate::crash::log_line(&format!(
+                                            "TILE_PROBE {pva:#x} {}x{} {:?}: nz={nz}/{}",
+                                            img.width,
+                                            img.height,
+                                            img.format,
+                                            pix.len() / bpp
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        draw_stats::read_later(
+                            format!("light args ps {:016x}", entry.spirv_hash),
+                            src_info.0,
+                        );
+                        crate::crash::log_line(&format!(
+                            "LIGHT_IND_CPU[{n}] src={:#x} count_va={:#x} mode={} cpu={:?} count_cpu={:?} recent cs (newest first): {}",
+                            src_info.0,
+                            src_info.1,
+                            src_info.2,
+                            mem.dwords(src_info.0, 8),
+                            (src_info.1 != 0).then(|| mem.dwords(src_info.1, 1)),
+                            if n < 3 {
+                                draw_stats::recent_cs_summary()
+                            } else {
+                                String::new()
+                            },
+                        ));
+                        crate::crash::log_line(&format!(
+                            "LIGHT_IND[{n}] base={:#x} ps={:016x} max={} src={:#x} d_va={d_va:?} prod=({prod}) near=({near}) gpu_src=({src_ok}, nz={} sample={:?}) wide=({wide_ok}, nz={} first={:?}) gpu_dst=({dst_ok}, nz={}) nz_total={} depth={}/{}/{:?} rect={is_rectlist}/{}",
+                            d.base_address,
+                            entry.spirv_hash,
+                            ind.draw_count,
+                            src_info.0,
+                            src_nz.len(),
+                            &src_nz[..src_nz.len().min(2)],
+                            wide_nz.len(),
+                            &wide_nz[..wide_nz.len().min(3)],
+                            dst_nz.len(),
+                            LIGHT_IND_NZ.load(std::sync::atomic::Ordering::Relaxed),
+                            state.depth_test_enable,
+                            state.depth_write_enable,
+                            state.depth_compare_op,
+                            rect_gs.is_some(),
+                        ));
+                    }
                 }
                 break;
             }
@@ -7003,7 +9995,17 @@ impl D3D12CommandQueueX {
                 let uma_hit = {
                     let uma = self.uma.as_ref().map(|u| u.lock().unwrap());
                     uma.as_ref().and_then(|u| u.buffer_at(va))
-                };
+                }
+                .or_else(|| {
+                    if indirect.is_some() {
+                        let _ = translate_gpu_va(self.uma.as_deref(), va);
+                        self.uma
+                            .as_ref()
+                            .and_then(|u| u.lock().unwrap().buffer_at(va))
+                    } else {
+                        None
+                    }
+                });
                 match uma_hit {
                     Some((buffer, offset, remaining))
                         if (indirect.is_some() || end <= u64::from(size).min(remaining))
@@ -7075,6 +10077,12 @@ impl D3D12CommandQueueX {
         // title has no query open.
         let probed = st.active_occlusion_query.is_none()
             && st.active_stats_query.is_none()
+            && draw_stats::target_ok(
+                colors
+                    .iter()
+                    .flatten()
+                    .map(|w| strata_shader::descriptor::ImageDescriptor::decode(*w).base_address),
+            )
             && draw_stats::pick(entry.spirv_hash, false);
         let want_query = if probed {
             st.query_acc.capture_occlusion = true;
@@ -7466,8 +10474,41 @@ impl D3D12CommandQueueX {
         }
         if probed {
             draw_stats::log("draw", entry, &st.query_acc, ok);
+            crate::crash::log_line(&format!(
+                "draw stats: draw state depth test {} write {} op {:?} fmt {:?} va {:?}, cull {:?}, viewport {:?}, stencil {} ref {} front [{}] back [{}], depth bounds {} {}..{}, targets {:x?}, blend {:?}",
+                state.depth_test_enable,
+                state.depth_write_enable,
+                state.depth_compare_op,
+                state.depth_format,
+                st.depth
+                    .map(|dw| strata_shader::descriptor::ImageDescriptor::decode(dw).base_address),
+                state.cull_mode,
+                state.viewport,
+                state.stencil_test_enable,
+                state.stencil_reference,
+                stencil_face_text(&state.stencil_front),
+                stencil_face_text(&state.stencil_back),
+                state.depth_bounds_test_enable,
+                state.min_depth_bounds,
+                state.max_depth_bounds,
+                colors
+                    .iter()
+                    .flatten()
+                    .map(|w| strata_shader::descriptor::ImageDescriptor::decode(*w).base_address)
+                    .collect::<Vec<_>>(),
+                state.blend_attachments.first().map(|b| b.color_write_mask),
+            ));
             st.query_acc.capture_occlusion = false;
             st.query_acc.capture_pipeline_stats = false;
+        }
+        if let Some(to) = crate::draw_capture::due(entry.spirv_hash) {
+            capture_draw(&to, runner, &mem, &textures, entry, sgprs, &colors);
+        }
+        capture_light_reader(runner, &mem, &textures, entry, sgprs, &colors);
+        // The light draws' own tables are known to name the words.
+        if crate::cull_first::name_of_spirv(entry.spirv_hash).is_some_and(|n| n.contains("TL_PS_"))
+        {
+            note_sun_words(&mem, sgprs);
         }
         for t in colors.iter().flatten().chain(&writes) {
             if let Err(e) =
@@ -7478,7 +10519,7 @@ impl D3D12CommandQueueX {
         }
         if use_depth
             && let (Some(d), Some(f)) = (st.depth, depth_fmt)
-            && state.depth_write_enable
+            && state.writes_depth_stencil()
             && let Err(e) =
                 textures.write_back_later(runner, d, Some(f), &write, &read_for_write_back)
         {
@@ -7508,14 +10549,14 @@ impl D3D12CommandQueueX {
         sgprs: &[u32; 32],
         ms_sgprs: &StageSgprs,
         groups: [u32; 3],
-        indirect_emu: Option<(ash::vk::Buffer, u64, u32)>,
+        indirect_emu: Option<IndirectMesh>,
         st: &mut DrawState,
     ) -> bool {
         let _gpu_label = strata_gpu::gpu_times::label(4, entry.spirv_hash);
         let emulate = !runner.mesh_shader;
         if emulate {
             if entry.mesh_emu.is_none() {
-                self.log_once("DispatchMesh: host GPU does not expose VK_EXT_mesh_shader");
+                crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::NoMeshProgram);
                 return false;
             }
             if let Some(emu) = &entry.mesh_emu
@@ -7538,9 +10579,22 @@ impl D3D12CommandQueueX {
                 self.log_once(
                     "hang guard: skipped hanging emulated mesh compute SPIR-V on non-RT GPU",
                 );
+                crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::HangGuard);
+                return false;
+            }
+            if let Some(emu) = &entry.mesh_emu
+                && !runner.draw_pass_made(emu.compute_hash, &emu.compute)
+                && !(crate::cull_first::name_of_spirv(entry.spirv_hash)
+                    .is_some_and(|n| crate::cull_first::bakes(&n))
+                    && wait_until(BAKE_WAIT, || {
+                        runner.draw_pass_made(emu.compute_hash, &emu.compute)
+                    }))
+            {
+                crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::ExpansionPassBuilding);
                 return false;
             }
         } else if entry.mesh.is_none() {
+            crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::NoMeshProgram);
             return false;
         }
         let cap = crate::indirect_guard::IndirectGuardLimits::default().max_total_groups;
@@ -7579,11 +10633,12 @@ impl D3D12CommandQueueX {
         if !Self::prepare_shader_memory(runner, &mut textures, entry) {
             return false;
         }
-        let t_bind = std::time::Instant::now();
+        let t_bind = strata_gpu::tick::Tick::now();
         let (bindings, writes) = match bind_images_staged(
             entry,
             sgprs,
             Some((entry.ms_image_count, ms_sgprs)),
+            &drawn_to(st),
             &mut textures,
             runner,
             &mem,
@@ -7594,12 +10649,14 @@ impl D3D12CommandQueueX {
             }
             Err(why) => {
                 crate::crash::log_line(&format!("mesh draw skipped: {why}"));
+                crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::Bindings);
                 return false;
             }
         };
         for w in colors.iter().flatten() {
             if let Err(e) = textures.color_target(runner, *w, &read) {
                 crate::crash::log_line(&format!("mesh draw skipped: render target: {e}"));
+                crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::Targets);
                 return false;
             }
         }
@@ -7607,6 +10664,7 @@ impl D3D12CommandQueueX {
             && let Err(e) = textures.depth_target(runner, d, f, &read)
         {
             crate::crash::log_line(&format!("mesh draw skipped: depth target: {e}"));
+            crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::Targets);
             return false;
         }
         let mut state = entry.gfx.clone().unwrap_or_default();
@@ -7722,6 +10780,8 @@ impl D3D12CommandQueueX {
                 let Some(emu) = &entry.mesh_emu else {
                     return false;
                 };
+                let grouped = mesh_ahead(runner, st);
+                let step = |s| grouped.then_some(s);
                 let vert_stride = u64::from(1 + emu.param_locations.len() as u32) * 16;
                 let per_group_idx = u64::from(emu.max_primitives) * 12;
                 let per_group_vert = u64::from(emu.max_vertices) * vert_stride;
@@ -7729,10 +10789,11 @@ impl D3D12CommandQueueX {
                 if per_group_total == 0 {
                     return false;
                 }
-                let max_groups_cap = (((32u64 << 20) - strata_shader::geometry::EMU_DUMP_BYTES)
-                    / per_group_total)
-                    .max(1);
-                let (emu_groups, total_groups) = if let Some((_, _, cap)) = indirect_emu {
+                let streamed = indirect_emu.is_some_and(|i| i.stream.is_some());
+                let max_groups_cap = u64::from(most_mesh_groups(runner, per_group_total, streamed));
+                let (emu_groups, total_groups) = if let Some(IndirectMesh { cap, .. }) =
+                    indirect_emu
+                {
                     let g = u64::from(cap).min(max_groups_cap);
                     ([g as u32, 1, 1], g)
                 } else {
@@ -7742,9 +10803,17 @@ impl D3D12CommandQueueX {
                         * u64::from(emu_groups[2]);
                     if total_groups > max_groups_cap {
                         if emu_groups[1] == 1 && emu_groups[2] == 1 {
+                            static CUT: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            if (CUT.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+                                crate::crash::log_line(&format!(
+                                    "mesh draw cut: {total_groups} groups asked, {max_groups_cap} run"
+                                ));
+                            }
                             emu_groups[0] = max_groups_cap as u32;
                             total_groups = max_groups_cap;
                         } else {
+                            crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::Groups);
                             return false;
                         }
                     }
@@ -7753,7 +10822,11 @@ impl D3D12CommandQueueX {
                 let idx_bytes = (total_groups * per_group_idx).next_multiple_of(16);
                 let vert_bytes = total_groups * per_group_vert;
                 let dump_bytes = strata_shader::geometry::EMU_DUMP_BYTES;
-                let (idx_buf, idx_off, idx_bda) = if let Some(vram) =
+                let stream = indirect_emu.and_then(|i| i.stream);
+                let (idx_buf, idx_off, idx_bda) = if let Some((buffer, arena, _)) = stream {
+                    // The GPU places the draw in it (`mesh_stream`).
+                    (buffer, 0, arena)
+                } else if let Some(vram) =
                     self.mesh_scratch(runner, idx_bytes + vert_bytes + dump_bytes)
                 {
                     vram
@@ -7772,22 +10845,32 @@ impl D3D12CommandQueueX {
                     };
                     (idx_buf, idx_off, idx_bda)
                 };
-                let vert_bda = idx_bda + idx_bytes;
+                // The record's vertexOffset counts from the arena's start.
+                let vert_bda = if stream.is_some() {
+                    idx_bda
+                } else {
+                    idx_bda + idx_bytes
+                };
                 let dump_bda = vert_bda + vert_bytes;
-                draw_stats::MESH_SCRATCH.set(Some((
+                draw_stats::MESH_SCRATCH.set(stream.is_none().then_some((
                     idx_buf,
                     idx_off,
                     idx_bytes,
                     vert_stride,
                     emu.max_primitives,
                 )));
-                if runner
-                    .deferrable(|| runner.fill_buffer(idx_buf, idx_off, idx_bytes, 0))
-                    .is_err()
+                if stream.is_none()
+                    && runner
+                        .ahead(step(strata_gpu::batch::Ahead::Arguments), || {
+                            runner.deferrable(|| runner.fill_buffer(idx_buf, idx_off, idx_bytes, 0))
+                        })
+                        .is_err()
                 {
                     return false;
                 }
-                runner.mark_compute_barrier_needed();
+                if !grouped && stream.is_none() {
+                    runner.mark_compute_barrier_needed();
+                }
                 emu_collision_check(entry, sgprs);
                 // The draw's block: the pixel shader's SGPRs. The emulation's
                 // compute pass runs the mesh program, which reads its own
@@ -7824,7 +10907,11 @@ impl D3D12CommandQueueX {
                         }
                     }
                     EmuWords::Buffer(ptr) => {
-                        let Some(bda) = self.push_buffer(runner, &values) else {
+                        let words = match stream {
+                            Some((_, _, words)) => Some(words),
+                            None => self.push_buffer(runner, &values),
+                        };
+                        let Some(bda) = words else {
                             return false;
                         };
                         emu_push_ms.put(ptr[0], bda as u32);
@@ -7832,25 +10919,34 @@ impl D3D12CommandQueueX {
                     }
                 }
                 let (emu_push, emu_push_ms) = (emu_push.as_slice(), emu_push_ms.as_slice());
-                if let Some((ind_buf, ind_off, _)) = indirect_emu {
+                if let Some(IndirectMesh {
+                    buffer: ind_buf,
+                    offset: ind_off,
+                    ..
+                }) = indirect_emu
+                {
                     if runner
-                        .deferrable(|| {
-                            runner.dispatch_spirv_indirect_bound(
-                                emu.compute_hash,
-                                &emu.compute,
-                                emu_push_ms,
-                                &bindings,
-                                ind_buf,
-                                ind_off,
-                                1,
-                                36,
-                            )
+                        .ahead(step(strata_gpu::batch::Ahead::Expand), || {
+                            runner.deferrable(|| {
+                                runner.dispatch_spirv_indirect_bound(
+                                    emu.compute_hash,
+                                    &emu.compute,
+                                    emu_push_ms,
+                                    &bindings,
+                                    ind_buf,
+                                    ind_off,
+                                    1,
+                                    36,
+                                )
+                            })
                         })
                         .is_err()
                     {
                         return false;
                     }
-                    runner.mark_compute_barrier_needed();
+                    if !grouped {
+                        runner.mark_compute_barrier_needed();
+                    }
                     state.topology = ash::vk::PrimitiveTopology::TRIANGLE_LIST;
                     runner
                         .with_stage_hashes(emu.vertex_hash, entry.spirv_hash, || {
@@ -7890,19 +10986,23 @@ impl D3D12CommandQueueX {
                 } else {
                     let pairs = [(emu_push_ms, emu_groups)];
                     if runner
-                        .deferrable(|| {
-                            runner.dispatch_spirv_bound_batch(
-                                emu.compute_hash,
-                                &emu.compute,
-                                &pairs,
-                                &bindings,
-                            )
+                        .ahead(step(strata_gpu::batch::Ahead::Expand), || {
+                            runner.deferrable(|| {
+                                runner.dispatch_spirv_bound_batch(
+                                    emu.compute_hash,
+                                    &emu.compute,
+                                    &pairs,
+                                    &bindings,
+                                )
+                            })
                         })
                         .is_err()
                     {
                         return false;
                     }
-                    runner.mark_compute_barrier_needed();
+                    if !grouped {
+                        runner.mark_compute_barrier_needed();
+                    }
                     let index_count = (total_groups as u32).saturating_mul(emu.max_primitives * 3);
                     state.topology = ash::vk::PrimitiveTopology::TRIANGLE_LIST;
                     runner
@@ -7968,6 +11068,9 @@ impl D3D12CommandQueueX {
                     .is_ok()
             }
         };
+        if !ok {
+            crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::Record);
+        }
         if let Some(ms) = st.query_acc.gpu_ms {
             strata_gpu::perf::graphics_gpu_ns((ms * 1_000_000.0) as u64);
         }
@@ -8003,6 +11106,7 @@ impl D3D12CommandQueueX {
                 colors.iter().filter(|c| c.is_some()).count(),
                 state.blend_attachments.first().map(|b| b.color_write_mask),
             ));
+            draw_stats::log_roots(runner, &mem, entry, ms_sgprs);
             let positions = draw_stats::log_mesh(runner, &mem, indirect_emu.is_some(), groups);
             if let (Some(d), Some(f)) = (st.depth, depth_fmt)
                 && let Some(img) = textures.depth_image(&d, f)
@@ -8035,6 +11139,9 @@ impl D3D12CommandQueueX {
             st.query_acc.capture_occlusion = false;
             st.query_acc.capture_pipeline_stats = false;
         }
+        if ok {
+            capture_mesh_reader(runner, &mem, &textures, entry, sgprs, &colors);
+        }
         for t in colors.iter().flatten().chain(&writes) {
             if let Err(e) =
                 textures.write_back_later(runner, *t, None, &write, &read_for_write_back)
@@ -8043,7 +11150,7 @@ impl D3D12CommandQueueX {
             }
         }
         if let (Some(d), Some(f)) = (st.depth, depth_fmt)
-            && state.depth_write_enable
+            && state.writes_depth_stencil()
             && let Err(e) =
                 textures.write_back_later(runner, d, Some(f), &write, &read_for_write_back)
         {
@@ -8099,7 +11206,7 @@ impl D3D12CommandQueueX {
             })
             .flatten();
         // 0. The title's CPU writes since the last list reach the mirrors.
-        let t_sync = std::time::Instant::now();
+        let t_sync = strata_gpu::tick::Tick::now();
         if let Some(uma) = &self.uma
             && let Ok(stats) = uma.lock().unwrap().sync_mirrors(runner)
         {
@@ -8107,33 +11214,11 @@ impl D3D12CommandQueueX {
         }
         let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
 
-        // 1. Batched pre-pass for all hoisted indirect draw clamps (single GPU dispatch)
-        if !list.hoisted_clamps.is_empty() {
-            let count = list.hoisted_clamps.len();
-            if let Ok(mut entries_buf) = runner.alloc_bda_buffer((count * 16) as u64) {
-                unsafe {
-                    let dst = entries_buf.as_mut_slice::<u32>(count * 4);
-                    for (i, &(bda, max_c, max_i)) in list.hoisted_clamps.iter().enumerate() {
-                        dst[i * 4] = bda as u32;
-                        dst[i * 4 + 1] = (bda >> 32) as u32;
-                        dst[i * 4 + 2] = max_c;
-                        dst[i * 4 + 3] = max_i;
-                    }
-                }
-                let mut pc = Vec::with_capacity(16);
-                pc.extend_from_slice(&entries_buf.bda.to_le_bytes());
-                pc.extend_from_slice(&(count as u32).to_le_bytes());
-                pc.extend_from_slice(&0u32.to_le_bytes());
-                let clamp_words: Vec<u32> = CLAMP_INDIRECT_SPV
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                    .collect();
-                let groups = (count as u32).div_ceil(64);
-                let _ =
-                    runner.deferrable(|| runner.dispatch_spirv(&clamp_words, &pc, [groups, 1, 1]));
-                runner.free_bda_buffer(entries_buf);
-            }
-        }
+        // 1. The hoisted draw records are not clamped here: each draw clamps
+        // its own at its place in the list (`gpu_clamp_indirect`, into
+        // scratch). A pass before the replay rewrote title memory ahead of
+        // the work that fills it (a record with no instances yet had its
+        // vertex count zeroed), through a console address used as a GPU one.
 
         // 2. Replay the list.
         let mem = TitleMemory {
@@ -8169,17 +11254,26 @@ impl D3D12CommandQueueX {
         let t_replay = std::time::Instant::now();
         // Draws and dispatches go to the GPU together (`STRATA_BATCH_SUBMIT`).
         let batch = runner.open_batch();
+        strata_gpu::reuse_fence::tick(runner);
+        let _working = strata_gpu::reuse_fence::working();
+        crate::page_starts::look();
+        if let Some(uma) = &self.uma {
+            settle_card(uma, runner);
+        }
         if !runner.batch_pending() {
             batch_raw_writes::clear();
         }
-        for cmd in list.commands() {
+        // A list's first dispatch waits for the lists before it.
+        runner.mark_compute_barrier_needed();
+        for (at, cmd) in list.commands().iter().enumerate() {
+            batch_raw_writes::begin_command();
             let _slow_guard = trace_draws_enabled().then(|| SlowCmdGuard {
                 start: std::time::Instant::now(),
                 list_idx: trace_list_idx,
                 cmd,
             });
             if !stays_on_gpu(cmd) {
-                let t_brk = std::time::Instant::now();
+                let t_brk = strata_gpu::tick::Tick::now();
                 let ok = self.settle_list_work(runner);
                 list_timing::add_break(t_brk.elapsed().as_micros() as u64);
                 if !ok {
@@ -8208,8 +11302,8 @@ impl D3D12CommandQueueX {
                 }
                 _ => 2,
             };
-            let t_cmd = std::time::Instant::now();
-            struct CmdTimer(u8, std::time::Instant);
+            let t_cmd = strata_gpu::tick::Tick::now();
+            struct CmdTimer(u8, strata_gpu::tick::Tick);
             impl Drop for CmdTimer {
                 fn drop(&mut self) {
                     list_timing::add_cmd(self.0, self.1.elapsed().as_micros() as u64);
@@ -8274,12 +11368,13 @@ impl D3D12CommandQueueX {
                     if gpu_pred.is_none() && self.predicated(&mem, runner, &st) {
                         continue;
                     }
-                    let groups = if *is_thread_count {
-                        // Console DispatchX with USE_THREAD_DIMENSIONS (0x20):
-                        // convert thread counts into whole workgroups.
-                        [(*x).div_ceil(64).max(1), (*y).max(1), (*z).max(1)]
-                    } else {
-                        [*x, *y, *z]
+                    let groups = {
+                        let pipes = self.pipelines.lock().unwrap();
+                        let entry = active_pso.and_then(|k| pipes.get(&k));
+                        dispatch_groups([*x, *y, *z], *is_thread_count, entry)
+                    };
+                    let Some(groups) = groups else {
+                        continue;
                     };
                     if !direct_groups_ok(groups, active_pso) {
                         continue;
@@ -8396,6 +11491,9 @@ impl D3D12CommandQueueX {
                     if gpu_pred.is_none() && self.predicated(&mem, runner, &st) {
                         continue;
                     }
+                    if self.nothing_to_dispatch(runner, &mem, active_pso, *args_va, 12, 1, 0) {
+                        continue;
+                    }
                     if let Some((buffer, offset, stride)) =
                         self.gpu_clamp_indirect(runner, *args_va, 12, 1, 0, 0, [0, 0])
                     {
@@ -8427,7 +11525,14 @@ impl D3D12CommandQueueX {
                                 &entry.user_data_remap,
                                 self.uma.as_deref(),
                             );
-                            draw_stats::note_cull_args(entry.spirv_hash, *args_va, 1, mem.dwords(*args_va, 3));
+                            draw_stats::reread(|va| mem.dwords(va, 3));
+                            draw_stats::note_pyramid(entry.spirv_hash, runner, &self.textures);
+                            draw_stats::note_cull_args(
+                                entry.spirv_hash,
+                                *args_va,
+                                1,
+                                mem.dwords(*args_va, 3),
+                            );
                             if runner.with_predicate(gpu_pred, || {
                                 self.run_dispatch_indirect(
                                     runner,
@@ -8568,6 +11673,8 @@ impl D3D12CommandQueueX {
                     dwords,
                 } => {
                     strata_gpu::watch::note("FillMemory", *va, *len);
+                    draw_stats::note_store(draw_stats::FILL_MEMORY, *va, *len);
+                    draw_stats::watch_write("FillMemory", *va, *len, None, &mem);
                     let gpu_done = (*dwords == 1 && *len >= 4 && *len % 4 == 0 && *va % 4 == 0)
                         .then(|| {
                             self.uma.as_ref().and_then(|u| {
@@ -8583,7 +11690,8 @@ impl D3D12CommandQueueX {
                         crate::tex_watch::gpu_wrote(*va, *len);
                         batch_raw_writes::note_range(*va, *len);
                     } else {
-                        self.settle_list_work(runner);
+                        self.note_cpu_copy("FillMemory", *va, None, *len);
+                        self.land_gpu_work(runner);
                         let n = (*dwords).clamp(1, 4) as usize;
                         let unit: Vec<u8> =
                             pattern[..n].iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -8595,12 +11703,42 @@ impl D3D12CommandQueueX {
                     }
                 }
                 ThinCommand::CopyMemory { dst, src, len } => {
+                    draw_stats::note_store(draw_stats::COPY_MEMORY, *dst, *len);
+                    draw_stats::watch_write("CopyMemory", *dst, *len, Some(*src), &mem);
                     strata_gpu::watch::note("CopyMemory", *dst, *len);
+                    // A whole target copied to another place
+                    // (`CopyResource`): image to image, no title memory.
+                    // Before the range is noted as written: the copy is owed
+                    // there, as after a draw.
+                    if self.late_wb_len.load(Ordering::Acquire) != 0 {
+                        let from = self
+                            .uma
+                            .as_ref()
+                            .and_then(|u| u.lock().unwrap().console_va_of(*src))
+                            .unwrap_or(*src);
+                        let mut textures = self.textures.lock().unwrap();
+                        if textures.copy_owed_image(
+                            runner,
+                            from,
+                            *dst,
+                            *len,
+                            &|a, b| mem.write(a, b),
+                            &|a, n| mem.read(a, n),
+                        ) {
+                            continue;
+                        }
+                    }
                     crate::tex_watch::gpu_wrote(*dst, *len);
                     if self.late_wb_len.load(Ordering::Acquire) != 0 {
                         mem.drop_overwritten_write_backs(
                             &mut self.textures.lock().unwrap(),
                             *dst,
+                            *len,
+                        );
+                        mem.drop_copied_over_write_backs(
+                            &mut self.textures.lock().unwrap(),
+                            *dst,
+                            *src,
                             *len,
                         );
                     }
@@ -8617,15 +11755,15 @@ impl D3D12CommandQueueX {
                             ));
                         }
                     }
-                    // Out of an owed image into GPU-visible memory: copied
-                    // on the GPU from the image, no wait (as vodka copies
-                    // between host resources).
+                    // Out of an owed image into GPU-visible memory: copied on
+                    // the GPU from the image, no wait.
                     let mut from_owed = false;
                     if self.late_wb_len.load(Ordering::Acquire) != 0
                         && let Some(uma) = self.uma.as_ref()
                     {
                         let found = {
                             let u = uma.lock().unwrap();
+                            u.card_writes(runner, *dst, *len);
                             u.buffer_at(*dst)
                                 .filter(|b| b.2 >= *len)
                                 .map(|b| (b.0, b.1, u.console_va_of(*src).unwrap_or(*src)))
@@ -8658,7 +11796,8 @@ impl D3D12CommandQueueX {
                         if gpu_done {
                             batch_raw_writes::note_range(*dst, *len);
                         } else {
-                            self.settle_list_work(runner);
+                            self.note_cpu_copy("CopyMemory", *dst, Some(*src), *len);
+                            self.land_gpu_work(runner);
                             mem.sync_for_read(runner, *src, *len);
                             match mem.read(*src, *len as usize) {
                                 Some(b) if mem.write(*dst, &b) => {}
@@ -8687,6 +11826,7 @@ impl D3D12CommandQueueX {
                     ),
                 },
                 ThinCommand::WriteU64 { va, value } => {
+                    strata_gpu::watch::note("WriteU64", *va, 8);
                     let gpu_done = self
                         .uma
                         .as_ref()
@@ -8696,7 +11836,7 @@ impl D3D12CommandQueueX {
                         crate::tex_watch::gpu_wrote(*va, 8);
                         batch_raw_writes::note_range(*va, 8);
                     } else {
-                        self.settle_list_work(runner);
+                        self.land_gpu_work(runner);
                         mem.write(*va, &value.to_le_bytes());
                     }
                 }
@@ -8767,22 +11907,33 @@ impl D3D12CommandQueueX {
                     max_count,
                     args_va,
                     count_va,
-                } => self.execute_indirect(
-                    runner,
-                    &mem,
-                    active_pso,
-                    &mut shadow,
-                    &mut st,
-                    layout,
-                    *max_count,
-                    *args_va,
-                    *count_va,
-                ),
+                } => {
+                    if st.run.is_empty() {
+                        self.clamp_run(runner, &mut st, &list.commands()[at..]);
+                    }
+                    self.execute_indirect(
+                        runner,
+                        &mem,
+                        active_pso,
+                        &mut shadow,
+                        &mut st,
+                        layout,
+                        *max_count,
+                        *args_va,
+                        *count_va,
+                    )
+                }
                 ThinCommand::DispatchMesh { x, y, z } => {
                     self.dispatch_mesh(runner, &mem, active_pso, &shadow, &mut st, [*x, *y, *z]);
                 }
                 ThinCommand::BuildAccel(build) => {
                     if crate::hang_guard::rx580_rt_skipped() {
+                        if build.top_level
+                            && let Err(e) =
+                                crate::d3d12_rt::write_empty(&mem_reader(&mem, runner), build)
+                        {
+                            crate::crash::log_line(&format!("empty acceleration structure: {e}"));
+                        }
                         continue;
                     }
                     match crate::d3d12_rt::build(&mem_reader(&mem, runner), build) {
@@ -8870,8 +12021,8 @@ impl D3D12CommandQueueX {
                 } {
                     0 | 1 => {
                         let samples = if fast_queries() {
-                            // Vodka `query.rs:OLD`: report 1<<20 samples passed so
-                            // occlusion tests see geometry without per-draw GPU stalls.
+                            // Report 1<<20 samples passed so occlusion tests see geometry
+                            // without per-draw GPU stalls.
                             1u64 << 20
                         } else {
                             st.query_acc.samples_passed
@@ -9230,11 +12381,18 @@ impl D3D12CommandQueueX {
                 } => {
                     let (dst, src) = (dst_va + dst_offset, src_va + src_offset);
                     strata_gpu::watch::note("CopyBufferRegion", dst, *num_bytes);
+                    draw_stats::note_store(draw_stats::COPY_BUFFER, dst, *num_bytes);
                     crate::tex_watch::gpu_wrote(dst, *num_bytes);
                     if self.late_wb_len.load(Ordering::Acquire) != 0 {
                         mem.drop_overwritten_write_backs(
                             &mut self.textures.lock().unwrap(),
                             dst,
+                            *num_bytes,
+                        );
+                        mem.drop_copied_over_write_backs(
+                            &mut self.textures.lock().unwrap(),
+                            dst,
+                            src,
                             *num_bytes,
                         );
                     }
@@ -9258,7 +12416,8 @@ impl D3D12CommandQueueX {
                     } else {
                         // As `CopyMemory`: the list's earlier GPU work lands
                         // first, so none of it overwrites this copy after.
-                        self.settle_list_work(runner);
+                        self.note_cpu_copy("CopyBufferRegion", dst, Some(src), *num_bytes);
+                        self.land_gpu_work(runner);
                         mem.sync_for_read(runner, src, *num_bytes);
                         match mem.read(src, *num_bytes as usize) {
                             Some(b) if mem.write(dst, &b) => {}
@@ -9329,10 +12488,12 @@ impl D3D12CommandQueueX {
                     // active dynamic render passes and inserts redundant GPU
                     // stalls). Barriers flush automatically before the next
                     // draw/dispatch/copy/clear.
-                    const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
-                    if (*state_before | *state_after) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS != 0 {
-                        runner.mark_compute_barrier_needed();
-                    }
+                    // Mesh expansions after it may read what the draws
+                    // before it wrote.
+                    runner.end_ahead(strata_gpu::batch::AheadEnd::Barrier);
+                    // Any of them orders the dispatches after it behind those
+                    // before (`ComputeRunner::title_dispatch`).
+                    runner.mark_compute_barrier_needed();
                     runner.push_memory_barrier(*state_before, *state_after);
                 }
             }
@@ -9358,9 +12519,66 @@ impl D3D12CommandQueueX {
         }
     }
 
+    /// A copy or fill the GPU could not reach all of, about to wait for the
+    /// GPU and run on the CPU: what is not imported of it is asked for, so
+    /// the next one runs on the GPU. A lookup asks only for the chunk a range
+    /// begins in; one that ran on into a chunk never imported waited in every
+    /// frame (run G266: 37% of the replay thread).
+    fn note_cpu_copy(&self, what: &str, dst: u64, src: Option<u64>, len: u64) {
+        crate::pin_demand::want_range(dst, len);
+        if let Some(src) = src {
+            crate::pin_demand::want_range(src, len);
+        }
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 16 && !n.is_power_of_two() {
+            return;
+        }
+        let reach = |va: u64| {
+            let u = self.uma.as_ref()?.lock().ok()?;
+            u.buffer_at(va).map(|b| b.2)
+        };
+        crate::crash::log_line(&format!(
+            "{what} on the CPU #{n}: {src:x?} -> {dst:#x}, {len:#x} bytes; the GPU reaches {:x?} of the source, {:x?} of the destination",
+            src.and_then(reach),
+            reach(dst),
+        ));
+    }
+
+    /// Before the CPU writes title memory for a command the GPU cannot run:
+    /// the earlier GPU work finishes. [`Self::settle_list_work`] alone does
+    /// not wait for it under deferred write-back, so that work wrote over
+    /// the CPU's bytes, or read them, afterwards.
+    fn land_gpu_work(&self, runner: &ComputeRunner) {
+        self.settle_list_work(runner);
+        if runner.batch_pending() || runner.has_in_flight() {
+            match runner.flush_batch() {
+                Ok(()) => batch_raw_writes::clear(),
+                Err(e) => crate::crash::log_line(&format!("batched submission: {e}")),
+            }
+        }
+    }
+
+    /// Lands the images the title's CPU Maps to read ([`mapped_images`]) in
+    /// title memory behind the work that wrote them, on the GPU.
+    fn land_mapped_images(&self, runner: &ComputeRunner) {
+        if !self.defer_image_write_back
+            || self.late_wb_len.load(Ordering::Acquire) == 0
+            || mapped_images::none()
+        {
+            return;
+        }
+        let mut textures = self.textures.lock().unwrap();
+        for (base, len) in mapped_images::all() {
+            let done = textures.land_write_backs_over(runner, base, len);
+            mapped_images::note(base, done);
+        }
+    }
+
     /// Brings title memory up to date with the GPU work replayed so far:
     /// owed render-target write-backs, then batched submissions.
     fn settle_list_work(&self, runner: &ComputeRunner) -> bool {
+        self.land_mapped_images(runner);
         let write_backs_ok = if !self.defer_image_write_back || Self::strict_write_back() {
             let mut textures = self.textures.lock().unwrap();
             if let Err(e) = textures.flush_write_backs(runner) {
@@ -9660,6 +12878,66 @@ impl D3D12CommandQueueX {
         }
     }
 
+    /// [`Self::copy_texture`] with a texture in the console's layout on
+    /// either side.
+    fn copy_tiled(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        c: &strata_gpu::thin_list::TextureCopy,
+    ) {
+        let Some(runs) = c.runs().filter(|r| !r.is_empty()) else {
+            self.log_once("CopyTextureRegion: outside the texture's console layout");
+            return;
+        };
+        let span = |f: fn(&(u64, u64, u64)) -> u64| {
+            let from = runs.iter().map(f).min().unwrap_or(0);
+            let to = runs.iter().map(|r| f(r) + r.2).max().unwrap_or(0);
+            (from, to)
+        };
+        let (dst, src) = (span(|r| r.0), span(|r| r.1));
+        let (dst_len, src_len) = (dst.1 - dst.0, src.1 - src.0);
+        strata_gpu::watch::note("CopyTextureRegion (tiled)", dst.0, dst_len);
+        self.flush_write_backs_for_ranges(runner, mem, &[(src.0, src_len), (dst.0, dst_len)]);
+        let gpu_done = self.uma.as_ref().is_some_and(|u| {
+            u.lock()
+                .unwrap()
+                .gpu_copy_runs(runner, runs.iter().copied(), [dst, src])
+                .unwrap_or(false)
+        });
+        if gpu_done {
+            crate::tex_watch::gpu_wrote(dst.0, dst_len);
+            batch_raw_writes::note_range(dst.0, dst_len);
+        } else {
+            self.note_cpu_copy("CopyTextureRegion", dst.0, Some(src.0), dst_len);
+            self.land_gpu_work(runner);
+            mem.sync_for_read(runner, src.0, src_len);
+            // (Elements are of 1 to 16 bytes; runs of 4 at least but for the
+            // smallest formats, which are not read as dwords.)
+            let mut words = Vec::new();
+            for &(d, s, len) in &runs {
+                let (from, skip) = (s & !3, (s & 3) as usize);
+                words.clear();
+                words.resize((skip + len as usize).div_ceil(4), 0u32);
+                if !mem.dwords_into(from, &mut words) {
+                    self.log_once("CopyTextureRegion: source is not title memory");
+                    return;
+                }
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                if !mem.write(d, &bytes[skip..skip + len as usize]) {
+                    self.log_once("CopyTextureRegion: destination is not title memory");
+                    return;
+                }
+            }
+        }
+        // As a shader's store: the textures over it are read again.
+        let base = mem
+            .uma
+            .and_then(|u| u.lock().unwrap().console_va_of(dst.0))
+            .unwrap_or(dst.0);
+        strata_gpu::dirty_log::note(base, dst_len);
+    }
+
     fn copy_texture(
         &self,
         runner: &ComputeRunner,
@@ -9678,6 +12956,17 @@ impl D3D12CommandQueueX {
             self.log_once("CopyTextureRegion: invalid extent or incompatible element size");
             return;
         }
+        {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 48 {
+                crate::crash::log_line(&format!("CopyTextureRegion: {c:x?}"));
+            }
+        }
+        if c.dst.tiling.is_some() || c.src.tiling.is_some() {
+            self.copy_tiled(runner, mem, c);
+            return;
+        }
+        strata_gpu::watch::note("CopyTextureRegion", c.dst.va, c.dst.row_pitch);
         if !depth_plane
             && c.extent[2] == 1
             && c.src_origin == [0, 0, 0]
@@ -9759,9 +13048,38 @@ impl D3D12CommandQueueX {
                         mem,
                         &[(s0, src_span), (d0, dst_span)],
                     );
-                    mem.sync_for_read(runner, s0, src_span);
                 }
-                if let (Ok(sh), Ok(dh)) = (
+                // On the GPU, in its place among the commands. The CPU has to
+                // wait for all earlier work first: run G279 did for five
+                // copies a frame, an eighth of its time.
+                let (rows, size) = (u64::from(c.extent[1]), row_bytes);
+                let gpu_done = self.uma.as_ref().is_some_and(|u| {
+                    let rows =
+                        (0..rows).map(|y| (d0 + y * c.dst.row_pitch, s0 + y * c.src.row_pitch));
+                    let spans = [
+                        (d0, d0.saturating_add(dst_slice_bytes)),
+                        (s0, s0.saturating_add(src_slice_bytes)),
+                    ];
+                    u.lock()
+                        .unwrap()
+                        .gpu_copy_rows(runner, rows, size, spans)
+                        .unwrap_or(false)
+                });
+                if gpu_done {
+                    crate::tex_watch::gpu_wrote(d0, dst_slice_bytes);
+                    batch_raw_writes::note_range(d0, dst_slice_bytes);
+                    // As a shader's store: the textures over it are read again.
+                    let base = mem
+                        .uma
+                        .and_then(|u| u.lock().unwrap().console_va_of(d0))
+                        .unwrap_or(d0);
+                    strata_gpu::dirty_log::note(base, dst_slice_bytes);
+                    continue;
+                }
+                self.note_cpu_copy("CopyTextureRegion", d0, Some(s0), dst_slice_bytes);
+                self.land_gpu_work(runner);
+                mem.sync_for_read(runner, s0, src_slice_bytes);
+                if let (Ok((sh, _)), Ok((dh, _))) = (
                     mem.resolve_host_or_runs(s0, src_slice_bytes as usize),
                     mem.resolve_host_or_runs(d0, dst_slice_bytes as usize),
                 ) && ensure_readable(sh, src_slice_bytes as usize)
@@ -9850,6 +13168,7 @@ impl D3D12CommandQueueX {
                         )
                         .max(row_bytes);
                     self.flush_write_backs_for_ranges(runner, mem, &[(s, src_span), (d, dst_span)]);
+                    self.land_gpu_work(runner);
                     mem.sync_for_read(runner, s, src_span);
                 }
                 let row = if depth_plane {
@@ -9970,6 +13289,112 @@ impl D3D12CommandQueueX {
         uma.host_ptr(va).map(|p| p.cast_const())
     }
 
+    /// Whether the indirect dispatches about to run ask for no group while
+    /// their pipeline is not made yet. It would have to be waited for (45 s
+    /// apiece in run G239, 15 in a row in the world's first frame), and the
+    /// title dispatches every permutation of a pass whether or not it has
+    /// work. Read before the arguments are clamped: a run of such dispatches
+    /// then records nothing in between, so one flush serves them all.
+    #[allow(clippy::too_many_arguments)]
+    fn nothing_to_dispatch(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        active_pso: Option<PipelineKey>,
+        args_va: u64,
+        stride: u32,
+        max_count: u32,
+        count_va: u64,
+    ) -> bool {
+        let Some(hash) = active_pso.and_then(|k| {
+            let pipes = self.pipelines.lock().unwrap();
+            pipes.get(&k).map(|entry| entry.spirv_hash)
+        }) else {
+            return false;
+        };
+        if runner.compute_made(hash) {
+            return false;
+        }
+        let mut count = max_count;
+        if count_va != 0 {
+            if !self.prepare_cpu_read(mem, runner, count_va, 4) {
+                return false;
+            }
+            let Some(live) = mem.dwords(count_va, 1) else {
+                return false;
+            };
+            count = count.min(live[0]);
+        }
+        if count != 0 {
+            let len = u64::from(stride) * u64::from(count);
+            if !self.prepare_cpu_read(mem, runner, args_va, len)
+                || !mem
+                    .read(args_va, len as usize)
+                    .is_some_and(|args| no_groups(&args, stride as usize))
+            {
+                return false;
+            }
+        }
+        static LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            crate::crash::log_line(&format!(
+                "indirect dispatches without groups, not waiting for their pipeline: {n}"
+            ));
+        }
+        true
+    }
+
+    /// Clamps the indirect dispatches `commands` begins with, up to the
+    /// title's next wait or other work, all at once ([`crate::indirect_run`]).
+    fn clamp_run(&self, runner: &ComputeRunner, st: &mut DrawState, commands: &[ThinCommand]) {
+        use crate::indirect_run::{Clamped, note, run_of};
+        let (calls, end) = run_of(commands);
+        if calls.is_empty() {
+            return;
+        }
+        if let Some(line) = note(calls.len(), end) {
+            crate::crash::log_line(&line);
+        }
+        if calls.len() < 2 || st.predicate.is_some() {
+            return;
+        }
+        struct Alone;
+        impl Drop for Alone {
+            fn drop(&mut self) {
+                CLAMPS_TOGETHER.set(false);
+            }
+        }
+        runner.mark_compute_barrier_needed();
+        CLAMPS_TOGETHER.set(true);
+        let alone = Alone;
+        let clamped = runner.beside(true, || {
+            calls
+                .iter()
+                .map_while(|&call| {
+                    let records = self.gpu_clamp_indirect(
+                        runner,
+                        call.args_va,
+                        call.stride,
+                        call.max_count,
+                        0,
+                        call.count_va,
+                        [0, 0],
+                    )?;
+                    Some(Clamped {
+                        call,
+                        records,
+                        va: draw_stats::LAST_CLAMP.get(),
+                        turn: self.scratch.lock().unwrap().turns,
+                    })
+                })
+                .collect()
+        });
+        drop(alone);
+        runner.mark_compute_barrier_needed();
+        st.run.begin(clamped);
+    }
+
     fn gpu_clamp_indirect(
         &self,
         runner: &ComputeRunner,
@@ -9980,6 +13405,33 @@ impl D3D12CommandQueueX {
         count_va: u64,
         extra_params: [u32; 2],
     ) -> Option<(ash::vk::Buffer, u64, u32)> {
+        self.gpu_clamp_indirect_in(
+            runner,
+            src_va,
+            src_stride,
+            count,
+            mode,
+            count_va,
+            extra_params,
+            None,
+        )
+        .map(|(buffer, offset, stride, _)| (buffer, offset, stride))
+    }
+
+    /// [`Self::gpu_clamp_indirect`], a mesh draw (mode 3) taking its room
+    /// in `room` on the GPU; also the records' device address.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_clamp_indirect_in(
+        &self,
+        runner: &ComputeRunner,
+        src_va: u64,
+        src_stride: u32,
+        count: u32,
+        mode: u32,
+        count_va: u64,
+        extra_params: [u32; 2],
+        room: Option<crate::mesh_stream::Room>,
+    ) -> Option<(ash::vk::Buffer, u64, u32, u64)> {
         let _gpu_label = strata_gpu::gpu_times::label_named("indirect clamp");
         draw_stats::LAST_CLAMP.set(0);
         if count == 0 || src_stride < 12 || src_stride % 4 != 0 {
@@ -10019,8 +13471,9 @@ impl D3D12CommandQueueX {
             (sb, cb)
         };
         let dst_stride: u32 = match mode {
-            0 => 12,
+            0 | 4 => 12,
             1 => 16,
+            3 if room.is_some() => crate::mesh_stream::RECORD,
             3 => 36,
             _ => 20,
         };
@@ -10055,21 +13508,35 @@ impl D3D12CommandQueueX {
         } else {
             self.clamp_budget_limit.load(Ordering::Relaxed)
         };
-        let mut pc = [0u8; 56];
+        let mut pc = [0u8; 88];
+        if let Some(room) = room {
+            room.push(&mut pc);
+        }
         pc[0..8].copy_from_slice(&src_bda.to_le_bytes());
         pc[8..16].copy_from_slice(&dst_bda.to_le_bytes());
         pc[16..24].copy_from_slice(&count_bda.to_le_bytes());
         pc[24..28].copy_from_slice(&src_stride.to_le_bytes());
         pc[28..32].copy_from_slice(&count.to_le_bytes());
         pc[32..36].copy_from_slice(&mode.to_le_bytes());
-        pc[36..40].copy_from_slice(&extra_params[0].to_le_bytes());
+        // A plain dispatch record is also held to the adapter's group limit.
+        let param0 = if mode == 0 {
+            runner.max_workgroup_count.into_iter().min().unwrap_or(0)
+        } else {
+            extra_params[0]
+        };
+        pc[36..40].copy_from_slice(&param0.to_le_bytes());
         pc[40..44].copy_from_slice(&extra_params[1].to_le_bytes());
         pc[44..48].copy_from_slice(&budget_limit.to_le_bytes());
         pc[48..56].copy_from_slice(&budget_bda.to_le_bytes());
-        // The records were written by earlier GPU work (the title's culling
-        // dispatches): the clamp waits for it, as vodka orders indirect
-        // executions after the title's syncs.
-        runner.mark_compute_barrier_needed();
+        // The records were written by earlier GPU work (the title's culling dispatches): the clamp
+        // waits for it. Of a run's clamps the first does, and the dispatches wait for the last
+        // (`clamp_run`).
+        let together = CLAMPS_TOGETHER.get();
+        if !together {
+            runner.mark_compute_barrier_needed();
+        }
+        // For the report of a lost device.
+        strata_gpu::pipeline_refused::work::about([src_va, count_va, dst_va, u64::from(count)]);
         if let Err(e) = runner.deferrable(|| {
             runner.dispatch_internal_spirv_hashed(*spv_hash, words, &pc, [count.div_ceil(64), 1, 1])
         }) {
@@ -10077,10 +13544,16 @@ impl D3D12CommandQueueX {
             ONCE_ERR.call_once(|| eprintln!("[strata] gpu_clamp_indirect: dispatch failed: {e}"));
             return None;
         }
-        runner.mark_compute_barrier_needed();
+        if !together {
+            runner.mark_compute_barrier_needed();
+        }
+        note_clamp(mode, strata_gpu::batch::recording_ahead(), together);
         draw_stats::LAST_CLAMP.set(dst_va);
         draw_stats::LAST_SRC.set((src_va, count_va, mode));
-        Some((dst_buf, dst_off, dst_stride))
+        if mode == 3 {
+            draw_stats::read_later("mesh draw args".to_string(), src_va);
+        }
+        Some((dst_buf, dst_off, dst_stride, dst_bda))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10106,7 +13579,12 @@ impl D3D12CommandQueueX {
         if max_count == 0 {
             return;
         }
-        if args_va.checked_add(stride * u64::from(max_count)).is_none() {
+        if !strata_gpu::indirect_upload::validate_indirect_record_bounds(
+            u64::MAX - args_va,
+            0,
+            stride,
+            max_count,
+        ) {
             self.log_once("ExecuteIndirect: argument address overflow");
             return;
         }
@@ -10117,17 +13595,50 @@ impl D3D12CommandQueueX {
         // TDR-safe native GPU-indirect fast paths: sanitize counts on GPU into
         // scratch, then issue vkCmdDispatchIndirect / vkCmdDraw*Indirect* with
         // zero CPU readback (`pcr`) and zero batch flush (`subs`).
-        if layout.args.as_slice() == [IndirectArg::Dispatch]
-            && max_count <= 65536
-            && let Some((buffer, offset, dst_stride)) = self.gpu_clamp_indirect(
+        let dispatches = layout.args.as_slice() == [IndirectArg::Dispatch] && max_count <= 65536;
+        let ahead = if dispatches {
+            let turn = self.scratch.lock().unwrap().turns;
+            let call = crate::indirect_run::Call {
+                args_va,
+                count_va,
+                max_count,
+                stride: layout.stride,
+            };
+            st.run.next(call, turn)
+        } else {
+            None
+        };
+        let beside = ahead.is_some_and(|(_, beside)| beside);
+        if dispatches
+            && self.nothing_to_dispatch(
                 runner,
+                mem,
+                active_pso,
                 args_va,
                 layout.stride,
                 max_count,
-                0,
                 count_va,
-                [0, 0],
             )
+        {
+            return;
+        }
+        if dispatches
+            && let Some((buffer, offset, dst_stride)) = match ahead {
+                Some((clamped, _)) => {
+                    draw_stats::LAST_CLAMP.set(clamped.va);
+                    draw_stats::LAST_SRC.set((args_va, count_va, 0));
+                    Some(clamped.records)
+                }
+                None => self.gpu_clamp_indirect(
+                    runner,
+                    args_va,
+                    layout.stride,
+                    max_count,
+                    0,
+                    count_va,
+                    [0, 0],
+                ),
+            }
         {
             let pipes = self.pipelines.lock().unwrap();
             if let Some(sgprs) = self.push_sgprs(runner, shadow, st)
@@ -10168,19 +13679,28 @@ impl D3D12CommandQueueX {
                     &entry.user_data_remap,
                     self.uma.as_deref(),
                 );
-                draw_stats::note_cull_args(entry.spirv_hash, args_va, max_count, mem.dwords(args_va, 3));
+                draw_stats::reread(|va| mem.dwords(va, 3));
+                draw_stats::note_pyramid(entry.spirv_hash, runner, &self.textures);
+                draw_stats::note_cull_args(
+                    entry.spirv_hash,
+                    args_va,
+                    max_count,
+                    mem.dwords(args_va, 3),
+                );
                 if runner.with_predicate(gpu_pred, || {
-                    self.run_dispatch_indirect(
-                        runner,
-                        entry,
-                        &sgprs,
-                        buffer,
-                        offset,
-                        max_count,
-                        u64::from(dst_stride),
-                        self.args_host_ptr(args_va),
-                        (args_va, draw_stats::LAST_CLAMP.get()),
-                    )
+                    runner.beside(beside, || {
+                        self.run_dispatch_indirect(
+                            runner,
+                            entry,
+                            &sgprs,
+                            buffer,
+                            offset,
+                            max_count,
+                            u64::from(dst_stride),
+                            self.args_host_ptr(args_va),
+                            (args_va, draw_stats::LAST_CLAMP.get()),
+                        )
+                    })
                 }) {
                     self.executed_gpu_dispatches
                         .fetch_add(max_count, Ordering::Relaxed);
@@ -10260,6 +13780,7 @@ impl D3D12CommandQueueX {
             };
             if !usable {
                 if is_mesh_indirect {
+                    crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::NoMeshProgram);
                     static LOGGED_SKIP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                     LOGGED_SKIP.get_or_init(|| {
                         crate::crash::log_line(&format!(
@@ -10284,9 +13805,7 @@ impl D3D12CommandQueueX {
                                 let cap = if per_group_total == 0 {
                                     0
                                 } else {
-                                    (((32u64 << 20) - strata_shader::geometry::EMU_DUMP_BYTES)
-                                        / per_group_total)
-                                        .clamp(1, 65535) as u32
+                                    most_mesh_groups(runner, per_group_total, false)
                                 };
                                 // Scratch is reserved on the CPU before the
                                 // GPU writes the record, so every draw used
@@ -10296,16 +13815,37 @@ impl D3D12CommandQueueX {
                                 // on the ring (~11% of the replay, G85).
                                 // Reserve twice what the record held last
                                 // (its memory still has the previous frame's
-                                // count), at least 64 groups; the clamp caps
-                                // the GPU count to it, so nothing overflows.
+                                // count), at least 512 groups so a draw whose
+                                // CPU-visible hint was 0 isn't clipped to 64
+                                // (G228: [1152,1,1] clamped down to 64).
                                 let hint = mem.dwords(args_va, 1).map_or(u32::MAX, |d| d[0]);
                                 let want = if hint > 65535 {
-                                    cap
+                                    cap.min(2048)
                                 } else {
-                                    hint.saturating_mul(2).max(64)
+                                    hint.saturating_mul(2).max(512)
                                 };
+                                // With room taken on the GPU nothing is
+                                // cut: the hint only guesses when an arena
+                                // is full (4 groups for a draw last seen
+                                // empty).
+                                let room = (crate::mesh_stream::enabled()
+                                    && matches!(emu.compute_words, EmuWords::Buffer(_)))
+                                .then(|| {
+                                    let likely = if hint > 65535 { 64 } else { hint.max(4) };
+                                    let stride = (1 + emu.param_locations.len() as u32) * 16;
+                                    let cap = most_mesh_groups(runner, per_group_total, true);
+                                    (
+                                        cap,
+                                        u64::from(likely.min(cap)) * per_group_total,
+                                        [
+                                            emu.max_primitives * 12,
+                                            emu.max_vertices * stride,
+                                            stride,
+                                        ],
+                                    )
+                                });
                                 let cap = cap.min(want).max(1);
-                                Some((cap, emu.max_primitives * 3))
+                                Some((cap, emu.max_primitives * 3, room))
                             })
                         } else {
                             None
@@ -10337,8 +13877,8 @@ impl D3D12CommandQueueX {
                                 args_va,
                                 layout.stride,
                                 max_count,
-                                0,
-                                0,
+                                4,
+                                count_va,
                                 [0, 0],
                             )
                         {
@@ -10361,15 +13901,48 @@ impl D3D12CommandQueueX {
                             return;
                         }
                     }
-                    Some(Some((cap, idx_per_group))) if cap > 0 => {
-                        if let Some((ind_buf, ind_off, _)) = self.gpu_clamp_indirect(
-                            runner,
-                            args_va,
-                            layout.stride,
-                            1,
-                            3,
-                            count_va,
-                            [cap, idx_per_group],
+                    Some(Some((cap, idx_per_group, room))) if cap > 0 => {
+                        let grouped = gpu_pred.is_none() && mesh_ahead(runner, st);
+                        let room = room.and_then(|(cap, guess, [indices, vertices, stride])| {
+                            let (buffer, arena, counter, size) =
+                                self.mesh_stream.lock().unwrap().arena(
+                                    runner,
+                                    crate::mesh_stream::arena_bytes(
+                                        mesh_arena_bytes(runner).max(128 << 20),
+                                    ),
+                                    scratch_ring_len().max(2),
+                                    guess,
+                                    grouped,
+                                )?;
+                            Some((
+                                cap,
+                                crate::mesh_stream::Room {
+                                    buffer,
+                                    arena,
+                                    counter,
+                                    size,
+                                    group_indices: indices,
+                                    group_vertices: vertices,
+                                    vertex_stride: stride,
+                                },
+                            ))
+                        });
+                        let cap = room.map_or(cap, |(cap, _)| cap);
+                        let room = room.map(|(_, room)| room);
+                        if let Some((ind_buf, ind_off, _, ind_bda)) = runner.ahead(
+                            grouped.then_some(strata_gpu::batch::Ahead::Arguments),
+                            || {
+                                self.gpu_clamp_indirect_in(
+                                    runner,
+                                    args_va,
+                                    layout.stride,
+                                    1,
+                                    3,
+                                    count_va,
+                                    [cap, idx_per_group],
+                                    room,
+                                )
+                            },
                         ) && let Some(sgprs) = self.push_sgprs(runner, shadow, st)
                         {
                             let pipes = self.pipelines.lock().unwrap();
@@ -10392,7 +13965,18 @@ impl D3D12CommandQueueX {
                                         &sgprs,
                                         &ms_sgprs,
                                         [cap, 1, 1],
-                                        Some((ind_buf, ind_off, cap)),
+                                        Some(IndirectMesh {
+                                            buffer: ind_buf,
+                                            offset: ind_off,
+                                            cap,
+                                            stream: room.map(|r| {
+                                                (
+                                                    r.buffer,
+                                                    r.arena,
+                                                    ind_bda + crate::mesh_stream::WORDS_AT,
+                                                )
+                                            }),
+                                        }),
                                         st,
                                     )
                                 }) {
@@ -10521,7 +14105,7 @@ impl D3D12CommandQueueX {
                         }
                     } else {
                         let mut textures = self.textures.lock().unwrap();
-                        let t_bind = std::time::Instant::now();
+                        let t_bind = strata_gpu::tick::Tick::now();
                         if let Ok((bindings, writes)) =
                             bind_images(entry, &sgprs, &mut textures, runner, mem)
                         {
@@ -10715,6 +14299,14 @@ unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
         let q = unsafe { Box::from_raw(this as *mut D3D12CommandQueueX) };
         if let Some(runner) = &q.gpu_runner {
             let _replay = q.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = q
+                .ambient_fallback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                state.destroy(runner);
+            }
             // Images are shared by a device's queues: the last owner frees them.
             if Arc::strong_count(&q.textures) == 1 {
                 q.textures.lock().unwrap().destroy(runner);
@@ -10964,6 +14556,18 @@ unsafe extern "system" fn dev_create_fence(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn thread_counts_become_groups_of_the_bound_shaders_size() {
+        let end = [strata_shader::rdna2::encode::s_endpgm()];
+        let entry = super::translate_compute(&end, [8, 4, 2]).unwrap();
+        let groups = |counts, threads| super::dispatch_groups(counts, threads, Some(&entry));
+        assert_eq!(groups([17, 9, 3], true), Some([3, 3, 2]));
+        assert_eq!(groups([16, 4, 2], true), Some([2, 1, 1]));
+        assert_eq!(groups([0, 4, 2], true), None);
+        assert_eq!(groups([17, 9, 3], false), Some([17, 9, 3]));
+        assert_eq!(super::dispatch_groups([8, 1, 1], true, None), None);
+    }
+
     #[test]
     fn indirect_draw_boundaries() {
         assert!(super::indirect_draw_ok(16_777_216, 1));
@@ -11413,6 +15017,46 @@ mod deferred_pipeline_tests {
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 
+    /// A place kept from an earlier read is used only while the address space
+    /// is as it was.
+    #[test]
+    fn descriptor_reads_forget_a_place_that_changed() {
+        const LEN: u64 = 0x4_0000;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut u = UmaManager::new();
+        let base = u.xmem_alloc_identity(&runner, 0, LEN).unwrap().console_va;
+        // SAFETY: inside the allocation just made.
+        unsafe { u.host_ptr_any(base + 64).unwrap().cast::<u32>().write(5) };
+        assert!(u.plain_window(base).is_some());
+        assert!(u.plain_window(base + LEN).is_none());
+        let uma = Mutex::new(u);
+        let mem = TitleMemory {
+            uma: Some(&uma),
+            runner: Some(&runner),
+        };
+        let _scope = MappedScope::enter();
+        let read = |at| mem.dwords_fixed::<1>(at).map(|d| d[0]);
+        assert_eq!(read(base + 64), Some(5));
+        assert!(mem.cached_host(base + 64, 4).is_some());
+        assert!(mem.cached_host(base + 0xfffc, 8).is_none());
+        assert_eq!(read(base + 64), Some(5));
+        // What is written after is read.
+        assert!(mem.write(base + 64, &9u32.to_le_bytes()));
+        assert_eq!(read(base + 64), Some(9));
+        // A second view of its pages, then none at all.
+        {
+            let mut u = uma.lock().unwrap();
+            u.address_space.map_physical_view(0x99, base);
+            u.address_space.map_physical_view(0x99, base + 0x2_0000);
+        }
+        assert!(mem.cached_host(base + 64, 4).is_none());
+        assert!(uma.lock().unwrap().free_allocation(&runner, base));
+        assert!(mem.cached_host(base + 64, 4).is_none());
+        uma.lock().unwrap().destroy_all(&runner);
+    }
+
     #[cfg(windows)]
     #[test]
     fn title_memory_read_and_write_resolve_physical_page_aliases() {
@@ -11495,6 +15139,7 @@ fn stays_on_gpu(cmd: &ThinCommand) -> bool {
             | ThinCommand::ExecuteIndirect { .. }
             | ThinCommand::ClearImage { .. }
             | ThinCommand::CopyMemory { .. }
+            | ThinCommand::CopyTexture(_)
             | ThinCommand::FillMemory { .. }
             | ThinCommand::SetRenderTargets(_)
             | ThinCommand::BindTargets { .. }
@@ -11531,6 +15176,36 @@ fn stays_on_gpu(cmd: &ThinCommand) -> bool {
 /// word alone), and the diagnostic switches `STRATA_STENCIL_OFF=1` (no
 /// stencil test on any draw) and `STRATA_PSO_STENCIL_REF=1` (the console
 /// depth-stencil options' front test reference instead of `OMSetStencilRef`).
+/// The state a rectangle list is drawn with, and the geometry shader that adds
+/// each rectangle's 4th corner (none when the pipeline has its own, or the
+/// host has no such stage). The precompile workers use it too: a pipeline
+/// they made any other way is made again at its first draw, which is left
+/// out meanwhile (run G241: 165 of the light tiles' pipelines, 29 minutes of
+/// driver time, and the first frame without its lighting).
+pub(crate) fn rect_list_draw(
+    runner: &ComputeRunner,
+    state: &mut strata_gpu::graphics::GraphicsPsoState,
+    vs: &[u32],
+    own_geometry: bool,
+) -> Option<std::sync::Arc<Vec<u32>>> {
+    type ByLocations = HashMap<Vec<u32>, std::sync::Arc<Vec<u32>>>;
+    static MADE: Mutex<Option<ByLocations>> = Mutex::new(None);
+    state.topology = ash::vk::PrimitiveTopology::TRIANGLE_LIST;
+    state.cull_mode = ash::vk::CullModeFlags::NONE;
+    if own_geometry || !runner.geometry_shader {
+        return None;
+    }
+    let locations = strata_shader::rect::vs_param_locations(vs);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let gs = made
+        .get_or_insert_default()
+        .entry(locations)
+        .or_insert_with_key(|l| {
+            std::sync::Arc::new(strata_shader::rect::emit_rectlist_gs_spirv(l))
+        });
+    Some(std::sync::Arc::clone(gs))
+}
+
 fn apply_list_depth_stencil(state: &mut strata_gpu::graphics::GraphicsPsoState, st: &DrawState) {
     static STENCIL_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static PSO_REF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11700,7 +15375,11 @@ pub(crate) mod present_target {
                 line.push_str(&format!(
                     " {base:#x} f{format} {w}x{h}{} [{}]",
                     if ok { "" } else { " NULL" },
-                    if by.is_empty() { "unwritten" } else { &by }
+                    if by.is_empty() {
+                        "no colour/compute write seen"
+                    } else {
+                        &by
+                    }
                 ));
                 inputs.push(base);
             }
@@ -11749,7 +15428,11 @@ pub(crate) mod present_target {
                                 bt.push_str(&format!(
                                     " {base:#x} f{format} {w}x{h}{} [{}]",
                                     if ok { "" } else { " NULL" },
-                                    if by.is_empty() { "unwritten" } else { &by }
+                                    if by.is_empty() {
+                                        "no colour/compute write seen"
+                                    } else {
+                                        &by
+                                    }
                                 ));
                                 if base != 0 && visited.insert(base) {
                                     next_frontier.push(base);
@@ -11812,7 +15495,9 @@ pub(crate) mod present_target {
     static SEEN: std::sync::Mutex<Vec<(char, u64, u32, u32, u64)>> =
         std::sync::Mutex::new(Vec::new());
 
-    /// A surface a draw (`d`) or dispatch (`c`) wrote.
+    /// A surface a draw (`d`) or dispatch (`c`) wrote. Depth targets, clears
+    /// and copies are not noted: a sampled depth target always reports no
+    /// write seen.
     pub(crate) fn note(kind: char, w: &[u32; 8]) {
         let d = strata_shader::descriptor::ImageDescriptor::decode(*w);
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -11927,8 +15612,8 @@ mod store_range_tests {
         let d = program(&[&e::buffer_store_dword(0, 1, 4, 0)]);
         let uses = trace_descriptors(&d);
         let stored = stored_buffers(&d, &uses).expect("followed");
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].resource, Origin::User(4));
+        assert_eq!(stored.uses.len(), 1);
+        assert_eq!(stored.uses[0].resource, Origin::User(4));
     }
 
     #[test]
@@ -11942,10 +15627,112 @@ mod store_range_tests {
     }
 
     #[test]
+    fn records_name_the_buffers_they_pick() {
+        use strata_shader::record_index::{Field, Pick};
+        // Records of 16 bytes, the index in dword 1 with flags above bit 24;
+        // a table of 32-byte places.
+        let records: Vec<u32> = [0xdead, 3, 0, 0]
+            .into_iter()
+            .chain([0xdead, 0x0500_0001, 0, 0])
+            .chain([0xdead, 0x0700_0003, 0, 0])
+            .chain([0xdead, 2, 0, 0])
+            .collect();
+        let vsharp = |base: u64, stride: u32, n: u32| {
+            [base as u32, (base >> 32) as u32 | stride << 16, n, 0u32]
+        };
+        let mut table = vec![0u32; 4 * 8];
+        for i in 1..4u64 {
+            let at = i as usize * 8;
+            table[at..at + 4].copy_from_slice(&vsharp(0x40_0000_0000 + i * 0x1000, 4, 16));
+        }
+        let mut sgprs = [0u32; 32];
+        let t = table.as_ptr() as u64;
+        (sgprs[10], sgprs[11]) = (t as u32, (t >> 32) as u32);
+        sgprs[..4].copy_from_slice(&vsharp(records.as_ptr() as u64, 16, 4));
+        (sgprs[6], sgprs[7]) = (1, 2);
+        let mut pick = Pick {
+            table: Origin::User(10),
+            offset: 0,
+            fields: vec![Field {
+                records: Origin::User(0),
+                at: 4,
+                shr: 0,
+                mask: 0xff_ffff,
+                shl: 5,
+            }],
+            range: Some((6, 7)),
+        };
+        let mem = TitleMemory {
+            uma: None,
+            runner: None,
+        };
+        let bases = |pick: &Pick, sgprs: &[u32; 32]| {
+            let mut out = Vec::new();
+            picked_vsharps(pick, sgprs, &mem, &mut |w| {
+                out.push(buffer_range(w).expect("a buffer"));
+            })
+            .map(|()| out)
+        };
+        // Records 1 and 2 of the dispatch.
+        assert_eq!(
+            bases(&pick, &sgprs),
+            Some(vec![(0x40_0000_1000, 64), (0x40_0000_3000, 64)])
+        );
+        // The count reaches past the buffer: those read as nothing.
+        sgprs[7] = 100;
+        assert_eq!(bases(&pick, &sgprs).map(|b| b.len()), Some(3));
+        // No known range: every record.
+        pick.range = None;
+        assert_eq!(bases(&pick, &sgprs).map(|b| b.len()), Some(3));
+        // What the GPU still writes is not known here.
+        batch_raw_writes::note_range(records.as_ptr() as u64 + 16, 4);
+        assert_eq!(bases(&pick, &sgprs), None);
+        batch_raw_writes::clear();
+    }
+
+    #[test]
+    fn numbers_of_the_constants_name_the_buffers_read() {
+        use strata_shader::scalar_index::{Buffer, Expr, Indexed, Op};
+        let vsharp = |base: u64, n: u32| [base as u32, (base >> 32) as u32, n, 0u32];
+        // The object's vertex buffer is place 2 of the table.
+        let constants = [0u32, 0, 2, 0];
+        let mut table = vec![0u32; 4 * 8];
+        table[16..20].copy_from_slice(&vsharp(0x40_0000_2000, 256));
+        let mut sgprs = [0u32; 32];
+        sgprs[..4].copy_from_slice(&vsharp(constants.as_ptr() as u64, 16));
+        let t = table.as_ptr() as u64;
+        (sgprs[6], sgprs[7]) = (t as u32, (t >> 32) as u32);
+        let mem = TitleMemory {
+            uma: None,
+            runner: None,
+        };
+        let at = |offset| Indexed {
+            table: Origin::User(6),
+            offset: 0,
+            index: std::sync::Arc::new(Expr::Op(
+                Op::Shl,
+                std::sync::Arc::new(Expr::Dword {
+                    buffer: Buffer::At(Origin::User(0)),
+                    offset,
+                    plus: None,
+                }),
+                std::sync::Arc::new(Expr::Const(5)),
+            )),
+        };
+        let find = |i: &Indexed| indexed_vsharp(i, &sgprs, &mut |a, d| mem.dwords_into(a, d));
+        assert_eq!(
+            find(&at(8)).and_then(buffer_range),
+            Some((0x40_0000_2000, 256))
+        );
+        // Past the constants' end: place 0, a null V#.
+        assert_eq!(find(&at(16)), Some([0; 4]));
+    }
+
+    #[test]
     fn a_program_without_stores_stores_nowhere() {
         let d = program(&[&e::s_load_dwordx4(4, 0, 0)]);
         let uses = trace_descriptors(&d);
-        assert_eq!(stored_buffers(&d, &uses), Some(Vec::new()));
+        assert_eq!(stored_buffers(&d, &uses), Some(StoredBuffers::default()));
     }
 
     #[test]
@@ -12063,6 +15850,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             stored_buffers: None,
+            read_buffers: Default::default(),
         };
         let ps_sgprs = remap_sgprs([0; 32], &shadow, &st, &entry.user_data_remap, None);
         let ms_sgprs = mesh_stage_sgprs(&entry, [0; 32], &shadow, &st, None);
@@ -12110,11 +15898,12 @@ mod store_range_tests {
         let ps_read = push_sgprs_read(&ps);
         // A wide block keeps the translator's words 32..=39 as they are.
         let (same, wide_cw, wide_vw, _) =
-            place_emulation_words(emu.clone(), &ps, true).expect("places wide");
+            place_emulation_words(emu.clone(), &ps, true, true).expect("places wide");
         assert_eq!(same.compute, emu.compute);
         assert_eq!(wide_cw, EmuWords::Push([32, 33, 34, 35, 36, 37, 38, 39]));
         assert_eq!(wide_vw, [32, 33]);
-        let (moved, cw, vw, ps_moved) = place_emulation_words(emu, &ps, false).expect("places");
+        let (moved, cw, vw, ps_moved) =
+            place_emulation_words(emu, &ps, false, false).expect("places");
         assert!(ps_moved.is_none());
         let EmuWords::Push(cw) = cw else {
             panic!("{cw:?}")
@@ -12189,6 +15978,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             stored_buffers: None,
+            read_buffers: Default::default(),
         };
         let before = entry.clone();
         assert_eq!(separate_geometry_stage_words(&mut entry, false), Ok(1));
@@ -12315,6 +16105,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             stored_buffers: None,
+            read_buffers: Default::default(),
         };
         let wide_entry = entry.clone();
         assert_eq!(separate_geometry_stage_words(&mut entry, false), Ok(3));
@@ -12362,7 +16153,8 @@ mod store_range_tests {
         let title = push_sgprs_read(&emu.compute) & 0xffff_ffff;
         assert!(32 - title.count_ones() < 8, "{title:#x}");
         let ps = reading(0..=3, Stage::Pixel);
-        let (moved, cw, vw, ps_moved) = place_emulation_words(emu, &ps, false).expect("places");
+        let (moved, cw, vw, ps_moved) =
+            place_emulation_words(emu, &ps, false, false).expect("places");
         assert!(ps_moved.is_none());
         assert_eq!(cw, EmuWords::Buffer([31, 30]));
         let cs_read = push_sgprs_read(&moved.compute);
@@ -12407,6 +16199,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             stored_buffers: None,
+            read_buffers: Default::default(),
         }
     }
 
@@ -12432,7 +16225,7 @@ mod store_range_tests {
         let ps = reading(0..=31, Stage::Pixel);
         assert_eq!(push_sgprs_read(&ps) & 0xffff_ffff, 0xffff_ffff);
         let (moved, _, vw, ps_moved) =
-            place_emulation_words(emu, &ps, false).expect("places past the pixel shader's");
+            place_emulation_words(emu, &ps, false, false).expect("places past the pixel shader's");
         let (ps2, buf) = ps_moved.expect("the pixel shader lends words");
         assert_eq!(buf.from, [31, 30, 29, 28]);
         assert_eq!(buf.ptr, [31, 30]);
@@ -12443,6 +16236,23 @@ mod store_range_tests {
         spirv_val(&ps2, "ps_lends_words");
         let vs_read = push_sgprs_read(&moved.vertex);
         assert_eq!(vs_read, 1 << 29 | 1 << 28, "{vs_read:#x}");
+    }
+
+    #[test]
+    fn pair_address_falls_back_to_sgpr_hi_when_pair_hi_user_is_zero() {
+        use strata_shader::resource::Origin;
+        let origin = Origin::Pair {
+            lo: Box::new(Origin::User(5)),
+            hi: Box::new(Origin::User(25)),
+        };
+        let mut sgprs = [0u32; 32];
+        sgprs[5] = 0x04fd_0c40;
+        let mut hi = [0u32; 32];
+        hi[5] = 3;
+        SGPR_HI.with(|c| c.set(hi));
+        let got = TitleMemory::pair_address_into(&origin, &sgprs, &mut |_, _| false);
+        SGPR_HI.with(|c| c.set([0u32; 32]));
+        assert_eq!(got, Some(0x0000_0003_04fd_0c40));
     }
 
     #[test]
@@ -12536,7 +16346,7 @@ mod draw_stats {
     use std::collections::HashSet;
     use std::sync::Mutex;
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             crate::envx::var("STRATA_DRAW_STATS")
@@ -12573,6 +16383,24 @@ mod draw_stats {
         let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let seen = g.get_or_insert_with(HashSet::new);
         seen.len() < 80 && seen.insert(hash)
+    }
+
+    /// `STRATA_DRAW_STATS_TARGET=<hex base,...>`: only draws with one of
+    /// these colour target bases are sampled (no list: every draw).
+    pub(super) fn target_ok(mut bases: impl Iterator<Item = u64>) -> bool {
+        static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        let list = LIST.get_or_init(|| {
+            crate::envx::var("STRATA_DRAW_STATS_TARGET")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|t| {
+                            u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        list.is_empty() || bases.any(|b| list.contains(&b))
     }
 
     /// Pixel shaders already sampled.
@@ -12619,12 +16447,11 @@ mod draw_stats {
     static TRAIL: Mutex<Option<Vec<(u64, bool, [u32; 3], Option<(u64, u64)>)>>> = Mutex::new(None);
     /// The reset by its SPIR-V hash (compiler version 35 and before) ...
     const ARGS_RESET: u64 = 0x60d7_e3d5_60db_ccbc;
-    /// ... and by the title's own shader hash, which no compiler version
-    /// changes (`BatchCullInitArgs`, DarlingLucia `indirect.rs`).
+    /// ... And by the title's own shader hash, which no compiler version
+    /// changes.
     const ARGS_RESET_TITLE: u64 = 0x9146_291b_38ea_9ce1;
 
-    /// The culling chain's programs DarlingLucia names by title hash
-    /// (`indirect.rs` BOUNDED), for the trail.
+    /// The culling chain's programs named by title hash, for the trail.
     fn title_name(title: u64) -> Option<&'static str> {
         Some(match title {
             0x9146_291b_38ea_9ce1 => "BatchCullInitArgs",
@@ -12642,22 +16469,115 @@ mod draw_stats {
         match crate::hang_guard::title_of_spirv(spirv) {
             Some(t) => match title_name(t) {
                 Some(n) => n.to_string(),
-                None => format!("t:{t:016x}"),
+                None => {
+                    crate::hang_guard::name_of_title(t).unwrap_or_else(|| format!("t:{t:016x}"))
+                }
             },
             None => format!("{spirv:016x}"),
         }
     }
 
-    /// The CPU view of a cull program's indirect record as it is
-    /// recorded (DarlingLucia `indirect.rs`: `BatchCullMeshlets` is
-    /// `Bound::Cpu`, the title's CPU writes its record).
+    /// The CPU view of a cull program's indirect record as it is recorded.
+    /// Records read again once the GPU has long finished the work that
+    /// wrote them: the view at record time is stale by design (the title's
+    /// culls run on the GPU after the CPU records the list).
+    static LATER: Mutex<Vec<(std::time::Instant, String, u64)>> = Mutex::new(Vec::new());
+
+    /// Queues `va` (3 dwords) to be read again after a few seconds.
+    pub(super) fn read_later(label: String, va: u64) {
+        if !on() || va == 0 {
+            return;
+        }
+        // Some of every ten seconds: the first world frame alone filled a
+        // plain count (run G243), and later frames were never seen.
+        static WINDOW: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+        {
+            let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let (start, n) = w.get_or_insert((now, 0));
+            if now.duration_since(*start).as_secs() >= 10 {
+                (*start, *n) = (now, 0);
+            }
+            *n += 1;
+            if *n > 40 {
+                return;
+            }
+        }
+        LATER.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::time::Instant::now(),
+            label,
+            va,
+        ));
+    }
+
+    /// Logs the records queued by [`read_later`] that are at least 3 s old,
+    /// as `read` (a CPU read of title memory) sees them now.
+    pub(super) fn reread(read: impl Fn(u64) -> Option<Vec<u32>>) {
+        if !on() {
+            return;
+        }
+        let due: Vec<(String, u64)> = {
+            let mut l = LATER.lock().unwrap_or_else(|e| e.into_inner());
+            if l.is_empty() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            let mut due = Vec::new();
+            l.retain(|(t, label, va)| {
+                if now.duration_since(*t) >= std::time::Duration::from_secs(3) {
+                    due.push((label.clone(), *va));
+                    false
+                } else {
+                    true
+                }
+            });
+            due
+        };
+        for (label, va) in due {
+            crate::crash::log_line(&format!(
+                "cull args later: {label} record 0x{va:x} now {:?}",
+                read(va)
+            ));
+        }
+    }
+
+    /// Logs what the depth pyramid holds, every fifteen seconds and eight
+    /// times at most, as a meshlet cull (`hash`) is about to read it.
+    pub(super) fn note_pyramid(
+        hash: u64,
+        runner: &strata_gpu::runner::ComputeRunner,
+        textures: &Mutex<strata_gpu::texture::TextureCache>,
+    ) {
+        static LAST: Mutex<(Option<std::time::Instant>, u32)> = Mutex::new((None, 0));
+        if !on()
+            || !crate::cull_first::name_of_spirv(hash).is_some_and(|n| n.contains("CullMeshlets"))
+        {
+            return;
+        }
+        {
+            let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if l.1 >= 8 || l.0.is_some_and(|t| t.elapsed().as_secs() < 15) {
+                return;
+            }
+            *l = (Some(std::time::Instant::now()), l.1 + 1);
+        }
+        let Ok(textures) = textures.try_lock() else {
+            return;
+        };
+        for line in textures.chain_ranges(runner, 4) {
+            crate::crash::log_line(&format!("cull pyramid: {line}"));
+        }
+    }
+
     pub(super) fn note_cull_args(hash: u64, va: u64, count: u32, words: Option<Vec<u32>>) {
         if !on() {
             return;
         }
-        let Some(name) = crate::cull_first::name_of_spirv(hash).filter(|n| n.contains("Cull")) else {
+        let Some(name) = crate::cull_first::name_of_spirv(hash).filter(|n| n.contains("Cull"))
+        else {
             return;
         };
+        read_later(name.clone(), va);
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 120 {
             return;
@@ -12665,6 +16585,192 @@ mod draw_stats {
         crate::crash::log_line(&format!(
             "cull args: {name} ({hash:016x}) record 0x{va:x} x{count} CPU view {words:?}"
         ));
+    }
+
+    /// The passes that decide which tiles the lighting shades and with which
+    /// permutation (run G240: every permutation had zero groups and the lit
+    /// scene stayed black while the G-buffer had geometry).
+    const LIGHT_PASSES: [&str; 7] = [
+        "MaterialTiles",
+        "GenerateMaterialMasks",
+        "PrescalarizeLightLoop",
+        "PrescalarizedLightMask",
+        "SetShadowMaskIndirectArgs",
+        "ClusterLights",
+        "LightGrid",
+    ];
+
+    /// How bright a compute pass that has just been recorded left the scene
+    /// (a stored `R16G16B16A16_SFLOAT` image of 720 lines or more): over
+    /// about one world frame, 20 s after the first such pass, so the log says
+    /// which pass lights it and which leave it black (run G253: 260 passes a
+    /// frame wrote the lit scene and it held 3e-5 at most).
+    fn lit_pass(
+        runner: &strata_gpu::runner::ComputeRunner,
+        mem: &super::TitleMemory<'_>,
+        textures: &strata_gpu::texture::TextureCache,
+        entry: &super::PipelineEntry,
+        sgprs: &[u32; 32],
+        groups: Option<[u32; 3]>,
+        args_va: u64,
+    ) {
+        type Seen = std::collections::HashMap<u64, (usize, f32, f32, usize)>;
+        const MOST: u32 = 400;
+        static STATE: Mutex<Option<(std::time::Instant, u32, Seen)>> = Mutex::new(None);
+        let stored = entry.images.iter().filter_map(|(u, _)| {
+            if u.kind != strata_shader::resource::ResourceKind::StorageImage {
+                return None;
+            }
+            let t = super::TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut |a, d| {
+                mem.dwords_into(a, d)
+            })?;
+            let d = strata_shader::descriptor::ImageDescriptor::decode(t);
+            (d.format == 71 && d.height >= 720).then_some(d.base_address)
+        });
+        let bases: std::collections::BTreeSet<u64> = stored.collect();
+        if bases.is_empty() {
+            return;
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (began, n, seen) =
+            state.get_or_insert_with(|| (std::time::Instant::now(), 0, Seen::new()));
+        if began.elapsed().as_secs() < 20 || *n >= MOST {
+            return;
+        }
+        *n += 1;
+        let name = crate::cull_first::name_of_spirv(entry.spirv_hash).unwrap_or_default();
+        let groups = groups.map_or_else(|| mem.dwords(args_va, 3), |g| Some(g.to_vec()));
+        if let Err(e) = runner.flush_batch() {
+            crate::crash::log_line(&format!("lit pass {name}: {e}"));
+            return;
+        }
+        for base in bases {
+            for img in textures.images_by_base(base) {
+                let texels = img.width as usize * img.height as usize;
+                if img.format != ash::vk::Format::R16G16B16A16_SFLOAT {
+                    continue;
+                }
+                let Ok(px) = runner.read_image(img, texels * 8) else {
+                    continue;
+                };
+                let now = crate::scene_view::hdr_level(&px);
+                let was = seen.insert(base, now);
+                crate::crash::log_line(&format!(
+                    "lit pass #{n} {name} ({:016x}) groups {groups:?} into {base:#x}: {}",
+                    entry.spirv_hash,
+                    if was == Some(now) {
+                        "no change".to_string()
+                    } else {
+                        format!(
+                            "lit {}/{texels} mean {:e} max {:e} not finite {}",
+                            now.0, now.1, now.2, now.3
+                        )
+                    }
+                ));
+            }
+        }
+    }
+
+    /// What a pass of [`LIGHT_PASSES`] that has just been recorded read and
+    /// left behind: every image and every stored buffer it names at a fixed
+    /// place, with how much of it is not zero. Its runs 1, 2, 4, ... 64.
+    pub(super) fn light_pass(
+        runner: &strata_gpu::runner::ComputeRunner,
+        mem: &super::TitleMemory<'_>,
+        textures: &strata_gpu::texture::TextureCache,
+        entry: &super::PipelineEntry,
+        sgprs: &[u32; 32],
+        groups: Option<[u32; 3]>,
+        args_va: u64,
+    ) {
+        if !on() {
+            return;
+        }
+        lit_pass(runner, mem, textures, entry, sgprs, groups, args_va);
+        let Some(name) = crate::cull_first::name_of_spirv(entry.spirv_hash)
+            .filter(|n| LIGHT_PASSES.iter().any(|p| n.contains(p)))
+        else {
+            return;
+        };
+        static RUNS: Mutex<Option<std::collections::HashMap<u64, u32>>> = Mutex::new(None);
+        let run = {
+            let mut g = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g
+                .get_or_insert_default()
+                .entry(entry.spirv_hash)
+                .or_insert(0);
+            *n += 1;
+            *n
+        };
+        if !run.is_power_of_two() || run > 64 {
+            return;
+        }
+        if let Err(e) = runner.flush_batch() {
+            crate::crash::log_line(&format!("light pass {name}: {e}"));
+            return;
+        }
+        let mut out = match groups {
+            Some(g) => format!("groups {g:?}"),
+            None => format!("groups at {args_va:#x} {:?}", mem.dwords(args_va, 3)),
+        };
+        // The view constants every one of them reads: the V# at 0x1640 of the
+        // table in s4 (screen and tile counts from byte 8 on).
+        let hi = super::SGPR_HI.with(|c| c.get())[4];
+        let table = (u64::from(hi) << 32) | u64::from(sgprs[4]);
+        let view = mem
+            .dwords(table + 0x1640, 4)
+            .and_then(|w| super::buffer_range([w[0], w[1], w[2], w[3]]))
+            .map(|(base, _)| (base, mem.dwords(base, 12)));
+        out.push_str(&format!("; view constants {view:x?}"));
+        for u in entry.stored_buffers.iter().flat_map(|s| &s.uses) {
+            let w = super::TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut |a, d| {
+                mem.dwords_into(a, d)
+            });
+            let Some((base, len)) = w.and_then(super::buffer_range) else {
+                out.push_str(&format!("; buffer from {} unknown", u.resource));
+                continue;
+            };
+            let words = mem.dwords(base, (len.min(65536) / 4) as usize);
+            let some = words
+                .as_ref()
+                .map(|w| w.iter().filter(|&&x| x != 0).count());
+            out.push_str(&format!(
+                "; writes buffer {base:#x}+{len:#x}: not zero {some:?}, first {:x?}",
+                words.as_ref().map(|w| &w[..w.len().min(12)])
+            ));
+        }
+        for (u, _) in &entry.images {
+            let t = super::TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut |a, d| {
+                mem.dwords_into(a, d)
+            });
+            let Some(t) = t else {
+                out.push_str(&format!("; {:?} from {} unknown", u.kind, u.resource));
+                continue;
+            };
+            let d = strata_shader::descriptor::ImageDescriptor::decode(t);
+            out.push_str(&format!(
+                "; {:?} {:#x} f{} {}x{}",
+                u.kind, d.base_address, d.format, d.width, d.height
+            ));
+            for img in textures.images_by_base(d.base_address) {
+                let bytes = strata_gpu::images::element_bytes(img.format);
+                let texels = img.width as usize * img.height as usize;
+                if bytes == 0 {
+                    continue;
+                }
+                match runner.read_image(img, texels * bytes) {
+                    Ok(pix) => {
+                        let some = pix
+                            .chunks_exact(bytes)
+                            .filter(|p| p.iter().any(|&b| b != 0))
+                            .count();
+                        out.push_str(&format!(" [{:?} {some}/{texels} not zero]", img.format));
+                    }
+                    Err(e) => out.push_str(&format!(" [{:?} {e}]", img.format)),
+                }
+            }
+        }
+        crate::crash::log_line(&format!("light pass {name} run {run}: {out}"));
     }
 
     pub(super) fn note_dispatch(
@@ -12676,10 +16782,9 @@ mod draw_stats {
         if !on() {
             return;
         }
-        // The culling chain's order as Strata runs it (DarlingLucia names
-        // the programs): the init must come before the culls it resets.
-        if let Some(name) = crate::cull_first::name_of_spirv(hash).filter(|n| n.contains("Cull"))
-        {
+        // The culling chain's order as Strata runs it: the init must come
+        // before the culls it resets.
+        if let Some(name) = crate::cull_first::name_of_spirv(hash).filter(|n| n.contains("Cull")) {
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 200 {
@@ -12763,26 +16868,211 @@ mod draw_stats {
             return;
         }
         let mut g = STORES.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= 8192 {
+        if g.len() >= 131_072 {
             g.pop_front();
         }
         g.push_back((hash, base, len));
     }
 
-    fn producer(va: u64) -> String {
+    /// `STRATA_WATCH_WRITES=<lo hex>-<hi hex>`: every copy or fill whose
+    /// destination meets [lo, hi) is logged with its source and the first
+    /// dwords there (first 400).
+    pub(super) fn watch_write(
+        kind: &str,
+        dst: u64,
+        len: u64,
+        src: Option<u64>,
+        mem: &super::TitleMemory<'_>,
+    ) {
+        static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+        let Some((lo, hi)) = *RANGE.get_or_init(|| {
+            let v = crate::envx::var("STRATA_WATCH_WRITES").ok()?;
+            let (a, b) = v.trim().split_once('-')?;
+            Some((
+                u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?,
+                u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).ok()?,
+            ))
+        }) else {
+            return;
+        };
+        if dst >= hi || dst.saturating_add(len) <= lo {
+            return;
+        }
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 400 {
+            return;
+        }
+        let data = src.and_then(|s| mem.dwords(s, (len / 4).clamp(1, 8) as usize));
+        crate::crash::log_line(&format!(
+            "watch write: {kind} {dst:#x}+{len:#x} from {src:x?} data {data:x?}"
+        ));
+    }
+
+    /// Pseudo pass hashes for stores that are not a shader's.
+    pub(super) const COPY_BUFFER: u64 = 0xc0b7_0000_0000_0001;
+    pub(super) const COPY_MEMORY: u64 = 0xc0b7_0000_0000_0002;
+    pub(super) const FILL_MEMORY: u64 = 0xc0b7_0000_0000_0003;
+    /// The window past a raw-store base a store is taken to reach.
+    const RAW_WINDOW: u64 = 4 * 1024 * 1024;
+
+    /// A dispatch or draw that stores through addresses it builds: each
+    /// 64-bit user-SGPR pair pointing into title memory, and each such pair
+    /// in the first 64 dwords of the tables those point at, is noted as a
+    /// window `hash` may write (marked by the top bit of the length, so the
+    /// producer lookup can say "raw").
+    pub(super) fn note_raw_store(hash: u64, sgprs: &[u32; 32], mem: &super::TitleMemory<'_>) {
+        if !on() {
+            return;
+        }
+        let ptr = |lo: u32, hi: u32| {
+            let v = u64::from(lo) | (u64::from(hi) << 32);
+            ((0x1_0000..0x7f00_0000_0000).contains(&v) && v & 3 == 0).then_some(v)
+        };
+        let mut bases = Vec::new();
+        for i in 0..31 {
+            if let Some(v) = ptr(sgprs[i], sgprs[i + 1]) {
+                bases.push(v);
+                if let Some(t) = mem.dwords(v, 64) {
+                    for j in 0..63 {
+                        if let Some(w) = ptr(t[j], t[j + 1]) {
+                            bases.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        bases.sort_unstable();
+        bases.dedup();
+        for b in bases.into_iter().take(256) {
+            note_store(hash, b, RAW_WINDOW | RAW_MARK);
+        }
+    }
+    const RAW_MARK: u64 = 1 << 62;
+
+    static RECENT_CS: Mutex<std::collections::VecDeque<(u64, [u32; 3], usize)>> =
+        Mutex::new(std::collections::VecDeque::new());
+
+    pub(super) fn record_recent_cs(hash: u64, groups: [u32; 3], images: usize) {
+        let mut g = RECENT_CS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 24 {
+            g.pop_front();
+        }
+        g.push_back((hash, groups, images));
+    }
+
+    pub(super) fn recent_cs_summary() -> String {
+        let g = RECENT_CS.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter()
+            .rev()
+            .take(16)
+            .map(|(h, gr, ni)| {
+                let name = pass_name(*h);
+                format!("{name}:{gr:?}/i{ni}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub(super) fn producer_near(va: u64, radius: u64) -> String {
+        let g = STORES.lock().unwrap_or_else(|e| e.into_inner());
+        let lo = va.saturating_sub(radius);
+        let hi = va.saturating_add(radius);
+        let mut hits: Vec<String> = g
+            .iter()
+            .rev()
+            .filter(|&&(_, b, l)| b < hi && b.saturating_add(l) > lo && l <= 0x10_0000)
+            .take(5)
+            .map(|&(h, b, l)| format!("{}:[{b:#x}+{l:#x}]", pass_name(h)))
+            .collect();
+        hits.dedup();
+        hits.join(", ")
+    }
+
+    pub(super) fn producer(va: u64) -> String {
         let g = STORES.lock().unwrap_or_else(|e| e.into_inner());
         let hits: Vec<String> = g
             .iter()
             .rev()
-            .filter(|&&(_, b, l)| va >= b && va < b.saturating_add(l))
-            .take(3)
-            .map(|&(h, b, l)| format!("{h:016x} [0x{b:x}+0x{l:x}]"))
+            .filter(|&&(_, b, l)| va >= b && va < b.saturating_add(l & !RAW_MARK))
+            .take(6)
+            .map(|&(h, b, l)| {
+                let kind = match h {
+                    COPY_BUFFER => "CopyBufferRegion".to_string(),
+                    COPY_MEMORY => "CopyMemory".to_string(),
+                    FILL_MEMORY => "FillMemory".to_string(),
+                    _ => format!("{h:016x} {}", pass_name(h)),
+                };
+                let raw = if l & RAW_MARK != 0 { " raw" } else { "" };
+                format!("{kind}{raw} [0x{b:x}+0x{:x}]", l & !RAW_MARK)
+            })
             .collect();
         if hits.is_empty() {
             "none tracked".into()
         } else {
             hits.join(", ")
         }
+    }
+
+    /// The first words behind each address in a sampled mesh draw's root
+    /// arguments, as the CPU and as the GPU see them: different means a stale
+    /// GPU import, both zero means nothing was put there (G238: a direct draw
+    /// with real indices and every vertex attribute zero).
+    pub(super) fn log_roots(
+        runner: &strata_gpu::runner::ComputeRunner,
+        mem: &super::TitleMemory<'_>,
+        entry: &super::PipelineEntry,
+        ms: &super::StageSgprs,
+    ) {
+        let remap = if entry.ms_user_data_remap.is_empty() {
+            &entry.user_data_remap
+        } else {
+            &entry.ms_user_data_remap
+        };
+        let mut out = String::new();
+        for r in remap {
+            let super::UserDataSource::RootSlot {
+                slot, src_dword: 0, ..
+            } = r.source
+            else {
+                continue;
+            };
+            let s = usize::from(r.dst_sgpr);
+            // A full address in two SGPRs, or a table's low half and the
+            // high half kept beside it.
+            let two = remap.iter().any(|o| {
+                usize::from(o.dst_sgpr) == s + 1
+                    && matches!(o.source, super::UserDataSource::RootSlot { slot: t, src_dword: 1, .. } if t == slot)
+            });
+            let hi = if two && s < 31 {
+                ms.sgprs[s + 1]
+            } else {
+                ms.hi[s]
+            };
+            let at = (u64::from(hi) << 32) | u64::from(ms.sgprs[s]);
+            let found = mem.uma.and_then(|u| {
+                let u = u.lock().unwrap_or_else(|e| e.into_inner());
+                Some((u.buffer_at(at)?, u.console_va_of(at)?))
+            });
+            let Some(((buf, off, left), va)) = found else {
+                out.push_str(&format!("; s{s} root {slot} {at:#x} unmapped"));
+                continue;
+            };
+            let gpu = runner
+                .read_buffer_region(buf, off & !3, left.min(32) & !3)
+                .ok()
+                .map(|b| {
+                    b.chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect::<Vec<_>>()
+                });
+            let cpu = mem.dwords(va & !3, (left.min(32) / 4) as usize);
+            let same = if cpu == gpu { "same" } else { "DIFFERENT" };
+            out.push_str(&format!(
+                "; s{s} root {slot} {at:#x} = title {va:#x} (real {}) {same} cpu {cpu:x?} gpu {gpu:x?}",
+                crate::phys_section::has_real_slot(va, 1)
+            ));
+        }
+        crate::crash::log_line(&format!("draw stats: mesh roots{out}"));
     }
 
     pub(super) fn log_mesh(
@@ -12795,7 +17085,7 @@ mod draw_stats {
             let va = LAST_CLAMP.get();
             let (src, cnt, mode) = LAST_SRC.get();
             format!(
-                "clamped args {:?} from {:?} at 0x{src:x} written by {} (mode {mode}, count {:?}, budget used {:?})",
+                "clamped args {:?} from {:?} at 0x{src:x} written by {} (mode {mode}, count {:?}, budget used {:?} x 64)",
                 // The CPU view of the scratch: G136 read zeros for args the
                 // draw had used, and reading the buffer on the GPU here hung
                 // G137's render thread, so it is not trusted for zeros.
@@ -12981,5 +17271,52 @@ mod draw_stats {
             s[9],
             s[10]
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod copy_readable_tests {
+    #[test]
+    fn a_read_of_device_numbers_nothing_is_mapped_at_fails() {
+        let mut out = [1u8; 256];
+        // SAFETY: `out` has 256 bytes; the range is only asked for.
+        assert!(!unsafe { super::copy_readable(0x8_ffff_0000, false, out.as_mut_ptr(), 256) });
+        // SAFETY: as above; the first pages are never mapped.
+        assert!(!unsafe { super::copy_readable(0x1000, false, out.as_mut_ptr(), 256) });
+        let from = [7u8; 256];
+        // SAFETY: both have 256 bytes.
+        assert!(unsafe {
+            super::copy_readable(from.as_ptr() as u64, false, out.as_mut_ptr(), 256)
+        });
+        assert_eq!(out, from);
+        out = [0; 256];
+        // SAFETY: as above, and `from` is live.
+        assert!(unsafe { super::copy_readable(from.as_ptr() as u64, true, out.as_mut_ptr(), 256) });
+        assert_eq!(out, from);
+    }
+
+    /// Checked against direct reads of a descriptor's size; run by hand.
+    #[test]
+    #[ignore]
+    fn bench_checked_read() {
+        // Below `TITLE_FROM`, as the hosts of the descriptor heaps are.
+        let from =
+            strata_gpu::uma::os_alloc_host_pages_below(strata_gpu::uma::TITLE_FROM - 1, 4096, true);
+        assert!(!from.is_null());
+        let mut out = [0u8; 32];
+        for owned in [false, true] {
+            let start = std::time::Instant::now();
+            for i in 0..1_000_000usize {
+                let at = from as u64 + (i % 64 * 32) as u64;
+                let at = std::hint::black_box(at);
+                // SAFETY: `out` has 32 bytes and `at` is inside `from`.
+                assert!(unsafe { super::copy_readable(at, owned, out.as_mut_ptr(), 32) });
+                std::hint::black_box(&out);
+            }
+            println!(
+                "owned {owned}: {:?} per read (at {from:p})",
+                start.elapsed() / 1_000_000
+            );
+        }
     }
 }

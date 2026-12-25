@@ -41,6 +41,10 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub const WAIT_WORKER: Duration = Duration::from_secs(10);
 /// Maximum wait for a non-worker thread (e.g., draw thread) before deferring.
 pub const WAIT_OTHER: Duration = Duration::from_millis(1000);
+/// How long a background worker waits for other compiles to give their memory
+/// back while system commit is under the floor. Compiling regardless after
+/// [`WAIT_WORKER`] is what let commit run out (runs G236 and G238).
+pub const WAIT_WORKER_COMMIT: Duration = Duration::from_secs(120);
 
 /// Snapshot of host physical and commit memory headroom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,7 +418,7 @@ impl CompileMemoryGuard {
     {
         self.ensure_sampler();
         let (lock, cv) = &*self.state;
-        let deadline = Instant::now() + timeout;
+        let began = Instant::now();
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         loop {
@@ -436,12 +440,17 @@ impl CompileMemoryGuard {
                     CompileVerdict::Commit => running > 0,
                 };
                 if blocked {
-                    let now = Instant::now();
-                    if now >= deadline {
+                    let limit = if verdict == CompileVerdict::Commit && timeout >= WAIT_WORKER {
+                        timeout.max(WAIT_WORKER_COMMIT)
+                    } else {
+                        timeout
+                    };
+                    let left = limit.saturating_sub(began.elapsed());
+                    if left.is_zero() {
                         guard.deferred_count += 1;
                         return None;
                     }
-                    let wait = (deadline - now).min(SAMPLE_INTERVAL);
+                    let wait = left.min(SAMPLE_INTERVAL);
                     let (g, _) = cv
                         .wait_timeout(guard, wait)
                         .unwrap_or_else(|e| e.into_inner());
@@ -617,20 +626,65 @@ mod tests {
 /// runtime sets it: the title's allocations, its physical pages).
 pub static MEMORY_NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
 
-/// The device's instance and physical device, for [`heap_budget_note`].
-pub static BUDGET_DEVICE: std::sync::OnceLock<(ash::Instance, ash::vk::PhysicalDevice)> =
-    std::sync::OnceLock::new();
+/// The device's instance and physical device, for [`heap_budget_note`]:
+/// those of the newest runner, until it goes ([`forget_budget_device`]).
+static BUDGET_DEVICE: std::sync::RwLock<Option<(ash::Instance, ash::vk::PhysicalDevice)>> =
+    std::sync::RwLock::new(None);
+
+pub(crate) fn note_budget_device(instance: &ash::Instance, pdev: ash::vk::PhysicalDevice) {
+    *BUDGET_DEVICE.write().unwrap_or_else(|e| e.into_inner()) = Some((instance.clone(), pdev));
+}
+
+/// `instance` is about to be destroyed; waits for a query of it to end.
+pub(crate) fn forget_budget_device(instance: &ash::Instance) {
+    let mut device = BUDGET_DEVICE.write().unwrap_or_else(|e| e.into_inner());
+    if device
+        .as_ref()
+        .is_some_and(|d| d.0.handle() == instance.handle())
+    {
+        *device = None;
+    }
+}
 
 /// "; VRAM used/budget MiB, system heap used/budget MiB" from
 /// `VK_EXT_memory_budget` (empty before the device exists).
+/// Bytes in use and the budget of memory type `ty`'s heap; with `None` of
+/// the largest heap in system memory, the one title memory is imported in.
+pub fn heap_figures(ty: Option<u32>) -> Option<(u64, u64)> {
+    use ash::vk;
+    let device = BUDGET_DEVICE.read().unwrap_or_else(|e| e.into_inner());
+    let (instance, pdev) = device.as_ref()?;
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: as in [`heap_budget_note`].
+    unsafe { instance.get_physical_device_memory_properties2(*pdev, &mut props) };
+    let props = props.memory_properties;
+    let heap = match ty {
+        Some(ty) => props.memory_types_as_slice().get(ty as usize)?.heap_index as usize,
+        None => {
+            props
+                .memory_heaps_as_slice()
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .max_by_key(|(_, h)| h.size)?
+                .0
+        }
+    };
+    let figures = (budget.heap_usage[heap], budget.heap_budget[heap]);
+    (figures.1 != 0).then_some(figures)
+}
+
 pub fn heap_budget_note() -> String {
     use ash::vk;
-    let Some((instance, pdev)) = BUDGET_DEVICE.get() else {
+    let device = BUDGET_DEVICE.read().unwrap_or_else(|e| e.into_inner());
+    let Some((instance, pdev)) = device.as_ref() else {
         return String::new();
     };
     let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
     let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-    // SAFETY: a valid physical device of a live instance; plain queries.
+    // SAFETY: a valid physical device of an instance that lives while the
+    // lock is held; plain queries.
     unsafe { instance.get_physical_device_memory_properties2(*pdev, &mut props) };
     let heaps = props.memory_properties.memory_heaps_as_slice().to_vec();
     let mut s = String::new();

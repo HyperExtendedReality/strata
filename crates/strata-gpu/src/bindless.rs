@@ -42,10 +42,22 @@ struct SlotRecord {
     last_used_frame: u64,
 }
 
-/// Number of frames a freed bindless slot is held before it can be returned to
-/// the free list, ensuring all in-flight command lists referencing it have
-/// been submitted and retired.
+/// Minimum number of frames a freed bindless slot is held before it can be
+/// returned to the free list, ensuring in-flight command lists referencing it
+/// have been submitted and retired.
 pub const SLOT_FREE_FRAME_HOLD: u64 = 3;
+
+/// Computes the swapchain-depth- and frame-generation-aware bindless slot
+/// retirement hold (`max(swapchain_buffers, 3) + 1 + frame_gen`).
+#[inline]
+pub const fn slot_free_frame_hold(swapchain_buffers: u64, frame_gen_active: bool) -> u64 {
+    let base = if swapchain_buffers > SLOT_FREE_FRAME_HOLD {
+        swapchain_buffers
+    } else {
+        SLOT_FREE_FRAME_HOLD
+    };
+    base + 1 + if frame_gen_active { 1 } else { 0 }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DeferredSlotFree {
@@ -374,11 +386,22 @@ impl BindlessManager {
         current_frame: u64,
         completed_fence: u64,
     ) -> Vec<BindlessSlot> {
+        self.reclaim_retired_frees_with_hold(current_frame, completed_fence, SLOT_FREE_FRAME_HOLD)
+    }
+
+    /// Reclaims deferred-free slots held for at least `min_frame_hold` frames
+    /// (see [`slot_free_frame_hold`]) once their GPU `retire_fence` completes.
+    pub fn reclaim_retired_frees_with_hold(
+        &mut self,
+        current_frame: u64,
+        completed_fence: u64,
+        min_frame_hold: u64,
+    ) -> Vec<BindlessSlot> {
         let mut reclaimed = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.deferred_frees.len());
         while let Some(entry) = self.deferred_frees.pop_front() {
             let frames_elapsed = current_frame.saturating_sub(entry.freed_frame);
-            if frames_elapsed >= SLOT_FREE_FRAME_HOLD && completed_fence >= entry.retire_fence {
+            if frames_elapsed >= min_frame_hold && completed_fence >= entry.retire_fence {
                 self.free_slots.push(entry.slot);
                 reclaimed.push(entry.slot);
             } else {

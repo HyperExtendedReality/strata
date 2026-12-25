@@ -13,7 +13,7 @@
 //!   atomic OR merge across all 64 lanes).
 //! - `lane_local_pcs` remain per-lane `Ty::Bool` values in registers.
 
-use std::collections::HashSet;
+use crate::fast_hash::HashSet;
 
 use crate::rdna2::{DecodedInst, Inst, Operand};
 
@@ -44,7 +44,8 @@ pub fn analyze_wave_liveness(program: &[DecodedInst]) -> WaveAnalysis {
     }
 
     // Build PC -> index map and CFG successors for iterative backward dataflow.
-    let mut pc_to_idx = std::collections::HashMap::with_capacity(program.len());
+    let mut pc_to_idx =
+        crate::fast_hash::HashMap::with_capacity_and_hasher(program.len(), Default::default());
     for (idx, di) in program.iter().enumerate() {
         pc_to_idx.insert(di.pc, idx);
     }
@@ -188,13 +189,12 @@ pub fn analyze_wave_liveness(program: &[DecodedInst]) -> WaveAnalysis {
     result
 }
 
-/// The console wave size of programs whose container said it (record flags
-/// bit 5, [`crate::container::FSSM_RECORD_WAVE32`]), by their code words.
-/// [`analyze_wave_liveness`] can only guess it: `s_cbranch_execz` alone made
-/// a wave32 program "wave64", so a wave32 mesh program took its wave index
-/// as `tid >> 6` and counted `v_mbcnt` over a 64-lane host wave (vodka
-/// reads the flag: `larp-shader/src/native.rs`, `lane_index`).
-static CONSOLE_WAVE: std::sync::RwLock<Option<std::collections::HashMap<u64, u32>>> =
+/// The console wave size of programs whose container said it (record flags bit
+/// 5, [`crate::container::FSSM_RECORD_WAVE32`]), by their code words.
+/// [`analyze_wave_liveness`] can only guess it: `s_cbranch_execz` alone made a
+/// wave32 program "wave64", so a wave32 mesh program took its wave index as `tid
+/// >> 6` and counted `v_mbcnt` over a 64-lane host wave.
+static CONSOLE_WAVE: std::sync::RwLock<Option<crate::fast_hash::HashMap<u64, u32>>> =
     std::sync::RwLock::new(None);
 
 /// Records `words`' console wave size (32 or 64).
@@ -370,8 +370,8 @@ pub fn is_partial_sgpr_overwrite(mnemonic: &str) -> bool {
         || mnemonic.starts_with("s_movreld")
 }
 
-/// Maps a 3D workgroup thread into a consecutive 32-thread console subgroup
-/// ticket (`xcl_x_thread`) so NVIDIA non-consecutive 2D/3D waves stay ordered.
+/// Maps a 3D workgroup thread into a consecutive 32-thread console subgroup ticket
+/// so NVIDIA non-consecutive 2D/3D waves stay ordered.
 pub const fn workgroup_wave_ticket_3d(local_id: [u32; 3], wg_size: [u32; 3]) -> (u32, u32) {
     let linear = local_id[0] + wg_size[0] * (local_id[1] + wg_size[1] * local_id[2]);
     (linear / 32, linear % 32)

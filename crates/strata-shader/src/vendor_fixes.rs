@@ -3,11 +3,11 @@
 //! Consolidates five targeted shader-compiler fixes:
 //! 1. **Per-dword record-constant clamping** (`Strata-xmem`): clamps per-dword
 //!    record-constant byte/dword offsets to prevent face tearing on OOB reads.
-//! 2. **Exact host float forms on NVIDIA** (`foxhound`): preserves exact IEEE-754
+//! 2. **Exact host float forms on NVIDIA**: preserves exact IEEE-754
 //!    `f32` bit patterns (`NoContraction` / denormal preservation / signed zero).
-//! 3. **GPU particle emitter widening** (`foxhound`): widens 16-bit particle
+//! 3. **GPU particle emitter widening**: widens 16-bit particle
 //!    emitter counters and ring-buffer indices to 32-bit arithmetic.
-//! 4. **AMD 64-bit integer compare on dwords** (`klbf-lab`): lowers 64-bit
+//! 4. **AMD 64-bit integer compare on dwords**: lowers 64-bit
 //!    signed/unsigned integer compares into exact `(lo, hi)` 32-bit dword compares.
 //! 5. **DXR 1.1 BVH4 `tri1` / OBB interior GI lift** (`Strata-Fast`): decodes
 //!    BVH4 `tri1` leaf nodes and transforms rays into OBB local space for
@@ -56,7 +56,7 @@ pub fn clamp_record_constant_loads(module: &mut SsaModule, max_record_bytes: u32
     clamped
 }
 
-/// 2. Exact host float forms on NVIDIA (`foxhound`).
+/// 2. Exact host float forms on NVIDIA.
 ///
 /// Controls whether floating-point constants and arithmetic preserve exact
 /// IEEE-754 bit representations (no contraction, no FTZ on subnormals, signed
@@ -94,7 +94,7 @@ pub const fn exact_host_float_bits(bits: u32, cfg: NvidiaExactFloatConfig) -> u3
     bits
 }
 
-/// 3. GPU particle emitter widening (`foxhound`).
+/// 3. GPU particle emitter widening.
 ///
 /// Widens a 16-bit particle emitter count and stride into 32-bit unsigned
 /// arithmetic so high-density emitters exceeding 65,535 particles do not wrap.
@@ -116,7 +116,7 @@ pub const fn widen_particle_ring_slot(head_u16: u16, lane_offset: u32, ring_capa
     ((head_u16 as u32).wrapping_add(lane_offset)) % ring_capacity
 }
 
-/// 4. AMD 64-bit integer compare on dwords (`klbf-lab`).
+/// 4. AMD 64-bit integer compare on dwords.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Int64CmpOp {
     Eq,
@@ -670,7 +670,7 @@ pub fn instrument_bindless_feedback(module: &mut SsaModule, cfg: BindlessFeedbac
     count
 }
 
-/// 7. Widened translation for GPU particle emitters from models (`foxhound`).
+/// 7. Widened translation for GPU particle emitters from models.
 ///
 /// Returns true for model-based GPU particle emitters (such as
 /// `GpuParticleEmit:CS_Emit_Dynamic_Model`) that should be widened to wave64
@@ -722,7 +722,7 @@ pub const fn pack_4ch_integer_store_word(channels: [u32; 4], bits_per_ch: u8, si
     out
 }
 
-/// 9. Wave32-on-Wave64 per-half integer add reduction (`klbf-lab`).
+/// 9. Wave32-on-Wave64 per-half integer add reduction.
 ///
 /// Computes independent 32-lane reductions for the lower half (`lanes[0..32]`)
 /// and upper half (`lanes[32..64]`) so wave32 shaders running on wave64 hardware
@@ -740,7 +740,7 @@ pub const fn wave32_on_wave64_per_half_ballot(active: u64) -> (u32, u32) {
     (active as u32, (active >> 32) as u32)
 }
 
-/// 10. UAV `atomicBinOp` result carried across split compute dispatches (`xcl`).
+/// 10. UAV `atomicBinOp` result carried across split compute dispatches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitDispatchAtomicCarry {
     pub atomic_result: ValueId,
@@ -754,7 +754,7 @@ pub fn extract_split_dispatch_atomic_carries(
     module: &SsaModule,
     split_block: usize,
 ) -> Vec<SplitDispatchAtomicCarry> {
-    let mut defs: std::collections::HashMap<ValueId, usize> = std::collections::HashMap::new();
+    let mut defs: crate::fast_hash::HashMap<ValueId, usize> = crate::fast_hash::HashMap::default();
     for (bi, blk) in module.blocks.iter().enumerate() {
         if bi >= split_block {
             break;
@@ -766,7 +766,7 @@ pub fn extract_split_dispatch_atomic_carries(
         }
     }
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::fast_hash::HashSet::default();
     let mut carries = Vec::new();
     for (bi, blk) in module.blocks.iter().enumerate().skip(split_block) {
         for inst in &blk.insts {

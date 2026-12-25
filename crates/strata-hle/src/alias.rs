@@ -99,12 +99,11 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Tripwire window in milliseconds from `STRATA_DS_TRIPWIRE` / `XCL_DS_TRIPWIRE` (seconds).
+/// Tripwire window in milliseconds from `STRATA_DS_TRIPWIRE` (seconds).
 pub fn tripwire_window_ms() -> u64 {
     static WIN: OnceLock<u64> = OnceLock::new();
     *WIN.get_or_init(|| {
         crate::envx::var("STRATA_DS_TRIPWIRE")
-            .or_else(|_| crate::envx::var("XCL_DS_TRIPWIRE"))
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|&s| s > 0.0)

@@ -54,7 +54,7 @@ impl Operand {
             245 => Self::InlineFloat((-2.0f32).to_bits()),
             246 => Self::InlineFloat(4.0f32.to_bits()),
             247 => Self::InlineFloat((-4.0f32).to_bits()),
-            248 => Self::InlineFloat(std::f32::consts::FRAC_1_PI.to_bits()),
+            248 => Self::InlineFloat(0x3e22_f983), // 1 / (2 * pi),
             253 => Self::Scc,
             255 => Self::Literal(literal.unwrap_or(0)),
             256..=511 => Self::Vgpr((code - 256) as u8),
@@ -295,6 +295,13 @@ pub fn sample_variant(op: u32) -> Option<(SampleMode, bool, bool)> {
     }
 }
 
+/// Whether an `image_atomic_*` works on 64-bit texels: its data mask names
+/// two dwords a value (four for a compare-swap). The title's software hair
+/// keeps depth and strand in one such texel (`CS_VisHair`).
+pub fn wide_image_atomic(op: AtomicOp, dmask: u8) -> bool {
+    dmask == if op == AtomicOp::CmpSwap { 0xf } else { 0x3 }
+}
+
 /// Atomic memory operation kind for `buffer_atomic_*` and `global_atomic_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AtomicOp {
@@ -310,6 +317,10 @@ pub enum AtomicOp {
     Or,
     Xor,
 }
+
+/// `Inst::BufferLoad` / `BufferStore::typed_format` of `buffer_*_format_*`:
+/// the V#'s own format (`MTBUF`'s is 7 bits, so never this).
+pub const VSHARP_FORMAT: u8 = 0xff;
 
 /// Decoded RDNA2 instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -733,6 +744,8 @@ pub enum Inst {
         /// Address components (derivatives, coordinates, LOD, clamp, bias)
         /// are halves, packed two per VGPR.
         a16: bool,
+        /// `_g16`: derivative components are packed 16-bit halves independent of `a16`.
+        g16: bool,
         /// The texel comes back as halves, packed two per VGPR.
         d16: bool,
     },
@@ -826,6 +839,10 @@ pub enum Inst {
         src1: Operand,
         src2: Operand,
         swap_halves: bool,
+        /// OP_SEL[0]: a lane EXEC has off is read all the same.
+        fetch_inactive: bool,
+        /// OP_SEL[1]: such a lane reads as 0; else the old value stays.
+        bound_ctrl: bool,
     },
     DsBpermuteB32 {
         dst: u8,
@@ -973,6 +990,8 @@ pub enum Inst {
     /// modifiers (the extra dword); `inner` reads `Vgpr(src0)` as given.
     LaneMod {
         m: LaneMod,
+        /// `inner` holds the encoded sources the other way round (`v_subrev`).
+        rev: bool,
         inner: Box<Inst>,
     },
     /// A VOP1/VOP2/VOPC op promoted to VOP3 with source/output modifiers
@@ -1068,6 +1087,8 @@ pub enum Inst {
         vsrc: [u8; 4],
         done: bool,
         compr: bool,
+        /// `vm` (valid mask, bit 12): pixel export masks lanes by `EXEC`.
+        vm: bool,
     },
 }
 
@@ -1087,8 +1108,8 @@ pub struct DecodedInst {
 pub fn nsa_addresses(
     words: &[u32],
     decoded: &[DecodedInst],
-) -> std::collections::HashMap<usize, Vec<u8>> {
-    let mut out = std::collections::HashMap::new();
+) -> crate::fast_hash::HashMap<usize, Vec<u8>> {
+    let mut out = crate::fast_hash::HashMap::default();
     for di in decoded {
         let Some(&w) = words.get(di.pc) else { continue };
         if (w >> 26) != 0b1111_00 || di.len_dw <= 2 {
@@ -1478,7 +1499,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             let s0 = (w & 0x1ff) as u16;
             // Operandless VOP1 ops (`v_nop`, `v_pipeflush`, `v_clrexcp`) ignore
             // SRC0, so their length stays 1 dword even when `s0` matches a
-            // literal/SDWA/DPP sentinel (ref: larp-amd 4385d73).
+            // literal/SDWA/DPP sentinel.
             if matches!(op, 0x00 | 0x1b | 0x41) {
                 Inst::Valu {
                     op: ValuOp::Nop,
@@ -1491,7 +1512,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             } else {
                 let (src0, lane_mod) = vop_src0(words, pc, s0, &mut len)?;
                 let inner = decode_vop1(op, dst, src0, src0_raw(src0, s0), w, pc)?;
-                wrap_lane_mod(inner, lane_mod)
+                wrap_lane_mod(inner, lane_mod, false)
             }
         } else if (w >> 25) == 0b0111_110 {
             // VOPC
@@ -1499,8 +1520,17 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             let s0 = (w & 0x1ff) as u16;
             let v1 = ((w >> 9) & 0xff) as u8;
             let (src0, lane_mod) = vop_src0(words, pc, s0, &mut len)?;
-            let inner = decode_vopc(op, None, src0, Operand::Vgpr(v1), w, pc)?;
-            wrap_lane_mod(inner, lane_mod)
+            // SDWA compares name their mask register in the extra dword (SDST
+            // [14:8], SD [15]); without it they write VCC.
+            let sdst = match lane_mod {
+                Some(LaneMod::Sdwa { .. }) => {
+                    let ext = words[pc + 1];
+                    ((ext >> 15) & 1 != 0).then_some(((ext >> 8) & 0x7f) as u8)
+                }
+                _ => None,
+            };
+            let inner = decode_vopc(op, sdst, src0, vop_src1(words, pc, v1, lane_mod), w, pc)?;
+            wrap_lane_mod(inner, lane_mod, false)
         } else if (w >> 31) == 0 {
             // VOP2
             let op = (w >> 25) & 0x3f;
@@ -1551,8 +1581,16 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                 }
             } else {
                 let (src0, lane_mod) = vop_src0(words, pc, s0, &mut len)?;
-                let inner = decode_vop2(op, dst, src0, Operand::Vgpr(v1), None, w, pc)?;
-                wrap_lane_mod(inner, lane_mod)
+                let inner = decode_vop2(
+                    op,
+                    dst,
+                    src0,
+                    vop_src1(words, pc, v1, lane_mod),
+                    None,
+                    w,
+                    pc,
+                )?;
+                wrap_lane_mod(inner, lane_mod, matches!(op, 0x05 | 0x27))
             }
         } else if (w >> 26) == 0b1100_10 {
             // VINTRP (32-bit): VSRC[7:0] ATTRCHAN[9:8] ATTR[15:10] OP[17:16] VDST[25:18]
@@ -1624,14 +1662,58 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                 opsel,
             };
             let has_mods = abs != 0 || neg != 0 || clamp || omod != 0;
-            let promoted = |inner: Inst| match inner {
+            // `v_subrev_*` is kept as the subtraction with its sources
+            // swapped, so their modifiers swap too.
+            let swap = |m: u8| (m & 4) | ((m & 1) << 1) | ((m >> 1) & 1);
+            let mods = if matches!(op, 0x105 | 0x127) {
+                Vop3Mods {
+                    abs: swap(abs),
+                    neg: swap(neg),
+                    ..mods
+                }
+            } else {
+                mods
+            };
+            // A 16-bit compare picks its halves by OP_SEL, as SDWA does.
+            let halves = |inner: Inst| match inner {
+                Inst::VCmp { ty, .. } | Inst::VCmpx { ty, .. }
+                    if opsel & 3 != 0
+                        && matches!(ty, CmpType::F16 | CmpType::I16 | CmpType::U16) =>
+                {
+                    let sel = |i: u8| 4 + ((opsel >> i) & 1);
+                    let bit = |m: u8, i: u8| (m >> i) & 1 != 0;
+                    Inst::LaneMod {
+                        m: LaneMod::Sdwa {
+                            dst_sel: 6,
+                            dst_unused: 0,
+                            src0_sel: sel(0),
+                            src0_sext: false,
+                            src0_neg: bit(neg, 0),
+                            src0_abs: bit(abs, 0),
+                            src1_sel: sel(1),
+                            src1_sext: false,
+                            src1_neg: bit(neg, 1),
+                            src1_abs: bit(abs, 1),
+                            clamp: false,
+                            omod: 0,
+                        },
+                        rev: false,
+                        inner: Box::new(inner),
+                    }
+                }
+                _ => inner,
+            };
+            let promoted = |inner: Inst| match halves(inner) {
+                inner @ Inst::LaneMod { .. } => inner,
                 // Ops that read the modifiers themselves.
-                Inst::Valu { .. } | Inst::VFmaF32 { .. } | Inst::Unlowered { .. } => inner,
-                _ if has_mods => Inst::Vop3Mod {
+                inner @ (Inst::Valu { .. } | Inst::VFmaF32 { .. } | Inst::Unlowered { .. }) => {
+                    inner
+                }
+                inner if has_mods => Inst::Vop3Mod {
                     mods,
                     inner: Box::new(inner),
                 },
-                _ => inner,
+                inner => inner,
             };
 
             if op < 0x100 {
@@ -1667,6 +1749,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                         dst,
                         attr: (w1 & 0x3f) as u8,
                         chan: ((w1 >> 6) & 3) as u8,
+                        attr_high: (w1 >> 8) & 1 != 0,
                         last: op == 0x35a,
                         high: ((opsel >> 3) & 1) != 0,
                         mods,
@@ -1730,6 +1813,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                         src1,
                         src2,
                         swap_halves: false,
+                        fetch_inactive: opsel & 1 != 0,
+                        bound_ctrl: opsel & 2 != 0,
                     },
                     0x378 => Inst::VPermlane16 {
                         dst,
@@ -1737,6 +1822,8 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                         src1,
                         src2,
                         swap_halves: true,
+                        fetch_inactive: opsel & 1 != 0,
+                        bound_ctrl: opsel & 2 != 0,
                     },
                     _ => match crate::alu::vop3(op) {
                         Some(vop) => valu(vop),
@@ -2116,13 +2203,47 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             };
             match op {
                 _ if lds => unlowered(Encoding::Mubuf, op, w, pc)?,
-                0x00..=0x03 | 0x0c..=0x0f | 0x80..=0x83 => Inst::BufferLoad {
+                0x00..=0x03 => Inst::BufferLoad {
                     dst: vdata,
-                    count: if (op & 0x0f) < 4 {
-                        ((op & 3) + 1) as u8
-                    } else {
-                        count(op)
+                    count: (op & 3) as u8 + 1,
+                    vaddr,
+                    srsrc,
+                    soffset,
+                    offset,
+                    offen,
+                    idxen,
+                    typed_format: Some(VSHARP_FORMAT),
+                },
+                0x04..=0x07 => Inst::BufferStore {
+                    vdata,
+                    count: (op & 3) as u8 + 1,
+                    vaddr,
+                    srsrc,
+                    soffset,
+                    offset,
+                    offen,
+                    idxen,
+                    typed_format: Some(VSHARP_FORMAT),
+                },
+                // `buffer_{load,store}_format_d16_*`, and `..._d16_hi_x`.
+                0x26 | 0x27 | 0x80..=0x87 => Inst::Ext(ExtInst::TypedD16 {
+                    mem: Mem::Buffer {
+                        vaddr,
+                        srsrc,
+                        soffset,
+                        offset,
+                        offen,
+                        idxen,
                     },
+                    store: matches!(op, 0x27 | 0x84..=0x87),
+                    vdata,
+                    count: if op < 0x80 { 1 } else { (op & 3) as u8 + 1 },
+                    format: VSHARP_FORMAT,
+                    high: op < 0x80,
+                }),
+                0x0c..=0x0f => Inst::BufferLoad {
+                    dst: vdata,
+                    count: count(op),
                     vaddr,
                     srsrc,
                     soffset,
@@ -2131,13 +2252,9 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     idxen,
                     typed_format: None,
                 },
-                0x04..=0x07 | 0x1c..=0x1f | 0x84..=0x87 => Inst::BufferStore {
+                0x1c..=0x1f => Inst::BufferStore {
                     vdata,
-                    count: if (op & 0x0f) < 8 {
-                        ((op & 3) + 1) as u8
-                    } else {
-                        count(op)
-                    },
+                    count: count(op),
                     vaddr,
                     srsrc,
                     soffset,
@@ -2215,6 +2332,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     vdata,
                     count: (op & 3) as u8 + 1,
                     format,
+                    high: false,
                 }),
                 0x0 => Inst::BufferLoad {
                     dst: vdata,
@@ -2498,6 +2616,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                 },
                 op if sample_variant(op).is_some() => {
                     let (mode, offset, clamp) = sample_variant(op).expect("checked");
+                    let g16 = matches!(op, 0xa2 | 0xa3 | 0xaa | 0xab | 0xb2 | 0xb3 | 0xba | 0xbb);
                     Inst::ImageSample {
                         dst,
                         addr_vgpr,
@@ -2509,6 +2628,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                         offset,
                         clamp,
                         a16,
+                        g16,
                         d16,
                     }
                 }
@@ -2545,8 +2665,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             // them.
             let soff_reg = match soffset {
                 0x7d | 0x7f => None,
-                // SGPRs, VCC (106/107), M0 and EXEC_LO: any scalar register,
-                // as in XSEmu (`isa/decode.rs` `smem`); `0x7f` stays null.
+                // SGPRs, VCC (106/107), M0 and EXEC_LO: any scalar register; `0x7f` stays null.
                 0..=107 | 0x7c | 0x7e => Some(soffset as u8),
                 _ => None,
             };
@@ -2652,6 +2771,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             let target = ((w >> 4) & 0x3f) as u8;
             let compr = ((w >> 10) & 1) != 0;
             let done = ((w >> 11) & 1) != 0;
+            let vm = ((w >> 12) & 1) != 0;
             let vsrc = [
                 (w1 & 0xff) as u8,
                 ((w1 >> 8) & 0xff) as u8,
@@ -2664,6 +2784,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                 vsrc,
                 done,
                 compr,
+                vm,
             }
         } else {
             return Err(DecodeError::Unsupported {
@@ -2699,7 +2820,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
     Ok(out)
 }
 
-fn branch_target(inst: &Inst) -> Option<usize> {
+pub fn branch_target(inst: &Inst) -> Option<usize> {
     match *inst {
         Inst::SBranch { target_dw }
         | Inst::SCBranchExecz { target_dw }
@@ -2749,6 +2870,17 @@ fn vop_src0(
     Ok((Operand::from_src9(s0, None), None))
 }
 
+/// `VSRC1` of a VOP2 / VOPC word: a VGPR, or what SDWA's S1 bit makes of the
+/// same code, an SGPR or inline constant.
+fn vop_src1(words: &[u32], pc: usize, v1: u8, m: Option<LaneMod>) -> Operand {
+    match m {
+        Some(LaneMod::Sdwa { .. }) if words[pc + 1] >> 31 != 0 => {
+            Operand::from_src9(u16::from(v1), None)
+        }
+        _ => Operand::Vgpr(v1),
+    }
+}
+
 /// The raw 9-bit code `decode_vop1` wants for `v_readfirstlane_b32`.
 fn src0_raw(src0: Operand, s0: u16) -> u16 {
     match src0 {
@@ -2757,10 +2889,11 @@ fn src0_raw(src0: Operand, s0: u16) -> u16 {
     }
 }
 
-fn wrap_lane_mod(inner: Inst, m: Option<LaneMod>) -> Inst {
+fn wrap_lane_mod(inner: Inst, m: Option<LaneMod>, rev: bool) -> Inst {
     match m {
         Some(m) => Inst::LaneMod {
             m,
+            rev,
             inner: Box::new(inner),
         },
         None => inner,
@@ -2951,8 +3084,11 @@ fn decode_vopc(
         0xd0..=0xd7 => (INT[lo3], CmpType::U32, true),
         0xe0..=0xe7 => (INT[lo3], CmpType::U64, false),
         0xf0..=0xf7 => (INT[lo3], CmpType::U64, true),
-        0xc8..=0xcf | 0xe8..=0xef => (FLOAT[lo4], CmpType::F16, false),
-        0xd8..=0xdf | 0xf8..=0xff => (FLOAT[lo4], CmpType::F16, true),
+        // The 16-bit ones are split: f..o here, u..tru 0x20 above.
+        0xc8..=0xcf => (FLOAT[lo3], CmpType::F16, false),
+        0xd8..=0xdf => (FLOAT[lo3], CmpType::F16, true),
+        0xe8..=0xef => (FLOAT[8 + lo3], CmpType::F16, false),
+        0xf8..=0xff => (FLOAT[8 + lo3], CmpType::F16, true),
         _ => return unlowered(Encoding::Vopc, op, word, offset),
     };
     Ok(if x {
@@ -3244,6 +3380,12 @@ pub mod encode {
         mimg(0x08, 1, dmask, addr, data, rsrc, 0)
     }
 
+    /// `image_atomic_umax v[data..], v[addr..addr+1], s[rsrc..+7] dim:2D`:
+    /// one dword a texel (`dmask` 1) or two as one 64-bit value (3).
+    pub fn image_atomic_umax_2d(data: u8, addr: u8, rsrc: u8, dmask: u8) -> [u32; 2] {
+        mimg(0x17, 1, dmask, addr, data, rsrc, 0)
+    }
+
     /// Any MIMG sample / gather opcode with any `dim`.
     pub fn image_sample_op(
         op: u32,
@@ -3393,6 +3535,35 @@ pub mod encode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 16-bit float compares are not where their low four bits say:
+    /// `0xc8..` are the ordered ones, false on a NaN.
+    #[test]
+    fn half_compares_keep_what_they_say_of_a_nan() {
+        let op = |code: u32| {
+            let word = (0b0111_110 << 25) | (code << 17) | (3 << 9) | 0x104;
+            match decode_program(&[word]).unwrap()[0].inst {
+                Inst::VCmp { op, ty, .. } | Inst::VCmpx { op, ty, .. } => {
+                    assert_eq!(ty, CmpType::F16);
+                    op
+                }
+                ref other => panic!("{other:?}"),
+            }
+        };
+        for (code, want) in [
+            (0xc8, CmpOp::F),
+            (0xc9, CmpOp::Lt),
+            (0xca, CmpOp::Eq),
+            (0xcf, CmpOp::O),
+            (0xd9, CmpOp::Lt),
+            (0xe8, CmpOp::U),
+            (0xe9, CmpOp::Nge),
+            (0xed, CmpOp::Neq),
+            (0xfe, CmpOp::Nlt),
+        ] {
+            assert_eq!(op(code), want, "{code:#x}");
+        }
+    }
 
     #[test]
     fn s_buffer_load_takes_an_sgpr_soffset() {

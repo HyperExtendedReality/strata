@@ -192,6 +192,23 @@ fn reflect_signatures(
     })
 }
 
+/// The colour targets a pixel shader writes integers to, as
+/// `BuildOptions::ps_output_kinds` has them: two bits a target, 1 unsigned,
+/// 2 signed.
+pub fn integer_targets(ps: &[u8]) -> u16 {
+    signature_part(ps, *b"OSG1")
+        .iter()
+        .filter(|e| e.register < 8 && e.semantic_name.eq_ignore_ascii_case("SV_Target"))
+        .fold(0, |kinds, e| {
+            let kind = match e.component_type {
+                1 | 4 => 1,
+                2 | 5 => 2,
+                _ => 0,
+            };
+            kinds | kind << (2 * e.register)
+        })
+}
+
 /// The elements of a container's signature part `fourcc` (`ISG1`, `OSG1`),
 /// read directly (console containers carry stripped bitcode).
 pub fn signature_part(bytes: &[u8], fourcc: [u8; 4]) -> Vec<DxSignatureElement> {

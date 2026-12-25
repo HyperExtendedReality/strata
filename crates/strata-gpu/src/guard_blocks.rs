@@ -1,12 +1,10 @@
 //! Title writes to memory that cannot be write-watched, found by 64 KiB
 //! blocks left read-only after the GPU's copy took them.
 //!
-//! Windows records writes (`MEM_WRITE_WATCH`) only for memory reserved with
-//! it, and title memory at fixed addresses is not: XMem reservations are
-//! committed into placeholders, which do not take the flag. Such memory is
-//! Tier 1 (the GPU reads it over the bus) unless something else says what
-//! the title wrote. This is that something, as CNF-Larp's `watch.rs` does
-//! for its physical-page views:
+//! Windows records writes (`MEM_WRITE_WATCH`) only for memory reserved with it, and title memory at
+//! fixed addresses is not: XMem reservations are committed into placeholders, which do not take the
+//! flag. Such memory is Tier 1 (the GPU reads it over the bus) unless something else says what the
+//! title wrote. This is that something, for physical-page views:
 //!
 //! - A [`GuardedRange`] covers one committed host range in 64 KiB blocks
 //!   (the console's page; finer blocks cost more checks than they save).

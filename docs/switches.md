@@ -13,6 +13,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_UNCAPPED_PRESENT`: Disable present-rate capping (`1`/`0`).
 - `STRATA_VSYNC`: Override vertical sync (`1`/`0`).
 - `STRATA_OUTPUT`: Override output resolution (`WIDTHxHEIGHT`).
+- `STRATA_BLACK_WATCH`: Reports single black frames with the exposure, planes and skipped draws (default on; `0`: off).
+- `STRATA_PRESENT_AHEAD`: The title records its next frame while the card draws the last one (default on; `0`: each Present waits for the card).
 - `STRATA_FRAMES_AHEAD`: Maximum swapchain frames in flight.
 - `STRATA_UPSCALE`: Enable/select temporal upscaling mode.
 - `STRATA_UPSCALER`: Select upscaler backend (`dlss`, `fsr`, `xess`, `slang`).
@@ -52,7 +54,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SAFE`: Enable safe mode (conservative defaults).
 - `STRATA_KEEP_AWAKE`: Prevent OS sleep/screensaver while running.
 - `STRATA_SKIP_BINK`: Skip Bink movies: `1` those that do not loop, `all` every one (menu backgrounds stay dark). Applies to the title's own Bink DLL too.
-- `STRATA_SKIP_INTRO`: `1` skips the title's 4K intro movie (first movie, 3840x2160, 450 frames), straight to the menu (MiniXS `LARP_SKIP_INTRO`; default: it plays).
+- `STRATA_SKIP_INTRO`: `1` skips the title's 4K intro movie (first movie, 3840x2160, 450 frames), straight to the menu (default: it plays).
 - `STRATA_CLOSED_CAPTIONS`: Force closed captions on/off.
 - `STRATA_BACKGROUND`: Allow running while unfocused.
 
@@ -69,6 +71,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_ALLOC`: Allocator mode override.
 - `STRATA_WC_BAR`: Enable write-combined ReBAR/BAR direct mapping (`1`/`0`).
 - `STRATA_OOM_ABORT`: Abort immediately on OOM instead of recovering.
+- `STRATA_PAGE_STARTS`: Look for texture blocks written over the starts of streamed objects and put the bytes back (default on; `log`: only say so; `0`: off).
+- `STRATA_UNKNOWN_LAYOUT`: Console textures the title gives no layout (default: tiled SW_4KB_S, as the console; `linear`: as before, with copies behind the allocation left out and logged).
+- `STRATA_TEX_MEMO`: `0` works out the image of every texture bound anew, instead of giving the last answer while nothing happened to its memory (`strata_gpu::texture`, `texture_memo.rs`).
+- `STRATA_TABLE_SKIP`: Read descriptor tables without waiting for shaders whose stores have proved to leave them alone (default on; `0`: always wait).
 - `STRATA_POOL_MOVE`: Enable live texture pool defragmentation (`1`/`0`).
 - `STRATA_BINDLESS_FEEDBACK`: Enable shader-side bindless read feedback (`1`/`0`).
 - `STRATA_TEXTURE_BUDGET_MB`: Texture pool budget in MiB.
@@ -94,7 +100,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_PERSIST_ALL_PSOS`: Persist all compiled PSOs to disk.
 - `STRATA_PIPELINE_EAGER`: Bounded eager pipeline compilation count.
 - `STRATA_EAGER_PSO`: Translate each D3D12 pipeline state when the title creates it, instead of at the first submission that binds it (default off; identical creations share one translation either way).
-- `STRATA_EAGER_COMPUTE`: Compute pipelines are translated and compiled on the translator threads as the title creates them, listed by an earlier run or not (MiniXS `pipeline/make.rs`; the title creates them before its world, and one first made at its dispatch holds the submitting thread). Default on; `0` makes an unlisted one at its first dispatch.
+- `STRATA_EAGER_COMPUTE`: Compute pipelines are translated and compiled on the translator threads as the title creates them, listed by an earlier run or not (the title creates them before its world, and one first made at its dispatch holds the submitting thread). Default on; `0` makes an unlisted one at its first dispatch.
 - `STRATA_PIPELINE_FORECAST`: Enable predictive scene-order pipeline forecasting.
 - `STRATA_FORECAST_SEGMENT`: Pipeline forecast segment size.
 - `STRATA_FORECAST_SIBLINGS`: Pipeline forecast sibling lookahead count.
@@ -107,6 +113,9 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_HOST_FLOAT`: Use host float semantics where applicable.
 - `STRATA_LEGACY_MUL_PLAIN`: Lower legacy mul without subnormal flush.
 - `STRATA_MED3_CLAMP`: Enable `v_med3` denorm/signed-zero clamp.
+- `STRATA_MESH_STREAM`: `0` lets the CPU reserve each emulated indirect mesh draw's memory for a guessed group count (at least 512), not the GPU for the real one.
+- `STRATA_MESH_AHEAD`: `0` records each emulated mesh draw's passes right before it, not grouped ahead of the render pass.
+- `STRATA_PER_LANE_LOADS`: `1` does not pass the results of scalar loads through the first lane (compute and mesh programs of wave64; for comparing register use).
 - `STRATA_MINMAX_NONZERO`: Enable min/max non-zero clamping.
 - `STRATA_LDS_BOUNDS`: Enable LDS bounds checking.
 - `STRATA_LOOP_GUARD_LIMIT`: Maximum loop iteration guard limit.
@@ -143,10 +152,11 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_INDIRECT_MAX_GROUPS`: Maximum dispatch groups allowed by indirect guard.
 - `STRATA_SUBMIT_SPLIT`: Enable submission pipelining split.
 - `STRATA_SERIAL_LISTS`: Force serial command list execution.
+- `STRATA_BURY_LAG`: How many submissions later than it could a freed import or large buffer is destroyed (default 16; suits 32 GB of RAM or less). Lower values give memory back sooner and risk losing the device in memory still in use.
 - `STRATA_BATCH_SUBMIT`: Batch eligible draws and dispatches during command-list replay (default off). Direct compute-only lists with at least two image-free dispatches can use one command buffer and one descriptor set. Mixed lists submit multiple command buffers together and can reuse completed buffers. Replay waits before CPU reads of indirect arguments, predicates and descriptor tables, before wrapping the scratch arena for root spills or vertex tables, and at list completion.
 - `STRATA_MAX_BATCH_OPS`: Maximum deferred operations recorded into one open batch command buffer before auto-flushing (default `1024`, clamped to `64..=4096`).
 - `STRATA_PERSISTENT_SETS`: Keep each written image/sampler descriptor set (set 0) and hand it back to every later draw or dispatch that binds the same views, samplers and image classes, instead of allocating and writing about 200 descriptors per draw (default on, `0` writes one per use; up to 192 sets are kept, least recently used unused sets are evicted, and destroying a view or sampler drops the sets naming it).
-- `STRATA_DEFER_WRITE_BACK`: Defer render-target and storage-image copies to title memory (default off). Replay settles overlapping image writes before a different texture view, a known vertex or index range, or CPU reads of descriptor tables, indirect arguments and predicates. Replay settles all deferred images before a shader that can access raw memory, because shader addresses may be dynamic. Write-back publishes the written range to any overlapping VRAM mirror. Raw shader stores to mirrors still need explicit CPU readback.
+- `STRATA_DEFER_WRITE_BACK`: Defer render-target and storage-image copies to title memory (default on; `0` disables). Replay settles overlapping image writes before a different texture view, a known vertex or index range, or CPU reads of descriptor tables, indirect arguments and predicates, and `ID3D12Resource::Map` settles the range it may read. A title that reads a render target through a pointer it mapped earlier, after only a fence wait, is not settled. Replay settles all deferred images before a shader that can access raw memory, because shader addresses may be dynamic. Write-back publishes the written range to any overlapping VRAM mirror. Raw shader stores to mirrors still need explicit CPU readback.
 - `STRATA_GUARDED_MIRRORS`: Give committed XMem reservation chunks a VRAM copy whose title writes are found by 64 KiB blocks left read-only after each upload (a write fault reopens a block), instead of shaders reading them over the bus (default off; needs the console exception handler, falls back to Tier 1 past the mirror quota; `ReadFile`/`ReadFileEx` open their target blocks first, other system calls writing into armed blocks fail, and CPU reads of shader-written bytes need a readback).
 - `STRATA_RELAY_EACH`: Relay each command list individually.
 - `STRATA_JOIN_CAP`: Maximum joined copy-back piece runs.
@@ -160,7 +170,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 
 ## Ray Tracing & BVH
 
-- `STRATA_RT_MODE`: Ray tracing mode (`off`, `sw`, `hw`).
+- `STRATA_RT_MODE`: Ray tracing mode (`off`, `sw`, `hw`). Off by default: the title sees a card without ray tracing and no ray structures are built; `hw`, `sw`, `native`, `dual`, `on` or `1` turns it on.
 - `STRATA_RT_PRESET`: Runtime RT quality preset (`balanced`, `performance`, `quality`).
 - `STRATA_RT_DIFF`: Enable SW-BVH vs HW-RT differential validator.
 - `STRATA_RAY_QUERY`: Enable hardware `VK_KHR_ray_query` path.
@@ -255,6 +265,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_BATCH_FREE`: Batch dynamic descriptor table releases under a single heap lock (`1`).
 - `STRATA_BIG_DIRECT`: Route large allocations directly to OS virtual memory (`1`).
 - `STRATA_SOFT_PAGES`: Enable full GPU software page-table backing (`1`).
+- `STRATA_WORKING_SET`: `0` leaves the working set's minimum to Windows. By default it is raised to half the PC's memory (2 to 8 GB), so Windows trims other programs before the game.
+- `STRATA_SPANS`: `0` turns off the unbroken device range each title reservation gets (sparse buffer over its 16 MiB imports). GPU buffers that cross from one import into the next then write over unrelated memory.
 - `STRATA_VRAM_LEDGER`: Enable per-owner VRAM and shared system memory ledger (`1`).
 - `STRATA_WINDOWS_BAR_MB`: Single-copy BAR window budget in MiB (e.g. `12288`).
 - `STRATA_CARD_PULL`: Use dedicated copy queue for card-resident title memory reads (`1`).
@@ -274,10 +286,12 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_ADAPTIVE_FPS`: Target FPS for adaptive LOD/FPS governor.
 - `STRATA_AMBIENT`: Override ambient lighting clamp mode.
 - `STRATA_AMBIENT_AIR_PROBES`: Enable bounded air-probe ambient lighting without RT.
+- `STRATA_AMBIENT_FLOOR`: Least ambient light (default `0`: none. A fixed least light made night scenes look like day).
 - `STRATA_AMBIENT_ONCE`: Evaluate ambient clamp once per frame.
 - `STRATA_AMBIENT_RT`: Toggle RT ambient contribution.
 - `STRATA_AMBIENT_SHADE`: Override ambient shading scale.
-- `STRATA_AMBIENT_SPECULAR`: Override ambient specular clamp.
+- `STRATA_AMBIENT_SPECULAR`: Share of the light around that replaces the sky in reflections and fills the rough ones (default `0.6`; `0`: off).
+- `STRATA_AMBIENT_STORE`: Lit surfaces go on lighting the room when the camera turns from them (default on; `0`: only what is on screen does).
 - `STRATA_ARENA_MIRROR_MAX_MB`: Maximum arena mirror budget in MiB.
 - `STRATA_ASK_FIRST`: Query write-watch alongside initial submission steps.
 - `STRATA_A_PULSE_FILE`: Path for live A-pulse telemetry output.
@@ -302,6 +316,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SKIP_COMPUTE_BARRIERS`: Skip compute-to-compute memory barriers between consecutive dispatches unless an explicit resource barrier was recorded (`1`).
 - `STRATA_FORCE_COMPUTE_BARRIERS`: Force a compute-to-compute memory barrier before every consecutive compute dispatch (`1`).
 - `STRATA_FORCE_COMPUTE_BARRIERS`: Force compute-to-compute memory barriers between consecutive dispatches (`1`).
+- `STRATA_DISPATCHES_BESIDE`: The title's dispatches wait only where the title does or Strata recorded other work in between (default on; `0` waits before each).
 - `STRATA_STRICT_COMPUTE_BARRIERS`: Legacy alias for default compute-to-compute barrier emission (`1`).
 - `STRATA_TRACE_UI_TEX`: Log UI texture binding diagnostics (`1`).
 - `STRATA_GLASS_SSR`: Enable screen-space reflections on glass surfaces.
@@ -356,26 +371,51 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_ALLOW_TEARING`: Allow DXGI/Vulkan tearing (VRR/immediate present).
 - `STRATA_BINK_DUMP`: Dump decoded Bink video plane frames for diagnostics.
 - `STRATA_DEAD_OBJECT_GUARD`: Enable (`1`, default) or disable (`0`) dead-object crashguard hooks.
+- `STRATA_NULL_TABLE_GUARD`: Enable (`1`, default) or disable (`0`) the guard that answers "none" when a world component table is missing (run G246), and logs the memory around it.
 - `STRATA_CRASH_REPORT_TIMEOUT_S`: Seconds a crash report may run before the process is ended with the exception code (default `30`; `0` off). Stops a stuck report from freezing the game.
 - `STRATA_LOG_STALL_S`: Seconds one log write may stay stuck before the process is ended with code 1460 (default `60`; `0` off). Log lines are written by a writer thread, so logging threads never wait on stderr.
+- `STRATA_KEEP_AFTER_DEVICE_LOSS`: Keep the process open after the graphics card was lost (`1`); by default Strata writes its report and exits with code `0x887A0005`.
+- `STRATA_TITLE_SHADERS`: Tests only: the folder of shader programs extracted from the title that `material_tiles.rs`, `tiled_lighting_vs.rs`, `skin_blur.rs` and `lit_capture.rs` run on the GPU (default: those tests are skipped).
+- `STRATA_TILE_CAPTURE`: Tests only: a saved lighting draw (`capture-G274/light1-…`) whose G-buffer the material tile test runs on.
+- `STRATA_TILE_THIRD`: Tests only: the file of `STRATA_TILE_CAPTURE` bound as the material tile test's third image (default: the normals).
+- `STRATA_TILE_ID`: Tests only: every pixel of that test's screen holds this one material id instead of the captured ones.
+- `STRATA_REVEAL_CAPTURE`: Tests only: a saved lighting draw whose shadow mask and depth the sun tile test runs on.
+- `STRATA_LIT_CAPTURES`: Tests only: folders of a draw capture, separated by `;`, that `lit_capture.rs` runs a tiled-light shader over (default: skipped).
+- `STRATA_LIT_SHADER`: Tests only: part of the file name of that shader (default `MATERIAL_SKIN`).
+- `STRATA_LIT_OUT`: Tests only: the folder that receives its two targets.
+- `STRATA_LIT_CUT`: Tests only: `pc:a,b,c,d` ends that shader at dword `pc` and shows those four registers.
+- `STRATA_LIT_PROBE`: Tests only: `pc:a,b,c,d` shows those four registers of the lanes that reach dword `pc`, in loops too (`pc:u,a,b,c,d`: as unsigned integers); the others go on.
+- `STRATA_LIT_SPV`: Tests only: the file that receives that shader as SPIR-V; its image bindings are printed.
+- `STRATA_LIT_E5_AS_R32`: Tests only: that shader reads its RGB9E5 images as R32 floats (any value).
+- `STRATA_LIT_MASK`: Tests only: the colour channels it writes, as a decimal mask of 4 bits a target (default `255`).
+- `STRATA_CARD_HOME`: `0` keeps title memory the shaders read in main memory; by default 64 KiB blocks that are read and not changed live in the card's memory, at the same address (`strata_gpu::card_home`).
+- `STRATA_CARD_HOME_MB`: The most card memory those blocks take (default 1024).
+- `STRATA_CARD_HOME_WRITES`: `0` keeps blocks that shaders write in title memory (no card copy, no compare at each batch's end); to measure what that compare costs against reading them over the bus.
+- `STRATA_CS_CAPTURE`: Tests only: folder of a draw capture whose compute program `compute_capture` runs again.
+- `STRATA_CS_SHADER`: Tests only: part of the file name of the program `compute_capture` runs.
+- `STRATA_CS_GROUPS`: Tests only: the dispatch `compute_capture` makes (`x,y,z`).
+- `STRATA_CS_PATCH`: Tests only: `pc:word,word..` (hexadecimal) replaces dwords of that program, to look at a value on the way.
+- `STRATA_CS_OUT`: Tests only: folder that receives the images it stored.
 - `STRATA_TITLE_CRASH_FILTER`: `1` passes a crash on to the title's own crash reporter after Strata's report (default: the process ends with the exception code, since the title's reporter froze the game in boots G8-G10).
 - `STRATA_COMMIT_CENSUS`: Seconds between commit census lines (private commit by title, heaps and other allocations; default `60`, `0` off).
-- `STRATA_COMMIT_RETRY`: A commit Windows refuses for its commit limit (error 1455, page file too small) is asked again up to 12 times within 10 s while a growing page file lifts the limit, instead of failing at once (default on, `0` off; from clancy-larp). Successful commits cost nothing more.
+- `STRATA_COMMIT_RETRY`: A commit Windows refuses for its commit limit (error 1455, page file too small) is asked again up to 12 times within 10 s while a growing page file lifts the limit, instead of failing at once (default on, `0` off). Successful commits cost nothing more.
 - `STRATA_OWNER_CHECK`: Debug (`1`): claims every range `XMemVirtualAlloc` hands the title and reports a range handed out over a live claim, a release nothing claimed, and a physical page freed while still shown; a crash report names each register's owner and claims released there lately (`owner check:` / `owner of reg` lines).
-- `STRATA_PHASE_HOLD`: Hold the title at `frame_render_phases_create` (Series X 1.0.2.1 build, title+0x1D87EF0) until every queued pipeline is made, feeding its hang watchdog meanwhile (default on, `0` off; from vodka `render_phases_create`).
+- `STRATA_PHASE_HOLD`: Hold the title at `frame_render_phases_create` (Series X 1.0.2.1 build, title+0x1D87EF0) until every queued pipeline is made, feeding its hang watchdog meanwhile (default on, `0` off).
 - `STRATA_PHASE_HOLD_S`: The longest that hold lasts, in seconds (default `1800`).
 - `STRATA_COMPILE_SCREEN`: Draw the compile screen (headline, `made / of` and a bar) over 8-bit frames while pipelines are queued (default on, `0` off).
 - `STRATA_PSO_YIELD`: Pipeline precompile workers pause while the title's thread builds a compute pipeline (`1`; default off, so the pool keeps building).
 - `STRATA_SPIRV_DUMP`: Debug: writes the SPIR-V of the named shader hashes next to the cache (`spirv-<hash>.bin` / `.txt`).
 - `STRATA_SUBMIT_SITES`: Debug (`1`): times each waited submission by its call stack and logs the costliest every 15 s (`waited submit:` lines).
+- `STRATA_PROBE_RT`: Debug (`1`): once a minute, reads back every render target that fed the picture and logs what it holds. Stops the picture for almost a second each time.
 - `STRATA_REPLAY_PROFILE`: Debug: samples the replay thread every N ms (`2` is a good value): leaf, inclusive and fence-wait caller chains every 15 s (`replay profile` lines), named from the build's PDB.
 - `STRATA_ALIAS_WRITE_BACK`: What happens to a rendered image's owed bytes when a different resource (another base, size or texel size) is bound over the same memory: dropped (default, D3D12 placed-resource aliasing; the image stays cached on the GPU) or `pay` (read back to title memory first, with a GPU wait).
-- `STRATA_GPU_TIMES`: `1` logs every 15 s where the GPU's time went: timestamps where batched work changes shader (vodka's `LARP_CARD_TIMES`), summed by draw/dispatch shader hash, heaviest forty. Needs host query reset.
+- `STRATA_GPU_TIMES`: `1` logs every 15 s where the GPU's time went: timestamps where batched work changes shader (card times), summed by draw/dispatch shader hash, heaviest forty. Needs host query reset.
 - `STRATA_DRAW_STATS`: `1` samples one draw per pixel shader (at most 80) with occlusion and pipeline-statistics queries and logs "draw stats: ..." with samples written; for emulated mesh draws it also logs the clamped indirect arguments, the source record and the first indices and vertices. Diagnostic: slows replay.
+- `STRATA_DRAW_CAPTURE`: Folder to save the title's final composite draw to, 30, 90 and 180 s after the first one: its user data, tables, buffers, images and target, to run the pass again offline.
 - `STRATA_DRAW_STATS_AFTER`: seconds after start before `STRATA_DRAW_STATS` samples (default 120).
 - `STRATA_MESH_EMU_OPEN`: Debug: `1` draws emulated mesh output with culling, depth test and depth bounds off (to tell vertex problems from state problems).
 - `STRATA_DEFERRED_SIGNAL`: `0` makes a queue `Signal` wait for the GPU on the calling thread; by default the fence is completed by a `strata-fence-complete` thread once the work submitted before it finishes.
-- `STRATA_DYN_LOOKUP`: Enable (`1`, default) or disable (`0`) dynamic descriptor-table T# lookup mirroring.
+- `STRATA_DYN_LOOKUP`: Enable (`1`, default) or disable (`0`) looking T#s up by their words as shaders run, in a table in GPU memory whose images are in one shared set of 8,192 per class (needs descriptor indexing; off without it).
 - `STRATA_EXACT_TIMESTAMPS`: Record exact GPU timestamp queries without batching shortcuts.
 - `STRATA_LOCK_EVENTS`: Enable (`1`, default) or disable (`0`) texture lock close write-back hooks.
 - `STRATA_PAGER`: Enable (`1`, default) or disable (`0`) the layer's streaming pager and mip-streaming allocator.
@@ -384,6 +424,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_DISK_CACHE`: Enable (`1`, default) or disable (`0`) persistent on-disk shader translation caching.
 - `STRATA_SHADER_DUMP`: Comma-separated 16-digit hex shader hashes whose title blobs are dumped to `%LOCALAPPDATA%\strata`.
 - `STRATA_STREAM_BUDGET_MB`: Override the streaming memory pool budget in MiB.
+- `STRATA_STREAM_FOLLOW`: `0` keeps the streaming budget fixed instead of lowering it while GPU-usable system memory is short.
 - `STRATA_TEST_DRIVER_CACHE`: Override the Vulkan driver pipeline cache path in tests.
 - `STRATA_TRACE_DYN`: Trace dynamic descriptor lookup requests and bindings.
 - `STRATA_CAR_AIM`: Override KBM vehicle aim binding.
@@ -590,7 +631,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_REBAR_WINDOW_MB`: Resizable BAR upload window size in MiB.
 - `STRATA_RT_HAIR_VB`: Enable ray-tracing hair vertex-buffer handling (`1`).
 - `STRATA_RT_MISS`: Enable ray-tracing reflection miss program (`1`).
-- `STRATA_RT_RESOLVE`: Enable ray-tracing resolve pass (`1`).
+- `STRATA_RT_RESOLVE`: `1` compiles and runs the ray-hit shading programs (`CS_RaytracingResolve_*`) on a GPU without hardware ray tracing. They are left out there by default.
 - `STRATA_RT_SKIN`: Enable ray-tracing skinned geometry pass (`1`).
 - `STRATA_RT_TRACE`: Enable ray-tracing trace pass (`1`).
 - `STRATA_SECTION_MB`: Virtual memory section chunk size in MiB.
@@ -630,10 +671,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_XESS_DIR`: Optional Intel XeSS SDK DLL folder (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`); defaults to `%LOCALAPPDATA%\Strata\sdk\intel`.
 - `STRATA_NO_AUTO_SDK`: Disable automatic on-demand download of missing GPU-vendor upscaler/FG SDK DLLs on startup (`1`).
 - `STRATA_AMD_COMPILE_WORKERS`: Override the default AMD concurrent pipeline-compile worker cap (`8`).
-- `STRATA_ACP_FRAME_TICK`: `1` brings back a made-up AcpHal kind-2 message every 128 samples (default off). Kind 2 is "flowgraph completed" and is posted once per flowgraph load, as every sibling does; the ticks made the title free audio mix-group effects its mixer still used (world-load crashes at `+0x4e59ae4` / `+0x4e59bca`).
+- `STRATA_ACP_FRAME_TICK`: `1` brings back a made-up AcpHal kind-2 message every 128 samples (default off). Kind 2 is "flowgraph completed" and is posted once per flowgraph load; the ticks made the title free audio mix-group effects its mixer still used (world-load crashes at `+0x4e59ae4` / `+0x4e59bca`).
 - `STRATA_SCRATCH_RING`: Scratch arenas a queue keeps before a full one is waited for (1..=16, default `4`; `1` is the old flush-and-wait at every full arena).
 - `STRATA_MESH_SCRATCH_VRAM`: Emulated mesh output (GPUs without mesh shaders, RX 580) in VRAM arenas (default on); `0` keeps it in the UMA scratch in system RAM, which the GPU reaches over the bus.
-- `STRATA_MESH_SCRATCH_MB`: Size of one VRAM mesh arena in MiB (32..=1024, default `128`).
+- `STRATA_MESH_SCRATCH_MB`: Size of one VRAM mesh arena in MiB (32..=1024, default `128`, `256` with 5 GiB of VRAM budget).
 - `STRATA_AUDIO_LOCK`: Enable opt-in `VirtualLock` working-set pinning for XAPU audio heap allocations (1 GiB cap; `1`/`true`).
 - `STRATA_IME_DETACH`: Detach Windows IME via `ImmAssociateContextEx` on title windows (`1` default, `0`/`false` disables).
 - `STRATA_CONSOLE`: Console to present as (`series-x`/`series-s`). Unset, the launcher picks from the hardware: Series X needs more than 8 GB of VRAM, 24 GB of RAM and six cores; otherwise Series S (1920x1080 output, 8 GiB title memory).
@@ -641,7 +682,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_RT_HEAP_MB` / `STRATA_TILE_HEAP_MB`: Grow the title's render-target / tile heaps (MB; `0` keeps the title's).
 - `STRATA_SECTION_FILLER`: `0` commits a private zero page for every unmapped 64 KiB slot a GPU import covers in a title reserve-only range (default: all such slots show one shared filler page, no commit).
 - `STRATA_TITLE_FFX`: `1` keeps the title's Series S pick of the console FidelityFX upscaler (default: the title takes its own temporal upscaler, as on Series X).
-- `STRATA_RANGE_ALLOCATOR_FIX`: `0` leaves the title's 16-bit range allocator unfixed (default: its slot ensure runs under the allocator's lock and its free-node check rejects the -1 link, MiniXS #395).
+- `STRATA_RANGE_ALLOCATOR_FIX`: `0` leaves the title's 16-bit range allocator unfixed (default: its slot ensure runs under the allocator's lock and its free-node check rejects the -1 link).
 - `STRATA_TITLE_MEMORY`: Override the title memory budget.
 - `STRATA_OFFLINE`: Run with network services offline (`1`).
 - `STRATA_ASYNC_PIPELINES`: Build pipelines in the background, skipping their work meanwhile (`1`/`0`).
@@ -654,16 +695,51 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_TIMING`: Log shader translation times (`1`).
 - `STRATA_PS_DUMP`: `1` writes each translated pixel shader's decoded program to `ps-<hash>.txt` in the working directory (`STRATA_TRACE_BINK` logs the movie shader's hash).
 - `STRATA_TRACE_BINK`, `STRATA_TRACE_DRAWS`, `STRATA_TRACE_GDK`, `STRATA_TRACE_ORIGINS`, `STRATA_TRACE_PAGES`, `STRATA_TRACE_REMAP`, `STRATA_TRACE_TEX`, `STRATA_TRACE_XRES`: Debug traces (`1`).
-- `STRATA_WATCH` / `STRATA_WATCH_WRITE`: Record Strata's own writes over a range of title memory (`0xADDR:0xLEN`) for crash reports (debug). GPU stores are recorded too: the ranges of a shader's stored V#s (`shader store`, buffers of any size), and for a shader that builds its store addresses, each 64-bit user-SGPR pair pointing into title memory as the start of a 4 MiB window (`shader raw-store base`). A crash report lists the newest 48 records near each register.
+- `STRATA_WATCH` / `STRATA_WATCH_WRITE`: Record Strata's own writes over ranges of title memory (`0xADDR:0xLEN`, several with commas) for crash reports (debug). GPU stores are recorded too: the ranges of a shader's stored V#s (`shader store`, buffers of any size), and for a shader that builds its store addresses, each 64-bit user-SGPR pair pointing into title memory as the start of a 4 MiB window (`shader raw-store base`). A crash report lists the newest 48 records near each register, with the name and SPIR-V hash of the shader that stored.
 - `STRATA_PHYS_SECTIONS`: Physical pages are sections, so every address a page is mapped at is the same memory (default `1`; `0` copies pages between views as before).
 - `STRATA_SECTIONS_NO_VIEWS` / `STRATA_SECTIONS_COMMIT_FIRST`: Debug bisection for section-backed pages: never map views / commit a mapping's chunk before mapping views over it (`1`).
 - `STRATA_TRACE_SECTIONS`: Log every physical-page slot change (`1`; slow).
-- `STRATA_TITLE_HIGHEST`: Priority for title threads that ask for highest (`-2..2`, default `-1`; `2` keeps highest). From victory-rx580: the title's polling job threads starved the threads a frame waits for.
-- `STRATA_HANG_GUARD` / `STRATA_HANG_GUARD_FILE`: Hang guard (from victory-rx580): shaders first bound in the 5 s before a GPU device loss are written to the file (default `%LOCALAPPDATA%\strata\hang_guard.txt`) and left out from the next start (`0` turns it off). Delete the file to bring them back.
+- `STRATA_QUALITY`: Detail of the title itself: `performance` (default: shorter draw distances, cheaper trees, water and volumetrics), `low` (sun shadows cut too) or `full` (the title's own settings).
+- `STRATA_TITLE_HIGHEST`: Priority for title threads that ask for highest (`-2..2`, default `-1`; `2` keeps highest). The title's polling job threads starved the threads a frame waits for.
+- `STRATA_HANG_GUARD` / `STRATA_HANG_GUARD_FILE`: Hang guard: shaders first bound in the 5 s before a GPU device loss are written to the file (default `%LOCALAPPDATA%\strata\hang_guard.txt`) and left out from the next start (`0` turns it off). Delete the file to bring them back.
 - `STRATA_SKIP_FILE`: A file of shader hashes to leave out (victory's skip-list format: BLAKE3 of the title's shader blob, 16 hex digits a line).
-- `STRATA_RX580_SKIP`: victory-rx580's default skip lists (ray-tracing passes and the death effect) on GPUs without hardware ray tracing (default on; `0` off; `all` also leaves out victory's quality cuts: fog, cloud bake, far shadows, AO).
+- `STRATA_RX580_SKIP`: The default skip lists (ray-tracing passes and the death effect) on GPUs without hardware ray tracing (default on; `0` off; `all` also leaves out victory's quality cuts: fog, cloud bake, far shadows, AO).
 - `STRATA_SHADER_REPLACE`: Directory of precompiled `<16-hex-hash>.<stage>.spv` shader replacements; bypasses `hang_guard` skip lists for replaced hashes.
-- `STRATA_TEX_WATCH`: Texture watch (from MiniXS/CNF-Larp `watch.rs`): checked textures' 64 KiB blocks of XMem memory are left read-only so a write is seen, and an unchanged texture is re-bound without reading it (default on; `0` reads and hashes at every bind as before).
-- `STRATA_COMPUTE_SKIP`: `1` leaves compute dispatches out while their pipeline is translated or built, after a short budgeted wait (the earlier behaviour). By default they wait for it, as MiniXS does, up to `STRATA_COMPUTE_WAIT_S`: a dispatch left out loses data later passes and the title's CPU read (runs G22–G24 crashed on garbage while 30 s compiles left dispatches out). A wait over 1 s is logged (`dispatch waited`).
+- `STRATA_TEX_WATCH`: Texture watch: checked textures' 64 KiB blocks of XMem memory are left read-only so a write is seen, and an unchanged texture is re-bound without reading it (default on; `0` reads and hashes at every bind as before).
+- `STRATA_COMPUTE_SKIP`: `1` leaves compute dispatches out while their pipeline is translated or built, after a short budgeted wait (the earlier behaviour). By default they wait for it, up to `STRATA_COMPUTE_WAIT_S`: a dispatch left out loses data later passes and the title's CPU read (runs G22–G24 crashed on garbage while 30 s compiles left dispatches out). A wait over 1 s is logged (`dispatch waited`).
 - `STRATA_COMPUTE_WAIT_S`: Longest a compute dispatch waits for its pipeline, in seconds (default `120`, `1`–`600`); past it the dispatch is left out.
-- `STRATA_PSO_LIST` / `STRATA_PSO_LIST_FILE`: the list of pipelines earlier runs bound (default `%LOCALAPPDATA%\strata\pipelines-used.txt`, from MiniXS's `created.rs`). Listed pipelines are queued for translation as the title creates them; `STRATA_PSO_LIST=0` turns it off.
+- `STRATA_PSO_LIST` / `STRATA_PSO_LIST_FILE`: the list of pipelines earlier runs bound (default `%LOCALAPPDATA%\strata\pipelines-used.txt`). Listed pipelines are queued for translation as the title creates them; `STRATA_PSO_LIST=0` turns it off.
+
+## Additional Diagnostics & Runtime Switches
+
+- `STRATA_ATLAS_DUMP`: Dump glyph/atlas textures for inspection (`1`).
+- `STRATA_BIND_TRACE`: Trace descriptor/resource binds (`1`).
+- `STRATA_BLOB_BENCH`: Benchmark on-disk driver pipeline blob loading (`1`).
+- `STRATA_BLOB_BENCH_TOGETHER`: With `STRATA_BLOB_BENCH`, compile its programs at the same time, one thread each (`1`).
+- `STRATA_CULL_FIRST`: Prioritize culling-chain compute pipelines ahead of skips (`1`/`0`).
+- `STRATA_DRIVER_JOBS`: Maximum concurrent driver pipeline compilation jobs.
+- `STRATA_EFFICIENCY_MODE`: Toggle background worker efficiency mode (`1`/`0`).
+- `STRATA_FAST_QUERIES`: Fast-path GPU query heap handling (`1`/`0`).
+- `STRATA_GPU_LAND`: Enable GPU-side image landing copies (`1`/`0`).
+- `STRATA_INDIRECT_BUDGET`: Group budget cap for indirect mesh/compute launches.
+- `STRATA_IN_WORLD_PSO_WORKERS`: Background PSO compile worker cap while in-world.
+- `STRATA_MESH_GROUP_STRIDE`: Stride override for mesh dispatch group records.
+- `STRATA_MESH_PROBE_AB`: Enable mesh shader A/B diagnostic probe (`1`).
+- `STRATA_PIPELINE_BLOBS`: Enable on-disk driver pipeline blob cache (`1`/`0`).
+- `STRATA_PSO_STENCIL_REF`: Override PSO stencil reference diagnostic (`0..=255`).
+- `STRATA_QUEUE_ALL_PSOS`: Queue all created PSOs eagerly for background translation (`1`).
+- `STRATA_STENCIL_OFF`: Disable stencil testing as a rendering diagnostic (`1`).
+- `STRATA_STORE_TRACE`: Comma-separated SPIR-V hashes whose store V# origins are traced.
+- `STRATA_DRAW_STATS_TARGET`: Comma-separated hex colour target bases limiting which draws `STRATA_DRAW_STATS` samples (empty: every draw).
+- `STRATA_HANG_GUARD_ALLOW`: Comma- or space-separated hex shader hashes permitted to run even if listed by hang guard or skip lists.
+- `STRATA_IN_WORLD_TRANSLATE_THREADS`: Background shader translator thread cap once in-world and not holding at a render phase (default `4`).
+- `STRATA_LOG_PROGRAM_NAMES`: Log each newly seen shader container program name (`1`).
+- `STRATA_PHASE_HOLD_STALL_S`: No-progress stall release timeout in seconds for the render-phase pipeline hold (default `300`: one huge shader can take over two minutes; clamped `10..=1800`).
+- `STRATA_PHASE_HOLD_DRAWS_S`: Seconds after which the render-phase hold ends once only draw pipelines and huge compute pipelines are still queued; those draws are left out until they are made, a dispatch that has work waits for its own (default `600`).
+- `STRATA_STRUCTURED_CFG`: Lower branching shaders with their own `if`s and loops (default on); `0` lowers them as one loop over a switch of all blocks, as before, which drivers take minutes and gigabytes to compile.
+- `STRATA_SHADER_DUMP_NAMES`: Comma-separated substrings matching shader container names to dump to `%LOCALAPPDATA%\strata\shader-<hash>.bin`.
+- `STRATA_SLANGC_NO_CACHE`: Bypass the build-time per-shader `slangc` SPIR-V content-hash cache in `OUT_DIR/.slang_cache` (`1`).
+- `STRATA_SUN_TILE_PACK`: Enable exact RDNA2 bytecode patch for `SUN_TILE_PACK` overflow shaders (default on; `0`/`off`/`false` disables).
+- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records) (default on; `0` disables).
+- `STRATA_DENORMALS`: Title threads flush denormal floats to zero as on the console (default); `keep` leaves the host mode.
+- `STRATA_WATCH_WRITES`: Hex address range `<lo>-<hi>` logging copies or fills whose destination overlaps `[lo, hi)` (first 400).

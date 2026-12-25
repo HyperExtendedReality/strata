@@ -1,21 +1,18 @@
 //! Which title memory was written since a cache of it (a texture) was
 //! checked, so an unchanged texture is used again without reading it.
 //!
-//! The design is CNF-Larp's and MiniXS's `watch.rs` (the guarded part), as
-//! `strata_gpu::guard_blocks` already ports it for mirrors: once a cache has
-//! checked a range, its 64 KiB blocks are left read-only (*armed*), and the
-//! first write to one faults. [`on_write_fault`] (from Strata's vectored
-//! handler) gives the block its access back, counts the write in the block's
-//! *epoch*, and the write runs again. A cache keeps the [`token`] of what it
-//! checked (the blocks' memory and epochs); while every block stays armed
-//! and the token is the same, nothing wrote there.
+//! The design follows `strata_gpu::guard_blocks`: once a cache has checked a range, its 64 KiB
+//! blocks are left read-only (*armed*), and the first write to one faults. [`on_write_fault`] (from
+//! Strata's vectored handler) gives the block its access back, counts the write in the block's
+//! *epoch*, and the write runs again. A cache keeps the [`token`] of what it checked (the blocks'
+//! memory and epochs); while every block stays armed and the token is the same, nothing wrote
+//! there.
 //!
-//! A physical page is the same memory at each of its views and its
-//! section's home (`phys_section`), so a block of a view is armed at all of
-//! them (MiniXS `protect_aliases`), and its epoch is the page's. A new view
-//! of an armed page, a slot that changes and a protection the title sets
-//! disarm the page first (`phys_section` calls [`slot_changing`] and
-//! [`page_showing`]).
+//! A physical page is the same memory at each of its views and its section's
+//! home (`phys_section`), so a block of a view is armed at all of them, and its
+//! epoch is the page's. A new view of an armed page, a slot that changes and a
+//! protection the title sets disarm the page first (`phys_section` calls
+//! [`slot_changing`] and [`page_showing`]).
 //!
 //! What page protection does not see is reported: system calls that write
 //! title memory open the blocks first ([`open`]: the `ReadFile` wrappers,
@@ -24,11 +21,11 @@
 //! through raw pointers count in `strata_gpu::dirty_log::gpu_raw_stores`,
 //! which the texture cache keeps beside the token.
 //!
-//! Memory of XMem reservations is watched that way (every change to it
-//! goes through `phys_section`). Committed `XMemVirtualAlloc` memory is
+//! Memory of XMem reservations is watched that way (every change to it goes
+//! through `phys_section`). Committed `XMemVirtualAlloc` memory is
 //! allocated with `MEM_WRITE_WATCH` instead, and its written pages are
-//! taken from `GetWriteWatch` (MiniXS's way for plain memory; it sees
-//! system calls' writes too). `STRATA_TEX_WATCH=0` turns it off.
+//! taken from `GetWriteWatch` (it sees system calls' writes too).
+//! `STRATA_TEX_WATCH=0` turns it off.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,19 +62,81 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static HANDLER_READY: AtomicBool = AtomicBool::new(false);
 static WATCH_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// Lock-free per-64 KiB-block epoch table (modeled on vodka `watch.rs`) so
-/// `TOKEN_CACHE` validates cached tokens with pure atomic loads and zero
-/// mutex contention.
+/// Lock-free per-64 KiB-block epoch table so `TOKEN_CACHE` validates cached
+/// tokens with pure atomic loads and zero mutex contention.
 const REGION_SHIFT: u32 = 16;
-const REGION_SLOTS: usize = 1 << 16;
+const REGION_SLOTS: usize = 1 << 19;
 const REGION_MASK: usize = REGION_SLOTS - 1;
 const REGION_MAX_BLOCKS: u64 = 4096;
 static REGION_EPOCHS: [AtomicU64; REGION_SLOTS] = [const { AtomicU64::new(0) }; REGION_SLOTS];
 static GLOBAL_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// The slot of 64 KiB block `blk`. The slots cover 32 GiB; the title's heap
+/// (from 0x10_0000_0000) and its streamed memory (16 GiB from
+/// 0x48_0000_0000) get a half each, so a write to one is none to the other.
+fn region_slot(blk: u64) -> usize {
+    let half = (blk >> REGION_SLOTS.trailing_zeros() & 1) as usize * (REGION_SLOTS / 2);
+    (blk as usize & REGION_MASK) ^ half
+}
+
 fn bump_epoch() {
     let ep = WATCH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     GLOBAL_EPOCH.fetch_max(ep, Ordering::Release);
+    note_change(0, u64::MAX);
+}
+
+/// The last writes seen, for who asks what changed ([`changes`]) instead of
+/// asking of each thing it holds whether it did.
+struct Changes {
+    ring: [(u64, u64); CHANGES_KEPT],
+    /// What [`changes`] last gave out.
+    given: u64,
+}
+const CHANGES_KEPT: usize = 4096;
+static CHANGES: Mutex<Changes> = Mutex::new(Changes {
+    ring: [(0, 0); CHANGES_KEPT],
+    given: 0,
+});
+/// Writes noted so far.
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// (Takes no memory: called while a write fault is handled.)
+fn note_change(va: u64, len: u64) {
+    let mut c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = CHANGED.load(Ordering::Relaxed);
+    let last = c.ring[(n as usize).wrapping_sub(1) % CHANGES_KEPT];
+    if n > c.given && last == (va, len) {
+        return;
+    }
+    c.ring[n as usize % CHANGES_KEPT] = (va, len);
+    CHANGED.store(n + 1, Ordering::Release);
+}
+
+/// Adds the ranges written since a call gave `since` to `out`, all memory if
+/// they are no longer known, and gives the number for the next call.
+pub fn changes(since: u64, out: &mut Vec<(u64, u64)>) -> u64 {
+    if CHANGED.load(Ordering::Acquire) == since {
+        return since;
+    }
+    let mut c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = CHANGED.load(Ordering::Relaxed);
+    if n - since > CHANGES_KEPT as u64 {
+        out.push((0, u64::MAX));
+    } else {
+        out.extend((since..n).map(|i| c.ring[i as usize % CHANGES_KEPT]));
+    }
+    c.given = n;
+    n
+}
+
+/// A page written, by every address it shows at; all memory if none is known.
+fn bump_shown(at: &[u64]) {
+    if at.is_empty() {
+        bump_epoch();
+    }
+    for &at in at {
+        bump_epoch_range(at, BLOCK);
+    }
 }
 
 fn bump_epoch_range(va: u64, len: u64) {
@@ -87,11 +146,14 @@ fn bump_epoch_range(va: u64, len: u64) {
     let last = end.saturating_sub(1) >> REGION_SHIFT;
     if last.saturating_sub(first) >= REGION_MAX_BLOCKS {
         GLOBAL_EPOCH.fetch_max(ep, Ordering::Release);
-        return;
+    } else {
+        for blk in first..=last {
+            REGION_EPOCHS[region_slot(blk)].fetch_max(ep, Ordering::Release);
+        }
     }
-    for blk in first..=last {
-        REGION_EPOCHS[(blk as usize) & REGION_MASK].fetch_max(ep, Ordering::Release);
-    }
+    // The blocks whole, as they are watched.
+    let from = first << REGION_SHIFT;
+    note_change(from, ((last + 1) << REGION_SHIFT).saturating_sub(from));
 }
 static FAULTS: AtomicU64 = AtomicU64::new(0);
 static ARMS: AtomicU64 = AtomicU64::new(0);
@@ -148,6 +210,7 @@ pub fn allocated(base: u64, len: u64) {
         s.next_gen += 1;
         let g = s.next_gen;
         s.allocs.insert(base, (len, g));
+        disarm_range(s, base, len);
     });
     bump_epoch_range(base, len);
 }
@@ -157,7 +220,14 @@ pub fn freed(base: u64) {
     if !wanted() {
         return;
     }
-    let removed = with(|s| s.allocs.remove(&base));
+    let removed = with(|s| {
+        let removed = s.allocs.remove(&base);
+        // Other memory may be there next, with nothing to open it.
+        if let Some((len, _)) = removed {
+            disarm_range(s, base, len);
+        }
+        removed
+    });
     if let Some((len, _)) = removed {
         bump_epoch_range(base, len);
     }
@@ -195,24 +265,36 @@ pub fn counts() -> (u64, u64) {
     (FAULTS.load(Ordering::Relaxed), ARMS.load(Ordering::Relaxed))
 }
 
+/// Disarms the blocks armed in `[base, base + len)`.
+fn disarm_range(s: &mut State, base: u64, len: u64) {
+    if s.by_address.is_empty() {
+        return;
+    }
+    let mut at = base & !(BLOCK - 1);
+    while at < base.saturating_add(len) {
+        if let Some(key) = s.by_address.get(&at).copied() {
+            disarm(s, key);
+        }
+        at += BLOCK;
+    }
+}
+
 /// Gives every address of `key` its protection back and counts a write.
 fn disarm(s: &mut State, key: Key) {
-    let mut min_va = u64::MAX;
-    let mut max_end = 0u64;
+    // Each address by itself: a page shown twice has them gigabytes apart, and
+    // the span between counted as a write to all memory (run G287 looked at
+    // 18,000 looked-up textures again some seven times a frame).
+    let mut shown = Vec::new();
     if let Some(a) = s.armed.remove(&key) {
         for (at, old) in a.at {
             s.by_address.remove(&at);
+            strata_gpu::card_home::changed(at);
             os::protect(at, old);
-            min_va = min_va.min(at);
-            max_end = max_end.max(at.saturating_add(BLOCK));
+            shown.push(at);
         }
     }
     *s.epochs.entry(key).or_default() += 1;
-    if min_va < max_end {
-        bump_epoch_range(min_va, max_end - min_va);
-    } else {
-        bump_epoch();
-    }
+    bump_shown(&shown);
 }
 
 /// A write fault at `addr`: `true` when it was an armed block, writable now
@@ -230,7 +312,9 @@ pub fn on_write_fault(addr: u64) -> bool {
                 FAULTS.fetch_add(1, Ordering::Relaxed);
                 true
             }
-            None => false,
+            // Opened by another thread between this write and here: writable
+            // now, so the write can run (it faults again if armed again).
+            None => matches!(os::protection(addr), Some(0x04 | 0x40)),
         },
     )
 }
@@ -249,7 +333,71 @@ pub fn slot_changing(at: u64) {
         // A private page there now or before: new memory.
         *s.epochs.entry((0, at)).or_default() += 1;
     });
+    strata_gpu::card_home::changed(at);
     bump_epoch_range(at, BLOCK);
+}
+
+/// Watches the 64 KiB block at `block` for `strata_gpu::card_home`: when
+/// every write to it from now on is told by a fault, the other addresses the
+/// title has the page at (a new one disarms it first, which is told too).
+/// `None`: not told. Not what `GetWriteWatch` tells about only when asked,
+/// nor video planes.
+pub fn watch_block(block: u64) -> Option<Vec<u64>> {
+    if let Some(armed) = watch_allocated(block) {
+        return armed.then(Vec::new);
+    }
+    // A slot elsewhere changing during the look refuses it: looked at again,
+    // as a block refused goes back to title memory, behind a wait for the
+    // GPU when shaders write it (a tenth of G283's time).
+    (0..8).find_map(|_| arm(block, BLOCK))?;
+    let at: Vec<u64> = with(|s| {
+        s.by_address
+            .get(&block)
+            .and_then(|key| s.armed.get(key))
+            .map_or_else(Vec::new, |a| a.at.iter().map(|&(at, _)| at).collect())
+    });
+    // Its section's home is no place of the title's, and not imported.
+    // (Asked without this module's lock: `phys_section` calls in here with
+    // its own.)
+    at.contains(&block).then(|| {
+        at.into_iter()
+            .filter(|&a| a != block && crate::phys_section::managed(a))
+            .collect()
+    })
+}
+
+/// [`watch_block`] in an `XMemVirtualAlloc` allocation, whose writes are
+/// otherwise asked for (`GetWriteWatch`), not told: armed as a page shown
+/// once is. `None`: the block is in none.
+fn watch_allocated(block: u64) -> Option<bool> {
+    if !enabled() {
+        return None;
+    }
+    let reading = crate::phys_section::read_under_way(block, BLOCK);
+    with(|s| {
+        alloc_of(s, block, block + BLOCK)?;
+        let now = Instant::now();
+        s.held.retain(|_, until| *until > now);
+        if reading || s.held.contains_key(&block) {
+            return Some(false);
+        }
+        let key = (0, block);
+        if s.armed.contains_key(&key) {
+            return Some(true);
+        }
+        let Some(old) = os::arm(block) else {
+            return Some(false);
+        };
+        s.by_address.insert(block, key);
+        s.armed.insert(
+            key,
+            Armed {
+                at: vec![(block, old)],
+            },
+        );
+        ARMS.fetch_add(1, Ordering::Relaxed);
+        Some(true)
+    })
 }
 
 /// Physical page `key` is getting a new view (writable): its other views
@@ -302,6 +450,7 @@ pub fn section_gone(section: usize) {
             if let Some(a) = s.armed.remove(&key) {
                 for (at, _) in a.at {
                     s.by_address.remove(&at);
+                    strata_gpu::card_home::changed(at);
                 }
             }
         }
@@ -309,9 +458,8 @@ pub fn section_gone(section: usize) {
     bump_epoch();
 }
 
-/// The title closed a write lock on `[va, va + len)` (`crate::tex_locks`,
-/// MiniXS `lock_written`): the memory holds the resource's contents now,
-/// so its textures are read again at their next use.
+/// The title closed a write lock on `[va, va + len)`: the memory holds the
+/// resource's contents now, so its textures are read again at their next use.
 pub fn lock_written(va: u64, len: u64) {
     gpu_wrote(va, len);
 }
@@ -333,6 +481,7 @@ pub fn gpu_wrote(va: u64, len: u64) {
         while at < end {
             if let Some(key) = s.by_address.get(&at).copied() {
                 *s.epochs.entry(key).or_default() += 1;
+                strata_gpu::card_home::changed(at);
                 hit = true;
             }
             if in_alloc || s.epochs.contains_key(&(0, at)) {
@@ -348,12 +497,11 @@ pub fn gpu_wrote(va: u64, len: u64) {
     }
 }
 
-/// Video planes the title's player told were written (`crate::bink_planes`,
-/// MiniXS/vodka texture events `video_written`): start to (end, epoch, when).
-/// They are never armed: the decoder rewrites every block of a plane each
-/// frame, and a fault per block (with its aliases' protection changes) and
-/// arming them again at each read made a 4K movie run at 5 frames a second.
-/// Their token is the epoch of the last write-back instead.
+/// Video planes the title's player told were written: start to (end, epoch,
+/// when). They are never armed: the decoder rewrites every block of a plane each
+/// frame, and a fault per block (with its aliases' protection changes) and arming
+/// them again at each read made a 4K movie run at 5 frames a second. Their token
+/// is the epoch of the last write-back instead.
 static VIDEO: Mutex<std::collections::BTreeMap<u64, (u64, u64, Instant)>> =
     Mutex::new(std::collections::BTreeMap::new());
 static HAS_VIDEO: AtomicBool = AtomicBool::new(false);
@@ -430,6 +578,68 @@ pub fn armed_protection(addr: u64) -> Option<u32> {
         .map(|&(_, p)| p)
 }
 
+/// Makes `[at, at + len)` (inside one block) writable when the title itself
+/// made it read-only, and gives its protection for [`restore_read_only`].
+/// `None`: writable, or read-only for the watch (a write there faults and is
+/// noted). Look and change are one step under the lock: decided apart, a
+/// block disarmed in between was made read-only again with nobody left to
+/// open it, and the title's next write there ended it (G283).
+pub fn lift_read_only(at: u64, len: u64) -> Option<u32> {
+    with(|s| {
+        if s.by_address.contains_key(&(at & !(BLOCK - 1))) {
+            return None;
+        }
+        let writable = match os::protection(at)? {
+            0x02 => 0x04,
+            0x20 => 0x40,
+            _ => return None,
+        };
+        os::protect_range(at, len, writable)
+    })
+}
+
+/// Ends [`lift_read_only`]. A block armed meanwhile keeps the watch's
+/// protection.
+pub fn restore_read_only(at: u64, len: u64, protection: u32) {
+    with(|s| {
+        if !s.by_address.contains_key(&(at & !(BLOCK - 1))) {
+            os::protect_range(at, len, protection);
+        }
+    });
+}
+
+/// The protection of the page at `va` when it is read-only and not for the
+/// watch (for the tests).
+#[doc(hidden)]
+pub fn stray_page(va: u64) -> Option<u32> {
+    with(|s| {
+        if s.by_address.contains_key(&(va & !(BLOCK - 1))) {
+            return None;
+        }
+        os::protection(va).filter(|p| matches!(p, 0x02 | 0x20))
+    })
+}
+
+/// A write fault at `va`, in a slot whose memory the title may write, on a
+/// page left read-only by nobody the watch knows: opens it and counts the
+/// write.
+pub fn stray_fault(va: u64) -> bool {
+    let page = va & !0xfff;
+    let opened = with(|s| {
+        !s.by_address.contains_key(&(va & !(BLOCK - 1)))
+            && match os::protection(page) {
+                Some(0x02) => os::protect_range(page, 0x1000, 0x04).is_some(),
+                Some(0x20) => os::protect_range(page, 0x1000, 0x40).is_some(),
+                _ => false,
+            }
+    });
+    if opened {
+        gpu_wrote(page, 0x1000);
+        strata_gpu::card_home::changed(va & !(BLOCK - 1));
+    }
+    opened
+}
+
 fn mix(token: u64, key: Key, epoch: u64) -> u64 {
     let mut h = token ^ 0x9e37_79b9_7f4a_7c15;
     for v in [key.0 as u64, key.1, epoch] {
@@ -442,11 +652,23 @@ fn mix(token: u64, key: Key, epoch: u64) -> u64 {
 struct TokenCache {
     epoch: u64,
     /// `(va, len) -> (token, verified_epoch)` validated lazily against `INVALIDATIONS`.
-    guard: HashMap<(u64, u64), (u64, u64)>,
-    ww: HashMap<(u64, u64), (u64, Instant, u64)>,
+    guard: strata_shader::fast_hash::HashMap<(u64, u64), (u64, u64)>,
+    ww: strata_shader::fast_hash::HashMap<(u64, u64), (u64, Instant, u64)>,
 }
 
 const TOKEN_CACHE_CAP: usize = 65536;
+
+/// Grows with every write and change the watch sees.
+pub fn epoch() -> u64 {
+    WATCH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Whether the watch saw `[va, va + len)` written since [`epoch`] gave
+/// `since` (a block sharing its slot counts too).
+#[cfg(test)]
+fn written_since(va: u64, len: u64, since: u64) -> bool {
+    range_invalidated_between(va, len, since, epoch())
+}
 
 fn range_invalidated_between(va: u64, len: u64, since_ep: u64, cur_ep: u64) -> bool {
     if cur_ep <= since_ep {
@@ -462,7 +684,7 @@ fn range_invalidated_between(va: u64, len: u64, since_ep: u64, cur_ep: u64) -> b
         return true;
     }
     for blk in first..=last {
-        if REGION_EPOCHS[(blk as usize) & REGION_MASK].load(Ordering::Acquire) > since_ep {
+        if REGION_EPOCHS[region_slot(blk)].load(Ordering::Acquire) > since_ep {
             return true;
         }
     }
@@ -571,9 +793,9 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
     if !enabled() || len == 0 {
         return None;
     }
-    // A kernel read into these bytes is under way ([`open`] disarmed them
-    // for it): arming now would make its write fail (MiniXS keeps guards
-    // open across a read in place). Not watched this time; read again.
+    // A kernel read into these bytes is under way ([`open`] disarmed them for
+    // it): arming now would make its write fail. Not watched this time; read
+    // again.
     if crate::phys_section::read_under_way(va, len) {
         return missed(2);
     }
@@ -760,10 +982,64 @@ pub(crate) mod os {
             && at + len <= end
     }
 
+    /// Whether all of `[at, at + len)` is committed for reading and writing.
+    pub fn all_writable(at: u64, len: u64) -> bool {
+        let end = at + len;
+        let mut at = at;
+        while at < end {
+            let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+            // SAFETY: a query only, into a buffer of its size.
+            let info = unsafe {
+                let n = VirtualQuery(
+                    at as *const c_void,
+                    info.as_mut_ptr(),
+                    std::mem::size_of::<Mbi>(),
+                );
+                if n == 0 {
+                    return false;
+                }
+                info.assume_init()
+            };
+            if info.state != MEM_COMMIT || info.protect != 0x04 {
+                return false;
+            }
+            at = info.base as u64 + info.region_size as u64;
+        }
+        true
+    }
+
     pub fn protect(at: u64, protection: u32) {
         let mut old = 0;
         // SAFETY: a block of title memory armed by us.
         unsafe { VirtualProtect(at as *mut c_void, BLOCK as usize, protection, &mut old) };
+    }
+
+    /// The protection of the committed page at `at`.
+    pub fn protection(at: u64) -> Option<u32> {
+        let mut info = std::mem::MaybeUninit::<Mbi>::zeroed();
+        // SAFETY: a query only.
+        let n = unsafe {
+            VirtualQuery(
+                at as *const c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<Mbi>(),
+            )
+        };
+        if n == 0 {
+            return None;
+        }
+        // SAFETY: filled by VirtualQuery.
+        let info = unsafe { info.assume_init() };
+        (info.state == MEM_COMMIT).then_some(info.protect)
+    }
+
+    /// Sets the protection of the pages of `[at, at + len)`; what the first
+    /// had before.
+    pub fn protect_range(at: u64, len: u64, protection: u32) -> Option<u32> {
+        let mut old = 0;
+        // SAFETY: committed title memory.
+        (unsafe { VirtualProtect(at as *mut c_void, len as usize, protection, &mut old) } != 0)
+            .then_some(old)
     }
 
     /// Makes block `at` read-only when it is committed and writable as one
@@ -806,8 +1082,17 @@ pub(crate) mod os {
     pub fn take_written(_at: u64, _len: u64, _out: &mut Vec<u64>) -> bool {
         false
     }
+    pub fn all_writable(_at: u64, _len: u64) -> bool {
+        true
+    }
     pub fn protect(_at: u64, _protection: u32) {}
     pub fn arm(_at: u64) -> Option<u32> {
+        None
+    }
+    pub fn protection(_at: u64) -> Option<u32> {
+        None
+    }
+    pub fn protect_range(_at: u64, _len: u64, _protection: u32) -> Option<u32> {
         None
     }
 }
@@ -815,6 +1100,42 @@ pub(crate) mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_changed_is_told_once_and_all_of_it_when_too_much_did() {
+        // (Other tests write at the same time.)
+        let (a, b) = (0x10_5550_0000u64, 0x10_5560_0000u64);
+        let mut out = Vec::new();
+        let since = changes(CHANGED.load(Ordering::Acquire), &mut out);
+        bump_epoch_range(a + 0x10, 16);
+        bump_epoch_range(b, 0x2_0000);
+        out.clear();
+        let next = changes(since, &mut out);
+        assert!(out.contains(&(a, 0x1_0000)) && out.contains(&(b, 0x2_0000)));
+        // Written again after it was told: told again.
+        bump_epoch_range(b, 0x2_0000);
+        out.clear();
+        let next = changes(next, &mut out);
+        assert!(out.contains(&(b, 0x2_0000)) && !out.contains(&(a, 0x1_0000)));
+        for i in 0..=CHANGES_KEPT as u64 {
+            bump_epoch_range(a + (i % 7) * 0x1_0000, 1);
+        }
+        out.clear();
+        changes(next, &mut out);
+        assert_eq!(out, [(0, u64::MAX)]);
+    }
+
+    #[test]
+    fn a_page_shown_twice_is_a_write_to_its_two_addresses_only() {
+        let slot = |va: u64| &REGION_EPOCHS[region_slot(va >> REGION_SHIFT)];
+        let (heap, streamed) = (0x10_3a51_0000u64, 0x4b_9d17_0000u64);
+        let other = [0x10_9d17_0000u64, 0x48_3a51_0000, 0x4b_9d18_0000];
+        let before = other.map(|va| slot(va).load(Ordering::Acquire));
+        let since = epoch();
+        bump_shown(&[heap, streamed]);
+        assert!(written_since(heap, 16, since) && written_since(streamed, 16, since));
+        assert_eq!(other.map(|va| slot(va).load(Ordering::Acquire)), before);
+    }
 
     #[test]
     fn video_written_invalidates_all_four_cached_planes() {

@@ -202,14 +202,16 @@ fn has_stencil_plane(dxgi: u32) -> bool {
     matches!(
         dxgi,
         19 | 20 | 21 | 22 | // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT / R32_FLOAT_X8X24 / X32_TYPELESS_G8X24
-        44 | 45 | 46 | 47 // R24G8_TYPELESS / D24_UNORM_S8_UINT / R24_UNORM_X8 / X24_TYPELESS_G8
+        44 | 45 | 46 | 47 | // R24G8_TYPELESS / D24_UNORM_S8_UINT / R24_UNORM_X8 / X24_TYPELESS_G8
+        118..=120 // console 16-bit depth with stencil
     )
 }
 
-fn depth_plane_element_bytes(dxgi: u32, fallback: u32) -> u32 {
+pub(crate) fn depth_plane_element_bytes(dxgi: u32, fallback: u32) -> u32 {
     match dxgi {
         19..=22 => 4, // 32-bit float depth plane
         44..=47 => 4, // 24-bit depth in 32-bit lane
+        118..=120 => 2,
         _ => fallback,
     }
 }
@@ -781,6 +783,25 @@ mod tests {
         assert_eq!(TextureLayout::swizzle_64ks_offset(0, 0, 16, 4), 0);
         assert_eq!(TextureLayout::swizzle_64ks_offset(1, 0, 16, 4), 4);
         assert_eq!(TextureLayout::swizzle_64ks_offset(0, 1, 16, 4), 8);
+    }
+
+    /// The console's 16-bit depth formats keep an 8-bit stencil plane after the
+    /// depth plane.
+    #[test]
+    fn sixteen_bit_depth_has_a_stencil_plane() {
+        for format in 118..=120 {
+            // SAFETY: plain integers, for which zero is a value.
+            let mut desc: XgResourceDesc = unsafe { std::mem::zeroed() };
+            desc.dimension = TEXTURE_2D;
+            (desc.width, desc.height) = (1280, 720);
+            (desc.depth_or_array, desc.mips, desc.samples) = (1, 1, 1);
+            (desc.format, desc.flags) = (format, 2);
+            let (planes, _, total, _) = compute_xg_planes(&desc).unwrap();
+            assert_eq!(planes.len(), 2, "format {format}");
+            assert!(planes[1].stencil);
+            assert!(planes[1].offset >= 1280 * 720 * 2);
+            assert!(total >= 1280 * 720 * 3 && total <= 0x2f_0000, "{total:#x}");
+        }
     }
 
     #[test]

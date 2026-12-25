@@ -71,16 +71,6 @@ mod os {
         pub fn GetModuleHandleExW(flags: u32, name: *const c_void, out: *mut *mut c_void) -> i32;
         pub fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut c_void)
         -> *mut c_void;
-        pub fn RtlVirtualUnwind(
-            kind: u32,
-            base: u64,
-            pc: u64,
-            entry: *mut c_void,
-            ctx: *mut u8,
-            handler_data: *mut *mut c_void,
-            frame: *mut u64,
-            pointers: *mut c_void,
-        ) -> *mut c_void;
     }
     #[link(name = "dbghelp")]
     unsafe extern "system" {
@@ -119,37 +109,104 @@ fn own_module() -> (u64, u64) {
     (base as u64, base as u64 + u64::from(size))
 }
 
-/// The return addresses of the sampled stack, innermost first: unwound with
-/// the modules' unwind data over our copy of it (`ctx` is the sampled
-/// context; its stack registers are moved into the copy).
+/// Undoes one frame of the function `[base + begin]` whose unwind data is at
+/// `base + info`: `regs` are the integer registers in their encoding's order
+/// (4 = rsp) and `at` is how far into the function the frame stands. Every
+/// stack read goes through `read`. `None`: the walk left the copied stack.
 #[cfg(windows)]
-fn unwind(ctx: &mut [u8; 1232], stack: &[u8]) -> Vec<u64> {
-    let rd = |c: &[u8; 1232], at: usize| u64::from_le_bytes(c[at..at + 8].try_into().unwrap());
-    let wr =
-        |c: &mut [u8; 1232], at: usize, v: u64| c[at..at + 8].copy_from_slice(&v.to_le_bytes());
-    let orig = rd(ctx, 0x98);
-    let copy = stack.as_ptr() as u64;
-    let len = stack.len() as u64;
-    // Integer registers (rax..r15) that point into the sampled stack, as
-    // frame registers do, move into the copy with it.
-    for at in (0x78..=0xf0).step_by(8) {
-        let v = rd(ctx, at);
-        if v >= orig && v < orig + len {
-            wr(ctx, at, copy + (v - orig));
+fn undo_frame(
+    regs: &mut [u64; 16],
+    base: u64,
+    mut info: u32,
+    at: u32,
+    read: &impl Fn(u64) -> Option<u64>,
+) -> Option<()> {
+    let mut at = Some(at);
+    // Chained parts of one function: few, and never a loop in valid data.
+    for _ in 0..8 {
+        let p = base + u64::from(info);
+        // SAFETY: a loaded module's own unwind data (its code is running).
+        let byte = |i: u64| unsafe { *((p + i) as *const u8) };
+        let half = |i: u64| u16::from_le_bytes([byte(i), byte(i + 1)]);
+        let (version, chained) = (byte(0) & 7, byte(0) >> 3 & 4 != 0);
+        let count = u64::from(byte(2));
+        let (frame_reg, frame_off) = (usize::from(byte(3) & 15), u64::from(byte(3) >> 4) * 16);
+        let done = |offset: u8| at.is_none_or(|at| at >= u32::from(offset));
+        let code = |i: u64| (byte(4 + 2 * i), byte(5 + 2 * i) & 15, byte(5 + 2 * i) >> 4);
+        // Saved registers lie from the frame register once it is set.
+        let frame_set = frame_reg != 0 && done(byte(1));
+        let saves = if frame_set {
+            regs[frame_reg].wrapping_sub(frame_off)
+        } else {
+            regs[4]
+        };
+        let mut i = 0;
+        while i < count {
+            let (offset, op, arg) = code(i);
+            let slots = match (op, arg) {
+                (1, 0) | (4 | 6 | 8, _) => 2,
+                (1 | 5 | 9, _) => 3,
+                (7, _) => {
+                    if version == 1 {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                _ => 1,
+            };
+            if op != 6 && op != 7 && done(offset) {
+                let near = || u64::from(half(4 + 2 * (i + 1)));
+                let far = || near() | u64::from(half(4 + 2 * (i + 2))) << 16;
+                match op {
+                    0 => {
+                        regs[usize::from(arg)] = read(regs[4])?;
+                        regs[4] += 8;
+                    }
+                    1 => {
+                        regs[4] = regs[4].checked_add(if arg == 0 { near() * 8 } else { far() })?
+                    }
+                    2 => regs[4] += u64::from(arg) * 8 + 8,
+                    3 => regs[4] = regs[frame_reg].wrapping_sub(frame_off),
+                    4 => regs[usize::from(arg)] = read(saves.wrapping_add(near() * 8))?,
+                    5 => regs[usize::from(arg)] = read(saves.wrapping_add(far()))?,
+                    // An interrupt's frame: nothing of ours below it.
+                    10 => return None,
+                    _ => {}
+                }
+            }
+            i += slots;
         }
+        if !chained {
+            return Some(());
+        }
+        let next = 4 + 2 * (count + (count & 1)) + 8;
+        info = u32::from(half(next)) | u32::from(half(next + 2)) << 16;
+        at = None;
     }
+    None
+}
+
+/// The return addresses of the sampled stack, innermost first: unwound with
+/// the modules' unwind data over our copy of it. The walk is our own:
+/// `RtlVirtualUnwind` reads wherever the frames send it, and runs G56, G59
+/// and G266 each found another way for that to be outside the copy.
+#[cfg(windows)]
+fn unwind(ctx: &[u8; 1232], stack: &[u8]) -> Vec<u64> {
+    let rd = |at: usize| u64::from_le_bytes(ctx[at..at + 8].try_into().unwrap());
+    // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15, as the CONTEXT has them.
+    let mut regs: [u64; 16] = std::array::from_fn(|i| rd(0x78 + 8 * i));
+    let mut pc = rd(0xf8);
+    let orig = regs[4];
+    let read = |at: u64| {
+        let i = usize::try_from(at.checked_sub(orig)?).ok()?;
+        let bytes = stack.get(i..i.checked_add(8)?)?;
+        Some(u64::from_le_bytes(bytes.try_into().unwrap()))
+    };
     let mut out = Vec::new();
     for depth in 0..64 {
-        let rsp = rd(ctx, 0x98);
-        // Room above the stack pointer for a frame's saved registers: the
-        // unwind reads past it (run G56 faulted in ntdll without this).
-        if rsp < copy || rsp + 4096 > copy + len {
-            break;
-        }
-        let pc = rd(ctx, 0xf8);
         let mut base = 0u64;
-        // SAFETY: lookups in loaded modules' tables; the unwind reads only
-        // our copy (its stack registers point there).
+        // SAFETY: a lookup in the loaded modules' tables.
         let entry = unsafe { os::RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut()) };
         if entry.is_null() {
             // Only the sampled frame may be a leaf; past it a frame without
@@ -157,46 +214,20 @@ fn unwind(ctx: &mut [u8; 1232], stack: &[u8]) -> Vec<u64> {
             if depth > 0 {
                 break;
             }
-            // A leaf: its return address is at the top.
-            let ret = unsafe { *(rsp as *const u64) };
-            wr(ctx, 0xf8, ret);
-            wr(ctx, 0x98, rsp + 8);
         } else {
-            // A frame register that is not a stack address (run G59: rbp
-            // held a module base) would send the unwind's reads outside
-            // the copy: keep them inside it.
-            let rbp = rd(ctx, 0xa0);
-            if rbp < copy || rbp + 4096 > copy + len {
-                wr(ctx, 0xa0, rsp);
-            }
-            let mut data = std::ptr::null_mut();
-            let mut frame = 0u64;
-            unsafe {
-                os::RtlVirtualUnwind(
-                    0,
-                    base,
-                    pc,
-                    entry,
-                    ctx.as_mut_ptr(),
-                    &mut data,
-                    &mut frame,
-                    std::ptr::null_mut(),
-                )
-            };
-        }
-        // A frame register restored from the copy points at the sampled
-        // stack again: move it (and the stack pointer) back into the copy.
-        for at in [0x98usize, 0xa0] {
-            let v = rd(ctx, at);
-            if v >= orig && v < orig + len {
-                wr(ctx, at, copy + (v - orig));
+            // SAFETY: a RUNTIME_FUNCTION of that module.
+            let [begin, _, info] = unsafe { *entry.cast::<[u32; 3]>() };
+            let at = (pc - base) as u32 - begin;
+            if undo_frame(&mut regs, base, info, at, &read).is_none() {
+                break;
             }
         }
-        let ret = rd(ctx, 0xf8);
-        if ret == 0 {
+        let Some(ret) = read(regs[4]).filter(|&ret| ret != 0) else {
             break;
-        }
-        out.push(ret.saturating_sub(1));
+        };
+        regs[4] += 8;
+        pc = ret;
+        out.push(ret - 1);
     }
     out
 }
@@ -244,7 +275,7 @@ fn sampler(tid: u32, every: Duration) {
     }
     #[repr(C, align(16))]
     struct Ctx([u8; 1232]);
-    // RtlVirtualUnwind wants an aligned CONTEXT; `ctx.0` is one.
+    // GetThreadContext wants an aligned CONTEXT; `ctx.0` is one.
     let mut ctx = Ctx([0; 1232]);
     let mut stack = vec![0u8; STACK_COPY];
     let mut samples: Vec<(u64, Vec<u64>)> = Vec::new();
@@ -291,7 +322,7 @@ fn sampler(tid: u32, every: Duration) {
             if ok { rip } else { 0 }
         };
         if rip != 0 && got >= 8 {
-            let rets = unwind(&mut ctx.0, &stack[..got]);
+            let rets = unwind(&ctx.0, &stack[..got]);
             samples.push((rip, rets));
         }
         if since.elapsed() >= Duration::from_secs(15) && !samples.is_empty() {
@@ -430,6 +461,103 @@ fn report(
 #[cfg(test)]
 mod tests {
     use super::short;
+
+    /// The profiler's own walk names the callers Windows' does.
+    #[cfg(windows)]
+    #[test]
+    fn the_walk_of_a_copied_stack_agrees_with_windows() {
+        use super::{os, unwind};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlCaptureStackBackTrace(
+                skip: u32,
+                count: u32,
+                out: *mut *mut std::ffi::c_void,
+                hash: *mut u32,
+            ) -> u16;
+        }
+        static STOP: AtomicBool = AtomicBool::new(false);
+        #[inline(never)]
+        fn deep(n: u32, tell: &mpsc::Sender<(u32, Vec<u64>)>) -> u64 {
+            // A frame of its own size at every depth, some past a page.
+            let mut pad = [0u8; 5000];
+            pad[n as usize] = n as u8;
+            std::hint::black_box(&mut pad);
+            let below = if n == 0 {
+                let mut at = [std::ptr::null_mut(); 62];
+                let got = unsafe {
+                    RtlCaptureStackBackTrace(0, 62, at.as_mut_ptr(), std::ptr::null_mut())
+                };
+                let frames = at[..usize::from(got)]
+                    .iter()
+                    .map(|&p| p as u64 - 1)
+                    .collect();
+                tell.send((unsafe { os::GetCurrentThreadId() }, frames))
+                    .unwrap();
+                while !STOP.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                0
+            } else {
+                deep(n - 1, tell)
+            };
+            below + u64::from(pad[n as usize])
+        }
+        let (tell, told) = mpsc::channel();
+        let sampled = std::thread::spawn(move || deep(8, &tell));
+        let (tid, windows) = told.recv().unwrap();
+        #[repr(C, align(16))]
+        struct Ctx([u8; 1232]);
+        let thread = unsafe { os::OpenThread(os::THREAD_ALL, 0, tid) };
+        let mut stack = vec![0u8; 96 * 1024];
+        let (mut agreed, mut short_copies) = (0, 0);
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let mut ctx = Ctx([0; 1232]);
+            ctx.0[0x30..0x34].copy_from_slice(&os::CONTEXT_FULL.to_le_bytes());
+            let mut got = 0usize;
+            unsafe {
+                os::SuspendThread(thread);
+                os::GetThreadContext(thread, ctx.0.as_mut_ptr());
+                let rsp = u64::from_le_bytes(ctx.0[0x98..0xa0].try_into().unwrap());
+                // Up to the stack's end, which the first page past it stops.
+                for len in (4096..=stack.len()).step_by(4096) {
+                    let len = len - (rsp as usize & 4095);
+                    let mut n = 0;
+                    os::ReadProcessMemory(
+                        os::GetCurrentProcess(),
+                        rsp as *const _,
+                        stack.as_mut_ptr().cast(),
+                        len,
+                        &mut n,
+                    );
+                    if n == 0 {
+                        break;
+                    }
+                    got = n;
+                }
+                os::ResumeThread(thread);
+            }
+            let ours = unwind(&ctx.0, &stack[..got]);
+            // The callers of the innermost `deep`, on which both stand.
+            let callers = &windows[2..];
+            if ours.windows(callers.len()).any(|w| w == callers) {
+                agreed += 1;
+            }
+            // Cut anywhere, the copy ends the walk instead of being left.
+            for cut in (8..got).step_by(got / 50 + 1) {
+                let part = unwind(&ctx.0, &stack[..cut]);
+                assert!(ours.starts_with(&part));
+                short_copies += 1;
+            }
+        }
+        STOP.store(true, Ordering::Release);
+        sampled.join().unwrap();
+        assert!(agreed >= 36, "{agreed} of 40 walks agreed");
+        assert!(short_copies > 400);
+    }
 
     #[test]
     fn short_names_keep_the_last_segments() {

@@ -635,8 +635,8 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
 }
 
 /// Returns `true` when RT-Off BVH input/geometry prep skip is active
-/// (`STRATA_BVH_INPUT_SKIP=1` or `STRATA_RT_MODE=off|0` unless
-/// `STRATA_BVH_INPUT_SKIP=0`).
+/// (`STRATA_BVH_INPUT_SKIP=1`, or ray tracing off, unless
+/// `STRATA_BVH_INPUT_SKIP=0` or `STRATA_FORCE_BVH_BUILD=1`).
 pub fn bvh_input_skip_enabled() -> bool {
     if let Ok(v) = crate::envx::var("STRATA_BVH_INPUT_SKIP") {
         let t = v.trim();
@@ -647,10 +647,15 @@ pub fn bvh_input_skip_enabled() -> bool {
             return false;
         }
     }
-    matches!(
-        crate::envx::var("STRATA_RT_MODE").ok().as_deref(),
-        Some("off") | Some("0")
-    )
+    !cfg!(test) && !strata_gpu::raytracing::enabled() && !crate::hang_guard::bvh_builds_forced()
+}
+
+/// Writes a structure no ray hits where top-level build `b` goes. With ray tracing off nothing
+/// builds structures, but a few passes that trace still run for the misses they write
+/// (`CS_RaytraceVBuffer_*`, whose distances the materials read), and would walk whatever the memory
+/// held: such a walk can never end on AMD cards.
+pub fn write_empty(mem: &Memory<'_>, b: &AccelBuild) -> Result<u64, String> {
+    build_with_skip(mem, b, true)
 }
 
 /// Builds `b` into title memory, honouring [`bvh_input_skip_enabled`].

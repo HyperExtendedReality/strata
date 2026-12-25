@@ -1,5 +1,4 @@
-//! Compiled pipelines kept on disk, one driver blob each (vodka
-//! `larp-gpu/src/pipeline/blobs.rs`).
+//! Compiled pipelines kept on disk, one driver blob each.
 //!
 //! The driver cache (`driver.bin`) is written whole at every checkpoint:
 //! 125 MB in run G140, serialized by the driver while it compiled, and a
@@ -234,14 +233,28 @@ mod bench {
         let mut times = [Vec::new(), Vec::new()];
         for (pass, t) in times.iter_mut().enumerate() {
             let runner = crate::runner::ComputeRunner::new().expect("Vulkan device");
-            for (code, sub) in &programs {
+            let make = |(code, sub): &(Vec<u32>, Option<u32>)| {
                 let start = std::time::Instant::now();
                 let made = runner.pipeline_for_now(code, *sub).is_ok();
-                t.push((start.elapsed().as_secs_f64() * 1000.0, made));
+                (start.elapsed().as_secs_f64() * 1000.0, made)
+            };
+            // `STRATA_BLOB_BENCH_TOGETHER=1`: each on its own thread at once,
+            // as the precompile workers do.
+            if std::env::var_os("STRATA_BLOB_BENCH_TOGETHER").is_some() {
+                std::thread::scope(|s| {
+                    let running: Vec<_> = programs.iter().map(|p| s.spawn(|| make(p))).collect();
+                    t.extend(running.into_iter().map(|r| r.join().unwrap()));
+                });
+            } else {
+                t.extend(programs.iter().map(make));
             }
             eprintln!(
                 "blob bench pass {pass} ({}): {:?}",
-                if pass == 0 { "miss: compiled, blob written" } else { "hit: fresh device, blob read" },
+                if pass == 0 {
+                    "miss: compiled, blob written"
+                } else {
+                    "hit: fresh device, blob read"
+                },
                 t
             );
         }

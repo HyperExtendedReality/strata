@@ -158,6 +158,31 @@ pub enum MovRel {
     ScalarBoth,
 }
 
+impl ExtInst {
+    /// The memory the instruction accesses, and whether it writes it.
+    pub fn memory(&self) -> Option<(Mem, bool)> {
+        Some(match *self {
+            ExtInst::SubLoad { mem, .. } => (mem, false),
+            ExtInst::SubStore { mem, .. } | ExtInst::Atomic { mem, .. } => (mem, true),
+            ExtInst::TypedD16 { mem, store, .. } => (mem, store),
+            ExtInst::GlobalAddTid {
+                saddr,
+                offset,
+                store,
+                ..
+            } => (
+                Mem::Global {
+                    vaddr: 0,
+                    saddr,
+                    offset,
+                },
+                store,
+            ),
+            _ => return None,
+        })
+    }
+}
+
 /// An instruction of the extended families.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtInst {
@@ -192,13 +217,15 @@ pub enum ExtInst {
         b: Option<u8>,
         dst: Option<u8>,
     },
-    /// `tbuffer_{load,store}_format_d16_*`: components as packed halves.
+    /// `{t,}buffer_{load,store}_format_d16_*`: components as packed halves
+    /// (`high`: the one component is `_d16_hi_x`'s).
     TypedD16 {
         mem: Mem,
         store: bool,
         vdata: u8,
         count: u8,
         format: u8,
+        high: bool,
     },
     /// `global_{load,store}_dword_addtid`: `saddr + offset + 4 * lane`.
     GlobalAddTid {
@@ -221,6 +248,8 @@ pub enum ExtInst {
         dst: u8,
         attr: u8,
         chan: u8,
+        /// The half of the attribute dword that is interpolated.
+        attr_high: bool,
         /// The `p2` half, which yields the f16 result.
         last: bool,
         high: bool,
@@ -296,8 +325,6 @@ pub fn mubuf(op: u32, mem: Mem, vdata: u8, glc: bool) -> Option<ExtInst> {
         0x23 => load(1, true, Some(true)),
         0x24 => load(2, false, Some(false)),
         0x25 => load(2, false, Some(true)),
-        0x26 => load(2, false, Some(true)),
-        0x27 => store(2, true),
         _ => return memory_atomic(op, mem, vdata, glc),
     })
 }
@@ -493,7 +520,7 @@ pub fn ds(op: u32, addr: u8, data0: u8, data1: u8, vdst: u8, offset: u16) -> Opt
             0x0a => Some(Native(AtomicOp::Or)),
             0x0b => Some(Native(AtomicOp::Xor)),
             0x0c => Some(Cas(CasOp::MskOr)),
-            0x0d | 0x0e | 0x0f if rtn => Some(Native(AtomicOp::Swap)),
+            0x0d..=0x0f if rtn => Some(Native(AtomicOp::Swap)),
             0x10 => Some(Native(AtomicOp::CmpSwap)),
             0x11 => Some(Cas(CasOp::FCmpSwap)),
             0x12 => Some(Cas(CasOp::FMin)),
@@ -502,7 +529,8 @@ pub fn ds(op: u32, addr: u8, data0: u8, data1: u8, vdst: u8, offset: u16) -> Opt
             _ => None,
         };
         if let Some(kind) = kind {
-            let (a, b) = if matches!(kind, Native(AtomicOp::CmpSwap)) {
+            // `ds_cmpst*`: `data0` compares, `data1` is stored.
+            let (a, b) = if matches!(kind, Native(AtomicOp::CmpSwap) | Cas(CasOp::FCmpSwap)) {
                 (data1, data0)
             } else {
                 (data0, data1)
@@ -544,4 +572,41 @@ pub fn ds(op: u32, addr: u8, data0: u8, data1: u8, vdst: u8, offset: u16) -> Opt
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ds_compare_stores_take_data0_as_the_comparand() {
+        // ds_cmpst_{rtn_,}{b32,f32,b64,f64}: `a` is the value stored.
+        for op in [0x11, 0x31, 0x50, 0x70, 0x51, 0x71] {
+            let Some(ExtInst::Atomic { a, b, .. }) = ds(op, 0, 1, 2, 3, 0) else {
+                panic!("{op:#x}");
+            };
+            assert_eq!((a, b), (2, Some(1)), "{op:#x}");
+        }
+    }
+
+    #[test]
+    fn narrow_and_wide_buffer_writes_are_classified_as_writes() {
+        use crate::opt::{ShaderWrites, classify_shader_writes};
+        // buffer_store_byte, buffer_store_format_d16_x, buffer_atomic_add_x2.
+        for op in [0x18u32, 0x84, 0x52] {
+            let words = [
+                0xE000_2000 | (op << 18) | ((op >> 7) << 25),
+                (4 << 8) | (1 << 16) | (128 << 24),
+                0xbf81_0000,
+            ];
+            let program = crate::rdna2::decode_program(&words).expect("decode");
+            assert_eq!(
+                classify_shader_writes(&program),
+                ShaderWrites::Buffer,
+                "{op:#x}"
+            );
+            let uses = crate::resource::trace_descriptors(&program);
+            assert_eq!(uses.len(), 1, "{op:#x}");
+        }
+    }
 }

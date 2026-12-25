@@ -565,6 +565,98 @@ unsafe fn convolve_fir_avx2_fma(input: &[f32], ir: &[f32], output: &mut [f32]) {
     }
 }
 
+/// Vectorized uniformly-partitioned overlap-add FFT convolver.
+///
+/// Splits an arbitrary impulse response into uniform partitions of `block_size`
+/// samples, pre-transforms each partition into a `2 * block_size` spectrum, and
+/// accumulates frequency-domain delay lines via [`complex_mac`] with zero
+/// per-block heap allocations.
+pub struct UniformPartitionedOverlapAddConvolver {
+    block_size: usize,
+    fft_size: usize,
+    ir_re: Vec<Vec<f32>>,
+    ir_im: Vec<Vec<f32>>,
+    fdl_re: Vec<Vec<f32>>,
+    fdl_im: Vec<Vec<f32>>,
+    fdl_pos: usize,
+    acc_re: Vec<f32>,
+    acc_im: Vec<f32>,
+    overlap: Vec<f32>,
+}
+
+impl UniformPartitionedOverlapAddConvolver {
+    pub fn new(ir: &[f32], block_size: usize) -> Self {
+        let block_size = block_size.max(4).next_power_of_two();
+        let fft_size = block_size * 2;
+        let num_parts = ir.len().div_ceil(block_size).max(1);
+        let mut ir_re = Vec::with_capacity(num_parts);
+        let mut ir_im = Vec::with_capacity(num_parts);
+        for p in 0..num_parts {
+            let mut re = vec![0.0f32; fft_size];
+            let mut im = vec![0.0f32; fft_size];
+            let start = p * block_size;
+            let end = (start + block_size).min(ir.len());
+            if start < end {
+                re[..end - start].copy_from_slice(&ir[start..end]);
+            }
+            fft_in_place(&mut re, &mut im, false);
+            ir_re.push(re);
+            ir_im.push(im);
+        }
+        Self {
+            block_size,
+            fft_size,
+            ir_re,
+            ir_im,
+            fdl_re: vec![vec![0.0f32; fft_size]; num_parts],
+            fdl_im: vec![vec![0.0f32; fft_size]; num_parts],
+            fdl_pos: 0,
+            acc_re: vec![0.0f32; fft_size],
+            acc_im: vec![0.0f32; fft_size],
+            overlap: vec![0.0f32; block_size],
+        }
+    }
+
+    /// Processes exactly `block_size` input samples into `output` (`len >= block_size`).
+    pub fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
+        let b = self.block_size;
+        let n = self.fft_size;
+        let num_parts = self.ir_re.len();
+
+        // Transform current input block into the active FDL slot.
+        let slot = self.fdl_pos;
+        self.fdl_re[slot].fill(0.0);
+        self.fdl_im[slot].fill(0.0);
+        let copy_len = input.len().min(b);
+        self.fdl_re[slot][..copy_len].copy_from_slice(&input[..copy_len]);
+        fft_in_place(&mut self.fdl_re[slot], &mut self.fdl_im[slot], false);
+
+        // Vectorized frequency-domain multiply-accumulate across all partitions.
+        self.acc_re.fill(0.0);
+        self.acc_im.fill(0.0);
+        for p in 0..num_parts {
+            let fdl_idx = (slot + num_parts - p) % num_parts;
+            complex_mac(
+                &mut self.acc_re,
+                &mut self.acc_im,
+                &self.fdl_re[fdl_idx],
+                &self.fdl_im[fdl_idx],
+                &self.ir_re[p],
+                &self.ir_im[p],
+            );
+        }
+
+        // Inverse FFT + overlap-add.
+        fft_in_place(&mut self.acc_re, &mut self.acc_im, true);
+        let out_len = output.len().min(b);
+        for i in 0..out_len {
+            output[i] = self.acc_re[i] + self.overlap[i];
+        }
+        self.overlap.copy_from_slice(&self.acc_re[b..n]);
+        self.fdl_pos = (slot + 1) % num_parts;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,7 +798,7 @@ mod tests {
         let ir = [0.5f32, -0.25, 0.125, 0.0625, 0.25, -0.125, 0.05, 0.02];
         let mut conv = UniformPartitionedOverlapAddConvolver::new(&ir, 8);
         let input: Vec<f32> = (0..24).map(|i| ((i as f32) * 0.3).sin()).collect();
-        let mut got = vec![0.0f32; 24];
+        let mut got = [0.0f32; 24];
         for b in 0..3 {
             conv.process_block(&input[b * 8..(b + 1) * 8], &mut got[b * 8..(b + 1) * 8]);
         }
@@ -725,97 +817,5 @@ mod tests {
                 expected
             );
         }
-    }
-}
-
-/// Vectorized uniformly-partitioned overlap-add FFT convolver.
-///
-/// Splits an arbitrary impulse response into uniform partitions of `block_size`
-/// samples, pre-transforms each partition into a `2 * block_size` spectrum, and
-/// accumulates frequency-domain delay lines via [`complex_mac`] with zero
-/// per-block heap allocations.
-pub struct UniformPartitionedOverlapAddConvolver {
-    block_size: usize,
-    fft_size: usize,
-    ir_re: Vec<Vec<f32>>,
-    ir_im: Vec<Vec<f32>>,
-    fdl_re: Vec<Vec<f32>>,
-    fdl_im: Vec<Vec<f32>>,
-    fdl_pos: usize,
-    acc_re: Vec<f32>,
-    acc_im: Vec<f32>,
-    overlap: Vec<f32>,
-}
-
-impl UniformPartitionedOverlapAddConvolver {
-    pub fn new(ir: &[f32], block_size: usize) -> Self {
-        let block_size = block_size.max(4).next_power_of_two();
-        let fft_size = block_size * 2;
-        let num_parts = ir.len().div_ceil(block_size).max(1);
-        let mut ir_re = Vec::with_capacity(num_parts);
-        let mut ir_im = Vec::with_capacity(num_parts);
-        for p in 0..num_parts {
-            let mut re = vec![0.0f32; fft_size];
-            let mut im = vec![0.0f32; fft_size];
-            let start = p * block_size;
-            let end = (start + block_size).min(ir.len());
-            if start < end {
-                re[..end - start].copy_from_slice(&ir[start..end]);
-            }
-            fft_in_place(&mut re, &mut im, false);
-            ir_re.push(re);
-            ir_im.push(im);
-        }
-        Self {
-            block_size,
-            fft_size,
-            ir_re,
-            ir_im,
-            fdl_re: vec![vec![0.0f32; fft_size]; num_parts],
-            fdl_im: vec![vec![0.0f32; fft_size]; num_parts],
-            fdl_pos: 0,
-            acc_re: vec![0.0f32; fft_size],
-            acc_im: vec![0.0f32; fft_size],
-            overlap: vec![0.0f32; block_size],
-        }
-    }
-
-    /// Processes exactly `block_size` input samples into `output` (`len >= block_size`).
-    pub fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        let b = self.block_size;
-        let n = self.fft_size;
-        let num_parts = self.ir_re.len();
-
-        // Transform current input block into the active FDL slot.
-        let slot = self.fdl_pos;
-        self.fdl_re[slot].fill(0.0);
-        self.fdl_im[slot].fill(0.0);
-        let copy_len = input.len().min(b);
-        self.fdl_re[slot][..copy_len].copy_from_slice(&input[..copy_len]);
-        fft_in_place(&mut self.fdl_re[slot], &mut self.fdl_im[slot], false);
-
-        // Vectorized frequency-domain multiply-accumulate across all partitions.
-        self.acc_re.fill(0.0);
-        self.acc_im.fill(0.0);
-        for p in 0..num_parts {
-            let fdl_idx = (slot + num_parts - p) % num_parts;
-            complex_mac(
-                &mut self.acc_re,
-                &mut self.acc_im,
-                &self.fdl_re[fdl_idx],
-                &self.fdl_im[fdl_idx],
-                &self.ir_re[p],
-                &self.ir_im[p],
-            );
-        }
-
-        // Inverse FFT + overlap-add.
-        fft_in_place(&mut self.acc_re, &mut self.acc_im, true);
-        let out_len = output.len().min(b);
-        for i in 0..out_len {
-            output[i] = self.acc_re[i] + self.overlap[i];
-        }
-        self.overlap.copy_from_slice(&self.acc_re[b..n]);
-        self.fdl_pos = (slot + 1) % num_parts;
     }
 }

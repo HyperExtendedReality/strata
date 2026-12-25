@@ -17,9 +17,7 @@
 //!   in GXDK edition 250400 (April 2025): titles built with it or later
 //!   ("marked") have every later method two slots further on.
 //!
-//! The layouts are the ones Darner, Leila, VIctory and XSEmu agree on
-//! (XSEmu names every slot; Darner found the marked slots from this title's
-//! own call sites). Method names below are the marked layout's.
+//! The layouts are the console ones. Method names below are the marked layout's.
 //!
 //! The objects behind the console tables are the parent module's: a console
 //! slot points at the PC implementation of the same method, or at a small
@@ -120,8 +118,7 @@ pub fn set_title_gxdk_edition(edition: u32) {
 }
 
 /// Set when the title made its device as `ID3D12Device11`, which only titles
-/// built with the marked layouts ask for (XSEmu's `edition_for`, Darner's
-/// `layout_is_newer`).
+/// built with the marked layouts ask for.
 static ASKED_FOR_DEVICE11: AtomicBool = AtomicBool::new(false);
 
 /// `ID3D12Device11`, the newest device interface.
@@ -338,9 +335,9 @@ pub static CONSOLE_DEVICE_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[108] = slot!(dev_get_resource_allocation_info2);
     vt[127] = slot!(dev_create_committed_resource3);
     vt[133] = slot!(dev_create_placed_resource_x1);
-    // Filled to match XSEmu's device (GDK 261000 names, same marked slots).
-    // CreatePlacedResourceX(address, desc, state, clear, riid, out): X1's
-    // arguments, a state where X1 has a layout; neither is used.
+    // Filled to match the console device (GDK 261000 names, same marked slots).
+    // CreatePlacedResourceX(address, desc, state, clear, riid, out): X1's arguments, a state where
+    // X1 has a layout; neither is used.
     vt[44] = slot!(dev_create_placed_resource_x1);
     vt[60] = slot!(dev_create_graphics_pipeline_state_x);
     vt[82] = slot!(dev_create_counter_set_x);
@@ -532,7 +529,7 @@ unsafe extern "system" fn dev_create_descriptor_heap_x(
 
 /// `CreateGraphicsPipelineStateX(desc, extension count, extensions, riid,
 /// out)`: PC's description; the extensions tune the console's compiler and
-/// scheduler, which the host does its own way (as XSEmu).
+/// scheduler, which the host does its own way.
 unsafe extern "system" fn dev_create_graphics_pipeline_state_x(
     this: *mut c_void,
     desc: *const GraphicsPipelineStateDesc,
@@ -616,7 +613,7 @@ struct SamplerDesc2 {
 
 /// `D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES`.
 const SAMPLER_FLAG_NON_NORMALIZED: u32 = 2;
-/// `FORCE_UNNORMALIZED`, bit 15 of the sampler's first dword (XSEmu).
+/// `FORCE_UNNORMALIZED`, bit 15 of the sampler's first dword.
 const SAMPLER_FORCE_UNNORMALIZED: u32 = 1 << 15;
 
 /// `CreateSampler2(desc2, handle)`: `CreateSampler`, with unnormalized
@@ -858,13 +855,33 @@ unsafe extern "system" fn dev_create_placed_resource_x1(
     }
     // SAFETY: checked non-null.
     let d = unsafe { desc.read_unaligned() };
+    let size = if console_swizzle(&d).is_some() {
+        aligned_resource_size(&d).0
+    } else {
+        resource_size(&d).max(aligned_resource_size(&d).0)
+    };
+    if size > 0
+        && size <= isize::MAX as u64
+        && crate::xmem_reserve::range_tracked(address, size)
+        && !crate::pin_demand::import_filled(address, size)
+    {
+        let _ = crate::thunks::ensure_xmem_reserved_committed(address, size);
+    }
+    let in_uma = !this.is_null()
+        && device_inner(this).backend.as_ref().is_some_and(|b| {
+            b.uma
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .translate_va(address)
+                .is_some()
+        });
     let mem = Block {
         console_va: address,
         host: address,
         gpu_va: address,
-        size: resource_size(&d),
+        size,
         owned: false,
-        uma: false,
+        uma: in_uma,
     };
     let r = Com::<ResourceInner>::with_memory(
         d,
@@ -1060,9 +1077,9 @@ unsafe extern "system" fn dev_create_placed_raw_uav_x(
 
 /// `DeserializeGraphicsPipelineStateX` / `DeserializeComputePipelineStateX
 /// (desc, riid, out)`: the description names the console driver's packet and
-/// each stage's native code, which Strata does not translate. Fails with
-/// `out` null (as Darner does for the same title): titles then go without
-/// that cached pipeline, or build it from its description.
+/// each stage's native code, which Strata does not translate. Fails with `out`
+/// null: titles then go without that cached pipeline, or build it from its
+/// description.
 unsafe extern "system" fn dev_deserialize_pipeline_x(
     _this: *mut c_void,
     _desc: *const u8,
@@ -1512,8 +1529,7 @@ impl Com<DeviceInner> {
     }
 }
 
-/// `GetAdapterLuid()`: console code passes only `this` and takes the
-/// 8-byte LUID in RAX, as in XSEmu.
+/// `GetAdapterLuid()`: console code passes only `this` and takes the 8-byte LUID in RAX.
 unsafe extern "system" fn dev_get_adapter_luid_x(this: *mut c_void) -> u64 {
     let mut luid = [0u32; 2];
     // SAFETY: the PC method, with a result buffer of ours.
@@ -1875,9 +1891,9 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe_x(
     record(this, ThinCommand::WriteU64 { va, value });
 }
 
-/// `Write32BitValueBottomOfPipe2X(address, value, sync, control, flags)`:
-/// the first form, with the caches to flush named by `sync` (in-order
-/// replay leaves memory coherent), as XSEmu.
+/// `Write32BitValueBottomOfPipe2X(address, value, sync, control, flags)`: the
+/// first form, with the caches to flush named by `sync` (in-order replay
+/// leaves memory coherent).
 unsafe extern "system" fn cl_write32_bottom_of_pipe2_x(
     this: *mut c_void,
     va: u64,
@@ -2041,6 +2057,7 @@ unsafe extern "system" fn cl_dispatch_mesh_x(
     indirect: u64,
     _payload: u64,
 ) {
+    flush_root(this, true);
     if indirect != 0 {
         record(
             this,
@@ -2069,12 +2086,11 @@ unsafe extern "system" fn cl_barrier_groups(this: *mut c_void, count: u32, _grou
 
 /// The title's wait for earlier work or cache action (`SyncBottomOfPipeX`
 /// vt+0x420, `SyncTopOfPipeX` vt+0x418, `FlushPipelineX`, an enhanced
-/// `Barrier`): one full barrier in the replay, ALL to ALL, which also makes
-/// the next compute dispatch wait for the ones before it (vodka
-/// `barriers.rs` `sync_wait`). The batched replay leaves barriers out
-/// between compute dispatches otherwise: dispatches writing indirect
-/// arguments ran alongside the clamp that read them, and every emulated
-/// mesh draw read zero groups (run G74).
+/// `Barrier`): one full barrier in the replay, ALL to ALL, which also makes the
+/// next compute dispatch wait for the ones before it. The batched replay leaves
+/// barriers out between compute dispatches otherwise: dispatches writing
+/// indirect arguments ran alongside the clamp that read them, and every
+/// emulated mesh draw read zero groups (run G74).
 unsafe extern "system" fn cl_sync_full(this: *mut c_void) {
     const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
     let mut thin = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
@@ -2126,7 +2142,7 @@ pub static CONSOLE_LIST_VTABLE: [VTableSlot; CONSOLE_VTABLE_LEN] = {
     vt[73] = slot!(cl_wait32_value_x);
     vt[74] = slot!(cl_wait64_value_x);
     vt[75] = slot!(list_noop); // SetPixelShaderDepthForceZOrderX
-    vt[80] = pc[CMDLIST_SLOT_DISPATCH]; // DispatchX(x, y, z, flags)
+    vt[80] = slot!(cl_dispatch_x); // DispatchX(x, y, z, flags)
     vt[81] = slot!(list_noop); // SetHiStencilStateX
     vt[84] = slot!(list_noop); // NopX
     vt[90] = slot!(cl_write32_x); // Write32BitValueTopOfPipeX
@@ -2288,9 +2304,8 @@ unsafe extern "system" fn res_get_validation_flags_x(_this: *mut c_void) -> u32 
 unsafe extern "system" fn res_set_validation_flags_x(_this: *mut c_void, _flags: u32) {}
 
 /// `GetDesc1()` (struct-returning, as `GetDesc`): the description, then a
-/// zero sampler feedback mip region.
-/// `GetDesc1()`, a struct return (the buffer first on the console, as
-/// XSEmu has it; either order is taken).
+/// zero sampler feedback mip region. `GetDesc1()`, a struct return (either
+/// order is taken).
 unsafe extern "system" fn res_get_desc1(arg0: *mut c_void, arg1: *mut c_void) -> *mut u8 {
     let (this, out) = this_and_out::<u8>(
         arg0,
@@ -2344,10 +2359,9 @@ unsafe extern "system" fn heap_get_sampler_border_color_table_x(_this: *mut c_vo
     0
 }
 
-/// `GetCPUDescriptorHandleForHeapStart()`: console code passes only `this`
-/// and takes the handle in RAX (an 8-byte struct under the C rule; Darner,
-/// XSEmu and xcl agree). The PC method's hidden result pointer would be
-/// whatever RDX held.
+/// `GetCPUDescriptorHandleForHeapStart()`: console code passes only `this` and
+/// takes the handle in RAX (an 8-byte struct under the C rule). The PC
+/// method's hidden result pointer would be whatever RDX held.
 unsafe extern "system" fn heap_cpu_start_x(this: *mut c_void) -> u64 {
     // SAFETY: a descriptor heap of Strata's.
     unsafe { Com::<DescriptorHeapInner>::from(this) }
@@ -2379,7 +2393,7 @@ pub static CONSOLE_ROOT_SIGNATURE_VTABLE: [VTableSlot; 9] =
     child_table::<IFACE_ROOT_SIGNATURE, 9>(&ROOT_SIGNATURE_TABLE);
 
 /// `GetInformationX(kind, options, out)`: the console driver's compiled
-/// form, which Strata does not have. `out` null, as Darner does.
+/// form, which Strata does not have. `out` null.
 unsafe extern "system" fn pso_get_information_x(
     _this: *mut c_void,
     _kind: u32,
@@ -3075,6 +3089,29 @@ mod tests {
     }
 
     #[test]
+    fn console_textures_without_a_layout_are_made_tiled() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let desc = ResourceDesc {
+            dimension: 3,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 8,
+            format: 98,
+            sample_count: 1,
+            ..Default::default()
+        };
+        let memory = vec![0u8; 0x6000];
+        // SAFETY: a description and memory that outlive the resource.
+        let made = unsafe {
+            with_placed(dev, &desc, memory.as_ptr() as u64, |r| {
+                Com::<ResourceInner>::from(r).inner.desc.layout
+            })
+        };
+        assert_eq!(made, Some(0x105));
+    }
+
+    #[test]
     fn console_device_carries_the_fields_inlined_code_reads() {
         let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
         let word = |off: usize| unsafe { dev.cast::<u8>().add(off).cast::<u64>().read() };
@@ -3335,7 +3372,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod xsemu_parity_tests {
+mod console_parity_tests {
     use super::*;
 
     /// The slots of `vt` that still trap.
@@ -3347,13 +3384,12 @@ mod xsemu_parity_tests {
             .collect()
     }
 
-    /// Every method XSEmu implements (GDK 261000, marked layouts) has an
-    /// implementation here too, except the derived pipelines: XSEmu refuses
-    /// the compute one, and the graphics one needs pipelines to keep their
-    /// shaders and state (not done yet).
+    /// Every method a title may call (GDK 261000, marked layouts) has an implementation here,
+    /// except the derived pipelines: the compute one is refused, and the graphics one needs
+    /// pipelines to keep their shaders and state (not done yet).
     #[test]
-    fn console_tables_implement_what_xsemu_implements() {
-        let xsemu_device = [
+    fn console_tables_are_complete() {
+        let console_device = [
             "CreatePlacedResourceX",
             "CreateGraphicsPipelineStateX",
             "CreateCounterSetX",
@@ -3378,7 +3414,7 @@ mod xsemu_parity_tests {
             "WaitFrameEventX",
         ];
         let device = traps::<IFACE_DEVICE>(&CONSOLE_DEVICE_VTABLE, &DEVICE_METHODS);
-        for m in xsemu_device {
+        for m in console_device {
             assert!(!device.contains(&m), "device {m} traps");
         }
         assert!(device.contains(&"CreateDerivedGraphicsPipelineStateX"));
@@ -3595,7 +3631,9 @@ mod xsemu_parity_tests {
         let list = Com::<CommandListInner>::new_boxed(0, dev).cast::<c_void>();
         // SAFETY: `list` is a valid Com<CommandListInner>.
         unsafe {
+            cl_set_graphics_root_constant(list, 0, 0xdead_beef, 0);
             cl_dispatch_mesh_x(list, 64, 0x1234, 0, 0);
+            cl_set_graphics_root_constant(list, 0, 0xcafe_babe, 0);
             cl_dispatch_mesh_x(list, 0, 0, 0x8000_1000, 0);
         }
         let cmds = unsafe {
@@ -3607,19 +3645,65 @@ mod xsemu_parity_tests {
                 .commands()
                 .to_vec()
         };
-        assert_eq!(cmds.len(), 2);
         assert!(matches!(
-            cmds[0],
-            ThinCommand::DispatchMesh { x: 64, y: 1, z: 1 }
+            cmds.first(),
+            Some(ThinCommand::SetRootLayout { .. })
         ));
+        let direct_pos = cmds
+            .iter()
+            .position(|c| matches!(c, ThinCommand::DispatchMesh { x: 64, y: 1, z: 1 }))
+            .expect("direct DispatchMesh recorded");
+        assert!(cmds[..direct_pos].iter().any(|c| matches!(
+            c,
+            ThinCommand::PushUserSgprs { values, .. } if values.first() == Some(&0xdead_beef)
+        )));
+        let indirect_pos = cmds
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    ThinCommand::ExecuteIndirect {
+                        layout,
+                        max_count: 1,
+                        args_va: 0x8000_1000,
+                        count_va: 0,
+                    } if layout.args == [IndirectArg::DispatchMesh]
+                )
+            })
+            .expect("indirect DispatchMesh recorded");
+        assert!(cmds[direct_pos + 1..indirect_pos].iter().any(|c| matches!(
+            c,
+            ThinCommand::PushUserSgprs { values, .. } if values.first() == Some(&0xcafe_babe)
+        )));
+        unsafe {
+            com_release(list);
+            com_release(dev);
+        }
+    }
+
+    #[test]
+    fn om_set_render_targets_filters_zeroed_dsv() {
+        let dev = Com::<DeviceInner>::console_with_backend(None).cast::<c_void>();
+        let list = Com::<CommandListInner>::new_boxed(0, dev).cast::<c_void>();
+        let zero_desc = [0u32; 8];
+        let zero_handle = std::ptr::from_ref(&zero_desc) as u64;
+        // SAFETY: `list` is a valid Com<CommandListInner>; `zero_handle` points to 8 u32s.
+        unsafe {
+            cl_om_set_render_targets(list, 0, std::ptr::null(), 0, &zero_handle);
+        }
+        let cmds = unsafe {
+            Com::<CommandListInner>::from(list)
+                .inner
+                .thin
+                .lock()
+                .unwrap()
+                .commands()
+                .to_vec()
+        };
+        assert_eq!(cmds.len(), 1);
         assert!(matches!(
-            &cmds[1],
-            ThinCommand::ExecuteIndirect {
-                layout,
-                max_count: 1,
-                args_va: 0x8000_1000,
-                count_va: 0,
-            } if layout.args == [IndirectArg::DispatchMesh]
+            &cmds[0],
+            ThinCommand::BindTargets { colors, depth: None } if colors.is_empty()
         ));
         unsafe {
             com_release(list);

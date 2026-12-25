@@ -11,7 +11,7 @@
 //!   `v_mul_legacy_f32` for squares (`x * x`) and finite constants `|k| > 1`
 //!   (verified bit-exact against `legacy_mul_f32`).
 
-use std::collections::HashSet;
+use crate::fast_hash::HashSet;
 
 use crate::compiler_fixes::legacy_mul_f32;
 use crate::lds::{LdsHazardReport, analyze_lds_hazards, lds_batch_enabled};
@@ -21,22 +21,19 @@ use crate::ssa::{SsaModule, SsaOp, ValueId};
 /// Returns `true` when `STRATA_PAIR_FIRST` (or `STRATA_PAIR_FIRST`) is enabled.
 /// Default: `true`.
 pub fn pair_first_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_PAIR_FIRST").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_PAIR_FIRST").is_none_or(|v| v != "0")
 }
 
 /// Returns `true` when `STRATA_GUARD_LIVENESS` (or `STRATA_GUARD_LIVENESS`) is enabled.
 /// Default: `true`.
 pub fn guard_liveness_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_GUARD_LIVENESS").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_GUARD_LIVENESS").is_none_or(|v| v != "0")
 }
 
 /// Returns `true` when `STRATA_LEGACY_MUL_FORMS` (or `STRATA_LEGACY_MUL_FORMS`) is enabled.
 /// Default: `true`.
 pub fn legacy_mul_forms_enabled() -> bool {
-    let strata = crate::envx::var_os("STRATA_LEGACY_MUL_FORMS").is_none_or(|v| v != "0");
-    strata
+    crate::envx::var_os("STRATA_LEGACY_MUL_FORMS").is_none_or(|v| v != "0")
 }
 
 /// Folding strategy chosen for a Wave64 program targeting a Wave32 host GPU.
@@ -142,7 +139,7 @@ pub fn decide_wave64_fold(
 /// consumed by any live instruction or terminator in the module, returning the
 /// number of elided guards.
 pub fn elide_dead_guard_selects(module: &mut SsaModule) -> usize {
-    let mut used: HashSet<ValueId> = HashSet::new();
+    let mut used: HashSet<ValueId> = HashSet::default();
     for block in &module.blocks {
         for inst in &block.insts {
             if inst.dead {

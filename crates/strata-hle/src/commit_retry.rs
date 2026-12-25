@@ -1,14 +1,11 @@
 //! A commit Windows refuses for its commit limit, asked again.
 //!
-//! Ported from clancy-larp (`CLANCY_COMMIT_RETRY`, `modules/xmem.rs`):
-//! `ERROR_COMMITMENT_LIMIT` (1455) means the page file is too small, and
-//! one that grows on its own (the system-managed default) lifts the limit
-//! within seconds. So a refused commit is asked again, up to 12 times in
-//! 10 s, 20 ms apart at first and doubling to 500 ms, before the caller
-//! sees the failure. Only a call that already failed waits, so a commit
-//! that succeeds costs nothing more. `ERROR_NOT_ENOUGH_MEMORY` (8) and
-//! `ERROR_OUTOFMEMORY` (14) are not the commit limit: asked again they
-//! fail the same way, so they are not retried.
+//! `ERROR_COMMITMENT_LIMIT` (1455) means the page file is too small, and one that grows on its own
+//! (the system-managed default) lifts the limit within seconds. So a refused commit is asked again,
+//! up to 12 times in 10 s, 20 ms apart at first and doubling to 500 ms, before the caller sees the
+//! failure. Only a call that already failed waits, so a commit that succeeds costs nothing more.
+//! `ERROR_NOT_ENOUGH_MEMORY` (8) and `ERROR_OUTOFMEMORY` (14) are not the commit limit: asked again
+//! they fail the same way, so they are not retried.
 //!
 //! `STRATA_COMMIT_RETRY=0` turns it off.
 

@@ -51,7 +51,8 @@ impl Builder {
                 vdata,
                 count,
                 format,
-            } => self.lower_typed_d16(pc, mem, store, vdata, count, format)?,
+                high,
+            } => self.lower_typed_d16(pc, mem, store, vdata, count, format, high)?,
             ExtInst::GlobalAddTid {
                 vreg,
                 saddr,
@@ -75,7 +76,7 @@ impl Builder {
                     let v = self.read_vgpr(vreg);
                     self.guarded(|b| b.bda_store_n(ea, 0, vec![v]));
                 } else {
-                    let v = self.bda_load_n(ea, 0, 1)[0];
+                    let v = self.load_where(None, |b| b.bda_load_n(ea, 0, 1))[0];
                     self.write_vgpr(vreg, v);
                 }
             }
@@ -121,6 +122,7 @@ impl Builder {
                 dst,
                 attr,
                 chan,
+                attr_high,
                 last,
                 high,
                 mods,
@@ -131,27 +133,31 @@ impl Builder {
                         desc: "v_interp outside a pixel shader",
                     });
                 }
-                if *self.m.inputs.entry(attr).or_insert(false) {
-                    return Err(LowerError::Unsupported {
-                        pc,
-                        desc: "a parameter read both flat and interpolated",
-                    });
-                }
-                let v = self.e(
-                    Ty::U32,
-                    SsaOp::StageInput(StageInput::Attr {
-                        loc: attr,
-                        chan,
-                        flat: false,
-                    }),
-                );
+                let (loc, chan) = self.input_place(attr, chan);
+                self.m.inputs.entry(loc).or_insert(true);
+                // P0 + i (P1 - P0) + j (P2 - P0) of the half each vertex has.
+                let [p0, p1, p2] = [0, 1, 2].map(|vertex| {
+                    let v = self.e(
+                        Ty::U32,
+                        SsaOp::StageInput(StageInput::AttrVertex { loc, chan, vertex }),
+                    );
+                    self.half(v, attr_high)
+                });
+                let [i, j] = [1, 2].map(|n| {
+                    let w = self.e(Ty::U32, SsaOp::StageInput(StageInput::Barycentric(n)));
+                    self.u2f(w)
+                });
+                let p10 = self.e(Ty::F32, SsaOp::SubF32(p1, p0));
+                let p20 = self.e(Ty::F32, SsaOp::SubF32(p2, p0));
+                let f = self.fma(i, p10, p0);
+                let f = self.fma(j, p20, f);
                 if last {
-                    let f = self.u2f(v);
-                    let f = self.out_mods(f, mods);
+                    let f = self.half_mods(f, mods);
                     let h = self.half_bits(f);
                     self.write_half(dst, h, high);
                 } else {
-                    // The `p1` half: `p2` re-reads the attribute whole.
+                    // The `p1` half: `p2` interpolates the attribute whole.
+                    let v = self.f2u(f);
                     self.write_vgpr(dst, v);
                 }
             }
@@ -189,6 +195,40 @@ impl Builder {
         }
     }
 
+    /// The V# range check a load through `mem` needs (`None`: not a
+    /// buffer).
+    fn ext_load_range(&mut self, mem: Mem) -> Option<ValueId> {
+        match mem {
+            Mem::Buffer {
+                vaddr,
+                srsrc,
+                offset,
+                offen,
+                idxen,
+                ..
+            } => Some(self.mubuf_in_range(srsrc, vaddr, offset, offen, idxen)),
+            _ => None,
+        }
+    }
+
+    /// The same for a store or atomic whose first component is `width` bytes.
+    fn ext_store_range(&mut self, mem: Mem, width: u32) -> Option<ValueId> {
+        match mem {
+            Mem::Buffer {
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+            } => {
+                let width = self.k(width);
+                Some(self.mubuf_store_in_range(srsrc, vaddr, soffset, offset, offen, idxen, width))
+            }
+            _ => None,
+        }
+    }
+
     /// `(dword-aligned device address, bit shift of the field)`. A halfword
     /// ignores address bit 0, so a field never straddles its dword.
     pub(in crate::ssa) fn bda_field(&mut self, ea: ValueId, bytes: u8) -> (ValueId, ValueId) {
@@ -207,7 +247,9 @@ impl Builder {
         let (word, shift) = match self.ext_addr(mem) {
             Addr::Bda(ea) => {
                 let (aligned, shift) = self.bda_field(ea, bytes);
-                (self.bda_load_n(aligned, 0, 1)[0], shift)
+                let inside = self.ext_load_range(mem);
+                let word = self.load_where(inside, |b| b.bda_load_n(aligned, 0, 1))[0];
+                (word, shift)
             }
             Addr::Lds(ea) => {
                 let aligned = self.andk(ea, !3);
@@ -254,7 +296,8 @@ impl Builder {
                 let (aligned, _) = self.bda_field(ea, bytes);
                 let mask = self.k64(!u64::from(bytes - 1));
                 let ea = self.alu(Ty::U64, AluOp::And64, &[ea, mask]);
-                self.guarded(|b| b.store_sub_dword(ea, val, bytes, Some(aligned)));
+                let inside = self.ext_store_range(mem, u32::from(bytes));
+                self.store_where(inside, |b| b.store_sub_dword(ea, val, bytes, Some(aligned)));
             }
             Addr::Lds(ea) => {
                 let ea = self.andk(ea, !u32::from(bytes - 1));
@@ -309,7 +352,18 @@ impl Builder {
             None => self.k(0),
         };
         let op = AluOp::Rmw { lds, kind, wide };
-        let old = if wide {
+        let inside = self.ext_store_range(mem, if wide { 8 } else { 4 });
+        let old = if inside.is_some() {
+            let v = self.load_where(inside, |s| {
+                let r = s.alu(if wide { Ty::U64 } else { Ty::U32 }, op, &[addr, va, vb]);
+                if wide {
+                    vec![s.lo64(r), s.hi64(r)]
+                } else {
+                    vec![r]
+                }
+            });
+            (v[0], v[v.len() - 1])
+        } else if wide {
             self.guarded_pair(|s| {
                 let r = s.alu(Ty::U64, op, &[addr, va, vb]);
                 (s.lo64(r), s.hi64(r))
@@ -328,7 +382,7 @@ impl Builder {
     }
 
     /// [`Builder::guarded_value`] for two values.
-    fn guarded_pair(
+    pub(crate) fn guarded_pair(
         &mut self,
         body: impl FnOnce(&mut Self) -> (ValueId, ValueId),
     ) -> (ValueId, ValueId) {
@@ -361,6 +415,7 @@ impl Builder {
         (phi(self, x), phi(self, y))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_typed_d16(
         &mut self,
         pc: usize,
@@ -369,6 +424,7 @@ impl Builder {
         vdata: u8,
         count: u8,
         format: u8,
+        high: bool,
     ) -> Result<(), LowerError> {
         let unsupported = LowerError::Unsupported {
             pc,
@@ -376,6 +432,13 @@ impl Builder {
         };
         let Addr::Bda(addr) = self.ext_addr(mem) else {
             return Err(unsupported);
+        };
+        // The V#'s format (`buffer_*_format_d16_*`), read as the shader runs.
+        let vsharp = match mem {
+            Mem::Buffer { srsrc, .. } if format == VSHARP_FORMAT => {
+                Some(self.vsharp_element(srsrc))
+            }
+            _ => None,
         };
         let plain = gfx10_format(u16::from(format));
         let packed = gfx10_packed_format(u16::from(format));
@@ -390,54 +453,105 @@ impl Builder {
                 packed,
                 Some(PackedFormat::Uint2_10_10_10 | PackedFormat::Uint10_10_10_2)
             );
+        // `_d16_hi_x`'s one component is the register's high half.
+        let at = |k: u8| (vdata.wrapping_add(k / 2), high || k % 2 == 1);
         if !store {
-            let vals = if let Some(info) = plain {
-                self.typed_load(addr, info, count)
-            } else if let Some(p) = packed
-                && let Some(v) = self.typed_load_packed(addr, p, count)
-            {
-                v
+            let inside = self.ext_load_range(mem);
+            let (vals, runtime_integer) = if let Some(element) = &vsharp {
+                let Some(inside) = inside else {
+                    return Err(unsupported);
+                };
+                let (vals, integer) = self.vsharp_load(element, addr, inside, count);
+                (vals, Some(integer))
             } else {
-                return Err(unsupported);
+                let mut known = true;
+                let vals = self.load_where(inside, |b| {
+                    if let Some(info) = plain {
+                        b.typed_load(addr, info, count)
+                    } else if let Some(v) = packed.and_then(|p| b.typed_load_packed(addr, p, count))
+                    {
+                        v
+                    } else {
+                        known = false;
+                        Vec::new()
+                    }
+                });
+                if !known {
+                    return Err(unsupported);
+                }
+                (vals, None)
             };
             let halves: Vec<_> = vals
                 .into_iter()
-                .map(|v| {
-                    if integer {
-                        self.andk(v, 0xffff)
-                    } else {
+                .map(|v| match runtime_integer {
+                    Some(is_integer) => {
+                        let low = self.andk(v, 0xffff);
+                        let f = self.u2f(v);
+                        let half = self.half_bits(f);
+                        self.sel(is_integer, low, half)
+                    }
+                    None if integer => self.andk(v, 0xffff),
+                    None => {
                         let f = self.u2f(v);
                         self.half_bits(f)
                     }
                 })
                 .collect();
-            for (k, pair) in halves.chunks(2).enumerate() {
-                let reg = vdata.wrapping_add(k as u8);
-                self.write_half(reg, pair[0], false);
-                if let Some(&hi) = pair.get(1) {
-                    self.write_half(reg, hi, true);
-                }
+            for (k, half) in (0u8..).zip(halves) {
+                let (reg, hi) = at(k);
+                self.write_half(reg, half, hi);
             }
             return Ok(());
         }
+        let is_integer = vsharp.as_ref().map(|e| self.vsharp_integer(e));
         let vals: Vec<ValueId> = (0..count)
             .map(|k| {
-                let raw = self.read_vgpr(vdata.wrapping_add(k / 2));
-                let high = k % 2 == 1;
-                if integer {
-                    let v = if high { self.shrk(raw, 16) } else { raw };
+                let (reg, hi) = at(k);
+                let raw = self.read_vgpr(reg);
+                let low = if hi { self.shrk(raw, 16) } else { raw };
+                if let Some((uint, sint)) = is_integer {
+                    let zext = self.andk(low, 0xffff);
+                    let sext = self.sbfe(low, 0, 16);
+                    let f = self.half(raw, hi);
+                    let float = self.f2u(f);
+                    let v = self.sel(uint, zext, float);
+                    self.sel(sint, sext, v)
+                } else if integer {
                     if signed {
-                        self.sbfe(v, 0, 16)
+                        self.sbfe(low, 0, 16)
                     } else {
-                        self.andk(v, 0xffff)
+                        self.andk(low, 0xffff)
                     }
                 } else {
-                    let f = self.half(raw, high);
+                    let f = self.half(raw, hi);
                     self.f2u(f)
                 }
             })
             .collect();
-        if !self.write_typed_values(addr, format, &vals) {
+        if let Some(element) = &vsharp {
+            let width = self.vsharp_store_width(element);
+            let Mem::Buffer {
+                vaddr,
+                srsrc,
+                soffset,
+                offset,
+                offen,
+                idxen,
+            } = mem
+            else {
+                return Err(unsupported);
+            };
+            let inside =
+                self.mubuf_store_in_range(srsrc, vaddr, soffset, offset, offen, idxen, width);
+            self.vsharp_store(element, addr, inside, &vals);
+            return Ok(());
+        }
+        let inside = self.ext_store_range(mem, typed_store_width(format));
+        let mut written = true;
+        self.store_where(inside, |b| {
+            written = b.write_typed_values(addr, format, &vals)
+        });
+        if !written {
             return Err(unsupported);
         }
         Ok(())
@@ -498,12 +612,15 @@ impl Builder {
         let map = if scalar { &self.sgpr } else { &self.vgpr };
         // SGPRs stop below VCC / M0 / EXEC.
         let limit = if scalar { 106 } else { u8::MAX };
+        let later = (!scalar).then_some(&self.relative_vgprs);
         let mut regs: Vec<u8> = map
             .keys()
+            .chain(later.into_iter().flatten())
             .copied()
             .filter(|&r| r > base && r < limit)
             .collect();
         regs.sort_unstable();
+        regs.dedup();
         regs
     }
 
@@ -572,7 +689,7 @@ impl Builder {
     }
 
     /// 32-bit add that saturates at the type's bounds.
-    fn add_saturate(&mut self, a: ValueId, b: ValueId, signed: bool) -> ValueId {
+    pub(super) fn add_saturate(&mut self, a: ValueId, b: ValueId, signed: bool) -> ValueId {
         let sum = self.add(a, b);
         if !signed {
             let wrapped = self.cmpu(CmpOp::Lt, sum, a);
@@ -651,8 +768,21 @@ impl Builder {
 
     fn lower_packed(&mut self, op: PackedOp, dst: u8, src: [Operand; 3], mods: PackedMods) {
         use PackedOp as P;
-        let raw = src.map(|s| self.read_op_u32(s));
         let bit = |m: u8, i: usize| m & (1 << i) != 0;
+        // A half float source takes an inline constant as its f16 word, whose
+        // high half is 0 where OP_SEL picks it.
+        let half_source = |i: usize| match op {
+            P::FmaF16 | P::FmacF16 | P::AddF16 | P::MulF16 | P::MinF16 | P::MaxF16 => true,
+            P::Dot2F32F16 => i < 2,
+            P::FmaMixF32 | P::FmaMixLoF16 | P::FmaMixHiF16 => bit(mods.opsel_hi, i),
+            _ => false,
+        };
+        let raw = [0, 1, 2].map(|i| {
+            self.src16 = half_source(i);
+            let v = self.read_op_u32(src[i]);
+            self.src16 = false;
+            v
+        });
         match op {
             P::MadI16
             | P::MadU16
@@ -679,12 +809,7 @@ impl Builder {
                 let lanes =
                     [(mods.opsel, mods.neg), (mods.opsel_hi, mods.neg_hi)].map(|(sel, neg)| {
                         let v = [0, 1, 2].map(|i| {
-                            // An inline float constant feeds both lanes.
-                            let f = if matches!(src[i], Operand::InlineFloat(_)) {
-                                self.u2f(raw[i])
-                            } else {
-                                self.half(raw[i], bit(sel, i))
-                            };
+                            let f = self.half(raw[i], bit(sel, i));
                             if bit(neg, i) {
                                 self.alu(Ty::F32, AluOp::Neg, &[f])
                             } else {
@@ -752,9 +877,7 @@ impl Builder {
             }
             P::FmaMixF32 | P::FmaMixLoF16 | P::FmaMixHiF16 => {
                 let v = [0, 1, 2].map(|i| {
-                    let is_half =
-                        bit(mods.opsel_hi, i) && !matches!(src[i], Operand::InlineFloat(_));
-                    let mut f = if is_half {
+                    let mut f = if bit(mods.opsel_hi, i) {
                         self.half(raw[i], bit(mods.opsel, i))
                     } else {
                         self.u2f(raw[i])
@@ -775,6 +898,7 @@ impl Builder {
                     let r = self.f2u(r);
                     self.write_vgpr(dst, r);
                 } else {
+                    let r = self.half_rounded(r);
                     let h = self.half_bits(r);
                     self.write_half(dst, h, op == P::FmaMixHiF16);
                 }

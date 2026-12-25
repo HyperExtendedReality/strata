@@ -12,6 +12,7 @@ fn half(h: u16) -> f32 {
     let m = f32::from(h & 0x3ff);
     s * match e {
         0 => m * 2f32.powi(-24),
+        31 if m != 0.0 => f32::NAN,
         31 => f32::INFINITY,
         _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     }
@@ -25,6 +26,26 @@ fn uf(bits: u32, mbits: u32) -> f32 {
         31 => f32::INFINITY,
         _ => (1.0 + m / (1 << mbits) as f32) * 2f32.powi(e - 15),
     }
+}
+
+/// What `R16G16B16A16_SFLOAT` texels hold: lit ones, their mean and largest
+/// channel (finite ones), and how many are not finite.
+pub(crate) fn hdr_level(px: &[u8]) -> (usize, f32, f32, usize) {
+    let (mut lit, mut sum, mut max, mut bad) = (0usize, 0f64, 0f32, 0usize);
+    for p in px.chunks_exact(8) {
+        let c = [0, 2, 4].map(|i| half(u16::from_le_bytes([p[i], p[i + 1]])));
+        if c.iter().any(|v| !v.is_finite()) {
+            bad += 1;
+            continue;
+        }
+        let m = c[0].max(c[1]).max(c[2]);
+        if m > 0.0 {
+            lit += 1;
+            sum += f64::from(m);
+            max = max.max(m);
+        }
+    }
+    (lit, (sum / (px.len() / 8).max(1) as f64) as f32, max, bad)
 }
 
 /// Tone-mapped 0..=255 for an HDR value.
@@ -165,4 +186,22 @@ pub(crate) fn to_ppm(runner: &ComputeRunner, img: &GpuImage) -> Result<(Vec<u8>,
             nonblack as f64 * 100.0 / rgb.len().max(1) as f64
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_hdr_level_counts_lit_and_bad_texels_apart() {
+        let texel = |r: u16| {
+            let mut t = [0u8; 8];
+            t[..2].copy_from_slice(&r.to_le_bytes());
+            t
+        };
+        // 0, 1.0, 2.0, NaN
+        let px: Vec<u8> = [0, 0x3c00, 0x4000, 0x7e00]
+            .into_iter()
+            .flat_map(texel)
+            .collect();
+        assert_eq!(super::hdr_level(&px), (2, 0.75, 2.0, 1));
+    }
 }

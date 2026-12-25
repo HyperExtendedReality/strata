@@ -64,14 +64,12 @@ fn depth_uav_capability(adapter_available: bool) -> DepthUavProbe {
 
 /// The console to present as when none was chosen, and why.
 ///
-/// Series X keeps 13.5 GiB of title memory and draws its scene at 2560x1440
-/// for a 3840x2160 output; on an 8 GB card that overflows video memory (the
-/// RX 580 runs of 2026-12-11 committed 14+ GiB and lost the device), and
-/// MiniXS's troubleshooting guide asks AMD and low-VRAM cards for
-/// `--series-s`. Series S keeps 8 GiB of title memory and outputs 1920x1080.
-/// A fast CPU or plenty of RAM does not make up for video memory, so
-/// Series X needs more than 8 GB of VRAM, and also the RAM to hold its
-/// title memory beside Strata's own (24 GB) and six cores for its threads.
+/// Series X keeps 13.5 GiB of title memory and draws its scene at 2560x1440 for a 3840x2160 output;
+/// on an 8 GB card that overflows video memory (the RX 580 runs of 2026-12-11 committed 14+ GiB and
+/// lost the device), so AMD and low-VRAM cards need `--series-s`. Series S keeps 8 GiB of title
+/// memory and outputs 1920x1080. A fast CPU or plenty of RAM does not make up for video memory, so
+/// Series X needs more than 8 GB of VRAM, and also the RAM to hold its title memory beside Strata's
+/// own (24 GB) and six cores for its threads.
 pub fn pick_console(
     vram_bytes: Option<u64>,
     ram_bytes: u64,

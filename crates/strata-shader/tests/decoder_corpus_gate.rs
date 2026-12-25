@@ -1,10 +1,9 @@
 //! Decoder / translator coverage gate over a fixed synthetic corpus.
 //!
-//! Modelled on xcl's `coverage_gate.py` (per-stage translated / validator_failed /
-//! panicked / timeout counts against a committed baseline) but self-contained:
-//! the corpus is generated here from encoding-class templates, so it carries no
-//! shader pack and no game data. Every opcode slot of every RDNA2 encoding class
-//! is turned into a one-instruction program (`inst; s_endpgm`) and translated.
+//! A coverage gate (per-stage translated / validator_failed / panicked / timeout counts against a
+//! committed baseline) but self-contained: the corpus is generated here from encoding-class
+//! templates, so it carries no shader pack and no game data. Every opcode slot of every RDNA2
+//! encoding class is turned into a one-instruction program (`inst; s_endpgm`) and translated.
 //!
 //! Outcomes per case:
 //! * `translated`   - SPIR-V produced and accepted by the in-repo structural validator;

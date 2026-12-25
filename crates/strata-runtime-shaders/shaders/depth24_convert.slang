@@ -17,7 +17,7 @@ static const float D24_MAX = 16777215.0; // (1 << 24) - 1
 [numthreads(64, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint32_t idx = dtid.x;
-    if (idx >= pc.count) {
+    if (idx >= pc.count || pc.src_addr == 0ul || pc.dst_addr == 0ul) {
         return;
     }
     if (pc.direction == 0u) {

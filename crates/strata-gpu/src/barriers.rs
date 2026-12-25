@@ -279,6 +279,17 @@ impl BarrierCoalescer {
         });
     }
 
+    /// Returns whether a draw/clear/copy write -> shader read sync must be
+    /// preserved across an intervening compute pass.
+    #[inline]
+    pub const fn should_keep_sync_after_compute(
+        prev_wrote: bool,
+        compute_intervened: bool,
+        next_reads: bool,
+    ) -> bool {
+        prev_wrote && compute_intervened && next_reads
+    }
+
     /// Number of `vkCmdPipelineBarrier2` calls the next flush will record.
     pub fn pending_batches(&self) -> usize {
         if self.is_empty() {
@@ -501,18 +512,17 @@ impl ConsecutiveBarrierBatcher {
     }
 }
 
-// ============================================================================
-// Item 1.7: Smart Resource Barrier Elision (STRATA_SMART_BARRIERS / VESPER_SMART_BARRIERS)
+// ============================================================================ Item 1.7: Smart
+// Resource Barrier Elision
 // ============================================================================
 
-/// Returns `true` when smart resource barrier elision is enabled
-/// (`STRATA_SMART_BARRIERS` or `VESPER_SMART_BARRIERS`, default `true`).
+/// Returns `true` when smart resource barrier elision is enabled.
 pub fn smart_barriers_enabled() -> bool {
     smart_barriers_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn smart_barriers_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
-    match get("STRATA_SMART_BARRIERS").or_else(|| get("VESPER_SMART_BARRIERS")) {
+    match get("STRATA_SMART_BARRIERS") {
         Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"
@@ -963,17 +973,94 @@ mod tests {
         // Normal non-empty sync/access passes through unchanged.
         assert_eq!(normalize_enhanced_barrier_scope(0x8, 0x20), (0x8, 0x20));
     }
+
+    #[test]
+    fn keep_sync_after_compute_requires_all_three() {
+        assert!(BarrierCoalescer::should_keep_sync_after_compute(
+            true, true, true
+        ));
+        assert!(!BarrierCoalescer::should_keep_sync_after_compute(
+            true, false, true
+        ));
+        assert!(!BarrierCoalescer::should_keep_sync_after_compute(
+            false, true, true
+        ));
+        assert!(!BarrierCoalescer::should_keep_sync_after_compute(
+            true, true, false
+        ));
+    }
+
+    #[test]
+    fn compute_queue_layout_and_barrier_sanitization_matches_reference() {
+        // DIRECT_QUEUE_* (18..=23) maps to COMPUTE_QUEUE_* (24..=29).
+        assert_eq!(sanitize_compute_queue_layout(18), 24);
+        assert_eq!(sanitize_compute_queue_layout(23), 29);
+        assert_eq!(sanitize_compute_queue_layout(26), 26);
+        // Video encode (16, 17) and graphics-only layouts map to COMMON.
+        assert_eq!(sanitize_compute_queue_layout(16), ENHANCED_LAYOUT_COMMON);
+        assert_eq!(sanitize_compute_queue_layout(17), ENHANCED_LAYOUT_COMMON);
+        assert_eq!(sanitize_compute_queue_layout(2), ENHANCED_LAYOUT_COMMON); // RENDER_TARGET
+        assert_eq!(sanitize_compute_queue_layout(4), ENHANCED_LAYOUT_COMMON); // DEPTH_STENCIL_WRITE
+        // Expanding ACCESS_COMMON on non-COMMON layout fills valid accesses & sync.
+        let (sync, access, layout) = sanitize_compute_queue_barrier(
+            ENHANCED_SYNC_COMPUTE_SHADING,
+            ENHANCED_ACCESS_COMMON,
+            ENHANCED_LAYOUT_GENERIC_READ,
+        );
+        assert_eq!(layout, ENHANCED_LAYOUT_GENERIC_READ);
+        assert_eq!(
+            access,
+            ENHANCED_ACCESS_SHADER_RESOURCE | ENHANCED_ACCESS_COPY_SOURCE
+        );
+        assert_ne!(sync & ENHANCED_SYNC_COPY, 0);
+        assert_ne!(sync & ENHANCED_SYNC_COMPUTE_SHADING, 0);
+    }
 }
 
 /// D3D12 Enhanced Barrier `SYNC_NONE` (no stage synchronization).
 pub const ENHANCED_SYNC_NONE: u32 = 0x0;
 /// D3D12 Enhanced Barrier `SYNC_ALL` (all pipeline stages; must stand alone).
 pub const ENHANCED_SYNC_ALL: u32 = 0x1;
+/// D3D12 Enhanced Barrier `SYNC_COMPUTE_SHADING`.
+pub const ENHANCED_SYNC_COMPUTE_SHADING: u32 = 0x80;
+/// D3D12 Enhanced Barrier `SYNC_ALL_SHADING`.
+pub const ENHANCED_SYNC_ALL_SHADING: u32 = 0x1000;
+/// D3D12 Enhanced Barrier `SYNC_COPY`.
+pub const ENHANCED_SYNC_COPY: u32 = 0x200;
+/// D3D12 Enhanced Barrier `SYNC_EXECUTE_INDIRECT`.
+pub const ENHANCED_SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+/// D3D12 Enhanced Barrier `SYNC_SPLIT`.
+pub const ENHANCED_SYNC_SPLIT: u32 = 0x8000_0000;
+/// D3D12 Enhanced Barrier `ACCESS_COMMON`.
+pub const ENHANCED_ACCESS_COMMON: u32 = 0x0;
+/// D3D12 Enhanced Barrier `ACCESS_UNORDERED_ACCESS`.
+pub const ENHANCED_ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+/// D3D12 Enhanced Barrier `ACCESS_SHADER_RESOURCE`.
+pub const ENHANCED_ACCESS_SHADER_RESOURCE: u32 = 0x80;
+/// D3D12 Enhanced Barrier `ACCESS_COPY_DEST`.
+pub const ENHANCED_ACCESS_COPY_DEST: u32 = 0x400;
+/// D3D12 Enhanced Barrier `ACCESS_COPY_SOURCE`.
+pub const ENHANCED_ACCESS_COPY_SOURCE: u32 = 0x800;
 /// D3D12 Enhanced Barrier `ACCESS_NO_ACCESS`.
 pub const ENHANCED_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
+/// D3D12 Enhanced Barrier `LAYOUT_UNDEFINED`.
+pub const ENHANCED_LAYOUT_UNDEFINED: u32 = u32::MAX;
+/// D3D12 Enhanced Barrier `LAYOUT_COMMON`.
+pub const ENHANCED_LAYOUT_COMMON: u32 = 0;
+/// D3D12 Enhanced Barrier `LAYOUT_GENERIC_READ`.
+pub const ENHANCED_LAYOUT_GENERIC_READ: u32 = 1;
+/// D3D12 Enhanced Barrier `LAYOUT_UNORDERED_ACCESS`.
+pub const ENHANCED_LAYOUT_UNORDERED_ACCESS: u32 = 3;
+/// D3D12 Enhanced Barrier `LAYOUT_SHADER_RESOURCE`.
+pub const ENHANCED_LAYOUT_SHADER_RESOURCE: u32 = 6;
+/// D3D12 Enhanced Barrier `LAYOUT_COPY_SOURCE`.
+pub const ENHANCED_LAYOUT_COPY_SOURCE: u32 = 7;
+/// D3D12 Enhanced Barrier `LAYOUT_COPY_DEST`.
+pub const ENHANCED_LAYOUT_COPY_DEST: u32 = 8;
+
 /// Normalizes invalid Enhanced Barrier `(sync, access)` scopes before Vulkan
-/// `synchronization2` translation (ref: larp `365b248`):
+/// `synchronization2` translation:
 /// - `SYNC_ALL` must stand alone (strip any OR'd extra sync bits).
 /// - `SYNC_NONE` is only valid with `ACCESS_NO_ACCESS` (or `0`); otherwise
 ///   conservatively widen `sync` to `SYNC_ALL`.
@@ -986,4 +1073,98 @@ pub fn normalize_enhanced_barrier_scope(sync: u32, access: u32) -> (u32, u32) {
         sync
     };
     (norm_sync, access)
+}
+
+/// Maps an enhanced-barrier `D3D12_BARRIER_LAYOUT` value to a layout valid on an
+/// async-compute queue. `DIRECT_QUEUE_*` (`18..=23`) maps to `COMPUTE_QUEUE_*`
+/// (`24..=29`); video encode layouts (`16..=17`) and graphics-only layouts map to
+/// `LAYOUT_COMMON`.
+pub const fn sanitize_compute_queue_layout(layout: u32) -> u32 {
+    match layout {
+        ENHANCED_LAYOUT_UNDEFINED
+        | ENHANCED_LAYOUT_COMMON
+        | ENHANCED_LAYOUT_GENERIC_READ
+        | ENHANCED_LAYOUT_UNORDERED_ACCESS
+        | ENHANCED_LAYOUT_SHADER_RESOURCE
+        | ENHANCED_LAYOUT_COPY_SOURCE
+        | ENHANCED_LAYOUT_COPY_DEST
+        | 24..=29 => layout,
+        18..=23 => layout + 6,
+        _ => ENHANCED_LAYOUT_COMMON,
+    }
+}
+
+/// Sanitizes one `(sync, access, layout)` side of an enhanced texture barrier for
+/// an async-compute queue so requested waits are never dropped and
+/// `ACCESS_COMMON` is never paired with a non-COMMON layout.
+pub fn sanitize_compute_queue_barrier(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
+    let layout = sanitize_compute_queue_layout(layout);
+    if layout == ENHANCED_LAYOUT_UNDEFINED {
+        return (ENHANCED_SYNC_NONE, ENHANCED_ACCESS_NO_ACCESS, layout);
+    }
+    const VALID_SYNC: u32 = ENHANCED_SYNC_ALL
+        | ENHANCED_SYNC_COMPUTE_SHADING
+        | 0x100
+        | ENHANCED_SYNC_COPY
+        | ENHANCED_SYNC_EXECUTE_INDIRECT
+        | ENHANCED_SYNC_ALL_SHADING
+        | 0x2000
+        | 0x4000
+        | 0x8000
+        | 0x80_0000
+        | 0x100_0000
+        | ENHANCED_SYNC_SPLIT;
+    let mut norm_sync = if sync == ENHANCED_SYNC_NONE || sync == ENHANCED_SYNC_ALL {
+        sync
+    } else if (sync & ENHANCED_SYNC_ALL) != 0 {
+        ENHANCED_SYNC_ALL
+    } else {
+        let kept = sync & VALID_SYNC;
+        if (sync & !VALID_SYNC) != 0 {
+            kept | ENHANCED_SYNC_COMPUTE_SHADING
+        } else {
+            kept
+        }
+    };
+    if norm_sync == ENHANCED_SYNC_NONE || access == ENHANCED_ACCESS_NO_ACCESS {
+        return (norm_sync, ENHANCED_ACCESS_NO_ACCESS, layout);
+    }
+    let layout_mask = match layout {
+        ENHANCED_LAYOUT_GENERIC_READ | 25 => {
+            ENHANCED_ACCESS_SHADER_RESOURCE | ENHANCED_ACCESS_COPY_SOURCE
+        }
+        ENHANCED_LAYOUT_UNORDERED_ACCESS | 26 => ENHANCED_ACCESS_UNORDERED_ACCESS,
+        ENHANCED_LAYOUT_SHADER_RESOURCE | 27 => ENHANCED_ACCESS_SHADER_RESOURCE,
+        ENHANCED_LAYOUT_COPY_SOURCE | 28 => ENHANCED_ACCESS_COPY_SOURCE,
+        ENHANCED_LAYOUT_COPY_DEST | 29 => ENHANCED_ACCESS_COPY_DEST,
+        _ => {
+            ENHANCED_ACCESS_SHADER_RESOURCE
+                | ENHANCED_ACCESS_UNORDERED_ACCESS
+                | ENHANCED_ACCESS_COPY_SOURCE
+                | ENHANCED_ACCESS_COPY_DEST
+        }
+    };
+    let is_common_layout = matches!(layout, ENHANCED_LAYOUT_COMMON | 24);
+    let kept_access = if access == ENHANCED_ACCESS_COMMON && !is_common_layout {
+        layout_mask
+    } else {
+        access & layout_mask
+    };
+    if kept_access == 0 && !is_common_layout {
+        return (ENHANCED_SYNC_NONE, ENHANCED_ACCESS_NO_ACCESS, layout);
+    }
+    if !matches!(norm_sync, ENHANCED_SYNC_ALL | ENHANCED_SYNC_SPLIT) {
+        if (kept_access & (ENHANCED_ACCESS_COPY_SOURCE | ENHANCED_ACCESS_COPY_DEST)) != 0 {
+            norm_sync |= ENHANCED_SYNC_COPY;
+        }
+        let shading = ENHANCED_SYNC_COMPUTE_SHADING | ENHANCED_SYNC_ALL_SHADING | 0x100;
+        if ((kept_access & ENHANCED_ACCESS_SHADER_RESOURCE) != 0
+            && (norm_sync & (shading | 0x80_0000)) == 0)
+            || ((kept_access & ENHANCED_ACCESS_UNORDERED_ACCESS) != 0
+                && (norm_sync & (shading | 0x4000 | 0x8000)) == 0)
+        {
+            norm_sync |= ENHANCED_SYNC_COMPUTE_SHADING;
+        }
+    }
+    (norm_sync, kept_access, layout)
 }

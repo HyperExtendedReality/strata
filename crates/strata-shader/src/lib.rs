@@ -1,10 +1,12 @@
 //! Strata RDNA2 → SPIR-V 1.6 (PhysicalStorageBuffer / No-API) shader compiler.
 
 pub mod alu;
+mod ballots;
 pub mod bma;
 pub mod bvh;
 pub mod cache;
 pub mod compiler_fixes;
+pub mod compute_inputs;
 pub mod container;
 pub mod coverage;
 pub mod descriptor;
@@ -12,6 +14,7 @@ pub mod dx_compute;
 pub mod dxil;
 pub(crate) mod envx;
 pub mod ext;
+pub mod fast_hash;
 pub mod fold;
 pub mod format;
 pub mod geometry;
@@ -26,6 +29,8 @@ pub mod native;
 pub mod opcodes;
 pub mod opt;
 pub use opt::{ShaderWrites, classify_shader_writes};
+pub mod lane_masks;
+mod own_lanes;
 pub mod paired;
 pub mod passes;
 pub mod pieces;
@@ -33,9 +38,12 @@ pub mod ps_masks;
 pub mod push_scan;
 pub mod rayquery;
 pub mod rdna2;
+pub mod record_index;
 pub mod rect;
 pub mod resource;
 pub mod sampler;
+pub mod scalar_index;
+pub mod simplify;
 pub mod spill;
 pub mod spirv;
 pub mod spirv_check;
@@ -47,6 +55,8 @@ pub mod structurizer;
 pub mod tessellation;
 #[doc(hidden)]
 pub mod test_kernels;
+pub mod title_fixes;
+pub(crate) mod trips;
 pub mod vendor_fixes;
 pub mod water_tile;
 pub mod wave;
@@ -85,14 +95,14 @@ pub enum CompileError {
 /// * Anything else (dynamic or out-of-range offsets with implicit, biased,
 ///   gradient, clamped or explicit LOD) is rejected.
 fn resolve_sample_offsets(module: &mut ssa::SsaModule) -> Result<(), CompileError> {
+    use crate::fast_hash::HashMap;
     use ssa::{ImageDim, SsaOp, ValueId};
-    use std::collections::HashMap;
 
-    let mut consts: HashMap<ValueId, u32> = HashMap::new();
+    let mut consts: HashMap<ValueId, u32> = HashMap::default();
     // Blocks need not be in definition order. Propagate through the whole
     // constant AND graph rather than limiting the number of passes, which
     // incorrectly rejects valid offsets with longer dependency chains.
-    let mut dependents: HashMap<ValueId, Vec<(ValueId, ValueId, ValueId)>> = HashMap::new();
+    let mut dependents: HashMap<ValueId, Vec<(ValueId, ValueId, ValueId)>> = HashMap::default();
     let mut ready = std::collections::VecDeque::new();
     for inst in module.blocks.iter().flat_map(|b| &b.insts) {
         match inst.op {
@@ -271,8 +281,14 @@ pub fn compile_rdna2_with_decoded(
     workgroup_size: [u32; 3],
     opts: &ssa::BuildOptions,
 ) -> Result<(CompiledShader, Vec<rdna2::DecodedInst>), CompileError> {
-    let rewritten_words = water_tile::rewrite_water_tile_slots_words(words);
-    let active_words = rewritten_words.as_deref().unwrap_or(words);
+    let words = &*title_fixes::fixed(words);
+    let water_rewritten = water_tile::rewrite_water_tile_slots_words(words);
+    let sun_rewritten =
+        water_tile::rewrite_sun_tile_pack_words(water_rewritten.as_deref().unwrap_or(words));
+    let active_words = sun_rewritten
+        .as_deref()
+        .or(water_rewritten.as_deref())
+        .unwrap_or(words);
     let shader_digest = cache::hash_rdna2(active_words);
     // Items 44 & 50: Early pre-compilation skip check for STRATA_SKIP_PIPELINES / RT-off skip list.
     if cache::should_skip_pipeline(shader_digest) || cache::should_skip_rt_shader(shader_digest) {
@@ -280,7 +296,7 @@ pub fn compile_rdna2_with_decoded(
     }
     let (_has_wait_flags, _wait_flags_map) = lower_opts::wait_flags_by_offset(active_words);
     let __t0 = std::time::Instant::now();
-    let __timing = crate::envx::var("STRATA_SHADER_TIMING").is_ok_and(|v| v == "1");
+    let __timing = crate::envx::shader_timing_enabled();
     let __last = std::cell::Cell::new(__t0);
     let __phase = |name: &str| {
         if __timing {
@@ -352,10 +368,11 @@ pub fn compile_rdna2_with_decoded(
     if fold_cfg.guard_liveness {
         let _ = fold::elide_dead_guard_selects(&mut module);
     }
-    // Item 2.5: D16 IMAGE_STORE SINT sign-extension pass wired with actual SINT image store slots.
-    let d16_sint_slots = passes::collect_d16_sint_image_store_slots(&module);
+    // Do NOT pass all ImageStore slots to `rewrite_d16_image_store_sint`:
+    // `ssa.rs` already unpacks `d16` stores via `HalfToF32`, and rewriting
+    // arbitrary 32-bit `ConstU32(0x8000..=0xFFFF)` lanes would corrupt UINT,
+    // UNORM, and packed float storage-image writes.
     __phase("d16_slots");
-    let _ = compiler_fixes::rewrite_d16_image_store_sint(&mut module, &d16_sint_slots);
     // Item 2.6: Wire all 7 `compiler_fixes.rs` helpers into production lowering.
     let compiler_fixes_report = passes::run_compiler_fixes_lowering(&mut module, wave_size);
     __phase("compiler_fixes");
@@ -441,6 +458,8 @@ pub fn compile_rdna2_with_decoded(
     module.stage_config.early_fragment_tests =
         opts.early_fragment_tests && cache::early_depth_enabled();
     module.stage_config.ps_cb_shader_mask = opts.ps_cb_shader_mask;
+    module.stage_config.ps_output_kinds = opts.ps_output_kinds;
+    module.stage_config.ps_dual_source = opts.ps_dual_source;
     module.stage_config.amd_rdna4_get_dimensions_split = opts.amd_rdna4_get_dimensions_split;
     module.stage_config.wave_strategy = wave.strategy;
     module.stage_config.group_pack_factor = if opts.group_pack_factor > 0 {
@@ -495,8 +514,8 @@ pub fn compile_rdna2_with_decoded(
         }
     }
     if fold_cfg.legacy_mul_forms || host_float_mask.has(compiler_fixes::HostFloatMask::LEGACY_MUL) {
-        let mut f32_consts: std::collections::HashMap<ssa::ValueId, f32> =
-            std::collections::HashMap::new();
+        let mut f32_consts: crate::fast_hash::HashMap<ssa::ValueId, f32> =
+            crate::fast_hash::HashMap::default();
         for block in &mut module.blocks {
             for inst in &mut block.insts {
                 if inst.dead {
@@ -1381,10 +1400,48 @@ mod tests {
         assert!(compiled.spirv.windows(2).any(|w| w == [(2 << 16) | 17, 29]));
     }
 
-    /// A table pick past the table's first `TABLE_SLOTS` entries looks the
-    /// T# up by its words (XSEmu: any table index reaches its entry) rather
-    /// than reading the zero image: the use asks the binder for the
-    /// looked-up slots, and the module validates with the request in it.
+    /// An image two paths load from different places and store to where they
+    /// meet has both bound, and the store's slot is picked as it runs
+    /// (`CS_MultipleScattering`: `if (packed) s[0:7] = table[2] else table[3]`).
+    #[test]
+    fn a_store_binds_the_images_of_both_paths() {
+        use rdna2::encode::*;
+        let [taken, other] = [64, 96].map(|at| s_load_dwordx8(12, 0, at));
+        let mut prog = vec![s_cmp_eq_u32(6, 7), s_cbranch_scc0(taken.len() as i16 + 1)];
+        prog.extend_from_slice(&taken);
+        prog.push(s_branch(other.len() as i16));
+        prog.extend_from_slice(&other);
+        prog.extend_from_slice(&image_store_2d(4, 0, 12, 0xf));
+        prog.push(s_endpgm());
+        let decoded = rdna2::decode_program(&prog).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        let mut places: Vec<_> = uses.iter().map(|u| u.resource.to_string()).collect();
+        places.sort();
+        assert_eq!(places, ["[s0]+0x40", "[s0]+0x60"]);
+        assert_eq!(uses[0].pc, uses[1].pc);
+        let slots = resource::planned_image_bindings(&decoded, &uses, 0, 0);
+        assert_eq!(
+            slots,
+            [0, 1].map(|s| Some(resource::ImageBinding::Storage(s)))
+        );
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).unwrap();
+        assert_spirv_valid(&compiled.spirv, "store_of_two_paths");
+        // OpCapability StorageImageArrayDynamicIndexing.
+        assert!(compiled.spirv.windows(2).any(|w| w == [(2 << 16) | 17, 31]));
+
+        // One place on both paths: one image, its slot fixed.
+        let same: Vec<u32> = prog
+            .iter()
+            .map(|&w| if w == other[1] { taken[1] } else { w })
+            .collect();
+        let uses = resource::trace_descriptors(&rdna2::decode_program(&same).unwrap());
+        assert_eq!(uses.len(), 1);
+    }
+
+    /// A table pick past the table's first `TABLE_SLOTS` entries looks the T#
+    /// up by its words rather than reading the zero image: the use asks the
+    /// binder for the looked-up slots, and the module validates with the
+    /// request in it.
     #[test]
     fn a_table_pick_that_misses_looks_the_t_up_by_its_words() {
         use rdna2::encode::*;
@@ -1392,32 +1449,32 @@ mod tests {
         let [w0, w1] = s_load_dwordx8(12, 0, 0);
         prog.extend_from_slice(&[w0, (w1 & !(0x7f << 25)) | (20 << 25)]);
         prog.extend_from_slice(&image_load_2d(4, 0, 12, 0xf));
+        prog.extend_from_slice(&image_store_2d(4, 0, 24, 0xf));
         prog.push(s_endpgm());
         let decoded = rdna2::decode_program(&prog).unwrap();
         let uses = resource::trace_descriptors(&decoded);
         assert!(uses[0].from_table() && uses[0].table_looks_up());
         assert!(!uses[0].looked_up());
+        assert!(uses[0].in_shared_table());
         let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).unwrap();
         assert_spirv_valid(&compiled.spirv, "table_pick_falls_back");
-        // It reads the looked-up table, and its arrays cover the
-        // looked-up slots.
+        // It reads the looked-up table and the shared images, and needs only
+        // its own slot of set 0.
+        assert!(spirv::uses_shared_images(&compiled.spirv));
         assert!(
             compiled
                 .spirv
                 .windows(4)
                 .any(|w| w[0] == (4 << 16) | 71 && w[2] == 33 && w[3] == spirv::BINDING_DYN_TABLE)
         );
-        assert_eq!(
-            spirv::required_image_slots(&compiled.spirv),
-            Some(resource::DYN_BASE + resource::DYN_SLOTS)
-        );
+        assert_eq!(spirv::required_image_slots(&compiled.spirv), Some(1));
     }
 
-    /// A T# whose dwords reach the shader from no one place (its first
-    /// dword computed by scalar ALU) is looked up by its words as the shader
-    /// runs (XSEmu `translate/dynamic.rs`): the image arrays cover the
-    /// looked-up slots, the table's address comes in as spec constants, and
-    /// the module still validates with the request branch and atomics in it.
+    /// A T# whose dwords reach the shader from no one place (its first dword
+    /// computed by scalar ALU) is looked up by its words as the shader runs: the
+    /// image arrays cover the looked-up slots, the table's address comes in as
+    /// spec constants, and the module still validates with the request branch
+    /// and atomics in it.
     #[test]
     fn an_untraceable_image_is_looked_up_by_its_words() {
         use rdna2::encode::*;
@@ -1440,11 +1497,8 @@ mod tests {
                 .any(|w| w[0] == (4 << 16) | 71 && w[2] == dec && w[3] == value)
         };
         assert!(decorated(33, spirv::BINDING_DYN_TABLE));
-        assert!(!decorated(1, resource::dynamic::SPEC_ID_LO));
-        assert_eq!(
-            spirv::required_image_slots(&compiled.spirv),
-            Some(resource::DYN_BASE + resource::DYN_SLOTS)
-        );
+        assert!(spirv::uses_shared_images(&compiled.spirv));
+        assert_eq!(spirv::required_image_slots(&compiled.spirv), Some(1));
         // The arrays are indexed at run time.
         assert!(compiled.spirv.windows(2).any(|w| w == [(2 << 16) | 17, 29]));
     }
@@ -1496,6 +1550,32 @@ mod tests {
         let wave = wave::analyze_wave_liveness(&decoded);
         let m = ssa::build_ssa(&decoded, &wave, [64, 1, 1]).unwrap();
         assert_eq!((m.texture_slots, m.storage_slots), (2, 1));
+    }
+
+    /// An S# loaded from the sampler table at an offset the shader computes is
+    /// picked among the table's entries at run time, not replaced by its first
+    /// (run G294: a decoration's border sampler became a repeating one).
+    #[test]
+    fn a_table_indexed_sampler_is_picked_at_run_time() {
+        use rdna2::encode::*;
+        let mut prog = vec![s_add_u32(20, 2, 3)]; // computed offset
+        let [w0, w1] = s_load_dwordx4(16, 0, 0);
+        prog.extend_from_slice(&[w0, (w1 & !(0x7f << 25)) | (20 << 25)]);
+        prog.extend_from_slice(&s_load_dwordx8(8, 0, 0x200));
+        prog.extend_from_slice(&image_sample_lz_2d(4, 10, 8, 16, 0xf));
+        prog.push(s_endpgm());
+        let decoded = rdna2::decode_program(&prog).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        assert!(uses[0].sampler_table().is_some());
+        let wave = wave::analyze_wave_liveness(&decoded);
+        let m = ssa::build_ssa(&decoded, &wave, [64, 1, 1]).unwrap();
+        assert_eq!(m.texture_slots, resource::MAX_IMAGE_SLOTS);
+        assert!(m.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
+            i.op,
+            ssa::SsaOp::ImageSample { ext, .. } if ext.sampler.is_some()
+        )));
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).unwrap();
+        assert_spirv_valid(&compiled.spirv, "table_indexed_sampler");
     }
 
     #[test]

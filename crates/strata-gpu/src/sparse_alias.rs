@@ -338,14 +338,13 @@ impl Drop for LiveSparseImage {
 // Item 1.15: Live-Page-Table Reserved Textures, MappingUnmarked Recovery & Consumer Wait
 // ============================================================================
 
-/// Returns `true` when live-page-table reserved textures are enabled
-/// (`STRATA_LIVE_RESERVED` or `XCL_LIVE_RESERVED`, default `true`).
+/// Returns `true` when live-page-table reserved textures are enabled.
 pub fn live_reserved_enabled() -> bool {
     live_reserved_enabled_from(|k| crate::envx::var(k).ok())
 }
 
 pub fn live_reserved_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
-    match get("STRATA_LIVE_RESERVED").or_else(|| get("XCL_LIVE_RESERVED")) {
+    match get("STRATA_LIVE_RESERVED") {
         Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no"

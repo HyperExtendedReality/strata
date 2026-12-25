@@ -1,12 +1,9 @@
-//! Where the GPU's time goes (`STRATA_GPU_TIMES=1`), as vodka's card
-//! times (`larp-gpu/src/cardzones.rs`, `LARP_CARD_TIMES`): a batch takes a
-//! timestamp of the GPU clock wherever its work changes kind (another
-//! label: a draw's or dispatch's shader, Strata's own work), and one at its
-//! end. Nothing waits for them: when the batch's fence has landed
-//! ([`land`], from `release_pending`) each stretch between two timestamps
-//! is added to the label of the first, and every 15 s the heaviest forty
-//! are logged ([`report`]). A stretch is the time between two points on the
-//! queue: it holds whatever overlapped it.
+//! Where the GPU's time goes (`STRATA_GPU_TIMES=1`): a batch takes a timestamp of the GPU clock
+//! wherever its work changes kind (another label: a draw's or dispatch's shader, Strata's own
+//! work), and one at its end. Nothing waits for them: when the batch's fence has landed ([`land`],
+//! from `release_pending`) each stretch between two timestamps is added to the label of the first,
+//! and every 15 s the heaviest forty are logged ([`report`]). A stretch is the time between two
+//! points on the queue: it holds whatever overlapped it.
 //!
 //! The replay names its work with [`label`] (a guard: Strata's own work
 //! after it is "strata"). Pools need host query reset (Vulkan 1.2
@@ -33,6 +30,8 @@ thread_local! {
     static CURRENT: Cell<u32> = const { Cell::new(0) };
     /// Host address of the indirect arguments the next labelled work runs.
     static PROBE: Cell<usize> = const { Cell::new(0) };
+    /// What the transfers recorded now are, if not just transfers.
+    static TRANSFER_AS: Cell<u32> = const { Cell::new(0) };
     static LAST: Cell<(u8, u64, u32)> = const { Cell::new((0, 0, 0)) };
 }
 
@@ -92,6 +91,28 @@ pub fn label(kind: u8, hash: u64) -> LabelGuard {
 /// Label id of Strata's batched buffer transfers.
 pub(crate) const TRANSFERS: u32 = 1;
 
+/// The label of a transfer recorded on this thread now.
+pub(crate) fn transfer_label() -> u32 {
+    match TRANSFER_AS.get() {
+        0 => TRANSFERS,
+        id => id,
+    }
+}
+
+/// Counts the transfers recorded on this thread as "strata: `what`" until
+/// the guard drops.
+pub(crate) fn transfers_as(what: &'static str) -> TransferGuard {
+    TransferGuard(TRANSFER_AS.replace(named(what)))
+}
+
+pub(crate) struct TransferGuard(u32);
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        TRANSFER_AS.set(self.0);
+    }
+}
+
 /// Like [`label`], and the group counts at `args` (host address of the
 /// three u32s the GPU reads, as they are once the batch has run) are
 /// summed for the label.
@@ -113,6 +134,16 @@ pub fn label_named(what: &'static str) -> LabelGuard {
         Some(format!("strata: {what}"))
     });
     LabelGuard(Some(CURRENT.replace(id)))
+}
+
+/// The label id of Strata's own work `what` ([`mark_as`]).
+pub(crate) fn named(what: &'static str) -> u32 {
+    if !enabled() {
+        return 0;
+    }
+    intern_with(5, what.as_ptr() as u64 ^ (what.len() as u64) << 48, || {
+        Some(format!("strata: {what}"))
+    })
 }
 
 /// Names the GPU work of one replayed list command by its kind (`key` one
@@ -226,6 +257,61 @@ pub(crate) unsafe fn mark_as(
     };
     s.labels.push(label);
     s.probes.push(probe);
+    // SAFETY: `cmd` records on this device.
+    unsafe { mark_step(device, cmd, label) };
+}
+
+/// The kind a step is noted as in [`crate::pipeline_refused::work`].
+pub(crate) const STEP: &str = "step";
+
+/// Where steps are marked for the device-loss report: the device, its AMD
+/// marker commands and the marker buffer.
+static MARKS: std::sync::OnceLock<(vk::Device, ash::amd::buffer_marker::Device, vk::Buffer)> =
+    std::sync::OnceLock::new();
+
+/// Steps go to `buffer` too, beside the draws and dispatches: Strata's own
+/// fills, clears and copies are no pipeline work and were missing from the
+/// report (runs G267 and G268 stopped between two dispatches).
+pub(crate) fn mark_steps_in(
+    device: vk::Device,
+    amd: ash::amd::buffer_marker::Device,
+    buffer: vk::Buffer,
+) {
+    if enabled() {
+        let _ = MARKS.set((device, amd, buffer));
+    }
+}
+
+/// Marks the start of a step: at the bottom of the pipe once all before it
+/// is finished.
+unsafe fn mark_step(device: &ash::Device, cmd: vk::CommandBuffer, label: u32) {
+    let Some((_, amd, buffer)) = MARKS.get().filter(|m| m.0 == device.handle()) else {
+        return;
+    };
+    let seq = crate::pipeline_refused::work::next(
+        if label == u32::MAX { 0 } else { label.into() },
+        STEP,
+        vk::Handle::as_raw(cmd),
+    );
+    // SAFETY: the marker buffer lives as long as the device.
+    unsafe {
+        amd.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, *buffer, 8, seq);
+        amd.cmd_write_buffer_marker(
+            cmd,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            *buffer,
+            12,
+            seq,
+        );
+    }
+}
+
+/// What label `id` names.
+pub(crate) fn name_of(id: u32) -> String {
+    let g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()
+        .and_then(|n| n.names.get(id as usize).cloned())
+        .unwrap_or_else(|| "strata".into())
 }
 
 /// By label: ms, stretches, groups read by probe, probed stretches, the
@@ -314,4 +400,18 @@ pub fn report() -> Option<String> {
         "GPU time {total:.0} ms by label: {}",
         parts.join(" | ")
     ))
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn transfers_keep_their_own_label_outside_a_guard() {
+        assert_eq!(transfer_label(), TRANSFERS);
+        TRANSFER_AS.set(7);
+        assert_eq!(transfer_label(), 7);
+        drop(TransferGuard(0));
+        assert_eq!(transfer_label(), TRANSFERS);
+    }
 }

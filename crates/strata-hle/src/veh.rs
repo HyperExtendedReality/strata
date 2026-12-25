@@ -320,7 +320,7 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     if rec.exception_code == STATUS_ACCESS_VIOLATION && !unsafe { (*info).context_record }.is_null()
     {
         let ctx = unsafe { &mut *(*info).context_record };
-        if let Some(resume) = crate::dead_objects::probe_resume(ctx.rip) {
+        if let Some(resume) = crate::dead_objects::probe_resume(ctx.rip, ctx.rbx, ctx.rcx) {
             ctx.rip = resume;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -349,6 +349,14 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // A page of a slot left read-only by nobody: opened, run again.
+    if rec.exception_code == STATUS_ACCESS_VIOLATION
+        && rec.number_parameters >= 2
+        && rec.exception_information[0] == 1
+        && crate::phys_section::stray_read_only(rec.exception_information[1] as u64)
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // A reserved page of a physical-page section, reached before it was
     // committed: commit it and run the access again.
     if rec.exception_code == STATUS_ACCESS_VIOLATION
@@ -368,7 +376,7 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     if rec.exception_code == STATUS_ACCESS_VIOLATION
         && rec.number_parameters >= 2
         && rec.exception_information[0] <= 1
-        && crate::pager::commit_fault(rec.exception_information[1] as usize)
+        && crate::pager::commit_fault(rec.exception_information[1])
     {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -498,7 +506,7 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
         unsafe { run_sse4a(ctx, &i) };
         static PATCH_SSE4A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let patch_sse4a = *PATCH_SSE4A
-            .get_or_init(|| crate::envx::var("STRATA_PATCH_SSE4A").is_ok_and(|v| v.trim() == "1"));
+            .get_or_init(|| !crate::envx::var("STRATA_PATCH_SSE4A").is_ok_and(|v| v.trim() == "0"));
         if patch_sse4a && unsafe { crate::sse4a::try_patch_site(fault_rip, &i) } {
             PATCHED_INSN_COUNT.fetch_add(1, Ordering::Relaxed);
         }
@@ -525,14 +533,11 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
             ctx.rip += len as u64;
         }
         ConsoleInsn::Clwb { len } | ConsoleInsn::Clflushopt { len } => {
-            // A write-back hint has nothing to do on the PC's coherent memory.
-            // CPUs before Zen 2 and Ice Lake lack `clwb`, and the title runs it
-            // a cache line at a time over whole buffers (every Bink frame
-            // plane, at `+0x532f1b0`): an exception per 64 bytes kept the
-            // pre-legal video at a few frames a second. Darner does each such
-            // loop in one exception (`darner-loader` `crash.rs` `clwb_loop`);
-            // here the site itself becomes `0f 1f /0`, a NOP of the same
-            // length with the same operand, so it faults once, ever.
+            // A write-back hint has nothing to do on the PC's coherent memory. CPUs before Zen 2
+            // and Ice Lake lack `clwb`, and the title runs it a cache line at a time over whole
+            // buffers (every Bink frame plane, at `+0x532f1b0`): an exception per 64 bytes kept the
+            // pre-legal video at a few frames a second. The site itself becomes `0f 1f /0`, a NOP
+            // of the same length with the same operand, so it faults once, ever.
             if patch_write_backs_enabled()
                 && let Some(nop) = write_back_nop(&code[..len])
                 && unsafe {
@@ -933,10 +938,10 @@ pub struct ClzeroLoop {
 /// - `48 FF C9` (`dec rcx`) OR `48 83 E9 01` (`sub rcx, 1`)
 /// - `75 <rel8>` (`jnz` back to `code[0]`)
 pub fn match_clzero_loop(code: &[u8]) -> Option<ClzeroLoop> {
-    if code.len() < 12 || &code[0..3] != [0x0F, 0x01, 0xFC] {
+    if code.len() < 12 || code[0..3] != [0x0F, 0x01, 0xFC] {
         return None;
     }
-    if &code[3..7] != [0x48, 0x83, 0xC0, 0x40] {
+    if code[3..7] != [0x48, 0x83, 0xC0, 0x40] {
         return None;
     }
     let after_dec = if code.get(7..10) == Some(&[0x48, 0xFF, 0xC9]) {
@@ -1292,6 +1297,18 @@ unsafe fn try_patch_clzero_loop(at: usize, code: &[u8]) -> Option<usize> {
     }
 }
 
+/// Recognizes an intentional null-address trap `mov dword ptr [0], imm32`
+/// (`C7 04 25 00 00 00 00 <imm32>`) emitted by title-internal hang watchdogs,
+/// returning the number of bytes to skip (12 if immediately followed by `int3`
+/// `0xCC`, otherwise 11).
+pub(crate) fn title_watchdog_trap_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 11 && bytes[..7] == [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00] {
+        Some(if bytes.get(11) == Some(&0xCC) { 12 } else { 11 })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1478,17 +1495,5 @@ mod tests {
         // Not a write-back: xsaveopt-class /6 without 66, a register form.
         assert_eq!(write_back_nop(&[0x0f, 0xae, 0x30]), None);
         assert_eq!(write_back_nop(&[0x66, 0x0f, 0xae, 0xf0]), None);
-    }
-}
-
-/// Recognizes an intentional null-address trap `mov dword ptr [0], imm32`
-/// (`C7 04 25 00 00 00 00 <imm32>`) emitted by title-internal hang watchdogs,
-/// returning the number of bytes to skip (12 if immediately followed by `int3`
-/// `0xCC`, otherwise 11).
-pub(crate) fn title_watchdog_trap_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() >= 11 && bytes[..7] == [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00] {
-        Some(if bytes.get(11) == Some(&0xCC) { 12 } else { 11 })
-    } else {
-        None
     }
 }

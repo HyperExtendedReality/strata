@@ -92,6 +92,8 @@ impl Key {
 }
 
 struct Job {
+    /// SPIR-V words of its largest driver compile ([`compile_words`]).
+    words: usize,
     key: Key,
     pipeline: PipelineEntry,
     formats: Vec<vk::Format>,
@@ -104,6 +106,8 @@ enum WorkItem {
 
 #[derive(Default)]
 struct Queue {
+    /// Words of the huge jobs being made ([`HUGE_JOB_WORDS`]).
+    huge_running: usize,
     jobs: VecDeque<Job>,
     recipes: VecDeque<PathBuf>,
     pending: HashSet<Key>,
@@ -136,25 +140,41 @@ pub(crate) fn status() -> (u64, u64) {
     )
 }
 
-/// Whether workers pause while the title's own thread builds a compute
-/// pipeline (`STRATA_PSO_YIELD=1`; off by default). Pausing left the whole
-/// pool idle through each 20-40 s compile a dispatch waited for (run G42:
-/// eight in a row); vodka's pool keeps building.
+/// Queued jobs the render phases are held for: compute pipelines a dispatch
+/// would wait for, and recipes, whose kind is not known yet. Draws are left
+/// out until their pipeline is made. The huge compute ones are hundreds of
+/// permutations of a few passes, hours together, and a frame runs few of
+/// them: those it needs are made when it does, ahead of the rest.
+pub(crate) fn waited_for() -> u64 {
+    let queue = LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    queue.map_or(0, |queue| {
+        let q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        let held_for = |j: &&Job| matches!(j.key, Key::Compute(_)) && j.words <= HUGE_JOB_WORDS;
+        (q.jobs.iter().filter(held_for).count() + q.recipes.len()) as u64
+    })
+}
+
+/// Whether workers pause while the title's own thread builds a compute pipeline
+/// (`STRATA_PSO_YIELD=1`; off by default). Pausing left the whole pool idle through each 20-40 s
+/// compile a dispatch waited for (run G42: eight in a row); the pool keeps building.
 fn yield_to_live_compiles() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envx::var("STRATA_PSO_YIELD").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Precompile workers that keep taking jobs once the world runs
-/// (`STRATA_IN_WORLD_PSO_WORKERS`; unset: all of them). Vodka defaults to
-/// `(logical / 6).clamp(1, 3)` so the title's threads keep their cores;
-/// here that would slow the compiles the world still waits for.
+/// Precompile workers that keep taking jobs once the world runs (`STRATA_IN_WORLD_PSO_WORKERS`;
+/// unset: all of them). A small cap such as `(logical / 6).clamp(1, 3)` would leave the title's
+/// threads their cores; here it would slow the compiles the world still waits for.
 fn in_world_cap() -> Option<usize> {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let raw = crate::envx::var("STRATA_IN_WORLD_PSO_WORKERS").ok()?;
         let raw = raw.trim();
-        if raw.eq_ignore_ascii_case("vodka") {
+        if raw.eq_ignore_ascii_case("capped") {
             let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
             return Some((logical / 6).clamp(1, 3));
         }
@@ -163,12 +183,132 @@ fn in_world_cap() -> Option<usize> {
 }
 
 /// Maximum number of queued background PSO warm-up jobs. Every compute
-/// pipeline the title creates is made here before its first dispatch
-/// (MiniXS `pipeline/make.rs` queues them all): at 256 the rest were
-/// dropped, and with translations read from disk at creation nearly all of
-/// the world's ~1,500 overflowed, so each was built at its first dispatch
-/// while the frame waited (runs 213/214, 20 s apiece).
+/// pipeline the title creates is made here before its first dispatch: at 256
+/// the rest were dropped, and with translations read from disk at creation
+/// nearly all of the world's ~1,500 overflowed, so each was built at its first
+/// dispatch while the frame waited (runs 213/214, 20 s apiece).
 const MAX_PENDING_JOBS: usize = 4096;
+
+/// Longest pipeline ([`compile_words`]) made ahead of its
+/// first use: 16 MiB, only to refuse nonsense. At 256 Ki words this left out
+/// the title's largest compute shaders, the slowest to compile, without a
+/// word in the log, so the frame waited 8-120 s at the first dispatch of
+/// each (runs G235 and G236).
+const MAX_JOB_WORDS: usize = 4 << 20;
+
+/// A pipeline this long takes the driver minutes and gigabytes: with several
+/// under way run G236's commit rose to 41 GB before the driver crashed.
+const HUGE_JOB_WORDS: usize = 256 * 1024;
+
+/// Memory the driver takes per word of a huge program (RX 580, measured
+/// alone: 877k words 2.9 GB, 569k words 1.9 GB).
+const HUGE_BYTES_PER_WORD: u64 = 3400;
+
+/// Commit huge pipelines leave free: `compilemem`'s floor and 2 GB more.
+const HUGE_LEAVES_FREE: u64 = 6 << 30;
+
+/// Words of huge pipelines that may start beside the `running` ones. As much
+/// as memory has room for: a fixed budget of four left half the workers idle
+/// for 20 minutes with 19 GB free (run G239, 900 of them queued). Those
+/// running have taken about half of what they will.
+fn huge_room(free_commit: Option<u64>, running: usize) -> usize {
+    let Some(free) = free_commit else {
+        return (3 * 512 * 1024usize).saturating_sub(running);
+    };
+    let still_to_take = running as u64 * HUGE_BYTES_PER_WORD / 2;
+    (free.saturating_sub(HUGE_LEAVES_FREE + still_to_take) / HUGE_BYTES_PER_WORD) as usize
+}
+
+/// SPIR-V words of the largest compile `pipeline` hands the driver: its
+/// stages are one, an emulated mesh PSO's expansion pass another before it.
+/// (Their sum took some 1,100 ordinary mesh PSOs for huge, run G237.)
+fn compile_words(pipeline: &PipelineEntry) -> usize {
+    let len = |p: &Option<Vec<u32>>| p.as_ref().map_or(0, Vec::len);
+    let stages = pipeline.spirv.len()
+        + len(&pipeline.vertex)
+        + len(&pipeline.hull)
+        + len(&pipeline.domain)
+        + len(&pipeline.geometry)
+        + len(&pipeline.task)
+        + len(&pipeline.mesh);
+    pipeline.mesh_emu.as_ref().map_or(stages, |emu| {
+        emu.compute
+            .len()
+            .max(emu.vertex.len() + pipeline.spirv.len())
+    })
+}
+
+/// Which of `jobs` (`(words, a dispatch waits for it)`) a free worker takes:
+/// one a dispatch needs first, any other next, a huge one last and only
+/// within `room` words ([`huge_room`]), or alone.
+fn next_job(
+    jobs: impl Iterator<Item = (usize, bool)> + Clone,
+    huge_running: usize,
+    room: impl Fn() -> usize,
+) -> Option<usize> {
+    let small = |&(words, _): &(usize, bool)| words <= HUGE_JOB_WORDS;
+    let fits = |words: usize, room: usize| huge_running == 0 || words <= room;
+    jobs.clone()
+        .position(|j| small(&j) && j.1)
+        .or_else(|| jobs.clone().position(|j| small(&j)))
+        .or_else(|| {
+            let room = room();
+            jobs.clone().position(|j| !small(&j) && fits(j.0, room))
+        })
+}
+
+/// `(huge jobs queued, all jobs queued)`, for the hold's log line.
+pub(crate) fn huge_queued() -> (usize, usize) {
+    let queue = LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    queue.map_or((0, 0), |queue| {
+        let q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        let huge = q.jobs.iter().filter(|j| j.words > HUGE_JOB_WORDS).count();
+        (huge, q.jobs.len())
+    })
+}
+
+impl Queue {
+    fn next(&self) -> Option<usize> {
+        next_job(
+            self.jobs.iter().map(|job| {
+                // Compute first: a dispatch whose pipeline is not made holds
+                // the frame for it, as an emulated mesh PSO's expansion pass
+                // does.
+                let waited_for =
+                    matches!(job.key, Key::Compute(_)) || job.pipeline.mesh_emu.is_some();
+                (job.words, waited_for)
+            }),
+            self.huge_running,
+            || {
+                let free = strata_gpu::compilemem::system_memory_figures().map(|m| m.free_commit);
+                huge_room(free, self.huge_running)
+            },
+        )
+    }
+}
+
+/// A huge job's words in `huge_running`, given back when dropped.
+struct HugeSlot<'a>(&'a (Mutex<Queue>, Condvar), usize);
+
+impl Drop for HugeSlot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .huge_running -= self.1;
+        self.0.1.notify_all();
+    }
+}
+
+/// Whether a pipeline of `words` SPIR-V words is worth making ahead.
+fn worth_making_ahead(words: usize) -> bool {
+    (1..=MAX_JOB_WORDS).contains(&words)
+}
 
 fn pso_worker_count(is_amd_windows: bool) -> usize {
     if let Ok(raw) = crate::envx::var("STRATA_PSO_WORKERS")
@@ -235,8 +375,7 @@ impl Precompiler {
                     let mut boosted = false;
                     let (lock, ready) = &*worker_queue;
                     loop {
-                        // Vodka `in_world_worker_cap` (opt-in here): past the
-                        // cap, a worker takes nothing once the world runs,
+                        // Opt-in cap: past the cap, a worker takes nothing once the world runs,
                         // unless a dispatch waits on a compile.
                         if in_world_cap().is_some_and(|cap| idx >= cap)
                             && crate::phase_hold::in_world()
@@ -258,7 +397,7 @@ impl Precompiler {
                                     lock.lock().unwrap_or_else(|e| e.into_inner()),
                                     |queue| {
                                         !queue.stop
-                                            && queue.jobs.is_empty()
+                                            && queue.next().is_none()
                                             && queue.recipes.is_empty()
                                     },
                                 )
@@ -266,19 +405,18 @@ impl Precompiler {
                             if queue.stop {
                                 return;
                             }
-                            if !queue.jobs.is_empty() {
-                                let next = queue
-                                    .jobs
-                                    .iter()
-                                    // Compute first: a dispatch whose pipeline is
-                                    // not made holds the frame for it, as an
-                                    // emulated mesh PSO's expansion pass does.
-                                    .position(|job| {
-                                        matches!(job.key, Key::Compute(_))
-                                            || job.pipeline.mesh_emu.is_some()
-                                    })
-                                    .unwrap_or(0);
+                            // A recipe is a pipeline used before, mostly read
+                            // back from disk: ahead of the huge ones, which
+                            // kept 1,700 of them (and the title) waiting in
+                            // run G240.
+                            let next = queue.next().filter(|&next| {
+                                queue.jobs[next].words <= HUGE_JOB_WORDS || queue.recipes.is_empty()
+                            });
+                            if let Some(next) = next {
                                 let job = queue.jobs.remove(next).unwrap();
+                                if job.words > HUGE_JOB_WORDS {
+                                    queue.huge_running += job.words;
+                                }
                                 WorkItem::Pipeline(
                                     Box::new(job),
                                     queue.policy.serialize_rdna2_mesh_pso,
@@ -287,12 +425,19 @@ impl Precompiler {
                                 WorkItem::Recipe(queue.recipes.pop_front().unwrap())
                             }
                         };
+                        // Dropped after the queue's lock below: declared first.
+                        let _huge = match &work {
+                            WorkItem::Pipeline(job, _) if job.words > HUGE_JOB_WORDS => {
+                                Some(HugeSlot(&worker_queue, job.words))
+                            }
+                            _ => None,
+                        };
                         let Some(runner) = runner.upgrade() else {
                             return;
                         };
-                        // Vodka `boost_pipeline_owner`: at normal priority while
-                        // the title waits for the queue (the render-phase hold)
-                        // or a dispatch waits on a compile, else below normal.
+                        // At normal priority while the title waits for the queue
+                        // (the render-phase hold) or a dispatch waits on a compile,
+                        // else below normal.
                         set_boosted(
                             &mut boosted,
                             crate::phase_hold::holding() || runner.has_live_compiles(),
@@ -311,12 +456,14 @@ impl Precompiler {
                             WorkItem::Pipeline(job, serialize_mesh) => (job, serialize_mesh),
                         };
                         let hash = job.key.hash_value();
-                        if lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .policy
-                            .should_skip(hash)
-                        {
+                        let skip = {
+                            let q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            q.policy.should_skip(hash)
+                                || q.policy.should_skip(job.pipeline.spirv_hash)
+                                || (job.pipeline.vertex_hash != 0
+                                    && q.policy.should_skip(job.pipeline.vertex_hash))
+                        };
+                        if runner.is_device_lost() || skip {
                             lock.lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .pending
@@ -331,15 +478,13 @@ impl Precompiler {
                                     .map(|_| ())
                                     .map_err(|e| e.to_string())
                             } else if let Some(emu) = &pipeline.mesh_emu {
-                                // An emulated mesh PSO (no VK_EXT_mesh_shader):
-                                // its compute expansion and the VS + PS pipeline
-                                // the draw uses. Before G141 neither was made
-                                // here (`mesh` and `vertex` are None), so each
-                                // compute pass held the frame at its first
-                                // dispatch (G140: 10-40 s apiece) and each
-                                // draw was left out until its pipeline was
-                                // built (vodka `pipeline/make.rs` queues every
-                                // pipeline the title creates).
+                                // An emulated mesh PSO (no VK_EXT_mesh_shader): its
+                                // compute expansion and the VS + PS pipeline the
+                                // draw uses. Before G141 neither was made here
+                                // (`mesh` and `vertex` are None), so each compute
+                                // pass held the frame at its first dispatch (G140:
+                                // 10-40 s apiece) and each draw was left out until
+                                // its pipeline was built.
                                 runner
                                     .pipeline_for(&emu.compute, None)
                                     .map_err(|e| e.to_string())?;
@@ -378,19 +523,29 @@ impl Precompiler {
                                     )
                                     .map_err(|e| e.to_string())
                             } else if let Some(vs) = &pipeline.vertex {
+                                let mut state = pipeline.gfx.clone().unwrap_or_default();
+                                let rect_gs = if state.is_rectlist {
+                                    crate::d3d12x::rect_list_draw(
+                                        &runner,
+                                        &mut state,
+                                        vs,
+                                        pipeline.geometry.is_some(),
+                                    )
+                                } else {
+                                    None
+                                };
                                 let stages = GraphicsStages::Classic {
                                     vs,
                                     hs: pipeline.hull.as_deref(),
                                     ds: pipeline.domain.as_deref(),
-                                    gs: pipeline.geometry.as_deref(),
+                                    gs: pipeline
+                                        .geometry
+                                        .as_deref()
+                                        .or(rect_gs.as_deref().map(Vec::as_slice)),
                                     ps: &pipeline.spirv,
                                 };
                                 runner
-                                    .precompile_graphics(
-                                        stages,
-                                        &job.formats,
-                                        &pipeline.gfx.clone().unwrap_or_default(),
-                                    )
+                                    .precompile_graphics(stages, &job.formats, &state)
                                     .map_err(|e| e.to_string())
                             } else {
                                 Ok(())
@@ -415,6 +570,10 @@ impl Precompiler {
                             ));
                         }
                         if let Err(error) = result {
+                            if runner.is_device_lost() {
+                                q.pending.remove(&job.key);
+                                continue;
+                            }
                             if q.policy.record_failure_should_retry(hash) {
                                 drop(q);
                                 // Isolated single-pipeline retry before blacklisting.
@@ -422,10 +581,12 @@ impl Precompiler {
                                     if building(&e) { Ok(()) } else { Err(e) }
                                 }) {
                                     let mut q2 = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                    q2.policy.record_failure_should_retry(hash);
-                                    crate::crash::log_line(&format!(
-                                        "background pipeline retry failed (blacklisted {hash:#018x}): {retry_err}"
-                                    ));
+                                    if !runner.is_device_lost() {
+                                        q2.policy.record_failure_should_retry(hash);
+                                        crate::crash::log_line(&format!(
+                                            "background pipeline retry failed (blacklisted {hash:#018x}): {retry_err}"
+                                        ));
+                                    }
                                     q2.pending.remove(&job.key);
                                     continue;
                                 }
@@ -483,34 +644,24 @@ impl Precompiler {
         pipeline: &PipelineEntry,
         formats: Vec<vk::Format>,
     ) {
-        let words = [
-            Some(pipeline.spirv.as_slice()),
-            pipeline.vertex.as_deref(),
-            pipeline.hull.as_deref(),
-            pipeline.domain.as_deref(),
-            pipeline.geometry.as_deref(),
-            pipeline.task.as_deref(),
-            pipeline.mesh.as_deref(),
-            pipeline.mesh_emu.as_ref().map(|e| e.compute.as_slice()),
-            pipeline.mesh_emu.as_ref().map(|e| e.vertex.as_slice()),
-        ]
-        .into_iter()
-        .flatten()
-        .map(<[u32]>::len)
-        .sum::<usize>();
-        if words > 256 * 1024 || pipeline.spirv.is_empty() {
+        let words = compile_words(pipeline);
+        if !worth_making_ahead(words) || pipeline.spirv.is_empty() {
             return;
         }
         let (lock, ready) = &*self.queue;
         let key =
             graphics_key.map_or_else(|| Key::Compute(spirv_hash(&pipeline.spirv)), Key::Graphics);
-        let mut queue = lock.lock().unwrap();
-        if queue.policy.should_skip(key.hash_value()) {
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.policy.should_skip(key.hash_value())
+            || queue.policy.should_skip(pipeline.spirv_hash)
+            || (pipeline.vertex_hash != 0 && queue.policy.should_skip(pipeline.vertex_hash))
+        {
             return;
         }
         if queue.pending.len() < MAX_PENDING_JOBS && queue.pending.insert(key) {
             ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             queue.jobs.push_back(Job {
+                words,
                 key,
                 pipeline: pipeline.clone(),
                 formats,
@@ -549,6 +700,47 @@ mod tests {
         assert!(!policy.record_failure_should_retry(0x1234_5678));
         assert!(policy.is_blacklisted(0x1234_5678));
         assert!(policy.should_skip(0x1234_5678));
+    }
+
+    #[test]
+    fn huge_jobs_go_last_within_their_budget() {
+        let (big, bigger) = (HUGE_JOB_WORDS + 1, 523_000);
+        const GB: u64 = 1 << 30;
+        let next = |jobs: &[(usize, bool)], running| {
+            next_job(jobs.iter().copied(), running, || huge_room(None, running))
+        };
+        let jobs = [(big, true), (10, false), (10, true)];
+        assert_eq!(next(&jobs, 0), Some(2));
+        assert_eq!(next(&jobs[..2], 0), Some(1));
+        assert_eq!(next(&jobs[..1], 0), Some(0));
+        // Three of G236's largest together, not a fourth; a smaller one that
+        // still fits goes before one that does not.
+        assert_eq!(next(&[(big, true)], big), Some(0));
+        assert_eq!(next(&[(bigger, true)], 2 * bigger), Some(0));
+        assert_eq!(next(&[(bigger, true)], 3 * bigger), None);
+        assert_eq!(next(&[(bigger, true), (big, true)], 1_100_000), Some(1));
+        // One past the budget still runs, alone.
+        assert_eq!(next(&[(MAX_JOB_WORDS, true)], 0), Some(0));
+        assert_eq!(next(&[], 0), None);
+        // Run G239: four of 877k words under way and 19 GB free is room for
+        // another; with 8 GB free it is not.
+        let words = 877_000;
+        assert!(huge_room(Some(19 * GB), 4 * words) >= words);
+        assert!(huge_room(Some(8 * GB), 4 * words) < words);
+        // Eight started at once from 27 GB free still leave 4 GB.
+        let mut running = 0;
+        while running < 8 * words && huge_room(Some(27 * GB), running) >= words {
+            running += words;
+        }
+        assert!(27 * GB - running as u64 * HUGE_BYTES_PER_WORD >= 4 * GB);
+    }
+
+    #[test]
+    fn the_largest_title_shaders_are_made_ahead() {
+        // `e1a0ab483087b6dd`, a 41 s compile the frame waited for (G236).
+        assert!(worth_making_ahead(700_000));
+        assert!(!worth_making_ahead(0));
+        assert!(!worth_making_ahead(MAX_JOB_WORDS + 1));
     }
 
     #[test]

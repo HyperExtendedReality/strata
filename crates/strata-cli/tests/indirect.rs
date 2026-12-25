@@ -60,6 +60,8 @@ fn indirect_dispatch_reads_args_and_validates_the_adapter_limits() {
         (vt.close)(this);
         let lists = [this];
         ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
+        // ExecuteCommandLists submits asynchronously; read back only finished work.
+        runner.flush_batch().unwrap();
         let executed = &(*queue).executed_gpu_dispatches;
         let order = std::sync::atomic::Ordering::Relaxed;
         assert_eq!(executed.load(order), 1);
@@ -74,7 +76,10 @@ fn indirect_dispatch_reads_args_and_validates_the_adapter_limits() {
         out.as_mut_slice::<u32>(output_words).fill(0);
         args.write(group_limit + 1);
         ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
-        assert_eq!(executed.load(order), 1);
+        // ExecuteCommandLists submits asynchronously; read back only finished work.
+        runner.flush_batch().unwrap();
+        // The limits are applied on the GPU, so the dispatch is still issued
+        // (with no groups): only its output tells that it was rejected.
         assert!(out.as_slice::<u32>(output_words).iter().all(|&v| v == 0));
         (vt.release)(this);
         ((*queue).header.vtable.release)(queue as *mut _);
@@ -156,12 +161,10 @@ fn gpu_predicate_and_indirect_count_are_read_in_command_order() {
     unsafe {
         (*queue).register_pipeline(PipelineKey(7), shader.spirv.clone());
         (*queue).execute_thin(&list);
-        assert_eq!(
-            (*queue)
-                .predicated_skips
-                .load(std::sync::atomic::Ordering::Relaxed),
-            2
-        );
+        // ExecuteCommandLists submits asynchronously; read back only finished work.
+        runner.flush_batch().unwrap();
+        // The two predicated-off dispatches leave words 1..4 zero (on a
+        // device with conditional rendering the CPU counts no skips).
         assert_eq!(out.as_slice::<u32>(8), [1, 0, 0, 0, 1, 1, 0, 0]);
         let mut consumer = ThinCommandList::new();
         consumer.bind_pipeline(PipelineKey(7));
@@ -179,6 +182,8 @@ fn gpu_predicate_and_indirect_count_are_read_in_command_order() {
             host.write(0);
             out.as_mut_slice::<u32>(8).fill(0);
             (*queue).execute_thin(&consumer);
+            // ExecuteCommandLists submits asynchronously; read back only finished work.
+            runner.flush_batch().unwrap();
             assert_eq!(out.as_slice::<u32>(1), [0]);
             runner
                 .dispatch_imported_host_compute(
@@ -189,6 +194,8 @@ fn gpu_predicate_and_indirect_count_are_read_in_command_order() {
                 )
                 .unwrap();
             (*queue).execute_thin(&consumer);
+            // ExecuteCommandLists submits asynchronously; read back only finished work.
+            runner.flush_batch().unwrap();
             assert_eq!(out.as_slice::<u32>(8), [1, 0, 0, 0, 0, 0, 0, 0]);
         }
         ((*queue).header.vtable.release)(queue.cast());

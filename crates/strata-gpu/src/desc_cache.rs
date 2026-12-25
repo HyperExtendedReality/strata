@@ -16,8 +16,8 @@
 //!
 //! `STRATA_PERSISTENT_SETS=0` writes a fresh set for every use instead.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use strata_shader::fast_hash::HashMap;
 
 use ash::vk;
 use ash::vk::Handle;
@@ -80,13 +80,24 @@ pub(crate) fn key_of(b: &crate::images::ImageBindings, slots: usize) -> Key {
     while key.len() >= STRIDE && key[key.len() - STRIDE..].iter().all(|&w| w == 0) {
         key.truncate(key.len() - STRIDE);
     }
+    if let Some(l) = &b.lookup {
+        // In a class word of its own stride, where no handle is read.
+        key.extend([0, 0, 1 << 63 | l.id, 0]);
+    }
     key.into_boxed_slice()
 }
 
-fn names(key: &[u64], handle: u64) -> bool {
-    key.iter()
+/// The handles `key` names, each once.
+fn named(key: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = key
+        .iter()
         .enumerate()
-        .any(|(i, &w)| i % STRIDE != CLASS_WORD && w == handle)
+        .filter(|&(i, &w)| i % STRIDE != CLASS_WORD && w != 0)
+        .map(|(_, &w)| w)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 struct Cached {
@@ -101,6 +112,9 @@ struct Cached {
 pub(crate) struct SetCache {
     by_key: HashMap<Key, vk::DescriptorSet>,
     sets: HashMap<vk::DescriptorSet, Cached>,
+    /// The indexed sets naming each handle. Every destroyed image asks; a
+    /// scan of all keys took 40% of a world frame's replay (run G251).
+    by_handle: HashMap<u64, Vec<vk::DescriptorSet>>,
     tick: u64,
     invalidation_epoch: u64,
 }
@@ -149,20 +163,29 @@ impl SetCache {
             return false;
         }
         if self.by_key.len() >= CAPACITY {
-            let lru = self
+            // The oldest sixteenth at once: one look over all sets for many
+            // misses, not one for each.
+            let mut idle: Vec<(u64, vk::DescriptorSet)> = self
                 .sets
                 .iter()
                 .filter(|(_, c)| c.refs == 0 && c.key.is_some())
-                .min_by_key(|(_, c)| c.last_use)
-                .map(|(&s, _)| s);
-            let Some(lru) = lru else {
+                .map(|(&s, c)| (c.last_use, s))
+                .collect();
+            if idle.is_empty() {
                 return false;
-            };
-            self.drop_set(lru);
-            evicted.push(lru);
-            EVICTED.fetch_add(1, Ordering::Relaxed);
+            }
+            idle.sort_unstable();
+            idle.truncate((CAPACITY / 16).max(1));
+            EVICTED.fetch_add(idle.len() as u64, Ordering::Relaxed);
+            for (_, lru) in idle {
+                self.drop_set(lru);
+                evicted.push(lru);
+            }
         }
         self.tick += 1;
+        for h in named(&key) {
+            self.by_handle.entry(h).or_default().push(set);
+        }
         self.by_key.insert(key.clone(), set);
         self.sets.insert(
             set,
@@ -175,10 +198,23 @@ impl SetCache {
         true
     }
 
+    /// Takes `set`'s `key` out of both indexes.
+    fn forget_key(&mut self, key: &[u64], set: vk::DescriptorSet) {
+        self.by_key.remove(key);
+        for h in named(key) {
+            if let Some(sets) = self.by_handle.get_mut(&h) {
+                sets.retain(|&s| s != set);
+                if sets.is_empty() {
+                    self.by_handle.remove(&h);
+                }
+            }
+        }
+    }
+
     fn drop_set(&mut self, set: vk::DescriptorSet) {
         if let Some(c) = self.sets.remove(&set) {
             if let Some(key) = c.key {
-                self.by_key.remove(&key);
+                self.forget_key(&key, set);
             }
         }
     }
@@ -217,18 +253,22 @@ impl SetCache {
             .invalidation_epoch
             .checked_add(1)
             .expect("descriptor invalidation epoch exhausted");
-        let doomed: Vec<Key> = self
-            .by_key
-            .keys()
-            .filter(|k| handles.iter().any(|&h| names(k, h)))
-            .cloned()
+        let mut doomed: Vec<vk::DescriptorSet> = handles
+            .iter()
+            .filter_map(|h| self.by_handle.get(h))
+            .flatten()
+            .copied()
             .collect();
-        for key in doomed {
-            let set = self.by_key.remove(&key).expect("listed above");
+        doomed.sort_unstable();
+        doomed.dedup();
+        for set in doomed {
             INVALIDATED.fetch_add(1, Ordering::Relaxed);
             let c = self.sets.get_mut(&set).expect("indexed sets are cached");
-            c.key = None;
-            if c.refs == 0 {
+            let refs = c.refs;
+            if let Some(key) = c.key.take() {
+                self.forget_key(&key, set);
+            }
+            if refs == 0 {
                 self.sets.remove(&set);
                 free.push(set);
             }
@@ -254,6 +294,7 @@ impl SetCache {
     pub(crate) fn clear(&mut self) {
         self.by_key.clear();
         self.sets.clear();
+        self.by_handle.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -346,6 +387,25 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_dooms_every_set_naming_it_and_leaves_no_index_behind() {
+        let mut cache = SetCache::default();
+        let mut free = Vec::new();
+        assert!(cache.insert(vec![5, 9, 1, 0].into(), set(1), &mut free));
+        assert!(cache.insert(vec![6, 9, 1, 5].into(), set(2), &mut free));
+        assert!(cache.insert(vec![7, 9, 1, 0].into(), set(3), &mut free));
+        cache.release(&[set(1)], &mut free);
+        cache.invalidate(&[5, 5], &mut free);
+        assert_eq!(free, [set(1)]);
+        assert_eq!(cache.len(), 1);
+        cache.release(&[set(2)], &mut free);
+        assert_eq!(free, [set(1), set(2)]);
+        cache.release(&[set(3)], &mut free);
+        cache.invalidate(&[9], &mut free);
+        assert_eq!(free, [set(1), set(2), set(3)]);
+        assert!(cache.by_handle.is_empty() && cache.sets.is_empty());
+    }
+
+    #[test]
     fn a_full_cache_evicts_its_least_recent_unused_set() {
         let mut cache = SetCache::default();
         let mut free = Vec::new();
@@ -360,8 +420,13 @@ mod tests {
         }
         assert!(cache.acquire(&[100, 0, 1, 0]).is_some()); // now the most recent
         assert!(cache.insert(vec![1, 0, 1, 0].into(), set(999), &mut free));
-        assert_eq!(free, [set(2)]);
-        assert_eq!(cache.len(), CAPACITY);
+        // The oldest sixteenth goes at once, oldest first.
+        let gone = CAPACITY / 16;
+        assert_eq!(free.len(), gone);
+        assert_eq!(free[0], set(2));
+        assert!(!free.contains(&set(1)));
+        assert_eq!(free[gone - 1], set(gone as u64 + 1));
+        assert_eq!(cache.len(), CAPACITY - gone + 1);
     }
 
     fn gpu() -> Option<crate::runner::ComputeRunner> {
@@ -450,7 +515,9 @@ mod tests {
             }
         }
         assert_eq!(unsafe { out.as_slice::<u32>(64) }, &[3u32; 64][..]);
+        // It goes once the batches that read it are done.
         runner.destroy_image(img);
+        runner.wait_in_flight().unwrap();
         assert_eq!(
             runner.persistent_set_count(),
             before,

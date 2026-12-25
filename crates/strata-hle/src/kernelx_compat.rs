@@ -1,5 +1,4 @@
-//! Console `kernelx` exports that PC kernels do not have, ported from XCL's
-//! `hle/kernelx.rs` and mapped onto Strata's own state:
+//! Console `kernelx` exports that PC kernels do not have, mapped onto Strata's own state:
 //!
 //! * `AllocateTitlePhysicalPages` / `FreeTitlePhysicalPages` /
 //!   `MapTitlePhysicalPages` share the physical-page pool and mapping logic of
@@ -8,8 +7,8 @@
 //! * `GetConsoleType`, `GetSystemOSVersion`, `GetThreadName`,
 //!   `TitleMemoryStatus`, `JobTitleMemoryStatus`, `ToolingMemoryStatus`.
 //!
-//! Signatures follow XCL; they are not an authoritative declaration, so the
-//! structures are validated before use and failures set a Win32 last error.
+//! The signatures are not an authoritative declaration, so the structures are validated before use
+//! and failures set a Win32 last error.
 
 use std::ffi::c_void;
 
@@ -218,7 +217,7 @@ pub unsafe extern "system" fn get_thread_name(
     }
 }
 
-/// `TITLEMEMORYSTATUS`: eleven pointer-aligned fields as XCL lays them out.
+/// `TITLEMEMORYSTATUS`: eleven pointer-aligned fields.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TitleMemoryStatus {
@@ -455,10 +454,9 @@ unsafe extern "system" fn read_file_guarded(
     if !read.is_null() {
         prepare_kernel_io_buffer(read as u64, 4, false, true);
     }
-    // The kernel's write into a slot that is changing (briefly unmapped)
-    // fails the read, or lands in part, with no fault a handler could wait
-    // out: no slot under these bytes changes while it reads (MiniXS
-    // `files.rs` `ReadFile`, `title_memory_reading`). A read that completes
+    // The kernel's write into a slot that is changing (briefly unmapped) fails
+    // the read, or lands in part, with no fault a handler could wait out: no
+    // slot under these bytes changes while it reads. A read that completes
     // later (overlapped) is not held, as there.
     let _held = if overlapped.is_null() {
         crate::phys_section::reading(buf as u64, u64::from(len))
@@ -556,10 +554,10 @@ pub fn resolve(dll_lower: &str, func_name: &str) -> Option<usize> {
 const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 
 /// Whether `hkey` is `HKEY_LOCAL_MACHINE`. The predefined key is a
-/// sign-extended `LONG`: titles pass `0xffffffff80000002` (MiniXS
-/// `xsystem.rs` `LOCAL_MACHINE`), which a plain compare with `0x80000002`
-/// missed, so the title's device check read the PC's registry, found no
-/// console mode and never ran as a Series S (run 221: Series X UI pool).
+/// sign-extended `LONG`: titles pass `0xffffffff80000002`, which a plain
+/// compare with `0x80000002` missed, so the title's device check read the
+/// PC's registry, found no console mode and never ran as a Series S (run 221:
+/// Series X UI pool).
 fn is_local_machine(hkey: *mut c_void) -> bool {
     let h = hkey as usize;
     h == HKEY_LOCAL_MACHINE || h == 0xffff_ffff_0000_0000 | HKEY_LOCAL_MACHINE
