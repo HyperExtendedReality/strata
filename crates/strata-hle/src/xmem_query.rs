@@ -2,7 +2,7 @@
 //! `XMemVirtualQuery`, the allocation-hysteresis pair, `XMemPreallocateFreeSpace`
 //! and `XMemGetTitleHeap`.
 //!
-//! Layouts follow two sibling implementations that agree with each other;
+//! Layouts follow two other implementations that agree with each other;
 //! neither is an authoritative declaration, so the query output is limited to
 //! the part both agree on: the host `MEMORY_BASIC_INFORMATION` prefix (0x30
 //! bytes on x64), then `u64` flags, a `u32` tag code and a 4-byte tag.

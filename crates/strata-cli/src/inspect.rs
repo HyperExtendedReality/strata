@@ -162,14 +162,14 @@ mod tests {
   <Identity Name="Contoso.SampleTitle" Publisher="CN=Test" Version="1.0.0.0"/>
   <TitleId>1234ABCD</TitleId>
   <ExecutableList>
-    <Executable Name="game_scarlett.exe" Id="Game"/>
+    <Executable Name="game.exe" Id="Game"/>
   </ExecutableList>
   <ShellVisuals DefaultDisplayName="Sample Title"/>
 </Game>"#;
         let cfg = parse_microsoft_game_config(xml);
         assert_eq!(cfg.identity_name.as_deref(), Some("Contoso.SampleTitle"));
         assert_eq!(cfg.title_id.as_deref(), Some("1234ABCD"));
-        assert_eq!(cfg.executable.as_deref(), Some("game_scarlett.exe"));
+        assert_eq!(cfg.executable.as_deref(), Some("game.exe"));
         assert_eq!(cfg.display_name.as_deref(), Some("Sample Title"));
     }
 }

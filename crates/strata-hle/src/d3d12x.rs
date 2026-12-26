@@ -4882,7 +4882,7 @@ fn remap_sgprs(
                     // address: programs then read shader code where their V#s are
                     // (541db0aa) and the title crashed (memcpy from a garbage
                     // pointer, game+0x4fd2bdd). Strata's root shadow holds what
-                    // the siblings' layouts do not see the same way.
+                    // other layouts do not see the same way.
                     let (adj_val, adj_hi) = if table_offset_dwords != 0 {
                         let lo = shadow.get(off as usize).copied().unwrap_or(0);
                         let hi = shadow.get(off as usize + 1).copied().unwrap_or(0);

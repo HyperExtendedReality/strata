@@ -1,5 +1,4 @@
-//! Fixes for the Xbox Series master build of the title in `VICE`
-//! (`game_scarlett_master.exe`, BLAKE3 `b99f876b…e93`), applied to the mapped
+//! Fixes for one known build of a title, applied to its mapped
 //! image before any of its code runs. Each one compares the stock bytes it
 //! replaces first and is left out, with a line saying so, when they differ
 //! (another build): nothing is written blind.

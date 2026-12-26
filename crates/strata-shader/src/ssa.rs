@@ -2862,7 +2862,7 @@ impl Builder {
         let three_ok = and(self, is3, raw);
         let measured = or(self, ok, three_ok);
         // Containment (Strata's own, not the console's): the dword must also
-        // lie inside the V#'s buffer. The D3D12 siblings store through host
+        // lie inside the V#'s buffer. A D3D12 host stores through
         // views whose size the API enforces, so no index reaches past one;
         // Strata stores to the address itself, and the measured rule lets a raw
         // buffer's `stride * index` and a stride-0 view's offset run past the

@@ -15,7 +15,7 @@
 //! else, so its memory had been cleared or reused. The crash report did not
 //! show the object, so which of the two is not known.
 //!
-//! As the siblings' guard does with a cleared object, a missing table is skipped:
+//! As with a cleared object, a missing table is skipped:
 //! the answer is "this entity has none", which the functions already give for an
 //! entity without an archetype. Nothing is written to the object. The stub counts
 //! what it skipped and keeps the object's address, and a watcher logs the memory

@@ -3,7 +3,7 @@
 //! A program with an `if`/`else` (a forward `s_branch`), a `continue` or a loop
 //! left from several places keeps its own branches here: arms become nested
 //! selections, natural loops become loops, and registers join in small phis where
-//! paths meet. The sibling runtimes keep the title's graph the same way; DXIL
+//! paths meet. DXIL
 //! only asks for a reducible graph, SPIR-V for a nested one, so an edge that
 //! leaves the nesting (to a join further on, out of a loop, back to its header)
 //! is carried as the *pending* block: the blocks in between are skipped by

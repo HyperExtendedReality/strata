@@ -456,7 +456,7 @@ impl Default for BddUniqueTable {
 }
 
 impl BddUniqueTable {
-    /// Hard cap matching sibling structurizer limits: callers check
+    /// Hard cap: callers check
     /// [`Self::try_intern`] so table overflow never reads as `false`.
     pub const MAX_NODES: usize = 1 << 20;
 

@@ -315,7 +315,7 @@ struct State {
     /// The named stages of each pipeline, by pipeline key.
     stages: HashMap<u64, Vec<(&'static str, u64)>>,
     /// The compute shader's title hash, by its translated SPIR-V's hash
-    /// ([`note_spirv`]): diagnostics name passes as the siblings do, and
+    /// ([`note_spirv`]): diagnostics name passes by it, and
     /// the name survives a new compiler version.
     titles: HashMap<u64, u64>,
     /// Pipelines left out.

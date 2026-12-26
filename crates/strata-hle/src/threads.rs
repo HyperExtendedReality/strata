@@ -29,7 +29,7 @@ pub enum TitlePriorityMode {
     /// `1` (default): Lift `IDLE`..=`LOWEST` to `BELOW_NORMAL`.
     LiftIdle = 1,
     /// `2`: Balanced 8-core PC scheduling — lift `IDLE`..=`LOWEST` streaming
-    /// pager threads (`rage::pgStreamer`) to `NORMAL` (0) and cap `HIGHEST` (+2)
+    /// pager threads to `NORMAL` (0) and cap `HIGHEST` (+2)
     /// to `ABOVE_NORMAL` (+1) while keeping `TIME_CRITICAL` (+15) intact.
     Balanced8Core = 2,
 }

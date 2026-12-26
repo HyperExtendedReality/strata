@@ -1,6 +1,6 @@
 //! Glass screen-space reflections binary patch (`STRATA_GLASS_SSR`, off by default).
 //!
-//! In `game_scarlett_master.exe` (1.0.2.1), the reflection pre-pass selector
+//! In the known build of the title (1.0.2.1), the reflection pre-pass selector
 //! at `+0x35915a0` tests a bitmask of the surface type (`1 << type`: bit 0 =
 //! opaque, bit 1 = glass/alpha, bit 2 = water) against `0x05` (`test cl, 5`
 //! at `+0x3592854`, bytes `f6 c1 05`), allowing only opaque and water to pick
@@ -11,7 +11,7 @@
 //! includes glass (`1 << 1`) in the SSR path. The surrounding 16 bytes are
 //! verified before patching so another build is left untouched.
 
-/// Where the `test cl, 5` instruction sits in `game_scarlett_master.exe`
+/// Where the `test cl, 5` instruction sits in the title's known build
 /// (1.0.2.1, image RVA).
 pub const SITE_AT: usize = 0x3592854;
 

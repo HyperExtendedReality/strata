@@ -4,7 +4,7 @@
 Usage:
     python tools/awc_manifest.py <bank.awc | dir of .awc> [--out FILE] [--format csv|json] [--markers]
 
-Parses RAGE AWC (ADAT / TADA) audio banks without decoding audio, emitting CSV or JSON
+Parses AWC (ADAT / TADA) audio banks without decoding audio, emitting CSV or JSON
 manifests with stream IDs, codecs, channels, sample rates, declared sample counts,
 decoded durations, streamed-music metadata, cue/marker tables, and consistency warnings.
 """

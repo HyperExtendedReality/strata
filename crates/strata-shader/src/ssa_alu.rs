@@ -691,8 +691,7 @@ impl Builder {
     }
 
     /// The lane mask in a register pair last written as a number: this lane's bit
-    /// of it. The console has one value per register, and the siblings keep only
-    /// that. It read as every lane here, so `s_cselect_b64 s, exec, 0` was a full
+    /// of it. The console has one value per register. It read as every lane here, so `s_cselect_b64 s, exec, 0` was a full
     /// mask whatever SCC said: the light clustering dropped each light it had
     /// found.
     pub(super) fn lane_of_number(&mut self, s: u8) -> ValueId {

@@ -6,7 +6,7 @@
 //! (`tex_watch::lock_written`): every texture there is read again at its
 //! next use, whether or not a page fault or write watch saw the writes.
 //!
-//! The lock (`rage_tex_lock`, 64 bytes): +0 the pointer, +0x18 the size
+//! The lock (64 bytes): +0 the pointer, +0x18 the size
 //! (four bytes), +0x3C the mode (a byte: 1 read, 2 write, 3 read-write,
 //! 4 discard, 5 no-overwrite).
 

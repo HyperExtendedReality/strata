@@ -976,7 +976,7 @@ pub type WriteFn<'a> = &'a dyn Fn(u64, &[u8]) -> bool;
 /// depth-stencil texture's stencil in a plane of its own after the depth plane,
 /// so a 32-bit float depth with stencil is 4 bytes a texel there, not the
 /// host's interleaved 8: modelled as 8, its write-backs ran past the depth
-/// plane into whatever the title keeps after it (a heap, in VICE).
+/// plane into whatever the title keeps after it (a heap, say).
 fn depth_plane_bytes(format: vk::Format) -> usize {
     match format {
         vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT => 4,
@@ -10367,7 +10367,7 @@ mod streaming_budget_and_eviction_tests {
 mod depth_plane_tests {
     use super::*;
 
-    /// VICE's 2560×1440 D32S8 depth target (its T# as the title bound it):
+    /// A title's 2560×1440 D32S8 depth target (its T# as the title bound it):
     /// title memory holds the 4-byte depth plane, so write-backs cover
     /// 2560 × 1440 × 4 bytes and no more (8-byte texels covered twice that,
     /// over the title's heap after the plane).

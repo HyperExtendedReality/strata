@@ -11,3 +11,8 @@ strata.toml
 launcher/node_modules/
 launcher/dist/
 launcher/src-tauri/target/
+
+# Written while a title runs: made from its own programs, not ours to share.
+/bink-*.spv
+/hang_guard*.txt
+*.orig
