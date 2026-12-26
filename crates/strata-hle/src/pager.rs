@@ -1259,6 +1259,38 @@ impl State {
         Some(b)
     }
 
+    /// Gives back the pages of the block at `address`, handed out as `kind` for
+    /// `bytes`, past its first `keep` bytes. False where it is no such block.
+    fn shorten(&mut self, address: usize, bytes: u64, keep: u64, kind: Kind) -> bool {
+        let Some(page) = self
+            .page_of(address)
+            .filter(|&p| self.address(p) == address)
+        else {
+            return false;
+        };
+        let pages = (round64k(keep) / PAGE as u64) as u32;
+        let Some(b) = self
+            .blocks
+            .get_mut(&page)
+            .filter(|b| b.kind == kind && b.pages as u64 * PAGE as u64 == round64k(bytes))
+        else {
+            return false;
+        };
+        if pages == 0 || pages >= b.pages {
+            return false;
+        }
+        let gone = b.pages - pages;
+        b.pages = pages;
+        for (at, order) in pieces(page + pages, gone) {
+            self.give(at, order);
+        }
+        let (at, len) = (self.address(page + pages), gone as usize * PAGE);
+        self.counted = self.counted.saturating_sub(len as u64);
+        self.host.freed(at, len);
+        self.host.renewed(at, len);
+        true
+    }
+
     fn index(&mut self, page: u32, s: Small, on: bool) {
         let run = if s.used == u16::MAX {
             0
@@ -1809,10 +1841,9 @@ pub fn mip_range(bytes: u64) -> Option<usize> {
     }
 }
 
-/// An in-place texture's range of `bytes` (its full layout): address space
-/// whose pages are committed only as levels are read into it
-/// ([`mip_commit`]), as the title maps an in-place texture's pages per level
-/// and counts only those. The rest shows the shared filler page to the card.
+/// An in-place texture's range of `bytes`: its pages are committed only as
+/// levels are read into it ([`mip_commit`]), as the title maps an in-place
+/// texture's pages per level and counts only those.
 pub fn mip_range_in_place(bytes: u64) -> Option<usize> {
     let mut g = state();
     let st = g.as_mut()?;
@@ -1821,6 +1852,17 @@ pub fn mip_range_in_place(bytes: u64) -> Option<usize> {
     } else {
         st.block_as(round64k(bytes), Kind::Mip, false)
     }
+}
+
+/// The range at `at` of `bytes` keeps its first `keep` bytes; the pages past
+/// them go back. False where it stays as it is.
+pub fn mip_range_shrink(at: usize, bytes: u64, keep: u64) -> bool {
+    if bytes < BIG || keep < BIG {
+        return false;
+    }
+    let mut g = state();
+    g.as_mut()
+        .is_some_and(|st| st.shorten(at, bytes, keep, Kind::Mip))
 }
 
 /// Commits the arena's pages under `[at, at + len)` not yet committed (a
@@ -2368,6 +2410,17 @@ mod tests {
                     *o = true;
                 }
                 live.push((at, bytes));
+            } else if next() % 3 == 0 {
+                // Keeps its first pages.
+                let i = next() as usize % live.len();
+                let (at, bytes) = live[i];
+                let keep = u64::from(next()) % bytes + 1;
+                let kept = round64k(keep);
+                assert_eq!(st.shorten(at, bytes, keep, Kind::Mip), kept < bytes);
+                assert!(!st.shorten(at + PAGE, bytes, keep, Kind::Mip));
+                owner[(at - base) / PAGE..][kept as usize / PAGE..bytes as usize / PAGE]
+                    .fill(false);
+                live[i].1 = kept;
             } else {
                 let (at, bytes) = live.swap_remove(next() as usize % live.len());
                 st.unblock(at, bytes, Kind::Mip, "test").unwrap();

@@ -992,9 +992,17 @@ impl TextureCache {
         read: ReadFn<'_>,
         t: &mut LookupTable,
     ) -> Result<(), GpuError> {
-        for (c, new) in t.heaps.due(read) {
+        // Told first: a look that finds the same ones finds them entered.
+        let mut news = super::heaps::told();
+        news.extend(t.heaps.due(read));
+        for super::heaps::News {
+            change: c,
+            new,
+            same,
+        } in news
+        {
             let mut replaced = false;
-            if super::heaps::same_but_levels(&c.was, &c.is) {
+            if same {
                 for bank in (0..BANKS).filter(|&b| b != STORAGE) {
                     let Some(&old) = t.by_key.get(&(bank, c.was)) else {
                         continue;
@@ -2110,6 +2118,20 @@ mod tests {
         assert_eq!(slot(&t, small), slot(&t, large));
         assert_ne!(slot(&t, small), NULL_SLOT);
         cache.lookup = Some(t);
+        // The title moves it: known at the next draw, with no look, and its
+        // image is there from then on. Told of another texture, none is.
+        let [there, elsewhere] = [0x20_0000u64, 0x30_0000].map(|va| {
+            let mut m = chain(&d);
+            let at = ImageDescriptor::decode(texture(va, 128, 109)).encode();
+            (m[0], m[1]) = (at[0], m[1] & !0xff | at[1] & 0xff);
+            m
+        });
+        assert_eq!(there, large);
+        super::super::heaps::note_same(large, elsewhere);
+        cache.lookup_begin(&runner, &read).unwrap();
+        assert_eq!(state(&cache, elsewhere), "image");
+        super::super::heaps::note_same(elsewhere, new);
+        assert!(super::super::heaps::told().iter().all(|n| !n.same));
         super::super::heaps::note_heap(heap_at, 0);
         cache.destroy(&runner);
     }
