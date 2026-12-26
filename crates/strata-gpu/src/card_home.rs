@@ -1482,3 +1482,73 @@ impl ComputeRunner {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a frame's constants cost where they lie: runs that each follow a
+    /// table to a record to constants of their own (`STRATA_TEST_SPV`: the
+    /// SPIR-V of `measure/frame_data.slang`), in memory of the CPU's and of
+    /// the card's. On an RX 580 2.7 ms and 2.4 ms for 5,000 runs: moving them
+    /// to the card each frame is not worth it.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_frames_own_data_costs_over_the_bus() {
+        let runner = ComputeRunner::new().unwrap();
+        let spv = std::fs::read(crate::envx::var("STRATA_TEST_SPV").unwrap()).unwrap();
+        let words = crate::passes::spirv_words(&spv);
+        const RUNS: u64 = 5000;
+        const EACH: u64 = 1664;
+        let mut data = vec![0u32; (RUNS * EACH / 4) as usize];
+        for r in data.chunks_exact_mut(EACH as usize / 4) {
+            (r[0], r[64 / 4]) = (64, 256);
+            r[1] = 1;
+        }
+        // SAFETY: plain words.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
+        let mut own = runner.alloc_readback_buffer(bytes.len() as u64).unwrap();
+        // SAFETY: mapped for the CPU, that long.
+        unsafe { own.as_mut_slice::<u8>(bytes.len()) }.copy_from_slice(bytes);
+        let card = runner
+            .alloc_vram_bda_buffer(bytes.len() as u64, bytes)
+            .unwrap();
+        let out = runner.alloc_vram_bda_buffer(RUNS * 64, &[]).unwrap();
+        // Alone, and with a wait every so many runs, as passes have them.
+        for (each, group) in [(0u32, RUNS), (0, 25), (1, RUNS), (1, 25)] {
+            let mut best = [Duration::MAX; 2];
+            for _ in 0..6 {
+                for (from, best) in [own.bda, card.bda].into_iter().zip(&mut best) {
+                    let batch = runner.open_batch_always();
+                    for r in 0..RUNS {
+                        if r % group == 0 {
+                            runner.mark_compute_barrier_needed();
+                        }
+                        let mut pc = Vec::new();
+                        pc.extend_from_slice(&(from + r * EACH).to_le_bytes());
+                        pc.extend_from_slice(&(out.bda + r * 64).to_le_bytes());
+                        pc.extend_from_slice(&1024u32.to_le_bytes());
+                        pc.extend_from_slice(&each.to_le_bytes());
+                        runner
+                            .deferrable(|| runner.dispatch_internal_spirv(&words, &pc, [1; 3]))
+                            .unwrap();
+                    }
+                    let t = Instant::now();
+                    drop(batch);
+                    runner.flush_batch().unwrap();
+                    runner.wait_in_flight().unwrap();
+                    *best = (*best).min(t.elapsed());
+                }
+            }
+            eprintln!(
+                "rows for each lane {each}, a wait every {group}: system memory {:?}, the card {:?}",
+                best[0], best[1]
+            );
+        }
+        runner.free_readback_buffer(own);
+        for b in [card, out] {
+            runner.free_bda_buffer(b);
+        }
+    }
+}
