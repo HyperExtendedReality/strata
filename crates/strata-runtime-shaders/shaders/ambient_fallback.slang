@@ -17,6 +17,7 @@
 // from it. mode 9 = SMOOTH: Each of the points GATHER made with those around it on its surface.
 
 #include "ambient_common.slang"
+#include "cortao_common.slang"
 
 groupshared float4 sh_pos[GATHER_TILE];
 groupshared float3 sh_lit[GATHER_TILE];
@@ -423,7 +424,9 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float radius = max(pc.crease_radius, 0.01);
         float px_r = min(radius * size.y / max(2.0 * max(pc.tan_y, 1e-4) * c.z, 1e-4), 128.0);
         float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-        if (pc.crease_strength > 0.0 && px_r >= 1.5 && c.z < 400.0 && pc.depth_addr != 0ul) {
+        bool looked = (pc.flags & FLAG_OPEN) != 0u;
+        float4 seen_open = looked && c.z <= 900.0 ? open_at(at.xy, c, n) : float4(n, 1.0);
+        if (!looked && pc.crease_strength > 0.0 && px_r >= 1.5 && c.z < 400.0 && pc.depth_addr != 0ul) {
             float sum = 0.0;
             const int N = 12;
             for (int i = 0; i < N; ++i) {
@@ -475,10 +478,26 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Of a half sphere's directions twice the first moment is exact.
         float by_way = (pc.flags & FLAG_NEAR) != 0u ? 2.0 : 1.2;
         float3 way = n;
+        // What hides light sends some of it on by its own colour, taken to be
+        // this surface's (Jimenez and others 2016).
+        float3 lets = float3(open, open, open);
+        if (looked) {
+            open = seen_open.w;
+            float3 own = pc.albedo_addr != 0ul
+                ? srgb8(((uint *)pc.albedo_addr)[idx])
+                : float3(SENT_BACK, SENT_BACK, SENT_BACK);
+            float3 ka = 2.0404 * own - 0.3324;
+            float3 kb = -4.7951 * own + 0.6417;
+            float3 kc = 2.7552 * own + 0.6903;
+            lets = max(float3(open, open, open), ((open * ka + kb) * open + kc) * open);
+            // The less is open, the more of its light comes one way.
+            way = seen_open.xyz;
+            by_way = lerp(2.0, by_way, open);
+        }
         if ((pc.flags & FLAG_GLOSSY) != 0u) {
             float3 v = normalize(c);
             way = normalize(lerp(n, v - 2.0 * dot(v, n) * n, LOBE_MIRRORED));
-            by_way *= LOBE_NARROWER;
+            by_way = ((pc.flags & FLAG_NEAR) != 0u ? 2.0 : 1.2) * LOBE_NARROWER;
         }
         float3 found = all + by_way * float3(dot(sr.xyz, way), dot(sg.xyz, way), dot(sb.xyz, way)) / wsum;
         found = clamp(found, 0.2 * all, 2.5 * all);
@@ -489,7 +508,7 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (in_room) {
             found = max(found, ROOM_LEAST * room_mean);
         }
-        found *= bounces(cells) * pc.carry * max(pc.level, 0.0) * open;
+        found *= bounces(cells) * pc.carry * max(pc.level, 0.0) * lets;
         if (pc.albedo_addr != 0ul) {
             // What the title takes off every surface alike is no occlusion of
             // this one: that is `open`.

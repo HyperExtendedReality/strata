@@ -341,7 +341,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FLASH_DIAG`: Enable foliage/frame flash diagnostics (`1`).
 - `STRATA_SIGNAL_STATS`: Log per-frame queue-signal wait breakdown (`1`).
 - `STRATA_ADAPTIVE_FPS`: Target FPS for adaptive LOD/FPS governor.
-- `STRATA_AMBIENT`: Override ambient lighting clamp mode (`0`: no light between surfaces on a card without ray tracing hardware, also `--no-global-illumination`).
+- `STRATA_AMBIENT`: Override ambient lighting clamp mode (`0`: no light added at all on a card without ray tracing hardware).
 - `STRATA_AMBIENT_AIR_PROBES`: Enable bounded air-probe ambient lighting without RT.
 - `STRATA_AMBIENT_FLOOR`: Least ambient light (default `0`: none. A fixed least light made night scenes look like day).
 - `STRATA_AMBIENT_CAPTURE` / `STRATA_AMBIENT_OUT` / `STRATA_AMBIENT_ONLY`: In the test `a_captured_scene_is_lit`, the folder of a saved scene to light, the folder its pictures go to, and the light methods to try (names with commas between; all of them if unset).
@@ -352,7 +352,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_AMBIENT_SHADE`: Override ambient shading scale.
 - `STRATA_AMBIENT_SPECULAR`: Share of the light around that replaces the sky in reflections and fills the rough ones (default `0.6`; `0`: off).
 - `STRATA_AMBIENT_STORE`: Lit surfaces go on lighting the room when the camera turns from them (default on; `0`: only what is on screen does).
-- `STRATA_LIGHT`: How light between surfaces is found on a card without ray tracing hardware: `radiancecascades` (default), `beamtracing`, `holographiccascades`, `visibilitybitmask`, `reference` (slow, to compare with). Also `--radiance-cascades`, `--beam-tracing`, `--holographic-cascades`, `--visibility-bitmask`. Not used where the card has the hardware.
+- `STRATA_TEST_SPV`: Tests only: a folder of `.spv` files used in place of the software light's own passes.
+- `STRATA_LIGHT`: How light between surfaces is found on a card without ray tracing hardware: `radiancecascades` (default), `beamtracing`, `holographiccascades`, `visibilitybitmask`, `standard` (no light from surface to surface: the mean light around and CORTAO ambient occlusion, the cheapest; also `--no-global-illumination`), `reference` (slow, to compare with). Also `--radiance-cascades`, `--beam-tracing`, `--holographic-cascades`, `--visibility-bitmask`. Not used where the card has the hardware.
 - `STRATA_VIRTUAL_GEOMETRY`: `1` rasterises small triangles in a compute pass and takes out those that touch no pixel before the card draws the rest; the picture stays the same. Done for the kinds of mesh where it is faster, which it finds out itself. Also `--virtual-geometry`. Works with ray tracing and with the software light (default off).
 - `STRATA_SPEED_TEXTURES`: Textures keep their detail while the player drives fast (default on; `0`: the title's rule).
 - `STRATA_PUT_TURN`: A thread waiting its turn in one of the title's queues gives up its core (default on; `0`: it spins).

@@ -2686,6 +2686,9 @@ impl ComputeRunner {
             // It lives as long as the device.
             let from =
                 self.alloc_bda_buffer_with_usage(256, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+            let table = self.marks_table().unwrap_or(0);
+            // SAFETY: mapped, and no work reads it yet.
+            unsafe { from.ptr.cast::<u64>().write_volatile(table) };
             s.windows.write(&self.device, from.buffer, from.bda);
         }
         // Pre-allocate a persistent descriptor set for image-less dispatches

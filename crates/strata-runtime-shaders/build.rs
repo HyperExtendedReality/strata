@@ -116,6 +116,20 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
     ("light_join.slang", "light_join.spv", "main", "compute"),
     ("light_beams.slang", "light_beams.spv", "main", "compute"),
     ("light_proof.slang", "light_proof.spv", "main", "compute"),
+    ("light_spread.slang", "light_spread.spv", "main", "compute"),
+    (
+        "cortao_depths.slang",
+        "cortao_depths.spv",
+        "main",
+        "compute",
+    ),
+    ("cortao_look.slang", "cortao_look.spv", "main", "compute"),
+    (
+        "cortao_filter.slang",
+        "cortao_filter.spv",
+        "main",
+        "compute",
+    ),
     (
         "ambient_fallback.slang",
         "ambient_fallback.spv",

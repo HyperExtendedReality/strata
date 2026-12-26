@@ -3118,7 +3118,7 @@ fn cmd_run(path: &str) {
         if args[i] == "--no-global-illumination" {
             // SAFETY: CLI argument parsing runs single-threaded before title threads start.
             unsafe {
-                std::env::set_var("STRATA_AMBIENT", "0");
+                std::env::set_var("STRATA_LIGHT", "standard");
             }
             i += 1;
             continue;

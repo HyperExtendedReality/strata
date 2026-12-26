@@ -25,6 +25,7 @@ pub mod isa_coverage;
 pub mod lds;
 pub mod lower_opts;
 pub mod mesh_expand;
+mod narrow_addresses;
 pub mod native;
 pub mod opcodes;
 pub mod opt;

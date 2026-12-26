@@ -22,6 +22,12 @@ use strata_shader::scalar_reads::{WINDOW_BITS, WINDOWS as COUNT};
 
 use crate::layout::PUSH_STAGES;
 
+/// The window that shows Strata's own words instead of memory: the title has
+/// nothing between 2 and 4 GiB. First of them the address of the table of
+/// [`crate::store_marks`].
+pub(crate) const OWN: u32 = 1;
+const OWN_LEN: u64 = 16;
+
 pub(crate) const STEP: u64 = 1 << WINDOW_BITS;
 /// The longest a multiple of 16 bytes can be here.
 const LEN: u64 = 0xffff_fff0;
@@ -98,14 +104,16 @@ impl Windows {
     }
 
     /// Writes the windows, from a buffer at device address `at` that lives as
-    /// long as they do.
+    /// long as they do and holds what [`OWN`] shows.
     pub(crate) fn write(&self, device: &ash::Device, buffer: vk::Buffer, at: u64) {
         let infos: Vec<_> = (0..u64::from(COUNT))
             .map(|n| {
-                vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .offset((n * STEP).wrapping_sub(at))
-                    .range(LEN)
+                let info = vk::DescriptorBufferInfo::default().buffer(buffer);
+                if n == u64::from(OWN) {
+                    info.offset(0).range(OWN_LEN)
+                } else {
+                    info.offset((n * STEP).wrapping_sub(at)).range(LEN)
+                }
             })
             .collect();
         // SAFETY: the set is not in use yet.

@@ -4,6 +4,19 @@
 
 use crate::{context::GpuError, runner::ComputeRunner};
 
+/// The words of a pass of the software light. In tests from `<name>.spv` in
+/// `STRATA_TEST_SPV` if it is there: trying a change without a build.
+fn own_words(name: &str, spv: &[u8]) -> Vec<u32> {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("STRATA_TEST_SPV")
+        && let Ok(other) = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.spv")))
+    {
+        return spirv_words(&other);
+    }
+    let _ = name;
+    spirv_words(spv)
+}
+
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks_exact(4)
@@ -1068,7 +1081,10 @@ impl ComputeRunner {
         }
         static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
         let (hash, words) = CACHED.get_or_init(|| {
-            let w = spirv_words(strata_runtime_shaders::AMBIENT_FALLBACK_SPV);
+            let w = own_words(
+                "ambient_fallback",
+                strata_runtime_shaders::AMBIENT_FALLBACK_SPV,
+            );
             (crate::runner::spirv_hash(&w), w)
         });
         let pc = ambient_fallback_push(params);
@@ -1108,7 +1124,32 @@ impl ComputeRunner {
         static CACHED: [std::sync::OnceLock<(u64, Vec<u32>)>; PASSES] =
             [const { std::sync::OnceLock::new() }; PASSES];
         let (hash, words) = CACHED[pass].get_or_init(|| {
-            let w = spirv_words(strata_runtime_shaders::LIGHT_TRACE_SPV[pass]);
+            let w = own_words(
+                &format!("light_{pass}"),
+                strata_runtime_shaders::LIGHT_TRACE_SPV[pass],
+            );
+            (crate::runner::spirv_hash(&w), w)
+        });
+        let pc = ambient_fallback_push(params);
+        self.deferrable(|| self.dispatch_internal_spirv_hashed(*hash, words, &pc, groups))
+    }
+
+    /// Dispatch a pass of `cortao.slang` (its CORTAO_PASS), recorded like the
+    /// ambient passes.
+    pub(crate) fn cortao_dispatch(
+        &self,
+        pass: usize,
+        params: AmbientFallbackParams,
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        const PASSES: usize = strata_runtime_shaders::CORTAO_SPV.len();
+        static CACHED: [std::sync::OnceLock<(u64, Vec<u32>)>; PASSES] =
+            [const { std::sync::OnceLock::new() }; PASSES];
+        let (hash, words) = CACHED[pass].get_or_init(|| {
+            let w = own_words(
+                &format!("cortao_{pass}"),
+                strata_runtime_shaders::CORTAO_SPV[pass],
+            );
             (crate::runner::spirv_hash(&w), w)
         });
         let pc = ambient_fallback_push(params);

@@ -59,7 +59,7 @@ pub const LIGHT_FIELD_SPV: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/field_leave.spv")),
 ];
 /// The passes of `light_trace.slang`, in the order of its LIGHT_PASS.
-pub const LIGHT_TRACE_SPV: [&[u8]; 7] = [
+pub const LIGHT_TRACE_SPV: [&[u8]; 8] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/light_far.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/light_finest.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/light_coarser.spv")),
@@ -67,6 +67,13 @@ pub const LIGHT_TRACE_SPV: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/light_join.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/light_beams.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/light_proof.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_spread.spv")),
+];
+/// The passes of `cortao.slang`, in the order of its CORTAO_PASS.
+pub const CORTAO_SPV: [&[u8]; 3] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/cortao_depths.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/cortao_look.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/cortao_filter.spv")),
 ];
 pub const AMBIENT_FALLBACK_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ambient_fallback.spv"));
@@ -334,7 +341,7 @@ mod tests {
             let (size, _) = reflect_push_constant_layout(spv).expect("light_field push constants");
             assert_eq!(size, 104);
         }
-        for spv in LIGHT_TRACE_SPV {
+        for spv in LIGHT_TRACE_SPV.into_iter().chain(CORTAO_SPV) {
             assert_valid_spv_header("light_trace", spv);
         }
         assert_valid_spv_header("reflection_limit", REFLECTION_LIMIT_SPV);
@@ -366,7 +373,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            56
+            60
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(
@@ -383,7 +390,10 @@ shader ",
 
     #[test]
     fn bda_only_passes_declare_no_descriptor_bindings() {
-        let light = LIGHT_TRACE_SPV.iter().map(|&spv| ("light_trace", spv));
+        let light = LIGHT_TRACE_SPV
+            .iter()
+            .chain(&CORTAO_SPV)
+            .map(|&spv| ("light_trace", spv));
         let field = LIGHT_FIELD_SPV.iter().map(|&spv| ("light_field", spv));
         for (name, spv) in light.chain(field).chain([
             ("dirty_hash", DIRTY_HASH_SPV),
@@ -470,7 +480,7 @@ shader ",
             ]
         );
 
-        for spv in LIGHT_TRACE_SPV {
+        for spv in LIGHT_TRACE_SPV.into_iter().chain(CORTAO_SPV) {
             let laid = reflect_push_constant_layout(spv).expect("light_trace push constants");
             assert_eq!(laid, (af_sz, af_offs.clone()));
         }

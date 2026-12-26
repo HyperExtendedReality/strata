@@ -16,6 +16,8 @@
 //            4 = JOIN    : the nearest cascade into the points.
 //            5 = BEAMS   : bundles of rays tested as one and split where they meet something.
 //            6 = PROOF   : a thousand fine rays a point, to measure the others by.
+//            7 = SPREAD  : FAR's light at each point, nothing looked for (`cortao.slang` finds what
+//                          is near).
 //
 // `albedo_addr` is the trace's own store, `store_addr` the lit surfaces' (FAR), `src_addr` the two
 // cameras (FINEST; 0 = none), `depth_slices` the level or cascade, `marks_addr` the grid of the world
@@ -609,6 +611,23 @@ void main(uint3 at : SV_DispatchThreadID) {
         }
     }
     leave_point(at.xy, got);
+}
+#endif
+
+#if LIGHT_PASS == 7
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) {
+        return;
+    }
+    Point p = point_of(at.xy, uint2(PX, PY));
+    FarLight far = far_at(p.uv, p.at.z);
+    float4 *points = (float4 *)pc.points_addr;
+    uint at0 = (at.y * PX + at.x) * 3u;
+    points[at0] = float4(far.r, far.all.x);
+    points[at0 + 1u] = float4(far.g, far.all.y);
+    points[at0 + 2u] = float4(far.b, far.all.z);
 }
 #endif
 

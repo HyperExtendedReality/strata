@@ -88,6 +88,8 @@ static const uint FLAG_NOT_NOTED = 32u;
 static const uint FLAG_NEAR = 64u;
 // RAISE: the image is what rough surfaces reflect, not what falls on them.
 static const uint FLAG_GLOSSY = 128u;
+// RAISE: `store_addr` holds how open each pixel is (`cortao.slang`).
+static const uint FLAG_OPEN = 256u;
 // The GGX lobe such a surface sees by, of the roughness 0.6 in the middle of those the title sends
 // that way (it does not say which image holds it): how far its strongest direction is from the facing
 // to the mirror's (Lagarde and de Rousiers 2014), and how much narrower than a cosine's it is.

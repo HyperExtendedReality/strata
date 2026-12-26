@@ -21,6 +21,8 @@ pub struct OptStats {
     pub facts_elided: usize,
     pub licm_hoisted: usize,
     pub collapsed_waterfalls: usize,
+    /// Tables named by 32 bits that got their high half late.
+    pub narrow_addresses: usize,
     /// Raw SRV (`BdaLoad`) instructions reused across branches (`STRATA_SHADER_OPT=191`).
     pub cross_branch_srv_reused: usize,
     /// Dominated raw SRV (`BdaLoad`) instructions reused across blocks (Item 2.1).
@@ -462,6 +464,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     };
 
     __phase("opt:coalesce");
+    let narrow_addresses = crate::narrow_addresses::complete(module);
     // Pass 3: Dead Code Elimination across all blocks, terminators, and Phis
     let mut used: HashSet<ValueId> = HashSet::default();
     let mut worklist: Vec<ValueId> = Vec::new();
@@ -527,6 +530,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
         facts_elided,
         licm_hoisted,
         collapsed_waterfalls: collapsed_waterfalls + served_once,
+        narrow_addresses,
         cross_branch_srv_reused,
         dominated_srv_reused,
         global_load_clusters,

@@ -23,6 +23,22 @@ pub(crate) fn slot(va: u64) -> usize {
 }
 
 const PSB: u32 = 5349; // PhysicalStorageBuffer
+const UNIFORM: u32 = 2;
+const OP_LINE: u32 = 8;
+const OP_ENTRY_POINT: u32 = 15;
+const OP_TYPE_VOID: u32 = 19;
+/// `OpTypeBool` to `OpTypePipe`.
+const OP_TYPES: std::ops::RangeInclusive<u32> = 20..=38;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_STRUCT: u32 = 30;
+const OP_FUNCTION_PARAMETER: u32 = 55;
+const OP_VARIABLE: u32 = 59;
+const OP_LOAD: u32 = 61;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_LABEL: u32 = 248;
+const OP_NO_LINE: u32 = 317;
 const OP_TYPE_INT: u32 = 21;
 const OP_TYPE_FLOAT: u32 = 22;
 const OP_TYPE_POINTER: u32 = 32;
@@ -53,10 +69,26 @@ fn op(out: &mut Vec<u32>, code: u32, operands: &[u32]) {
     out.extend_from_slice(operands);
 }
 
-/// `words` with a mark beside every store to memory by address, in the table
-/// at device address `table`. `None`: there is no such store, or one that
-/// cannot be followed.
-pub(crate) fn mark_stores(words: &[u32], table: u64) -> Option<Vec<u32>> {
+/// Where a variant finds the table.
+#[derive(Clone, Copy)]
+pub(crate) enum Table {
+    /// At this device address, which is another one each run: so is the
+    /// variant then, and the driver compiles it again.
+    At(u64),
+    /// Its address is what [`crate::windows::OWN`] shows: the variant is the
+    /// same each run.
+    Shown,
+}
+
+/// The ids by which a variant reads the table's address.
+struct Shown {
+    var: u32,
+    block: u32,
+}
+
+/// `words` with a mark beside every store to memory by address, in `table`.
+/// `None`: there is no such store, or one that cannot be followed.
+pub(crate) fn mark_stores(words: &[u32], table: Table) -> Option<Vec<u32>> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return None;
     }
@@ -123,15 +155,93 @@ pub(crate) fn mark_stores(words: &[u32], table: u64) -> Option<Vec<u32>> {
         );
         new
     };
-    let (four, reach, base) = (large(4), large(u64::from(REACH)), large(table));
+    let (four, reach) = (large(4), large(u64::from(REACH)));
+    let (mut base, shown) = match table {
+        Table::At(at) => (large(at), None),
+        Table::Shown => (
+            0,
+            Some(Shown {
+                var: id(),
+                block: id(),
+            }),
+        ),
+    };
+    // Read once in each function, where it begins: what to load it by.
+    let mut read_by = [0; 4];
+    let mut unread = false;
+    if let Some(Shown { var, block }) = shown {
+        let mut constant = |v: u32| {
+            let new = id();
+            op(&mut added, OP_CONSTANT, &[u32_t, new, v]);
+            new
+        };
+        let (zero, own, count) = (
+            constant(0),
+            constant(crate::windows::OWN),
+            constant(strata_shader::scalar_reads::WINDOWS),
+        );
+        let [blocks, to_blocks, to_whole] = std::array::from_fn(|_| id());
+        op(&mut added, OP_TYPE_STRUCT, &[block, u64_t]);
+        op(&mut added, OP_TYPE_ARRAY, &[blocks, block, count]);
+        op(&mut added, OP_TYPE_POINTER, &[to_blocks, UNIFORM, blocks]);
+        op(&mut added, OP_TYPE_POINTER, &[to_whole, UNIFORM, u64_t]);
+        op(&mut added, OP_VARIABLE, &[to_blocks, var, UNIFORM]);
+        read_by = [to_whole, var, own, zero];
+    }
 
     let mut out = words[..5].to_vec();
+    let mut decorated = false;
     let mut stores = 0;
     let mut in_code = false;
     for (code, i) in &each {
         if *code == OP_FUNCTION && !in_code {
             in_code = true;
             out.extend_from_slice(&added);
+        }
+        if let Some(Shown { var, block }) = shown {
+            // After the decorations, before the types.
+            if !decorated && (*code == OP_TYPE_VOID || OP_TYPES.contains(code)) {
+                decorated = true;
+                op(&mut out, OP_DECORATE, &[block, 2]); // Block
+                op(&mut out, OP_MEMBER_DECORATE, &[block, 0, 35, 0]); // Offset
+                op(
+                    &mut out,
+                    OP_DECORATE,
+                    &[var, 34, strata_shader::scalar_reads::WINDOW_SET],
+                );
+                op(&mut out, OP_DECORATE, &[var, 33, 0]); // Binding
+            }
+            if *code == OP_ENTRY_POINT {
+                op(&mut out, OP_ENTRY_POINT, &[&i[1..], &[var]].concat());
+                continue;
+            }
+            if *code == OP_FUNCTION {
+                unread = true;
+            }
+            // Variables come first in a function's first block.
+            if in_code
+                && unread
+                && !matches!(
+                    *code,
+                    OP_FUNCTION
+                        | OP_FUNCTION_PARAMETER
+                        | OP_LABEL
+                        | OP_VARIABLE
+                        | OP_LINE
+                        | OP_NO_LINE
+                )
+            {
+                unread = false;
+                let [to_whole, var, own, zero] = read_by;
+                let pointer = id();
+                base = id();
+                op(
+                    &mut out,
+                    OP_ACCESS_CHAIN,
+                    &[to_whole, pointer, var, own, zero],
+                );
+                op(&mut out, OP_LOAD, &[u64_t, base, pointer]);
+            }
         }
         let pointer = match *code {
             OP_STORE | OP_ATOMIC_STORE => Some(i[1]),
@@ -250,6 +360,16 @@ fn wanted() -> bool {
 }
 
 impl crate::runner::ComputeRunner {
+    /// Where variants made now find the table.
+    fn marks_place(&self) -> Option<Table> {
+        let at = self.marks_table()?;
+        Some(if strata_shader::scalar_reads::enabled() {
+            Table::Shown
+        } else {
+            Table::At(at)
+        })
+    }
+
     /// The variant of a compute shader that marks what it stores, once its
     /// pipeline is there. From then on it is always there.
     pub(crate) fn marked_variant(&self, spirv: u64) -> Option<Variant> {
@@ -282,7 +402,7 @@ impl crate::runner::ComputeRunner {
                     return false;
                 }
                 drop(named);
-                let made = self.marks_table().and_then(|t| mark_stores(words, t));
+                let made = self.marks_place().and_then(|t| mark_stores(words, t));
                 let Some(made) = made else {
                     marking.set(spirv, State::Never);
                     return false;
@@ -305,7 +425,7 @@ impl crate::runner::ComputeRunner {
 
     #[cfg(test)]
     pub(crate) fn mark_from_now(&self, spirv: u64, words: &[u32]) {
-        let made = mark_stores(words, self.marks_table().unwrap()).unwrap();
+        let made = mark_stores(words, self.marks_place().unwrap()).unwrap();
         let v = Variant::new((crate::runner::spirv_hash(&made), made));
         self.card_back.marking.set(spirv, State::Made(v));
     }
@@ -325,8 +445,8 @@ mod tests {
 
     #[test]
     fn a_module_without_stores_by_address_gets_no_variant() {
-        assert!(mark_stores(&[], 0).is_none());
-        assert!(mark_stores(&[0x0723_0203, 0x1_0600, 0, 1, 0], 0).is_none());
+        assert!(mark_stores(&[], Table::Shown).is_none());
+        assert!(mark_stores(&[0x0723_0203, 0x1_0600, 0, 1, 0], Table::Shown).is_none());
     }
 
     /// Writes the variants of the modules in `MARK_FROM` (`.spv`) to
@@ -337,13 +457,17 @@ mod tests {
         let dir = |n| std::path::PathBuf::from(std::env::var(n).unwrap());
         let (from, to) = (dir("MARK_FROM"), dir("MARK_TO"));
         let (mut made, mut none) = (0, 0);
+        let table = match std::env::var_os("MARK_AT") {
+            Some(_) => Table::At(0x9_1234_5678_0000),
+            None => Table::Shown,
+        };
         for f in std::fs::read_dir(from).unwrap().flatten() {
             let words: Vec<u32> = std::fs::read(f.path())
                 .unwrap()
                 .chunks_exact(4)
                 .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
                 .collect();
-            let Some(v) = mark_stores(&words, 0x9_1234_5678_0000) else {
+            let Some(v) = mark_stores(&words, table) else {
                 none += 1;
                 continue;
             };
