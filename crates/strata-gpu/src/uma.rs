@@ -1697,8 +1697,9 @@ impl UmaManager {
         &self,
         runner: &ComputeRunner,
         c: &crate::thin_list::TextureCopy,
+        one: &crate::copy_tables::TiledCopy,
     ) -> Option<Result<(), GpuError>> {
-        let (table, count, [dst, src]) = runner.copy_table(c)?;
+        let [dst, src] = one.spans();
         // Each side in one piece at the card's addresses.
         let whole = |va: u64, (from, to): (u64, u64)| {
             let (start, len) = (va.checked_add(from)?, to - from);
@@ -1714,7 +1715,7 @@ impl UmaManager {
             return None;
         }
         self.card_writes(runner, at, len);
-        Some(runner.copy_elements(d, s, (table, count), c.dst.bpe))
+        Some(runner.copy_elements(d, s, one))
     }
 
     fn copy_runs(
@@ -3852,7 +3853,7 @@ mod tests {
                         .unwrap()
                 );
             } else {
-                uma.gpu_copy_tiled(&runner, &c)
+                uma.gpu_copy_tiled(&runner, &c, &runner.tiled_copy(&c).unwrap())
                     .expect("one dispatch")
                     .unwrap();
             }

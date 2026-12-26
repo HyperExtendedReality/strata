@@ -4321,7 +4321,14 @@ impl TextureCache {
         let gpu_check = reuse
             && !watch_written
             && skipped == 0
-            && footprint >= self.gpu_hash_min
+            // (In the console's layout the parts that changed go up alone, which
+            // pays sooner: `crate::texture_parts`.)
+            && footprint
+                >= if model.resource_mips != 0 && model.desc.sw_mode != 0 {
+                    self.gpu_hash_min.min(1 << 20).max(self.gpu_hash_min / 8)
+                } else {
+                    self.gpu_hash_min
+                }
             && footprint.is_multiple_of(CHUNK_BYTES)
             && prepared_hash.is_none();
         if footprint >= 1_000_000 && Self::trace_tex_enabled() {
@@ -4707,7 +4714,28 @@ impl TextureCache {
             }
             _ => None,
         };
-        if patched.is_some() {
+        let in_parts = patched.is_none()
+            && jobs.is_none()
+            && self.store.is_none()
+            && e.raw_mirror.is_none()
+            && e.image.format == model.format
+            && matches!(e.image.shape, ImageShape::D2 { layers: 0 | 1 })
+            && !is_depth_stencil(e.image.format)
+            && matches!(model.repack(), Repack::None)
+            && flags.as_ref().is_some_and(|f| {
+                let extent = [model.desc.width, model.desc.height];
+                let levels = (model.first_level, model.levels.min(e.image.mips));
+                model
+                    .console_layout()
+                    .and_then(|l| crate::texture_parts::changed(&l, levels, extent, src, f))
+                    .is_some_and(|(bytes, parts)| {
+                        parts.is_empty()
+                            || runner
+                                .deferrable(|| runner.upload_image_parts(&e.image, &bytes, &parts))
+                                .is_ok()
+                    })
+            });
+        if patched.is_some() || in_parts {
             self.mirror_patches += 1;
             self.uploads += 1;
         } else {

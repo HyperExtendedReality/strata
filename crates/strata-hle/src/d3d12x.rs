@@ -13818,9 +13818,10 @@ impl D3D12CommandQueueX {
         mem: &TitleMemory<'_>,
         c: &strata_gpu::thin_list::TextureCopy,
     ) -> bool {
-        let Some([dst, src]) = runner.tiled_copy_spans(c) else {
+        let Some(one) = runner.tiled_copy(c) else {
             return false;
         };
+        let [dst, src] = one.spans();
         let (at, len) = (c.dst.va + dst.0, dst.1 - dst.0);
         strata_gpu::watch::note("CopyTextureRegion (tiled)", at, len);
         self.flush_write_backs_for_ranges(
@@ -13831,7 +13832,7 @@ impl D3D12CommandQueueX {
         let done = self
             .uma
             .as_ref()
-            .and_then(|u| u.lock().unwrap().gpu_copy_tiled(runner, c));
+            .and_then(|u| u.lock().unwrap().gpu_copy_tiled(runner, c, &one));
         match done {
             None => return false,
             Some(Err(e)) => {

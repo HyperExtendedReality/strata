@@ -1163,6 +1163,46 @@ impl ComputeRunner {
         self.upload_image_levels(img, tight, 1)
     }
 
+    /// Replaces parts of a colour image of one layer.
+    pub(crate) fn upload_image_parts(
+        &self,
+        img: &GpuImage,
+        bytes: &[u8],
+        parts: &[crate::texture_parts::Part],
+    ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("upload_image_parts");
+        let regions: Vec<vk::BufferImageCopy> = parts
+            .iter()
+            .map(|p| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(p.offset as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(data_aspect(img.format))
+                            .mip_level(p.level)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: p.at[0] as i32,
+                        y: p.at[1] as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: p.size[0],
+                        height: p.size[1],
+                        depth: 1,
+                    })
+            })
+            .collect();
+        let staging = self.image_staging(bytes)?;
+        let regions = staging.place(&regions);
+        let result = self.one_shot(|dev, cmd| {
+            record_image_upload(dev, cmd, img, staging.buffer(), &regions);
+        });
+        self.retire_staging(staging);
+        result
+    }
+
     /// Replaces the image's contents with `tight`: for each level from 0,
     /// each slice (layer or 3D slice) of tightly packed rows (or BCn block
     /// rows). Only the levels `tight` covers are written.
