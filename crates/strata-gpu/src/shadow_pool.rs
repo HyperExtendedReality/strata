@@ -568,9 +568,7 @@ impl ShadowUnderDiffConfig {
             fused: bool_or("STRATA_UNDER_FUSED", def.fused),
             wide: bool_or("STRATA_UNDER_WIDE", def.wide),
             threads: usize_or("STRATA_UNDER_THREADS", def.threads),
-            words_per_chunk: usize_or("STRATA_UNDER_WORDS",
-                def.words_per_chunk,
-            ),
+            words_per_chunk: usize_or("STRATA_UNDER_WORDS", def.words_per_chunk),
         }
     }
 

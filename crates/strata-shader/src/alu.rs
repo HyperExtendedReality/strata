@@ -673,7 +673,8 @@ pub fn vop3(op: u32) -> Option<ValuOp> {
         0x166 => F64(F64Op::Min),
         0x167 => F64(F64Op::Max),
         0x168 => F64(F64Op::Ldexp),
-        0x169 => MulLoU32,
+        // (`v_mul_lo_i32` is the same: the low half has no sign.)
+        0x169 | 0x16b => MulLoU32,
         0x16a => MulHiU32,
         0x16c => MulHiI32,
         0x16d => DivScaleF32,
@@ -926,6 +927,8 @@ pub enum AluOp {
     Neg,
     /// `(f32, u32 exponent) -> f32`.
     Ldexp,
+    /// The f16 nearest, as an f32.
+    QuantizeF16,
     FDiv,
     /// `(f32) -> bool`.
     IsNan,

@@ -1,9 +1,8 @@
 //! Hang guard: shaders that hang the GPU are left out from the next start, and shaders known to
 //! hang a card or to show nothing on it are left out from the first. GPL-3.0-or-later.
 //!
-//! Shaders are named as victory names them: the first 16 hex digits of the
-//! BLAKE3 hash of the shader blob the title passes to pipeline creation, so
-//! victory's lists apply as they are.
+//! Shaders are named by the first 16 hex digits of the BLAKE3 hash of the
+//! shader blob the title passes to pipeline creation.
 //!
 //! When the device is lost, the shaders whose pipelines were first bound in
 //! the 5 s before the last first bind are written to `hang_guard.txt`, under a
@@ -15,16 +14,16 @@
 //! so stale hangs never permanently ban shaders after compiler fixes). Within
 //! the active section, a vertex, mesh or compute shader named once is left
 //! out, a pixel shader (shared by many pipelines) only when two hangs name it. Deleting
-//! the file brings them all back. victory also narrows a hang to the lists
-//! the card stopped in from D3D12 breadcrumbs; Strata's Vulkan device has
-//! none on this driver, so the time window alone decides.
+//! the file brings them all back. Strata's Vulkan device has no breadcrumbs
+//! on this driver to say which list the card stopped in, so the time window
+//! alone decides.
 //!
 //! Switches: `STRATA_HANG_GUARD=0` turns it off; `STRATA_HANG_GUARD_FILE`
 //! puts the file elsewhere (default `%LOCALAPPDATA%\strata\hang_guard.txt`);
-//! `STRATA_SKIP_FILE=<path>` adds a list of hashes (victory's format: one
+//! `STRATA_SKIP_FILE=<path>` adds a list of hashes (one
 //! 16-digit hex hash a line, `#` comments); `STRATA_RX580_SKIP=0` keeps the
 //! built-in lists off (on by default on GPUs without hardware ray tracing),
-//! `STRATA_RX580_SKIP=all` adds victory's quality cuts (fog, AO, ...).
+//! `STRATA_RX580_SKIP=all` adds quality cuts (fog, AO, ...).
 //! `STRATA_RT_RESOLVE=1` keeps the ray-hit shading programs on such GPUs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -103,8 +102,8 @@ fn file() -> Option<PathBuf> {
     Some(PathBuf::from(local).join("strata").join("hang_guard.txt"))
 }
 
-/// A shader's name: the first 8 bytes of BLAKE3 over its blob, as victory
-/// writes them (16 hex digits).
+/// A shader's name: the first 8 bytes of BLAKE3 over its blob,
+/// written as 16 hex digits.
 pub fn title_hash(bytes: &[u8]) -> u64 {
     let h = blake3::hash(bytes);
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
@@ -140,9 +139,7 @@ fn hashes(text: &str) -> impl Iterator<Item = u64> + '_ {
         .filter_map(|w| u64::from_str_radix(w, 16).ok())
 }
 
-/// The most shaders a hang may name and still leave them out. victory
-/// leaves out only the new shaders of the lists the card's breadcrumbs say
-/// it stopped in, and nothing when it cannot narrow them so; Strata's
+/// The most shaders a hang may name and still leave them out. Strata's
 /// Vulkan device has no breadcrumbs here, so the time window alone names
 /// them, which is evidence only when it names few. A hang at the first
 /// in-game frame named 72 (every shader that frame first bound), and the
@@ -470,7 +467,7 @@ pub fn note_spirv(key: u64, spirv_hash: u64) {
     });
 }
 
-/// The title hash (victory's naming) of the compute shader translated to
+/// The title hash of the compute shader translated to
 /// `spirv_hash`, if known.
 pub fn title_of_spirv(spirv_hash: u64) -> Option<u64> {
     with(|s| s.titles.get(&spirv_hash).copied())
@@ -479,14 +476,7 @@ pub fn title_of_spirv(spirv_hash: u64) -> Option<u64> {
 /// Whether a translated compute/graphics SPIR-V hash is known to hang on non-RT
 /// GPUs (e.g. Polaris/RX 580) and should be skipped before dispatch.
 pub fn spirv_skipped(spirv_hash: u64, no_rt: bool) -> bool {
-    if !on()
-        || !no_rt
-        || crate::envx::var("STRATA_RX580_SKIP").is_ok_and(|v| v.trim() == "0")
-        || strata_gpu::cull_first::waits(spirv_hash)
-    {
-        return false;
-    }
-    matches!(
+    let listed = matches!(
         spirv_hash,
         0x6240_622d_2584_21b8
             | 0x05a9_5f2c_bfae_6158
@@ -497,7 +487,14 @@ pub fn spirv_skipped(spirv_hash: u64, no_rt: bool) -> bool {
             // Last bound before two separate RX 580 device losses after the
             // legal screen (runA 6.4 s, run G3 8.0 s GPU waits, then lost).
             | 0x4fbe_5caf_7b77_c0cc
-    )
+    );
+    // The hash first: the variable was asked for at every dispatch, and the
+    // system's look for it was a part of the replay thread.
+    listed
+        && no_rt
+        && on()
+        && !crate::envx::var("STRATA_RX580_SKIP").is_ok_and(|v| v.trim() == "0")
+        && !strata_gpu::cull_first::waits(spirv_hash)
 }
 
 /// Whether draws and dispatches of pipeline `key` are left out. Notes the
@@ -611,8 +608,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_shaders_as_victory_does() {
-        // victory: blake3(bytes).to_hex()[..16].
+    fn names_shaders_by_their_hash() {
         let hex = blake3::hash(b"shader").to_hex()[..16].to_owned();
         assert_eq!(format!("{:016x}", title_hash(b"shader")), hex);
     }

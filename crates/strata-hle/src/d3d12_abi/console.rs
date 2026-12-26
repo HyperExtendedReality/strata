@@ -509,6 +509,13 @@ unsafe extern "system" fn dev_create_descriptor_heap_x(
     // SAFETY: checked non-null.
     let d = unsafe { desc.read_unaligned() };
     if let Some((address, size)) = try_console_descriptor_heap_range(desc, &d) {
+        if d.heap_type == 0 {
+            strata_gpu::texture::note_heap(address, d.num_descriptors);
+            crate::crash::log_line(&format!(
+                "descriptor heap: {} resources at {address:#x}, flags {:#x}",
+                d.num_descriptors, d.flags
+            ));
+        }
         let mem = Block {
             console_va: address,
             host: address,
@@ -1919,6 +1926,13 @@ unsafe extern "system" fn cl_write64_bottom_of_pipe2_x(
     unsafe { cl_write64_bottom_of_pipe_x(this, va, value, 0, flags) }
 }
 
+/// A wait's `D3D12_COMPARISON_FUNC` (from 1, never) as `WaitValue` counts
+/// them (from 0). Passed on as it was until run G302, "equal" let every value
+/// up to the reference through and "greater or equal" any at all.
+fn wait_comparison(func: u32) -> u32 {
+    func.wrapping_sub(1)
+}
+
 /// `Wait32BitValueX(address, comparison, reference, mask, flags)`.
 unsafe extern "system" fn cl_wait32_value_x(
     this: *mut c_void,
@@ -1932,7 +1946,7 @@ unsafe extern "system" fn cl_wait32_value_x(
         this,
         ThinCommand::WaitValue {
             va,
-            cmp,
+            cmp: wait_comparison(cmp),
             reference: u64::from(reference),
             mask: u64::from(mask),
             wide: false,
@@ -1952,7 +1966,7 @@ unsafe extern "system" fn cl_wait64_value_x(
         this,
         ThinCommand::WaitValue {
             va,
-            cmp,
+            cmp: wait_comparison(cmp),
             reference,
             mask: u64::MAX,
             wide: true,
@@ -2091,7 +2105,7 @@ unsafe extern "system" fn cl_barrier_groups(this: *mut c_void, count: u32, _grou
 /// barriers out between compute dispatches otherwise: dispatches writing
 /// indirect arguments ran alongside the clamp that read them, and every
 /// emulated mesh draw read zero groups (run G74).
-unsafe extern "system" fn cl_sync_full(this: *mut c_void) {
+pub(super) unsafe extern "system" fn cl_sync_full(this: *mut c_void) {
     const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
     let mut thin = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
     thin.resource_barrier(0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0);

@@ -372,6 +372,9 @@ impl Precompiler {
                     // Leave PSO compile threads unbound from the primary CCD at
                     // below-normal priority so they never starve title threads.
                     crate::cores::apply_helper_priority_for_current_thread();
+                    strata_gpu::pipeline_in_flight::builds_are(
+                        strata_gpu::pipeline_in_flight::Waited::Ahead,
+                    );
                     let mut boosted = false;
                     let (lock, ready) = &*worker_queue;
                     loop {

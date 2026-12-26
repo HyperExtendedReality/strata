@@ -281,6 +281,19 @@ pub fn compile_rdna2_with_decoded(
     workgroup_size: [u32; 3],
     opts: &ssa::BuildOptions,
 ) -> Result<(CompiledShader, Vec<rdna2::DecodedInst>), CompileError> {
+    let cube_array_sample = title_fixes::cube_array_sample(words);
+    let rounded_points = title_fixes::rounds_points(words);
+    let fixed_opts;
+    let opts = if cube_array_sample.is_some() || rounded_points {
+        fixed_opts = ssa::BuildOptions {
+            cube_array_sample,
+            rounded_points,
+            ..opts.clone()
+        };
+        &fixed_opts
+    } else {
+        opts
+    };
     let words = &*title_fixes::fixed(words);
     let water_rewritten = water_tile::rewrite_water_tile_slots_words(words);
     let sun_rewritten =
@@ -321,6 +334,19 @@ pub fn compile_rdna2_with_decoded(
             ..opts.clone()
         };
         &with_nsa
+    };
+    let as_wave32;
+    let opts = if opts.console_wave == 0
+        && !opts.stage.has_workgroup()
+        && wave::masks_are_one_register(active_words, &decoded)
+    {
+        as_wave32 = ssa::BuildOptions {
+            console_wave: 32,
+            ..opts.clone()
+        };
+        &as_wave32
+    } else {
+        opts
     };
     let wave = wave::analyze_wave_liveness(&decoded);
     __phase("wave");
@@ -462,6 +488,9 @@ pub fn compile_rdna2_with_decoded(
     module.stage_config.ps_dual_source = opts.ps_dual_source;
     module.stage_config.amd_rdna4_get_dimensions_split = opts.amd_rdna4_get_dimensions_split;
     module.stage_config.wave_strategy = wave.strategy;
+    module.stage_config.declared_lds_dwords = opts
+        .compute_inputs
+        .map_or(0, |c| (c.rsrc2 >> 15 & 0x1ff) * 128);
     module.stage_config.group_pack_factor = if opts.group_pack_factor > 0 {
         opts.group_pack_factor
     } else {
@@ -1552,6 +1581,49 @@ mod tests {
         assert_eq!((m.texture_slots, m.storage_slots), (2, 1));
     }
 
+    /// A branch builds one S# or another in registers (clamp or repeat): both
+    /// are bound, and the shader takes the one whose word it holds.
+    #[test]
+    fn a_sampler_built_on_two_paths_is_picked_at_run_time() {
+        use rdna2::encode::*;
+        let build = |second: u8, samples: usize| {
+            let mut prog = s_load_dwordx8(8, 0, 0x200).to_vec();
+            prog.extend_from_slice(&[
+                s_cmp_eq_u32(2, 3),
+                s_cbranch_scc0(2),
+                s_mov_b32(16, 129), // inline 1
+                s_branch(1),
+                s_mov_b32(16, second),
+                s_mov_b32(17, 128),
+                s_mov_b32(18, 128),
+                s_mov_b32(19, 128),
+            ]);
+            for _ in 0..samples {
+                prog.extend_from_slice(&image_sample_lz_2d(4, 10, 8, 16, 0xf));
+            }
+            prog.push(s_endpgm());
+            prog
+        };
+        let prog = build(131, 2); // inline 3
+        let decoded = rdna2::decode_program(&prog).unwrap();
+        let uses = resource::trace_descriptors(&decoded);
+        assert_eq!(uses[0].sampler_words, Some([3, 0, 0, 0]));
+        assert_eq!(uses[0].other_sampler(), Some((0, [1, 0, 0, 0])));
+        // One slot for the image and its sampler, one for the other sampler,
+        // shared by the uses alike.
+        let wave = wave::analyze_wave_liveness(&decoded);
+        let m = ssa::build_ssa(&decoded, &wave, [64, 1, 1]).unwrap();
+        assert_eq!(m.texture_slots, 2);
+        let compiled = compile_rdna2_to_spirv(&prog, [64, 1, 1]).expect("compile");
+        assert_spirv_valid(&compiled.spirv, "two_built_samplers");
+        // Both paths alike: nothing to pick.
+        let decoded = rdna2::decode_program(&build(129, 1)).unwrap();
+        assert_eq!(
+            resource::trace_descriptors(&decoded)[0].other_sampler(),
+            None
+        );
+    }
+
     /// An S# loaded from the sampler table at an offset the shader computes is
     /// picked among the table's entries at run time, not replaced by its first
     /// (run G294: a decoration's border sampler became a repeating one).
@@ -1993,5 +2065,47 @@ mod tests {
             &compiled.spirv,
             "vertex_fetch_on_ssetpc_compiles_to_valid_spirv",
         );
+    }
+
+    /// A cube sample declares an arrayed cube and names the slice as its
+    /// layer; a listed program's 2D array sample skips two layers a cube.
+    #[test]
+    fn cube_samples_carry_their_slice() {
+        use rdna2::encode::*;
+        let build = |dim, cube_array_sample| {
+            let mut prog = Vec::new();
+            prog.extend_from_slice(&image_sample_op(0x27, dim, 20, 0, 8, 16, 0xf));
+            prog.push(s_waitcnt());
+            prog.extend_from_slice(&global_store_dword(30, 20, 2, 0));
+            prog.push(s_endpgm());
+            let opts = ssa::BuildOptions {
+                cube_array_sample,
+                ..Default::default()
+            };
+            compile_rdna2_with(&prog, [64, 1, 1], &opts).unwrap().spirv
+        };
+        let cube = build(3, None);
+        assert_spirv_valid(&cube, "cube_slice");
+        let has = |words: &[u32], test: &dyn Fn(&[u32]) -> bool| {
+            let mut rest = &words[5..];
+            while let Some(&first) = rest.first() {
+                let (inst, tail) = rest.split_at((first >> 16) as usize);
+                if test(inst) {
+                    return true;
+                }
+                rest = tail;
+            }
+            false
+        };
+        // OpCapability SampledCubeArray; OpTypeImage, Dim Cube, Arrayed.
+        assert!(has(&cube, &|i| i[0] & 0xffff == 17 && i[1] == 45));
+        assert!(has(&cube, &|i| i[0] & 0xffff == 25
+            && i[3] == 3
+            && i[5] == 1));
+        let (plain, listed) = (build(5, None), build(5, Some(0)));
+        assert_spirv_valid(&listed, "cube_as_2d_array");
+        assert_ne!(plain, listed);
+        // A list offset that names no sample changes nothing.
+        assert_eq!(plain, build(5, Some(4)));
     }
 }

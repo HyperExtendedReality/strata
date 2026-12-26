@@ -51,7 +51,16 @@ pub const CHECKED_SMEM_IMMEDIATE: bool = true;
 /// Version 50: the table of looked-up images holds four times as many.
 /// Version 51: a saved lane mask is counted with all its lanes, not only
 /// those behind a later branch (`ballots.rs`): lists were a fraction full.
-pub const COMPILER_VERSION: u32 = if MEASURED_STORE_RANGE { 52 } else { 36 };
+/// Version 53: an `s_endpgm` a branch may skip ends the program (the path ran
+/// on into the branch's target: the moon's sky was stored over the sun's).
+/// Version 54: console wave32 programs with 32-thread groups carry the
+/// specialization that runs two groups in one 64-lane wave.
+/// Version 55: a cube sample reads its own cube of an array, and a sampler two
+/// paths build in registers is picked as the program runs.
+/// Version 56: a wave32 pixel shader keeps its lane masks whole on 64-lane
+/// waves; half of a wave could take the other half's.
+/// Version 57: a group gets the LDS its program declares, not all 32 KiB.
+pub const COMPILER_VERSION: u32 = if MEASURED_STORE_RANGE { 57 } else { 36 };
 
 /// Deterministic FNV-1a 64-bit hash of all `crates/strata-shader/src/**/*.rs` files,
 /// computed at build time by `build.rs` from `CARGO_MANIFEST_DIR` (Item 2.15).
@@ -71,6 +80,20 @@ pub fn compiler_source_hash_u64() -> u64 {
                 })
         })
     })
+}
+
+/// Whether anything builds ray-tracing structures: `STRATA_RT_MODE` asks for
+/// ray tracing, or `STRATA_FORCE_BVH_BUILD=1`. Without them a few passes that
+/// trace still run for the misses they write, and must not walk whatever the
+/// structures' memory holds.
+fn structures_built(lookup: &impl Fn(&str) -> Option<String>) -> bool {
+    lookup("STRATA_FORCE_BVH_BUILD").is_some_and(|v| v.trim() == "1")
+        || lookup("STRATA_RT_MODE").is_some_and(|m| {
+            matches!(
+                m.trim().to_ascii_lowercase().as_str(),
+                "hw" | "sw" | "native" | "dual" | "on" | "1"
+            )
+        })
 }
 
 /// Process-lifetime memoized snapshot of all immutable `cache.rs` environment flags,
@@ -106,10 +129,8 @@ impl CachedCacheEnv {
     fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
         let truthy = |name: &str| lookup(name).is_some_and(|v| v != "0" && !v.is_empty());
         let cache_only_mode = lookup("STRATA_SHADER_CACHE_ONLY").is_some_and(|v| v != "0");
-        let mesh_output_strict =
-            truthy("STRATA_MESH_OUTPUT_STRICT");
-        let mesh_alloc_counts =
-            truthy("STRATA_MESH_ALLOC_COUNTS");
+        let mesh_output_strict = truthy("STRATA_MESH_OUTPUT_STRICT");
+        let mesh_alloc_counts = truthy("STRATA_MESH_ALLOC_COUNTS");
         let rdna_opt_level = lookup("STRATA_RDNA_OPT")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(1);
@@ -161,7 +182,10 @@ impl CachedCacheEnv {
         let lds_first_init = truthy("STRATA_LDS_FIRST_INIT");
         let bvh_miss = lookup("STRATA_BVH_MISS")
             .or_else(|| lookup("BVH_MISS"))
-            .is_some_and(|v| v != "0" && !v.is_empty());
+            .map_or_else(|| !structures_built(&lookup), |v| v != "0" && !v.is_empty());
+        if !bvh_miss {
+            semantic_flags_seed ^= 0x7261_7973_7761_6c6b;
+        }
         let rt_off_skip_hashes = lookup("STRATA_RT_OFF_SKIP_HASHES")
             .map(|v| parse_shader_hash_list(&v))
             .unwrap_or_default();
@@ -206,7 +230,25 @@ impl CachedCacheEnv {
     }
 
     fn from_process_env() -> Self {
-        Self::from_lookup(|name| crate::envx::var(name).ok())
+        Self::from_lookup(|name| {
+            let set = crate::envx::var(name).ok();
+            if name == "STRATA_RT_MODE" && RAY_TRACING.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some("on".into());
+            }
+            set
+        })
+    }
+}
+
+/// The title traces rays ([`note_ray_tracing`]).
+static RAY_TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the title traces rays on the device just made, which the card may
+/// have decided: rays then walk the structures, else each misses.
+pub fn note_ray_tracing(on: bool) {
+    if RAY_TRACING.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        let mut guard = CACHED_ENV.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 }
 
@@ -326,11 +368,11 @@ pub const fn bindless_feedback_slot_offset(slot: u32) -> u64 {
 /// the disk/memory shader cache key so toggled compilation modes never collide.
 pub const SHADER_AFFECTING_ENV_FLAGS: &[&str] = &[
     "STRATA_PER_LANE_LOADS",
+    "STRATA_PAIR_GROUPS",
     "STRATA_MINMAX_NONZERO",
     "STRATA_MED3_CLAMP",
     "STRATA_LEGACY_MUL_PLAIN",
     "STRATA_BVH_BMA",
-    "STRATA_BVH_BMA_PRIOR",
     "STRATA_RAY_QUERY",
     "STRATA_WAVE64_FOLD",
     "STRATA_LOOP_GUARD_LIMIT",

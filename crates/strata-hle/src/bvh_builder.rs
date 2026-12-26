@@ -292,8 +292,23 @@ unsafe extern "system" fn bvh_set_64bit_morton(_this: *mut c_void, enable: u8) {
     USE_64BIT_MORTON.store(enable != 0, Ordering::Relaxed);
 }
 
+/// Whether the title's own `XboxBvhBuilder.dll` is loaded and builds its
+/// structures, as it does while ray tracing is on: its programs walk what that
+/// DLL writes, header and instances included, and nothing else knows the whole
+/// format. With ray tracing off nothing is built, and these stand-ins answer.
+/// `STRATA_BVH_BUILDER=strata` keeps them.
+pub fn title_builds() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    // Asked while the title is loaded, before the device is made.
+    strata_gpu::raytracing::look_at_card(crate::config::runtime().gpu_adapter.as_deref());
+    strata_gpu::raytracing::enabled()
+        && !crate::envx::var("STRATA_BVH_BUILDER").is_ok_and(|v| v.trim() == "strata")
+}
+
 pub fn resolve_bvh_builder_hle(dll_lower: &str, func_name: &str) -> Option<usize> {
-    if dll_lower != "xboxbvhbuilder.dll" {
+    if dll_lower != "xboxbvhbuilder.dll" || title_builds() {
         return None;
     }
     Some(match func_name {

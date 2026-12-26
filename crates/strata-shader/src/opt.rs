@@ -830,7 +830,7 @@ pub(crate) fn resolve(map: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueI
 }
 
 pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>) {
-    let f = |v: &mut ValueId| *v = resolve(repl, *v);
+    let mut f = |v: &mut ValueId| *v = resolve(repl, *v);
     if let Some(ix) = op.slot_index_mut() {
         f(ix);
     }
@@ -1094,24 +1094,20 @@ pub(crate) fn rewrite_operands(op: &mut SsaOp, repl: &HashMap<ValueId, ValueId>)
                 f(a);
             }
         }
-        SsaOp::Bvh64IntersectBox32 {
-            node_addr,
+        SsaOp::BvhIntersectRay {
+            pointer,
+            desc,
             t_max,
-            ox,
-            oy,
-            oz,
-            inv_dx,
-            inv_dy,
-            inv_dz,
+            origin,
+            dir,
+            inv_dir,
         } => {
-            f(node_addr);
+            pointer.iter_mut().for_each(&mut f);
+            desc.iter_mut().for_each(&mut f);
             f(t_max);
-            f(ox);
-            f(oy);
-            f(oz);
-            f(inv_dx);
-            f(inv_dy);
-            f(inv_dz);
+            for v in [origin, dir, inv_dir] {
+                v.iter_mut().for_each(&mut f);
+            }
         }
     }
 }
@@ -1377,24 +1373,19 @@ pub(crate) fn for_each_operand(op: &SsaOp, mut f: impl FnMut(ValueId)) {
                 f(*a);
             }
         }
-        SsaOp::Bvh64IntersectBox32 {
-            node_addr,
+        SsaOp::BvhIntersectRay {
+            pointer,
+            desc,
             t_max,
-            ox,
-            oy,
-            oz,
-            inv_dx,
-            inv_dy,
-            inv_dz,
+            origin,
+            dir,
+            inv_dir,
         } => {
-            f(*node_addr);
+            pointer.iter().chain(desc).for_each(|&v| f(v));
             f(*t_max);
-            f(*ox);
-            f(*oy);
-            f(*oz);
-            f(*inv_dx);
-            f(*inv_dy);
-            f(*inv_dz);
+            for v in [origin, dir, inv_dir] {
+                v.iter().for_each(|&v| f(v));
+            }
         }
     }
 }
@@ -2667,7 +2658,7 @@ mod bounded_tests {
 }
 
 /// Returns `true` when `val` is provably wave-uniform across all control paths
-/// and safe to hoist out of loops or divergent branches (ref: ReVIctory `0a66c95`).
+/// and safe to hoist out of loops or divergent branches.
 ///
 /// Division/remainder (`SDiv`/`UDiv`/`URem`/`FDiv`) and lane/quad/memory ops
 /// are conservatively treated as non-uniform; `Select` requires its condition

@@ -134,7 +134,16 @@ impl CpuShaderOracle {
                             }
                             // 64-bit values keep their low word here.
                             crate::alu::AluOp::LaneBit if lane < 32 => (get(args[0]) >> lane) & 1,
-                            _ => 0,
+                            // A denormal as an f16 becomes 0.
+                            crate::alu::AluOp::QuantizeF16 => {
+                                let half = f32_to_f16_bits(f32::from_bits(get(args[0])));
+                                let small = half & 0x7c00 == 0;
+                                f16_bits_to_f32(if small { half & 0x8000 } else { half }).to_bits()
+                            }
+                            _ => {
+                                self.unsupported_ops += 1;
+                                0
+                            }
                         },
                         SsaOp::AndU32(a, b) => get(*a) & get(*b),
                         SsaOp::OrU32(a, b) => get(*a) | get(*b),

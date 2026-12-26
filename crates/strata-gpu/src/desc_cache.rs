@@ -62,28 +62,37 @@ pub fn counts() -> Counts {
 pub(crate) type Key = Box<[u64]>;
 
 /// The exact contents `image_set` writes for `b`, over its first `slots`
-/// slots; trailing empty slots are left out (they hold the defaults).
-pub(crate) fn key_of(b: &crate::images::ImageBindings, slots: usize) -> Key {
+/// slots: [`STRIDE`] words for each bound slot, its number in the class word.
+/// Empty slots are left out (they hold the defaults): with samplers picked
+/// from a table at slot 352 and up, or a looked-up storage image at 384, a
+/// key of every slot was 12 KB to build, hash and compare at each draw.
+pub(crate) fn key_into(b: &crate::images::ImageBindings, slots: usize, key: &mut Vec<u64>) {
+    key.clear();
     let n = b.textures.len().max(b.storage.len()).min(slots);
-    let mut key = Vec::with_capacity(n * STRIDE);
     for i in 0..n {
         let tex = b.textures.get(i).copied().flatten();
         let stor = b.storage.get(i).copied().flatten();
+        if tex.is_none() && stor.is_none() {
+            continue;
+        }
         let class = tex.map_or(0, |t| t.2 as u64 + 1) | stor.map_or(0, |s| s.1 as u64 + 1) << 8;
-        key.extend([
+        key.extend_from_slice(&[
             tex.map_or(0, |t| t.0.as_raw()),
             tex.and_then(|t| t.1).map_or(0, |s| s.as_raw()),
-            class,
+            (i as u64) << 32 | class,
             stor.map_or(0, |s| s.0.as_raw()),
         ]);
     }
-    while key.len() >= STRIDE && key[key.len() - STRIDE..].iter().all(|&w| w == 0) {
-        key.truncate(key.len() - STRIDE);
-    }
     if let Some(l) = &b.lookup {
         // In a class word of its own stride, where no handle is read.
-        key.extend([0, 0, 1 << 63 | l.id, 0]);
+        key.extend_from_slice(&[0, 0, 1 << 63 | l.id, 0]);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn key_of(b: &crate::images::ImageBindings, slots: usize) -> Key {
+    let mut key = Vec::new();
+    key_into(b, slots, &mut key);
     key.into_boxed_slice()
 }
 
@@ -339,6 +348,87 @@ mod tests {
         assert!(key_of(&ImageBindings::default(), 64).is_empty());
         // Slots the layout does not have are never written.
         assert!(key_of(&a, 1).is_empty());
+    }
+
+    /// A set may be handed out again only while its key says all it holds.
+    #[test]
+    fn keys_tell_slots_apart_and_a_destroyed_view_drops_its_set() {
+        let view = |v| vk::ImageView::from_raw(v);
+        let mut a = ImageBindings::default();
+        a.set_texture(0, view(7), None);
+        a.set_texture(352, view(8), None);
+        let mut b = ImageBindings::default();
+        b.set_texture(1, view(7), None);
+        b.set_texture(352, view(8), None);
+        assert_ne!(key_of(&a, 512), key_of(&b, 512), "the slot is in the key");
+        // Two words of bindings, not all 353 slots.
+        assert_eq!(key_of(&a, 512).len(), 2 * STRIDE);
+        let mut cache = SetCache::default();
+        let mut free = Vec::new();
+        assert!(cache.insert(key_of(&a, 512), set(1), &mut free));
+        cache.release(&[set(1)], &mut free);
+        assert_eq!(cache.acquire(&key_of(&a, 512)), Some(set(1)));
+        cache.release(&[set(1)], &mut free);
+        cache.invalidate(&[8], &mut free);
+        assert_eq!(free, [set(1)]);
+        assert_eq!(cache.acquire(&key_of(&a, 512)), None);
+    }
+
+    /// `cargo test --release -p strata-gpu key_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn key_cost() {
+        use std::hash::BuildHasher;
+        let mut b = ImageBindings::default();
+        for i in (0..12).chain(352..384) {
+            b.set_texture(i, vk::ImageView::from_raw(u64::from(i) + 1), None);
+        }
+        let hasher = strata_shader::fast_hash::HashMap::<u64, ()>::default();
+        let hasher = hasher.hasher();
+        let measure = |name: &str, mut f: Box<dyn FnMut() + '_>| {
+            let t = std::time::Instant::now();
+            for _ in 0..100_000 {
+                f();
+            }
+            println!("{name}: {:?} each", t.elapsed() / 100_000);
+        };
+        // As before: every slot, a new box each time.
+        let every = |b: &ImageBindings| {
+            let n = b.textures.len().max(b.storage.len()).min(512);
+            let mut key = Vec::with_capacity(n * STRIDE);
+            for i in 0..n {
+                let tex = b.textures.get(i).copied().flatten();
+                let stor = b.storage.get(i).copied().flatten();
+                let class =
+                    tex.map_or(0, |t| t.2 as u64 + 1) | stor.map_or(0, |s| s.1 as u64 + 1) << 8;
+                key.extend([
+                    tex.map_or(0, |t| t.0.as_raw()),
+                    tex.and_then(|t| t.1).map_or(0, |s| s.as_raw()),
+                    class,
+                    stor.map_or(0, |s| s.0.as_raw()),
+                ]);
+            }
+            key.into_boxed_slice()
+        };
+        let stored = every(&b);
+        measure(
+            "every slot",
+            Box::new(|| {
+                let k = every(std::hint::black_box(&b));
+                std::hint::black_box(hasher.hash_one(&k));
+                assert!(k == stored);
+            }),
+        );
+        let stored = key_of(&b, 512);
+        let mut scratch = Vec::new();
+        measure(
+            "bound slots",
+            Box::new(|| {
+                key_into(std::hint::black_box(&b), 512, &mut scratch);
+                std::hint::black_box(hasher.hash_one(&scratch[..]));
+                assert!(scratch[..] == stored[..]);
+            }),
+        );
     }
 
     #[test]

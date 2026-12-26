@@ -522,7 +522,7 @@ pub fn run_bvh4_lowering_check(module: &SsaModule) -> Bvh4LoweringReport {
     let mut bvh_insts_seen = 0usize;
     for blk in &module.blocks {
         for inst in &blk.insts {
-            if !inst.dead && matches!(inst.op, SsaOp::Bvh64IntersectBox32 { .. }) {
+            if !inst.dead && matches!(inst.op, SsaOp::BvhIntersectRay { .. }) {
                 bvh_insts_seen += 1;
             }
         }

@@ -517,7 +517,9 @@ fn serve_helpers(m: &mut SsaModule, reads: &[(ValueId, ValueId)]) {
             .iter()
             .filter(|i| !i.dead && reads.contains_key(&i.id))
             .filter_map(|i| match i.op {
-                SsaOp::WaveShuffle { lane, .. } => defs.ballot_of(m, lane).map(|mask| (i.id, mask)),
+                SsaOp::WaveShuffle { lane, .. } => defs
+                    .ballot_of(m, lane)
+                    .map(|mask| (i.id, mask, defs.lowest_lane_of(m, lane))),
                 _ => None,
             })
             .collect();
@@ -525,11 +527,13 @@ fn serve_helpers(m: &mut SsaModule, reads: &[(ValueId, ValueId)]) {
         for i in old {
             let id = i.id;
             m.blocks[b].insts.push(i);
-            let Some(&(_, mask)) = found.iter().find(|f| f.0 == id) else {
+            let Some(&(_, mask, exec)) = found.iter().find(|f| f.0 == id) else {
                 continue;
             };
+            // (The ballot is the host wave's, so the lane is too: `LaneId64`
+            // counts each half of a console wave32 program from 0.)
             let me = SsaOp::Alu {
-                op: AluOp::LaneId64,
+                op: AluOp::SubgroupLane,
                 args: Vec::new(),
             };
             let me = m.emit(b, Ty::U32, me);
@@ -557,7 +561,10 @@ fn serve_helpers(m: &mut SsaModule, reads: &[(ValueId, ValueId)]) {
             // (A shift takes its amount's low five bits.)
             let bits = m.emit(b, Ty::U32, SsaOp::LshrU32(bits, me));
             let bit = m.emit(b, Ty::U32, SsaOp::AndU32(bits, one));
-            let left_out = m.emit(b, Ty::Bool, cmp(CmpOp::Eq, bit, zero));
+            let mut left_out = m.emit(b, Ty::Bool, cmp(CmpOp::Eq, bit, zero));
+            if let Some(exec) = exec {
+                left_out = m.emit(b, Ty::Bool, SsaOp::LogicalAnd(left_out, exec));
+            }
             let r = m.emit(
                 b,
                 Ty::U32,
@@ -865,7 +872,7 @@ mod tests {
             matches!(
                 o,
                 SsaOp::Alu {
-                    op: AluOp::LaneId64,
+                    op: AluOp::SubgroupLane,
                     ..
                 }
             )

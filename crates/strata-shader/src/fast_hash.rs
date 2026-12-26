@@ -26,11 +26,29 @@ impl Hasher for WordHasher {
         // The map takes its bucket from the low bits, the weakest here.
         self.0 ^ (self.0 >> 32)
     }
+    /// A word for each eight bytes, the last filled up with zeros. (Without
+    /// a copy of a length known only at run time for each, which was a call:
+    /// the keys of the texture cache and of the descriptor sets are hashed
+    /// thousands of times a frame.)
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for c in bytes.chunks(8) {
-            let mut w = [0u8; 8];
-            w[..c.len()].copy_from_slice(c);
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &w in words {
             self.word(u64::from_le_bytes(w));
+        }
+        if !rest.is_empty() {
+            let mut w = 0;
+            let (four, tail) = match rest.split_first_chunk::<4>() {
+                Some((four, tail)) => (u64::from(u32::from_le_bytes(*four)), tail),
+                None => (0, rest),
+            };
+            for &b in tail.iter().rev() {
+                w = w << 8 | u64::from(b);
+            }
+            if rest.len() >= 4 {
+                w = w << 32 | four;
+            }
+            self.word(w);
         }
     }
     #[inline]
@@ -63,6 +81,58 @@ impl Hasher for WordHasher {
 mod tests {
     use super::*;
     use std::hash::BuildHasher;
+
+    fn as_it_was(mut h: WordHasher, bytes: &[u8]) -> u64 {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            h.word(u64::from_le_bytes(w));
+        }
+        h.finish()
+    }
+
+    /// The same numbers as ever: the translator's output must not move.
+    #[test]
+    fn bytes_hash_as_they_did() {
+        let bytes: Vec<u8> = (0..200u32)
+            .map(|i| (i.wrapping_mul(167) ^ 91) as u8)
+            .collect();
+        for from in 0..8 {
+            for to in from..bytes.len() {
+                let mut h = WordHasher::default();
+                h.write(&bytes[from..to]);
+                assert_eq!(
+                    h.finish(),
+                    as_it_was(WordHasher::default(), &bytes[from..to]),
+                    "{from}..{to}"
+                );
+            }
+        }
+    }
+
+    /// `cargo test --release -p strata-shader hash_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn hash_cost() {
+        let bytes = [7u8; 1216];
+        // A texture's key (20 bytes) and a descriptor set's (1,216).
+        for len in [20, 1216] {
+            let time = |f: &dyn Fn(&[u8]) -> u64| {
+                let t = std::time::Instant::now();
+                for _ in 0..1_000_000 {
+                    std::hint::black_box(f(std::hint::black_box(&bytes[..len])));
+                }
+                t.elapsed().as_nanos() / 1_000_000
+            };
+            let old = time(&|b| as_it_was(WordHasher::default(), b));
+            let new = time(&|b| {
+                let mut h = WordHasher::default();
+                h.write(b);
+                h.finish()
+            });
+            println!("{len} bytes: {old} ns, now {new} ns");
+        }
+    }
 
     #[test]
     fn neighbouring_numbers_spread_over_the_buckets() {

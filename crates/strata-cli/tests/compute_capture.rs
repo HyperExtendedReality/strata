@@ -5,7 +5,9 @@
 //! `STRATA_CS_SHADER` picks the program by part of its file name,
 //! `STRATA_CS_GROUPS` the dispatch (`x,y,z`), `STRATA_CS_OUT` receives the
 //! stored images. `STRATA_CS_PATCH=pc:word,word..` (hexadecimal words)
-//! replaces dwords of the program, to end it early and look at a value (`<address>-<format>-<w>x<h>.bin`).
+//! replaces dwords of the program, to end it early and look at a value
+//! (`<address>-<format>-<w>x<h>.bin`). `STRATA_CS_CARD=1` puts the buffers in
+//! the card's memory instead of the PC's.
 
 use ash::vk;
 use std::collections::BTreeMap;
@@ -134,7 +136,9 @@ fn a_compute_program_over_a_capture() {
     let zeros = at;
     let size = at + 0x100_0000;
     let mut buffer = runner.alloc_bda_buffer(size).unwrap();
-    let bda = buffer.bda;
+    let on_card = std::env::var_os("STRATA_CS_CARD")
+        .map(|_| runner.alloc_vram_bda_buffer(size, &[]).unwrap());
+    let bda = on_card.as_ref().map_or(buffer.bda, |b| b.bda);
     let all = unsafe { buffer.as_mut_slice::<u8>(size as usize) };
     all.fill(0);
     let moved = |address: u64| -> Option<u64> {
@@ -174,6 +178,13 @@ fn a_compute_program_over_a_capture() {
     }
     patch(&mut user[..4]);
     user[31] = (bda >> 32) as u32;
+    if let Some(card) = &on_card {
+        runner
+            .copy_buffer_regions(buffer.buffer, card.buffer, &[(0, 0, size)])
+            .unwrap();
+        runner.flush_batch().unwrap();
+        runner.wait_in_flight().unwrap();
+    }
 
     let decoded = strata_shader::rdna2::decode_program(&program.words).unwrap();
     let uses = strata_shader::resource::trace_descriptors(&decoded);
@@ -243,7 +254,31 @@ fn a_compute_program_over_a_capture() {
                     shape,
                     mips: 1,
                     storage: writes,
-                    components: Default::default(),
+                    // The stencil plane (IMG_FORMAT 5) reads in green; captures
+                    // up to run G304 hold T#s with it in red, which
+                    // `STRATA_CS_STENCIL_RED` brings back.
+                    components: if (word(1) >> 20) & 0x1ff == 5
+                        && file
+                            .with_file_name(format!(
+                                "img-{address:x}-D32_SFLOAT_S8_UINT-{w}x{h}x1.bin"
+                            ))
+                            .exists()
+                        && std::env::var_os("STRATA_CS_STENCIL_RED").is_none()
+                    {
+                        vk::ComponentMapping {
+                            r: vk::ComponentSwizzle::ZERO,
+                            g: vk::ComponentSwizzle::R,
+                            b: vk::ComponentSwizzle::ZERO,
+                            a: vk::ComponentSwizzle::ONE,
+                        }
+                    } else {
+                        vk::ComponentMapping {
+                            r: vk::ComponentSwizzle::R,
+                            g: vk::ComponentSwizzle::G,
+                            b: vk::ComponentSwizzle::B,
+                            a: vk::ComponentSwizzle::A,
+                        }
+                    },
                 })
                 .unwrap();
             runner
@@ -275,6 +310,43 @@ fn a_compute_program_over_a_capture() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
+    let hash = strata_gpu::runner::spirv_hash(&compiled.spirv);
+    println!("SPIR-V {hash:016x}, {} words", compiled.spirv.len());
+    if let Some(out) = std::env::var_os("STRATA_CS_OUT") {
+        let bytes: Vec<u8> = compiled
+            .spirv
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        std::fs::write(PathBuf::from(out).join("program.spv"), bytes).unwrap();
+    }
+    if let Some(d) = runner.driver_shader(&compiled.spirv).unwrap() {
+        println!(
+            "driver: {} VGPRs, {} SGPRs, {} scratch bytes, {} code bytes",
+            d.vgprs, d.sgprs, d.scratch_bytes, d.code_bytes
+        );
+        if let Some(out) = std::env::var_os("STRATA_CS_OUT") {
+            std::fs::write(PathBuf::from(out).join("driver.txt"), d.disassembly).unwrap();
+        }
+    }
+    // `STRATA_CS_TIMES=N`: the card's time for the dispatch, of N.
+    if let Ok(times) = std::env::var("STRATA_CS_TIMES") {
+        let mut ns = runner
+            .time_dispatch(
+                &compiled.spirv,
+                &push,
+                [groups[0], groups[1], groups[2]],
+                &bindings,
+                times.parse().unwrap(),
+            )
+            .unwrap();
+        ns.sort_by(f64::total_cmp);
+        println!(
+            "GPU ms: best {:.3}, median {:.3}",
+            ns[0] / 1e6,
+            ns[ns.len() / 2] / 1e6
+        );
+    }
     runner
         .dispatch_spirv_bound(
             &compiled.spirv,
@@ -291,6 +363,25 @@ fn a_compute_program_over_a_capture() {
             let bytes = runner.read_image(img, size).unwrap();
             let name = format!("{:x}-{format:?}-{w}x{h}x{d}.bin", key.0);
             std::fs::write(PathBuf::from(&out).join(name), bytes).unwrap();
+        }
+        // The buffers it changed, unless they are on the card.
+        if on_card.is_none() {
+            let all = unsafe { buffer.as_slice::<u8>(size as usize) };
+            for (address, before) in &memory {
+                let now = &all[place[address] as usize..][..before.len()];
+                let title = |b: &[u8]| {
+                    let mut words: Vec<u32> = b
+                        .chunks_exact(4)
+                        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                        .collect();
+                    patch(&mut words);
+                    words
+                };
+                if title(before) != title(now) && now != &before[..] {
+                    let name = format!("mem-{address:x}.bin");
+                    std::fs::write(PathBuf::from(&out).join(name), now).unwrap();
+                }
+            }
         }
     }
 }

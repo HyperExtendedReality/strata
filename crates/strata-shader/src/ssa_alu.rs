@@ -559,19 +559,27 @@ impl Builder {
         self.andk(p, 0xffff)
     }
 
-    /// `f` moved up half a step of an f16, away from zero, so that packing it
-    /// toward zero (AMD's Windows driver does, and offers no control over it)
-    /// rounds to nearest. Truncating instead darkens what a shader keeps as
-    /// halves from frame to frame. Infinities, NaN and zero stay.
+    /// `f` as the f16 the program's rounding mode gives, still an f32. Packing
+    /// alone rounds toward zero on AMD's Windows driver, which offers no
+    /// control over it: that darkens what a shader keeps as halves from frame
+    /// to frame.
     pub(super) fn half_rounded(&mut self, f: ValueId) -> ValueId {
-        if (self.m.float_mode >> 2) & 3 == 3 {
-            return f; // the program asked for toward zero
+        if (self.float_mode >> 2) & 3 == 3 {
+            return self.toward_zero_f16(f);
         }
+        let near = self.alu(Ty::F32, AluOp::QuantizeF16, &[f]);
+        // That gives 0 for what is a denormal as an f16. Half a step more, and
+        // packing it toward zero is to nearest (away from zero from half way).
         let bits = self.f2u(f);
-        let base = self.andk(bits, 0xff80_0000);
-        let base = self.u2f(base);
-        let step = self.fk(1.0 / 2048.0);
-        self.e(Ty::F32, SsaOp::FmaF32(base, step, f))
+        let mag = self.andk(bits, 0x7fff_ffff);
+        let normal = self.k(0x3880_0000);
+        let small = self.cmpu(CmpOp::Lt, mag, normal);
+        let sign = self.andk(bits, 0x8000_0000);
+        let half = self.k(0x3300_0000);
+        let half = self.or(sign, half);
+        let half = self.u2f(half);
+        let up = self.fadd(f, half);
+        self.fsel(small, up, near)
     }
 
     /// The f32 nearest `f`, toward zero, that is an f16 too.
@@ -1784,7 +1792,7 @@ impl Builder {
             // Rounding may be written anywhere, denormals only in the prologue (later writes keep
             // them), fp32 rounding stays the host's nearest-even. A constant mid-shader write that
             // changes only the fp16/fp64 rounding (bits 2-3) of the entry mode is taken: fp16
-            // results here round to nearest, at most a last-bit difference, where refusing it left
+            // results follow it (`half_rounded`), fp64 ones stay to nearest, where refusing it left
             // the pipeline out.
             Some(m) if mid_shader_mode_accepted(self.m.float_mode, m) => {
                 self.float_mode = m;
@@ -2274,7 +2282,12 @@ impl Builder {
             }
             S::CselectB32 => {
                 let c = self.scc;
-                self.sel(c, a, b)
+                let r = self.sel(c, a, b);
+                if self.select_logic_b32(dst, src0, src1, r) {
+                    self.pc_rel.remove(&dst);
+                    return;
+                }
+                r
             }
             S::CselectB64 => {
                 let c = self.scc;
@@ -2752,6 +2765,7 @@ impl Builder {
         };
         let out_h = |s: &mut Self, x: ValueId| {
             let x = s.half_mods(x, mods);
+            let x = s.half_rounded(x);
             let u = s.half_bits(x);
             s.write_half(dst, u, hi(3));
         };
@@ -3086,7 +3100,7 @@ impl Builder {
                 let x = fh(self, 0);
                 let e = h(self, 1);
                 let e = self.sbfe(e, 0, 16);
-                let r = self.alu(Ty::F32, AluOp::Ldexp, &[x, e]);
+                let r = self.ldexp(x, e);
                 out_h(self, r)
             }
             V::F16Binary(bop) => {
@@ -3554,7 +3568,7 @@ impl Builder {
             }
             V::LdexpF32 => {
                 let x = f(self, 0);
-                let r = self.alu(Ty::F32, AluOp::Ldexp, &[x, b]);
+                let r = self.ldexp(x, b);
                 out_f(self, r)
             }
             V::BfmB32 => {
@@ -3639,7 +3653,18 @@ impl Builder {
                 out_u(self, r)
             }
             V::PackB32F16 => {
-                let (x, y) = (h(self, 0), h(self, 1));
+                // (The bits as they are, but for the signs: a NaN stays the same.)
+                let [x, y] = [0, 1].map(|i| {
+                    let mut v = h(self, i);
+                    if mods.abs & (1 << i) != 0 {
+                        v = self.andk(v, 0x7fff);
+                    }
+                    if mods.neg & (1 << i) != 0 {
+                        let sign = self.k(0x8000);
+                        v = self.xor(v, sign);
+                    }
+                    v
+                });
                 let ys = self.shlk(y, 16);
                 let r = self.or(x, ys);
                 out_u(self, r)
@@ -3738,17 +3763,33 @@ impl Builder {
 
     /// `round(clamp(x) * 32767 | 65535)` as 16 bits.
     fn norm16(&mut self, x: ValueId, signed: bool) -> ValueId {
-        let (lo, scale) = if signed {
-            (-1.0, 32767.0)
+        // Held to its range as an integer: the conversion saturates and turns
+        // NaN to 0, where a clamp of the float turns it to the lowest value.
+        let (lo, hi) = if signed {
+            (-32767i32 as u32, 32767)
         } else {
-            (0.0, 65535.0)
+            (0, 65535)
         };
-        let c = self.fclamp(x, lo, 1.0);
-        let k = self.fk(scale);
-        let s = self.fmul(c, k);
+        let (kf, lo, hi) = (self.fk(hi as f32), self.k(lo), self.k(hi));
+        let s = self.fmul(x, kf);
         let r = self.e(Ty::F32, SsaOp::RoundEvenF32(s));
         let i = self.e(Ty::U32, SsaOp::CvtI32F32(r));
+        let i = self.smax(i, lo);
+        let i = self.smin(i, hi);
         self.andk(i, 0xffff)
+    }
+
+    /// `x * 2^e`, in two steps: the host's is defined for no more than 128 at
+    /// once. (No f32 gets past these ends but as 0 or infinity.)
+    fn ldexp(&mut self, x: ValueId, e: ValueId) -> ValueId {
+        let (lo, hi) = (self.k(-252i32 as u32), self.k(254));
+        let e = self.smax(e, lo);
+        let e = self.smin(e, hi);
+        let one = self.k(1);
+        let first = self.sar(e, one);
+        let rest = self.sub(e, first);
+        let x = self.alu(Ty::F32, AluOp::Ldexp, &[x, first]);
+        self.alu(Ty::F32, AluOp::Ldexp, &[x, rest])
     }
 
     fn med3f(&mut self, x: ValueId, y: ValueId, z: ValueId) -> ValueId {

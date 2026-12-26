@@ -1724,6 +1724,7 @@ impl UmaManager {
                 }
             }
         }
+        let _as = crate::gpu_times::transfers_as("title copies");
         for (src, dst, regions) in &parts {
             runner.deferrable(|| runner.copy_buffer_regions(*src, *dst, regions))?;
         }
@@ -1752,20 +1753,24 @@ impl UmaManager {
             return Ok(false);
         }
         self.card_writes(runner, dst_va, len);
-        // Where the GPU reads it: part of it may live on the card.
-        let mut done = 0;
-        while done < len {
-            let Some((buffer, at, left)) = self.buffer_at(dst_va + done) else {
-                return Ok(false);
-            };
-            let n = left.min(len - done) & !3;
-            if n == 0 {
-                return Ok(false);
+        // Where the GPU reads it: part of it may live on the card. The pieces
+        // are of one range, so one wait does for all.
+        let _as = crate::gpu_times::transfers_as("title fills");
+        runner.copies_together(|| {
+            let mut done = 0;
+            while done < len {
+                let Some((buffer, at, left)) = self.buffer_at(dst_va + done) else {
+                    return Ok(false);
+                };
+                let n = left.min(len - done) & !3;
+                if n == 0 {
+                    return Ok(false);
+                }
+                runner.deferrable(|| runner.fill_buffer(buffer, at, n, value))?;
+                done += n;
             }
-            runner.deferrable(|| runner.fill_buffer(buffer, at, n, value))?;
-            done += n;
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
     /// Performs a GPU-side 8-byte `vkCmdUpdateBuffer` when `dst_va..dst_va+8`
@@ -1792,18 +1797,25 @@ impl UmaManager {
         let Some((buffer, at, _)) = self.buffer_at(dst_va).filter(|b| b.2 >= 8) else {
             return Ok(false);
         };
-        runner.deferrable(|| runner.update_buffer_u64(buffer, at, value))?;
         // The title may take the value and put another there: it must not
         // count as something still to send back.
         let va = dst.console_va + dst_off;
         let reference = self.card().reference(va);
-        if let Some((reference, at)) = reference {
-            runner.deferrable(|| runner.update_buffer_u64(reference, at, value))?;
-        }
-        if buffer != dst.buffer.buffer {
-            runner.deferrable(|| runner.update_buffer_u64(dst.buffer.buffer, dst_off, value))?;
-        }
-        Ok(true)
+        // One wait for this label's writes: the reference is memory of its own,
+        // and where the two others are the same memory they write one value.
+        // The next label waits again, so labels land in the order written.
+        let _as = crate::gpu_times::transfers_as("label writes");
+        runner.copies_together(|| {
+            runner.deferrable(|| runner.update_buffer_u64(buffer, at, value))?;
+            if let Some((reference, at)) = reference {
+                runner.deferrable(|| runner.update_buffer_u64(reference, at, value))?;
+            }
+            if buffer != dst.buffer.buffer {
+                runner
+                    .deferrable(|| runner.update_buffer_u64(dst.buffer.buffer, dst_off, value))?;
+            }
+            Ok(true)
+        })
     }
 
     /// Tier 1 for `XMemVirtualAlloc`: the title runs natively and dereferences

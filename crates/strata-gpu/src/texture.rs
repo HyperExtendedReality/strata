@@ -29,11 +29,14 @@ use crate::runner::ComputeRunner;
 
 #[path = "texture_memo.rs"]
 mod memo;
-pub use memo::memo_counts;
+pub use memo::{memo_counts, memo_misses};
 #[path = "texture_table.rs"]
 mod table;
 use table::LookupTable;
-pub use table::{LookupRef, lookup_counts};
+pub use table::{LookupRef, lookup_counts, lookup_losses};
+#[path = "texture_heaps.rs"]
+mod heaps;
+pub use heaps::{heap_counts, note_heap};
 
 #[derive(Debug, Error)]
 pub enum TextureError {
@@ -657,6 +660,16 @@ fn fold_chunk_hashes(hashes: &[u32]) -> u64 {
     })
 }
 
+/// Owed images on their way into title memory `[base, base + len)`.
+struct Landing {
+    base: u64,
+    len: u64,
+    /// The batches the recording thread had sent ([`crate::batch::thread_sent`]).
+    batches: u64,
+    /// The submission the work is in, or a later one; `None`: not sent yet.
+    sent: Option<u64>,
+}
+
 /// Title-memory bytes prepared off-thread by the prefetch worker
 /// ([`TextureCache::enable_prefetch`]).
 struct Prepared {
@@ -671,6 +684,38 @@ pub type SharedReadFn = std::sync::Arc<dyn Fn(u64, usize) -> Option<Vec<u8>> + S
 pub type SharedWriteBackReadFn =
     std::sync::Arc<dyn Fn(&ComputeRunner, u64, usize) -> Option<Vec<u8>> + Send + Sync>;
 pub type SharedWriteFn = std::sync::Arc<dyn Fn(&ComputeRunner, u64, &[u8]) -> bool + Send + Sync>;
+
+/// One owed image as the looked-up table was told of it: base, reach, key.
+type Owed = (u64, u64, TextureKey);
+
+fn owed_in_order(owed: &[LateWriteBack], out: &mut Vec<Owed>) {
+    out.clear();
+    out.extend(owed.iter().map(|w| (w.base, w.len.max(w.tight_len), w.key)));
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Gives `f` each item of one of the two sorted lists that the other lacks.
+fn only_in_one<T: Ord + Copy>(a: &[T], b: &[T], mut f: impl FnMut(T)) {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                f(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                f(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    a[i..].iter().chain(&b[j..]).for_each(|&x| f(x));
+}
 
 /// An image a draw or shader wrote whose bytes title memory does not hold
 /// yet ([`TextureCache::write_back_later`]).
@@ -709,6 +754,24 @@ impl LateWriteBack {
         self.base < base.saturating_add(tight_len)
             && base < self.base.saturating_add(self.tight_len)
     }
+}
+
+/// The owed images that share whole slices with a texture
+/// ([`TextureCache::owed_slices`]), in the order they were written.
+struct OwedSlices {
+    of: Vec<OwedSlice>,
+    /// Nothing else is owed over it.
+    all: bool,
+}
+
+/// `count` slices of the owed image `key` from its slice `from`: the
+/// texture's from its slice `to`.
+struct OwedSlice {
+    key: TextureKey,
+    epoch: u64,
+    from: u32,
+    to: u32,
+    count: u32,
 }
 
 #[derive(Default)]
@@ -797,6 +860,13 @@ struct Entry {
     /// The finest levels left out of the image: their memory was not there
     /// ([`SurfaceModel::absent_levels`]).
     skipped: u32,
+}
+
+/// `STRATA_UPLOAD_BEHIND=1`: large textures are uploaded beside the frame, and
+/// draws read a placeholder until they are done.
+fn upload_behind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STRATA_UPLOAD_BEHIND").is_some_and(|v| v == "1"))
 }
 
 /// Finishes `e`'s transfer-queue upload, if any (blocking if still running).
@@ -951,6 +1021,8 @@ pub struct SurfaceModel {
     /// ([`Self::console_layout`]). 0 for descriptors Strata built (their memory
     /// is laid out by Strata's own model) and depth views.
     pub resource_mips: u32,
+    /// Linear rows follow one another without padding ([`TRAILER_TIGHT_ROWS`]).
+    pub tight_rows: bool,
 }
 
 // Compact in place. Earlier destinations never overwrite an unread texel.
@@ -1231,6 +1303,12 @@ impl SurfaceModel {
         let mut d = self.desc;
         d.width = w.div_ceil(self.block);
         d.height = h.div_ceil(self.block);
+        if self.tight_rows && d.sw_mode == 0 {
+            let pitch = d.width as usize * self.bpe;
+            // A T# names a level or a slice by a multiple of 256 bytes.
+            let bytes = (pitch * d.height as usize).next_multiple_of(256);
+            return Ok((d, Tiling::Linear { pitch }, bytes));
+        }
         let (t, f) = source_layout(&d, self.bpe)?;
         Ok((d, t, f))
     }
@@ -1588,7 +1666,11 @@ impl SurfaceModel {
                     width: d.width,
                     height: d.height,
                     bpp: self.bpe as u32,
-                    mode: mode.to_shader_mode(),
+                    mode: if self.tight_rows && d.sw_mode == 0 {
+                        crate::gpu_decode::SHADER_MODE_TIGHT_LINEAR
+                    } else {
+                        mode.to_shader_mode()
+                    },
                 });
                 cursor += (d.width * d.height) as usize * self.bpe;
                 at += foot;
@@ -1648,6 +1730,9 @@ pub const TRAILER_SRGB: u32 = 2;
 pub const TRAILER_DEPTH: u32 = 4;
 /// Resource uses console GFX10.3 swizzle layout; `(w[5] >> 4) & 0xf` is `MAX_MIP`.
 pub const TRAILER_CONSOLE_SWIZZLE: u32 = 0x100;
+/// Linear rows without the padding to 256 bytes: padded, the texture is larger
+/// than the title was told, and its last levels lie in the next one.
+pub const TRAILER_TIGHT_ROWS: u32 = 0x200;
 
 /// Strata's trailer flags, when `w` carries them.
 pub fn trailer_flags(w: &[u32; 8]) -> Option<u32> {
@@ -1700,7 +1785,10 @@ pub struct TextureCache {
     /// Counts changes to the list of owed write-backs.
     owed_version: u64,
     /// The write-backs owed when [`Self::touch_owed_changes`] last looked.
-    owed_told: strata_shader::fast_hash::HashSet<(TextureKey, u64, u64)>,
+    /// In order, each once, as (base, reach, key).
+    owed_told: Vec<Owed>,
+    /// The list `owed_told` was before, for the next one.
+    owed_spare: Vec<Owed>,
     /// Write-backs put off until something reads the bytes outside the image.
     late_write_backs: Vec<LateWriteBack>,
     /// Images are made and aliased as in the title's run. Off in unit tests
@@ -1708,6 +1796,12 @@ pub struct TextureCache {
     /// on.
     title_paths: bool,
     late_wb_keys: strata_shader::fast_hash::HashSet<TextureKey>,
+    /// Where the last write-backs written again were in the list, and which
+    /// of these goes next: a pass's draws write the same few targets.
+    late_wb_last: ([usize; 8], usize),
+    /// When a stencil was last cleared or drawn, by its texture's address, in
+    /// `wb_gen`: a title also stores to stencils ([`Self::stored_stencil`]).
+    stencil_gens: HashMap<u64, u64>,
     /// Storage T#s bound as another T#'s owed image: their stores are its.
     stored_through: strata_shader::fast_hash::HashMap<TextureKey, TextureKey>,
     late_wb_min: u64,
@@ -1723,6 +1817,9 @@ pub struct TextureCache {
     /// already patched into `texture`'s mirror; the dirty-log runs of
     /// exactly those writes leave it clean.
     self_patched: Vec<(u64, u64, TextureKey)>,
+    /// Title memory images were landed in by GPU work not known to be
+    /// finished ([`Self::land_gpu`]).
+    landing: Vec<Landing>,
     /// The last [`crate::dirty_log::freed_generation`] applied.
     freed_seen: u64,
     /// Title memory as the GPU sees it, for landing owed images there on
@@ -1864,10 +1961,13 @@ impl Default for TextureCache {
             last_judged: None,
             lookup_freed: Vec::new(),
             owed_version: 0,
-            owed_told: Default::default(),
+            owed_told: Vec::new(),
+            owed_spare: Vec::new(),
             late_write_backs: Vec::new(),
             title_paths: !cfg!(test),
             late_wb_keys: Default::default(),
+            late_wb_last: Default::default(),
+            stencil_gens: HashMap::default(),
             stored_through: Default::default(),
             late_wb_min: u64::MAX,
             late_wb_max: 0,
@@ -1875,6 +1975,7 @@ impl Default for TextureCache {
             late_wb_prefix_end: Vec::new(),
             late_wb_index_of: 0,
             self_patched: Vec::new(),
+            landing: Vec::new(),
             freed_seen: 0,
             title_uma: None,
             offset_tables: HashMap::default(),
@@ -2931,7 +3032,11 @@ impl TextureCache {
             let Some(&(_, key)) = self.pending_order.first() else {
                 break;
             };
-            let upload = self.textures[&key].pending.as_ref().unwrap();
+            let Some(upload) = self.textures.get(&key).and_then(|e| e.pending.as_ref()) else {
+                debug_assert!(false, "an upload is listed for an image that has none");
+                self.pending_order.pop_first();
+                continue;
+            };
             if matches!(runner.upload_ready(upload), Ok(false)) {
                 break;
             }
@@ -3027,6 +3132,7 @@ impl TextureCache {
             first_level,
             levels,
             resource_mips,
+            tight_rows: flags & TRAILER_TIGHT_ROWS != 0,
         })
     }
 
@@ -3204,7 +3310,17 @@ impl TextureCache {
             // to R32_SFLOAT): copy the depth-stencil target's STENCIL aspect
             // into this cached R32_SFLOAT image on the GPU instead of reading
             // zeros or the float depth plane.
-            if !storage && model.desc.format == 5 && model.bpe == 1 && model.levels == 1 {
+            // Unless a program stored to that plane since, which leaves the
+            // target's own stencil as it was.
+            let stored = (!storage && model.desc.format == 5 && model.levels == 1)
+                .then(|| self.stored_stencil(&model))
+                .flatten();
+            if !storage
+                && stored.is_none()
+                && model.desc.format == 5
+                && model.bpe == 1
+                && model.levels == 1
+            {
                 let src_info = self
                     .late_write_backs
                     .iter()
@@ -3263,13 +3379,21 @@ impl TextureCache {
                             shape: model.shape,
                             mips: 1,
                             storage: false,
-                            components: vk::ComponentMapping::default(),
+                            // D3D gives the stencil in green: the title
+                            // reads .g, which an identity view answers 0.
+                            components: vk::ComponentMapping {
+                                r: swizzle(model.desc.select[0]),
+                                g: swizzle(model.desc.select[1]),
+                                b: swizzle(model.desc.select[2]),
+                                a: swizzle(model.desc.select[3]),
+                            },
                         })?;
                         let slot = self.next_slot;
                         self.next_slot = self.next_slot.wrapping_add(1).max(1);
+                        self.drop_replaced(runner, k);
                         self.key_by_slot.insert(slot, k);
                         self.index_texture(k, base, footprint);
-                        if let Some(old) = self.textures.insert(
+                        self.textures.insert(
                             k,
                             Entry {
                                 image: new_img,
@@ -3289,9 +3413,7 @@ impl TextureCache {
                                 slot,
                                 pending: None,
                             },
-                        ) {
-                            runner.destroy_image(old.image);
-                        }
+                        );
                     }
                     let need_copy = need_create
                         || self
@@ -3357,11 +3479,15 @@ impl TextureCache {
                             }
                     })
             };
-            if let Some(wb) = self.owed_at(base).filter(matches).max_by_key(|w| w.epoch) {
-                let wk = wb.key;
+            let owed = || {
+                let newest = self.owed_at(base).filter(matches).max_by_key(|w| w.epoch);
+                newest.map(|w| w.key)
+            };
+            if let Some(wk) = stored.or_else(owed) {
                 if storage && wk != k {
                     self.stored_through.insert(k, wk);
                 }
+                self.newer_slices_into(runner, wk)?;
                 let slot = self.textures[&wk].slot;
                 self.clean_skips += 1;
                 self.evictor.on_gpu_read(slot, self.clock_sec);
@@ -3475,7 +3601,14 @@ impl TextureCache {
                             .is_none_or(|e| w.epoch > e.wb_synced_gen)
                         && !mip_copies.iter().any(|&(_, mk, _)| mk == w.key)
                 });
-                if !mip_copies.is_empty() && !others {
+                // The title wrote the chain's memory since: levels no copy
+                // brings in are taken from there, below.
+                if !mip_copies.is_empty() {
+                    self.apply_dirty_log();
+                }
+                let rewritten = mip_copies.len() as u32 != model.levels
+                    && self.textures.get(&k).is_some_and(|e| e.dirty);
+                if !mip_copies.is_empty() && !others && !rewritten {
                     let layers = model.shape.layers();
                     let max_copied_gen = mip_copies.iter().map(|&(_, _, g)| g).max().unwrap_or(0);
                     if let Some(dst) = self.textures.get(&k) {
@@ -3568,6 +3701,7 @@ impl TextureCache {
                             if all_ok {
                                 let slot = self.next_slot;
                                 self.next_slot += 1;
+                                self.drop_replaced(runner, k);
                                 self.key_by_slot.insert(slot, k);
                                 self.index_texture(k, base, footprint);
                                 self.textures.insert(
@@ -3664,7 +3798,7 @@ impl TextureCache {
                     storage,
                 );
                 let seen = PAID_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.len() < 16 && !seen.contains(&kind) {
+                if seen.len() < 48 && !seen.contains(&kind) {
                     paid_note = Some((
                         kind,
                         format!(
@@ -3689,6 +3823,15 @@ impl TextureCache {
             });
             if has_overlap {
                 let t_ovl = crate::tick::Tick::now();
+                let slices = self.owed_slices(&k, &model, fb, fl, ft, keep);
+                if self.copy_slices(runner, k, storage, &slices)? {
+                    bind_stats::slice_copied();
+                    bind_stats::add_phase(2, t_ovl.elapsed().as_micros() as u64);
+                    self.clean_skips += 1;
+                    let slot = self.textures[&k].slot;
+                    self.evictor.on_gpu_read(slot, self.clock_sec);
+                    return Ok(&self.textures[&k].image);
+                }
                 let mut gpu_copied = false;
                 if self.title_paths
                     && let Some((wb_key, wb_epoch, cross_aspect)) =
@@ -3888,10 +4031,7 @@ impl TextureCache {
                             }
                         };
                         if copy_ok {
-                            if let Some(old) = self.textures.remove(&k) {
-                                self.key_by_slot.remove(&old.slot);
-                                runner.destroy_image(old.image);
-                            }
+                            self.drop_replaced(runner, k);
                             let slot = self.next_slot;
                             self.next_slot += 1;
                             self.key_by_slot.insert(slot, k);
@@ -3944,6 +4084,8 @@ impl TextureCache {
                             && Some(w.key) != keep
                             && !same_resource(&w.key, &k)
                             && !own_levels.contains(&w.key)
+                            // Slices of the array read here, not another's.
+                            && !slices.of.iter().any(|s| s.key == w.key)
                             && (w.base != fb
                                 // A depth target over a colour one's memory
                                 // (or the reverse) is another resource even
@@ -3967,6 +4109,18 @@ impl TextureCache {
                     if dropped > 0 {
                         self.sync_late_wb_len();
                         bind_stats::alias_dropped(dropped as u64);
+                        if !own_levels.is_empty() {
+                            // Only the others kept this chain's own levels
+                            // from being copied in above.
+                            return self.entry_with(
+                                runner,
+                                words,
+                                storage,
+                                depth,
+                                read,
+                                allow_async,
+                            );
+                        }
                     }
                     gpu_copied = !self.late_write_backs.iter().any(|w| {
                         w.overlaps_tex(fb, fl, ft)
@@ -3975,12 +4129,20 @@ impl TextureCache {
                     });
                 }
                 if !gpu_copied && !storage && depth.is_none() {
-                    gpu_copied = self.try_land_alias_gpu(runner, k, &model, fb, fl, ft, keep);
+                    match self.try_land_alias_gpu(runner, k, &model, fb, fl, ft, keep) {
+                        Ok(()) => gpu_copied = true,
+                        Err(why) => {
+                            if let Some((_, note)) = &mut paid_note {
+                                note.push_str("; not on the GPU: ");
+                                note.push_str(why);
+                            }
+                        }
+                    }
                 }
                 if !gpu_copied {
                     if let Some((kind, note)) = paid_note.take() {
                         let mut seen = PAID_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                        if seen.len() < 16 && !seen.contains(&kind) {
+                        if seen.len() < 48 && !seen.contains(&kind) {
                             seen.push(kind);
                             eprintln!("{note}");
                         }
@@ -4122,6 +4284,11 @@ impl TextureCache {
             };
             bind_stats::not_clean(why);
         }
+        // (Bytes read ahead may be from before the landing.)
+        let prepared = match self.wait_landed(runner, d.base_address, read_len as u64)? {
+            true => None,
+            false => prepared,
+        };
         // Watched before it is read: a write while it is read counts.
         let stores_before = crate::dirty_log::gpu_raw_stores();
         let armed = watch.and_then(|w| (w.arm)(d.base_address, footprint as u64));
@@ -4357,7 +4524,11 @@ impl TextureCache {
             }
         };
         let mut pending = None;
-        let async_ok = host_format == model.format
+        // In the title's run the copy goes into the draw's own command buffer
+        // ahead of it. On its own it let the draws until then read a
+        // placeholder of zeros: every texture past 1 MiB, black at first.
+        let async_ok = (!self.title_paths || upload_behind())
+            && host_format == model.format
             && allow_async
             && !storage
             && depth.is_none()
@@ -4609,7 +4780,11 @@ impl TextureCache {
             && matches!(model.repack(), Repack::None)
         {
             let row_bytes = (model.desc.width as usize) * (model.bpe as usize);
-            let pitch_bytes = row_bytes.next_multiple_of(256);
+            let pitch_bytes = if model.tight_rows {
+                row_bytes
+            } else {
+                row_bytes.next_multiple_of(256)
+            };
             let copy_bytes = pitch_bytes.saturating_mul(model.desc.height as usize);
             if pitch_bytes % (model.bpe as usize) == 0 && src.len() >= copy_bytes {
                 let pitch_texels = (pitch_bytes / (model.bpe as usize)) as u32;
@@ -4803,7 +4978,7 @@ impl TextureCache {
         if storage {
             self.judge(runner, words, true, dim, read)
         } else {
-            self.sampled_view(runner, words, dim, read)
+            self.sampled_view(runner, words, dim, read, true)
         }
     }
 
@@ -5121,6 +5296,19 @@ impl TextureCache {
         Ok(())
     }
 
+    /// Lets go of the image behind `k` before another takes its place. Its
+    /// upload may still run: it is waited for and struck off the list first
+    /// (left there, it ended run G299, and the image went while written to).
+    fn drop_replaced(&mut self, runner: &ComputeRunner, k: TextureKey) {
+        if let Err(error) = self.settle_entry(runner, k) {
+            eprintln!("texture upload: {error}");
+        }
+        if let Some(old) = self.textures.remove(&k) {
+            self.unindex_texture(k, old.base_address);
+            self.destroy_entry(runner, old);
+        }
+    }
+
     fn destroy_entry(&mut self, runner: &ComputeRunner, entry: Entry) {
         self.key_by_slot.remove(&entry.slot);
         self.evictor.forget(entry.slot);
@@ -5399,20 +5587,17 @@ impl TextureCache {
     /// textures: any one used to have every entry over an owed image looked
     /// at again, some 3,000 a frame (run G289).
     fn touch_owed_changes(&mut self) {
-        let was = std::mem::take(&mut self.owed_told);
         if !self.lookup_on {
+            self.owed_told.clear();
             self.stamps.note(0, u64::MAX);
             return;
         }
-        let now: strata_shader::fast_hash::HashSet<_> = self
-            .late_write_backs
-            .iter()
-            .map(|w| (w.key, w.base, w.len.max(w.tight_len)))
-            .collect();
-        for &(_, base, len) in was.symmetric_difference(&now) {
-            self.touch(base, len);
-        }
+        let mut now = std::mem::take(&mut self.owed_spare);
+        owed_in_order(&self.late_write_backs, &mut now);
+        let was = std::mem::take(&mut self.owed_told);
+        only_in_one(&was, &now, |(base, reach, _)| self.touch(base, reach));
         self.owed_told = now;
+        self.owed_spare = was;
     }
 
     fn sync_late_wb_len(&mut self) {
@@ -5473,7 +5658,8 @@ impl TextureCache {
         self.owed_version += 1;
         if !self.lookup_on {
             self.owed_told.clear();
-        } else if self.owed_told.insert((key, base, reach)) {
+        } else if let Err(at) = self.owed_told.binary_search(&(base, reach, key)) {
+            self.owed_told.insert(at, (base, reach, key));
             self.touch(base, reach);
         }
         self.late_wb_keys.insert(key);
@@ -5566,14 +5752,16 @@ impl TextureCache {
         if let Some(e) = self.textures.get_mut(&k) {
             e.written_gen = self.wb_gen;
         }
-        if depth.is_some() {
-            self.stale_stencil_copies(ImageDescriptor::decode(words).base_address);
+        let desc = ImageDescriptor::decode(words);
+        if depth.is_some() || desc.format == 5 {
+            self.stale_stencil_copies(desc.base_address);
         }
         // Written again: a read-back made before is stale.
         self.readback_cache.remove(&k);
         if self.late_wb_keys.contains(&k)
-            && let Some(existing) = self.late_write_backs.iter_mut().find(|w| w.key == k)
+            && let Some(at) = self.owed_by(&k)
         {
+            let existing = &mut self.late_write_backs[at];
             self.wb_gen = self.wb_gen.wrapping_add(1);
             existing.epoch = self.wb_gen;
             let (base, len) = (existing.base, existing.len);
@@ -5614,6 +5802,21 @@ impl TextureCache {
         Ok(())
     }
 
+    /// Where the write-back of `k` is in the list, the last found first (the
+    /// search through all of them ran for each target of each draw).
+    fn owed_by(&mut self, k: &TextureKey) -> Option<usize> {
+        let owed = &self.late_write_backs;
+        let (last, next) = &mut self.late_wb_last;
+        let is = |&at: &usize| owed.get(at).is_some_and(|w| w.key == *k);
+        if let Some(&at) = last.iter().find(|at| is(at)) {
+            return Some(at);
+        }
+        let at = owed.iter().position(|w| w.key == *k)?;
+        last[*next] = at;
+        *next = (*next + 1) % last.len();
+        Some(at)
+    }
+
     /// Marks the stencil-plane copies (fmt 5 T#s) at `base` out of date:
     /// the bind fast paths would answer them with the old stencil.
     fn stale_stencil_copies(&mut self, base: u64) {
@@ -5625,10 +5828,46 @@ impl TextureCache {
             let [a, b, c, d, e] = k.0;
             if ImageDescriptor::decode([a, b, c, d, e, 0, 0, 0]).format == 5
                 && let Some(entry) = self.textures.get_mut(&k)
+                && !entry.image.storage
             {
                 entry.dirty = true;
             }
         }
+    }
+
+    /// The stencil of the depth target at `words` was cleared or drawn.
+    pub fn stencil_written(&mut self, words: [u32; 8]) {
+        let base = ImageDescriptor::decode(words).base_address;
+        self.stencil_gens.insert(base, self.wb_gen);
+    }
+
+    /// The image a program last stored to the stencil plane `model`, if no draw or clear wrote that stencil since. The title
+    /// classifies its pixels so, in a target whose own stencil stays 0: read
+    /// from there, no pixel asked for a reflection (run G311).
+    fn stored_stencil(&self, model: &SurfaceModel) -> Option<TextureKey> {
+        let base = model.desc.base_address;
+        let drawn = self.stencil_gens.get(&base).copied().unwrap_or(0);
+        let (_, at) = self
+            .by_base
+            .get(&base)?
+            .iter()
+            .filter(|&&(tk, _)| {
+                let [a, b, c, d, e] = tk.0;
+                ImageDescriptor::decode([a, b, c, d, e, 0, 0, 0]).format == 5
+            })
+            .filter_map(|&(tk, _)| {
+                let e = self.textures.get(&tk)?;
+                (e.image.storage
+                    && e.pending.is_none()
+                    && e.written_gen > drawn
+                    && e.image.format == model.format
+                    && e.image.mips == 1
+                    && (e.image.width, e.image.height) == (model.desc.width, model.desc.height)
+                    && e.image.shape.layers() == model.shape.layers())
+                .then_some((e.written_gen, tk))
+            })
+            .max_by_key(|&(written, _)| written)?;
+        Some(at)
     }
 
     /// Makes every write-back put off so far.
@@ -5985,7 +6224,7 @@ impl TextureCache {
         }
         let d = model.desc;
         let key = format!(
-            "{}x{} sw{} bpe{} blk{} {:?} rm{} fl{} l{}",
+            "{}x{} sw{} bpe{} blk{} {:?} rm{} fl{} l{} tight{}",
             d.width,
             d.height,
             d.sw_mode,
@@ -5994,7 +6233,8 @@ impl TextureCache {
             model.shape,
             model.resource_mips,
             model.first_level,
-            model.levels
+            model.levels,
+            model.tight_rows
         );
         if let Some(t) = self.offset_tables.get(&key) {
             let tight = t.count as usize * t.dwords as usize * 4;
@@ -6175,7 +6415,14 @@ impl TextureCache {
             }
             self.self_patched.push((base, len, key));
         }
+        let batches = crate::batch::thread_sent().0;
         for p in plans {
+            self.landing.push(Landing {
+                base: p.base,
+                len: p.foot as u64,
+                batches,
+                sent: None,
+            });
             crate::dirty_log::note(p.base, p.foot as u64);
             if let Some(f) = GPU_WROTE.get() {
                 f(p.base, p.foot as u64);
@@ -6185,12 +6432,179 @@ impl TextureCache {
         true
     }
 
+    /// The owed images over texture `k` (`model`, `fl` bytes at `fb`) that are
+    /// slices of it, or that it is slices of: arrays of one size and texel,
+    /// a whole number of slices apart. (A cube of 6 drawn 3 slices at a time
+    /// was paid by the CPU at each read: run G311, 32 ms of each frame.)
+    fn owed_slices(
+        &self,
+        k: &TextureKey,
+        model: &SurfaceModel,
+        fb: u64,
+        fl: u64,
+        ft: u64,
+        keep: Option<TextureKey>,
+    ) -> OwedSlices {
+        // One slice's bytes, where nothing but slices is in the span.
+        let slice = |m: &SurfaceModel, len: u64| {
+            let n = u64::from(m.shape.layers());
+            (m.levels == 1
+                && m.first_level == 0
+                && m.resource_mips <= 1
+                && m.desc.base_array == 0
+                && !matches!(m.shape, ImageShape::D3 { .. })
+                && len % n == 0)
+                .then(|| len / n)
+        };
+        let mut found = OwedSlices {
+            of: Vec::new(),
+            all: false,
+        };
+        let Some(size) = slice(model, fl).filter(|_| self.title_paths && k.1 == 0) else {
+            return found;
+        };
+        found.all = true;
+        for w in self.late_wb_over(fb, fl.max(ft)) {
+            if !w.overlaps_tex(fb, fl, ft) || Some(w.key) == keep {
+                continue;
+            }
+            let part = Self::model(&w.words, w.depth).ok().filter(|m| {
+                w.depth.is_none()
+                    && slice(m, w.len) == Some(size)
+                    && (m.desc.width, m.desc.height) == (model.desc.width, model.desc.height)
+                    && m.desc.sw_mode == model.desc.sw_mode
+                    && m.tight_rows == model.tight_rows
+                    && m.bpe == model.bpe
+                    && m.block == model.block
+                    && fb.abs_diff(w.base) % size == 0
+            });
+            // Where each starts in the other, and how many they share.
+            let copy = part.and_then(|m| {
+                let ahead = (w.base.saturating_sub(fb) / size) as u32;
+                let behind = (fb.saturating_sub(w.base) / size) as u32;
+                let n = model
+                    .shape
+                    .layers()
+                    .checked_sub(ahead)?
+                    .min(m.shape.layers().checked_sub(behind)?);
+                (n > 0).then_some(OwedSlice {
+                    key: w.key,
+                    epoch: w.epoch,
+                    from: behind,
+                    to: ahead,
+                    count: n,
+                })
+            });
+            match copy {
+                Some(c) => found.of.push(c),
+                None => found.all = false,
+            }
+        }
+        // Where two share memory, the last written is copied last.
+        found.of.sort_by_key(|c| c.epoch);
+        found
+    }
+
+    /// Slices of the owed image `k` written since through views of their own
+    /// are brought into it.
+    fn newer_slices_into(
+        &mut self,
+        runner: &ComputeRunner,
+        k: TextureKey,
+    ) -> Result<(), TextureError> {
+        let Some(at) = self.owed_by(&k).filter(|_| k.1 == 0) else {
+            return Ok(());
+        };
+        let (w, synced) = (self.late_write_backs[at], self.textures[&k].wb_synced_gen);
+        let newer = self
+            .late_wb_over(w.base, w.len.max(w.tight_len))
+            .any(|o| o.epoch > synced && o.conflicts(&k, w.base, w.len, w.tight_len));
+        if newer {
+            let model = Self::model(&w.words, None)?;
+            let slices = self.owed_slices(&k, &model, w.base, w.len, w.tight_len, Some(k));
+            if self.copy_slices(runner, k, false, &slices)? {
+                bind_stats::slice_copied();
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings `slices` into the cached image `k` on the GPU; they stay owed.
+    /// `false` (nothing done) where they are not all that is owed over it, or
+    /// the rest of `k` has to come from title memory.
+    fn copy_slices(
+        &mut self,
+        runner: &ComputeRunner,
+        k: TextureKey,
+        storage: bool,
+        slices: &OwedSlices,
+    ) -> Result<bool, TextureError> {
+        let Some(e) = self.textures.get(&k).filter(|_| slices.all) else {
+            return Ok(false);
+        };
+        let fits = |i: &GpuImage| {
+            i.mips == 1 && crate::images::formats_copy_compatible(i.format, e.image.format)
+        };
+        let current = self.late_wb_keys.contains(&k)
+            || match (e.watch, WATCH.get()) {
+                (Some((token, _)), Some(w)) => {
+                    (w.token)(e.base_address, e.footprint as u64) == Some(token)
+                }
+                (_, None) => crate::dirty_log::is_watched(e.base_address, e.footprint as u64),
+                _ => false,
+            };
+        let new: Vec<&OwedSlice> = slices
+            .of
+            .iter()
+            .filter(|c| c.epoch > e.wb_synced_gen)
+            .collect();
+        // Covered by them, those brought in before too: nothing of it is
+        // title memory's.
+        let has = |l| {
+            slices
+                .of
+                .iter()
+                .any(|c| (c.to..c.to + c.count).contains(&l))
+        };
+        let whole = (0..e.image.shape.layers()).all(has);
+        if e.pending.is_some()
+            || (storage && !e.image.storage)
+            || !whole && (e.dirty || !current)
+            || !new.iter().all(|c| {
+                self.textures
+                    .get(&c.key)
+                    .is_some_and(|s| s.pending.is_none() && fits(&s.image))
+            })
+        {
+            return Ok(false);
+        }
+        for c in &new {
+            runner.deferrable(|| {
+                let _gpu_label = crate::gpu_times::label_named("copy: slices of an array");
+                runner.copy_image_subresource(
+                    &self.textures[&c.key].image,
+                    0,
+                    c.from,
+                    &e.image,
+                    0,
+                    c.to,
+                    c.count,
+                )
+            })?;
+        }
+        let newest = new.last().map_or(0, |c| c.epoch);
+        let e = self.textures.get_mut(&k).expect("found above");
+        e.wb_synced_gen = e.wb_synced_gen.max(newest);
+        e.dirty = false;
+        Ok(true)
+    }
+
     /// A sampled read of cached texture `k` (base `fb`, `fl` bytes) over
-    /// memory owed images wholly inside it: each owed image is retiled into
+    /// memory of owed images: each owed image is retiled into
     /// title memory on the GPU and `k` detiled again from there, in the
     /// open batch, instead of a GPU read-back, a CPU retile and a full CPU
-    /// re-read of `k` (`STRATA_GPU_LAND=0`: always the CPU way). `false`:
-    /// not possible here (nothing changed).
+    /// re-read of `k` (`STRATA_GPU_LAND=0`: always the CPU way). An error says
+    /// why not here (nothing changed).
     #[allow(clippy::too_many_arguments)]
     fn try_land_alias_gpu(
         &mut self,
@@ -6201,23 +6615,27 @@ impl TextureCache {
         fl: u64,
         ft: u64,
         keep: Option<TextureKey>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if !Self::gpu_land_enabled() {
-            return false;
+            return Err("turned off");
         }
-        let Some(c) = self.textures.get(&k) else {
-            return false;
-        };
-        if c.dirty
-            || c.pending.is_some()
-            || c.image.storage
-            || c.image.format != model.format
-            || c.base_address != fb
-            || c.footprint as u64 != fl
+        if PRESENT
+            .get()
+            .is_some_and(|present| model.absent_levels(present) != 0)
         {
-            return false;
+            return Err("levels not in memory yet");
         }
-        let owed: Vec<LateWriteBack> = self
+        let have = match self.textures.get(&k) {
+            Some(c) if c.pending.is_some() => return Err("its upload is under way"),
+            Some(c) if c.image.storage => return Err("a storage image"),
+            Some(c) if c.image.format != model.format => return Err("held in another format"),
+            Some(c) if c.base_address != fb || c.footprint as u64 != fl => {
+                return Err("held at another size");
+            }
+            Some(_) => true,
+            None => false,
+        };
+        let mut owed: Vec<LateWriteBack> = self
             .late_write_backs
             .iter()
             .filter(|w| {
@@ -6225,28 +6643,153 @@ impl TextureCache {
             })
             .cloned()
             .collect();
-        if owed.is_empty()
-            || owed
-                .iter()
-                .any(|w| w.base < fb || w.base.saturating_add(w.len) > fb.saturating_add(fl))
-        {
-            return false;
+        if owed.is_empty() {
+            return Err("nothing owed");
         }
+        // Where two share memory, the last written lands last.
+        owed.sort_by_key(|w| w.epoch);
         let mut plans = Vec::new();
         for w in &owed {
-            match self.gpu_land_plan(runner, w) {
-                Some(p) => plans.push(p),
-                None => return false,
-            }
+            plans.push(
+                self.gpu_land_plan(runner, w)
+                    .ok_or("an owed image has no GPU way")?,
+            );
         }
-        let Some((cont_xfer, cont_tight)) = self.land_xfer(runner, model) else {
-            return false;
-        };
-        self.land_gpu(
+        let (cont_xfer, cont_tight) = self
+            .land_xfer(runner, model)
+            .ok_or("its layout has no GPU way")?;
+        // The whole image is taken from title memory again: one the title
+        // wrote since, or one not made yet, comes out as it should too.
+        // Watched before that, so a write from now on counts.
+        let armed = WATCH.get().and_then(|w| (w.arm)(fb, fl));
+        let stores = crate::dirty_log::gpu_raw_stores();
+        if !have {
+            self.make_unfilled(runner, k, model, fb, fl, ft)?;
+        }
+        if !self.land_gpu(
             runner,
             &plans,
             Some((k, &cont_xfer, cont_tight, model.block, fb, fl as usize)),
-        )
+        ) {
+            if !have && let Some(e) = self.textures.remove(&k) {
+                self.unindex_texture(k, fb);
+                self.destroy_entry(runner, e);
+            }
+            return Err("title memory was busy or refused it");
+        }
+        if let Some(e) = self.textures.get_mut(&k)
+            && (e.dirty || !have)
+        {
+            e.dirty = false;
+            e.watch = armed.map(|t| (t, stores));
+        }
+        Ok(())
+    }
+
+    /// Before the CPU reads a texture's bytes from title memory: waits for the
+    /// images landed there. (Read at once, another view of that memory showed
+    /// what was there before.) `true` where there were any.
+    fn wait_landed(
+        &mut self,
+        runner: &ComputeRunner,
+        base: u64,
+        len: u64,
+    ) -> Result<bool, crate::context::GpuError> {
+        if self.landing.is_empty() {
+            return Ok(false);
+        }
+        let end = base.saturating_add(len);
+        let over = |l: &Landing| l.base < end && base < l.base + l.len;
+        let (batches, last) = crate::batch::thread_sent();
+        for l in &mut self.landing {
+            if l.sent.is_none() && l.batches != batches {
+                l.sent = Some(last);
+            }
+        }
+        let done = runner.finished_submissions();
+        self.landing.retain(|l| l.sent.is_none_or(|id| id >= done));
+        if !self.landing.iter().any(over) {
+            return Ok(false);
+        }
+        if self.landing.iter().any(|l| l.sent.is_none() && over(l)) {
+            runner.flush_batch_async()?;
+            let last = crate::batch::thread_sent().1;
+            for l in &mut self.landing {
+                l.sent.get_or_insert(last);
+            }
+        }
+        let until = self.landing.iter().filter(|l| over(l));
+        if let Some(id) = until.filter_map(|l| l.sent).max() {
+            runner.wait_submissions_before(id + 1)?;
+            self.landing.retain(|l| l.sent.is_none_or(|s| s > id));
+        }
+        bind_stats::landing_waits(1);
+        Ok(true)
+    }
+
+    /// An image for the sampled T# `k`, nothing in it yet.
+    fn make_unfilled(
+        &mut self,
+        runner: &ComputeRunner,
+        k: TextureKey,
+        model: &SurfaceModel,
+        base: u64,
+        len: u64,
+        tight_len: u64,
+    ) -> Result<(), &'static str> {
+        if !matches!(model.shape, ImageShape::D2 { .. }) {
+            return Err("not made yet, and not flat");
+        }
+        let (width, height) = level_extent(model.desc.width, model.desc.height, model.first_level);
+        let [max_2d, _, _, max_layers] = runner.image_limits;
+        if width.max(height) > max_2d
+            || model.shape.layers() > max_layers
+            || !runner.format_supports(model.format, vk::FormatFeatureFlags::SAMPLED_IMAGE)
+        {
+            return Err("not made yet, and cannot be");
+        }
+        let image = runner
+            .create_image(&ImageSpec {
+                format: model.format,
+                width,
+                height,
+                shape: model.shape,
+                mips: model.levels,
+                storage: false,
+                components: vk::ComponentMapping {
+                    r: swizzle(model.desc.select[0]),
+                    g: swizzle(model.desc.select[1]),
+                    b: swizzle(model.desc.select[2]),
+                    a: swizzle(model.desc.select[3]),
+                },
+            })
+            .map_err(|_| "no memory for it")?;
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.key_by_slot.insert(slot, k);
+        self.index_texture(k, base, len);
+        self.textures.insert(
+            k,
+            Entry {
+                image,
+                hash: 0,
+                chunk_hashes: Vec::new(),
+                reuploads: 0,
+                base_address: base,
+                footprint: len as usize,
+                tight_len,
+                dirty: false,
+                clean_epoch: 0,
+                watch: None,
+                wb_synced_gen: 0,
+                written_gen: 0,
+                pending: None,
+                raw_mirror: None,
+                skipped: 0,
+                slot,
+            },
+        );
+        Ok(())
     }
 
     /// A title copy of the whole of an owed image at `src` (console VA) to
@@ -6447,6 +6990,9 @@ impl TextureCache {
                 continue;
             }
             let Some(m) = &e.raw_mirror else {
+                // A chain takes the levels still owed from their images and
+                // the others from memory, where this one is now.
+                e.dirty |= e.image.mips > 1;
                 continue;
             };
             let chunks = e.footprint / CHUNK_BYTES;
@@ -6795,7 +7341,11 @@ impl TextureCache {
         runner.deferrable(|| {
             runner.clear_image_aspects(img, clear_depth, clear_stencil, color, depth_value, stencil)
         })?;
-        self.write_back_later(runner, words, depth, write, read)
+        self.write_back_later(runner, words, depth, write, read)?;
+        if depth.is_some() && clear_stencil {
+            self.stencil_written(words);
+        }
+        Ok(())
     }
 
     /// The sampler for an S# (`compare`: for a depth-comparison sample).
@@ -7602,6 +8152,82 @@ mod tests {
             );
             assert_eq!(got.3, cache.late_wb_keys.len());
             assert_eq!(got.4, cache.owed_told.len());
+        }
+    }
+
+    #[test]
+    fn what_one_of_two_lists_lacks_is_what_two_sets_differ_in() {
+        let mut x = 5u64;
+        let mut next = move |m: u64| {
+            x = x.wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(17) ^ 0x9e37;
+            x % m
+        };
+        for _ in 0..500 {
+            let mut list = || {
+                let n = next(30);
+                let mut v: Vec<u64> = (0..n).map(|_| next(40)).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let (a, b) = (list(), list());
+            let mut got = Vec::new();
+            only_in_one(&a, &b, |v| got.push(v));
+            let (a, b): (std::collections::BTreeSet<u64>, _) =
+                (a.into_iter().collect(), b.into_iter().collect());
+            assert_eq!(got, a.symmetric_difference(&b).copied().collect::<Vec<_>>());
+        }
+    }
+
+    /// `cargo test --release -p strata-gpu owed_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn owed_cost() {
+        for n in [32u64, 256] {
+            let mut cache = TextureCache::new();
+            cache.lookup_on = true;
+            let words = desc(64, 64, 0).encode();
+            let owed: Vec<LateWriteBack> = (0..n)
+                .map(|i| {
+                    let mut d = desc(64, 64, 0);
+                    d.base_address = 0x10_0000 + (i * 37 % n) * 0x1_0000;
+                    LateWriteBack {
+                        key: key(&d.encode(), None),
+                        words,
+                        depth: None,
+                        base: d.base_address,
+                        len: 0x4000,
+                        tight_len: 0x4000,
+                        epoch: i,
+                    }
+                })
+                .collect();
+            // As it was: a new set of them all, and what two sets differ in.
+            type Set = strata_shader::fast_hash::HashSet<(TextureKey, u64, u64)>;
+            let mut told = Set::default();
+            let t = std::time::Instant::now();
+            for _ in 0..2000 {
+                let now: Set = owed
+                    .iter()
+                    .map(|w| (w.key, w.base, w.len.max(w.tight_len)))
+                    .collect();
+                for x in told.symmetric_difference(&now) {
+                    std::hint::black_box(x);
+                }
+                told = now;
+            }
+            let old = t.elapsed() / 2000;
+            cache.late_write_backs = owed;
+            cache.touch_owed_changes();
+            let t = std::time::Instant::now();
+            for _ in 0..2000 {
+                cache.touch_owed_changes();
+            }
+            println!(
+                "{n} owed: sets {old:?}, sorted lists {:?}",
+                t.elapsed() / 2000
+            );
+            cache.late_write_backs.clear();
         }
     }
 
@@ -8492,6 +9118,7 @@ mod streaming_budget_and_eviction_tests {
             first_level: 0,
             levels: 1,
             resource_mips: 0,
+            tight_rows: false,
         };
         let bytes = vec![0xABu8; 4096];
         let k_base = surface_cache_key(&base_model, &bytes);
@@ -8908,6 +9535,7 @@ mod streaming_budget_and_eviction_tests {
         let depth = d.encode();
         let mut s = d;
         s.format = 5;
+        s.select = [Select::Zero, Select::X, Select::Zero, Select::One];
         let stencil = s.encode();
         let read = |_: u64, len: usize| Some(mem.lock().unwrap()[..len].to_vec());
         let write = |_: u64, bytes: &[u8]| {
@@ -8931,9 +9559,75 @@ mod streaming_budget_and_eviction_tests {
             cache.flush_write_backs(&runner).unwrap();
             cache.texture(&runner, stencil, false, &read).unwrap();
             let img = cache.image(&stencil).unwrap();
+            assert_eq!(img.components.g, vk::ComponentSwizzle::R, "read as .g");
             let got = runner.read_image(img, 8 * 8 * 4).unwrap();
             assert_eq!(u32::from_le_bytes(got[..4].try_into().unwrap()), value);
         }
+        cache.destroy(&runner);
+    }
+
+    /// Run G311: the title stores its pixels' marks to a target's stencil plane
+    /// and reads them back in green. They are what is read, whether the target
+    /// was drawn to since or not, until its stencil is written itself.
+    #[test]
+    fn marks_stored_to_a_stencil_plane_are_read_back() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let (mut cache, mem, d) = alias_fixture(7);
+        let depth = d.encode();
+        let mut s = d;
+        s.format = 5;
+        s.select = [Select::X, Select::Zero, Select::Zero, Select::One];
+        let stored = s.encode();
+        s.select = [Select::Zero, Select::X, Select::Zero, Select::One];
+        let marks = s.encode();
+        let read = |_: u64, len: usize| Some(mem.lock().unwrap()[..len].to_vec());
+        let write = |_: u64, bytes: &[u8]| {
+            mem.lock().unwrap()[..bytes.len()].copy_from_slice(bytes);
+            true
+        };
+        let d32 = Some(vk::Format::D32_SFLOAT_S8_UINT);
+        let clear = |cache: &mut TextureCache, stencil: bool, value: u32| {
+            cache
+                .clear_aspects(
+                    &runner, depth, d32, true, stencil, [0; 4], 0.5, value, &write, &read,
+                )
+                .unwrap();
+        };
+        let seen = |cache: &mut TextureCache| {
+            let view = cache.texture(&runner, marks, false, &read).unwrap();
+            // Through the picture's own view: green holds the marks.
+            let img = cache
+                .textures
+                .values()
+                .flat_map(|e| [Some(&e.image), e.image.swizzled.as_deref()])
+                .flatten()
+                .find(|i| i.view == view)
+                .unwrap();
+            assert_eq!(img.components.g, vk::ComponentSwizzle::R, "read as .g");
+            let whole = cache.textures.values().find(|e| e.image.image == img.image);
+            let got = runner.read_image(&whole.unwrap().image, 8 * 8 * 4).unwrap();
+            u32::from_le_bytes(got[..4].try_into().unwrap())
+        };
+        clear(&mut cache, true, 0);
+        assert_eq!(seen(&mut cache), 0);
+        for (value, paid) in [(4u32, false), (9, false), (12, true)] {
+            // (Bound as a program's storage image, which is what makes it one.)
+            cache.texture(&runner, stored, true, &read).unwrap();
+            cache
+                .clear(&runner, stored, None, [value; 4], 0.0, 0, &write, &read)
+                .unwrap();
+            assert_eq!(seen(&mut cache), value);
+            // The target's depth, not its stencil.
+            clear(&mut cache, false, 0);
+            if paid {
+                cache.flush_write_backs(&runner).unwrap();
+            }
+            assert_eq!(seen(&mut cache), value, "paid {paid}");
+        }
+        clear(&mut cache, true, 3);
+        assert_eq!(seen(&mut cache), 3);
         cache.destroy(&runner);
     }
 
@@ -9247,6 +9941,112 @@ mod streaming_budget_and_eviction_tests {
         cache.destroy(&runner);
     }
 
+    /// The sun shadows' nearest and farthest caster pyramid: 160x640, eight
+    /// levels, the first four read (as four) to make the rest, then all
+    /// eight read. Run G307 read zeros in level 0 of the eight: every tile
+    /// that asked it was taken to be behind a caster (square dark hair).
+    #[test]
+    fn a_chain_read_short_then_long_holds_its_first_level() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        const LEVELS: u32 = 8;
+        let (_, _, mut d) = alias_fixture(71);
+        (d.width, d.height, d.sw_mode) = (160, 640, 0);
+        let mem = std::sync::Arc::new(std::sync::Mutex::new(vec![0u8; 0x40_0000]));
+        let base = d.base_address;
+        let get = {
+            let mem = std::sync::Arc::clone(&mem);
+            move |addr: u64, len: usize| {
+                let at = (addr - base) as usize;
+                Some(mem.lock().unwrap()[at..at + len].to_vec())
+            }
+        };
+        let put = {
+            let mem = std::sync::Arc::clone(&mem);
+            move |addr: u64, bytes: &[u8]| {
+                let at = (addr - base) as usize;
+                mem.lock().unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
+                true
+            }
+        };
+        // Which frames also pay what is owed, and when.
+        for (paid, tight) in [
+            (0u32, 0),
+            (1, 0),
+            (2, 0),
+            (0, TRAILER_TIGHT_ROWS),
+            (1, 0x200),
+        ] {
+            let mut cache = TextureCache::new();
+            cache.title_paths = true;
+            let (g, p) = (get.clone(), put.clone());
+            cache.defer_write_backs(
+                std::sync::Arc::new(move |_, addr, len| g(addr, len)),
+                std::sync::Arc::new(move |_, addr, bytes| p(addr, bytes)),
+            );
+            let tagged = |d: ImageDescriptor| {
+                let mut w = d.encode();
+                w[5] = TRAILER_MAGIC | tight;
+                w
+            };
+            let chain = |last: u8| {
+                let mut c = d;
+                (c.base_level, c.last_level) = (0, last);
+                tagged(c)
+            };
+            let (short, long) = (chain(3), chain(LEVELS as u8 - 1));
+            let model = TextureCache::model(&long, None).unwrap();
+            let level = |m: u32| {
+                let mut one = d;
+                one.base_address = base + model.level_offset(m).unwrap() as u64;
+                (one.width, one.height) = (160 >> m, 640 >> m);
+                (one.base_level, one.last_level) = (0, 0);
+                tagged(one)
+            };
+            for frame in 1..8u32 {
+                let value = |m: u32| (frame * 16 + m) as f32;
+                let write = |cache: &mut TextureCache, m: u32| {
+                    let bits = [value(m).to_bits(); 4];
+                    cache.texture(&runner, level(m), true, &get).unwrap();
+                    cache
+                        .clear(&runner, level(m), None, bits, 0.0, 0, &put, &get)
+                        .unwrap();
+                };
+                (0..4).for_each(|m| write(&mut cache, m));
+                if paid == 1 && frame % 2 == 0 {
+                    cache.flush_write_backs(&runner).unwrap();
+                }
+                cache.texture(&runner, short, false, &get).unwrap();
+                (4..LEVELS).for_each(|m| write(&mut cache, m));
+                if paid == 2 && frame % 2 == 0 {
+                    cache.flush_write_backs(&runner).unwrap();
+                }
+                for (chain, levels) in [(long, LEVELS), (short, 4)] {
+                    let view = cache.texture(&runner, chain, false, &get).unwrap();
+                    cache.settle_uploads(&runner).unwrap();
+                    let img = cache.image(&chain).expect("the chain has an image");
+                    let what = format!("paid {paid} tight {tight:x} frame {frame} of {levels}");
+                    assert_eq!(img.view_for(ImageDim::D2), Some(view), "{what}");
+                    let texels = |m: u32| (160usize >> m) * (640usize >> m);
+                    let all: usize = (0..levels).map(texels).sum();
+                    let got = runner.read_image_levels(img, all * 8, 1).unwrap();
+                    let mut at = 0;
+                    for m in 0..levels {
+                        let part = &got[at..at + texels(m) * 8];
+                        let bits = value(m).to_bits();
+                        let half = (((bits >> 23) - 112) << 10 | (bits >> 13) & 1023) as u16;
+                        let wanted = half.to_le_bytes();
+                        let off = part.chunks(2).filter(|c| *c != wanted).count();
+                        assert_eq!(off, 0, "{what} level {m}: {off} channels differ");
+                        at += part.len();
+                    }
+                }
+            }
+            cache.destroy(&runner);
+        }
+    }
+
     /// `format`'s texels are `size` bytes: one f32, or four halves.
     fn levels_one_by_one(format: u16, size: usize) {
         let Ok(runner) = ComputeRunner::new() else {
@@ -9380,6 +10180,36 @@ mod streaming_budget_and_eviction_tests {
         }
     }
 
+    /// Run G299 ended on an upload listed for an image that had been replaced.
+    #[test]
+    fn an_image_replaced_during_its_upload_leaves_no_upload_listed() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut d = ImageDescriptor::decode([0; 8]);
+        (d.width, d.height, d.sw_mode, d.format) = (512, 512, 0, 56);
+        d.kind = ImageKind::Tex2D;
+        d.depth = 1;
+        d.base_address = 0x10_0000;
+        d.select = [Select::X, Select::Y, Select::Z, Select::W];
+        let words = d.encode();
+        let mut cache = TextureCache::new();
+        let read = |_: u64, len: usize| Some(vec![9u8; len]);
+        cache.texture(&runner, words, false, &read).unwrap();
+        let k = key(&words, None);
+        assert!(cache.textures[&k].pending.is_some(), "nothing to test");
+        cache.drop_replaced(&runner, k);
+        assert_eq!((cache.pending_uploads(), cache.pending_bytes), (0, 0));
+        assert!(cache.by_base.values().flatten().all(|e| e.0 != k));
+        cache.maintain_streaming(&runner);
+        // In the title's run the first draw already reads the texture.
+        cache.title_paths = true;
+        let view = cache.texture(&runner, words, false, &read).unwrap();
+        assert!(cache.textures[&k].pending.is_none());
+        assert_eq!(cache.textures[&k].image.view, view);
+        cache.destroy(&runner);
+    }
+
     #[test]
     fn sampling_deferred_render_target_under_alias_key_reuses_vram_without_flush() {
         let Ok(runner) = ComputeRunner::new() else {
@@ -9450,6 +10280,85 @@ mod streaming_budget_and_eviction_tests {
         assert_eq!(reads.get(), reads_before_srv);
         assert_eq!(writes.get(), 0);
         assert_eq!(cache.late_write_back_count(), 1);
+        cache.destroy(&runner);
+    }
+
+    /// Three slices of an array of six written through a view of their own
+    /// (it starts at the fourth's address) are read in the whole array, and
+    /// the array's in the view, without the CPU: the view's were dropped as
+    /// another resource's, or paid with a wait (run G311).
+    #[test]
+    fn slices_written_through_another_view_are_read_without_the_cpu() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let words = |base: u64, layers: u32| {
+            let mut d = ImageDescriptor::decode([0; 8]);
+            (d.width, d.height, d.sw_mode, d.format) = (64, 64, 0, 56);
+            d.kind = ImageKind::Tex2DArray;
+            d.depth = layers;
+            d.base_address = base;
+            d.select = [Select::X, Select::Y, Select::Z, Select::W];
+            let mut w = d.encode();
+            w[5] = TRAILER_MAGIC;
+            w
+        };
+        const BASE: u64 = 0x10_0000;
+        const SLICE: u64 = 64 * 64 * 4;
+        let (whole, part) = (words(BASE, 6), words(BASE + 3 * SLICE, 3));
+        let mem = std::sync::Arc::new(std::sync::Mutex::new(vec![0u8; 6 * SLICE as usize]));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut cache = TextureCache::new();
+        cache.title_paths = true;
+        let (mem_r, mem_w, n) = (mem.clone(), mem.clone(), writes.clone());
+        cache.defer_write_backs(
+            std::sync::Arc::new(move |_, at, len| {
+                let at = (at - BASE) as usize;
+                Some(mem_r.lock().unwrap()[at..at + len].to_vec())
+            }),
+            std::sync::Arc::new(move |_, at, bytes| {
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let at = (at - BASE) as usize;
+                mem_w.lock().unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
+                true
+            }),
+        );
+        let read = |at: u64, len: usize| {
+            let at = (at - BASE) as usize;
+            Some(mem.lock().unwrap()[at..at + len].to_vec())
+        };
+        let write = |_: u64, _: &[u8]| -> bool { panic!("put off") };
+        let one = 1.0f32.to_bits();
+        let (red, green) = ([one, 0, 0, one], [0, one, 0, one]);
+        let clear = |cache: &mut TextureCache, w, color| {
+            cache
+                .clear(&runner, w, None, color, 1.0, 0, &write, &read)
+                .unwrap();
+        };
+        let first = |cache: &mut TextureCache, w: [u32; 8]| {
+            cache
+                .texture_dim(&runner, w, false, ImageDim::D2Array, &read)
+                .unwrap();
+            let image = &cache.textures[&key(&w, None)].image;
+            let bytes = SLICE as usize * image.shape.layers() as usize;
+            let texels = runner.read_image_levels(image, bytes, 1).unwrap();
+            texels
+                .chunks_exact(SLICE as usize)
+                .map(|s| u32::from_le_bytes(s[..4].try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let (r, g) = (0xff00_00ff, 0xff00_ff00);
+        // The first time the view's image is made, from title memory.
+        clear(&mut cache, whole, red);
+        clear(&mut cache, part, green);
+        for _ in 0..2 {
+            let paid = writes.load(std::sync::atomic::Ordering::Relaxed);
+            clear(&mut cache, whole, red);
+            assert_eq!(first(&mut cache, part), [r; 3]);
+            clear(&mut cache, part, green);
+            assert_eq!(first(&mut cache, whole), [r, r, r, g, g, g]);
+            assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), paid);
+        }
         cache.destroy(&runner);
     }
 }
@@ -9553,6 +10462,7 @@ pub mod bind_stats {
     static CONTAINER_PATCHES: AtomicU64 = AtomicU64::new(0);
     static FREED_DROPPED: AtomicU64 = AtomicU64::new(0);
     static GPU_LANDED: AtomicU64 = AtomicU64::new(0);
+    static LANDING_WAITS: AtomicU64 = AtomicU64::new(0);
 
     static BATCHED: AtomicU64 = AtomicU64::new(0);
     static OWED_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -9567,7 +10477,18 @@ pub mod bind_stats {
         BATCHED.fetch_add(n, Relaxed);
     }
 
+    /// Texture reads that waited for an image landed where they read.
+    pub(crate) fn landing_waits(n: u64) {
+        LANDING_WAITS.fetch_add(n, Relaxed);
+    }
+
     /// Owed images landed in title memory on the GPU.
+    static SLICES: AtomicU64 = AtomicU64::new(0);
+    /// Slices brought from one view of an array into another.
+    pub(crate) fn slice_copied() {
+        SLICES.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn gpu_landed(n: u64) {
         GPU_LANDED.fetch_add(n, Relaxed);
     }
@@ -9622,7 +10543,7 @@ pub mod bind_stats {
     /// Since the last call: reads (re-reads), MiB, read ms, GPU checks, check ms.
     pub fn take() -> String {
         format!(
-            "texture reads {} ({} again), {} MiB in {} ms; {} GPU checks, re-checks {} ms; wb_flush {} ({} ms), alias-dropped {}, alias views {}, container patches {}, freed-dropped {}, gpu-landed {}, batched read-backs {}, GPU copies from owed {}; phases(dirty/watch/ovl={}ms/{}ms/{}ms); {} unchanged by the watch, read again: {} unwatched / {} dirty / {} GPU store / {} written; raw-store runs so far {}; draw passes run ahead {} in {} groups (ended by targets/barrier/work/submit: {:?})",
+            "texture reads {} ({} again), {} MiB in {} ms; {} GPU checks, re-checks {} ms; wb_flush {} ({} ms), alias-dropped {}, alias views {}, container patches {}, freed-dropped {}, gpu-landed {} ({} reads waited for one), batched read-backs {}, GPU copies from owed {}, of slices {}; phases(dirty/watch/ovl={}ms/{}ms/{}ms); {} unchanged by the watch, read again: {} unwatched / {} dirty / {} GPU store / {} written; raw-store runs so far {}; draw passes run ahead {} in {} groups (ended by targets/barrier/work/submit: {:?})",
             READS.swap(0, Relaxed),
             REREADS.swap(0, Relaxed),
             BYTES.swap(0, Relaxed) >> 20,
@@ -9636,8 +10557,10 @@ pub mod bind_stats {
             CONTAINER_PATCHES.swap(0, Relaxed),
             FREED_DROPPED.swap(0, Relaxed),
             GPU_LANDED.swap(0, Relaxed),
+            LANDING_WAITS.swap(0, Relaxed),
             BATCHED.swap(0, Relaxed),
             OWED_COPIES.swap(0, Relaxed),
+            SLICES.swap(0, Relaxed),
             PHASE_US[0].swap(0, Relaxed) / 1000,
             PHASE_US[1].swap(0, Relaxed) / 1000,
             PHASE_US[2].swap(0, Relaxed) / 1000,

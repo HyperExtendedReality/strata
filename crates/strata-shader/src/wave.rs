@@ -217,6 +217,32 @@ pub fn console_wave(words: &[u32]) -> u32 {
         .unwrap_or(0)
 }
 
+/// Whether a graphics program is wave32 by its own instructions: it saves or
+/// writes EXEC as one 32-bit register. Its container's flag is not carried to
+/// the pixel stage, and taken for a pair, a mask is lost when the register
+/// next to it is written.
+pub fn masks_are_one_register(words: &[u32], program: &[DecodedInst]) -> bool {
+    const EXEC_LO: u32 = 126;
+    let (mut low, mut pair) = (false, false);
+    for w in program.iter().filter_map(|d| words.get(d.pc)) {
+        // SOP1: 0x17d at bit 23, SDST 16-22, OP 8-15.
+        if w >> 23 == 0x17d {
+            let (op, dst) = (w >> 8 & 0xff, w >> 16 & 0x7f);
+            match op {
+                // s_{and,or,xor,..}_saveexec_b64, s_andn{1,2}_wrexec_b64
+                0x24..=0x2b | 0x37..=0x3a => pair = true,
+                // Their b32 forms.
+                0x3c..=0x47 => low = true,
+                // s_mov, s_cmov, s_not, s_wqm: b32 even, b64 odd.
+                0x03 | 0x05 | 0x07 | 0x09 => low |= dst == EXEC_LO,
+                0x04 | 0x06 | 0x08 | 0x0a => pair |= dst == EXEC_LO,
+                _ => {}
+            }
+        }
+    }
+    low && !pair
+}
+
 /// Strategy for lowering console Wave64 shaders onto 32-lane host GPUs (or
 /// Wave32 shaders onto 64-lane AMD GPUs).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +546,22 @@ pub fn prove_lds_safety(program: &[DecodedInst]) -> LdsAliasProof {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// EXEC saved or written as one register marks a wave32 program, as a
+    /// pair a wave64 one; neither tells nothing.
+    #[test]
+    fn a_program_tells_its_mask_width() {
+        let end = crate::rdna2::encode::s_endpgm();
+        let one = |words: &[u32]| {
+            masks_are_one_register(words, &crate::rdna2::decode_program(words).unwrap())
+        };
+        // s_or_saveexec_b32 s1, -1 ; s_mov_b32 exec_lo, s1
+        assert!(one(&[0xbe81_3dc1, end]));
+        assert!(one(&[0xbefe_0301, end]));
+        // s_or_saveexec_b64 s[2:3], -1
+        assert!(!one(&[0xbe82_25c1, end]));
+        assert!(!one(&[0xbe82_25c1, 0xbefe_0302, end]));
+        assert!(!one(&[end]));
+    }
 
     #[test]
     fn half_wave_mask_partitions_wave64_cleanly() {

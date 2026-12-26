@@ -776,6 +776,8 @@ pub enum Inst {
         dst: u8,
         addr_vgpr: u8,
         rsrc_sgpr: u8,
+        /// Whether the node pointer has 64 bits (`image_bvh64_intersect_ray`).
+        wide: bool,
     },
     /// `image_get_resinfo` — query texture dimensions & mip count.
     ImageGetResInfo {
@@ -2644,6 +2646,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
                     dst,
                     addr_vgpr,
                     rsrc_sgpr,
+                    wide: op == 0xe7,
                 },
                 _ => unlowered(Encoding::Mimg, op, w, pc)?,
             }

@@ -10,14 +10,14 @@
 //! | at | what |
 //! | --- | --- |
 //! | 0 | header: `'SBVH'`, version, used bytes (u64), node count, root pointer, kind, primitive count, root bounds (min xyz, max xyz) — 64 bytes |
-//! | 64.. | 4-wide box nodes, 128 bytes: child pointers `[u32; 4]`, child `i`'s min at `16 + 12i`, max at `64 + 12i` (the offsets the SPIR-V lowering loads), 16 bytes padding |
-//! | .. | leaves: triangles (64 bytes: three vertices, geometry index, primitive index, flags), AABBs (64 bytes: min, max, geometry, primitive), instances (128 bytes: bottom level address, world-to-object and object-to-world 3x4, ID/mask, contribution/flags) |
+//! | 64.. | 4-wide box nodes, 128 bytes, as the console's (`strata_shader::bvh`): child pointers `[u32; 4]`, child `i`'s min at `16 + 24i`, max at `28 + 24i`, 16 bytes of our own ([`strata_shader::bvh::Box32Meta`]) |
+//! | .. | leaves: triangles (64 bytes: three vertices, geometry index, primitive index, flags, and at 60 the byte that names the corners of the two weights), AABBs (64 bytes: min, max, geometry, primitive), instances (128 bytes: bottom level address, world-to-object and object-to-world 3x4, ID/mask, contribution/flags) |
 //!
 //! Child pointers follow the RDNA2 convention of a node pointer: the byte
 //! offset from the base divided by 8, with the node type in the low three
 //! bits (0 triangle, 5 box, 6 instance, 7 procedural); `u32::MAX` is empty.
-//! The translated intersection instruction takes absolute node addresses,
-//! so traversal code adds the base back (`base + (ptr & !7) * 8`).
+//! The header and the instance leaves are Strata's own: a program of the
+//! title's walks what the title's builder made (`crate::bvh_builder`).
 
 use strata_gpu::thin_list::{AccelBuild, AccelGeometry};
 
@@ -279,7 +279,9 @@ fn leaves_of_geometry(
                 bytes.extend_from_slice(&geom_index.to_le_bytes());
                 bytes.extend_from_slice(&(t as u32).to_le_bytes());
                 bytes.extend_from_slice(&u32::from(opaque).to_le_bytes());
-                bytes.resize(TRIANGLE_BYTES as usize, 0);
+                bytes.resize(TRIANGLE_BYTES as usize - 4, 0);
+                // The weights are those of corners 1 and 2.
+                bytes.extend_from_slice(&(1u32 | 2 << 2).to_le_bytes());
                 out.push(Leaf {
                     bounds,
                     kind: TYPE_TRIANGLE,
@@ -344,13 +346,31 @@ fn leaves_of_instances(
         }
         let rb = f32s(&h[32..56]);
         let mut bounds = Aabb::EMPTY;
-        for c in 0..8 {
-            let p = [
-                if c & 1 == 0 { rb[0] } else { rb[3] },
-                if c & 2 == 0 { rb[1] } else { rb[4] },
-                if c & 4 == 0 { rb[2] } else { rb[5] },
-            ];
-            bounds.grow(transform(&xf, p));
+        let mut hold = |b: &[f32]| {
+            for c in 0..8 {
+                let p = [
+                    if c & 1 == 0 { b[0] } else { b[3] },
+                    if c & 2 == 0 { b[1] } else { b[4] },
+                    if c & 4 == 0 { b[2] } else { b[5] },
+                ];
+                bounds.grow(transform(&xf, p));
+            }
+        };
+        // The boxes of the root's children, turned, take less room than the
+        // root's own: a turned box around a turned box is mostly air.
+        let root = u32::from_le_bytes(h[20..24].try_into().unwrap());
+        let inside = (root == (HEADER_BYTES / 8) as u32 | TYPE_BOX)
+            .then(|| (mem.read)(blas + HEADER_BYTES, 112))
+            .flatten();
+        match inside {
+            Some(n) => {
+                for c in 0..4 {
+                    if n[4 * c..4 * c + 4] != INVALID.to_le_bytes() {
+                        hold(&f32s(&n[16 + 24 * c..40 + 24 * c]));
+                    }
+                }
+            }
+            None => hold(&rb),
         }
         let mut bytes = Vec::with_capacity(INSTANCE_BYTES as usize);
         bytes.extend_from_slice(&blas.to_le_bytes());
@@ -387,126 +407,447 @@ impl Node {
     }
 }
 
-/// Number of spatial bins used by the Surface Area Heuristic (SAH) splitter.
-const SAH_BINS: usize = 8;
+/// Bins an axis is cut into for a split.
+const SAH_BINS: usize = 16;
+/// Up to this many leaves every split of every axis is tried.
+const SWEEP_MOST: usize = 24;
+/// From this many leaves on, the groups of a node are built side by side.
+const PARALLEL_LEAST: usize = 4096;
 
-/// Splits `items` along the longest centroid-bounds axis using an 8-bin Surface
-/// Area Heuristic (SAH), falling back to a median-centroid split on degenerate
-/// or equal centroids.
-fn split(leaves: &[Leaf], items: &mut [usize]) -> usize {
-    if items.len() <= 2 {
-        return items.len() / 2;
-    }
-    let mut cb = Aabb::EMPTY;
-    for &i in items.iter() {
-        cb.grow(leaves[i].bounds.centroid());
-    }
-    let axis = (0..3)
-        .max_by(|&a, &b| {
-            (cb.max[a] - cb.min[a])
-                .partial_cmp(&(cb.max[b] - cb.min[b]))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(0);
-    let extent = cb.max[axis] - cb.min[axis];
-    if extent.is_finite() && extent > f32::EPSILON {
-        let scale = SAH_BINS as f32 / extent;
-        let bin_of = |leaf_idx: usize| -> usize {
-            let c = leaves[leaf_idx].bounds.centroid()[axis];
-            (((c - cb.min[axis]) * scale).max(0.0) as usize).min(SAH_BINS - 1)
-        };
-        let mut bin_bounds = [Aabb::EMPTY; SAH_BINS];
-        let mut bin_counts = [0usize; SAH_BINS];
-        for &i in items.iter() {
-            let b = bin_of(i);
-            bin_counts[b] += 1;
-            bin_bounds[b] = bin_bounds[b].union(&leaves[i].bounds);
-        }
-        let mut left_area = [0.0f32; SAH_BINS - 1];
-        let mut left_count = [0usize; SAH_BINS - 1];
-        let mut acc_bounds = Aabb::EMPTY;
-        let mut acc_count = 0usize;
-        for s in 0..(SAH_BINS - 1) {
-            if bin_counts[s] > 0 {
-                acc_bounds = acc_bounds.union(&bin_bounds[s]);
-                acc_count += bin_counts[s];
-            }
-            left_count[s] = acc_count;
-            left_area[s] = if acc_count > 0 {
-                acc_bounds.surface_area()
-            } else {
-                0.0
-            };
-        }
-        let mut best_cost = f32::INFINITY;
-        let mut best_split = None;
-        let mut acc_bounds = Aabb::EMPTY;
-        let mut acc_count = 0usize;
-        for s in (0..(SAH_BINS - 1)).rev() {
-            let r = s + 1;
-            if bin_counts[r] > 0 {
-                acc_bounds = acc_bounds.union(&bin_bounds[r]);
-                acc_count += bin_counts[r];
-            }
-            let lc = left_count[s];
-            if lc == 0 || acc_count == 0 {
-                continue;
-            }
-            let cost = left_area[s] * (lc as f32) + acc_bounds.surface_area() * (acc_count as f32);
-            if cost < best_cost {
-                best_cost = cost;
-                best_split = Some(s);
-            }
-        }
-        if let Some(split_bin) = best_split {
-            let mut left = 0usize;
-            let mut right = items.len();
-            while left < right {
-                if bin_of(items[left]) <= split_bin {
-                    left += 1;
-                } else {
-                    right -= 1;
-                    items.swap(left, right);
-                }
-            }
-            if left > 0 && left < items.len() {
-                return left;
-            }
-        }
-    }
-    items.sort_by(|&a, &b| {
-        leaves[a].bounds.centroid()[axis]
-            .partial_cmp(&leaves[b].bounds.centroid()[axis])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    items.len() / 2
+/// Bounds in the form the splits work on: four lanes, which the compiler
+/// turns into one SSE minimum and one maximum a leaf.
+#[derive(Clone, Copy)]
+struct Bounds4 {
+    min: [f32; 4],
+    max: [f32; 4],
 }
 
-/// A 4-wide tree over `items`: up to four groups, each split recursively.
-fn build_node(leaves: &[Leaf], items: &mut [usize]) -> Node {
-    if items.len() == 1 {
-        return Node::Leaf(items[0]);
+impl Bounds4 {
+    const EMPTY: Bounds4 = Bounds4 {
+        min: [f32::INFINITY; 4],
+        max: [f32::NEG_INFINITY; 4],
+    };
+
+    #[inline]
+    fn add(&mut self, o: &Bounds4) {
+        for a in 0..4 {
+            self.min[a] = if o.min[a] < self.min[a] {
+                o.min[a]
+            } else {
+                self.min[a]
+            };
+            self.max[a] = if o.max[a] > self.max[a] {
+                o.max[a]
+            } else {
+                self.max[a]
+            };
+        }
     }
-    let mut groups: Vec<&mut [usize]> = vec![items];
-    while groups.len() < 4 {
-        let Some((gi, _)) = groups
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| g.len() > 1)
-            .max_by_key(|(_, g)| g.len())
+
+    /// Half the surface; 0 when empty.
+    #[inline]
+    fn area(&self) -> f32 {
+        let d: [f32; 3] = std::array::from_fn(|a| (self.max[a] - self.min[a]).max(0.0));
+        d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
+    }
+}
+
+/// A leaf as the splits see it.
+#[derive(Clone, Copy)]
+struct Item {
+    bounds: Bounds4,
+    /// Twice the middle.
+    mid: [f32; 4],
+    leaf: usize,
+}
+
+impl Item {
+    fn of(leaf: usize, b: &Aabb) -> Self {
+        let four = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+        let bounds = Bounds4 {
+            min: four(b.min),
+            max: four(b.max),
+        };
+        Self {
+            bounds,
+            mid: std::array::from_fn(|a| bounds.min[a] + bounds.max[a]),
+            leaf,
+        }
+    }
+}
+
+/// Splits `items` in two where the surface area heuristic (the chance a ray
+/// meets a half times the leaves in it) is least: every place on every axis
+/// for a few items, [`SAH_BINS`] bins on every axis for many. Returns the
+/// first half's length; items that all lie in one spot are cut in the middle.
+fn split(items: &mut [Item]) -> usize {
+    let n = items.len();
+    if n <= 2 {
+        return n / 2;
+    }
+    if n <= SWEEP_MOST {
+        return sweep(items);
+    }
+    let (mut low, mut high) = ([f32::INFINITY; 4], [f32::NEG_INFINITY; 4]);
+    for i in items.iter() {
+        for a in 0..4 {
+            low[a] = low[a].min(i.mid[a]);
+            high[a] = high[a].max(i.mid[a]);
+        }
+    }
+    let scale: [f32; 4] = std::array::from_fn(|a| {
+        let extent = high[a] - low[a];
+        if extent.is_finite() && extent > f32::EPSILON {
+            SAH_BINS as f32 / extent
+        } else {
+            0.0
+        }
+    });
+    let bin = |i: &Item, a: usize| (((i.mid[a] - low[a]) * scale[a]) as usize).min(SAH_BINS - 1);
+    let mut bins = [[(Bounds4::EMPTY, 0u32); SAH_BINS]; 3];
+    for i in items.iter() {
+        for (a, bins) in bins.iter_mut().enumerate() {
+            let b = &mut bins[bin(i, a)];
+            b.0.add(&i.bounds);
+            b.1 += 1;
+        }
+    }
+    // (cost, axis, last bin of the first half)
+    let mut best = (f32::INFINITY, 0, 0);
+    for (a, bins) in bins.iter().enumerate() {
+        if scale[a] == 0.0 {
+            continue;
+        }
+        let mut first = [0.0f32; SAH_BINS];
+        let (mut acc, mut count) = (Bounds4::EMPTY, 0);
+        for (cost, (b, c)) in first.iter_mut().zip(bins) {
+            acc.add(b);
+            count += c;
+            *cost = if count == 0 {
+                f32::INFINITY
+            } else {
+                acc.area() * count as f32
+            };
+        }
+        let (mut acc, mut count) = (Bounds4::EMPTY, 0);
+        for k in (1..SAH_BINS).rev() {
+            acc.add(&bins[k].0);
+            count += bins[k].1;
+            if count > 0 {
+                let cost = first[k - 1] + acc.area() * count as f32;
+                if cost < best.0 {
+                    best = (cost, a, k - 1);
+                }
+            }
+        }
+    }
+    if best.0.is_finite() {
+        let (mut left, mut right) = (0, n);
+        while left < right {
+            if bin(&items[left], best.1) <= best.2 {
+                left += 1;
+            } else {
+                right -= 1;
+                items.swap(left, right);
+            }
+        }
+        if left > 0 && left < n {
+            return left;
+        }
+    }
+    n / 2
+}
+
+/// [`split`] over every place on every axis.
+fn sweep(items: &mut [Item]) -> usize {
+    let n = items.len();
+    let mut best = (f32::INFINITY, 0, n / 2);
+    let mut last = 0;
+    for a in 0..3 {
+        items.sort_unstable_by(|x, y| x.mid[a].total_cmp(&y.mid[a]).then(x.leaf.cmp(&y.leaf)));
+        last = a;
+        let mut first = [0.0f32; SWEEP_MOST];
+        let mut acc = Bounds4::EMPTY;
+        for (k, i) in items.iter().enumerate() {
+            acc.add(&i.bounds);
+            first[k] = acc.area() * (k + 1) as f32;
+        }
+        let mut acc = Bounds4::EMPTY;
+        for k in (1..n).rev() {
+            acc.add(&items[k].bounds);
+            let cost = first[k - 1] + acc.area() * (n - k) as f32;
+            // Of splits as good, the one nearer the middle: things in one spot
+            // would peel off one by one.
+            let uneven = |k: usize| (2 * k).abs_diff(n);
+            if cost < best.0 * 0.9999 || cost <= best.0 && uneven(k) < uneven(best.2) {
+                best = (cost, a, k);
+            }
+        }
+    }
+    if best.1 != last {
+        let a = best.1;
+        items.sort_unstable_by(|x, y| x.mid[a].total_cmp(&y.mid[a]).then(x.leaf.cmp(&y.leaf)));
+    }
+    best.2
+}
+
+fn bounds_of(items: &[Item]) -> Bounds4 {
+    let mut b = Bounds4::EMPTY;
+    for i in items {
+        b.add(&i.bounds);
+    }
+    b
+}
+
+/// The tree over all of `leaves`: split in two from the top ([`split`]), its
+/// costly parts moved to where they cost least if it is `kept` ([`reinsert`]),
+/// then made four-wide ([`widen`]).
+fn tree(leaves: &[Leaf], kept: bool) -> Node {
+    let mut items: Vec<Item> = leaves
+        .iter()
+        .enumerate()
+        .map(|(k, l)| Item::of(k, &l.bounds))
+        .collect();
+    let mut nodes = vec![Pair::EMPTY; 2 * items.len() - 1];
+    halve(&mut items, &mut nodes, 0, NONE);
+    if kept {
+        reinsert(&mut nodes);
+    }
+    widen(&nodes, 0)
+}
+
+const NONE: u32 = u32::MAX;
+
+/// A node of the two-wide tree: with two children, or a leaf.
+#[derive(Clone, Copy)]
+struct Pair {
+    bounds: Bounds4,
+    parent: u32,
+    kids: [u32; 2],
+    /// The leaf's index; [`NONE`] for a node with children.
+    leaf: u32,
+}
+
+impl Pair {
+    const EMPTY: Pair = Pair {
+        bounds: Bounds4::EMPTY,
+        parent: NONE,
+        kids: [NONE; 2],
+        leaf: NONE,
+    };
+}
+
+/// The two-wide tree over `items` in `nodes`, the first of which is node `at`
+/// of the whole: `n` items take `2n - 1` in a row, so parts are built side by
+/// side.
+fn halve(items: &mut [Item], nodes: &mut [Pair], at: u32, parent: u32) {
+    let (own, rest) = nodes.split_first_mut().expect("a node an item");
+    own.parent = parent;
+    if let [only] = items {
+        own.bounds = only.bounds;
+        own.leaf = only.leaf as u32;
+        return;
+    }
+    own.bounds = bounds_of(items);
+    let many = items.len();
+    let mid = split(items);
+    let (a, b) = items.split_at_mut(mid);
+    let (left, right) = rest.split_at_mut(2 * mid - 1);
+    own.kids = [at + 1, at + 2 * mid as u32];
+    let [ka, kb] = own.kids;
+    if many >= PARALLEL_LEAST {
+        std::thread::scope(|s| {
+            s.spawn(move || halve(a, left, ka, at));
+            halve(b, right, kb, at);
+        });
+    } else {
+        halve(a, left, ka, at);
+        halve(b, right, kb, at);
+    }
+}
+
+/// Nodes taken out and put back a round, at most, and the rounds. The costly
+/// ones are few and near the top; past these little more is won.
+const MOVED_MOST: usize = 4096;
+const MOVE_ROUNDS: usize = 2;
+/// Places looked at for one of them, at most.
+const PLACES_MOST: usize = 64;
+/// Up to this many leaves a tree is always worth the moves.
+const MOVED_ALWAYS: usize = 256;
+
+/// Whether a tree of `leaves` built at `dest` is likely to be kept: one built
+/// there again is of something that moves (a body, the instances), and is gone
+/// before the moves have paid.
+fn likely_kept(dest: u64, leaves: usize) -> bool {
+    static BUILT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    if strata_shader::bma::shader_instrumentation_enabled() {
+        // Its shortcuts take neighbours in space for neighbours in the tree.
+        return false;
+    }
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if built.len() >= 1 << 16 {
+        built.clear();
+    }
+    let again = built.insert(dest, leaves) == Some(leaves);
+    !again || leaves <= MOVED_ALWAYS
+}
+
+/// Takes the nodes with the largest boxes out, one at a time, and puts each
+/// where the sum of all boxes' surfaces, what a ray's way through the tree
+/// costs, grows least (Bittner et al. 2013, insertion-based optimisation). It
+/// may go back where it was, so the tree never gets worse. Splitting from the
+/// top cannot see that a long thin thing belongs with another across a cut.
+fn reinsert(nodes: &mut [Pair]) {
+    if nodes.len() < 7 {
+        return;
+    }
+    let mut heap = std::collections::BinaryHeap::new();
+    let mut order: Vec<(f32, u32)> = Vec::new();
+    for _ in 0..MOVE_ROUNDS {
+        order.clear();
+        order.extend((1..nodes.len() as u32).map(|k| (nodes[k as usize].bounds.area(), k)));
+        let most = MOVED_MOST.min(order.len());
+        if most < order.len() {
+            order.select_nth_unstable_by(most, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            order.truncate(most);
+        }
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut moved = 0;
+        for &(_, x) in &order {
+            moved += usize::from(replace(nodes, x, &mut heap));
+        }
+        if moved * 50 < order.len() {
+            break;
+        }
+    }
+}
+
+/// A place in the search of [`replace`]: the least that putting the node at or
+/// below `node` adds above it. The heap gives the smallest first.
+#[derive(PartialEq)]
+struct Place {
+    added: f32,
+    node: u32,
+}
+impl Eq for Place {}
+impl Ord for Place {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.added.total_cmp(&self.added).then(o.node.cmp(&self.node))
+    }
+}
+impl PartialOrd for Place {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// Works out the boxes from `at` up to the root again.
+fn refit(nodes: &mut [Pair], mut at: u32) {
+    while at != NONE {
+        let [a, b] = nodes[at as usize].kids;
+        let mut bounds = nodes[a as usize].bounds;
+        bounds.add(&nodes[b as usize].bounds);
+        nodes[at as usize].bounds = bounds;
+        at = nodes[at as usize].parent;
+    }
+}
+
+fn swap_kid(nodes: &mut [Pair], parent: u32, from: u32, to: u32) {
+    for k in &mut nodes[parent as usize].kids {
+        if *k == from {
+            *k = to;
+        }
+    }
+    nodes[to as usize].parent = parent;
+}
+
+/// Takes node `x` out of the tree and puts it where it costs least; whether
+/// that is another place.
+fn replace(nodes: &mut [Pair], x: u32, heap: &mut std::collections::BinaryHeap<Place>) -> bool {
+    let p = nodes[x as usize].parent;
+    // The root's own children stay: node 0 is the root for good.
+    if p == NONE || nodes[p as usize].parent == NONE {
+        return false;
+    }
+    let g = nodes[p as usize].parent;
+    let [a, b] = nodes[p as usize].kids;
+    let sibling = if a == x { b } else { a };
+    swap_kid(nodes, g, p, sibling);
+    refit(nodes, g);
+
+    let bounds = nodes[x as usize].bounds;
+    let own = bounds.area();
+    let beside = |nodes: &[Pair], n: u32| {
+        let mut both = nodes[n as usize].bounds;
+        both.add(&bounds);
+        both.area()
+    };
+    // The old place first: a new one has to be better.
+    let mut above = 0.0;
+    let mut up = nodes[sibling as usize].parent;
+    while up != NONE {
+        above += beside(nodes, up) - nodes[up as usize].bounds.area();
+        up = nodes[up as usize].parent;
+    }
+    let mut best = ((above + beside(nodes, sibling)) * 0.9999, sibling);
+    heap.clear();
+    let root = beside(nodes, 0) - nodes[0].bounds.area();
+    heap.extend(nodes[0].kids.map(|node| Place { added: root, node }));
+    for _ in 0..PLACES_MOST {
+        let Some(Place { added, node }) = heap.pop() else {
+            break;
+        };
+        if added + own >= best.0 {
+            break;
+        }
+        let all = added + beside(nodes, node);
+        if all < best.0 {
+            best = (all, node);
+        }
+        let n = &nodes[node as usize];
+        let added = all - n.bounds.area();
+        if n.leaf == NONE && added + own < best.0 {
+            heap.extend(n.kids.map(|node| Place { added, node }));
+        }
+    }
+    let to = best.1;
+    let above = nodes[to as usize].parent;
+    swap_kid(nodes, above, to, p);
+    nodes[p as usize].kids = [to, x];
+    nodes[to as usize].parent = p;
+    nodes[x as usize].parent = p;
+    refit(nodes, p);
+    to != sibling
+}
+
+/// The four-wide tree over the two-wide one's: of a node's children the one
+/// with the largest box is opened next, as most rays would have to anyway. (The
+/// set of boxes with the least surface, found by dynamic programming, had rays
+/// test as many boxes and more triangles.)
+fn widen(nodes: &[Pair], at: u32) -> Node {
+    let n = &nodes[at as usize];
+    if n.leaf != NONE {
+        return Node::Leaf(n.leaf as usize);
+    }
+    let mut kids = n.kids.to_vec();
+    while kids.len() < 4 {
+        let area = |k: usize| nodes[kids[k] as usize].bounds.area();
+        let Some(largest) = (0..kids.len())
+            .filter(|&k| nodes[kids[k] as usize].leaf == NONE)
+            .max_by(|&x, &y| area(x).total_cmp(&area(y)))
         else {
             break;
         };
-        let g = groups.swap_remove(gi);
-        let mid = split(leaves, g);
-        let (a, b) = g.split_at_mut(mid);
-        groups.push(a);
-        groups.push(b);
+        let opened = kids.swap_remove(largest);
+        kids.extend(nodes[opened as usize].kids);
     }
-    let children: Vec<Node> = groups.into_iter().map(|g| build_node(leaves, g)).collect();
-    let bounds = children
-        .iter()
-        .fold(Aabb::EMPTY, |acc, c| acc.union(&c.bounds(leaves)));
+    let three = |v: [f32; 4]| [v[0], v[1], v[2]];
+    let bounds = Aabb {
+        min: three(n.bounds.min),
+        max: three(n.bounds.max),
+    };
+    let children = kids.into_iter().map(|k| widen(nodes, k)).collect();
     Node::Inner(children, bounds)
 }
 
@@ -609,8 +950,8 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
             };
             out[o + 4 * slot..o + 4 * slot + 4].copy_from_slice(&p.to_le_bytes());
             for a in 0..3 {
-                let mn = 16 + 12 * slot + 4 * a;
-                let mx = 64 + 12 * slot + 4 * a;
+                let mn = 16 + 24 * slot + 4 * a;
+                let mx = 28 + 24 * slot + 4 * a;
                 out[o + mn..o + mn + 4].copy_from_slice(&b.min[a].to_le_bytes());
                 out[o + mx..o + mx + 4].copy_from_slice(&b.max[a].to_le_bytes());
             }
@@ -688,8 +1029,7 @@ pub fn build_with_skip(mem: &Memory<'_>, b: &AccelBuild, skip_inputs: bool) -> R
             0,
         )
     } else {
-        let mut items: Vec<usize> = (0..leaves.len()).collect();
-        let root = build_node(&leaves, &mut items);
+        let root = tree(&leaves, likely_kept(b.dest, leaves.len()));
         let bounds = root.bounds(&leaves);
         let inner = count_inner(&root);
         let (bytes, root_ptr) = serialize(&root, &leaves);
@@ -944,10 +1284,10 @@ mod tests {
         Box32Node {
             children: std::array::from_fn(|i| u32::from_le_bytes(r(4 * i as u64))),
             bounds_min: std::array::from_fn(|i| {
-                std::array::from_fn(|a| f32::from_le_bytes(r(16 + 12 * i as u64 + 4 * a as u64)))
+                std::array::from_fn(|a| f32::from_le_bytes(r(16 + 24 * i as u64 + 4 * a as u64)))
             }),
             bounds_max: std::array::from_fn(|i| {
-                std::array::from_fn(|a| f32::from_le_bytes(r(64 + 12 * i as u64 + 4 * a as u64)))
+                std::array::from_fn(|a| f32::from_le_bytes(r(28 + 24 * i as u64 + 4 * a as u64)))
             }),
         }
     }
@@ -1110,6 +1450,233 @@ mod tests {
         let used = build(&mem, &job).unwrap();
         let m = mem_cells.borrow();
         (0..used).map(|i| m[&(0x100_0000 + i)]).collect()
+    }
+
+    /// A structure over a town of sorts: ground, buildings of many sizes,
+    /// long thin poles, and small things in heaps (~20,000 triangles).
+    fn town_bvh() -> Vec<u8> {
+        let mut state = 0x9e37_79b9u32;
+        let mut random = move |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state % 4096) as f32 / 4096.0 * n as f32
+        };
+        let mut verts: Vec<u8> = Vec::new();
+        let mut boxed = |low: [f32; 3], high: [f32; 3]| {
+            let c = |k: usize| -> [f32; 3] {
+                std::array::from_fn(|a| if k >> a & 1 == 0 { low[a] } else { high[a] })
+            };
+            for f in [
+                [0, 1, 2, 3],
+                [4, 5, 6, 7],
+                [0, 1, 4, 5],
+                [2, 3, 6, 7],
+                [0, 2, 4, 6],
+                [1, 3, 5, 7],
+            ] {
+                for k in [f[0], f[1], f[2], f[2], f[1], f[3]] {
+                    verts.extend(c(k).iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+        };
+        boxed([0.0, 0.0, -1.0], [200.0, 200.0, 0.0]);
+        for _ in 0..200 {
+            let (x, y) = (random(190), random(190));
+            boxed(
+                [x, y, 0.0],
+                [x + 2.0 + random(12), y + 2.0 + random(12), 3.0 + random(40)],
+            );
+        }
+        for _ in 0..200 {
+            let (x, y) = (random(200), random(200));
+            boxed([x, y, 0.0], [x + 0.1, y + 0.1, 8.0]);
+        }
+        for _ in 0..60 {
+            let (x, y) = (random(195), random(195));
+            for _ in 0..20 {
+                let at = [x + random(4), y + random(4), random(2)];
+                boxed(at, at.map(|v| v + 0.2));
+            }
+        }
+        let mem_cells = RefCell::new(HashMap::new());
+        put(&mem_cells, 0x1000, &verts);
+        let mem = memory(&mem_cells);
+        let job = AccelBuild {
+            dest: 0x7000_0000,
+            dest_size: 0,
+            top_level: false,
+            geometries: vec![AccelGeometry::Triangles {
+                transform: 0,
+                index_format: 0,
+                vertex_format: 6,
+                index_count: 0,
+                vertex_count: (verts.len() / 12) as u32,
+                index_va: 0,
+                vertex_va: 0x1000,
+                vertex_stride: 12,
+                opaque: true,
+            }],
+            instances: (0, 0),
+        };
+        let used = build(&mem, &job).unwrap();
+        let m = mem_cells.borrow();
+        (0..used).map(|i| m[&(0x7000_0000 + i)]).collect()
+    }
+
+    #[test]
+    fn a_ray_through_a_town_meets_few_boxes() {
+        let bytes = town_bvh();
+        let bvh = strata_shader::bma::Box32Bvh {
+            bytes: &bytes,
+            root: HEADER_BYTES,
+        };
+        let (mut boxes, mut leaves, mut hits) = (0u64, 0u64, 0u32);
+        // A picture from above the street, and a bounce from what it shows.
+        for y in 0..96 {
+            for x in 0..96 {
+                let mut origin = [2.0f32, 2.0, 12.0];
+                let mut dir = [
+                    1.0,
+                    (x as f32 + 0.5) / 48.0 - 0.02,
+                    (y as f32 + 0.5) / 120.0 - 0.55,
+                ];
+                for bounce in 0..2 {
+                    let ray = Ray {
+                        t_max: 1000.0,
+                        origin,
+                        dir,
+                        inv_dir: dir.map(|d| 1.0 / d),
+                    };
+                    let (hit, n) = bvh.closest_hit(
+                        HEADER_BYTES,
+                        &ray,
+                        |p| {
+                            leaves += 1;
+                            tri_leaf(&bytes, &ray, p)
+                        },
+                        |_, _| {},
+                    );
+                    boxes += u64::from(n);
+                    let Some((t, _)) = hit else { break };
+                    hits += 1;
+                    for a in 0..3 {
+                        origin[a] += dir[a] * t * 0.999;
+                    }
+                    let turn = (x * 7 + y * 13 + bounce) as f32;
+                    dir = [
+                        turn.sin(),
+                        turn.cos(),
+                        0.35 + 0.5 * (turn * 0.7).sin().abs(),
+                    ];
+                }
+            }
+        }
+        let rays = f64::from(96 * 96 + hits);
+        eprintln!(
+            "town: {} triangles, {hits} hits, {:.2} boxes and {:.2} triangles a ray",
+            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+            boxes as f64 / rays,
+            leaves as f64 / rays,
+        );
+        // 13.9 and 2.3 when a split looked at one axis and the group with
+        // the most leaves was opened first; 7.9 and 1.7 without the moves.
+        assert!((boxes as f64) < 7.3 * rays && (leaves as f64) < 1.5 * rays);
+
+        // Rays from anywhere to anywhere.
+        let (mut boxes, mut leaves) = (0u64, 0u64);
+        let mut seed = 7u32;
+        let mut any = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for _ in 0..20_000 {
+            let origin = [any() * 200.0, any() * 200.0, any() * 30.0 + 0.1];
+            let dir = [any() - 0.5, any() - 0.5, (any() - 0.5) * 0.6];
+            let ray = Ray {
+                t_max: 1000.0,
+                origin,
+                dir,
+                inv_dir: dir.map(|d| 1.0 / d),
+            };
+            let (_, n) = bvh.closest_hit(
+                HEADER_BYTES,
+                &ray,
+                |p| {
+                    leaves += 1;
+                    tri_leaf(&bytes, &ray, p)
+                },
+                |_, _| {},
+            );
+            boxes += u64::from(n);
+        }
+        eprintln!(
+            "anywhere: {:.2} boxes and {:.2} triangles a ray",
+            boxes as f64 / 2e4,
+            leaves as f64 / 2e4
+        );
+        // 11.5 without the moves.
+        assert!(boxes < 10_600 * 20);
+
+        // Built there again, it is something that moves: no moves.
+        let bytes = town_bvh();
+        let bvh = strata_shader::bma::Box32Bvh {
+            bytes: &bytes,
+            root: HEADER_BYTES,
+        };
+        // The picture alone, each ray started where its neighbours' paths
+        // agree (`strata_shader::bma`): far fewer tests, but some rays miss
+        // what they should hit. A sample notes the first node it opens at each
+        // depth, which need not hold its hit. So this stays off by default.
+        use strata_shader::bma::{BmaConfig, render_reference};
+        let eye = |x: u32, y: u32| {
+            let dir = [
+                1.0,
+                (x as f32 + 0.5) / 80.0 - 0.02,
+                (y as f32 + 0.5) / 200.0 - 0.55,
+            ];
+            Ray {
+                t_max: 1000.0,
+                origin: [2.0, 2.0, 12.0],
+                dir,
+                inv_dir: dir.map(|d| 1.0 / d),
+            }
+        };
+        let leaf = |r: &Ray, p: u32| tri_leaf(&bytes, r, p);
+        let picture = |threshold: f32| {
+            let cfg = BmaConfig {
+                threshold,
+                tile: 8,
+                ..BmaConfig::default()
+            };
+            render_reference(&bvh, &cfg, 160, 160, eye, leaf)
+        };
+        let mut exact = 0u64;
+        let mut truth = Vec::new();
+        for y in 0..160 {
+            for x in 0..160 {
+                let r = eye(x, y);
+                let (hit, n) = bvh.closest_hit(HEADER_BYTES, &r, |p| leaf(&r, p), |_, _| {});
+                truth.push(hit.map(|h| h.0));
+                exact += u64::from(n);
+            }
+        }
+        for threshold in [0.5, 1.0] {
+            let (out, tests) = picture(threshold);
+            let wrong = truth
+                .iter()
+                .zip(&out)
+                .filter(|(a, b)| **a != b.map(|h| h.0))
+                .count();
+            eprintln!(
+                "shortcuts at {threshold}: {:.1}% of {exact} box tests, {:.3}% of pixels wrong",
+                100.0 * tests as f64 / exact as f64,
+                100.0 * wrong as f64 / truth.len() as f64,
+            );
+            assert!(tests * 3 < exact && wrong * 12 < truth.len());
+        }
     }
 
     fn tri_leaf(bytes: &[u8], ray: &Ray, p: u32) -> Option<f32> {
@@ -1322,8 +1889,11 @@ mod tests {
         let mut leaves: Vec<Leaf> = (0..16).map(|i| make_leaf(i as f32 * 0.05)).collect();
         leaves.push(make_leaf(100.0));
         leaves.push(make_leaf(100.5));
-        let mut items: Vec<usize> = (0..leaves.len()).collect();
-        let mid = split(&leaves, &mut items);
+        let items = |leaves: &[Leaf]| -> Vec<Item> {
+            let of = |(k, l): (usize, &Leaf)| Item::of(k, &l.bounds);
+            leaves.iter().enumerate().map(of).collect()
+        };
+        let mid = split(&mut items(&leaves));
         assert_eq!(
             mid, 16,
             "SAH should separate the 16-leaf cluster from the 2 outliers"
@@ -1331,8 +1901,9 @@ mod tests {
 
         // Degenerate identical centroids must fall back cleanly to median split.
         let same: Vec<Leaf> = (0..8).map(|_| make_leaf(5.0)).collect();
-        let mut same_items: Vec<usize> = (0..same.len()).collect();
-        let same_mid = split(&same, &mut same_items);
-        assert_eq!(same_mid, 4);
+        assert_eq!(split(&mut items(&same)), 4);
+        // And so for more than are tried one by one.
+        let same: Vec<Leaf> = (0..100).map(|_| make_leaf(5.0)).collect();
+        assert_eq!(split(&mut items(&same)), 50);
     }
 }

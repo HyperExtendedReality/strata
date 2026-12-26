@@ -80,9 +80,27 @@ fn global_hle() -> Option<&'static Mutex<GlobalHle>> {
     GLOBAL_HLE
         .get_or_init(|| {
             let adapter = crate::config::runtime().gpu_adapter.clone();
-            let runner = ComputeRunner::new_on(adapter.as_deref())
-                .or_else(|_| ComputeRunner::new())
-                .ok()?;
+            // A device the driver refuses for a moment (others are being made
+            // or are full) is asked for again: without one nothing is drawn.
+            let mut asked = 0;
+            let runner = loop {
+                asked += 1;
+                match ComputeRunner::new_on(adapter.as_deref()).or_else(|_| ComputeRunner::new()) {
+                    Ok(runner) => break runner,
+                    Err(e) => {
+                        let done =
+                            asked == 5 || matches!(e, strata_gpu::context::GpuError::NoDevice);
+                        crate::crash::log_line(&format!(
+                            "no graphics device (ask {asked}): {e}{}",
+                            if done { "" } else { "; asking again" }
+                        ));
+                        if done {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            };
             Some(Mutex::new(GlobalHle {
                 runner: std::sync::Arc::new(runner),
                 runtime: HleRuntime::new(),
@@ -1170,8 +1188,9 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free(
     size: usize,
     free_type: u32,
 ) -> i32 {
-    // Readability answers cached across submissions no longer hold.
-    crate::d3d12x::invalidate_mapped_ranges();
+    // Readability answers cached across submissions no longer hold (a release
+    // names no size: of any page).
+    let _change = crate::d3d12x::MappedChange::of(address as u64, size as u64);
     let (outcome, released) = {
         let mut table = placeholders();
         let outcome = table.free_placeholder(address as usize, size, free_type);
@@ -1522,7 +1541,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_protect(
     old_protect: *mut u32,
 ) -> i32 {
     // Readability answers cached across submissions no longer hold.
-    crate::d3d12x::invalidate_mapped_ranges();
+    let _change = crate::d3d12x::MappedChange::of(address as u64, size as u64);
     if !address.is_null() && size != 0 && xmem_range_owned(address as u64, size as u64) {
         // SAFETY: range is owned by XMem, handled by `xmem_virtual_protect`.
         return unsafe { xmem_virtual_protect(address, size, new_protect, old_protect) };
@@ -2136,7 +2155,7 @@ unsafe extern "system" fn xmem_virtual_protect(
         // SAFETY: `start..end` is committed XMem-owned memory.
         unsafe { promote_host_execute_readwrite(start, span as usize) };
     }
-    crate::d3d12x::invalidate_mapped_ranges();
+    let _change = crate::d3d12x::MappedChange::of(start, span);
     let old = crate::xmem_reserve::protection_at(start);
     crate::xmem_reserve::set_protection(start, end, new_protect);
     if !old_protect.is_null() {
@@ -2157,7 +2176,10 @@ unsafe extern "system" fn xmem_unmap_physical_pages(
     {
         return 0;
     }
-    crate::d3d12x::invalidate_mapped_ranges();
+    let _change = crate::d3d12x::MappedChange::of(
+        base_address as u64,
+        num_pages as u64 * XMEM_PAGE_BYTES as u64,
+    );
     with_hle(|g| {
         let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..num_pages as u64 {
@@ -2745,7 +2767,10 @@ unsafe extern "system" fn xmem_map_physical_pages(
     let pfns: Option<Vec<u64>> = (!page_array.is_null())
         // SAFETY: the title passes `num_pages` page numbers, or null.
         .then(|| unsafe { std::slice::from_raw_parts(page_array, num_pages) }.to_vec());
-    crate::d3d12x::invalidate_mapped_ranges();
+    let _change = crate::d3d12x::MappedChange::of(
+        base_address as u64,
+        num_pages as u64 * XMEM_PAGE_BYTES as u64,
+    );
     let Some(pfns) = pfns else {
         return with_hle(|g| {
             {
@@ -2875,7 +2900,17 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
         }
         wanted.push((va, pfn));
     }
-    crate::d3d12x::invalidate_mapped_ranges();
+    let _changes: Vec<_> = {
+        let page = XMEM_PAGE_BYTES as u64;
+        let runs = || wanted.chunk_by(|a, b| a.0 + page == b.0);
+        if runs().count() <= 32 {
+            runs()
+                .map(|r| crate::d3d12x::MappedChange::of(r[0].0, r.len() as u64 * page))
+                .collect()
+        } else {
+            vec![crate::d3d12x::MappedChange::of(0, 0)]
+        }
+    };
     with_hle(|g| {
         if wanted
             .iter()
@@ -4251,11 +4286,12 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
             Some((since, first)) if now.duration_since(since).as_secs() >= 15 => {
                 let secs = now.duration_since(since).as_secs_f64();
                 crate::crash::log_line(&format!(
-                    "frames: {} in {secs:.0} s ({:.1}/s), now #{frame_idx}; {}; {}",
+                    "frames: {} in {secs:.0} s ({:.1}/s), now #{frame_idx}; {}; {}; {}",
                     frame_idx - first,
                     (frame_idx - first) as f64 / secs,
                     crate::d3d12x::list_timing::take(),
-                    strata_gpu::texture::bind_stats::take()
+                    strata_gpu::texture::bind_stats::take(),
+                    crate::d3d12_abi::standing::take_summary()
                 ));
                 if let Some(line) = strata_gpu::gpu_times::report() {
                     crate::crash::log_line(&line);

@@ -581,17 +581,18 @@ pub enum SsaOp {
         aux: Option<ValueId>,
     },
 
-    /// Inline ray-AABB Box32 node intersection (`image_bvh64_intersect_ray`).
-    /// Returns `Ty::U32x4` of hit child node IDs (or `0xFFFF_FFFF` for misses).
-    Bvh64IntersectBox32 {
-        node_addr: ValueId,
+    /// One ray against one node of a ray-tracing structure
+    /// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`): `Ty::U32x4`,
+    /// as [`crate::bvh::intersect_node`].
+    BvhIntersectRay {
+        /// The node pointer, low and high dword.
+        pointer: [ValueId; 2],
+        /// The structure's descriptor.
+        desc: [ValueId; 4],
         t_max: ValueId,
-        ox: ValueId,
-        oy: ValueId,
-        oz: ValueId,
-        inv_dx: ValueId,
-        inv_dy: ValueId,
-        inv_dz: ValueId,
+        origin: [ValueId; 3],
+        dir: [ValueId; 3],
+        inv_dir: [ValueId; 3],
     },
 }
 
@@ -681,8 +682,6 @@ pub struct SsaModule {
     /// Instrument box tests for BMA traversal shortcuts ([`crate::bma`]);
     /// also on whenever `STRATA_BVH_BMA` is set.
     pub bma: bool,
-    /// Optional BMH child-prior pruning threshold (`0.0` disables; `STRATA_BVH_BMA_PRIOR`).
-    pub bma_prior_threshold: f32,
     /// Number of liftable inline BVH traversal loops detected by [`crate::rayquery::find_ray_loops`].
     pub ray_query_loops: usize,
     /// `STRATA_RAY_QUERY=1`: each traversal loop's header block and why it
@@ -764,6 +763,9 @@ pub struct StageConfig {
     pub requests_sample_id: bool,
     /// FSSM v5/v6 signature register linkage table (`exp param N` / `v_interp attrN` -> `(Location, Component)`).
     pub sig_registers: Vec<crate::container::FssmSigRegister>,
+    /// The program's declared LDS in dwords (`COMPUTE_PGM_RSRC2.LDS_SIZE`;
+    /// 0 when not known), for [`crate::spirv`]'s paired groups.
+    pub declared_lds_dwords: u32,
     /// Compute group packing factor `K` (`1`, `2`, `4`, or `8`) for barrier-free 32-thread groups.
     pub group_pack_factor: u32,
     /// Exempt this shader from `STRATA_LDS_BOUNDS` clamping (e.g. over-header face blend-shape shaders).
@@ -874,6 +876,12 @@ pub struct VertexInputElement {
 #[derive(Debug, Clone, Default)]
 pub struct BuildOptions {
     pub stage: Stage,
+    /// Set from the program's title fix: the byte offset of the sample that
+    /// reads a cube array through the 2D array dimension.
+    pub cube_array_sample: Option<usize>,
+    /// Set from the program's title fix: its samples of 2D images at a named
+    /// level go a little past the texel corner they name.
+    pub rounded_points: bool,
     /// Set by [`build_ssa_with`] itself for programs with relative VGPR
     /// moves (`v_movreld` and kin): the VGPRs the program reads, any of
     /// which the move may name.
@@ -1000,7 +1008,6 @@ impl SsaModule {
             spill_dwords: 0,
             spill_backing: crate::spill::SpillBacking::FunctionArray { dwords: 0 },
             bma: false,
-            bma_prior_threshold: crate::bma::prior_threshold_from_env(),
             ray_query_loops: 0,
             ray_query_verdicts: Vec::new(),
             stage_config: StageConfig::default(),
@@ -1463,7 +1470,7 @@ struct Builder {
     /// its words, and its address.
     picked_words: HashMap<ValueId, (ValueId, u8, ValueId, u32)>,
     /// The sampler table the last image operation picks its S# from.
-    pending_sampler_table: Option<Origin>,
+    pending_sampler_pick: Option<SamplerPick>,
     /// Lookups of T#s by their words ([`Self::dyn_pick`]), by the words'
     /// values and bank: the block after each, its entry and whether it
     /// missed, for later accesses in that block with the same words.
@@ -2156,6 +2163,41 @@ impl Builder {
             }
             None => a,
         };
+        self.set_logic_lane(dst, lane, v);
+        masks.then_some(lane)
+    }
+
+    /// `s_cselect_b32` of a wave32 graphics program where an operand is a
+    /// lane mask (`s_cselect_b32 s1, exec_lo, 0`): each lane selects its own
+    /// bit. The number holds the host wave's lower half only, and read back as
+    /// a mask it left the upper half's pixels without their lamps.
+    pub(super) fn select_logic_b32(
+        &mut self,
+        dst: u8,
+        src0: Operand,
+        src1: Operand,
+        v: ValueId,
+    ) -> bool {
+        if self.m.stage_config.console_wave != 32
+            || self.m.stage.has_workgroup()
+            || matches!(dst, 107 | 127)
+            || !(self.holds_mask(src0) || self.holds_mask(src1))
+        {
+            return false;
+        }
+        let (t, f) = (self.lane_of_operand(src0), self.lane_of_operand(src1));
+        let on = self.mask_op(MaskOp::And, self.scc, t);
+        let not = self
+            .m
+            .emit(self.cur_block, Ty::Bool, SsaOp::LogicalNot(self.scc));
+        let off = self.mask_op(MaskOp::And, not, f);
+        let lane = self.mask_op(MaskOp::Or, on, off);
+        self.set_logic_lane(dst, lane, v);
+        true
+    }
+
+    /// The lane mask and the number a 32-bit logic op writes.
+    fn set_logic_lane(&mut self, dst: u8, lane: ValueId, v: ValueId) {
         match dst {
             106 => {
                 self.vcc_lane = lane;
@@ -2170,7 +2212,6 @@ impl Builder {
             }
         }
         self.sgpr.insert(dst, v);
-        masks.then_some(lane)
     }
 
     /// Sets SCC to whether a 32-bit logic op's result is not zero. A
@@ -3981,7 +4022,7 @@ impl Builder {
                 &mut m.texture_slots
             }
         }
-        let (slot, table, looked_up, dim, other, sampler_table) = self
+        let (slot, table, looked_up, dim, other, sampler) = self
             .image_slots
             .get(&pc)
             .ok_or(LowerError::Unsupported {
@@ -4002,11 +4043,23 @@ impl Builder {
             &mut self.m.texture_slots
         };
         *count = (*count).max(slot + span);
-        if sampler_table.is_some() {
-            let picks = crate::resource::SAMPLER_PICK_BASE + crate::resource::SAMPLER_PICKS;
-            self.m.texture_slots = self.m.texture_slots.max(picks);
+        match &sampler {
+            Some(SamplerPick::Table(_)) => {
+                let picks = crate::resource::SAMPLER_PICK_BASE + crate::resource::SAMPLER_PICKS;
+                self.m.texture_slots = self.m.texture_slots.max(picks);
+            }
+            Some(SamplerPick::Arm { slot: arm, .. }) => {
+                if *arm >= MAX_IMAGE_SLOTS {
+                    return Err(LowerError::Unsupported {
+                        pc,
+                        desc: "image descriptor slot limit exceeded",
+                    });
+                }
+                self.m.texture_slots = self.m.texture_slots.max(arm + 1);
+            }
+            None => {}
         }
-        self.pending_sampler_table = sampler_table;
+        self.pending_sampler_pick = sampler;
         if let Some(first) = looked_up {
             if !storage {
                 let bank = crate::resource::dynamic::bank_of(dim);
@@ -4061,6 +4114,33 @@ impl Builder {
             ));
         }
         Ok(slot)
+    }
+
+    /// `arm` when SGPR `r` holds `value`, else the use's `own` slot.
+    fn sampler_arm(&mut self, r: u8, value: u32, arm: u32, own: u32) -> ValueId {
+        let holds = self.read_sgpr(r);
+        let value = self.konst(value);
+        let (arm, own) = (self.konst(arm), self.konst(own));
+        let blk = self.cur_block;
+        let cond = self.m.emit(
+            blk,
+            Ty::Bool,
+            SsaOp::Cmp {
+                op: crate::rdna2::CmpOp::Eq,
+                ty: crate::rdna2::CmpType::U32,
+                a: holds,
+                b: value,
+            },
+        );
+        self.m.emit(
+            blk,
+            Ty::U32,
+            SsaOp::SelectU32 {
+                cond,
+                t: arm,
+                f: own,
+            },
+        )
     }
 
     /// The sampler-array slot of the S# the shader loaded into `first..+4`
@@ -4270,7 +4350,7 @@ impl Builder {
     /// ([`Self::dyn_request`]).
     fn dyn_find(&mut self, first: u8, bank: u32, ask_if: Option<ValueId>) -> (ValueId, ValueId) {
         use crate::resource::dynamic::{
-            GROUP, GROUPS, HASH_PRIME, HASH_SEED, PROBES, TAG_PRIME, TAG_SEED,
+            ASK, GROUP, GROUPS, HASH_PRIME, HASH_SEED, PROBES, STORAGE, TAG_PRIME, TAG_SEED,
         };
         let words: Vec<ValueId> = (0..8).map(|i| self.read_sgpr(first + i)).collect();
         if let Some(&(blk, found, missed)) = self.dyn_lookups.get(&(words.clone(), bank))
@@ -4343,12 +4423,30 @@ impl Builder {
                 b: zero,
             },
         );
-        // Only a miss asks: the request runs in a block of its own, so hits
-        // (every access once the host has mirrored the words) cost no atomics.
+        // Only a miss asks, and a hit the host wants to hear of (`ASK`): the
+        // request runs in a block of its own, so the other hits (nearly every
+        // access) cost no atomics.
         let head = self.cur_block;
+        let (found, wanted) = if bank == STORAGE {
+            (found, missed)
+        } else {
+            let one = self.konst(1);
+            let last = self.konst(ASK - 1);
+            let less = self.m.emit(head, Ty::U32, SsaOp::SubU32(found, one));
+            // 0 and all from `ASK` on.
+            let wanted = SsaOp::Cmp {
+                op: crate::rdna2::CmpOp::Ge,
+                ty: crate::rdna2::CmpType::U32,
+                a: less,
+                b: last,
+            };
+            let wanted = self.m.emit(head, Ty::Bool, wanted);
+            let slot = self.m.emit(head, Ty::U32, SsaOp::AndU32(found, last));
+            (slot, wanted)
+        };
         let ask = match ask_if {
-            Some(c) => self.m.emit(head, Ty::Bool, SsaOp::LogicalAnd(missed, c)),
-            None => missed,
+            Some(c) => self.m.emit(head, Ty::Bool, SsaOp::LogicalAnd(wanted, c)),
+            None => wanted,
         };
         let then = self.m.new_block();
         let merge = self.m.new_block();
@@ -5346,15 +5444,27 @@ struct TablePick {
 /// An image instruction's first slot, its table when it picks one from slots
 /// of its own, the first SGPR of its T# when it looks the T# up by its words
 /// ([`crate::resource::dynamic`]), its image class, and the image another path
-/// picked for it (the second use `resource::trace_descriptors` lists at its pc).
+/// picked for it (the second use `resource::trace_descriptors` lists at its pc),
+/// and how it picks its sampler as it runs.
 type SlotPlan = (
     u32,
     Option<TablePick>,
     Option<u8>,
     ImageDim,
     Option<OtherPath>,
-    Option<Origin>,
+    Option<SamplerPick>,
 );
+
+/// A sampler the shader picks as it runs.
+#[derive(Debug, Clone)]
+enum SamplerPick {
+    /// From the title's sampler table at this address.
+    Table(Origin),
+    /// The one in `slot` when word `word` of the S# is `value`, else the use's
+    /// own: two paths built it in registers
+    /// ([`crate::resource::DescriptorUse::other_sampler`]).
+    Arm { word: u8, value: u32, slot: u32 },
+}
 
 /// The image the other of two paths picked for a store: where its T# is
 /// (`offset` in the table at `base`), and its slot.
@@ -5440,7 +5550,15 @@ fn plan_image_slots(program: &[DecodedInst], opts: &BuildOptions) -> HashMap<usi
             _ => None,
         };
         let by_words = (shared || u.looked_up()).then_some(u.first_sgpr);
-        let sampler = u.sampler_table().cloned();
+        let sampler = match (u.sampler_table(), u.other_sampler()) {
+            (Some(base), _) => Some(SamplerPick::Table(base.clone())),
+            (None, Some((word, words))) => Some(SamplerPick::Arm {
+                word,
+                value: words[usize::from(word)],
+                slot: u.arm_slot(slot),
+            }),
+            (None, None) => None,
+        };
         plans.insert(u.pc, (slot, table, by_words, u.dim, None, sampler));
     }
     plans
@@ -5561,7 +5679,7 @@ fn build_ssa_once(
         open_loops: Vec::new(),
         image_slots: plans.image_slots.clone(),
         pending_slot_index: None,
-        pending_sampler_table: None,
+        pending_sampler_pick: None,
         picked_words: HashMap::default(),
         dyn_lookups: HashMap::default(),
         extra_phis: extra.clone(),
@@ -5797,6 +5915,17 @@ fn build_ssa_once(
                 b.cur_block = next_blk;
                 continue;
             }
+            // An end inside a branched-over stretch or a loop: nothing here
+            // leaves the program, so the path ran on into what the branch
+            // goes to. The title's sky table pass ends both its tails so, and
+            // the second wrote the moon's sky over the sun's: a day-bright
+            // sky at night.
+            Inst::SEndpgm if !open_regions.is_empty() || !b.open_loops.is_empty() => {
+                return Err(LowerError::UnsupportedBranch {
+                    pc: di.pc,
+                    target_dw: di.pc,
+                });
+            }
             _ => {
                 b.lower_non_branch_inst(di, wave, opts)?;
             }
@@ -5912,7 +6041,7 @@ impl Builder {
             extra_phis,
             image_slots,
             pending_slot_index: None,
-            pending_sampler_table: None,
+            pending_sampler_pick: None,
             picked_words: HashMap::default(),
             dyn_lookups: HashMap::default(),
             missing: HashMap::default(),
@@ -5990,6 +6119,18 @@ impl Builder {
             };
         }
         result
+    }
+
+    /// The 2D array layer of a cube array's `face + 8 * cube`: six a cube.
+    fn cube_array_layer(&mut self, z: ValueId) -> ValueId {
+        let blk = self.cur_block;
+        let eighth = self.konst_f(0.125);
+        let two = self.konst_f(2.0);
+        let z = self.m.emit(blk, Ty::F32, SsaOp::RoundEvenF32(z));
+        let cube = self.m.emit(blk, Ty::F32, SsaOp::MulF32(z, eighth));
+        let cube = self.m.emit(blk, Ty::F32, SsaOp::FloorF32(cube));
+        let skipped = self.m.emit(blk, Ty::F32, SsaOp::MulF32(cube, two));
+        self.m.emit(blk, Ty::F32, SsaOp::SubF32(z, skipped))
     }
 
     fn lower_one_inst(
@@ -7154,44 +7295,36 @@ impl Builder {
                 }
             }
 
-            // --- Inline BVH Ray-Box32 Intersection ---
-            Inst::ImageBvh64IntersectRay { dst, addr_vgpr, .. } => {
-                // RDNA2 BVH64 VGPR layout:
-                // v[a+0..a+1] = node_ptr (u64), v[a+2] = t_max, v[a+3..a+5] = origin,
-                // v[a+6..a+8] = dir, v[a+9..a+11] = inv_dir.
+            // --- Ray against one node of a ray-tracing structure ---
+            Inst::ImageBvh64IntersectRay {
+                dst,
+                addr_vgpr,
+                rsrc_sgpr,
+                wide,
+            } => {
+                // Address registers: the node pointer (two in the 64-bit
+                // form), t_max, then origin, direction and inverse direction.
                 let lo = b.read_vgpr(*addr_vgpr);
-                let hi = b.read_vgpr(*addr_vgpr + 1);
-                let node_addr = b.m.emit(blk, Ty::U64, SsaOp::PackU64 { lo, hi });
-                let t_max_u = b.read_vgpr(*addr_vgpr + 2);
-                let ox_u = b.read_vgpr(*addr_vgpr + 3);
-                let oy_u = b.read_vgpr(*addr_vgpr + 4);
-                let oz_u = b.read_vgpr(*addr_vgpr + 5);
-                let idx_u = b.read_vgpr(*addr_vgpr + 9);
-                let idy_u = b.read_vgpr(*addr_vgpr + 10);
-                let idz_u = b.read_vgpr(*addr_vgpr + 11);
-
-                let t_max = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(t_max_u));
-                let ox = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(ox_u));
-                let oy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(oy_u));
-                let oz = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(oz_u));
-                let inv_dx = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(idx_u));
-                let inv_dy = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(idy_u));
-                let inv_dz = b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(idz_u));
-
-                let hits = b.m.emit(
-                    blk,
-                    Ty::U32x4,
-                    SsaOp::Bvh64IntersectBox32 {
-                        node_addr,
-                        t_max,
-                        ox,
-                        oy,
-                        oz,
-                        inv_dx,
-                        inv_dy,
-                        inv_dz,
-                    },
-                );
+                let hi = if *wide {
+                    b.read_vgpr(*addr_vgpr + 1)
+                } else {
+                    b.m.emit(blk, Ty::U32, SsaOp::ConstU32(0))
+                };
+                let ray = *addr_vgpr + if *wide { 2 } else { 1 };
+                let desc = std::array::from_fn(|k| b.read_sgpr(*rsrc_sgpr + k as u8));
+                let mut float = |k: u8| {
+                    let v = b.read_vgpr(ray + k);
+                    b.m.emit(blk, Ty::F32, SsaOp::BitcastU32ToF32(v))
+                };
+                let op = SsaOp::BvhIntersectRay {
+                    pointer: [lo, hi],
+                    desc,
+                    t_max: float(0),
+                    origin: [1, 2, 3].map(&mut float),
+                    dir: [4, 5, 6].map(&mut float),
+                    inv_dir: [7, 8, 9].map(&mut float),
+                };
+                let hits = b.m.emit(blk, Ty::U32x4, op);
                 for k in 0..4u8 {
                     let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(hits, k));
                     b.write_vgpr(*dst + k, lane);
@@ -7253,9 +7386,15 @@ impl Builder {
                 );
                 let mut cur = 0usize;
                 let mut ext = SampleExt::default();
-                if let Some(base) = b.pending_sampler_table.take() {
-                    let own = slot & !crate::resource::SHARED_SLOT;
-                    ext.sampler = b.sampler_pick(&base, *samp_sgpr, own);
+                let own = slot & !crate::resource::SHARED_SLOT;
+                match b.pending_sampler_pick.take() {
+                    Some(SamplerPick::Table(base)) => {
+                        ext.sampler = b.sampler_pick(&base, *samp_sgpr, own);
+                    }
+                    Some(SamplerPick::Arm { word, value, slot }) => {
+                        ext.sampler = Some(b.sampler_arm(*samp_sgpr + word, value, slot, own));
+                    }
+                    None => {}
                 }
                 if *offset {
                     let packed = addr[cur];
@@ -7306,6 +7445,23 @@ impl Builder {
                     // 1D array: (x, layer).
                     4 => (first, zero, b.as_f32(addr[cur + 1])),
                     _ => (first, b.as_f32(addr[cur + 1]), b.as_f32(addr[cur + 2])),
+                };
+                let (u, v) = if opts.rounded_points
+                    && class == ImageDim::D2
+                    && matches!(mode, SampleMode::Lod)
+                {
+                    // Under a tenth of a texel for the shadow's 1536.
+                    let past = b.konst_f(1.0 / 16384.0);
+                    let blk = b.cur_block;
+                    let mut nudge = |x| b.m.emit(blk, Ty::F32, SsaOp::AddF32(x, past));
+                    (nudge(u), nudge(v))
+                } else {
+                    (u, v)
+                };
+                let w = if class == ImageDim::D2Array && opts.cube_array_sample == Some(di.pc * 4) {
+                    b.cube_array_layer(w)
+                } else {
+                    w
                 };
                 let lod = if mode.has_lod() && !mode.is_gather() {
                     Some(b.as_f32(addr[cur + coord_n]))
@@ -8753,7 +8909,15 @@ fn build_ssa_state_machine(
                 };
 
                 // A pair written as a number this state (`s_cselect_b64`) is
-                // the lanes' mask too: later states load the mask's slot.
+                // the lanes' mask too: later states load the mask's slot. A
+                // wave32 mask is one register: a write to the next one leaves
+                // it alone. (Remade from its number, the title's lighting gave
+                // half a wave the other half's EXEC: tiles without their lamps.)
+                let halves = if b.m.stage_config.console_wave == 32 {
+                    1
+                } else {
+                    2
+                };
                 let renumbered: Vec<u8> = b
                     .local_slots
                     .keys()
@@ -8762,7 +8926,7 @@ fn build_ssa_state_machine(
                         _ => None,
                     })
                     .filter(|&s| {
-                        [s, s.wrapping_add(1)].iter().any(|i| {
+                        [s, s.wrapping_add(1)][..halves].iter().any(|i| {
                             b.sgpr
                                 .get(i)
                                 .is_some_and(|v| b.local_loaded.get(&LoopReg::S(*i)) != Some(v))

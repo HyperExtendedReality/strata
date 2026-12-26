@@ -1320,6 +1320,54 @@ mod tests {
         }
     }
 
+    /// `s_endpgm` in a stretch a forward branch may skip ends the program:
+    /// only one of the two tails runs.
+    #[test]
+    fn an_end_before_a_branch_target_ends_the_program() {
+        let int = Operand::InlineInt;
+        let store = |offset| Inst::GlobalStore {
+            vdata: 4,
+            count: 1,
+            vaddr: 30,
+            saddr: Some(0),
+            offset,
+        };
+        for (taken, stored) in [(false, 0x1000), (true, 0x1004)] {
+            let prog: Vec<DecodedInst> = [
+                Inst::VMovB32 {
+                    dst: 4,
+                    src0: int(7),
+                },
+                Inst::SCmp {
+                    op: CmpOp::Eq,
+                    ty: CmpType::U32,
+                    src0: int(i32::from(taken)),
+                    src1: int(1),
+                },
+                Inst::SCBranchScc {
+                    on_one: true,
+                    target_dw: 5,
+                },
+                store(0),
+                Inst::SEndpgm,
+                store(4),
+                Inst::SEndpgm,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(pc, inst)| DecodedInst {
+                pc,
+                len_dw: 1,
+                inst,
+            })
+            .collect();
+            let wave = crate::wave::analyze_wave_liveness(&prog);
+            let m = crate::ssa::build_ssa(&prog, &wave, [1, 1, 1]).unwrap();
+            let got: Vec<u64> = run(&m, 0).into_keys().collect();
+            assert_eq!(got, [stored], "taken {taken}");
+        }
+    }
+
     /// Nested and state-machine lowerings of the same random programs store
     /// the same values, before and after optimization.
     #[test]

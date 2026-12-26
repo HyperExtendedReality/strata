@@ -139,8 +139,7 @@ impl WcSubrangeElisionConfig {
         let min_kb = first("STRATA_WC_NO_BACK_MIN_KB", "WC_NO_BACK_MIN_KB")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(4);
-        let copy_plain =
-            get("STRATA_COPY_PLAIN").is_none_or(|v| v.trim() != "0");
+        let copy_plain = get("STRATA_COPY_PLAIN").is_none_or(|v| v.trim() != "0");
         Self {
             subrange_no_back,
             min_elide_bytes: min_kb * 1024,
@@ -243,8 +242,7 @@ impl RebarPreflightReport {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let requested = get("STRATA_REBAR_DIRECT")
-            .is_some_and(|v| v.trim() == "1");
+        let requested = get("STRATA_REBAR_DIRECT").is_some_and(|v| v.trim() == "1");
         Self::evaluate(requested, gpu_upload_heap_supported, vram_bytes)
     }
 }

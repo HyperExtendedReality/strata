@@ -69,7 +69,103 @@ pub fn ahead_counts() -> (u64, u64) {
 /// Maximum deferred operations recorded into one open command buffer before
 /// auto-flushing, preventing a single `vkQueueSubmit` from exceeding the
 /// Windows WDDM 2-second TDR limit on discrete GPUs (especially Polaris/RX 580).
-const DEFAULT_MAX_BATCH_OPS: usize = 512;
+/// Every batch's end waits for all its work and, where shaders wrote blocks on
+/// the card, compares them ([`crate::card_back`]): at 512 a frame of run G296
+/// ended some 28 batches for being full, beside the title's own submissions.
+/// `STRATA_MAX_BATCH_OPS=512` for that size.
+const DEFAULT_MAX_BATCH_OPS: usize = 1024;
+
+/// Batches sent because they were full.
+static FULL_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since last asked.
+pub(crate) fn full_batches() -> u64 {
+    FULL_BATCHES.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Why the card was made to wait for all work before going on.
+#[derive(Clone, Copy)]
+enum Wait {
+    TitleDispatch,
+    OwnDispatch,
+    PassEnd,
+    Copy,
+}
+
+/// Copies, fills and updates recorded with no wait after the one before.
+static JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Most stretches a group of copies remembers; it waits and starts anew past
+/// that, so that looking through them stays cheap.
+const MOST_TOUCHES: usize = 1024;
+
+/// A stretch of a buffer a copy, fill or update reads or writes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Touch {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+    pub(crate) write: bool,
+}
+
+impl Touch {
+    /// Whether `self` and `other` must run in the order recorded, as far as
+    /// one buffer can tell: two buffers may still show the same memory, which
+    /// only the caller of [`ComputeRunner::copies_together`] can rule out.
+    fn clashes(&self, other: &Touch) -> bool {
+        (self.write || other.write)
+            && self.buffer == other.buffer
+            && self.at < other.at.saturating_add(other.len)
+            && other.at < self.at.saturating_add(self.len)
+    }
+}
+
+/// What [`ComputeRunner::record_transfer_in_batch`] records.
+pub(crate) enum Transfer<'a> {
+    /// Copies, fills and updates, and all they touch.
+    Touches(&'a [Touch]),
+    /// Work with barriers of its own on both sides (the compare of
+    /// [`crate::card_back`], whose first waits for all before it).
+    OwnBarriers,
+}
+
+/// Whether copies of one [`ComputeRunner::copies_together`] group run with no
+/// wait between them (`STRATA_COPY_GROUPS=0`: each waits, and so does the
+/// compare that sends the card's writes back, once more than it needs).
+fn copy_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_COPY_GROUPS")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
+thread_local! {
+    /// The `copies_together` scope this thread is in; 0 outside one.
+    static TOGETHER: Cell<u64> = const { Cell::new(0) };
+    static SCOPES: Cell<u64> = const { Cell::new(0) };
+}
+
+static WAITS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn count_wait(why: Wait) {
+    WAITS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The waits since last asked, for the report of the card's time: each costs
+/// some 9 us on an RX 580 besides what it holds up.
+pub(crate) fn waits_said() -> String {
+    let [title, own, passes, copies] = WAITS
+        .each_ref()
+        .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let joined = JOINED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let unasked = UNASKED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "waits: {title} before the title's dispatches ({unasked} for an image, not asked for), {own} before Strata's own, {passes} after render passes, {copies} around copies ({joined} more copies joined the one before)"
+    )
+}
 
 fn max_batch_ops() -> usize {
     static MAX_OPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -132,6 +228,40 @@ thread_local! {
     static TITLE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The images a dispatch of the title's reads and writes, by address.
+#[derive(Clone, Copy, Default)]
+pub struct DispatchImages<'a> {
+    pub program: u64,
+    pub reads: &'a [u64],
+    pub writes: &'a [u64],
+}
+
+thread_local! {
+    static IMAGES: std::cell::RefCell<(u64, Vec<u64>, Vec<u64>)> =
+        const { std::cell::RefCell::new((0, Vec::new(), Vec::new())) };
+}
+
+/// The program that wrote one of `reads` since the last wait.
+fn unwaited_writer(run_writes: &[(u64, u64)], reads: &[u64]) -> Option<(u64, u64)> {
+    run_writes.iter().find(|w| reads.contains(&w.0)).copied()
+}
+
+/// Waits put in because a dispatch read what one before it wrote, with none
+/// of the title's between them; the first of each pair of programs is logged.
+static UNASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_unasked((image, writer): (u64, u64), reader: u64) {
+    UNASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&(writer, reader)) {
+        seen.push((writer, reader));
+        eprintln!(
+            "[strata-gpu] dispatch {reader:016x} reads image {image:#x}, which {writer:016x} wrote with no wait of the title's between: waited for"
+        );
+    }
+}
+
 /// An open dynamic rendering pass inside `Pending::open_cmd`, allowing
 /// consecutive draws to the same color/depth attachments to share a single
 /// `vkCmdBeginRendering` / `vkCmdEndRendering` and one pre/post barrier pair.
@@ -187,11 +317,17 @@ pub(crate) struct Pending {
     ops: usize,
     transfers: usize,
     last_transfer: bool,
+    /// The `copies_together` scope the last wait before a copy was made in,
+    /// and what the copies since have touched.
+    group_scope: u64,
+    group: Vec<Touch>,
     needs_host_barrier: bool,
     compute_barrier_needed: bool,
     /// Title dispatches recorded in a row, the last compute work among them;
     /// 0 when the last dispatch was Strata's own.
     title_run: u32,
+    /// The images those wrote since the last wait, and the program of each.
+    run_writes: Vec<(u64, u64)>,
     pub(crate) active_rp: Option<ActiveRenderPass>,
     pub(crate) last_compute_bind: Option<(vk::Pipeline, vk::DescriptorSet)>,
     pub(crate) last_gfx_bind: Option<(vk::Pipeline, vk::DescriptorSet)>,
@@ -202,11 +338,13 @@ pub(crate) struct Pending {
     pub(crate) cmds: Vec<vk::CommandBuffer>,
     /// The open group of work that runs ahead of `open_cmd`
     /// ([`ComputeRunner::ahead`]): one buffer per [`Ahead`] step.
-    ahead: Option<[vk::CommandBuffer; 2]>,
+    ahead: Option<[vk::CommandBuffer; STEPS]>,
     /// GPU timestamps by label (`STRATA_GPU_TIMES`).
     pub(crate) stamps: Option<crate::gpu_times::Stamps>,
     sets: Vec<vk::DescriptorSet>,
     buffers: Vec<BdaBuffer>,
+    /// Upload arena pieces the recorded copies read.
+    pieces: Vec<crate::upload_arena::Piece>,
     images: Vec<GpuImage>,
     samplers: Vec<vk::Sampler>,
 }
@@ -220,9 +358,12 @@ impl Pending {
             ops: 0,
             transfers: 0,
             last_transfer: false,
+            group_scope: 0,
+            group: Vec::new(),
             needs_host_barrier: false,
             compute_barrier_needed: true,
             title_run: 0,
+            run_writes: Vec::new(),
             active_rp: None,
             last_compute_bind: None,
             last_gfx_bind: None,
@@ -235,6 +376,7 @@ impl Pending {
             stamps: None,
             sets: Vec::new(),
             buffers: Vec::new(),
+            pieces: Vec::new(),
             images: Vec::new(),
             samplers: Vec::new(),
         }
@@ -242,15 +384,21 @@ impl Pending {
 }
 
 /// The steps of work recorded ahead of the draws that use it. Work of one
-/// step runs side by side; the second step waits for the first, and the
-/// draws for the second.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// step runs side by side; each step waits for the one before, and the draws
+/// for the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ahead {
     /// Indirect arguments and cleared index ranges.
     Arguments = 0,
     /// The passes that expand meshlets into them.
     Expand = 1,
+    /// The passes that take triangles out of what those made.
+    Select = 2,
+    /// The passes that close the gaps that leaves.
+    Gather = 3,
 }
+
+const STEPS: usize = 4;
 
 thread_local! {
     static AHEAD: Cell<Option<Ahead>> = const { Cell::new(None) };
@@ -343,6 +491,8 @@ pub fn counts() -> (u64, u64) {
 #[cfg(test)]
 thread_local! {
     static TEST_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Copies of this thread that joined the one before.
+    static TEST_JOINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn note_submission() {
@@ -602,7 +752,7 @@ impl ComputeRunner {
                     .is_some_and(|p| p.runner == me && p.ops >= max_batch_ops())
             });
             if needs_flush {
-                self.flush_batch_async()?;
+                self.send_full_batch()?;
             }
             let existing = BATCH.with(|b| match b.borrow().as_ref() {
                 Some(p) if p.runner == me => Some(p.open_cmd),
@@ -700,6 +850,29 @@ impl ComputeRunner {
         crate::submit_sites::timed(|| unsafe { self.submit_command_buffer_and_wait(cmd, wait) })
     }
 
+    /// Runs `f`, whose copies, fills and updates wait for the work before them
+    /// once: each after the first joins it unless it reads or writes a
+    /// stretch of a buffer the others wrote, or writes one they read.
+    ///
+    /// The caller promises what cannot be told from the buffers: that no two
+    /// *different* buffers it names in `f` show the same memory where one of
+    /// them is written (or that the same bytes are written both times).
+    pub(crate) fn copies_together<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TOGETHER.set(self.0);
+            }
+        }
+        let before = TOGETHER.get();
+        let _restore = Restore(before);
+        if before == 0 {
+            SCOPES.set(SCOPES.get() + 1);
+            TOGETHER.set(SCOPES.get());
+        }
+        f()
+    }
+
     /// Records a lightweight buffer transfer (`vkCmdCopyBuffer` / `Fill` / `Update`)
     /// into this thread's open batch command buffer with coalesced transfer-only
     /// barriers and without tripping `MAX_BATCH_OPS` TDR flushes.
@@ -708,6 +881,7 @@ impl ComputeRunner {
     /// The caller holds `cmd_pool_lock`.
     pub(crate) unsafe fn record_transfer_in_batch(
         &self,
+        what: Transfer<'_>,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<bool, GpuError> {
         const MAX_BATCH_TRANSFERS: usize = 4096;
@@ -732,7 +906,7 @@ impl ComputeRunner {
                 .is_some_and(|p| p.runner == me && p.transfers >= MAX_BATCH_TRANSFERS)
         });
         if needs_flush {
-            self.flush_batch_async()?;
+            self.send_full_batch()?;
         }
         let state = BATCH.with(|b| match b.borrow().as_ref() {
             Some(p) if p.runner == me => Some((p.open_cmd, p.last_transfer)),
@@ -779,6 +953,25 @@ impl ComputeRunner {
         if let Some(rp) = prev_rp {
             unsafe { self.end_active_render_pass(cmd, &rp) };
         }
+        let scope = TOGETHER.get();
+        let touches = match what {
+            Transfer::Touches(touches) => Some(touches),
+            Transfer::OwnBarriers => None,
+        };
+        let joins = was_transfer
+            && scope != 0
+            && copy_groups()
+            && touches.is_some_and(|touches| {
+                BATCH.with(|b| {
+                    b.borrow().as_ref().is_some_and(|p| {
+                        p.runner == me
+                            && p.group_scope == scope
+                            && p.group.len() + touches.len() <= MOST_TOUCHES
+                            && !touches.iter().any(|t| p.group.iter().any(|g| g.clashes(t)))
+                    })
+                })
+            });
+        let own = touches.is_none() && copy_groups();
         let before = if was_transfer {
             [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::CLEAR)
@@ -798,11 +991,18 @@ impl ComputeRunner {
                     vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                 )]
         };
-        unsafe {
-            self.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().memory_barriers(&before),
-            );
+        if joins {
+            JOINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            TEST_JOINED.set(TEST_JOINED.get() + 1);
+        } else if !own {
+            unsafe {
+                self.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&before),
+                );
+            }
+            count_wait(Wait::Copy);
         }
         BATCH.with(|b| {
             if let Some(p) = b.borrow_mut().as_mut()
@@ -825,7 +1025,15 @@ impl ComputeRunner {
                 && p.runner == me
             {
                 p.transfers += 1;
-                p.last_transfer = true;
+                // After work with its own barriers, the next copy waits.
+                p.last_transfer = !own;
+                if !joins {
+                    p.group.clear();
+                    p.group_scope = scope;
+                }
+                if scope != 0 {
+                    p.group.extend_from_slice(touches.unwrap_or_default());
+                }
                 p.last_compute_bind = None;
                 p.last_gfx_bind = None;
                 p.last_gfx_state = None;
@@ -848,6 +1056,7 @@ impl ComputeRunner {
     /// `cmd` is currently recording inside `rp`.
     unsafe fn end_active_render_pass(&self, cmd: vk::CommandBuffer, rp: &ActiveRenderPass) {
         unsafe { self.device.cmd_end_rendering(cmd) };
+        count_wait(Wait::PassEnd);
         let count = rp.attachment_count as usize;
         if count == 0 {
             return;
@@ -858,6 +1067,7 @@ impl ComputeRunner {
             barriers[i] = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                         | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
                 )
                 .src_access_mask(
@@ -909,7 +1119,7 @@ impl ComputeRunner {
                 .is_some_and(|p| p.runner == me && p.ops >= max_batch_ops())
         });
         if needs_flush {
-            self.flush_batch_async()?;
+            self.send_full_batch()?;
         }
         let existing = BATCH.with(|b| match b.borrow().as_ref() {
             Some(p) if p.runner == me => Some((p.open_cmd, p.active_rp, p.last_gfx_bind)),
@@ -1045,13 +1255,25 @@ impl ComputeRunner {
     /// Strata's own copies, clears, draws and dispatches in between each
     /// bring their own. Run G286 waited before every one, and the card sat
     /// idle behind small dispatches.
-    pub fn title_dispatch<R>(&self, f: impl FnOnce() -> R) -> R {
+    ///
+    /// A dispatch that reads one of `images` another wrote since the last wait
+    /// waits whether the title asked or not: its 16-pixel material masks were
+    /// made from a depth image still being written, and whole tiles of the
+    /// screen kept an older picture (run G298).
+    pub fn title_dispatch<R>(&self, images: DispatchImages<'_>, f: impl FnOnce() -> R) -> R {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
                 TITLE.set(self.0);
             }
         }
+        IMAGES.with_borrow_mut(|(program, reads, writes)| {
+            *program = images.program;
+            reads.clear();
+            reads.extend_from_slice(images.reads);
+            writes.clear();
+            writes.extend_from_slice(images.writes);
+        });
         let _restore = Restore(TITLE.replace(true));
         f()
     }
@@ -1096,6 +1318,9 @@ impl ComputeRunner {
             {
                 AHEAD_ENDS[cause as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for cmd in steps {
+                    if cmd == vk::CommandBuffer::null() {
+                        continue;
+                    }
                     // SAFETY: begun on this thread, and sealed here for the
                     // submission. `open_cmd`, which follows, is still open.
                     let _ = unsafe { self.device.end_command_buffer(cmd) };
@@ -1103,6 +1328,14 @@ impl ComputeRunner {
                 }
             }
         });
+    }
+
+    /// Whether groups of [`Self::ahead`] work have the steps from
+    /// [`Ahead::Select`] on; said once, before the first of them: without them
+    /// they are two buffers and two waits shorter.
+    pub fn select_ahead(&self, on: bool) {
+        self.select_step
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A recording one-time command buffer.
@@ -1136,7 +1369,7 @@ impl ComputeRunner {
                 .as_ref()
                 .is_some_and(|p| p.runner == me && p.ops >= max_batch_ops())
         }) {
-            self.flush_batch_async()?;
+            self.send_full_batch()?;
         }
         let state = BATCH.with(|b| match b.borrow().as_ref() {
             Some(p) if p.runner == me => Some(p.ahead),
@@ -1147,8 +1380,15 @@ impl ComputeRunner {
             Some(Some(steps)) => return Ok(Some(steps[step as usize])),
             Some(None) => {}
         }
-        let mut made = Vec::with_capacity(3);
-        for _ in 0..3 {
+        let selects = self.select_step.load(std::sync::atomic::Ordering::Relaxed);
+        debug_assert!(selects || step < Ahead::Select, "no such step in the group");
+        let count = if selects {
+            STEPS
+        } else {
+            Ahead::Select as usize
+        };
+        let mut made = Vec::with_capacity(count + 1);
+        for _ in 0..=count {
             match unsafe { self.begun_cmd() } {
                 Ok(cmd) => made.push(cmd),
                 Err(e) => {
@@ -1157,9 +1397,11 @@ impl ComputeRunner {
                 }
             }
         }
-        let (steps, main) = ([made[0], made[1]], made[2]);
+        let main = made[count];
+        let mut steps = [vk::CommandBuffer::null(); STEPS];
+        steps[..count].copy_from_slice(&made[..count]);
         // One wait before each step, and one before the draws. The first is for everything before
-        // the group. The other two are for the step before them, compute work and fills, as full
+        // the group. The others are for the step before them, compute work and fills, as full
         // UAV barriers: they waited for everything too, which empties the colour and depth caches
         // in the middle of compute work, and that is where the card stopped, all work before the
         // wait done and none after it begun (runs G267, G269, G272 and G274).
@@ -1177,7 +1419,7 @@ impl ComputeRunner {
                 } else {
                     vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE
                 })
-                .dst_stage_mask(if n == 1 {
+                .dst_stage_mask(if (1..count).contains(&n) {
                     vk::PipelineStageFlags2::COMPUTE_SHADER
                         | vk::PipelineStageFlags2::DRAW_INDIRECT
                         | vk::PipelineStageFlags2::COPY
@@ -1227,9 +1469,14 @@ impl ComputeRunner {
             for (cmd, what) in [
                 (steps[0], "mesh arguments, grouped"),
                 (steps[1], "mesh expansion, grouped"),
+                (steps[2], "triangle selection, grouped"),
+                (steps[3], "triangle gathering, grouped"),
                 (main, "after mesh expansion"),
             ] {
-                // SAFETY: both record; the draws' stamps come after them.
+                if cmd == vk::CommandBuffer::null() {
+                    continue;
+                }
+                // SAFETY: all record; the draws' stamps come after them.
                 unsafe {
                     crate::gpu_times::mark_as(
                         &self.device,
@@ -1339,7 +1586,7 @@ impl ComputeRunner {
                 .is_some_and(|p| p.runner == me && p.ops >= max_batch_ops())
         });
         if needs_flush {
-            self.flush_batch_async()?;
+            self.send_full_batch()?;
         }
         let existing = BATCH.with(|b| match b.borrow().as_ref() {
             Some(p) if p.runner == me => Some((
@@ -1390,12 +1637,33 @@ impl ComputeRunner {
         let prev_was_compute = open.is_some() && last_bind.is_some();
         let title = TITLE.get() && title_dispatches_beside();
         let forced = force_compute_barriers() && !skip_compute_barriers() && !BESIDE.get();
+        // Asked whatever the title's own waits: those say `barrier_flag`.
+        let unasked = title && !barrier_flag && prev_was_compute && {
+            let found = IMAGES.with_borrow(|(program, reads, _)| {
+                BATCH.with(|b| {
+                    let b = b.borrow();
+                    let p = b.as_ref()?;
+                    Some((unwaited_writer(&p.run_writes, reads)?, *program))
+                })
+            });
+            if let Some((write, reader)) = found {
+                note_unasked(write, reader);
+            }
+            found.is_some()
+        };
         let need_barrier = waits(
             prev_was_compute,
-            barrier_flag,
+            barrier_flag || unasked,
             forced,
             title.then_some(title_run),
         );
+        if need_barrier {
+            count_wait(if TITLE.get() {
+                Wait::TitleDispatch
+            } else {
+                Wait::OwnDispatch
+            });
+        }
         let cond = current_predicate().zip(self.ext_conditional_rendering.as_ref());
         if let Some((pred, cr)) = cond {
             let flags = if pred.inverted {
@@ -1447,6 +1715,14 @@ impl ComputeRunner {
                     true if need_barrier => 1,
                     true => title_run + 1,
                 };
+                if need_barrier || !title {
+                    p.run_writes.clear();
+                }
+                if title {
+                    IMAGES.with_borrow(|(program, _, writes)| {
+                        p.run_writes.extend(writes.iter().map(|&w| (w, *program)));
+                    });
+                }
             }
         });
         #[cfg(test)]
@@ -1548,6 +1824,13 @@ impl ComputeRunner {
         self.keep_while_pending(buf, |p| &mut p.buffers)
     }
 
+    pub(crate) fn keep_piece_while_pending(
+        &self,
+        piece: crate::upload_arena::Piece,
+    ) -> Option<crate::upload_arena::Piece> {
+        self.keep_while_pending(piece, |p| &mut p.pieces)
+    }
+
     pub(crate) fn keep_image_while_pending(&self, img: GpuImage) -> Option<GpuImage> {
         let img = self.keep_while_used(img, |p| &mut p.images)?;
         self.bury(crate::bury::Grave::Image(Box::new(img)));
@@ -1579,6 +1862,9 @@ impl ComputeRunner {
             } else {
                 self.bury(crate::bury::Grave::Buffer(buf));
             }
+        }
+        for piece in p.pieces {
+            self.release_piece(piece);
         }
         for img in p.images {
             // Destroyed for good: asked again, the batch being recorded by
@@ -1792,6 +2078,12 @@ impl ComputeRunner {
             }
         });
         Ok(true)
+    }
+
+    /// Submits a batch that has reached its size.
+    fn send_full_batch(&self) -> Result<(), GpuError> {
+        FULL_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.flush_batch_async()
     }
 
     /// Submits what this thread's batch holds asynchronously without blocking
@@ -2181,8 +2473,11 @@ mod tests {
                 runner.mark_compute_barrier_needed();
             });
         };
+        runner.select_ahead(true);
         let _batch = runner.open_batch_always();
         fill(None, 64, 1);
+        fill(Some(Ahead::Gather), 6, 7);
+        fill(Some(Ahead::Select), 8, 6);
         // Recorded the wrong way round: the steps set the order.
         fill(Some(Ahead::Expand), 16, 3);
         fill(Some(Ahead::Arguments), 32, 2);
@@ -2196,7 +2491,9 @@ mod tests {
             .map(|i| match i {
                 0 => 5,
                 1..4 => 4,
-                4..16 => 3,
+                4..6 => 7,
+                6..8 => 6,
+                8..16 => 3,
                 16..32 => 2,
                 _ => 1,
             })
@@ -2205,6 +2502,86 @@ mod tests {
         assert!(!runner.batch_pending());
         drop(_batch);
         runner.free_bda_buffer(out);
+    }
+
+    #[test]
+    fn copies_clash_only_where_one_writes_what_the_other_touches() {
+        let t = |b: u64, at, len, write| Touch {
+            buffer: ash::vk::Handle::from_raw(b),
+            at,
+            len,
+            write,
+        };
+        assert!(t(1, 0, 8, true).clashes(&t(1, 4, 8, false)));
+        assert!(t(1, 4, 8, false).clashes(&t(1, 0, 8, true)));
+        assert!(t(1, 0, 8, true).clashes(&t(1, 0, 8, true)));
+        assert!(t(1, 0, u64::MAX, true).clashes(&t(1, 4096, 4, true)));
+        assert!(!t(1, 0, 8, false).clashes(&t(1, 0, 8, false)));
+        assert!(!t(1, 0, 8, true).clashes(&t(1, 8, 8, true)));
+        assert!(!t(1, 0, 8, true).clashes(&t(2, 0, 8, true)));
+    }
+
+    /// The order of copies that touch the same memory holds within a group,
+    /// others share its wait, and groups do not run into each other.
+    #[test]
+    fn grouped_copies_wait_where_they_must() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        const N: u64 = 1 << 20;
+        let a = runner.alloc_bda_buffer(N).unwrap();
+        let b = runner.alloc_bda_buffer(N).unwrap();
+        let c = runner.alloc_bda_buffer(N).unwrap();
+        let joined = || TEST_JOINED.get();
+        let batch = runner.open_batch_always();
+        let fill = |buffer, at, len, v| {
+            runner
+                .deferrable(|| runner.fill_buffer(buffer, at, len, v))
+                .unwrap();
+        };
+        let copy = |from, to, at_from, at_to, len| {
+            runner
+                .deferrable(|| runner.copy_buffer_regions(from, to, &[(at_from, at_to, len)]))
+                .unwrap();
+        };
+        // Outside a group, each waits.
+        let before = joined();
+        fill(a.buffer, 0, N, 1);
+        fill(b.buffer, 0, N, 0);
+        assert_eq!(joined(), before);
+        // Apart, one wait: fills of two buffers and two halves of one.
+        runner.copies_together(|| {
+            fill(a.buffer, 0, N / 2, 2);
+            fill(a.buffer, N / 2, N / 2, 3);
+            fill(c.buffer, 0, N, 4);
+        });
+        assert_eq!(joined(), before + 2);
+        // Read after write, write after read and write after write wait.
+        let before = joined();
+        runner.copies_together(|| {
+            fill(a.buffer, 0, N, 5);
+            copy(a.buffer, b.buffer, 0, 0, N);
+            fill(a.buffer, 0, N, 6);
+            fill(a.buffer, 0, N, 7);
+            copy(a.buffer, c.buffer, 0, 0, N);
+        });
+        assert_eq!(joined(), before);
+        // A group after a group starts with a wait, however far apart.
+        runner.copies_together(|| fill(c.buffer, 0, 4, 8));
+        assert_eq!(joined(), before);
+        runner.flush_batch().unwrap();
+        drop(batch);
+        let words =
+            |x: &crate::runner::BdaBuffer| unsafe { x.as_slice::<u32>((N / 4) as usize).to_vec() };
+        assert!(words(&a).iter().all(|&w| w == 7));
+        assert!(words(&b).iter().all(|&w| w == 5));
+        let c_words = words(&c);
+        assert_eq!(c_words[0], 8);
+        assert!(c_words[1..].iter().all(|&w| w == 7));
+        for x in [a, b, c] {
+            runner.free_bda_buffer(x);
+        }
     }
 
     #[test]
@@ -2219,6 +2596,15 @@ mod tests {
         assert!(waits(true, false, true, Some(MOST_BESIDE)));
         // Strata's own dispatch waits as before.
         assert!(waits(true, false, true, None));
+    }
+
+    #[test]
+    fn a_dispatch_waits_for_the_image_it_reads() {
+        use super::unwaited_writer;
+        let run = [(0x1139_ee00, 7), (0x1106_2d00, 8)];
+        assert_eq!(unwaited_writer(&run, &[0x10, 0x1106_2d00]), Some(run[1]));
+        assert_eq!(unwaited_writer(&run, &[0x10]), None);
+        assert_eq!(unwaited_writer(&[], &[0x1139_ee00]), None);
     }
 
     #[test]

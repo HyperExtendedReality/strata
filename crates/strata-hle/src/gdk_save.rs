@@ -1702,44 +1702,40 @@ unsafe fn read_named(
         .collect()
 }
 
-/// Lays `blobs` out in the title's buffer: the `XGameSaveBlob` array, then
-/// names and data it points at.
+/// `blobs` as the title's buffer at address `base` holds them: the
+/// `XGameSaveBlob` array, then each name and its data, which it points at.
+fn blob_layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
+    let entry = std::mem::size_of::<Blob>();
+    let mut out = vec![0u8; blobs.len() * entry];
+    for (i, (name, data)) in blobs.iter().enumerate() {
+        let name_at = base + out.len();
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        let data_at = base + out.len();
+        out.extend_from_slice(data);
+        let at = i * entry;
+        out[at..at + 8].copy_from_slice(&name_at.to_le_bytes());
+        out[at + 8..at + 12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        out[at + 16..at + 24].copy_from_slice(&data_at.to_le_bytes());
+    }
+    out
+}
+
+/// Lays `blobs` out in the title's buffer of `size` bytes.
 unsafe fn write_blobs(
     blobs: &[(String, Vec<u8>)],
     size: usize,
     out: *mut Blob,
     count: *mut u32,
 ) -> i32 {
-    let header = blobs.len() * std::mem::size_of::<Blob>();
-    let need = header
-        + blobs
-            .iter()
-            .map(|(n, d)| n.len() + 1 + d.len())
-            .sum::<usize>();
-    if out.is_null() || size < need {
+    let bytes = blob_layout(blobs, out as usize);
+    if out.is_null() || size < bytes.len() {
         return E_GS_PROVIDED_BUFFER_TOO_SMALL;
     }
-    let base = out as *mut u8;
-    let mut at = header;
-    for (i, (n, d)) in blobs.iter().enumerate() {
-        unsafe {
-            let name_at = base.add(at);
-            std::ptr::copy_nonoverlapping(n.as_ptr(), name_at, n.len());
-            *name_at.add(n.len()) = 0;
-            at += n.len() + 1;
-            let data_at = base.add(at);
-            std::ptr::copy_nonoverlapping(d.as_ptr(), data_at, d.len());
-            at += d.len();
-            out.add(i).write(Blob {
-                info: BInfo {
-                    name: name_at as *const c_char,
-                    size: d.len() as u32,
-                },
-                data: data_at,
-            });
-        }
-    }
+    // SAFETY: the title's buffer holds `size` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), bytes.len()) };
     if !count.is_null() {
+        // SAFETY: the title's count.
         unsafe { *count = blobs.len() as u32 };
     }
     S_OK
@@ -1766,8 +1762,10 @@ unsafe extern "system" fn read_blob_data(
     }
 }
 
-/// Async read: the blobs are read at once and serialised into the block's
-/// result (name length, name, data length, data per blob).
+/// Async read: the blobs are read at once. The block's result is laid out as
+/// the title's buffer will be, its pointers counted from the start: the title
+/// makes that buffer as large as `XAsyncGetResultSize` says the result is, and
+/// with a shorter form there every story save was refused as "couldn't load".
 unsafe extern "system" fn read_blob_data_async(
     h: *mut c_void,
     names: *const *const c_char,
@@ -1778,18 +1776,15 @@ unsafe extern "system" fn read_blob_data_async(
         return E_INVALIDARG;
     };
     let (hr, bytes) = match unsafe { read_named(c, names, count) } {
-        Ok(blobs) => {
-            let mut b = Vec::new();
-            for (n, d) in &blobs {
-                b.extend((n.len() as u32).to_le_bytes());
-                b.extend(n.as_bytes());
-                b.extend((d.len() as u32).to_le_bytes());
-                b.extend(d);
-            }
-            (S_OK, b)
-        }
+        Ok(blobs) => (S_OK, blob_layout(&blobs, 0)),
         Err(e) => (e, Vec::new()),
     };
+    if hr < 0 {
+        eprintln!(
+            "[WARN][strata-hle][xgamesave] read container={} status={hr:#010x}",
+            c.name
+        );
+    }
     crate::gdk_services::begin(block);
     crate::thunks::complete_async(block, hr, bytes);
     S_OK
@@ -1801,33 +1796,37 @@ unsafe extern "system" fn read_blob_data_result(
     out: *mut Blob,
     count: *mut u32,
 ) -> i32 {
-    let Some((hr, b)) = crate::gdk_services::result(block) else {
+    let Some((hr, mut b)) = crate::gdk_services::result(block) else {
         return E_INVALIDARG;
     };
     if hr < 0 {
         crate::gdk_services::finish(block);
         return hr;
     }
-    let mut blobs = Vec::new();
-    let mut at = 0;
-    let rd = |at: &mut usize| -> Option<u32> {
-        let v = u32::from_le_bytes(b.get(*at..*at + 4)?.try_into().ok()?);
-        *at += 4;
-        Some(v)
-    };
-    while at < b.len() {
-        let Some(nl) = rd(&mut at) else { break };
-        let n = String::from_utf8_lossy(&b[at..at + nl as usize]).into_owned();
-        at += nl as usize;
-        let Some(dl) = rd(&mut at) else { break };
-        blobs.push((n, b[at..at + dl as usize].to_vec()));
-        at += dl as usize;
+    // The result stays for another try with a larger buffer.
+    if out.is_null() || size < b.len() {
+        eprintln!(
+            "[WARN][strata-hle][xgamesave] read refused: buffer of {size} bytes for {}",
+            b.len()
+        );
+        return E_GS_PROVIDED_BUFFER_TOO_SMALL;
     }
-    let r = unsafe { write_blobs(&blobs, size, out, count) };
-    if r == S_OK {
-        crate::gdk_services::finish(block);
+    // The first name follows the array, so where it is tells the count.
+    let word = |b: &[u8], at: usize| usize::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let entry = std::mem::size_of::<Blob>();
+    let blobs = if b.is_empty() { 0 } else { word(&b, 0) / entry };
+    for at in (0..blobs).flat_map(|i| [i * entry, i * entry + 16]) {
+        let there = word(&b, at) + out as usize;
+        b[at..at + 8].copy_from_slice(&there.to_le_bytes());
     }
-    r
+    // SAFETY: the title's buffer holds `size` bytes, checked above.
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.cast::<u8>(), b.len()) };
+    if !count.is_null() {
+        // SAFETY: the title's count.
+        unsafe { *count = blobs as u32 };
+    }
+    crate::gdk_services::finish(block);
+    S_OK
 }
 
 unsafe extern "system" fn create_update(
@@ -2410,6 +2409,27 @@ mod tests {
             let blobs = std::slice::from_raw_parts(buf.as_ptr() as *const Blob, 2);
             assert_eq!(std::slice::from_raw_parts(blobs[0].data, 5), b"hello");
             assert_eq!(cstr(blobs[1].info.name), Some("b"));
+
+            // Read again the other way, into a buffer just as large as the
+            // block says its result is, as the title makes it.
+            let mut block = [0u64; 16];
+            let b: *mut c_void = block.as_mut_ptr().cast();
+            assert_eq!(read_blob_data_async(cont, std::ptr::null(), 0, b), S_OK);
+            let size = crate::gdk_services::result(b).unwrap().1.len();
+            let mut buf = vec![0u64; size.div_ceil(8)];
+            let out: *mut Blob = buf.as_mut_ptr().cast();
+            let mut count = 0u32;
+            assert_eq!(
+                read_blob_data_result(b, size - 1, out, &mut count),
+                E_GS_PROVIDED_BUFFER_TOO_SMALL
+            );
+            assert_eq!(read_blob_data_result(b, size, out, &mut count), S_OK);
+            assert_eq!(count, 2);
+            let blobs = std::slice::from_raw_parts(out, 2);
+            assert_eq!(cstr(blobs[0].info.name), Some("a"));
+            assert_eq!(std::slice::from_raw_parts(blobs[0].data, 5), b"hello");
+            assert_eq!(cstr(blobs[1].info.name), Some("b"));
+            assert_eq!(std::slice::from_raw_parts(blobs[1].data, 2), b"xy");
 
             // A delete applies on submit; the container lists its display name.
             let mut up = std::ptr::null_mut();

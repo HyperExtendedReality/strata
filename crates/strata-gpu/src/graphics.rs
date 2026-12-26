@@ -346,14 +346,18 @@ impl GraphicsPsoState {
     /// Whether a draw may change the depth target: its depth, or only its
     /// stencil (a stencil-marking pass with depth writes off).
     pub fn writes_depth_stencil(&self) -> bool {
+        self.depth_write_enable || self.writes_stencil()
+    }
+
+    /// Whether a draw can change the stencil.
+    pub fn writes_stencil(&self) -> bool {
         let face = |s: &vk::StencilOpState| {
             s.write_mask != 0
                 && [s.fail_op, s.pass_op, s.depth_fail_op]
                     .iter()
                     .any(|&op| op != vk::StencilOp::KEEP)
         };
-        self.depth_write_enable
-            || (self.stencil_test_enable && (face(&self.stencil_front) || face(&self.stencil_back)))
+        self.stencil_test_enable && (face(&self.stencil_front) || face(&self.stencil_back))
     }
 
     // A pass with no attachments can still write storage buffers and images.
@@ -3325,6 +3329,9 @@ fn gfx_pso_pool_send(is_amd_windows: bool, job: PsoJob) -> bool {
                 .name(format!("strata-gfx-pso-{i}"))
                 .stack_size(64 * 1024 * 1024)
                 .spawn(move || {
+                    crate::pipeline_in_flight::builds_are(
+                        crate::pipeline_in_flight::Waited::LeftOut,
+                    );
                     loop {
                         let job = {
                             let guard = rx.lock().unwrap_or_else(|e| e.into_inner());

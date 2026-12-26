@@ -5,8 +5,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use crate::thin_list::{ThinCommand, ThinCommandList};
-
 static PRIMARY_CCD_AFFINITY_MASK: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -37,67 +35,6 @@ pub(crate) fn apply_primary_ccd_affinity() -> bool {
     #[cfg(not(windows))]
     {
         false
-    }
-}
-
-/// Result of translating a batch of [`ThinCommandList`]s on background workers.
-#[derive(Debug, Clone)]
-pub struct TranslatedBatch {
-    pub ticket: u64,
-    pub op_count: usize,
-    pub draw_count: usize,
-    pub dispatch_count: usize,
-    pub coalesced_barriers: usize,
-    pub ops: Vec<ThinCommand>,
-    pub hoisted_clamps: Vec<(u64, u32, u32)>,
-}
-
-/// Prepares a submission's thin command lists for replay, in order, on the
-/// calling thread: a list's commands move whole, so threads for it cost far
-/// more than the work (5.6% of the replay thread to start and join them, run
-/// G289).
-pub struct ThinTranslationPool;
-
-impl ThinTranslationPool {
-    /// The lists of one submission, in submission order.
-    pub fn translate(&self, lists: Vec<ThinCommandList>) -> Vec<TranslatedBatch> {
-        lists
-            .into_iter()
-            .enumerate()
-            .map(|(i, l)| translate_one(i as u64, l))
-            .collect()
-    }
-}
-
-fn translate_one(ticket: u64, list: ThinCommandList) -> TranslatedBatch {
-    let (ops, hoisted_clamps) = list.into_recording();
-    let mut draw_count = 0usize;
-    let mut dispatch_count = 0usize;
-    // State bits alone cannot prove that a transition or dependency is redundant.
-    // Keep every barrier in order until translation carries the resource and
-    // synchronization information needed to establish equivalence.
-    let coalesced_barriers = 0usize;
-    for op in &ops {
-        match op {
-            ThinCommand::DrawInstanced { .. }
-            | ThinCommand::DrawIndexedInstanced { .. }
-            | ThinCommand::DrawIndirect { .. } => {
-                draw_count += 1;
-            }
-            ThinCommand::Dispatch { .. } | ThinCommand::DispatchIndirect { .. } => {
-                dispatch_count += 1;
-            }
-            _ => {}
-        }
-    }
-    TranslatedBatch {
-        ticket,
-        op_count: ops.len(),
-        draw_count,
-        dispatch_count,
-        coalesced_barriers,
-        ops,
-        hoisted_clamps,
     }
 }
 
@@ -473,23 +410,6 @@ impl Drop for AsyncPsoCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn translates_thin_lists_in_parallel_preserving_order() {
-        let mut l0 = ThinCommandList::new();
-        l0.dispatch(4, 1, 1, [64, 1, 1], false);
-        let mut l1 = ThinCommandList::new();
-        l1.draw_instanced(3, 1, 0, 0);
-        l1.draw_indirect(4096, 6, 1);
-
-        let batches = ThinTranslationPool.translate(vec![l0, l1]);
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].ticket, 0);
-        assert_eq!(batches[0].dispatch_count, 1);
-        assert_eq!(batches[1].ticket, 1);
-        assert_eq!(batches[1].draw_count, 2);
-        assert_eq!(batches[1].hoisted_clamps, [(4096, 6, 1)]);
-    }
 
     #[test]
     fn texture_ahead_queue_fifo() {
@@ -935,50 +855,5 @@ mod overlapped_submit_tests {
             &[(0x1020, 0)]
         ));
         assert!(!host_parts_joinable(&[], &[(u64::MAX, 1)], &[], &[]));
-    }
-}
-
-#[cfg(test)]
-mod barrier_coalescing_safety_tests {
-    use super::*;
-
-    #[test]
-    fn preserves_transition_chains_and_same_state_dependencies() {
-        let mut list = ThinCommandList::new();
-        let barriers = [
-            (0x1000, 0x8, 0x8),   // same-state write dependency
-            (0x2000, 0x40, 0x40), // same-state read dependency
-            (0x3000, 0x1, 0x4),
-            (0x3000, 0x4, 0x1), // round trip must retain both transitions
-            (0x4000, 0x1, 0x4),
-            (0x4000, 0x4, 0x40), // intermediate state must not disappear
-            (0x5000, 0x8000_0000, 0x8000_0000), // unknown state
-        ];
-        for &(va, before, after) in &barriers {
-            list.resource_barrier(va, before, after);
-        }
-        list.dispatch(1, 1, 1, [1, 1, 1], false);
-        list.resource_barrier(0x4000, 0x40, 0x4);
-
-        let batch = translate_one(0, list);
-        assert_eq!(batch.coalesced_barriers, 0);
-        assert_eq!(batch.ops.len(), barriers.len() + 2);
-        for (op, &(va, before, after)) in batch.ops.iter().zip(&barriers) {
-            assert!(matches!(op, ThinCommand::ResourceBarrier {
-                resource_va, state_before, state_after
-            } if (*resource_va, *state_before, *state_after) == (va, before, after)));
-        }
-        assert!(matches!(
-            batch.ops[barriers.len()],
-            ThinCommand::Dispatch { .. }
-        ));
-        assert!(matches!(
-            batch.ops[barriers.len() + 1],
-            ThinCommand::ResourceBarrier {
-                resource_va: 0x4000,
-                state_before: 0x40,
-                state_after: 0x4
-            }
-        ));
     }
 }

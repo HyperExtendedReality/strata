@@ -137,6 +137,12 @@ pub fn wrote_untracked(runner: Option<&ComputeRunner>) {
     }
 }
 
+/// What this thread names as written from now is stored by shader `spirv` (0:
+/// none again): the log ranks shaders by what they give the compare.
+pub fn stores_of(spirv: u64) {
+    crate::card_back::naming(spirv);
+}
+
 /// Why a block goes back.
 #[derive(Clone, Copy, Debug)]
 enum Why {
@@ -327,6 +333,8 @@ pub struct CardHome {
     said: Option<Instant>,
     checks: Option<(BdaBuffer, Vec<u64>, Mark, Instant)>,
     check_from: u64,
+    /// When the last such copy was begun.
+    checked: Option<Instant>,
     moved_written: Option<Instant>,
     /// Ranges named by [`Self::gpu_writes`] since the last look: their blocks
     /// are where shaders may write them.
@@ -628,7 +636,7 @@ impl CardHome {
         self.send(runner, now, find);
         self.move_written(runner, now, find);
         self.check(runner, now, find);
-        self.tell(now);
+        self.tell(runner, now);
         if self.blocks.len() > 65536 {
             self.blocks.retain(|_, b| {
                 !matches!(b.at, At::Title(_)) || now.duration_since(b.seen_at) < UNUSED
@@ -659,13 +667,17 @@ impl CardHome {
                 .push((p.offset, u64::from(i) * BLOCK, BLOCK));
         }
         let _as = crate::gpu_times::transfers_as("card home copies");
-        by.into_iter().all(|((from, slab), regions)| {
-            let Some(to) = self.slabs[slab as usize].as_ref() else {
-                return false;
-            };
-            runner
-                .deferrable(|| runner.copy_buffer_regions(from, to.buffer, &regions))
-                .is_ok()
+        // One wait for all: they read title memory and write slots, which
+        // are memory of the card's own.
+        runner.copies_together(|| {
+            by.into_iter().all(|((from, slab), regions)| {
+                let Some(to) = self.slabs[slab as usize].as_ref() else {
+                    return false;
+                };
+                runner
+                    .deferrable(|| runner.copy_buffer_regions(from, to.buffer, &regions))
+                    .is_ok()
+            })
         })
     }
 
@@ -681,7 +693,8 @@ impl CardHome {
         if list.is_empty() {
             return true;
         }
-        if !both.is_empty() && runner.card_back_now().is_err() {
+        let cards: Vec<u64> = both.iter().map(|&(slot, _)| self.slot_bda(slot)).collect();
+        if !both.is_empty() && runner.card_back_of(&cards).is_err() {
             return false;
         }
         // The reference from the card's copy, not from title memory: read
@@ -701,16 +714,19 @@ impl CardHome {
             ));
         }
         let _as = crate::gpu_times::transfers_as("card home copies");
-        by.into_iter().all(|((from, to), regions)| {
-            let (Some(from), Some(to)) = (
-                self.slabs[from as usize].as_ref(),
-                self.slabs[to as usize].as_ref(),
-            ) else {
-                return false;
-            };
-            runner
-                .deferrable(|| runner.copy_buffer_regions(from.buffer, to.buffer, &regions))
-                .is_ok()
+        // Slabs are memory of the card's own, no two the same.
+        runner.copies_together(|| {
+            by.into_iter().all(|((from, to), regions)| {
+                let (Some(from), Some(to)) = (
+                    self.slabs[from as usize].as_ref(),
+                    self.slabs[to as usize].as_ref(),
+                ) else {
+                    return false;
+                };
+                runner
+                    .deferrable(|| runner.copy_buffer_regions(from.buffer, to.buffer, &regions))
+                    .is_ok()
+            })
         })
     }
 
@@ -1214,7 +1230,7 @@ impl CardHome {
                     wrong.push(block);
                 }
             }
-            runner.free_bda_buffer(buffer);
+            runner.free_readback_buffer(buffer);
             if !wrong.is_empty() {
                 eprintln!(
                     "[strata-gpu] card home: {} of {} blocks differ from title memory ({:#x} first), written unseen; off",
@@ -1228,9 +1244,11 @@ impl CardHome {
             }
             return;
         }
-        if self
-            .said
-            .is_none_or(|s| now.duration_since(s) < Duration::from_secs(1))
+        // Once a second: the copy is read from memory the CPU reads slowly, and
+        // on every look it was a tenth of this thread's card home time.
+        let second = Duration::from_secs(1);
+        if self.said.is_none_or(|s| now.duration_since(s) < second)
+            || self.checked.is_some_and(|t| now.duration_since(t) < second)
         {
             return;
         }
@@ -1253,7 +1271,9 @@ impl CardHome {
         if pick.is_empty() {
             return;
         }
-        let Ok(buffer) = runner.alloc_bda_buffer(N as u64 * BLOCK) else {
+        // Memory the CPU reads fast: through the card's window a megabyte took
+        // it 11 ms (a hundredth of the replay's time in run G308).
+        let Ok(buffer) = runner.alloc_readback_buffer(N as u64 * BLOCK) else {
             return;
         };
         for (i, &(_, (slab, s))) in pick.iter().enumerate() {
@@ -1265,9 +1285,10 @@ impl CardHome {
         }
         let blocks = pick.iter().map(|p| p.0).collect();
         self.checks = Some((buffer, blocks, Mark::now(), now));
+        self.checked = Some(now);
     }
 
-    fn tell(&mut self, now: Instant) {
+    fn tell(&mut self, runner: &ComputeRunner, now: Instant) {
         if self
             .said
             .is_some_and(|s| now.duration_since(s) < Duration::from_secs(15))
@@ -1285,6 +1306,8 @@ impl CardHome {
             .filter(|b| matches!(b.at, At::Card(_)) && !b.twins.is_empty())
             .count();
         let (compares, compared) = crate::card_back::counts();
+        let (at_labels, before_copies) = crate::card_back::causes();
+        let full = crate::batch::full_batches();
         for b in self.blocks.values() {
             if matches!(b.at, At::Title(_)) && now.duration_since(b.seen_at) < UNUSED {
                 stay[b.stay as usize] += 1;
@@ -1298,7 +1321,7 @@ impl CardHome {
         }
         let back: Vec<u64> = BACK.iter().map(|b| b.swap(0, Relaxed)).collect();
         eprintln!(
-            "[strata-gpu] card home{}: {} MiB of title memory on the card ({} shown twice, {} written by shaders; {compares} compares of {} MiB in all; {} slabs), {} MiB not (read lately: {} not looked at yet, {} not to be watched, {} written by the CPU, {} by the GPU, {} no room), watched {}, on the way {}; since: moved {}, copied again {}, back {} written by the GPU / {} restless / {} import / {} room; runs that may write anywhere {}; watching refused: {} no faults / {} at too many addresses / {} already followed",
+            "[strata-gpu] card home{}: {} MiB of title memory on the card ({} shown twice, {} written by shaders; {compares} compares of {} MiB in all, {at_labels} of them at labels and {before_copies} before a copy; {full} batches sent full; {} slabs), {} MiB not (read lately: {} not looked at yet, {} not to be watched, {} written by the CPU, {} by the GPU, {} no room), watched {}, on the way {}; since: moved {}, copied again {}, back {} written by the GPU / {} restless / {} import / {} room; runs that may write anywhere {}; watching refused: {} no faults / {} at too many addresses / {} already followed",
             if self.off { " (off)" } else { "" },
             n[3] / 16,
             twice / 16,
@@ -1323,6 +1346,16 @@ impl CardHome {
             NOT_WATCHED[0].swap(0, Relaxed),
             NOT_WATCHED[1].swap(0, Relaxed),
             NOT_WATCHED[2].swap(0, Relaxed),
+        );
+        let writers: Vec<String> = runner
+            .top_writers(8)
+            .into_iter()
+            .map(|(spirv, blocks)| format!("{spirv:016x} {}", blocks / 16))
+            .collect();
+        eprintln!(
+            "[strata-gpu] card home compares found {} MiB changed; MiB named to compare, by shader: {}",
+            runner.changed_bytes() >> 20,
+            writers.join(", ")
         );
         let mut readers: Vec<(u64, (u32, Seen))> =
             std::mem::take(&mut *READERS.lock().unwrap_or_else(|e| e.into_inner()))

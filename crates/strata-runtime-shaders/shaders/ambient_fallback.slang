@@ -14,259 +14,17 @@
 //
 // The store holds surfaces by place and facing, their light without the pre-exposure, filled from
 // the picture instead of by rays: a sunlit wall goes on lighting the room when the camera turns
-// from it.
+// from it. mode 9 = SMOOTH: Each of the points GATHER made with those around it on its surface.
 
-static const uint CX = 64u;
-static const uint CY = 36u;
-static const uint CELLS = CX * CY;
-static const uint PX = 160u;
-static const uint PY = 90u;
-static const uint GATHER_TILE = 64u;
-// The diffuse light RAISE left at the 25 places of each cell the next KEEP
-// reads.
-static const uint ADDED = 2u * CELLS + 1u;
-// The share of the light on it a surface is taken to send back where its colour
-// is not at hand.
-static const float SENT_BACK = 0.35;
-// What the title takes the diffuse light times, besides the surface's colour:
-// its occlusion. In the captures of run G295 (a room by day, a street at night)
-// lit / (colour * light) peaks at 0.75 in every channel.
-static const float TITLE_SHARE = 0.75;
-// One float4: the share the surfaces seen send back of the light on them.
-static const uint RETURNED = 27u * CELLS + 1u;
-// The way each cell's surface faces, in view space (PLACE).
-static const uint FACING = RETURNED + 1u;
-// The store: one uint4 (how many SELECT listed), three float4 a surface held
-// (place + key, facing + when last seen, light + 0), three a listed one.
-static const uint HELD = 16384u;
-static const uint LISTED = 4096u;
-static const uint HELD_AT = 1u;
-static const uint LISTED_AT = HELD_AT + 3u * HELD;
-// Metres a surface held is wide, how far off one is taken in, and how long one
-// not seen is kept.
-static const float HELD_WIDE = 0.5;
-static const float HELD_FAR = 40.0;
-static const float HELD_FOR = 120.0;
-// The most the strongest channel of the stand-in's light is over the weakest.
-static const float MOST_CHROMA = 4.0;
-static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
-
-static const uint FLAG_CONSTANT = 1u;
-static const uint FLAG_SAFE_MODE = 2u;
-static const uint FLAG_LARPFALL_SKY_CAP = 4u;
-// bits 3..4 of pc.flags encode src_addr texel format for KEEP (mode 0) and AIR (mode 5):
-//   0 = R32G32B32A32_SFLOAT (16 B/texel)
-//   1 = R16G16B16A16_SFLOAT (8 B/texel)
-//   2 = B10G11R11_UFLOAT_PACK32 (4 B/texel)
-static const uint SRC_FMT_SHIFT = 3u;
-static const uint SRC_FMT_MASK = 3u;
-// RAISE: another image than the one the next KEEP finds again in the picture:
-// what it adds is not noted.
-static const uint FLAG_NOT_NOTED = 32u;
-
-struct AmbientFallbackPush {
-    uint64_t src_addr;       // 0  : RGBA32F radiance (0), R9G9B9E5 uint diffuse (4), RGBA32F air (5)
-    uint64_t depth_addr;     // 8  : R32F scene depth (2, 3, 4)
-    uint64_t cells_addr;     // 16 : (27 * CELLS + 1) * float4
-    uint64_t points_addr;    // 24 : (PX * PY * 3) * float4
-    uint32_t width;          // 32
-    uint32_t height;         // 36
-    uint32_t depth_slices;   // 40 : 1 for 2D, slices for 3D air volume
-    uint32_t mode;           // 44 : 0=keep, 1=mean, 2=place, 3=gather, 4=raise, 5=air
-    float level;             // 48 : estimate share (or constant level when FLAG_CONSTANT set)
-    float floor_level;       // 52 : minimum ambient floor
-    float most_mult;         // 56 : upper bound multiple for leftover probe data
-    uint32_t flags;          // 60 : FLAG_*
-    float follow;            // 64 : EMA alpha (0..1)
-    float jump_factor;       // 68 : upward luminance jump snap factor (0 = disabled)
-    float crease_strength;   // 72 : depth-crease AO strength (0..1)
-    float crease_radius;     // 76 : depth-crease AO radius (metres)
-    float near_plane;        // 80 : near plane distance
-    float tan_y;             // 84 : tan(fov_y / 2)
-    float air_multiple;      // 88 : volumetric air max multiple of room/spot
-    float dt;                // 92 : frame delta seconds
-    float carry;             // 96 : what the kept light this mode reads is times, to be in this pass's pre-exposure
-    float pre;               // 100: the pre-exposure the cells are in (LEARN, SELECT)
-    uint64_t albedo_addr;    // 104: the surfaces' colour, sRGB8 (RAISE; 0 = not at hand)
-    uint64_t store_addr;     // 112: the store (LEARN, SELECT, GATHER; 0 = none)
-};
-
-[[vk::push_constant]]
-ConstantBuffer<AmbientFallbackPush> pc;
+#include "ambient_common.slang"
 
 groupshared float4 sh_pos[GATHER_TILE];
 groupshared float3 sh_lit[GATHER_TILE];
 groupshared float3 sh_face[GATHER_TILE];
+groupshared float4 sh_room[GATHER_TILE];
 
-// LEARN and SELECT read it at `src_addr`: the camera of the picture before and
-// that of this one, in the world.
-struct Camera {
-    float4 at;    // xyz; w = tan of half the height seen
-    float4 right; // w = tan of half the width seen
-    float4 up;
-    float4 ahead;
-};
-struct Cameras {
-    Camera before;
-    Camera now;
-    float4 clock; // x = seconds
-};
-
-bool bad3(float3 v) {
-    return any((asuint(v) & 0x7f800000u) == 0x7f800000u);
-}
-
-bool bad4(float4 v) {
-    return any((asuint(v) & 0x7f800000u) == 0x7f800000u);
-}
-
-float3 unpack_rgb9e5(uint v) {
-    float scale = exp2(float(v >> 27) - 24.0);
-    return float3(float(v & 511u), float((v >> 9) & 511u), float((v >> 18) & 511u)) * scale;
-}
-
-uint pack_rgb9e5(float3 c) {
-    float3 safe_c = float3(
-        (isnan(c.x) || isinf(c.x)) ? 0.0 : c.x,
-        (isnan(c.y) || isinf(c.y)) ? 0.0 : c.y,
-        (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z
-    );
-    safe_c = clamp(safe_c, float3(0.0, 0.0, 0.0), float3(65408.0, 65408.0, 65408.0));
-    float top = max(safe_c.x, max(safe_c.y, safe_c.z));
-    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
-    float scale = exp2(float(24 - e));
-    if (top * scale >= 511.5 && e < 31) {
-        e += 1;
-        scale = exp2(float(24 - e));
-    }
-    uint3 m = min(uint3(safe_c * scale + 0.5), uint3(511u, 511u, 511u));
-    return m.x | (m.y << 9) | (m.z << 18) | (uint(e) << 27);
-}
-
-float decode_ufloat(uint bits, uint mant_bits) {
-    uint mant_mask = (1u << mant_bits) - 1u;
-    uint e = (bits >> mant_bits) & 31u;
-    uint m = bits & mant_mask;
-    if (e == 0u) {
-        return float(m) * exp2(-14.0 - float(mant_bits));
-    }
-    if (e == 31u) {
-        return (m != 0u) ? 0.0 : 65024.0;
-    }
-    return (1.0 + float(m) / float(1u << mant_bits)) * exp2(float(e) - 15.0);
-}
-
-uint encode_ufloat(float v, uint mant_bits) {
-    if (isnan(v) || isinf(v) || v <= 0.0) {
-        return (isinf(v) && v > 0.0) ? ((30u << mant_bits) | ((1u << mant_bits) - 1u)) : 0u;
-    }
-    float max_v = (mant_bits == 6u) ? 65024.0 : 64512.0;
-    uint h = f32tof16(min(v, max_v));
-    // f16 has 10 mantissa bits; keep top `mant_bits` and 5-bit exponent (sign=0).
-    uint drop = 10u - mant_bits;
-    return (h >> drop) & ((1u << (5u + mant_bits)) - 1u);
-}
-
-float4 load_hdr(uint64_t addr, uint idx, uint fmt) {
-    if (fmt == 1u) {
-        uint2 v = ((uint2 *)addr)[idx];
-        return float4(
-            f16tof32(v.x & 0xffffu),
-            f16tof32(v.x >> 16),
-            f16tof32(v.y & 0xffffu),
-            f16tof32(v.y >> 16)
-        );
-    }
-    if (fmt == 2u) {
-        uint p = ((uint *)addr)[idx];
-        return float4(
-            decode_ufloat(p & 0x7ffu, 6u),
-            decode_ufloat((p >> 11) & 0x7ffu, 6u),
-            decode_ufloat((p >> 22) & 0x3ffu, 5u),
-            1.0
-        );
-    }
-    return ((float4 *)addr)[idx];
-}
-
-void store_hdr(uint64_t addr, uint idx, uint fmt, float3 rgb, float alpha) {
-    if (fmt == 1u) {
-        uint rg = (f32tof16(rgb.x) & 0xffffu) | (f32tof16(rgb.y) << 16);
-        uint ba = (f32tof16(rgb.z) & 0xffffu) | (f32tof16(alpha) << 16);
-        ((uint2 *)addr)[idx] = uint2(rg, ba);
-        return;
-    }
-    if (fmt == 2u) {
-        uint r = encode_ufloat(rgb.x, 6u);
-        uint g = encode_ufloat(rgb.y, 6u);
-        uint b = encode_ufloat(rgb.z, 5u);
-        ((uint *)addr)[idx] = r | (g << 11) | (b << 22);
-        return;
-    }
-    ((float4 *)addr)[idx] = float4(rgb, alpha);
-}
-
-float3 seen_point(int2 p, float2 size) {
-    if (pc.depth_addr == 0ul || pc.width == 0u || pc.height == 0u) {
-        return float3(0.0, 0.0, 10.0);
-    }
-    int2 clamped = clamp(p, int2(0, 0), int2(int(pc.width) - 1, int(pc.height) - 1));
-    float d = ((float *)pc.depth_addr)[uint(clamped.y) * pc.width + uint(clamped.x)];
-    if (isnan(d) || isinf(d)) {
-        d = 0.0;
-    }
-    float near_p = max(pc.near_plane, 1e-4);
-    float z = min(near_p / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(clamped) + 0.5) / size * 2.0 - 1.0;
-    float ty = max(pc.tan_y, 1e-4);
-    return float3(ndc.x * ty * (size.x / max(size.y, 1.0)) * z, -ndc.y * ty * z, z);
-}
-
-// The way the surface at `p` (seen at `c`) faces, towards the eye.
-float3 facing_at(int2 p, float3 c, float2 size) {
-    float3 l = seen_point(p + int2(-1, 0), size);
-    float3 r = seen_point(p + int2(1, 0), size);
-    float3 u = seen_point(p + int2(0, -1), size);
-    float3 d = seen_point(p + int2(0, 1), size);
-    float3 dx = (abs(l.z - c.z) < abs(r.z - c.z)) ? (c - l) : (r - c);
-    float3 dy = (abs(u.z - c.z) < abs(d.z - c.z)) ? (c - u) : (d - c);
-    float3 n = normalize(cross(dy, dx) + float3(0.0, 0.0, -1e-9));
-    return dot(n, c) > 0.0 ? -n : n;
-}
-
-float3 srgb8(uint v) {
-    float3 c = float3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)) / 255.0;
-    return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, float3(c <= 0.04045));
-}
-
-// A share in [0, 1] for each channel in the 24 bits a float holds exactly.
-float pack_share(float3 c) {
-    uint3 v = uint3(saturate(c) * 255.0 + 0.5);
-    return float(v.x | (v.y << 8) | (v.z << 16));
-}
-
-float3 unpack_share(float f) {
-    uint v = uint(clamp(f, 0.0, 16777215.0));
-    return float3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)) / 255.0;
-}
-
-// What light between surfaces that send back `cells[RETURNED]` of it adds up
-// to: 1 + s + s^2 + ...
-float3 bounces(float4 *cells) {
-    float3 s = cells[RETURNED].xyz;
-    return bad3(s) ? float3(1.0, 1.0, 1.0) : 1.0 / (1.0 - clamp(s, 0.0, 0.6));
-}
-
-uint held_key(int3 at, float3 n) {
-    float3 a = abs(n);
-    uint side = a.x > a.y ? (a.x > a.z ? 0u : 2u) : (a.y > a.z ? 1u : 2u);
-    side = side * 2u + ((side == 0u ? n.x : (side == 1u ? n.y : n.z)) < 0.0 ? 1u : 0u);
-    uint h = uint(at.x) * 0x8da6b343u ^ uint(at.y) * 0xd8163841u ^ uint(at.z) * 0xcb1ab31fu ^ side * 0x9e3779b9u;
-    h ^= h >> 16;
-    h *= 0x7feb352du;
-    h ^= h >> 15;
-    return h;
-}
+// The share of the light around below which a hit on screen found nothing.
+static const float NOTHING_FOUND = 0.01;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -278,7 +36,7 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     float4 *points = (float4 *)pc.points_addr;
     bool safe_mode = (pc.flags & FLAG_SAFE_MODE) != 0u;
     float4 *store = (float4 *)pc.store_addr;
-    bool sky_cap = (pc.flags & FLAG_LARPFALL_SKY_CAP) != 0u;
+    bool sky_cap = (pc.flags & FLAG_SKY_CAP) != 0u;
     uint src_fmt = (pc.flags >> SRC_FMT_SHIFT) & SRC_FMT_MASK;
 
     if (pc.mode == 0u) {
@@ -288,6 +46,24 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         float3 sum = float3(0.0, 0.0, 0.0);
         float3 sent = float3(0.0, 0.0, 0.0);
+        // What lamps send beyond SAMPLED_MOST. None of it is the stand-in's own
+        // light come back: that is never so bright. The sky's sun is not one.
+        uint2 whole = uint2(pc.width, pc.height);
+        uint2 from = at.xy * whole / uint2(CX, CY);
+        uint2 to = (at.xy + 1u) * whole / uint2(CX, CY);
+        float3 over = float3(0.0, 0.0, 0.0);
+        if (cells[CELLS + 1u + at.y * CX + at.x].z <= 900.0) {
+            for (uint y = from.y; y < to.y; ++y) {
+                for (uint x = from.x; x < to.x; ++x) {
+                    float3 c = load_hdr(pc.src_addr, y * pc.width + x, src_fmt).xyz;
+                    float l = dot(c, LUMA);
+                    if (l > SAMPLED_MOST && !bad3(c)) {
+                        over += max(c, float3(0.0, 0.0, 0.0)) * ((min(l, BRIGHTEST) - SAMPLED_MOST) / l);
+                    }
+                }
+            }
+            over /= float(max((to.x - from.x) * (to.y - from.y), 1u));
+        }
         for (uint y = 0u; y < 5u; ++y) {
             for (uint x = 0u; x < 5u; ++x) {
                 float2 uv = (float2(at.xy) + (float2(x, y) + 0.5) / 5.0) / float2(CX, CY);
@@ -311,36 +87,54 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 added = max(added, float3(0.0, 0.0, 0.0)) * pc.carry;
                 c = max(c - added, float3(0.0, 0.0, 0.0));
-                sum += c / max(1.0, dot(c, LUMA) / 20.0);
+                c /= max(1.0, dot(c, LUMA) / SAMPLED_MOST);
+                sum += c;
+                if (pc.store_addr != 0ul) {
+                    float4 *kept = (float4 *)pc.store_addr;
+                    uint k = (at.y * 5u + y) * 5u * CX + at.x * 5u + x;
+                    kept[k] = float4(c + over, kept[PLACES + 2u * k].w);
+                }
             }
         }
-        cells[at.y * CX + at.x] = float4(sum / 25.0, pack_share(sent / 25.0));
+        cells[at.y * CX + at.x] = float4(sum / 25.0 + over, pack_share(sent / 25.0));
+        cells[FACING + at.y * CX + at.x].w = dot(over, LUMA);
     } else if (pc.mode == 1u) {
         // MEAN: parallel 64-thread tree reduction of 64x36 cells into slow EMA mean at cells[CELLS].
         // Dispatched with groups [1, 1, 1]; all 64 threads participate in the barriers.
         float3 partial = float3(0.0, 0.0, 0.0);
         float weight = 0.0;
+        float lamps = 0.0;
+        float sky = 0.0;
+        float sky_counts = far_share(1.0e6, cells[OPEN_SKY].x);
         float3 sent = float3(0.0, 0.0, 0.0);
+        float4 room = float4(0.0, 0.0, 0.0, 0.0);
         for (uint i = gi; i < CELLS; i += GATHER_TILE) {
             float3 c = cells[i].xyz;
-            // The sky hardly counts for the light around: places as PLACE
-            // left them the frame before.
-            float w = cells[CELLS + 1u + i].z > 900.0 ? 0.05 : 1.0;
+            // Places as PLACE left them the frame before.
+            bool is_sky = cells[CELLS + 1u + i].z > 900.0;
+            if (cells[CELLS + 1u + i].w < 0.0 && !bad3(c)) {
+                room += float4(max(c, float3(0.0, 0.0, 0.0)), 1.0);
+            }
+            float w = is_sky ? sky_counts : 1.0;
+            sky += is_sky ? 1.0 : 0.0;
             weight += w;
             sent += unpack_share(cells[i].w);
+            lamps += cells[FACING + i].w;
             if (!bad3(c)) {
                 partial += w * max(c, float3(0.0, 0.0, 0.0));
             }
         }
         sh_lit[gi] = partial;
         sh_face[gi] = sent;
-        sh_pos[gi] = float4(weight, 0.0, 0.0, 0.0);
+        sh_pos[gi] = float4(weight, lamps, sky, 0.0);
+        sh_room[gi] = room;
         GroupMemoryBarrierWithGroupSync();
         for (uint stride = GATHER_TILE >> 1u; stride > 0u; stride >>= 1u) {
             if (gi < stride) {
                 sh_lit[gi] += sh_lit[gi + stride];
                 sh_face[gi] += sh_face[gi + stride];
-                sh_pos[gi].x += sh_pos[gi + stride].x;
+                sh_pos[gi].xyz += sh_pos[gi + stride].xyz;
+                sh_room[gi] += sh_room[gi + stride];
             }
             GroupMemoryBarrierWithGroupSync();
         }
@@ -367,19 +161,34 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float age = (was.w > 0.0 && !jumped) ? (was.w + max(pc.dt, 0.0)) : 0.001;
         float3 updated = (was.w > 0.0) ? lerp(was.xyz, now, jumped ? 1.0 : follow) : now;
         cells[CELLS] = float4(updated, age);
+        cells[OPEN_SKY] = float4(sh_pos[0].z / float(CELLS), 0.0, 0.0, 0.0);
+        float4 room_was = cells[INSIDE];
+        if (sh_room[0].w >= float(LEAST_INSIDE)) {
+            float3 room_now = sh_room[0].xyz / sh_room[0].w;
+            bool goes_on = room_was.w > 0.0 && !bad4(room_was) && !jumped;
+            cells[INSIDE] = float4(goes_on ? lerp(room_was.xyz * pc.carry, room_now, follow) : room_now,
+                sh_room[0].w / float(CELLS));
+        } else {
+            cells[INSIDE] = float4(0.0, 0.0, 0.0, 0.0);
+        }
         // The sky sends nothing back: it counts as 0.
         float3 share = sh_face[0] / float(CELLS);
         float4 held = cells[RETURNED];
-        cells[RETURNED] = float4(held.w > 0.0 && !bad4(held) && !jumped ? lerp(held.xyz, share, follow) : share, 1.0);
+        cells[RETURNED] = float4(held.w > 0.0 && !bad4(held) && !jumped ? lerp(held.xyz, share, follow) : share,
+            1.0 + max(sh_pos[0].y, 0.0) / float(CELLS));
     } else if (pc.mode == 2u) {
-        // PLACE: view-space cell center + area weight (sky cap prevents window blowout).
+        // PLACE: view-space cell center + area weight.
         if (at.x >= CX || at.y >= CY || pc.width == 0u || pc.height == 0u) {
             return;
         }
         float2 size = float2(pc.width, pc.height);
         int2 px = int2((float2(at.xy) + 0.5) * size / float2(CX, CY));
         float3 p = seen_point(px, size);
-        float area_w = sky_cap ? ((p.z >= 200.0) ? 0.02 : min(p.z * p.z, 25.0)) : (p.z * p.z);
+        float area_w = p.z * p.z * (sky_cap ? far_share(p.z * p.z, cells[OPEN_SKY].x) : 1.0);
+        // Below 0: indoors.
+        if (p.z <= 900.0 && indoors_at(px)) {
+            area_w = -area_w;
+        }
         cells[CELLS + 1u + at.y * CX + at.x] = float4(p, area_w);
         cells[FACING + at.y * CX + at.x] = float4(facing_at(px, p, size), 0.0);
     } else if (pc.mode == 3u) {
@@ -399,14 +208,20 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint base = 0u; base < CELLS; base += GATHER_TILE) {
             sh_pos[gi] = cells[CELLS + 1u + base + gi];
             sh_lit[gi] = cells[base + gi].xyz;
+            sh_face[gi] = cells[FACING + base + gi].xyz;
             GroupMemoryBarrierWithGroupSync();
             for (uint k = 0u; k < GATHER_TILE; ++k) {
                 float4 c = sh_pos[k];
                 float3 L = sh_lit[k];
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
-                float w = c.w * rcp(dd + r2);
-                float3 wdir = d * (w * rsqrt(dd + r2_q));
+                float away = rsqrt(dd + r2_q);
+                // As the store's below: ground beside this ground does not light
+                // it, and dark ground outweighed the sky (run G297). The sky
+                // faces everything.
+                float faces = c.z > 900.0 ? 1.0 : max(saturate(-dot(sh_face[k], d) * away), LEAST_FACING);
+                float w = abs(c.w) * 2.0 * faces * rcp(dd + r2);
+                float3 wdir = d * (w * away);
                 whole += w;
                 toward += wdir;
                 light += w * L;
@@ -447,13 +262,149 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (!valid) {
             return;
         }
+        if ((pc.flags & FLAG_NEAR) != 0u && p.z <= 900.0 && whole > 1e-6) {
+            // So far everything lights the point, whatever stands between. Look
+            // around it in the depth: a direction that meets a surface has that
+            // one's light, and only those left open have the light found above.
+            // A plane's half circle is kept as bits, so what is thin hides no
+            // more than itself. Neighbouring points turn their planes and shift
+            // their steps: RAISE blends each 2x2.
+            float far_inv = rcp(whole);
+            float3 far_all = light * far_inv;
+            float3 far_to = toward * far_inv;
+            float3 far_r = red * far_inv - far_all.x * far_to;
+            float3 far_g = green * far_inv - far_all.y * far_to;
+            float3 far_b = blue * far_inv - far_all.z * far_to;
+            int2 centre = int2((float2(safe_at) + 0.5) * size / float2(PX, PY));
+            float3 n = facing_at(centre, p, size);
+            float3 eye = -normalize(p);
+            float3 from = p + n * (0.002 * p.z + 0.004);
+            float reach = max(0.6 * size.y, 8.0);
+            float thick = max(0.25, 0.06 * p.z);
+            uint turn = (at.x & 1u) + 2u * (at.y & 1u);
+            uint shift = (at.y & 1u) + 2u * ((at.x ^ at.y) & 1u);
+            float3 mean = max(cells[CELLS].xyz, float3(0.0, 0.0, 0.0)) * SEEN_BEHIND;
+            Around got = {};
+            for (uint k = 0u; k < NEAR_PLANES; ++k) {
+                float a = (float(k) + (float(turn) + 0.5) * 0.25) * (3.14159265 / float(NEAR_PLANES));
+                float2 along = float2(cos(a), sin(a));
+                // The plane holds the line of sight and `side`; the picture's
+                // y runs down.
+                float3 side = float3(along.x, -along.y, 0.0);
+                side = normalize(side - eye * dot(side, eye));
+                float3 axis = cross(side, eye);
+                float3 flat_n = n - axis * dot(n, axis);
+                float lean = length(flat_n);
+                if (lean < 1e-3) {
+                    continue;
+                }
+                float turned = atan2(dot(flat_n, side), dot(flat_n, eye));
+                uint hidden = 0u;
+                for (uint j = 0u; j < 2u * NEAR_STEPS; ++j) {
+                    float way = (j & 1u) != 0u ? -1.0 : 1.0;
+                    float step_at = (float(j >> 1u) + (float(shift) + 0.5) * 0.25) / float(NEAR_STEPS);
+                    float2 uv = float2(centre) + along * (way * 2.0 * pow(0.5 * reach, step_at));
+                    if (any(uv < 0.0) || any(uv >= size)) {
+                        continue;
+                    }
+                    float3 s = seen_point(int2(uv), size);
+                    if (s.z > 900.0) {
+                        continue;
+                    }
+                    float3 d = s - from;
+                    float3 behind = d + normalize(s) * thick;
+                    float near_a = atan2(dot(d, side), dot(d, eye));
+                    float far_a = atan2(dot(behind, side), dot(behind, eye));
+                    if (abs(far_a - near_a) > 3.14159265) {
+                        continue;
+                    }
+                    uint bits = parts_between((near_a - turned) / 3.14159265 + 0.5, (far_a - turned) / 3.14159265 + 0.5)
+                        & ~hidden;
+                    if (bits == 0u) {
+                        continue;
+                    }
+                    hidden |= bits;
+                    uint2 cell = min(uint2(uv / size * float2(CX, CY)), uint2(CX - 1u, CY - 1u));
+                    uint ci = cell.y * CX + cell.x;
+                    float3 dir = normalize(d);
+                    bool faces_us = dot(cells[FACING + ci].xyz, dir) < 0.05;
+                    float3 L = faces_us ? cells[ci].xyz : mean;
+                    if (bad3(L)) {
+                        L = float3(0.0, 0.0, 0.0);
+                    }
+                    // A part near the line of sight is a sliver of the sphere.
+                    float w = float(countbits(bits)) * abs(sin(near_a));
+                    got.add(w, dir, max(L, float3(0.0, 0.0, 0.0)));
+                }
+                // The open ones, four parts at a time.
+                for (uint o = 0u; o < NEAR_PARTS / 4u; ++o) {
+                    float open_parts = float(4u - countbits((hidden >> (4u * o)) & 15u));
+                    float at_a = ((float(o) + 0.5) / float(NEAR_PARTS / 4u) - 0.5) * 3.14159265 + turned;
+                    float3 dir = eye * cos(at_a) + side * sin(at_a);
+                    float3 L = far_all + 2.0 * float3(dot(far_r, dir), dot(far_g, dir), dot(far_b, dir));
+                    got.add(open_parts * abs(sin(at_a)), dir, clamp(L, 0.1 * far_all, 3.0 * far_all));
+                }
+            }
+            if (got.whole > 1e-3 && !bad3(got.light) && !bad3(got.red + got.green + got.blue)) {
+                whole = got.whole;
+                toward = got.toward;
+                light = got.light;
+                red = got.red;
+                green = got.green;
+                blue = got.blue;
+            }
+        }
         float inv_w = rcp(max(whole, 1e-6));
         light *= inv_w;
         toward *= inv_w;
-        uint at0 = (at.y * PX + at.x) * 3u;
+        // SMOOTH makes the points read of those behind them.
+        uint at0 = (at.y * PX + at.x + ((pc.flags & FLAG_NEAR) != 0u ? PX * PY : 0u)) * 3u;
         points[at0] = float4(red * inv_w - light.x * toward, light.x);
         points[at0 + 1u] = float4(green * inv_w - light.y * toward, light.y);
         points[at0 + 2u] = float4(blue * inv_w - light.z * toward, light.z);
+    } else if (pc.mode == 9u) {
+        // SMOOTH: each point with those around it on the same surface. One
+        // looks from a single pixel: on hair and leaves each its own way.
+        if (at.x >= PX || at.y >= PY) {
+            return;
+        }
+        float2 size = float2(max(pc.width, 1u), max(pc.height, 1u));
+        float2 apart = size / float2(PX, PY);
+        int2 px = int2((float2(at.xy) + 0.5) * apart);
+        float3 c = seen_point(px, size);
+        float3 n = facing_at(px, c, size);
+        float4 sr = float4(0.0, 0.0, 0.0, 0.0);
+        float4 sg = float4(0.0, 0.0, 0.0, 0.0);
+        float4 sb = float4(0.0, 0.0, 0.0, 0.0);
+        float wsum = 0.0;
+        for (int y = -2; y <= 2; ++y) {
+            for (int x = -2; x <= 2; ++x) {
+                int2 q = int2(at.xy) + int2(x, y);
+                if (any(q < 0) || q.x >= int(PX) || q.y >= int(PY)) {
+                    continue;
+                }
+                float3 v = seen_point(int2((float2(q) + 0.5) * apart), size) - c;
+                // Off this surface's plane, or far before or behind it.
+                float off = min(abs(dot(v, n)), abs(v.z)) / max(0.03 * c.z, 0.02);
+                float w = exp(-0.25 * float(x * x + y * y) - off * off);
+                uint from = (uint(q.y) * PX + uint(q.x) + PX * PY) * 3u;
+                float4 fr = points[from];
+                float4 fg = points[from + 1u];
+                float4 fb = points[from + 2u];
+                if (bad4(fr) || bad4(fg) || bad4(fb)) {
+                    continue;
+                }
+                sr += w * fr;
+                sg += w * fg;
+                sb += w * fb;
+                wsum += w;
+            }
+        }
+        float by = wsum > 0.0 ? rcp(wsum) : 0.0;
+        uint to = (at.y * PX + at.x) * 3u;
+        points[to] = sr * by;
+        points[to + 1u] = sg * by;
+        points[to + 2u] = sb * by;
     } else if (pc.mode == 4u) {
         // RAISE: raise/bound diffuse R9G9B9E5 (packed uint32) screen-probe UAV.
         if (at.x >= pc.width || at.y >= pc.height || pc.src_addr == 0ul) {
@@ -487,7 +438,10 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 sum += max(over, 0.0) / sqrt(vv + 1e-6) * range_w;
             }
-            open = saturate(1.0 - pc.crease_strength * 2.0 * sum / float(N));
+            // Half of it where GATHER saw what is near: the rest is what is
+            // smaller than its points are apart.
+            float twice = (pc.flags & FLAG_NEAR) != 0u ? 1.0 : 2.0;
+            open = saturate(1.0 - pc.crease_strength * twice * sum / float(N));
         }
         if ((pc.flags & FLAG_CONSTANT) != 0u) {
             float3 found = float3(1.0, 0.98, 0.94) * max(pc.level, 0.0) * open;
@@ -518,10 +472,29 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         wsum = max(wsum, 1e-6);
         float3 all = float3(sr.w, sg.w, sb.w) / wsum;
-        float3 found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / wsum;
+        // Of a half sphere's directions twice the first moment is exact.
+        float by_way = (pc.flags & FLAG_NEAR) != 0u ? 2.0 : 1.2;
+        float3 way = n;
+        if ((pc.flags & FLAG_GLOSSY) != 0u) {
+            float3 v = normalize(c);
+            way = normalize(lerp(n, v - 2.0 * dot(v, n) * n, LOBE_MIRRORED));
+            by_way *= LOBE_NARROWER;
+        }
+        float3 found = all + by_way * float3(dot(sr.xyz, way), dot(sg.xyz, way), dot(sb.xyz, way)) / wsum;
         found = clamp(found, 0.2 * all, 2.5 * all);
-        float3 room_mean = max(cells[CELLS].xyz, float3(0.0, 0.0, 0.0));
-        found = lerp(found, room_mean, 0.2) * bounces(cells) * pc.carry * max(pc.level, 0.0) * open;
+        float4 inside = cells[INSIDE];
+        bool in_room = inside.w > 0.0 && !bad4(inside) && indoors_at(p);
+        float3 room_mean = max(in_room ? inside.xyz : cells[CELLS].xyz, float3(0.0, 0.0, 0.0));
+        found = lerp(found, room_mean, 0.2);
+        if (in_room) {
+            found = max(found, ROOM_LEAST * room_mean);
+        }
+        found *= bounces(cells) * pc.carry * max(pc.level, 0.0) * open;
+        if (pc.albedo_addr != 0ul) {
+            // What the title takes off every surface alike is no occlusion of
+            // this one: that is `open`.
+            found /= TITLE_SHARE;
+        }
         room_mean *= pc.carry;
         // No albedo to take out of what surfaces send, so their colour comes
         // back with the light: keep it within MOST_CHROMA, same luminance.
@@ -583,7 +556,9 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (pc.mode == 6u) {
         // REFLECT: the image, half the picture's size, is `depth_slices` = width |
         // height << 16; `level` is the share of the estimate, `air_multiple` that
-        // of the title's sky kept, no brighter than the estimate.
+        // of the title's sky kept, no brighter than the estimate. Below 0 what is
+        // held are hits found on screen: only those that found next to nothing
+        // (metal that met itself, black) take the estimate.
         uint2 whole = uint2(pc.depth_slices & 0xffffu, pc.depth_slices >> 16);
         if (any(at.xy >= whole) || pc.src_addr == 0ul) {
             return;
@@ -630,6 +605,14 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (was.y < 0.5 * min(was.x, was.z) && max(was.x, was.z) > 0.02) {
             was = float3(0.0, 0.0, 0.0);
         }
+        if (pc.air_multiple < 0.0) {
+            float lit = dot(was, LUMA) / max(dot(found, LUMA), 1e-6);
+            float nothing = 1.0 - smoothstep(NOTHING_FOUND, 5.0 * NOTHING_FOUND, lit);
+            if (nothing > 0.0) {
+                store_hdr(pc.src_addr, idx, src_fmt, lerp(was, found, nothing), held.w);
+            }
+            return;
+        }
         was *= min(1.0, dot(found, LUMA) / max(dot(was, LUMA), 1e-6));
         store_hdr(pc.src_addr, idx, src_fmt, lerp(found, was, saturate(pc.air_multiple)), held.w);
     } else if (pc.mode == 7u) {
@@ -643,7 +626,7 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float4 place = cells[CELLS + 1u + i];
         float3 faces = cells[FACING + i].xyz;
         float3 c = cells[i].xyz;
-        if (place.w <= 0.0 || place.z <= 0.2 || place.z > HELD_FAR || bad3(c) || bad3(faces) || !(pc.pre > 0.0)) {
+        if (place.w == 0.0 || place.z <= 0.2 || place.z > HELD_FAR || bad3(c) || bad3(faces) || !(pc.pre > 0.0)) {
             return;
         }
         Camera cam = cams->before;
@@ -725,8 +708,8 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // The cells' weights are places' areas over a cell's at one metre, those
         // beyond five metres less (PLACE).
         float cell = 4.0 * cam.right.w * cam.at.w / float(CELLS);
-        float weight = HELD_WIDE * HELD_WIDE / max(cell, 1e-6) * min(1.0, 25.0 / max(dd, 1e-3))
-            * (1.0 - unseen / HELD_FOR);
+        float weight = HELD_WIDE * HELD_WIDE / max(cell, 1e-6) * min(1.0, MOST_AREA / max(dd, 1e-3))
+            * saturate(5.0 * (1.0 - unseen / HELD_FOR));
         uint o = LISTED_AT + slot * 3u;
         store[o] = float4(v, weight);
         store[o + 1u] = float4(dot(faces.xyz, cam.right.xyz), dot(faces.xyz, cam.up.xyz), dot(faces.xyz, cam.ahead.xyz), 0.0);

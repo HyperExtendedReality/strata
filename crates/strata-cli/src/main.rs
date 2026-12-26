@@ -119,7 +119,7 @@ fn cpu_baseline_ok() -> bool {
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Gives freed pages back after 200 ms (1000 by default) and commits memory as
+/// Gives freed pages back after two seconds (one by default) and commits memory as
 /// it is used, for a lower commit charge. The numbers are mimalloc v3's
 /// `mi_option_e`, which `libmimalloc-sys` 0.1.49 builds: check them again when
 /// it changes. `MIMALLOC_*` variables still win over these defaults.
@@ -132,7 +132,10 @@ fn tune_allocator() {
     }
     // SAFETY: writes mimalloc's option table, for valid option ids.
     unsafe {
-        mi_option_set_default(PURGE_DELAY, 200);
+        // Longer than a frame: at 200 ms what each frame frees went back to
+        // Windows and was asked for again, 2 to 3 % of the replay thread's time
+        // (run G301).
+        mi_option_set_default(PURGE_DELAY, 2000);
         mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
     }
 }
@@ -213,7 +216,7 @@ fn main() {
         }
         #[cfg(windows)]
         "run" => {
-            let usage = "Usage: strata-cli run <path-to-exe> [--window|--headless] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE]";
+            let usage = "Usage: strata-cli run <path-to-exe> [--window|--headless] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE] [--virtual-geometry] [--radiance-cascades|--beam-tracing|--holographic-cascades|--visibility-bitmask]\n  --virtual-geometry: small triangles are rasterised in software, with ray tracing or without.\n  The last four: how light between surfaces is found on a card without ray tracing hardware (default: --radiance-cascades; with the hardware, it does this).";
             let args: Vec<String> = std::env::args().skip(2).collect();
             if has_help_flag(&args) {
                 println!("{usage}");
@@ -2181,7 +2184,7 @@ fn test_gpu_bvh_oracle_parity(runner: &ComputeRunner) {
             prog.extend_from_slice(&encode::global_load_dword(8 + k, 1, 0, 4 * u16::from(k)));
         }
         prog.push(encode::s_waitcnt());
-        prog.extend_from_slice(&encode::image_bvh64_intersect_ray(20, 8, 0));
+        prog.extend_from_slice(&encode::image_bvh64_intersect_ray(20, 8, 4));
         prog.push(encode::v_lshlrev_b32_imm(2, 4, 0));
         prog.push(encode::s_waitcnt());
         for k in 0..4u8 {
@@ -2228,8 +2231,8 @@ fn test_gpu_bvh_oracle_parity(runner: &ComputeRunner) {
                     nodes[o + 4 * c..o + 4 * c + 4]
                         .copy_from_slice(&node.children[c].to_le_bytes());
                     for a in 0..3 {
-                        let mn = o + 16 + 12 * c + 4 * a;
-                        let mx = o + 64 + 12 * c + 4 * a;
+                        let mn = o + 16 + 24 * c + 4 * a;
+                        let mx = o + 28 + 24 * c + 4 * a;
                         nodes[mn..mn + 4].copy_from_slice(&node.bounds_min[c][a].to_le_bytes());
                         nodes[mx..mx + 4].copy_from_slice(&node.bounds_max[c][a].to_le_bytes());
                     }
@@ -2241,7 +2244,8 @@ fn test_gpu_bvh_oracle_parity(runner: &ComputeRunner) {
                     inv_dir: [f32::INFINITY, f32::INFINITY, 1.0],
                 };
                 expect.push(bvh::intersect_box32(&ray, &node));
-                let addr = nodes_bda + o as u64;
+                // A pointer of the console's: 64-byte units and the kind.
+                let addr = (nodes_bda + o as u64) >> 6 << 3 | 5;
                 let v = &mut input[i * 16..i * 16 + 12];
                 v[0] = addr as u32;
                 v[1] = (addr >> 32) as u32;
@@ -2258,6 +2262,8 @@ fn test_gpu_bvh_oracle_parity(runner: &ComputeRunner) {
         sgprs[1] = (in_buf.bda >> 32) as u32;
         sgprs[2] = out_buf.bda as u32;
         sgprs[3] = (out_buf.bda >> 32) as u32;
+        // All of memory, children sorted.
+        sgprs[4..8].copy_from_slice(&[0, bvh::BOX_SORT, u32::MAX, 8 << 28 | 1 << 24 | 0x3ff]);
         let push: Vec<u8> = sgprs.iter().flat_map(|w| w.to_le_bytes()).collect();
         runner
             .dispatch_spirv(&words, &push, [1, 1, 1])
@@ -3093,6 +3099,22 @@ fn cmd_run(path: &str) {
             // SAFETY: CLI argument parsing runs single-threaded before title threads start.
             unsafe {
                 std::env::set_var("STRATA_PERF", "1");
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(method) = strata_gpu::ambient_rt::LightMethod::from_flag(&args[i]) {
+            // SAFETY: CLI argument parsing runs single-threaded before title threads start.
+            unsafe {
+                std::env::set_var("STRATA_LIGHT", method.name());
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(args[i].as_str(), "--virtual-geometry" | "--virtualgeometry") {
+            // SAFETY: CLI argument parsing runs single-threaded before title threads start.
+            unsafe {
+                std::env::set_var("STRATA_VIRTUAL_GEOMETRY", "1");
             }
             i += 1;
             continue;

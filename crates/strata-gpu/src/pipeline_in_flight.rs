@@ -119,7 +119,7 @@ impl PipelineInFlightGuard {
     /// pipeline creation call. Best-effort: if all 64 slots are busy, returns a
     /// no-op guard without blocking.
     pub fn enter(kind: PipelineKind, stage_mask: u32, hash_a: u64, hash_b: u64) -> Self {
-        let driver_job = DriverJob::acquire();
+        let driver_job = DriverJob::acquire(hash_a);
         let tid = current_tid();
         let now_ms = monotonic_ms();
         let packed = (u64::from(kind as u8) << 32) | u64::from(stage_mask);
@@ -154,8 +154,105 @@ impl PipelineInFlightGuard {
 /// Strata's precompile workers (8), draw-time graphics builds (4) and compute
 /// builds (4) each capped only themselves, up to 16 together.
 static DRIVER_JOB_CAP: AtomicUsize = AtomicUsize::new(0);
-static DRIVER_JOBS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static DRIVER_JOBS: std::sync::Mutex<DriverJobs> = std::sync::Mutex::new(DriverJobs::new());
 static DRIVER_JOB_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Who waits for a pipeline being built, least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Waited {
+    /// Nobody yet: built ahead.
+    Ahead,
+    /// A draw or dispatch left out until it is there.
+    LeftOut,
+    /// A thread standing still for it.
+    Held,
+}
+
+thread_local! {
+    static WAITED: std::cell::Cell<Waited> = const { std::cell::Cell::new(Waited::Held) };
+}
+
+/// Pipelines this thread builds from now are waited for like this (a thread
+/// that never says is held by its builds).
+pub fn builds_are(waited: Waited) {
+    WAITED.set(waited);
+}
+
+/// The driver's jobs and who waits for a turn. First come, first served kept
+/// the title's drawing thread behind every build made ahead: all of a 15 s
+/// window of run G308, as its first scene opened.
+struct DriverJobs {
+    running: usize,
+    /// Waiting for a turn: ticket, pipeline hash, who waits for it.
+    waiting: Vec<(u64, u64, Waited)>,
+    next: u64,
+}
+
+impl DriverJobs {
+    const fn new() -> Self {
+        Self {
+            running: 0,
+            waiting: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn ask(&mut self, hash: u64, waited: Waited) -> u64 {
+        self.next += 1;
+        self.waiting.push((self.next, hash, waited));
+        self.next
+    }
+
+    /// Whether `ticket` may start now; it no longer waits then. The last of
+    /// the `cap` jobs is kept for threads standing still: builds take seconds
+    /// to minutes, and with all of them busy the first in line waits too.
+    fn start(&mut self, ticket: u64, cap: usize) -> bool {
+        let Some(at) = self.waiting.iter().position(|w| w.0 == ticket) else {
+            return true;
+        };
+        let mine = self.waiting[at].2;
+        let room = if mine == Waited::Held || cap < 3 {
+            cap
+        } else {
+            cap - 1
+        };
+        let first = !self
+            .waiting
+            .iter()
+            .any(|w| w.2 > mine || (w.2 == mine && w.0 < ticket));
+        if self.running >= room || !first {
+            return false;
+        }
+        self.waiting.swap_remove(at);
+        self.running += 1;
+        true
+    }
+
+    /// A thread now stands still for the pipeline hashing to `hash`.
+    fn hold_for(&mut self, hash: u64) -> bool {
+        let mut any = false;
+        for w in &mut self.waiting {
+            if w.1 == hash && w.2 != Waited::Held {
+                w.2 = Waited::Held;
+                any = true;
+            }
+        }
+        any
+    }
+}
+
+/// This thread waits for another's build of `hash`: if that has no turn at the
+/// driver yet, it goes to the front.
+pub(crate) fn held_by(hash: u64) {
+    if WAITED.get() == Waited::Held
+        && DRIVER_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hold_for(hash)
+    {
+        DRIVER_JOB_FREED.notify_all();
+    }
+}
 
 /// Sets the process-wide driver compile job cap (`STRATA_DRIVER_JOBS`
 /// overrides `default`; 0 lifts it).
@@ -170,18 +267,21 @@ pub fn set_driver_job_cap(default: usize) {
 struct DriverJob(bool);
 
 impl DriverJob {
-    fn acquire() -> Self {
+    fn acquire(hash: u64) -> Self {
         let cap = DRIVER_JOB_CAP.load(Ordering::Relaxed);
         if cap == 0 {
             return Self(false);
         }
         let mut jobs = DRIVER_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        while *jobs >= cap {
+        let ticket = jobs.ask(hash, WAITED.get());
+        while !jobs.start(ticket, cap) {
             jobs = DRIVER_JOB_FREED
                 .wait(jobs)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        *jobs += 1;
+        drop(jobs);
+        // The next in line may have room too, and slept while this one was first.
+        DRIVER_JOB_FREED.notify_all();
         Self(true)
     }
 }
@@ -190,8 +290,9 @@ impl Drop for DriverJob {
     fn drop(&mut self) {
         if self.0 {
             let mut jobs = DRIVER_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            *jobs = jobs.saturating_sub(1);
-            DRIVER_JOB_FREED.notify_one();
+            jobs.running = jobs.running.saturating_sub(1);
+            drop(jobs);
+            DRIVER_JOB_FREED.notify_all();
         }
     }
 }
@@ -471,6 +572,33 @@ mod tests {
                 .iter()
                 .any(|e| e.hash_a == 0xDEAD_BEEF && e.hash_b == 0xCAFE_BABE)
         );
+    }
+
+    #[test]
+    fn a_held_thread_goes_before_builds_made_ahead() {
+        let mut jobs = DriverJobs::new();
+        let ahead: Vec<u64> = (0..10).map(|h| jobs.ask(h, Waited::Ahead)).collect();
+        // One of the eight stays free of them.
+        for (i, &t) in ahead.iter().enumerate() {
+            assert_eq!(jobs.start(t, 8), i < 7, "{i}");
+        }
+        let left_out = jobs.ask(20, Waited::LeftOut);
+        assert!(!jobs.start(left_out, 8));
+        let held = jobs.ask(21, Waited::Held);
+        assert!(jobs.start(held, 8));
+        assert_eq!(jobs.running, 8);
+        // A job ends: a missing draw's build goes before those made ahead.
+        jobs.running -= 2;
+        assert!(!jobs.start(ahead[7], 8));
+        assert!(jobs.start(left_out, 8));
+        // A thread comes to stand still for one made ahead.
+        assert!(!jobs.start(ahead[9], 8));
+        assert!(jobs.hold_for(9) && !jobs.hold_for(9));
+        assert!(jobs.start(ahead[9], 8));
+        assert_eq!((jobs.running, jobs.waiting.len()), (8, 2));
+        // A small cap has no job to keep.
+        jobs.running = 1;
+        assert!(jobs.start(ahead[7], 2) && !jobs.start(ahead[8], 2));
     }
 
     #[test]

@@ -92,7 +92,11 @@ struct Changes {
     /// What [`changes`] last gave out.
     given: u64,
 }
-const CHANGES_KEPT: usize = 4096;
+/// 4,096 of them are a fraction of a second of a title streaming, and past
+/// them all memory counts as written: every texture looked at again.
+const CHANGES_KEPT: usize = 1 << 16;
+/// How many of the latest are looked at for one a new write can join.
+const JOIN_WITH: u64 = 8;
 static CHANGES: Mutex<Changes> = Mutex::new(Changes {
     ring: [(0, 0); CHANGES_KEPT],
     given: 0,
@@ -104,9 +108,17 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 fn note_change(va: u64, len: u64) {
     let mut c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     let n = CHANGED.load(Ordering::Relaxed);
-    let last = c.ring[(n as usize).wrapping_sub(1) % CHANGES_KEPT];
-    if n > c.given && last == (va, len) {
-        return;
+    let end = va.saturating_add(len);
+    // One not yet told that this one overlaps or follows on: both as one
+    // range, so a run of blocks written takes one place.
+    for i in (c.given.max(n.saturating_sub(JOIN_WITH))..n).rev() {
+        let (at, size) = c.ring[i as usize % CHANGES_KEPT];
+        let at_end = at.saturating_add(size);
+        if va <= at_end && at <= end {
+            let from = at.min(va);
+            c.ring[i as usize % CHANGES_KEPT] = (from, at_end.max(end) - from);
+            return;
+        }
     }
     c.ring[n as usize % CHANGES_KEPT] = (va, len);
     CHANGED.store(n + 1, Ordering::Release);
@@ -169,13 +181,14 @@ fn missed(why: usize) -> Option<u64> {
 /// Writes, arms and misses since the last call (for the stats line).
 pub fn take_counts() -> String {
     format!(
-        "watch: {} writes, {} arms, misses {} not reserved / {} changing / {} held / {} protection",
+        "watch: {} writes, {} arms, misses {} not reserved / {} changing / {} held / {} protection; page answers forgotten (all, a range's) and questions to Windows {:?}",
         FAULTS.swap(0, Ordering::Relaxed),
         ARMS.swap(0, Ordering::Relaxed),
         MISSES[0].swap(0, Ordering::Relaxed),
         MISSES[1].swap(0, Ordering::Relaxed),
         MISSES[2].swap(0, Ordering::Relaxed),
         MISSES[3].swap(0, Ordering::Relaxed),
+        crate::d3d12x::take_page_questions(),
     )
 }
 
@@ -1106,23 +1119,63 @@ mod tests {
         // (Other tests write at the same time.)
         let (a, b) = (0x10_5550_0000u64, 0x10_5560_0000u64);
         let mut out = Vec::new();
-        let since = changes(CHANGED.load(Ordering::Acquire), &mut out);
+        // From a call's answer, as who asks does: what is not yet told may
+        // still be added to.
+        let since = changes(0, &mut out);
         bump_epoch_range(a + 0x10, 16);
         bump_epoch_range(b, 0x2_0000);
         out.clear();
         let next = changes(since, &mut out);
-        assert!(out.contains(&(a, 0x1_0000)) && out.contains(&(b, 0x2_0000)));
+        // (Within one range told, maybe with another test's beside it.)
+        let told = |out: &[(u64, u64)], at: u64, len: u64| {
+            out.iter()
+                .any(|&(b, l)| b <= at && at + len <= b.saturating_add(l))
+        };
+        assert!(told(&out, a, 0x1_0000) && told(&out, b, 0x2_0000));
         // Written again after it was told: told again.
         bump_epoch_range(b, 0x2_0000);
         out.clear();
         let next = changes(next, &mut out);
-        assert!(out.contains(&(b, 0x2_0000)) && !out.contains(&(a, 0x1_0000)));
+        assert!(told(&out, b, 0x2_0000) && !out.contains(&(a, 0x1_0000)));
+        // (Apart, or they would be made one.)
         for i in 0..=CHANGES_KEPT as u64 {
-            bump_epoch_range(a + (i % 7) * 0x1_0000, 1);
+            bump_epoch_range(a + (i % 16) * 0x10_0000, 1);
         }
         out.clear();
         changes(next, &mut out);
         assert_eq!(out, [(0, u64::MAX)]);
+    }
+
+    #[test]
+    fn blocks_written_one_after_another_take_one_place() {
+        let a = 0x10_7770_0000u64;
+        let mut out = Vec::new();
+        let since = changes(0, &mut out);
+        out.clear();
+        // More of them than are kept, over and over the same sixteen.
+        for i in 0..3 * CHANGES_KEPT as u64 {
+            note_change(a + (i % 16) * 0x1_0000, 0x1_0000);
+        }
+        let next = changes(since, &mut out);
+        // Far fewer places taken than writes, and every block written lies in
+        // a range told. (Other tests may tell of all memory meanwhile.)
+        assert!(out.len() < CHANGES_KEPT, "{}", out.len());
+        for k in 0..16 {
+            let at = a + k * 0x1_0000;
+            assert!(
+                out.iter()
+                    .any(|&(b, l)| b <= at && at + 0x1_0000 <= b.saturating_add(l)),
+                "block {k}"
+            );
+        }
+        // Told ones are not added to: the next write is told anew.
+        note_change(a, 0x1_0000);
+        out.clear();
+        changes(next, &mut out);
+        assert!(
+            out.iter()
+                .any(|&(b, l)| b <= a && a + 0x1_0000 <= b.saturating_add(l))
+        );
     }
 
     #[test]

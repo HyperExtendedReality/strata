@@ -49,7 +49,7 @@ fn small_direct_dispatches() {
         for _ in 0..12 {
             for i in 0..RUN {
                 if titles {
-                    runner.title_dispatch(|| run(i));
+                    runner.title_dispatch(Default::default(), || run(i));
                 } else {
                     run(i);
                 }

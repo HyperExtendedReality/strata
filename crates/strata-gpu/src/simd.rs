@@ -63,6 +63,59 @@ pub struct Spans {
     /// Around all of them: most searches end here.
     low: u64,
     high: u64,
+    /// A bit for each 64 KiB page a range covers, by a hash of its number: a
+    /// short search whose pages have none set finds nothing. The ranges of
+    /// a batch's stores lie all over title memory, so `low` and `high` turn
+    /// few searches away.
+    pages: PageBits,
+}
+
+const PAGE_SHIFT: u32 = 16;
+const PAGE_BITS: usize = 1 << 12;
+/// Searches longer than this many pages go through the ranges.
+const PAGES_ASKED: u64 = 4;
+
+#[derive(Clone, Debug)]
+struct PageBits([u64; PAGE_BITS / 64]);
+
+impl Default for PageBits {
+    fn default() -> Self {
+        Self([0; PAGE_BITS / 64])
+    }
+}
+
+/// The first and last page of `start..end`; of an empty range, `start`'s.
+fn pages_of(start: u64, end: u64) -> (u64, u64) {
+    let first = start >> PAGE_SHIFT;
+    (first, (end.max(start + 1) - 1) >> PAGE_SHIFT)
+}
+
+impl PageBits {
+    fn bit(page: u64) -> (usize, u64) {
+        let h = (page ^ page >> 12) as usize % PAGE_BITS;
+        (h / 64, 1 << (h % 64))
+    }
+
+    fn add(&mut self, start: u64, end: u64) {
+        let (first, last) = pages_of(start.min(u64::MAX - 1), end);
+        if last - first >= PAGE_BITS as u64 {
+            self.0 = [!0; PAGE_BITS / 64];
+            return;
+        }
+        for page in first..=last {
+            let (word, bit) = Self::bit(page);
+            self.0[word] |= bit;
+        }
+    }
+
+    fn may_hold(&self, start: u64, end: u64) -> bool {
+        let (first, last) = pages_of(start.min(u64::MAX - 1), end);
+        last - first >= PAGES_ASKED
+            || (first..=last).any(|page| {
+                let (word, bit) = Self::bit(page);
+                self.0[word] & bit != 0
+            })
+    }
 }
 
 impl Spans {
@@ -75,6 +128,9 @@ impl Spans {
     }
 
     pub fn clear(&mut self) {
+        if !self.starts.is_empty() {
+            self.pages = PageBits::default();
+        }
         self.starts.clear();
         self.ends.clear();
     }
@@ -93,6 +149,7 @@ impl Spans {
 
     pub fn push(&mut self, start: u64, end: u64) {
         self.widen(start, end);
+        self.pages.add(start, end);
         self.starts.push(start);
         self.ends.push(end);
     }
@@ -102,11 +159,16 @@ impl Spans {
         self.widen(start, end);
         self.starts[i] = self.starts[i].min(start);
         self.ends[i] = self.ends[i].max(end);
+        self.pages.add(self.starts[i], self.ends[i]);
     }
 
     /// The first range from number `from` on that overlaps `start..end`.
     pub fn overlap(&self, from: usize, start: u64, end: u64) -> Option<usize> {
-        if self.starts.is_empty() || self.low >= end || start >= self.high {
+        if self.starts.is_empty()
+            || self.low >= end
+            || start >= self.high
+            || !self.pages.may_hold(start, end)
+        {
             return None;
         }
         #[cfg(target_arch = "x86_64")]
@@ -264,6 +326,86 @@ unsafe fn all_zero_avx2(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The page bits turn a search away only where the ranges would.
+    #[test]
+    fn page_bits_hide_no_range() {
+        let mut x = 3u64;
+        let mut next = move |m: u64| {
+            x = x.wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(17) ^ 0x9e37;
+            x % m
+        };
+        for _ in 0..300 {
+            let mut spans = super::Spans::default();
+            let mut plain: Vec<(u64, u64)> = Vec::new();
+            for _ in 0..1 + next(40) {
+                let s = next(1 << 30);
+                let len = match next(8) {
+                    0 => 0,
+                    1 => next(1 << 29),
+                    _ => next(1 << 17),
+                };
+                if !plain.is_empty() && next(4) == 0 {
+                    let i = next(plain.len() as u64) as usize;
+                    spans.grow(i, s, s + len);
+                    plain[i] = (plain[i].0.min(s), plain[i].1.max(s + len));
+                } else {
+                    spans.push(s, s + len);
+                    plain.push((s, s + len));
+                }
+            }
+            for _ in 0..200 {
+                let at = next(plain.len() as u64) as usize;
+                let near = plain[at];
+                let s = match next(3) {
+                    0 => next(1 << 30),
+                    1 => near.0.saturating_sub(next(64)),
+                    _ => near.1.saturating_sub(next(64)),
+                };
+                let bits = 1 + next(20);
+                let e = s + next(1 << bits);
+                let want = plain.iter().position(|&(a, b)| a < e && s < b);
+                assert_eq!(spans.overlap(0, s, e), want, "{s:#x}..{e:#x}");
+            }
+            spans.clear();
+            assert_eq!(spans.overlap(0, 0, u64::MAX), None);
+        }
+    }
+
+    /// `cargo test --release -p strata-gpu spans_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn spans_cost() {
+        for n in [16u64, 128, 1024] {
+            let mut spans = super::Spans::default();
+            // Ranges a page long, 1 MiB apart; searches of 1 KiB between.
+            for i in 0..n {
+                spans.push(i << 20, (i << 20) + 0x1_0000);
+            }
+            let asked: Vec<u64> = (0..1000).map(|i| ((i * 37 % n) << 20) + 0x8_0000).collect();
+            let time = |f: &dyn Fn(u64) -> Option<usize>| {
+                let t = std::time::Instant::now();
+                for _ in 0..200 {
+                    for &a in &asked {
+                        std::hint::black_box(f(std::hint::black_box(a)));
+                    }
+                }
+                t.elapsed().as_nanos() / 200_000
+            };
+            // What `overlap` did after its look at `low` and `high`.
+            let old = time(&|a| {
+                let (s, e) = (a, a + 1024);
+                #[cfg(target_arch = "x86_64")]
+                if spans.starts.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 checked; the two arrays are of one length.
+                    return unsafe { super::overlap_avx2(&spans.starts, &spans.ends, 0, s, e) };
+                }
+                super::overlap_scalar(&spans.starts, &spans.ends, 0, s, e)
+            });
+            let new = time(&|a| spans.overlap(0, a, a + 1024));
+            println!("{n} ranges, none overlaps: the walk {old} ns, with page bits {new} ns");
+        }
+    }
+
     use super::*;
 
     fn bytes(n: usize, seed: u32) -> Vec<u8> {

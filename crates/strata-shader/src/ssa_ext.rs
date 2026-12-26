@@ -153,6 +153,7 @@ impl Builder {
                 let f = self.fma(j, p20, f);
                 if last {
                     let f = self.half_mods(f, mods);
+                    let f = self.half_rounded(f);
                     let h = self.half_bits(f);
                     self.write_half(dst, h, high);
                 } else {
@@ -823,11 +824,12 @@ impl Builder {
                             P::MinF16 => self.fmin(v[0], v[1]),
                             _ => self.fmax(v[0], v[1]),
                         };
-                        if mods.clamp {
+                        let r = if mods.clamp {
                             self.fclamp(r, 0.0, 1.0)
                         } else {
                             r
-                        }
+                        };
+                        self.half_rounded(r)
                     });
                 let r = self.e(Ty::U32, SsaOp::PackHalf2x16(lanes[0], lanes[1]));
                 self.write_vgpr(dst, r);

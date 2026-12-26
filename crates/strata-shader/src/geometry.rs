@@ -2014,7 +2014,6 @@ pub fn emit_mesh_emu_vs_spirv(param_locations: &[u8]) -> Vec<u32> {
         spill_dwords: 0,
         spill_backing: crate::spill::SpillBacking::FunctionArray { dwords: 0 },
         bma: false,
-        bma_prior_threshold: 0.0,
         ray_query_loops: 0,
         ray_query_verdicts: Vec::new(),
         stage_config: StageConfig::default(),

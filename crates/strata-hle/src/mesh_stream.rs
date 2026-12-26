@@ -96,6 +96,8 @@ impl Room {
 }
 
 struct Arena {
+    /// Its draws' measure is in the scale already.
+    learnt: bool,
     memory: BdaBuffer,
     /// Host memory the GPU counts in: units taken, draws left out.
     counter: BdaBuffer,
@@ -131,6 +133,7 @@ impl Arena {
         let c = unsafe { self.counter.as_mut_slice::<u32>(5) };
         c.copy_from_slice(&[(HEAD / UNIT) as u32, 0, 0, 0, 0]);
         self.guessed = 0;
+        self.learnt = false;
     }
 }
 
@@ -158,11 +161,16 @@ impl Default for MeshStream {
     }
 }
 
+const LEAST_SCALE: f64 = 1.0;
+
 /// The next [`MeshStream::scale`] after an arena guessed at `guessed` bytes
-/// took `took`: up at once, down slowly.
+/// took `took`: up at once, down slowly, and never so far that the next cut
+/// of the scene overruns the arenas already planned: with 0.25 as the least,
+/// 943 MiB of guesses went in one arena and took 615 of its 384 (run G303:
+/// 1,405 models gone from that frame).
 fn next_scale(scale: f64, guessed: u64, took: u64) -> f64 {
     let seen = took as f64 / guessed.max(1) as f64 * 1.25;
-    seen.max(scale * 0.9).clamp(0.25, 64.0)
+    seen.max(scale * 0.9).clamp(LEAST_SCALE, 64.0)
 }
 
 /// What a call plans to put in an arena of `size` bytes: two thirds. The
@@ -230,6 +238,15 @@ impl MeshStream {
             runner.submission_mark() > mark
                 && runner.submissions_done_before(mark.saturating_add(1))
         };
+        // Learnt from as soon as the GPU is done, not when their turn to be
+        // used again comes.
+        for (a, mark) in &mut self.retired {
+            if !a.learnt && a.guessed < u64::MAX / 4 && idle(*mark) {
+                a.learnt = true;
+                let took = a.counted().0;
+                self.scale = next_scale(self.scale, a.guessed, took - HEAD.min(took));
+            }
+        }
         if let Some(&(_, mark)) = self.retired.front()
             && (idle(mark) || self.retired.len() >= ring)
         {
@@ -259,7 +276,9 @@ impl MeshStream {
             }
             // Not one opened and never cleared.
             if a.guessed < u64::MAX / 4 {
-                self.scale = next_scale(self.scale, a.guessed, took - HEAD.min(took));
+                if !a.learnt {
+                    self.scale = next_scale(self.scale, a.guessed, took - HEAD.min(took));
+                }
                 a.dirty = took.min(size);
             } else {
                 a.dirty = size;
@@ -296,6 +315,7 @@ impl MeshStream {
                     counter,
                     dirty: size,
                     guessed: 0,
+                    learnt: false,
                 };
                 a.reset();
                 self.cur = Some(a);
@@ -327,7 +347,7 @@ mod tests {
     fn a_guess_too_low_is_corrected_at_once_and_one_too_high_slowly() {
         assert_eq!(next_scale(2.0, 100, 400), 5.0);
         assert_eq!(next_scale(2.0, 100, 10), 1.8);
-        assert_eq!(next_scale(0.25, 100, 0), 0.25);
+        assert_eq!(next_scale(LEAST_SCALE, 100, 0), LEAST_SCALE);
         assert_eq!(next_scale(2.0, 0, 0), 1.8);
     }
 

@@ -262,6 +262,7 @@ macro_rules! slot {
 
 mod console;
 mod dxgi;
+pub(crate) mod standing;
 pub use console::{
     CHECKED_VERSION, CONSOLE_DEVICE_VTABLE, CONSOLE_LIST_VTABLE, CONSOLE_QUEUE_VTABLE, Edition,
     console_device_made, gxdk_edition_in_image, gxdk_edition_of_xbld, is_console_device,
@@ -975,6 +976,9 @@ pub struct FenceInner {
 
 struct FenceProgress {
     value: AtomicU64,
+    /// The highest value a queue has signalled whose work the card has yet
+    /// to finish, and the thread that gave it to the card.
+    promised: Mutex<Option<(u64, std::thread::ThreadId)>>,
     released: AtomicBool,
 }
 
@@ -1187,6 +1191,31 @@ impl FenceInner {
         multi_fence_hub_notify();
     }
 
+    /// Notes a queue's signal the card has yet to reach.
+    fn promise(&self, v: u64) {
+        let me = std::thread::current().id();
+        let mut p = self
+            .progress
+            .promised
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if p.is_none_or(|(old, _)| old < v) {
+            *p = Some((v, me));
+        }
+    }
+
+    /// Whether what this thread gives the card next runs behind the signal
+    /// of `v`: the card has passed it, or this thread sent it.
+    fn reached_for_queue(&self, v: u64) -> bool {
+        self.progress.value.load(Ordering::Acquire) >= v
+            || self
+                .progress
+                .promised
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|(p, by)| p >= v && by == std::thread::current().id())
+    }
+
     fn wait(&self, v: u64, timeout: std::time::Duration, device: *mut c_void) -> i32 {
         let _stall_guard = crate::live_stall::enter_stage(crate::live_stall::StallSample {
             stage: crate::live_stall::Stage::FenceWait,
@@ -1313,7 +1342,16 @@ unsafe extern "system" fn fence_signal(this: *mut c_void, val: u64) -> i32 {
     if device_removed(fence.base.device) {
         return DXGI_ERROR_DEVICE_REMOVED;
     }
+    // Set back: what queues signalled before no longer stands for it.
+    fence
+        .inner
+        .progress
+        .promised
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|(p, _)| *p > val);
     fence.inner.signal(val);
+    standing::go_on();
     S_OK
 }
 
@@ -1338,6 +1376,7 @@ impl Com<FenceInner> {
             FenceInner {
                 progress: Arc::new(FenceProgress {
                     value: AtomicU64::new(initial),
+                    promised: Mutex::new(None),
                     released: AtomicBool::new(false),
                 }),
                 waiters: Mutex::new(Vec::new()),
@@ -1713,25 +1752,32 @@ pub(super) fn resource_alignment(desc: &ResourceDesc) -> u64 {
     65_536
 }
 
+/// `(size, alignment)` of a texture in the console's own layout: what the
+/// title is told it takes.
+pub(super) fn console_size(desc: &ResourceDesc) -> Option<(u64, u64)> {
+    if desc.dimension == DIMENSION_BUFFER {
+        return None;
+    }
+    let xg_desc = crate::xg::XgResourceDesc {
+        dimension: desc.dimension,
+        alignment: desc.alignment,
+        width: desc.width,
+        height: desc.height,
+        depth_or_array: desc.depth_or_array_size,
+        mips: desc.mip_levels,
+        format: desc.format,
+        samples: desc.sample_count,
+        quality: desc.sample_quality,
+        layout: desc.layout,
+        flags: desc.flags,
+    };
+    crate::xg::resource_footprint(&xg_desc)
+}
+
 /// Resource byte size rounded up to its effective alignment.
 pub(super) fn aligned_resource_size(desc: &ResourceDesc) -> (u64, u64) {
-    if desc.dimension != DIMENSION_BUFFER {
-        let xg_desc = crate::xg::XgResourceDesc {
-            dimension: desc.dimension,
-            alignment: desc.alignment,
-            width: desc.width,
-            height: desc.height,
-            depth_or_array: desc.depth_or_array_size,
-            mips: desc.mip_levels,
-            format: desc.format,
-            samples: desc.sample_count,
-            quality: desc.sample_quality,
-            layout: desc.layout,
-            flags: desc.flags,
-        };
-        if let Some(footprint) = crate::xg::resource_footprint(&xg_desc) {
-            return footprint;
-        }
+    if let Some(footprint) = console_size(desc) {
+        return footprint;
     }
     let align = resource_alignment(desc);
     let size = resource_size(desc)
@@ -2529,6 +2575,10 @@ fn drain_inline(this: *mut c_void, com: &Com<CommandListInner>) {
                     [x, y, z],
                     is_thread_count,
                 );
+            }
+            Op::Wait => {
+                log_once("inline command stream: waits written as raw packets, kept");
+                unsafe { console::cl_sync_full(this) };
             }
             Op::DispatchIndirect { args_va } => {
                 flush_root(this, false);
@@ -4714,6 +4764,8 @@ pub struct QueueInner {
     pub suspended: AtomicBool,
     /// Keeps a CPU-visible Signal after earlier list work on this logical queue.
     submission: Mutex<()>,
+    /// What waits behind the wait this queue stands at.
+    held: standing::Line,
 }
 
 /// An owned engine queue (released with the D3D12 queue).
@@ -4749,16 +4801,42 @@ unsafe extern "system" fn q_execute_command_lists(
     // copy now (`crate::pin_demand`; only the legacy queue entry drained it,
     // so chunks the CPU touched first never reached the GPU: run G110).
     crate::pin_demand::drain();
-    let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
-    if unsafe { (*e.0).gpu_runner.as_ref() }.is_some_and(|runner| runner.is_device_lost()) {
-        return;
+    {
+        let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
+        if unsafe { (*e.0).gpu_runner.as_ref() }.is_some_and(|runner| runner.is_device_lost()) {
+            return;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(lists, n as usize) };
+        if !standing::take(this, q, slice) {
+            let _running = standing::Running::enter();
+            unsafe { run_lists(e, slice) };
+        }
     }
-    let slice = unsafe { std::slice::from_raw_parts(lists, n as usize) };
+    // Another queue may wait for what this work writes.
+    standing::go_on();
+}
+
+/// Replays the title's closed lists `slice`.
+unsafe fn run_lists(e: &EnginePtr, slice: &[*mut c_void]) {
     if slice.len() == 1 {
         if let Some(l) = unsafe { inner::<CommandListInner>(slice[0]) } {
             let thin = l.thin.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { (*e.0).execute_prepared_thin(&thin) };
         }
+        return;
+    }
+    // Replayed where they are, unless one is named twice (its lock is taken
+    // once).
+    let mut named = slice.to_vec();
+    named.sort_unstable();
+    if named.windows(2).all(|w| w[0] != w[1]) {
+        let held: Vec<_> = slice
+            .iter()
+            .filter_map(|&p| unsafe { inner::<CommandListInner>(p) })
+            .map(|l| l.thin.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let lists: Vec<&ThinCommandList> = held.iter().map(|l| &**l).collect();
+        unsafe { (*e.0).execute_closed_lists(&lists) };
         return;
     }
     let prepare = strata_gpu::perf::start();
@@ -4794,6 +4872,7 @@ unsafe extern "system" fn q_present_x(
     if device_removed(device) {
         return DXGI_ERROR_DEVICE_REMOVED;
     }
+    standing::settle(&queue.inner);
     let result = unsafe { crate::thunks::present_frame(plane_count, planes) };
     if result >= 0
         && !device.is_null()
@@ -4883,59 +4962,72 @@ fn signal_completer() {
 }
 
 unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
-    match unsafe { inner::<FenceInner>(fence) } {
-        Some(f) => {
-            let queue = unsafe { Com::<QueueInner>::from(this) };
-            let q = &queue.inner;
-            let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
-            if device_removed(queue.base.device) {
-                return DXGI_ERROR_DEVICE_REMOVED;
-            }
-            if let Some(e) = &q.engine
-                && let Some(runner) = unsafe { (*e.0).gpu_runner.as_ref() }
-            {
-                if deferred_signals() {
-                    // Completed when the GPU passes the work submitted so far,
-                    // as on the console: waiting here held the title's
-                    // submitting thread, which also replays the next lists (~10%
-                    // of the replay thread, run G90). Work still in the open
-                    // batch belongs before the signal: submit it (without
-                    // waiting) so the mark covers it. Left out, the fence
-                    // completed before that work ran and the title reused memory
-                    // it still read (run G91: a 10.6 s GPU hang and a lost
-                    // device at the world start).
-                    if runner.batch_pending() && runner.flush_batch_async().is_err() {
-                        let _ = runner.flush_batch();
-                    }
-                    let mark = runner.submission_mark();
-                    let queued = !DEFERRED_SIGNALS
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty();
-                    if queued || !runner.submissions_done_before(mark) {
-                        unsafe { add_ref(fence) };
-                        defer_signal(PendingSignal {
-                            mark,
-                            fence: fence as usize,
-                            value,
-                            runner: Arc::clone(runner),
-                        });
-                        return S_OK;
-                    }
-                } else if runner.has_in_flight() {
-                    let _ = runner.wait_in_flight();
-                }
-            }
-            f.signal(value);
-            S_OK
-        }
-        None => E_INVALIDARG,
+    if unsafe { inner::<FenceInner>(fence) }.is_none() {
+        return E_INVALIDARG;
     }
+    let queue = unsafe { Com::<QueueInner>::from(this) };
+    let q = &queue.inner;
+    {
+        let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
+        if device_removed(queue.base.device) {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        if !standing::take_signal(q, fence, value) {
+            unsafe { signal_now(q, fence, value) };
+        }
+    }
+    standing::go_on();
+    S_OK
+}
+
+/// Signals `fence` behind the work the queue has given the card. The queue's
+/// submission lock is held.
+unsafe fn signal_now(q: &QueueInner, fence: *mut c_void, value: u64) {
+    let Some(f) = (unsafe { inner::<FenceInner>(fence) }) else {
+        return;
+    };
+    if let Some(e) = &q.engine
+        && let Some(runner) = unsafe { (*e.0).gpu_runner.as_ref() }
+    {
+        if deferred_signals() {
+            // Completed when the GPU passes the work submitted so far,
+            // as on the console: waiting here held the title's
+            // submitting thread, which also replays the next lists (~10%
+            // of the replay thread, run G90). Work still in the open
+            // batch belongs before the signal: submit it (without
+            // waiting) so the mark covers it. Left out, the fence
+            // completed before that work ran and the title reused memory
+            // it still read (run G91: a 10.6 s GPU hang and a lost
+            // device at the world start).
+            if runner.batch_pending() && runner.flush_batch_async().is_err() {
+                let _ = runner.flush_batch();
+            }
+            let mark = runner.submission_mark();
+            let queued = !DEFERRED_SIGNALS
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if queued || !runner.submissions_done_before(mark) {
+                f.promise(value);
+                unsafe { add_ref(fence) };
+                defer_signal(PendingSignal {
+                    mark,
+                    fence: fence as usize,
+                    value,
+                    runner: Arc::clone(runner),
+                });
+                return;
+            }
+        } else if runner.has_in_flight() {
+            let _ = runner.wait_in_flight();
+        }
+    }
+    f.signal(value);
 }
 
 unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
-    let Some(fence) = (unsafe { inner::<FenceInner>(fence) }) else {
+    let Some(f) = (unsafe { inner::<FenceInner>(fence) }) else {
         return E_INVALIDARG;
     };
     let queue = unsafe { Com::<QueueInner>::from(this) };
@@ -4946,7 +5038,21 @@ unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u
         .submission
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let status = fence.wait(value, std::time::Duration::from_secs(2), queue.base.device);
+    if device_removed(queue.base.device) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    let runs = queue
+        .inner
+        .engine
+        .as_ref()
+        .is_some_and(|e| unsafe { (*e.0).gpu_runner.is_some() });
+    if runs {
+        // The title's thread goes on: it may be the one whose next work
+        // signals the fence, and the card needs no pause here.
+        standing::take_wait(this, &queue.inner, fence, value);
+        return S_OK;
+    }
+    let status = f.wait(value, std::time::Duration::from_secs(2), queue.base.device);
     if status == HRESULT_WAIT_TIMEOUT {
         log_once("ID3D12CommandQueue::Wait timed out (fence never signalled)");
     }
@@ -5063,6 +5169,7 @@ unsafe extern "system" fn q_update_tile_mappings(
     let (Some(e), Some(r)) = (&q.engine, unsafe { resource(res) }) else {
         return;
     };
+    standing::settle(q);
     let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
     let engine = unsafe { &*e.0 };
     if num_regions != 1
@@ -5197,6 +5304,7 @@ unsafe extern "system" fn q_copy_tile_mappings(
     }) else {
         return;
     };
+    standing::settle(q);
     let _submission = q.submission.lock().unwrap_or_else(|e| e.into_inner());
     let engine = unsafe { &*e.0 };
     if !region_size.is_null() && unsafe { *region_size.cast::<u32>().add(1) != 0 } {
@@ -5338,6 +5446,7 @@ impl Com<QueueInner> {
                 executed_lists: AtomicU64::new(0),
                 suspended: AtomicBool::new(false),
                 submission: Mutex::new(()),
+                held: Mutex::default(),
             },
         )
     }
@@ -5406,10 +5515,16 @@ fn program_of(bytes: &[u8]) -> Option<Vec<u32>> {
     } else {
         "pso.rdna2"
     };
-    strata_shader::coverage::extract_programs(name, bytes)
+    let words = strata_shader::coverage::extract_programs(name, bytes)
         .into_iter()
         .next()
-        .map(|p| p.words)
+        .map(|p| p.words)?;
+    // Some programs are fixed by their container, which the translator never sees.
+    let hash = blake3::hash(bytes);
+    let mut first = [0; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    strata_shader::title_fixes::note_container(u64::from_be_bytes(first), &words);
+    Some(words)
 }
 
 fn next_pso_key() -> PipelineKey {
@@ -5828,7 +5943,8 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
         ps_input_vgprs: ps_io
             .ps_input_addr
             .map(strata_shader::geometry::PsInputVgprs::from_spi_ps_input_ena),
-        emulate_mesh: !b.runner.mesh_shader,
+        emulate_mesh: !b.runner.mesh_shader
+            || crate::virtual_geometry::enabled() && s.task.is_none(),
         mesh_desc,
         amd_rdna4_get_dimensions_split: b.runner.quirks.amd_rdna4_get_dimensions_split,
         vertex_inputs: s.vertex_inputs,
@@ -6727,6 +6843,9 @@ unsafe extern "system" fn dev_create_descriptor_heap(
     let Some(mem) = alloc_block(this, size) else {
         return E_OUTOFMEMORY;
     };
+    if d.heap_type == 0 {
+        strata_gpu::texture::note_heap(mem.gpu_va, d.num_descriptors);
+    }
     let inner = DescriptorHeapInner {
         desc: d,
         mem,
@@ -9221,6 +9340,129 @@ impl Com<DeviceInner> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compute queue's list, submitted first, waits for a value the
+    /// graphics queue's list writes after its own work: it must see that
+    /// work, and its signal must come after it (the title's depth copy).
+    #[test]
+    fn a_list_waits_for_the_value_another_queue_writes_later() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("no Vulkan host-memory import: skipped");
+            return;
+        }
+        let runner = Arc::new(runner);
+        let uma = Arc::new(Mutex::new(UmaManager::new()));
+        // Title memory as the game has it: the card and the CPU share it.
+        let va = uma
+            .lock()
+            .unwrap()
+            .xmem_alloc_identity(&runner, 0, 65_536)
+            .unwrap()
+            .console_va;
+        let textures = TextureCache::new();
+        let backend = Arc::new(Backend {
+            late_wb: textures.late_wb_counter(),
+            runner: Arc::clone(&runner),
+            uma: Arc::clone(&uma),
+            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            textures: Arc::new(Mutex::new(textures)),
+            replay_guard: Arc::new(Mutex::new(())),
+            residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(
+                1 << 30,
+            ))),
+            precompiler: None,
+            pipeline_keys: Mutex::new(HashMap::new()),
+            shader_bytes: Mutex::new(HashMap::new()),
+        });
+        let dev = Com::<DeviceInner>::with_backend(Some(backend)).cast::<c_void>();
+        let queue = |list_type| {
+            let desc = D3D12CommandQueueDesc {
+                list_type,
+                priority: 0,
+                flags: 0,
+                node_mask: 0,
+            };
+            Com::<QueueInner>::new_boxed(desc, dev).cast::<c_void>()
+        };
+        let list = |cmds: Vec<ThinCommand>| {
+            let l = Com::<CommandListInner>::new_boxed(0, dev).cast::<c_void>();
+            let thin = unsafe { inner::<CommandListInner>(l) }.unwrap();
+            for c in cmds {
+                thin.thin.lock().unwrap().push(c);
+            }
+            l
+        };
+        let fill = |va, value| ThinCommand::FillMemory {
+            va,
+            len: 64,
+            pattern: [value; 4],
+            dwords: 1,
+        };
+        let label = |va, value| ThinCommand::FillMemory {
+            va,
+            len: 4,
+            pattern: [value; 4],
+            dwords: 1,
+        };
+        let (graphics, compute) = (queue(0), queue(2));
+        let fence = Com::<FenceInner>::new_boxed_with_device(0, dev).cast::<c_void>();
+        for frame in 1..=3u32 {
+            let copy = list(vec![
+                ThinCommand::WaitValue {
+                    va: va + 0x1000,
+                    cmp: 2,
+                    reference: u64::from(frame),
+                    mask: 0xffff_ffff,
+                    wide: false,
+                },
+                ThinCommand::CopyMemory {
+                    dst: va + 0x2000,
+                    src: va,
+                    len: 64,
+                },
+            ]);
+            let draw = list(vec![fill(va, frame * 7), label(va + 0x1000, frame)]);
+            let done = || {
+                unsafe { inner::<FenceInner>(fence) }
+                    .unwrap()
+                    .progress
+                    .value
+                    .load(Ordering::Acquire)
+            };
+            unsafe {
+                q_execute_command_lists(compute, 1, &copy);
+                assert_eq!(q_signal(compute, fence, u64::from(frame)), S_OK);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert_eq!(
+                    done(),
+                    u64::from(frame - 1),
+                    "signalled before the wait was met"
+                );
+                q_execute_command_lists(graphics, 1, &draw);
+            }
+            let started = std::time::Instant::now();
+            while done() < u64::from(frame) {
+                assert!(started.elapsed().as_secs() < 10, "never signalled");
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let engine = unsafe {
+                &*inner::<QueueInner>(compute)
+                    .unwrap()
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(
+                engine.read_label(va + 0x2000, false),
+                Some(u64::from(frame * 7))
+            );
+        }
+    }
 
     #[test]
     fn query_heap_types_strides_and_bounds_are_checked() {

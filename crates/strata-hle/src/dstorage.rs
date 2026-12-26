@@ -33,10 +33,12 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
+use std::time::Instant;
 
 use strata_formats::bcpack::{BcPackTables, decode as bcpack_decode};
 
 use crate::d3d12_abi::{FenceInner, ResourceInner};
+use crate::dstorage_late as late;
 use crate::dstorage_store::{self, FileId, StoreKey};
 use crate::vfs::{Intent, Vfs};
 
@@ -615,22 +617,63 @@ static FILE_VTABLE: [Slot; 13] = guarded_vtable!(1, [
 pub struct StatusInner {
     /// `E_PENDING` until the entry completes, then its HRESULT (lock-free).
     pub entries: Box<[AtomicI32]>,
+    /// Whether the title has asked for the entry since it was queued, and was
+    /// told to wait.
+    polled: Box<[AtomicBool]>,
+}
+
+impl StatusInner {
+    /// Unused entries read as complete with `S_OK`. None: no memory for them.
+    fn new(count: usize) -> Option<Self> {
+        let (mut entries, mut polled) = (Vec::new(), Vec::new());
+        entries.try_reserve_exact(count).ok()?;
+        polled.try_reserve_exact(count).ok()?;
+        entries.resize_with(count, || AtomicI32::new(S_OK));
+        polled.resize_with(count, || AtomicBool::new(false));
+        Some(Self {
+            entries: entries.into_boxed_slice(),
+            polled: polled.into_boxed_slice(),
+        })
+    }
+
+    fn polled(&self, index: u32) {
+        if let Some(p) = self.polled.get(index as usize)
+            && !p.load(Ordering::Relaxed)
+        {
+            p.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn awaited(&self, index: u32) -> bool {
+        self.polled
+            .get(index as usize)
+            .is_some_and(|p| p.load(Ordering::Relaxed))
+    }
 }
 
 unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u8 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
-    u8::from(
-        s.entries
-            .get(index as usize)
-            .is_some_and(|e| e.load(Ordering::Acquire) != E_PENDING),
-    )
+    let pending = s
+        .entries
+        .get(index as usize)
+        .is_none_or(|e| e.load(Ordering::Acquire) == E_PENDING);
+    if pending {
+        s.polled(index);
+        late::look();
+    }
+    u8::from(!pending)
 }
 
 unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
-    s.entries
+    let hr = s
+        .entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if hr == E_PENDING {
+        s.polled(index);
+    }
+    hr
 }
 
 static STATUS_VTABLE: [Slot; 13] = guarded_vtable!(2, [
@@ -1170,12 +1213,14 @@ unsafe impl Send for BarrierOp {}
 
 struct QueuedRead {
     seq: u64,
+    submitted: Instant,
     req: RequestData,
     staging: u64,
     dest_overlap: DestOverlap,
 }
 
 struct Job {
+    submitted: Instant,
     lane: u64,
     seq: u64,
     req: RequestData,
@@ -1184,8 +1229,11 @@ struct Job {
 
 struct Lane {
     class: usize,
-    clock: u64,
     reads: VecDeque<QueuedRead>,
+    /// Bytes still to start before each thing the title waits on (a status
+    /// entry, a fence, an event), and those after the last.
+    batches: VecDeque<u64>,
+    loose: u64,
     barriers: VecDeque<(u64, BarrierOp)>,
     running: BTreeMap<u64, DestOverlap>,
     failures: BTreeMap<u64, i32>,
@@ -1201,7 +1249,8 @@ struct Lanes {
     starved: bool,
     clock: [u64; 3],
     now: u64,
-    lane_now: [u64; 3],
+    /// Reads started, per class.
+    turns: [u64; 3],
 }
 
 struct Scheduler {
@@ -1214,12 +1263,45 @@ impl Lane {
     fn new(class: usize) -> Self {
         Self {
             class: class.min(2),
-            clock: 0,
             reads: VecDeque::new(),
+            batches: VecDeque::new(),
+            loose: 0,
             barriers: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+        }
+    }
+
+    /// Bytes to start before the title gets the next answer it waits for.
+    fn bytes_to_answer(&self) -> u64 {
+        self.batches.front().copied().unwrap_or(self.loose)
+    }
+
+    /// Whether the title stands waiting for the lane's next answer: a status it
+    /// has asked for already, or an event or a fence, which it does not ask for.
+    fn awaited(&self) -> bool {
+        match self.barriers.iter().find(|(_, b)| {
+            matches!(
+                b,
+                BarrierOp::Status(..) | BarrierOp::Signal(..) | BarrierOp::Event(_)
+            )
+        }) {
+            Some((_, BarrierOp::Status(status, index))) => status.awaited(*index),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// The first read, of `size`, started.
+    fn started(&mut self, size: u64) {
+        let Some(left) = self.batches.front_mut() else {
+            self.loose = self.loose.saturating_sub(size);
+            return;
+        };
+        *left = left.saturating_sub(size);
+        if *left == 0 {
+            self.batches.pop_front();
         }
     }
 
@@ -1297,6 +1379,17 @@ fn run_deferred_barriers(deferred: Vec<BarrierOp>) {
 }
 
 impl Lanes {
+    /// Tells [`late`] the oldest read that waits.
+    fn tell_waiting(&self) {
+        late::waits(
+            self.lanes
+                .values()
+                .filter_map(|l| l.reads.front())
+                .map(|r| r.submitted)
+                .min(),
+        );
+    }
+
     fn start(&mut self) -> Option<Job> {
         let eligible = |l: &Lane| !l.reads.is_empty() && !l.front_blocked_by_overlap();
         let (_, class) = self
@@ -1305,11 +1398,23 @@ impl Lanes {
             .filter(|l| eligible(l))
             .map(|l| (self.clock[l.class], l.class))
             .min()?;
+        // Within a class what the title waits for goes first, the lane nearest
+        // its answer ahead: the few blocks of a mesh in view do not take turns
+        // with the thousands of a batch read ahead. All else goes in the order
+        // it came: the title gives the slots of its texture ring back in the
+        // order it filled them, so one late slot holds up all behind it. Every
+        // few starts the oldest read goes.
+        let oldest = self.turns[class] % late::OLDEST_EVERY == late::OLDEST_EVERY - 1;
+        let order = |l: &Lane| match (oldest, l.awaited()) {
+            (true, _) => (false, 0),
+            (false, true) => (false, l.bytes_to_answer()),
+            (false, false) => (true, 0),
+        };
         let (_, _, id) = self
             .lanes
             .iter()
             .filter(|(_, l)| l.class == class && eligible(l))
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.seq, id)))
+            .filter_map(|(&id, l)| Some((order(l), l.reads.front()?.seq, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = lane.reads.front()?.staging;
@@ -1319,13 +1424,14 @@ impl Lanes {
         }
         let read = lane.reads.pop_front()?;
         let size = read.req.size_weight();
+        lane.started(size);
+        self.turns[class] += 1;
         lane.running.insert(read.seq, read.dest_overlap);
         self.staged += read.staging;
         self.now = self.clock[class];
         self.clock[class] = self.clock[class].saturating_add(size.saturating_mul(COST[class]));
-        self.lane_now[class] = lane.clock;
-        lane.clock = lane.clock.saturating_add(size);
         Some(Job {
+            submitted: read.submitted,
             lane: id,
             seq: read.seq,
             req: read.req,
@@ -1378,13 +1484,14 @@ impl Lanes {
             abort_batch(batch);
             return false;
         };
-        if lane.reads.is_empty() {
-            lane.clock = lane.clock.max(self.lane_now[class]);
-        }
         let mut added_reads = false;
+        let submitted = Instant::now();
         for op in batch {
             let seq = self.next_seq;
             self.next_seq += 1;
+            if matches!(op, Op::Status(..) | Op::Signal(..) | Op::Event(_)) && lane.loose > 0 {
+                lane.batches.push_back(std::mem::take(&mut lane.loose));
+            }
             match op {
                 Op::Request {
                     source,
@@ -1404,8 +1511,10 @@ impl Lanes {
                     };
                     let staging = req.staging_bytes();
                     let dest_overlap = req.dest_overlap();
+                    lane.loose += req.size_weight();
                     lane.reads.push_back(QueuedRead {
                         seq,
+                        submitted,
                         req,
                         staging,
                         dest_overlap,
@@ -1431,9 +1540,9 @@ fn bcpack_tables() -> &'static BcPackTables {
     TABLES.get_or_init(BcPackTables::uniform_default)
 }
 
-fn shared_block_cache() -> &'static Mutex<DecodedBlockCache> {
-    static CACHE: OnceLock<Mutex<DecodedBlockCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(DecodedBlockCache::from_env()))
+fn shared_block_cache() -> &'static DecodedBlocks {
+    static CACHE: OnceLock<DecodedBlocks> = OnceLock::new();
+    CACHE.get_or_init(DecodedBlocks::from_env)
 }
 
 fn pool_worker_count() -> usize {
@@ -1464,7 +1573,7 @@ fn scheduler() -> &'static Scheduler {
                 starved: false,
                 clock: [0; 3],
                 now: 0,
-                lane_now: [0; 3],
+                turns: [0; 3],
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -1480,19 +1589,21 @@ fn scheduler() -> &'static Scheduler {
                     // and at below-normal helper priority so they never contend with
                     // title/render threads on V-Cache cores.
                     crate::cores::apply_helper_priority_for_current_thread();
-                    pool_worker(sched);
+                    pool_worker(sched, i);
                 });
         }
     });
     sched
 }
 
-fn pool_worker(sched: &'static Scheduler) {
+fn pool_worker(sched: &'static Scheduler, slot: usize) {
+    late::enter(slot);
     let tables = bcpack_tables();
     let mut deferred = Vec::new();
     let mut lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let Some(Job {
+            submitted,
             lane,
             seq,
             req,
@@ -1502,8 +1613,13 @@ fn pool_worker(sched: &'static Scheduler) {
             lanes = sched.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        lanes.tell_waiting();
         drop(lanes);
+        late::runs(slot, Some(submitted));
+        late::look();
         let hr = execute_request(req, tables);
+        late::runs(slot, None);
+        late::done(submitted);
         lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
         lanes.finish(lane, seq, staging, hr, &mut deferred);
         let wake_starved = std::mem::take(&mut lanes.starved);
@@ -1516,6 +1632,7 @@ fn pool_worker(sched: &'static Scheduler) {
         if !deferred.is_empty() {
             run_deferred_barriers(std::mem::take(&mut deferred));
         }
+        late::look();
         lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -1596,6 +1713,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
     if cancellation.is_cancelled() {
         return E_ABORT;
     }
+    let began = Instant::now();
     let (cache_key, disk_lookup) = match &source {
         Source::File(f, off, size) if format != COMPRESSION_NONE => {
             if !f.is_open() {
@@ -1617,13 +1735,10 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         _ => (None, None),
     };
     if let Some(key) = cache_key {
-        let hit = shared_block_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .map(|s| s.to_vec());
-        if let Some(hit) = hit {
-            return land_tracked(destination, &hit, &cancellation);
+        if let Some(hit) = shared_block_cache().get(&key) {
+            let hr = land_tracked(destination, &hit, &cancellation);
+            late::served(late::From::Memory, hit.len(), began);
+            return hr;
         }
     }
     if let Some((ref fid, ref store_key)) = disk_lookup
@@ -1632,7 +1747,9 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         if cancellation.is_cancelled() {
             return E_ABORT;
         }
-        return land_tracked(destination, &hit, &cancellation);
+        let hr = land_tracked(destination, &hit, &cancellation);
+        late::served(late::From::Store, hit.len(), began);
+        return hr;
     }
     let raw = match source {
         Source::File(f, off, size) => match file_read(&f, off, size) {
@@ -1648,7 +1765,9 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
     } else {
         uncompressed as usize
     };
-    let decoded = if (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&format) {
+    let decoded = if format == COMPRESSION_NONE {
+        Ok(raw)
+    } else if (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&format) {
         let bc = format - COMPRESSION_ZLIB_BCPACK + COMPRESSION_BCPACK;
         decompress(COMPRESSION_ZLIB, &raw, intermediate as usize, tables)
             .and_then(|mid| decompress(bc, &mid, out_bound, tables))
@@ -1660,8 +1779,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         Err(e) => {
             if failure_details_enabled() {
                 eprintln!(
-                    "[strata-dstorage] decompress failed: fmt={format} raw={} uncompressed={uncompressed} hr=0x{:08x}",
-                    raw.len(),
+                    "[strata-dstorage] decompress failed: fmt={format} uncompressed={uncompressed} hr=0x{:08x}",
                     e as u32
                 );
             }
@@ -1672,6 +1790,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         return E_ABORT;
     }
     let res = land_tracked(destination, &out, &cancellation);
+    late::served(late::From::Decoded, out.len(), began);
     if res != S_OK && failure_details_enabled() {
         eprintln!(
             "[strata-dstorage] land_request failed: bytes={} hr=0x{:08x}",
@@ -1684,10 +1803,7 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
             dstorage_store::enqueue_store(fid, store_key, out.clone());
         }
         if let Some(key) = cache_key {
-            shared_block_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, out);
+            shared_block_cache().insert(key, out);
         }
     }
     res
@@ -1733,67 +1849,102 @@ unsafe fn copy_with_ro_fallback(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
-/// Thread-safe LRU cache for DirectStorage decoded blocks (`min(1536 MiB, RAM/16)`,
-/// overridable via `STRATA_DSTORAGE_CACHE_MB`).
-pub struct DecodedBlockCache {
-    max_bytes: usize,
-    used_bytes: usize,
-    entries: std::collections::HashMap<(u64, u64, u32, u8, u32), Vec<u8>>,
-    lru: std::collections::VecDeque<(u64, u64, u32, u8, u32)>,
+type BlockKey = (u64, u64, u32, u8, u32);
+
+/// Decoded blocks kept in memory (`min(1536 MiB, free RAM / 16)`, or
+/// `STRATA_DSTORAGE_CACHE_MB`), for data the camera asks for again.
+///
+/// Split over [`BLOCK_SHARDS`] locks, and a hit is copied with none held: with
+/// one lock held for the copy, eight workers took turns at it.
+struct DecodedBlocks {
+    shards: [Mutex<BlockShard>; BLOCK_SHARDS],
 }
 
-impl DecodedBlockCache {
-    pub fn new(max_bytes: usize) -> Self {
+const BLOCK_SHARDS: usize = 16;
+
+/// Lets blocks go in the order they came, passing over once each one served
+/// since the last pass.
+struct BlockShard {
+    max_bytes: usize,
+    used_bytes: usize,
+    entries: HashMap<BlockKey, (Arc<Vec<u8>>, bool)>,
+    order: VecDeque<BlockKey>,
+}
+
+impl BlockShard {
+    fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             used_bytes: 0,
-            entries: std::collections::HashMap::new(),
-            lru: std::collections::VecDeque::new(),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
         }
     }
 
-    pub fn from_env() -> Self {
+    fn get(&mut self, key: &BlockKey) -> Option<Arc<Vec<u8>>> {
+        let (data, served) = self.entries.get_mut(key)?;
+        *served = true;
+        Some(Arc::clone(data))
+    }
+
+    fn insert(&mut self, key: BlockKey, data: Vec<u8>) {
+        if data.is_empty() || data.len() > self.max_bytes || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.used_bytes + data.len() > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            match self.entries.get_mut(&oldest) {
+                Some((_, served)) if *served => {
+                    *served = false;
+                    self.order.push_back(oldest);
+                }
+                Some(_) => {
+                    if let Some((gone, _)) = self.entries.remove(&oldest) {
+                        self.used_bytes -= gone.len();
+                    }
+                }
+                None => {}
+            }
+        }
+        self.used_bytes += data.len();
+        self.entries.insert(key, (Arc::new(data), false));
+        self.order.push_back(key);
+    }
+}
+
+impl DecodedBlocks {
+    fn from_env() -> Self {
         let mb = crate::envx::var("STRATA_DSTORAGE_CACHE_MB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or_else(|| {
-                let ram_16th_mb = strata_gpu::residency::os_memory_status()
-                    .map(|(avail_phys, _)| ((avail_phys / 16) / (1024 * 1024)) as usize)
-                    .unwrap_or(512);
-                ram_16th_mb.clamp(64, 1536)
+                strata_gpu::residency::os_memory_status()
+                    .map_or(512, |(avail_phys, _)| ((avail_phys / 16) >> 20) as usize)
+                    .clamp(64, 1536)
             })
             .min(1536);
-        Self::new(mb * 1024 * 1024)
+        let each = (mb << 20) / BLOCK_SHARDS;
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(BlockShard::new(each))),
+        }
     }
 
-    pub fn get(&self, key: &(u64, u64, u32, u8, u32)) -> Option<&[u8]> {
-        self.entries.get(key).map(Vec::as_slice)
+    fn shard(&self, key: &BlockKey) -> std::sync::MutexGuard<'_, BlockShard> {
+        let mixed =
+            (key.1 ^ key.0.rotate_left(40) ^ u64::from(key.4)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.shards[(mixed >> 60) as usize % BLOCK_SHARDS]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn insert(&mut self, key: (u64, u64, u32, u8, u32), data: Vec<u8>) {
-        if self.max_bytes == 0 || data.len() > self.max_bytes {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.len());
-            self.lru.retain(|entry| *entry != key);
-        }
-        while self.used_bytes + data.len() > self.max_bytes {
-            if let Some(evict_key) = self.lru.pop_front() {
-                if let Some(evicted) = self.entries.remove(&evict_key) {
-                    self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
-                }
-            } else {
-                break;
-            }
-        }
-        self.used_bytes += data.len();
-        self.entries.insert(key, data);
-        self.lru.push_back(key);
+    fn get(&self, key: &BlockKey) -> Option<Arc<Vec<u8>>> {
+        self.shard(key).get(key)
     }
 
-    pub fn used_bytes(&self) -> usize {
-        self.used_bytes
+    fn insert(&self, key: BlockKey, data: Vec<u8>) {
+        self.shard(&key).insert(key, data);
     }
 }
 
@@ -2131,6 +2282,9 @@ unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_voi
     }
     let s = unsafe { com::<Arc<StatusInner>>(status) };
     if let Some(e) = s.inner.entries.get(index as usize) {
+        if let Some(p) = s.inner.polled.get(index as usize) {
+            p.store(false, Ordering::Relaxed);
+        }
         e.store(E_PENDING, Ordering::Release);
     }
     queue(this)
@@ -2211,8 +2365,11 @@ fn submit_to_scheduler(q: &QueueInner, mut ops: Vec<Op>) {
     let mut deferred = Vec::new();
     let added_reads = {
         let mut lanes = sched.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        lanes.submit_batch(q.lane_id, ops, Arc::clone(&q.idle), &mut deferred)
+        let added = lanes.submit_batch(q.lane_id, ops, Arc::clone(&q.idle), &mut deferred);
+        lanes.tell_waiting();
+        added
     };
+    late::look();
     if added_reads {
         sched.work.notify_all();
     }
@@ -2536,16 +2693,11 @@ unsafe fn create_status_array_as(
     }
     // The capacity is title-supplied: an unsatisfiable size fails cleanly
     // instead of aborting the process on allocation.
-    let mut entries: Vec<AtomicI32> = Vec::new();
-    if entries.try_reserve_exact(capacity as usize).is_err() {
+    let Some(inner) = StatusInner::new(capacity as usize) else {
         unsafe { *out = std::ptr::null_mut() };
         return E_OUTOFMEMORY;
-    }
-    // Unused entries read as complete with S_OK.
-    entries.resize_with(capacity as usize, || AtomicI32::new(S_OK));
-    let inner = Arc::new(StatusInner {
-        entries: entries.into_boxed_slice(),
-    });
+    };
+    let inner = Arc::new(inner);
     unsafe { *out = boxed_as(vtable, read_iid(riid), inner) };
     S_OK
 }
@@ -2673,6 +2825,106 @@ mod tests {
             let vt = *(p as *const *const Slot);
             std::mem::transmute_copy(&(*vt.add(slot)).0)
         }
+    }
+
+    #[test]
+    fn a_block_asked_for_again_outlives_newer_ones() {
+        let key = |n: u64| (1, n, 0, 0x80, 4);
+        let mut shard = BlockShard::new(8);
+        shard.insert(key(0), vec![0; 4]);
+        shard.insert(key(1), vec![1; 4]);
+        assert!(shard.get(&key(0)).is_some());
+        shard.insert(key(2), vec![2; 4]);
+        assert!(shard.get(&key(0)).is_some());
+        assert!(shard.get(&key(1)).is_none());
+        assert!(shard.get(&key(2)).is_some());
+        assert_eq!(shard.used_bytes, 8);
+    }
+
+    #[test]
+    fn the_queue_nearest_its_next_answer_goes_first() {
+        let request = |size: u32, dest: usize| Op::Request {
+            source: Source::Memory(0x1000, size),
+            format: COMPRESSION_NONE,
+            uncompressed: size,
+            intermediate: 0,
+            destination: Destination::Memory(dest, size),
+            cancellation: Arc::new(RequestCancellation {
+                cancelled: AtomicBool::new(false),
+                tag: 0,
+                dest: Mutex::new(Vec::new()),
+            }),
+        };
+        let mut lanes = Lanes {
+            lanes: HashMap::from([(1, Lane::new(2)), (2, Lane::new(2))]),
+            next_id: 3,
+            next_seq: 1,
+            staged: 0,
+            staging: 1 << 30,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            turns: [0; 3],
+        };
+        let idle = Arc::new((Mutex::new(0), Condvar::new()));
+        let bulk = (0..8)
+            .map(|i| request(1000, 0x10_0000 + i * 0x1000))
+            .collect();
+        let small = vec![request(10, 0x90_0000), Op::Event(0)];
+        lanes.submit_batch(1, bulk, Arc::clone(&idle), &mut Vec::new());
+        lanes.submit_batch(2, small, idle, &mut Vec::new());
+        assert_eq!(lanes.lanes[&1].bytes_to_answer(), 8000);
+        assert_eq!(lanes.lanes[&2].bytes_to_answer(), 10);
+        let order: Vec<u64> = std::iter::from_fn(|| lanes.start().map(|j| j.lane)).collect();
+        assert_eq!(order[0], 2);
+        assert_eq!(order.len(), 9);
+        assert_eq!(lanes.lanes[&1].bytes_to_answer(), 0);
+    }
+
+    #[test]
+    fn a_ring_is_read_in_order_and_a_status_asked_for_goes_first() {
+        let request = |dest: usize| Op::Request {
+            source: Source::Memory(0x1000, 100),
+            format: COMPRESSION_NONE,
+            uncompressed: 100,
+            intermediate: 0,
+            destination: Destination::Memory(dest, 100),
+            cancellation: Arc::new(RequestCancellation {
+                cancelled: AtomicBool::new(false),
+                tag: 0,
+                dest: Mutex::new(Vec::new()),
+            }),
+        };
+        let run = |asked: Option<u32>| -> Vec<u64> {
+            let mut lanes = Lanes {
+                lanes: (1..=3).map(|id| (id, Lane::new(2))).collect(),
+                next_id: 4,
+                next_seq: 1,
+                staged: 0,
+                staging: 1 << 30,
+                starved: false,
+                clock: [0; 3],
+                now: 0,
+                turns: [0; 3],
+            };
+            let status = Arc::new(StatusInner::new(4).unwrap());
+            let idle = Arc::new((Mutex::new(0), Condvar::new()));
+            // Lane 1 has the most to read, and came first.
+            for (lane, reads) in [(1u64, 6usize), (2, 2), (3, 1)] {
+                let mut batch: Vec<Op> = (0..reads)
+                    .map(|i| request((lane as usize) << 24 | i << 12))
+                    .collect();
+                batch.push(Op::Status(Arc::clone(&status), lane as u32));
+                lanes.submit_batch(lane, batch, Arc::clone(&idle), &mut Vec::new());
+            }
+            if let Some(i) = asked {
+                status.polled(i);
+            }
+            std::iter::from_fn(|| lanes.start().map(|j| j.lane)).collect()
+        };
+        assert_eq!(run(None), [1, 1, 1, 1, 1, 1, 2, 2, 3]);
+        assert_eq!(run(Some(3)), [3, 1, 1, 1, 1, 1, 1, 2, 2]);
+        assert_eq!(run(Some(2)), [2, 2, 1, 1, 1, 1, 1, 1, 3]);
     }
 
     #[test]
@@ -3331,6 +3583,7 @@ mod tests {
             };
             let dest_overlap = req.dest_overlap();
             QueuedRead {
+                submitted: Instant::now(),
                 seq,
                 req,
                 staging: 0,

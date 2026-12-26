@@ -372,10 +372,13 @@ fn name_of(process: *mut std::ffi::c_void, addr: u64, names: &mut HashMap<u64, S
 
 /// The last two path segments of a Rust symbol, without its hash.
 fn short(full: &str) -> String {
-    let s = full.split("::h").next().unwrap_or(full);
-    let s = s
-        .trim_end_matches(|c: char| c.is_ascii_hexdigit())
-        .trim_end_matches("::h");
+    // Only a whole `::h<16 hex digits>` is a hash: cutting at any `::h`
+    // and dropping trailing hex digits showed `has_unknown` as the module it
+    // is in and `located` as `locat`.
+    let s = match full.rsplit_once("::h") {
+        Some((s, h)) if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => s,
+        _ => full,
+    };
     let parts: Vec<&str> = s.split("::").collect();
     let n = parts.len();
     if n >= 3 {
@@ -383,6 +386,30 @@ fn short(full: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// The `k` nearest return addresses inside our module, `[lo, hi)`.
+fn own_frames(rets: &[u64], lo: u64, hi: u64, k: usize) -> Vec<u64> {
+    rets.iter()
+        .copied()
+        .filter(|a| (lo..hi).contains(a))
+        .take(k)
+        .collect()
+}
+
+/// Whether function `name` is the allocator's or a list growing.
+fn allocates(name: &str) -> bool {
+    [
+        "mi_",
+        "alloc::alloc",
+        "finish_grow",
+        "raw_vec",
+        "do_reserve",
+        "grow_one",
+        "GlobalAlloc",
+    ]
+    .iter()
+    .any(|p| name.contains(p))
 }
 
 #[cfg(windows)]
@@ -435,6 +462,31 @@ fn report(
             *waits.entry(chain).or_default() += 1;
         }
     }
+    // Who calls out: for a leaf in the driver, the C library or the kernel,
+    // the two nearest frames of our own past the allocator's: "a list grew"
+    // says nothing without whose list it was.
+    let mut callers: HashMap<String, u64> = HashMap::new();
+    for (rip, rets) in samples {
+        let leaf = name_of(process, *rip, names);
+        if (lo..hi).contains(rip) && !allocates(&leaf) {
+            continue;
+        }
+        let own: Vec<String> = own_frames(rets, lo, hi, 12)
+            .into_iter()
+            .map(|a| name_of(process, a, names))
+            .filter(|n| !allocates(n))
+            .take(2)
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        let mut chain = leaf;
+        for n in own {
+            chain += " < ";
+            chain += &n;
+        }
+        *callers.entry(chain).or_default() += 1;
+    }
     let top = |m: HashMap<String, u64>, k: usize| {
         let mut v: Vec<_> = m.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
@@ -449,6 +501,10 @@ fn report(
         top(leaf, 25).join(" | ")
     ));
     crate::crash::log_line(&format!(
+        "replay profile callers: {}",
+        top(callers, 20).join(" | ")
+    ));
+    crate::crash::log_line(&format!(
         "replay profile waits: {}",
         top(waits, 12).join(" | ")
     ));
@@ -460,7 +516,34 @@ fn report(
 
 #[cfg(test)]
 mod tests {
-    use super::short;
+    use super::{allocates, own_frames, short};
+
+    #[test]
+    fn a_growing_list_is_told_from_what_grew_it() {
+        assert!(allocates("finish_grow<alloc::alloc::Global>"));
+        assert!(allocates("mi_theap_realloc_aligned"));
+        assert!(!allocates("texture::TextureCache::lookup_ref"));
+        assert!(!allocates("runner::ComputeRunner::alloc_vram_bda_buffer"));
+    }
+
+    #[test]
+    fn a_name_that_starts_with_h_is_not_a_hash() {
+        assert_eq!(
+            short("strata_shader::resource::has_unknown"),
+            "strata_shader::resource::has_unknown"
+        );
+        assert_eq!(
+            short("uma::UmaManager::located"),
+            "uma::UmaManager::located"
+        );
+        assert_eq!(short("a::b::c::d::h0123456789abcdef"), "b::c::d");
+    }
+
+    #[test]
+    fn a_call_out_is_charged_to_our_nearest_frames() {
+        assert_eq!(own_frames(&[5, 120, 7, 130, 140], 100, 200, 2), [120, 130]);
+        assert!(own_frames(&[5, 300], 100, 200, 2).is_empty());
+    }
 
     /// The profiler's own walk names the callers Windows' does.
     #[cfg(windows)]

@@ -95,16 +95,6 @@ pub fn uses_bma_table(words: &[u32]) -> bool {
     has_spec_id(words, strata_shader::bma::SPEC_ID_TABLE_LO)
 }
 
-/// Whether `words` declares the BMA child-prior threshold spec constant.
-pub fn uses_bma_prior(words: &[u32]) -> bool {
-    has_spec_id(words, strata_shader::bma::SPEC_ID_PRIOR_THRESHOLD)
-}
-
-/// Child-prior pruning threshold from `STRATA_BVH_BMA_PRIOR` (`0.0` disables).
-pub fn prior_threshold() -> f32 {
-    strata_shader::bma::prior_threshold_from_env()
-}
-
 impl ComputeRunner {
     /// The BMA table, created on first use from `STRATA_BVH_BMA` (a
     /// disabled header-only table when unset).

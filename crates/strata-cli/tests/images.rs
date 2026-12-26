@@ -573,3 +573,89 @@ fn rgb9e5_image_store_repacks_guest_bytes_and_samples_through_a_second_view() {
     }
     uma.lock().unwrap().destroy_all(&runner);
 }
+
+/// A shader stores to the second level of a texture and the whole chain is
+/// read right after: first before that texture was ever made, then after the
+/// title rewrote its memory. The first level is the title's, the second what
+/// was stored.
+#[test]
+fn a_chain_over_an_owed_level_reads_both() {
+    let Some(runner) = runner() else { return };
+    let runner = Arc::new(runner);
+    let uma = Arc::new(Mutex::new(UmaManager::new()));
+    const LEN: usize = 128 << 10;
+    let Some((va, host)) = ({
+        let mut u = uma.lock().unwrap();
+        u.xmem_alloc_identity(&runner, 0, LEN as u64)
+            .ok()
+            .map(|a| (a.console_va, a.cpu_ptr().unwrap()))
+    }) else {
+        eprintln!("no VK_EXT_external_memory_host: skipped");
+        return;
+    };
+    // 16x16 with two levels, 64KB_S.
+    let view = |base_level, last_level, select| ImageDescriptor {
+        width: 16,
+        height: 16,
+        base_level,
+        last_level,
+        ..t_sharp(va, 9, select)
+    };
+    let yxz1 = [Select::Y, Select::X, Select::Z, Select::One];
+    let stored = view(1, 1, XYZW);
+    let outs = [0, 1].map(|_| runner.alloc_bda_buffer(64 * 16).unwrap());
+    let passes = [
+        (1, stored, 0),
+        (2, view(0, 1, XYZW), 0),
+        (2, view(1, 1, yxz1), 1),
+    ];
+    unsafe {
+        let queue = D3D12CommandQueueX::new_boxed_with_memory(runner.clone(), uma.clone());
+        for (key, prog) in [(1, image_store_8x8()), (2, image_fetch_8x8())] {
+            (*queue)
+                .register_rdna2_pipeline(PipelineKey(key), &prog, [64, 1, 1])
+                .expect("translate");
+        }
+        for round in 0..3u8 {
+            std::ptr::write_bytes(host, 100 + round, LEN);
+            (*queue)
+                .textures
+                .lock()
+                .unwrap()
+                .mark_dirty_range(va, LEN as u64);
+            let list = D3D12CommandListX::new_boxed();
+            let vt = (*list).header.vtable;
+            let this = list as *mut std::ffi::c_void;
+            for (key, image, out) in passes {
+                let mut sgprs = [0u32; 32];
+                sgprs[0] = outs[out].bda as u32;
+                sgprs[1] = (outs[out].bda >> 32) as u32;
+                sgprs[8..16].copy_from_slice(&image.encode());
+                (vt.set_pipeline_state)(this, key);
+                (vt.set_compute_root_32bit_constants)(this, 0, 32, sgprs.as_ptr(), 0);
+                (vt.dispatch)(this, 1, 1, 1);
+                (vt.resource_barrier)(this, 0, 0x8, 0x8 | 0x1);
+            }
+            (vt.close)(this);
+            let lists = [this];
+            ((*queue).header.vtable.execute_command_lists)(queue as *mut _, 1, lists.as_ptr());
+            runner.flush_batch().unwrap();
+            let title = f32::from(100 + round) / 255.0;
+            for (out, want) in [(0, [title; 4]), (1, [0.5, 1.0, 0.0, 1.0])] {
+                let got = floats(outs[out].as_slice::<u32>(256));
+                for (t, c) in got.chunks_exact(4).enumerate() {
+                    assert!(
+                        c.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.003),
+                        "round {round}, level {out}, texel {t}: {c:?}, not {want:?}"
+                    );
+                }
+            }
+            (vt.release)(this);
+        }
+        ((*queue).header.vtable.release)(queue as *mut _);
+    }
+    for out in outs {
+        runner.free_bda_buffer(out);
+    }
+    uma.lock().unwrap().destroy_all(&runner);
+}

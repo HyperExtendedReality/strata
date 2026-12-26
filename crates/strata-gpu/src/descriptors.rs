@@ -1372,7 +1372,7 @@ pub struct DescriptorKeepRefTable {
 impl DescriptorKeepRefTable {
     /// Extra submission grace margin before unpinning/freeing forgotten live
     /// shader-visible descriptor slots so concurrent worker threads recording
-    /// thin lists cannot observe a use-after-free (ref: ReVIctory `4b86299`).
+    /// thin lists cannot observe a use-after-free.
     pub const FORGOTTEN_UNPIN_GRACE_SUBMISSIONS: u64 = 64;
 
     pub fn new(zero_refcount_listed: bool) -> Self {
@@ -1383,7 +1383,7 @@ impl DescriptorKeepRefTable {
     }
 
     /// Returns `true` when a forgotten descriptor slot has cleared the
-    /// `submitted + queued + 64` unpin grace window (ref: ReVIctory `4b86299`).
+    /// `submitted + queued + 64` unpin grace window.
     pub fn can_unpin_forgotten(
         forgotten_at_submit: u64,
         completed_submit: u64,

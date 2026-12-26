@@ -1,8 +1,11 @@
 //! Runtime System-RAM Watchdog (Item 73).
 //!
-//! Monitors host physical RAM usage during gameplay and warns or gracefully terminates
-//! before system RAM exhaustion (>27 GB used or <1.5 GB free by default).
-//! Configured via `STRATA_RAM_WATCHDOG=1`, `STRATA_RAM_MAX_GB`, and `STRATA_RAM_MIN_FREE_GB`.
+//! Watches the PC's free memory, what Windows can still promise, and the room on the
+//! system drive (where it pages to), and ends the run before any of them is gone: a PC
+//! that runs out does not lose the game but Windows. On unless `STRATA_RAM_WATCHDOG=0`;
+//! `STRATA_RAM_MIN_FREE_GB` and `STRATA_RAM_MAX_GB` move the limits. A limit has to hold
+//! for `SAMPLES_HELD` looks: a level being loaded dips under for a moment.
+//! The figures go to the log, which is what is left to read after a crash of the PC.
 
 // Linux telemetry parsers are only reachable on Linux (and in tests).
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -43,13 +46,89 @@ pub struct RamWatchdogConfig {
     pub poll_interval: Duration,
 }
 
+/// Looks in a row a limit must be passed at before the run is ended.
+const SAMPLES_HELD: u32 = 3;
+/// The least Windows must still be able to promise, and the least room on its drive.
+const MIN_COMMIT_GB: f64 = 1.5;
+const MIN_DISK_GB: f64 = 2.0;
+/// Seconds between the figures in the log.
+const NOTE_EVERY: u64 = 10;
+
+/// What Windows can still promise and the room on its drive, in GiB; none where unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Room {
+    commit_gb: Option<f64>,
+    disk_gb: Option<f64>,
+}
+
+impl Room {
+    fn now() -> Self {
+        Self {
+            commit_gb: strata_gpu::residency::available_commit_bytes().map(|b| b as f64 / GIB),
+            disk_gb: system_drive_free().map(|b| b as f64 / GIB),
+        }
+    }
+
+    fn short(self) -> Option<String> {
+        if let Some(gb) = self.commit_gb.filter(|gb| *gb <= MIN_COMMIT_GB) {
+            return Some(format!("Windows can promise only {gb:.2} GiB more memory"));
+        }
+        self.disk_gb
+            .filter(|gb| *gb <= MIN_DISK_GB)
+            .map(|gb| format!("the system drive has only {gb:.2} GiB left"))
+    }
+}
+
+#[cfg(windows)]
+fn system_drive_free() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            avail: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let path: Vec<u16> = format!("{drive}\\\0").encode_utf16().collect();
+    let mut avail = 0u64;
+    // SAFETY: a path ended by 0 and one figure to fill; the others may be null.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
+fn system_drive_free() -> Option<u64> {
+    None
+}
+
+/// Counts looks in a row that were short, and says when to stop.
+#[derive(Default)]
+struct Held(u32);
+
+impl Held {
+    fn look(&mut self, short: bool) -> bool {
+        self.0 = if short { self.0 + 1 } else { 0 };
+        self.0 >= SAMPLES_HELD
+    }
+}
+
 impl Default for RamWatchdogConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            max_used_gb: 27.0,
-            min_free_gb: 1.5,
-            poll_interval: Duration::from_secs(2),
+            enabled: true,
+            // What is used says little by itself: the title's memory is most of a PC's.
+            max_used_gb: f64::INFINITY,
+            min_free_gb: 0.75,
+            poll_interval: Duration::from_secs(1),
         }
     }
 }
@@ -58,7 +137,7 @@ impl RamWatchdogConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(v) = std::env::var(RAM_WATCHDOG_ENV) {
-            cfg.enabled = matches!(v.trim(), "1" | "true" | "TRUE" | "on");
+            cfg.enabled = !matches!(v.trim(), "0" | "false" | "FALSE" | "off");
         }
         if let Ok(v) = std::env::var(RAM_MAX_GB_ENV) {
             if let Ok(parsed) = v.trim().parse::<f64>() {
@@ -500,6 +579,8 @@ impl RamWatchdogGuard {
             .name("strata-ram-watchdog".into())
             .spawn(move || {
                 let mut unavailable = false;
+                let mut held = Held::default();
+                let (mut least, mut looks) = (f64::INFINITY, 0u64);
                 while !stop_flag.load(Ordering::Relaxed) {
                     match try_sample_system_ram() {
                         Ok(sample) => {
@@ -507,9 +588,22 @@ impl RamWatchdogGuard {
                                 eprintln!("[strata-ram-watchdog] RAM telemetry recovered; monitoring resumed");
                                 unavailable = false;
                             }
-                            if let Some(reason) = cfg.evaluate(sample) {
+                            let room = Room::now();
+                            least = least.min(sample.free_gb());
+                            if looks % NOTE_EVERY == 0 {
                                 eprintln!(
-                                    "[strata-ram-watchdog] EMERGENCY: {reason} - exiting cleanly to prevent OS OOM freeze"
+                                    "[strata-ram-watchdog] free: memory {:.1} GiB (least {least:.1}), promised {:.1}, system drive {:.1}",
+                                    sample.free_gb(),
+                                    room.commit_gb.unwrap_or(-1.0),
+                                    room.disk_gb.unwrap_or(-1.0),
+                                );
+                            }
+                            looks += 1;
+                            let short = cfg.evaluate(sample).or_else(|| room.short());
+                            if held.look(short.is_some()) {
+                                eprintln!(
+                                    "[strata-ram-watchdog] EMERGENCY: {} - ending the run before Windows runs out",
+                                    short.unwrap_or_default()
                                 );
                                 std::process::exit(137);
                             }
@@ -546,7 +640,11 @@ mod tests {
 
     #[test]
     fn watchdog_triggers_on_high_used_or_low_free() {
-        let cfg = RamWatchdogConfig::default();
+        let cfg = RamWatchdogConfig {
+            max_used_gb: 27.0,
+            min_free_gb: 1.5,
+            ..Default::default()
+        };
         let ok_sample = RamSample {
             total_bytes: 32 * (1024u64.pow(3)),
             used_bytes: 16 * (1024u64.pow(3)),
@@ -567,6 +665,41 @@ mod tests {
             free_bytes: 1 * (1024u64.pow(3)),
         };
         assert!(cfg.evaluate(low_free).unwrap().contains("free"));
+    }
+
+    #[test]
+    fn on_by_itself_and_stops_only_when_a_shortage_lasts() {
+        let cfg = RamWatchdogConfig::default();
+        assert!(cfg.enabled);
+        let gib = 1024u64.pow(3);
+        let full = RamSample {
+            total_bytes: 32 * gib,
+            used_bytes: 32 * gib - gib / 2,
+            free_bytes: gib / 2,
+        };
+        assert!(cfg.evaluate(full).is_some());
+        // Much used with room left is how the title runs.
+        let busy = RamSample {
+            used_bytes: 30 * gib,
+            free_bytes: 2 * gib,
+            ..full
+        };
+        assert!(cfg.evaluate(busy).is_none());
+
+        let mut held = Held::default();
+        assert!(!held.look(true) && !held.look(true) && !held.look(false));
+        assert!(!held.look(true) && !held.look(true) && held.look(true));
+
+        let room = |c, d| Room {
+            commit_gb: Some(c),
+            disk_gb: Some(d),
+        };
+        assert!(room(9.0, 80.0).short().is_none());
+        assert!(room(1.0, 80.0).short().unwrap().contains("promise"));
+        assert!(room(9.0, 1.0).short().unwrap().contains("drive"));
+        assert!(Room::default().short().is_none());
+        #[cfg(windows)]
+        assert!(system_drive_free().is_some_and(|b| b > 0));
     }
 
     #[test]

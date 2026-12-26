@@ -82,6 +82,8 @@ pub fn apply(base: usize, size: usize) {
     output_size(base, size);
     range_allocator(base, size);
     own_upscaler(base, size);
+    speed_textures(base, size);
+    crate::put_turn::hook(base, size);
     crate::title_quality::apply(base, size);
     crate::bink_planes::hook(base, size);
     crate::tex_locks::hook(base, size);
@@ -134,6 +136,61 @@ fn own_upscaler(base: usize, size: usize) {
         "upscaler: the title takes its own temporal upscaler, not the console's FidelityFX (STRATA_TITLE_FFX=1 to keep it)"
     } else {
         "upscaler pick not changed: not the known build's bytes"
+    });
+}
+
+// --- Textures at speed ---
+//
+// GPL-3.0-or-later. `tex_stream_band_motion_demote_q(new, old, entity)` answers with the
+// detail a streamed texture is asked for. From 28 m/s in a road vehicle it lets nothing
+// become finer than the coarsest where the thing is small or the ground's, so what comes
+// into view stays blurred until the player slows down. Its last lines hold everything else
+// to the level under the finest, a quarter of its bytes: at speed all goes there now.
+// `STRATA_SPEED_TEXTURES=0` leaves the title's rule.
+
+const SPEED_BAND: usize = 0x04fc_ab50;
+/// The function up to `cmovb eax, edx; ret`.
+const SPEED_BAND_CODE: [u8; 87] = [
+    0x38, 0xd1, 0x77, 0x03, 0x89, 0xc8, 0xc3, 0x80, 0x3d, 0xbf, 0xcc, 0x90, 0x04, 0x01, 0x75, 0xf4,
+    0xc5, 0xfa, 0x10, 0x05, 0xa8, 0xcc, 0x90, 0x04, 0xc5, 0xf8, 0x2e, 0x05, 0xc0, 0xcc, 0x90, 0x04,
+    0x72, 0xe2, 0x4d, 0x85, 0xc0, 0x74, 0x13, 0xc5, 0xfa, 0x10, 0x05, 0x21, 0xf1, 0x18, 0x01, 0xc4,
+    0xc1, 0x78, 0x2e, 0x80, 0xc8, 0x00, 0x00, 0x00, 0x76, 0x05, 0x31, 0xc9, 0x89, 0xc8, 0xc3, 0x80,
+    0x3d, 0x8a, 0xcc, 0x90, 0x04, 0x00, 0x75, 0x0f, 0x0f, 0xb6, 0xd1, 0x80, 0xf9, 0x02, 0xb8, 0x02,
+    0x00, 0x00, 0x00, 0x0f, 0x42, 0xc2, 0xc3,
+];
+/// `test r8, r8` (the entity) and the `movzx edx, cl` the last lines begin with.
+const SPEED_BAND_ENTITY: usize = 34;
+const SPEED_BAND_LAST: usize = 72;
+
+/// The function with its look at the entity jumped over.
+fn speed_band_code() -> [u8; 87] {
+    let mut code = SPEED_BAND_CODE;
+    let over = (SPEED_BAND_LAST - (SPEED_BAND_ENTITY + 2)) as u8;
+    code[SPEED_BAND_ENTITY..SPEED_BAND_ENTITY + 3].copy_from_slice(&[0xeb, over, 0x90]);
+    code
+}
+
+fn speed_textures(base: usize, size: usize) {
+    if crate::envx::var("STRATA_SPEED_TEXTURES").is_ok_and(|v| v.trim() == "0") {
+        say("textures at speed left as the title has them (STRATA_SPEED_TEXTURES=0)");
+        return;
+    }
+    if SPEED_BAND + SPEED_BAND_CODE.len() > size {
+        return;
+    }
+    // SAFETY: the bytes compared first, in the mapped image; no title code
+    // has run yet.
+    let done = unsafe {
+        crate::patch::write_code(
+            (base + SPEED_BAND) as *mut u8,
+            &SPEED_BAND_CODE,
+            &speed_band_code(),
+        )
+    } == crate::patch::PatchResult::Applied;
+    say(if done {
+        "textures keep their detail while the player drives fast"
+    } else {
+        "textures at speed not changed: not the known build's bytes"
     });
 }
 
@@ -599,6 +656,19 @@ mod range_allocator_tests {
             .filter(|(a, b)| **a != *b)
             .count();
         assert_eq!(differ, 1);
+    }
+
+    #[test]
+    fn textures_at_speed_go_to_the_rules_last_lines() {
+        let code = speed_band_code();
+        let at = SPEED_BAND_ENTITY;
+        assert_eq!(SPEED_BAND_CODE[at..at + 3], [0x4d, 0x85, 0xc0]);
+        assert_eq!(code[at], 0xeb);
+        let to = at + 2 + usize::from(code[at + 1]);
+        // movzx edx, cl; cmp cl, 2
+        assert_eq!(code[to..to + 6], [0x0f, 0xb6, 0xd1, 0x80, 0xf9, 0x02]);
+        let changed = (0..87).filter(|&i| code[i] != SPEED_BAND_CODE[i]);
+        assert!(changed.into_iter().all(|i| (at..at + 3).contains(&i)));
     }
 
     #[test]

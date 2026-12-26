@@ -11,10 +11,7 @@ use std::time::Instant;
 /// Whether handle wait tracing is enabled via `STRATA_TRACE_HANDLES`.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::envx::var("STRATA_TRACE_HANDLES")
-            .is_ok_and(|v| v != "0")
-    })
+    *ON.get_or_init(|| crate::envx::var("STRATA_TRACE_HANDLES").is_ok_and(|v| v != "0"))
 }
 
 fn now_ms() -> u64 {

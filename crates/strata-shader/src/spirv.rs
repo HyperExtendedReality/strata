@@ -8,8 +8,10 @@
 //!   values exist
 //! - Subgroup-size-agnostic Wave64 ballots (`OpGroupNonUniformBallot` + Workgroup `OpAtomicOr`)
 //! - Workgroup shared memory (LDS) + `OpControlBarrier`
-//! - Inline watertight BVH Box32 ray-AABB intersection
+//! - The console's ray test of one structure node, as a function (`spirv_bvh`)
 
+#[path = "spirv_bvh.rs"]
+mod bvh_emit;
 #[path = "spirv_ext.rs"]
 mod ext_emit;
 use crate::fast_hash::HashMap;
@@ -67,6 +69,7 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
@@ -94,6 +97,8 @@ const OP_F_ADD: u16 = 129;
 const OP_I_SUB: u16 = 130;
 const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
+const OP_U_DIV: u16 = 134;
+const OP_U_MOD: u16 = 137;
 const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
 
@@ -116,6 +121,7 @@ const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_IS_NAN: u16 = 156;
 const OP_IS_INF: u16 = 157;
 const OP_S_CONVERT: u16 = 114;
+const OP_QUANTIZE_TO_F16: u16 = 116;
 const OP_F_NEGATE: u16 = 127;
 const OP_BIT_FIELD_INSERT: u16 = 201;
 const OP_BIT_REVERSE: u16 = 204;
@@ -178,6 +184,7 @@ const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_UNREACHABLE: u16 = 255;
 const OP_SWITCH: u16 = 251;
 const OP_RETURN: u16 = 253;
 const OP_RETURN_VALUE: u16 = 254;
@@ -209,6 +216,7 @@ struct WideImage {
 }
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
@@ -290,6 +298,12 @@ const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 // Decorations
 const DEC_SPEC_ID: u32 = 1;
+/// Specialization ids of a module whose groups the host may run two to a
+/// wave, by the axis they pair along (x, y). The constant is 1 (one group,
+/// as written) or 2: see [`pair_groups_axis`].
+pub const SPEC_ID_PAIR_GROUPS: [u32; 2] = [0x5345, 0x5346];
+const OP_SPEC_CONSTANT_COMPOSITE: u16 = 51;
+const OP_SPEC_CONSTANT_OP: u16 = 52;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
@@ -315,6 +329,7 @@ const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
+const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -410,7 +425,8 @@ fn spirv_dim(d: ImageDim) -> (u32, u32) {
     match d {
         ImageDim::D2 => (1, 0),
         ImageDim::D3 => (2, 0),
-        ImageDim::Cube => (3, 0),
+        // A cube address names its slice: every sampled cube is an array.
+        ImageDim::Cube => (3, 1),
         ImageDim::D2Array => (1, 1),
     }
 }
@@ -681,6 +697,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if uses_storage {
         w.inst(OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
+    if tex_dims[dim_index(ImageDim::Cube)] {
+        w.inst(OP_CAPABILITY, &[CAP_SAMPLED_CUBE_ARRAY]);
+    }
     // A sampler picked at run time is indexed per invocation.
     let picks_samplers = module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         !i.dead
@@ -822,7 +841,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let glsl_ext = w.id();
     w.inst_str(OP_EXT_INST_IMPORT, glsl_ext, "GLSL.std.450");
 
-    let has_bvh_box = live().any(|i| matches!(i.op, SsaOp::Bvh64IntersectBox32 { .. }));
+    let has_bvh_box = live().any(|i| matches!(i.op, SsaOp::BvhIntersectRay { .. }));
     let use_radv_bvh64 = has_bvh_box && module.stage_config.use_radv_bvh64;
     let use_bvh_residency_guard =
         has_bvh_box && !use_radv_bvh64 && module.stage_config.bvh_residency_guard;
@@ -850,12 +869,22 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     } else {
         1
     };
+    // A console wave32 group of 32 threads fills half a 64-lane host wave.
+    // Two of them fill one, each its own 32-lane half, which the wave32
+    // lowering already keeps apart; only what is per host group is left.
+    let may_pair = stage == Stage::Compute
+        && module.stage_config.console_wave == 32
+        && module.workgroup_size[0].saturating_mul(module.workgroup_size[1]) == 32
+        && module.workgroup_size[2] == 1
+        && group_pack == 1
+        && !has_barrier
+        && crate::envx::var_os("STRATA_PAIR_GROUPS").is_none_or(|v| v != "0");
     let uses_group_id = live().any(|i| matches!(i.op, SsaOp::GroupId(_)));
     let compute_id_vars = [
         (uses_group_id.then(|| w.id()), BUILTIN_WORKGROUP_ID),
         (
             (live().any(|i| matches!(i.op, SsaOp::LocalThreadId(_)))
-                || (group_pack > 1 && uses_group_id))
+                || ((group_pack > 1 || may_pair) && uses_group_id))
                 .then(|| w.id()),
             BUILTIN_LOCAL_INVOCATION_ID,
         ),
@@ -927,6 +956,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         || uses_wave_lds
         || uses_bda_scratch
         || live().any(|i| matches!(i.op, SsaOp::LocalThreadIndex))
+        || (may_pair && module.uses_lds)
         || stage == Stage::Mesh
         || (uses_lane64 && stage.has_workgroup())
         || (wave32_halves && (has_unpaired_ballot || uses_permute))
@@ -936,6 +966,18 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         None
     };
     let sg_local_id_var = (uses_sg_local_id || uses_sg_lane).then(|| w.id());
+    let pair = (may_pair
+        && !use_thread_dims
+        && !uses_wave_lds
+        && !shared_ballots
+        && !uses_bda_scratch
+        && (!module.uses_lds || lds_can_pair(module)))
+    .then(|| Pair {
+        axis: usize::from(module.workgroup_size[1] != 1),
+        groups: w.id(),
+        size: w.id(),
+        n: w.id(),
+    });
     let ballot_shared_var = shared_ballots.then(|| w.id());
     let wave_lds_var = uses_wave_lds.then(|| w.id());
     let lds_var = if module.uses_lds { Some(w.id()) } else { None };
@@ -1174,8 +1216,6 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     let uses_bma = stage == Stage::Compute
         && (module.bma || crate::bma::shader_instrumentation_enabled())
         && has_bvh_box;
-    let uses_bma_prior = (uses_bma || module.bma_prior_threshold > 0.0) && has_bvh_box;
-    let bma_prior_spec = uses_bma_prior.then(|| w.id());
     let bvh_page_dir_spec = use_bvh_residency_guard.then(|| (w.id(), w.id()));
     let c_lds_max_idx = (module.uses_lds && !module.stage_config.exempt_lds_bounds).then(|| w.id());
     // Loop watchdog: every conditional loop test counts one iteration on a
@@ -1305,6 +1345,13 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             ExportTarget::Primitive | ExportTarget::TessFactor(_) => {}
         }
     }
+    if let Some(p) = &pair {
+        w.inst(
+            OP_DECORATE,
+            &[p.groups, DEC_SPEC_ID, SPEC_ID_PAIR_GROUPS[p.axis]],
+        );
+        w.inst(OP_DECORATE, &[p.size, DEC_BUILTIN, BUILTIN_WORKGROUP_SIZE]);
+    }
     if let Some(v) = local_idx_var {
         w.inst(
             OP_DECORATE,
@@ -1348,12 +1395,6 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         w.inst(
             OP_DECORATE,
             &[hi, DEC_SPEC_ID, crate::bma::SPEC_ID_TABLE_HI],
-        );
-    }
-    if let Some(spec) = bma_prior_spec {
-        w.inst(
-            OP_DECORATE,
-            &[spec, DEC_SPEC_ID, crate::bma::SPEC_ID_PRIOR_THRESHOLD],
         );
     }
     if let Some((slo, shi)) = scratch_spec_ids {
@@ -1514,8 +1555,16 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 _ => None,
             })
             .collect();
-        // Keep the console LDS capacity when any address depends on runtime
-        // values. Constant-only kernels only need the highest referenced word.
+        // With an address made at run time, what the program's registers
+        // declare and one dword more, where indexes past the end are clamped
+        // to (the console drops those); with none declared, all there is. The
+        // card runs only as many groups at once as this fits into the 64 KiB
+        // of a compute unit: at 32 KiB each, two on a unit that holds forty
+        // waves (RX 580: the title's temporal resolve took 11.9 ms, and 4.4
+        // with its own 512 bytes). All there is too where an index is used
+        // unclamped: past the end it would reach another group's.
+        // Constant-only kernels only need the highest referenced word.
+        let unclamped = module.stage_config.exempt_lds_bounds || lds_rmw(module);
         live()
             .filter_map(|inst| match inst.op {
                 SsaOp::LdsLoadU32 { byte_addr }
@@ -1533,13 +1582,74 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     .get(&address)
                     .map(|&bytes| size.max((bytes / 4 + 1).min(MAX_LDS_DWORDS)))
             })
-            .unwrap_or(MAX_LDS_DWORDS)
+            .unwrap_or(match module.stage_config.declared_lds_dwords {
+                _ if unclamped => MAX_LDS_DWORDS,
+                0 => MAX_LDS_DWORDS,
+                declared => (declared + 1).min(MAX_LDS_DWORDS),
+            })
     } else {
         1
     };
-    w.inst(OP_CONSTANT, &[t_u32, c_lds_len, lds_dwords]);
-    if let Some(c_max) = c_lds_max_idx {
-        w.inst(OP_CONSTANT, &[t_u32, c_max, lds_dwords.saturating_sub(1)]);
+    // One group's share of the LDS when two groups sit side by side.
+    let lds_half = lds_dwords.min(module.stage_config.declared_lds_dwords);
+    let mut c_pair_lds_half = None;
+    if let Some(p) = &pair {
+        let constant = |w: &mut Writer, v: u32| {
+            let id = w.id();
+            w.inst(OP_CONSTANT, &[t_u32, id, v]);
+            id
+        };
+        w.inst(OP_SPEC_CONSTANT, &[t_u32, p.groups, 1]);
+        w.inst(OP_CONSTANT, &[t_u32, p.n, module.workgroup_size[p.axis]]);
+        let mut sides = [p.n; 3];
+        for a in [0, 1, 2] {
+            if a != p.axis {
+                sides[a] = constant(&mut w, module.workgroup_size[a]);
+            }
+        }
+        let mut size = sides;
+        size[p.axis] = w.id();
+        w.inst(
+            OP_SPEC_CONSTANT_OP,
+            &[
+                t_u32,
+                size[p.axis],
+                u32::from(OP_I_MUL),
+                sides[p.axis],
+                p.groups,
+            ],
+        );
+        w.inst(
+            OP_SPEC_CONSTANT_COMPOSITE,
+            &[t_uvec3, p.size, size[0], size[1], size[2]],
+        );
+        if module.uses_lds {
+            let alone = w.id();
+            let one = constant(&mut w, 1);
+            w.inst(
+                OP_SPEC_CONSTANT_OP,
+                &[t_bool, alone, u32::from(OP_I_EQUAL), p.groups, one],
+            );
+            let pick = |w: &mut Writer, id: u32, whole: u32, both: u32| {
+                let ids = [constant(w, whole), constant(w, both)];
+                w.inst(
+                    OP_SPEC_CONSTANT_OP,
+                    &[t_u32, id, u32::from(OP_SELECT), alone, ids[0], ids[1]],
+                );
+            };
+            pick(&mut w, c_lds_len, lds_dwords, lds_half * 2);
+            if let Some(c_max) = c_lds_max_idx {
+                pick(&mut w, c_max, lds_dwords - 1, lds_half - 1);
+            }
+            c_pair_lds_half = Some((constant(&mut w, lds_half), constant(&mut w, 5)));
+        } else {
+            w.inst(OP_CONSTANT, &[t_u32, c_lds_len, lds_dwords]);
+        }
+    } else {
+        w.inst(OP_CONSTANT, &[t_u32, c_lds_len, lds_dwords]);
+        if let Some(c_max) = c_lds_max_idx {
+            w.inst(OP_CONSTANT, &[t_u32, c_max, lds_dwords.saturating_sub(1)]);
+        }
     }
     w.inst(OP_TYPE_ARRAY, &[t_lds_arr, t_u32, c_lds_len]);
     w.inst(
@@ -1864,7 +1974,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         }
                     }
                 }
-                SsaOp::Bvh64IntersectBox32 { .. } => {
+                SsaOp::BvhIntersectRay { .. } => {
                     if !use_radv_bvh64 {
                         needs_bvh_offsets = true;
                     }
@@ -2052,19 +2162,6 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             const_u32.entry(val).or_insert_with(|| {
                 let id = w.id();
                 w.inst(OP_CONSTANT, &[t_u32, id, val]);
-                id
-            });
-        }
-    }
-    if let Some(spec) = bma_prior_spec {
-        w.inst(
-            OP_SPEC_CONSTANT,
-            &[t_f32, spec, module.bma_prior_threshold.to_bits()],
-        );
-        for off in [120u64, 124u64] {
-            const_u64.entry(off).or_insert_with(|| {
-                let id = w.id();
-                w.inst(OP_CONSTANT, &[t_u64, id, off as u32, 0]);
                 id
             });
         }
@@ -2287,6 +2384,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         t_bool,
         t_v2f,
         t_v3f,
+        t_v4f,
+        glsl_ext,
+        c_fzero,
         c_half3: const_f32[&1.5f32.to_bits()],
         c_ftwo: const_f32[&2.0f32.to_bits()],
         c_fone,
@@ -2309,6 +2409,25 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         },
     );
 
+    let bvh = has_bvh_box.then(|| {
+        bvh_emit::BvhEmit::declare(
+            &mut w,
+            bvh_emit::BvhTypes {
+                bool_: t_bool,
+                u32_: t_u32,
+                u64_: t_u64,
+                f32_: t_f32,
+                v2f: t_v2f,
+                v3f: t_v3f,
+                uvec4: t_uvec4,
+                ptr_block: t_bda_uvec4_ptr,
+                ptr_field: t_bda_uvec4_field_ptr,
+                glsl: glsl_ext,
+            },
+        )
+    });
+
+    let mut lds_base = None;
     // Function body with multi-block labels
     w.inst(OP_FUNCTION, &[t_void, main_fn, 0, t_fn]);
     let block_labels: Vec<u32> = (0..module.blocks.len()).map(|_| w.id()).collect();
@@ -2383,6 +2502,15 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 w.inst(OP_VARIABLE, &[ptr_ty, var, SC_FUNCTION]);
             }
             prim.prologue(&mut w, &prim_types, c_zero);
+            if let (Some((half, five)), Some(lvar)) = (c_pair_lds_half, local_idx_var) {
+                let li = w.id();
+                w.inst(OP_LOAD, &[t_u32, li, lvar]);
+                let group = w.id();
+                w.inst(OP_SHIFT_RIGHT_LOGICAL, &[t_u32, group, li, five]);
+                let base = w.id();
+                w.inst(OP_I_MUL, &[t_u32, base, group, half]);
+                lds_base = Some(base);
+            }
             if let Some(t_ptr_dt) = t_ptr_push_uvec3 {
                 let gid = w.id();
                 w.inst(OP_LOAD, &[t_uvec3, gid, global_id_var]);
@@ -2513,7 +2641,37 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let raw = w.id();
                     w.inst(OP_LOAD, &[t_u32, raw, ptr]);
-                    let res = if group_pack > 1 && *axis == 0 {
+                    let paired = pair.as_ref().filter(|p| p.axis == usize::from(*axis));
+                    let res = if let Some(p) = paired
+                        && !matches!(inst.op, SsaOp::ThreadId(_))
+                    {
+                        // The host group is `groups` of the program's side by
+                        // side; global ids come out right as they are.
+                        let n = p.n;
+                        let out = w.id();
+                        if matches!(inst.op, SsaOp::LocalThreadId(_)) {
+                            w.inst(OP_U_MOD, &[t_u32, out, raw, n]);
+                        } else {
+                            let lid_ptr = w.id();
+                            w.inst(
+                                OP_ACCESS_CHAIN,
+                                &[
+                                    t_ptr_in_u32,
+                                    lid_ptr,
+                                    compute_id_vars[1].0.unwrap(),
+                                    const_u32[&u32::from(*axis)],
+                                ],
+                            );
+                            let lid = w.id();
+                            w.inst(OP_LOAD, &[t_u32, lid, lid_ptr]);
+                            let second = w.id();
+                            w.inst(OP_U_DIV, &[t_u32, second, lid, n]);
+                            let first = w.id();
+                            w.inst(OP_I_MUL, &[t_u32, first, raw, p.groups]);
+                            w.inst(OP_I_ADD, &[t_u32, out, first, second]);
+                        }
+                        out
+                    } else if group_pack > 1 && *axis == 0 {
                         match inst.op {
                             SsaOp::LocalThreadId(0) => {
                                 let masked = w.id();
@@ -2549,7 +2707,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                 SsaOp::LocalThreadIndex => {
                     let raw = w.id();
                     w.inst(OP_LOAD, &[t_u32, raw, local_idx_var.unwrap()]);
-                    let res = if group_pack > 1 {
+                    let res = if group_pack > 1 || pair.is_some() {
                         let masked = w.id();
                         w.inst(OP_BITWISE_AND, &[t_u32, masked, raw, const_u32[&31]]);
                         masked
@@ -3820,8 +3978,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sz3, sz, 2]);
                         w.inst(OP_COMPOSITE_CONSTRUCT, &[t_uvec4, res, sx, sy, sz3, c_one]);
                     } else {
+                        // A cube array's size ends in its cube count.
+                        let t_size = if *dim == ImageDim::Cube {
+                            t_uvec3
+                        } else {
+                            t_uv2
+                        };
                         let sz2 = w.id();
-                        w.inst(OP_IMAGE_QUERY_SIZE_LOD, &[t_uv2, sz2, img, val_map[lod]]);
+                        w.inst(OP_IMAGE_QUERY_SIZE_LOD, &[t_size, sz2, img, val_map[lod]]);
                         let sx = w.id();
                         let sy = w.id();
                         w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, sx, sz2, 0]);
@@ -3868,6 +4032,11 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                     );
                     let coord =
                         sample_coord(&mut w, &cube_ids, *dim, val_map[u], val_map[v], val_map[wc]);
+                    let coord = if *dim == ImageDim::Cube {
+                        cube_direction_of(&mut w, &cube_ids, coord)
+                    } else {
+                        coord
+                    };
                     let lod2 = w.id();
                     w.inst(OP_IMAGE_QUERY_LOD, &[t_v2f, lod2, si, coord]);
                     let l0 = w.id();
@@ -4327,6 +4496,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                             w.inst(OP_EXT_INST, &[rt, res, glsl_ext, g, arg(0)]);
                         }
                         AluOp::Neg => w.inst(OP_F_NEGATE, &[rt, res, arg(0)]),
+                        AluOp::QuantizeF16 => {
+                            w.inst(OP_QUANTIZE_TO_F16, &[rt, res, arg(0)]);
+                        }
                         AluOp::PackSnorm2x16 | AluOp::PackUnorm2x16 => {
                             let pair = w.id();
                             w.inst(OP_COMPOSITE_CONSTRUCT, &[t_v2f, pair, arg(0), arg(1)]);
@@ -4414,6 +4586,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         raw_idx
                     };
                     let ptr = w.id();
+                    let dw_idx = lds_at(&mut w, t_u32, dw_idx, lds_base);
                     w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
                     let res = w.id();
                     if *op == AtomicOp::CmpSwap {
@@ -4473,6 +4646,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         raw_idx
                     };
                     let ptr = w.id();
+                    let dw_idx = lds_at(&mut w, t_u32, dw_idx, lds_base);
                     w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
                     let res = w.id();
                     // Scope Workgroup, relaxed: DS atomics carry no ordering.
@@ -4565,6 +4739,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         raw_idx
                     };
                     let ptr = w.id();
+                    let dw_idx = lds_at(&mut w, t_u32, dw_idx, lds_base);
                     w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
                     let res = w.id();
                     w.inst(OP_LOAD, &[t_u32, res, ptr]);
@@ -4588,6 +4763,7 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         raw_idx
                     };
                     let ptr = w.id();
+                    let dw_idx = lds_at(&mut w, t_u32, dw_idx, lds_base);
                     w.inst(OP_ACCESS_CHAIN, &[t_ptr_wg_u32, ptr, lds, dw_idx]);
                     w.inst(OP_STORE, &[ptr, val_map[val]]);
                     val_map.insert(inst.id, c_zero);
@@ -4711,16 +4887,20 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         }
                     }
                 }
-                SsaOp::Bvh64IntersectBox32 {
-                    node_addr,
+                SsaOp::BvhIntersectRay {
+                    pointer,
+                    desc,
                     t_max,
-                    ox,
-                    oy,
-                    oz,
-                    inv_dx,
-                    inv_dy,
-                    inv_dz,
+                    origin,
+                    dir,
+                    inv_dir,
                 } => {
+                    let bvh = bvh.as_ref().expect("declared for a module with a ray test");
+                    let (node, kind) = bvh.node(
+                        &mut w,
+                        pointer.map(|v| val_map[&v]),
+                        desc.map(|v| val_map[&v]),
+                    );
                     let base = match bma_ids {
                         Some((lo, hi, counter)) => emit_bma_shortcut(
                             &mut w,
@@ -4741,9 +4921,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                                 global_id: global_id_var,
                                 c_32_u64,
                             },
-                            val_map[node_addr],
+                            node,
                         ),
-                        None => val_map[node_addr],
+                        None => node,
                     };
                     if let Some(radv_ext) = radv_bvh64_ext {
                         let res = w.id();
@@ -4756,12 +4936,12 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                                 crate::bvh::RADV_BVH64_OPCODE,
                                 base,
                                 val_map[t_max],
-                                val_map[ox],
-                                val_map[oy],
-                                val_map[oz],
-                                val_map[inv_dx],
-                                val_map[inv_dy],
-                                val_map[inv_dz],
+                                val_map[&origin[0]],
+                                val_map[&origin[1]],
+                                val_map[&origin[2]],
+                                val_map[&inv_dir[0]],
+                                val_map[&inv_dir[1]],
+                                val_map[&inv_dir[2]],
                             ],
                         );
                         val_map.insert(inst.id, res);
@@ -4847,201 +5027,26 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         w.inst(OP_LABEL, &[hit_lbl]);
                         (hit_lbl, miss_lbl, merge_lbl)
                     });
-                    let children_ptr = w.id();
-                    w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_uvec4_ptr, children_ptr, base]);
-                    let children_fp = w.id();
-                    w.inst(
-                        OP_ACCESS_CHAIN,
-                        &[t_bda_uvec4_field_ptr, children_fp, children_ptr, c_zero],
-                    );
-                    let children_vec = w.id();
-                    w.inst(
-                        OP_LOAD,
-                        &[t_uvec4, children_vec, children_fp, MEM_ALIGNED, 16],
-                    );
-
-                    // Optional BMH child-prior pruning (Box32Meta bytes 120..128: 4 × f16 priors)
-                    let child_priors = bma_prior_spec.map(|_| {
-                        let load_u32 = |w: &mut Writer, off: u64| -> u32 {
-                            let ea = w.id();
-                            w.inst(OP_I_ADD, &[t_u64, ea, base, const_u64[&off]]);
-                            let p = w.id();
-                            w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, ea]);
-                            let fp = w.id();
-                            w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
-                            let u = w.id();
-                            w.inst(OP_LOAD, &[t_u32, u, fp, MEM_ALIGNED, 4]);
-                            u
-                        };
-                        let w0 = load_u32(&mut w, 120);
-                        let w1 = load_u32(&mut w, 124);
-                        let p01 = w.id();
-                        w.inst(
-                            OP_EXT_INST,
-                            &[t_v2f, p01, glsl_ext, GLSL_UNPACK_HALF_2X16, w0],
-                        );
-                        let p23 = w.id();
-                        w.inst(
-                            OP_EXT_INST,
-                            &[t_v2f, p23, glsl_ext, GLSL_UNPACK_HALF_2X16, w1],
-                        );
-                        let mut p = [0u32; 4];
-                        for (i, (vec, comp)) in [(p01, 0), (p01, 1), (p23, 0), (p23, 1)]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let id = w.id();
-                            w.inst(OP_COMPOSITE_EXTRACT, &[t_f32, id, vec, comp]);
-                            p[i] = id;
-                        }
-                        p
+                    let [o, d, inv] = [origin, dir, inv_dir].map(|v| {
+                        let id = w.id();
+                        let [x, y, z] = v.map(|v| val_map[&v]);
+                        w.inst(OP_COMPOSITE_CONSTRUCT, &[t_v3f, id, x, y, z]);
+                        id
                     });
-
-                    let mut out_ids = [0u32; 4];
-                    let mut out_dists = [0u32; 4];
-                    for child in 0..4u32 {
-                        let cid = w.id();
-                        w.inst(OP_COMPOSITE_EXTRACT, &[t_u32, cid, children_vec, child]);
-                        let valid = w.id();
-                        w.inst(OP_I_NOT_EQUAL, &[t_bool, valid, cid, c_invalid_node]);
-
-                        let mut tmin = c_fzero;
-                        let mut tmax = val_map[t_max];
-                        let axes = [
-                            (
-                                val_map[ox],
-                                val_map[inv_dx],
-                                16u64 + (child as u64) * 12,
-                                64u64 + (child as u64) * 12,
-                            ),
-                            (
-                                val_map[oy],
-                                val_map[inv_dy],
-                                20u64 + (child as u64) * 12,
-                                68u64 + (child as u64) * 12,
-                            ),
-                            (
-                                val_map[oz],
-                                val_map[inv_dz],
-                                24u64 + (child as u64) * 12,
-                                72u64 + (child as u64) * 12,
-                            ),
-                        ];
-                        for (o, inv_d, min_off, max_off) in axes {
-                            let load_f32 = |w: &mut Writer, off: u64| -> u32 {
-                                let ea = w.id();
-                                w.inst(OP_I_ADD, &[t_u64, ea, base, const_u64[&off]]);
-                                let p = w.id();
-                                w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_u32_ptr, p, ea]);
-                                let fp = w.id();
-                                w.inst(OP_ACCESS_CHAIN, &[t_bda_u32_field_ptr, fp, p, c_zero]);
-                                let u = w.id();
-                                w.inst(OP_LOAD, &[t_u32, u, fp, MEM_ALIGNED, 4]);
-                                let f = w.id();
-                                w.inst(OP_BITCAST, &[t_f32, f, u]);
-                                f
-                            };
-                            let bmin = load_f32(&mut w, min_off);
-                            let bmax = load_f32(&mut w, max_off);
-                            let d0 = w.id();
-                            w.inst(OP_F_SUB, &[t_f32, d0, bmin, o]);
-                            let t0 = w.id();
-                            w.inst(OP_F_MUL, &[t_f32, t0, d0, inv_d]);
-                            let d1 = w.id();
-                            w.inst(OP_F_SUB, &[t_f32, d1, bmax, o]);
-                            let t1 = w.id();
-                            w.inst(OP_F_MUL, &[t_f32, t1, d1, inv_d]);
-                            let lo = w.id();
-                            w.inst(OP_EXT_INST, &[t_f32, lo, glsl_ext, GLSL_FMIN, t0, t1]);
-                            let hi = w.id();
-                            w.inst(OP_EXT_INST, &[t_f32, hi, glsl_ext, GLSL_FMAX, t0, t1]);
-                            let next_min = w.id();
-                            w.inst(
-                                OP_EXT_INST,
-                                &[t_f32, next_min, glsl_ext, GLSL_FMAX, tmin, lo],
-                            );
-                            let next_max = w.id();
-                            w.inst(
-                                OP_EXT_INST,
-                                &[t_f32, next_max, glsl_ext, GLSL_FMIN, tmax, hi],
-                            );
-                            tmin = next_min;
-                            tmax = next_max;
-                        }
-                        let slab_hit = w.id();
-                        w.inst(OP_F_ORD_LESS_THAN_EQUAL, &[t_bool, slab_hit, tmin, tmax]);
-                        let hit = w.id();
-                        w.inst(OP_LOGICAL_AND, &[t_bool, hit, valid, slab_hit]);
-                        let res_id = w.id();
-                        w.inst(OP_SELECT, &[t_u32, res_id, hit, cid, c_invalid_node]);
-                        let res_dist = w.id();
-                        w.inst(OP_SELECT, &[t_f32, res_dist, hit, tmin, c_finf]);
-                        out_ids[child as usize] = res_id;
-                        out_dists[child as usize] = res_dist;
-                    }
-                    let mut out_priors = child_priors;
-                    // 5-comparator sorting network (nearest hit first):
-                    // (0,2), (1,3), (0,1), (2,3), (1,2)
-                    for (a, b) in [(0usize, 2usize), (1, 3), (0, 1), (2, 3), (1, 2)] {
-                        let swap = w.id();
-                        w.inst(
-                            OP_F_ORD_LESS_THAN,
-                            &[t_bool, swap, out_dists[b], out_dists[a]],
-                        );
-                        let min_d = w.id();
-                        w.inst(OP_SELECT, &[t_f32, min_d, swap, out_dists[b], out_dists[a]]);
-                        let max_d = w.id();
-                        w.inst(OP_SELECT, &[t_f32, max_d, swap, out_dists[a], out_dists[b]]);
-                        let min_id = w.id();
-                        w.inst(OP_SELECT, &[t_u32, min_id, swap, out_ids[b], out_ids[a]]);
-                        let max_id = w.id();
-                        w.inst(OP_SELECT, &[t_u32, max_id, swap, out_ids[a], out_ids[b]]);
-                        out_dists[a] = min_d;
-                        out_dists[b] = max_d;
-                        out_ids[a] = min_id;
-                        out_ids[b] = max_id;
-                        if let Some(ref mut priors) = out_priors {
-                            let min_p = w.id();
-                            w.inst(OP_SELECT, &[t_f32, min_p, swap, priors[b], priors[a]]);
-                            let max_p = w.id();
-                            w.inst(OP_SELECT, &[t_f32, max_p, swap, priors[a], priors[b]]);
-                            priors[a] = min_p;
-                            priors[b] = max_p;
-                        }
-                    }
-                    if let (Some(thresh), Some(priors)) = (bma_prior_spec, out_priors) {
-                        let disabled = w.id();
-                        w.inst(
-                            OP_F_ORD_LESS_THAN_EQUAL,
-                            &[t_bool, disabled, thresh, c_fzero],
-                        );
-                        for k in 1..4usize {
-                            let d_pos = w.id();
-                            w.inst(
-                                OP_EXT_INST,
-                                &[t_f32, d_pos, glsl_ext, GLSL_FMAX, out_dists[k], c_fzero],
-                            );
-                            let denom = w.id();
-                            w.inst(OP_F_ADD, &[t_f32, denom, c_fone, d_pos]);
-                            let prob = w.id();
-                            w.inst(OP_F_DIV, &[t_f32, prob, priors[k], denom]);
-                            let pass = w.id();
-                            w.inst(OP_F_ORD_GREATER_THAN_EQUAL, &[t_bool, pass, prob, thresh]);
-                            let keep = w.id();
-                            w.inst(OP_LOGICAL_OR, &[t_bool, keep, disabled, pass]);
-                            let pruned_id = w.id();
-                            w.inst(
-                                OP_SELECT,
-                                &[t_u32, pruned_id, keep, out_ids[k], c_invalid_node],
-                            );
-                            out_ids[k] = pruned_id;
-                        }
-                    }
                     let hit_res = w.id();
                     w.inst(
-                        OP_COMPOSITE_CONSTRUCT,
+                        OP_FUNCTION_CALL,
                         &[
-                            t_uvec4, hit_res, out_ids[0], out_ids[1], out_ids[2], out_ids[3],
+                            t_uvec4,
+                            hit_res,
+                            bvh.function,
+                            base,
+                            kind,
+                            val_map[&desc[1]],
+                            val_map[t_max],
+                            o,
+                            d,
+                            inv,
                         ],
                     );
                     let res = if let Some((hit_lbl, miss_lbl, merge_lbl)) = residency_blocks {
@@ -5740,6 +5745,21 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         w.inst(OP_FUNCTION_END, &[]);
     }
     ext.functions(&mut w, c_two);
+    if let Some(bvh) = &bvh {
+        let from = w.exact.len();
+        bvh.function(&mut w);
+        // Two triangles that share an edge must round it alike, or a ray
+        // passes between them.
+        let op_word = (3u32 << 16) | u32::from(OP_DECORATE);
+        let decs: Vec<u32> = w
+            .exact
+            .split_off(from)
+            .into_iter()
+            .flat_map(|id| [op_word, id, DEC_NO_CONTRACTION])
+            .collect();
+        w.body
+            .splice(annotations_insert_pos..annotations_insert_pos, decs);
+    }
     w.finish()
 }
 
@@ -6023,13 +6043,20 @@ fn query_lod(
             );
             id
         }
-        ImageDim::Cube => coord,
+        ImageDim::Cube => cube_direction_of(w, c, coord),
     };
     let q = w.id();
     w.inst(OP_IMAGE_QUERY_LOD, &[c.t_v2f, q, si, qc]);
     let lod = w.id();
     w.inst(OP_COMPOSITE_EXTRACT, &[c.t_f32, lod, q, 0]);
     lod
+}
+
+/// The direction of a cube sample coordinate: a LOD query takes no layer.
+fn cube_direction_of(w: &mut Writer, c: &CoordIds, coord: u32) -> u32 {
+    let id = w.id();
+    w.inst(OP_VECTOR_SHUFFLE, &[c.t_v3f, id, coord, coord, 0, 1, 2]);
+    id
 }
 
 /// Types and constants the coordinate builders use.
@@ -6039,6 +6066,9 @@ struct CoordIds {
     t_bool: u32,
     t_v2f: u32,
     t_v3f: u32,
+    t_v4f: u32,
+    glsl_ext: u32,
+    c_fzero: u32,
     c_half3: u32,
     c_ftwo: u32,
     c_fone: u32,
@@ -6051,7 +6081,8 @@ struct CoordIds {
 ///
 /// A cube address on RDNA2 is face-relative: `s, t` in `[1, 2]` (the
 /// `v_cubesc / |v_cubema| + 1.5` convention: `v_cubema` returns twice the
-/// major axis) and the face id. SPIR-V samples cubes by direction, so the
+/// major axis) and the face id plus 8 times the cube of an array. SPIR-V
+/// samples cubes by direction and layer, so the
 /// direction is rebuilt from the face's (sc, tc, ma) assignment:
 /// +X (-z, -y), -X (+z, -y), +Y (+x, +z), -Y (+x, -z), +Z (+x, -y), -Z (-x, -y).
 fn sample_coord(w: &mut Writer, c: &CoordIds, dim: ImageDim, u: u32, v: u32, wc: u32) -> u32 {
@@ -6083,8 +6114,23 @@ fn sample_coord(w: &mut Writer, c: &CoordIds, dim: ImageDim, u: u32, v: u32, wc:
             };
             let na = neg(w, a);
             let nb = neg(w, b);
+            // The console rounds the component to the nearest whole number.
+            let round = w.id();
+            w.inst(
+                OP_EXT_INST,
+                &[c.t_f32, round, c.glsl_ext, GLSL_ROUND_EVEN, wc],
+            );
+            let non_neg = w.id();
+            w.inst(
+                OP_EXT_INST,
+                &[c.t_f32, non_neg, c.glsl_ext, GLSL_FMAX, round, c.c_fzero],
+            );
             let fi = w.id();
-            w.inst(OP_CONVERT_F_TO_U, &[c.t_u32, fi, wc]);
+            w.inst(OP_CONVERT_F_TO_U, &[c.t_u32, fi, non_neg]);
+            let slice = w.id();
+            w.inst(OP_SHIFT_RIGHT_LOGICAL, &[c.t_u32, slice, fi, c.c_u[3]]);
+            let layer = w.id();
+            w.inst(OP_CONVERT_U_TO_F, &[c.t_f32, layer, slice]);
             let face = w.id();
             w.inst(OP_BITWISE_AND, &[c.t_u32, face, fi, c.c_u[6]]);
             let is = |w: &mut Writer, k: usize| {
@@ -6112,7 +6158,7 @@ fn sample_coord(w: &mut Writer, c: &CoordIds, dim: ImageDim, u: u32, v: u32, wc:
             let z = sel(w, f[1], a, z);
             let z = sel(w, f[0], na, z);
             let dir = w.id();
-            w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v3f, dir, x, y, z]);
+            w.inst(OP_COMPOSITE_CONSTRUCT, &[c.t_v4f, dir, x, y, z, layer]);
             dir
         }
     }
@@ -6373,6 +6419,54 @@ fn legacy_mul_tests(facts: &FloatFacts, a: ValueId, b: ValueId) -> (bool, bool) 
     let finite = |x: &ValueId| facts.finite.contains(x);
     // A factor matters as the zero when the other may be infinite or NaN.
     (!not_zero(&a) && !finite(&b), !not_zero(&b) && !finite(&a))
+}
+
+/// The ids of a module that can run two of its groups side by side.
+struct Pair {
+    axis: usize,
+    /// How many: 1 or 2.
+    groups: u32,
+    /// The host's `WorkgroupSize`.
+    size: u32,
+    /// The program's group size along `axis`.
+    n: u32,
+}
+
+/// Whether each of two paired groups can keep its own LDS: it needs the size
+/// the program declares, room for it twice, and indexes clamped to it (an
+/// LDS read-modify-write makes its address elsewhere).
+fn lds_can_pair(module: &SsaModule) -> bool {
+    let declared = u64::from(module.stage_config.declared_lds_dwords);
+    declared > 0
+        && declared * 8 <= u64::from(host_shared_memory_bytes())
+        && !module.stage_config.exempt_lds_bounds
+        && !lds_rmw(module)
+}
+
+/// Whether the program has an LDS read-modify-write whose address is made in
+/// its own function (`spirv_ext`), where nothing clamps it.
+fn lds_rmw(module: &SsaModule) -> bool {
+    module.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        !i.dead
+            && matches!(
+                i.op,
+                SsaOp::Alu {
+                    op: AluOp::Rmw { lds: true, .. },
+                    ..
+                }
+            )
+    })
+}
+
+/// The dword a lane's LDS index names in the host array: `base` further in the
+/// second of two paired groups.
+fn lds_at(w: &mut Writer, t_u32: u32, index: u32, base: Option<u32>) -> u32 {
+    let Some(base) = base else {
+        return index;
+    };
+    let at = w.id();
+    w.inst(OP_I_ADD, &[t_u32, at, index, base]);
+    at
 }
 
 struct Writer {

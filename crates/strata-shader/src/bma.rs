@@ -85,17 +85,6 @@ pub const FLAG_PRIMARY: u32 = 2;
 /// specialize them to a valid table (one with `FLAGS = 0` disables BMA).
 pub const SPEC_ID_TABLE_LO: u32 = 0x5342;
 pub const SPEC_ID_TABLE_HI: u32 = 0x5343;
-/// SPIR-V `SpecId` for the BMH child-prior pruning threshold (`f32`, `0.0` disables).
-pub const SPEC_ID_PRIOR_THRESHOLD: u32 = 0x5344;
-
-/// Child-prior pruning threshold from `STRATA_BVH_BMA_PRIOR` (or `0.0` when unset/disabled).
-pub fn prior_threshold_from_env() -> f32 {
-    crate::envx::var("STRATA_BVH_BMA_PRIOR")
-        .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|&v| v > 0.0 && v <= 1.0)
-        .unwrap_or(0.0)
-}
 
 /// Whether compiled compute shaders get the BMA instrumentation
 /// (`STRATA_BVH_BMA` set to an enabling value; read once).
@@ -336,8 +325,8 @@ impl Box32Bvh<'_> {
         let f = |i: usize| f32::from_bits(u(i));
         let node = Box32Node {
             children: std::array::from_fn(|c| u(4 * c)),
-            bounds_min: std::array::from_fn(|c| std::array::from_fn(|a| f(16 + 12 * c + 4 * a))),
-            bounds_max: std::array::from_fn(|c| std::array::from_fn(|a| f(64 + 12 * c + 4 * a))),
+            bounds_min: std::array::from_fn(|c| std::array::from_fn(|a| f(16 + 24 * c + 4 * a))),
+            bounds_max: std::array::from_fn(|c| std::array::from_fn(|a| f(28 + 24 * c + 4 * a))),
         };
         let meta = Box32Meta::from_bytes(b[112..128].try_into().ok()?);
         Some((node, meta))
@@ -355,10 +344,21 @@ impl Box32Bvh<'_> {
         mut visit: impl FnMut(u64, u16),
     ) -> (Option<(f32, u32)>, u32) {
         let mut best: Option<(f32, u32)> = None;
-        let mut stack = vec![start];
+        // Leaves wait their turn too: one behind a nearer box is often not
+        // tested at all.
+        let mut stack = vec![(start, None)];
         let mut tests = 0u32;
         let mut ray = *ray;
-        while let Some(off) = stack.pop() {
+        while let Some((off, pointer)) = stack.pop() {
+            if let Some(p) = pointer {
+                if let Some(t) = leaf(p)
+                    && best.is_none_or(|(bt, _)| t < bt)
+                {
+                    best = Some((t, p));
+                    ray.t_max = t;
+                }
+                continue;
+            }
             let Some((node, meta)) = self.node(off) else {
                 continue;
             };
@@ -367,17 +367,9 @@ impl Box32Bvh<'_> {
             let hits = intersect_box32(&ray, &node);
             // Push far to near so the nearest child is popped first.
             for &h in hits.iter().rev() {
-                if h == INVALID_NODE {
-                    continue;
-                }
-                let (child_off, kind) = decode_ptr(h);
-                if kind == TYPE_BOX {
-                    stack.push(child_off);
-                } else if let Some(t) = leaf(h)
-                    && best.is_none_or(|(bt, _)| t < bt)
-                {
-                    best = Some((t, h));
-                    ray.t_max = t;
+                if h != INVALID_NODE {
+                    let (child_off, kind) = decode_ptr(h);
+                    stack.push((child_off, (kind != TYPE_BOX).then_some(h)));
                 }
             }
         }

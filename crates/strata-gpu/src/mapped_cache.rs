@@ -44,6 +44,34 @@ impl MappedRangeCache {
         self.generation
     }
 
+    /// Forgets what is known of `[base, base + len)` only: what lies on either
+    /// side of it still holds.
+    pub fn forget(&mut self, base: u64, len: u64) {
+        let end = base.saturating_add(len);
+        let hit: Vec<MappedRange> = self
+            .ranges
+            .range(..end)
+            .map(|(_, r)| *r)
+            .filter(|r| r.base.saturating_add(r.len) > base)
+            .collect();
+        for r in hit {
+            self.ranges.remove(&r.base);
+            let r_end = r.base.saturating_add(r.len);
+            if r.base < base {
+                let len = base - r.base;
+                self.ranges.insert(r.base, MappedRange { len, ..r });
+            }
+            // (One that begins there already is as true.)
+            if r_end > end {
+                self.ranges.entry(end).or_insert(MappedRange {
+                    base: end,
+                    len: r_end - end,
+                    ..r
+                });
+            }
+        }
+    }
+
     /// Record a verified readable/writable VA span.
     pub fn insert(&mut self, base: u64, len: u64, writable: bool) {
         if len == 0 {
@@ -110,6 +138,15 @@ impl MappedRangeCache {
         }
         self.misses += 1;
         None
+    }
+
+    /// The whole of the readable region `[addr, addr + size)` lies in, as
+    /// `(start, end)`, where one region known covers it.
+    pub fn region_of(&self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        let end = addr.checked_add(size)?;
+        let (_, r) = self.ranges.range(..=addr).next_back()?;
+        let r_end = r.base.saturating_add(r.len);
+        (r.generation == self.generation && r.readable && end <= r_end).then_some((r.base, r_end))
     }
 
     /// Check whether `[addr, addr + size)` is covered by a cached live range.
@@ -240,6 +277,28 @@ mod tests {
         assert_eq!(c.misses, 1);
         c.bump_generation();
         assert!(!c.contains(0x1000_1000, 0x1000, false));
+    }
+
+    #[test]
+    fn a_change_forgets_its_own_range_only() {
+        let mut c = MappedRangeCache::new();
+        c.insert(0x10_0000, 0x10_0000, true);
+        // One inside it (asked for while the region was smaller).
+        c.insert(0x14_0000, 0x4_0000, true);
+        c.insert(0x30_0000, 0x1000, false);
+        c.forget(0x15_0000, 0x1_0000);
+        assert_eq!(c.query(0x10_0000, 0x4_0000, true), Some(true));
+        assert_eq!(c.query(0x14_f000, 0x1000, false), Some(true));
+        assert_eq!(c.query(0x15_0000, 0x10, false), None);
+        assert_eq!(c.query(0x15_ffff, 0x1, false), None);
+        assert_eq!(c.query(0x14_ffff, 0x2, false), None);
+        assert_eq!(c.query(0x16_0000, 0x1000, true), Some(true));
+        assert_eq!(c.query(0x30_0000, 0x1000, false), Some(true));
+        // What is there now is asked for again and kept.
+        c.insert_unmapped(0x15_0000, 0x1_0000);
+        assert_eq!(c.query(0x15_8000, 0x10, false), Some(false));
+        c.forget(0, u64::MAX);
+        assert_eq!(c.query(0x16_0000, 0x1000, true), None);
     }
 
     #[test]

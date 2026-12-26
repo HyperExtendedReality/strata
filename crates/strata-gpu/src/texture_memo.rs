@@ -17,8 +17,11 @@ use super::*;
 /// count as one.
 const PIECE_SHIFT: u32 = 18;
 const PIECES: usize = 1 << 14;
-/// Answers kept: one place for each hash.
-const PLACES: usize = 1 << 14;
+/// Answers kept: [`WAYS`] places for each hash. With one place each, a few
+/// thousand T#s a frame put some fifth of them in another's place, and two
+/// that were bound in turn were worked out in full each time.
+const SETS: usize = 1 << 14;
+const WAYS: usize = 2;
 /// In a release build one of so many answers is worked out again as well.
 const CHECK_ONE_OF: u64 = 512;
 
@@ -79,8 +82,52 @@ struct Answer {
 
 #[derive(Default)]
 pub(super) struct Memo {
+    /// Sets of [`WAYS`], the last asked for or made first.
     places: Vec<Option<Answer>>,
     given: u64,
+    /// The T#s [`TextureCache::name_unkept`] named, and how often each of
+    /// those not named was worked out in full.
+    named: Vec<[u32; 8]>,
+    unkept: HashMap<[u32; 8], u32>,
+}
+
+impl Memo {
+    fn set(&mut self, at: usize) -> &mut [Option<Answer>] {
+        if self.places.is_empty() {
+            self.places.resize(SETS * WAYS, None);
+        }
+        &mut self.places[at * WAYS..(at + 1) * WAYS]
+    }
+
+    /// The answer kept for these words, now first of its set.
+    fn find(&mut self, at: usize, words: &[u32; 8], dim: ImageDim) -> Option<&mut Answer> {
+        let set = self.set(at);
+        let way = set.iter().position(|a| {
+            a.as_ref()
+                .is_some_and(|a| a.words == *words && a.dim == dim)
+        })?;
+        if way != 0 {
+            set[..=way].rotate_right(1);
+        }
+        set[0].as_mut()
+    }
+
+    /// Keeps `new` for these words in front, in place of what was kept for
+    /// them, else of the one longest not asked for. `None`: only forgets.
+    fn keep(&mut self, at: usize, words: &[u32; 8], dim: ImageDim, new: Option<Answer>) {
+        let set = self.set(at);
+        let same = set
+            .iter()
+            .position(|a| a.is_some_and(|a| a.words == *words && a.dim == dim));
+        match (same, new) {
+            (Some(way), None) => set[way] = None,
+            (None, None) => {}
+            (way, Some(new)) => {
+                set[..=way.unwrap_or(WAYS - 1)].rotate_right(1);
+                set[0] = Some(new);
+            }
+        }
+    }
 }
 
 fn place(words: &[u32; 8], dim: ImageDim) -> usize {
@@ -90,7 +137,7 @@ fn place(words: &[u32; 8], dim: ImageDim) -> usize {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .rotate_left(29);
     }
-    (h ^ (h >> 32)) as usize % PLACES
+    (h ^ (h >> 32)) as usize % SETS
 }
 
 fn enabled() -> bool {
@@ -100,6 +147,20 @@ fn enabled() -> bool {
 
 static GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Why a bind was worked out in full ([`memo_misses`]).
+static MISSED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn missed(why: usize) {
+    MISSED[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Binds worked out in full since the last call: no answer kept for the
+/// words; something the cache did to the memory since; the title wrote it;
+/// and of all those, the ones whose answer could not be kept.
+pub fn memo_misses() -> [u64; 4] {
+    std::array::from_fn(|i| MISSED[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Answers given since the last call, and of those worked out again as well,
 /// the ones that came out otherwise.
@@ -119,12 +180,17 @@ impl TextureCache {
 
     /// [`Self::texture_dim`] of a sampled image, by its last answer while
     /// that holds.
+    ///
+    /// `keep`: remember the answer worked out. The table of looked-up
+    /// textures does not: it looks at tens of thousands of entries when the
+    /// title streams, which put the draws' own answers out.
     pub(super) fn sampled_view(
         &mut self,
         runner: &ComputeRunner,
         words: [u32; 8],
         dim: ImageDim,
         read: ReadFn<'_>,
+        keep: bool,
     ) -> Result<vk::ImageView, TextureError> {
         if !enabled() {
             return self.judge(runner, words, false, dim, read);
@@ -137,20 +203,31 @@ impl TextureCache {
             self.apply_dirty_log();
         }
         let at = place(&words, dim);
-        if self.memo.places.is_empty() {
-            self.memo.places.resize(PLACES, None);
-        }
-        let known = self.memo.places[at].filter(|a| {
-            a.words == words
-                && a.dim == dim
-                && self.stamps.quiet_since(a.base, a.len, a.since)
+        // Looked at where it is: 70,000 binds a frame each copied it.
+        let kept = self.memo.find(at, &words, dim);
+        let none = kept.is_none();
+        let clock_sec = self.clock_sec;
+        let known = kept.filter(|a| {
+            let quiet = self.stamps.quiet_since(a.base, a.len, a.since);
+            let same = quiet
                 && a.token.is_none_or(|(len, tok)| {
                     WATCH
                         .get()
                         .is_some_and(|w| (w.token)(a.base, len) == Some(tok))
-                })
+                });
+            if keep && !same {
+                missed(if quiet { 2 } else { 1 });
+            }
+            same
         });
-        if let Some(a) = known {
+        let known = known.map(|a| {
+            let heard = std::mem::replace(&mut a.sec, clock_sec);
+            (a.view, a.slot, heard != clock_sec)
+        });
+        if keep && none {
+            missed(0);
+        }
+        if let Some((known, slot, unheard)) = known {
             self.clean_skips += 1;
             bind_stats::watched_clean();
             self.memo.given += 1;
@@ -158,39 +235,75 @@ impl TextureCache {
             if self.memo.given % 4096 == 0 {
                 self.clock_sec = self.epoch.elapsed().as_secs();
             }
-            if a.sec != self.clock_sec {
-                self.evictor.on_gpu_read(a.slot, self.clock_sec);
-                if let Some(p) = &mut self.memo.places[at] {
-                    p.sec = self.clock_sec;
-                }
+            if unheard {
+                self.evictor.on_gpu_read(slot, clock_sec);
             }
             if !cfg!(debug_assertions) && self.memo.given % CHECK_ONE_OF != 0 {
-                return Ok(a.view);
+                return Ok(known);
             }
-            let before = self.memo_state(a.slot);
+            let before = self.memo_state(slot);
             let view = self.judge(runner, words, false, dim, read);
-            let after = self.memo_state(a.slot);
-            if view.as_ref().ok() != Some(&a.view) || before != after {
+            let after = self.memo_state(slot);
+            if view.as_ref().ok() != Some(&known) || before != after {
                 WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
                     eprintln!(
                         "[strata-gpu] a remembered texture answer was out of date: T# {words:08x?} \
-                         {dim:?} at {:#x}+{:#x} (token {}), {before:?} then {after:?}, same view {}",
-                        a.base,
-                        a.len,
-                        a.token.is_some(),
-                        view.as_ref().ok() == Some(&a.view)
+                         {dim:?}, {before:?} then {after:?}, same view {}",
+                        view.as_ref().ok() == Some(&known)
                     );
                 }
                 debug_assert!(false, "a remembered texture answer was out of date");
-                self.memo.places[at] = None;
+                self.memo.keep(at, &words, dim, None);
             }
             return view;
         }
         let view = self.judge(runner, words, false, dim, read)?;
-        self.memo.places[at] = self.answer(words, dim, view);
+        if keep {
+            let answer = self.answer(words, dim, view);
+            if answer.is_none() {
+                missed(3);
+                self.name_unkept(&words, dim);
+            }
+            self.memo.keep(at, &words, dim, answer);
+        }
         Ok(view)
+    }
+
+    /// Names the first few T#s whose answers can never be kept (a new image
+    /// has none for its first binds): some 1,600 binds a frame of run G304
+    /// were worked out in full for that.
+    fn name_unkept(&mut self, words: &[u32; 8], dim: ImageDim) {
+        if self.memo.named.len() >= 24 || self.memo.named.contains(words) {
+            return;
+        }
+        if self.memo.unkept.len() >= 4096 {
+            self.memo.unkept.clear();
+        }
+        let times = self.memo.unkept.entry(*words).or_default();
+        *times += 1;
+        if *times < 256 {
+            return;
+        }
+        self.memo.named.push(*words);
+        let d = ImageDescriptor::decode(*words);
+        let own = self.last_judged.and_then(|k| self.textures.get(&k));
+        eprintln!(
+            "[strata-gpu] texture answer not kept: {dim:?} of {:?} {:#x} format {} {}x{}x{} \
+             levels {}..{}; own image {:?}, {} images at its address, {} owed over it",
+            d.kind,
+            d.base_address,
+            d.format,
+            d.width,
+            d.height,
+            d.depth,
+            d.base_level,
+            d.last_level,
+            own.map(|e| (e.dirty, e.pending.is_some(), e.watch.is_some())),
+            self.by_base.get(&d.base_address).map_or(0, |l| l.len()),
+            self.late_wb_over(d.base_address, 1).count()
+        );
     }
 
     /// What to remember of `view`, just given for the T# `words`: nothing
@@ -210,16 +323,37 @@ impl TextureCache {
         let e = match own {
             Some(e) => {
                 let len = e.footprint as u64;
-                if self
-                    .late_wb_over(e.base_address, len.max(e.tight_len))
-                    .any(|w| {
-                        w.epoch > e.wb_synced_gen
-                            && w.conflicts(k, e.base_address, len, e.tight_len)
-                    })
+                // The stencil of a depth target, copied since it was drawn to
+                // last: whatever is drawn there again says so.
+                let stencil = d.format == 5
+                    && self.by_base.get(&d.base_address).is_some_and(|l| {
+                        l.iter().any(|(ok, _)| {
+                            ok.1 != 0
+                                && self.textures.get(ok).is_some_and(|s| {
+                                    s.written_gen != 0 && s.written_gen <= e.wb_synced_gen
+                                })
+                        })
+                    });
+                if !stencil
+                    && self
+                        .late_wb_over(e.base_address, len.max(e.tight_len))
+                        .any(|w| {
+                            w.epoch > e.wb_synced_gen
+                                && w.conflicts(k, e.base_address, len, e.tight_len)
+                        })
                 {
                     return None;
                 }
-                if !self.late_wb_keys.contains(k) {
+                // It holds a copy of an owed image, no older than that one:
+                // title memory has nothing to say about it.
+                let copied = stencil
+                    || self
+                        .late_wb_over(e.base_address, len.max(e.tight_len))
+                        .any(|w| {
+                            w.epoch <= e.wb_synced_gen
+                                && w.conflicts(k, e.base_address, len, e.tight_len)
+                        });
+                if !copied && !self.late_wb_keys.contains(k) {
                     match (e.watch, WATCH.get()) {
                         (Some((tok, _)), Some(w)) => {
                             if (w.token)(e.base_address, len) != Some(tok) {
@@ -286,6 +420,45 @@ mod tests {
         // A range too long to be told apart is never quiet.
         assert!(!s.quiet_since(0, u64::MAX, s.now));
         s.note(u64::MAX, 0);
+    }
+
+    fn answer(words: [u32; 8], base: u64) -> Answer {
+        Answer {
+            words,
+            dim: ImageDim::D2,
+            view: vk::ImageView::null(),
+            slot: 0,
+            base,
+            len: 1,
+            token: None,
+            since: 0,
+            sec: 0,
+        }
+    }
+
+    #[test]
+    fn two_answers_of_one_hash_are_both_kept() {
+        let mut m = Memo::default();
+        let w = |n: u32| [n; 8];
+        let base = |m: &mut Memo, n| m.find(7, &w(n), ImageDim::D2).map(|a| a.base);
+        m.keep(7, &w(1), ImageDim::D2, Some(answer(w(1), 10)));
+        m.keep(7, &w(2), ImageDim::D2, Some(answer(w(2), 20)));
+        assert_eq!(base(&mut m, 1), Some(10));
+        assert_eq!(base(&mut m, 2), Some(20));
+        // Another class of the same words is another answer.
+        assert!(m.find(7, &w(1), ImageDim::D3).is_none());
+        // A third takes the place of the one longest not asked for.
+        m.keep(7, &w(3), ImageDim::D2, Some(answer(w(3), 30)));
+        assert_eq!(base(&mut m, 1), None);
+        assert_eq!(base(&mut m, 2), Some(20));
+        assert_eq!(base(&mut m, 3), Some(30));
+        // A newer answer replaces its own, not the other.
+        m.keep(7, &w(2), ImageDim::D2, Some(answer(w(2), 21)));
+        assert_eq!(base(&mut m, 3), Some(30));
+        assert_eq!(base(&mut m, 2), Some(21));
+        m.keep(7, &w(2), ImageDim::D2, None);
+        assert_eq!(base(&mut m, 2), None);
+        assert_eq!(base(&mut m, 3), Some(30));
     }
 
     #[test]

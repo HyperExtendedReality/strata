@@ -1,7 +1,19 @@
-//! Clean-room CPU reference for RDNA2 `image_bvh64_intersect_ray` (box32 & triangle).
+//! The console GPU's ray test of one node (`image_bvh_intersect_ray`,
+//! `image_bvh64_intersect_ray`) on the CPU: [`intersect_node`] is what the
+//! translated programs compute (`spirv_bvh.rs`), for every kind of node.
 //!
-//! Used as the bit-exact verification oracle against both our direct SPIR-V
-//! lowering and the Slang `bvh_oracle.slang` GPU shader.
+//! A node pointer's low three bits are the node's kind, the rest counts
+//! 64-byte nodes from the descriptor's base:
+//!
+//! | kind | node |
+//! |---|---|
+//! | 0-3 | triangle 0-3 of a triangle node: five corners of three floats at bytes 0-59, then a byte for each triangle that names the corners its two weights belong to |
+//! | 4 | four boxes of 16-bit floats, 64 bytes |
+//! | 5 | four boxes of 32-bit floats, 128 bytes (the last 16 are not read) |
+//! | 6, 7 | an instance, a procedural primitive: the program's own business |
+//!
+//! A box node has its four child pointers first, then each box in turn, its
+//! minimum before its maximum.
 
 pub const INVALID_NODE: u32 = u32::MAX;
 
@@ -49,6 +61,113 @@ pub fn ordered_le_f32(a: f32, b: f32) -> bool {
         if s < 0 { i32::MIN - s } else { s }
     };
     key(a) <= key(b)
+}
+
+/// The corners of triangles 0-3 of a triangle node.
+pub const TRIANGLE_VERTICES: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+
+/// The exchanges that sort four children, in the instruction's order.
+pub const SORT: [(usize, usize); 5] = [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)];
+
+/// Descriptor dword 1: children come nearest first.
+pub const BOX_SORT: u32 = 1 << 31;
+
+/// What the instruction returns for the node at `words` (28 dwords; 16 of a
+/// node of 64 bytes are looked at) of `kind`: the children whose box the ray
+/// enters before `t_max`, or a triangle's distance, denominator and two
+/// weights (the distance infinite for a miss).
+pub fn intersect_node(ray: &Ray, words: &[u32; 28], kind: u32, sort: bool) -> [u32; 4] {
+    match kind {
+        4 | 5 => intersect_boxes(ray, words, kind == 5, sort),
+        0..=3 => intersect_node_triangle(ray, words, kind as usize).map(f32::to_bits),
+        _ => [INVALID_NODE; 4],
+    }
+}
+
+fn intersect_boxes(ray: &Ray, words: &[u32; 28], wide: bool, sort: bool) -> [u32; 4] {
+    let at = |n: usize| {
+        if wide {
+            f32::from_bits(words[4 + n])
+        } else {
+            f16_to_f32((words[4 + n / 2] >> (16 * (n % 2))) as u16)
+        }
+    };
+    let mut hits = [INVALID_NODE; 4];
+    let mut near = [f32::INFINITY; 4];
+    for i in 0..4 {
+        let (mut enter, mut leave) = (f32::NAN, f32::NAN);
+        for a in 0..3 {
+            // The plane met first is known from the ray's direction: a box
+            // turned inside out is left before it is entered.
+            let (low, high) = (at(6 * i + a), at(6 * i + 3 + a));
+            let (first, second) = if ray.inv_dir[a] < 0.0 {
+                (high, low)
+            } else {
+                (low, high)
+            };
+            enter = enter.max((first - ray.origin[a]) * ray.inv_dir[a]);
+            leave = leave.min((second - ray.origin[a]) * ray.inv_dir[a]);
+        }
+        let from = enter.max(0.0);
+        if words[i] != INVALID_NODE && leave >= from && from <= ray.t_max {
+            hits[i] = words[i];
+            near[i] = from;
+        }
+    }
+    if sort {
+        for (a, b) in SORT {
+            if near[b] < near[a] {
+                near.swap(a, b);
+                hits.swap(a, b);
+            }
+        }
+    }
+    hits
+}
+
+/// Woop, Benthin and Wald's watertight test: the corners are sheared so that
+/// the ray runs along its longest axis, and the signs of three products
+/// decide, the same for both triangles of an edge.
+fn intersect_node_triangle(ray: &Ray, words: &[u32; 28], k: usize) -> [f32; 4] {
+    let size = ray.dir.map(f32::abs);
+    let kz = if size[0] >= size[1] {
+        if size[0] >= size[2] { 0 } else { 2 }
+    } else if size[1] >= size[2] {
+        1
+    } else {
+        2
+    };
+    let (mut kx, mut ky) = ((kz + 1) % 3, (kz + 2) % 3);
+    if ray.dir[kz] < 0.0 {
+        std::mem::swap(&mut kx, &mut ky);
+    }
+    let sz = ray.inv_dir[kz];
+    let (sx, sy) = (ray.dir[kx] * sz, ray.dir[ky] * sz);
+    let [a, b, c] = TRIANGLE_VERTICES[k].map(|v| {
+        let r: [f32; 3] = std::array::from_fn(|a| f32::from_bits(words[3 * v + a]) - ray.origin[a]);
+        [r[kx] - sx * r[kz], r[ky] - sy * r[kz], sz * r[kz]]
+    });
+    let u = c[0] * b[1] - c[1] * b[0];
+    let v = a[0] * c[1] - a[1] * c[0];
+    let w = b[0] * a[1] - b[1] * a[0];
+    let outside = (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0);
+    let det = u + (v + w);
+    let t = u * a[2] + v * b[2] + w * c[2];
+    let ahead = det > 0.0 && t >= 0.0 || det < 0.0 && t <= 0.0;
+    let t = if !outside && ahead {
+        t
+    } else if det < 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        f32::INFINITY
+    };
+    let id = words[15] >> (8 * k);
+    let weight = |n: u32| match n & 3 {
+        0 => u,
+        1 => v,
+        _ => w,
+    };
+    [t, det, weight(id), weight(id >> 2)]
 }
 
 /// Four-way AABB slab test + 5-comparator sorting network (nearest hit first).
@@ -564,14 +683,14 @@ pub fn intersect_box32_or_miss(ray: &Ray, node: &Box32Node, bvh_miss: bool) -> [
     }
 }
 
-/// Rewrites every `SsaOp::Bvh64IntersectBox32` in `module` into a constant
+/// Rewrites every `SsaOp::BvhIntersectRay` in `module` into a constant
 /// `[INVALID_NODE; 4]` miss stub when `STRATA_BVH_MISS=1` is active (Item 44).
 /// Returns the number of BVH intersection sites stubbed.
 pub fn rewrite_bvh_to_miss_stub(module: &mut crate::ssa::SsaModule) -> usize {
     let mut bvh_ids = crate::fast_hash::HashSet::default();
     for block in &mut module.blocks {
         for inst in &mut block.insts {
-            if !inst.dead && matches!(inst.op, crate::ssa::SsaOp::Bvh64IntersectBox32 { .. }) {
+            if !inst.dead && matches!(inst.op, crate::ssa::SsaOp::BvhIntersectRay { .. }) {
                 bvh_ids.insert(inst.id);
                 inst.dead = true;
             }
@@ -683,7 +802,7 @@ pub fn analyze_unified_bvh64_low_vgpr(module: &crate::ssa::SsaModule) -> Unified
     let mut unified_sites = 0usize;
     for block in &module.blocks {
         for inst in &block.insts {
-            if !inst.dead && matches!(inst.op, crate::ssa::SsaOp::Bvh64IntersectBox32 { .. }) {
+            if !inst.dead && matches!(inst.op, crate::ssa::SsaOp::BvhIntersectRay { .. }) {
                 unified_sites += 1;
             }
         }
@@ -815,15 +934,13 @@ mod tests {
         let one = push(Ty::F32, SsaOp::ConstF32(1.0f32.to_bits()));
         let hits = push(
             Ty::U32x4,
-            SsaOp::Bvh64IntersectBox32 {
-                node_addr: addr,
+            SsaOp::BvhIntersectRay {
+                pointer: [lo, hi],
+                desc: [hi; 4],
                 t_max,
-                ox: zero,
-                oy: zero,
-                oz: zero,
-                inv_dx: one,
-                inv_dy: one,
-                inv_dz: one,
+                origin: [zero; 3],
+                dir: [one; 3],
+                inv_dir: [one; 3],
             },
         );
         let h0 = push(Ty::U32, SsaOp::ExtractLane(hits, 0));
@@ -1008,5 +1125,31 @@ mod tests {
         // 3 LDS accesses (store, load, atomic add) => 3 UMin clamps when not exempt, 0 when exempt.
         assert_eq!(count_umin(&clamped_spv), 3);
         assert_eq!(count_umin(&exempt_spv), 0);
+
+        // The array a group gets: what the program declares and one dword
+        // more; all there is with none declared or an index left unclamped.
+        let lds_array = |declared: u32, exempt: bool| {
+            let mut m = make_lds_module(exempt);
+            m.stage_config.declared_lds_dwords = declared;
+            let spv = crate::spirv::emit_spirv(&m);
+            maybe_validate_spirv(&spv);
+            let insts = spirv_insts(&spv);
+            // OpTypeArray's length, an OpConstant.
+            let lengths: Vec<u32> = insts
+                .iter()
+                .filter(|&&(op, _)| op == 28)
+                .filter_map(|&(_, args)| {
+                    insts
+                        .iter()
+                        .find(|&&(op, a)| op == 43 && a.get(1) == args.get(2))
+                        .map(|&(_, a)| a[2])
+                })
+                .collect();
+            lengths
+        };
+        let full = lds_array(0, false);
+        assert!(full.iter().any(|&n| n >= 4096), "{full:?}");
+        assert!(lds_array(128, false).contains(&129));
+        assert_eq!(lds_array(128, true), lds_array(0, true));
     }
 }

@@ -7,6 +7,12 @@
 //! where the title does. Between two of the title's waits nothing may change
 //! the arguments either: the clamps of all of them go first, then one wait,
 //! then the dispatches.
+//!
+//! Indirect draws likewise (`STRATA_DRAW_CLAMP_RUNS=0`: each clamped alone,
+//! as before). Alone, a draw's clamp ends the render pass and waits for all
+//! work before and after it, some 300 times a frame (run G296). Between the
+//! draws of a run only draw state is set, so their arguments stay as they are:
+//! the title has to order a write of them behind a barrier, which ends the run.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -16,13 +22,26 @@ use strata_gpu::thin_list::{IndirectArg, ThinCommand};
 /// Most dispatches run without a wait between them.
 pub(crate) const MOST: usize = 64;
 
-/// One indirect dispatch of a run.
+/// One indirect execution of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Call {
     pub args_va: u64,
     pub count_va: u64,
     pub max_count: u32,
     pub stride: u32,
+    /// The clamp's mode: [`DISPATCH`], 1 a draw, 2 an indexed draw.
+    pub mode: u32,
+}
+
+/// [`Call::mode`] of a dispatch.
+pub(crate) const DISPATCH: u32 = 0;
+
+/// `STRATA_DRAW_CLAMP_RUNS=0`: no runs of draws.
+pub(crate) fn draw_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !strata_gpu::envx::var("STRATA_DRAW_CLAMP_RUNS").is_ok_and(|v| v.trim() == "0")
+    })
 }
 
 /// A [`Call`]'s clamped records: their buffer, offset and stride, their
@@ -35,7 +54,7 @@ pub(crate) struct Clamped {
     pub turn: u64,
 }
 
-/// The clamped dispatches still to come of the run being replayed.
+/// The clamped executions still to come of the run being replayed.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Run {
     ahead: VecDeque<Clamped>,
@@ -54,32 +73,59 @@ pub(crate) enum End {
 }
 
 fn call(cmd: &ThinCommand) -> Option<Call> {
-    match cmd {
-        ThinCommand::ExecuteIndirect {
-            layout,
-            max_count,
-            args_va,
-            count_va,
-        } if layout.args.as_slice() == [IndirectArg::Dispatch]
-            && (1..=65536).contains(max_count) =>
-        {
-            Some(Call {
-                args_va: *args_va,
-                count_va: *count_va,
-                max_count: *max_count,
-                stride: layout.stride,
-            })
-        }
-        _ => None,
-    }
+    let ThinCommand::ExecuteIndirect {
+        layout,
+        max_count,
+        args_va,
+        count_va,
+    } = cmd
+    else {
+        return None;
+    };
+    let mode = match layout.args.as_slice() {
+        [IndirectArg::Dispatch] => DISPATCH,
+        // A draw's count buffer is read by the draw itself, not the clamp.
+        [IndirectArg::Draw] if *count_va == 0 => 1,
+        [IndirectArg::DrawIndexed] if *count_va == 0 => 2,
+        _ => return None,
+    };
+    (1..=65536).contains(max_count).then(|| Call {
+        args_va: *args_va,
+        count_va: *count_va,
+        max_count: *max_count,
+        stride: layout.stride,
+        mode,
+    })
 }
 
-/// The indirect dispatches `commands` begins with, with nothing but compute
-/// state set between them.
+/// State a draw takes with it, which writes no memory.
+fn draw_state(cmd: &ThinCommand) -> bool {
+    matches!(
+        cmd,
+        ThinCommand::SetViewport(..)
+            | ThinCommand::SetViewports(..)
+            | ThinCommand::SetScissor(..)
+            | ThinCommand::SetScissors(..)
+            | ThinCommand::SetStencilRef(..)
+            | ThinCommand::SetFrontAndBackStencilRef(..)
+            | ThinCommand::SetBlendFactor(..)
+            | ThinCommand::SetTopology(..)
+            | ThinCommand::SetIndexBuffer { .. }
+            | ThinCommand::SetIndexBuffer8 { .. }
+            | ThinCommand::SetVertexBuffers { .. }
+    )
+}
+
+/// The indirect dispatches, or the indirect draws, `commands` begins with,
+/// with nothing but their state set between them.
 pub(crate) fn run_of(commands: &[ThinCommand]) -> (Vec<Call>, End) {
-    let mut calls = Vec::new();
+    let mut calls: Vec<Call> = Vec::new();
     for cmd in commands {
+        let draws = calls.first().is_some_and(|c| c.mode != DISPATCH);
         if let Some(c) = call(cmd) {
+            if !calls.is_empty() && (c.mode != DISPATCH) != draws {
+                return (calls, End::Work);
+            }
             calls.push(c);
             if calls.len() == MOST {
                 return (calls, End::Over);
@@ -90,6 +136,7 @@ pub(crate) fn run_of(commands: &[ThinCommand]) -> (Vec<Call>, End) {
             ThinCommand::BindPipeline(_)
             | ThinCommand::PushUserSgprs { .. }
             | ThinCommand::SetRootLayout { .. } => {}
+            _ if draws && draw_state(cmd) => {}
             ThinCommand::ResourceBarrier { .. } => return (calls, End::Wait),
             _ => return (calls, End::Work),
         }
@@ -122,22 +169,44 @@ impl Run {
     }
 }
 
-/// Counts a run and what ended it; the line for the log now and then.
-pub(crate) fn note(calls: usize, end: End) -> Option<String> {
-    static ALL: AtomicU64 = AtomicU64::new(0);
-    static TOGETHER: AtomicU64 = AtomicU64::new(0);
-    static ENDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    let before = ALL.fetch_add(calls as u64, Relaxed);
+/// What the runs of one kind came to.
+struct Tally {
+    all: AtomicU64,
+    together: AtomicU64,
+    ends: [AtomicU64; 3],
+}
+
+impl Tally {
+    const fn new() -> Self {
+        Self {
+            all: AtomicU64::new(0),
+            together: AtomicU64::new(0),
+            ends: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+}
+
+/// Counts a run of dispatches or draws and what ended it; the line for the log
+/// now and then.
+pub(crate) fn note(draws: bool, calls: usize, end: End) -> Option<String> {
+    static DISPATCHES: Tally = Tally::new();
+    static DRAWS: Tally = Tally::new();
+    let (tally, what) = if draws {
+        (&DRAWS, "draws clamped")
+    } else {
+        (&DISPATCHES, "dispatches run")
+    };
+    let before = tally.all.fetch_add(calls as u64, Relaxed);
     let all = before + calls as u64;
     if calls > 1 {
-        TOGETHER.fetch_add(calls as u64, Relaxed);
+        tally.together.fetch_add(calls as u64, Relaxed);
     }
-    ENDS[end as usize].fetch_add(1, Relaxed);
+    tally.ends[end as usize].fetch_add(1, Relaxed);
     (before == 0 || before.ilog2() != all.ilog2()).then(|| {
-        let [wait, work, over] = ENDS.each_ref().map(|n| n.load(Relaxed));
+        let [wait, work, over] = tally.ends.each_ref().map(|n| n.load(Relaxed));
         format!(
-            "indirect dispatches run together: {} of {all}; runs ended by a wait of the title's {wait}, by other work {work}, by the list's end or full {over}",
-            TOGETHER.load(Relaxed)
+            "indirect {what} together: {} of {all}; runs ended by a wait of the title's {wait}, by other work {work}, by the list's end or full {over}",
+            tally.together.load(Relaxed)
         )
     })
 }
@@ -196,6 +265,62 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_draws_goes_on_over_draw_state_and_nothing_else() {
+        let draw = |args_va, indexed: bool, count_va| ThinCommand::ExecuteIndirect {
+            layout: std::sync::Arc::new(IndirectLayout {
+                stride: 20,
+                args: vec![if indexed {
+                    IndirectArg::DrawIndexed
+                } else {
+                    IndirectArg::Draw
+                }],
+            }),
+            max_count: 1,
+            args_va,
+            count_va,
+        };
+        let buffers = ThinCommand::SetIndexBuffer {
+            va: 0x1000,
+            size: 64,
+            index32: false,
+        };
+        let wait = ThinCommand::ResourceBarrier {
+            resource_va: 0,
+            state_before: 8,
+            state_after: 0x200,
+        };
+        let copy = ThinCommand::CopyMemory {
+            dst: 0x200,
+            src: 0x300,
+            len: 16,
+        };
+        let modes = |c: &[ThinCommand]| {
+            let (calls, end) = run_of(c);
+            (calls.iter().map(|c| c.mode).collect::<Vec<_>>(), end)
+        };
+        let (a, b) = (draw(0x100, false, 0), draw(0x200, true, 0));
+        assert_eq!(
+            modes(&[
+                a.clone(),
+                buffers.clone(),
+                state(),
+                b.clone(),
+                wait,
+                a.clone()
+            ]),
+            (vec![1, 2], End::Wait)
+        );
+        assert_eq!(modes(&[a.clone(), copy, b.clone()]), (vec![1], End::Work));
+        // A dispatch is not of the run, nor a draw of a dispatches' run.
+        assert_eq!(modes(&[a.clone(), dispatch(1)]), (vec![1], End::Work));
+        assert_eq!(modes(&[dispatch(1), a.clone()]), (vec![0], End::Work));
+        // Draw state ends a run of dispatches as it did.
+        assert_eq!(modes(&[dispatch(1), buffers]), (vec![0], End::Work));
+        // A count buffer's draw is clamped at its place.
+        assert_eq!(modes(&[draw(0x100, false, 8), b]), (vec![], End::Work));
+    }
+
+    #[test]
     fn records_are_used_in_order_and_only_while_their_arena_lasts() {
         let clamped = |args_va, turn| Clamped {
             call: Call {
@@ -203,6 +328,7 @@ mod tests {
                 count_va: 0,
                 max_count: 1,
                 stride: 12,
+                mode: DISPATCH,
             },
             records: (ash::vk::Buffer::from_raw(1), args_va, 12),
             va: 0,

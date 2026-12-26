@@ -29,6 +29,8 @@ pub fn classify_dll(dll_name: &str) -> DllClass {
         {
             DllClass::StrataHle
         }
+        // The title's own then: it ships the DLL.
+        "xboxbvhbuilder.dll" if crate::bvh_builder::title_builds() => DllClass::NeedsStub,
         "kernelx.dll"
         | "xmem.dll"
         | "d3d12_xs.dll"

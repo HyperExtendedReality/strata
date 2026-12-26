@@ -25,6 +25,9 @@
 //! - `STRATA_AMBIENT_SPECULAR` (`SCARLETT_AMBIENT_SPECULAR`): share of the room's
 //!   estimate that replaces the sky's light in reflections (`CS_RayMiss`) and
 //!   fills the rough ones (default `0.6`; `0`: off).
+//! - `STRATA_REFLECTION_LIMIT=0`: leaves the resolved reflections as the title
+//!   has them. Otherwise, without rays, each texel is held to the light around
+//!   (the sky's own light where the sky is seen).
 
 /// Grid dimensions for screen-space radiance cell averaging (`CS_CacheScreenSpaceRadiance`).
 pub const RADIANCE_CELL_W: usize = 64;
@@ -96,10 +99,79 @@ impl Default for SpecularStandInConfig {
     }
 }
 
+/// How the software light looks for what lights a point (`--light`). Only
+/// without ray tracing hardware: with it the title's own rays do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LightMethod {
+    /// Slices through the depth around each point, what they meet kept as bits.
+    VisibilityBitmask,
+    /// Four cascades of rays: few directions near for many points, many far for
+    /// few, each joined with the next. Nearer to the reference than the bitmask
+    /// in every recorded scene, and faster (RX 580: 2.4 ms for 2.9).
+    #[default]
+    RadianceCascades,
+    /// Bundles of eight rays tested as one and split where they meet something.
+    BeamTracing,
+    /// Cascades of a grid of the world for what is far, out of the picture or
+    /// behind walls; the picture's for what is near.
+    HolographicCascades,
+    /// A thousand fine rays a point, what the others are measured by. Far too
+    /// slow to play with.
+    Reference,
+}
+
+impl LightMethod {
+    pub const ALL: [(&'static str, Self); 5] = [
+        ("visibilitybitmask", Self::VisibilityBitmask),
+        ("radiancecascades", Self::RadianceCascades),
+        ("beamtracing", Self::BeamTracing),
+        ("holographiccascades", Self::HolographicCascades),
+        ("reference", Self::Reference),
+    ];
+
+    /// The one an argument of the command line asks for: `--beamtracing`.
+    pub fn from_flag(arg: &str) -> Option<Self> {
+        arg.strip_prefix("--").and_then(Self::from_name)
+    }
+
+    /// By name, however it is cased or its words are joined.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let bare: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        Self::ALL.iter().find(|(n, _)| *n == bare).map(|&(_, m)| m)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, m)| *m == self)
+            .map_or("", |&(n, _)| n)
+    }
+
+    /// The one `STRATA_LIGHT` names.
+    fn from_env() -> Self {
+        let Ok(asked) = crate::envx::var("STRATA_LIGHT") else {
+            return Self::default();
+        };
+        Self::from_name(&asked).unwrap_or_else(|| {
+            let method = Self::default();
+            eprintln!(
+                "[strata-gpu] light: no method `{asked}`, {} it is",
+                method.name()
+            );
+            method
+        })
+    }
+}
+
 /// Complete configuration for non-RT reflection/GI stand-in & screen-probe bounding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AmbientConfig {
     pub mode: AmbientMode,
+    pub method: LightMethod,
     pub rt_band: Option<RtBand>,
     pub probe_neutral: Option<f32>,
     pub air_probe_multiple: f32,
@@ -112,6 +184,12 @@ impl Default for AmbientConfig {
     fn default() -> Self {
         Self {
             mode: AmbientMode::Off,
+            // (The tests of the light run with each: `STRATA_LIGHT`.)
+            method: if cfg!(test) {
+                LightMethod::from_env()
+            } else {
+                LightMethod::default()
+            },
             rt_band: None,
             probe_neutral: None,
             air_probe_multiple: DEFAULT_AIR_PROBE_MULTIPLE,
@@ -139,6 +217,11 @@ impl AmbientConfig {
     /// on non-RT GPUs (e.g. RX 580) when neither `STRATA_AMBIENT` nor `SCARLETT_AMBIENT`
     /// is explicitly set. Explicit `STRATA_AMBIENT=0` / `off` still disables it.
     pub fn for_device(has_hw_rt: bool) -> Self {
+        if has_hw_rt && let Ok(asked) = crate::envx::var("STRATA_LIGHT") {
+            eprintln!(
+                "[strata-gpu] light: {asked} not used, the card's ray tracing hardware does it"
+            );
+        }
         let raw = env_first("STRATA_AMBIENT", "SCARLETT_AMBIENT");
         let mode = match raw.as_deref() {
             Some(s) if !s.trim().is_empty() => parse_ambient_mode(Some(s)),
@@ -176,6 +259,7 @@ impl AmbientConfig {
             .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
         Self {
             mode,
+            method: LightMethod::from_env(),
             rt_band,
             probe_neutral,
             air_probe_multiple,
@@ -302,6 +386,8 @@ pub enum AmbientPassKind {
     ResolveScreenSpace,
     RayMiss,
     ApplyCombinedDeferred,
+    /// Resolves the traced reflections (not water's).
+    ReflectionResolve,
     Other,
 }
 
@@ -317,6 +403,10 @@ pub fn classify_pass_name(name: &str) -> AmbientPassKind {
         AmbientPassKind::GatherAndShadeAlphaFallback
     } else if name.starts_with("CS_ResolveScreenSpace") {
         AmbientPassKind::ResolveScreenSpace
+    } else if name.starts_with("CS_TemporalResolve2_Opaque")
+        || name.starts_with("CS_TemporalResolve1_Alpha")
+    {
+        AmbientPassKind::ReflectionResolve
     } else if name.starts_with("CS_RayMiss") {
         AmbientPassKind::RayMiss
     } else if name.starts_with("CS_ApplyCombinedDeferred") {
@@ -509,6 +599,26 @@ mod tests {
         );
         assert_eq!(parse_probe_neutral(Some("5.0")), Some(MAX_PROBE_NEUTRAL));
         assert_eq!(parse_probe_neutral(Some("0")), None);
+    }
+
+    #[test]
+    fn light_methods_go_by_name() {
+        use LightMethod as L;
+        for (arg, method) in [
+            ("--radiancecascades", Some(L::RadianceCascades)),
+            ("--radiance-cascades", Some(L::RadianceCascades)),
+            ("--BeamTracing", Some(L::BeamTracing)),
+            ("--holographic-cascades", Some(L::HolographicCascades)),
+            ("--visibility-bitmask", Some(L::VisibilityBitmask)),
+            ("--perf", None),
+            ("beamtracing", None),
+        ] {
+            assert_eq!(L::from_flag(arg), method, "{arg}");
+        }
+        for (name, method) in L::ALL {
+            assert_eq!(method.name(), name);
+            assert_eq!(L::from_name(name), Some(method));
+        }
     }
 
     #[test]
@@ -720,9 +830,10 @@ mod parallel_64_ambient_tests {
 
 /// Cell buffer byte size: `(27 * 64 * 36 + 1) * sizeof(float4)`: the cells,
 /// their mean, their places, and the light the raise left at the 25 places of
-/// each that the next keep reads.
+/// each that the next keep reads; what the surfaces send back, the way each
+/// cell faces, how much of the picture is sky, and the mean of the room.
 pub const AMBIENT_FALLBACK_CELL_BYTES: u64 =
-    ((28 * RADIANCE_CELL_W * RADIANCE_CELL_H + 2) * 16) as u64;
+    ((28 * RADIANCE_CELL_W * RADIANCE_CELL_H + 4) * 16) as u64;
 
 /// Surfaces the store of lit surfaces holds, and the most of them listed for a
 /// picture (`HELD`, `LISTED` of the shader).
@@ -749,6 +860,21 @@ pub struct Camera {
 pub const CAMERA_RECORD: usize = 480;
 
 impl Camera {
+    /// Whether it went from `before` in `seconds` faster than a held camera
+    /// sways: 0.2 m or 0.05 of a radian a second.
+    fn moved_from(&self, before: &Self, seconds: f32) -> bool {
+        let apart = |a: &[f32; 4], b: &[f32; 4]| {
+            a[..3]
+                .iter()
+                .zip(&b[..3])
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt()
+        };
+        let turned = apart(&self.ahead, &before.ahead).max(apart(&self.up, &before.up));
+        apart(&self.at, &before.at) > 0.2 * seconds || turned > 0.05 * seconds
+    }
+
     /// Reads the title's record: the view matrix, the projection at 0x40, the
     /// view's inverse at 0x80 (its rows the axes right, up and back), the place
     /// at 0xc0. `None` unless it is one of a picture in perspective with its
@@ -785,7 +911,7 @@ impl Camera {
 }
 
 /// Directional first-order SH point buffer byte size: `(160 * 90 * 3) * sizeof(float4)`.
-pub const AMBIENT_FALLBACK_POINT_BYTES: u64 = (SH_PROBE_W * SH_PROBE_H * 3 * 16) as u64;
+pub const AMBIENT_FALLBACK_POINT_BYTES: u64 = (2 * SH_PROBE_W * SH_PROBE_H * 3 * 16) as u64;
 
 /// Mode selector matching `ambient_fallback.slang`.
 #[repr(u32)]
@@ -800,18 +926,69 @@ pub enum AmbientFallbackMode {
     Reflect = 6,
     Learn = 7,
     Select = 8,
+    Smooth = 9,
 }
+
+/// The passes of `light_trace.slang` (its LIGHT_PASS).
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TracePass {
+    Far = 0,
+    Finest = 1,
+    Coarser = 2,
+    Cascade = 3,
+    Join = 4,
+    Beams = 5,
+    Proof = 6,
+}
+
+/// The trace's store, laid out as in `light_trace.slang`: the light kept at
+/// 320x180 places, a pyramid of them, FAR's 40x23 points, and the cascades' rays
+/// at half floats.
+const TRACE_W: u32 = 5 * RADIANCE_CELL_W as u32;
+const TRACE_H: u32 = 5 * RADIANCE_CELL_H as u32;
+const TRACE_LEVELS: u32 = 6;
+const TRACE_FAR: [u32; 2] = [40, 23];
+const TRACE_RAYS: [u64; CASCADES as usize + 1] = [0, 230_400, 460_800, 696_320, 942_080];
+const CASCADES: u32 = 4;
+const TRACE_BYTES: u64 = 16
+    * ((TRACE_W * TRACE_H) as u64 + 2 * 76_820 + 3 * (TRACE_FAR[0] * TRACE_FAR[1]) as u64)
+    + 8 * TRACE_RAYS[CASCADES as usize];
+
+/// Groups for a thread a point.
+const POINT_GROUPS: [u32; 3] = [
+    (SH_PROBE_W as u32).div_ceil(8),
+    (SH_PROBE_H as u32).div_ceil(8),
+    1,
+];
 
 /// The share of the title's own sky light kept in a reflection, bounded by the
 /// estimate.
 const SKY_KEPT: f32 = 0.25;
 
+/// In its place: what the image holds was found on screen and stays, but for
+/// the texels that found nothing.
+const HITS_KEPT: f32 = -1.0;
+
+/// The most a resolved reflection holds, as a multiple of the light around.
+/// Measured on a recorded room: 1 gave natural eyes and see-through panes and
+/// changed 3% of the picture.
+const REFLECTION_MOST: f32 = 1.0;
+
+fn reflection_limit_on(set: Option<&str>) -> bool {
+    !set.is_some_and(|v| matches!(v.trim(), "0" | "off"))
+}
+
 /// Bit flags matching `ambient_fallback.slang`.
 pub const AMBIENT_FLAG_CONSTANT: u32 = 1;
 pub const AMBIENT_FLAG_SAFE_MODE: u32 = 2;
-pub const AMBIENT_FLAG_LARPFALL_SKY_CAP: u32 = 4;
+pub const AMBIENT_FLAG_SKY_CAP: u32 = 4;
 const AMBIENT_SRC_FMT_SHIFT: u32 = 3;
 const AMBIENT_FLAG_NOT_NOTED: u32 = 32;
+/// `Gather` and `Raise`: what each point sees is looked for in the depth.
+const AMBIENT_FLAG_NEAR: u32 = 64;
+/// `FLAG_GLOSSY` in the shader.
+const AMBIENT_FLAG_GLOSSY: u32 = 128;
 
 /// Returns `(src_fmt_tag, bytes_per_texel)` for HDR radiance/air `GpuImage`
 /// formats supported directly by `ambient_fallback.slang`.
@@ -874,15 +1051,28 @@ pub struct AmbientFallbackState {
     scratch_src: Option<crate::runner::BdaBuffer>,
     scratch_depth: Option<crate::runner::BdaBuffer>,
     scratch_albedo: Option<crate::runner::BdaBuffer>,
+    scratch_marks: Option<crate::runner::BdaBuffer>,
+    /// Where the stencil of the picture being made is, for the next resolve.
+    marks_bda: u64,
+    /// The sky's mean light, for the reflections' limit.
+    sky: Option<crate::runner::BdaBuffer>,
     /// The store of lit surfaces, and the cameras its passes read, in turn.
     store: Option<crate::runner::BdaBuffer>,
     cameras: Option<crate::runner::BdaBuffer>,
     turn: usize,
+    /// Where this picture's pair of cameras is; 0 if either is not known.
+    pair_bda: u64,
+    /// What `light_trace.slang` keeps; none with the bitmask.
+    trace: Option<crate::runner::BdaBuffer>,
+    /// The grid of the world, with the holographic cascades.
+    field: Option<crate::light_field::LightField>,
     /// The camera of the picture being made, that of the one before, whose
     /// light the cells keep, and whether the pass to come knows its own.
     camera: Option<Camera>,
     camera_before: Option<Camera>,
-    began: std::time::Instant,
+    /// When the store was last looked after, and the seconds the camera moved.
+    last: std::time::Instant,
+    moved: f32,
     pub kept_once: bool,
     /// The points of [`AmbientFallbackMode::Gather`] have been made.
     gathered: bool,
@@ -893,6 +1083,10 @@ pub struct AmbientFallbackState {
     pub tan_y: f32,
     pub safe_mode: bool,
     pub sky_cap: bool,
+    /// Each point looks for what it sees in the depth, so that nothing lights
+    /// it through a wall and what stands near does (`STRATA_AMBIENT_NEAR=0`:
+    /// off).
+    pub near: bool,
     pub jump_factor: f32,
     /// The pre-exposure of the pass being recorded, and those of the passes
     /// that left the kept light: the cells and points, the mean, the places.
@@ -953,12 +1147,13 @@ impl AmbientFallbackState {
         runner: &crate::runner::ComputeRunner,
         config: AmbientConfig,
     ) -> Result<Self, crate::context::GpuError> {
-        let cells = runner.alloc_bda_buffer(AMBIENT_FALLBACK_CELL_BYTES)?;
+        // On the card: every point reads all the cells, every pixel four points.
+        let cells = runner.alloc_small_mapped(AMBIENT_FALLBACK_CELL_BYTES)?;
         // SAFETY: `cells` is host-visible and allocated for `AMBIENT_FALLBACK_CELL_BYTES`.
         unsafe {
             std::ptr::write_bytes(cells.ptr, 0, AMBIENT_FALLBACK_CELL_BYTES as usize);
         }
-        let points = match runner.alloc_bda_buffer(AMBIENT_FALLBACK_POINT_BYTES) {
+        let points = match runner.alloc_small_mapped(AMBIENT_FALLBACK_POINT_BYTES) {
             Ok(b) => b,
             Err(e) => {
                 runner.free_bda_buffer(cells);
@@ -969,18 +1164,45 @@ impl AmbientFallbackState {
         unsafe {
             std::ptr::write_bytes(points.ptr, 0, AMBIENT_FALLBACK_POINT_BYTES as usize);
         }
+        let trace = (config.method != LightMethod::VisibilityBitmask)
+            .then(|| {
+                let empty = vec![0u8; TRACE_BYTES as usize];
+                runner.alloc_vram_bda_buffer(TRACE_BYTES, &empty)
+            })
+            .and_then(|b| {
+                b.inspect_err(|e| {
+                    eprintln!(
+                        "[strata-gpu] light: no memory for {}: {e}",
+                        config.method.name()
+                    )
+                })
+                .ok()
+            });
+        let field = (trace.is_some() && config.method == LightMethod::HolographicCascades)
+            .then(|| crate::light_field::LightField::new(runner))
+            .and_then(|f| {
+                f.inspect_err(|e| eprintln!("[strata-gpu] light: no memory for the grid: {e}"))
+                    .ok()
+            });
         Ok(Self {
             cells,
             points,
             scratch_src: None,
             scratch_depth: None,
             scratch_albedo: None,
+            scratch_marks: None,
+            marks_bda: 0,
+            sky: None,
             store: None,
             cameras: None,
             turn: 0,
+            pair_bda: 0,
+            trace,
+            field,
             camera: None,
             camera_before: None,
-            began: std::time::Instant::now(),
+            last: std::time::Instant::now(),
+            moved: 1.0,
             kept_once: false,
             gathered: false,
             config,
@@ -992,6 +1214,7 @@ impl AmbientFallbackState {
             tan_y: 0.45,
             safe_mode: true,
             sky_cap: true,
+            near: std::env::var("STRATA_AMBIENT_NEAR").map_or(true, |v| v.trim() != "0"),
             jump_factor: 3.0,
             pre_now: None,
             cells_pre: None,
@@ -1050,6 +1273,7 @@ impl AmbientFallbackState {
         height: u32,
     ) -> Result<u64, crate::context::GpuError> {
         let before = std::mem::replace(&mut self.camera_before, self.camera);
+        self.pair_bda = 0;
         let Some(now) = self.camera else {
             return Ok(0);
         };
@@ -1061,11 +1285,13 @@ impl AmbientFallbackState {
         };
         let store = store.bda;
         self.turn = (self.turn + 1) % CAMERAS;
-        let pair = Cameras::of(
-            before.unwrap_or(now),
-            now,
-            self.began.elapsed().as_secs_f32() + 1.0,
-        );
+        let spent = self.last.elapsed().as_secs_f32().min(1.0);
+        self.last = std::time::Instant::now();
+        let before_or = before.unwrap_or(now);
+        if now.moved_from(&before_or, spent) {
+            self.moved += spent;
+        }
+        let pair = Cameras::of(before_or, now, self.moved);
         // SAFETY: mapped and of that many pairs; the GPU is done with the one
         // written CAMERAS pictures ago.
         unsafe {
@@ -1097,6 +1323,7 @@ impl AmbientFallbackState {
             params(AmbientFallbackMode::Select, 1),
             [(STORE_HELD / 64) as u32, 1, 1],
         )?;
+        self.pair_bda = if before.is_some() { at } else { 0 };
         Ok(store)
     }
 
@@ -1150,6 +1377,19 @@ impl AmbientFallbackState {
         }
     }
 
+    /// The slow mean of what is indoors as the CPU sees it now, and its
+    /// share of the picture (diagnostics).
+    pub fn room_now(&self) -> [f32; 4] {
+        // SAFETY: the last element of the mapped `cells`.
+        unsafe {
+            self.cells
+                .ptr
+                .add(AMBIENT_FALLBACK_CELL_BYTES as usize - 16)
+                .cast::<[f32; 4]>()
+                .read_volatile()
+        }
+    }
+
     /// The share of the light on them the surfaces seen send back, as it is in
     /// memory now.
     pub fn returned_now(&self) -> [f32; 4] {
@@ -1193,7 +1433,12 @@ impl AmbientFallbackState {
                 0
             }
             | if self.sky_cap {
-                AMBIENT_FLAG_LARPFALL_SKY_CAP
+                AMBIENT_FLAG_SKY_CAP
+            } else {
+                0
+            }
+            | if self.near || self.trace.is_some() {
+                AMBIENT_FLAG_NEAR
             } else {
                 0
             };
@@ -1223,6 +1468,7 @@ impl AmbientFallbackState {
             pre: 1.0,
             albedo_addr: 0,
             store_addr: 0,
+            marks_addr: self.marks_bda,
         }
     }
 
@@ -1248,6 +1494,7 @@ impl AmbientFallbackState {
             dt,
         );
         keep.carry = self.carry("the places lit", self.added_pre);
+        keep.store_addr = self.trace_bda();
         runner.ambient_fallback_dispatch(
             keep,
             [
@@ -1271,6 +1518,73 @@ impl AmbientFallbackState {
         self.mean_pre = self.pre_now;
         self.kept_once = true;
         Ok(())
+    }
+
+    fn trace_bda(&self) -> u64 {
+        self.trace.as_ref().map_or(0, |b| b.bda)
+    }
+
+    /// In place of `GATHER`: the points by the method asked for.
+    fn record_trace(
+        &self,
+        runner: &crate::runner::ComputeRunner,
+        base: crate::passes::AmbientFallbackParams,
+    ) -> Result<(), crate::context::GpuError> {
+        let run = |pass: TracePass, turn: u32, size: [u32; 2]| {
+            let mut p = base;
+            p.depth_slices = turn;
+            p.albedo_addr = self.trace_bda();
+            p.src_addr = self.pair_bda;
+            p.marks_addr = self.field.as_ref().map_or(0, |f| f.bda());
+            let groups = [size[0].div_ceil(8), size[1].div_ceil(8), 1];
+            runner.light_trace_dispatch(pass as usize, p, groups)
+        };
+        const POINTS: [u32; 2] = [SH_PROBE_W as u32, SH_PROBE_H as u32];
+        run(TracePass::Finest, 0, [TRACE_W, TRACE_H])?;
+        for l in 1..TRACE_LEVELS {
+            run(
+                TracePass::Coarser,
+                l,
+                [TRACE_W, TRACE_H].map(|n| n.div_ceil(1 << l)),
+            )?;
+        }
+        // A group a point.
+        run(TracePass::Far, 0, [8 * TRACE_FAR[0] * TRACE_FAR[1], 1])?;
+        if let Some(field) = &self.field {
+            field.record(
+                runner,
+                crate::light_field::Seen {
+                    trace: self.trace_bda(),
+                    store: base.store_addr,
+                    cams: self.pair_bda,
+                    cells: self.cells.bda,
+                    tan: [
+                        base.tan_y * base.width as f32 / base.height as f32,
+                        base.tan_y,
+                    ],
+                },
+            )?;
+        }
+        match self.config.method {
+            LightMethod::RadianceCascades | LightMethod::HolographicCascades => {
+                for c in (0..CASCADES).rev() {
+                    let side = 4 << c;
+                    run(
+                        TracePass::Cascade,
+                        c,
+                        POINTS.map(|n| n.div_ceil(1 << c) * side),
+                    )?;
+                }
+                run(TracePass::Join, 0, POINTS)
+            }
+            LightMethod::BeamTracing => run(TracePass::Beams, 0, POINTS),
+            LightMethod::VisibilityBitmask | LightMethod::Reference => {
+                for part in 0..16 {
+                    run(TracePass::Proof, part, POINTS)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Runs `PLACE` + `GATHER` (LDS Wave64) + `RAISE` over a packed `R9G9B9E5` (`uint32`)
@@ -1322,14 +1636,17 @@ impl AmbientFallbackState {
                 dt,
             );
             gather.store_addr = store;
-            runner.ambient_fallback_dispatch(
-                gather,
-                [
-                    (SH_PROBE_W as u32).div_ceil(8),
-                    (SH_PROBE_H as u32).div_ceil(8),
-                    1,
-                ],
-            )?;
+            if self.trace.is_some() {
+                self.record_trace(runner, gather)?;
+            } else {
+                runner.ambient_fallback_dispatch(gather, POINT_GROUPS)?;
+            }
+            // The reference is left as it was found.
+            if gather.flags & AMBIENT_FLAG_NEAR != 0 && self.config.method != LightMethod::Reference
+            {
+                gather.mode = AmbientFallbackMode::Smooth as u32;
+                runner.ambient_fallback_dispatch(gather, POINT_GROUPS)?;
+            }
         }
         let mut raise = self.base_params(
             AmbientFallbackMode::Raise,
@@ -1432,6 +1749,7 @@ impl AmbientFallbackState {
         );
         keep.flags |= fmt_tag << AMBIENT_SRC_FMT_SHIFT;
         keep.carry = self.carry("the places lit", self.added_pre);
+        keep.store_addr = self.trace_bda();
         runner.ambient_fallback_dispatch(
             keep,
             [
@@ -1504,6 +1822,25 @@ impl AmbientFallbackState {
             }
             None => 0,
         };
+        self.marks_bda = 0;
+        if depth.format == ash::vk::Format::D32_SFLOAT_S8_UINT {
+            let (buf, bda) = Self::ensure_scratch(
+                runner,
+                &mut self.scratch_marks,
+                (bytes / 4).next_multiple_of(4),
+            )?;
+            runner.deferrable(|| {
+                runner.copy_plane_to_bda_buffer(
+                    depth,
+                    ash::vk::ImageAspectFlags::STENCIL,
+                    buf,
+                    0,
+                    0,
+                    1,
+                )
+            })?;
+            self.marks_bda = bda;
+        }
         self.record_diffuse_resolve(
             runner,
             diff_bda,
@@ -1545,40 +1882,103 @@ impl AmbientFallbackState {
         let bytes = u64::from(rough.width) * u64::from(rough.height) * if f16 { 8 } else { 4 };
         let (buf, bda) = Self::ensure_scratch(runner, &mut self.scratch_src, bytes)?;
         runner.deferrable(|| runner.copy_image_to_bda_buffer(rough, buf, 0, 0, 1))?;
-        let mut raise = self.base_params(
-            AmbientFallbackMode::Raise,
-            bda,
-            depth_bda,
-            rough.width,
-            rough.height,
-            1,
-            dt,
-        );
+        self.record_rough(runner, bda, depth_bda, [rough.width, rough.height], f16, dt)?;
+        runner.deferrable(|| runner.copy_bda_buffer_to_image(buf, 0, rough, 0, 1))?;
+        Ok(true)
+    }
+
+    fn record_rough(
+        &self,
+        runner: &crate::runner::ComputeRunner,
+        bda: u64,
+        depth_bda: u64,
+        [w, h]: [u32; 2],
+        f16: bool,
+        dt: f32,
+    ) -> Result<(), crate::context::GpuError> {
+        let mut raise = self.base_params(AmbientFallbackMode::Raise, bda, depth_bda, w, h, 1, dt);
         raise.level *= self.config.specular.room_share;
-        raise.flags |= AMBIENT_FLAG_NOT_NOTED;
+        raise.flags |= AMBIENT_FLAG_NOT_NOTED | AMBIENT_FLAG_GLOSSY;
         raise.carry = self.carry("rough reflections", self.cells_pre);
         if f16 {
             raise.flags |= 1 << AMBIENT_SRC_FMT_SHIFT;
         }
-        runner.ambient_fallback_dispatch(
-            raise,
-            [rough.width.div_ceil(8), rough.height.div_ceil(8), 1],
-        )?;
-        runner.deferrable(|| runner.copy_bda_buffer_to_image(buf, 0, rough, 0, 1))?;
+        runner.ambient_fallback_dispatch(raise, [w.div_ceil(8), h.div_ceil(8), 1])
+    }
+
+    /// Right after a resolve of the traced reflections: without rays they
+    /// hold the sky's light indoors too (white windscreens, panes and eyes),
+    /// so each texel is held to the light around, hue kept. Needs this
+    /// picture's points; `false` if it did nothing.
+    pub fn record_reflection_limit(
+        &mut self,
+        runner: &crate::runner::ComputeRunner,
+        reflections: &crate::images::GpuImage,
+    ) -> Result<bool, crate::context::GpuError> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            reflection_limit_on(std::env::var("STRATA_REFLECTION_LIMIT").ok().as_deref())
+        });
+        let (w, h) = (reflections.width, reflections.height);
+        if !on
+            || !self.gathered
+            || w == 0
+            || h == 0
+            || !matches!(reflections.shape, crate::images::ImageShape::D2 { .. })
+            || !diffuse_probe_format_supported(reflections.format)
+        {
+            return Ok(false);
+        }
+        let f16 = reflections.format == ash::vk::Format::R16G16B16A16_SFLOAT;
+        let bytes = u64::from(w) * u64::from(h) * if f16 { 8 } else { 4 };
+        let (buf, bda) = Self::ensure_scratch(runner, &mut self.scratch_src, bytes)?;
+        let (_, sky) = Self::ensure_scratch(runner, &mut self.sky, 16)?;
+        runner.deferrable(|| runner.copy_image_to_bda_buffer(reflections, buf, 0, 0, 1))?;
+        self.record_limit(runner, bda, sky, [w, h], f16)?;
+        runner.deferrable(|| runner.copy_bda_buffer_to_image(buf, 0, reflections, 0, 1))?;
         Ok(true)
+    }
+
+    fn record_limit(
+        &self,
+        runner: &crate::runner::ComputeRunner,
+        src_addr: u64,
+        sky_addr: u64,
+        [width, height]: [u32; 2],
+        rgba16f: bool,
+    ) -> Result<(), crate::context::GpuError> {
+        let mut p = crate::passes::ReflectionLimitParams {
+            src_addr,
+            cells_addr: self.cells.bda,
+            points_addr: self.points.bda,
+            sky_addr,
+            width,
+            height,
+            mode: 0,
+            rgba16f,
+            multiple: REFLECTION_MOST,
+            carry: self.carry("the reflections' limit", self.cells_pre),
+        };
+        runner.reflection_limit_dispatch(p, [1, 1, 1])?;
+        p.mode = 1;
+        runner.reflection_limit_dispatch(p, [width.div_ceil(8), height.div_ceil(8), 1])
     }
 
     /// Puts the light around, along the reflected direction, where the title's
     /// reflection rays (`CS_RayMiss`) took the sky's: without structures to hit
     /// nearly all of them do, and the sky's cube maps are tens of times brighter
     /// than a room or a street at night. What the title finds on screen
-    /// (`CS_ResolveScreenSpace`) is written over it next. `depth` is the
-    /// picture's, twice the size of `reflected`.
+    /// (`CS_ResolveScreenSpace`) is written over it next, and then `hits` is
+    /// set: metal reflects nothing but what is around it, so where such a ray
+    /// ends on metal it brought black home and kept it black for good, in
+    /// squares and specks. Only texels as good as black are changed then.
+    /// `depth` is the picture's, twice the size of `reflected`.
     pub fn record_reflect_image(
         &mut self,
         runner: &crate::runner::ComputeRunner,
         reflected: &crate::images::GpuImage,
         depth: &crate::images::GpuImage,
+        hits: bool,
     ) -> Result<bool, crate::context::GpuError> {
         let Some((tag, bpe)) = hdr_surface_format_info(reflected.format) else {
             return Ok(false);
@@ -1608,6 +2008,7 @@ impl AmbientFallbackState {
             [w, h],
             depth_bda,
             [depth.width, depth.height],
+            if hits { HITS_KEPT } else { SKY_KEPT },
         )?;
         runner.deferrable(|| runner.copy_bda_buffer_to_image(buf, 0, reflected, 0, 1))?;
         Ok(true)
@@ -1621,6 +2022,7 @@ impl AmbientFallbackState {
         [w, h]: [u32; 2],
         depth_bda: u64,
         [dw, dh]: [u32; 2],
+        kept: f32,
     ) -> Result<(), crate::context::GpuError> {
         let mut p = self.base_params(
             AmbientFallbackMode::Reflect,
@@ -1632,7 +2034,7 @@ impl AmbientFallbackState {
             0.0,
         );
         p.level *= self.config.specular.room_share;
-        p.air_multiple = SKY_KEPT;
+        p.air_multiple = kept;
         p.carry = self.carry("reflections", self.cells_pre);
         p.flags |= tag << AMBIENT_SRC_FMT_SHIFT;
         runner.ambient_fallback_dispatch(p, [w.div_ceil(8), h.div_ceil(8), 1])
@@ -1691,11 +2093,21 @@ impl AmbientFallbackState {
         if let Some(b) = self.scratch_depth {
             runner.free_bda_buffer(b);
         }
-        for b in [self.scratch_albedo, self.store, self.cameras]
-            .into_iter()
-            .flatten()
+        for b in [
+            self.scratch_albedo,
+            self.scratch_marks,
+            self.sky,
+            self.store,
+            self.cameras,
+            self.trace,
+        ]
+        .into_iter()
+        .flatten()
         {
             runner.free_bda_buffer(b);
+        }
+        if let Some(f) = self.field {
+            f.destroy(runner);
         }
         runner.free_bda_buffer(self.cells);
         runner.free_bda_buffer(self.points);
@@ -1965,6 +2377,142 @@ mod live_fallback_tests {
         state.destroy(&runner);
     }
 
+    /// The light passes over a captured scene (`STRATA_AMBIENT_CAPTURE`: a
+    /// folder with its light, depth and colours; `STRATA_AMBIENT_OUT` receives
+    /// the light as RGB32F), by each method, against the reference.
+    #[test]
+    fn a_captured_scene_is_lit() {
+        let Ok(dir) = std::env::var("STRATA_AMBIENT_CAPTURE") else {
+            return;
+        };
+        let file = |part: &str| {
+            let path = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.to_string_lossy().contains(part))
+                .min()
+                .unwrap_or_else(|| panic!("no {part}"));
+            std::fs::read(path).unwrap()
+        };
+        let half = |v: u16| {
+            let (e, m) = (i32::from(v >> 10 & 31), f32::from(v & 1023));
+            let size = match e {
+                0 => m * 2f32.powi(-24),
+                31 => 0.0,
+                _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+            };
+            if v >> 15 != 0 { -size } else { size }
+        };
+        let runner = crate::runner::ComputeRunner::new().unwrap();
+        let (w, h) = (1280u32, 720u32);
+        let n = (w * h) as usize;
+        let card = |bytes: &[u8]| {
+            runner
+                .alloc_vram_bda_buffer(bytes.len() as u64, bytes)
+                .unwrap()
+        };
+        let light16 = file("R16G16B16A16_SFLOAT-1280x720");
+        let mut seen = Vec::with_capacity(n * 16);
+        for c in light16[..n * 8].chunks_exact(2) {
+            let v = half(u16::from_le_bytes([c[0], c[1]]));
+            seen.extend_from_slice(&v.to_le_bytes());
+        }
+        let seen = card(&seen);
+        // Depth and stencil side by side, a dword each.
+        let both = file("D32_SFLOAT_S8_UINT-1280x720");
+        let (mut depth, mut marks) = (Vec::new(), Vec::new());
+        for p in both.chunks_exact(8) {
+            depth.extend_from_slice(&p[..4]);
+            marks.push(p[4]);
+        }
+        let (depth, marks) = (card(&depth), card(&marks));
+        let albedo = card(&file("R8G8B8A8_SRGB-1280x720")[..n * 4]);
+        let mut truth: Vec<[f32; 3]> = Vec::new();
+        // (`STRATA_AMBIENT_ONLY`: some of them, by name.)
+        let only = std::env::var("STRATA_AMBIENT_ONLY").ok();
+        for (name, method) in LightMethod::ALL.into_iter().rev() {
+            if method != LightMethod::Reference
+                && only
+                    .as_ref()
+                    .is_some_and(|o| !o.split(',').any(|m| m == name))
+            {
+                continue;
+            }
+            let cfg = AmbientConfig {
+                mode: AmbientMode::Estimate { share: 1.0 },
+                method,
+                ..Default::default()
+            };
+            let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+            state.marks_bda = marks.bda;
+            let mut light = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            let mut best = f64::MAX;
+            let slow = method == LightMethod::Reference;
+            // Compared after as many pictures each (what the room remembers
+            // grows with them), and timed after that.
+            const COMPARED: usize = 3;
+            let mut lit = Vec::new();
+            for turn in 0..if slow { COMPARED } else { COMPARED + 4 } {
+                // SAFETY: mapped; no GPU work is left when it is written.
+                unsafe { light.as_mut_slice::<u32>(n).fill(0) };
+                state
+                    .record_radiance_keep(&runner, seen.bda, w, h, 0.2)
+                    .unwrap();
+                runner.flush_batch().unwrap();
+                // One batch, as the title's work is sent.
+                runner.open_persistent_batch();
+                let at = std::time::Instant::now();
+                let times = if turn < COMPARED { 1 } else { 16 };
+                for _ in 0..times {
+                    state
+                        .record_diffuse_resolve(
+                            &runner, light.bda, depth.bda, w, h, 0.2, false, albedo.bda,
+                        )
+                        .unwrap();
+                }
+                runner.flush_batch().unwrap();
+                if turn + 1 == COMPARED {
+                    // SAFETY: as above.
+                    lit = unsafe { light.as_slice::<u32>(n) }.to_vec();
+                }
+                if turn >= COMPARED || slow {
+                    best = best.min(at.elapsed().as_secs_f64() * 1e3 / f64::from(times));
+                }
+            }
+            let lit: Vec<[f32; 3]> = lit.iter().map(|&v| unpack_rgb9e5(v)).collect();
+            if truth.is_empty() {
+                truth.clone_from(&lit);
+            }
+            // Off by how much of what is right there, over the picture: the
+            // mean, and what one place in twenty is off by at least; how much
+            // brighter all of it is.
+            let luma = |c: &[f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            let mean = truth.iter().map(luma).sum::<f32>() / n as f32;
+            let mut off: Vec<f32> = lit
+                .iter()
+                .zip(&truth)
+                .map(|(a, b)| (luma(a) - luma(b)).abs() / (luma(b) + 0.1 * mean))
+                .collect();
+            off.sort_unstable_by(f32::total_cmp);
+            println!(
+                "light {name}: {best:.2} ms, off by {:.1}% (one in twenty by {:.0}%), {:.3} as bright, {}",
+                100.0 * off.iter().sum::<f32>() / n as f32,
+                100.0 * off[n * 19 / 20],
+                lit.iter().map(luma).sum::<f32>() / n as f32 / mean,
+                state.measured(&runner)
+            );
+            if let Ok(to) = std::env::var("STRATA_AMBIENT_OUT") {
+                let out: Vec<u8> = lit.iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&to).join(format!("{name}.bin")), out).unwrap();
+            }
+            runner.free_bda_buffer(light);
+            state.destroy(&runner);
+        }
+        for b in [seen, depth, marks, albedo] {
+            runner.free_bda_buffer(b);
+        }
+    }
+
     /// A dim street of pale walls whose picture holds the stand-in's own
     /// light a frame late, as the title's does: the light settles near what
     /// the lamps send out, and stays dark without them.
@@ -2206,7 +2754,7 @@ mod live_fallback_tests {
         const TITLE_SHARE: f32 = 0.75;
         // sRGB bytes: a warm wall.
         let bytes = [190u8, 160, 130];
-        let sends = bytes.map(|b| TITLE_SHARE * ((f32::from(b) / 255.0 + 0.055) / 1.055).powf(2.4));
+        let colour = bytes.map(|b| ((f32::from(b) / 255.0 + 0.055) / 1.055).powf(2.4));
         let cfg = AmbientConfig {
             mode: AmbientMode::Estimate { share: 1.0 },
             ..Default::default()
@@ -2225,9 +2773,9 @@ mod live_fallback_tests {
                 .as_mut_slice::<u32>(n)
                 .fill(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 255]));
             rad.as_mut_slice::<[f32; 4]>(n).fill([
-                sends[0] * LAMPS,
-                sends[1] * LAMPS,
-                sends[2] * LAMPS,
+                colour[0] * LAMPS,
+                colour[1] * LAMPS,
+                colour[2] * LAMPS,
                 1.0,
             ]);
         }
@@ -2257,13 +2805,13 @@ mod live_fallback_tests {
             let seen = unsafe { rad.as_mut_slice::<[f32; 4]>(n) };
             for (px, l) in seen.iter_mut().zip(around) {
                 let l = unpack_rgb9e5(*l);
-                let v = [0, 1, 2].map(|c| sends[c] * (LAMPS + l[c]));
+                let v = [0, 1, 2].map(|c| colour[c] * (LAMPS + TITLE_SHARE * l[c]));
                 *px = [v[0], v[1], v[2], 1.0];
             }
             light = unpack_rgb9e5(around[n / 2 + w as usize / 2]);
         }
         for ch in 0..3 {
-            let want = sends[ch] * LAMPS / (1.0 - sends[ch]);
+            let want = colour[ch] * LAMPS / (1.0 - colour[ch]) / TITLE_SHARE;
             assert!(
                 (light[ch] / want - 1.0).abs() < 0.08,
                 "channel {ch}: {} for {want}",
@@ -2274,6 +2822,315 @@ mod live_fallback_tests {
             runner.free_bda_buffer(b);
         }
         state.destroy(&runner);
+    }
+
+    /// A room beside a dark yard, one wall lit: with the title's mark the
+    /// room's own mean is told apart, and the corner far from the wall gets
+    /// at least half of it.
+    #[test]
+    fn a_marked_room_lights_its_own_corners() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (320usize, 180usize);
+        let n = w * h;
+        let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+        let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        let mut marks = runner.alloc_bda_buffer(n as u64).unwrap();
+        let mut diffuse = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        // The left half is the yard at 30 m, unlit; the right one the room at
+        // 3 m, lit at its right edge.
+        // SAFETY: mapped; the GPU has nothing to do with them yet.
+        unsafe {
+            for i in 0..n {
+                let x = i % w;
+                depth.as_mut_slice::<f32>(n)[i] = 0.1 / if x < w / 2 { 30.0 } else { 3.0 };
+                marks.as_mut_slice::<u8>(n)[i] = if x < w / 2 { 5 } else { 8 | 1 };
+                let l = if x >= w - w / 16 { 1.0 } else { 0.0 };
+                rad.as_mut_slice::<[f32; 4]>(n)[i] = [l, l, l, 1.0];
+            }
+        }
+        let mut run = |marked: bool| {
+            let cfg = AmbientConfig {
+                mode: AmbientMode::Estimate { share: 1.0 },
+                crease: CreaseShade {
+                    strength: 0.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+            state.floor_level = ambient_floor(None);
+            state.marks_bda = if marked { marks.bda } else { 0 };
+            for _ in 0..12 {
+                // SAFETY: as above; every dispatch is waited for below.
+                unsafe { diffuse.as_mut_slice::<u32>(n).fill(0) };
+                state
+                    .record_radiance_keep(&runner, rad.bda, w as u32, h as u32, 0.4)
+                    .unwrap();
+                state
+                    .record_diffuse_resolve(
+                        &runner,
+                        diffuse.bda,
+                        depth.bda,
+                        w as u32,
+                        h as u32,
+                        0.4,
+                        false,
+                        0,
+                    )
+                    .unwrap();
+                runner.flush_batch().unwrap();
+            }
+            // SAFETY: as above.
+            let light = unsafe { diffuse.as_slice::<u32>(n) };
+            let at = |x: usize| unpack_rgb9e5(light[h / 2 * w + x])[1];
+            let got = (state.room_now(), at(w / 2 + 12), at(20));
+            state.destroy(&runner);
+            got
+        };
+        let (none, corner_was, yard_was) = run(false);
+        let (room, corner, yard) = run(true);
+        assert_eq!(none, [0.0; 4]);
+        assert!((room[3] - 0.5).abs() < 0.02, "{room:?}");
+        // An eighth of the room is lit.
+        assert!((room[1] - 0.125).abs() < 0.02, "{room:?}");
+        // (The light is stored in nine bits.)
+        assert!(corner >= 0.499 * room[1], "{corner} of {room:?}");
+        assert!(corner > corner_was, "{corner} after {corner_was}");
+        assert!((yard / yard_was - 1.0).abs() < 0.02, "{yard}, {yard_was}");
+        for b in [diffuse, marks, depth, rad] {
+            runner.free_bda_buffer(b);
+        }
+    }
+
+    /// Run G297: shade by day was black. Under an open sky the ground is lit by
+    /// it; a patch of it in a window lights a room less than it fills.
+    #[test]
+    fn the_sky_lights_the_ground_outdoors_and_less_a_room_with_a_window() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (320usize, 180usize);
+        let n = w * h;
+        // The sky fills `cols` cells of `rows` rows, in the middle of the top,
+        // over a dark floor.
+        let lit_by = |cols: usize, rows: usize| {
+            let cfg = AmbientConfig {
+                mode: AmbientMode::Estimate { share: 1.0 },
+                ..Default::default()
+            };
+            let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+            state.floor_level = ambient_floor(None);
+            let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+            let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            let mut diffuse = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            // SAFETY: mapped; the GPU has nothing to do with them yet.
+            unsafe {
+                rad.as_mut_slice::<[f32; 4]>(n).fill([0.0, 0.0, 0.0, 1.0]);
+                // The floor 1.6 m under the eye, up to a wall 6 m off.
+                for (i, d) in depth.as_mut_slice::<f32>(n).iter_mut().enumerate() {
+                    let down = ((i / w) as f32 + 0.5) / h as f32 * 2.0 - 1.0;
+                    let floor = 1.6 / (0.45 * down).max(1e-3);
+                    *d = 0.1 / floor.min(6.0);
+                }
+                for y in 0..rows * 5 {
+                    for x in (32 - cols / 2) * 5..(32 + cols / 2) * 5 {
+                        depth.as_mut_slice::<f32>(n)[y * w + x] = 0.0;
+                        rad.as_mut_slice::<[f32; 4]>(n)[y * w + x] = [1.0; 4];
+                    }
+                }
+            }
+            for _ in 0..12 {
+                // SAFETY: as above; every dispatch is waited for below.
+                unsafe { diffuse.as_mut_slice::<u32>(n).fill(0) };
+                state
+                    .record_radiance_keep(&runner, rad.bda, w as u32, h as u32, 0.4)
+                    .unwrap();
+                state
+                    .record_diffuse_resolve(
+                        &runner,
+                        diffuse.bda,
+                        depth.bda,
+                        w as u32,
+                        h as u32,
+                        0.4,
+                        false,
+                        0,
+                    )
+                    .unwrap();
+                runner.flush_batch().unwrap();
+            }
+            // SAFETY: as above.
+            let light =
+                unpack_rgb9e5(unsafe { diffuse.as_slice::<u32>(n) }[(h - 20) * w + w / 2])[1];
+            for b in [diffuse, depth, rad] {
+                runner.free_bda_buffer(b);
+            }
+            state.destroy(&runner);
+            light
+        };
+        let outdoors = lit_by(64, 18);
+        assert!((0.25..1.2).contains(&outdoors), "{outdoors} under the sky");
+        // 3% of the picture.
+        let share = (12 * 6) as f32 / (64 * 36) as f32;
+        let room = lit_by(12, 6);
+        assert!(room > 0.1 * share, "{room} from a window");
+        assert!(room < share, "{room} from a window that fills {share}");
+    }
+
+    /// Run G296: a corridor under lit tubes stayed dark. A small bright lamp
+    /// lights a room as a wide dim one that sends as much.
+    #[test]
+    fn a_small_bright_lamp_lights_as_much_as_a_wide_dim_one() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (320usize, 180usize);
+        let n = w * h;
+        // Five by five pixels a cell; the lamp fills `pixels` of each of 40.
+        let lit_by = |bright: f32, pixels: usize| {
+            let cfg = AmbientConfig {
+                mode: AmbientMode::Estimate { share: 1.0 },
+                ..Default::default()
+            };
+            let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+            state.floor_level = ambient_floor(None);
+            let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+            let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            let mut diffuse = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            // SAFETY: mapped; the GPU has nothing to do with them yet.
+            unsafe {
+                depth.as_mut_slice::<f32>(n).fill(0.05);
+                let seen = rad.as_mut_slice::<[f32; 4]>(n);
+                seen.fill([0.0, 0.0, 0.0, 1.0]);
+                for cell in 0..40 {
+                    for i in 0..pixels {
+                        let (x, y) = (60 + cell * 5 + i % 5, 20 + i / 5);
+                        seen[y * w + x] = [bright, bright, bright, 1.0];
+                    }
+                }
+            }
+            for _ in 0..3 {
+                // SAFETY: as above; every dispatch is waited for below.
+                unsafe { diffuse.as_mut_slice::<u32>(n).fill(0) };
+                state
+                    .record_radiance_keep(&runner, rad.bda, w as u32, h as u32, 0.4)
+                    .unwrap();
+                state
+                    .record_diffuse_resolve(
+                        &runner,
+                        diffuse.bda,
+                        depth.bda,
+                        w as u32,
+                        h as u32,
+                        0.4,
+                        false,
+                        0,
+                    )
+                    .unwrap();
+                runner.flush_batch().unwrap();
+            }
+            // SAFETY: as above.
+            let light = unpack_rgb9e5(unsafe { diffuse.as_slice::<u32>(n) }[n / 2 + w / 2])[1];
+            let lamps = state.returned_now()[3] - 1.0;
+            for b in [diffuse, depth, rad] {
+                runner.free_bda_buffer(b);
+            }
+            state.destroy(&runner);
+            (light, lamps)
+        };
+        let (dim, none) = lit_by(10.0, 20);
+        let (bright, lamps) = lit_by(200.0, 1);
+        assert!(dim > 1e-3 && none.abs() < 1e-5, "{dim} {none}");
+        assert!((bright / dim - 1.0).abs() < 0.03, "{bright} for {dim}");
+        assert!(lamps > 0.05, "{lamps} said of the lamps");
+    }
+
+    /// A bright strip high on the back wall, and a screen before that wall. The
+    /// floor at the foot of the screen does not see the strip; open floor as
+    /// far from it does.
+    #[test]
+    fn a_screen_keeps_the_lamp_from_the_floor_before_it() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (640usize, 360usize);
+        let n = w * h;
+        // As `seen_point`: the picture's height spans 0.8 at a depth of one.
+        let across = 0.8 / h as f32;
+        let ray = |x: usize, y: usize| {
+            (
+                (x as f32 + 0.5 - w as f32 * 0.5) * across,
+                (h as f32 * 0.5 - y as f32 - 0.5) * across,
+            )
+        };
+        let light = |near: bool, screen: bool| {
+            let mut cfg = AmbientConfig {
+                mode: AmbientMode::Estimate { share: 1.0 },
+                ..Default::default()
+            };
+            if !near {
+                // The one method that can leave the look out.
+                cfg.method = LightMethod::VisibilityBitmask;
+            }
+            let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+            state.near = near;
+            state.tan_y = 0.4;
+            let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+            let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            let mut diffuse = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+            // SAFETY: mapped; the GPU has nothing to do with them yet.
+            unsafe {
+                let d = depth.as_mut_slice::<f32>(n);
+                let seen = rad.as_mut_slice::<[f32; 4]>(n);
+                for y in 0..h {
+                    for x in 0..w {
+                        let (_, up) = ray(x, y);
+                        // Floor a metre down, wall at 6 m, screen at 4 m up to
+                        // eye level.
+                        let floor = if up < 0.0 { -1.0 / up } else { f32::MAX };
+                        let mut z = floor.min(6.0);
+                        if screen && up < 0.0 {
+                            z = z.min(4.0);
+                        }
+                        d[y * w + x] = 0.1 / z;
+                        let lamp = z == 6.0 && (1.2..1.8).contains(&(up * 6.0));
+                        let v = if lamp { 20.0 } else { 0.05 };
+                        seen[y * w + x] = [v, v, v, 1.0];
+                    }
+                }
+            }
+            for _ in 0..2 {
+                // SAFETY: as above; every dispatch is waited for below.
+                unsafe { diffuse.as_mut_slice::<u32>(n).fill(0) };
+                let (w, h) = (w as u32, h as u32);
+                state
+                    .record_radiance_keep(&runner, rad.bda, w, h, 0.4)
+                    .unwrap();
+                state
+                    .record_diffuse_resolve(&runner, diffuse.bda, depth.bda, w, h, 0.2, false, 0)
+                    .unwrap();
+                runner.flush_batch().unwrap();
+            }
+            // The floor 3.8 m away.
+            let y = h / 2 + (1.0 / 3.8 / across) as usize;
+            // SAFETY: as above.
+            let lit = unpack_rgb9e5(unsafe { diffuse.as_slice::<u32>(n) }[y * w + w / 2])[1];
+            for b in [diffuse, depth, rad] {
+                runner.free_bda_buffer(b);
+            }
+            state.destroy(&runner);
+            lit
+        };
+        // The half that looks away from the wall is not in the picture and
+        // stays lit by the estimate, so the screen cannot hide everything.
+        let kept = |near| light(near, true) / light(near, false);
+        let (now, before) = (kept(true), kept(false));
+        assert!(
+            now < 0.7 && 1.0 - now > 1.5 * (1.0 - before),
+            "{now}, {before} before"
+        );
     }
 
     fn looking(ahead: f32, x: f32) -> Camera {
@@ -2360,6 +3217,16 @@ mod live_fallback_tests {
         assert!(dark < 1e-3, "{dark} from a wall seen dark");
     }
 
+    /// Run G296: a room went dark in two minutes before a camera that stood.
+    #[test]
+    fn time_passes_for_the_store_only_while_the_camera_moves() {
+        let a = looking(1.0, 0.0);
+        assert!(!a.moved_from(&a, 0.03));
+        assert!(!looking(1.0, 0.002).moved_from(&a, 0.03), "it sways");
+        assert!(looking(1.0, 0.05).moved_from(&a, 0.03), "it walks");
+        assert!(looking(-1.0, 0.0).moved_from(&a, 0.03), "it turns");
+    }
+
     /// The record of run G295's cafe, as captured.
     #[test]
     fn the_titles_camera_record_is_read() {
@@ -2425,7 +3292,15 @@ mod live_fallback_tests {
             .record_diffuse_resolve(&runner, diffuse.bda, depth.bda, w, h, 0.1, false, 0)
             .unwrap();
         state
-            .record_reflect(&runner, seen.bda, 0, [w / 2, h / 2], depth.bda, [w, h])
+            .record_reflect(
+                &runner,
+                seen.bda,
+                0,
+                [w / 2, h / 2],
+                depth.bda,
+                [w, h],
+                SKY_KEPT,
+            )
             .unwrap();
         runner.flush_batch().unwrap();
         // SAFETY: as above.
@@ -2434,10 +3309,211 @@ mod live_fallback_tests {
         let low = out[n / 4 - (w / 4) as usize];
         assert!(low[1] > 0.004 && low[1] < 0.05, "{low:?}");
         assert_eq!(low[3], 0.5);
+
+        // Run G308's toilet: hits on screen. One that found nothing takes the
+        // light around, a dim and a bright one keep their bits.
+        let row = n / 4 - (w / 2) as usize;
+        let hits = [
+            [0.0, 0.0, 0.0, 0.5],
+            [0.1 * low[1]; 4],
+            [3.0, 2.0, 1.0, 0.5],
+        ];
+        // SAFETY: as above; the passes before are done.
+        unsafe { seen.as_mut_slice::<[f32; 4]>(n / 4)[row + 8..][..3].copy_from_slice(&hits) };
+        state
+            .record_reflect(
+                &runner,
+                seen.bda,
+                0,
+                [w / 2, h / 2],
+                depth.bda,
+                [w, h],
+                HITS_KEPT,
+            )
+            .unwrap();
+        runner.flush_batch().unwrap();
+        // SAFETY: as above.
+        let out = unsafe { &seen.as_slice::<[f32; 4]>(n / 4)[row + 8..][..3] };
+        assert!(out[0][1] > 0.004 && out[0][1] < 0.05, "{out:?}");
+        assert_eq!(out[1..], hits[1..]);
         for b in [rad, depth, diffuse, seen] {
             runner.free_bda_buffer(b);
         }
         state.destroy(&runner);
+    }
+
+    /// A dark floor before a wall that glows low down: what a rough floor
+    /// reflects comes from there, so it is brighter than what falls on it from all
+    /// around.
+    #[test]
+    fn a_rough_floor_reflects_the_wall_it_faces_the_eye_with() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (320u32, 180u32);
+        let n = (w * h) as usize;
+        let cfg = AmbientConfig {
+            mode: AmbientMode::Estimate { share: 1.0 },
+            specular: SpecularStandInConfig {
+                enabled: true,
+                room_share: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+        let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+        let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        let [mut diffuse, mut rough] =
+            [0; 2].map(|_| runner.alloc_bda_buffer((n * 4) as u64).unwrap());
+        // SAFETY: mapped buffers of these sizes, read after the flush.
+        unsafe {
+            diffuse.as_mut_slice::<u32>(n).fill(0);
+            rough.as_mut_slice::<u32>(n).fill(0);
+            let d = depth.as_mut_slice::<f32>(n);
+            let r = rad.as_mut_slice::<[f32; 4]>(n);
+            for y in 0..h as usize {
+                // The floor nears by one over the rows below the horizon.
+                let floor = 0.01 * (y as f32 - 89.5) / 20.0;
+                let glows = floor < 0.01 && y > 60;
+                for x in 0..w as usize {
+                    d[y * w as usize + x] = floor.max(0.01);
+                    r[y * w as usize + x] = [if glows { 1.0 } else { 0.02 }, 0.5, 0.5, 1.0];
+                }
+            }
+        }
+        state
+            .record_radiance_keep(&runner, rad.bda, w, h, 0.1)
+            .unwrap();
+        state
+            .record_diffuse_resolve(&runner, diffuse.bda, depth.bda, w, h, 0.1, false, 0)
+            .unwrap();
+        state
+            .record_rough(&runner, rough.bda, depth.bda, [w, h], false, 0.1)
+            .unwrap();
+        runner.flush_batch().unwrap();
+        let at = 170 * w as usize + 160;
+        // SAFETY: as above.
+        let [falls, reflected] =
+            [&diffuse, &rough].map(|b| unpack_rgb9e5(unsafe { b.as_slice::<u32>(n) }[at]));
+        eprintln!("falls on it {falls:?}, reflected {reflected:?}");
+        // No more than this: the points hold a mean and one direction.
+        assert!(falls[0] > 0.0 && reflected[0] > 1.05 * falls[0]);
+        // Green is even all around: a lobe's shape changes nothing.
+        assert!((reflected[1] / falls[1] - 1.0).abs() < 0.12);
+        for b in [rad, depth, diffuse, rough] {
+            runner.free_bda_buffer(b);
+        }
+        state.destroy(&runner);
+    }
+
+    /// A dark room with a white windscreen: the texel comes down to the light
+    /// around with its hue, one under the limit keeps its bits, and a NaN goes.
+    #[test]
+    fn resolved_reflections_are_held_to_the_light_around() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (320u32, 180u32);
+        let n = (w * h) as usize;
+        let cfg = AmbientConfig {
+            mode: AmbientMode::Estimate { share: 1.0 },
+            ..Default::default()
+        };
+        let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+        let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+        let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        let diffuse = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        let mut packed = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        let mut halves = runner.alloc_bda_buffer((n * 8) as u64).unwrap();
+        let sky = runner.alloc_bda_buffer(16).unwrap();
+        let (white, dim) = (pack_rgb9e5([8.0, 6.0, 4.0]), pack_rgb9e5([0.01; 3]));
+        // Halves: (NaN, 1, 1, 0.5) and (8, 8, 8, 0.5).
+        let (nan, bright) = ([0x3c00_7e00u32, 0x3800_3c00], [0x4800_4800u32, 0x3800_4800]);
+        // SAFETY: mapped buffers of these sizes, read after the flush.
+        unsafe {
+            rad.as_mut_slice::<[f32; 4]>(n)
+                .fill([0.02, 0.02, 0.02, 1.0]);
+            depth.as_mut_slice::<f32>(n).fill(0.01);
+            let p = packed.as_mut_slice::<u32>(n);
+            p.fill(white);
+            p[1] = dim;
+            let f = halves.as_mut_slice::<[u32; 2]>(n);
+            f.fill(bright);
+            f[0] = nan;
+        }
+        state
+            .record_radiance_keep(&runner, rad.bda, w, h, 0.1)
+            .unwrap();
+        state
+            .record_diffuse_resolve(&runner, diffuse.bda, depth.bda, w, h, 0.1, false, 0)
+            .unwrap();
+        for (buf, f16) in [(&packed, false), (&halves, true)] {
+            state
+                .record_limit(&runner, buf.bda, sky.bda, [w, h], f16)
+                .unwrap();
+        }
+        runner.flush_batch().unwrap();
+        // SAFETY: as above.
+        let out = unsafe { packed.as_slice::<u32>(n) };
+        let held = unpack_rgb9e5(out[0]);
+        assert!(held[0] > 0.005 && held[0] < 0.1, "{held:?}");
+        assert!((held[1] / held[0] - 0.75).abs() < 0.02, "{held:?}");
+        assert!((held[2] / held[0] - 0.5).abs() < 0.02, "{held:?}");
+        assert_eq!(out[1], dim);
+        // SAFETY: as above.
+        let out = unsafe { halves.as_slice::<[u32; 2]>(n) };
+        assert_eq!(out[0], [0, 0x3800_0000]);
+        assert!(out[1][0] & 0xffff < 0x3000, "{:x?}", out[1]);
+        assert_eq!(out[1][1] >> 16, 0x3800);
+
+        // Under an open sky the reflection keeps the sky's own light.
+        // SAFETY: as above.
+        unsafe {
+            let d = depth.as_mut_slice::<f32>(n);
+            d[..n / 2].fill(0.0);
+            rad.as_mut_slice::<[f32; 4]>(n)[..n / 2].fill([2.0, 3.0, 5.0, 1.0]);
+            packed
+                .as_mut_slice::<u32>(n)
+                .fill(pack_rgb9e5([2.0, 3.0, 5.0]));
+        }
+        // Twice: the first PLACE is what tells MEAN where the sky is.
+        for _ in 0..2 {
+            state
+                .record_radiance_keep(&runner, rad.bda, w, h, 1.0)
+                .unwrap();
+            state
+                .record_diffuse_resolve(&runner, diffuse.bda, depth.bda, w, h, 1.0, false, 0)
+                .unwrap();
+        }
+        state
+            .record_limit(&runner, packed.bda, sky.bda, [w, h], false)
+            .unwrap();
+        runner.flush_batch().unwrap();
+        // SAFETY: as above.
+        let seen = unpack_rgb9e5(unsafe { packed.as_slice::<u32>(n) }[n - 1]);
+        assert!(seen[2] > 4.9, "{seen:?}");
+
+        for b in [rad, depth, diffuse, packed, halves, sky] {
+            runner.free_bda_buffer(b);
+        }
+        state.destroy(&runner);
+    }
+
+    #[test]
+    fn reflection_resolves_are_known_and_the_switch_turns_it_off() {
+        for name in [
+            "CS_TemporalResolve2_Opaque_FrameStatistics",
+            "CS_TemporalResolve1_Alpha",
+        ] {
+            assert_eq!(classify_pass_name(name), AmbientPassKind::ReflectionResolve);
+        }
+        assert_eq!(
+            classify_pass_name("CS_TemporalResolve2_Water"),
+            AmbientPassKind::Other
+        );
+        assert!(reflection_limit_on(None) && reflection_limit_on(Some("1")));
+        assert!(!reflection_limit_on(Some(" 0 ")) && !reflection_limit_on(Some("off")));
     }
 
     #[test]

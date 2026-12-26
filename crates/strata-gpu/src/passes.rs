@@ -515,7 +515,37 @@ pub fn ambient_clamp_push(
     p
 }
 
-/// Push-constant payload (120 bytes) for `ambient_fallback.slang`.
+/// Push constants of `reflection_limit.slang`.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionLimitParams {
+    pub src_addr: u64,
+    pub cells_addr: u64,
+    pub points_addr: u64,
+    pub sky_addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mode: u32,
+    pub rgba16f: bool,
+    pub multiple: f32,
+    pub carry: f32,
+}
+
+pub fn reflection_limit_push(params: ReflectionLimitParams) -> Vec<u8> {
+    let mut p = Vec::with_capacity(56);
+    push_u64(&mut p, params.src_addr);
+    push_u64(&mut p, params.cells_addr);
+    push_u64(&mut p, params.points_addr);
+    push_u64(&mut p, params.sky_addr);
+    push_u32(&mut p, params.width);
+    push_u32(&mut p, params.height);
+    push_u32(&mut p, params.mode);
+    push_u32(&mut p, u32::from(params.rgba16f));
+    push_f32(&mut p, params.multiple);
+    push_f32(&mut p, params.carry);
+    p
+}
+
+/// Push-constant payload (128 bytes) for `ambient_fallback.slang`.
 #[derive(Debug, Clone, Copy)]
 pub struct AmbientFallbackParams {
     pub src_addr: u64,
@@ -542,10 +572,11 @@ pub struct AmbientFallbackParams {
     pub pre: f32,
     pub albedo_addr: u64,
     pub store_addr: u64,
+    pub marks_addr: u64,
 }
 
 pub fn ambient_fallback_push(params: AmbientFallbackParams) -> Vec<u8> {
-    let mut p = Vec::with_capacity(120);
+    let mut p = Vec::with_capacity(128);
     push_u64(&mut p, params.src_addr);
     push_u64(&mut p, params.depth_addr);
     push_u64(&mut p, params.cells_addr);
@@ -570,6 +601,7 @@ pub fn ambient_fallback_push(params: AmbientFallbackParams) -> Vec<u8> {
     push_f32(&mut p, params.pre);
     push_u64(&mut p, params.albedo_addr);
     push_u64(&mut p, params.store_addr);
+    push_u64(&mut p, params.marks_addr);
     p
 }
 
@@ -1046,6 +1078,58 @@ impl ComputeRunner {
         self.deferrable(|| self.dispatch_internal_spirv_hashed(*hash, words, &pc, groups))
     }
 
+    /// Dispatch a pass of `light_field.slang` (its FIELD_PASS), recorded like
+    /// the ambient passes.
+    pub(crate) fn light_field_dispatch(
+        &self,
+        pass: usize,
+        push: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        const PASSES: usize = strata_runtime_shaders::LIGHT_FIELD_SPV.len();
+        static CACHED: [std::sync::OnceLock<(u64, Vec<u32>)>; PASSES] =
+            [const { std::sync::OnceLock::new() }; PASSES];
+        let (hash, words) = CACHED[pass].get_or_init(|| {
+            let w = spirv_words(strata_runtime_shaders::LIGHT_FIELD_SPV[pass]);
+            (crate::runner::spirv_hash(&w), w)
+        });
+        self.deferrable(|| self.dispatch_internal_spirv_hashed(*hash, words, push, groups))
+    }
+
+    /// Dispatch a pass of `light_trace.slang` (its LIGHT_PASS), recorded like
+    /// the ambient passes.
+    pub fn light_trace_dispatch(
+        &self,
+        pass: usize,
+        params: AmbientFallbackParams,
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        const PASSES: usize = strata_runtime_shaders::LIGHT_TRACE_SPV.len();
+        static CACHED: [std::sync::OnceLock<(u64, Vec<u32>)>; PASSES] =
+            [const { std::sync::OnceLock::new() }; PASSES];
+        let (hash, words) = CACHED[pass].get_or_init(|| {
+            let w = spirv_words(strata_runtime_shaders::LIGHT_TRACE_SPV[pass]);
+            (crate::runner::spirv_hash(&w), w)
+        });
+        let pc = ambient_fallback_push(params);
+        self.deferrable(|| self.dispatch_internal_spirv_hashed(*hash, words, &pc, groups))
+    }
+
+    /// Dispatch `reflection_limit.slang`, recorded like the ambient passes.
+    pub fn reflection_limit_dispatch(
+        &self,
+        params: ReflectionLimitParams,
+        groups: [u32; 3],
+    ) -> Result<(), GpuError> {
+        static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+        let (hash, words) = CACHED.get_or_init(|| {
+            let w = spirv_words(strata_runtime_shaders::REFLECTION_LIMIT_SPV);
+            (crate::runner::spirv_hash(&w), w)
+        });
+        let pc = reflection_limit_push(params);
+        self.deferrable(|| self.dispatch_internal_spirv_hashed(*hash, words, &pc, groups))
+    }
+
     /// Dispatch `overlay_hud.slang` to composite the performance HUD onto an RGBA8 BDA framebuffer.
     #[allow(clippy::too_many_arguments)]
     pub fn overlay_hud_gpu(
@@ -1391,11 +1475,12 @@ mod tests {
                     pre: 1.0,
                     albedo_addr: 5,
                     store_addr: 6,
+                    marks_addr: 7,
                 })
                 .len(),
                 &[
                     0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92,
-                    96, 100, 104, 112,
+                    96, 100, 104, 112, 120,
                 ],
             ),
             (

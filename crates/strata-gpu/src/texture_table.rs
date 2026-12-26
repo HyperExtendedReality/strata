@@ -22,8 +22,8 @@ use super::*;
 use crate::runner::BdaBuffer;
 use crate::shared_images::NULL_SLOT;
 use strata_shader::resource::dynamic::{
-    BANKS, CELLS, GROUP, GROUP_BYTES, GROUPS, HEADER, MAX_REQUESTS, PROBES, RECORD, REQUEST_BYTES,
-    REQUESTED, REQUESTED_BITS, REQUESTS, STORAGE, bank_of, hash, tag,
+    ASK, BANKS, CELLS, GROUP, GROUP_BYTES, GROUPS, HEADER, MAX_REQUESTS, PROBES, RECORD,
+    REQUEST_BYTES, REQUESTED, REQUESTED_BITS, REQUESTS, STORAGE, bank_of, hash, tag,
 };
 use strata_shader::resource::{DYN_SLOTS, TABLE_SLOTS};
 use strata_shader::spirv::IMAGE_DIMS;
@@ -38,12 +38,33 @@ const _: () = assert!(MAX_ENTRIES <= (GROUPS * CELLS * 3 / 8) as usize);
 /// about 10 us, and at one round a ms they were a sixth of the time.
 const TURN_EVERY: Duration = Duration::from_millis(16);
 const TURNS: usize = 16;
+/// How often the entries whose memory the title wrote are looked at. It
+/// writes near the same ones all the time, and the watch sees 64 KiB blocks:
+/// at once a millisecond that was 770 entries a frame of a still scene, all
+/// but a few unchanged (run G301).
+const WRITTEN_EVERY: Duration = Duration::from_millis(16);
 /// Copies of the table alive at most.
 const MAX_COPIES: usize = 24;
 /// Times an entry's image is filled again, with nobody asking for the T#,
 /// before the entry goes: one of memory long given to something else would
 /// be copied for ever. It is this many times more each time it comes back.
 const REFILLS: u32 = 4;
+/// How often, and for how long, images are made for T#s no shader asked for
+/// yet, and how many new ones wait for it at most.
+const SOON_EVERY: Duration = Duration::from_millis(16);
+const SOON_FOR: Duration = Duration::from_millis(3);
+const SOON_MOST: usize = 4096;
+/// An entry whose T# the title gave other levels goes after this long: a
+/// shader that still reads the old one asks for it.
+const LEAVES_AFTER: Duration = Duration::from_secs(1);
+
+/// An entry on its way out goes when no shader asked for it for this long, in
+/// at least so many submissions done (a frame has some 30). Until then it is
+/// read as before: dropped at once, one still in use read as black for the two
+/// or three frames until it was back, again and again (run G307: 50 in 15 s
+/// of a scene standing still).
+const UNASKED_FOR: Duration = Duration::from_secs(3);
+const UNASKED_SUBMISSIONS: u64 = 120;
 
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -54,11 +75,22 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Descriptors a draw named by number, new or changed ([`TextureCache::lookup_picked`]).
+static PICKED: AtomicU64 = AtomicU64::new(0);
+/// Of those asked for, the ones that had been given up.
+static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
+/// Entries given up as filled again too often.
+static REFILLED_OUT: AtomicU64 = AtomicU64::new(0);
+/// Entries on their way out that a shader still used, and so stay.
+static KEPT: AtomicU64 = AtomicU64::new(0);
+/// Looks at what was written that could only say "all memory".
+static ALL_MEMORY: AtomicU64 = AtomicU64::new(0);
 
 /// Entries now, then since the last call: T#s shaders asked for, entries
 /// looked at again, copies of the table made, entries dropped; and
-/// of the entries looked at, those touched and those whose memory was written.
-pub fn lookup_counts() -> [u64; 7] {
+/// of the entries looked at, those touched and those whose memory was written;
+/// then the times all memory was looked at again.
+pub fn lookup_counts() -> [u64; 8] {
     [
         ENTRIES.load(Relaxed),
         ASKED.swap(0, Relaxed),
@@ -67,7 +99,15 @@ pub fn lookup_counts() -> [u64; 7] {
         DROPPED.swap(0, Relaxed),
         TOUCHED.swap(0, Relaxed),
         WRITTEN.swap(0, Relaxed),
+        ALL_MEMORY.swap(0, Relaxed),
     ]
+}
+
+/// Since the last call: T#s asked for that had been given up, entries given
+/// up as filled again too often, entries on their way out found in use, and
+/// descriptors draws named by number.
+pub fn lookup_losses() -> [u64; 4] {
+    [&ASKED_AGAIN, &REFILLED_OUT, &KEPT, &PICKED].map(|n| n.swap(0, Relaxed))
 }
 
 /// Where a draw's shaders read the table: the uniform block holding its
@@ -99,6 +139,13 @@ struct Held {
     freed: bool,
     /// It went before and a shader asked for it again.
     returned: bool,
+    /// It reads the image of its texture's other levels, its own not made.
+    stand_in: bool,
+    /// On its way out ([`LookupTable::retire`]): the submission being made
+    /// then.
+    retired: Option<u64>,
+    /// Something happened to its memory since.
+    stale: bool,
     age: u64,
 }
 
@@ -121,7 +168,7 @@ impl Held {
     fn worth(&self) -> Worth {
         if self.slot == NULL_SLOT && !self.waiting {
             Worth::Nothing
-        } else if self.freed {
+        } else if self.freed || self.retired.is_some() {
             Worth::Freed
         } else if self.returned {
             Worth::InUse
@@ -173,17 +220,29 @@ pub(super) struct LookupTable {
     /// `held` is not walked for them (run G279: once a ms, a tenth of the
     /// time).
     waiting: Vec<u32>,
-    /// Entries by memory: start, end, index; and the largest end so far.
-    ranges: Vec<(u64, u64, u32)>,
+    /// Entries by memory, and the largest end so far.
+    ranges: Vec<Row>,
     ends: Vec<u64>,
+    /// The largest end in each [`BLOCK_ROWS`] rows of `ranges`: a search
+    /// passes over the blocks that end before what it looks for.
+    blocks: Vec<u64>,
+    /// The other list of the two that take turns as the cache's `touched`.
+    spare: Vec<(u64, u64)>,
+    /// Room for the ranges of the images being drawn to.
+    later: Vec<(u64, u64)>,
     ranges_stale: bool,
+    /// Entries made since `ranges` was last brought up to date.
+    fresh: Vec<u32>,
     /// Descriptor tables entered: their dwords then, and `drops` then.
     tables: HashMap<(u64, u32), ([u32; 8 * TABLE_SLOTS as usize], u64)>,
+    /// The same of single descriptors ([`TextureCache::lookup_picked`]).
+    picked: HashMap<(u64, u32), ([u32; 8], u64)>,
     drops: u64,
     age: u64,
     /// Whose turn it is, and since when.
     turn: usize,
     turn_at: Instant,
+    written_at: Instant,
     /// When the entries waiting for an upload were last looked at.
     waited_at: Instant,
     /// When entries last went for want of memory.
@@ -192,6 +251,14 @@ pub(super) struct LookupTable {
     changes: u64,
     changed: Vec<(u64, u64)>,
     named_full: bool,
+    /// T#s to make images for ([`TextureCache::enter_written`]).
+    soon: std::collections::VecDeque<Key>,
+    soon_at: Instant,
+    /// Entries whose T# was written over, and when.
+    leaving: std::collections::VecDeque<(Instant, Key)>,
+    /// Entries on their way out: since when, and since which submission.
+    retired: std::collections::VecDeque<(Instant, u64, Key)>,
+    heaps: super::heaps::HeapWatch,
 }
 
 // SAFETY: the mappings live as long as the buffers, and the table is used by
@@ -229,17 +296,28 @@ impl LookupTable {
             waiting: Vec::new(),
             ranges: Vec::new(),
             ends: Vec::new(),
+            blocks: Vec::new(),
+            spare: Vec::new(),
+            later: Vec::new(),
             ranges_stale: false,
+            fresh: Vec::new(),
             tables: HashMap::default(),
+            picked: HashMap::default(),
             drops: 0,
             age: 0,
             turn: 0,
             turn_at: Instant::now(),
+            written_at: Instant::now(),
             waited_at: Instant::now(),
             relieved: Instant::now(),
             changes: 0,
             changed: Vec::new(),
             named_full: false,
+            soon: Default::default(),
+            soon_at: Instant::now(),
+            leaving: Default::default(),
+            retired: Default::default(),
+            heaps: super::heaps::HeapWatch::new(),
         };
         t.add_copy(runner)?;
         t.fill_copy(0);
@@ -422,6 +500,125 @@ impl LookupTable {
         keys
     }
 
+    /// Entry `i` goes unless a shader still uses it: it is read as it is, and
+    /// shaders that do are to ask for it ([`ASK`]).
+    fn retire(&mut self, runner: &ComputeRunner, i: u32) -> Result<(), GpuError> {
+        let Some(h) = &mut self.held[i as usize] else {
+            return Ok(());
+        };
+        if h.retired.is_some() {
+            return Ok(());
+        }
+        let Some(at) = h.cell.filter(|_| h.slot > NULL_SLOT) else {
+            return self.drop_entry(runner, i);
+        };
+        let mark = runner.submission_mark();
+        h.retired = Some(mark);
+        let (key, slot) = (h.key, h.slot);
+        self.retired.push_back((Instant::now(), mark, key));
+        // The same image: work recorded earlier may see it.
+        self.put(at + 4 * CELLS, slot | ASK);
+        Ok(())
+    }
+
+    /// Entry `i` was filled again more than `limit` times with nobody asking.
+    fn give_up(&mut self, runner: &ComputeRunner, i: u32, limit: u32) -> Result<(), GpuError> {
+        let Some(h) = &self.held[i as usize] else {
+            return Ok(());
+        };
+        if self.refills.len() >= 65_536 {
+            self.refills.clear();
+        }
+        self.refills.insert(h.key, limit.saturating_mul(16));
+        REFILLED_OUT.fetch_add(1, Relaxed);
+        self.retire(runner, i)
+    }
+
+    /// Entry `i` is in use after all. Whether it has to be looked at.
+    fn keep(&mut self, i: u32) -> bool {
+        let Some(h) = &mut self.held[i as usize] else {
+            return false;
+        };
+        h.refills = 0;
+        h.freed = false;
+        if h.retired.take().is_none() {
+            return false;
+        }
+        KEPT.fetch_add(1, Relaxed);
+        let stale = std::mem::take(&mut h.stale);
+        if let Some(at) = h.cell {
+            let slot = h.slot;
+            self.put(at + 4 * CELLS, slot);
+        }
+        stale
+    }
+
+    /// Drops the entries on their way out nobody asked for.
+    fn drop_unasked(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
+        while let Some(&(at, mark, key)) = self.retired.front() {
+            let i = self.by_key.get(&key).copied().filter(|&i| {
+                self.held[i as usize]
+                    .as_ref()
+                    .is_some_and(|h| h.retired == Some(mark))
+            });
+            if let Some(i) = i {
+                let last = mark + UNASKED_SUBMISSIONS;
+                if at.elapsed() < UNASKED_FOR
+                    || runner.submission_mark() <= last
+                    || !runner.submissions_done_before(last + 1)
+                {
+                    break;
+                }
+                self.drop_entry(runner, i)?;
+            }
+            self.retired.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Enters `key` with the image entry `old` reads, if it reads one.
+    fn stand_in(&mut self, runner: &ComputeRunner, old: u32, key: Key) {
+        let Some(h) = &self.held[old as usize] else {
+            return;
+        };
+        let (slot, range) = (h.slot, h.range);
+        let dim = IMAGE_DIMS[key.0 as usize];
+        if self.by_key.len() >= MAX_ENTRIES
+            || h.waiting
+            || slot == NULL_SLOT
+            || !runner.shared.as_ref().is_some_and(|s| s.again(dim, slot))
+        {
+            return;
+        }
+        let cell = self.cell(&key);
+        let i = self.free.pop().unwrap_or_else(|| {
+            self.held.push(None);
+            self.held.len() as u32 - 1
+        });
+        self.age += 1;
+        self.held[i as usize] = Some(Held {
+            key,
+            cell,
+            slot,
+            range,
+            own: false,
+            waiting: false,
+            refills: 0,
+            freed: false,
+            returned: self.went.remove(&key),
+            stand_in: true,
+            retired: None,
+            stale: false,
+            age: self.age,
+        });
+        self.by_key.insert(key, i);
+        self.fresh.push(i);
+        self.ranges_stale = true;
+        if let Some(at) = cell {
+            self.fill(at, &key, slot);
+        }
+    }
+
     /// Entry `i` goes.
     fn drop_entry(&mut self, runner: &ComputeRunner, i: u32) -> Result<(), GpuError> {
         if self.held[i as usize].is_none() {
@@ -461,6 +658,9 @@ impl LookupTable {
             }
         }
         self.turn = 0;
+        // Every index changed: all rows are made anew.
+        self.ranges.clear();
+        self.fresh = (0..self.held.len() as u32).collect();
         self.ranges_stale = true;
     }
 
@@ -502,31 +702,14 @@ impl LookupTable {
     /// The entries whose memory overlaps `base..base + len`, into `out`.
     fn over(&mut self, base: u64, len: u64, out: &mut Vec<u32>) {
         if std::mem::take(&mut self.ranges_stale) {
-            self.ranges.clear();
-            self.ranges.extend(
-                self.held
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, h)| h.as_ref().map(|h| (h.range.0, h.range.1, i as u32))),
-            );
-            self.ranges.sort_unstable();
-            self.ends.clear();
-            let mut most = 0;
-            for r in &self.ranges {
-                most = most.max(r.1);
-                self.ends.push(most);
-            }
+            let held = &self.held;
+            refresh_rows(&mut self.ranges, &mut self.ends, &mut self.fresh, |i| {
+                let h = held.get(i as usize)?.as_ref()?;
+                Some((h.range.0, h.range.1, h.age))
+            });
+            block_ends(&self.ranges, &mut self.blocks);
         }
-        let end = base.saturating_add(len.max(1));
-        let n = self.ranges.partition_point(|r| r.0 < end);
-        for i in (0..n).rev() {
-            if self.ends[i] <= base {
-                break;
-            }
-            if self.ranges[i].1 > base {
-                out.push(self.ranges[i].2);
-            }
-        }
+        rows_over(&self.ranges, &self.ends, &self.blocks, base, len, out);
     }
 
     fn free_buffers(self, runner: &ComputeRunner) {
@@ -564,6 +747,110 @@ fn note_touched(touched: &mut Vec<(u64, u64)>, base: u64, len: u64) {
     touched.push((base, len));
 }
 
+/// An entry's memory: start, end, index, and the entry's `age`, which no
+/// other entry has.
+type Row = (u64, u64, u32, u64);
+
+/// Brings `rows`, in order of their starts, and `ends`, the largest end up
+/// to each, up to date: rows of entries that went leave, the others take the
+/// entry's end (an entry's start never changes), and those of the entries in
+/// `fresh` come in. Sorting all of them again at every change was a twentieth
+/// of the replay thread with 47,000 entries (run G295).
+fn refresh_rows(
+    rows: &mut Vec<Row>,
+    ends: &mut Vec<u64>,
+    fresh: &mut Vec<u32>,
+    entry: impl Fn(u32) -> Option<(u64, u64, u64)>,
+) {
+    rows.retain_mut(|r| match entry(r.2) {
+        Some((_, end, age)) if age == r.3 => {
+            r.1 = end;
+            true
+        }
+        _ => false,
+    });
+    if !fresh.is_empty() {
+        fresh.sort_unstable();
+        fresh.dedup();
+        let old = rows.len();
+        for i in fresh.drain(..) {
+            if let Some((start, end, age)) = entry(i) {
+                rows.push((start, end, i, age));
+            }
+        }
+        rows[old..].sort_unstable_by_key(|r| r.0);
+        // Two ordered runs: the stable sort merges them.
+        rows.sort_by_key(|r| r.0);
+    }
+    ends.clear();
+    let mut most = 0;
+    ends.extend(rows.iter().map(|r| {
+        most = most.max(r.1);
+        most
+    }));
+}
+
+const BLOCK_ROWS: usize = 64;
+
+fn block_ends(rows: &[Row], blocks: &mut Vec<u64>) {
+    blocks.clear();
+    blocks.extend(
+        rows.chunks(BLOCK_ROWS)
+            .map(|c| c.iter().fold(0, |most, r| most.max(r.1))),
+    );
+}
+
+/// The index of each row that overlaps `base..base + len`, the last first,
+/// into `out`. One entry of a gigabyte early in the list (junk words name
+/// such) keeps `ends` high for all that follow, and each search then walked
+/// every row: a block none of whose rows reaches `base` is passed over.
+fn rows_over(rows: &[Row], ends: &[u64], blocks: &[u64], base: u64, len: u64, out: &mut Vec<u32>) {
+    let end = base.saturating_add(len.max(1));
+    let mut i = rows.partition_point(|r| r.0 < end);
+    while i > 0 && ends[i - 1] > base {
+        let block = (i - 1) / BLOCK_ROWS;
+        let first = block * BLOCK_ROWS;
+        if blocks[block] > base {
+            out.extend(
+                rows[first..i]
+                    .iter()
+                    .rev()
+                    .filter(|r| r.1 > base)
+                    .map(|r| r.2),
+            );
+        }
+        i = first;
+    }
+}
+
+/// Moves the ranges of the images being drawn to (those starting at `bases`)
+/// from `touched` to `later`, each once. Every draw of a pass touches all its
+/// targets again: kept as often as that, the list was thousands long by the
+/// end of a pass of a thousand draws, and each draw went through it.
+fn set_aside(touched: &mut Vec<(u64, u64)>, bases: &[u64], later: &mut Vec<(u64, u64)>) {
+    touched.retain(|r| {
+        let target = bases.contains(&r.0);
+        if target && !later.contains(r) {
+            later.push(*r);
+        }
+        !target
+    });
+}
+
+/// Sorts `ranges` and makes one of those that overlap or touch: a row
+/// overlaps one of the result exactly where it overlapped one of `ranges`.
+fn unite(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, kept| {
+        let kept_end = kept.0.saturating_add(kept.1.max(1));
+        if next.0 > kept_end {
+            return false;
+        }
+        kept.1 = kept_end.max(next.0.saturating_add(next.1.max(1))) - kept.0;
+        true
+    });
+}
+
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Relaxed)
@@ -597,12 +884,111 @@ impl TextureCache {
         };
         let mut done = Ok(());
         for key in t.take() {
+            if !t.by_key.contains_key(&key)
+                && (t.went.contains(&key) || t.refills.contains_key(&key))
+            {
+                ASKED_AGAIN.fetch_add(1, Relaxed);
+            }
             if done.is_ok() {
                 done = self.enter(runner, read, &mut t, key);
             }
         }
+        if done.is_ok() {
+            done = self.enter_written(runner, read, &mut t);
+        }
         self.lookup = Some(t);
         done
+    }
+
+    /// Takes in the streamed T#s the title put in its descriptor heaps since
+    /// the last look ([`super::heaps`]), before a shader asks for them. One
+    /// that names a texture in use by other levels reads the image that is
+    /// there until its own is made; the images are made in turn, for a share
+    /// of the time ([`SOON_FOR`]).
+    fn enter_written(
+        &mut self,
+        runner: &ComputeRunner,
+        read: ReadFn<'_>,
+        t: &mut LookupTable,
+    ) -> Result<(), GpuError> {
+        for c in t.heaps.due(read) {
+            if !super::heaps::streamed(&c.is)
+                || null(&c.is)
+                || super::implausible_sampled_t(&c.is).is_some()
+            {
+                continue;
+            }
+            let new = t.heaps.first_sight(&c.is);
+            let mut replaced = false;
+            if super::heaps::same_but_levels(&c.was, &c.is) {
+                for bank in (0..BANKS).filter(|&b| b != STORAGE) {
+                    let Some(&old) = t.by_key.get(&(bank, c.was)) else {
+                        continue;
+                    };
+                    replaced = true;
+                    if let Some(h) = &mut t.held[old as usize] {
+                        h.freed = true;
+                    }
+                    t.leaving.push_back((Instant::now(), (bank, c.was)));
+                    let key = (bank, c.is);
+                    if t.by_key.contains_key(&key) {
+                        // In use again.
+                        self.enter(runner, read, t, key)?;
+                    } else {
+                        super::heaps::entered(true);
+                        t.stand_in(runner, old, key);
+                        t.soon.push_back(key);
+                    }
+                }
+            }
+            if replaced || !new {
+                continue;
+            }
+            let dim = match ImageDescriptor::decode(c.is).kind {
+                ImageKind::Tex2D => strata_shader::resource::ImageDim::D2,
+                ImageKind::Tex2DArray => strata_shader::resource::ImageDim::D2Array,
+                _ => continue,
+            };
+            if self.pressure || t.by_key.len() >= MAX_ENTRIES / 4 * 3 || t.soon.len() >= SOON_MOST {
+                super::heaps::passed_over();
+                continue;
+            }
+            t.soon.push_back((bank_of(dim), c.is));
+        }
+        let now = Instant::now();
+        if now.duration_since(t.soon_at) < SOON_EVERY {
+            return Ok(());
+        }
+        while let Some(&(at, key)) = t.leaving.front()
+            && now.duration_since(at) >= LEAVES_AFTER
+        {
+            t.leaving.pop_front();
+            if let Some(&i) = t.by_key.get(&key)
+                && t.held[i as usize].as_ref().is_some_and(|h| h.freed)
+            {
+                t.retire(runner, i)?;
+            }
+        }
+        t.drop_unasked(runner)?;
+        while let Some(key) = t.soon.pop_front() {
+            match t.by_key.get(&key).copied() {
+                Some(i) => {
+                    let h = t.held[i as usize].as_ref();
+                    if h.is_some_and(|h| h.stand_in && !h.freed) {
+                        self.check_entry(runner, read, t, i)?;
+                    }
+                }
+                None => {
+                    super::heaps::entered(false);
+                    self.enter(runner, read, t, key)?;
+                }
+            }
+            if now.elapsed() >= SOON_FOR {
+                break;
+            }
+        }
+        t.soon_at = Instant::now();
+        Ok(())
     }
 
     /// Enters the T#s among `words`, the descriptor table at `addr` a shader
@@ -636,6 +1022,47 @@ impl TextureCache {
         }
         self.lookup = Some(t);
         done
+    }
+
+    /// Enters T# `t`, which stands at `addr` and the next draw's shader will
+    /// pick by a number the host read too. (Left to the shader to ask for, a
+    /// material not seen before is black for its first two or three frames:
+    /// the doors and windows of run G311, metal of no colour.)
+    pub fn lookup_picked(
+        &mut self,
+        runner: &ComputeRunner,
+        read: ReadFn<'_>,
+        dim: ImageDim,
+        addr: u64,
+        t: &[u32; 8],
+    ) -> Result<(), GpuError> {
+        let mut table = self.lookup.take().expect("after lookup_begin");
+        let at = (addr, bank_of(dim));
+        let mut done = Ok(());
+        if table.picked.get(&at) != Some(&(*t, table.drops)) {
+            if !null(t) && super::implausible_sampled_t(t).is_none() {
+                PICKED.fetch_add(1, Relaxed);
+                done = self.enter(runner, read, &mut table, (at.1, *t));
+            }
+            if table.picked.len() >= 1 << 16 {
+                table.picked.clear();
+            }
+            let drops = table.drops;
+            table.picked.insert(at, (*t, drops));
+        }
+        self.lookup = Some(table);
+        done
+    }
+
+    /// Puts every entry on its way out (tests).
+    #[doc(hidden)]
+    pub fn retire_looked_up(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
+        if let Some(t) = &mut self.lookup {
+            for i in 0..t.held.len() as u32 {
+                t.retire(runner, i)?;
+            }
+        }
+        Ok(())
     }
 
     /// What a shader that looks T# `words` up gets (captures).
@@ -698,11 +1125,11 @@ impl TextureCache {
             return Ok(());
         }
         if let Some(&i) = t.by_key.get(&key) {
-            if let Some(h) = &mut t.held[i as usize] {
-                h.refills = 0;
-                h.freed = false;
-            }
-            return Ok(());
+            return if t.keep(i) {
+                self.check_entry(runner, read, t, i)
+            } else {
+                Ok(())
+            };
         }
         if t.by_key.len() >= MAX_ENTRIES {
             t.drop_least(runner, 8)?;
@@ -731,9 +1158,13 @@ impl TextureCache {
             refills: 0,
             freed: false,
             returned: t.went.remove(&key),
+            stand_in: false,
+            retired: None,
+            stale: false,
             age: t.age,
         });
         t.by_key.insert(key, i);
+        t.fresh.push(i);
         t.ranges_stale = true;
         self.check_entry(runner, read, t, i)
     }
@@ -746,16 +1177,20 @@ impl TextureCache {
         t: &mut LookupTable,
         i: u32,
     ) -> Result<(), GpuError> {
-        let Some(h) = &t.held[i as usize] else {
+        let Some(h) = &mut t.held[i as usize] else {
             return Ok(());
         };
+        h.stand_in = false;
         CHECKS.fetch_add(1, Relaxed);
         let (bank, words) = h.key;
         let dim = IMAGE_DIMS[bank as usize];
         let new = h.slot == 0;
         let k = key(&words, None);
-        // Its image was evicted: made again only if a shader still asks.
-        if h.own && !self.textures.contains_key(&k) {
+        // Its image was evicted: made again at once while there is room (the
+        // shaders that read it would show black first), else only if a shader
+        // still asks.
+        let evicted = h.own && !self.textures.contains_key(&k);
+        if evicted && (self.pressure || h.freed || h.retired.is_some()) {
             return t.drop_entry(runner, i);
         }
         let state = |e: &Entry| (e.reuploads, e.wb_synced_gen);
@@ -767,22 +1202,16 @@ impl TextureCache {
         let view = if null(&words) || junk.is_some() {
             None
         } else {
-            self.texture_dim(runner, words, false, dim, read).ok()
+            self.sampled_view(runner, words, dim, read, false).ok()
         };
         let entry = self.textures.get(&k);
-        let filled = before.is_some() && entry.map(state) != before;
+        let filled = evicted || before.is_some() && entry.map(state) != before;
         let limit = *t.refills.get(&(bank, words)).unwrap_or(&REFILLS);
         let h = t.held[i as usize].as_mut().expect("checked above");
         if filled {
             h.refills += 1;
-            if h.refills > limit {
-                if t.refills.len() >= 65_536 {
-                    t.refills.clear();
-                }
-                t.refills.insert((bank, words), limit.saturating_mul(16));
-                return t.drop_entry(runner, i);
-            }
         }
+        let too_often = filled && h.refills > limit;
         h.own = entry.is_some();
         let was_waiting =
             std::mem::replace(&mut h.waiting, entry.is_some_and(|e| e.pending.is_some()));
@@ -819,18 +1248,31 @@ impl TextureCache {
             if let Some(s) = &runner.shared {
                 s.release(runner, dim, slot);
             }
-            return Ok(());
+            return if too_often {
+                t.give_up(runner, i, limit)
+            } else {
+                Ok(())
+            };
         }
         // Better than a placeholder for the draws before too.
         if !new && !was_waiting && old != NULL_SLOT {
             t.fork(runner)?;
         }
-        t.held[i as usize].as_mut().expect("checked above").slot = slot;
+        let h = t.held[i as usize].as_mut().expect("checked above");
+        h.slot = slot;
+        let ask = if h.retired.is_some() && slot > NULL_SLOT {
+            ASK
+        } else {
+            0
+        };
         if let Some(at) = at {
-            t.fill(at, &(bank, words), slot);
+            t.fill(at, &(bank, words), slot | ask);
         }
         if let Some(s) = &runner.shared {
             s.release(runner, dim, old);
+        }
+        if too_often {
+            return t.give_up(runner, i, limit);
         }
         Ok(())
     }
@@ -867,24 +1309,29 @@ impl TextureCache {
                 h.freed = true;
             }
         }
-        let bases: Vec<u64> = targets
-            .iter()
-            .map(|w| ImageDescriptor::decode(*w).base_address)
-            .collect();
-        let mut later = Vec::new();
+        let mut bases = [0u64; 16];
+        let bases = {
+            let n = targets.len().min(bases.len());
+            for (b, w) in bases.iter_mut().zip(targets) {
+                *b = ImageDescriptor::decode(*w).base_address;
+            }
+            &bases[..n]
+        };
+        let mut later = std::mem::take(&mut t.later);
         let mut again: Vec<u32> = Vec::new();
         // Checking an entry may drop another's image.
         for round in 0..4 {
-            let mut touched = std::mem::take(&mut self.touched);
-            touched.sort_unstable();
-            touched.dedup();
-            for (base, len) in touched {
-                if bases.contains(&base) {
-                    later.push((base, len));
-                } else {
-                    t.over(base, len, &mut again);
-                }
+            // The two lists keep their room: a new one at each draw grew
+            // by reallocation each time.
+            let mut touched = std::mem::take(&mut t.spare);
+            std::mem::swap(&mut touched, &mut self.touched);
+            set_aside(&mut touched, bases, &mut later);
+            unite(&mut touched);
+            for &(base, len) in &touched {
+                t.over(base, len, &mut again);
             }
+            touched.clear();
+            t.spare = touched;
             TOUCHED.fetch_add(again.len() as u64, Relaxed);
             if round == 0 {
                 self.whose_turn(t, &mut again);
@@ -895,10 +1342,31 @@ impl TextureCache {
             again.sort_unstable();
             again.dedup();
             for i in again.drain(..) {
-                self.check_entry(runner, read, t, i)?;
+                // The title gave this memory back, or the T# other levels,
+                // and something else is written there now: it was copied for
+                // nobody, again and again (run G301: 22,000 copies in 15 s).
+                // It stays as it was until it is known whether a shader still
+                // reads the T#.
+                let Some(h) = &mut t.held[i as usize] else {
+                    continue;
+                };
+                if h.waiting && !h.freed {
+                    self.check_entry(runner, read, t, i)?;
+                } else if h.freed || h.retired.is_some() {
+                    h.stale = true;
+                    let k = key(&h.key.1, None);
+                    if h.own && !self.textures.contains_key(&k) {
+                        t.drop_entry(runner, i)?;
+                    } else {
+                        t.retire(runner, i)?;
+                    }
+                } else {
+                    self.check_entry(runner, read, t, i)?;
+                }
             }
         }
         self.touched.append(&mut later);
+        t.later = later;
         ENTRIES.store(t.by_key.len() as u64, Relaxed);
         Ok(())
     }
@@ -911,11 +1379,16 @@ impl TextureCache {
             return;
         }
         t.waited_at = now;
-        if let Some(w) = WATCH.get() {
+        if let Some(w) = WATCH.get()
+            && now.duration_since(t.written_at) >= WRITTEN_EVERY
+        {
+            t.written_at = now;
             let mut changed = std::mem::take(&mut t.changed);
             t.changes = (w.changes)(t.changes, &mut changed);
-            changed.sort_unstable();
-            changed.dedup();
+            if changed.iter().any(|&(_, len)| len == u64::MAX) {
+                ALL_MEMORY.fetch_add(1, Relaxed);
+            }
+            unite(&mut changed);
             let n = out.len();
             for (base, len) in changed.drain(..) {
                 t.over(base, len, out);
@@ -955,6 +1428,271 @@ impl TextureCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_of_many_draws_keeps_each_target_once() {
+        let mut touched = Vec::new();
+        let mut later = Vec::new();
+        for draw in 0..1000 {
+            touched.extend([(0x1000, 16), (0x2000, 16), (0x9000 + draw, 4)]);
+            later.clear();
+            set_aside(&mut touched, &[0x1000, 0x2000], &mut later);
+            assert_eq!(touched, [(0x9000 + draw, 4)]);
+            touched.clear();
+            touched.append(&mut later);
+            assert_eq!(touched, [(0x1000, 16), (0x2000, 16)]);
+        }
+        // Another pass begins: they are looked at now.
+        set_aside(&mut touched, &[0x3000], &mut later);
+        assert_eq!(touched.len(), 2);
+        assert!(later.is_empty());
+    }
+
+    #[test]
+    fn rows_follow_entries_that_come_grow_and_go() {
+        // (start, end, age) by index, as `held` has them.
+        type Held = Vec<Option<(u64, u64, u64)>>;
+        fn check(held: &Held, rows: &mut Vec<Row>, ends: &mut Vec<u64>, fresh: &mut Vec<u32>) {
+            refresh_rows(rows, ends, fresh, |i| {
+                held.get(i as usize).copied().flatten()
+            });
+            assert!(rows.windows(2).all(|w| w[0].0 <= w[1].0), "by start");
+            let mut got: Vec<Row> = rows.clone();
+            got.sort_unstable();
+            let mut all: Vec<Row> = (0u32..)
+                .zip(held)
+                .filter_map(|(i, h)| h.map(|(s, e, a)| (s, e, i, a)))
+                .collect();
+            all.sort_unstable();
+            assert_eq!(got, all);
+            let mut most = 0;
+            for (r, &e) in rows.iter().zip(ends.iter()) {
+                most = most.max(r.1);
+                assert_eq!(e, most);
+            }
+            assert_eq!(rows.len(), ends.len());
+        }
+        let (mut held, mut rows, mut ends, mut fresh): (Held, Vec<Row>, Vec<u64>, Vec<u32>) =
+            Default::default();
+        let mut age = 0;
+        let mut x = 1u64;
+        for _ in 0..400 {
+            for _ in 0..8 {
+                x = x.wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(17) ^ 0x9e37;
+                let i = (x % 64) as usize;
+                if held.len() <= i {
+                    held.resize(i + 1, None);
+                }
+                match held[i] {
+                    // Grows or shrinks, or goes.
+                    Some((s, _, a)) if x & 0x100 != 0 => {
+                        held[i] = Some((s, s + 1 + (x >> 32) % 0x5000, a));
+                    }
+                    Some(_) => held[i] = None,
+                    // Made, at times of an index whose old row is still there.
+                    None => {
+                        age += 1;
+                        let s = (x >> 20) % 0x40000;
+                        held[i] = Some((s, s + 0x1000, age));
+                        fresh.push(i as u32);
+                    }
+                }
+                if x & 0x200 != 0 && held[i].is_some() {
+                    // Gone and made again between two looks.
+                    age += 1;
+                    let s = (x >> 8) % 0x40000;
+                    held[i] = Some((s, s + 0x800, age));
+                    fresh.push(i as u32);
+                }
+            }
+            check(&held, &mut rows, &mut ends, &mut fresh);
+        }
+        // Closing the gaps renumbers: all anew.
+        held.retain(Option::is_some);
+        rows.clear();
+        fresh = (0..held.len() as u32).collect();
+        check(&held, &mut rows, &mut ends, &mut fresh);
+    }
+
+    /// `cargo test --release -p strata-gpu rows_refresh_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn rows_refresh_cost() {
+        const N: u64 = 47_000;
+        // As large as `held`'s entries, at addresses in no order of index.
+        let held: Vec<[u64; 11]> = (0..N)
+            .map(|i| {
+                let s = (i.wrapping_mul(0x9e37_79b9) % N) * 0x4000;
+                let mut h = [0; 11];
+                h[..3].copy_from_slice(&[s, s + 0x4000, i + 1]);
+                h
+            })
+            .collect();
+        let entry = |i: u32| held.get(i as usize).map(|h| (h[0], h[1], h[2]));
+        let (mut rows, mut ends) = (Vec::new(), Vec::new());
+        refresh_rows(&mut rows, &mut ends, &mut (0..N as u32).collect(), entry);
+        for new in [0, 16] {
+            let t = Instant::now();
+            for _ in 0..200 {
+                let mut fresh: Vec<u32> = (0..new).map(|k| k * 2011).collect();
+                rows.retain(|r| !fresh.contains(&r.2) || new == 0);
+                refresh_rows(&mut rows, &mut ends, &mut fresh, entry);
+            }
+            println!("in place, {new} new: {:?} each", t.elapsed() / 200);
+        }
+        let t = Instant::now();
+        for _ in 0..200 {
+            rows.clear();
+            rows.extend((0u32..).zip(&held).map(|(i, h)| (h[0], h[1], i, h[2])));
+            rows.sort_unstable_by_key(|r| (r.0, r.1, r.2));
+            ends.clear();
+            let mut most = 0;
+            for r in &rows {
+                most = most.max(r.1);
+                ends.push(most);
+            }
+            std::hint::black_box(&ends);
+        }
+        println!("all sorted again: {:?} each", t.elapsed() / 200);
+    }
+
+    /// The rows a search finds, and the ranges made one, are those the plain
+    /// walk over every row found.
+    #[test]
+    fn a_search_by_blocks_finds_what_every_row_would() {
+        let mut x = 7u64;
+        let mut next = move |m: u64| {
+            x = x.wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(17) ^ 0x9e37;
+            x % m
+        };
+        for round in 0..50 {
+            let n = next(600) as u32 + 1;
+            let mut rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let s = next(1 << 20);
+                    // A few huge ones, as junk words make.
+                    let len = if next(50) == 0 {
+                        1 << 30
+                    } else {
+                        1 + next(4096)
+                    };
+                    (s, s + len, i, u64::from(i))
+                })
+                .collect();
+            rows.sort_by_key(|r| r.0);
+            let mut most = 0;
+            let ends: Vec<u64> = rows
+                .iter()
+                .map(|r| {
+                    most = most.max(r.1);
+                    most
+                })
+                .collect();
+            let mut blocks = Vec::new();
+            block_ends(&rows, &mut blocks);
+            let queries: Vec<(u64, u64)> = (0..1 + next(40))
+                .map(|_| (next(1 << 21), next(2000 + round * 100)))
+                .collect();
+            let every = |base: u64, len: u64| -> Vec<u32> {
+                let end = base.saturating_add(len.max(1));
+                rows.iter()
+                    .rev()
+                    .filter(|r| r.0 < end && r.1 > base)
+                    .map(|r| r.2)
+                    .collect()
+            };
+            let mut want = Vec::new();
+            for &(base, len) in &queries {
+                let mut got = Vec::new();
+                rows_over(&rows, &ends, &blocks, base, len, &mut got);
+                assert_eq!(got, every(base, len));
+                want.extend(got);
+            }
+            let mut one = queries.clone();
+            unite(&mut one);
+            assert!(one.windows(2).all(|w| w[0].0 + w[0].1.max(1) < w[1].0));
+            let mut got = Vec::new();
+            for &(base, len) in &one {
+                rows_over(&rows, &ends, &blocks, base, len, &mut got);
+            }
+            for v in [&mut want, &mut got] {
+                v.sort_unstable();
+                v.dedup();
+            }
+            assert_eq!(got, want);
+        }
+        let mut all = vec![(100, 1), (0, u64::MAX), (u64::MAX, 5)];
+        unite(&mut all);
+        assert_eq!(all, [(0, u64::MAX)]);
+    }
+
+    /// `cargo test --release -p strata-gpu search_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn search_cost() {
+        const N: u64 = 40_000;
+        // 64 KiB apart, and one of a gigabyte at the start.
+        let rows: Vec<Row> = (0..N)
+            .map(|i| {
+                let s = i * 0x1_0000;
+                let len = if i == 3 { 1 << 40 } else { 0x1_0000 };
+                (s, s + len, i as u32, i)
+            })
+            .collect();
+        let mut most = 0;
+        let ends: Vec<u64> = rows
+            .iter()
+            .map(|r| {
+                most = most.max(r.1);
+                most
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        block_ends(&rows, &mut blocks);
+        // 64 blocks written in a row, as a streamed texture.
+        let written: Vec<(u64, u64)> = (0..64)
+            .map(|k| ((N / 2 + k) * 0x1_0000, 0x1_0000))
+            .collect();
+        let mut out = Vec::new();
+        let t = Instant::now();
+        for _ in 0..50 {
+            out.clear();
+            for &(base, len) in &written {
+                let end = base + len;
+                let n = rows.partition_point(|r| r.0 < end);
+                for i in (0..n).rev() {
+                    if ends[i] <= base {
+                        break;
+                    }
+                    if rows[i].1 > base {
+                        out.push(rows[i].2);
+                    }
+                }
+            }
+            std::hint::black_box(&out);
+        }
+        println!("every row, 64 ranges: {:?} each", t.elapsed() / 50);
+        let t = Instant::now();
+        for _ in 0..50 {
+            out.clear();
+            for &(base, len) in &written {
+                rows_over(&rows, &ends, &blocks, base, len, &mut out);
+            }
+            std::hint::black_box(&out);
+        }
+        println!("by blocks, 64 ranges: {:?} each", t.elapsed() / 50);
+        let t = Instant::now();
+        for _ in 0..50 {
+            out.clear();
+            let mut one = written.clone();
+            unite(&mut one);
+            for &(base, len) in &one {
+                rows_over(&rows, &ends, &blocks, base, len, &mut out);
+            }
+            std::hint::black_box(&out);
+        }
+        println!("by blocks, ranges made one: {:?} each", t.elapsed() / 50);
+    }
 
     #[test]
     fn a_busy_frame_names_what_it_touched_not_all_memory() {
@@ -1005,5 +1743,113 @@ mod tests {
         let live: Vec<_> = entries(0).into_iter().filter(|e| e.2 < 40).collect();
         assert_eq!(sorted(least_missed(live, 8)), (16..21).collect::<Vec<_>>());
         assert!(least_missed(entries(0)[..7].to_vec(), 8).is_empty());
+    }
+
+    /// The title streams a level in and writes the new T# where the old one
+    /// was: its image is there before a shader asks.
+    #[test]
+    fn a_t_sharp_written_over_one_in_use_is_entered_before_it_is_asked_for() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.shared.is_none() {
+            return;
+        }
+        let texture = |base: u64, size: u32, format: u16| {
+            let mut d = ImageDescriptor::decode([0; 8]);
+            (d.width, d.height, d.sw_mode) = (size, size, 27);
+            d.format = format.into();
+            d.kind = ImageKind::Tex2D;
+            d.depth = 1;
+            d.base_address = base;
+            d.select = [Select::X, Select::Y, Select::Z, Select::W];
+            d.encode()
+        };
+        let heap_at = 0x3_5111_0000u64;
+        let heap = std::cell::RefCell::new(vec![[0u32; 8]; 1024]);
+        let read = |at: u64, n: usize| {
+            if at >= heap_at && at + n as u64 <= heap_at + 32 * 1024 {
+                let bytes: Vec<u8> = heap
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                return Some(bytes[(at - heap_at) as usize..][..n].to_vec());
+            }
+            Some(vec![5u8; n])
+        };
+        let mut cache = TextureCache::new();
+        cache.title_paths = true;
+        super::super::heaps::note_heap(heap_at, 1024);
+        let look = |cache: &mut TextureCache| {
+            std::thread::sleep(Duration::from_millis(45));
+            cache.lookup_begin(&runner, &read).unwrap();
+        };
+        let mut d = ImageDescriptor::decode(texture(0x20_0000, 128, 109));
+        d.sw_mode = 5;
+        (d.base_level, d.last_level) = (1, 7);
+        // As the title's: 8 levels in memory.
+        let chain = |d: &ImageDescriptor| {
+            let mut w = d.encode();
+            w[5] = super::super::TRAILER_MAGIC | super::super::TRAILER_CONSOLE_SWIZZLE | 7 << 4;
+            w
+        };
+        let small = chain(&d);
+        d.base_level = 0;
+        let large = chain(&d);
+        let (new, other) = (texture(0x60_0000, 128, 121), texture(0x80_0000, 128, 56));
+        heap.borrow_mut()[3] = small;
+        look(&mut cache);
+        let mut t = cache.lookup.take().unwrap();
+        cache.enter(&runner, &read, &mut t, (0, small)).unwrap();
+        cache.lookup = Some(t);
+        let state = |cache: &TextureCache, w| {
+            cache.looked_up_state(strata_shader::resource::ImageDim::D2, w)
+        };
+        assert_eq!(state(&cache, large), "not entered");
+        (heap.borrow_mut()[3], heap.borrow_mut()[9]) = (large, new);
+        heap.borrow_mut()[10] = other;
+        look(&mut cache);
+        assert_eq!(state(&cache, large), "image");
+        // The budget may end after the first: a later turn makes the rest.
+        look(&mut cache);
+        look(&mut cache);
+        assert_eq!(state(&cache, new), "image");
+        assert_eq!(state(&cache, other), "not entered", "no streamed texture");
+        let t = cache.lookup.as_ref().unwrap();
+        let held = |w| t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap();
+        assert!(!held(large).stand_in && held(large).own, "its own image");
+        assert_ne!(held(large).slot, held(small).slot);
+        // A copy elsewhere in the heap is nothing new; the old levels go.
+        let entries = t.by_key.len();
+        (heap.borrow_mut()[20], heap.borrow_mut()[21]) = (new, large);
+        std::thread::sleep(LEAVES_AFTER);
+        look(&mut cache);
+        // They are read until it is known that no shader does.
+        assert_eq!(state(&cache, small), "image");
+        let mut t = cache.lookup.take().unwrap();
+        assert_eq!(t.by_key.len(), entries);
+        let i = t.by_key[&(0, small)];
+        let value = |t: &LookupTable| {
+            let at = t.held[i as usize].as_ref().unwrap().cell.unwrap();
+            t.shadow[at as usize / 4 + CELLS as usize]
+        };
+        assert_eq!(value(&t) & ASK, ASK);
+        cache.enter(&runner, &read, &mut t, (0, small)).unwrap();
+        assert_eq!(value(&t) & ASK, 0, "asked for: it stays");
+        t.drop_entry(&runner, i).unwrap();
+        cache.lookup = Some(t);
+        // Back to the levels before, before any image is made for them: the
+        // image that is there stands in.
+        let mut t = cache.lookup.take().unwrap();
+        let old = t.by_key[&(0, large)];
+        t.stand_in(&runner, old, (0, small));
+        let slot = |t: &LookupTable, w| t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().slot;
+        assert_eq!(slot(&t, small), slot(&t, large));
+        assert_ne!(slot(&t, small), NULL_SLOT);
+        cache.lookup = Some(t);
+        super::super::heaps::note_heap(heap_at, 0);
+        cache.destroy(&runner);
     }
 }

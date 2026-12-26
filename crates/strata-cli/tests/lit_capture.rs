@@ -85,23 +85,31 @@ fn a_tiled_light_pixel_shader_over_a_capture() {
         program.words.push(strata_shader::rdna2::encode::s_endpgm());
     }
     // `STRATA_LIT_PROBE=pc:a,b,c,d` ends the lanes that get to dword `pc`
-    // (anywhere, in loops too) by exporting those VGPRs; the others go on. `pc:u,a,b,c,d`
+    // (anywhere, in loops too) by exporting those VGPRs (`sN`: that SGPR); the others go on. `pc:u,a,b,c,d`
     // shows them as unsigned integers.
     if let Ok(probe) = std::env::var("STRATA_LIT_PROBE") {
         let (pc, regs) = probe.split_once(':').unwrap();
         let whole = regs.strip_prefix("u,");
-        let r: Vec<u8> = whole
-            .unwrap_or(regs)
-            .split(',')
-            .map(|v| v.parse().unwrap())
+        let mut words: Vec<u32> = Vec::new();
+        let r: Vec<u8> = (0u8..)
+            .zip(whole.unwrap_or(regs).split(','))
+            .map(|(k, v)| match v.strip_prefix('s') {
+                // v_mov_b32 vk, sN
+                Some(s) => {
+                    let from: u32 = s.parse().unwrap();
+                    words.push(0x7e00_0200 | u32::from(k) << 17 | from);
+                    k
+                }
+                None => v.parse().unwrap(),
+            })
             .collect();
         let pc: usize = pc.parse().unwrap();
         // v_cvt_f32_u32 vN, vN
-        let mut words: Vec<u32> = r
-            .iter()
-            .filter(|_| whole.is_some())
-            .map(|&v| 0x7e00_0000 | u32::from(v) << 17 | 6 << 9 | (256 + u32::from(v)))
-            .collect();
+        words.extend(
+            r.iter()
+                .filter(|_| whole.is_some())
+                .map(|&v| 0x7e00_0000 | u32::from(v) << 17 | 6 << 9 | (256 + u32::from(v))),
+        );
         words.extend(strata_shader::rdna2::encode::exp(
             0,
             0xf,
@@ -111,6 +119,17 @@ fn a_tiled_light_pixel_shader_over_a_capture() {
         ));
         words.push(strata_shader::rdna2::encode::s_endpgm());
         program.words[pc..pc + words.len()].copy_from_slice(&words);
+    }
+    // `STRATA_LIT_POKE=pc:hex,hex;pc:hex` replaces dwords.
+    for poke in std::env::var("STRATA_LIT_POKE")
+        .iter()
+        .flat_map(|v| v.split(';'))
+    {
+        let (pc, new) = poke.split_once(':').unwrap();
+        let pc: usize = pc.parse().unwrap();
+        for (k, w) in new.split(',').enumerate() {
+            program.words[pc + k] = u32::from_str_radix(w, 16).unwrap();
+        }
     }
     let folders: Vec<PathBuf> = captures
         .to_string_lossy()
@@ -347,6 +366,21 @@ fn a_tiled_light_pixel_shader_over_a_capture() {
     )
     .unwrap()
     .spirv;
+    // `STRATA_LIT_VS=file.spv:vertices:instances` draws with that vertex
+    // shader: the title draws a square for each tile, whose pixels share
+    // waves with other tiles', which one triangle never does.
+    let other = std::env::var("STRATA_LIT_VS").ok().map(|v| {
+        let mut p = v.rsplitn(3, ':');
+        let instances: u32 = p.next().unwrap().parse().unwrap();
+        let vertices: u32 = p.next().unwrap().parse().unwrap();
+        let spirv: Vec<u32> = std::fs::read(p.next().unwrap())
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        (spirv, vertices, instances)
+    });
+    let (vs, vertex_count, instance_count) = other.unwrap_or((vs, 3, 1));
     let target = |format| {
         runner
             .create_image(&ImageSpec {
@@ -372,8 +406,8 @@ fn a_tiled_light_pixel_shader_over_a_capture() {
             &ps,
             &push,
             DrawArgs {
-                vertex_count: 3,
-                instance_count: 1,
+                vertex_count,
+                instance_count,
                 first_vertex: 0,
                 first_instance: 0,
             },

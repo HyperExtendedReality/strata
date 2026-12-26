@@ -118,12 +118,75 @@ pub fn fixed(words: &[u32]) -> Cow<'_, [u32]> {
     Cow::Owned(out)
 }
 
+/// Lamp programs whose sample of the 2D array dimension reads a cube array of
+/// far profiles, its third address `face + 8 * profile`; a 2D array holds six
+/// layers a profile. By the first 8 bytes of the container's BLAKE3 (big
+/// endian), with the sample's byte offset.
+const CUBE_ARRAY_SAMPLES: [(u64, usize); 6] = [
+    // point and capsule lights: on surfaces
+    (0x55e5_2a40_b5d7_9b20, 0x1600),
+    (0xa885_ba5d_98ce_46bf, 0x1720),
+    // in mist
+    (0x5d43_8990_2b7a_1230, 0x1844),
+    (0x84d6_9062_8d0f_4d29, 0x195c),
+    // under water
+    (0x3418_d12b_aef0_2f3c, 0x08cc),
+    (0x9ef4_880c_6edb_2123, 0x0adc),
+];
+
+/// The listed programs seen so far, by their code: the translator has no
+/// container.
+static CUBE_ARRAY_CODE: std::sync::RwLock<Vec<(u64, usize)>> = std::sync::RwLock::new(Vec::new());
+
+fn code_key(words: &[u32]) -> u64 {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    crate::water_tile::fnv1a_64(&bytes)
+}
+
+/// Says which container a program came from, before it is translated.
+pub fn note_container(container: u64, words: &[u32]) {
+    let Some(&(_, at)) = CUBE_ARRAY_SAMPLES.iter().find(|e| e.0 == container) else {
+        return;
+    };
+    let key = code_key(words);
+    let mut seen = CUBE_ARRAY_CODE.write().unwrap_or_else(|e| e.into_inner());
+    if !seen.iter().any(|e| e.0 == key) {
+        seen.push((key, at));
+    }
+}
+
+/// The byte offset of the program's sample that reads a cube array, if it has one.
+pub fn cube_array_sample(words: &[u32]) -> Option<usize> {
+    let seen = CUBE_ARRAY_CODE.read().unwrap_or_else(|e| e.into_inner());
+    if seen.is_empty() || !enabled() {
+        return None;
+    }
+    let key = code_key(words);
+    seen.iter().find(|e| e.0 == key).map(|e| e.1)
+}
+
+/// `CS_MinMaxGenerateMipMaps`, by its length and code: the coarse levels of the
+/// sun shadow's pyramid.
+const ROUNDED_POINTS: (usize, u64) = (1408, 0xce21_19d5_12f8_9d48);
+
+/// Whether the program samples points at the very corners between texels, `n / w`
+/// for texel `n`. The console's sampler rounds there; this card's cuts off, and
+/// where `n / w * w` falls just short it read texel `n - 1`: whole tiles of lit
+/// ground then counted as in shadow.
+pub fn rounds_points(words: &[u32]) -> bool {
+    words.len() * 4 == ROUNDED_POINTS.0 && enabled() && code_key(words) == ROUNDED_POINTS.1
+}
+
 /// Goes into the key of what is kept of a program's translation: 0 for those
 /// without a fix, whose kept ones stay good.
 pub fn cache_salt(words: &[u32]) -> u64 {
-    match fix_of(words) {
+    let words_fix = match fix_of(words) {
         Some(_) if enabled() => 0x7f1e_f1c5_0000_0001,
         _ => 0,
+    };
+    match cube_array_sample(words) {
+        Some(at) => words_fix ^ (0x7f1e_f1c5_0000_0100 + at as u64),
+        None => words_fix,
     }
 }
 
@@ -150,6 +213,16 @@ mod tests {
             assert!(matches!(fixed(&words), Cow::Borrowed(_)));
             assert_eq!(cache_salt(&words), 0);
         }
+    }
+
+    #[test]
+    fn only_a_listed_container_marks_its_code() {
+        let words = [S_NOP, 0x1234_5678];
+        note_container(1, &words);
+        assert_eq!(cube_array_sample(&words), None);
+        note_container(CUBE_ARRAY_SAMPLES[0].0, &words);
+        assert_eq!(cube_array_sample(&words), Some(CUBE_ARRAY_SAMPLES[0].1));
+        assert_ne!(cache_salt(&words), 0);
     }
 
     /// The guard, on the decoded words: a lane goes on only with its tile inside the grid, and with

@@ -344,7 +344,7 @@ pub fn lift_ray_loops(module: &SsaModule) -> Vec<(usize, RayLoopVerdict)> {
         };
         let boxes: Vec<&SsaOp> = insts()
             .map(|i| &i.op)
-            .filter(|op| matches!(op, SsaOp::Bvh64IntersectBox32 { .. }))
+            .filter(|op| matches!(op, SsaOp::BvhIntersectRay { .. }))
             .collect();
         if boxes.is_empty() {
             continue; // not a traversal loop
@@ -441,14 +441,10 @@ fn prove(
     def_op: &HashMap<ValueId, &SsaOp>,
 ) -> &'static str {
     let [
-        SsaOp::Bvh64IntersectBox32 {
+        SsaOp::BvhIntersectRay {
             t_max,
-            ox,
-            oy,
-            oz,
-            inv_dx,
-            inv_dy,
-            inv_dz,
+            origin: [ox, oy, oz],
+            inv_dir: [inv_dx, inv_dy, inv_dz],
             ..
         },
     ] = boxes
@@ -662,6 +658,7 @@ mod tests {
                     dst: 4,
                     addr_vgpr: 8,
                     rsrc_sgpr: 0,
+                    wide: true,
                 },
             },
             DecodedInst {

@@ -18,6 +18,16 @@ static KEYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 static NAMES: Mutex<Option<std::collections::HashMap<u64, String>>> = Mutex::new(None);
 static SPIRV_NAMES: Mutex<Option<std::collections::HashMap<u64, String>>> = Mutex::new(None);
 
+/// The SPIR-V hash of the program that culls lit windows far away.
+static WINDOW_CULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether what follows a dispatch of `spirv_hash` waits for it though the title
+/// orders nothing: it writes the list and the draw arguments of the lit
+/// windows, and buildings' windows flickered at night on AMD cards without it.
+pub fn is_followed_by_a_wait(spirv_hash: u64) -> bool {
+    spirv_hash != 0 && WINDOW_CULL.load(std::sync::atomic::Ordering::Relaxed) == spirv_hash
+}
+
 /// The program name of the compute or pixel shader translated to
 /// `spirv_hash`, if its container carries one.
 pub fn name_of_spirv(spirv_hash: u64) -> Option<String> {
@@ -237,6 +247,9 @@ pub fn expansion_translated(key: u64, spirv_hash: u64) {
 
 fn name_and_mark(key: u64, spirv_hash: u64) {
     if let Some(name) = name_of_key(key) {
+        if bare(&name) == "CS_DistanceWindowEmissivesCulling" {
+            WINDOW_CULL.store(spirv_hash, std::sync::atomic::Ordering::Relaxed);
+        }
         SPIRV_NAMES
             .lock()
             .unwrap_or_else(|e| e.into_inner())

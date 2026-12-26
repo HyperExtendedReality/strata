@@ -722,15 +722,48 @@ impl ThinCommandList {
     pub fn commands(&self) -> &[ThinCommand] {
         &self.commands
     }
-
-    pub(crate) fn into_recording(self) -> (Vec<ThinCommand>, Vec<(u64, u32, u32)>) {
-        (self.commands, self.hoisted_clamps)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_transition_chains_and_same_state_dependencies() {
+        let mut list = ThinCommandList::new();
+        let barriers = [
+            (0x1000, 0x8, 0x8),   // same-state write dependency
+            (0x2000, 0x40, 0x40), // same-state read dependency
+            (0x3000, 0x1, 0x4),
+            (0x3000, 0x4, 0x1), // round trip must retain both transitions
+            (0x4000, 0x1, 0x4),
+            (0x4000, 0x4, 0x40), // intermediate state must not disappear
+            (0x5000, 0x8000_0000, 0x8000_0000), // unknown state
+        ];
+        for &(va, before, after) in &barriers {
+            list.resource_barrier(va, before, after);
+        }
+        list.dispatch(1, 1, 1, [1, 1, 1], false);
+        list.resource_barrier(0x4000, 0x40, 0x4);
+
+        // The commands are replayed as they stand here.
+        let ops = list.commands();
+        assert_eq!(ops.len(), barriers.len() + 2);
+        for (op, &(va, before, after)) in ops.iter().zip(&barriers) {
+            assert!(matches!(op, ThinCommand::ResourceBarrier {
+                resource_va, state_before, state_after
+            } if (*resource_va, *state_before, *state_after) == (va, before, after)));
+        }
+        assert!(matches!(ops[barriers.len()], ThinCommand::Dispatch { .. }));
+        assert!(matches!(
+            ops[barriers.len() + 1],
+            ThinCommand::ResourceBarrier {
+                resource_va: 0x4000,
+                state_before: 0x40,
+                state_after: 0x4
+            }
+        ));
+    }
 
     #[test]
     fn deduplicates_binds_sanitizes_int_rt_and_hoists_clamps() {

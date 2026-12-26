@@ -286,6 +286,88 @@ fn every_looked_up_texture_is_read() {
     rig.end();
 }
 
+/// A T# on its way out is read as before for as long as a shader uses it, in
+/// each list, and stays; one nobody uses goes.
+#[test]
+fn a_texture_in_use_never_reads_black_on_its_way_out() {
+    let Some(rig) = Rig::new() else { return };
+    const MOVED: PipelineKey = PipelineKey(8);
+    let mut kernel = vec![s_add_u32(8, 8, 128 + 32)];
+    kernel.extend(image_fetch_8x8());
+    // SAFETY: the queue lives until `end`.
+    unsafe { (*rig.queue).register_rdna2_pipeline(MOVED, &kernel, [64, 1, 1]) }.expect("translate");
+    const N: usize = 40;
+    const USED: usize = 20;
+    let Some((tex_va, tex)) = rig.alloc(N * IMAGE) else {
+        eprintln!("no VK_EXT_external_memory_host: skipped");
+        return;
+    };
+    let (out_va, out) = rig.buffer(N * OUT);
+    let t = |i: usize| t_sharp(tex_va + (i * IMAGE) as u64, 56);
+    let all: Vec<_> = (0..N)
+        .map(|i| {
+            unsafe { paint(tex, i, colour(i)) };
+            // The kernel adds four images to the address, so no memory and
+            // no register of the title's holds the T#.
+            let before = t_sharp(tex_va + (i * IMAGE) as u64 - 4 * IMAGE as u64, 56);
+            (MOVED, sgprs(out_va + (i * OUT) as u64, Some(before)))
+        })
+        .collect();
+    for _ in 0..4 {
+        rig.run(&all);
+    }
+    let state = |i: usize| {
+        // SAFETY: the queue lives until `end`.
+        let c = unsafe { &*rig.queue }.textures.lock().unwrap();
+        c.looked_up_state(strata_shader::resource::ImageDim::D2, t(i))
+    };
+    for i in 0..N {
+        assert_eq!(state(i), "image", "texture {i} at first");
+    }
+    let retire = || {
+        // SAFETY: as above.
+        let mut c = unsafe { &*rig.queue }.textures.lock().unwrap();
+        c.retire_looked_up(&rig.runner).unwrap();
+    };
+    retire();
+    let start = std::time::Instant::now();
+    let mut lists = 0;
+    while start.elapsed() < std::time::Duration::from_secs(5) || lists < 400 {
+        unsafe { out.write_bytes(0, N * OUT) };
+        rig.run(&all[..USED]);
+        for i in 0..USED {
+            assert_eq!(
+                unsafe { read(out, i) },
+                colour(i),
+                "list {lists}, texture {i}"
+            );
+        }
+        lists += 1;
+        // The title goes on putting them out, as when it streams.
+        if lists == 100 {
+            retire();
+        }
+    }
+    for i in 0..N {
+        let want = if i < USED { "image" } else { "not entered" };
+        assert_eq!(state(i), want, "texture {i} after {lists} lists");
+    }
+    // Written while on its way out: read anew once it is known to be used.
+    retire();
+    unsafe { paint(tex, 0, [9, 8, 7, 255]) };
+    rig.cpu_wrote(tex_va, IMAGE as u64);
+    for _ in 0..3 {
+        rig.run(&all[..1]);
+        assert_ne!(
+            unsafe { read(out, 0) },
+            [0; 4],
+            "black while on its way out"
+        );
+    }
+    assert_eq!(unsafe { read(out, 0) }, [9, 8, 7, 255]);
+    rig.end();
+}
+
 /// Two images take turns in one memory within a list: a shader reads what
 /// was there when its dispatch was recorded, the one after the store what
 /// the store left.

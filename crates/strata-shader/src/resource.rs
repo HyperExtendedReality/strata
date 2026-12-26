@@ -15,6 +15,7 @@
 
 use crate::fast_hash::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::rdna2::{DecodedInst, Inst, Operand};
 
@@ -76,6 +77,61 @@ impl fmt::Display for Origin {
         }
     }
 }
+
+/// A number a shader works out from scalar buffers: which descriptor of a
+/// table a material uses. The host can work it out as the shader will.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Number {
+    Is(Origin),
+    /// A dword of the buffer whose V# is at `buffer`, at the byte `at` plus
+    /// another number.
+    Read {
+        buffer: Origin,
+        at: i32,
+        plus: Option<Arc<Number>>,
+    },
+    Of(NumberOp, Arc<Number>, Arc<Number>),
+}
+
+/// How [`Number::Of`] joins two numbers, as the scalar unit does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Shl,
+    Shr,
+}
+
+impl NumberOp {
+    pub fn of(self, a: u32, b: u32) -> u32 {
+        match self {
+            NumberOp::Add => a.wrapping_add(b),
+            NumberOp::Sub => a.wrapping_sub(b),
+            NumberOp::Mul => a.wrapping_mul(b),
+            NumberOp::And => a & b,
+            NumberOp::Or => a | b,
+            NumberOp::Shl => a.wrapping_shl(b & 31),
+            NumberOp::Shr => a.wrapping_shr(b & 31),
+        }
+    }
+}
+
+impl Number {
+    /// Reads and sums it takes.
+    fn size(&self) -> usize {
+        match self {
+            Number::Is(_) => 1,
+            Number::Read { plus, .. } => 1 + plus.as_ref().map_or(0, |p| p.size()),
+            Number::Of(_, a, b) => 1 + a.size() + b.size(),
+        }
+    }
+}
+
+/// The largest [`Number`] followed.
+const NUMBER_SIZE: usize = 24;
 
 /// What kind of resource an instruction uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,6 +211,8 @@ pub struct DescriptorUse {
     pub contiguous: bool,
     pub sampler: Option<Origin>,
     pub sampler_words: Option<[u32; 4]>,
+    /// The words another path built in the same registers ([`Self::other_sampler`]).
+    sampler_arm: Option<[u32; 4]>,
     sampler_contiguous: bool,
     /// The image class the instruction addresses (`D2` for non-images).
     pub dim: ImageDim,
@@ -173,9 +231,53 @@ pub struct DescriptorUse {
     /// The branch taken picks the descriptor: two paths traced it to
     /// different places.
     pub split: bool,
+    /// Of a table's descriptor ([`Origin::Table`]): what its place in the
+    /// table was read from, where the trace knows. The table is entered by it,
+    /// not bound: another path may have picked another.
+    pub picked: Option<Arc<Number>>,
+    /// What the origin trees say ([`Self::classified`]): read on every bind,
+    /// where walking the boxed trees was 4% of the replay thread (run G296).
+    classes: u8,
 }
 
+/// [`DescriptorUse::resource`] holds something the host cannot read.
+const UNKNOWN_RESOURCE: u8 = 1;
+/// The resource is a run-time table pick from a base the host can read.
+const TABLE_RESOURCE: u8 = 2;
+/// The sampler is a run-time pick from a table base the host can read.
+const TABLE_SAMPLER: u8 = 4;
+
 impl DescriptorUse {
+    /// Records what the binder asks of [`Self::resource`] and
+    /// [`Self::sampler`]; to be called again by whoever changes either.
+    fn classified(mut self) -> Self {
+        self.classes = self.classify();
+        self
+    }
+
+    fn classify(&self) -> u8 {
+        let mut c = 0;
+        if has_unknown(&self.resource) {
+            c |= UNKNOWN_RESOURCE;
+        }
+        if matches!(&self.resource, Origin::Table { base, .. } if !has_unknown(base)) {
+            c |= TABLE_RESOURCE;
+        }
+        if matches!(&self.sampler, Some(Origin::Table { base, offset: 0 }) if !has_unknown(base)) {
+            c |= TABLE_SAMPLER;
+        }
+        c
+    }
+
+    fn class(&self, which: u8) -> bool {
+        debug_assert_eq!(
+            self.classes,
+            self.classify(),
+            "resource or sampler changed after it was classified"
+        );
+        self.classes & which != 0
+    }
+
     /// The base of the sampler table this use's S# is picked from at run time
     /// (`s_load_dwordx4` with a computed offset). The shader finds which entry
     /// it loaded, so a decal's border sampler is not replaced by the table's
@@ -187,7 +289,7 @@ impl DescriptorUse {
                     && !self.compare
                     && self.sampler_words.is_none()
                     && self.sampler_contiguous
-                    && !has_unknown(base) =>
+                    && self.class(TABLE_SAMPLER) =>
             {
                 Some(base)
             }
@@ -195,11 +297,38 @@ impl DescriptorUse {
         }
     }
 
+    /// The S# another path built in the registers of a sampler built there:
+    /// the first word that tells the two apart, and that S#. The title's
+    /// deferred programs clamp or repeat a texture so, by a constant; bound as
+    /// one path had it, a logo that is there once covered the whole shirt. The
+    /// use has one more slot for it, after its own ([`Self::arm_slot`]).
+    pub fn other_sampler(&self) -> Option<(u8, [u32; 4])> {
+        let (mine, other) = (self.sampler_words?, self.sampler_arm?);
+        if self.kind != ResourceKind::SampledImage || self.compare {
+            return None;
+        }
+        let word = (0..4).find(|&i| mine[i] != other[i])?;
+        Some((word as u8, other))
+    }
+
+    /// The slot of [`Self::other_sampler`], for a use whose first is `slot`.
+    pub fn arm_slot(&self, slot: u32) -> u32 {
+        slot + self.span()
+    }
+
+    /// The slots its image takes.
+    fn span(&self) -> u32 {
+        if self.from_table() && !self.in_shared_table() {
+            TABLE_SLOTS + 1
+        } else {
+            1
+        }
+    }
+
     /// Whether the shader picks this descriptor from a table at run time
     /// ([`Origin::Table`]): its binding spans [`TABLE_SLOTS`] + 1 slots.
     pub fn from_table(&self) -> bool {
-        self.contiguous
-            && matches!(&self.resource, Origin::Table { base, .. } if !has_unknown(base))
+        self.contiguous && self.class(TABLE_RESOURCE)
     }
 
     /// Whether this image is read through the shared table (set 1,
@@ -236,7 +365,7 @@ impl DescriptorUse {
                 ResourceKind::SampledImage | ResourceKind::LoadedImage | ResourceKind::StorageImage
             )
             && !self.from_table()
-            && (!self.contiguous || has_unknown(&self.resource))
+            && (!self.contiguous || self.class(UNKNOWN_RESOURCE))
     }
 }
 
@@ -333,6 +462,11 @@ pub mod dynamic {
     /// Groups a lookup reads: the hash's, then the next.
     pub const PROBES: u32 = 2;
     pub const GROUP_BYTES: u32 = (GROUPS + PROBES - 1) * GROUP;
+
+    /// Set in a slot of an image the host means to let go: it is read as
+    /// before, and asked for as if it were missing. What nobody asks for then
+    /// is not in use.
+    pub const ASK: u32 = 1 << 31;
 
     /// Dword 0 counts every request ever written ([`REQUESTS`]), wrapping.
     pub const HEADER: u32 = 0;
@@ -441,6 +575,7 @@ fn allocate_image_slots(
                 &u.resource,
                 &u.sampler,
                 u.sampler_words,
+                u.other_sampler(),
                 u.dim,
                 u.compare,
                 u.wide_atomic,
@@ -464,11 +599,7 @@ fn allocate_image_slots(
             if reuse && let Some(&binding) = shared.get(&key) {
                 return Some(binding);
             }
-            let span = if u.from_table() && !u.in_shared_table() {
-                TABLE_SLOTS + 1
-            } else {
-                1
-            };
+            let span = u.span() + u32::from(u.other_sampler().is_some());
             let binding = match u.kind {
                 ResourceKind::SampledImage => {
                     textures += span;
@@ -586,6 +717,7 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
         }
         let mut next_add_dst = None;
         let unsure = unsure_result(&sgpr, &di.inst);
+        let number = number_result(&sgpr, &di.inst);
         let split = split_copies(&sgpr, &di.inst);
         // Any other write of a VGPR ends what a `v_mov_b32` left in it. Kept,
         // the console's bindless loops (`v_lshlrev_b32 v24, 5, v22`,
@@ -645,6 +777,7 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
                 let base = pair_origin(&sgpr, *sbase);
                 // Read before the load writes: its destination may cover
                 // the offset register (`s_load_dwordx8 s[8:15], s[6:7], s8`).
+                let picked = soffset.and_then(|r| sgpr.numbers.get(&r).cloned());
                 let soff_origin = soffset.map(|r| match sgpr.get(&r) {
                     // Its value is known as the shader runs only.
                     Some(o) if !sgpr.unsure.contains(&r) => o.clone(),
@@ -680,6 +813,9 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
                         },
                     };
                     put(&mut sgpr, &mut writer, explain, at, dst + k, origin);
+                }
+                if let Some(p) = picked {
+                    sgpr.picked.insert(*dst, p);
                 }
             }
             Inst::VMovB32 { dst, src0 } => {
@@ -933,7 +1069,11 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
                 ));
             }
             Inst::SBufferLoadDword {
-                dst, count, srsrc, ..
+                dst,
+                count,
+                srsrc,
+                offset,
+                soffset,
             } => {
                 uses.push(describe(
                     &sgpr,
@@ -943,6 +1083,15 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
                     4,
                     None,
                 ));
+                let buffer = uses
+                    .last()
+                    .filter(|u| u.contiguous && self::traced(&u.resource))
+                    .map(|u| u.resource.clone());
+                let plus = soffset.map(|r| sgpr.number(&Operand::Sgpr(r)));
+                let small = plus
+                    .as_ref()
+                    .is_none_or(|p| p.as_ref().is_some_and(|p| p.size() < NUMBER_SIZE));
+                let number = buffer.filter(|_| small).zip(Some(plus.flatten()));
                 for k in 0..*count {
                     put(
                         &mut sgpr,
@@ -952,6 +1101,14 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
                         dst + k,
                         Origin::Unknown,
                     );
+                    if let Some((buffer, plus)) = number.clone() {
+                        let read = Number::Read {
+                            buffer,
+                            at: offset + 4 * i32::from(k),
+                            plus,
+                        };
+                        sgpr.numbers.insert(dst + k, Arc::new(read));
+                    }
                 }
             }
             Inst::Valu { sdst: Some(d), .. } => {
@@ -1040,6 +1197,9 @@ pub fn trace_descriptors_as(program: &[DecodedInst], wave32: bool) -> Vec<Descri
         if let Some(dst) = unsure {
             sgpr.unsure.insert(dst);
         }
+        if let Some((dst, n)) = number {
+            sgpr.numbers.insert(dst, n);
+        }
         for (dst, other) in split.into_iter().flatten() {
             sgpr.split.insert(dst, other);
         }
@@ -1093,6 +1253,14 @@ struct Regs {
     /// descriptor in them is picked by the branch taken. The place `at` does
     /// not hold (`None`: there are several).
     split: HashMap<u8, Option<Origin>>,
+    /// Registers the paths that met left with two numbers: the one `at` does
+    /// not hold (`None`: there are several).
+    arms: HashMap<u8, Option<u32>>,
+    /// What buffer loads left in registers, and what the place in its table
+    /// was read from of a descriptor that starts in one. (Only of the path
+    /// walked: a hint of what to have ready.)
+    numbers: HashMap<u8, Arc<Number>>,
+    picked: HashMap<u8, Arc<Number>>,
 }
 
 impl From<HashMap<u8, Origin>> for Regs {
@@ -1118,9 +1286,76 @@ impl std::ops::DerefMut for Regs {
 }
 
 impl Regs {
+    /// The number in `op`, if the host can work it out.
+    fn number(&self, op: &Operand) -> Option<Arc<Number>> {
+        let is = |o: Origin| Some(Arc::new(Number::Is(o)));
+        match op {
+            Operand::Sgpr(r) => self.numbers.get(r).cloned().or_else(|| {
+                let o = self.get(r).filter(|o| traced(o))?;
+                is(o.clone())
+            }),
+            Operand::InlineInt(i) => is(Origin::Const(*i as u32)),
+            Operand::Literal(v) => is(Origin::Const(*v)),
+            _ => None,
+        }
+    }
+
     /// Whether a scalar operand is a register the paths left unsure.
     fn unsure(&self, op: &Operand) -> bool {
         matches!(op, Operand::Sgpr(r) if self.unsure.contains(r))
+    }
+}
+
+/// The register a scalar instruction leaves a number in that comes from a
+/// buffer ([`Regs::numbers`]), and that number.
+fn number_result(sgpr: &Regs, inst: &Inst) -> Option<(u8, Arc<Number>)> {
+    use crate::alu::SaluOp;
+    use NumberOp::*;
+    let of = |op, dst: &u8, a: &Operand, b: &Operand| {
+        let read = |o: &Operand| matches!(o, Operand::Sgpr(r) if sgpr.numbers.contains_key(r));
+        if !read(a) && !read(b) {
+            return None;
+        }
+        let n = Number::Of(op, sgpr.number(a)?, sgpr.number(b)?);
+        (n.size() <= NUMBER_SIZE).then(|| (*dst, Arc::new(n)))
+    };
+    match inst {
+        Inst::SMovB32 {
+            dst,
+            src0: Operand::Sgpr(r),
+        } => Some((*dst, sgpr.numbers.get(r)?.clone())),
+        Inst::SLshlB32 { dst, src0, shift } => of(Shl, dst, src0, shift),
+        Inst::SLshrB32 { dst, src0, shift } => of(Shr, dst, src0, shift),
+        Inst::SAndB32 { dst, src0, src1 } => of(And, dst, src0, src1),
+        Inst::SOrB32 { dst, src0, src1 } => of(Or, dst, src0, src1),
+        Inst::SMulI32 { dst, src0, src1 } => of(Mul, dst, src0, src1),
+        Inst::SAddU32 { dst, src0, src1 }
+        | Inst::Salu {
+            op: SaluOp::AddI32,
+            dst,
+            src0,
+            src1,
+        } => of(Add, dst, src0, src1),
+        Inst::SSubU32 { dst, src0, src1 }
+        | Inst::Salu {
+            op: SaluOp::SubI32,
+            dst,
+            src0,
+            src1,
+        } => of(Sub, dst, src0, src1),
+        Inst::SAddkI32 { dst, simm16 } => of(
+            Add,
+            dst,
+            &Operand::Sgpr(*dst),
+            &Operand::InlineInt(i32::from(*simm16)),
+        ),
+        Inst::SMulkI32 { dst, simm16 } => of(
+            Mul,
+            dst,
+            &Operand::Sgpr(*dst),
+            &Operand::InlineInt(i32::from(*simm16)),
+        ),
+        _ => None,
     }
 }
 
@@ -1193,7 +1428,13 @@ fn merge_origins(sgpr: &mut Regs, other: &Regs) {
     for (r, o) in &other.split {
         note_split(sgpr, *r, o.clone());
     }
+    for (r, v) in &other.arms {
+        note_arm(sgpr, *r, *v);
+    }
     for (r, o) in other.iter() {
+        if let (Some(Origin::Const(_)), Origin::Const(v)) = (sgpr.get(r), o) {
+            note_arm(sgpr, *r, Some(*v));
+        }
         match sgpr.get(r) {
             Some(mine) if mine == o => {}
             Some(mine) if traced(mine) && traced(o) => {
@@ -1216,6 +1457,19 @@ fn merge_origins(sgpr: &mut Regs, other: &Regs) {
             }
             _ => {}
         }
+    }
+}
+
+/// Register `r` may also hold the number `v` (`None`: one of several).
+fn note_arm(sgpr: &mut Regs, r: u8, v: Option<u32>) {
+    if let (Some(Origin::Const(mine)), Some(v)) = (sgpr.get(&r), v)
+        && *mine == v
+    {
+        return;
+    }
+    let known = sgpr.arms.entry(r).or_insert(v);
+    if *known != v {
+        *known = None;
     }
 }
 
@@ -1381,6 +1635,9 @@ fn put(
     }
     sgpr.unsure.remove(&r);
     sgpr.split.remove(&r);
+    sgpr.arms.remove(&r);
+    sgpr.numbers.remove(&r);
+    sgpr.picked.remove(&r);
     sgpr.remove(&(r | SHADOW));
     sgpr.insert(r, o);
 }
@@ -1632,6 +1889,7 @@ fn other_path(sgpr: &Regs, u: &DescriptorUse, first: u8) -> Option<DescriptorUse
             resource: words[0].clone(),
             ..u.clone()
         }
+        .classified()
     })
 }
 
@@ -1701,13 +1959,28 @@ fn describe(
             _ => 0,
         }))
     });
+    // What another path left in those registers.
+    let sampler_arm = sampler_words.zip(sampler).and_then(|(words, r)| {
+        let mut other = words;
+        for (w, r) in other.iter_mut().zip(r..) {
+            if let Some(&v) = sgpr.arms.get(&r) {
+                *w = v?;
+            }
+        }
+        (other != words).then_some(other)
+    });
+    let picked = (matches!(resource, Origin::Table { .. }))
+        .then(|| sgpr.picked.get(&first).cloned())
+        .flatten();
     DescriptorUse {
         pc,
         kind,
         resource,
+        picked,
         contiguous: consecutive(first, dwords),
         sampler: sampler.map(get),
         sampler_words,
+        sampler_arm,
         sampler_contiguous: sampler.is_some_and(|r| consecutive(r, 4)),
         dim: ImageDim::D2,
         compare: false,
@@ -1715,12 +1988,100 @@ fn describe(
         why: None,
         first_sgpr: first,
         split,
+        classes: 0,
     }
+    .classified()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_material_number_from_a_buffer_is_noted_for_its_table() {
+        let load = |dst, count, sbase, soffset: Option<u8>| Inst::SLoadDword {
+            dst,
+            count,
+            sbase,
+            offset: if soffset.is_some() { 0 } else { 0xac0 },
+            soffset,
+        };
+        let shift = |dst, src| Inst::SLshlB32 {
+            dst,
+            src0: Operand::Sgpr(src),
+            shift: Operand::InlineInt(5),
+        };
+        let number = |dst| Inst::SBufferLoadDword {
+            dst,
+            count: 2,
+            srsrc: 28,
+            offset: 0x10,
+            soffset: Some(14),
+        };
+        let image = Inst::ImageLoad {
+            dst: 0,
+            addr_vgpr: 0,
+            rsrc_sgpr: 44,
+            dmask: 15,
+            dim: 1,
+            mip: false,
+            a16: false,
+            d16: false,
+        };
+        let uses = |insts: Vec<Inst>| {
+            let program: Vec<_> = insts
+                .into_iter()
+                .enumerate()
+                .map(|(pc, inst)| DecodedInst {
+                    pc,
+                    len_dw: 1,
+                    inst,
+                })
+                .collect();
+            trace_descriptors(&program)
+        };
+        let found = uses(vec![
+            load(28, 4, 8, None),
+            number(36),
+            shift(40, 37),
+            load(44, 8, 18, Some(40)),
+            image.clone(),
+        ]);
+        let u = found.last().unwrap();
+        assert!(u.from_table(), "{}", u.resource);
+        let p = u.picked.as_ref().expect("a number the host can read");
+        let Number::Of(NumberOp::Shl, read, five) = &**p else {
+            panic!("{p:?}");
+        };
+        assert_eq!(**five, Number::Is(Origin::Const(5)));
+        let Number::Read { buffer, at, plus } = &**read else {
+            panic!("{p:?}");
+        };
+        assert_eq!((buffer.to_string().as_str(), *at), ("[s8]+0xac0", 0x14));
+        assert_eq!(plus.as_deref(), Some(&Number::Is(Origin::User(14))));
+        // Written over since: not that number.
+        let found = uses(vec![
+            load(28, 4, 8, None),
+            number(36),
+            Inst::SBufferLoadDword {
+                dst: 37,
+                count: 1,
+                srsrc: 60,
+                offset: 0,
+                soffset: Some(3),
+            },
+            shift(40, 36),
+            Inst::SGetReg {
+                dst: 40,
+                id: 1,
+                offset: 0,
+                size: 32,
+            },
+            load(44, 8, 18, Some(40)),
+            image,
+        ]);
+        assert_eq!(found.last().unwrap().picked, None);
+    }
 
     #[test]
     fn dead_branch_padding_nop_does_not_leak_overwritten_heap_base() {
@@ -1925,26 +2286,32 @@ mod tests {
             contiguous: true,
             sampler: None,
             sampler_words: None,
+            sampler_arm: None,
             sampler_contiguous: true,
             dim: ImageDim::D2,
             compare: false,
             wide_atomic: false,
             why: None,
+            picked: None,
             first_sgpr: 0,
             split: false,
-        };
+            classes: 0,
+        }
+        .classified();
         assert!(has_unknown(&use_.resource));
         assert!(!use_.from_table());
         if lookup_enabled() {
             assert!(use_.looked_up());
         }
         use_.resource = table.clone();
+        use_ = use_.classified();
         assert!(use_.from_table());
         assert!(!use_.looked_up());
         use_.resource = Origin::Table {
             base: Box::new(table),
             offset: 0,
         };
+        use_ = use_.classified();
         assert!(!use_.from_table());
         if lookup_enabled() {
             assert!(use_.looked_up());

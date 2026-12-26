@@ -288,6 +288,9 @@ static FOLLOWED: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>
 /// long after one the budget starts back up.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The free memory of the PC under which the streaming budget does not grow.
+const LEAST_FREE: u64 = 1536 << 20;
+
 /// The streaming budget wanted next, of the one `now` in force and the most
 /// `full`: lowered by what the use `used` is past `target`, from what the title's
 /// pool holds, `pool`, where that is less, 512 MB at most at a time and never
@@ -363,6 +366,14 @@ pub fn follow_memory(figures: impl FnOnce() -> Option<(u64, u64)>) {
     let critical = budget.saturating_sub(512 << 20);
     let since_cut = lowered.map(|at| at.elapsed());
     let want = wanted(target, critical, used, now, full, pool, since_cut);
+    // The PC itself is short of memory: what more is streamed would go to disk.
+    let short = || {
+        strata_gpu::compilemem::system_memory_figures()
+            .is_some_and(|m| m.free_physical < LEAST_FREE)
+    };
+    if want > now && short() {
+        return;
+    }
     if want == now || want < now && lowered.is_some_and(|at| at.elapsed() < SETTLES) {
         return;
     }
@@ -803,7 +814,7 @@ impl Host for Strata {
             return false;
         }
         crate::phys_section::decommit(at as u64, len as u64);
-        crate::d3d12x::invalidate_mapped_ranges();
+        crate::d3d12x::invalidate_mapped_range(at as u64, len as u64);
         true
     }
 

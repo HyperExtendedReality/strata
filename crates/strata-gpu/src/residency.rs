@@ -2204,11 +2204,11 @@ impl Default for TargetVramRoomReservation {
 impl TargetVramRoomReservation {
     pub fn parse_from<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let mb = get("STRATA_CARD_ROOM_FOR_TARGETS_MB")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(256);
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256);
         let settle_ms = get("STRATA_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(5_000);
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5_000);
         Self {
             reserve_bytes: mb.saturating_mul(1024 * 1024),
             settle_ms,

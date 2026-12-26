@@ -523,6 +523,8 @@ pub struct FormatMap {
 const XYZW: [Select; 4] = [Select::X, Select::Y, Select::Z, Select::W];
 const XYZ1: [Select; 4] = [Select::X, Select::Y, Select::Z, Select::One];
 const X001: [Select; 4] = [Select::X, Select::Zero, Select::Zero, Select::One];
+/// A view of the stencil plane alone: D3D gives the stencil in green.
+const ZX01: [Select; 4] = [Select::Zero, Select::X, Select::Zero, Select::One];
 const XY01: [Select; 4] = [Select::X, Select::Y, Select::Zero, Select::One];
 const ZYXW: [Select; 4] = [Select::Z, Select::Y, Select::X, Select::W];
 const ZYX1: [Select; 4] = [Select::Z, Select::Y, Select::X, Select::One];
@@ -582,7 +584,7 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         18 => m(63, 8, XY01),
         19 | 20 => depth(22, 8, VK_D32_SFLOAT_S8_UINT),
         21 => m(22, 8, X001),
-        22 => m(5, 8, X001), // X32_TYPELESS_G8X24_UINT
+        22 => m(5, 8, ZX01), // X32_TYPELESS_G8X24_UINT
         23 | 24 => m(50, 4, XYZW),
         25 => m(54, 4, XYZW),
         26 => m(36, 4, XYZ1),
@@ -605,7 +607,8 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         43 => m(21, 4, X001),
         // The console renders D24 as a 32-bit float depth plane (GFX10 has
         // no 24-bit depth), which a D32S8 host image holds as it is.
-        44..=47 => depth(22, 4, VK_D32_SFLOAT_S8_UINT),
+        44..=46 => depth(22, 4, VK_D32_SFLOAT_S8_UINT),
+        47 => m(5, 4, ZX01), // X24_TYPELESS_G8_UINT
         48 | 49 => m(14, 2, XY01),
         50 => m(18, 2, XY01),
         51 => m(15, 2, XY01),
@@ -666,10 +669,10 @@ pub fn dxgi_format(dxgi: u32) -> Option<FormatMap> {
         // D32S8 (strata-gpu `model`).
         118 => depth(7, 2, VK_D16_UNORM_S8_UINT), // D16_UNORM_S8_UINT
         119 => depth(7, 2, VK_D16_UNORM_S8_UINT), // R16_UNORM_X8_TYPELESS
-        120 => m(5, 2, X001), // X16_TYPELESS_G8_UINT: the stencil plane alone
-        189 => m(50, 4, XYZW), // R10G10B10_SNORM_A2_UNORM
-        190 => m(1, 1, XY01), // R4G4_UNORM
-        191 => m(30, 4, XY01), // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
+        120 => m(5, 2, ZX01),                     // X16_TYPELESS_G8_UINT: the stencil plane alone
+        189 => m(50, 4, XYZW),                    // R10G10B10_SNORM_A2_UNORM
+        190 => m(1, 1, XY01),                     // R4G4_UNORM
+        191 => m(30, 4, XY01),                    // R24G8_UNORM (console) / A4B4G4R4_UNORM (PC)
         _ => return None,
     })
 }
@@ -696,6 +699,10 @@ pub fn trailer(w: &[u32; 8]) -> Option<(u32, i32)> {
 
 /// A resource's memory as the texture model lays it out: linear, rows
 /// padded to 256 bytes, levels then slices (see `strata_gpu::texture`).
+/// What the GPU writes keeps its rows unpadded where the padding would not fit
+/// the size the title was told: the title puts the next resource right behind.
+/// (In run G307 the last levels of one shadow pyramid lay in level 0 of the
+/// next, which was then lost each frame: square dark tiles in the hair.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureLayout {
     pub width: u32,
@@ -706,6 +713,7 @@ pub struct TextureLayout {
     pub mips: u32,
     pub bytes: u32,
     pub block: u32,
+    pub tight_rows: bool,
 }
 
 impl TextureLayout {
@@ -734,7 +742,7 @@ impl TextureLayout {
         } else {
             u32::from(desc.mip_levels).min(max_mips)
         };
-        Self {
+        let mut layout = Self {
             width,
             height,
             depth_or_layers,
@@ -742,7 +750,20 @@ impl TextureLayout {
             mips,
             bytes,
             block,
+            tight_rows: false,
+        };
+        // Render targets and what shaders write; depth has a second plane.
+        let written = desc.flags & (1 | 4) != 0 && desc.flags & 2 == 0;
+        if written && desc.dimension != DIMENSION_BUFFER && desc.sample_count <= 1 {
+            let padded = (0..mips).any(|m| {
+                let (w, _) = layout.extent(m);
+                !(u64::from(w.div_ceil(block)) * u64::from(bytes)).is_multiple_of(256)
+            });
+            layout.tight_rows = padded
+                && crate::d3d12_abi::console_size(desc)
+                    .is_some_and(|(told, _)| layout.total_bytes() > told);
         }
+        layout
     }
 
     /// `(width, height)` of level `m`.
@@ -762,7 +783,12 @@ impl TextureLayout {
     /// Row pitch of level `m` in bytes (rows of blocks for BCn).
     pub fn row_pitch(&self, m: u32) -> u64 {
         let (w, _) = self.extent(m);
-        (u64::from(w.div_ceil(self.block)) * u64::from(self.bytes)).next_multiple_of(256)
+        let row = u64::from(w.div_ceil(self.block)) * u64::from(self.bytes);
+        if self.tight_rows {
+            row
+        } else {
+            row.next_multiple_of(256)
+        }
     }
 
     /// Rows (of blocks) of level `m`.
@@ -771,7 +797,9 @@ impl TextureLayout {
     }
 
     pub fn slice_bytes(&self, m: u32) -> u64 {
-        self.row_pitch(m) * u64::from(self.rows(m))
+        let bytes = self.row_pitch(m) * u64::from(self.rows(m));
+        // A T# names a level or a slice by a multiple of 256 bytes.
+        bytes.next_multiple_of(256)
     }
 
     /// Byte offset of level `m`, slice `s`.
@@ -836,7 +864,7 @@ pub fn copy_past_allocation(desc: &ResourceDesc, sub: u32) -> Option<(u64, u64)>
     let t = TextureLayout::of(desc);
     let (m, s) = t.subresource(sub);
     let (slice, slices) = if t.is_3d { (0, t.slices(m)) } else { (s, 1) };
-    let (w, h) = t.extent(m);
+    let (w, _) = t.extent(m);
     // The last row ends with its last block, not with the pitch.
     let end = t.offset(m, slice) + t.slice_bytes(m) * u64::from(slices) - t.row_pitch(m)
         + u64::from(w.div_ceil(t.block)) * u64::from(t.bytes);
@@ -1094,6 +1122,9 @@ pub fn image_descriptor(
     if console_sw.is_some() {
         flags |= strata_gpu::texture::TRAILER_CONSOLE_SWIZZLE
             | ((t.mips.saturating_sub(1).min(15)) << 4);
+    }
+    if t.tight_rows {
+        flags |= strata_gpu::texture::TRAILER_TIGHT_ROWS;
     }
     w[5] = TRAILER_MAGIC | flags;
     w[6] = f.depth.unwrap_or(0) as u32;
@@ -1704,8 +1735,49 @@ mod tests {
         }
         // What the GPU writes as an image stays linear.
         let target = ResourceDesc { flags: 1, ..desc };
-        assert_eq!(texture_surface(&target, 0, 7).va, 0x6000);
+        // (Its rows unpadded: padded, the last level would lie behind it.)
+        assert_eq!(texture_surface(&target, 0, 7).va, 0x5800);
         assert_eq!(texture_surface(&target, 0, 7).tiling, None);
+    }
+
+    #[test]
+    fn a_written_chain_stays_inside_what_the_title_was_told() {
+        // Run G307: the nearest-caster pyramid, the farthest one 0x90000 behind.
+        let desc = ResourceDesc {
+            dimension: DIMENSION_TEXTURE2D,
+            width: 160,
+            height: 640,
+            depth_or_array_size: 1,
+            mip_levels: 8,
+            format: 35, // R16G16_UNORM
+            layout: 0x101,
+            sample_count: 1,
+            flags: 4,
+            ..Default::default()
+        };
+        let told = crate::d3d12_abi::aligned_resource_size(&desc).0;
+        let t = TextureLayout::of(&desc);
+        assert_eq!(told, 0x8_6200);
+        assert!(t.tight_rows && t.total_bytes() <= told);
+        let res = ViewResource {
+            gpu_va: 0x10e_4960_0000,
+            desc,
+        };
+        for m in 0..8 {
+            let w = image_descriptor(&res, 0, ImageKind::Tex2D, m, 1, 0, 0, 0).unwrap();
+            let (flags, _) = trailer(&w).unwrap();
+            assert_ne!(flags & strata_gpu::texture::TRAILER_TIGHT_ROWS, 0);
+            let at = ImageDescriptor::decode(w).base_address;
+            assert_eq!(at, res.gpu_va + t.offset(m, 0));
+        }
+        // One whose padded rows fit keeps them.
+        let wide = ResourceDesc {
+            width: 1280,
+            height: 720,
+            mip_levels: 1,
+            ..desc
+        };
+        assert!(!TextureLayout::of(&wide).tight_rows);
     }
 
     #[test]
@@ -1794,6 +1866,34 @@ mod tests {
         assert_eq!(d.kind, ImageKind::Cube);
         assert_eq!(d.format, 56);
         assert_eq!(trailer(&w), Some((TRAILER_BGRA, 0)));
+    }
+
+    /// The title's tile passes gather channel 1 of these views: with the
+    /// stencil in red alone every tile read as having no hair, skin or sky.
+    #[test]
+    fn a_stencil_view_gives_the_stencil_in_green() {
+        for (resource, view) in [(19, 22), (20, 22), (44, 47), (118, 120)] {
+            let res = ViewResource {
+                gpu_va: 0x1_0000_0000,
+                desc: ResourceDesc {
+                    dimension: DIMENSION_TEXTURE2D,
+                    width: 64,
+                    height: 32,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: resource,
+                    sample_count: 1,
+                    ..Default::default()
+                },
+            };
+            let w = image_descriptor(&res, view, ImageKind::Tex2D, 0, 1, 0, 0, 0x1688).unwrap();
+            let d = ImageDescriptor::decode(w);
+            assert_eq!(d.format, 5);
+            assert_eq!(
+                d.select,
+                [Select::Zero, Select::X, Select::Zero, Select::One]
+            );
+        }
     }
 
     #[test]

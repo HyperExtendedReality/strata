@@ -269,6 +269,20 @@ impl SharedImages {
         }
     }
 
+    /// Names `slot` of class `dim` once more; `false` when its view is gone.
+    pub(crate) fn again(&self, dim: ImageDim, slot: u32) -> bool {
+        if slot < FIRST_SLOT {
+            return false;
+        }
+        let mut s = self.lock();
+        let e = &mut s.classes[class_of(dim)].slots[slot as usize];
+        if e.view == 0 {
+            return false;
+        }
+        e.refs += 1;
+        true
+    }
+
     /// `slot` of class `dim` is named once less.
     pub(crate) fn release(&self, runner: &ComputeRunner, dim: ImageDim, slot: u32) {
         if slot < FIRST_SLOT {
@@ -408,5 +422,81 @@ mod tests {
         for i in [a, b, c] {
             runner.destroy_image(i);
         }
+    }
+
+    #[test]
+    fn a_cube_array_address_reads_its_own_cube() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        use strata_shader::ssa::{SampleExt, SsaBlock, SsaModule, SsaOp, Stage, Terminator, Ty};
+        let cubes = runner
+            .create_image(&ImageSpec {
+                format: vk::Format::R8G8B8A8_UNORM,
+                width: 1,
+                height: 1,
+                shape: ImageShape::Cube { cubes: 2 },
+                mips: 1,
+                storage: false,
+                components: vk::ComponentMapping::default(),
+            })
+            .unwrap();
+        // Each face holds its layer.
+        let texels: Vec<u8> = (0..12u8).flat_map(|layer| [layer, 0, 0, 0]).collect();
+        runner.upload_image_levels(&cubes, &texels, 1).unwrap();
+
+        let mut m = SsaModule::new([1, 1, 1]);
+        m.stage = Stage::Compute;
+        m.texture_slots = 1;
+        m.blocks.push(SsaBlock {
+            id: 0,
+            insts: Vec::new(),
+            term: Terminator::Return,
+        });
+        let lo = m.emit(0, Ty::U32, SsaOp::PushConstSgpr(0));
+        let hi = m.emit(0, Ty::U32, SsaOp::PushConstSgpr(1));
+        let addr = m.emit(0, Ty::U64, SsaOp::PackU64 { lo, hi });
+        // The face's middle; face 2 of cube 1.
+        let middle = m.emit(0, Ty::F32, SsaOp::ConstF32(1.5f32.to_bits()));
+        let w = m.emit(0, Ty::F32, SsaOp::ConstF32(10f32.to_bits()));
+        let texel = m.emit(
+            0,
+            Ty::U32x4,
+            SsaOp::ImageSample {
+                slot_index: None,
+                slot: 0,
+                dim: ImageDim::Cube,
+                u: middle,
+                v: middle,
+                w,
+                lod: None,
+                bias: None,
+                implicit: false,
+                ext: SampleExt::default(),
+            },
+        );
+        let red = m.emit(0, Ty::U32, SsaOp::ExtractLane(texel, 0));
+        m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 0,
+                values: vec![red],
+            },
+        );
+        let words = strata_shader::spirv::emit_spirv(&m);
+        let out = runner.alloc_bda_buffer(16).unwrap();
+        let mut images = crate::images::ImageBindings::default();
+        images.set_texture_dim(0, cubes.view, None, ImageDim::Cube);
+        runner
+            .dispatch_spirv_bound(&words, &out.bda.to_le_bytes(), [1, 1, 1], None, &images)
+            .unwrap();
+        // SAFETY: 16 bytes, written by a dispatch that was waited on.
+        let got = f32::from_bits(unsafe { out.as_slice::<u32>(4)[0] });
+        assert_eq!((got * 255.0).round() as u32, 8);
+        runner.free_bda_buffer(out);
+        runner.destroy_image(cubes);
     }
 }

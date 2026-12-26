@@ -5,12 +5,13 @@
 //! data, every image with its T# and file), `mem-<address>.bin` (what each
 //! user-data pointer points at, and each buffer those tables describe) and
 //! `img-<address>-<format>.bin` (each image's levels one after another, all
-//! slices of each, tightly packed).
+//! slices of each, tightly packed). For a character's draw, also the textures
+//! its material may pick by number ([`material_textures`]).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,9 @@ use strata_gpu::runner::ComputeRunner;
 
 /// Seconds after the first such draw at which one is saved.
 /// (run G293: blown out at 144 and 159 s, 50 and 65 s after the first draw,
-/// right at 172 s).
-const AT: [u64; 3] = [50, 65, 80];
+/// right at 172 s). From 205 on: faces black or red in the shade (run G297: 356,
+/// 515 and 531 s, 146 s after the start).
+const AT: [u64; 8] = [65, 80, 205, 212, 365, 372, 379, 386];
 /// Bytes saved of each table user data points at: the title's table of global
 /// descriptors reaches past 0x1640. A shorter one is read up to [`TABLE_MIN`].
 const TABLE: usize = 0x1800;
@@ -35,7 +37,29 @@ pub(crate) struct Image {
     pub words: [u32; 8],
 }
 
-fn folder() -> Option<&'static Path> {
+/// The skin's last pass as it was recorded this frame: program, user data and
+/// images. Saved with the finished picture ([`due`]), not when it runs: a save
+/// waits for the card, and faces black in play were right in every one made so
+/// (run G297).
+pub(crate) struct SkinPass {
+    pub spirv_hash: u64,
+    pub sgprs: [u32; 32],
+    pub images: Vec<Image>,
+}
+
+pub(crate) static SKIN: Mutex<Option<SkinPass>> = Mutex::new(None);
+
+/// Whether the draw is that pass, and captures are on.
+pub(crate) fn is_skin_pass(spirv_hash: u64) -> bool {
+    folder().is_some()
+        && crate::cull_first::name_of_spirv(spirv_hash).is_some_and(|n| is_skin_name(&n))
+}
+
+fn is_skin_name(name: &str) -> bool {
+    name.contains("PS_SSSResolve")
+}
+
+pub(crate) fn folder() -> Option<&'static Path> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOLDER
         .get_or_init(|| {
@@ -71,12 +95,29 @@ pub(crate) fn due(spirv_hash: u64) -> Option<PathBuf> {
     Some(folder.join(state.1.to_string()))
 }
 
-/// Seconds after the first screen-probe resolve at which the light it left is
-/// saved, with the passes that read it. A save is about 4 GB: the four of run
-/// G288 nearly filled the disk. The first is for the orange sky over the night
-/// street (about 307 s into run G294), the second for the room
-/// where a character's face is black (about 490 s into run G291).
-const LIGHT_AT: [u64; 2] = [133, 390];
+/// Seconds after the first screen-probe resolve from which the light it left
+/// is saved, with the passes that read it, once a dark room is on screen
+/// ([`dark_room`]): the saves of run G298, made at fixed times, showed a sunny
+/// street and a bright cafe. A save is about 4 GB: the four of run G288 nearly
+/// filled the disk. The first is for the corridor (about 930 s into run G298),
+/// the second for what came after it (1500 s).
+const LIGHT_AT: [u64; 2] = [420, 900];
+
+static DARK_ROOM: AtomicBool = AtomicBool::new(false);
+
+/// Takes in the room's mean light (its colour, and the seconds since the scene
+/// began), and with that whether a dark room is on screen: the dark ones of run
+/// G298 lay between 0.02 and 0.06, lit ones above 0.2.
+pub(crate) fn note_room(mean: [f32; 4]) {
+    DARK_ROOM.store(dark_room(mean), Ordering::Relaxed);
+}
+
+fn dark_room([r, g, b, seconds]: [f32; 4]) -> bool {
+    let light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    // The cell is lit, but the player's orange back fills the picture there:
+    // hardly any green, and red alone above 0.1 (run G301).
+    (0.015..0.1).contains(&light) && r.max(g).max(b) < 0.1 && seconds > 10.0
+}
 /// Different passes saved each time, the resolve among them.
 const LIGHT_PASSES: usize = 3;
 
@@ -125,7 +166,7 @@ const BAKES: usize = 8;
 const BAKES_AT: u64 = 300;
 
 /// Whether `name` draws a character into the G-buffer.
-fn is_character(name: &str) -> bool {
+pub(crate) fn is_character(name: &str) -> bool {
     name.contains("PS_DeferredPed")
 }
 
@@ -160,47 +201,132 @@ fn is_followed(name: &str) -> bool {
         || n.contains("sr_tracing:")
         || n.contains("sr_denoising:")
         || n.contains("combined_reflections:")
+        // The lamps each part of the screen gets, and the picture the
+        // stand-in light starts from.
+        || n.contains("CS_CacheScreenSpaceRadiance")
+        || n.contains("CS_ClusterLights")
+        || n.contains("CS_ComputeDerivedLightClusters")
+        || n.contains("CS_MaterialTiles")
 }
 
-/// Whether `name` makes the sun's shadow mask: the depth ranges, the tile
-/// classes and lists, and what draws the tiles.
-fn is_sun_shadow(name: &str) -> bool {
-    name.contains("cascadeshadows")
+/// Whether `name` makes the reflections of the picture: which pixels want a
+/// ray, what it met on screen, what stands for a miss, and the blur and the
+/// scaling after. A program's name comes without its group.
+fn is_reflection(name: &str) -> bool {
+    !name.contains("ScreenProbe")
+        && [
+            "CS_Tiling_Generate",
+            "CS_RayPrePass",
+            "CS_RayBudgeting",
+            "CS_GenerateRayBins",
+            "CS_RayMiss",
+            "CS_ResolveScreenSpace",
+            "CS_ResolveGBuffer",
+            "CS_ResolveVBuffer",
+            "CS_SpatialFilter",
+            "CS_TemporalResolve1_Opaque",
+            "CS_TemporalResolve2_Opaque",
+            "CS_BilateralBlur",
+            "CS_UpdateHistory",
+            "CS_UpscaleOpaque",
+        ]
+        .iter()
+        .any(|n| name.contains(n))
 }
 
-/// When the sun shadow passes are saved, in seconds after the first light, and
-/// for how long. They have a time of their own: the scenes of [`LIGHT_AT`]
-/// have no sun, and in run G291 not one of them was saved. The yard, whose
-/// tiles near the camera came out wrong, is on screen then.
-const SUN_AT: u64 = 318;
-const SUN_SECONDS: u64 = 12;
+/// When the reflection passes are saved, in seconds after the first light, and
+/// for how long. A story save goes on in the cell, whose metal was black in
+/// squares from the first picture on (run G308).
+const REFLECTIONS_AT: [u64; 2] = [90, 300];
+const REFLECTION_SECONDS: u64 = 10;
 
-/// The sun shadow passes saved so far.
+/// The save of the reflection passes under way, each program once in it.
 #[derive(Default)]
-struct Sun {
+struct Reflections {
+    round: usize,
     began: Option<Instant>,
     /// What saving took, which does not count.
     spent: Duration,
     saved: Vec<u64>,
 }
 
-impl Sun {
-    /// Whether `spirv_hash`, a sun shadow pass `at` seconds after the first
-    /// light, is to be saved: each program once.
-    fn due(&mut self, spirv_hash: u64, at: u64) -> bool {
-        if at < SUN_AT || self.saved.contains(&spirv_hash) {
-            return false;
+impl Reflections {
+    /// The save `spirv_hash`, a reflection pass `at` seconds after the first
+    /// light, is to go to.
+    fn due(&mut self, spirv_hash: u64, at: u64) -> Option<usize> {
+        if REFLECTIONS_AT.get(self.round).is_some_and(|&due| at >= due) {
+            self.round += 1;
+            self.began = Some(Instant::now());
+            self.spent = Duration::ZERO;
+            self.saved.clear();
         }
-        let began = *self.began.get_or_insert_with(Instant::now);
-        if began.elapsed().saturating_sub(self.spent).as_secs() >= SUN_SECONDS {
-            return false;
+        let began = self.began?;
+        if began.elapsed().saturating_sub(self.spent).as_secs() >= REFLECTION_SECONDS
+            || self.saved.contains(&spirv_hash)
+        {
+            return None;
         }
         self.saved.push(spirv_hash);
-        true
+        Some(self.round)
     }
 }
 
-static SUN: Mutex<Option<Sun>> = Mutex::new(None);
+static REFLECTIONS: Mutex<Option<Reflections>> = Mutex::new(None);
+
+/// Seconds after the first light at which what makes the sky is saved: a night
+/// shot of run G295 that came out right (about 225 s into the run) and one
+/// blown out (about 262 s). Few passes, so the scene hardly waits.
+const SKY_AT: [u64; 2] = [60, 97];
+const SKY_SECONDS: u64 = 12;
+
+/// Whether `name` makes the sky, its tables or its light, or lays the fog over
+/// it. A program's name comes without its group.
+fn is_sky(name: &str) -> bool {
+    [
+        "CS_SkyMain",
+        "CS_SkyAtmosphereLUT",
+        "CS_SkyRadianceCache",
+        "CS_AmbientCubeIBR",
+        "CS_ApplyCombinedDeferred",
+        "CS_SkyView",
+        "CS_Transmittance",
+        "CS_MultipleScattering",
+        "CS_DirectionalLightTransmittanceLUT",
+        "CS_AerialPerspective",
+    ]
+    .iter()
+    .any(|n| name.contains(n))
+}
+
+/// The save of the sky passes under way, each program once in it.
+#[derive(Default)]
+struct Sky {
+    round: usize,
+    began: u64,
+    saved: Vec<u64>,
+}
+
+impl Sky {
+    /// The save `spirv_hash`, a sky pass `at` seconds after the first light, is
+    /// to go to.
+    fn due(&mut self, spirv_hash: u64, at: u64) -> Option<usize> {
+        if SKY_AT.get(self.round).is_some_and(|&due| at >= due) {
+            self.round += 1;
+            self.began = at;
+            self.saved.clear();
+        }
+        if self.round == 0
+            || at.saturating_sub(self.began) >= SKY_SECONDS
+            || self.saved.contains(&spirv_hash)
+        {
+            return None;
+        }
+        self.saved.push(spirv_hash);
+        Some(self.round)
+    }
+}
+
+static SKY: Mutex<Option<Sky>> = Mutex::new(None);
 
 impl Light {
     /// A resolve left its light at `base`, `at` seconds after the first:
@@ -302,11 +428,18 @@ pub(crate) fn follows(spirv_hash: u64, writes: impl Fn() -> Vec<u64>) -> Option<
     }
     let mut g = LIGHT.lock().unwrap_or_else(|e| e.into_inner());
     let light = g.as_mut()?;
-    if is(is_sun_shadow) {
+    if is(is_reflection) {
         let at = light.first?.elapsed().as_secs();
-        let mut sun = SUN.lock().unwrap_or_else(|e| e.into_inner());
-        let due = sun.get_or_insert_default().due(spirv_hash, at);
-        return due.then(|| folder.join(format!("sun-{spirv_hash:016x}")));
+        let mut passes = REFLECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let due = passes.get_or_insert_default().due(spirv_hash, at);
+        return due.map(|round| folder.join(format!("reflect{round}-{spirv_hash:016x}")));
+    }
+    if is(is_sky) {
+        let at = light.first?.elapsed().as_secs();
+        let mut sky = SKY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = sky.get_or_insert_default().due(spirv_hash, at) {
+            return Some(folder.join(format!("sky{n}-{spirv_hash:016x}")));
+        }
     }
     let since = light.began?.elapsed().as_secs();
     if is(is_character) {
@@ -343,6 +476,9 @@ pub(crate) fn light_left(spirv_hash: u64, base: u64) -> Option<PathBuf> {
     let mut g = LIGHT.lock().unwrap_or_else(|e| e.into_inner());
     let light = g.get_or_insert_default();
     let at = light.first.get_or_insert_with(Instant::now).elapsed();
+    if !DARK_ROOM.load(Ordering::Relaxed) {
+        return None;
+    }
     light
         .left(spirv_hash, base, at.as_secs())
         .then(|| light_folder(spirv_hash, light))
@@ -359,6 +495,84 @@ pub(crate) fn light_read(spirv_hash: u64, mut bases: impl FnMut() -> Vec<u64>) -
         .read(spirv_hash, &mut bases)
         .then(|| light_folder(spirv_hash, light))
         .flatten()
+}
+
+/// Words of a material buffer no longer than this are tried as indices.
+const MATERIAL: usize = 0x4000;
+/// Entries of a table of T#s read to tell it from other data, and how many of
+/// them must name an image.
+const PROBED: u32 = 64;
+const PROBED_IMAGES: usize = 32;
+/// Indices tried at most, and textures listed at most.
+const LAST_INDEX: u32 = 0x4_0000;
+const MATERIAL_TEXTURES: usize = 128;
+
+fn names_image(t: &[u32; 8]) -> bool {
+    t[3] >> 28 >= 8 && (t[1] >> 20) & 0x1ff != 0 && t[0] != 0
+}
+
+fn t_at(at: u64, read: &dyn Fn(u64, usize) -> Option<Vec<u8>>) -> Option<[u32; 8]> {
+    let bytes = read(at, 32)?;
+    let mut t = [0u32; 8];
+    for (w, b) in t.iter_mut().zip(bytes.chunks_exact(4)) {
+        *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    names_image(&t).then_some(t)
+}
+
+/// The textures a material may pick by number, which no descriptor trace
+/// names: a character's skin is looked up so, and without these a capture
+/// cannot say what a black face read. A table of T#s is one that user data
+/// points at; the numbers are those in the small buffers the other tables
+/// describe. More than the draw reads: any word that is a valid number
+/// counts.
+pub(crate) fn material_textures(
+    sgprs: &[u32; 32],
+    read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Vec<(u32, [u32; 8])> {
+    let high = u64::from(sgprs[31]) << 32;
+    let pointers: BTreeSet<u64> = sgprs[..31]
+        .iter()
+        .filter(|&&w| w != 0 && w % 4 == 0)
+        .map(|&w| high | u64::from(w))
+        .collect();
+    let (textures, others): (Vec<u64>, Vec<u64>) = pointers.into_iter().partition(|&at| {
+        (0..PROBED)
+            .filter(|&k| t_at(at + 32 * u64::from(k), read).is_some())
+            .count()
+            >= PROBED_IMAGES
+    });
+    let mut indices = BTreeSet::new();
+    for table in others {
+        let Some(bytes) = read(table, TABLE).or_else(|| read(table, TABLE_MIN)) else {
+            continue;
+        };
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for (at, len) in words.chunks_exact(4).filter_map(buffer) {
+            if len <= MATERIAL
+                && let Some(bytes) = read(at, len)
+            {
+                indices.extend(
+                    bytes
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .filter(|&w| w != 0 && w < LAST_INDEX),
+                );
+            }
+        }
+    }
+    textures
+        .iter()
+        .flat_map(|&at| {
+            indices
+                .iter()
+                .filter_map(move |&n| Some((n, t_at(at + 32 * u64::from(n), read)?)))
+        })
+        .take(MATERIAL_TEXTURES)
+        .collect()
 }
 
 /// The address and size of the buffer a V# describes; `None` for words that
@@ -438,7 +652,10 @@ pub(crate) fn save(
     if let Some(l) = LIGHT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         l.saving(started.elapsed());
     }
-    if let Some(s) = SUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    if let Some(s) = REFLECTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
         && s.began.is_some()
     {
         s.spent += started.elapsed();
@@ -467,12 +684,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_dark_room_is_told_from_a_lit_one() {
+        // Run G298: the corridor, the common room, a cafe, the street, a cut.
+        assert!(dark_room([0.088, 0.040, 0.026, 36.8]));
+        assert!(!dark_room([0.112, 0.030, 0.004, 21.4]));
+        assert!(!dark_room([0.060, 0.014, 0.003, 1.3]));
+        assert!(dark_room([0.0434, 0.0366, 0.0142, 322.0]));
+        assert!(!dark_room([2.99, 3.2, 4.6, 12.0]));
+        assert!(!dark_room([0.27, 0.19, 0.21, 27.7]));
+        assert!(!dark_room([0.112, 0.030, 0.004, 0.5]));
+        assert!(!dark_room([0.0, 0.0, 0.0, 9.0]));
+    }
+
+    #[test]
+    fn the_textures_a_material_picks_by_number_are_listed() {
+        let t = |n: u32| [0x0100_0000 + n, 0xc380_0000, 0, 0x9000_0fac, 0, 0, 0, 0];
+        let mut memory = std::collections::BTreeMap::<u64, u8>::new();
+        let mut put = |at: u64, words: &[u32]| {
+            for (i, b) in words.iter().flat_map(|w| w.to_le_bytes()).enumerate() {
+                memory.insert(at + i as u64, b);
+            }
+        };
+        // The table of T#s, a table with one V#, and the material buffer.
+        for n in 0..1000 {
+            put(0x3_1000_0000 + 32 * u64::from(n), &t(n));
+        }
+        put(0x3_2000_0000, &[0; TABLE / 4]);
+        put(0x3_2000_0000, &[0x3000_0000, 3 | 16 << 16, 1, 0x1000_0fac]);
+        put(0x3_3000_0000, &[900, 0x3f80_0000, 0, 0]);
+        let read = |at: u64, len: usize| {
+            (at..at + len as u64)
+                .map(|a| memory.get(&a).copied())
+                .collect::<Option<Vec<u8>>>()
+        };
+        let mut sgprs = [0u32; 32];
+        (sgprs[2], sgprs[4], sgprs[31]) = (0x1000_0000, 0x2000_0000, 3);
+        assert_eq!(material_textures(&sgprs, &read), [(900, t(900))]);
+    }
+
+    #[test]
     fn only_the_final_composite_is_captured() {
         assert!(is_composite("postfx:PS_Composite_97148495"));
         assert!(is_composite("PS_CompositeNMBNoise_97148495"));
         assert!(!is_composite("PS_CompositeIndirectDrawBlend_b2bfd10d"));
         assert!(!is_composite("postfx:PS_AreaDraw_Composite_40792bed"));
         assert!(!is_composite("CS_Composite_97148495"));
+        assert!(is_skin_name("subsurfacescatter:PS_SSSResolve_44ece319"));
+        assert!(!is_skin_name("1subsurfacescatter:CS_SSSResolve_ae43264d"));
     }
 
     #[test]
@@ -524,20 +782,52 @@ mod tests {
     }
 
     #[test]
-    fn sun_shadow_passes_are_saved_once_in_their_own_time() {
-        assert!(is_sun_shadow(
-            "cascadeshadows_classify:CS_ShadowTileClassify_06677d61"
+    fn reflection_passes_are_saved_once_in_their_own_time() {
+        for name in [
+            "CS_RayPrePass_Opaque_SSR_a80bdf75",
+            "CS_RayMiss_de6b91a6",
+            "sr_tracing:CS_ResolveScreenSpace_ed816b5d",
+            "CS_UpscaleOpaque_38354a09",
+        ] {
+            assert!(is_reflection(name), "{name}");
+        }
+        assert!(!is_reflection(
+            "CS_ScreenProbes_RadianceSpatialFilter_bd3e0c64"
         ));
-        let mut s = Sun::default();
-        assert!(!s.due(1, SUN_AT - 1));
-        assert!(s.due(1, SUN_AT));
-        assert!(!s.due(1, SUN_AT));
-        assert!(s.due(2, SUN_AT + 100));
+        let mut s = Reflections::default();
+        assert_eq!(s.due(1, REFLECTIONS_AT[0] - 1), None);
+        assert_eq!(s.due(1, REFLECTIONS_AT[0]), Some(1));
+        assert_eq!(s.due(1, REFLECTIONS_AT[0]), None);
         // What saving takes does not count, all else does.
-        s.began = Instant::now().checked_sub(Duration::from_secs(SUN_SECONDS + 1));
-        assert!(!s.due(3, SUN_AT));
+        s.began = Instant::now().checked_sub(Duration::from_secs(REFLECTION_SECONDS + 1));
+        assert_eq!(s.due(3, REFLECTIONS_AT[0] + 1), None);
         s.spent = Duration::from_secs(5);
-        assert!(s.due(3, SUN_AT));
+        assert_eq!(s.due(3, REFLECTIONS_AT[0] + 1), Some(1));
+        assert_eq!(s.due(1, REFLECTIONS_AT[1] + 5), Some(2));
+        assert_eq!(s.due(1, REFLECTIONS_AT[1] + 6), None);
+    }
+
+    #[test]
+    fn the_sky_is_saved_in_a_good_and_a_bad_night_shot() {
+        assert!(is_sky("sky_dome:CS_SkyMain_1d0e398e"));
+        assert!(is_sky("sky_system:CS_AmbientCubeIBR_CubeMap_cc8e13a6"));
+        for table in [
+            "CS_SkyView_0c93c234",
+            "CS_Transmittance_2a4ed48b",
+            "CS_MultipleScattering_33462e9b",
+            "CS_DirectionalLightTransmittanceLUT_bbe463ce",
+        ] {
+            assert!(is_sky(table), "{table}");
+        }
+        assert!(!is_sky("TL_PS_PBR_MATERIAL_SKIN_42ad1e50"));
+        let mut s = Sky::default();
+        assert_eq!(s.due(1, SKY_AT[0] - 1), None);
+        assert_eq!(s.due(1, SKY_AT[0]), Some(1));
+        assert_eq!(s.due(1, SKY_AT[0]), None);
+        assert_eq!(s.due(2, SKY_AT[0] + 1), Some(1));
+        assert_eq!(s.due(3, SKY_AT[0] + SKY_SECONDS), None);
+        assert_eq!(s.due(1, SKY_AT[1]), Some(2));
+        assert_eq!(s.due(1, SKY_AT[1] + 1), None);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ash::vk;
 
+use crate::batch::{Touch, Transfer};
 use crate::context::GpuError;
 
 /// Image descriptor sets the pool holds at once: every draw or dispatch
@@ -285,6 +286,8 @@ pub(crate) struct KeptBuffer(pub(crate) BdaBuffer);
 // SAFETY: only reached under the runner's mutex; the mapping it points at
 // lives as long as the buffer.
 unsafe impl Send for KeptBuffer {}
+// SAFETY: as for Send; what is shared is read through volatile reads only.
+unsafe impl Sync for KeptBuffer {}
 
 pub struct ComputeRunner {
     /// The GPU detile upload's staging and packed buffers, kept and grown
@@ -294,7 +297,10 @@ pub struct ComputeRunner {
     pub(crate) detile_scratch: Mutex<[Option<KeptBuffer>; 2]>,
     /// The widening copies' two buffers ([`Self::copy_stencil_to_r32`]).
     pub(crate) widen_scratch: Mutex<[Option<KeptBuffer>; 2]>,
-    pub(crate) staging_pool: Mutex<Vec<KeptBuffer>>,
+    /// The arenas image uploads are cut from (`crate::upload_arena`).
+    pub(crate) upload_arenas: Mutex<crate::upload_arena::Arenas<KeptBuffer>>,
+    /// Idle host buffers, each with when it became idle, longest first.
+    pub(crate) staging_pool: Mutex<Vec<(KeptBuffer, std::time::Instant)>>,
     /// Idle buffers in CPU-cached memory, for read-backs
     /// ([`Self::alloc_readback_buffer`]).
     cached_reads: Mutex<Vec<KeptBuffer>>,
@@ -316,6 +322,8 @@ pub struct ComputeRunner {
     aftermath: Mutex<crate::tdr::AftermathBridge>,
     pub(crate) cmd_pool: vk::CommandPool,
     pub(crate) cmd_pool_lock: crate::pool_lock::PoolLock,
+    /// [`Self::select_ahead`].
+    pub(crate) select_step: std::sync::atomic::AtomicBool,
     pub(crate) idle_fences: Mutex<Vec<vk::Fence>>,
     pub(crate) async_batches: Mutex<std::collections::VecDeque<crate::batch::AsyncBatch>>,
     pub(crate) async_in_flight_count: std::sync::atomic::AtomicUsize,
@@ -546,6 +554,32 @@ pub fn spirv_hash(words: &[u32]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
         })
+}
+
+/// In the place of a required subgroup size (no device has one of 1): the
+/// pipeline that runs two of the module's groups side by side.
+const PAIRED_GROUPS: u32 = 1;
+
+/// The axis a module's groups can be paired along, by its specialization id.
+pub fn pair_groups_axis(words: &[u32]) -> Option<usize> {
+    let mut rest = words.get(5..)?;
+    while let Some(&first) = rest.first() {
+        let (len, op) = ((first >> 16) as usize, first & 0xffff);
+        match op {
+            // OpDecorate <id> SpecId <n>
+            71 if len == 4 && rest.get(2) == Some(&1) => {
+                let ids = strata_shader::spirv::SPEC_ID_PAIR_GROUPS;
+                if let Some(axis) = ids.iter().position(|id| rest.get(3) == Some(id)) {
+                    return Some(axis);
+                }
+            }
+            // Decorations come before the first type.
+            19..=39 => return None,
+            _ => {}
+        }
+        rest = rest.get(len.max(1)..)?;
+    }
+    None
 }
 
 /// Objects created during device bring-up, torn down in reverse on failure.
@@ -1049,11 +1083,14 @@ impl ComputeRunner {
                     .conditional_rendering(conditional_rendering);
                 let transform_feedback = has_xfb_ext && avail_xfb.transform_feedback == vk::TRUE;
                 let can_build_as = avail_as.acceleration_structure == vk::TRUE;
-                // Off by default (`STRATA_RT_MODE`): the device then stands for
-                // one without ray tracing everywhere.
                 let has_ray_query = can_build_as && avail_ray_query.ray_query == vk::TRUE;
-                crate::raytracing::note_card(has_ray_query);
+                crate::raytracing::note_card(
+                    has_ray_query && crate::raytracing::in_hardware(props.vendor_id, &device_name),
+                );
+                // Off (`STRATA_RT_MODE`, or no hardware for it), the device
+                // stands for one without ray tracing everywhere.
                 let rt_on = crate::raytracing::enabled();
+                strata_shader::cache::note_ray_tracing(rt_on);
                 let ray_tracing_pipeline =
                     rt_on && can_build_as && avail_rt.ray_tracing_pipeline == vk::TRUE;
                 let ray_query = rt_on && has_ray_query;
@@ -1293,6 +1330,10 @@ impl ComputeRunner {
                     vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
                 if o.shader_clock || o.shader_device_clock {
                     enabled_exts.push(ash::khr::shader_clock::NAME.as_ptr());
+                }
+                // For `crate::shader_info`: what the driver made of a shader.
+                if crate::shader_info::wanted() && has_ext(ash::amd::shader_info::NAME) {
+                    enabled_exts.push(ash::amd::shader_info::NAME.as_ptr());
                 }
                 if o.null_descriptor {
                     enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
@@ -1634,6 +1675,7 @@ impl ComputeRunner {
                     queue,
                     cmd_pool,
                     cmd_pool_lock: Default::default(),
+                    select_step: Default::default(),
                     idle_fences: Mutex::default(),
                     async_batches: Mutex::default(),
                     async_in_flight_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1759,6 +1801,7 @@ impl ComputeRunner {
                     oom_breakers: Default::default(),
                     detile_scratch: Mutex::new([None, None]),
                     widen_scratch: Mutex::new([None, None]),
+                    upload_arenas: Default::default(),
                     staging_pool: Mutex::new(Vec::new()),
                     cached_reads: Mutex::new(Vec::new()),
                     pipelines: Mutex::new(HashMap::new()),
@@ -2277,6 +2320,12 @@ impl ComputeRunner {
     pub fn emergency_reclaim(&self) {
         self.unbury(true);
         self.trim_image_heap();
+        self.free_idle_upload_arenas();
+        let idle =
+            std::mem::take(&mut *self.staging_pool.lock().unwrap_or_else(|e| e.into_inner()));
+        for (b, _) in idle {
+            self.destroy_bda_buffer_now(b.0);
+        }
         let _ = self.let_go_idle_chunked(usize::MAX);
         let _ = self.trim_transient_rings(0, u64::MAX);
         let _ = self
@@ -2526,7 +2575,7 @@ impl ComputeRunner {
                     1,
                     6,
                     1,
-                    vk::ImageViewType::CUBE,
+                    vk::ImageViewType::CUBE_ARRAY,
                     cube_range,
                     0,
                     0,
@@ -2535,7 +2584,7 @@ impl ComputeRunner {
                     self.device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
                             .image(img.image)
-                            .view_type(vk::ImageViewType::CUBE)
+                            .view_type(vk::ImageViewType::CUBE_ARRAY)
                             .format(img.format)
                             .subresource_range(cube_range),
                         None,
@@ -2597,16 +2646,28 @@ impl ComputeRunner {
             ImageDim::Cube | ImageDim::D2Array => cube_array,
         };
         let n = self.image_slots as usize;
-        let key = crate::desc_cache::enabled().then(|| crate::desc_cache::key_of(b, n));
-        let cache_epoch = if let Some(key) = &key {
-            let mut cache = self.set_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(set) = cache.acquire(key) {
+        // The key is built where the last one was: most draws find their set
+        // and keep nothing.
+        std::thread_local! {
+            static KEY: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut key = None;
+        let mut cache_epoch = None;
+        if crate::desc_cache::enabled() {
+            let found = KEY.with_borrow_mut(|k| {
+                crate::desc_cache::key_into(b, n, k);
+                let mut cache = self.set_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let found = cache.acquire(k);
+                if found.is_none() {
+                    cache_epoch = Some(cache.invalidation_epoch());
+                    key = Some(Box::<[u64]>::from(k.as_slice()));
+                }
+                found
+            });
+            if let Some(set) = found {
                 return Ok(set);
             }
-            Some(cache.invalidation_epoch())
-        } else {
-            None
-        };
+        }
         let info = |view: vk::ImageView| {
             vk::DescriptorImageInfo::default()
                 .image_view(view)
@@ -2920,10 +2981,10 @@ impl ComputeRunner {
             if let Some((idx, _)) = pool
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| b.0.size >= size && b.0.size <= max_fit)
-                .min_by_key(|(_, b)| b.0.size)
+                .filter(|(_, (b, _))| b.0.size >= size && b.0.size <= max_fit)
+                .min_by_key(|(_, (b, _))| b.0.size)
             {
-                return Ok(pool.swap_remove(idx).0);
+                return Ok(pool.remove(idx).0.0);
             }
         }
         self.alloc_bda_buffer_with_usage(size, vk::BufferUsageFlags::empty())
@@ -3791,17 +3852,29 @@ impl ComputeRunner {
     /// over budget. Turning the new one away instead left a full pool holding
     /// sizes no upload asked for, and every upload allocated and freed (run
     /// G272).
+    ///
+    /// While textures stream in, a frame's uploads hold more than the pool
+    /// keeps in quiet times: it grows to `MOST`, and shrinks to `QUIET` as
+    /// buffers lie idle.
     pub(crate) fn pool_idle_buffer(&self, buf: BdaBuffer) {
-        const MAX_POOL_BUFFERS: usize = 64;
-        const MAX_POOL_BYTES: u64 = 64 * 1024 * 1024;
+        const QUIET: (usize, u64) = (64, 64 << 20);
+        // Most uploads are small: at 256 buffers a busy frame's thousands
+        // each waited for the driver to make memory and to take it back, a
+        // third of the replay thread's time (run G301).
+        const MOST: (usize, u64) = (4096, 256 << 20);
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+        let over =
+            |n: usize, bytes: u64, (most, most_bytes): (usize, u64)| n > most || bytes > most_bytes;
         let mut out = Vec::new();
         {
             let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
-            let mut total_bytes: u64 = pool.iter().map(|b| b.0.size).sum();
+            let mut total_bytes: u64 = pool.iter().map(|(b, _)| b.0.size).sum();
             total_bytes += buf.size;
-            pool.push(KeptBuffer(buf));
-            while pool.len() > MAX_POOL_BUFFERS || total_bytes > MAX_POOL_BYTES {
-                let old = pool.remove(0).0;
+            pool.push((KeptBuffer(buf), std::time::Instant::now()));
+            while over(pool.len(), total_bytes, MOST)
+                || over(pool.len(), total_bytes, QUIET) && pool[0].1.elapsed() > IDLE
+            {
+                let old = pool.remove(0).0.0;
                 total_bytes -= old.size;
                 out.push(old);
             }
@@ -4069,7 +4142,16 @@ impl ComputeRunner {
         images: &crate::images::ImageBindings,
     ) -> Result<(), GpuError> {
         self.validate_dispatch_groups(groups)?;
-        let pipeline = self.pipeline_for(spirv_words, required_subgroup_size)?;
+        let mut pushed = [(push_bytes, groups)];
+        let paired = required_subgroup_size
+            .is_none()
+            .then(|| self.paired(spirv_hash(spirv_words), spirv_words, &mut pushed))
+            .flatten();
+        let [(push_bytes, groups)] = pushed;
+        let pipeline = match paired {
+            Some(p) => p,
+            None => self.pipeline_for(spirv_words, required_subgroup_size)?,
+        };
         // SAFETY: freed below, after the submission is waited on.
         let set = unsafe { self.image_set(images)? };
         let result = unsafe { self.dispatch_recorded(pipeline, set, [(push_bytes, groups)]) };
@@ -4400,10 +4482,17 @@ impl ComputeRunner {
             self.validate_dispatch_groups(groups)?;
         }
         self.last_bound_shader_hash.store(hash, Ordering::Relaxed);
-        let pipeline = self.pipeline_for_hashed(hash, spirv_words, None)?;
+        let mut halved = dispatches.to_vec();
+        let pipeline = match self.paired(hash, spirv_words, &mut halved) {
+            Some(p) => p,
+            None => {
+                halved.copy_from_slice(dispatches);
+                self.pipeline_for_hashed(hash, spirv_words, None)?
+            }
+        };
         // SAFETY: freed below (or held by the open batch until completion).
         let set = unsafe { self.image_set(bindings)? };
-        let res = unsafe { self.dispatch_recorded(pipeline, set, dispatches.iter().copied()) };
+        let res = unsafe { self.dispatch_recorded(pipeline, set, halved.iter().copied()) };
         unsafe { self.free_image_set(set) };
         res
     }
@@ -4598,6 +4687,43 @@ impl ComputeRunner {
         self.pipeline_for_hashed(spirv_hash(spirv_words), spirv_words, required_subgroup_size)
     }
 
+    /// For a module that can run two of its groups in one 64-lane wave, when
+    /// every dispatch has an even count along that axis: that pipeline, and the
+    /// counts halved. `None`: dispatch as asked.
+    pub(crate) fn paired(
+        &self,
+        hash: u64,
+        spirv_words: &[u32],
+        dispatches: &mut [(&[u8], [u32; 3])],
+    ) -> Option<vk::Pipeline> {
+        if self.subgroup_size != 64 {
+            return None;
+        }
+        let axis = pair_groups_axis(spirv_words)?;
+        if dispatches.iter().any(|d| d.1[axis] % 2 != 0) {
+            return None;
+        }
+        // The title never waits for this one: it is made in the background once
+        // the pipeline as written is there, which runs until then.
+        let title = crate::graphics::async_pipelines() && crate::batch::in_title_work();
+        if title
+            && (self.cs_async.is_failed(&(hash, PAIRED_GROUPS))
+                || !self
+                    .pipelines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(hash, 0)))
+        {
+            return None;
+        }
+        let before = ONLY_IF_MADE.with(|f| f.replace(title));
+        let pipeline = self.pipeline_for_hashed(hash, spirv_words, Some(PAIRED_GROUPS));
+        ONLY_IF_MADE.with(|f| f.set(before));
+        let pipeline = pipeline.ok()?;
+        dispatches.iter_mut().for_each(|d| d.1[axis] /= 2);
+        Some(pipeline)
+    }
+
     /// Whether the compute pass of a *draw* can run now; if not, its pipeline
     /// is being made. A draw without its pipeline is left out like any other
     /// (`graphics.rs`): nothing reads what it would have written, unlike a
@@ -4639,7 +4765,10 @@ impl ComputeRunner {
             static SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         let size = required_subgroup_size.filter(|&s| {
-            self.subgroup_size_control && s >= self.min_subgroup_size && s <= self.max_subgroup_size
+            s == PAIRED_GROUPS
+                || self.subgroup_size_control
+                    && s >= self.min_subgroup_size
+                    && s <= self.max_subgroup_size
         });
         let key = (hash, size.unwrap_or(0));
         if let Some(&(_, p)) = self
@@ -4780,7 +4909,10 @@ impl ComputeRunner {
         required_subgroup_size: Option<u32>,
     ) -> Result<vk::Pipeline, GpuError> {
         let size = required_subgroup_size.filter(|&s| {
-            self.subgroup_size_control && s >= self.min_subgroup_size && s <= self.max_subgroup_size
+            s == PAIRED_GROUPS
+                || self.subgroup_size_control
+                    && s >= self.min_subgroup_size
+                    && s <= self.max_subgroup_size
         });
         let key = (spirv_hash(spirv_words), size.unwrap_or(0));
         if let Some(&(_, p)) = self
@@ -4798,7 +4930,6 @@ impl ComputeRunner {
         } else {
             None
         };
-        let bma_prior = crate::bma::uses_bma_prior(spirv_words);
         let _cache = self
             .pipeline_cache_lock
             .read()
@@ -4850,14 +4981,13 @@ impl ComputeRunner {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(&entry_name);
-            if let Some(req_size) = size {
+            if let Some(req_size) = size.filter(|&s| s != PAIRED_GROUPS) {
                 req_sg_info = req_sg_info.required_subgroup_size(req_size);
                 stage = stage.push_next(&mut req_sg_info);
             }
-            let prior_bits = crate::bma::prior_threshold().to_bits();
-            let spec_data: [u32; 3] = bma_table.map_or([0, 0, prior_bits], |a| {
-                [a as u32, (a >> 32) as u32, prior_bits]
-            });
+            let [lo, hi] = bma_table.map_or([0, 0], |a| [a as u32, (a >> 32) as u32]);
+            // The last word: two groups to a wave.
+            let spec_data: [u32; 3] = [lo, hi, 2];
             let spec_bytes: Vec<u8> = spec_data.iter().flat_map(|v| v.to_le_bytes()).collect();
             let mut spec_entries = Vec::with_capacity(3);
             if bma_table.is_some() {
@@ -4874,10 +5004,12 @@ impl ComputeRunner {
                         .size(4),
                 );
             }
-            if bma_prior {
+            if size == Some(PAIRED_GROUPS)
+                && let Some(axis) = pair_groups_axis(spirv_words)
+            {
                 spec_entries.push(
                     vk::SpecializationMapEntry::default()
-                        .constant_id(strata_shader::bma::SPEC_ID_PRIOR_THRESHOLD)
+                        .constant_id(strata_shader::spirv::SPEC_ID_PAIR_GROUPS[axis])
                         .offset(8)
                         .size(4),
                 );
@@ -5139,9 +5271,20 @@ impl ComputeRunner {
             })
             .collect();
         {
+            let touches: Vec<Touch> = regions
+                .iter()
+                .flat_map(|&(s, d, n)| {
+                    [(src, s, false), (dst, d, true)].map(|(buffer, at, write)| Touch {
+                        buffer,
+                        at,
+                        len: n,
+                        write,
+                    })
+                })
+                .collect();
             let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             if unsafe {
-                self.record_transfer_in_batch(|dev, cmd| {
+                self.record_transfer_in_batch(Transfer::Touches(&touches), |dev, cmd| {
                     dev.cmd_copy_buffer(cmd, src, dst, &copies);
                 })
             }? {
@@ -5196,7 +5339,13 @@ impl ComputeRunner {
         {
             let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             if unsafe {
-                self.record_transfer_in_batch(|dev, cmd| {
+                let touches = [Touch {
+                    buffer: dst,
+                    at: offset,
+                    len: size,
+                    write: true,
+                }];
+                self.record_transfer_in_batch(Transfer::Touches(&touches), |dev, cmd| {
                     dev.cmd_fill_buffer(cmd, dst, offset, size, value);
                 })
             }? {
@@ -5245,7 +5394,13 @@ impl ComputeRunner {
         {
             let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             if unsafe {
-                self.record_transfer_in_batch(|dev, cmd| {
+                let touches = [Touch {
+                    buffer: dst,
+                    at: offset,
+                    len: bytes.len() as u64,
+                    write: true,
+                }];
+                self.record_transfer_in_batch(Transfer::Touches(&touches), |dev, cmd| {
                     dev.cmd_update_buffer(cmd, dst, offset, &bytes);
                 })
             }? {
@@ -6342,7 +6497,15 @@ impl Drop for ComputeRunner {
                     .get_mut()
                     .unwrap_or_else(|e| e.into_inner()),
             );
-            for k in pooled {
+            for (k, _) in pooled {
+                self.destroy_bda_buffer_now(k.0);
+            }
+            let arenas = self
+                .upload_arenas
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_all();
+            for k in arenas {
                 self.destroy_bda_buffer_now(k.0);
             }
             let readbacks = std::mem::take(
@@ -6352,6 +6515,9 @@ impl Drop for ComputeRunner {
             );
             for k in readbacks {
                 self.destroy_bda_buffer_now(k.0);
+            }
+            if let Some(counter) = self.card_back.changed_buffer() {
+                self.destroy_bda_buffer_now(counter);
             }
             self.unbury_all();
             // The device is idle or lost, so every deferred release may run now.
@@ -7414,6 +7580,9 @@ fn cs_pso_pool_send(is_amd_windows: bool, job: CsPsoJob) -> bool {
                 .name(format!("strata-cs-pso-{i}"))
                 .stack_size(64 * 1024 * 1024)
                 .spawn(move || {
+                    crate::pipeline_in_flight::builds_are(
+                        crate::pipeline_in_flight::Waited::LeftOut,
+                    );
                     loop {
                         let job = {
                             let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -7452,6 +7621,7 @@ impl ComputeBuilding {
             if now >= deadline {
                 return Ok(None);
             }
+            crate::pipeline_in_flight::held_by(key.0);
             building = COMPUTE_BUILT
                 .wait_timeout(building, deadline - now)
                 .unwrap_or_else(|e| e.into_inner())

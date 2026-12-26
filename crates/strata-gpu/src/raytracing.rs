@@ -132,45 +132,154 @@ pub fn bvh_one_arena_enabled() -> bool {
     })
 }
 
-/// Whether ray tracing is asked for: off unless `STRATA_RT_MODE` names a mode
-/// (`hw`, `sw`, `native`, `dual`, `on` or `1`). Off, the title sees a device
-/// without ray tracing, as on a card that has none.
+/// Whether the title is to trace rays: as `STRATA_RT_MODE` says (`hw`, `sw`,
+/// `native`, `dual`, `on` or `1`; `off` or `0`), else whether the card has
+/// ray tracing hardware. Off, the title sees a device without ray tracing, and
+/// the screen-space indirect light ([`crate::ambient_rt`]) stands in; on, that
+/// one stays out.
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| asked_on(crate::envx::var("STRATA_RT_MODE").ok().as_deref()))
-}
-
-fn asked_on(mode: Option<&str>) -> bool {
-    mode.is_some_and(|m| {
-        matches!(
-            m.trim().to_ascii_lowercase().as_str(),
-            "hw" | "sw" | "native" | "dual" | "on" | "1"
-        )
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| asked(crate::envx::var("STRATA_RT_MODE").ok().as_deref()));
+    asked.unwrap_or_else(|| {
+        look_at_card(None);
+        card_traces()
     })
 }
 
+/// What the mode asks for; `None`: nothing, the card decides.
+fn asked(mode: Option<&str>) -> Option<bool> {
+    match mode?.trim().to_ascii_lowercase().as_str() {
+        "hw" | "sw" | "native" | "dual" | "on" | "1" => Some(true),
+        "off" | "0" | "none" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+const NOT_LOOKED: u8 = 0;
+const NO_RAYS: u8 = 1;
+const RAYS: u8 = 2;
 /// Whether the device in use can trace rays itself (whatever [`enabled`] says).
-static CARD_TRACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CARD_TRACES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(NOT_LOOKED);
 
 pub(crate) fn note_card(traces: bool) {
-    CARD_TRACES.store(traces, std::sync::atomic::Ordering::Relaxed);
+    let known = if traces { RAYS } else { NO_RAYS };
+    CARD_TRACES.store(known, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the device in use has ray tracing hardware.
 pub fn card_traces() -> bool {
-    CARD_TRACES.load(std::sync::atomic::Ordering::Relaxed)
+    CARD_TRACES.load(std::sync::atomic::Ordering::Relaxed) == RAYS
+}
+
+/// Looks whether the card the title will run on (`selector` as for
+/// `ComputeRunner::new_on`) has ray tracing hardware, unless that is known:
+/// which of the title's DLLs are loaded depends on it, before the device is
+/// made. The device made later has the last word.
+pub fn look_at_card(selector: Option<&str>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if CARD_TRACES.load(std::sync::atomic::Ordering::Relaxed) != NOT_LOOKED {
+            return;
+        }
+        // SAFETY: the instance is destroyed after its last use.
+        let found = unsafe { first_card_traces(selector) }.unwrap_or(false);
+        let _ = CARD_TRACES.compare_exchange(
+            NOT_LOOKED,
+            if found { RAYS } else { NO_RAYS },
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    });
+}
+
+unsafe fn first_card_traces(selector: Option<&str>) -> Option<bool> {
+    use ash::vk;
+    unsafe {
+        let entry = ash::Entry::load().ok()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        let instance = entry.create_instance(&info, None).ok()?;
+        let traces =
+            crate::context::physical_device_candidates(&instance, selector, &mut Vec::new())
+                .ok()
+                .and_then(|c| c.first().copied())
+                .map(|card| {
+                    let has = instance
+                        .enumerate_device_extension_properties(card)
+                        .is_ok_and(|exts| {
+                            [
+                                ash::khr::acceleration_structure::NAME,
+                                ash::khr::deferred_host_operations::NAME,
+                                ash::khr::ray_query::NAME,
+                            ]
+                            .iter()
+                            .all(|n| {
+                                exts.iter()
+                                    .any(|e| e.extension_name_as_c_str().is_ok_and(|e| e == *n))
+                            })
+                        });
+                    if !has {
+                        return false;
+                    }
+                    let mut build = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                    let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                    let mut all = vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut build)
+                        .push_next(&mut query);
+                    instance.get_physical_device_features2(card, &mut all);
+                    let props = instance.get_physical_device_properties(card);
+                    build.acceleration_structure == vk::TRUE
+                        && query.ray_query == vk::TRUE
+                        && in_hardware(
+                            props.vendor_id,
+                            &props
+                                .device_name_as_c_str()
+                                .unwrap_or_default()
+                                .to_string_lossy(),
+                        )
+                });
+        instance.destroy_instance(None);
+        traces
+    }
+}
+
+/// Whether a card whose driver offers ray queries does them in hardware:
+/// NVIDIA's offers them on the GTX 10 and 16 series, in shaders.
+pub(crate) fn in_hardware(vendor: u32, name: &str) -> bool {
+    vendor != 0x10de || !name.to_ascii_uppercase().contains("GTX")
 }
 
 #[cfg(test)]
 mod mode_tests {
     #[test]
-    fn ray_tracing_is_off_until_a_mode_asks_for_it() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("nonsense")] {
-            assert!(!super::asked_on(off), "{off:?}");
+    fn the_card_decides_unless_a_mode_is_named() {
+        for card in [None, Some(""), Some("auto"), Some("nonsense")] {
+            assert_eq!(super::asked(card), None, "{card:?}");
+        }
+        for off in ["0", "off", " OFF "] {
+            assert_eq!(super::asked(Some(off)), Some(false), "{off}");
         }
         for on in ["hw", "SW", " native ", "dual", "on", "1"] {
-            assert!(super::asked_on(Some(on)), "{on}");
+            assert_eq!(super::asked(Some(on)), Some(true), "{on}");
         }
+    }
+
+    #[test]
+    fn rays_in_shaders_are_not_hardware() {
+        assert!(!super::in_hardware(0x10de, "NVIDIA GeForce GTX 1660 Ti"));
+        assert!(super::in_hardware(0x10de, "NVIDIA GeForce RTX 3060"));
+        assert!(super::in_hardware(0x1002, "AMD Radeon RX 6700 XT"));
+    }
+
+    /// The look before the device is made and the device agree.
+    #[test]
+    fn the_look_ahead_agrees_with_the_device() {
+        let Ok(_runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        // SAFETY: as in `look_at_card`.
+        let ahead = unsafe { super::first_card_traces(None) };
+        assert_eq!(ahead, Some(super::card_traces()));
     }
 }
 
@@ -481,7 +590,7 @@ pub struct AccelStructManager {
     va_buckets: HashMap<u64, u32>,
     /// Lock-free 16 KiB L1-resident `4096 x AtomicU32` 1 MiB VA bucket filter
     /// so memory-free callers can skip locking `AccelStructManager` on the
-    /// common miss path (ref: ReVIctory `4b86299`).
+    /// common miss path.
     atomic_va_buckets: std::sync::Arc<AtomicVaBuckets>,
     hash_table: Vec<BlasHashBucket>,
     dirty_buckets: Vec<usize>,
@@ -2898,10 +3007,10 @@ mod rt_skip_and_bvh64_barrier_tests {
 /// PCI vendor ID for AMD GPUs.
 pub const AMD_VENDOR_ID: u32 = 0x1002;
 
-/// Maximum decoded index-buffer entries retained in RT caches (ref: ReVIctory `4b86299`).
+/// Maximum decoded index-buffer entries retained in RT caches.
 pub const MAX_DECODED_IBS: usize = 8_192;
 
-/// Maximum validated index-buffer entries retained in RT caches (ref: ReVIctory `4b86299`).
+/// Maximum validated index-buffer entries retained in RT caches.
 pub const MAX_VALIDATED_IBS: usize = 16_384;
 
 /// Returns `true` when ray-tracing acceleration structure buffers should use whole
@@ -2912,7 +3021,7 @@ pub fn prefer_whole_rt_as_backing(vendor_id: u32) -> bool {
 }
 
 /// Lock-free 16 KiB L1-resident `4096 × AtomicU32` 1 MiB VA bucket filter
-/// (ref: ReVIctory `4b86299`).
+///.
 pub struct AtomicVaBuckets {
     buckets: Box<[std::sync::atomic::AtomicU32; 4096]>,
 }

@@ -508,6 +508,9 @@ pub enum InlineOp {
     DispatchIndirect {
         args_va: u64,
     },
+    /// Work after this waits for all before it (`ACQUIRE_MEM`, a partial
+    /// flush, or a poll of a register or of memory).
+    Wait,
     /// Direct mesh shader dispatch (`DISPATCH_MESH_DIRECT`).
     DispatchMesh {
         x: u32,
@@ -798,8 +801,13 @@ fn decode_packet(
 ) -> bool {
     let n = b.len();
     match opcode {
-        PKT3_NOP | PKT3_CONTEXT_CONTROL | PKT3_PREAMBLE_CNTL | PKT3_ACQUIRE_MEM => {}
-        PKT3_WAIT_REG_MEM if n >= 6 && ((b[0] >> 4) & 1 == 0) => {}
+        PKT3_NOP | PKT3_CONTEXT_CONTROL | PKT3_PREAMBLE_CNTL => {}
+        PKT3_ACQUIRE_MEM => out.ops.push(InlineOp::Wait),
+        // The compute, vertex and pixel partial flushes.
+        PKT3_EVENT_WRITE if n >= 1 && matches!(b[0] & 0x3f, 0x07 | 0x0f | 0x10) => {
+            out.ops.push(InlineOp::Wait);
+        }
+        PKT3_WAIT_REG_MEM if n >= 6 && ((b[0] >> 4) & 1 == 0) => out.ops.push(InlineOp::Wait),
         PKT3_WAIT_REG_MEM if n >= 6 && ((b[0] >> 4) & 1 == 1) && b[4] == u32::MAX => {
             let cmp = match b[0] & 7 {
                 0 => 7, // ALWAYS
@@ -817,6 +825,7 @@ fn decode_packet(
                 reference: u64::from(b[3]),
                 wide: false,
             });
+            out.ops.push(InlineOp::Wait);
         }
         PKT3_CLEAR_STATE => {
             st.clear_state();
@@ -1140,7 +1149,7 @@ mod tests {
         ];
         let d = decode_pm4(&words, &mut 1);
         assert_eq!(d.consumed, words.len());
-        // Register-space PKT3_WAIT_REG_MEM is decoded as a no-op; only PKT3_EVENT_WRITE remains undecoded.
+        // An event that is no partial flush stays undecoded.
         assert_eq!(d.undecoded, 1);
         assert_eq!(
             d.unknown_opcodes
@@ -1152,17 +1161,20 @@ mod tests {
         );
         assert!(matches!(
             d.ops.as_slice(),
-            [InlineOp::Dispatch {
-                x: 1,
-                y: 1,
-                z: 1,
-                ..
-            }]
+            [
+                InlineOp::Wait,
+                InlineOp::Dispatch {
+                    x: 1,
+                    y: 1,
+                    z: 1,
+                    ..
+                }
+            ]
         ));
     }
 
     #[test]
-    fn decodes_register_space_wait_reg_mem_as_noop() {
+    fn a_poll_of_a_register_is_a_wait() {
         let words = [
             pkt3(PKT3_WAIT_REG_MEM, 6),
             3, // mem_space=0 (register poll), func=EQ
@@ -1175,7 +1187,15 @@ mod tests {
         let d = decode_pm4(&words, &mut 1);
         assert_eq!(d.consumed, words.len());
         assert_eq!(d.undecoded, 0);
-        assert!(d.ops.is_empty());
+        assert_eq!(d.ops, [InlineOp::Wait]);
+    }
+
+    #[test]
+    fn a_partial_flush_is_a_wait() {
+        for event in [0x07, 0x0f, 0x10] {
+            let d = decode_pm4(&[pkt3(PKT3_EVENT_WRITE, 1), event | 4 << 8], &mut 1);
+            assert_eq!((d.ops, d.undecoded), (vec![InlineOp::Wait], 0));
+        }
     }
 
     #[test]
@@ -1201,12 +1221,16 @@ mod tests {
         assert_eq!(d.undecoded, 0);
         assert_eq!(
             d.ops,
-            [InlineOp::WaitValue {
-                va: 0x0001_2000_0000,
-                cmp: 2,
-                reference: 42,
-                wide: false,
-            }]
+            [
+                InlineOp::Wait,
+                InlineOp::WaitValue {
+                    va: 0x0001_2000_0000,
+                    cmp: 2,
+                    reference: 42,
+                    wide: false,
+                },
+                InlineOp::Wait,
+            ]
         );
     }
 

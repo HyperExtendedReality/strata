@@ -4,6 +4,8 @@
 //! (GPL-3.0-or-later). A place is changed only where it holds the known build's bytes, in memory;
 //! the file is never touched.
 //!
+//! `STRATA_LOD_SCALE`: the detail of models with distance, 0.1 to 1.
+//!
 //! `STRATA_QUALITY`: `full` leaves the title's settings, `performance` (the
 //! default) cuts detail, `low` cuts the sun's shadows too.
 
@@ -15,15 +17,44 @@ type Site = (usize, &'static [u8], &'static [u8]);
 const DETAIL: &[Site] = &[
     // volumetric and reflection map size 128
     (0x01c9bea0, &[0x31, 0xc0, 0x85, 0xc9, 0xb9, 0x80, 0x00, 0x00, 0x00, 0xc6, 0x05, 0xc4, 0x8b, 0x8b, 0x06, 0x01, 0x0f, 0x9f, 0xc0, 0xc4, 0xe2, 0x79, 0xf7, 0xc9, 0x89, 0x05, 0x82, 0x57, 0x8b, 0x06, 0x83, 0xc0, 0x07, 0x89, 0x0d, 0x61, 0x57, 0x8b, 0x06, 0x89, 0x05, 0x5f, 0x57, 0x8b, 0x06, 0xc3], &[0x31, 0xc0, 0x85, 0xc9, 0xb9, 0x80, 0x00, 0x00, 0x00, 0xc6, 0x05, 0xc4, 0x8b, 0x8b, 0x06, 0x01, 0x90, 0x90, 0x90, 0xc4, 0xe2, 0x79, 0xf7, 0xc9, 0x89, 0x05, 0x82, 0x57, 0x8b, 0x06, 0x83, 0xc0, 0x07, 0x89, 0x0d, 0x61, 0x57, 0x8b, 0x06, 0x89, 0x05, 0x5f, 0x57, 0x8b, 0x06, 0xc3]),
-    // lodScale 0.1
-    (0x0224360a, &[0xc5, 0xfa, 0x10, 0x86, 0xd4, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0x05, 0xe6, 0xab, 0xf1, 0x07], &[0xb8, 0xcd, 0xcc, 0xcc, 0x3d, 0x89, 0x05, 0xeb, 0xab, 0xf1, 0x07, 0xc5, 0xf9, 0x6e, 0xc0, 0x90]),
+    // lodScale (see `LOD_SCALE`)
+    (0x0224360a, &[0xc5, 0xfa, 0x10, 0x86, 0xd4, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0x05, 0xe6, 0xab, 0xf1, 0x07], &[0xb8, 0x00, 0x00, 0x00, 0x3f, 0x89, 0x05, 0xeb, 0xab, 0xf1, 0x07, 0xc5, 0xf9, 0x6e, 0xc0, 0x90]),
     // smallCullThreshold 3.5
     (0x02243651, &[0xc5, 0xfa, 0x10, 0x86, 0x0c, 0x01, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0x05, 0xeb, 0x61, 0x60, 0x04], &[0xc7, 0x05, 0xf1, 0x61, 0x60, 0x04, 0x00, 0x00, 0x60, 0x40, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
-    // vehicleLodBias 1.5
-    (0x02243720, &[0xc5, 0xfa, 0x10, 0x86, 0x84, 0x01, 0x00, 0x00, 0xe8, 0x13, 0xbc, 0xca, 0x03], &[0xc7, 0x05, 0x26, 0xd1, 0xd9, 0x06, 0x00, 0x00, 0xc0, 0x3f, 0x90, 0x90, 0x90]),
+    // vehicleLodBias 0.5
+    (0x02243720, &[0xc5, 0xfa, 0x10, 0x86, 0x84, 0x01, 0x00, 0x00, 0xe8, 0x13, 0xbc, 0xca, 0x03], &[0xc7, 0x05, 0x26, 0xd1, 0xd9, 0x06, 0x00, 0x00, 0x00, 0x3f, 0x90, 0x90, 0x90]),
     // a quality level of the same settings
     (0x01df504d, &[0xc5, 0xf8, 0x11, 0x05, 0xab, 0x91, 0x36, 0x08], &[0xc5, 0xf8, 0x11, 0x05, 0xaf, 0x91, 0x36, 0x08]),
 ];
+
+/// What the title takes in per frame. Its numbers are made for 30 to 60 frames
+/// a second; at a tenth of that, textures sharpened a tenth as fast.
+#[rustfmt::skip]
+const STREAMING: &[Site] = &[
+    // maxTexUpgradesPerFrame 32 (the title's own: 5)
+    (0x02243645, &[0x8b, 0x86, 0x10, 0x01, 0x00, 0x00], &[0xb8, 0x20, 0x00, 0x00, 0x00, 0x90]),
+];
+
+/// Where the scale of the distances models change detail at is read. The
+/// title's own is 1. At 0.1, as it was here before, people and cars were
+/// their coarsest models until almost touched (run G303); 0.5 is the default.
+const LOD_SCALE: usize = 0x0224360a;
+
+/// The code that puts `scale` there: `mov eax, scale` in place of the load.
+fn lod_code(scale: f32) -> [u8; 16] {
+    let site = DETAIL.iter().find(|s| s.0 == LOD_SCALE).expect("in DETAIL");
+    let mut code: [u8; 16] = site.2.try_into().expect("16 bytes");
+    code[1..5].copy_from_slice(&scale.to_le_bytes());
+    code
+}
+
+/// `STRATA_LOD_SCALE`, held to what the title can take.
+fn lod_scale(asked: Option<&str>) -> f32 {
+    asked
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.5, |v| v.clamp(0.1, 1.0))
+}
 
 /// Trees, water, reflections, volumetrics and tessellation.
 #[rustfmt::skip]
@@ -115,15 +146,18 @@ pub fn apply(base: usize, size: usize) {
     let quality = parse(crate::envx::var("STRATA_QUALITY").ok().as_deref());
     let groups: &[&[Site]] = match quality {
         Quality::Full => &[],
-        Quality::Performance => &[DETAIL, SCENERY],
-        Quality::Low => &[DETAIL, SCENERY, SUN_SHADOWS],
+        Quality::Performance => &[DETAIL, SCENERY, STREAMING],
+        Quality::Low => &[DETAIL, SCENERY, STREAMING, SUN_SHADOWS],
     };
+    let scale = lod_scale(crate::envx::var("STRATA_LOD_SCALE").ok().as_deref());
+    let lod = lod_code(scale);
     let (mut done, mut skipped) = (0, 0);
     for &(at, old, new) in groups.iter().copied().flatten() {
         if at + old.len() > size {
             skipped += 1;
             continue;
         }
+        let new = if at == LOD_SCALE { &lod[..] } else { new };
         // SAFETY: inside the mapped image, whose code has not run yet, and
         // the bytes are compared first.
         let result = unsafe { crate::patch::write_code((base + at) as *mut u8, old, new) };
@@ -134,7 +168,7 @@ pub fn apply(base: usize, size: usize) {
         }
     }
     super::title_fixes::say(&format!(
-        "quality {quality:?}: {done} settings lowered, {skipped} left (not the known build's bytes); STRATA_QUALITY=full|performance|low"
+        "quality {quality:?}: {done} settings changed (model detail {scale}), {skipped} left (not the known build's bytes); STRATA_QUALITY=full|performance|low, STRATA_LOD_SCALE=0.1 to 1"
     ));
 }
 
@@ -144,12 +178,12 @@ mod tests {
 
     #[test]
     fn sites_keep_their_length_and_do_not_overlap() {
-        let mut sites: Vec<_> = [DETAIL, SCENERY, SUN_SHADOWS]
+        let mut sites: Vec<_> = [DETAIL, SCENERY, STREAMING, SUN_SHADOWS]
             .into_iter()
             .flatten()
             .collect();
         sites.sort_by_key(|s| s.0);
-        assert_eq!(sites.len(), 35);
+        assert_eq!(sites.len(), 36);
         for s in &sites {
             assert_eq!(s.1.len(), s.2.len(), "{:#x}", s.0);
             assert_ne!(s.1, s.2, "{:#x}", s.0);
@@ -157,6 +191,18 @@ mod tests {
         for w in sites.windows(2) {
             assert!(w[0].0 + w[0].1.len() <= w[1].0, "{:#x}", w[1].0);
         }
+    }
+
+    #[test]
+    fn the_model_detail_is_held_to_what_the_title_takes() {
+        assert_eq!(lod_scale(None), 0.5);
+        assert_eq!(lod_scale(Some(" 0.25 ")), 0.25);
+        assert_eq!(lod_scale(Some("9")), 1.0);
+        assert_eq!(lod_scale(Some("NaN")), 0.5);
+        assert_eq!(lod_scale(Some("x")), 0.5);
+        let site = DETAIL.iter().find(|s| s.0 == LOD_SCALE).unwrap();
+        assert_eq!(lod_code(0.5), site.2);
+        assert_eq!(lod_code(0.25)[1..5], [0, 0, 0x80, 0x3e]);
     }
 
     #[test]

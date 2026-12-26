@@ -27,6 +27,10 @@ pub const CLAMP_INDIRECT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/clamp_indirect.spv"));
 pub const CLAMP_DISPATCH_INDIRECT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/clamp_dispatch_indirect.spv"));
+/// Moves the triangles left together (`tri_gather.slang`).
+pub const TRI_GATHER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tri_gather.spv"));
+/// Takes out triangles that touch no pixel (`tri_select.slang`).
+pub const TRI_SELECT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tri_select.spv"));
 pub const TEX_CONVERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tex_convert.spv"));
 pub const MIP_GEN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mip_gen.spv"));
 pub const MSAA_RESOLVE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/msaa_resolve.spv"));
@@ -36,8 +40,34 @@ pub const SCATTER_UPLOAD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scatter_upload.spv"));
 pub const RECT_EXPAND_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect_expand.spv"));
 pub const AMBIENT_CLAMP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ambient_clamp.spv"));
+/// The passes of `light_field.slang`, in the order of its FIELD_PASS.
+pub const LIGHT_FIELD_SPV: [&[u8]; 11] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_clear.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_picture.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_remembered.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_cells.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_leaf.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_coarsen.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_join.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_top.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_back.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_finer.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/field_leave.spv")),
+];
+/// The passes of `light_trace.slang`, in the order of its LIGHT_PASS.
+pub const LIGHT_TRACE_SPV: [&[u8]; 7] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_far.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_finest.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_coarser.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_cascade.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_join.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_beams.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/light_proof.spv")),
+];
 pub const AMBIENT_FALLBACK_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ambient_fallback.spv"));
+pub const REFLECTION_LIMIT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/reflection_limit.spv"));
 pub const OVERLAY_HUD_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay_hud.spv"));
 pub const BCPACK_DECODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bcpack_decode.spv"));
 /// Edge-adaptive spatial upscale (`upscale.slang`).
@@ -293,6 +323,15 @@ mod tests {
         assert_valid_spv_header("rect_expand", RECT_EXPAND_SPV);
         assert_valid_spv_header("ambient_clamp", AMBIENT_CLAMP_SPV);
         assert_valid_spv_header("ambient_fallback", AMBIENT_FALLBACK_SPV);
+        for spv in LIGHT_FIELD_SPV {
+            assert_valid_spv_header("light_field", spv);
+            let (size, _) = reflect_push_constant_layout(spv).expect("light_field push constants");
+            assert_eq!(size, 104);
+        }
+        for spv in LIGHT_TRACE_SPV {
+            assert_valid_spv_header("light_trace", spv);
+        }
+        assert_valid_spv_header("reflection_limit", REFLECTION_LIMIT_SPV);
         assert_valid_spv_header("upscale_easu", UPSCALE_EASU_SPV);
         assert_valid_spv_header("upscale_rcas", UPSCALE_RCAS_SPV);
         assert_valid_spv_header("cas_9tap", CAS_9TAP_SPV);
@@ -321,7 +360,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            33
+            54
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(
@@ -338,7 +377,9 @@ shader ",
 
     #[test]
     fn bda_only_passes_declare_no_descriptor_bindings() {
-        for (name, spv) in [
+        let light = LIGHT_TRACE_SPV.iter().map(|&spv| ("light_trace", spv));
+        let field = LIGHT_FIELD_SPV.iter().map(|&spv| ("light_field", spv));
+        for (name, spv) in light.chain(field).chain([
             ("dirty_hash", DIRTY_HASH_SPV),
             ("mirror_diff", MIRROR_DIFF_SPV),
             ("card_back", CARD_BACK_SPV),
@@ -349,6 +390,8 @@ shader ",
             ("bma_mapping", BMA_MAPPING_SPV),
             ("clamp_indirect", CLAMP_INDIRECT_SPV),
             ("clamp_dispatch_indirect", CLAMP_DISPATCH_INDIRECT_SPV),
+            ("tri_gather", TRI_GATHER_SPV),
+            ("tri_select", TRI_SELECT_SPV),
             ("tex_convert", TEX_CONVERT_SPV),
             ("mip_gen", MIP_GEN_SPV),
             ("msaa_resolve", MSAA_RESOLVE_SPV),
@@ -358,6 +401,7 @@ shader ",
             ("rect_expand", RECT_EXPAND_SPV),
             ("ambient_clamp", AMBIENT_CLAMP_SPV),
             ("ambient_fallback", AMBIENT_FALLBACK_SPV),
+            ("reflection_limit", REFLECTION_LIMIT_SPV),
             ("overlay_hud", OVERLAY_HUD_SPV),
             ("cas_9tap", CAS_9TAP_SPV),
             ("upscale_easu", UPSCALE_EASU_SPV),
@@ -371,7 +415,7 @@ shader ",
             ("depth24_convert", DEPTH24_CONVERT_SPV),
             ("rgb9e5_pack", RGB9E5_PACK_SPV),
             ("mesh_indirect_task", MESH_INDIRECT_TASK_SPV),
-        ] {
+        ]) {
             assert_eq!(
                 reflect_descriptor_bindings(spv),
                 Some(Vec::new()),
@@ -406,16 +450,32 @@ shader ",
         assert_eq!(bc_sz, 40, "BcPackDecodePush size mismatch");
         assert_eq!(bc_offs, vec![0, 8, 16, 24, 28, 32, 36]);
 
-        // ambient_fallback.slang: 6x u64 (48B) + 18x u32/f32 (72B) = 120B (<= 128B RX 580 limit)
+        // ambient_fallback.slang: 7x u64 (56B) + 18x u32/f32 (72B) = 128B (the RX 580's limit)
         let (af_sz, af_offs) = reflect_push_constant_layout(AMBIENT_FALLBACK_SPV)
             .expect("ambient_fallback.spv must expose PushConstant struct");
-        assert_eq!(af_sz, 120, "AmbientFallbackPush size mismatch");
+        assert_eq!(af_sz, 128, "AmbientFallbackPush size mismatch");
         assert_eq!(
             af_offs,
             vec![
                 0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96,
-                100, 104, 112
+                100, 104, 112, 120
             ]
+        );
+
+        for spv in LIGHT_TRACE_SPV {
+            let laid = reflect_push_constant_layout(spv).expect("light_trace push constants");
+            assert_eq!(laid, (af_sz, af_offs.clone()));
+        }
+
+        // tri_gather.slang: 4x u64 + 4x u32 = 48B (virtual_geometry.rs)
+        let laid = reflect_push_constant_layout(TRI_GATHER_SPV).expect("tri_gather push constants");
+        assert_eq!(laid, (48, vec![0, 8, 16, 24, 32, 36, 40, 44]));
+
+        // tri_select.slang: 4x u64 + float4 + 4x u32 + u64 + 2x u32 = 80B (virtual_geometry.rs)
+        let laid = reflect_push_constant_layout(TRI_SELECT_SPV).expect("tri_select push constants");
+        assert_eq!(
+            laid,
+            (80, vec![0, 8, 16, 24, 32, 48, 52, 56, 60, 64, 72, 76])
         );
 
         // clamp_dispatch_indirect.slang: 3x u64 + 6x u32 + 3x u64 + 4x u32 = 88B (gpu_clamp_indirect, mesh_stream.rs)

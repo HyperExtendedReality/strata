@@ -20,7 +20,30 @@ pub(crate) const CAP: u32 = 2048;
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envx::var("STRATA_GPU_TIMES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_GPU_TIMES").is_ok_and(|v| matches!(v.trim(), "1" | "all"))
+    })
+}
+
+/// Whether a batch begun now is timed: those of one second in [`ONE_IN`]
+/// (`STRATA_GPU_TIMES=all`: every one). A timestamp and two markers at each
+/// change of work cost both processors, in every frame.
+fn timed_now() -> bool {
+    static EPOCH: std::sync::OnceLock<(std::time::Instant, bool)> = std::sync::OnceLock::new();
+    let (began, all) = EPOCH.get_or_init(|| {
+        (
+            std::time::Instant::now(),
+            crate::envx::var("STRATA_GPU_TIMES").is_ok_and(|v| v.trim() == "all"),
+        )
+    });
+    *all || in_a_timed_second(began.elapsed().as_secs())
+}
+
+/// One second in this many is timed.
+const ONE_IN: u64 = 5;
+
+fn in_a_timed_second(second: u64) -> bool {
+    second.is_multiple_of(ONE_IN)
 }
 
 /// Set once the device has host query reset.
@@ -218,7 +241,7 @@ pub(crate) unsafe fn mark_as(
         0
     };
     if stamps.is_none() {
-        if end {
+        if end || !timed_now() {
             return;
         }
         let pool = FREE_POOLS
@@ -368,6 +391,23 @@ pub(crate) fn land(device: &ash::Device, stamps: Stamps, period_ns: f32, bits: u
         .push(stamps.pool);
 }
 
+/// Labels named one by one in a report.
+const NAMED: usize = 40;
+
+/// What the labels past the first [`NAMED`] of `ms` (heaviest first) come to:
+/// a third of a frame was in them and not said (run G296).
+fn rest(ms: &[f64]) -> String {
+    let more = ms.get(NAMED..).unwrap_or(&[]);
+    if more.is_empty() {
+        return String::new();
+    }
+    format!(
+        " | {:.0} ms in {} more labels",
+        more.iter().sum::<f64>(),
+        more.len()
+    )
+}
+
 /// The heaviest labels since the last call: one line, or `None`.
 pub fn report() -> Option<String> {
     if !enabled() {
@@ -386,7 +426,7 @@ pub fn report() -> Option<String> {
     };
     let parts: Vec<String> = v
         .iter()
-        .take(40)
+        .take(NAMED)
         .map(|(id, e)| {
             let groups = if e.probed > 0 {
                 format!(", groups avg {} most {}", e.groups / e.probed, e.most)
@@ -396,15 +436,32 @@ pub fn report() -> Option<String> {
             format!("{:.0} ms {} (x{}{groups})", e.ms, name(*id), e.runs)
         })
         .collect();
+    let all: Vec<f64> = v.iter().map(|e| e.1.ms).collect();
     Some(format!(
-        "GPU time {total:.0} ms by label: {}",
-        parts.join(" | ")
+        "GPU time {total:.0} ms by label (of one second in {ONE_IN}): {}{}; {}",
+        parts.join(" | "),
+        rest(&all),
+        crate::batch::waits_said()
     ))
 }
 
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
+
+    #[test]
+    fn one_second_in_five_is_timed() {
+        let timed = (0..100).filter(|&s| super::in_a_timed_second(s)).count();
+        assert_eq!(timed, 20);
+    }
+
+    #[test]
+    fn the_labels_not_named_are_summed() {
+        assert_eq!(rest(&[1.0; NAMED]), "");
+        let mut ms = vec![9.0; NAMED];
+        ms.extend([3.0, 2.0]);
+        assert_eq!(rest(&ms), " | 5 ms in 2 more labels");
+    }
 
     #[test]
     fn transfers_keep_their_own_label_outside_a_guard() {
