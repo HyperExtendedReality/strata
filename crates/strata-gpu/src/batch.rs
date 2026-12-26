@@ -473,6 +473,42 @@ pub fn thread_sent() -> (u64, u64) {
 /// This thread's batch goes to the card as submission `id`.
 pub(crate) fn note_sent(id: u64) {
     SENT.set((SENT.get().0 + 1, id));
+    if let Some(slot) = REPLAYS.get() {
+        REPLAYED[slot].store(id, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Threads that replay the title's lists, told apart; any more share the last.
+const REPLAY_THREADS: usize = 32;
+/// The last submission of each.
+static REPLAYED: [std::sync::atomic::AtomicU64; REPLAY_THREADS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; REPLAY_THREADS];
+
+thread_local! {
+    static REPLAYS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// This thread replays a list of the title's.
+pub fn note_replays() {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if REPLAYS.get().is_none() {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        REPLAYS.set(Some(n.min(REPLAY_THREADS - 1)));
+    }
+}
+
+/// Whether work of the title's lists that another thread sent still runs. What
+/// a thread notes of its writes is known to that thread alone.
+pub fn others_replay_unfinished(runner: &ComputeRunner) -> bool {
+    let mine = REPLAYS.get();
+    let newest = REPLAYED
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != mine)
+        .map(|(_, id)| id.load(std::sync::atomic::Ordering::Acquire))
+        .max()
+        .unwrap_or(0);
+    newest != 0 && newest >= runner.finished_submissions()
 }
 
 /// Monotonic counter incremented on every queue submission/flush.

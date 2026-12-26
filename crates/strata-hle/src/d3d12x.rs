@@ -3552,6 +3552,7 @@ pub(crate) mod batch_raw_writes {
     /// The next command of a list is replayed: what was noted before is of
     /// commands recorded.
     pub(crate) fn begin_command() {
+        strata_gpu::batch::note_replays();
         with(|s| {
             s.command.clear();
         });
@@ -3711,6 +3712,37 @@ pub(crate) mod batch_raw_writes {
 
     pub(crate) fn may_overlap(runner: Option<&ComputeRunner>, addr: u64, len: u64) -> bool {
         find(runner, addr, len, true).is_some()
+    }
+
+    /// The shader whose unfinished work may write one of `ranges` (zero:
+    /// something else does); `None` when all GPU work that could has ended,
+    /// on whichever thread it was recorded.
+    pub(crate) fn unfinished_writer(runner: &ComputeRunner, ranges: &[(u64, u64)]) -> Option<u64> {
+        if strata_gpu::batch::others_replay_unfinished(runner) {
+            return Some(0);
+        }
+        let look = |s: &State| {
+            ranges
+                .iter()
+                .find_map(|&(a, l)| s.find(a, l, true).map(|found| (found, a, l)))
+        };
+        with(|s| {
+            let mut found = look(s)?;
+            if let Found::Sent(id) = found.0
+                && runner.submissions_done_before(id + 1)
+            {
+                s.finished(id + 1);
+                found = look(s)?;
+            }
+            let (_, addr, len) = found;
+            let newest = [&s.open]
+                .into_iter()
+                .chain(s.sent.iter().rev().map(|s| &s.1));
+            let by = newest
+                .filter(|w| w.overlaps(addr, len, true))
+                .find_map(|w| w.shaders_over(addr, len).next());
+            Some(by.unwrap_or(0))
+        })
     }
 
     /// Waits for the GPU work that may write `addr..addr + len`, and no
@@ -3983,6 +4015,9 @@ pub(crate) mod list_timing {
         crate::crash::log_line(&format!(
             "page starts: {followed} followed, {found} written over so far"
         ));
+        if let Some(line) = crate::culled::report() {
+            crate::crash::log_line(&line);
+        }
         if let Some(line) = crate::virtual_geometry::report() {
             crate::crash::log_line(&line);
         }
@@ -12726,9 +12761,18 @@ impl D3D12CommandQueueX {
                     args_va,
                     count_va,
                 } => {
+                    let culled =
+                        self.culled(runner, &mem, &st, layout, *max_count, *args_va, *count_va);
+                    if culled == Some(true) {
+                        st.run.leave_out(*args_va);
+                        continue;
+                    }
                     if st.run.is_empty() {
                         self.clamp_run(runner, &mut st, &list.commands()[at..]);
                     }
+                    let mesh = layout.args.as_slice()
+                        == [strata_gpu::thin_list::IndirectArg::DispatchMesh];
+                    let began = mesh.then(strata_gpu::tick::Tick::now);
                     self.execute_indirect(
                         runner,
                         &mem,
@@ -12739,7 +12783,10 @@ impl D3D12CommandQueueX {
                         *max_count,
                         *args_va,
                         *count_va,
-                    )
+                    );
+                    if let Some(began) = began {
+                        crate::culled::book(|b| b.prepared(began.elapsed()));
+                    }
                 }
                 ThinCommand::DispatchMesh { x, y, z } => {
                     self.dispatch_mesh(runner, &mem, active_pso, &shadow, &mut st, [*x, *y, *z]);
@@ -14161,6 +14208,91 @@ impl D3D12CommandQueueX {
             ));
         }
         true
+    }
+
+    /// Whether an indirect execution has nothing to do, by its records as the
+    /// title's culling left them ([`crate::culled`]). `None`: GPU work that may
+    /// write them has not ended, and is not worth waiting for.
+    #[allow(clippy::too_many_arguments)]
+    fn culled(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        st: &DrawState,
+        layout: &strata_gpu::thin_list::IndirectLayout,
+        max_count: u32,
+        args_va: u64,
+        count_va: u64,
+    ) -> Option<bool> {
+        use crate::culled::{self, Kind, Mode};
+        use strata_gpu::thin_list::IndirectArg;
+        let kind = match layout.args.as_slice() {
+            [IndirectArg::DispatchMesh] => Kind::Mesh,
+            [IndirectArg::Dispatch] => Kind::Dispatch,
+            [IndirectArg::Draw] | [IndirectArg::DrawIndexed] => Kind::Draw,
+            _ => return None,
+        };
+        let stride = layout.stride;
+        // (A predicate is the title's own word on the matter.)
+        if culled::mode() == Mode::Off
+            || !(1..=culled::MOST_RECORDS).contains(&max_count)
+            || !(12..=64).contains(&stride)
+            || !stride.is_multiple_of(4)
+            || st.predicate.is_some()
+        {
+            return None;
+        }
+        let bytes = u64::from(stride) * u64::from(max_count);
+        // A shader's stores are noted at the address its V# holds.
+        let mut ranges = [(args_va, bytes); 6];
+        ranges[..3].copy_from_slice(&mem.aliases(args_va).map(|a| (a, bytes)));
+        let n = if count_va == 0 {
+            3
+        } else {
+            ranges[3..].copy_from_slice(&mem.aliases(count_va).map(|a| (a, 4)));
+            6
+        };
+        let ranges = &ranges[..n];
+        if let Some(by) = batch_raw_writes::unfinished_writer(runner, ranges) {
+            // Only for mesh draws: many hang on one culling. The title's
+            // particle updates each follow the one before.
+            if kind != Kind::Mesh
+                || culled::mode() != Mode::Wait
+                || !culled::book(|b| b.wait_for(by, std::time::Instant::now()))
+            {
+                culled::note(kind, None);
+                return None;
+            }
+            let began = std::time::Instant::now();
+            let done = self.prepare_cpu_read(mem, runner, args_va, bytes)
+                && (count_va == 0 || self.prepare_cpu_read(mem, runner, count_va, 4));
+            let took = began.elapsed();
+            culled::note_wait(took);
+            culled::book(|b| b.waited(by, took));
+            if !done || batch_raw_writes::unfinished_writer(runner, ranges).is_some() {
+                culled::note(kind, None);
+                return None;
+            }
+        }
+        let mut count = max_count;
+        if count_va != 0 {
+            let mut live = [0u32];
+            if !mem.dwords_into(count_va, &mut live) {
+                return None;
+            }
+            count = count.min(live[0]);
+        }
+        let mut words = [0u32; 16 * culled::MOST_RECORDS as usize];
+        let words = &mut words[..(stride / 4 * count) as usize];
+        if count != 0 && !mem.dwords_into(args_va, words) {
+            return None;
+        }
+        let empty = culled::nothing_in(words, stride, kind);
+        culled::note(kind, Some(empty));
+        if empty && kind == Kind::Mesh {
+            culled::book(|b| b.left_out());
+        }
+        Some(empty)
     }
 
     /// Clamps the indirect dispatches or draws `commands` begins with, up to

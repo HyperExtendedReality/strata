@@ -73,7 +73,16 @@ fn emulated_indirect_mesh_draws_read_their_own_vertices() {
     };
     // Nothing, two groups, three (the console ignores y and z), nothing.
     let records = [[0u32, 1, 1], [2, 1, 1], [3, 0, 0], [0, 0, 0]];
-    unsafe { args.cast::<[[u32; 3]; 4]>().write_unaligned(records) };
+    // The GPU copies them to where the draws read them, over others: a draw
+    // left out (or not) for what was there before shows in the picture. In
+    // the last rounds nothing is copied: known at once.
+    let stale = [[1u32, 1, 1], [0, 1, 1], [0, 0, 0], [7, 1, 1]];
+    const SOURCE: u64 = 1024;
+    unsafe {
+        args.add(SOURCE as usize)
+            .cast::<[[u32; 3]; 4]>()
+            .write_unaligned(records);
+    }
     let entry = translate_mesh_with_flags(
         None,
         &half_target_ms(),
@@ -120,9 +129,20 @@ fn emulated_indirect_mesh_draws_read_their_own_vertices() {
             .lock()
             .unwrap()
             .insert(PipelineKey(9), entry);
-        for round in 0..3 {
+        for round in 0..16 {
+            let copied = round < 13;
+            if copied {
+                args.cast::<[[u32; 3]; 4]>().write_unaligned(stale);
+            }
             std::ptr::write_bytes(rt, 0, 8 * 256);
             let mut list = ThinCommandList::new();
+            if copied {
+                list.push(ThinCommand::CopyMemory {
+                    dst: args_va,
+                    src: args_va + SOURCE,
+                    len: 48,
+                });
+            }
             list.bind_pipeline(PipelineKey(9));
             list.push(ThinCommand::BindTargets {
                 colors: vec![Some(target.encode())],

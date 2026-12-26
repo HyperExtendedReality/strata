@@ -116,6 +116,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_HOST_FLOAT`: Use host float semantics where applicable.
 - `STRATA_LEGACY_MUL_PLAIN`: Lower legacy mul without subnormal flush.
 - `STRATA_MED3_CLAMP`: Enable `v_med3` denorm/signed-zero clamp.
+- `STRATA_SKIP_CULLED`: indirect draws and dispatches the title's GPU culling left nothing of are not prepared; where the culling still runs it is waited for if that saves more than it takes. `nowait` never waits, `0` turns it off (default: on).
 - `STRATA_MESH_STREAM`: `0` lets the CPU reserve each emulated indirect mesh draw's memory for a guessed group count (at least 512), not the GPU for the real one.
 - `STRATA_CLAMP_AHEAD`: `1` lets the clamp of each classic indirect draw join the group of work recorded ahead of the render pass, as the mesh draws' clamps do; by default it is recorded right before the draw, ending the pass.
 - `STRATA_MESH_AHEAD`: `0` records each emulated mesh draw's passes right before it, not grouped ahead of the render pass.

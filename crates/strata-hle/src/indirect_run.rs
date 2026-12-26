@@ -167,6 +167,19 @@ impl Run {
         let beside = !std::mem::take(&mut self.first);
         Some((clamped, beside))
     }
+
+    /// The execution at `args_va` is not run. Where it is the next of the run,
+    /// the one after it is; and still the first, if none has run, for the
+    /// first waits for the clamps.
+    pub fn leave_out(&mut self, args_va: u64) {
+        if self
+            .ahead
+            .front()
+            .is_some_and(|c| c.call.args_va == args_va)
+        {
+            self.ahead.pop_front();
+        }
+    }
 }
 
 /// What the runs of one kind came to.
@@ -340,6 +353,12 @@ mod tests {
         assert!(!run.next(of(1), 7).unwrap().1, "the first waits");
         assert!(run.next(of(2), 7).unwrap().1);
         assert!(run.next(of(3), 8).is_none(), "the arena turned over");
+        // One left out: the next takes its place, and waits for the clamps.
+        run.begin(vec![clamped(1, 7), clamped(2, 7), clamped(3, 7)]);
+        run.leave_out(of(1).args_va);
+        assert_eq!(run.next(of(2), 7).map(|r| r.1), Some(false));
+        run.leave_out(of(9).args_va);
+        assert_eq!(run.next(of(3), 7).map(|r| r.1), Some(true));
         run.begin(vec![clamped(1, 7), clamped(2, 7)]);
         assert!(run.next(of(2), 7).is_none(), "not the next one");
         assert!(run.is_empty());
