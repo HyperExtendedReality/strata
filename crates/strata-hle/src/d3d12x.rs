@@ -8322,6 +8322,7 @@ fn capture_light_reader(
     };
     let metal = colourless_metal(runner, textures, entry, targets);
     if let Some(to) = metal
+        .or_else(|| crate::draw_capture::wanted(entry.spirv_hash))
         .or_else(|| crate::draw_capture::light_read(entry.spirv_hash, bases))
         .or_else(|| {
             let writes = || written_bases(mem, entry, sgprs, targets);
@@ -8372,6 +8373,7 @@ fn capture_mesh_reader(
     };
     let metal = colourless_metal(runner, textures, entry, targets);
     if let Some(to) = metal
+        .or_else(|| crate::draw_capture::wanted(entry.spirv_hash))
         .or_else(|| crate::draw_capture::light_read(entry.spirv_hash, bases))
         .or_else(|| {
             let writes = || written_bases(mem, entry, sgprs, targets);
@@ -8466,6 +8468,7 @@ fn capture_images(
         });
     }
     if crate::colourless::following()
+        || crate::cull_first::is_wanted(entry.spirv_hash)
         || crate::cull_first::name_of_spirv(entry.spirv_hash)
             .is_some_and(|n| crate::draw_capture::is_character(&n))
     {
@@ -13841,15 +13844,39 @@ impl D3D12CommandQueueX {
             }
             Some(Ok(())) => {}
         }
-        crate::tex_watch::gpu_wrote(at, len);
-        batch_raw_writes::note_range(at, len);
-        // As a shader's store: the textures over it are read again.
-        let base = mem
-            .uma
-            .and_then(|u| u.lock().unwrap().console_va_of(at))
-            .unwrap_or(at);
-        strata_gpu::dirty_log::note(base, len);
+        self.copied_tiled(runner, mem, c, at, len, Some(src));
         true
+    }
+
+    /// After a copy on the card into (or out of) a tiled texture that wrote
+    /// `[at, at + len)`: the images of the texture take the same texels, and
+    /// whatever else lies over it is read again, as after a shader's store.
+    /// `src`: the copy's source, start and end from its surface's address.
+    fn copied_tiled(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        c: &strata_gpu::thin_list::TextureCopy,
+        at: u64,
+        len: u64,
+        src: Option<(u64, u64)>,
+    ) {
+        let (base, dst, from) = mem.uma.map_or((at, c.dst.va, None), |u| {
+            let u = u.lock().unwrap();
+            let va = |a: u64| u.console_va_of(a).unwrap_or(a);
+            let from = src.filter(|_| c.src.tiling.is_none()).and_then(|(s, e)| {
+                let (buffer, offset, left) = u.buffer_for(c.src.va + s, e - s)?;
+                (left >= e - s).then_some((buffer, offset))
+            });
+            (va(at), va(c.dst.va), from)
+        });
+        self.textures
+            .lock()
+            .unwrap()
+            .copied_into(runner, c, dst, (base, len), from, || {
+                crate::tex_watch::gpu_wrote(at, len);
+                batch_raw_writes::note_range(at, len);
+            });
     }
 
     /// [`Self::copy_texture`] with a texture in the console's layout on
@@ -13883,8 +13910,9 @@ impl D3D12CommandQueueX {
                 .unwrap_or(false)
         });
         if gpu_done {
-            crate::tex_watch::gpu_wrote(dst.0, dst_len);
-            batch_raw_writes::note_range(dst.0, dst_len);
+            let src = (src.0 - c.src.va, src.1 - c.src.va);
+            self.copied_tiled(runner, mem, c, dst.0, dst_len, Some(src));
+            return;
         } else {
             self.note_cpu_copy("CopyTextureRegion", dst.0, Some(src.0), dst_len);
             self.land_gpu_work(runner);

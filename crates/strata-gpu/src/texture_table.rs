@@ -54,6 +54,12 @@ const REFILLS: u32 = 4;
 const SOON_EVERY: Duration = Duration::from_millis(16);
 const SOON_FOR: Duration = Duration::from_millis(3);
 const SOON_MOST: usize = 4096;
+/// With more than so many waiting, this long instead.
+const SOON_MANY: usize = 32;
+const SOON_FOR_MANY: Duration = Duration::from_millis(12);
+/// An entry whose memory was given back and written again is made again after
+/// this long (the title writes a texture in pieces).
+const REUSED_AFTER: Duration = Duration::from_millis(30);
 /// An entry whose T# the title gave other levels goes after this long: a
 /// shader that still reads the old one asks for it.
 const LEAVES_AFTER: Duration = Duration::from_secs(1);
@@ -159,6 +165,8 @@ struct Held {
     retired: Option<u64>,
     /// Something happened to its memory since.
     stale: bool,
+    /// Once more is made of its memory, now there is something else in it.
+    again: bool,
     age: u64,
     /// [`LookupTable::age`] when it last turned out to be in use.
     seen: u64,
@@ -271,6 +279,8 @@ pub(super) struct LookupTable {
     soon_at: Instant,
     /// Entries whose T# was written over, and when.
     leaving: std::collections::VecDeque<(Instant, Key)>,
+    /// Entries whose memory was given back and written again, and when.
+    reused: std::collections::VecDeque<(Instant, Key)>,
     /// Entries on their way out: since when, and since which submission.
     retired: std::collections::VecDeque<(Instant, u64, Key)>,
     heaps: super::heaps::HeapLooker,
@@ -331,6 +341,7 @@ impl LookupTable {
             soon: Default::default(),
             soon_at: Instant::now(),
             leaving: Default::default(),
+            reused: Default::default(),
             retired: Default::default(),
             heaps: super::heaps::HeapLooker::new(look),
         };
@@ -556,6 +567,7 @@ impl LookupTable {
         };
         h.refills = 0;
         h.freed = false;
+        h.again = false;
         if h.retired.take().is_none() {
             return false;
         }
@@ -628,6 +640,7 @@ impl LookupTable {
             stand_in: true,
             retired: None,
             stale: false,
+            again: false,
             age: self.age,
             seen: self.age,
         });
@@ -1002,6 +1015,17 @@ impl TextureCache {
                     }
                 }
             }
+            // Written into a heap again: it is in use, whatever became of its
+            // memory in between.
+            for bank in (0..BANKS).filter(|&b| b != STORAGE) {
+                let key = (bank, c.is);
+                let gone = |h: &Held| h.freed || h.retired.is_some();
+                if let Some(&i) = t.by_key.get(&key)
+                    && t.held[i as usize].as_ref().is_some_and(gone)
+                {
+                    self.enter(runner, read, t, key)?;
+                }
+            }
             if replaced || !new {
                 continue;
             }
@@ -1031,6 +1055,34 @@ impl TextureCache {
             }
         }
         t.drop_unasked(runner)?;
+        // Where a scene begins hundreds wait, and those not made in time are
+        // black until asked for (run G322: 200 to 400): more of the time then.
+        let share = if t.soon.len() + t.reused.len() > SOON_MANY {
+            SOON_FOR_MANY
+        } else {
+            SOON_FOR
+        };
+        while let Some(&(at, key)) = t.reused.front()
+            && now.duration_since(at) >= REUSED_AFTER
+            && now.elapsed() < share / 2
+        {
+            t.reused.pop_front();
+            let Some(&i) = t.by_key.get(&key) else {
+                continue;
+            };
+            let Some(h) = t.held[i as usize].as_mut().filter(|h| h.again) else {
+                continue;
+            };
+            h.stale = false;
+            self.check_entry(runner, read, t, i)?;
+            // Nothing to read there: a shader that does asks.
+            if let Some(h) = &mut t.held[i as usize]
+                && h.retired.is_some()
+                && h.slot == NULL_SLOT
+            {
+                t.drop_entry(runner, i)?;
+            }
+        }
         while let Some(key) = t.soon.pop_front() {
             match t.by_key.get(&key).copied() {
                 Some(i) => {
@@ -1044,7 +1096,7 @@ impl TextureCache {
                     self.enter(runner, read, t, key)?;
                 }
             }
-            if now.elapsed() >= SOON_FOR {
+            if now.elapsed() >= share {
                 break;
             }
         }
@@ -1286,6 +1338,7 @@ impl TextureCache {
             stand_in: false,
             retired: None,
             stale: false,
+            again: false,
             age: t.age,
             seen: t.age,
         });
@@ -1480,6 +1533,15 @@ impl TextureCache {
                     self.check_entry(runner, read, t, i)?;
                 } else if h.freed || h.retired.is_some() {
                     h.stale = true;
+                    // Mostly it is another texture of the same size and
+                    // format, and the shaders of the next frame read it: read
+                    // as it was until they asked, it was the old one for two
+                    // or three frames (run G322: 100 in 15 s where the scene
+                    // changes). Once, when its memory is quiet.
+                    if !h.again {
+                        h.again = true;
+                        t.reused.push_back((Instant::now(), h.key));
+                    }
                     let k = key(&h.key.1, None);
                     if h.own && !self.textures.contains_key(&k) {
                         t.drop_entry(runner, i)?;

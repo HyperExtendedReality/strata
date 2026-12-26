@@ -124,6 +124,16 @@ pub enum Wait {
 static DEPTH: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// Pipelines that write something once ([`bakes`]).
 static ONCE: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Pipelines of the programs a run is to save draws of
+/// ([`crate::draw_capture::is_wanted`]), and what those were translated to.
+static WANTED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+static WANTED_SPIRV: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+/// Whether draws of the program translated to `spirv_hash` are to be saved.
+pub(crate) fn is_wanted(spirv_hash: u64) -> bool {
+    holds(&WANTED_SPIRV, spirv_hash)
+}
+
 /// What each pipeline was translated to, for one translated before
 /// [`pipeline_made`] named it: another thread may be that quick.
 static HASHES: Mutex<Option<std::collections::HashMap<u64, Vec<u64>>>> = Mutex::new(None);
@@ -199,6 +209,12 @@ pub fn pipeline_made(key: u64, stages: &[(&'static str, &[u8])]) -> bool {
             .get_or_insert_with(Default::default)
             .insert(key, name.to_string());
     }
+    if stages
+        .iter()
+        .any(|(_, b)| crate::draw_capture::is_wanted(b))
+    {
+        add(&WANTED, key);
+    }
     if chain {
         KEYS.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -258,6 +274,9 @@ fn name_and_mark(key: u64, spirv_hash: u64) {
     }
     if is_chain(key) {
         strata_gpu::cull_first::mark(spirv_hash);
+    }
+    if holds(&WANTED, key) {
+        add(&WANTED_SPIRV, spirv_hash);
     }
 }
 

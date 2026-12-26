@@ -485,6 +485,73 @@ pub(crate) fn light_left(spirv_hash: u64, base: u64) -> Option<PathBuf> {
         .flatten()
 }
 
+/// The programs `STRATA_CAPTURE_PROGRAMS` names, each by the first eight
+/// bytes of its container's checksum, in hex and separated by commas.
+fn wanted_programs(list: &str) -> Vec<u64> {
+    list.split(',')
+        .filter_map(|p| u64::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok())
+        .collect()
+}
+
+/// Whether draws of the shader in `container` are to be saved.
+pub(crate) fn is_wanted(container: &[u8]) -> bool {
+    static LIST: OnceLock<Vec<u64>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list = crate::envx::var("STRATA_CAPTURE_PROGRAMS").unwrap_or_default();
+        wanted_programs(&list)
+    });
+    !list.is_empty()
+        && container.starts_with(b"DXBC")
+        && container
+            .get(4..12)
+            .is_some_and(|c| list.contains(&u64::from_be_bytes(c.try_into().unwrap())))
+}
+
+/// Saves of one wanted program, of all of them, and the least time between two
+/// of one: a thing in someone's hand is seen for some seconds a scene.
+const WANTED_EACH: usize = 6;
+const WANTED_ALL: usize = 40;
+const WANTED_EVERY: Duration = Duration::from_secs(12);
+
+/// Saves so far of each wanted program, with the time of its last.
+#[derive(Default)]
+struct Wanted(Vec<(u64, usize, Instant)>);
+
+impl Wanted {
+    fn due(&mut self, spirv_hash: u64, now: Instant) -> Option<usize> {
+        let all: usize = self.0.iter().map(|w| w.1).sum();
+        match self.0.iter_mut().find(|w| w.0 == spirv_hash) {
+            _ if all >= WANTED_ALL => return None,
+            Some(w) if w.1 >= WANTED_EACH || now.duration_since(w.2) < WANTED_EVERY => {
+                return None;
+            }
+            Some(w) => (w.1, w.2) = (w.1 + 1, now),
+            None => self.0.push((spirv_hash, 1, now)),
+        }
+        Some(all)
+    }
+}
+
+/// The folder to save this draw of a wanted program to, if one is due.
+pub(crate) fn wanted(spirv_hash: u64) -> Option<PathBuf> {
+    // A folder of its own: the light's captures stall the game for seconds.
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let folder = FOLDER
+        .get_or_init(|| {
+            crate::envx::var_os("STRATA_PROGRAM_CAPTURE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .as_deref()?;
+    if !crate::cull_first::is_wanted(spirv_hash) {
+        return None;
+    }
+    static SAVES: Mutex<Wanted> = Mutex::new(Wanted(Vec::new()));
+    let mut saves = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = saves.due(spirv_hash, Instant::now())?;
+    Some(folder.join(format!("wanted{n}-{spirv_hash:016x}")))
+}
+
 /// The folder to save a pass to that reads the light, if one is due;
 /// `bases` lists the addresses of its images, asked only while saving.
 pub(crate) fn light_read(spirv_hash: u64, mut bases: impl FnMut() -> Vec<u64>) -> Option<PathBuf> {
@@ -842,6 +909,22 @@ mod tests {
         assert!(!l.over(2, FOLLOW_SECONDS, || panic!("too late")));
         assert!(l.left(9, 0x100, LIGHT_AT[1] + 1));
         assert!(!l.over(1, 0, || panic!("another frame's fog")));
+    }
+
+    #[test]
+    fn wanted_programs_are_saved_a_few_times_each() {
+        assert_eq!(
+            wanted_programs("519a4712d5d7239c, 0x38fd62d402f8c2f1,,x"),
+            [0x519a_4712_d5d7_239c, 0x38fd_62d4_02f8_c2f1]
+        );
+        assert!(wanted_programs("").is_empty());
+        let mut w = Wanted::default();
+        let start = Instant::now();
+        assert_eq!(w.due(1, start), Some(0));
+        assert_eq!(w.due(1, start + WANTED_EVERY / 2), None);
+        assert_eq!(w.due(2, start + WANTED_EVERY / 2), Some(1));
+        let times = (1..40).filter(|&n| w.due(1, start + WANTED_EVERY * n).is_some());
+        assert_eq!(times.count(), WANTED_EACH - 1);
     }
 
     #[test]

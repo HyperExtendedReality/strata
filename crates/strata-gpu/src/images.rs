@@ -1196,11 +1196,60 @@ impl ComputeRunner {
             .collect();
         let staging = self.image_staging(bytes)?;
         let regions = staging.place(&regions);
+        // The rest of the image stays: not from UNDEFINED, which may lose it.
+        let keep = vk::ImageLayout::GENERAL;
         let result = self.one_shot(|dev, cmd| {
-            record_image_upload(dev, cmd, img, staging.buffer(), &regions);
+            record_image_upload_from(dev, cmd, img, staging.buffer(), &regions, keep);
         });
         self.retire_staging(staging);
         result
+    }
+
+    /// Replaces a part of a colour image of one layer with what `src` holds
+    /// when the commands before this one are done, in rows of `row_texels`.
+    pub(crate) fn copy_buffer_to_part(
+        &self,
+        img: &GpuImage,
+        src: vk::Buffer,
+        part: &crate::texture_parts::Part,
+        offset: u64,
+        row_texels: u32,
+    ) -> Result<(), GpuError> {
+        let _gpu_label = crate::gpu_times::label_named("title copies, into images");
+        let region = [vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .buffer_row_length(row_texels)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(data_aspect(img.format))
+                    .mip_level(part.level)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D {
+                x: part.at[0] as i32,
+                y: part.at[1] as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: part.size[0],
+                height: part.size[1],
+                depth: 1,
+            })];
+        self.one_shot(|dev, cmd| {
+            let written = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            // SAFETY: recording into the batch's command buffer.
+            unsafe {
+                dev.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&written),
+                );
+            }
+            record_image_upload_from(dev, cmd, img, src, &region, vk::ImageLayout::GENERAL);
+        })
     }
 
     /// Replaces the image's contents with `tight`: for each level from 0,

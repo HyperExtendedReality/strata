@@ -4673,6 +4673,10 @@ impl TextureCache {
                 if gpu_check {
                     // Seed the chunk hashes for the next re-bind.
                     e.chunk_hashes = crate::simd::chunk_hashes(src);
+                } else {
+                    // Those of the bytes before: a block that later went back
+                    // to them would count as unchanged, and stay as it is now.
+                    e.chunk_hashes.clear();
                 }
                 (h != e.hash, h)
             }
@@ -6989,6 +6993,153 @@ impl TextureCache {
             }
         }
         self.flush_write_backs_over(runner, base, len, None)
+    }
+
+    /// A copy into a tiled texture was recorded (`c`; `base`: the texture's
+    /// console address, `span`: what was written there, start and length). The
+    /// images that show the same texture take the same texels from `src`, the
+    /// copy's own source (buffer and the offset of its first byte), instead
+    /// of being read again from memory and compared, for which the thread that
+    /// draws waited for the copy (run G322: a fifth of its time, for a virtual
+    /// texture's pages). `wrote` tells the watch and who else has to know.
+    pub fn copied_into(
+        &mut self,
+        runner: &ComputeRunner,
+        c: &crate::thin_list::TextureCopy,
+        base: u64,
+        span: (u64, u64),
+        src: Option<(vk::Buffer, u64)>,
+        wrote: impl FnOnce(),
+    ) {
+        self.apply_dirty_log();
+        let mut done: Vec<TextureKey> = Vec::new();
+        if let (Some((buffer, offset)), Some(t)) = (src, c.dst.tiling)
+            && let [w, h, 1] = c.extent
+            && (t.slice, t.depth, t.three_d) == (0, 1, false)
+            && c.dst_origin[2] == 0
+            && c.src.tiling.is_none()
+            && c.src.bpe == c.dst.bpe
+            && offset.is_multiple_of(u64::from(c.dst.bpe.max(4)))
+            && c.src.row_pitch.is_multiple_of(u64::from(c.dst.bpe))
+        {
+            let keys: Vec<TextureKey> = self
+                .by_base
+                .get(&base)
+                .into_iter()
+                .flatten()
+                .map(|&(k, _)| k)
+                .collect();
+            for k in keys {
+                let Some(e) = self.textures.get_mut(&k) else {
+                    continue;
+                };
+                let current = !e.dirty
+                    && e.pending.is_none()
+                    && e.skipped == 0
+                    && e.raw_mirror.is_none()
+                    && e.base_address == base
+                    && matches!(e.image.shape, ImageShape::D2 { layers: 0 | 1 })
+                    && !is_depth_stencil(e.image.format)
+                    && match (WATCH.get(), e.watch) {
+                        (Some(w), Some((tok, _))) => {
+                            (w.token)(base, e.footprint as u64) == Some(tok)
+                        }
+                        // (Nothing watches: writes are told by the log alone.)
+                        (w, _) => w.is_none(),
+                    };
+                let Some(model) = current
+                    .then(|| Self::model_of_key(&k, t.mips))
+                    .flatten()
+                    .filter(|m| {
+                        m.format == e.image.format
+                            && matches!(m.repack(), Repack::None)
+                            && (m.bpe, m.block) == (c.dst.bpe as usize, t.block)
+                            && [m.desc.width, m.desc.height] == [t.width, t.height]
+                            && m.desc.sw_mode == t.mode
+                    })
+                else {
+                    continue;
+                };
+                let Some(layout) = model.console_layout() else {
+                    continue;
+                };
+                let [x, y] = [c.dst_origin[0], c.dst_origin[1]];
+                let level = t.level.wrapping_sub(model.first_level);
+                // (Another level than those it shows: nothing changed in it.)
+                if level < model.levels.min(e.image.mips) {
+                    let (lw, lh) = level_extent(t.width, t.height, t.level);
+                    let at = [x * t.block, y * t.block];
+                    if at[0] >= lw || at[1] >= lh {
+                        continue;
+                    }
+                    let part = crate::texture_parts::Part {
+                        level,
+                        at,
+                        size: [
+                            ((x + w) * t.block).min(lw) - at[0],
+                            ((y + h) * t.block).min(lh) - at[1],
+                        ],
+                        offset: 0,
+                    };
+                    let row = (c.src.row_pitch / u64::from(c.dst.bpe)) as u32 * t.block;
+                    let put = runner.deferrable(|| {
+                        runner.copy_buffer_to_part(&e.image, buffer, &part, offset, row)
+                    });
+                    if put.is_err() {
+                        continue;
+                    }
+                }
+                let known = crate::texture_parts::forget(
+                    &layout,
+                    t.level,
+                    [x, y],
+                    [w, h],
+                    &mut e.chunk_hashes,
+                );
+                if known.is_none() {
+                    e.chunk_hashes.clear();
+                }
+                e.hash = if e.chunk_hashes.is_empty() {
+                    e.hash.wrapping_add(1).max(1)
+                } else {
+                    fold_chunk_hashes(&e.chunk_hashes)
+                };
+                bind_stats::container_patched();
+                done.push(k);
+            }
+        }
+        wrote();
+        crate::dirty_log::note(span.0, span.1);
+        for k in done {
+            let Some(e) = self.textures.get_mut(&k) else {
+                continue;
+            };
+            if let (Some(w), Some((tok, _))) = (WATCH.get(), &mut e.watch) {
+                let Some(now) = (w.token)(base, e.footprint as u64) else {
+                    continue;
+                };
+                *tok = now;
+            }
+            self.self_patched.push((span.0, span.1, k));
+        }
+        self.apply_dirty_log();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_of(&self, words: &[u32; 8]) -> Option<&GpuImage> {
+        self.textures.get(&key(words, None)).map(|e| &e.image)
+    }
+
+    /// The surface a cached image was made of. A key leaves the levels of the
+    /// whole resource out: `mips`.
+    fn model_of_key(k: &TextureKey, mips: u32) -> Option<SurfaceModel> {
+        let mut words = [0u32; 8];
+        words[..5].copy_from_slice(&k.0);
+        words[5] = TRAILER_MAGIC | TRAILER_CONSOLE_SWIZZLE | mips.wrapping_sub(1) << 4 & 0xf0 | k.2;
+        (k.1 == 0)
+            .then(|| Self::model(&words, None).ok())
+            .flatten()
+            .filter(|m| m.resource_mips == mips)
     }
 
     /// After Strata wrote a paid write-back's bytes to `base..base + len`:

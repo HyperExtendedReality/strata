@@ -81,6 +81,39 @@ pub(crate) fn changed(
     Some((bytes, parts))
 }
 
+/// Makes the hashes of the blocks that hold elements `at..at + size` of level
+/// `mip` match no bytes: the image got those another way.
+pub(crate) fn forget(
+    layout: &SurfaceLayout,
+    mip: u32,
+    at: [u32; 2],
+    size: [u32; 2],
+    hashes: &mut [u32],
+) -> Option<()> {
+    let per = usize::try_from(layout.alignment).ok()?;
+    let m = layout.mips.get(mip as usize)?;
+    if !per.is_power_of_two() || per < CHUNK_BYTES {
+        return None;
+    }
+    let [bw, bh] = if m.in_tail {
+        [m.width, m.height]
+    } else {
+        [layout.block[0], layout.block[1]]
+    }
+    .map(|n| n.max(1));
+    let from = |v: u32, b: u32| v / b * b;
+    for y in (from(at[1], bh)..at[1] + size[1]).step_by(bh as usize) {
+        for x in (from(at[0], bw)..at[0] + size[0]).step_by(bw as usize) {
+            let at = layout.element_offset(mip, 0, x, y, 0)? as usize & !(per - 1);
+            let end = (at + per).div_ceil(CHUNK_BYTES).min(hashes.len());
+            for h in hashes.get_mut(at / CHUNK_BYTES..end)? {
+                *h = !*h;
+            }
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use ash::vk;
@@ -175,6 +208,130 @@ mod tests {
             let all = vec![1; flags.len()];
             assert_eq!(super::changed(&layout, (0, mips), [w, h], &src, &all), None);
             runner.destroy_image(image);
+        }
+    }
+
+    /// A copy into a tiled texture reaches its image without a look at the
+    /// memory, all of the image is then as the memory has it, and a later
+    /// check of the memory finds nothing it would leave out.
+    #[test]
+    fn a_copy_into_a_texture_reaches_its_image() {
+        use crate::texture::{TRAILER_CONSOLE_SWIZZLE, TRAILER_MAGIC, TextureCache};
+        use crate::thin_list::{Surface, TextureCopy, Tiling};
+        use strata_shader::descriptor::{ImageDescriptor, ImageKind, Select};
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let base = 0x31_0000_0000u64;
+        for (format, bpe, mode, [w, h], level, at, size) in [
+            (
+                109u32,
+                8u32,
+                5u8,
+                [1024u32, 1024u32],
+                0u32,
+                [64u32, 128u32],
+                [66u32, 66u32],
+            ),
+            (109, 8, 5, [1000, 1000], 0, [186, 184], [64, 66]),
+            (121, 16, 9, [1024, 512], 1, [3, 5], [70, 40]),
+            (109, 8, 5, [512, 512], 5, [0, 0], [4, 4]),
+        ] {
+            let mips = 6u32;
+            let tiling = Tiling {
+                mode,
+                three_d: false,
+                width: w,
+                height: h,
+                depth: 1,
+                mips,
+                block: 4,
+                level,
+                slice: 0,
+            };
+            let layout = tiling.layout(bpe).unwrap();
+            let mut d = ImageDescriptor::decode([0; 8]);
+            (d.width, d.height, d.depth) = (w, h, 1);
+            (d.format, d.sw_mode, d.kind) = (format as _, mode, ImageKind::Tex2D);
+            (d.base_address, d.last_level) = (base, (mips - 1) as _);
+            d.select = [Select::X, Select::Y, Select::Z, Select::W];
+            let mut words = d.encode();
+            words[5] = TRAILER_MAGIC | TRAILER_CONSOLE_SWIZZLE | (mips - 1) << 4;
+            let memory = std::cell::RefCell::new(
+                (0..layout.total_size as usize)
+                    .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+                    .collect::<Vec<u8>>(),
+            );
+            let read = |at: u64, n: usize| {
+                let from = at.checked_sub(base)? as usize;
+                memory.borrow().get(from..from + n).map(<[u8]>::to_vec)
+            };
+            let mut cache = TextureCache::new();
+            // (The second time its blocks' hashes are made.)
+            cache.texture(&runner, words, false, &read).unwrap();
+            crate::dirty_log::note(base, 64);
+            cache.texture(&runner, words, false, &read).unwrap();
+
+            let row = (u64::from(size[0] * bpe)).next_multiple_of(256);
+            let mut from = runner.alloc_bda_buffer(row * u64::from(size[1])).unwrap();
+            // SAFETY: mapped; no work uses it yet.
+            let given = unsafe {
+                let n = (row * u64::from(size[1]) / 4) as usize;
+                for (k, v) in from.as_mut_slice::<u32>(n).iter_mut().enumerate() {
+                    *v = (k as u32).wrapping_mul(0x9E37_79B9);
+                }
+                from.as_slice::<u8>(4 * n).to_vec()
+            };
+            let side = |tiling, row_pitch| Surface {
+                va: base,
+                row_pitch,
+                slice_pitch: row_pitch * u64::from(size[1]),
+                bpe,
+                tiling,
+            };
+            let c = TextureCopy {
+                dst: side(Some(tiling), 0),
+                dst_origin: [at[0], at[1], 0],
+                src: side(None, row),
+                src_origin: [0; 3],
+                extent: [size[0], size[1], 1],
+            };
+            let mut told = false;
+            let span = (base, layout.total_size);
+            let src = Some((from.buffer, 0));
+            cache.copied_into(&runner, &c, base, span, src, || told = true);
+            assert!(told);
+            for y in 0..size[1] {
+                for x in 0..size[0] {
+                    let to = layout
+                        .element_offset(level, 0, at[0] + x, at[1] + y, 0)
+                        .unwrap();
+                    let of = (u64::from(y) * row + u64::from(x * bpe)) as usize;
+                    memory.borrow_mut()[to as usize..][..bpe as usize]
+                        .copy_from_slice(&given[of..][..bpe as usize]);
+                }
+            }
+            let mut want = Vec::new();
+            for m in 0..mips {
+                let l = &layout.mips[m as usize];
+                let start = want.len();
+                want.resize(start + (l.width * l.height * bpe) as usize, 0);
+                layout
+                    .detile_mip(m, 0, &memory.borrow(), &mut want[start..])
+                    .unwrap();
+            }
+            let what = format!("{w}x{h} format {format} level {level}");
+            let held = |cache: &TextureCache| {
+                let img = cache.image_of(&words).expect("cached");
+                runner.read_image_levels(img, want.len(), 4).unwrap()
+            };
+            assert!(held(&cache) == want, "{what}: after the copy");
+            // One block of the memory goes back to what it was: seen.
+            crate::dirty_log::note(base, 64);
+            cache.texture(&runner, words, false, &read).unwrap();
+            assert!(held(&cache) == want, "{what}: after a check");
+            cache.destroy(&runner);
+            runner.free_bda_buffer(from);
         }
     }
 }
