@@ -157,6 +157,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_INDIRECT_GUARD`: Enable GPU indirect draw/dispatch argument guard shader.
 - `STRATA_INDIRECT_MAX_GROUPS`: Maximum dispatch groups allowed by indirect guard.
 - `STRATA_SUBMIT_SPLIT`: Enable submission pipelining split.
+- `STRATA_RECORD_THREAD`: Vulkan's recording calls are made on a core of their own (default on; `0`: on the thread that replays the title's lists).
 - `STRATA_SERIAL_LISTS`: Force serial command list execution.
 - `STRATA_BURY_LAG`: How many submissions later than it could a freed import or large buffer is destroyed (default 16; suits 32 GB of RAM or less). Lower values give memory back sooner and risk losing the device in memory still in use.
 - `STRATA_BATCH_SUBMIT`: Batch eligible draws and dispatches during command-list replay (default off). Direct compute-only lists with at least two image-free dispatches can use one command buffer and one descriptor set. Mixed lists submit multiple command buffers together and can reuse completed buffers. Replay waits before CPU reads of indirect arguments, predicates and descriptor tables, before wrapping the scratch arena for root spills or vertex tables, and at list completion.

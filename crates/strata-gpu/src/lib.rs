@@ -70,6 +70,7 @@ pub mod radv_alias;
 pub mod ray_probe;
 pub mod raytracing;
 pub mod readback;
+pub mod record_thread;
 pub mod refresh_ranges;
 pub mod render_fixes;
 pub mod replay;

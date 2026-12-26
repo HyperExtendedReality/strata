@@ -726,6 +726,7 @@ impl ComputeRunner {
             }
             let (instance, tier) =
                 crate::context::create_instance_with_fallback(&entry, &app_info, &tiers)?;
+            let instance = crate::record_thread::hooked(instance);
             let used = tiers[tier].len();
             let wsi_inst = wsi_inst && used >= wsi_only.len() && used > 0;
             let hdr_colorspaces = hdr_colorspaces && used == inst_exts.len();

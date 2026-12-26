@@ -4314,6 +4314,9 @@ pub(crate) unsafe fn present_frame(plane_count: u32, planes: *const c_void) -> i
                 if let Some(line) = strata_gpu::gpu_times::report() {
                     crate::crash::log_line(&line);
                 }
+                if let Some(line) = strata_gpu::record_thread::report() {
+                    crate::crash::log_line(&line);
+                }
                 if let Some(line) = title_clock() {
                     crate::crash::log_line(&line);
                 }
