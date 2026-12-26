@@ -14,6 +14,7 @@ pub mod alsa_sink;
 pub mod audio;
 pub mod avx2_emu;
 mod bind_lines;
+mod bind_run;
 pub mod bink;
 pub mod bink_planes;
 pub mod bmi_emu;
@@ -76,6 +77,8 @@ pub mod minidump;
 pub mod mips;
 pub mod native_mouse;
 pub mod netoff;
+#[cfg(not(windows))]
+mod no_windows;
 pub mod null_tables;
 pub mod object_delete;
 pub mod optimizer;

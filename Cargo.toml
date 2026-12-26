@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/strata-deflate",
     "crates/strata-formats",
     "crates/strata-shader",
     "crates/strata-runtime-shaders",

@@ -171,7 +171,7 @@ unsafe extern "system" fn xfile_get_handle(this: *mut c_void) -> *mut c_void {
     }
     #[cfg(not(windows))]
     {
-        let _ = guard;
+        let _file = guard;
         std::ptr::null_mut()
     }
 }

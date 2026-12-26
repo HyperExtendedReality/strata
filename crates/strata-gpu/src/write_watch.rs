@@ -5,6 +5,7 @@
 //! before GPU work only the pages the title wrote since the last look are
 //! uploaded, page-exact, instead of hashing or re-sending whole buffers.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 
 #[cfg(windows)]
@@ -28,10 +29,15 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
 const MEM_COMMIT_RESERVE_WATCH: u32 = 0x1000 | 0x2000 | 0x20_0000;
+#[cfg(windows)]
 const MEM_RELEASE: u32 = 0x8000;
+#[cfg(windows)]
 const PAGE_READWRITE: u32 = 0x04;
+#[cfg(windows)]
 const PAGE_GUARD: u32 = 0x100;
+#[cfg(windows)]
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
 pub const PAGE: usize = 4096;
 
@@ -63,13 +69,69 @@ pub fn coalesce_watch_queries(ranges: &[(u64, u64)], max_gap: u64) -> Vec<(u64, 
     out
 }
 
+/// Pages told apart from what they last held, where the system records no
+/// writes for us: a page written with the bytes it had counts as not written,
+/// which leaves nothing to send.
+#[cfg(any(test, not(windows)))]
+struct LastSeen(std::sync::Mutex<Vec<u8>>);
+
+#[cfg(any(test, not(windows)))]
+impl LastSeen {
+    /// Of `size` bytes, a whole number of pages, all zero.
+    fn new(size: usize) -> Self {
+        Self(std::sync::Mutex::new(vec![0; size]))
+    }
+
+    /// The runs of pages of the memory at `ptr` that hold something else than
+    /// last seen; seen now, with `reset`.
+    ///
+    /// # Safety
+    /// `ptr` must be readable for the size this was made with.
+    unsafe fn changed(&self, ptr: *const u8, reset: bool) -> Vec<(usize, usize)> {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut offsets = Vec::new();
+        for (i, seen) in seen.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+            // The title may be writing: judged and kept is one and the same
+            // copy, so a write after it is found the next time.
+            let mut now = [0u8; PAGE];
+            // SAFETY: the caller's; `i` pages are before this one.
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr.add(i * PAGE), now.as_mut_ptr(), PAGE);
+            }
+            if now != *seen {
+                offsets.push(i * PAGE);
+                if reset {
+                    *seen = now;
+                }
+            }
+        }
+        join_pages(&offsets, PAGE)
+    }
+
+    /// What `start..end` (whole pages) holds now is not news.
+    ///
+    /// # Safety
+    /// As [`Self::changed`].
+    unsafe fn forget(&self, ptr: *const u8, start: usize, end: usize) {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let to = &mut seen[start..end];
+        // SAFETY: the caller's; `end` is inside `seen`, as long as the memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.add(start), to.as_mut_ptr(), to.len());
+        }
+    }
+}
+
 /// A block of write-watched, committed, read-write host memory.
 pub struct WatchedPages {
     ptr: *mut u8,
     size: usize,
     /// Reusable page-address scratch buffer so `dirty_ranges` avoids
     /// per-submission heap allocations.
+    #[cfg(windows)]
     scratch: std::sync::Mutex<Vec<usize>>,
+    #[cfg(not(windows))]
+    seen: LastSeen,
 }
 
 // SAFETY: plain process memory; access is synchronised by the owner.
@@ -94,6 +156,26 @@ impl WatchedPages {
             size,
             scratch: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// `size` rounded up to whole pages, zeroed.
+    #[cfg(not(windows))]
+    pub fn new(size: usize) -> Option<Self> {
+        let size = size.max(1).checked_next_multiple_of(PAGE)?;
+        // SAFETY: the layout's size is not 0.
+        let ptr = unsafe { std::alloc::alloc_zeroed(Self::layout(size)?) };
+        (!ptr.is_null()).then(|| Self {
+            ptr,
+            size,
+            seen: LastSeen::new(size),
+        })
+    }
+
+    /// At 64 KiB, as Windows places such memory: what a driver may ask of
+    /// memory it imports.
+    #[cfg(not(windows))]
+    fn layout(size: usize) -> Option<std::alloc::Layout> {
+        std::alloc::Layout::from_size_align(size, 0x1_0000).ok()
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
@@ -148,6 +230,26 @@ impl WatchedPages {
         join_pages(&offsets, page)
     }
 
+    /// Byte ranges `(offset, len)` the CPU changed since the last reset,
+    /// adjacent pages joined. `reset` clears the record as it reads it.
+    #[cfg(not(windows))]
+    pub fn dirty_ranges(&self, reset: bool) -> Vec<(usize, usize)> {
+        // SAFETY: our own allocation, of the size `seen` was made with.
+        unsafe { self.seen.changed(self.ptr, reset) }
+    }
+
+    /// Forgets writes in `offset..offset+len` (e.g. bytes Strata itself
+    /// copied in from the GPU).
+    #[cfg(not(windows))]
+    pub fn reset_range(&self, offset: usize, len: usize) {
+        let start = offset / PAGE * PAGE;
+        let end = (offset + len).next_multiple_of(PAGE).min(self.size);
+        if start < end {
+            // SAFETY: as above.
+            unsafe { self.seen.forget(self.ptr, start, end) };
+        }
+    }
+
     /// Forgets writes in `offset..offset+len` (e.g. bytes Strata itself
     /// copied in from the GPU).
     #[cfg(windows)]
@@ -162,7 +264,6 @@ impl WatchedPages {
 
     /// Queries dirty ranges capped to `policy.max_dirty_mip_spans` by coalescing
     /// tail spans, preventing unbounded dirty-span bursts during texture refresh.
-    #[cfg(windows)]
     pub fn dirty_ranges_hardened(
         &self,
         reset: bool,
@@ -184,7 +285,6 @@ impl WatchedPages {
 
     /// Resets write-watch for `offset..offset+len` only if `observed_epoch` is
     /// still current in `guard`, preventing stale `CleanCache` races.
-    #[cfg(windows)]
     pub fn reset_range_if_epoch_current(
         &self,
         offset: usize,
@@ -206,6 +306,11 @@ impl Drop for WatchedPages {
         // SAFETY: allocated by `new`.
         unsafe {
             VirtualFree(self.ptr as *mut c_void, 0, MEM_RELEASE);
+        }
+        #[cfg(not(windows))]
+        if let Some(layout) = Self::layout(self.size) {
+            // SAFETY: allocated by `new` with this layout.
+            unsafe { std::alloc::dealloc(self.ptr, layout) };
         }
     }
 }
@@ -411,7 +516,35 @@ fn plan_one_list(
     ListRefreshPlan { list_index, ranges }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+mod last_seen_tests {
+    use super::*;
+
+    #[test]
+    fn pages_are_told_apart_from_what_they_last_held() {
+        let mut memory = vec![0u8; 8 * PAGE];
+        let seen = LastSeen::new(memory.len());
+        // SAFETY: `m` is as long as `seen`, in every call.
+        let changed = |m: &[u8], reset| unsafe { seen.changed(m.as_ptr(), reset) };
+        assert!(changed(&memory, true).is_empty());
+        memory[PAGE + 5] = 1;
+        memory[2 * PAGE] = 2;
+        memory[8 * PAGE - 1] = 3;
+        let all = [(PAGE, 2 * PAGE), (7 * PAGE, PAGE)];
+        // Only looked at, it stays news.
+        assert_eq!(changed(&memory, false), all);
+        assert_eq!(changed(&memory, true), all);
+        assert!(changed(&memory, true).is_empty());
+        // What Strata wrote itself is none; the page beside it still is.
+        memory[3 * PAGE] = 4;
+        memory[4 * PAGE] = 5;
+        // SAFETY: as above.
+        unsafe { seen.forget(memory.as_ptr(), 3 * PAGE, 4 * PAGE) };
+        assert_eq!(changed(&memory, true), [(4 * PAGE, PAGE)]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

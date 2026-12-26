@@ -6,7 +6,7 @@
 // One group row per block (16 groups of 64 lanes, 64 bytes a lane: most of a
 // block did not change, and a wave that finds nothing is done after its
 // loads, so fewer waves that load more); the list
-// holds three addresses a block: the card's copy, its reference, title memory.
+// holds four words a block: the card's copy, its reference, title memory, one unused.
 // `changed` counts the 16-byte pieces that differed (a wave adds once, and
 // only where some did), for the log: most of the cost past reading the two
 // copies is what goes to title memory over the bus.
@@ -20,7 +20,7 @@ struct CardBackPush {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
-    uint64_t entry = pc.list + uint64_t(group.y) * 24ull;
+    uint64_t entry = pc.list + uint64_t(group.y) * 32ull;
     uint64_t at = uint64_t(group.x * 64u + lane) * 64ull;
     uint4* card = (uint4*)(*(uint64_t*)entry + at);
     uint4* was = (uint4*)(*(uint64_t*)(entry + 8ull) + at);

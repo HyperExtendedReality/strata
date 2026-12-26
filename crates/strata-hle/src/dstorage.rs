@@ -400,67 +400,23 @@ fn gdeflate(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
     Ok(dst)
 }
 
-/// Inflates a zlib stream to exactly `out_len` bytes using a thread-local
-/// SIMD-accelerated `zlib-rs` state.
-fn inflate_zlib_simd(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+/// Inflates a zlib stream to exactly `out_len` bytes.
+fn inflate_zlib(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    inflate_zlib_into(src, &mut out, out_len)?;
+    Ok(out)
+}
+
+fn inflate_zlib_into(src: &[u8], out: &mut Vec<u8>, out_len: usize) -> Result<(), i32> {
+    strata_deflate::zlib(src, out, out_len).map_err(|e| match e {
+        strata_deflate::Error::TooLong => E_INVALIDARG,
+        strata_deflate::Error::Bad => E_FAIL,
+    })?;
+    if out.len() == out_len {
+        Ok(())
+    } else {
+        Err(E_FAIL)
     }
-    INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        let mut out = vec![0u8; out_len];
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 {
-            &mut scratch[..]
-        } else {
-            out.as_mut_slice()
-        };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &src[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) => {
-                if written > out_len {
-                    Err(E_INVALIDARG)
-                } else if written != out_len {
-                    Err(E_FAIL)
-                } else {
-                    Ok(out)
-                }
-            }
-            Ok(zlib_rs::Status::BufError) => {
-                let mut probe = [0u8; 1];
-                let before = state.total_out();
-                let _ =
-                    state.decompress(&src[in_pos..], &mut probe, zlib_rs::InflateFlush::NoFlush);
-                if state.total_out() > before || written > out_len {
-                    Err(E_INVALIDARG)
-                } else {
-                    Err(E_FAIL)
-                }
-            }
-            _ => Err(E_FAIL),
-        }
-    })
 }
 
 /// Decompresses `src` in `format` to exactly `out_len` bytes (uncompressed
@@ -475,7 +431,7 @@ pub fn decompress(
     match format {
         COMPRESSION_NONE => Ok(src.to_vec()),
         COMPRESSION_GDEFLATE => gdeflate(src, out_len),
-        COMPRESSION_ZLIB => inflate_zlib_simd(src, out_len),
+        COMPRESSION_ZLIB => inflate_zlib(src, out_len),
         f @ COMPRESSION_BCPACK..=0x87 => {
             let mut dst = vec![0u8; out_len];
             bcpack_decode(f - COMPRESSION_BCPACK + 1, src, &mut dst, tables).map_err(|_| E_FAIL)?;
@@ -1769,8 +1725,13 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         Ok(raw)
     } else if (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&format) {
         let bc = format - COMPRESSION_ZLIB_BCPACK + COMPRESSION_BCPACK;
-        decompress(COMPRESSION_ZLIB, &raw, intermediate as usize, tables)
-            .and_then(|mid| decompress(bc, &mid, out_bound, tables))
+        thread_local! {
+            static MID: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        MID.with_borrow_mut(|mid| {
+            inflate_zlib_into(&raw, mid, intermediate as usize)?;
+            decompress(bc, mid, out_bound, tables)
+        })
     } else {
         decompress(format, &raw, out_bound, tables)
     };
@@ -1858,6 +1819,54 @@ type BlockKey = (u64, u64, u32, u8, u32);
 /// one lock held for the copy, eight workers took turns at it.
 struct DecodedBlocks {
     shards: [Mutex<BlockShard>; BLOCK_SHARDS],
+    /// The most each shard may hold with memory to spare.
+    each: usize,
+}
+
+/// The share of a `most` bytes large block cache kept with `free` bytes of the
+/// PC's memory free: all of it from 4 GiB on, a sixteenth from 2 GiB down.
+fn blocks_kept(most: usize, free: u64) -> usize {
+    const ALL: u64 = 4 << 30;
+    const LEAST: u64 = 2 << 30;
+    let over = free.clamp(LEAST, ALL) - LEAST;
+    let part = (most as u64 / 1024 * (over >> 21)) as usize;
+    part.clamp(most / 16, most)
+}
+
+/// The decoded blocks give way when the PC runs short of memory (`free` bytes
+/// left): they only save reading and unpacking a block again. Freed on a thread
+/// of their own, the caller being the title's present.
+pub(crate) fn blocks_follow_memory(free: u64) {
+    let cache = shared_block_cache();
+    let keep = blocks_kept(cache.each, free);
+    let mut over = 0;
+    for shard in &cache.shards {
+        let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        shard.max_bytes = keep;
+        over += shard.used_bytes.saturating_sub(keep);
+    }
+    if over < 32 << 20 {
+        return;
+    }
+    static AT_IT: AtomicBool = AtomicBool::new(false);
+    if AT_IT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("strata-block-trim".into())
+        .spawn(move || {
+            for shard in &cache.shards {
+                let freed = shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .make_room(keep);
+                drop(freed);
+            }
+            AT_IT.store(false, Ordering::Release);
+        });
+    if started.is_err() {
+        AT_IT.store(false, Ordering::Release);
+    }
 }
 
 const BLOCK_SHARDS: usize = 16;
@@ -1891,7 +1900,17 @@ impl BlockShard {
         if data.is_empty() || data.len() > self.max_bytes || self.entries.contains_key(&key) {
             return;
         }
-        while self.used_bytes + data.len() > self.max_bytes {
+        drop(self.make_room(self.max_bytes - data.len()));
+        self.used_bytes += data.len();
+        self.entries.insert(key, (Arc::new(data), false));
+        self.order.push_back(key);
+    }
+
+    /// Lets blocks go until `keep` bytes are left, and gives them back: the
+    /// caller frees them, with no lock held where it can.
+    fn make_room(&mut self, keep: usize) -> Vec<Arc<Vec<u8>>> {
+        let mut freed = Vec::new();
+        while self.used_bytes > keep {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -1903,14 +1922,13 @@ impl BlockShard {
                 Some(_) => {
                     if let Some((gone, _)) = self.entries.remove(&oldest) {
                         self.used_bytes -= gone.len();
+                        freed.push(gone);
                     }
                 }
                 None => {}
             }
         }
-        self.used_bytes += data.len();
-        self.entries.insert(key, (Arc::new(data), false));
-        self.order.push_back(key);
+        freed
     }
 }
 
@@ -1928,6 +1946,7 @@ impl DecodedBlocks {
         let each = (mb << 20) / BLOCK_SHARDS;
         Self {
             shards: std::array::from_fn(|_| Mutex::new(BlockShard::new(each))),
+            each,
         }
     }
 
@@ -2828,6 +2847,24 @@ mod tests {
     }
 
     #[test]
+    fn decoded_blocks_give_way_to_a_full_memory() {
+        const GIB: u64 = 1 << 30;
+        let most = 96 << 20;
+        assert_eq!(blocks_kept(most, 9 * GIB), most);
+        assert_eq!(blocks_kept(most, 3 * GIB), most / 2);
+        assert_eq!(blocks_kept(most, GIB), most / 16);
+        let mut shard = BlockShard::new(1000);
+        for i in 0..10 {
+            shard.insert((0, i, 0, 0, 0), vec![1; 100]);
+        }
+        assert!(shard.get(&(0, 0, 0, 0, 0)).is_some());
+        assert_eq!(shard.make_room(300).len(), 7);
+        assert_eq!(shard.used_bytes, 300);
+        // The one served since outlived the others.
+        assert!(shard.get(&(0, 0, 0, 0, 0)).is_some());
+    }
+
+    #[test]
     fn a_block_asked_for_again_outlives_newer_ones() {
         let key = |n: u64| (1, n, 0, 0x80, 4);
         let mut shard = BlockShard::new(8);
@@ -3638,5 +3675,53 @@ mod tests {
 
         let unlimited = FileReadGate::new(None);
         assert!(unlimited.try_acquire().is_some());
+    }
+
+    /// Unpacks the streams in `UNPACK_FROM` (four bytes of length, then the
+    /// stream), against the decoder used before.
+    #[test]
+    #[ignore = "a measurement, on files of one's own"]
+    fn cost_of_unpacking() {
+        let dir = std::env::var("UNPACK_FROM").unwrap();
+        let all: Vec<(usize, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| {
+                let b = std::fs::read(f.unwrap().path()).unwrap();
+                (
+                    u32::from_le_bytes(b[..4].try_into().unwrap()) as usize,
+                    b[4..].to_vec(),
+                )
+            })
+            .collect();
+        let bytes: usize = all.iter().map(|(n, _)| n).sum();
+        let before = |src: &[u8], n: usize| {
+            let mut out = vec![0u8; n];
+            let mut state = zlib_rs::Inflate::new(true, 15);
+            state
+                .decompress(src, &mut out, zlib_rs::InflateFlush::NoFlush)
+                .unwrap();
+            out
+        };
+        for (n, src) in &all {
+            assert_eq!(inflate_zlib(src, *n).unwrap(), before(src, *n));
+        }
+        let time = |f: &dyn Fn(&[u8], usize) -> Vec<u8>| {
+            (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    for (n, src) in &all {
+                        std::hint::black_box(f(src, *n));
+                    }
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let mb = bytes as f64 / 1e6;
+        println!(
+            "{} streams, {mb:.0} MB: {:.0} MB/s before, {:.0} MB/s now",
+            all.len(),
+            mb / time(&before),
+            mb / time(&|s, n| inflate_zlib(s, n).unwrap())
+        );
     }
 }

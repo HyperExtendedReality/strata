@@ -22,7 +22,13 @@
 //! forwards to its TLS callbacks and `DllMain`. Threads the title starts
 //! through `CreateThread`/`_beginthread(ex)` cover images without a thunk.
 
+#[cfg(not(windows))]
+use crate::no_windows::{
+    CloseHandle, CreateThread, ExitThread, GetCurrentThreadId, GetExitCodeThread, OsStrExt as _,
+    ResumeThread, SetLastError, TerminateThread, WaitForSingleObject,
+};
 use std::ffi::{CStr, c_void};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1741,6 +1747,7 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
             "ExitProcess" => hook_exit_process as *const () as usize,
             "TerminateProcess" => hook_terminate_process as *const () as usize,
             "CreateThread" => hook_create_thread as *const () as usize,
+            #[cfg(windows)]
             "SetThreadPriority" => crate::threads::hook_set_thread_priority as *const () as usize,
             "SetUnhandledExceptionFilter" => {
                 crate::crash::hook_set_unhandled_exception_filter as *const () as usize

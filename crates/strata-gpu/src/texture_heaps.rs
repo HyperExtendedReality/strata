@@ -102,6 +102,78 @@ fn words_of(bytes: &[u8]) -> impl Iterator<Item = Words> + '_ {
     })
 }
 
+/// A change to a streamed T# worth entering, and whether it was in no heap
+/// before.
+pub(super) type News = (Change, bool);
+
+/// Who looks at the heaps: the thread that draws, or one of its own.
+pub(super) enum HeapLooker {
+    Here(Box<HeapWatch>),
+    Aside(LookAside),
+}
+
+/// The looks on a thread of their own: a look compares megabytes of title
+/// memory, 1.6 ms of every 45 of the replay thread in run G314, and what it
+/// finds only has to be there before a shader asks.
+pub(super) struct LookAside {
+    /// Dropped with the table: the thread ends.
+    ask: std::sync::mpsc::SyncSender<()>,
+    found: std::sync::Arc<Mutex<Vec<News>>>,
+    at: Option<Instant>,
+}
+
+impl HeapLooker {
+    /// On its own thread with a `read` to give it, else (or where no thread
+    /// can be made) here.
+    pub(super) fn new(read: Option<super::SharedReadFn>) -> Self {
+        read.and_then(LookAside::start)
+            .map_or_else(|| Self::Here(Box::new(HeapWatch::new())), Self::Aside)
+    }
+
+    /// What changed since the last call, as far as it is known.
+    pub(super) fn due(&mut self, read: super::ReadFn<'_>) -> Vec<News> {
+        match self {
+            Self::Here(w) => w.due(read),
+            Self::Aside(a) => a.due(),
+        }
+    }
+}
+
+impl LookAside {
+    fn start(read: super::SharedReadFn) -> Option<Self> {
+        let (ask, asked) = std::sync::mpsc::sync_channel::<()>(1);
+        let found = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&found);
+        std::thread::Builder::new()
+            .name("strata-heap-look".into())
+            .spawn(move || {
+                let mut watch = HeapWatch::new();
+                while asked.recv().is_ok() {
+                    let news = watch.due(&*read);
+                    if !news.is_empty() {
+                        sink.lock().unwrap_or_else(|e| e.into_inner()).extend(news);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            ask,
+            found,
+            at: None,
+        })
+    }
+
+    fn due(&mut self) -> Vec<News> {
+        // A little over what the thread itself keeps to.
+        if self.at.is_none_or(|at| at.elapsed() >= EVERY) {
+            self.at = Some(Instant::now());
+            // Full: it is still at the look before.
+            let _ = self.ask.try_send(());
+        }
+        std::mem::take(&mut *self.found.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 impl HeapWatch {
     pub(super) fn new() -> Self {
         Self {
@@ -113,7 +185,7 @@ impl HeapWatch {
     }
 
     /// The descriptors that changed since the last look, if one is due.
-    pub(super) fn due(&mut self, read: super::ReadFn<'_>) -> Vec<Change> {
+    fn due(&mut self, read: super::ReadFn<'_>) -> Vec<News> {
         if self.at.is_some_and(|at| at.elapsed() < EVERY) {
             return Vec::new();
         }
@@ -124,10 +196,21 @@ impl HeapWatch {
         LOOK_NS.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
         self.at = Some(Instant::now());
         changes
+            .into_iter()
+            .filter(|c| {
+                streamed(&c.is)
+                    && !super::table::null(&c.is)
+                    && super::implausible_sampled_t(&c.is).is_none()
+            })
+            .map(|c| {
+                let new = self.first_sight(&c.is);
+                (c, new)
+            })
+            .collect()
     }
 
     /// Whether streamed T# `w` was in no heap before.
-    pub(super) fn first_sight(&mut self, w: &Words) -> bool {
+    fn first_sight(&mut self, w: &Words) -> bool {
         if self.known.len() >= 1 << 19 {
             self.known.clear();
             let all = self.seen.iter().flat_map(|s| &s.words);
@@ -292,6 +375,58 @@ mod tests {
         // is learnt again.
         assert!(w.look(&heaps, &|_, _| None, None).is_empty());
         assert!(w.look(&[(base, 64)], &read, None).is_empty());
+    }
+
+    #[test]
+    fn looks_on_a_thread_of_their_own_find_the_same() {
+        const AT: u64 = 0x3_7000_0000;
+        let heap = std::sync::Arc::new(Mutex::new(vec![0u8; 32 * 1024]));
+        let theirs = std::sync::Arc::clone(&heap);
+        let read: super::super::SharedReadFn = std::sync::Arc::new(move |at, n| {
+            let at = at.checked_sub(AT)? as usize;
+            theirs.lock().unwrap().get(at..at + n).map(<[u8]>::to_vec)
+        });
+        note_heap(AT, 1024);
+        let mut looker = HeapLooker::new(Some(read));
+        assert!(matches!(looker, HeapLooker::Aside(_)));
+        let none = |_: u64, _: usize| None;
+        let mut wait = |most: u32| {
+            let mut found = Vec::new();
+            for _ in 0..most {
+                found.extend(looker.due(&none));
+                if !found.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            found
+        };
+        // The first look learns what is there.
+        assert!(wait(20).is_empty());
+        // 128x128, BC1, one level.
+        let t: Words = [
+            0x20_0000,
+            109 << 20 | 3 << 30,
+            31 | 127 << 14,
+            9 << 28 | 0xfac,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let put = |i: usize| {
+            for (k, w) in t.iter().enumerate() {
+                heap.lock().unwrap()[32 * i + 4 * k..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put(3);
+        let found = wait(200);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].0.is, found[0].1), (t, true));
+        put(9);
+        let found = wait(200);
+        assert_eq!((found[0].0.is, found[0].1), (t, false), "a copy is not new");
+        note_heap(AT, 0);
     }
 
     #[test]

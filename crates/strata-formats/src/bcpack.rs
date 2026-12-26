@@ -9,6 +9,8 @@ use thiserror::Error;
 
 #[path = "bcpack_bc2_tables.rs"]
 mod bc2_tables;
+#[path = "bcpack_fast.rs"]
+mod fast;
 
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
@@ -622,9 +624,8 @@ fn decode_lanes_impl(
 }
 
 /// Decode one Xbox Series MDU BCPack chunk (BC1, BC3, BC4, BC5 or BC7)
-/// into `dst` (`dst.len() / block bytes` blocks) with the vendored
-/// `bcpack-rs` decoder (exact silicon-rans model tables, built-in rebuild
-/// tables). Returns `None` for BC2 and BC6H, which are handled by Strata's
+/// into `dst` (`dst.len() / block bytes` blocks) with the model and rebuild
+/// tables of the vendored `bcpack-rs`. Returns `None` for BC2 and BC6H, which are handled by Strata's
 /// table-driven decoder (including the full 14-mode BC6H block packer).
 pub fn decode_mdu(bc: u8, src: &[u8], dst: &mut [u8]) -> Option<Result<(), BcPackError>> {
     use bcpack::format::Mode;
@@ -639,11 +640,21 @@ pub fn decode_mdu(bc: u8, src: &[u8], dst: &mut [u8]) -> Option<Result<(), BcPac
     if dst.is_empty() || !dst.len().is_multiple_of(block_bytes) {
         return Some(Err(BcPackError::InvalidDestination));
     }
+    if fast::decode(mode, src, dst) {
+        return Some(Ok(()));
+    }
+    // What the fast one refuses is judged by the decoder it was held against.
     let blocks = dst.len() / block_bytes;
-    let window = bcpack::bc1::Window::default_table();
-    let quads = bcpack::bc1::QuadTable::default_table();
+    static BC1: std::sync::OnceLock<(bcpack::bc1::Window, bcpack::bc1::QuadTable)> =
+        std::sync::OnceLock::new();
+    let (window, quads) = BC1.get_or_init(|| {
+        (
+            bcpack::bc1::Window::default_table(),
+            bcpack::bc1::QuadTable::default_table(),
+        )
+    });
     Some(
-        match bcpack::decode_chunk(mode, src, blocks, &window, &quads) {
+        match bcpack::decode_chunk(mode, src, blocks, window, quads) {
             Ok(c) if c.blocks.len() == dst.len() => {
                 dst.copy_from_slice(&c.blocks);
                 Ok(())
@@ -2186,5 +2197,57 @@ mod bc2_tests {
             decode(2, &[0u8; 15], &mut [0u8; 16], &tables),
             Err(BcPackError::TruncatedStream)
         );
+    }
+
+    /// Megabytes of blocks a second, each step alone.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_unpacking_textures() {
+        use bcpack::format::Mode;
+        use std::time::Instant;
+        let best = |f: &mut dyn FnMut()| {
+            (0..7)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        for (bc, mode, bytes) in [
+            (1u8, Mode::Bc1, 8usize),
+            (3, Mode::Bc3, 16),
+            (4, Mode::Bc4, 8),
+            (5, Mode::Bc5, 16),
+            (7, Mode::Bc7, 16),
+        ] {
+            // Whole tiles of 64 KiB, as the title asks for them.
+            for longest in [600, 60_000] {
+                let blocks = 65536 / bytes;
+                let all: Vec<_> = (0..16)
+                    .map(|i| bcpack::encode::synthetic(mode, 77 + i, blocks, longest).0)
+                    .collect();
+                let mb = 16.0 * 65536.0 / 1e6;
+                let mut room = Vec::new();
+                let lanes = best(&mut || {
+                    for s in &all {
+                        let r = fast::lanes(s, mode.alphabet_bits(), 65536 / 8, &mut room);
+                        assert!(std::hint::black_box(r).is_some());
+                    }
+                });
+                let mut dst = vec![0u8; 65536];
+                let whole = best(&mut || {
+                    for s in &all {
+                        decode_mdu(bc, s, &mut dst).unwrap().unwrap();
+                    }
+                });
+                println!(
+                    "BC{bc}, fragments up to {longest}: {:.0} MB/s in all; {:.0} the lanes, {:.0} the rebuild",
+                    mb / whole,
+                    mb / lanes,
+                    mb / (whole - lanes)
+                );
+            }
+        }
     }
 }

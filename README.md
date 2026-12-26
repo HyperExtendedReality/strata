@@ -75,7 +75,7 @@ Instead of rebuilding legacy Direct3D 12 abstractions on top of console hardware
     </td>
     <td width="33%" valign="top">
       <b>Build-Time Slang Runtime Shaders</b><br><br>
-      54 internal GPU compute and presentation modules (dirty-page hashing, multi-BPP/XOR texture detiling, BCPack unpacking, MSAA resolve, batched indirect clamping, scatter uploads, RectList expansion, BVH oracle, software global illumination, small-triangle culling, upscaling, GPU HUD, fullscreen present) written in <b>Slang</b> and compiled offline in <code>build.rs</code>.
+      55 internal GPU compute and presentation modules (dirty-page hashing, multi-BPP/XOR texture detiling, BCPack unpacking, MSAA resolve, batched indirect clamping, scatter uploads, RectList expansion, BVH oracle, software global illumination, small-triangle culling, upscaling, GPU HUD, fullscreen present) written in <b>Slang</b> and compiled offline in <code>build.rs</code>.
     </td>
   </tr>
 </table>
@@ -148,10 +148,10 @@ Memory-type selection filters out unsuitable heap types (`LAZILY_ALLOCATED`, `PR
 - **CPU instructions: 100%.** Native x86-64 execution (zero CPU emulation), plus live VEH handling for Zen 2 instructions (`clwb`, `clzero`, `rdpru`, `rdpid`, `monitorx`/`mwaitx`) and runtime SSE2 binary patching for AMD SSE4a (`extrq`, `insertq`, `movntsd`, `movntss`).
 - **GPU instructions (RDNA2 → SPIR-V 1.6): 100.0% (1,465 / 1,465 canonical encodings).** All 20 encoding families are at 100% (0 decode failures); every emitted SPIR-V 1.6 module passes `spirv-val --target-env vulkan1.3`.
 - **GDK runtime (`xgameruntime`): 100.0% (396 / 396 functions).** 287 native Rust handlers (`XTaskQueue`, `XAsync`, `XGameSave`, `XUser`, `XPackage`, `XNetworking`, `XAccessibility`) + 109 cleanly offline-refused Store/broadcast APIs (0 remaining/stub); zero outbound network telemetry.
-- **Build-time Slang runtime shaders: 100% (54 / 54 modules).** Includes `mesh_indirect_task` (`VK_EXT_mesh_shader` amplification shader) and `hdr_to_sdr`; all 54 are validated by `spirv-val` during `cargo build` (with `STRATA_PRECOMPILED_SPV_DIR` fallback when `slangc` is absent).
+- **Build-time Slang runtime shaders: 100% (55 / 55 modules).** Includes `mesh_indirect_task` (`VK_EXT_mesh_shader` amplification shader) and `hdr_to_sdr`; all 55 are validated by `spirv-val` during `cargo build` (with `STRATA_PRECOMPILED_SPV_DIR` fallback when `slangc` is absent).
 - **Retail title progress (experimental):** one retail title reaches playable 3D gameplay at about 5–6 fps on the development PC (RX 580 8 GB, Ryzen 7 2700, 32 GB RAM). The last runs (14 and 23 minutes) had no crash and were closed by hand. This is **not** a playable speed yet. Some metal and reflective surfaces are still drawn black or too dark, and performance is open.
 - **Title shaders:** all 2,560 shaders of that title translate. 4,625 instruction cases were compared against expected results on the RX 580; the remaining mismatches are in last digits, denormals and unused forms.
-- **Verified test suite & code hygiene:** `cargo test --workspace -- --skip translated_opcodes_validate` passes **2,100+ workspace tests** (0 failed; 0 `TODO`/`FIXME`/`unimplemented!` macros in `crates/`) alongside **741 documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md).
+- **Verified test suite & code hygiene:** `cargo test --workspace -- --skip translated_opcodes_validate` passes **2,100+ workspace tests** (0 failed; 0 `TODO`/`FIXME`/`unimplemented!` macros in `crates/`) alongside **744 documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md).
 
 <p align="center">
   <a href="docs/STATUS.md">
@@ -168,7 +168,7 @@ Regenerate both charts and [`docs/STATUS.md`](docs/STATUS.md) with `cargo xtask 
 | Crate / Directory | Role |
 | :--- | :--- |
 | [`crates/strata-shader`](crates/strata-shader) | Pure-Rust RDNA2 decoder (1,465/1,465 encodings across 20 families), SSA IR & optimizer (`NonUniformEXT` sampler waterfall, 128b/256b BDA coalescing, CSE/DCE, Wave64→Wave32 folding), structured CFG, `DXBC`/`XBCH`/`FSSM` & pure-Rust LLVM 3.7 DXIL lowering, BVH64 / BMA / `SPV_KHR_ray_query` lifting, `RectList`/meshlet expansion, differential CPU oracle, and atomic SPIR-V 1.6 disk cache. |
-| [`crates/strata-runtime-shaders`](crates/strata-runtime-shaders) | 54 internal **Slang** compute & presentation modules (`detile`, `bcpack_decode`, `msaa_resolve`, `dirty_hash`, `mirror_diff`, `scatter_upload`, `clamp_indirect`, `mesh_indirect_task`, `hdr_to_sdr`, `bvh_oracle`, `bma_mapping`, `light_cascade`, `light_beams`, `tri_select`, `upscale_easu/rcas`, `frame_interpolate`, `overlay_hud`, `present_blit_*`, etc.) compiled offline via `slangc` and validated with `spirv-val`. |
+| [`crates/strata-runtime-shaders`](crates/strata-runtime-shaders) | 55 internal **Slang** compute & presentation modules (`detile`, `bcpack_decode`, `msaa_resolve`, `dirty_hash`, `mirror_diff`, `scatter_upload`, `clamp_indirect`, `mesh_indirect_task`, `hdr_to_sdr`, `bvh_oracle`, `bma_mapping`, `light_cascade`, `light_beams`, `tri_select`, `upscale_easu/rcas`, `frame_interpolate`, `overlay_hud`, `present_blit_*`, etc.) compiled offline via `slangc` and validated with `spirv-val`. |
 | [`crates/strata-formats`](crates/strata-formats) | Console asset decoders: `BCPack` (MDU rANS BC1–BC7 via vendored `bcpack-rs` with AVX2), 14-mode BC6H, `XMA1`/`XMA2` audio frames (FFmpeg WMA Pro XMA path), pure-Rust RFC 6716 `Opus`, console texture swizzle/layout tables (`64KB_S`/`64KB_D`/`_X` bank-XOR), and optional `SGD5` archive scanner. |
 | [`crates/strata-gpu`](crates/strata-gpu) | Raw `ash` No-API Vulkan 1.3+ engine: **4-Tier Hybrid UMA** (`RebarDirect`, `ZeroCopyHost`, `VramMirror` with `BufferOwnership` fast paths & 64 KiB `GuardedRange`, `SparseTarget`), batched command-list replay (`batch.rs`), persistent set-0 descriptor cache (`desc_cache.rs`), deferred image write-back, async compute `TimelineScheduler`, native `VK_KHR_acceleration_structure` RT + BMA, Streamline DLSS / FSR 4 & 3.1 / Slang upscaling & FrameGen, VRAM ledger & OOM defense, SCAP replay/diff, and cross-platform swapchain presenter. |
 | [`crates/strata-hle`](crates/strata-hle) | Native x86-64 PE32+ loader (relocations, IAT, static TLS, clean `DLL_PROCESS_DETACH`), Zen 2 VEH + AMD SSE4a SSE2 patching, virtualized guest top-level windows (`title_window.rs`), `xmem` placeholder lifecycle & low-4 GiB VA spare, `d3d12_xs` console ABI & DXGI bridge, `kernelx` exports, 396/396 offline `xgameruntime`, `XAudio2` filters + `IXAPO` hosting + ALSA sink, `GameInput` + HID pads + Linux `evdev`, VFS overlay, DirectStorage, and Lua modding host. |
@@ -191,7 +191,7 @@ Strata is an early-stage research prototype. Rows marked ✅ have runtime wiring
 | SSA optimizer, structured CFG &amp; Wave64-on-Wave32 lowering | ✅ | Bitcast cancellation, CSE, DCE, 128b/256b BDA coalescing, `NonUniformEXT` sampler waterfall rewrite, `OpSelectionMerge`/`OpLoopMerge`/`OpSwitch` structurizer, `PairedLane2x` folded Wave64, and multi-vendor ballots (`0x5555555555555555`) |
 | Graphics, mesh &amp; ray-tracing shader lowering | ✅ | VS/PS/GS/NGG `MeshEXT`, `EarlyFragmentTests`, `RectList` &amp; compute meshlet expansion, typed buffers (`tbuffer_*`) + NaN/Inf &amp; null-atomic guards, RGB9E5 3D, BVH64 Box32/Box16/Triangle/Instance + opt-in **BMA** shortcuts + `SPV_KHR_ray_query` lifter |
 | Pure-Rust DXIL/DXBC &amp; deferred/shared PSO translation | ✅ | Built-in LLVM 3.7 bitcode disassembler (`dx_compute/bitcode.rs`, no external `dxc`) for compute/vertex/pixel/geometry/mesh/library; deferred D3D12 pipeline translation until first submission with shared translations across identical PSO states and atomic disk cache |
-| Build-time Slang runtime shaders (54 modules) &amp; CPU oracle | ✅ | All 54 Slang modules validated by `spirv-val` during `cargo build` (with `STRATA_PRECOMPILED_SPV_DIR` fallback); pure-Rust RDNA2 differential interpreter oracle (`interp.rs`) |
+| Build-time Slang runtime shaders (55 modules) &amp; CPU oracle | ✅ | All 55 Slang modules validated by `spirv-val` during `cargo build` (with `STRATA_PRECOMPILED_SPV_DIR` fallback); pure-Rust RDNA2 differential interpreter oracle (`interp.rs`) |
 
 </details>
 
@@ -227,7 +227,7 @@ Strata is an early-stage research prototype. Rows marked ✅ have runtime wiring
 | Component | Status | Verified By / Current Scope |
 | :--- | :---: | :--- |
 | Native Ray Tracing &amp; BVH4/FBT Runtime | ✅ | `VK_KHR_acceleration_structure` `AccelStructManager`, temporal **BMA** shortcut table, `RayQuery` probe, `rt_diff` parity verification, and 3 `XboxBvhBuilder` modes |
-| Lighting without ray tracing hardware | ✅ | Hardware ray tracing is used when the card supports it, otherwise software global illumination: `--radiance-cascades` (default), `--beam-tracing`, `--holographic-cascades`, `--visibility-bitmask` (or `STRATA_LIGHT`). Cascades cost about 2.3 ms at 1280×720 on the RX 580, mean error 7.3% against a many-ray reference over six recorded scenes. One PC blue screen happened during a `--beam-tracing` run; its cause is not known |
+| Lighting without ray tracing hardware | ✅ | Hardware ray tracing is used when the card supports it, otherwise software global illumination: `--radiance-cascades` (default), `--beam-tracing`, `--holographic-cascades`, `--visibility-bitmask` (or `STRATA_LIGHT`). `--no-global-illumination` leaves it out: only the title's own lamps, sun and sky, to see what it costs. Cascades cost about 2.3 ms at 1280×720 on the RX 580, mean error 7.3% against a many-ray reference over six recorded scenes. One PC blue screen happened during a `--beam-tracing` run; its cause is not known |
 | Small-triangle culling (`--virtual-geometry`, off by default) | ✅ | A compute pass removes triangles that touch no pixel; the picture stays identical. It only pays for very small triangles and is not a cluster-LOD system |
 | Display, Upscaling &amp; Frame Generation | ✅ | Streamline DLSS SR+FG, AMD FSR 4/3.1 FG, XeSS, and built-in Slang EASU+RCAS spatial fallback; HUD-less FrameGen plane, ultrawide letterboxing, 9-tap CAS, and decoupled `FramePacer` |
 | Diagnostics, Replay, Launchers &amp; Startup Hardening | ✅ | SCAP live-parity &amp; pixel-diff `replay`/`diff`/`bisect`/`trace`, `BM-v1` benchmark metrics, bounded startup/teardown (`STRATA_EXIT_GRACE_MS`, `STRATA_RUN_TIMEOUT_MS`, `STRATA_SHUTDOWN_TIMEOUT_MS`), out-of-process PSO `warm`, `scripts/launcher.ps1`, turnkey `presets/`, and Tauri v2 desktop launcher (`launcher/`) |
@@ -240,7 +240,7 @@ Strata is an early-stage research prototype. Rows marked ✅ have runtime wiring
 
 ### Requirements
 
-- **OS:** Windows 10 / 11 x64 (primary); Linux / Proton also supported (see [`docs/LINUX_PROTON.md`](docs/LINUX_PROTON.md))
+- **OS:** Windows 10 / 11 x64 (primary); Linux through Proton, with the tools and GPU tests also building natively (see [`docs/LINUX_PROTON.md`](docs/LINUX_PROTON.md))
 - **Toolchain:** Rust (Edition 2024, MSVC target on Windows) + Visual Studio C++ Build Tools
 - **SDK:** [Vulkan SDK](https://vulkan.lunarg.com/) 1.3+ (provides `slangc` for build-time Slang compilation and `spirv-val` for validation tests; `STRATA_PRECOMPILED_SPV_DIR` can supply prebuilt `.spv` files when `slangc` is unavailable)
 - **GPU:** **NVIDIA**, **AMD**, or **Intel Arc** Vulkan 1.3+ GPU supporting `bufferDeviceAddress`, `descriptorIndexing`, `dynamicRendering`, `sparseResidencyImage2D`, and `VK_EXT_external_memory_host` (Resizable BAR / SAM enables Tier 0 `RebarDirect` automatically)
@@ -294,7 +294,7 @@ strata-cli run <path.exe> [--window] [--borderless] [--console series-x|series-s
   [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N]
   [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl]
   [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE] [--virtual-geometry]
-  [--radiance-cascades|--beam-tracing|--holographic-cascades|--visibility-bitmask]
+  [--radiance-cascades|--beam-tracing|--holographic-cascades|--visibility-bitmask|--no-global-illumination]
 strata-cli inspect <path.exe|lib>                # Parse PE32+ headers or COFF .lib & classify imports
 strata-cli bind-check <path.exe>                 # Dry-run IAT resolution against Strata HLE + Host Windows
 strata-cli map-test <path.exe> [--execute]       # Map PE32+, patch IAT, init TLS (+ optional entry exec)
@@ -346,7 +346,7 @@ cargo xtask switches                             # Verify documented STRATA_* sw
 
 ### Key Runtime Switches
 
-Strata exposes **741 documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md). Common switches include:
+Strata exposes **744 documented `STRATA_*` switches** in [`docs/switches.md`](docs/switches.md). Common switches include:
 
 | Category | Variable | Effect |
 | :--- | :--- | :--- |
@@ -411,7 +411,7 @@ Strata uses a **differential, hardware-in-the-loop verification strategy**:
 | :--- | :--- |
 | [`docs/architecture.md`](docs/architecture.md) | Workspace overview and 4-Tier UMA tier selection, budgets, and pressure demotion rules |
 | [`docs/STATUS.md`](docs/STATUS.md) | Auto-generated subsystem completion tracker (`cargo xtask status`) |
-| [`docs/switches.md`](docs/switches.md) | Complete reference for all 741 `STRATA_*` runtime switches |
+| [`docs/switches.md`](docs/switches.md) | Complete reference for all 744 `STRATA_*` runtime switches |
 | [`docs/launcher.md`](docs/launcher.md) | PowerShell & Tauri v2 launchers, headless launch plans, support bundles, and preflight |
 | [`docs/replay.md`](docs/replay.md) | Deterministic SCAP frame capture, replay, pixel-diff, and bisection |
 | [`docs/LINUX_PROTON.md`](docs/LINUX_PROTON.md) | Linux / Proton / Mesa RADV setup and isolated execution |

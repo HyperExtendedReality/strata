@@ -105,6 +105,20 @@ impl TlsSetup {
     /// # Safety
     /// `base` is the image `pe` describes, mapped by the OS loader, with no
     /// thread running its code yet.
+    #[cfg(not(windows))]
+    pub unsafe fn init_for_loaded_image(
+        _base: *mut u8,
+        _pe: &Pe64Info,
+        _original_callbacks: u64,
+        _reloc_targets: &[u32],
+    ) -> Result<Option<Self>, &'static str> {
+        Err("static TLS needs the Windows loader")
+    }
+
+    /// As above.
+    ///
+    /// # Safety
+    /// As above.
     #[cfg(windows)]
     pub unsafe fn init_for_loaded_image(
         base: *mut u8,

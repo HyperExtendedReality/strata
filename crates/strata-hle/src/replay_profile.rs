@@ -32,6 +32,12 @@ static TID: AtomicU32 = AtomicU32::new(0);
 /// Marks the calling thread as the one to profile (the first caller wins);
 /// starts the sampler. Cheap when the switch is off.
 pub fn note_thread() {
+    #[cfg(windows)]
+    note_this_thread();
+}
+
+#[cfg(windows)]
+fn note_this_thread() {
     if TID.load(Ordering::Relaxed) != 0 {
         return;
     }

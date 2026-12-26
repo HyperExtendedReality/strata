@@ -15,6 +15,8 @@
 //! records its return address (see [`first_callers`]), so a run report can say
 //! which title module called the unimplemented import, not only which import.
 
+#[cfg(not(windows))]
+use crate::no_windows::{DebugBreak, IsDebuggerPresent, SetLastError};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -235,6 +237,12 @@ fn encode_stub(site: usize, handler: usize) -> [u8; 26] {
     code[16..24].copy_from_slice(&(handler as u64).to_le_bytes());
     code[24..26].copy_from_slice(&[0xFF, 0xE0]);
     code
+}
+
+/// Titles do not run here: none is needed.
+#[cfg(not(windows))]
+pub fn stub_for(_dll: &str, _symbol: &str) -> Option<usize> {
+    None
 }
 
 /// Makes (or reuses) the stub for `dll!symbol` and returns its address.

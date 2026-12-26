@@ -147,6 +147,8 @@ struct Held {
     /// Something happened to its memory since.
     stale: bool,
     age: u64,
+    /// [`LookupTable::age`] when it last turned out to be in use.
+    seen: u64,
 }
 
 /// What an entry is worth keeping, least first. Which entries a frame reads
@@ -258,7 +260,7 @@ pub(super) struct LookupTable {
     leaving: std::collections::VecDeque<(Instant, Key)>,
     /// Entries on their way out: since when, and since which submission.
     retired: std::collections::VecDeque<(Instant, u64, Key)>,
-    heaps: super::heaps::HeapWatch,
+    heaps: super::heaps::HeapLooker,
 }
 
 // SAFETY: the mappings live as long as the buffers, and the table is used by
@@ -266,13 +268,13 @@ pub(super) struct LookupTable {
 unsafe impl Send for LookupTable {}
 
 /// Whether T# `t` names no image: such a use reads zeros.
-fn null(t: &[u32; 8]) -> bool {
+pub(super) fn null(t: &[u32; 8]) -> bool {
     let format = (t[1] >> 20) & 0x1ff;
     format == 0 || format >= 256 || t[3] >> 28 < 8 || t[1] & 0xff >= 0x80
 }
 
 impl LookupTable {
-    fn new(runner: &ComputeRunner) -> Result<Self, GpuError> {
+    fn new(runner: &ComputeRunner, look: Option<super::SharedReadFn>) -> Result<Self, GpuError> {
         let requests = runner.alloc_bda_buffer(u64::from(REQUEST_BYTES))?;
         let addresses = runner.alloc_bda_buffer_with_usage(
             256 * MAX_COPIES as u64,
@@ -317,7 +319,7 @@ impl LookupTable {
             soon_at: Instant::now(),
             leaving: Default::default(),
             retired: Default::default(),
-            heaps: super::heaps::HeapWatch::new(),
+            heaps: super::heaps::HeapLooker::new(look),
         };
         t.add_copy(runner)?;
         t.fill_copy(0);
@@ -545,6 +547,10 @@ impl LookupTable {
             return false;
         }
         KEPT.fetch_add(1, Relaxed);
+        // The last to be tried again.
+        h.returned = true;
+        self.age += 1;
+        h.seen = self.age;
         let stale = std::mem::take(&mut h.stale);
         if let Some(at) = h.cell {
             let slot = h.slot;
@@ -610,6 +616,7 @@ impl LookupTable {
             retired: None,
             stale: false,
             age: self.age,
+            seen: self.age,
         });
         self.by_key.insert(key, i);
         self.fresh.push(i);
@@ -664,11 +671,30 @@ impl LookupTable {
         self.ranges_stale = true;
     }
 
+    /// As [`Self::drop_least`], but none a shader still reads: each is on its
+    /// way out ([`Self::retire`]) and stays if one asks for it. Dropped at
+    /// once, for want of memory, those in use read as black for the two or
+    /// three frames until they were back, 1 in 32 of all every second (run
+    /// G315: 6,400 in 15 s, and objects flashed black).
+    fn retire_least(&mut self, runner: &ComputeRunner, part: usize) -> Result<(), GpuError> {
+        let all: Vec<(Worth, u64, u32)> = (0u32..)
+            .zip(&self.held)
+            .filter_map(|(i, h)| {
+                let h = h.as_ref().filter(|h| h.retired.is_none())?;
+                Some((h.worth(), h.seen, i))
+            })
+            .collect();
+        for i in least_missed(all, part) {
+            self.retire(runner, i)?;
+        }
+        Ok(())
+    }
+
     /// One of every `part` entries goes, those least missed.
     fn drop_least(&mut self, runner: &ComputeRunner, part: usize) -> Result<(), GpuError> {
         let all: Vec<(Worth, u64, u32)> = (0u32..)
             .zip(&self.held)
-            .filter_map(|(i, h)| h.as_ref().map(|h| (h.worth(), h.age, i)))
+            .filter_map(|(i, h)| h.as_ref().map(|h| (h.worth(), h.seen, i)))
             .collect();
         let of = |w: Worth| all.iter().filter(|e| e.0 == w).count();
         let kinds = [Worth::Nothing, Worth::Freed, Worth::Unknown, Worth::InUse].map(of);
@@ -879,7 +905,7 @@ impl TextureCache {
             Some(t) => t,
             None => {
                 self.lookup_on = true;
-                Box::new(LookupTable::new(runner)?)
+                Box::new(LookupTable::new(runner, self.heap_read.clone())?)
             }
         };
         let mut done = Ok(());
@@ -911,14 +937,7 @@ impl TextureCache {
         read: ReadFn<'_>,
         t: &mut LookupTable,
     ) -> Result<(), GpuError> {
-        for c in t.heaps.due(read) {
-            if !super::heaps::streamed(&c.is)
-                || null(&c.is)
-                || super::implausible_sampled_t(&c.is).is_some()
-            {
-                continue;
-            }
-            let new = t.heaps.first_sight(&c.is);
+        for (c, new) in t.heaps.due(read) {
             let mut replaced = false;
             if super::heaps::same_but_levels(&c.was, &c.is) {
                 for bank in (0..BANKS).filter(|&b| b != STORAGE) {
@@ -1054,6 +1073,25 @@ impl TextureCache {
         done
     }
 
+    /// How often an entry went: one a draw put in is there while this stands.
+    pub(super) fn lookup_drops(&self) -> u64 {
+        self.lookup.as_ref().map_or(0, |t| t.drops)
+    }
+
+    /// As if memory ran short: one of every `part` entries is put on its way
+    /// out (tests).
+    #[doc(hidden)]
+    pub fn relieve_looked_up(
+        &mut self,
+        runner: &ComputeRunner,
+        part: usize,
+    ) -> Result<(), GpuError> {
+        match &mut self.lookup {
+            Some(t) => t.retire_least(runner, part),
+            None => Ok(()),
+        }
+    }
+
     /// Puts every entry on its way out (tests).
     #[doc(hidden)]
     pub fn retire_looked_up(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
@@ -1162,6 +1200,7 @@ impl TextureCache {
             retired: None,
             stale: false,
             age: t.age,
+            seen: t.age,
         });
         t.by_key.insert(key, i);
         t.fresh.push(i);
@@ -1297,7 +1336,7 @@ impl TextureCache {
         // the image is there unless it was idle.
         if self.pressure && t.relieved.elapsed() >= Duration::from_secs(1) {
             t.relieved = Instant::now();
-            t.drop_least(runner, 32)?;
+            t.retire_least(runner, 32)?;
         }
         t.compact();
         let mut gone: Vec<u32> = Vec::new();

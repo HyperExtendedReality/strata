@@ -216,7 +216,7 @@ fn main() {
         }
         #[cfg(windows)]
         "run" => {
-            let usage = "Usage: strata-cli run <path-to-exe> [--window|--headless] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE] [--virtual-geometry] [--radiance-cascades|--beam-tracing|--holographic-cascades|--visibility-bitmask]\n  --virtual-geometry: small triangles are rasterised in software, with ray tracing or without.\n  The last four: how light between surfaces is found on a card without ray tracing hardware (default: --radiance-cascades; with the hardware, it does this).";
+            let usage = "Usage: strata-cli run <path-to-exe> [--window|--headless] [--borderless] [--output WxH] [--console series-x|series-s] [--uncapped-present] [--frame-cap FPS] [--frame-interval-ms N] [--perf] [--adaptive-fps N] [--vram-budget-gib 4|8|12|20] [--card-budget SIZE] [--data-root DIR] [--offline] [--report FILE] [--frame-times CSV] [--capture FILE] [--capture-frame N] [--capture-count N] [--keys-file FILE] [--pipeline-cache FILE] [--no-prewarm|--cold-pipelines] [--unimplemented trap|zero|notimpl] [--mount D=C:/folder]... [--search-dir DIR] [--crash-log FILE] [--virtual-geometry] [--radiance-cascades|--beam-tracing|--holographic-cascades|--visibility-bitmask|--no-global-illumination]\n  --virtual-geometry: small triangles are rasterised in software, with ray tracing or without.\n  The last four: how light between surfaces is found on a card without ray tracing hardware (default: --radiance-cascades; with the hardware, it does this).";
             let args: Vec<String> = std::env::args().skip(2).collect();
             if has_help_flag(&args) {
                 println!("{usage}");
@@ -2417,12 +2417,21 @@ unsafe extern "system" {
 }
 
 fn test_zero_copy_virtual_alloc(runner: &ComputeRunner, compiled: &strata_shader::CompiledShader) {
+    #[cfg(windows)]
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    #[cfg(windows)]
     const PAGE_READWRITE: u32 = 0x04;
+    #[cfg(windows)]
     const MEM_RELEASE: u32 = 0x8000;
     const ALLOC_BYTES: usize = 64 * 1024;
 
     unsafe {
+        // As Windows gives it: whole 64 KiB, at such an address.
+        #[cfg(not(windows))]
+        let layout = std::alloc::Layout::from_size_align_unchecked(ALLOC_BYTES, 0x1_0000);
+        #[cfg(not(windows))]
+        let raw_ptr = std::alloc::alloc_zeroed(layout);
+        #[cfg(windows)]
         let raw_ptr = VirtualAlloc(
             std::ptr::null_mut(),
             ALLOC_BYTES,
@@ -2475,7 +2484,10 @@ fn test_zero_copy_virtual_alloc(runner: &ComputeRunner, compiled: &strata_shader
         );
 
         runner.free_bda_buffer(host_buf);
+        #[cfg(windows)]
         VirtualFree(raw_ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
+        #[cfg(not(windows))]
+        std::alloc::dealloc(raw_ptr, layout);
     }
 }
 
@@ -3099,6 +3111,14 @@ fn cmd_run(path: &str) {
             // SAFETY: CLI argument parsing runs single-threaded before title threads start.
             unsafe {
                 std::env::set_var("STRATA_PERF", "1");
+            }
+            i += 1;
+            continue;
+        }
+        if args[i] == "--no-global-illumination" {
+            // SAFETY: CLI argument parsing runs single-threaded before title threads start.
+            unsafe {
+                std::env::set_var("STRATA_AMBIENT", "0");
             }
             i += 1;
             continue;

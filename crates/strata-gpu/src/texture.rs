@@ -29,7 +29,7 @@ use crate::runner::ComputeRunner;
 
 #[path = "texture_memo.rs"]
 mod memo;
-pub use memo::{memo_counts, memo_misses};
+pub use memo::{RunAnswers, memo_counts, memo_misses};
 #[path = "texture_table.rs"]
 mod table;
 use table::LookupTable;
@@ -1878,6 +1878,8 @@ pub struct TextureCache {
     guest_bytes: u64,
     gpu_hash_min: usize,
     prefetch: Option<Prefetcher>,
+    /// How the thread that looks at the descriptor heaps reads title memory.
+    heap_read: Option<SharedReadFn>,
     /// Evicted textures: not read ahead again until a draw binds them.
     parker: crate::mapped_cache::BindlessSlotParker,
     /// Binds that showed a placeholder while an upload ran.
@@ -2018,6 +2020,7 @@ impl Default for TextureCache {
             guest_bytes: u64::MAX,
             gpu_hash_min: gpu_hash_min_bytes(),
             prefetch: None,
+            heap_read: None,
             parker: Default::default(),
             placeholder_binds: 0,
             async_min: 1 << 20,
@@ -2592,6 +2595,12 @@ impl TextureCache {
             state,
             queued: Default::default(),
         });
+    }
+
+    /// The title's descriptor heaps are looked at on a thread of their own,
+    /// with `read` ([`heaps::LookAside`]). For the tables made from now on.
+    pub fn look_at_heaps_aside(&mut self, read: SharedReadFn) {
+        self.heap_read = Some(read);
     }
 
     /// Queue a sampled T# for ahead-of-bind reading (see

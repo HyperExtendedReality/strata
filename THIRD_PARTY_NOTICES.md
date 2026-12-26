@@ -13,6 +13,12 @@ MIT OR Apache-2.0 (`third_party/bcpack-rs/LICENSE-MIT`,
 Microsoft's MIT-licensed silicon-rans; see
 `third_party/bcpack-rs/THIRD_PARTY_NOTICES.md`.
 
+## libdeflate
+
+`third_party/libdeflate/` is a copy of the sources of libdeflate 1.27
+(https://github.com/ebiggers/libdeflate) that decompression needs, by Eric
+Biggers and Google LLC, licensed under MIT (`third_party/libdeflate/COPYING`).
+
 ## AMD RDNA 2 ISA specification
 
 The AMD Machine-Readable GPU ISA Specification is licensed under MIT:

@@ -218,6 +218,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "strata-formats"
 version = "0.1.0"
 dependencies = [
@@ -245,6 +252,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
+ "strata-deflate",
  "strata-formats",
  "strata-gpu",
  "strata-runtime-shaders",

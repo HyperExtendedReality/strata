@@ -4482,6 +4482,11 @@ impl ComputeRunner {
             self.validate_dispatch_groups(groups)?;
         }
         self.last_bound_shader_hash.store(hash, Ordering::Relaxed);
+        let marked = self.marked_variant(hash);
+        let (hash, spirv_words) = match marked.as_deref() {
+            Some((hash, words)) => (*hash, &words[..]),
+            None => (hash, spirv_words),
+        };
         let mut halved = dispatches.to_vec();
         let pipeline = match self.paired(hash, spirv_words, &mut halved) {
             Some(p) => p,
@@ -4516,6 +4521,11 @@ impl ComputeRunner {
             return Ok(());
         }
         self.last_bound_shader_hash.store(hash, Ordering::Relaxed);
+        let marked = self.marked_variant(hash);
+        let (hash, spirv_words) = match marked.as_deref() {
+            Some((hash, words)) => (*hash, &words[..]),
+            None => (hash, spirv_words),
+        };
         let pipeline = self.pipeline_for_hashed(hash, spirv_words, None)?;
         // SAFETY: freed below (or held by the open batch until completion).
         let set = unsafe { self.image_set(bindings)? };
@@ -6516,8 +6526,8 @@ impl Drop for ComputeRunner {
             for k in readbacks {
                 self.destroy_bda_buffer_now(k.0);
             }
-            if let Some(counter) = self.card_back.changed_buffer() {
-                self.destroy_bda_buffer_now(counter);
+            for kept in self.card_back.take_buffers() {
+                self.destroy_bda_buffer_now(kept);
             }
             self.unbury_all();
             // The device is idle or lost, so every deferred release may run now.

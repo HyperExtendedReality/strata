@@ -141,6 +141,14 @@ pub fn wrote_untracked(runner: Option<&ComputeRunner>) {
 /// none again): the log ranks shaders by what they give the compare.
 pub fn stores_of(spirv: u64) {
     crate::card_back::naming(spirv);
+    crate::card_back::naming_marked(false);
+}
+
+/// As [`stores_of`], for a shader whose runs from now mark the blocks they
+/// store to ([`ComputeRunner::marks_stores`]).
+pub fn marked_stores_of(spirv: u64) {
+    crate::card_back::naming(spirv);
+    crate::card_back::naming_marked(true);
 }
 
 /// Why a block goes back.
@@ -761,22 +769,36 @@ impl CardHome {
             return;
         }
         self.moved_written = Some(now);
-        if runner.flush_batch().is_err() || !runner.nothing_recorded() {
-            return;
-        }
-        let (mut up, mut refs, mut binds, mut moved) = (vec![], vec![], vec![], vec![]);
+        // Room first: with none, the wait below stopped both processors every
+        // two seconds for nothing (run G315: 4-6 % of the replay's time).
+        let mut placed = Vec::new();
         for block in ready {
-            let Some(p) = find(block) else {
+            if find(block).is_none() {
                 let b = self.blocks.get_mut(&block).expect("listed above");
                 b.fail(block, now, Stay::Room);
                 continue;
-            };
+            }
             let Some(slot) = self.slot(runner) else {
                 break;
             };
             let Some(reference) = self.slot(runner) else {
                 self.free.push(slot);
                 break;
+            };
+            placed.push((block, slot, reference));
+        }
+        if placed.is_empty() {
+            return;
+        }
+        if runner.flush_batch().is_err() || !runner.nothing_recorded() {
+            self.free.extend(placed.iter().flat_map(|p| [p.1, p.2]));
+            return;
+        }
+        let (mut up, mut refs, mut binds, mut moved) = (vec![], vec![], vec![], vec![]);
+        for (block, slot, reference) in placed {
+            let Some(p) = find(block) else {
+                self.free.extend([slot, reference]);
+                continue;
             };
             let memory = self.slabs[slot.0 as usize]
                 .as_ref()

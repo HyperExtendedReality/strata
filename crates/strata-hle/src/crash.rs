@@ -6,6 +6,8 @@
 //! first; only faults nobody handles reach the report. Unwinding uses the
 //! `.pdata` the OS loader registered for each module.
 
+#[cfg(not(windows))]
+use crate::no_windows::GetLastError;
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -620,7 +622,6 @@ pub fn install(log: Option<PathBuf>) {
 
 /// `module+0xrva` for an address in a loaded module (title images by their
 /// original name), a named stub, or the bare address.
-#[cfg(windows)]
 pub fn describe_address(addr: usize) -> String {
     if let Some(site) = crate::stubs::site_of(addr) {
         return format!("<stub {}!{}>", site.dll, site.symbol);
@@ -629,6 +630,13 @@ pub fn describe_address(addr: usize) -> String {
         Some((name, base)) => format!("{name}+0x{:x}", addr - base),
         None => format!("0x{addr:x}"),
     }
+}
+
+/// The module holding `addr` (title images by their original name) and its
+/// base address.
+#[cfg(not(windows))]
+pub fn module_at(addr: usize) -> Option<(String, usize)> {
+    crate::title::title_module_at(addr)
 }
 
 /// The module holding `addr` (title images by their original name) and its
@@ -724,6 +732,13 @@ fn log_stack_objects(rsp: usize) {
             log_memory(&format!("[RSP+{:#x}]", i * 8), p);
         }
     }
+}
+
+/// Reads process memory without dereferencing an address supplied by a faulting
+/// thread. Unreadable or partially readable pages produce no bytes.
+#[cfg(not(windows))]
+pub(crate) fn read_process_bytes(_address: usize, _length: usize) -> Option<Vec<u8>> {
+    None
 }
 
 /// Reads process memory without dereferencing an address supplied by a faulting
@@ -835,6 +850,12 @@ impl Drop for PinnedModule {
 }
 
 /// Return addresses of the stack `ctx` describes, innermost first.
+#[cfg(not(windows))]
+pub fn walk_stack(ctx: &Context) -> Vec<usize> {
+    vec![ctx.rip() as usize]
+}
+
+/// Return addresses of the stack `ctx` describes, innermost first.
 #[cfg(windows)]
 pub fn walk_stack(ctx: &Context) -> Vec<usize> {
     let mut ctx = ctx.clone();
@@ -925,7 +946,6 @@ pub(crate) fn establisher_in_bounds(
     est >= stack_low && est <= limit && est.is_multiple_of(8)
 }
 
-#[cfg(windows)]
 fn read_register_string(addr: usize) -> Option<String> {
     if addr < 0x1_0000 {
         return None;
@@ -967,7 +987,6 @@ fn exception_name(code: u32) -> &'static str {
     }
 }
 
-#[cfg(windows)]
 /// Ends the process when a crash report hangs.
 ///
 /// Boots G6-G8 (2026-12-18): five title threads faulted within seconds; the
@@ -1019,6 +1038,7 @@ mod report_watchdog {
             let _ = std::thread::Builder::new()
                 .name("strata-crash-watchdog".into())
                 .spawn(move || {
+                    #[cfg(windows)]
                     unsafe extern "system" {
                         fn TerminateProcess(process: isize, code: u32) -> i32;
                     }
@@ -1028,8 +1048,13 @@ mod report_watchdog {
                         if ACTIVE.load(SeqCst) > 0 && now_ms().saturating_sub(since) > limit * 1000
                         {
                             // No stderr, no locks: they may be what hangs.
+                            #[cfg(not(windows))]
+                            std::process::abort();
                             // SAFETY: the pseudo-handle -1 is this process.
-                            unsafe { TerminateProcess(-1, CODE.load(SeqCst)) };
+                            #[cfg(windows)]
+                            unsafe {
+                                TerminateProcess(-1, CODE.load(SeqCst))
+                            };
                         }
                     }
                 });

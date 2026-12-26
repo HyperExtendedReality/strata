@@ -1620,6 +1620,22 @@ impl D3D12CommandQueueX {
                 }));
             }
         }
+        // `STRATA_HEAP_THREAD=0` looks at the descriptor heaps on the thread that draws.
+        if let Some(uma) = &uma
+            && crate::envx::var("STRATA_HEAP_THREAD").map_or(true, |v| v.trim() != "0")
+        {
+            let uma = SharedUma(Arc::clone(uma));
+            textures
+                .lock()
+                .unwrap()
+                .look_at_heaps_aside(Arc::new(move |a, n| {
+                    TitleMemory {
+                        uma: Some(uma.get()),
+                        runner: None,
+                    }
+                    .read(a, n)
+                }));
+        }
         // `STRATA_DEFER_WRITE_BACK=0` disables deferred write-backs and forces
         // immediate CPU retile write-backs after every draw.
         let defer_image_write_back = uma.is_some()
@@ -1656,6 +1672,7 @@ impl D3D12CommandQueueX {
                 }
                 Some(s1)
             });
+        let _ = strata_gpu::gpu_times::PROGRAM_NAME.set(crate::cull_first::name_of_spirv);
         let ambient_config =
             gpu_runner
                 .as_ref()
@@ -1983,6 +2000,7 @@ impl D3D12CommandQueueX {
                 extra_stages: Vec::new(),
                 ps_buffer: None,
                 raw_memory_access: Default::default(),
+                bind_regs: Default::default(),
                 stored_buffers: None,
                 read_buffers: Default::default(),
             },
@@ -2344,6 +2362,7 @@ fn translate_compute_on_stack(
         extra_stages: Vec::new(),
         ps_buffer: None,
         raw_memory_access: Default::default(),
+        bind_regs: Default::default(),
         stored_buffers: stored,
         read_buffers: read,
     })
@@ -2523,6 +2542,7 @@ fn translate_graphics_with_flags_on_stack(
         extra_stages: Vec::new(),
         ps_buffer: None,
         raw_memory_access: Default::default(),
+        bind_regs: Default::default(),
         stored_buffers: stored,
         read_buffers: read,
     })
@@ -2741,6 +2761,7 @@ pub fn translate_graphics_depth_only_with_flags(
                 extra_stages: Vec::new(),
                 ps_buffer: None,
                 raw_memory_access: Default::default(),
+                bind_regs: Default::default(),
                 stored_buffers: stored,
                 read_buffers: read,
             };
@@ -3105,6 +3126,7 @@ fn translate_mesh_with_flags_on_stack(
         extra_stages: Vec::new(),
         ps_buffer,
         raw_memory_access: Default::default(),
+        bind_regs: Default::default(),
         stored_buffers: None,
         read_buffers: Default::default(),
     })
@@ -3232,6 +3254,70 @@ pub fn build_user_data_remap(blobs: &[&[u8]]) -> Vec<UserDataRemap> {
     out
 }
 
+/// Turns at the lock of title memory. Mapping physical pages holds it for a
+/// system call or two a page, for hundreds of pages at once, and the replay
+/// thread stood still for it (5% of its time while an area loads, run G314):
+/// it says that it waits, and the mapping lets it in between two pages.
+pub(crate) mod turns {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    static WAITING: AtomicU32 = AtomicU32::new(0);
+
+    /// `m`'s lock, for a thread the title's mapping calls give way to.
+    pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        if let Ok(guard) = m.try_lock() {
+            return guard;
+        }
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        WAITING.fetch_sub(1, Ordering::AcqRel);
+        guard
+    }
+
+    /// Between two pages, with nothing half done: whoever waits goes first.
+    pub(crate) fn give_way<'a, T>(m: &'a Mutex<T>, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        if WAITING.load(Ordering::Acquire) == 0 {
+            return guard;
+        }
+        drop(guard);
+        // The lock is not a fair one: taken again at once, the one woken
+        // finds it held.
+        let began = std::time::Instant::now();
+        while WAITING.load(Ordering::Acquire) != 0
+            && began.elapsed() < std::time::Duration::from_micros(200)
+        {
+            std::hint::spin_loop();
+        }
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_thread_that_waits_is_let_in_between_two_steps() {
+        let m = Mutex::new(0u32);
+        let mut guard = m.lock().unwrap();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| {
+                let mut g = lock(&m);
+                std::mem::replace(&mut *g, u32::MAX)
+            });
+            while WAITING.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            let mut steps = 0;
+            while *guard != u32::MAX {
+                assert!(steps < 1_000_000, "never let in");
+                steps += 1;
+                *guard = steps;
+                guard = give_way(&m, guard);
+            }
+            drop(guard);
+            assert!(waits.join().unwrap() < u32::MAX);
+        });
+    }
+}
+
 /// Translates a console virtual address (or an already-translated BDA) into a
 /// live 64-bit Vulkan buffer device address, materializing a demand-commit chunk
 /// first if needed.
@@ -3353,6 +3439,8 @@ pub(crate) mod batch_raw_writes {
         /// By shader: reads of tables under its stores that waited for it,
         /// running, and found nothing new.
         clean: std::collections::HashMap<u64, u32>,
+        /// Shaders a wait showed to write a table.
+        writers: std::collections::HashSet<u64>,
         /// Tables read without that wait: the submission to look at them
         /// after (`None`: not sent yet), the address, what was read, and
         /// the shaders.
@@ -3371,6 +3459,11 @@ pub(crate) mod batch_raw_writes {
     /// in, and it writes elsewhere. (Run G292: the title's batch culls name
     /// 174 MB; up to 17 waits a second, none of which found anything new.)
     const CLEAN: u32 = 64;
+    /// And this many times after a table read without the wait was another one
+    /// later, for a shader that was never seen to write one: mostly the title had
+    /// written the next frame's there. 64 waits again, each for all the card had
+    /// left, were 5.6% of the replay thread in run G314, and found nothing.
+    const DOUBTED: u32 = 8;
 
     impl State {
         /// The shaders whose stores a table read there would wait for, if
@@ -3394,6 +3487,22 @@ pub(crate) mod batch_raw_writes {
             for &h in by {
                 let n = self.clean.entry(h).or_default();
                 *n = if changed { 0 } else { n.saturating_add(1) };
+                if changed {
+                    self.writers.insert(h);
+                }
+            }
+        }
+
+        /// A table read without waiting for `by` is another one now.
+        fn doubt(&mut self, by: &[u64]) {
+            for &h in by {
+                let keep = if self.writers.contains(&h) {
+                    0
+                } else {
+                    CLEAN - DOUBTED
+                };
+                let n = self.clean.entry(h).or_default();
+                *n = (*n).min(keep);
             }
         }
 
@@ -3524,7 +3633,7 @@ pub(crate) mod batch_raw_writes {
                 // (Or the title has written the next frame's there. Then it
                 // is waited for, as before, until it is clean again.)
                 WRONG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                with(|s| s.waited(&u.by, true));
+                with(|s| s.doubt(&u.by));
             }
         }
     }
@@ -3688,8 +3797,23 @@ pub(crate) mod batch_raw_writes {
         // A copy is always waited for.
         s.open.add(0x3000, 4);
         assert_eq!(s.may_skip(0x3000, 32), None);
-        // One that did change it is waited for again.
+        // A table that was another one later: a few waits show again.
+        s.doubt(&[7]);
+        for _ in 0..DOUBTED {
+            assert_eq!(s.may_skip(0x4000, 32), None);
+            s.waited(&[7], false);
+        }
+        assert_eq!(s.may_skip(0x4000, 32), Some(vec![7]));
+        // One that did change it is waited for again, and longer.
         s.waited(&[7], true);
+        for _ in 0..CLEAN {
+            s.waited(&[7], false);
+        }
+        assert_eq!(s.may_skip(0x4000, 32), Some(vec![7]));
+        s.doubt(&[7]);
+        for _ in 0..DOUBTED {
+            s.waited(&[7], false);
+        }
         assert_eq!(s.may_skip(0x4000, 32), None);
         assert_eq!(s.find(0x4000, 32, false), Some(Found::Recorded));
     }
@@ -3772,7 +3896,7 @@ pub(crate) mod list_timing {
             .each_ref()
             .map(|(n, us)| (n.swap(0, Relaxed), us.swap(0, Relaxed) as f64 / 1e6));
         format!(
-            "tex binds: storage {} ({:.0} ms), sampled hit {} ({:.0} ms), sampled miss {} ({:.0} ms); table flushes {}, null views {}; looked-up T#s {} (entered from the title's heaps {replaced} in place of one in use and {added} new, {passed} new ones left out, {looks} looks {:.0} ms; asked for {}, {again} of them given up before; {picked} entered or renewed by a material's number; {refilled_out} given up as filled too often, {kept} on their way out still used and kept; checked {} (touched {}, written {}, all memory {all_memory} times), table copies {}, dropped {}); answers remembered {remembered}, {wrong} out of date (worked out: {unkept} not kept before, {after_cache} after the cache touched their memory, {after_title} after the title wrote it; {not_kept} could not be kept); descriptor sets so far {} found, {} written, {} evicted, {} dropped with a view",
+            "tex binds: storage {} ({:.0} ms), sampled hit {} ({:.0} ms), sampled miss {} ({:.0} ms); table flushes {}, null views {}; looked-up T#s {} (entered from the title's heaps {replaced} in place of one in use and {added} new, {passed} new ones left out, {looks} looks {:.0} ms; asked for {}, {again} of them given up before; {picked} entered or renewed by a material's number; {refilled_out} given up as filled too often, {kept} on their way out still used and kept; checked {} (touched {}, written {}, all memory {all_memory} times), table copies {}, dropped {}); answers remembered {remembered}, {wrong} out of date (worked out: {unkept} not kept before, {after_cache} after the cache touched their memory, {after_title} after the title wrote it; {not_kept} could not be kept); descriptor sets so far {} found, {} written, {} evicted, {} dropped with a view; {}",
             st.0,
             st.1,
             hit.0,
@@ -3792,7 +3916,8 @@ pub(crate) mod list_timing {
             sets.hits,
             sets.misses,
             sets.evicted,
-            sets.invalidated
+            sets.invalidated,
+            crate::bind_run::report()
         )
     }
 
@@ -5225,6 +5350,8 @@ pub struct PipelineEntry {
     pub ps_buffer: Option<GeoBuffer>,
     /// Whether a stage may access raw memory, and whether one may write it.
     pub(crate) raw_memory_access: std::sync::OnceLock<(bool, bool)>,
+    /// The registers its images are found through ([`crate::bind_run`]).
+    pub(crate) bind_regs: std::sync::OnceLock<crate::bind_run::BindRegs>,
     /// The V#s every store into title memory goes through, when they are
     /// known ([`stored_buffers`]): a dispatch then logs the ranges they
     /// cover instead of counting a store that may have reached anything.
@@ -5608,8 +5735,20 @@ impl PipelineEntry {
                     want_store_range(mem, base, len);
                 }
             }
+            // (Every dispatch of the title's, with images or without, goes
+            // through `dispatch_spirv_bound_batch` or its indirect twin: they
+            // take the variant that marks. Run G313 left those with images
+            // out, five of the eight that name the most.)
+            let marked = self.vertex.is_none()
+                && mem
+                    .runner
+                    .is_some_and(|r| r.marks_stores(self.spirv_hash, &self.spirv));
             for &(base, len) in &ranges {
-                strata_gpu::card_home::stores_of(self.spirv_hash);
+                if marked {
+                    strata_gpu::card_home::marked_stores_of(self.spirv_hash);
+                } else {
+                    strata_gpu::card_home::stores_of(self.spirv_hash);
+                }
                 mem.card_writes(base, len);
                 strata_gpu::card_home::stores_of(0);
                 draw_stats::note_store(self.spirv_hash, base, len);
@@ -6278,7 +6417,7 @@ impl TitleMemory<'_> {
         let Some(u) = self.uma else {
             return Ok((addr, false));
         };
-        let uma = u.lock().unwrap();
+        let uma = turns::lock(u);
         let (host, console_va) = match uma.locate_host_and_cva(addr) {
             Some((h, cva)) => (h.map(|p| p as u64), cva),
             None => (None, addr),
@@ -6558,7 +6697,7 @@ impl TitleMemory<'_> {
         if Self::same_window(&TLS_WINDOWS.with(|c| c.borrow()[i]), &now) {
             return;
         }
-        let host = u.lock().unwrap().plain_window(now.page);
+        let host = turns::lock(u).plain_window(now.page);
         now.host = host.filter(|&h| readable(h, 0x1_0000)).unwrap_or(0);
         TLS_WINDOWS.with(|c| c.borrow_mut()[i] = now);
     }
@@ -7170,6 +7309,150 @@ fn dispatch_after_its_images<R>(
     }
     IMAGE_READS.set(reads);
     r
+}
+
+/// [`bind_images_staged`] for a draw, or what a draw just before it bound
+/// through the same tables ([`crate::bind_run`]).
+fn bind_images_of_draw(
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    geo: &StageSgprs,
+    targets: &[[u32; 8]],
+    textures: &mut TextureCache,
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+) -> Result<(ImageBindings, Vec<[u32; 8]>), String> {
+    use crate::bind_run;
+    let ms = Some((entry.ms_image_count, geo));
+    if entry.may_store_raw_memory() {
+        bind_run::end();
+    }
+    let hi = SGPR_HI.with(|c| c.get());
+    let asked = (bind_run::enabled()
+        && !entry.images.is_empty()
+        && !entry.may_store_raw_memory()
+        && !present_target::wants_reads()
+        && !atlas_dump_on())
+    .then(|| bind_run::Asked::of(entry, sgprs, &hi, geo))
+    .flatten();
+    let Some(asked) = asked else {
+        return bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem);
+    };
+    let lookups = entry
+        .images
+        .iter()
+        .any(|(u, _)| u.looked_up() || u.table_looks_up());
+    let read = |a: u64, n: usize| mem.read(a, n);
+    let failed = |e| format!("looked-up descriptor table: {e}");
+    if lookups {
+        textures.lookup_begin(runner, &read).map_err(failed)?;
+    }
+    let cell = std::cell::RefCell::new(&mut *textures);
+    let kept = asked.find(
+        |a| cell.borrow_mut().run_holds(a),
+        || {
+            let picked =
+                pick_materials(entry, sgprs, &hi, geo, &mut cell.borrow_mut(), runner, mem);
+            SGPR_HI.with(|c| c.set(hi));
+            picked
+        },
+    );
+    if let Some(mut b) = kept {
+        if !bind_run::to_check() {
+            IMAGE_READS.with_borrow_mut(Vec::clear);
+            if lookups {
+                b.lookup = Some(
+                    textures
+                        .lookup_ref(runner, &read, targets)
+                        .map_err(failed)?,
+                );
+            }
+            return Ok((b, Vec::new()));
+        }
+        let now = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem)?;
+        if !bind_run::same(&b, &now.0) {
+            bind_run::count(2);
+            bind_run::end();
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                let other = b
+                    .textures
+                    .iter()
+                    .zip(&now.0.textures)
+                    .position(|(a, b)| a != b);
+                crate::crash::log_line(&format!(
+                    "kept bindings of {:016x} were out of date: slot {other:?} of {}",
+                    entry.spirv_hash,
+                    now.0.textures.len()
+                ));
+            }
+        }
+        return Ok(now);
+    }
+    textures.run_begin();
+    let now = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem);
+    let answers = textures.run_end();
+    if let (Ok((b, writes)), Some(answers)) = (&now, answers)
+        && writes.is_empty()
+    {
+        let whole = pick_materials(entry, sgprs, &hi, geo, textures, runner, mem);
+        SGPR_HI.with(|c| c.set(hi));
+        if let Some(whole) = whole {
+            asked.keep(whole, answers, b);
+        }
+    }
+    now
+}
+
+/// Enters the materials a draw's shaders pick from their tables by numbers
+/// the host can read ([`DescriptorUse::picked`]), and says which are of whole
+/// numbers. `None` where one cannot be told now. Leaves `SGPR_HI` changed.
+fn pick_materials(
+    entry: &PipelineEntry,
+    sgprs: &[u32; 32],
+    hi: &[u32; 32],
+    geo: &StageSgprs,
+    textures: &mut TextureCache,
+    runner: &ComputeRunner,
+    mem: &TitleMemory<'_>,
+) -> Option<Vec<bool>> {
+    let read = |a: u64, n: usize| mem.read(a, n);
+    let mut lines = crate::bind_lines::Lines::new();
+    let mut plain = |a: u64, d: &mut [u32]| {
+        let settled = |a: u64, len: usize| {
+            !(runner.batch_pending() || runner.has_in_flight())
+                || !batch_raw_writes::may_overlap_tracked(Some(runner), a, len as u64 * 4)
+        };
+        lines.read(a, d, |a, d| settled(a, d.len()) && mem.dwords_into(a, d))
+            || settled(a, d.len()) && mem.dwords_into(a, d)
+    };
+    let picked = &entry.bind_regs.get()?.picked;
+    let mut whole = Vec::with_capacity(picked.len());
+    for &i in picked {
+        let u = &entry.images[i].0;
+        let extra = entry.extra_stages.iter().zip(&geo.extra);
+        let (sgprs, hi) = match extra.clone().find(|(x, _)| x.images.contains(&i)) {
+            Some((_, (s, h))) => (s, h),
+            None if i < entry.ms_image_count => (&geo.sgprs, &geo.hi),
+            None => (sgprs, hi),
+        };
+        SGPR_HI.with(|c| c.set(*hi));
+        let (Origin::Table { base, offset }, true) = (&u.resource, u.in_shared_table()) else {
+            return None;
+        };
+        let at = TitleMemory::pair_address_into(base, sgprs, &mut plain)?
+            .wrapping_add(*offset as i64 as u64);
+        let at = at + u64::from(TitleMemory::number(u.picked.as_ref()?, sgprs, &mut plain)?);
+        let mut t = [0u32; 8];
+        if !plain(at, &mut t) {
+            return None;
+        }
+        textures.lookup_picked(runner, &read, u.dim, at, &t).ok()?;
+        whole.push(strata_gpu::texture::reads_integer_bits(
+            ((t[1] >> 20) & 0x1ff) as u16,
+        ));
+    }
+    Some(whole)
 }
 
 /// [`bind_images`] for a draw to `targets`, where the first `ms.0` images are a mesh program's,
@@ -9867,10 +10150,10 @@ impl D3D12CommandQueueX {
             return false;
         }
         let t_bind = strata_gpu::tick::Tick::now();
-        let (bindings, writes) = match bind_images_staged(
+        let (bindings, writes) = match bind_images_of_draw(
             entry,
             sgprs,
-            Some((entry.ms_image_count, geo)),
+            geo,
             &drawn_to(st),
             &mut textures,
             runner,
@@ -11081,10 +11364,10 @@ impl D3D12CommandQueueX {
             return false;
         }
         let t_bind = strata_gpu::tick::Tick::now();
-        let (bindings, writes) = match bind_images_staged(
+        let (bindings, writes) = match bind_images_of_draw(
             entry,
             sgprs,
-            Some((entry.ms_image_count, ms_sgprs)),
+            ms_sgprs,
             &drawn_to(st),
             &mut textures,
             runner,
@@ -11843,8 +12126,12 @@ impl D3D12CommandQueueX {
         }
         // A list's first dispatch waits for the lists before it.
         runner.mark_compute_barrier_needed();
+        crate::bind_run::end();
         for (at, cmd) in list.commands().iter().enumerate() {
             batch_raw_writes::begin_command();
+            if !keeps_bindings(cmd) {
+                crate::bind_run::end();
+            }
             let _slow_guard = trace_draws_enabled().then(|| SlowCmdGuard {
                 start: std::time::Instant::now(),
                 list_idx: trace_list_idx,
@@ -15235,6 +15522,141 @@ mod tests {
         assert!(spirv_may_access_raw_memory(&words));
     }
 
+    #[test]
+    fn a_draw_binds_what_the_one_before_it_did_until_something_says_otherwise() {
+        use crate::d3d12_types::{
+            DIMENSION_TEXTURE2D, ResourceDesc, ViewResource, image_descriptor,
+        };
+        use strata_shader::descriptor::ImageKind;
+        use strata_shader::rdna2::encode::*;
+
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("no Vulkan host-memory import: skipped");
+            return;
+        }
+        let runner = Arc::new(runner);
+        let uma = Arc::new(Mutex::new(UmaManager::new()));
+        let (va, table) = (0x9000_0000u64, 0x9010_0000u64);
+        for at in [va, va + 0x4_0000, table] {
+            uma.lock()
+                .unwrap()
+                .alloc_shadowed_mirror(&runner, at, 65_536)
+                .unwrap();
+        }
+        let mem = TitleMemory {
+            uma: Some(&uma),
+            runner: Some(&runner),
+        };
+        let texture = |at: u64| {
+            let res = ViewResource {
+                gpu_va: at,
+                desc: ResourceDesc {
+                    dimension: DIMENSION_TEXTURE2D,
+                    width: 4,
+                    height: 4,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 28, // R8G8B8A8_UNORM
+                    sample_count: 1,
+                    ..Default::default()
+                },
+            };
+            image_descriptor(&res, 0, ImageKind::Tex2D, 0, 1, 0, 1, 0x1688).unwrap()
+        };
+        let put = |at: u64, t: [u32; 8]| {
+            let bytes: Vec<u8> = t.iter().flat_map(|w| w.to_le_bytes()).collect();
+            mem.write(at, &bytes);
+        };
+        // The two descriptors of the first table, and one of another.
+        let [a, b] = [va, va + 0x4_0000].map(texture);
+        put(table, a);
+        put(table + 0x100, b);
+
+        let mut code = Vec::new();
+        code.extend(s_load_dwordx8(8, 2, 0));
+        code.extend(image_sample_lz_2d(0, 0, 8, 16, 15));
+        code.push(s_endpgm());
+        let program = strata_shader::rdna2::decode_program(&code).unwrap();
+        let uses = trace_descriptors(&program);
+        let bound = planned_image_bindings(&program, &uses, 0, 0);
+        let opts = BuildOptions {
+            stage: Stage::Pixel,
+            ..Default::default()
+        };
+        let pixel = strata_shader::compile_rdna2_with(&code, [1, 1, 1], &opts)
+            .expect("compiles")
+            .spirv;
+        let mut entry = super::store_range_tests::bare_entry(pixel, None);
+        entry.images = uses
+            .into_iter()
+            .zip(bound)
+            .filter_map(|(u, b)| Some((u, b?)))
+            .collect();
+        assert_eq!(entry.images.len(), 1);
+        assert!(!entry.may_store_raw_memory());
+
+        // Images drawn to, whose bytes are still owed to title memory.
+        let queue =
+            D3D12CommandQueueX::new_boxed_with_memory(Arc::clone(&runner), Arc::clone(&uma));
+        // SAFETY: the new queue's only reference is owned by the test.
+        let queue = unsafe { Box::from_raw(queue) };
+        let mut textures = queue.textures.lock().unwrap();
+        let read = |addr, len| mem.read_for_write_back(addr, len);
+        let write = |addr, bytes: &[u8]| mem.write(addr, bytes);
+        for t in [a, b] {
+            textures.color_target(&runner, t, &read).unwrap();
+            textures
+                .write_back_later(&runner, t, None, &write, &read)
+                .unwrap();
+        }
+        let at = |table: u64, other: u32| {
+            let mut s = [0u32; 32];
+            (s[2], s[3], s[5]) = (table as u32, (table >> 32) as u32, other);
+            s
+        };
+        let mut view = |textures: &mut TextureCache, sgprs: [u32; 32]| {
+            let geo = StageSgprs {
+                sgprs: [0; 32],
+                hi: [0; 32],
+                extra: Vec::new(),
+            };
+            let (b, writes) =
+                bind_images_of_draw(&entry, &sgprs, &geo, &[], textures, &runner, &mem).unwrap();
+            assert!(writes.is_empty());
+            b.textures[0].expect("a texture").0
+        };
+        crate::bind_run::end();
+        // (An image's first answers may not be kept: it is new.)
+        let first = (0..4)
+            .map(|k| view(&mut textures, at(table, k)))
+            .last()
+            .unwrap();
+        // Its table's words are not read again: a register it does not read
+        // changes nothing, a title may not write the table now.
+        crate::bind_run::to_check_after(0);
+        put(table, b);
+        assert_eq!(view(&mut textures, at(table, 9)), first);
+        // Another table.
+        let second = view(&mut textures, at(table + 0x100, 9));
+        assert_ne!(second, first);
+        assert_eq!(view(&mut textures, at(table, 9)), first);
+        // Something happened to its image.
+        textures.mark_dirty_range(va, 64);
+        assert_eq!(view(&mut textures, at(table, 9)), second);
+        // A dispatch may have written the table.
+        put(table, a);
+        crate::bind_run::end();
+        assert_eq!(view(&mut textures, at(table, 9)), first);
+        crate::bind_run::end();
+        textures.destroy(&runner);
+        drop(textures);
+        uma.lock().unwrap().destroy_all(&runner);
+    }
+
     #[cfg(windows)]
     #[test]
     fn image_written_bytes_reach_a_raw_shader_through_the_uma_mirror() {
@@ -15826,6 +16248,41 @@ mod deferred_pipeline_tests {
             VirtualFree(win_a, 0, MEM_RELEASE);
             VirtualFree(win_b, 0, MEM_RELEASE);
         }
+    }
+}
+
+/// Whether what the draws before `cmd` bound is what they would bind after it:
+/// it writes no memory a table may be in.
+fn keeps_bindings(cmd: &ThinCommand) -> bool {
+    use strata_gpu::thin_list::IndirectArg;
+    match cmd {
+        ThinCommand::ExecuteIndirect { layout, .. } => layout
+            .args
+            .iter()
+            .all(|a| !matches!(a, IndirectArg::Dispatch)),
+        ThinCommand::BindPipeline(_)
+        | ThinCommand::PushUserSgprs { .. }
+        | ThinCommand::DispatchMesh { .. }
+        | ThinCommand::DrawInstanced { .. }
+        | ThinCommand::DrawIndexedInstanced { .. }
+        | ThinCommand::DrawIndirect { .. }
+        | ThinCommand::SetRenderTargets(_)
+        | ThinCommand::BindTargets { .. }
+        | ThinCommand::SetViewport(_)
+        | ThinCommand::SetViewports(_)
+        | ThinCommand::SetScissor(_)
+        | ThinCommand::SetScissors(_)
+        | ThinCommand::SetStencilRef(_)
+        | ThinCommand::SetFrontAndBackStencilRef(..)
+        | ThinCommand::SetBlendFactor(_)
+        | ThinCommand::SetTopology(_)
+        | ThinCommand::SetIndexBuffer { .. }
+        | ThinCommand::SetIndexBuffer8 { .. }
+        | ThinCommand::SetVertexBuffers { .. }
+        | ThinCommand::SetRootLayout { .. }
+        | ThinCommand::SetDepthBounds { .. }
+        | ThinCommand::ResourceBarrier { .. } => true,
+        _ => false,
     }
 }
 
@@ -16574,6 +17031,7 @@ mod store_range_tests {
             extra_stages: Vec::new(),
             ps_buffer: None,
             raw_memory_access: Default::default(),
+            bind_regs: Default::default(),
             stored_buffers: None,
             read_buffers: Default::default(),
         };
@@ -16702,6 +17160,7 @@ mod store_range_tests {
             extra_stages: Vec::new(),
             ps_buffer: None,
             raw_memory_access: Default::default(),
+            bind_regs: Default::default(),
             stored_buffers: None,
             read_buffers: Default::default(),
         };
@@ -16829,6 +17288,7 @@ mod store_range_tests {
             extra_stages: Vec::new(),
             ps_buffer: None,
             raw_memory_access: Default::default(),
+            bind_regs: Default::default(),
             stored_buffers: None,
             read_buffers: Default::default(),
         };
@@ -16900,7 +17360,7 @@ mod store_range_tests {
         }
     }
 
-    fn bare_entry(ps: Vec<u32>, vs: Option<Vec<u32>>) -> PipelineEntry {
+    pub(super) fn bare_entry(ps: Vec<u32>, vs: Option<Vec<u32>>) -> PipelineEntry {
         PipelineEntry {
             spirv: ps,
             spirv_hash: 0,
@@ -16923,6 +17383,7 @@ mod store_range_tests {
             extra_stages: Vec::new(),
             ps_buffer: None,
             raw_memory_access: Default::default(),
+            bind_regs: Default::default(),
             stored_buffers: None,
             read_buffers: Default::default(),
         }

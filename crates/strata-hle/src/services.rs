@@ -442,7 +442,10 @@ impl FidelityFxBridge {
     /// `ffxQuery`, `ffxDestroyContext`).
     #[cfg(windows)]
     pub fn load_runtime(&self) -> Result<LoadedFidelityFx, String> {
+        #[cfg(not(windows))]
+        use crate::no_windows::OsStrExt;
         use std::ffi::{CString, c_void};
+        #[cfg(windows)]
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
         unsafe extern "system" {

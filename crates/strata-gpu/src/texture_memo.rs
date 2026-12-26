@@ -89,6 +89,19 @@ pub(super) struct Memo {
     /// those not named was worked out in full.
     named: Vec<[u32; 8]>,
     unkept: HashMap<[u32; 8], u32>,
+    /// Between [`TextureCache::run_begin`] and `run_end`, as long as all
+    /// images bound are known to stay; their memory; and since when.
+    run: bool,
+    run_ranges: Vec<(u64, u64)>,
+    run_since: u64,
+}
+
+/// What the images one draw bound depend on ([`TextureCache::run_end`]).
+#[derive(Clone, Debug, Default)]
+pub struct RunAnswers {
+    ranges: Box<[(u64, u64)]>,
+    since: u64,
+    drops: u64,
 }
 
 impl Memo {
@@ -193,15 +206,12 @@ impl TextureCache {
         keep: bool,
     ) -> Result<vk::ImageView, TextureError> {
         if !enabled() {
+            if keep {
+                self.note_run(None);
+            }
             return self.judge(runner, words, false, dim, read);
         }
-        let quiet = match &self.dirty {
-            Some(q) => q.is_empty(),
-            None => crate::dirty_log::sharded_generation() == self.last_dirty_gen,
-        };
-        if !quiet {
-            self.apply_dirty_log();
-        }
+        self.settle_dirty_log();
         let at = place(&words, dim);
         // Looked at where it is: 70,000 binds a frame each copied it.
         let kept = self.memo.find(at, &words, dim);
@@ -222,12 +232,15 @@ impl TextureCache {
         });
         let known = known.map(|a| {
             let heard = std::mem::replace(&mut a.sec, clock_sec);
-            (a.view, a.slot, heard != clock_sec)
+            (a.view, a.slot, heard != clock_sec, (a.base, a.len))
         });
         if keep && none {
             missed(0);
         }
-        if let Some((known, slot, unheard)) = known {
+        if let Some((known, slot, unheard, range)) = known {
+            if keep {
+                self.note_run(Some(range));
+            }
             self.clean_skips += 1;
             bind_stats::watched_clean();
             self.memo.given += 1;
@@ -259,9 +272,18 @@ impl TextureCache {
             }
             return view;
         }
-        let view = self.judge(runner, words, false, dim, read)?;
+        let view = match self.judge(runner, words, false, dim, read) {
+            Ok(view) => view,
+            Err(e) => {
+                if keep {
+                    self.note_run(None);
+                }
+                return Err(e);
+            }
+        };
         if keep {
             let answer = self.answer(words, dim, view);
+            self.note_run(answer.map(|a| (a.base, a.len)));
             if answer.is_none() {
                 missed(3);
                 self.name_unkept(&words, dim);
@@ -269,6 +291,64 @@ impl TextureCache {
             self.memo.keep(at, &words, dim, answer);
         }
         Ok(view)
+    }
+
+    /// Notes the memory of every image bound from here on, up to
+    /// [`Self::run_end`].
+    pub fn run_begin(&mut self) {
+        self.memo.run_since = self.stamps.now;
+        self.memo.run_ranges.clear();
+        self.memo.run = true;
+    }
+
+    /// What must stay as it is for the images bound since [`Self::run_begin`]
+    /// to be the answer again. `None` where one of them may change with
+    /// nobody telling.
+    pub fn run_end(&mut self) -> Option<RunAnswers> {
+        let drops = self.lookup_drops();
+        std::mem::take(&mut self.memo.run).then(|| RunAnswers {
+            ranges: self.memo.run_ranges.as_slice().into(),
+            since: self.memo.run_since,
+            drops,
+        })
+    }
+
+    /// Whether they still are. The title's own writes are not asked for:
+    /// that is for the caller, who knows how long ago it was.
+    pub fn run_holds(&mut self, a: &mut RunAnswers) -> bool {
+        self.settle_dirty_log();
+        if a.drops != self.lookup_drops() {
+            return false;
+        }
+        let quiet = self.stamps.now == a.since
+            || a.ranges
+                .iter()
+                .all(|&(base, len)| self.stamps.quiet_since(base, len, a.since));
+        if quiet {
+            a.since = self.stamps.now;
+        }
+        quiet
+    }
+
+    fn note_run(&mut self, range: Option<(u64, u64)>) {
+        if !self.memo.run {
+            return;
+        }
+        match range {
+            Some(r) if self.memo.run_ranges.contains(&r) => {}
+            Some(r) => self.memo.run_ranges.push(r),
+            None => self.memo.run = false,
+        }
+    }
+
+    fn settle_dirty_log(&mut self) {
+        let quiet = match &self.dirty {
+            Some(q) => q.is_empty(),
+            None => crate::dirty_log::sharded_generation() == self.last_dirty_gen,
+        };
+        if !quiet {
+            self.apply_dirty_log();
+        }
     }
 
     /// Names the first few T#s whose answers can never be kept (a new image

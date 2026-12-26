@@ -6,8 +6,11 @@
 //! the host folder behind it, then calls the host's own function. Paths on
 //! other drives reach the host unchanged.
 
+#[cfg(not(windows))]
+use crate::no_windows::OsStrExt as _;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};

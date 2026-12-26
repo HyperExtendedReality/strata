@@ -2182,15 +2182,17 @@ unsafe extern "system" fn xmem_unmap_physical_pages(
     );
     with_hle(|g| {
         let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unmapped = 0;
         for i in 0..num_pages as u64 {
+            uma = crate::d3d12x::turns::give_way(&g.runtime.uma, uma);
             let va = base_address as u64 + i * XMEM_PAGE_BYTES as u64;
             crate::phys_home::before_unmap(&uma.address_space, va);
             section_unshow(va);
-        }
-        let unmapped =
-            g.runtime
+            unmapped += g
+                .runtime
                 .phys_pool
-                .unmap_range(&mut uma.address_space, base_address as u64, num_pages);
+                .unmap_range(&mut uma.address_space, va, 1);
+        }
         drop(uma);
         renew_imports(g);
         i32::from(unmapped > 0)
@@ -2776,15 +2778,15 @@ unsafe extern "system" fn xmem_map_physical_pages(
             {
                 let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
                 for i in 0..num_pages as u64 {
+                    uma = crate::d3d12x::turns::give_way(&g.runtime.uma, uma);
                     let va = base_address as u64 + i * XMEM_PAGE_BYTES as u64;
                     crate::phys_home::before_unmap(&uma.address_space, va);
                     section_unmap(va);
+                    let _ = g
+                        .runtime
+                        .phys_pool
+                        .unmap_range(&mut uma.address_space, va, 1);
                 }
-                let _ = g.runtime.phys_pool.unmap_range(
-                    &mut uma.address_space,
-                    base_address as u64,
-                    num_pages,
-                );
             }
             renew_imports(g);
             base_address
@@ -2816,6 +2818,7 @@ unsafe extern "system" fn xmem_map_physical_pages(
         let mut uma = g.runtime.uma.lock().unwrap_or_else(|e| e.into_inner());
         let mut ok_pages = 0usize;
         for (i, &pfn) in pfns.iter().enumerate() {
+            uma = crate::d3d12x::turns::give_way(&g.runtime.uma, uma);
             let page_va = (base_address as u64).wrapping_add((i as u64) * (XMEM_PAGE_BYTES as u64));
             let shown = uma.address_space.physical_page_at(page_va);
             if shown != Some(pfn) {
@@ -2950,15 +2953,22 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
             .filter(|&(va, pfn)| uma.address_space.physical_page_at(va) != Some(pfn))
             .collect();
         for &(va, _) in &changed {
+            uma = crate::d3d12x::turns::give_way(&g.runtime.uma, uma);
             crate::phys_home::before_unmap(&uma.address_space, va);
         }
         for &(va, pfn) in &changed {
+            uma = crate::d3d12x::turns::give_way(&g.runtime.uma, uma);
             if pfn == 0 {
                 section_unmap(va);
             } else if !section_show(va, pfn) && section_can_show(va, &[pfn]) {
                 // Not shown as a view after all: a committed slot for the copy.
                 section_unshow(va);
             }
+            // Noted before anyone else is let in: they find the page's bytes
+            // by its views.
+            g.runtime
+                .phys_pool
+                .apply_guest_scatter(&mut uma.address_space, &[(va, pfn)]);
         }
         g.runtime
             .phys_pool

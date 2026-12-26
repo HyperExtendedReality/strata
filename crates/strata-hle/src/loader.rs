@@ -16,7 +16,13 @@
 //! Strata then binds the original import table itself: console DLLs to HLE
 //! thunks, host DLLs to the host, and anything unresolved to a logged stub.
 
+#[cfg(not(windows))]
+use crate::no_windows::{
+    FreeLibrary, GetLastError, GetModuleHandleW, GetProcAddress, LoadLibraryA, LoadLibraryExW,
+    OsStrExt as _, VirtualProtect,
+};
 use std::ffi::{CString, c_void};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

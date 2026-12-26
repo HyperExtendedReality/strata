@@ -65,6 +65,10 @@ struct Names {
 
 static NAMES: Mutex<Option<Names>> = Mutex::new(None);
 
+/// Tells the name of a program by the hash its work is labelled with.
+pub static PROGRAM_NAME: std::sync::OnceLock<fn(u64) -> Option<String>> =
+    std::sync::OnceLock::new();
+
 fn intern(kind: u8, hash: u64) -> u32 {
     intern_with(kind, hash, || None)
 }
@@ -93,7 +97,9 @@ fn intern_with(kind: u8, hash: u64, text: impl FnOnce() -> Option<String>) -> u3
             4 => "mesh draw (emulated)",
             _ => "other",
         };
-        n.names.push(format!("{what} {hash:016x}"));
+        let name = PROGRAM_NAME.get().and_then(|f| f(hash));
+        let name = name.map_or(String::new(), |n| format!(" {n}"));
+        n.names.push(format!("{what} {hash:016x}{name}"));
         (n.names.len() - 1) as u32
     });
     LAST.set((kind, hash, id));

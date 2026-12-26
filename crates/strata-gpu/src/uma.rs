@@ -2033,8 +2033,13 @@ impl UmaManager {
             if len <= 1 << 20 {
                 crate::watch::note("write on the card", va, len);
             }
+            // Marks are kept by the address stored to: another one for the
+            // same memory finds none.
+            let marked = crate::card_back::names_marked();
+            crate::card_back::naming_marked(marked && va == addr);
             self.card()
                 .gpu_writes(runner, va, len, &|b| self.card_place(b));
+            crate::card_back::naming_marked(marked);
         }
     }
 

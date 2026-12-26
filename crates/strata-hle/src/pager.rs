@@ -290,6 +290,32 @@ const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The free memory of the PC under which the streaming budget does not grow.
 const LEAST_FREE: u64 = 1536 << 20;
+/// The free memory of the PC the streaming budget leaves alone: the title's pool
+/// may only grow into what is free past it ([`within_free`]).
+const KEPT_FREE: u64 = 2 << 30;
+
+/// The streaming budget `want`ed, held to what the PC has `free`: the title's
+/// `pool` and what is free past [`KEPT_FREE`], under half of `full` (or 1 GB)
+/// never. Run G314 had 3 GB free with its budget 1.5 GB past its pool; an area
+/// loaded into that budget within 40 s and the run was ended at 0.2 GB free,
+/// before the card's own memory was called short. A step under 64 MB waits.
+fn within_free(want: u64, now: u64, full: u64, pool: u64, free: u64) -> u64 {
+    let least = (full / 2).max(1 << 30).min(full);
+    let most = pool
+        .saturating_add(free)
+        .saturating_sub(KEPT_FREE)
+        .max(least)
+        & !0xFFFF;
+    if most >= want {
+        want
+    } else if want <= now && now - most.min(now) < (64 << 20) {
+        want
+    } else if want > now {
+        most.max(now)
+    } else {
+        most
+    }
+}
 
 /// The streaming budget wanted next, of the one `now` in force and the most
 /// `full`: lowered by what the use `used` is past `target`, from what the title's
@@ -366,12 +392,13 @@ pub fn follow_memory(figures: impl FnOnce() -> Option<(u64, u64)>) {
     let critical = budget.saturating_sub(512 << 20);
     let since_cut = lowered.map(|at| at.elapsed());
     let want = wanted(target, critical, used, now, full, pool, since_cut);
-    // The PC itself is short of memory: what more is streamed would go to disk.
-    let short = || {
-        strata_gpu::compilemem::system_memory_figures()
-            .is_some_and(|m| m.free_physical < LEAST_FREE)
-    };
-    if want > now && short() {
+    // The PC's own memory: what is streamed past it would go to disk.
+    let free = strata_gpu::compilemem::system_memory_figures().map(|m| m.free_physical);
+    let want = free.map_or(want, |free| within_free(want, now, full, pool, free));
+    if let Some(free) = free {
+        crate::dstorage::blocks_follow_memory(free);
+    }
+    if want > now && free.is_some_and(|free| free < LEAST_FREE) {
         return;
     }
     if want == now || want < now && lowered.is_some_and(|at| at.elapsed() < SETTLES) {
@@ -390,11 +417,12 @@ pub fn follow_memory(figures: impl FnOnce() -> Option<(u64, u64)>) {
     }
     NOW.store(want, Relaxed);
     say(&format!(
-        "{} of {} MB of the card's system memory in use (kept under {} MB), the title's pool holds {} MB: its \
-         categories' budget {} MB -> {} MB",
+        "{} of {} MB of the card's system memory in use (kept under {} MB), {} MB of the PC's free, the title's pool \
+         holds {} MB: its categories' budget {} MB -> {} MB",
         used >> 20,
         budget >> 20,
         target >> 20,
+        free.unwrap_or(0) >> 20,
         pool >> 20,
         now >> 20,
         want >> 20
@@ -2149,6 +2177,31 @@ pub fn hook(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_budget_stays_within_the_free_memory_of_the_pc() {
+        const MB: u64 = 1 << 20;
+        let full = 3977 * MB;
+        let held = |want: u64, now: u64, pool: u64, free: u64| {
+            within_free(want * MB, now * MB, full, pool * MB, free * MB) / MB
+        };
+        // Plenty free: as wanted.
+        assert_eq!(held(3977, 3977, 2400, 9000), 3977);
+        assert_eq!(held(3100, 3000, 2400, 9000), 3100);
+        // Run G314 before its last area: room for 1 GB more, not for 1.5.
+        assert_eq!(held(3977, 3977, 2376, 3072), 3400);
+        // Past the kept memory: under what the pool holds.
+        assert_eq!(held(3977, 3977, 3551, 1230), 2733);
+        // Never under half of the title's own.
+        assert_eq!(held(3977, 3977, 2100, 300), 1988);
+        // Growing stops at the memory there is, and is no cut.
+        assert_eq!(held(3128, 3000, 2400, 2700), 3052);
+        assert_eq!(held(3128, 3000, 2400, 2500), 3000);
+        // A small step waits.
+        assert_eq!(held(3000, 3000, 2400, 2608), 3000);
+        // A cut wanted for the card stands where it is the lower.
+        assert_eq!(held(2500, 3000, 2400, 3000), 2500);
+    }
 
     #[test]
     fn pager_defaults_on_and_zero_opts_out() {

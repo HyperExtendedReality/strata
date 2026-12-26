@@ -7,6 +7,9 @@ cache/
 data/
 !crates/strata-hle/data/
 !crates/strata-hle/data/**
+# The decoder does not build without its tables.
+!third_party/bcpack-rs/data/
+!third_party/bcpack-rs/data/**
 strata.toml
 launcher/node_modules/
 launcher/dist/

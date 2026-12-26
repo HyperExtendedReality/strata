@@ -31,10 +31,26 @@ const NEAR: usize = 8;
 /// its title memory.
 pub(crate) type Pair = [u64; 3];
 
+/// A [`Pair`] and the word its writers set when they store to the block
+/// ([`crate::store_marks`]); 0: it is compared whether they did or not.
+type Entry = [u64; 4];
+
+/// Blocks one pick can hold; more are compared without one (512 MiB).
+const MOST_PICKED: usize = 1 << 13;
+
 /// The blocks on the card that shaders write, by title address.
 #[derive(Default)]
 pub struct CardBack {
     owned: std::sync::Mutex<BTreeMap<u64, Pair>>,
+    /// Owned blocks by the word they are marked with. One word for two
+    /// blocks says nothing: clearing it for one would lose the other.
+    slots: std::sync::Mutex<HashMap<usize, u16>>,
+    pub(crate) marking: crate::store_marks::Marking,
+    /// The words, on the card.
+    marks: std::sync::OnceLock<KeptBuffer>,
+    /// What a pick leaves, and the groups of its compare. One for all
+    /// batches: they run one after the other, each compare behind its pick.
+    picked: std::sync::OnceLock<(KeptBuffer, vk::Pipeline)>,
     pipeline: std::sync::OnceLock<vk::Pipeline>,
     /// 16-byte pieces the compares found changed, ever (wrapping), and how
     /// much of it was told. In memory the CPU reads.
@@ -45,21 +61,44 @@ pub struct CardBack {
 }
 
 impl CardBack {
-    /// The counter, to destroy with the runner.
-    pub(crate) fn changed_buffer(&mut self) -> Option<BdaBuffer> {
-        self.changed.take().map(|b| b.0)
+    /// Its buffers, to destroy with the runner.
+    pub(crate) fn take_buffers(&mut self) -> impl Iterator<Item = BdaBuffer> + use<> {
+        let picked = self.picked.take().map(|p| p.0);
+        [self.changed.take(), self.marks.take(), picked]
+            .into_iter()
+            .flatten()
+            .map(|b| b.0)
     }
 }
 
 /// Title memory a thread's unsubmitted work writes.
 #[derive(Default)]
 struct Written {
+    /// By shaders that do not say which blocks they store to.
+    whole: Named,
+    /// By shaders that mark them.
+    marked: Named,
+    /// A shader that may write anywhere ran.
+    anywhere: bool,
+}
+
+#[derive(Default)]
+struct Named {
     /// First and last block, with the operations recorded when named last.
     ranges: HashMap<(u64, u64), usize>,
     /// Named near the end of the batch before.
     again: Vec<(u64, u64)>,
-    /// A shader that may write anywhere ran.
-    anywhere: bool,
+}
+
+impl Named {
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.again.is_empty()
+    }
+
+    fn all(&self) -> Vec<(u64, u64)> {
+        let again = self.again.iter().copied();
+        again.chain(self.ranges.keys().copied()).collect()
+    }
 }
 
 thread_local! {
@@ -108,6 +147,17 @@ fn back_again_after_labels() -> bool {
 thread_local! {
     /// The shader whose stores are being named ([`naming`]); 0: none.
     static WRITER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether it marks the blocks it stores to.
+    static MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the shader named with [`naming`] marks what it stores.
+pub(crate) fn naming_marked(marks: bool) {
+    MARKS.set(marks);
+}
+
+pub(crate) fn names_marked() -> bool {
+    MARKS.get()
 }
 
 /// Ranges named on this thread from now are stored by shader `spirv` (0:
@@ -129,7 +179,7 @@ fn once(mut pairs: Vec<Pair>) -> Vec<Pair> {
 /// (`None`) is a command of its own: all that was named before it is recorded,
 /// and the compare covers it. Kept there too, the blocks were compared again
 /// at the batch's end with nothing written in between.
-fn take_ranges(w: &mut Written, ops: Option<usize>) -> Vec<(u64, u64)> {
+fn take_ranges(w: &mut Named, ops: Option<usize>) -> Vec<(u64, u64)> {
     let named = std::mem::take(&mut w.ranges);
     let mut ranges = std::mem::take(&mut w.again);
     if let Some(ops) = ops {
@@ -157,8 +207,39 @@ fn owned_in(owned: &BTreeMap<u64, Pair>, mut ranges: Vec<(u64, u64)>) -> Vec<Pai
     once(pairs)
 }
 
+/// The owned blocks in `whole`, and of those in `marked` the others, with the
+/// word at `table` that says whether they were stored to.
+fn entries(
+    owned: &BTreeMap<u64, Pair>,
+    whole: Vec<(u64, u64)>,
+    marked: &[(u64, u64)],
+    table: u64,
+    slots: &HashMap<usize, u16>,
+) -> Vec<Entry> {
+    let whole = owned_in(owned, whole);
+    // (By address: a block shown at two is marked at the one stored through.)
+    let blocks: BTreeMap<u64, Pair> = marked
+        .iter()
+        .filter(|(start, end)| start < end)
+        .flat_map(|&(start, end)| owned.range(start..end))
+        .map(|(&va, &p)| (va, p))
+        .collect();
+    let marked = blocks
+        .into_iter()
+        .filter(|(_, p)| whole.binary_search(p).is_err())
+        .map(|(va, [card, was, title])| {
+            let slot = crate::store_marks::slot(va);
+            let alone = table != 0 && slots.get(&slot) == Some(&1);
+            let word = if alone { table + 4 * slot as u64 } else { 0 };
+            [card, was, title, word]
+        });
+    let mut all: Vec<Entry> = whole.iter().map(|&[a, b, c]| [a, b, c, 0]).collect();
+    all.extend(marked);
+    all
+}
+
 /// Of `pairs`, those whose card copy is at one of `cards`.
-fn only(mut pairs: Vec<Pair>, cards: &[u64]) -> Vec<Pair> {
+fn only(mut pairs: Vec<Entry>, cards: &[u64]) -> Vec<Entry> {
     let mut cards = cards.to_vec();
     cards.sort_unstable();
     pairs.retain(|p| cards.binary_search(&p[0]).is_ok());
@@ -175,7 +256,14 @@ impl ComputeRunner {
     /// addresses, the first and the end).
     pub(crate) fn blocks_written(&self, r: Range<u64>) {
         let ops = self.pending_ops();
-        let new = self.written(|w| w.ranges.insert((r.start, r.end), ops).is_none());
+        let new = self.written(|w| {
+            let named = if MARKS.get() {
+                &mut w.marked
+            } else {
+                &mut w.whole
+            };
+            named.ranges.insert((r.start, r.end), ops).is_none()
+        });
         // Once a batch for each range, as it is compared.
         let writer = WRITER.get();
         if new && writer != 0 {
@@ -185,6 +273,7 @@ impl ComputeRunner {
                 let writers = writers.as_mut().map_err(|e| e.get_mut());
                 let writers = writers.unwrap_or_else(|e| e);
                 *writers.entry(writer).or_default() += blocks;
+                self.card_back.marking.note(writer, blocks);
             }
         }
     }
@@ -269,44 +358,101 @@ impl ComputeRunner {
     }
 
     pub(crate) fn own_block(&self, block: u64, pair: Pair) {
-        self.owned().insert(block, pair);
+        let mut owned = self.owned();
+        if owned.insert(block, pair).is_none() {
+            *self
+                .slots()
+                .entry(crate::store_marks::slot(block))
+                .or_default() += 1;
+        }
     }
 
     pub(crate) fn disown_block(&self, block: u64) {
-        self.owned().remove(&block);
+        let mut owned = self.owned();
+        if owned.remove(&block).is_some()
+            && let Some(n) = self.slots().get_mut(&crate::store_marks::slot(block))
+        {
+            *n -= 1;
+        }
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<usize, u16>> {
+        self.card_back
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The table shaders mark stored blocks in, all clear at first.
+    pub(crate) fn marks_table(&self) -> Option<u64> {
+        if let Some(KeptBuffer(b)) = self.card_back.marks.get() {
+            return Some(b.bda);
+        }
+        let clear = vec![0u8; crate::store_marks::SLOTS * 4];
+        let made = self
+            .alloc_vram_bda_buffer(clear.len() as u64, &clear)
+            .ok()?;
+        if let Err(unused) = self.card_back.marks.set(KeptBuffer(made)) {
+            self.free_bda_buffer(unused.0);
+        }
+        self.card_back.marks.get().map(|b| b.0.bda)
+    }
+
+    /// The buffer of a pick's result and its pipeline.
+    fn picker(&self) -> Option<&(KeptBuffer, vk::Pipeline)> {
+        if self.card_back.picked.get().is_none() {
+            let words: Vec<u32> = strata_runtime_shaders::CARD_BACK_PICK_SPV
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect();
+            let pipeline = self.pipeline_for_now(&words, None).ok()?;
+            let size = (MOST_PICKED * size_of::<Entry>() + 16) as u64;
+            let buffer = self.alloc_vram_bda_buffer(size, &[]).ok()?;
+            let made = (KeptBuffer(buffer), pipeline);
+            if let Err(unused) = self.card_back.picked.set(made) {
+                self.free_bda_buffer(unused.0.0);
+            }
+        }
+        self.card_back.picked.get()
     }
 
     /// The blocks to compare now ([`take_ranges`]).
-    fn blocks_to_send_back(&self, ops: Option<usize>) -> Vec<Pair> {
+    fn blocks_to_send_back(&self, ops: Option<usize>) -> Vec<Entry> {
         let owned = self.owned();
         self.written(|w| {
-            let ranges = take_ranges(w, ops);
+            let mut whole = take_ranges(&mut w.whole, ops);
+            let marked = take_ranges(&mut w.marked, ops);
             if std::mem::take(&mut w.anywhere) {
-                return once(owned.values().copied().collect());
+                whole = vec![(0, u64::MAX)];
             }
-            owned_in(&owned, ranges)
+            entries(&owned, whole, &marked, self.marks_made(), &self.slots())
         })
+    }
+
+    fn marks_made(&self) -> u64 {
+        self.card_back.marks.get().map_or(0, |b| b.0.bda)
     }
 
     /// Of the blocks with writes not sent back yet, those whose card copy is
     /// at one of `cards`. Nothing is taken: the batch's end compares them all.
-    fn blocks_unsent_among(&self, cards: &[u64]) -> Vec<Pair> {
+    fn blocks_unsent_among(&self, cards: &[u64]) -> Vec<Entry> {
         let owned = self.owned();
         self.written(|w| {
-            let pairs = if w.anywhere {
-                once(owned.values().copied().collect())
+            let whole = if w.anywhere {
+                vec![(0, u64::MAX)]
             } else {
-                let again = w.again.iter().copied();
-                owned_in(&owned, again.chain(w.ranges.keys().copied()).collect())
+                w.whole.all()
             };
-            only(pairs, cards)
+            let marked = w.marked.all();
+            let all = entries(&owned, whole, &marked, self.marks_made(), &self.slots());
+            only(all, cards)
         })
     }
 
-    fn list_of(&self, pairs: &[Pair]) -> Result<BdaBuffer, GpuError> {
+    fn list_of(&self, pairs: &[Entry]) -> Result<BdaBuffer, GpuError> {
         let mut list = self.alloc_bda_buffer(size_of_val(pairs) as u64)?;
-        // SAFETY: a fresh host-visible buffer of that many addresses.
-        unsafe { list.as_mut_slice::<u64>(pairs.len() * 3) }.copy_from_slice(pairs.as_flattened());
+        // SAFETY: a fresh host-visible buffer of that many words.
+        unsafe { list.as_mut_slice::<u64>(pairs.len() * 4) }.copy_from_slice(pairs.as_flattened());
         RUNS.fetch_add(1, Relaxed);
         BLOCKS.fetch_add(pairs.len() as u64, Relaxed);
         Ok(list)
@@ -314,22 +460,53 @@ impl ComputeRunner {
 
     /// # Safety
     /// `cmd` is recording outside a render pass; `list` lives until it ran.
-    unsafe fn record_card_back(&self, cmd: vk::CommandBuffer, list: &BdaBuffer, blocks: u32) {
+    unsafe fn record_card_back(&self, cmd: vk::CommandBuffer, list: &BdaBuffer, pairs: &[Entry]) {
         let (Some(&pipeline), Some(KeptBuffer(changed))) =
             (self.card_back.pipeline.get(), self.card_back.changed.get())
         else {
             return;
         };
+        // Only where some block may be left out: a pick is a wait of its own.
+        let pick = (pairs.len() <= MOST_PICKED && pairs.iter().any(|p| p[3] != 0))
+            .then(|| self.picker())
+            .flatten();
+        let args_at = (MOST_PICKED * size_of::<Entry>()) as u64;
+        let from = pick.map_or(list.bda, |(b, _)| b.0.bda);
         let mut push = [0u8; 16];
-        push[..8].copy_from_slice(&list.bda.to_le_bytes());
+        push[..8].copy_from_slice(&from.to_le_bytes());
         push[8..].copy_from_slice(&changed.bda.to_le_bytes());
         let barrier = |src: vk::MemoryBarrier2<'static>| [src];
         let before = barrier(
             vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::COPY,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::SHADER_WRITE
+                        | vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+        );
+        let counted = barrier(
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE),
+        );
+        let picked = barrier(
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                ),
         );
         let after = barrier(
             vk::MemoryBarrier2::default()
@@ -348,12 +525,34 @@ impl ComputeRunner {
         unsafe {
             let dev = &self.device;
             dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             if self.empty_image_set != vk::DescriptorSet::null() {
                 self.bind_image_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.empty_image_set);
             }
+            if let Some((KeptBuffer(kept), picker)) = pick {
+                let args: Vec<u8> = [GROUPS, 0, 1]
+                    .iter()
+                    .flat_map(|v: &u32| v.to_le_bytes())
+                    .collect();
+                dev.cmd_update_buffer(cmd, kept.buffer, args_at, &args);
+                let info = vk::DependencyInfo::default().memory_barriers(&counted);
+                dev.cmd_pipeline_barrier2(cmd, &info);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *picker);
+                let mut push = [0u8; 32];
+                push[..8].copy_from_slice(&list.bda.to_le_bytes());
+                push[8..16].copy_from_slice(&kept.bda.to_le_bytes());
+                push[16..24].copy_from_slice(&(kept.bda + args_at).to_le_bytes());
+                push[24..28].copy_from_slice(&(pairs.len() as u32).to_le_bytes());
+                dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, &push);
+                dev.cmd_dispatch(cmd, (pairs.len() as u32).div_ceil(64), 1, 1);
+                let info = vk::DependencyInfo::default().memory_barriers(&picked);
+                dev.cmd_pipeline_barrier2(cmd, &info);
+            }
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             dev.cmd_push_constants(cmd, self.pipe_layout, PUSH_STAGES, 0, &push);
-            dev.cmd_dispatch(cmd, GROUPS, blocks, 1);
+            match pick {
+                Some((b, _)) => dev.cmd_dispatch_indirect(cmd, b.0.buffer, args_at),
+                None => dev.cmd_dispatch(cmd, GROUPS, pairs.len() as u32, 1),
+            }
             dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
         }
     }
@@ -385,10 +584,10 @@ impl ComputeRunner {
                 if let Some(stamps) = stamps {
                     let label = crate::gpu_times::named("card back");
                     crate::gpu_times::mark_as(&self.device, stamps, cmd, label);
-                    self.record_card_back(cmd, &list, pairs.len() as u32);
+                    self.record_card_back(cmd, &list, &pairs);
                     crate::gpu_times::mark(&self.device, stamps, cmd, true);
                 } else {
-                    self.record_card_back(cmd, &list, pairs.len() as u32);
+                    self.record_card_back(cmd, &list, &pairs);
                 }
                 self.device.end_command_buffer(cmd)?;
                 Ok((cmd, list))
@@ -405,7 +604,7 @@ impl ComputeRunner {
     /// Whether this thread's recorded work has writes to send back.
     /// (Work not recorded in a batch has sent its own back.)
     fn has_unsent(&self) -> bool {
-        self.written(|w| w.anywhere || !w.ranges.is_empty() || !w.again.is_empty())
+        self.written(|w| w.anywhere || !w.whole.is_empty() || !w.marked.is_empty())
             && self.batch_pending()
     }
 
@@ -439,7 +638,7 @@ impl ComputeRunner {
         self.record_back_now(&pairs)
     }
 
-    fn record_back_now(&self, pairs: &[Pair]) -> Result<(), GpuError> {
+    fn record_back_now(&self, pairs: &[Entry]) -> Result<(), GpuError> {
         if pairs.is_empty() {
             return Ok(());
         }
@@ -450,7 +649,7 @@ impl ComputeRunner {
             // SAFETY: the pool lock is held; the list is kept while pending.
             self.deferrable(|| unsafe {
                 self.record_transfer_in_batch(crate::batch::Transfer::OwnBarriers, |_, cmd| {
-                    self.record_card_back(cmd, &list, pairs.len() as u32);
+                    self.record_card_back(cmd, &list, pairs);
                 })
             })
         };
@@ -471,16 +670,17 @@ mod switch_tests {
             .map(|b| (b << 16, [b * 100, b * 100 + 1, b * 100 + 2]))
             .collect();
         // Named twice over, and not the fourth.
-        let named = super::owned_in(&owned, vec![(2 << 16, 4 << 16), (1 << 16, 3 << 16)]);
+        let named = vec![(2 << 16, 4 << 16), (1 << 16, 3 << 16)];
+        let named = super::entries(&owned, named, &[], 0, &Default::default());
         assert_eq!(named.len(), 3);
         let sent = super::only(named, &[900, 200]);
-        assert_eq!(sent, [[200, 201, 202]]);
+        assert_eq!(sent, [[200, 201, 202, 0]]);
     }
 
     #[test]
     fn a_labels_compare_leaves_nothing_to_compare_again() {
         let named = |ops| {
-            let mut w = super::Written::default();
+            let mut w = super::Named::default();
             w.ranges.insert((0, 1), ops);
             w
         };
@@ -548,8 +748,11 @@ mod gpu_tests {
         for p in 0..WORDS / 4 {
             pieces += u64::from((4 * p..4 * p + 4).any(|i| c[i] != w[i]));
         }
-        let pairs: Vec<super::Pair> = (0..BLOCKS)
-            .map(|b| [card.bda, was.bda, title.bda].map(|a| a + (b << 16)))
+        let pairs: Vec<super::Entry> = (0..BLOCKS)
+            .map(|b| {
+                let [c, w, t] = [card.bda, was.bda, title.bda].map(|a| a + (b << 16));
+                [c, w, t, 0]
+            })
             .collect();
         for round in 0..2 {
             let batch = runner.open_batch_always();
@@ -573,6 +776,108 @@ mod gpu_tests {
             );
         }
         for b in [card, was, title] {
+            runner.free_bda_buffer(b);
+        }
+    }
+
+    fn words_of(spv: &[u8]) -> Vec<u32> {
+        spv.chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect()
+    }
+
+    /// A shader that marks what it stores names a large view and stores to
+    /// some blocks of it: those reach title memory, and no other is looked
+    /// at. A second run, a second batch: the marks were cleared and count
+    /// again. (The shader is the compare itself, which stores by address
+    /// what differs between its first two buffers into its third.)
+    #[test]
+    fn only_the_blocks_a_marking_shader_stored_to_are_compared() {
+        const BLOCKS: u64 = 40;
+        const WORDS: usize = (BLOCKS << 16) as usize / 4;
+        const HASH: u64 = 0x77;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        assert!(runner.can_send_back());
+        let host = |blocks: u64| {
+            let mut b = runner.alloc_bda_buffer(blocks << 16).unwrap();
+            let len = (blocks << 16) as usize / 4;
+            // SAFETY: a fresh mapped buffer of that many words.
+            unsafe { b.as_mut_slice::<u32>(len) }.fill(0);
+            b
+        };
+        let (mut from, before, was, title) =
+            (host(BLOCKS), host(BLOCKS), host(BLOCKS), host(BLOCKS));
+        let mut counter = host(1);
+        // The blocks "on the card", at whole block addresses as title memory.
+        let card = host(BLOCKS + 1);
+        let first = card.bda.next_multiple_of(1 << 16);
+        for b in 0..BLOCKS {
+            let at = b << 16;
+            let pair = [first + at, was.bda + at, title.bda + at];
+            runner.own_block(first + at, pair);
+        }
+        let shader = words_of(strata_runtime_shaders::CARD_BACK_SPV);
+        runner.mark_from_now(HASH, &shader);
+        let mut list = host(1);
+        // SAFETY: fresh mapped buffers, no work on them.
+        unsafe {
+            let l = list.as_mut_slice::<u64>(BLOCKS as usize * 4);
+            for b in 0..BLOCKS as usize {
+                let at = (b as u64) << 16;
+                l[4 * b..4 * b + 3].copy_from_slice(&[from.bda + at, before.bda + at, first + at]);
+            }
+            counter.as_mut_slice::<u32>(1)[0] = 0;
+        }
+        let word = |b: usize, i: usize| (b << 14) + i;
+        let rounds: [&[usize]; 2] = [
+            &[word(3, 5), word(17, 16383), word(18, 0)],
+            &[word(3, 6), word(39, 8000)],
+        ];
+        let mut expected = vec![0u32; WORDS];
+        for (round, stored) in rounds.into_iter().enumerate() {
+            for &i in stored {
+                // SAFETY: mapped, and no work is running.
+                let words = unsafe { from.as_mut_slice::<u32>(WORDS) };
+                words[i] = 0x100 + i as u32;
+                expected[i] = 0x100 + i as u32;
+            }
+            // Something no marking shader wrote: stays where it is.
+            // SAFETY: as above, within the buffer.
+            unsafe {
+                let skip = (first - card.bda) as usize / 4;
+                (card.ptr as *mut u32)
+                    .add(skip + word(25, 100))
+                    .write_volatile(7);
+            }
+            let batch = runner.open_batch_always();
+            super::naming_marked(true);
+            runner.blocks_written(first..first + (BLOCKS << 16));
+            super::naming_marked(false);
+            let mut push = [0u8; 16];
+            push[..8].copy_from_slice(&list.bda.to_le_bytes());
+            push[8..].copy_from_slice(&counter.bda.to_le_bytes());
+            runner
+                .deferrable(|| {
+                    runner.dispatch_spirv_bound_batch(
+                        HASH,
+                        &shader,
+                        &[(&push[..], [super::GROUPS, BLOCKS as u32, 1])],
+                        &Default::default(),
+                    )
+                })
+                .unwrap();
+            drop(batch);
+            runner.flush_batch().unwrap();
+            runner.wait_in_flight().unwrap();
+            // SAFETY: mapped, and the work has finished.
+            let t = unsafe { std::slice::from_raw_parts(title.ptr as *const u32, WORDS) };
+            let wrong: Vec<_> = (0..WORDS).filter(|&i| t[i] != expected[i]).collect();
+            assert!(wrong.is_empty(), "round {round}: words {wrong:?}");
+            assert_eq!(runner.changed_bytes(), 16 * stored.len() as u64);
+        }
+        for b in [from, before, was, title, counter, card, list] {
             runner.free_bda_buffer(b);
         }
     }
@@ -611,8 +916,11 @@ mod gpu_tests {
         let (card, was) = (local(), local());
         // In main memory, as title memory is.
         let title = runner.alloc_bda_buffer(BLOCKS << 16).unwrap();
-        let pairs: Vec<super::Pair> = (0..BLOCKS)
-            .map(|b| [card.bda, was.bda, title.bda].map(|a| a + (b << 16)))
+        let pairs: Vec<super::Entry> = (0..BLOCKS)
+            .map(|b| {
+                let [c, w, t] = [card.bda, was.bda, title.bda].map(|a| a + (b << 16));
+                [c, w, t, 0]
+            })
             .collect();
         for eighths in [0u64, 1, 8] {
             for b in [&card, &was] {
@@ -648,6 +956,25 @@ mod gpu_tests {
                 runner.changed_bytes() / u64::from(4 * TIMES) >> 20
             );
         }
+        // Blocks named by shaders that mark, none of them stored to.
+        let table = runner.marks_table().unwrap();
+        let clear: Vec<super::Entry> = (0u64..)
+            .zip(&pairs)
+            .map(|(n, &[c, w, t, _])| [c, w, t, table + 4 * n])
+            .collect();
+        let mut took = f64::MAX;
+        for _ in 0..4 {
+            let start = std::time::Instant::now();
+            let batch = runner.open_batch_always();
+            for _ in 0..TIMES {
+                runner.record_back_now(&clear).unwrap();
+            }
+            drop(batch);
+            runner.flush_batch().unwrap();
+            runner.wait_in_flight().unwrap();
+            took = took.min(start.elapsed().as_secs_f64() * 1000.0 / f64::from(TIMES));
+        }
+        eprintln!("21 MiB named, no block marked: {took:.3} ms a compare");
         // What the bus does at best, for comparison.
         let start = std::time::Instant::now();
         let batch = runner.open_batch_always();

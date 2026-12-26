@@ -74,7 +74,9 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_OOM_ABORT`: Abort immediately on OOM instead of recovering.
 - `STRATA_PAGE_STARTS`: Look for texture blocks written over the starts of streamed objects and put the bytes back (default on; `log`: only say so; `0`: off).
 - `STRATA_UNKNOWN_LAYOUT`: Console textures the title gives no layout (default: tiled SW_4KB_S, as the console; `linear`: as before, with copies behind the allocation left out and logged).
+- `STRATA_BIND_RUNS`: `0` finds the images of every draw anew, instead of binding what a draw just before it bound through the same tables (`strata_hle::bind_run`).
 - `STRATA_TEX_MEMO`: `0` works out the image of every texture bound anew, instead of giving the last answer while nothing happened to its memory (`strata_gpu::texture`, `texture_memo.rs`).
+- `STRATA_HEAP_THREAD`: Look for new textures in the descriptor heaps on a thread of its own (default on; `0`: on the thread that draws).
 - `STRATA_TABLE_SKIP`: Read descriptor tables without waiting for shaders whose stores have proved to leave them alone (default on; `0`: always wait).
 - `STRATA_POOL_MOVE`: Enable live texture pool defragmentation (`1`/`0`).
 - `STRATA_BINDLESS_FEEDBACK`: Enable shader-side bindless read feedback (`1`/`0`).
@@ -289,7 +291,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FLASH_DIAG`: Enable foliage/frame flash diagnostics (`1`).
 - `STRATA_SIGNAL_STATS`: Log per-frame queue-signal wait breakdown (`1`).
 - `STRATA_ADAPTIVE_FPS`: Target FPS for adaptive LOD/FPS governor.
-- `STRATA_AMBIENT`: Override ambient lighting clamp mode.
+- `STRATA_AMBIENT`: Override ambient lighting clamp mode (`0`: no light between surfaces on a card without ray tracing hardware, also `--no-global-illumination`).
 - `STRATA_AMBIENT_AIR_PROBES`: Enable bounded air-probe ambient lighting without RT.
 - `STRATA_AMBIENT_FLOOR`: Least ambient light (default `0`: none. A fixed least light made night scenes look like day).
 - `STRATA_AMBIENT_CAPTURE` / `STRATA_AMBIENT_OUT` / `STRATA_AMBIENT_ONLY`: In the test `a_captured_scene_is_lit`, the folder of a saved scene to light, the folder its pictures go to, and the light methods to try (names with commas between; all of them if unset).
@@ -405,6 +407,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_LIT_SPV`: Tests only: the file that receives that shader as SPIR-V; its image bindings are printed.
 - `STRATA_LIT_E5_AS_R32`: Tests only: that shader reads its RGB9E5 images as R32 floats (any value).
 - `STRATA_LIT_MASK`: Tests only: the colour channels it writes, as a decimal mask of 4 bits a target (default `255`).
+- `STRATA_STORE_MARKS`: `0` compares everything shaders may have written in blocks on the card; by default the few compute shaders that name the most get a variant that marks the blocks it stores to, and only those are compared.
 - `STRATA_CARD_BACK_ALL`: `1` compares everything shaders have written and not yet sent back before a block the title wrote is sent to the card again; by default only the blocks sent again are compared there, the rest with the batch.
 - `STRATA_COPY_GROUPS`: Copies, fills and updates known to be apart (the writes of one label, card home's block copies, the pieces of one title fill) wait once for all of them, and the compare that sends card writes back waits only with its own barriers (default on; `0` waits before each). A copy that touches what another of its group wrote still waits.
 - `STRATA_CARD_HOME`: `0` keeps title memory the shaders read in main memory; by default 64 KiB blocks that are read and not changed live in the card's memory, at the same address (`strata_gpu::card_home`).

@@ -347,6 +347,12 @@ fn a_texture_in_use_never_reads_black_on_its_way_out() {
         if lists == 100 {
             retire();
         }
+        // And memory runs short.
+        if lists == 200 {
+            // SAFETY: as above.
+            let mut c = unsafe { &*rig.queue }.textures.lock().unwrap();
+            c.relieve_looked_up(&rig.runner, 1).unwrap();
+        }
     }
     for i in 0..N {
         let want = if i < USED { "image" } else { "not entered" };

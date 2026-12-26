@@ -5655,6 +5655,7 @@ fn translate_dxil_graphics_pso(
         extra_stages: Vec::new(),
         ps_buffer: None,
         raw_memory_access: Default::default(),
+        bind_regs: Default::default(),
         stored_buffers: None,
         read_buffers: Default::default(),
     })
@@ -6302,6 +6303,7 @@ fn translate_dx_compute(
         extra_stages: Vec::new(),
         ps_buffer: None,
         raw_memory_access: Default::default(),
+        bind_regs: Default::default(),
         stored_buffers: None,
         read_buffers: Default::default(),
     })
