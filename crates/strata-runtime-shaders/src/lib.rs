@@ -23,6 +23,8 @@ pub const DETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detile.s
 /// Console-layout detile/retile through a per-element offset table
 /// (`table_retile.slang`).
 pub const TABLE_RETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/table_retile.spv"));
+/// Texture copies between two layouts of title memory by a table of offsets.
+pub const COPY_ELEMENTS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/copy_elements.spv"));
 pub const BVH_ORACLE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bvh_oracle.spv"));
 pub const RAY_PROBE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ray_probe.spv"));
 /// BMA Mapping stage (3x3 tile convolution over sampled BVH paths).
@@ -323,6 +325,7 @@ mod tests {
         assert_valid_spv_header("card_back_merge", CARD_BACK_MERGE_SPV);
         assert_valid_spv_header("detile", DETILE_SPV);
         assert_valid_spv_header("table_retile", TABLE_RETILE_SPV);
+        assert_valid_spv_header("copy_elements", COPY_ELEMENTS_SPV);
         assert_valid_spv_header("bvh_oracle", BVH_ORACLE_SPV);
         assert_valid_spv_header("ray_probe", RAY_PROBE_SPV);
         assert_valid_spv_header("bma_mapping", BMA_MAPPING_SPV);
@@ -373,7 +376,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            60
+            61
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(
@@ -403,6 +406,7 @@ shader ",
             ("card_back_merge", CARD_BACK_MERGE_SPV),
             ("detile", DETILE_SPV),
             ("table_retile", TABLE_RETILE_SPV),
+            ("copy_elements", COPY_ELEMENTS_SPV),
             ("bvh_oracle", BVH_ORACLE_SPV),
             ("ray_probe", RAY_PROBE_SPV),
             ("bma_mapping", BMA_MAPPING_SPV),

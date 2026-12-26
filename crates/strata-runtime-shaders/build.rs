@@ -34,6 +34,12 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
     ),
     ("detile.slang", "detile.spv", "main", "compute"),
     ("table_retile.slang", "table_retile.spv", "main", "compute"),
+    (
+        "copy_elements.slang",
+        "copy_elements.spv",
+        "main",
+        "compute",
+    ),
     ("bvh_oracle.slang", "bvh_oracle.spv", "main", "compute"),
     ("ray_probe.slang", "ray_probe.spv", "main", "compute"),
     ("bma_mapping.slang", "bma_mapping.spv", "main", "compute"),

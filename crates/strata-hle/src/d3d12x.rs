@@ -9252,7 +9252,7 @@ impl D3D12CommandQueueX {
         let (buffer, offset, remaining) = self
             .uma
             .as_deref()
-            .and_then(|u| u.lock().unwrap().buffer_at(va))?;
+            .and_then(|u| u.lock().unwrap().buffer_for(va, 4))?;
         if remaining < 4 || offset % 4 != 0 {
             return None;
         }
@@ -10795,14 +10795,14 @@ impl D3D12CommandQueueX {
                 };
                 let uma_hit = {
                     let uma = self.uma.as_ref().map(|u| u.lock().unwrap());
-                    uma.as_ref().and_then(|u| u.buffer_at(va))
+                    uma.as_ref().and_then(|u| u.buffer_for(va, u64::from(size)))
                 }
                 .or_else(|| {
                     if indirect.is_some() {
                         let _ = translate_gpu_va(self.uma.as_deref(), va);
                         self.uma
                             .as_ref()
-                            .and_then(|u| u.lock().unwrap().buffer_at(va))
+                            .and_then(|u| u.lock().unwrap().buffer_for(va, u64::from(size)))
                     } else {
                         None
                     }
@@ -12735,7 +12735,7 @@ impl D3D12CommandQueueX {
                         let found = {
                             let u = uma.lock().unwrap();
                             u.card_writes(runner, *dst, *len);
-                            u.buffer_at(*dst)
+                            u.buffer_for(*dst, *len)
                                 .filter(|b| b.2 >= *len)
                                 .map(|b| (b.0, b.1, u.console_va_of(*src).unwrap_or(*src)))
                         };
@@ -13810,6 +13810,47 @@ impl D3D12CommandQueueX {
         }
     }
 
+    /// [`Self::copy_tiled`] by one dispatch, where there are pieces enough for
+    /// it to pay.
+    fn copy_tiled_at_once(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        c: &strata_gpu::thin_list::TextureCopy,
+    ) -> bool {
+        let Some([dst, src]) = runner.tiled_copy_spans(c) else {
+            return false;
+        };
+        let (at, len) = (c.dst.va + dst.0, dst.1 - dst.0);
+        strata_gpu::watch::note("CopyTextureRegion (tiled)", at, len);
+        self.flush_write_backs_for_ranges(
+            runner,
+            mem,
+            &[(c.src.va + src.0, src.1 - src.0), (at, len)],
+        );
+        let done = self
+            .uma
+            .as_ref()
+            .and_then(|u| u.lock().unwrap().gpu_copy_tiled(runner, c));
+        match done {
+            None => return false,
+            Some(Err(e)) => {
+                crate::crash::log_line(&format!("CopyTextureRegion (tiled): {e}"));
+                return false;
+            }
+            Some(Ok(())) => {}
+        }
+        crate::tex_watch::gpu_wrote(at, len);
+        batch_raw_writes::note_range(at, len);
+        // As a shader's store: the textures over it are read again.
+        let base = mem
+            .uma
+            .and_then(|u| u.lock().unwrap().console_va_of(at))
+            .unwrap_or(at);
+        strata_gpu::dirty_log::note(base, len);
+        true
+    }
+
     /// [`Self::copy_texture`] with a texture in the console's layout on
     /// either side.
     fn copy_tiled(
@@ -13818,6 +13859,9 @@ impl D3D12CommandQueueX {
         mem: &TitleMemory<'_>,
         c: &strata_gpu::thin_list::TextureCopy,
     ) {
+        if self.copy_tiled_at_once(runner, mem, c) {
+            return;
+        }
         let Some(runs) = c.runs().filter(|r| !r.is_empty()) else {
             self.log_once("CopyTextureRegion: outside the texture's console layout");
             return;
@@ -14477,7 +14521,7 @@ impl D3D12CommandQueueX {
                 return None;
             };
             let uma = uma_arc.lock().unwrap();
-            let Some((_, off, rem)) = uma.buffer_at(src_va) else {
+            let Some((_, off, rem)) = uma.buffer_for(src_va, need_src) else {
                 self.log_once("gpu_clamp_indirect: src_va not in UMA buffer_at");
                 return None;
             };
@@ -14490,7 +14534,7 @@ impl D3D12CommandQueueX {
                 return None;
             };
             let cb = if count_va != 0 {
-                let Some((_, coff, crem)) = uma.buffer_at(count_va) else {
+                let Some((_, coff, crem)) = uma.buffer_for(count_va, 4) else {
                     self.log_once("gpu_clamp_indirect: count_va not in UMA");
                     return None;
                 };
@@ -14517,7 +14561,7 @@ impl D3D12CommandQueueX {
         };
         let (dst_buf, dst_off, dst_rem) = {
             let uma = self.uma.as_deref()?.lock().unwrap();
-            let Some(b) = uma.buffer_at(dst_va) else {
+            let Some(b) = uma.buffer_for(dst_va, dst_bytes) else {
                 self.log_once("gpu_clamp_indirect: dst_va not in UMA");
                 return None;
             };
@@ -14754,7 +14798,7 @@ impl D3D12CommandQueueX {
                 let cb = self
                     .uma
                     .as_deref()
-                    .and_then(|u| u.lock().unwrap().buffer_at(count_va));
+                    .and_then(|u| u.lock().unwrap().buffer_for(count_va, 4));
                 match cb {
                     Some((cbuf, coff, crem)) if crem >= 4 && coff % 4 == 0 => {
                         Some(Some((cbuf, coff)))
@@ -14926,7 +14970,7 @@ impl D3D12CommandQueueX {
                             let cb = self
                                 .uma
                                 .as_deref()
-                                .and_then(|u| u.lock().unwrap().buffer_at(count_va));
+                                .and_then(|u| u.lock().unwrap().buffer_for(count_va, 4));
                             match cb {
                                 Some((cbuf, coff, crem)) if crem >= 4 && coff % 4 == 0 => {
                                     Some(Some((cbuf, coff)))

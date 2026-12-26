@@ -17,6 +17,7 @@ pub mod commit_census;
 pub mod compilemem;
 pub mod compression;
 pub mod context;
+mod copy_tables;
 pub mod copystat;
 mod cortao;
 pub mod cull_first;

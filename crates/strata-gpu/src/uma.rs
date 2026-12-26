@@ -1690,6 +1690,33 @@ impl UmaManager {
         self.copy_runs(runner, runs)
     }
 
+    /// A texture copy with a tiled side by one dispatch
+    /// ([`crate::copy_tables`]): what it wrote, or `None` where it cannot be
+    /// done so (nothing is done then).
+    pub fn gpu_copy_tiled(
+        &self,
+        runner: &ComputeRunner,
+        c: &crate::thin_list::TextureCopy,
+    ) -> Option<Result<(), GpuError>> {
+        let (table, count, [dst, src]) = runner.copy_table(c)?;
+        // Each side in one piece at the card's addresses.
+        let whole = |va: u64, (from, to): (u64, u64)| {
+            let (start, len) = (va.checked_add(from)?, to - from);
+            let (_, _, left) = self.buffer_for(start, len)?;
+            (left >= len)
+                .then(|| self.bda_of(start))
+                .flatten()?
+                .checked_sub(from)
+        };
+        let (d, s) = (whole(c.dst.va, dst)?, whole(c.src.va, src)?);
+        let (at, len) = (c.dst.va + dst.0, dst.1 - dst.0);
+        if at < c.src.va + src.1 && c.src.va + src.0 < at + len {
+            return None;
+        }
+        self.card_writes(runner, at, len);
+        Some(runner.copy_elements(d, s, (table, count), c.dst.bpe))
+    }
+
     fn copy_runs(
         &self,
         runner: &ComputeRunner,
@@ -1704,8 +1731,8 @@ impl UmaManager {
             let mut done = 0;
             while done < size {
                 let (Some((src, src_off, src_left)), Some((dst, dst_off, dst_left))) = (
-                    self.buffer_at(src_va.saturating_add(done)),
-                    self.buffer_at(dst_va.saturating_add(done)),
+                    self.buffer_for(src_va.saturating_add(done), size - done),
+                    self.buffer_for(dst_va.saturating_add(done), size - done),
                 ) else {
                     return Ok(false);
                 };
@@ -1759,7 +1786,7 @@ impl UmaManager {
         runner.copies_together(|| {
             let mut done = 0;
             while done < len {
-                let Some((buffer, at, left)) = self.buffer_at(dst_va + done) else {
+                let Some((buffer, at, left)) = self.buffer_for(dst_va + done, len - done) else {
                     return Ok(false);
                 };
                 let n = left.min(len - done) & !3;
@@ -1794,7 +1821,7 @@ impl UmaManager {
         // The title may wait for this value and read what was written before:
         // that goes to title memory first, and so does the value itself.
         runner.card_back_now()?;
-        let Some((buffer, at, _)) = self.buffer_at(dst_va).filter(|b| b.2 >= 8) else {
+        let Some((buffer, at, _)) = self.buffer_for(dst_va, 8).filter(|b| b.2 >= 8) else {
             return Ok(false);
         };
         // The title may take the value and put another there: it must not
@@ -2497,14 +2524,28 @@ impl UmaManager {
     /// into it: what fixed-function reads (index buffers, indirect
     /// arguments) bind directly, without a copy.
     pub fn buffer_at(&self, addr: u64) -> Option<(ash::vk::Buffer, u64, u64)> {
+        self.buffer_for(addr, u64::MAX)
+    }
+
+    /// [`Self::buffer_at`] for a caller that uses no more than `want` bytes:
+    /// the bytes left may be given short of the truth once they cover that.
+    /// (Streamed memory is thousands of small allocations side by side. To
+    /// walk them all for each piece of a copy was 16 % of the replay thread
+    /// in run G320.)
+    pub fn buffer_for(&self, addr: u64, want: u64) -> Option<(ash::vk::Buffer, u64, u64)> {
         let (a, off) = self.locate(addr)?;
-        self.span_buffer(a, off)
+        self.span_buffer(a, off, want)
             .or(Some((a.buffer.buffer, off, a.size - off)))
     }
 
     /// The span's buffer at `off` into `a`, when `a` is shown in one, with
     /// the bytes left before the first chunk not imported.
-    fn span_buffer(&self, a: &UmaAllocation, off: u64) -> Option<(ash::vk::Buffer, u64, u64)> {
+    fn span_buffer(
+        &self,
+        a: &UmaAllocation,
+        off: u64,
+        want: u64,
+    ) -> Option<(ash::vk::Buffer, u64, u64)> {
         if a.host_bda == a.buffer.bda {
             return None;
         }
@@ -2512,9 +2553,10 @@ impl UmaManager {
         let (&base, span) = self.spans.range(..=at).next_back()?;
         let (buffer, offset, left) = span.buffer_at(at - base)?;
         let limit = at.saturating_add(left);
+        let enough = limit.min(at.saturating_add(want));
         let mut end = a.console_va + a.size;
         for next in self.allocations.range(end..).map(|(_, n)| n) {
-            if end >= limit
+            if end >= enough
                 || next.console_va != end
                 || next.host_bda != a.host_bda + (end - a.console_va)
             {
@@ -3729,6 +3771,110 @@ mod tests {
         assert_eq!(mem[4 * words - 16], (4 * words - 16) as u32);
         uma.destroy_all(&runner);
         os_free_host_pages(host, 5 * CHUNK as usize);
+    }
+
+    /// A linear block into a tiled texture, in a span of many allocations side
+    /// by side as streamed memory is: one dispatch writes what the copy's
+    /// pieces do. Says how long both take (`--nocapture`).
+    #[test]
+    fn a_tiled_copy_within_a_span_writes_what_its_pieces_do() {
+        use crate::thin_list::{Surface, TextureCopy, Tiling};
+        const CHUNK: u64 = 256 << 10;
+        const N: u64 = 128;
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.min_host_pointer_alignment == 0 {
+            eprintln!("skipped: no host imports");
+            return;
+        }
+        let host = os_alloc_host_pages((N * CHUNK) as usize);
+        assert!(!host.is_null());
+        let base = host as u64;
+        let mut uma = UmaManager::new();
+        uma.open_span(&runner, base, N * CHUNK);
+        for i in 0..N {
+            // SAFETY: committed above, freed after `destroy_all`.
+            unsafe {
+                uma.xmem_import_committed_identity(&runner, (base + i * CHUNK) as *mut u8, CHUNK)
+            }
+            .unwrap();
+        }
+        let words = (N * CHUNK / 4) as usize;
+        let at = |va: u64, tiling: Option<Tiling>| Surface {
+            va,
+            row_pitch: 4096,
+            slice_pitch: 1 << 20,
+            bpe: 16,
+            tiling,
+        };
+        let c = TextureCopy {
+            dst: at(
+                base + (8 << 20),
+                Some(Tiling {
+                    mode: 5,
+                    three_d: false,
+                    width: 1024,
+                    height: 1024,
+                    depth: 1,
+                    mips: 11,
+                    block: 4,
+                    level: 0,
+                    slice: 0,
+                }),
+            ),
+            dst_origin: [0; 3],
+            src: at(base + (1 << 20), None),
+            src_origin: [0; 3],
+            extent: [256, 256, 1],
+        };
+        let fill = || {
+            // SAFETY: the committed range, no GPU work on it at the time.
+            let mem = unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), words) };
+            for (i, w) in mem.iter_mut().enumerate() {
+                *w = i as u32 ^ 0x5a00_0000;
+            }
+        };
+        let mut results = Vec::new();
+        for by_pieces in [true, false, false] {
+            fill();
+            let start = std::time::Instant::now();
+            let batch = runner.open_batch_always();
+            if by_pieces {
+                let runs = c.runs().unwrap();
+                let span = |f: fn(&(u64, u64, u64)) -> u64| {
+                    let from = runs.iter().map(f).min().unwrap();
+                    (from, runs.iter().map(|r| f(r) + r.2).max().unwrap())
+                };
+                let spans = [span(|r| r.0), span(|r| r.1)];
+                assert!(
+                    uma.gpu_copy_runs(&runner, runs.iter().copied(), spans)
+                        .unwrap()
+                );
+            } else {
+                uma.gpu_copy_tiled(&runner, &c)
+                    .expect("one dispatch")
+                    .unwrap();
+            }
+            let recorded = start.elapsed();
+            drop(batch);
+            runner.flush_batch().unwrap();
+            runner.wait_in_flight().unwrap();
+            eprintln!(
+                "{}: recorded in {recorded:?}, done after {:?}",
+                if by_pieces { "pieces" } else { "one dispatch" },
+                start.elapsed()
+            );
+            // SAFETY: the work is done.
+            results.push(unsafe { std::slice::from_raw_parts(host.cast::<u32>(), words) }.to_vec());
+        }
+        assert!(results[0] == results[1] && results[0] == results[2]);
+        let moved = (0..words)
+            .filter(|&i| results[1][i] != i as u32 ^ 0x5a00_0000)
+            .count();
+        assert_eq!(moved, 256 * 256 * 4);
+        uma.destroy_all(&runner);
+        os_free_host_pages(host, (N * CHUNK) as usize);
     }
 
     /// The size and chunking of a title's main heap, imported while the GPU

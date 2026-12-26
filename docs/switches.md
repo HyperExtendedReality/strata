@@ -150,7 +150,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_CARD_BATCH`: Enable single-dispatch card compare/rehash batching.
 - `STRATA_CARD_STEPS`: Enable GPU-side `CARD_STEPS` fill/copy execution.
 - `STRATA_GPU_DETILE`: Enable GPU compute texture detiling.
-- `STRATA_GPU_HASH`: Enable GPU compute dirty-page hashing.
+- `STRATA_GPU_HASH`: Look for changes in textures of 8 MiB and more per 64 bytes, not as a whole (`0`: off).
 - `STRATA_GPU_MIRROR_DIFF`: Enable GPU compute mirror diffing.
 - `STRATA_GPU_ONLY_COPYBACK`: Enable GPU-only disjoint-range copy-back elision.
 - `STRATA_VERIFY_MIRROR_DIFF`: Verify GPU mirror diff against CPU reference.

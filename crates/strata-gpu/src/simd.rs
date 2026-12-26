@@ -510,3 +510,107 @@ mod span_tests {
         }
     }
 }
+
+/// [`crate::texture::chunk_hash`] of every whole 64-byte chunk of `src`, the
+/// first of them number 0.
+pub fn chunk_hashes(src: &[u8]) -> Vec<u32> {
+    use crate::texture::{CHUNK_BYTES, chunk_hash};
+    let chunks = src.len() / CHUNK_BYTES;
+    let mut out = vec![0u32; chunks];
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is there.
+        done = unsafe { chunk_hashes_avx2(src, &mut out) };
+    }
+    for (i, h) in out.iter_mut().enumerate().skip(done) {
+        *h = chunk_hash(i as u32, &src[i * CHUNK_BYTES..(i + 1) * CHUNK_BYTES]);
+    }
+    out
+}
+
+/// Eight chunks at a time; the chunks done.
+///
+/// # Safety
+/// The processor has AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chunk_hashes_avx2(src: &[u8], out: &mut [u32]) -> usize {
+    use std::arch::x86_64::*;
+    let (times, five, plus) = (
+        _mm256_set1_epi32(0x85EB_CA6Bu32 as i32),
+        _mm256_set1_epi32(5),
+        _mm256_set1_epi32(0xE654_6B64u32 as i32),
+    );
+    let mut index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let eights = out.len().min(src.len() / 64) / 8;
+    for (group, out) in src
+        .chunks_exact(512)
+        .zip(out.chunks_exact_mut(8))
+        .take(eights)
+    {
+        let mut h = _mm256_xor_si256(index, _mm256_set1_epi32(0x811C_9DC5u32 as i32));
+        index = _mm256_add_epi32(index, _mm256_set1_epi32(8));
+        for half in 0..2 {
+            // Word k of each of the eight chunks into one register.
+            let r: [__m256i; 8] = std::array::from_fn(|c| {
+                // SAFETY: within the 512 bytes of `group`.
+                unsafe { _mm256_loadu_si256(group.as_ptr().add(c * 64 + half * 32).cast()) }
+            });
+            let mut q = [_mm256_setzero_si256(); 8];
+            for p in 0..4 {
+                let (a, b) = (r[p * 2], r[p * 2 + 1]);
+                q[p * 2] = _mm256_unpacklo_epi32(a, b);
+                q[p * 2 + 1] = _mm256_unpackhi_epi32(a, b);
+            }
+            let mut w = [_mm256_setzero_si256(); 8];
+            for p in 0..2 {
+                let q = &q[p * 4..p * 4 + 4];
+                w[p * 4] = _mm256_unpacklo_epi64(q[0], q[2]);
+                w[p * 4 + 1] = _mm256_unpackhi_epi64(q[0], q[2]);
+                w[p * 4 + 2] = _mm256_unpacklo_epi64(q[1], q[3]);
+                w[p * 4 + 3] = _mm256_unpackhi_epi64(q[1], q[3]);
+            }
+            for k in 0..8 {
+                let v = if k < 4 {
+                    _mm256_permute2x128_si256::<0x20>(w[k], w[k + 4])
+                } else {
+                    _mm256_permute2x128_si256::<0x31>(w[k - 4], w[k])
+                };
+                h = _mm256_xor_si256(h, _mm256_mullo_epi32(v, times));
+                h = _mm256_or_si256(_mm256_slli_epi32::<13>(h), _mm256_srli_epi32::<19>(h));
+                h = _mm256_add_epi32(_mm256_mullo_epi32(h, five), plus);
+            }
+        }
+        // SAFETY: eight words.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), h) };
+    }
+    eights * 8
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    #[test]
+    fn eight_chunks_at_a_time_hash_as_one_by_one() {
+        use crate::texture::{CHUNK_BYTES, chunk_hash};
+        let mut x = 0x1234_5678u32;
+        let src: Vec<u8> = (0..CHUNK_BYTES * 131 + 9)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect();
+        let one: Vec<u32> = src
+            .chunks_exact(CHUNK_BYTES)
+            .enumerate()
+            .map(|(i, c)| chunk_hash(i as u32, c))
+            .collect();
+        assert_eq!(super::chunk_hashes(&src), one);
+        assert!(super::chunk_hashes(&src[..63]).is_empty());
+        let big = vec![3u8; 16 << 20];
+        let start = std::time::Instant::now();
+        std::hint::black_box(super::chunk_hashes(&big));
+        eprintln!("16 MiB hashed in {:?}", start.elapsed());
+    }
+}

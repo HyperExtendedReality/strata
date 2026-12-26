@@ -299,6 +299,7 @@ pub struct ComputeRunner {
     pub(crate) widen_scratch: Mutex<[Option<KeptBuffer>; 2]>,
     /// The arenas image uploads are cut from (`crate::upload_arena`).
     pub(crate) upload_arenas: Mutex<crate::upload_arena::Arenas<KeptBuffer>>,
+    pub(crate) copy_tables: Mutex<crate::copy_tables::CopyTables>,
     /// Idle host buffers, each with when it became idle, longest first.
     pub(crate) staging_pool: Mutex<Vec<(KeptBuffer, std::time::Instant)>>,
     /// Idle buffers in CPU-cached memory, for read-backs
@@ -1822,6 +1823,7 @@ impl ComputeRunner {
                     detile_scratch: Mutex::new([None, None]),
                     widen_scratch: Mutex::new([None, None]),
                     upload_arenas: Default::default(),
+                    copy_tables: Default::default(),
                     staging_pool: Mutex::new(Vec::new()),
                     cached_reads: Mutex::new(Vec::new()),
                     pipelines: Mutex::new(HashMap::default()),
@@ -6640,6 +6642,14 @@ impl Drop for ComputeRunner {
             );
             for (k, _) in pooled {
                 self.destroy_bda_buffer_now(k.0);
+            }
+            let tables = self
+                .copy_tables
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_all();
+            for b in tables {
+                self.destroy_bda_buffer_now(b);
             }
             let arenas = self
                 .upload_arenas

@@ -1865,7 +1865,7 @@ pub struct TextureCache {
     pub async_uploads: u64,
     /// First uploads detiled on the GPU without waiting (main queue).
     pub gpu_async_detiles: u64,
-    /// Re-binds whose change check ran on the GPU (`chunk_dirty_hash.slang`).
+    /// Re-binds whose change check ran per chunk.
     pub gpu_chunk_hashes: u64,
     /// Dirty 64-byte chunks those checks found.
     pub dirty_chunks: u64,
@@ -4314,7 +4314,7 @@ impl TextureCache {
             })?,
         };
         bind_stats::read(reuse, footprint, read_started.elapsed());
-        // Large re-binds check for changes per chunk on the GPU instead,
+        // Large re-binds check for changes per chunk instead,
         // except when a video/lock watch already confirmed a full-frame CPU
         // rewrite (e.g. Bink video planes), where chunk-hashing and VRAM
         // raw_mirror reallocation are pure overhead.
@@ -4626,7 +4626,7 @@ impl TextureCache {
     }
 
     /// Brings a cached entry up to date with `src` (re-bind). With
-    /// `gpu_check`, the change test runs per 64-byte chunk on the GPU and a
+    /// `gpu_check`, the change test runs per 64-byte chunk and a
     /// dynamic texture's dirty chunks are scattered into its VRAM mirror and
     /// detiled there; otherwise the whole-footprint hash decides.
     fn refresh(
@@ -4641,13 +4641,16 @@ impl TextureCache {
         let _gpu_label = crate::gpu_times::label_named("texture refresh");
         let chunks = src.len() / CHUNK_BYTES;
         let flags = if gpu_check && e.chunk_hashes.len() == chunks {
-            match runner.chunk_dirty_hash_gpu(src, &mut e.chunk_hashes) {
-                Ok(f) => Some(f),
-                Err(_) => {
-                    e.chunk_hashes.clear();
-                    None
-                }
-            }
+            // On the CPU: asking the card waited for all the work before, 17 ms
+            // a texture in run G320, for a millisecond of hashing.
+            let now = crate::simd::chunk_hashes(src);
+            let flags = now
+                .iter()
+                .zip(&e.chunk_hashes)
+                .map(|(a, b)| u32::from(a != b))
+                .collect::<Vec<u32>>();
+            e.chunk_hashes = now;
+            Some(flags)
         } else {
             None
         };
@@ -4662,11 +4665,7 @@ impl TextureCache {
                 let h = if hash == 0 { fnv(src) } else { hash };
                 if gpu_check {
                     // Seed the chunk hashes for the next re-bind.
-                    e.chunk_hashes = src
-                        .chunks_exact(CHUNK_BYTES)
-                        .enumerate()
-                        .map(|(i, c)| chunk_hash(i as u32, c))
-                        .collect();
+                    e.chunk_hashes = crate::simd::chunk_hashes(src);
                 }
                 (h != e.hash, h)
             }
