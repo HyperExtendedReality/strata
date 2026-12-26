@@ -223,7 +223,11 @@ impl PlacedCopyTracker {
             .src_stage_mask(PipelineStageFlags2::TRANSFER)
             .src_access_mask(AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(AccessFlags2::SHADER_READ | AccessFlags2::TRANSFER_READ);
+            .dst_access_mask(
+                AccessFlags2::SHADER_READ
+                    | AccessFlags2::UNIFORM_READ
+                    | AccessFlags2::TRANSFER_READ,
+            );
         [war, raw]
     }
 }

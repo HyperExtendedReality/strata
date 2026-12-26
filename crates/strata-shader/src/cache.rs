@@ -554,7 +554,13 @@ fn semantic_flags_seed_with<F: Fn(&str) -> Option<String>>(lookup: F) -> u64 {
 
 #[inline]
 fn semantic_flags_seed() -> u64 {
-    with_cached_env(|env| env.semantic_flags_seed)
+    // Modules that read through the windows are others than those that do not.
+    let windows = if crate::scalar_reads::enabled() {
+        0x5ca1_a43e_ad50_0001
+    } else {
+        0
+    };
+    with_cached_env(|env| env.semantic_flags_seed) ^ windows
 }
 
 pub fn hash_rdna2(words: &[u32]) -> u64 {

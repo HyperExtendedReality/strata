@@ -101,12 +101,14 @@ mod upload_arena;
 pub mod vram;
 pub mod watch;
 pub mod window;
+pub(crate) mod windows;
 pub mod write_watch;
 
 pub mod alias_rt;
 pub mod bigalloc;
 pub(crate) mod card_back;
 pub mod card_home;
+pub mod card_only;
 pub mod cardmeter;
 pub mod commit_valve;
 pub mod facewatch;

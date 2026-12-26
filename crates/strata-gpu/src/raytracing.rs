@@ -31,6 +31,7 @@ pub fn as_build_pre_barrier() -> ash::vk::MemoryBarrier2<'static> {
             AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
                 | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
                 | AccessFlags2::SHADER_READ
+                | AccessFlags2::UNIFORM_READ
                 | AccessFlags2::SHADER_WRITE,
         )
 }
@@ -57,6 +58,7 @@ pub fn as_build_post_barrier() -> ash::vk::MemoryBarrier2<'static> {
             AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
                 | AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
                 | AccessFlags2::SHADER_READ
+                | AccessFlags2::UNIFORM_READ
                 | AccessFlags2::SHADER_WRITE
                 | AccessFlags2::TRANSFER_READ,
         )

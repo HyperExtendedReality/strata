@@ -3454,7 +3454,21 @@ mod tests {
     /// undoes a write of the other, wherever a block is.
     #[test]
     fn blocks_shaders_write_live_on_the_card() {
+        blocks_written_by_both(false);
+    }
+
+    /// The same where the first half is memory only the card uses: what it
+    /// wrote there is in title memory once somebody asks or the block leaves.
+    #[test]
+    fn what_only_the_card_uses_stays_there_until_asked_for() {
+        blocks_written_by_both(true);
+    }
+
+    fn blocks_written_by_both(quiet: bool) {
         let _turn = one_card_home();
+        let _ranges = crate::card_only::ONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::card_home::{BLOCK, changed};
         const LEN: u64 = 2 << 20;
         const BLOCKS: u64 = LEN / BLOCK;
@@ -3473,6 +3487,10 @@ mod tests {
         // SAFETY: committed above, freed after `destroy_all`.
         unsafe { uma.xmem_import_committed_identity(&runner, host, LEN) }.unwrap();
         let words = (LEN / 4) as usize;
+        if quiet {
+            crate::card_only::take(base, LEN / 2);
+        }
+        let (mut behind, mut most_owed) = (0u32, 0);
         let mut model = vec![0u32; words];
         let mut out = runner.alloc_bda_buffer(LEN).unwrap();
         let mut seed = 0x9e37_79b9u32;
@@ -3537,7 +3555,21 @@ mod tests {
             runner.flush_batch().unwrap();
             // SAFETY: nothing runs.
             let title = unsafe { std::slice::from_raw_parts(host.cast::<u32>(), words) };
-            let wrong = (0..words).find(|&i| title[i] != model[i]);
+            most_owed = most_owed.max(runner.owing_counts().1);
+            // Now and then somebody reads a block of the card's own.
+            let asked = (next() % 97) as usize;
+            if quiet && (asked as u64) < BLOCKS / 4 {
+                let at = base + asked as u64 * BLOCK;
+                runner.bring_back(at, BLOCK).unwrap();
+                let first = asked * (BLOCK / 4) as usize;
+                let block = first..first + (BLOCK / 4) as usize;
+                assert_eq!(title[block.clone()], model[block], "asked for {asked}");
+            }
+            // What the CPU wrote is there always; what the card did, but where
+            // it is owed.
+            let owed = |i: usize| quiet && i < words / 2 && i % 2 == 1;
+            behind += u32::from((0..words).any(|i| owed(i) && title[i] != model[i]));
+            let wrong = (0..words).find(|&i| !owed(i) && title[i] != model[i]);
             assert_eq!(wrong, None, "title memory, round {rounds}");
             // Every write told of is on the card with the next look.
             if let Some(w) = uma.card_plan(&runner) {
@@ -3559,13 +3591,21 @@ mod tests {
             on_card = on_card.max(runner.blocks_owned());
         }
         assert_eq!(on_card as u64, BLOCKS, "not on the card in {rounds} rounds");
-        eprintln!("{rounds} rounds");
+        eprintln!("{rounds} rounds, in {behind} of them title memory was behind");
+        assert_eq!(quiet, behind != 0);
+        assert_eq!(quiet, most_owed != 0);
         // Its import may go at any time, and leaves title memory whole.
         assert!(uma.gpu_fill_buffer(&runner, base + 4, 4, 1234).unwrap());
         // SAFETY: the range stays committed.
         assert!(unsafe { uma.reimport_identity(&runner, base) });
         // SAFETY: nothing runs.
         assert_eq!(unsafe { ((base + 4) as *const u32).read_volatile() }, 1234);
+        model[1] = 1234;
+        // SAFETY: as above.
+        let title = unsafe { std::slice::from_raw_parts(host.cast::<u32>(), words) };
+        assert_eq!((0..words).find(|&i| title[i] != model[i]), None, "left");
+        crate::card_only::give_back(base);
+        assert_eq!(runner.owing_counts().1, 0);
         assert_eq!(runner.blocks_owned(), 0);
         assert!(!runner.is_device_lost());
         runner.free_bda_buffer(out);

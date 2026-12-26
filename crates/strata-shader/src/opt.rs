@@ -688,6 +688,9 @@ fn coalesce_bda_loads(module: &mut SsaModule) -> usize {
                 if ids.iter().any(|id| module.scalar_loads.contains(id)) {
                     module.scalar_loads.insert(vec_id);
                 }
+                if ids.iter().all(|id| module.scalar.loads.contains(id)) {
+                    module.scalar.loads.insert(vec_id);
+                }
                 out.push(crate::ssa::SsaInst {
                     id: vec_id,
                     ty: Ty::U32x4,

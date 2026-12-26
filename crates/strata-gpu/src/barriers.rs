@@ -149,7 +149,9 @@ impl BarrierCoalescer {
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::SHADER_WRITE,
             vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::UNIFORM_READ
+                | vk::AccessFlags2::SHADER_WRITE,
         );
     }
 

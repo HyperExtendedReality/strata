@@ -38,10 +38,87 @@ impl ComputeRunner {
             Some(p) => p,
             None => self.pipeline_for(spirv, None)?,
         };
-        let ext = ash::amd::shader_info::Device::new(&self.instance, &self.device);
-        let stage = vk::ShaderStageFlags::COMPUTE;
-        let mut out = DriverShader::default();
         // SAFETY: the extension is enabled and the pipeline is ours.
+        Ok(Some(unsafe {
+            self.told(pipeline, vk::ShaderStageFlags::COMPUTE)
+        }))
+    }
+
+    /// As [`Self::driver_shader`] for a pixel shader, behind a vertex shader
+    /// that gives it nothing (its inputs read as anything).
+    pub fn driver_pixel(&self, spirv: &[u32]) -> Result<Option<DriverShader>, GpuError> {
+        if !wanted() {
+            return Ok(None);
+        }
+        let vertex: Vec<u32> = strata_runtime_shaders::COMPOSE_VS_SPV
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        let formats = [vk::Format::R16G16B16A16_SFLOAT; 8];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&formats)
+            .depth_attachment_format(vk::Format::D32_SFLOAT);
+        let blends = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA); 8];
+        // SAFETY: everything made here is freed here.
+        unsafe {
+            let module = |words: &[u32]| {
+                self.device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+            };
+            let (vs, ps) = (module(&vertex)?, module(spirv)?);
+            let stage = |stage, module| {
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(stage)
+                    .module(module)
+                    .name(c"main")
+            };
+            let made = self.device.create_graphics_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&[
+                        stage(vk::ShaderStageFlags::VERTEX, vs),
+                        stage(vk::ShaderStageFlags::FRAGMENT, ps),
+                    ])
+                    .vertex_input_state(&vk::PipelineVertexInputStateCreateInfo::default())
+                    .input_assembly_state(
+                        &vk::PipelineInputAssemblyStateCreateInfo::default()
+                            .topology(vk::PrimitiveTopology::TRIANGLE_LIST),
+                    )
+                    .viewport_state(
+                        &vk::PipelineViewportStateCreateInfo::default()
+                            .viewports(&[vk::Viewport::default().width(64.0).height(64.0)])
+                            .scissors(&[vk::Rect2D::default()]),
+                    )
+                    .rasterization_state(
+                        &vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0),
+                    )
+                    .multisample_state(
+                        &vk::PipelineMultisampleStateCreateInfo::default()
+                            .rasterization_samples(vk::SampleCountFlags::TYPE_1),
+                    )
+                    .depth_stencil_state(&vk::PipelineDepthStencilStateCreateInfo::default())
+                    .color_blend_state(
+                        &vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends),
+                    )
+                    .layout(self.layout_of(&[spirv]))
+                    .push_next(&mut rendering)],
+                None,
+            );
+            self.device.destroy_shader_module(vs, None);
+            self.device.destroy_shader_module(ps, None);
+            let pipeline = made.map_err(|(_, e)| e)?[0];
+            let out = self.told(pipeline, vk::ShaderStageFlags::FRAGMENT);
+            self.device.destroy_pipeline(pipeline, None);
+            Ok(Some(out))
+        }
+    }
+
+    /// # Safety
+    /// The extension is enabled and `pipeline` alive.
+    unsafe fn told(&self, pipeline: vk::Pipeline, stage: vk::ShaderStageFlags) -> DriverShader {
+        let ext = ash::amd::shader_info::Device::new(&self.instance, &self.device);
+        let mut out = DriverShader::default();
         unsafe {
             if let Ok(s) = ext.get_shader_info_statistics(pipeline, stage) {
                 out.vgprs = s.resource_usage.num_used_vgprs;
@@ -58,7 +135,7 @@ impl ComputeRunner {
                     .to_string();
             }
         }
-        Ok(Some(out))
+        out
     }
 
     /// Runs the dispatch `times` times, each after the one before has

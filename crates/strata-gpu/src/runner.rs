@@ -1185,6 +1185,9 @@ impl ComputeRunner {
                     .shader_buffer_int64_atomics(avail_f12.shader_buffer_int64_atomics == vk::TRUE)
                     .shader_shared_int64_atomics(avail_f12.shader_shared_int64_atomics == vk::TRUE)
                     .scalar_block_layout(true)
+                    .uniform_buffer_standard_layout(
+                        avail_f12.uniform_buffer_standard_layout == vk::TRUE,
+                    )
                     .sampler_mirror_clamp_to_edge(sampler_mirror_clamp_to_edge)
                     .shader_int8(avail_f12.shader_int8 == vk::TRUE)
                     .shader_float16(avail_f12.shader_float16 == vk::TRUE)
@@ -1590,7 +1593,14 @@ impl ComputeRunner {
                 let has_shared = crate::shared_images::supported(&avail_f12, &props12);
                 if has_shared {
                     let shared = step!(crate::shared_images::SharedImages::create(
-                        &device, set_layout
+                        &device,
+                        set_layout,
+                        crate::windows::supported(
+                            props.vendor_id,
+                            &instance.get_physical_device_features(pdev),
+                            &avail_f12,
+                            &props.limits
+                        ),
                     ));
                     owned.push(OwnedInit::Shared(shared));
                 } else {
@@ -1866,6 +1876,7 @@ impl ComputeRunner {
                     has_lost_work_misses: AtomicBool::new(false),
                 };
                 runner.init_defaults()?;
+                runner.open_windows();
                 // Start the 1 Hz lock-free stall watchdog monitor thread once per process.
                 static STALL_WATCHDOG_MONITOR: std::sync::OnceLock<
                     crate::stall::StallMonitorHandle,
@@ -2537,6 +2548,57 @@ impl ComputeRunner {
     }
 
     /// The 1x1 image (storage-capable) and sampler empty slots are bound to.
+    /// Lets the translator read through the windows on memory
+    /// ([`crate::windows`]) if a read through them gives the right words.
+    fn open_windows(&self) {
+        if !self
+            .shared
+            .as_ref()
+            .is_some_and(|s| s.windows_layout != vk::PipelineLayout::null())
+        {
+            return;
+        }
+        let works = self.windows_work();
+        if matches!(works, Ok(true)) {
+            strata_shader::scalar_reads::enable();
+            eprintln!("[strata] scalar reads: constants are read once a wave");
+        } else {
+            eprintln!("[strata] scalar reads: off, the check read {works:?}");
+        }
+    }
+
+    fn windows_work(&self) -> Result<bool, GpuError> {
+        use strata_shader::scalar_reads::{CHECK_DWORDS, check_module};
+        let spirv = check_module();
+        let from = self.alloc_bda_buffer(4096)?;
+        let to = self.alloc_bda_buffer(4096)?;
+        let mut right = true;
+        // Dword addresses, as the console's.
+        for at in [0usize, 5, 1000] {
+            // SAFETY: both are mapped for 1,024 dwords and no work uses them.
+            unsafe {
+                for k in 0..CHECK_DWORDS {
+                    let word = 0x5ca1_0000 + (at + k) as u32;
+                    from.ptr.cast::<u32>().add(at + k).write_volatile(word);
+                    to.ptr.cast::<u32>().add(k).write_volatile(0);
+                }
+            }
+            let push: Vec<u8> = [from.bda + 4 * at as u64, to.bda]
+                .iter()
+                .flat_map(|a| a.to_le_bytes())
+                .collect();
+            self.dispatch_spirv(&spirv, &push, [1, 1, 1])?;
+            for (k, word) in [1u32, 2, 3, 4, 0].into_iter().enumerate() {
+                // SAFETY: as above; the dispatch has finished.
+                let got = unsafe { to.ptr.cast::<u32>().add(k).read_volatile() };
+                right &= got == 0x5ca1_0000 + at as u32 + word;
+            }
+        }
+        self.free_bda_buffer(from);
+        self.free_bda_buffer(to);
+        Ok(right)
+    }
+
     fn init_defaults(&mut self) -> Result<(), GpuError> {
         let img = self.create_image_2d(
             vk::Format::R8G8B8A8_UNORM,
@@ -2607,6 +2669,14 @@ impl ComputeRunner {
                 &self.device,
                 [d2.view, d3.view, self.default_cube_view, array],
             );
+        }
+        if let Some(s) = &self.shared
+            && s.windows_layout != vk::PipelineLayout::null()
+        {
+            // It lives as long as the device.
+            let from =
+                self.alloc_bda_buffer_with_usage(256, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+            s.windows.write(&self.device, from.buffer, from.bda);
         }
         // Pre-allocate a persistent descriptor set for image-less dispatches
         // and draws so they bypass descriptor-cache hashing, locking, and
@@ -2939,6 +3009,14 @@ impl ComputeRunner {
     pub(crate) fn layout_of(&self, modules: &[&[u32]]) -> vk::PipelineLayout {
         match &self.shared {
             Some(s)
+                if s.windows_layout != vk::PipelineLayout::null()
+                    && modules
+                        .iter()
+                        .any(|m| strata_shader::scalar_reads::uses_windows(m)) =>
+            {
+                s.windows_layout
+            }
+            Some(s)
                 if modules
                     .iter()
                     .any(|m| strata_shader::spirv::uses_shared_images(m)) =>
@@ -2962,8 +3040,11 @@ impl ComputeRunner {
         set: vk::DescriptorSet,
     ) {
         let (layout, sets, n) = match &self.shared {
-            Some(s) => (s.pipe_layout, [set, s.set], 2),
-            None => (self.pipe_layout, [set; 2], 1),
+            Some(s) if s.windows_layout != vk::PipelineLayout::null() => {
+                (s.windows_layout, [set, s.set, s.windows.set], 3)
+            }
+            Some(s) => (s.pipe_layout, [set, s.set, s.set], 2),
+            None => (self.pipe_layout, [set; 3], 1),
         };
         // SAFETY: forwarded from the caller.
         unsafe {
@@ -3989,7 +4070,9 @@ impl ComputeRunner {
                     .src_access_mask(vk::AccessFlags2::HOST_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .dst_access_mask(
-                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::UNIFORM_READ
+                            | vk::AccessFlags2::SHADER_WRITE,
                     )];
                 self.device.cmd_pipeline_barrier2(
                     cmd,
@@ -4023,7 +4106,9 @@ impl ComputeRunner {
                         .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
                         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                         .dst_access_mask(
-                            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                            vk::AccessFlags2::SHADER_READ
+                                | vk::AccessFlags2::UNIFORM_READ
+                                | vk::AccessFlags2::SHADER_WRITE,
                         )];
                     self.device.cmd_pipeline_barrier2(
                         cmd,
@@ -4242,7 +4327,11 @@ impl ComputeRunner {
                 )
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::UNIFORM_READ
+                        | vk::AccessFlags2::SHADER_WRITE,
+                )];
             let mut bound = None;
             for &(pipeline, push, groups) in list {
                 dev.cmd_pipeline_barrier2(
@@ -4317,7 +4406,9 @@ impl ComputeRunner {
                             .src_access_mask(src_access)
                             .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                             .dst_access_mask(
-                                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                                vk::AccessFlags2::SHADER_READ
+                                    | vk::AccessFlags2::UNIFORM_READ
+                                    | vk::AccessFlags2::SHADER_WRITE,
                             )];
                         dev.cmd_pipeline_barrier2(
                             cmd,
@@ -4375,7 +4466,9 @@ impl ComputeRunner {
                     .src_access_mask(src_access)
                     .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .dst_access_mask(
-                        vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                        vk::AccessFlags2::SHADER_READ
+                            | vk::AccessFlags2::UNIFORM_READ
+                            | vk::AccessFlags2::SHADER_WRITE,
                     )];
                 dev.cmd_pipeline_barrier2(
                     cmd,
@@ -4557,6 +4650,7 @@ impl ComputeRunner {
                                 )
                                 .dst_access_mask(
                                     vk::AccessFlags2::SHADER_READ
+                                        | vk::AccessFlags2::UNIFORM_READ
                                         | vk::AccessFlags2::SHADER_WRITE
                                         | vk::AccessFlags2::INDIRECT_COMMAND_READ,
                                 )];
@@ -4619,6 +4713,7 @@ impl ComputeRunner {
                             )
                             .dst_access_mask(
                                 vk::AccessFlags2::SHADER_READ
+                                    | vk::AccessFlags2::UNIFORM_READ
                                     | vk::AccessFlags2::SHADER_WRITE
                                     | vk::AccessFlags2::INDIRECT_COMMAND_READ,
                             )];

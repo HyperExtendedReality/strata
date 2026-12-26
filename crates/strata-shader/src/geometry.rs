@@ -2022,6 +2022,7 @@ pub fn emit_mesh_emu_vs_spirv(param_locations: &[u8]) -> Vec<u32> {
         const_f32: crate::fast_hash::HashMap::default(),
         non_uniform_values: std::collections::BTreeSet::new(),
         scalar_loads: std::collections::BTreeSet::new(),
+        scalar: Default::default(),
         from_code: Default::default(),
         from_code_slots: Default::default(),
         request_ops: Vec::new(),

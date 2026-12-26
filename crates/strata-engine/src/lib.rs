@@ -7,6 +7,7 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 #![allow(dead_code, clippy::missing_safety_doc)]
 
+mod buffer_kinds;
 mod callhook;
 mod detour;
 mod frame_batch_take;
@@ -108,6 +109,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> Option<u32> {
     // SAFETY: the caller's promise. The water order compares the lock that the
     // spin fixes replace.
     unsafe {
+        buffer_kinds::install(hash, base);
         view_guard::install(hash, base);
         water_order::install(hash, base, size);
     }
@@ -187,6 +189,8 @@ mod tests {
             },
             frame: || 0,
             tls_index: None,
+            card_buffer: |_, _| {},
+            buffer_gone: |_| {},
         });
         // SAFETY: nothing runs this copy.
         assert_eq!(unsafe { install(&hash, base, size) }, Some(0));

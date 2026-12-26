@@ -703,6 +703,8 @@ pub struct SsaModule {
     /// for the whole console wave ([`crate::spirv::emit_spirv`] says so to
     /// the driver).
     pub scalar_loads: BTreeSet<ValueId>,
+    /// What [`crate::scalar_reads`] needs to know of the program.
+    pub scalar: crate::scalar_reads::Notes,
     /// Values that may be made from the program's own address
     /// (`s_getpc_b64`), while the module is built, and the local variables
     /// they were put in ([`Self::follow_code_address`]).
@@ -1016,6 +1018,7 @@ impl SsaModule {
             const_f32: HashMap::default(),
             non_uniform_values: BTreeSet::new(),
             scalar_loads: BTreeSet::new(),
+            scalar: Default::default(),
             from_code: Default::default(),
             from_code_slots: Default::default(),
             request_ops: Vec::new(),
@@ -7264,6 +7267,7 @@ impl Builder {
                         },
                     );
                     b.m.scalar_loads.insert(loaded);
+                    b.m.scalar.loads.insert(loaded);
                     if *count == 1 {
                         b.write_scalar(*dst, loaded);
                     } else {
@@ -7287,6 +7291,7 @@ impl Builder {
                             },
                         );
                         b.m.scalar_loads.insert(loaded);
+                        b.m.scalar.loads.insert(loaded);
                         for k in 0..4u8 {
                             let lane = b.m.emit(blk, Ty::U32, SsaOp::ExtractLane(loaded, k));
                             b.write_scalar(*dst + chunk * 4 + k, lane);
@@ -8111,6 +8116,7 @@ impl Builder {
                             },
                         );
                         b.m.scalar_loads.insert(loaded);
+                        b.m.scalar.loads.insert(loaded);
                         for i in 0..row {
                             let blk = b.cur_block;
                             let dword = if row == 4 {

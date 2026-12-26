@@ -26,6 +26,12 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
         "main",
         "compute",
     ),
+    (
+        "card_back_merge.slang",
+        "card_back_merge.spv",
+        "main",
+        "compute",
+    ),
     ("detile.slang", "detile.spv", "main", "compute"),
     ("table_retile.slang", "table_retile.spv", "main", "compute"),
     ("bvh_oracle.slang", "bvh_oracle.spv", "main", "compute"),

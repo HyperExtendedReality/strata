@@ -120,6 +120,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_MESH_STREAM`: `0` lets the CPU reserve each emulated indirect mesh draw's memory for a guessed group count (at least 512), not the GPU for the real one.
 - `STRATA_CLAMP_AHEAD`: `1` lets the clamp of each classic indirect draw join the group of work recorded ahead of the render pass, as the mesh draws' clamps do; by default it is recorded right before the draw, ending the pass.
 - `STRATA_MESH_AHEAD`: `0` records each emulated mesh draw's passes right before it, not grouped ahead of the render pass.
+- `STRATA_SCALAR_READS`: `0`: constants and descriptors are read through pointers, a read a lane (AMD on Windows; default: once a wave, through uniform buffers over all of memory).
 - `STRATA_PER_LANE_LOADS`: `1` does not pass the results of scalar loads through the first lane (compute and mesh programs of wave64; for comparing register use).
 - `STRATA_MINMAX_NONZERO`: Enable min/max non-zero clamping.
 - `STRATA_LDS_BOUNDS`: Enable LDS bounds checking.
@@ -457,11 +458,13 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_LIT_E5_AS_R32`: Tests only: that shader reads its RGB9E5 images as R32 floats (any value).
 - `STRATA_LIT_MASK`: Tests only: the colour channels it writes, as a decimal mask of 4 bits a target (default `255`).
 - `STRATA_STORE_MARKS`: `0` compares everything shaders may have written in blocks on the card; by default the few compute shaders that name the most get a variant that marks the blocks it stores to, and only those are compared.
+- `STRATA_BUFFER_KINDS`: `0` leaves the title's functions that create and release buffers alone; Strata is then not told which buffers only the graphics card uses (see `STRATA_CARD_ONLY`).
 - `STRATA_CARD_BACK_ALL`: `1` compares everything shaders have written and not yet sent back before a block the title wrote is sent to the card again; by default only the blocks sent again are compared there, the rest with the batch.
 - `STRATA_COPY_GROUPS`: Copies, fills and updates known to be apart (the writes of one label, card home's block copies, the pieces of one title fill) wait once for all of them, and the compare that sends card writes back waits only with its own barriers (default on; `0` waits before each). A copy that touches what another of its group wrote still waits.
 - `STRATA_CARD_HOME`: `0` keeps title memory the shaders read in main memory; by default 64 KiB blocks that are read and not changed live in the card's memory, at the same address (`strata_gpu::card_home`).
 - `STRATA_CARD_HOME_MB`: The most card memory those blocks take (default 1024).
 - `STRATA_CARD_HOME_WRITES`: `0` keeps blocks that shaders write in title memory (no card copy, no compare at each batch's end); to measure what that compare costs against reading them over the bus.
+- `STRATA_CARD_ONLY`: `0` sends everything shaders write back to title memory with its batch; by default what they write to memory only the graphics card uses stays on the card until the block leaves it or the title writes there.
 - `STRATA_CS_CAPTURE`: Tests only: folder of a draw capture whose compute program `compute_capture` runs again.
 - `STRATA_CS_CARD`: Tests only: `1` puts the buffers `compute_capture` reads in the card's memory instead of the PC's.
 - `STRATA_CS_SHADER`: Tests only: part of the file name of the program `compute_capture` runs.

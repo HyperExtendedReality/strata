@@ -9,6 +9,10 @@
 //! Writers name ranges before they are recorded ([`written`]); the blocks
 //! among them that live on the card are looked up when the batch closes, so a
 //! block that moved meanwhile is taken where it is.
+//!
+//! Blocks of memory only the card uses ([`crate::card_only`]) are owed instead
+//! ([`Owing`]): they go back when they leave the card or the title writes to
+//! them.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -56,8 +60,61 @@ pub struct CardBack {
     /// much of it was told. In memory the CPU reads.
     changed: std::sync::OnceLock<KeptBuffer>,
     told: std::sync::atomic::AtomicU32,
+    merge: std::sync::OnceLock<vk::Pipeline>,
+    owing: std::sync::Mutex<Owing>,
+    /// Changes of `owned`.
+    owned_changes: AtomicU64,
     /// By the shader that named them: blocks to compare, since last told.
     writers: std::sync::Mutex<HashMap<u64, u64>>,
+}
+
+/// Blocks whose writes wait on the card, as the title does not read them
+/// there ([`crate::card_only`]). By the address of the card's copy.
+#[derive(Default)]
+struct Owing {
+    /// The owned blocks only the card uses, with their title addresses, as of
+    /// `at` (changes of what the title said, changes of what is owned).
+    quiet: HashMap<u64, Vec<u64>>,
+    at: Option<(u64, u64)>,
+    owed: HashMap<u64, Owed>,
+    /// Blocks (by their import) somebody's CPU read or wrote after all: sent
+    /// back with each batch.
+    loud: std::collections::HashSet<u64>,
+    /// Owed ones to send back with the next batch.
+    wanted: Vec<u64>,
+}
+
+struct Owed {
+    pair: Pair,
+    va: Vec<u64>,
+    /// Its memory was given back: what was written is nobody's.
+    dead: bool,
+}
+
+impl Owing {
+    fn defers(&self, card: u64, title: u64) -> bool {
+        self.quiet.contains_key(&card) && !self.loud.contains(&title)
+    }
+
+    fn owe(&mut self, pair: Pair) {
+        let va = self.quiet.get(&pair[0]).cloned().unwrap_or_default();
+        crate::card_only::set_behind(&va, true);
+        let new = Owed {
+            pair,
+            va,
+            dead: false,
+        };
+        if let Some(old) = self.owed.insert(pair[0], new) {
+            crate::card_only::set_behind(&old.va, false);
+        }
+    }
+
+    /// `card` is owed no more; its block where there is something to send.
+    fn settle(&mut self, card: u64) -> Option<Pair> {
+        let o = self.owed.remove(&card)?;
+        crate::card_only::set_behind(&o.va, false);
+        (!o.dead).then_some(o.pair)
+    }
 }
 
 impl CardBack {
@@ -112,6 +169,15 @@ static BLOCKS: AtomicU64 = AtomicU64::new(0);
 /// ([`counts`]'s) being a batch's end.
 static AT_LABEL: AtomicU64 = AtomicU64::new(0);
 static BEFORE_COPY: AtomicU64 = AtomicU64::new(0);
+/// Blocks left owed by a batch, and sent back later.
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static MERGED: AtomicU64 = AtomicU64::new(0);
+
+/// `(blocks not sent back with their batch, sent back later)` since last
+/// asked.
+pub(crate) fn deferred() -> (u64, u64) {
+    (DEFERRED.swap(0, Relaxed), MERGED.swap(0, Relaxed))
+}
 
 /// `(at labels, before a copy)` compares since last asked.
 pub(crate) fn causes() -> (u64, u64) {
@@ -350,6 +416,14 @@ impl ComputeRunner {
             .collect();
         match self.pipeline_for_now(&words, None) {
             Ok(p) => {
+                // (Without it nothing is left owed.)
+                let merge: Vec<u32> = strata_runtime_shaders::CARD_BACK_MERGE_SPV
+                    .chunks_exact(4)
+                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                    .collect();
+                if let Ok(m) = self.pipeline_for_now(&merge, None) {
+                    let _ = self.card_back.merge.set(m);
+                }
                 let _ = self.card_back.pipeline.set(p);
                 true
             }
@@ -359,6 +433,7 @@ impl ComputeRunner {
 
     pub(crate) fn own_block(&self, block: u64, pair: Pair) {
         let mut owned = self.owned();
+        self.card_back.owned_changes.fetch_add(1, Relaxed);
         if owned.insert(block, pair).is_none() {
             *self
                 .slots()
@@ -369,11 +444,106 @@ impl ComputeRunner {
 
     pub(crate) fn disown_block(&self, block: u64) {
         let mut owned = self.owned();
-        if owned.remove(&block).is_some()
-            && let Some(n) = self.slots().get_mut(&crate::store_marks::slot(block))
-        {
-            *n -= 1;
+        self.card_back.owned_changes.fetch_add(1, Relaxed);
+        if let Some(pair) = owned.remove(&block) {
+            if let Some(n) = self.slots().get_mut(&crate::store_marks::slot(block)) {
+                *n -= 1;
+            }
+            self.owing().settle(pair[0]);
         }
+    }
+
+    fn owing(&self) -> std::sync::MutexGuard<'_, Owing> {
+        self.card_back
+            .owing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Self::owing`] as the title's memory is now.
+    fn owing_now(&self, owned: &BTreeMap<u64, Pair>) -> std::sync::MutexGuard<'_, Owing> {
+        use crate::card_only;
+        let mut o = self.owing();
+        if self.card_back.merge.get().is_none() {
+            return o;
+        }
+        let at = (
+            card_only::changes(),
+            self.card_back.owned_changes.load(Relaxed),
+        );
+        if o.at == Some(at) {
+            return o;
+        }
+        o.at = Some(at);
+        for (start, end) in card_only::gone() {
+            for p in owned.range(start & !0xffff..end).map(|(_, p)| p) {
+                o.loud.remove(&p[2]);
+                if let Some(owed) = o.owed.get_mut(&p[0])
+                    && !owed.dead
+                {
+                    owed.dead = true;
+                    card_only::set_behind(&std::mem::take(&mut owed.va), false);
+                }
+            }
+        }
+        let mut shown: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (&va, p) in owned {
+            shown.entry(p[0]).or_default().push(va);
+        }
+        shown.retain(|_, va| card_only::block(va));
+        o.quiet = shown;
+        o
+    }
+
+    /// The CPU is about to read `[va, va + len)`: of what shaders wrote there
+    /// and is owed, true; those blocks go back with every batch from now.
+    pub fn cpu_wants(&self, va: u64, len: u64) -> bool {
+        if !crate::card_only::behind(va, len) {
+            return false;
+        }
+        let blocks = va & !(crate::card_home::BLOCK - 1)..va.saturating_add(len);
+        let cards: Vec<Pair> = self.owned().range(blocks).map(|(_, p)| *p).collect();
+        let mut o = self.owing();
+        let mut any = false;
+        for p in cards {
+            if o.owed.get(&p[0]).is_some_and(|o| !o.dead) {
+                any = true;
+                if o.loud.insert(p[2]) {
+                    o.wanted.push(p[0]);
+                }
+            }
+        }
+        any
+    }
+
+    /// [`Self::cpu_wants`], and brings them back before it returns.
+    pub fn bring_back(&self, va: u64, len: u64) -> Result<(), GpuError> {
+        if !self.cpu_wants(va, len) {
+            return Ok(());
+        }
+        let wanted: Vec<Entry> = {
+            let mut o = self.owing();
+            let cards = std::mem::take(&mut o.wanted);
+            let owed = cards.into_iter().filter_map(|c| o.settle(c));
+            owed.map(|[a, b, c]| [a, b, c, 0]).collect()
+        };
+        let batch = self.open_batch_always();
+        self.record_back_now(&wanted, false)?;
+        self.flush_batch()?;
+        drop(batch);
+        Ok(())
+    }
+
+    /// `(blocks only the card uses, of them owed, read or written by a CPU
+    /// after all)`.
+    pub(crate) fn owing_counts(&self) -> (usize, usize, usize) {
+        let o = self.owing();
+        (o.quiet.len(), o.owed.len(), o.loud.len())
+    }
+
+    /// Whether title memory may be behind the copy at `card` for now.
+    pub(crate) fn owes(&self, card: u64) -> bool {
+        self.owing().owed.contains_key(&card)
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<usize, u16>> {
@@ -419,14 +589,38 @@ impl ComputeRunner {
     /// The blocks to compare now ([`take_ranges`]).
     fn blocks_to_send_back(&self, ops: Option<usize>) -> Vec<Entry> {
         let owned = self.owned();
-        self.written(|w| {
+        let mut all = self.written(|w| {
             let mut whole = take_ranges(&mut w.whole, ops);
             let marked = take_ranges(&mut w.marked, ops);
             if std::mem::take(&mut w.anywhere) {
                 whole = vec![(0, u64::MAX)];
             }
             entries(&owned, whole, &marked, self.marks_made(), &self.slots())
-        })
+        });
+        let mut o = self.owing_now(&owned);
+        if o.quiet.is_empty() && o.owed.is_empty() {
+            return all;
+        }
+        let before = all.len();
+        all.retain_mut(|e| {
+            if o.defers(e[0], e[2]) {
+                o.owe([e[0], e[1], e[2]]);
+                return false;
+            }
+            // Its own mark says nothing of what was owed before.
+            if o.owed.contains_key(&e[0]) {
+                o.settle(e[0]);
+                e[3] = 0;
+            }
+            true
+        });
+        DEFERRED.fetch_add((before - all.len()) as u64, Relaxed);
+        for card in std::mem::take(&mut o.wanted) {
+            if let Some([a, b, c]) = o.settle(card) {
+                all.push([a, b, c, 0]);
+            }
+        }
+        all
     }
 
     fn marks_made(&self) -> u64 {
@@ -460,9 +654,19 @@ impl ComputeRunner {
 
     /// # Safety
     /// `cmd` is recording outside a render pass; `list` lives until it ran.
-    unsafe fn record_card_back(&self, cmd: vk::CommandBuffer, list: &BdaBuffer, pairs: &[Entry]) {
-        let (Some(&pipeline), Some(KeptBuffer(changed))) =
-            (self.card_back.pipeline.get(), self.card_back.changed.get())
+    unsafe fn record_card_back(
+        &self,
+        cmd: vk::CommandBuffer,
+        list: &BdaBuffer,
+        pairs: &[Entry],
+        merge: bool,
+    ) {
+        let pipeline = if merge {
+            self.card_back.merge.get()
+        } else {
+            self.card_back.pipeline.get()
+        };
+        let (Some(&pipeline), Some(KeptBuffer(changed))) = (pipeline, self.card_back.changed.get())
         else {
             return;
         };
@@ -485,6 +689,7 @@ impl ComputeRunner {
                 )
                 .dst_access_mask(
                     vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::UNIFORM_READ
                         | vk::AccessFlags2::SHADER_WRITE
                         | vk::AccessFlags2::TRANSFER_WRITE,
                 ),
@@ -494,7 +699,11 @@ impl ComputeRunner {
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE),
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::UNIFORM_READ
+                        | vk::AccessFlags2::SHADER_WRITE,
+                ),
         );
         let picked = barrier(
             vk::MemoryBarrier2::default()
@@ -505,7 +714,9 @@ impl ComputeRunner {
                         | vk::PipelineStageFlags2::DRAW_INDIRECT,
                 )
                 .dst_access_mask(
-                    vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                    vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::UNIFORM_READ
+                        | vk::AccessFlags2::INDIRECT_COMMAND_READ,
                 ),
         );
         let after = barrier(
@@ -584,10 +795,10 @@ impl ComputeRunner {
                 if let Some(stamps) = stamps {
                     let label = crate::gpu_times::named("card back");
                     crate::gpu_times::mark_as(&self.device, stamps, cmd, label);
-                    self.record_card_back(cmd, &list, &pairs);
+                    self.record_card_back(cmd, &list, &pairs, false);
                     crate::gpu_times::mark(&self.device, stamps, cmd, true);
                 } else {
-                    self.record_card_back(cmd, &list, &pairs);
+                    self.record_card_back(cmd, &list, &pairs, false);
                 }
                 self.device.end_command_buffer(cmd)?;
                 Ok((cmd, list))
@@ -617,7 +828,7 @@ impl ComputeRunner {
         let ops = back_again_after_labels().then(|| self.pending_ops());
         let pairs = self.blocks_to_send_back(ops);
         AT_LABEL.fetch_add(u64::from(!pairs.is_empty()), Relaxed);
-        self.record_back_now(&pairs)
+        self.record_back_now(&pairs, false)
     }
 
     /// As [`Self::card_back_now`] for the blocks with a card copy at one of
@@ -625,20 +836,55 @@ impl ComputeRunner {
     /// batch's end, which is before anyone can see that the batch ran.
     /// (All of them here cost a compare for every list that sent a block
     /// again: run G295, `card back` 20 ms of GPU time a frame.)
-    pub(crate) fn card_back_of(&self, cards: &[u64]) -> Result<(), GpuError> {
-        if !self.has_unsent() {
-            return Ok(());
-        }
-        let pairs = if all_back_on_send() {
+    ///
+    /// What is owed of them goes too, but where the title wrote since.
+    /// `title_wrote`: it did, and may read there as well.
+    pub(crate) fn card_back_of(&self, cards: &[u64], title_wrote: bool) -> Result<(), GpuError> {
+        let mut pairs = if !self.has_unsent() {
+            Vec::new()
+        } else if all_back_on_send() {
             self.blocks_to_send_back(Some(self.pending_ops()))
         } else {
             self.blocks_unsent_among(cards)
         };
-        BEFORE_COPY.fetch_add(u64::from(!pairs.is_empty()), Relaxed);
-        self.record_back_now(&pairs)
+        let mut owed: Vec<Entry> = Vec::new();
+        {
+            let owned = self.owned();
+            let mut o = self.owing_now(&owned);
+            pairs.retain(|e| {
+                let defers = o.defers(e[0], e[2]);
+                if defers {
+                    owed.push([e[0], e[1], e[2], 0]);
+                }
+                !defers
+            });
+            for &card in cards {
+                let title = o.owed.get(&card).map(|o| o.pair[2]);
+                if let Some([a, b, c]) = o.settle(card) {
+                    owed.push([a, b, c, 0]);
+                }
+                if title_wrote
+                    && let Some(title) = title
+                    && o.quiet.contains_key(&card)
+                {
+                    o.loud.insert(title);
+                }
+            }
+        }
+        owed.sort_unstable();
+        owed.dedup();
+        BEFORE_COPY.fetch_add(u64::from(!pairs.is_empty() || !owed.is_empty()), Relaxed);
+        MERGED.fetch_add(owed.len() as u64, Relaxed);
+        self.record_back_now(&pairs, false)?;
+        if owed.is_empty() {
+            return Ok(());
+        }
+        // (A block may leave with no batch open.)
+        let _batch = self.open_batch_always();
+        self.record_back_now(&owed, true)
     }
 
-    fn record_back_now(&self, pairs: &[Entry]) -> Result<(), GpuError> {
+    fn record_back_now(&self, pairs: &[Entry], merge: bool) -> Result<(), GpuError> {
         if pairs.is_empty() {
             return Ok(());
         }
@@ -649,7 +895,7 @@ impl ComputeRunner {
             // SAFETY: the pool lock is held; the list is kept while pending.
             self.deferrable(|| unsafe {
                 self.record_transfer_in_batch(crate::batch::Transfer::OwnBarriers, |_, cmd| {
-                    self.record_card_back(cmd, &list, pairs);
+                    self.record_card_back(cmd, &list, pairs, merge);
                 })
             })
         };
@@ -741,7 +987,11 @@ mod gpu_tests {
         // One word, two of a piece, a whole piece, the last word of a block
         // and the first of the next, and a run over many waves.
         let changes = [1, 4096, 4098, 8192, 8193, 8194, 8195, 16383, 16384];
-        for i in changes.into_iter().chain(20_000..21_000).chain([WORDS - 1]) {
+        // And vertices, of which every fourth word stays, or three do.
+        let vertices = (24_576..28_672).filter(|i| i % 4 != 3);
+        let vertices = vertices.chain((28_672..32_768).filter(|i| i % 4 == 1));
+        let runs = (20_000..21_000).chain(vertices).chain([WORDS - 1]);
+        for i in changes.into_iter().chain(runs) {
             c[i] = 0x5000_0000 + i as u32;
             expected[i] = c[i];
         }
@@ -756,7 +1006,7 @@ mod gpu_tests {
             .collect();
         for round in 0..2 {
             let batch = runner.open_batch_always();
-            runner.record_back_now(&pairs).unwrap();
+            runner.record_back_now(&pairs, false).unwrap();
             drop(batch);
             runner.flush_batch().unwrap();
             runner.wait_in_flight().unwrap();
@@ -774,6 +1024,82 @@ mod gpu_tests {
                 runner.changed_bytes(),
                 if round == 0 { pieces * 16 } else { 0 }
             );
+        }
+        for b in [card, was, title] {
+            runner.free_bda_buffer(b);
+        }
+    }
+
+    /// What a compare costs by which words of its blocks changed (as
+    /// [`cost_of_a_compare`]): a vertex with one word that stays goes over
+    /// the bus in more pieces than a whole one.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_a_compare_by_pattern() {
+        const BLOCKS: u64 = 336; // 21 MiB
+        const WORDS: usize = (BLOCKS << 16) as usize / 4;
+        const TIMES: usize = 16;
+        type Changed = fn(usize) -> bool;
+        let patterns: [(&str, Changed); 8] = [
+            ("nothing", |_| false),
+            ("all", |_| true),
+            ("3 words of 4", |i| i % 4 != 3),
+            ("2 words of 4", |i| i % 4 < 2),
+            ("1 word of 4", |i| i % 4 == 0),
+            ("7 words of 9", |i| i % 9 < 7),
+            ("4 words of 16", |i| i % 16 < 4),
+            ("random halves", |i| {
+                (i as u32).wrapping_mul(0x9E37_79B1) >> 31 == 0
+            }),
+        ];
+        let runner = ComputeRunner::new().unwrap();
+        assert!(runner.can_send_back());
+        let local = || runner.alloc_vram_bda_buffer(BLOCKS << 16, &[]).unwrap();
+        let (card, was) = (local(), local());
+        let title = runner.alloc_bda_buffer(BLOCKS << 16).unwrap();
+        let pairs: Vec<super::Entry> = (0..BLOCKS)
+            .map(|b| {
+                let [c, w, t] = [card.bda, was.bda, title.bda].map(|a| a + (b << 16));
+                [c, w, t, 0]
+            })
+            .collect();
+        for (what, changed) in patterns {
+            // Two versions of the blocks, in turn.
+            let versions: Vec<_> = (0..2u32)
+                .map(|v| {
+                    let words: Vec<u8> = (0..WORDS)
+                        .flat_map(|i| if changed(i) { v } else { 9 }.to_le_bytes())
+                        .collect();
+                    runner.alloc_vram_bda_buffer(BLOCKS << 16, &words).unwrap()
+                })
+                .collect();
+            let run = |compare: bool| {
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    let start = std::time::Instant::now();
+                    let batch = runner.open_batch_always();
+                    for n in 0..TIMES {
+                        let whole = [(0, 0, BLOCKS << 16)];
+                        runner
+                            .copy_buffer_regions(versions[n % 2].buffer, card.buffer, &whole)
+                            .unwrap();
+                        if compare {
+                            runner.record_back_now(&pairs, false).unwrap();
+                        }
+                    }
+                    drop(batch);
+                    runner.flush_batch().unwrap();
+                    runner.wait_in_flight().unwrap();
+                    best = best.min(start.elapsed().as_secs_f64() * 1000.0 / TIMES as f64);
+                }
+                best
+            };
+            let without = run(false);
+            let ms = run(true) - without;
+            eprintln!("21 MiB, {what} changed: {ms:.3} ms a compare");
+            for b in versions {
+                runner.free_bda_buffer(b);
+            }
         }
         for b in [card, was, title] {
             runner.free_bda_buffer(b);
@@ -938,7 +1264,7 @@ mod gpu_tests {
                             runner.fill_buffer(card.buffer, 0, len, n).unwrap();
                         }
                         if compare {
-                            runner.record_back_now(&pairs).unwrap();
+                            runner.record_back_now(&pairs, false).unwrap();
                         }
                     }
                     drop(batch);
@@ -967,7 +1293,7 @@ mod gpu_tests {
             let start = std::time::Instant::now();
             let batch = runner.open_batch_always();
             for _ in 0..TIMES {
-                runner.record_back_now(&clear).unwrap();
+                runner.record_back_now(&clear, false).unwrap();
             }
             drop(batch);
             runner.flush_batch().unwrap();

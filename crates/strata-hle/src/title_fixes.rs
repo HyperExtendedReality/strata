@@ -120,6 +120,8 @@ fn engine(base: usize, size: usize) {
         log: crate::crash::log_line,
         frame: || crate::thunks::frame_counts().0,
         tls_index: crate::tls::title_index(),
+        card_buffer: strata_gpu::card_only::take,
+        buffer_gone: strata_gpu::card_only::give_back,
     });
     // SAFETY: the title's mapped image; none of its code has run.
     let placed = unsafe { strata_engine::install(hash, base, size) };

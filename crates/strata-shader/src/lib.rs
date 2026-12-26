@@ -43,6 +43,7 @@ pub mod rect;
 pub mod resource;
 pub mod sampler;
 pub mod scalar_index;
+pub mod scalar_reads;
 pub mod simplify;
 pub mod spill;
 pub mod spirv;

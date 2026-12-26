@@ -201,6 +201,7 @@ const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 // Capabilities
 const CAP_SHADER: u32 = 1;
 const CAP_INT64: u32 = 11;
+const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_INT64_ATOMICS: u32 = 12;
 /// `SPV_EXT_shader_image_int64`: `R64ui` storage images.
 pub const CAP_INT64_IMAGE_EXT: u32 = 5016;
@@ -517,6 +518,125 @@ pub fn float_control_modes(mode: u32) -> Vec<(u32, u32, u32)> {
     out
 }
 
+/// All of memory as uniform buffers ([`crate::scalar_reads`]): the ids a
+/// module that reads through them declares.
+struct Windows {
+    var: u32,
+    dwords: u32,
+    block: u32,
+    blocks: u32,
+    ptr_blocks: u32,
+    ptr_u32: u32,
+    length: u32,
+    count: u32,
+    /// The shift that gives a window from an address, masks for the window
+    /// and for the byte in it, and the numbers from 0 to 3.
+    shift: u32,
+    window_mask: u32,
+    byte_mask: u32,
+    small: [u32; 4],
+}
+
+impl Windows {
+    fn new(w: &mut Writer) -> Self {
+        w.inst(OP_CAPABILITY, &[CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING]);
+        Self {
+            var: w.id(),
+            dwords: w.id(),
+            block: w.id(),
+            blocks: w.id(),
+            ptr_blocks: w.id(),
+            ptr_u32: w.id(),
+            length: w.id(),
+            count: w.id(),
+            shift: w.id(),
+            window_mask: w.id(),
+            byte_mask: w.id(),
+            small: std::array::from_fn(|_| w.id()),
+        }
+    }
+
+    fn decorate(&self, w: &mut Writer) {
+        w.inst(OP_DECORATE, &[self.dwords, DEC_ARRAY_STRIDE, 4]);
+        w.inst(OP_DECORATE, &[self.block, DEC_BLOCK]);
+        w.inst(OP_MEMBER_DECORATE, &[self.block, 0, DEC_OFFSET, 0]);
+        w.inst(
+            OP_DECORATE,
+            &[
+                self.var,
+                DEC_DESCRIPTOR_SET,
+                crate::scalar_reads::WINDOW_SET,
+            ],
+        );
+        w.inst(OP_DECORATE, &[self.var, DEC_BINDING, 0]);
+    }
+
+    fn declare(&self, w: &mut Writer, t_u32: u32, t_u64: u32) {
+        use crate::scalar_reads::{WINDOW_BITS, WINDOWS};
+        // Two windows' worth, less the last 16 bytes: a buffer's length has 32 bits.
+        w.inst(OP_CONSTANT, &[t_u32, self.length, 0x3fff_fffc]);
+        w.inst(OP_CONSTANT, &[t_u32, self.count, WINDOWS]);
+        w.inst(OP_CONSTANT, &[t_u64, self.shift, WINDOW_BITS, 0]);
+        w.inst(OP_CONSTANT, &[t_u32, self.window_mask, WINDOWS - 1]);
+        w.inst(
+            OP_CONSTANT,
+            &[t_u32, self.byte_mask, (1 << WINDOW_BITS) - 1],
+        );
+        for (n, &id) in (0..).zip(&self.small) {
+            w.inst(OP_CONSTANT, &[t_u32, id, n]);
+        }
+        w.inst(OP_TYPE_ARRAY, &[self.dwords, t_u32, self.length]);
+        w.inst(OP_TYPE_STRUCT, &[self.block, self.dwords]);
+        w.inst(OP_TYPE_ARRAY, &[self.blocks, self.block, self.count]);
+        w.inst(OP_TYPE_POINTER, &[self.ptr_blocks, SC_UNIFORM, self.blocks]);
+        w.inst(OP_TYPE_POINTER, &[self.ptr_u32, SC_UNIFORM, t_u32]);
+        w.inst(OP_VARIABLE, &[self.ptr_blocks, self.var, SC_UNIFORM]);
+    }
+
+    /// The dword at address `ea`, or the four there.
+    fn read(
+        &self,
+        w: &mut Writer,
+        t_u32: u32,
+        t_u64: u32,
+        t_uvec4: u32,
+        ea: u32,
+        four: bool,
+    ) -> u32 {
+        let mut op = |code: u16, ty: u32, args: &[u32]| {
+            let id = w.id();
+            let mut all = vec![ty, id];
+            all.extend(args);
+            w.inst(code, &all);
+            id
+        };
+        let low = op(OP_U_CONVERT, t_u32, &[ea]);
+        let byte = op(OP_BITWISE_AND, t_u32, &[low, self.byte_mask]);
+        let at = op(OP_SHIFT_RIGHT_LOGICAL, t_u32, &[byte, self.small[2]]);
+        let high = op(OP_SHIFT_RIGHT_LOGICAL, t_u64, &[ea, self.shift]);
+        let high = op(OP_U_CONVERT, t_u32, &[high]);
+        let window = op(OP_BITWISE_AND, t_u32, &[high, self.window_mask]);
+        let mut dword = |k: usize| {
+            let at = if k == 0 {
+                at
+            } else {
+                op(OP_I_ADD, t_u32, &[at, self.small[k]])
+            };
+            let p = op(
+                OP_ACCESS_CHAIN,
+                self.ptr_u32,
+                &[self.var, window, self.small[0], at],
+            );
+            op(OP_LOAD, t_u32, &[p])
+        };
+        if !four {
+            return dword(0);
+        }
+        let parts = [0, 1, 2, 3].map(&mut dword);
+        op(OP_COMPOSITE_CONSTRUCT, t_uvec4, &parts)
+    }
+}
+
 /// Whether the results of scalar loads are passed through the first lane.
 /// AMD's Windows driver reads every buffer device address per lane and keeps
 /// the result in a vector register, so what a console shader holds in SGPRs
@@ -533,6 +653,12 @@ fn tell_scalar_loads(module: &SsaModule) -> bool {
 }
 
 pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
+    emit_spirv_with(module, crate::scalar_reads::enabled())
+}
+
+/// `scalar_reads`: reads the whole wave does go through the windows on
+/// memory ([`crate::scalar_reads`]).
+pub fn emit_spirv_with(module: &SsaModule, scalar_reads: bool) -> Vec<u32> {
     let mut w = Writer::new();
 
     // Capabilities & Memory Model (post-opt capability pruning)
@@ -590,6 +716,14 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
             _ => {}
         }
     }
+    // Reads one address for the wave: through the windows on memory
+    // ([`crate::scalar_reads`]).
+    let windowed = if scalar_reads {
+        crate::scalar_reads::find(module)
+    } else {
+        Default::default()
+    };
+    let windows = (!windowed.is_empty()).then(|| Windows::new(&mut w));
     let scalar_loads = tell_scalar_loads(module);
     if uses_subgroup || module.uses_wave64_ballot || scalar_loads {
         w.inst(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
@@ -1088,6 +1222,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
     if let Some((v, ..)) = dyn_ubo {
         ep.push(v);
     }
+    if let Some(v) = &windows {
+        ep.push(v.var);
+    }
     if let Some(v) = local_idx_var {
         ep.push(v);
     }
@@ -1374,6 +1511,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         for v in [sample_id_var, sg_local_id_var].into_iter().flatten() {
             w.inst(OP_DECORATE, &[v, DEC_FLAT]);
         }
+    }
+    if let Some(v) = &windows {
+        v.decorate(&mut w);
     }
     if let Some((var, block, _, _)) = dyn_ubo {
         w.inst(OP_DECORATE, &[block, DEC_BLOCK]);
@@ -2320,6 +2460,9 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
         OP_VARIABLE,
         &[t_ptr_push_struct, push_var, SC_PUSH_CONSTANT],
     );
+    if let Some(v) = &windows {
+        v.declare(&mut w, t_u32, t_u64);
+    }
     if let Some((var, _, ptr_block, _)) = dyn_ubo {
         w.inst(OP_VARIABLE, &[ptr_block, var, SC_UNIFORM]);
     }
@@ -4783,7 +4926,10 @@ pub fn emit_spirv(module: &SsaModule) -> Vec<u32> {
                         );
                         sum
                     };
-                    if *count == 4 {
+                    if let Some(v) = windows.as_ref().filter(|_| windowed.contains(&inst.id)) {
+                        let res = v.read(&mut w, t_u32, t_u64, t_uvec4, ea, *count == 4);
+                        val_map.insert(inst.id, res);
+                    } else if *count == 4 {
                         let ptr = w.id();
                         w.inst(OP_CONVERT_U_TO_PTR, &[t_bda_uvec4_ptr, ptr, ea]);
                         let field_ptr = w.id();

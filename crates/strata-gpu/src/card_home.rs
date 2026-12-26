@@ -702,7 +702,7 @@ impl CardHome {
             return true;
         }
         let cards: Vec<u64> = both.iter().map(|&(slot, _)| self.slot_bda(slot)).collect();
-        if !both.is_empty() && runner.card_back_of(&cards).is_err() {
+        if !both.is_empty() && runner.card_back_of(&cards, true).is_err() {
             return false;
         }
         // The reference from the card's copy, not from title memory: read
@@ -742,6 +742,20 @@ impl CardHome {
         self.slabs[slab as usize]
             .as_ref()
             .map_or(0, |s| s.bda + u64::from(i) * BLOCK)
+    }
+
+    /// The card's copies of those of `blocks` that shaders write.
+    fn written_cards<'a>(&self, blocks: impl Iterator<Item = &'a u64>) -> Vec<u64> {
+        blocks
+            .filter_map(|b| match self.blocks.get(b)? {
+                Block {
+                    at: At::Card(slot),
+                    reference: Some(_),
+                    ..
+                } => Some(self.slot_bda(*slot)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Moves blocks shaders write, with nothing running: a copy made beside
@@ -1079,9 +1093,11 @@ impl CardHome {
             return;
         }
         // What shaders wrote first, and nothing of it still running.
-        let written = |b: &u64| self.blocks.get(b).is_some_and(|b| b.reference.is_some());
-        if blocks.iter().any(written)
-            && let Err(e) = runner.flush_batch()
+        let written = self.written_cards(blocks.iter());
+        if !written.is_empty()
+            && let Err(e) = runner
+                .card_back_of(&written, false)
+                .and_then(|()| runner.flush_batch())
         {
             eprintln!("[strata-gpu] card home: waiting for writes of shaders: {e}");
         }
@@ -1141,11 +1157,9 @@ impl CardHome {
         back.dedup();
         back.retain(|b| matches!(self.blocks.get(b), Some(b) if matches!(b.at, At::Card(_))));
         self.go_back(runner, &back, Why::Import, find);
-        if self
-            .blocks
-            .range(range.clone())
-            .any(|(_, b)| b.reference.is_some())
-        {
+        let written = self.written_cards(self.blocks.range(range.clone()).map(|(b, _)| b));
+        if !written.is_empty() {
+            let _ = runner.card_back_of(&written, false);
             let _ = runner.flush_batch();
         }
         let gone: Vec<u64> = self.blocks.range(range).map(|(&b, _)| b).collect();
@@ -1237,7 +1251,8 @@ impl CardHome {
                     let quiet = b
                         .written_at
                         .is_none_or(|t| t + Duration::from_millis(500) < begun);
-                    matches!(b.at, At::Card(_)) && b.changed_at < begun && quiet
+                    let owed = matches!(b.at, At::Card(s) if runner.owes(self.slot_bda(s)));
+                    matches!(b.at, At::Card(_)) && b.changed_at < begun && quiet && !owed
                 });
                 if !quiet || !same || find(block).is_none() {
                     continue;
@@ -1280,7 +1295,8 @@ impl CardHome {
             .filter_map(|(&va, b)| match b.at {
                 At::Card(slot)
                     if b.written_at
-                        .is_none_or(|t| t + Duration::from_millis(500) < now) =>
+                        .is_none_or(|t| t + Duration::from_millis(500) < now)
+                        && !runner.owes(self.slot_bda(slot)) =>
                 {
                     Some((va, slot))
                 }
@@ -1378,6 +1394,17 @@ impl CardHome {
             "[strata-gpu] card home compares found {} MiB changed; MiB named to compare, by shader: {}",
             runner.changed_bytes() >> 20,
             writers.join(", ")
+        );
+        let (pools, buffers, mib) = crate::card_only::known();
+        let (quiet, owed, loud) = runner.owing_counts();
+        let (kept, later) = crate::card_back::deferred();
+        eprintln!(
+            "[strata-gpu] card home: memory only the card uses: {pools} pools and {buffers} buffers, {mib} MiB; {} MiB of it on the card, {} not in title memory yet, {} read or written by the CPU after all; {} MiB not sent back with their batch, {} sent later",
+            quiet / 16,
+            owed / 16,
+            loud / 16,
+            kept / 16,
+            later / 16,
         );
         let mut readers: Vec<(u64, (u32, Seen))> =
             std::mem::take(&mut *READERS.lock().unwrap_or_else(|e| e.into_inner()))

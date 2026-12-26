@@ -87,6 +87,11 @@ pub(crate) struct SharedImages {
     /// Set 0 as in the global layout, then this set: compatible with the
     /// global layout for set 0 and the push constants.
     pub(crate) pipe_layout: vk::PipelineLayout,
+    /// Both sets and the windows on memory after them (set 2,
+    /// [`crate::windows`]), and the pipeline layout of shaders that read
+    /// through those; null where the device cannot.
+    pub(crate) windows: crate::windows::Windows,
+    pub(crate) windows_layout: vk::PipelineLayout,
     slots: Mutex<Slots>,
 }
 
@@ -97,6 +102,7 @@ impl SharedImages {
     pub(crate) unsafe fn create(
         device: &ash::Device,
         set0: vk::DescriptorSetLayout,
+        with_windows: bool,
     ) -> Result<Self, vk::Result> {
         let bindings: [_; IMAGE_DIMS.len()] = std::array::from_fn(|i| {
             vk::DescriptorSetLayoutBinding::default()
@@ -128,6 +134,8 @@ impl SharedImages {
                 pool: vk::DescriptorPool::null(),
                 set: vk::DescriptorSet::null(),
                 pipe_layout: vk::PipelineLayout::null(),
+                windows: crate::windows::Windows::default(),
+                windows_layout: vk::PipelineLayout::null(),
                 slots: Mutex::default(),
             };
             let mut rest = || -> Result<(), vk::Result> {
@@ -143,15 +151,22 @@ impl SharedImages {
                         .descriptor_pool(made.pool)
                         .set_layouts(&[set_layout]),
                 )?[0];
-                made.pipe_layout = device.create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&[set0, set_layout])
-                        .push_constant_ranges(&[vk::PushConstantRange::default()
-                            .stage_flags(PUSH_STAGES)
-                            .offset(0)
-                            .size(push_bytes())]),
-                    None,
-                )?;
+                let layout = |sets: &[vk::DescriptorSetLayout]| {
+                    device.create_pipeline_layout(
+                        &vk::PipelineLayoutCreateInfo::default()
+                            .set_layouts(sets)
+                            .push_constant_ranges(&[vk::PushConstantRange::default()
+                                .stage_flags(PUSH_STAGES)
+                                .offset(0)
+                                .size(push_bytes())]),
+                        None,
+                    )
+                };
+                made.pipe_layout = layout(&[set0, set_layout])?;
+                if with_windows {
+                    made.windows = crate::windows::Windows::create(device)?;
+                    made.windows_layout = layout(&[set0, set_layout, made.windows.set_layout])?;
+                }
                 Ok(())
             };
             match rest() {
@@ -169,6 +184,8 @@ impl SharedImages {
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         // SAFETY: forwarded; null handles are ignored.
         unsafe {
+            device.destroy_pipeline_layout(self.windows_layout, None);
+            self.windows.destroy(device);
             device.destroy_pipeline_layout(self.pipe_layout, None);
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);

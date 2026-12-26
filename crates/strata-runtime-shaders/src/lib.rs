@@ -16,6 +16,8 @@ pub const DIRTY_HASH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dirt
 pub const CARD_BACK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/card_back.spv"));
 pub const CARD_BACK_PICK_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/card_back_pick.spv"));
+pub const CARD_BACK_MERGE_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/card_back_merge.spv"));
 pub const MIRROR_DIFF_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mirror_diff.spv"));
 pub const DETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv"));
 /// Console-layout detile/retile through a per-element offset table
@@ -311,6 +313,7 @@ mod tests {
         assert_valid_spv_header("mirror_diff", MIRROR_DIFF_SPV);
         assert_valid_spv_header("card_back", CARD_BACK_SPV);
         assert_valid_spv_header("card_back_pick", CARD_BACK_PICK_SPV);
+        assert_valid_spv_header("card_back_merge", CARD_BACK_MERGE_SPV);
         assert_valid_spv_header("detile", DETILE_SPV);
         assert_valid_spv_header("table_retile", TABLE_RETILE_SPV);
         assert_valid_spv_header("bvh_oracle", BVH_ORACLE_SPV);
@@ -363,7 +366,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            55
+            56
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(
@@ -387,6 +390,7 @@ shader ",
             ("mirror_diff", MIRROR_DIFF_SPV),
             ("card_back", CARD_BACK_SPV),
             ("card_back_pick", CARD_BACK_PICK_SPV),
+            ("card_back_merge", CARD_BACK_MERGE_SPV),
             ("detile", DETILE_SPV),
             ("table_retile", TABLE_RETILE_SPV),
             ("bvh_oracle", BVH_ORACLE_SPV),

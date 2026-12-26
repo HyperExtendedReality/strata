@@ -65,8 +65,11 @@ pub(crate) enum Kind {
 
 /// Tries of a wait before it is judged.
 const TRIES: u32 = 6;
-/// How long a wait that did not pay is left alone.
+/// How long a wait that did not pay is left alone; twice as long each time it
+/// is tried again for nothing, up to [`MOST_REST`]. (Five seconds for good cost
+/// up to 4 % of the replay's time in run G317, where none of them paid.)
 const REST: Duration = Duration::from_secs(5);
+const MOST_REST: Duration = Duration::from_secs(160);
 /// A wait has to save this much more than it takes.
 const MARGIN: f64 = 1.25;
 
@@ -77,6 +80,8 @@ struct Page {
     paid: f64,
     saved: f64,
     again: Option<Instant>,
+    /// Tries since it last paid, once given up.
+    vain: u32,
 }
 
 impl Page {
@@ -102,10 +107,12 @@ impl Book {
         self.settle();
         let page = self.pages.entry(by).or_default();
         if page.tries < TRIES || page.pays() {
+            page.vain = 0;
             return true;
         }
         if page.again.is_none_or(|t| now >= t) {
-            page.again = Some(now + REST);
+            page.again = Some(now + (REST * (1 << page.vain.min(5))).min(MOST_REST));
+            page.vain += 1;
             return true;
         }
         false
@@ -259,6 +266,13 @@ mod tests {
         now += REST;
         assert!(turn(&mut b, now, 9, 1000, 1000));
         assert!(turn(&mut b, now, 9, 1000, 1000));
+        // Tried for nothing, it is left alone longer each time.
+        let mut c = Book::default();
+        let mut tries = 0;
+        for s in 0..600 {
+            tries += u32::from(turn(&mut c, now + Duration::from_secs(s), 3, 90_000, 0));
+        }
+        assert_eq!(tries, TRIES + 8, "5, 10, 20 .. 160 s apart");
         // One that stops paying is given up.
         for _ in 0..20 {
             turn(&mut b, now, 7, 90_000, 100);

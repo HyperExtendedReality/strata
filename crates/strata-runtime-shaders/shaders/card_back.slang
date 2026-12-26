@@ -39,14 +39,26 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     for (uint i = 0u; i < 4u; ++i, row += uint64_t(lanes) * 16ull) {
         uint4 value = *(uint4*)(*(uint64_t*)entry + row);
         uint4 diff = value ^ *(uint4*)(*(uint64_t*)(entry + 8ull) + row);
+        uint4* title = (uint4*)(*(uint64_t*)(entry + 16ull) + row);
+        bool part = any(diff != 0u) && !all(diff != 0u);
         if (all(diff != 0u)) {
-            *(uint4*)(*(uint64_t*)(entry + 16ull) + row) = value;
-        } else if (any(diff != 0u)) {
-            uint* title = (uint*)(*(uint64_t*)(entry + 16ull) + row);
-            if (diff.x != 0u) title[0] = value.x;
-            if (diff.y != 0u) title[1] = value.y;
-            if (diff.z != 0u) title[2] = value.z;
-            if (diff.w != 0u) title[3] = value.w;
+            *title = value;
+        } else if (WaveActiveCountBits(part) * 2u >= lanes) {
+            // Rows changed in part all along, as vertices with a word that
+            // stays: whole rows, with the title's own words in them. Over the
+            // bus less than 16 bytes takes ten times as long as 16.
+            if (part) {
+                uint4 own = *title;
+                *title = select(diff != 0u, value, own);
+            }
+        } else if (part) {
+            // A few: only the words themselves, as the CPU may be writing the
+            // one beside (a counter, an index of a ring) this moment.
+            uint* word = (uint*)title;
+            if (diff.x != 0u) word[0] = value.x;
+            if (diff.y != 0u) word[1] = value.y;
+            if (diff.z != 0u) word[2] = value.z;
+            if (diff.w != 0u) word[3] = value.w;
         }
         if (any(diff != 0u)) {
             *(uint4*)(*(uint64_t*)(entry + 8ull) + row) = value;

@@ -721,6 +721,14 @@ pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
     protect: u32,
 ) -> *mut c_void {
     let got = unsafe { xmem_virtual_alloc_inner(address, size, alloc_type, attributes, protect) };
+    if !got.is_null() && alloc_type & MEM_RESERVE != 0 {
+        strata_gpu::card_only::reserved(
+            got as u64,
+            (size as u64).next_multiple_of(0x1_0000),
+            (alloc_type, attributes, protect),
+            !address.is_null(),
+        );
+    }
     // A new range (one Strata placed, or a reservation at an asked
     // address) is claimed; a commit inside one already handed out is not.
     if crate::owner_check::enabled()

@@ -1162,6 +1162,9 @@ impl Builder {
         match &di.inst {
             Inst::Unlowered { mnemonic } => return unsupported(mnemonic),
             Inst::Ext(x) => self.lower_extended(pc, x)?,
+            Inst::SHint {
+                name: "s_dcache_inv" | "s_gl1_inv",
+            } => self.m.scalar.rereads = true,
             Inst::SHint { .. } | Inst::ConstData { .. } => {}
             Inst::SSetPc { src, link } => {
                 // Read the target PC SGPR pair so live-in tracking records it.
@@ -1341,7 +1344,8 @@ impl Builder {
                 };
                 // Every load made here (a lane extract among them is no load).
                 let made = (from..self.m.next_id).map(ValueId);
-                self.m.scalar_loads.extend(made);
+                self.m.scalar_loads.extend(made.clone());
+                self.m.scalar.loads.extend(made);
                 for (k, v) in vals.into_iter().enumerate() {
                     self.write_sgpr(dst + k as u8, v);
                 }

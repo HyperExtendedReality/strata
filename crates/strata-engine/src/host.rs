@@ -11,6 +11,10 @@ pub struct Host {
     pub frame: fn() -> u64,
     /// The slot of the thread's TLS array that holds the title's block.
     pub tls_index: Option<u32>,
+    /// A buffer of the title's that only the card uses: address and bytes.
+    pub card_buffer: fn(u64, u64),
+    /// The title gives back the memory at this address.
+    pub buffer_gone: fn(u64),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -27,6 +31,18 @@ pub(crate) fn log(line: &str) {
 
 pub(crate) fn frame() -> u64 {
     HOST.get().map_or(0, |host| (host.frame)())
+}
+
+pub(crate) fn card_buffer(at: u64, len: u64) {
+    if let Some(host) = HOST.get() {
+        (host.card_buffer)(at, len);
+    }
+}
+
+pub(crate) fn buffer_gone(at: u64) {
+    if let Some(host) = HOST.get() {
+        (host.buffer_gone)(at);
+    }
 }
 
 pub(crate) fn title_tls_index() -> Option<u32> {

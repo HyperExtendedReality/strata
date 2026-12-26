@@ -6473,6 +6473,10 @@ impl TitleMemory<'_> {
         // In a submission only: outside one, keeping a place asks the system
         // a second time.
         let scoped = IN_SUBMISSION.with(std::cell::Cell::get);
+        if let Some(runner) = self.runner {
+            // (Known from the next read on.)
+            runner.cpu_wants(addr, len as u64);
+        }
         if scoped
             && len != 0
             && let Some(host) = self.cached_host(addr, len)
@@ -6596,6 +6600,10 @@ impl TitleMemory<'_> {
             for at in self.aliases(addr) {
                 batch_raw_writes::wait_for(runner, at, len, include_untracked)?;
             }
+        }
+        // What only the card uses, and is read here after all.
+        for at in self.aliases(addr) {
+            runner.bring_back(at, len)?;
         }
         if let Some(u) = self.uma {
             let u = u.lock().unwrap();
@@ -14273,6 +14281,15 @@ impl D3D12CommandQueueX {
                 culled::note(kind, None);
                 return None;
             }
+        }
+        // Written long ago, and still on the card only: known from the next
+        // time on.
+        if ranges
+            .iter()
+            .fold(false, |any, &(at, len)| runner.cpu_wants(at, len) | any)
+        {
+            culled::note(kind, None);
+            return None;
         }
         let mut count = max_count;
         if count_va != 0 {

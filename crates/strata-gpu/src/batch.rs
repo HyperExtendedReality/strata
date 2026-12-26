@@ -2540,6 +2540,68 @@ mod tests {
         runner.free_bda_buffer(out);
     }
 
+    /// What indirect passes with nothing to do cost, as the expansions of mesh
+    /// draws the title culled to nothing.
+    #[test]
+    #[ignore = "a measurement"]
+    fn cost_of_empty_indirect_passes() {
+        const N: u32 = 1900;
+        let runner = ComputeRunner::new().unwrap();
+        let args = runner.alloc_vram_bda_buffer(4096 * 36, &[]).unwrap();
+        runner.fill_buffer(args.buffer, 0, 4096 * 36, 0).unwrap();
+        runner.flush_batch().unwrap();
+        let words: Vec<u32> = strata_runtime_shaders::CARD_BACK_SPV
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        for (what, passes, group) in [
+            ("nothing", 0, N),
+            ("in one group", N, N),
+            ("in groups of 26", N, 26),
+        ] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..8 {
+                let start = std::time::Instant::now();
+                let batch = runner.open_batch_always();
+                runner.fill_buffer(args.buffer, 0, 4, 0).unwrap();
+                for i in 0..passes {
+                    if i % group == 0 {
+                        runner.mark_compute_barrier_needed();
+                    }
+                    runner.ahead(Some(Ahead::Expand), || {
+                        runner.deferrable(|| {
+                            runner
+                                .dispatch_spirv_indirect_bound(
+                                    0x5150,
+                                    &words,
+                                    &[0u8; 16],
+                                    &Default::default(),
+                                    args.buffer,
+                                    u64::from(i) * 36,
+                                    1,
+                                    36,
+                                )
+                                .unwrap()
+                        })
+                    });
+                }
+                let recorded = start.elapsed();
+                drop(batch);
+                runner.flush_batch().unwrap();
+                runner.wait_in_flight().unwrap();
+                let all = start.elapsed();
+                for (b, t) in best.iter_mut().zip([recorded, all - recorded]) {
+                    *b = b.min(t.as_secs_f64() * 1000.0);
+                }
+            }
+            eprintln!(
+                "{passes} empty indirect passes {what}: recorded in {:.2} ms, run in {:.2} ms",
+                best[0], best[1]
+            );
+        }
+        runner.free_bda_buffer(args);
+    }
+
     #[test]
     fn copies_clash_only_where_one_writes_what_the_other_touches() {
         let t = |b: u64, at, len, write| Touch {
