@@ -29,8 +29,9 @@
 //!
 //! `STRATA_PHYS_SECTIONS=0` keeps the copies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use strata_shader::fast_hash::HashMap;
 
 pub const PAGE: u64 = 0x1_0000;
 
@@ -128,7 +129,7 @@ struct State {
     /// Slots changed since [`take_changed`].
     changed: Vec<u64>,
     /// Slots decommitted (a GPU import over them is stale until renewed).
-    decommitted: std::collections::HashSet<u64>,
+    decommitted: strata_shader::fast_hash::HashSet<u64>,
     /// Slots decommitted since the last [`take_emptied`].
     emptied: Vec<u64>,
     /// The slots showing each page (by [`Backing::key`]).

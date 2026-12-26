@@ -26,7 +26,7 @@ pub struct BarrierStats {
 pub struct SmallResourceSet {
     inline: [u64; 8],
     inline_len: usize,
-    overflow: Option<std::collections::HashSet<u64>>,
+    overflow: Option<strata_shader::fast_hash::HashSet<u64>>,
 }
 
 impl SmallResourceSet {
@@ -42,7 +42,7 @@ impl SmallResourceSet {
             self.inline_len += 1;
             return true;
         }
-        let mut set: std::collections::HashSet<u64> = self.inline.iter().copied().collect();
+        let mut set: strata_shader::fast_hash::HashSet<u64> = self.inline.iter().copied().collect();
         let inserted = set.insert(id);
         self.overflow = Some(set);
         inserted
@@ -545,7 +545,7 @@ pub struct TrackedSubresourceState {
 #[derive(Debug, Default)]
 pub struct SmartBarrierTracker {
     pub enabled: bool,
-    states: std::collections::HashMap<(u64, u32), TrackedSubresourceState>,
+    states: strata_shader::fast_hash::HashMap<(u64, u32), TrackedSubresourceState>,
     pub elided_count: u64,
     pub emitted_count: u64,
 }
@@ -558,7 +558,7 @@ impl SmartBarrierTracker {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            states: std::collections::HashMap::new(),
+            states: strata_shader::fast_hash::HashMap::default(),
             elided_count: 0,
             emitted_count: 0,
         }

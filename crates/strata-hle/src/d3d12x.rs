@@ -681,7 +681,9 @@ pub struct CommandQueueVTable {
 }
 
 /// Graphics pipelines and textures, shared by every queue of a device.
-pub type PipelineTable = Arc<Mutex<HashMap<PipelineKey, PipelineEntry>>>;
+pub type PipelineTable = Arc<Mutex<PipelineMap>>;
+/// Asked at every draw.
+pub(crate) type PipelineMap = strata_shader::fast_hash::HashMap<PipelineKey, PipelineEntry>;
 
 /// Work that fills a pipeline's entry in its device's [`PipelineTable`].
 pub type PipelineJob = Box<dyn FnOnce() + Send>;
@@ -1488,7 +1490,7 @@ pub struct D3D12CommandQueueX {
     pub(crate) replay_guard: Arc<Mutex<()>>,
     defer_image_write_back: bool,
     /// Render targets by console address, described like textures.
-    pub render_targets: Mutex<HashMap<u64, [u32; 8]>>,
+    pub render_targets: Mutex<strata_shader::fast_hash::HashMap<u64, [u32; 8]>>,
     pub executed_draws: AtomicU32,
     /// Draws and dispatches `SetPredication` skipped.
     pub predicated_skips: AtomicU32,
@@ -1560,7 +1562,7 @@ impl D3D12CommandQueueX {
         Self::new_boxed_shared(
             gpu_runner,
             None,
-            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(PipelineMap::default())),
             Arc::new(Mutex::new(TextureCache::new())),
         )
     }
@@ -1573,7 +1575,7 @@ impl D3D12CommandQueueX {
         Self::new_boxed_shared(
             Some(gpu_runner),
             Some(uma),
-            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(PipelineMap::default())),
             Arc::new(Mutex::new(TextureCache::new())),
         )
     }
@@ -1713,7 +1715,7 @@ impl D3D12CommandQueueX {
             late_wb_len,
             replay_guard: Arc::new(Mutex::new(())),
             defer_image_write_back,
-            render_targets: Mutex::new(HashMap::new()),
+            render_targets: Mutex::default(),
             executed_draws: AtomicU32::new(0),
             predicated_skips: AtomicU32::new(0),
             uma,
@@ -1852,7 +1854,7 @@ impl D3D12CommandQueueX {
     /// predication, root/vertex tables, image bindings, indirect clamps).
     fn plan_compute_list(
         &self,
-        pipes: &HashMap<PipelineKey, PipelineEntry>,
+        pipes: &PipelineMap,
         list: &ThinCommandList,
     ) -> Option<Vec<(PipelineKey, Vec<u8>, [u32; 3])>> {
         if !list.hoisted_clamps.is_empty() {
@@ -2016,6 +2018,7 @@ impl D3D12CommandQueueX {
                 ps_buffer: None,
                 raw_memory_access: Default::default(),
                 bind_regs: Default::default(),
+                only_requests: false,
                 stored_buffers: None,
                 read_buffers: Default::default(),
             },
@@ -2378,6 +2381,7 @@ fn translate_compute_on_stack(
         ps_buffer: None,
         raw_memory_access: Default::default(),
         bind_regs: Default::default(),
+        only_requests: stored == Some(StoredBuffers::default()),
         stored_buffers: stored,
         read_buffers: read,
     })
@@ -2558,6 +2562,7 @@ fn translate_graphics_with_flags_on_stack(
         ps_buffer: None,
         raw_memory_access: Default::default(),
         bind_regs: Default::default(),
+        only_requests: stored == Some(StoredBuffers::default()),
         stored_buffers: stored,
         read_buffers: read,
     })
@@ -2777,6 +2782,7 @@ pub fn translate_graphics_depth_only_with_flags(
                 ps_buffer: None,
                 raw_memory_access: Default::default(),
                 bind_regs: Default::default(),
+                only_requests: stored == Some(StoredBuffers::default()),
                 stored_buffers: stored,
                 read_buffers: read,
             };
@@ -2893,6 +2899,7 @@ fn add_extra_stages(
         };
         let decoded = strata_shader::rdna2::decode_program(words)?;
         let uses = trace_descriptors(&decoded);
+        entry.only_requests &= stores_nothing(&decoded, &uses);
         let bind = planned_image_bindings(&decoded, &uses, slots.0, slots.1);
         let start = entry.images.len();
         entry.images.extend(
@@ -3006,6 +3013,11 @@ fn translate_mesh_with_flags_on_stack(
     };
     let ms_decoded = strata_shader::rdna2::decode_program(ms_words)?;
     let ms_uses = trace_descriptors(&ms_decoded);
+    let mut only_requests = stores_nothing(&ms_decoded, &ms_uses);
+    if let Some(w) = as_words {
+        let decoded = strata_shader::rdna2::decode_program(w)?;
+        only_requests &= stores_nothing(&decoded, &trace_descriptors(&decoded));
+    }
     let ms_bind = planned_image_bindings(&ms_decoded, &ms_uses, 0, 0);
     let ms_image_count = ms_bind.iter().filter(|b| b.is_some()).count();
     let next = |pick: fn(&ImageBinding) -> Option<u32>| {
@@ -3042,6 +3054,7 @@ fn translate_mesh_with_flags_on_stack(
         };
         let (ps, ps_decoded) = crate::shader_disk::compile(ps_w, [1, 1, 1], &ps_opts)?;
         let ps_uses = trace_descriptors(&ps_decoded);
+        only_requests &= stores_nothing(&ps_decoded, &ps_uses);
         let ps_bind = planned_image_bindings(&ps_decoded, &ps_uses, tex_base, stor_base);
         let imgs = ms_bind
             .into_iter()
@@ -3142,6 +3155,7 @@ fn translate_mesh_with_flags_on_stack(
         ps_buffer,
         raw_memory_access: Default::default(),
         bind_regs: Default::default(),
+        only_requests,
         stored_buffers: None,
         read_buffers: Default::default(),
     })
@@ -3453,9 +3467,9 @@ pub(crate) mod batch_raw_writes {
         looked: u64,
         /// By shader: reads of tables under its stores that waited for it,
         /// running, and found nothing new.
-        clean: std::collections::HashMap<u64, u32>,
+        clean: strata_shader::fast_hash::HashMap<u64, u32>,
         /// Shaders a wait showed to write a table.
-        writers: std::collections::HashSet<u64>,
+        writers: strata_shader::fast_hash::HashSet<u64>,
         /// Tables read without that wait: the submission to look at them
         /// after (`None`: not sent yet), the address, what was read, and
         /// the shaders.
@@ -5402,6 +5416,10 @@ pub struct PipelineEntry {
     pub(crate) raw_memory_access: std::sync::OnceLock<(bool, bool)>,
     /// The registers its images are found through ([`crate::bind_run`]).
     pub(crate) bind_regs: std::sync::OnceLock<crate::bind_run::BindRegs>,
+    /// None of the title's own instructions stores into memory: what
+    /// [`Self::may_store_raw_memory`] sees are the requests a shader makes
+    /// for descriptors it misses, or nothing.
+    pub(crate) only_requests: bool,
     /// The V#s every store into title memory goes through, when they are
     /// known ([`stored_buffers`]): a dispatch then logs the ranges they
     /// cover instead of counting a store that may have reached anything.
@@ -5439,6 +5457,11 @@ impl PipelineEntry {
     /// (stores and atomics), which no page protection sees.
     pub(crate) fn may_store_raw_memory(&self) -> bool {
         self.raw_access().1
+    }
+
+    /// Whether a draw of it may write title memory, tables among it.
+    fn draw_may_store(&self) -> bool {
+        !self.only_requests && self.may_store_raw_memory()
     }
 
     /// Reports the title memory this run of the pipeline may store to, before it runs: the ranges
@@ -5540,9 +5563,10 @@ impl PipelineEntry {
                 })
                 .unwrap_or_default()
         });
-        if trace.contains(&self.spirv_hash)
-            || crate::hang_guard::title_of_spirv(self.spirv_hash)
-                .is_some_and(|t| trace.contains(&t))
+        if !trace.is_empty()
+            && (trace.contains(&self.spirv_hash)
+                || crate::hang_guard::title_of_spirv(self.spirv_hash)
+                    .is_some_and(|t| trace.contains(&t)))
         {
             static TRACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
@@ -5735,10 +5759,13 @@ impl PipelineEntry {
         mem: &TitleMemory<'_>,
         out: &mut Vec<(u64, u64)>,
     ) -> bool {
+        // A pass's V#s stand side by side in one table.
+        let mut lines = crate::bind_lines::Lines::new();
+        let mut read = |a: u64, dst: &mut [u32]| {
+            lines.read(a, dst, |a, d| mem.dwords_into(a, d)) || mem.dwords_into(a, dst)
+        };
         for u in &stored.uses {
-            let Some(w) = TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut |a, dst| {
-                mem.dwords_into(a, dst)
-            }) else {
+            let Some(w) = TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut read) else {
                 return false;
             };
             self.trace_table_alternative(&u.resource, sgprs, mem);
@@ -5865,7 +5892,12 @@ fn picked_vsharps(
 ) -> Option<()> {
     /// More records than a pass of the title goes over.
     const MOST: u64 = 4096;
-    let mut read = |a: u64, dst: &mut [u32]| mem.dwords_into(a, dst);
+    // (The pointers only: a line read before work on it was seen to have
+    // ended may be older than that.)
+    let mut lines = crate::bind_lines::Lines::new();
+    let mut read = |a: u64, dst: &mut [u32]| {
+        lines.read(a, dst, |a, d| mem.dwords_into(a, d)) || mem.dwords_into(a, dst)
+    };
     let settled = |a: u64, len: u64| {
         !mem.aliases(a)
             .into_iter()
@@ -5909,7 +5941,7 @@ fn picked_vsharps(
         }
         let step = (stride / 4) as usize;
         let mut words = vec![0u32; count as usize * step];
-        if !read(from, &mut words) {
+        if !mem.dwords_into(from, &mut words) {
             return cannot("records not readable", from, count * stride);
         }
         let mut offsets: Vec<u32> = words
@@ -5926,7 +5958,7 @@ fn picked_vsharps(
             if !settled(at, 16) {
                 return cannot("GPU work pending on the table", at, 16);
             }
-            if !read(at, &mut w) {
+            if !mem.dwords_into(at, &mut w) {
                 return cannot("table not readable", at, 16);
             }
             f(w);
@@ -6089,6 +6121,11 @@ fn stored_buffers(
         }
     }
     Some(out)
+}
+
+/// Whether `decoded` stores nothing into title memory.
+fn stores_nothing(decoded: &[strata_shader::rdna2::DecodedInst], uses: &[DescriptorUse]) -> bool {
+    stored_buffers(decoded, uses) == Some(StoredBuffers::default())
 }
 
 /// The V#s `decoded` reads through in vector loads, those a dispatch can find
@@ -7382,16 +7419,23 @@ fn bind_images_of_draw(
 ) -> Result<(ImageBindings, Vec<[u32; 8]>), String> {
     use crate::bind_run;
     let ms = Some((entry.ms_image_count, geo));
-    if entry.may_store_raw_memory() {
+    if entry.draw_may_store() {
         bind_run::end();
+        bind_run::count(7);
     }
     let hi = SGPR_HI.with(|c| c.get());
     let asked = (bind_run::enabled()
         && !entry.images.is_empty()
-        && !entry.may_store_raw_memory()
+        && !entry.draw_may_store()
         && !present_target::wants_reads()
         && !atlas_dump_on())
-    .then(|| bind_run::Asked::of(entry, sgprs, &hi, geo))
+    .then(|| {
+        let asked = bind_run::Asked::of(entry, sgprs, &hi, geo);
+        if asked.is_none() {
+            bind_run::count(8);
+        }
+        asked
+    })
     .flatten();
     let Some(asked) = asked else {
         return bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem);
@@ -15782,7 +15826,7 @@ mod tests {
             (s[2], s[3], s[5]) = (table as u32, (table >> 32) as u32, other);
             s
         };
-        let mut view = |textures: &mut TextureCache, sgprs: [u32; 32]| {
+        let view = |textures: &mut TextureCache, sgprs: [u32; 32]| {
             let geo = StageSgprs {
                 sgprs: [0; 32],
                 hi: [0; 32],
@@ -15819,6 +15863,43 @@ mod tests {
         textures.destroy(&runner);
         drop(textures);
         uma.lock().unwrap().destroy_all(&runner);
+    }
+
+    /// A shader that finds a T# as it runs asks for the ones it misses
+    /// through memory of Strata's own: no reason to take its draws for ones
+    /// that may write the title's tables.
+    #[test]
+    fn a_shader_that_only_asks_for_descriptors_stores_nothing() {
+        use strata_shader::rdna2::encode::*;
+        let of = |code: &[u32]| {
+            let opts = BuildOptions {
+                stage: Stage::Pixel,
+                ..Default::default()
+            };
+            let spirv = strata_shader::compile_rdna2_with(code, [1, 1, 1], &opts)
+                .expect("compiles")
+                .spirv;
+            let program = strata_shader::rdna2::decode_program(code).unwrap();
+            let uses = trace_descriptors(&program);
+            let mut entry = super::store_range_tests::bare_entry(spirv, None);
+            entry.only_requests = stores_nothing(&program, &uses);
+            (entry.may_store_raw_memory(), entry.draw_may_store())
+        };
+        let sample = |code: &mut Vec<u32>| {
+            code.extend(image_sample_lz_2d(0, 0, 8, 16, 15));
+        };
+        let mut looks_up = vec![s_add_u32(8, 8, 128 + 32)];
+        sample(&mut looks_up);
+        looks_up.extend(exp_mrt0([0, 1, 2, 3], true));
+        looks_up.push(s_endpgm());
+        assert_eq!(of(&looks_up), (true, false));
+        // One that stores through a V# too.
+        let mut stores = vec![s_add_u32(8, 8, 128 + 32)];
+        sample(&mut stores);
+        stores.extend(buffer_store_dword(0, 0, 4, 0));
+        stores.extend(exp_mrt0([0, 1, 2, 3], true));
+        stores.push(s_endpgm());
+        assert_eq!(of(&stores), (true, true));
     }
 
     #[cfg(windows)]
@@ -17196,6 +17277,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             bind_regs: Default::default(),
+            only_requests: false,
             stored_buffers: None,
             read_buffers: Default::default(),
         };
@@ -17325,6 +17407,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             bind_regs: Default::default(),
+            only_requests: false,
             stored_buffers: None,
             read_buffers: Default::default(),
         };
@@ -17453,6 +17536,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             bind_regs: Default::default(),
+            only_requests: false,
             stored_buffers: None,
             read_buffers: Default::default(),
         };
@@ -17548,6 +17632,7 @@ mod store_range_tests {
             ps_buffer: None,
             raw_memory_access: Default::default(),
             bind_regs: Default::default(),
+            only_requests: false,
             stored_buffers: None,
             read_buffers: Default::default(),
         }

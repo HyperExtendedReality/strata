@@ -27,10 +27,10 @@
 //! taken from `GetWriteWatch` (it sees system calls' writes too).
 //! `STRATA_TEX_WATCH=0` turns it off.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use strata_shader::fast_hash::HashMap;
 
 const BLOCK: u64 = crate::phys_section::PAGE;
 /// How long blocks an asynchronous system call writes stay unarmed.

@@ -15,9 +15,10 @@
 //! them.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use strata_shader::fast_hash::HashMap;
 
 use ash::vk;
 
@@ -79,7 +80,7 @@ struct Owing {
     owed: HashMap<u64, Owed>,
     /// Blocks (by their import) somebody's CPU read or wrote after all: sent
     /// back with each batch.
-    loud: std::collections::HashSet<u64>,
+    loud: strata_shader::fast_hash::HashSet<u64>,
     /// Owed ones to send back with the next batch.
     wanted: Vec<u64>,
 }
@@ -160,7 +161,7 @@ impl Named {
 
 thread_local! {
     /// By runner (tests make several).
-    static WRITTEN: RefCell<HashMap<usize, Written>> = RefCell::new(HashMap::new());
+    static WRITTEN: RefCell<HashMap<usize, Written>> = RefCell::new(HashMap::default());
 }
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -486,7 +487,7 @@ impl ComputeRunner {
                 }
             }
         }
-        let mut shown: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut shown: HashMap<u64, Vec<u64>> = HashMap::default();
         for (&va, p) in owned {
             shown.entry(p[0]).or_default().push(va);
         }

@@ -178,19 +178,30 @@ pub(crate) fn end() {
 
 /// Given; of those, only another material; checked and otherwise. And why
 /// not: none kept for the program, other tables, something happened to an
-/// image, a material that could not be told.
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// image, a material that could not be told. Never asked for: of a program
+/// that may store, one with written images or otherwise not told by registers.
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 pub(crate) fn count(i: usize) {
     COUNTS[i].fetch_add(1, Relaxed);
 }
 
 pub(crate) fn report() -> String {
-    let [given, material, wrong, none, tables, touched, untold] =
-        COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let [
+        given,
+        material,
+        wrong,
+        none,
+        tables,
+        touched,
+        untold,
+        stores,
+        written,
+    ] = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     format!(
         "draws bound as one before them {given} ({material} with another material, {wrong} found \
          otherwise), worked out: {none} first of their program, {tables} with other tables, \
-         {touched} after their images changed, {untold} of a material not told"
+         {touched} after their images changed, {untold} of a material not told, {stores} of \
+         programs that store, {written} with written images"
     )
 }
 
@@ -265,13 +276,17 @@ impl Asked {
                 count(5);
                 return None;
             }
-            if k.numbers != self.numbers {
+            // (Materials others pushed out are entered again as well.)
+            let other = k.numbers != self.numbers;
+            if std::mem::take(&mut k.answers.renewed) || other {
                 if pick().as_ref() != Some(&k.whole) {
                     count(6);
                     return None;
                 }
-                k.numbers.clone_from(&self.numbers);
-                count(1);
+                if other {
+                    k.numbers.clone_from(&self.numbers);
+                    count(1);
+                }
             }
             count(0);
             Some(k.bindings.clone())
@@ -395,6 +410,21 @@ mod tests {
         assert!(asked(1, 2).find(|_| true, || Some(vec![false])).is_some());
         // Entered: known from now on.
         assert!(asked(1, 2).find(|_| true, same).is_some());
+        // Something left the shared table: the same material is entered
+        // again, once.
+        let entered = std::cell::Cell::new(0);
+        let left = |a: &mut RunAnswers| {
+            a.renewed = entered.get() == 0;
+            true
+        };
+        for _ in 0..2 {
+            let again = || {
+                entered.set(entered.get() + 1);
+                Some(vec![false])
+            };
+            assert!(asked(1, 2).find(left, again).is_some());
+        }
+        assert_eq!(entered.get(), 1);
         end();
         assert!(asked(1, 2).find(|_| true, same).is_none());
     }

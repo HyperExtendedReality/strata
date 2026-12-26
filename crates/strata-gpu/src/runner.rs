@@ -7,11 +7,11 @@
 
 #[allow(unused_imports)]
 use crate::memcount::Counted as _;
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use strata_shader::fast_hash::HashMap;
 
 use ash::vk;
 
@@ -1726,8 +1726,8 @@ impl ComputeRunner {
                     ),
                     retire_queue: crate::queues::RetireQueue::new(),
                     frames_ahead: crate::queues::FramesAheadPacer::from_env(),
-                    sparse_images: Mutex::new(HashMap::new()),
-                    sparse_heap_tiles: Mutex::new(HashMap::new()),
+                    sparse_images: Mutex::new(HashMap::default()),
+                    sparse_heap_tiles: Mutex::new(HashMap::default()),
                     pipe_layout,
                     set_layout,
                     desc_pool: Mutex::new(desc_pool),
@@ -1824,12 +1824,12 @@ impl ComputeRunner {
                     upload_arenas: Default::default(),
                     staging_pool: Mutex::new(Vec::new()),
                     cached_reads: Mutex::new(Vec::new()),
-                    pipelines: Mutex::new(HashMap::new()),
-                    gfx_pipelines: Mutex::new(HashMap::new()),
+                    pipelines: Mutex::new(HashMap::default()),
+                    gfx_pipelines: Mutex::new(HashMap::default()),
                     gfx_singleflight: crate::graphics::PipelineSingleflight::default(),
                     gfx_async: crate::graphics::AsyncBuilds::default(),
-                    gfx_ahead: Mutex::new(HashMap::new()),
-                    asking_shaders: Mutex::new(HashMap::new()),
+                    gfx_ahead: Mutex::new(HashMap::default()),
+                    asking_shaders: Mutex::new(HashMap::default()),
                     cs_async: crate::graphics::AsyncBuilds::default(),
                     // One shared allowance per present.
                     title_build_wait: crate::pso_async::SharedPipelineWaitBudget::new(

@@ -398,7 +398,7 @@ pub struct LiveReservedTexturePool {
     /// Spare reserved textures available for live page-table reuse.
     spare_pool: Vec<SpareReservedTexture>,
     /// Per-resource tile-mapping signal state.
-    mapping_states: std::collections::HashMap<u64, TileMappingSignalState>,
+    mapping_states: strata_shader::fast_hash::HashMap<u64, TileMappingSignalState>,
     pub failed_signals_recovered: u64,
     pub consumer_waits_enforced: u64,
 }
@@ -412,7 +412,7 @@ impl LiveReservedTexturePool {
         Self {
             enabled,
             spare_pool: Vec::new(),
-            mapping_states: std::collections::HashMap::new(),
+            mapping_states: strata_shader::fast_hash::HashMap::default(),
             failed_signals_recovered: 0,
             consumer_waits_enforced: 0,
         }
@@ -495,7 +495,7 @@ impl LiveReservedTexturePool {
 #[derive(Debug, Default)]
 pub struct SparseCopyTimelineGate {
     /// Latest graphics/sparse-bind timeline value signaled per sparse resource VA.
-    resource_bind_timeline: std::collections::HashMap<u64, u64>,
+    resource_bind_timeline: strata_shader::fast_hash::HashMap<u64, u64>,
     /// Global latest sparse-bind timeline value.
     latest_bind_timeline: u64,
     /// Pending unmaps waiting for the 2s idle grace window.
@@ -826,7 +826,7 @@ impl ComputeRunner {
         start_tile: u32,
         tile_count: u32,
         resolve: impl FnOnce(
-            &std::collections::HashMap<u64, LiveSparseImage>,
+            &strata_shader::fast_hash::HashMap<u64, LiveSparseImage>,
             usize,
         ) -> Option<Vec<Option<(TileKey, Option<Arc<SparseTile>>)>>>,
     ) -> Result<bool, GpuError> {
@@ -858,7 +858,7 @@ impl ComputeRunner {
             return Ok(false);
         }
         let mut tiles = Vec::with_capacity(tile_count as usize);
-        let mut allocated_heap_tiles = std::collections::HashMap::new();
+        let mut allocated_heap_tiles = strata_shader::fast_hash::HashMap::default();
         for entry in resolved {
             let tile = match entry {
                 None => None,

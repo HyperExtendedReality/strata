@@ -5656,6 +5656,7 @@ fn translate_dxil_graphics_pso(
         ps_buffer: None,
         raw_memory_access: Default::default(),
         bind_regs: Default::default(),
+        only_requests: false,
         stored_buffers: None,
         read_buffers: Default::default(),
     })
@@ -6305,6 +6306,7 @@ fn translate_dx_compute(
         ps_buffer: None,
         raw_memory_access: Default::default(),
         bind_regs: Default::default(),
+        only_requests: false,
         stored_buffers: None,
         read_buffers: Default::default(),
     })
@@ -9311,7 +9313,7 @@ impl Com<DeviceInner> {
                 runner,
                 uma,
                 late_wb,
-                pipelines: Arc::new(Mutex::new(HashMap::new())),
+                pipelines: Arc::new(Mutex::new(crate::d3d12x::PipelineMap::default())),
                 textures: Arc::new(Mutex::new(textures)),
                 replay_guard: Arc::new(Mutex::new(())),
                 residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(
@@ -9371,7 +9373,7 @@ mod tests {
             late_wb: textures.late_wb_counter(),
             runner: Arc::clone(&runner),
             uma: Arc::clone(&uma),
-            pipelines: Arc::new(Mutex::new(HashMap::new())),
+            pipelines: Arc::new(Mutex::new(crate::d3d12x::PipelineMap::default())),
             textures: Arc::new(Mutex::new(textures)),
             replay_guard: Arc::new(Mutex::new(())),
             residency: Arc::new(Mutex::new(strata_gpu::residency::ResidencyManager::new(

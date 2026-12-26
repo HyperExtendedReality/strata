@@ -33,10 +33,11 @@
 //! `STRATA_CARD_HOME=0` turns it off; `STRATA_CARD_HOME_MB` is the most card
 //! memory it takes (1024).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use strata_shader::fast_hash::HashMap;
 
 use ash::vk;
 
@@ -346,7 +347,7 @@ pub struct CardHome {
     moved_written: Option<Instant>,
     /// Ranges named by [`Self::gpu_writes`] since the last look: their blocks
     /// are where shaders may write them.
-    told: std::collections::HashSet<(u64, u64)>,
+    told: strata_shader::fast_hash::HashSet<(u64, u64)>,
     /// Work wrote to the card's copies unseen: not used any more.
     off: bool,
 }
@@ -668,7 +669,7 @@ impl CardHome {
     /// Records copies of title memory into slots, in order with other work.
     fn copy(&self, runner: &ComputeRunner, list: &[(Place, Slot)]) -> bool {
         type Copies = HashMap<(vk::Buffer, u32), Vec<(u64, u64, u64)>>;
-        let mut by: Copies = HashMap::new();
+        let mut by: Copies = HashMap::default();
         for &(p, (slab, i)) in list {
             by.entry((p.import, slab))
                 .or_default()
@@ -713,7 +714,7 @@ impl CardHome {
 
     /// Records copies between slots, in order with other work.
     fn copy_slots(&self, runner: &ComputeRunner, list: &[(Slot, Slot)]) -> bool {
-        let mut by: HashMap<(u32, u32), Vec<(u64, u64, u64)>> = HashMap::new();
+        let mut by: HashMap<(u32, u32), Vec<(u64, u64, u64)>> = HashMap::default();
         for &((from, i), (to, k)) in list {
             by.entry((from, to)).or_default().push((
                 u64::from(i) * BLOCK,
@@ -1207,7 +1208,7 @@ impl CardHome {
         wait: bool,
     ) -> bool {
         self.settle(runner);
-        let mut by: HashMap<vk::Buffer, Vec<vk::SparseMemoryBind>> = HashMap::new();
+        let mut by: HashMap<vk::Buffer, Vec<vk::SparseMemoryBind>> = HashMap::default();
         for &(buffer, at, memory, from) in list {
             by.entry(buffer).or_default().push(
                 vk::SparseMemoryBind::default()

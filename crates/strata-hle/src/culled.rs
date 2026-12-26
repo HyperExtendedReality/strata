@@ -15,9 +15,9 @@
 //! draws left out because of it would have ([`Book`]), by the shader waited for.
 //! `STRATA_SKIP_CULLED=nowait` never waits.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use strata_shader::fast_hash::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {

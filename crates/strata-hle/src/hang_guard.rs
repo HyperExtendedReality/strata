@@ -26,11 +26,12 @@
 //! `STRATA_RX580_SKIP=all` adds quality cuts (fog, AO, ...).
 //! `STRATA_RT_RESOLVE=1` keeps the ray-hit shading programs on such GPUs.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use strata_shader::fast_hash::{HashMap, HashSet};
 
 /// How long before the last first bind a first bind still counts as new.
 const NEW_FOR: Duration = Duration::from_secs(5);
@@ -176,12 +177,12 @@ fn banned_for(text: &str, current_translator: &str) -> (HashSet<u64>, usize) {
             }
         }
     }
-    let mut wide: HashMap<u64, u32> = HashMap::new();
+    let mut wide: HashMap<u64, u32> = HashMap::default();
     for line in active_lines.iter().copied().filter(|l| {
         let n = l.split_whitespace().count().saturating_sub(2);
         n > MAX_NAMED && n <= MAX_WIDE
     }) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for word in line.split_whitespace().skip(2) {
             if let Some((stage, hash)) = word.split_once(':')
                 && stage == "compute"
@@ -192,13 +193,13 @@ fn banned_for(text: &str, current_translator: &str) -> (HashSet<u64>, usize) {
             }
         }
     }
-    let mut counts: HashMap<(bool, u64), u32> = HashMap::new();
+    let mut counts: HashMap<(bool, u64), u32> = HashMap::default();
     for line in active_lines
         .iter()
         .copied()
         .filter(|l| l.split_whitespace().count().saturating_sub(2) <= MAX_NAMED)
     {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for word in line.split_whitespace().skip(2) {
             let Some((stage, hash)) = word.split_once(':') else {
                 continue;
@@ -238,7 +239,7 @@ fn append_prefix_for(existing: &str, current_translator: &str) -> (bool, bool) {
 fn skip_set(no_rt: bool, vendor_id: u32) -> &'static HashSet<u64> {
     static SET: OnceLock<HashSet<u64>> = OnceLock::new();
     SET.get_or_init(|| {
-        let mut set = HashSet::new();
+        let mut set = HashSet::default();
         let switch = crate::envx::var("STRATA_RX580_SKIP").map(|v| v.trim().to_ascii_lowercase());
         let builtin = no_rt && (switch.as_deref() != Ok("0"));
         if builtin {
@@ -525,7 +526,7 @@ pub fn bind(key: u64) -> bool {
 /// newest first bind.
 fn hang_line(recent: &VecDeque<(Instant, &'static str, u64)>, unix: u64) -> Option<String> {
     let newest = recent.back()?.0;
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let words: Vec<String> = recent
         .iter()
         .rev()

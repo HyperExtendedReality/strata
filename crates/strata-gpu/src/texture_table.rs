@@ -122,6 +122,19 @@ pub struct LookupRef {
 
 type Key = (u32, [u32; 8]);
 
+/// Entries by index and `age`, which no other entry ever has.
+pub(super) type Names = Vec<(u32, u64)>;
+/// Stands for one that is not there.
+const NOT_THERE: (u32, u64) = (u32::MAX, u64::MAX);
+
+/// What a descriptor or a table of them put in: its words then, the entries,
+/// and [`LookupTable::drops`] when they were last seen to be there.
+struct Entered<const N: usize> {
+    words: [u32; N],
+    names: Names,
+    drops: u64,
+}
+
 struct Held {
     key: Key,
     /// The byte of its tag in the table; `None`: no cell was free.
@@ -235,10 +248,10 @@ pub(super) struct LookupTable {
     ranges_stale: bool,
     /// Entries made since `ranges` was last brought up to date.
     fresh: Vec<u32>,
-    /// Descriptor tables entered: their dwords then, and `drops` then.
-    tables: HashMap<(u64, u32), ([u32; 8 * TABLE_SLOTS as usize], u64)>,
-    /// The same of single descriptors ([`TextureCache::lookup_picked`]).
-    picked: HashMap<(u64, u32), ([u32; 8], u64)>,
+    /// Descriptor tables entered.
+    tables: HashMap<(u64, u32), Entered<{ 8 * TABLE_SLOTS as usize }>>,
+    /// Single descriptors ([`TextureCache::lookup_picked`]).
+    picked: HashMap<(u64, u32), Entered<8>>,
     drops: u64,
     age: u64,
     /// Whose turn it is, and since when.
@@ -648,6 +661,35 @@ impl LookupTable {
         Ok(())
     }
 
+    /// The entry of `key`, as [`Self::still_there`] asks for it.
+    fn name(&self, key: &Key) -> (u32, u64) {
+        let named = self.by_key.get(key).and_then(|&i| {
+            let h = self.held[i as usize].as_ref()?;
+            Some((i, h.age))
+        });
+        named.unwrap_or(NOT_THERE)
+    }
+
+    /// Whether all of `names` are there and none is on its way out; if so
+    /// they count as asked for, as [`Self::keep`] has it. Any entry's going
+    /// used to send every table and material through `enter` again: 1,900
+    /// went in 15 s of run G318, and 84,000 materials were entered anew.
+    fn still_there(&mut self, names: &[(u32, u64)]) -> bool {
+        let there = names.iter().all(|&(i, age)| {
+            let h = self.held.get(i as usize).and_then(Option::as_ref);
+            h.is_some_and(|h| h.age == age && h.retired.is_none())
+        });
+        if there {
+            for &(i, _) in names {
+                if let Some(h) = &mut self.held[i as usize] {
+                    h.refills = 0;
+                    h.freed = false;
+                }
+            }
+        }
+        there
+    }
+
     /// Closes the gaps once most of `held` is gaps: what walks it would
     /// go on paying for the largest scene so far.
     fn compact(&mut self) {
@@ -1021,23 +1063,42 @@ impl TextureCache {
         words: &[u32; 8 * TABLE_SLOTS as usize],
     ) -> Result<(), GpuError> {
         let mut t = self.lookup.take().expect("after lookup_begin");
-        let bank = bank_of(dim);
+        let at = (addr, bank_of(dim));
         let mut done = Ok(());
-        if t.tables
-            .get(&(addr, bank))
-            .is_none_or(|(w, drops)| *drops != t.drops || w != words)
-        {
-            for w in words.chunks_exact(8) {
-                let w: [u32; 8] = w.try_into().expect("eight dwords");
-                if !null(&w) && done.is_ok() {
-                    done = self.enter(runner, read, &mut t, (bank, w));
+        let drops = t.drops;
+        let same = t.tables.get_mut(&at).filter(|e| e.words == *words);
+        let known = same.map(|e| (e.drops == drops, std::mem::take(&mut e.names)));
+        let names = match known {
+            Some((true, names)) => names,
+            Some((_, names)) if t.still_there(&names) => names,
+            _ => {
+                let mut keys = Vec::with_capacity(TABLE_SLOTS as usize);
+                for w in words.as_chunks::<8>().0 {
+                    if !null(w) && done.is_ok() {
+                        done = self.enter(runner, read, &mut t, (at.1, *w));
+                        if at.1 != STORAGE {
+                            keys.push((at.1, *w));
+                        }
+                    }
                 }
+                if t.tables.len() >= 8192 {
+                    t.tables.clear();
+                }
+                let e = Entered {
+                    words: *words,
+                    names: Names::new(),
+                    drops: 0,
+                };
+                t.tables.insert(at, e);
+                keys.iter().map(|k| t.name(k)).collect()
             }
-            if t.tables.len() >= 8192 {
-                t.tables.clear();
-            }
-            let drops = t.drops;
-            t.tables.insert((addr, bank), (*words, drops));
+        };
+        self.note_run_entries(&names);
+        let drops = t.drops;
+        if done.is_err() {
+            t.tables.remove(&at);
+        } else if let Some(e) = t.tables.get_mut(&at) {
+            (e.names, e.drops) = (names, drops);
         }
         self.lookup = Some(t);
         done
@@ -1058,16 +1119,33 @@ impl TextureCache {
         let mut table = self.lookup.take().expect("after lookup_begin");
         let at = (addr, bank_of(dim));
         let mut done = Ok(());
-        if table.picked.get(&at) != Some(&(*t, table.drops)) {
+        let drops = table.drops;
+        let known = table.picked.get(&at).filter(|e| e.words == *t);
+        let mut there = known.is_some_and(|e| e.drops == drops);
+        if let Some(name) = known.filter(|_| !there).map(|e| e.names.first().copied()) {
+            there = table.still_there(name.as_slice());
+            if let Some(e) = table.picked.get_mut(&at).filter(|_| there) {
+                e.drops = drops;
+            }
+        }
+        if !there {
+            let mut names = Names::new();
             if !null(t) && super::implausible_sampled_t(t).is_none() {
                 PICKED.fetch_add(1, Relaxed);
                 done = self.enter(runner, read, &mut table, (at.1, *t));
+                if at.1 != STORAGE {
+                    names = vec![table.name(&(at.1, *t))];
+                }
             }
             if table.picked.len() >= 1 << 16 {
                 table.picked.clear();
             }
-            let drops = table.drops;
-            table.picked.insert(at, (*t, drops));
+            let e = Entered {
+                words: *t,
+                names,
+                drops: table.drops,
+            };
+            table.picked.insert(at, e);
         }
         self.lookup = Some(table);
         done
@@ -1076,6 +1154,15 @@ impl TextureCache {
     /// How often an entry went: one a draw put in is there while this stands.
     pub(super) fn lookup_drops(&self) -> u64 {
         self.lookup.as_ref().map_or(0, |t| t.drops)
+    }
+
+    /// Whether the entries a draw's tables put in still are, though others
+    /// went.
+    pub(super) fn lookup_still_there(&mut self, names: &[(u32, u64)]) -> bool {
+        match &mut self.lookup {
+            Some(t) => t.still_there(names),
+            None => names.is_empty(),
+        }
     }
 
     /// As if memory ran short: one of every `part` entries is put on its way
@@ -1782,6 +1869,79 @@ mod tests {
         let live: Vec<_> = entries(0).into_iter().filter(|e| e.2 < 40).collect();
         assert_eq!(sorted(least_missed(live, 8)), (16..21).collect::<Vec<_>>());
         assert!(least_missed(entries(0)[..7].to_vec(), 8).is_empty());
+    }
+
+    /// One entry goes: only what named it is entered again.
+    #[test]
+    fn what_a_table_put_in_is_known_while_others_go() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if runner.shared.is_none() {
+            return;
+        }
+        let texture = |k: u64| {
+            let mut d = ImageDescriptor::decode([0; 8]);
+            (d.width, d.height, d.depth, d.sw_mode) = (16, 16, 1, 0);
+            (d.format, d.kind) = (56, ImageKind::Tex2D);
+            d.base_address = 0x20_0000 + 0x1_0000 * k;
+            d.select = [Select::X, Select::Y, Select::Z, Select::W];
+            d.encode()
+        };
+        let dim = strata_shader::resource::ImageDim::D2;
+        let read = |_: u64, n: usize| Some(vec![5u8; n]);
+        let mut cache = TextureCache::new();
+        cache.lookup_begin(&runner, &read).unwrap();
+        let mut words = [0u32; 8 * TABLE_SLOTS as usize];
+        for k in 0..3 {
+            words[8 * k..][..8].copy_from_slice(&texture(k as u64));
+        }
+        let (one, other) = (texture(8), texture(9));
+        let bind = |c: &mut TextureCache| {
+            c.lookup_table(&runner, &read, dim, 0x1000, &words).unwrap();
+            c.lookup_picked(&runner, &read, dim, 0x2000, &one).unwrap();
+        };
+        cache.run_begin();
+        bind(&mut cache);
+        let mut answers = cache.run_end().unwrap();
+        assert_eq!(answers.entries.len(), 3, "the table's, not the material");
+        cache
+            .lookup_picked(&runner, &read, dim, 0x3000, &other)
+            .unwrap();
+        let go = |c: &mut TextureCache, w: [u32; 8]| {
+            let mut t = c.lookup.take().unwrap();
+            let i = t.by_key[&(0, w)];
+            t.drop_entry(&runner, i).unwrap();
+            c.lookup = Some(t);
+        };
+        let age = |c: &TextureCache| c.lookup.as_ref().unwrap().age;
+        let before = age(&cache);
+        go(&mut cache, other);
+        assert!(cache.run_holds(&mut answers) && answers.renewed);
+        bind(&mut cache);
+        assert_eq!(age(&cache), before, "nothing entered anew");
+        // Another takes the place of the one that went: not the same.
+        cache
+            .lookup_picked(&runner, &read, dim, 0x3000, &other)
+            .unwrap();
+        assert_eq!(cache.looked_up_state(dim, other), "image");
+        go(&mut cache, texture(1));
+        cache
+            .lookup_picked(&runner, &read, dim, 0x4000, &texture(20))
+            .unwrap();
+        assert!(!cache.run_holds(&mut answers));
+        bind(&mut cache);
+        assert_eq!(cache.looked_up_state(dim, texture(1)), "image");
+        // One on its way out is asked for again.
+        let mut t = cache.lookup.take().unwrap();
+        let i = t.by_key[&(0, texture(2))];
+        t.retire(&runner, i).unwrap();
+        cache.lookup = Some(t);
+        go(&mut cache, other);
+        bind(&mut cache);
+        let t = cache.lookup.as_ref().unwrap();
+        assert!(t.held[i as usize].as_ref().unwrap().retired.is_none());
+        cache.destroy(&runner);
     }
 
     /// The title streams a level in and writes the new T# where the old one

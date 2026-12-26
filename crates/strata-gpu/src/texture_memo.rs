@@ -93,6 +93,8 @@ pub(super) struct Memo {
     /// images bound are known to stay; their memory; and since when.
     run: bool,
     run_ranges: Vec<(u64, u64)>,
+    /// What their tables put in the table of looked-up textures.
+    run_entries: table::Names,
     run_since: u64,
 }
 
@@ -102,6 +104,12 @@ pub struct RunAnswers {
     ranges: Box<[(u64, u64)]>,
     since: u64,
     drops: u64,
+    /// The entries of the table of looked-up textures its tables put in (the
+    /// materials it picks by number are not among them).
+    pub(super) entries: Box<[(u32, u64)]>,
+    /// Entries went since it was made or last asked for, none of these: the
+    /// materials have to be entered again.
+    pub renewed: bool,
 }
 
 impl Memo {
@@ -298,6 +306,7 @@ impl TextureCache {
     pub fn run_begin(&mut self) {
         self.memo.run_since = self.stamps.now;
         self.memo.run_ranges.clear();
+        self.memo.run_entries.clear();
         self.memo.run = true;
     }
 
@@ -310,6 +319,8 @@ impl TextureCache {
             ranges: self.memo.run_ranges.as_slice().into(),
             since: self.memo.run_since,
             drops,
+            entries: self.memo.run_entries.as_slice().into(),
+            renewed: false,
         })
     }
 
@@ -317,8 +328,13 @@ impl TextureCache {
     /// that is for the caller, who knows how long ago it was.
     pub fn run_holds(&mut self, a: &mut RunAnswers) -> bool {
         self.settle_dirty_log();
-        if a.drops != self.lookup_drops() {
-            return false;
+        let drops = self.lookup_drops();
+        if a.drops != drops {
+            if !self.lookup_still_there(&a.entries) {
+                return false;
+            }
+            a.drops = drops;
+            a.renewed = true;
         }
         let quiet = self.stamps.now == a.since
             || a.ranges
@@ -338,6 +354,12 @@ impl TextureCache {
             Some(r) if self.memo.run_ranges.contains(&r) => {}
             Some(r) => self.memo.run_ranges.push(r),
             None => self.memo.run = false,
+        }
+    }
+
+    pub(super) fn note_run_entries(&mut self, names: &[(u32, u64)]) {
+        if self.memo.run {
+            self.memo.run_entries.extend_from_slice(names);
         }
     }
 

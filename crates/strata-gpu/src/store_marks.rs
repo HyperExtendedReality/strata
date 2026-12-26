@@ -11,7 +11,7 @@
 //! store; nothing else changes, and the module as translated keeps its name
 //! in the shader cache.
 
-use std::collections::{HashMap, HashSet};
+use strata_shader::fast_hash::{HashMap, HashSet};
 
 /// Words of the table: one for each block address, folded ([`slot`]).
 pub(crate) const SLOTS: usize = 1 << 16;
@@ -71,8 +71,8 @@ pub(crate) fn mark_stores(words: &[u32], table: u64) -> Option<Vec<u32>> {
         at += len;
     }
     let (mut u32_t, mut u64_t, mut to_u32) = (None, None, None);
-    let mut psb_types = HashMap::new(); // to what they point
-    let mut dwords = HashSet::new();
+    let mut psb_types = HashMap::default(); // to what they point
+    let mut dwords = HashSet::default();
     for (code, i) in &each {
         if matches!(*code, OP_TYPE_INT | OP_TYPE_FLOAT) && i[2] <= 32 {
             dwords.insert(i[1]);
