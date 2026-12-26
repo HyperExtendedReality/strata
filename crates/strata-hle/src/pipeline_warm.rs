@@ -97,6 +97,8 @@ struct Job {
     key: Key,
     pipeline: PipelineEntry,
     formats: Vec<vk::Format>,
+    /// A huge compute pipeline an earlier run bound.
+    used_huge: bool,
 }
 
 enum WorkItem {
@@ -111,6 +113,8 @@ struct Queue {
     jobs: VecDeque<Job>,
     recipes: VecDeque<PathBuf>,
     pending: HashSet<Key>,
+    /// The huge compute pipelines an earlier run bound ([`Job::used_huge`]).
+    used_huge: HashSet<Key>,
     policy: WarmupPolicy,
     stop: bool,
 }
@@ -144,7 +148,9 @@ pub(crate) fn status() -> (u64, u64) {
 /// would wait for, and recipes, whose kind is not known yet. Draws are left
 /// out until their pipeline is made. The huge compute ones are hundreds of
 /// permutations of a few passes, hours together, and a frame runs few of
-/// them: those it needs are made when it does, ahead of the rest.
+/// them: only those an earlier run bound are held for, until they are made.
+/// (Run G318: seven of them, skinning among them, each made at its first
+/// dispatch, stopped the intro for 143 s.)
 pub(crate) fn waited_for() -> u64 {
     let queue = LIVE
         .lock()
@@ -154,7 +160,8 @@ pub(crate) fn waited_for() -> u64 {
     queue.map_or(0, |queue| {
         let q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
         let held_for = |j: &&Job| matches!(j.key, Key::Compute(_)) && j.words <= HUGE_JOB_WORDS;
-        (q.jobs.iter().filter(held_for).count() + q.recipes.len()) as u64
+        let used_huge = q.used_huge.intersection(&q.pending).count();
+        (q.jobs.iter().filter(held_for).count() + used_huge + q.recipes.len()) as u64
     })
 }
 
@@ -219,6 +226,19 @@ fn huge_room(free_commit: Option<u64>, running: usize) -> usize {
     (free.saturating_sub(HUGE_LEAVES_FREE + still_to_take) / HUGE_BYTES_PER_WORD) as usize
 }
 
+/// Physical memory a huge pipeline nobody waits for leaves free once the world runs: the
+/// title's streaming budget shrinks below it, and meshes and textures are
+/// thrown out and read again (run G318: 3.9 GB down to 2.4 GB).
+const WORLD_LEAVES_FREE: u64 = 8 << 30;
+
+/// [`huge_room`] once the world runs.
+fn world_room(free_physical: Option<u64>, running: usize) -> usize {
+    let still_to_take = running as u64 * HUGE_BYTES_PER_WORD / 2;
+    free_physical.map_or(0, |free| {
+        (free.saturating_sub(WORLD_LEAVES_FREE + still_to_take) / HUGE_BYTES_PER_WORD) as usize
+    })
+}
+
 /// SPIR-V words of the largest compile `pipeline` hands the driver: its
 /// stages are one, an emulated mesh PSO's expansion pass another before it.
 /// (Their sum took some 1,100 ordinary mesh PSOs for huge, run G237.)
@@ -238,23 +258,36 @@ fn compile_words(pipeline: &PipelineEntry) -> usize {
     })
 }
 
-/// Which of `jobs` (`(words, a dispatch waits for it)`) a free worker takes:
-/// one a dispatch needs first, any other next, a huge one last and only
-/// within `room` words ([`huge_room`]), or alone.
+/// Which of `jobs` (`(words, a dispatch waits for it)`) a free worker takes: a
+/// huge one an earlier run bound (`used_huge`, by place) first, being the longest to make,
+/// then one a dispatch needs, any other next, any other huge one last. A
+/// huge one only within `room` words ([`huge_room`]), or alone; in the world
+/// (`spare`: [`world_room`]) one no earlier run bound only within that.
 fn next_job(
     jobs: impl Iterator<Item = (usize, bool)> + Clone,
+    used_huge: impl Fn(usize) -> bool,
     huge_running: usize,
     room: impl Fn() -> usize,
+    spare: impl Fn() -> Option<usize>,
 ) -> Option<usize> {
     let small = |&(words, _): &(usize, bool)| words <= HUGE_JOB_WORDS;
-    let fits = |words: usize, room: usize| huge_running == 0 || words <= room;
-    jobs.clone()
-        .position(|j| small(&j) && j.1)
+    let huge = |used: bool| {
+        let mut asked = jobs
+            .clone()
+            .enumerate()
+            .filter(|(i, j)| !small(j) && used_huge(*i) == used)
+            .peekable();
+        asked.peek()?;
+        let (room, alone) = match spare().filter(|_| !used) {
+            Some(spare) => (spare.min(room()), false),
+            None => (room(), huge_running == 0),
+        };
+        asked.find(|(_, j)| alone || j.0 <= room).map(|(i, _)| i)
+    };
+    huge(true)
+        .or_else(|| jobs.clone().position(|j| small(&j) && j.1))
         .or_else(|| jobs.clone().position(|j| small(&j)))
-        .or_else(|| {
-            let room = room();
-            jobs.clone().position(|j| !small(&j) && fits(j.0, room))
-        })
+        .or_else(|| huge(false))
 }
 
 /// `(huge jobs queued, all jobs queued)`, for the hold's log line.
@@ -282,10 +315,18 @@ impl Queue {
                     matches!(job.key, Key::Compute(_)) || job.pipeline.mesh_emu.is_some();
                 (job.words, waited_for)
             }),
+            |i| self.jobs[i].used_huge,
             self.huge_running,
             || {
                 let free = strata_gpu::compilemem::system_memory_figures().map(|m| m.free_commit);
                 huge_room(free, self.huge_running)
+            },
+            || {
+                crate::phase_hold::in_world().then(|| {
+                    let free =
+                        strata_gpu::compilemem::system_memory_figures().map(|m| m.free_physical);
+                    world_room(free, self.huge_running)
+                })
             },
         )
     }
@@ -413,7 +454,10 @@ impl Precompiler {
                             // kept 1,700 of them (and the title) waiting in
                             // run G240.
                             let next = queue.next().filter(|&next| {
-                                queue.jobs[next].words <= HUGE_JOB_WORDS || queue.recipes.is_empty()
+                                let job = &queue.jobs[next];
+                                job.words <= HUGE_JOB_WORDS
+                                    || job.used_huge
+                                    || queue.recipes.is_empty()
                             });
                             if let Some(next) = next {
                                 let job = queue.jobs.remove(next).unwrap();
@@ -646,6 +690,7 @@ impl Precompiler {
         graphics_key: Option<u64>,
         pipeline: &PipelineEntry,
         formats: Vec<vk::Format>,
+        used: bool,
     ) {
         let words = compile_words(pipeline);
         if !worth_making_ahead(words) || pipeline.spirv.is_empty() {
@@ -663,11 +708,16 @@ impl Precompiler {
         }
         if queue.pending.len() < MAX_PENDING_JOBS && queue.pending.insert(key) {
             ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let used_huge = used && words > HUGE_JOB_WORDS;
+            if used_huge {
+                queue.used_huge.insert(key);
+            }
             queue.jobs.push_back(Job {
                 words,
                 key,
                 pipeline: pipeline.clone(),
                 formats,
+                used_huge,
             });
             ready.notify_one();
         }
@@ -710,7 +760,13 @@ mod tests {
         let (big, bigger) = (HUGE_JOB_WORDS + 1, 523_000);
         const GB: u64 = 1 << 30;
         let next = |jobs: &[(usize, bool)], running| {
-            next_job(jobs.iter().copied(), running, || huge_room(None, running))
+            next_job(
+                jobs.iter().copied(),
+                |_| false,
+                running,
+                || huge_room(None, running),
+                || None,
+            )
         };
         let jobs = [(big, true), (10, false), (10, true)];
         assert_eq!(next(&jobs, 0), Some(2));
@@ -736,6 +792,42 @@ mod tests {
             running += words;
         }
         assert!(27 * GB - running as u64 * HUGE_BYTES_PER_WORD >= 4 * GB);
+    }
+
+    #[test]
+    fn huge_jobs_an_earlier_run_bound_go_first() {
+        let big = HUGE_JOB_WORDS + 1;
+        let jobs = [(10, true), (big, true), (big, true)];
+        let next = |used: usize, running, spare: Option<usize>| {
+            next_job(
+                jobs.iter().copied(),
+                |i| i == used,
+                running,
+                || huge_room(None, running),
+                || spare,
+            )
+        };
+        assert_eq!(next(2, 0, None), Some(2));
+        // Without room for it the others go on.
+        assert_eq!(next(2, 1 << 21, None), Some(0));
+        // In the world one nobody asked for needs spare memory even alone;
+        // one an earlier run bound does not.
+        let huge_only = |used: usize, spare| {
+            next_job(
+                jobs[1..].iter().copied(),
+                |i| i == used,
+                0,
+                || huge_room(None, 0),
+                || Some(spare),
+            )
+        };
+        assert_eq!(huge_only(9, 0), None);
+        assert_eq!(huge_only(9, big), Some(0));
+        assert_eq!(huge_only(1, 0), Some(1));
+        const GB: u64 = 1 << 30;
+        assert_eq!(world_room(Some(3 * GB), 0), 0);
+        assert!(world_room(Some(12 * GB), 0) > 877_000);
+        assert_eq!(world_room(None, 0), 0);
     }
 
     #[test]

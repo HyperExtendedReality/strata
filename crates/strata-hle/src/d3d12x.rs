@@ -827,6 +827,8 @@ mod used_list {
         /// Pipelines not bound yet this run: digest and whether compute.
         created: HashMap<PipelineKey, (u128, bool)>,
         compute: HashSet<PipelineKey>,
+        /// Compute pipelines of this run an earlier one bound.
+        earlier: HashSet<PipelineKey>,
         new: Vec<u128>,
         saved: Option<Instant>,
         queued_listed: u64,
@@ -886,6 +888,9 @@ mod used_list {
             }
             s.created.insert(key, (wide, compute));
             let listed = s.listed.contains(&wide);
+            if listed && compute {
+                s.earlier.insert(key);
+            }
             if listed {
                 s.queued_listed += 1;
                 if s.queued_listed.is_power_of_two() && s.queued_listed >= 256 {
@@ -918,6 +923,11 @@ mod used_list {
         *ON.get_or_init(|| {
             crate::envx::var("STRATA_EAGER_COMPUTE").map_or(true, |v| v.trim() != "0")
         })
+    }
+
+    /// Whether `key` is a compute pipeline an earlier run bound.
+    pub(super) fn earlier(key: PipelineKey) -> bool {
+        on() && with(|s| s.earlier.contains(&key))
     }
 
     /// Notes a bind; whether `key` is a compute pipeline.
@@ -967,6 +977,11 @@ mod used_list {
             let _ = f.write_all(text.as_bytes());
         }
     }
+}
+
+/// Whether `key` is a compute pipeline an earlier run bound.
+pub(crate) fn bound_in_an_earlier_run(key: PipelineKey) -> bool {
+    used_list::earlier(key)
 }
 
 /// `STRATA_ASYNC_PIPELINES=0` translates a submission's new pipelines on

@@ -6122,7 +6122,7 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
     {
-        worker.enqueue(Some(key.0), pipeline, formats);
+        worker.enqueue(Some(key.0), pipeline, formats, false);
     }
 }
 
@@ -6243,7 +6243,8 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
     {
-        worker.enqueue(None, pipeline, Vec::new());
+        let used = crate::d3d12x::bound_in_an_earlier_run(key);
+        worker.enqueue(None, pipeline, Vec::new(), used);
     }
 }
 

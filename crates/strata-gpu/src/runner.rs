@@ -560,6 +560,16 @@ pub fn spirv_hash(words: &[u32]) -> u64 {
 /// pipeline that runs two of the module's groups side by side.
 const PAIRED_GROUPS: u32 = 1;
 
+/// Whether one more paired pipeline may be built beside those `building`
+/// (their subgroup size keys).
+fn paired_may_start(mut building: impl Iterator<Item = u32>) -> bool {
+    let mut paired = 0;
+    building.all(|size| {
+        paired += 1;
+        size == PAIRED_GROUPS && paired < 2
+    })
+}
+
 /// The axis a module's groups can be paired along, by its specialization id.
 pub fn pair_groups_axis(words: &[u32]) -> Option<usize> {
     let mut rest = words.get(5..)?;
@@ -4821,12 +4831,35 @@ impl ComputeRunner {
         {
             return None;
         }
+        // Nor does it take a builder from one a dispatch is waiting for.
+        if title && !self.may_build_paired(hash) {
+            return None;
+        }
         let before = ONLY_IF_MADE.with(|f| f.replace(title));
         let pipeline = self.pipeline_for_hashed(hash, spirv_words, Some(PAIRED_GROUPS));
         ONLY_IF_MADE.with(|f| f.set(before));
         let pipeline = pipeline.ok()?;
         dispatches.iter_mut().for_each(|d| d.1[axis] /= 2);
         Some(pipeline)
+    }
+
+    /// Whether the paired form of `hash` is made or may start: two at a time,
+    /// and none beside a build of a pipeline as written.
+    fn may_build_paired(&self, hash: u64) -> bool {
+        let key = (hash, PAIRED_GROUPS);
+        let made = |k| {
+            let made = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            made.contains_key(k)
+        };
+        if made(&key) {
+            return true;
+        }
+        let pending = self
+            .cs_async
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        paired_may_start(pending.iter().map(|k| k.1))
     }
 
     /// Whether the compute pass of a *draw* can run now; if not, its pipeline
@@ -7890,6 +7923,16 @@ mod heap_breaker_tests {
     use crate::memcount::*;
 
     /// A heap that refuses for long stops asking the driver for itself alone.
+    #[test]
+    fn paired_builds_give_way_to_those_a_dispatch_waits_for() {
+        let may = |building: &[u32]| super::paired_may_start(building.iter().copied());
+        assert!(may(&[]));
+        assert!(may(&[super::PAIRED_GROUPS]));
+        assert!(!may(&[super::PAIRED_GROUPS; 2]));
+        assert!(!may(&[0]));
+        assert!(!may(&[super::PAIRED_GROUPS, 0]));
+    }
+
     #[test]
     fn a_full_heap_does_not_stop_the_others() {
         let Ok(runner) = ComputeRunner::new() else {
