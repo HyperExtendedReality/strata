@@ -215,6 +215,54 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_DIRECTSTORAGE_PAYLOAD_1234`: DirectStorage test payload selector.
 - `STRATA_DS_TRIPWIRE`: Enable DirectStorage tripwire diagnostics.
 
+## Changes to the Title's Own Code
+
+`crates/strata-engine`: made only in the one build whose bytes they name, and only where the code is what each replaces. All read once at start.
+
+- `STRATA_ENGINE`: `0` leaves all of the changes below out (default on).
+- `STRATA_JOB_FUTEX`: The job workers sleep on a word of memory instead of a kernel event (default on; `0`: the title's events).
+- `STRATA_SYSDEP_EXACT_WAKE`: A wake claims exactly the sleeping workers it needs (default on).
+- `STRATA_SYSDEP_LINKED_RECHECK`: A worker looks at the linked pool once more before it sleeps (default on).
+- `STRATA_PHASE_AWARE_SPIN`: Longer spin before sleep in the update half of a frame; without effect while the half is not known.
+- `STRATA_SYSDEP_RENDER_PARK`: `1`: no spin in the render half; as above.
+- `STRATA_JOIN_WAKE`: The main thread wakes sleeping workers when it waits for their work (`0`, `report`, `1`, `all`; default `1`).
+- `STRATA_JOIN_WAKE_MS`: Counts joins longer than this many milliseconds.
+- `STRATA_JOINWAKE_5DF640`: The same before the main thread's descriptor wait (default on).
+- `STRATA_MAIN_PRIO`: Raises the title's main thread by one or two steps (default `1`; `0`: as the title has it).
+- `STRATA_TTAS_SPINFIX`: The title's lock watches without taking the cache line, its job queue pauses between tries, its frame heap allocates without divisions (default on).
+- `STRATA_TTAS_SPIN_CAP`: Tries of a held lock before the title's slow wait (0 to 16384).
+- `STRATA_PSO_CACHE`: A small cache per thread in front of the title's pipeline table (default on).
+- `STRATA_PSO_CACHE_VERIFY`: `1`: compares every hit with the title's own answer (slow).
+- `STRATA_CAS_TO_LOCK_ADD`: 44 counters add in one instruction instead of a retry loop (default on). `STRATA_RAGE_REFCOUNT_PATCH`: alias.
+- `STRATA_FAST_SCAN_4DA9EC0`: A sparse table is scanned 128 bytes at a time (default on).
+- `STRATA_DIV4_PATCH`: A division by four becomes a shift (default on).
+- `STRATA_FAST_SCAN_4D9D9F0`: `1`: a native priority scan of the scheduler's queues (default off).
+- `STRATA_RT_COLLECTOR_PREFETCH`: `1`: reads ahead in the ray-tracing scene's records (default off).
+- `STRATA_FAST_TANF`: `1`: a faster tangent, not bit-exact (default off, keep off).
+- `STRATA_GLOBAL_TABLE_SHARD`: A lock per shared view table while one thread rewrites it; `0`: one lock for all.
+- `STRATA_TURN_LIMIT_FIX`: Motion vectors follow the camera through fast turns (default on).
+- `STRATA_AUDIO_MIX_UNLOCK`: The mixer gives its lock back when it has no output (default on).
+- `STRATA_WATER_DISTURBER_ORDER`: `1`: ripples and foam in the order of the frame they belong to; `probe`: only counts (default off).
+- `STRATA_RECORD_POOL`: Larger pools of draw records (default on).
+- `STRATA_RECORD_POOL_FALLBACK`: `1`: a full record pool writes to scratch memory (a draw may lack textures).
+- `STRATA_POOL_FULL_GUARD`: A full element pool answers "none" instead of stopping the title (default on).
+- `STRATA_JOBPOOL_WAIT`: A batch that finds every context taken waits for one (default on).
+- `STRATA_JOBPOOL_SCALE`: Multiplies the number of those contexts.
+- `STRATA_JOBPOOL_LOG`: `1`: how many are in use, every 5 s.
+- `STRATA_VEH_FREELIST_GUARD`: Walks of the vehicle pool's lists end (default on).
+- `STRATA_VEH_REALLOC_FREE`: A block still linked to its owner is freed before the owner gets another (default on).
+- `STRATA_VEH_LOCK`: One thread at a time in that pool (default on).
+- `STRATA_VEHICLE_REPAIR_GUARD`: Repeated repairs of a whole vehicle are left out (default on). `STRATA_TEST_REPAIR_MS`: asks for repairs, for tests.
+- `STRATA_RECSET_GUARD`: A full set of records is not written past its end (default on).
+- `STRATA_VIEW_FINISH_GUARD`: A lookup in a frame's instance map ends (`0`, `report`, `1`; default `1`).
+- `STRATA_NODE_LOCK_PAIR`: A step of a motion task that is left out gives its lock back (default on).
+- `STRATA_NODE_WAIT_S`: Seconds after which a lock nobody gives back is passed on (default 15; `0`: off).
+- `STRATA_TITLE_WATCHDOG`: `lock-retry`: a lock whose wait does not move backs off.
+- `STRATA_SCRIPT_GUARD`: A script that reads a field of no object gets zero (default on).
+- `STRATA_PARACHUTE_GUARD`: One call of one mission goes on without its object (default on).
+- `STRATA_DATA_DIR`: Folder for `stalls.log`, the vehicle pool's report.
+- `STRATA_TITLE_OPT_TEST_IMAGE`, `STRATA_PRIORITY_SCAN_TEST_IMAGE`, `STRATA_RT_COLLECTOR_TEST_IMAGE`: The title's executable, for the tests marked as ignored.
+
 ## Diagnostics, Replay, Profiling & Testing
 
 - `STRATA_LOG`: Log level/filter specification.

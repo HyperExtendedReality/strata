@@ -92,6 +92,51 @@ pub fn apply(base: usize, size: usize) {
     crate::map_release::hook(base, size);
     crate::object_delete::hook(base, size);
     crate::phase_hold::hook(base, size);
+    engine(base, size);
+}
+
+/// The executable's BLAKE3, hex, as it was read from disk.
+static IMAGE_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Told of every image loaded; keeps the hash of the first executable.
+pub(crate) fn note_image(pe: &crate::pe::Pe64Info, hash: &blake3::Hash) {
+    if !pe.is_dll {
+        let _ = IMAGE_HASH.set(hash.to_hex().to_string());
+    }
+}
+
+/// How many of the engine changes were left out; `u32::MAX`: all.
+pub static ENGINE_LEFT_OUT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The changes to the title's job system, locks and pools
+/// (`strata-engine`), last: some replace code the fixes before compare.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn engine(base: usize, size: usize) {
+    let Some(hash) = IMAGE_HASH.get() else {
+        return;
+    };
+    strata_engine::set_host(strata_engine::Host {
+        log: crate::crash::log_line,
+        frame: || crate::thunks::frame_counts().0,
+        tls_index: crate::tls::title_index(),
+    });
+    // SAFETY: the title's mapped image; none of its code has run.
+    let placed = unsafe { strata_engine::install(hash, base, size) };
+    ENGINE_LEFT_OUT.store(
+        placed.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    say(&match placed {
+        Some(0) => "engine changes placed (STRATA_ENGINE=0 leaves them out)".to_owned(),
+        Some(n) => format!("engine changes placed but for {n}, named above"),
+        None => "engine changes left out: another build, or STRATA_ENGINE=0".to_owned(),
+    });
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn engine(_: usize, _: usize) {
+    let _ = IMAGE_HASH.get();
 }
 
 // --- The title's own upscaler on Series S ---

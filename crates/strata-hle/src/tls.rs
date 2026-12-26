@@ -93,6 +93,19 @@ pub struct TlsSetup {
 // freed in `Drop` and never written after setup.
 unsafe impl Send for TlsSetup {}
 
+static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Told of the slot the loader gave the executable's static TLS.
+pub(crate) fn note_title_index(index: u32) {
+    TITLE_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The slot of the thread's TLS array that holds the title's block.
+pub(crate) fn title_index() -> Option<u32> {
+    let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+    (index != u32::MAX).then_some(index)
+}
+
 impl TlsSetup {
     /// Reads the TLS directory of an image the Windows loader has mapped at
     /// `base`, redirects its index-0 TLS loads, and collects its callbacks.

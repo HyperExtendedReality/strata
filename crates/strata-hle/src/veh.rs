@@ -380,6 +380,17 @@ unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i
     {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // A fault one of the changes to the title's code answers.
+    #[cfg(target_arch = "x86_64")]
+    if matches!(rec.exception_code, STATUS_ACCESS_VIOLATION | 0x8000_0003)
+        && !unsafe { (*info).context_record }.is_null()
+        // SAFETY: the system's record and context of this exception.
+        && unsafe {
+            strata_engine::recover(std::ptr::from_ref(rec).cast(), (*info).context_record.cast())
+        }
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if rec.exception_code == STATUS_ACCESS_VIOLATION
         && rec.number_parameters >= 2
         && rec.exception_information[0] == 1

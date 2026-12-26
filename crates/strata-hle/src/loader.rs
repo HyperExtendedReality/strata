@@ -595,6 +595,7 @@ impl MappedImage {
         // patches, a metadata length check avoids both re-preparing (~115 MB copy)
         // and reading the cached DLL back from disk.
         let original_hash = blake3::hash(bytes);
+        crate::title_fixes::note_image(&pe, &original_hash);
         let patch_flags = cpu_patch_flags();
         let rt_preset = crate::bvh_builder::RtQualityPreset::from_env();
         let path = prepared_image_cache_path(
@@ -685,6 +686,9 @@ impl MappedImage {
             TlsSetup::init_for_loaded_image(base, &pe, original_callbacks, &reloc_targets)
         }
         .map_err(MapError::Tls)?;
+        if let (false, Some(tls)) = (pe.is_dll, &image.tls) {
+            crate::tls::note_title_index(tls.os_index);
+        }
         if let Some(slot) = notify_slot_rva {
             notify_targets()
                 .write()

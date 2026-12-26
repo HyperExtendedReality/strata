@@ -6,6 +6,7 @@ members = [
     "crates/strata-shader",
     "crates/strata-runtime-shaders",
     "crates/strata-gpu",
+    "crates/strata-engine",
     "crates/strata-hle",
     "crates/strata-cli",
     "crates/strata-tracy",
