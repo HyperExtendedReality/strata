@@ -6,12 +6,6 @@
 //! streams most (skin) stayed black for as long as it sharpened (runs
 //! G285-G299). The title keeps its T#s in descriptor heaps it writes with
 //! the CPU: what changed there since the last look names the new ones.
-//!
-//! A look comes every 40 ms, and cannot tell a texture that moved from another
-//! put in its place: most of what the title streams goes to new memory with
-//! each level, and its new T# read as zeros until its image was made (run G323,
-//! at each change of scene). Where the layer itself does the title's swap it
-//! says so at once ([`note_same`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -35,8 +29,6 @@ const RING: u8 = 8;
 const RING_TURN: u32 = 16;
 
 static HEAPS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
-/// T#s written over others of the same texture, as they were written.
-static SAME: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 static ADDED: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
@@ -57,37 +49,6 @@ pub fn note_heap(base: u64, count: u32) {
 /// for a shader to ask for (no room for them).
 pub fn heap_counts() -> [u64; 5] {
     [&REPLACED, &ADDED, &LOOKS, &LOOK_NS, &PASSED].map(|n| n.swap(0, Relaxed))
-}
-
-/// The title wrote `is` over `was`, the same texture's T# (or none before):
-/// in other levels, at another address, or both. From any thread.
-pub fn note_same(was: [u32; 8], is: [u32; 8]) {
-    if was == is || !streamed(&is) {
-        return;
-    }
-    let mut same = SAME.lock().unwrap_or_else(|e| e.into_inner());
-    // Nobody looks T#s up (yet): the oldest are the least use.
-    if same.len() >= 1 << 14 {
-        same.drain(..1 << 13);
-    }
-    same.push(Change { was, is });
-}
-
-/// What [`note_same`] was told since the last call.
-pub(super) fn told() -> Vec<News> {
-    let same = std::mem::take(&mut *SAME.lock().unwrap_or_else(|e| e.into_inner()));
-    same.into_iter()
-        .filter(|c| worth_entering(&c.is))
-        .map(|change| News {
-            same: moved(&change.was, &change.is),
-            change,
-            new: true,
-        })
-        .collect()
-}
-
-fn worth_entering(w: &Words) -> bool {
-    streamed(w) && !super::table::null(w) && super::implausible_sampled_t(w).is_none()
 }
 
 pub(super) fn passed_over() {
@@ -135,26 +96,15 @@ pub(super) fn same_but_levels(was: &Words, is: &Words) -> bool {
     was[..3] == is[..3] && (was[3] ^ is[3]) & !0x000f_f000 == 0
 }
 
-/// Whether T#s of one texture differ in its address and levels only: the image
-/// of one can be read for the other's.
-fn moved(was: &Words, is: &Words) -> bool {
-    (was[1] ^ is[1]) & !0xff == 0 && was[2] == is[2] && (was[3] ^ is[3]) & !0x000f_f000 == 0
-}
-
 fn words_of(bytes: &[u8]) -> impl Iterator<Item = Words> + '_ {
     bytes.chunks_exact(32).map(|d| {
         std::array::from_fn(|i| u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().expect("four")))
     })
 }
 
-/// A change to a streamed T# worth entering.
-pub(super) struct News {
-    pub change: Change,
-    /// It was in no heap before.
-    pub new: bool,
-    /// It names the texture the one before did.
-    pub same: bool,
-}
+/// A change to a streamed T# worth entering, and whether it was in no heap
+/// before.
+pub(super) type News = (Change, bool);
 
 /// Who looks at the heaps: the thread that draws, or one of its own.
 pub(super) enum HeapLooker {
@@ -247,11 +197,14 @@ impl HeapWatch {
         self.at = Some(Instant::now());
         changes
             .into_iter()
-            .filter(|c| worth_entering(&c.is))
-            .map(|change| News {
-                new: self.first_sight(&change.is),
-                same: same_but_levels(&change.was, &change.is),
-                change,
+            .filter(|c| {
+                streamed(&c.is)
+                    && !super::table::null(&c.is)
+                    && super::implausible_sampled_t(&c.is).is_none()
+            })
+            .map(|c| {
+                let new = self.first_sight(&c.is);
+                (c, new)
             })
             .collect()
     }
@@ -469,14 +422,10 @@ mod tests {
         put(3);
         let found = wait(200);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].change.is, found[0].new), (t, true));
+        assert_eq!((found[0].0.is, found[0].1), (t, true));
         put(9);
         let found = wait(200);
-        assert_eq!(
-            (found[0].change.is, found[0].new),
-            (t, false),
-            "a copy is not new"
-        );
+        assert_eq!((found[0].0.is, found[0].1), (t, false), "a copy is not new");
         note_heap(AT, 0);
     }
 

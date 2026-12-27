@@ -512,11 +512,6 @@ pub(crate) fn is_wanted(container: &[u8]) -> bool {
 const WANTED_EACH: usize = 6;
 const WANTED_ALL: usize = 40;
 const WANTED_EVERY: Duration = Duration::from_secs(12);
-/// Draws saved one after another once F9 is pressed, and the presses heeded:
-/// one material draws many things, and the one looked at was not among those
-/// saved in turn (run G323: her bag, not the gun).
-const WANTED_NOW: usize = 14;
-const WANTED_PRESSES: usize = 4;
 
 /// Saves so far of each wanted program, with the time of its last.
 #[derive(Default)]
@@ -537,45 +532,6 @@ impl Wanted {
     }
 }
 
-/// The draws F9 asked for.
-#[derive(Default)]
-struct Asked {
-    down: bool,
-    presses: usize,
-    left: usize,
-}
-
-impl Asked {
-    /// The number of this draw's save, if it is one of those asked for.
-    fn due(&mut self, down: bool) -> Option<usize> {
-        if down && !self.down && self.left == 0 && self.presses < WANTED_PRESSES {
-            self.presses += 1;
-            self.left = WANTED_NOW;
-        }
-        self.down = down;
-        self.left = self.left.checked_sub(1)?;
-        Some(self.presses * 100 + WANTED_NOW - self.left)
-    }
-}
-
-/// Whether F9 is held.
-#[cfg(not(windows))]
-fn f9() -> bool {
-    false
-}
-
-/// Whether F9 is held.
-#[cfg(windows)]
-fn f9() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(vkey: i32) -> i16;
-    }
-    // Pressed between two draws of these counts too: the low bit.
-    // SAFETY: plain query of a key's state.
-    unsafe { GetAsyncKeyState(0x78) != 0 }
-}
-
 /// The folder to save this draw of a wanted program to, if one is due.
 pub(crate) fn wanted(spirv_hash: u64) -> Option<PathBuf> {
     // A folder of its own: the light's captures stall the game for seconds.
@@ -589,15 +545,6 @@ pub(crate) fn wanted(spirv_hash: u64) -> Option<PathBuf> {
         .as_deref()?;
     if !crate::cull_first::is_wanted(spirv_hash) {
         return None;
-    }
-    static ASKED: Mutex<Asked> = Mutex::new(Asked {
-        down: false,
-        presses: 0,
-        left: 0,
-    });
-    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).due(f9());
-    if let Some(n) = asked {
-        return Some(folder.join(format!("asked{n}-{spirv_hash:016x}")));
     }
     static SAVES: Mutex<Wanted> = Mutex::new(Wanted(Vec::new()));
     let mut saves = SAVES.lock().unwrap_or_else(|e| e.into_inner());
@@ -962,17 +909,6 @@ mod tests {
         assert!(!l.over(2, FOLLOW_SECONDS, || panic!("too late")));
         assert!(l.left(9, 0x100, LIGHT_AT[1] + 1));
         assert!(!l.over(1, 0, || panic!("another frame's fog")));
-    }
-
-    #[test]
-    fn a_press_saves_the_next_draws_in_a_row() {
-        let mut a = Asked::default();
-        assert_eq!(a.due(false), None);
-        assert_eq!(a.due(true), Some(101));
-        // Held or let go: the same press.
-        let rest = (0..40).filter_map(|n| a.due(n < 30)).collect::<Vec<_>>();
-        assert_eq!(rest, (102..=100 + WANTED_NOW).collect::<Vec<_>>());
-        assert_eq!(a.due(true), Some(201));
     }
 
     #[test]
