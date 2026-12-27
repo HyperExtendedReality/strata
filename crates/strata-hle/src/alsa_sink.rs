@@ -147,10 +147,13 @@ impl AlsaSink {
             unsafe { (api.close)(pcm) };
             return Err(if rc < 0 { rc } else { -1 });
         }
+        // `c_ulong` is `u32` on Windows and `u64` on 64-bit Linux.
+        #[allow(clippy::unnecessary_cast)]
+        let buffer_frames = buffer.min(u32::MAX as c_ulong) as u32;
         Ok(Self {
             api,
             pcm,
-            buffer_frames: buffer.min(u32::MAX as c_ulong),
+            buffer_frames,
             sample_rate: rate,
         })
     }

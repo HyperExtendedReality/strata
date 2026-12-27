@@ -6,14 +6,18 @@
 //! `T:\probe-failures.txt`, and the exit code (through the CRT's `exit`, which
 //! Strata turns into the end of the title) is the number of failures.
 
+#[cfg(windows)]
 use std::cell::Cell;
+#[cfg(windows)]
 use std::ffi::c_void;
 
+#[cfg(windows)]
 #[link(name = "xmem", kind = "raw-dylib")]
 unsafe extern "system" {
     fn XMemIsToolsMemAvailable() -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernelx", kind = "raw-dylib")]
 unsafe extern "system" {
     /// Not in Strata's HLE: reaches the host's kernel export.
@@ -22,12 +26,14 @@ unsafe extern "system" {
     fn StrataProbeMissing(a: u64) -> u64;
 }
 
+#[cfg(windows)]
 #[link(name = "strata_probe_helper", kind = "raw-dylib")]
 unsafe extern "system" {
     fn helper_attach_count() -> u32;
     fn helper_thread_attaches() -> u32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
@@ -37,22 +43,27 @@ unsafe extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
 }
 
+#[cfg(windows)]
 unsafe extern "C" {
     static __ImageBase: u8;
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+#[cfg(windows)]
 unsafe fn slot<T: Copy>(object: *mut c_void, index: usize) -> T {
     use strata_hle::d3d12_abi::VTableSlot;
     let vtable = *object.cast::<*const VTableSlot>();
     std::mem::transmute_copy(&(*vtable.add(index)).0)
 }
 
+#[cfg(windows)]
 struct ProbeObject(*mut c_void);
 
+#[cfg(windows)]
 impl ProbeObject {
     fn create(
         call: impl FnOnce(*mut *mut c_void) -> i32,
@@ -66,6 +77,7 @@ impl ProbeObject {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ProbeObject {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -80,6 +92,7 @@ impl Drop for ProbeObject {
 
 /// Exercise the guest PSO and queue ABI with a synthetic RDNA2 program.
 /// Each translated invocation writes its lane number to a root UAV.
+#[cfg(windows)]
 unsafe fn compute_workload(device: *mut c_void, queue: *mut c_void) -> Result<(), &'static str> {
     use std::ptr::{null, null_mut};
     use strata_hle::d3d12_abi::*;
@@ -226,6 +239,7 @@ unsafe fn compute_workload(device: *mut c_void, queue: *mut c_void) -> Result<()
 
 /// Create two title resources using the console ABI, then exercise both
 /// PresentX entry points. The host test checks which frames reached Vulkan.
+#[cfg(windows)]
 unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
     use std::ptr::{null, null_mut};
     use strata_hle::d3d12_abi::*;
@@ -381,10 +395,18 @@ unsafe fn graphics_workload(d3d: *mut c_void, create: *mut c_void) -> bool {
     passes && dispatch_ok
 }
 
+#[cfg(windows)]
 thread_local! {
     static SLOT: Cell<u32> = const { Cell::new(7) };
 }
 
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("strata_probe is a Windows-only PE test binary");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
     let mut failures: Vec<&str> = Vec::new();

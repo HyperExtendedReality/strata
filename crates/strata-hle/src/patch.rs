@@ -88,27 +88,61 @@ pub unsafe fn write_code(addr: *mut u8, expected: &[u8], replacement: &[u8]) -> 
         const PROT_READ: i32 = 1;
         const PROT_WRITE: i32 = 2;
         const PROT_EXEC: i32 = 4;
+        #[cfg(target_os = "linux")]
+        fn linux_page_prot(addr: usize) -> Option<i32> {
+            let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+            for line in maps.lines() {
+                let mut fields = line.split_whitespace();
+                let range = fields.next()?;
+                let perms = fields.next()?;
+                let (start_s, end_s) = range.split_once('-')?;
+                let start = usize::from_str_radix(start_s, 16).ok()?;
+                let end = usize::from_str_radix(end_s, 16).ok()?;
+                if addr >= start && addr < end {
+                    let mut prot = 0;
+                    if perms.contains('r') {
+                        prot |= PROT_READ;
+                    }
+                    if perms.contains('w') {
+                        prot |= PROT_WRITE;
+                    }
+                    if perms.contains('x') {
+                        prot |= PROT_EXEC;
+                    }
+                    return Some(prot);
+                }
+            }
+            None
+        }
         let page_size = 4096usize;
         let page_start = (addr as usize) & !(page_size - 1);
         let page_end = ((addr as usize) + replacement.len() + page_size - 1) & !(page_size - 1);
-        let ok = unsafe {
-            mprotect(
-                page_start as *mut c_void,
-                page_end - page_start,
-                PROT_READ | PROT_WRITE | PROT_EXEC,
-            )
-        };
-        if ok != 0 {
-            return PatchResult::ProtectFailed;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(replacement.as_ptr(), addr, replacement.len());
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            let _ = mprotect(
-                page_start as *mut c_void,
-                page_end - page_start,
-                PROT_READ | PROT_EXEC,
-            );
+        #[cfg(target_os = "linux")]
+        let orig_prot = linux_page_prot(page_start);
+        #[cfg(not(target_os = "linux"))]
+        let orig_prot: Option<i32> = None;
+        if orig_prot.is_some_and(|p| (p & PROT_WRITE) != 0) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(replacement.as_ptr(), addr, replacement.len());
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+        } else {
+            let restore_prot = orig_prot.unwrap_or(PROT_READ | PROT_EXEC);
+            let write_prot = restore_prot | PROT_WRITE;
+            let ok =
+                unsafe { mprotect(page_start as *mut c_void, page_end - page_start, write_prot) };
+            if ok != 0 {
+                return PatchResult::ProtectFailed;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(replacement.as_ptr(), addr, replacement.len());
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                let _ = mprotect(
+                    page_start as *mut c_void,
+                    page_end - page_start,
+                    restore_prot,
+                );
+            }
         }
     }
     #[cfg(not(any(windows, unix)))]
